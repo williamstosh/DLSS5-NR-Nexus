@@ -71,11 +71,12 @@ class ModelInstallationTests(unittest.TestCase):
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw 'Wrapper parse failed' }
-$function = $ast.Find({param($node)
+foreach ($function in $ast.FindAll({param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-    $node.Name -eq 'Get-ControlMaskSettings'
-}, $true)
-. ([scriptblock]::Create($function.Extent.Text))
+    $node.Name -in @('Get-ControlMaskSettings','Get-NrTestColorSettings')
+}, $true)) {
+    . ([scriptblock]::Create($function.Extent.Text))
+}
 $mapping = $ast.Find({param($node)
     $node -is [System.Management.Automation.Language.IfStatementAst] -and
     $node.Extent.Text.Contains('Get-ControlMaskSettings $ControlMaskCase $NrHookPoint ([bool]$ControlMaskUseCoreContext)')

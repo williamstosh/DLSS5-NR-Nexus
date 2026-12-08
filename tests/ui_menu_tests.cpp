@@ -467,6 +467,8 @@ int main() {
     {
       namespace temporal = renodx::addons::dlss5::temporal_backend;
       const auto& engine = runtime::kSetIndependentDxgiBackend;
+      const auto& vfg_multiplier = runtime::kSetIndependentVfgMultiplier;
+      const auto& vfg_model = runtime::kSetIndependentVfgModel;
       const auto& motion = runtime::kSetMotionEstimator;
       const auto& amd_detail = runtime::kSetAmdAnalysisDetail;
       const auto& amd_size = runtime::kSetAmdAnalysisSize;
@@ -487,6 +489,9 @@ int main() {
         check(runtime::kSetXeFGInterpolations.Get() == 1.f && runtime::kSetXeFGInterpolations.fallback == 1.f
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
               "a missing XeFG multiplier preference starts at 2x for both the picker and the frontend");
+        check(vfg_multiplier.Get() == 2.f && vfg_multiplier.fallback == 2.f
+                  && vfg_model.Get() == 1.f && vfg_model.fallback == 1.f,
+              "missing NVIDIA VFG preferences start at 2x and Medium");
         check(!runtime::TemporalGuideEstimationEnabled(), "a missing master setting starts estimation Off");
       };
       load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
@@ -507,6 +512,52 @@ int main() {
                 && saved_amd.quality == temporal::AmdAnalysisQuality::STANDARD && saved_amd.size == temporal::AmdAnalysisSize::PRESET,
             "older explicit FSR, AMD Standard and Preset, and NVOF Balanced selections survive an upgrade");
       std::puts("PASS production FG and motion defaults and saved preferences");
+      {
+        namespace presets = renodx::addons::dlss5::presets;
+        constexpr uint32_t kVfgTestMaxMultiplier = 4;
+        for (const auto* setting : {&engine, &vfg_multiplier, &vfg_model}) {
+          const auto index = runtime::IndependentFgConfigurationIndex(setting->key);
+          const auto* rule = presets::FindRule(setting->key);
+          check(index && rule && rule->category == presets::FieldRule::COMPATIBILITY
+                    && ui::independent_fg_panel::OwnsSetting(setting->key),
+                "the engine and VFG preferences share save tracking and belong to the FG compatibility settings");
+          const auto production_maximum = static_cast<uint32_t>(rule->maximum);
+          const auto last_test_value = (setting == &vfg_multiplier ? kVfgTestMaxMultiplier : production_maximum);
+          for (auto value = static_cast<uint32_t>(rule->minimum); value <= last_test_value; ++value) {
+            const auto saved_value = std::to_string(value);
+            setting->Commit(static_cast<float>(value));
+            {
+              std::shared_lock lock(runtime::independent_fg_saved.mutex);
+              const auto* saved = runtime::IndependentFgConfigurationFields(&runtime::independent_fg_saved.values)[*index];
+              check(saved->requested == value && saved->awaiting_disk && !saved->save_failed,
+                    "a successful VFG cache write awaits independent disk confirmation");
+            }
+            runtime::LoadConfiguration();
+            check(setting->Get() == static_cast<float>(value) && runtime::ReadPresentRestoreRaw(setting->key) == saved_value
+                      && runtime::ParseIndependentFgConfigurationValue(*index, saved_value) == value
+                      && runtime::preset_ui::ValidateValue(*rule, value),
+                  "each engine, VFG multiplier or model choice persists and reloads through the production configuration");
+          }
+          const auto out_of_range = production_maximum + 1;
+          setting->Commit(static_cast<float>(out_of_range));
+          setting->Commit(rule->minimum + .5f);
+          check(setting->Get() == static_cast<float>(last_test_value)
+                    && runtime::ReadPresentRestoreRaw(setting->key) == std::to_string(last_test_value)
+                    && !runtime::preset_ui::ValidateValue(*rule, out_of_range)
+                    && !runtime::preset_ui::ValidateValue(*rule, rule->minimum + .5f),
+                "direct setting writes and presets reject fractional and out-of-range choices");
+        }
+        const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
+        check(captured.settings.value(engine.key, 0u) == 2u
+                  && captured.settings.value(vfg_multiplier.key, 0u) == kVfgTestMaxMultiplier
+                  && captured.settings.value(vfg_model.key, 0u) == 2u && runtime::kSetXeFGInterpolations.Get() == 1.f,
+              "full presets capture VFG separately from the existing XeFG multiplier");
+        load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
+                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(engine.Get() == 1.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f,
+              "invalid saved engine, VFG multiplier and model values fall back to their defaults");
+        std::puts("PASS production NVIDIA VFG configuration and preset ranges");
+      }
       const std::string controls =
           "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRIndependentFG=1\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=1\nNRAmdAnalysisSize=3\nNRAmdAnalysisWidth=1280\nNRAmdAnalysisPercent=70\nNRAmdFlowRefinement=1\n"

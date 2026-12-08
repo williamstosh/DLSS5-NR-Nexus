@@ -1,0 +1,712 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <semaphore>
+#include <shared_mutex>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "../detour_guard.hpp"
+#include "../temporal/standalone_vfg_window.hpp"
+#if defined(NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT)
+#include "../temporal_dxgi.hpp"
+#else
+#define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
+#include "../temporal_dxgi.hpp"
+#undef NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT
+#endif
+#include "d3d12_test_gpu.hpp"
+
+namespace standalone_vfg_window_cases {
+namespace backend = renodx::addons::dlss5::temporal_backend;
+namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
+namespace vfg = backend::standalone_vfg;
+namespace detours = renodx::addons::dlss5::detour_guard;
+using Microsoft::WRL::ComPtr;
+using d3d12_test::Check;
+using namespace std::chrono_literals;
+
+using Pixel = std::array<uint8_t, 4>;
+inline constexpr DXGI_FORMAT FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+inline constexpr DXGI_FORMAT HDR10_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+inline constexpr DXGI_COLOR_SPACE_TYPE SDR_SPACE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+inline constexpr DXGI_COLOR_SPACE_TYPE HDR10_SPACE = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+inline constexpr UINT WIDTH = 72, RESIZED_WIDTH = 80, HEIGHT = 32, BUFFERS = 3;
+inline constexpr std::array<Pixel, 3> GENERATED_COLORS{{{25, 87, 219, 255}, {51, 199, 32, 255}, {92, 9, 165, 255}}};
+inline constexpr Pixel CLEAR_PIXEL{};
+
+template <typename PixelType>
+std::vector<uint8_t> Pixels(UINT width, const PixelType& scene, const PixelType* left = nullptr) {
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * HEIGHT * sizeof(PixelType));
+  for (UINT y = 0; y < HEIGHT; ++y) {
+    for (UINT x = 0; x < width; ++x) {
+      const auto& pixel = (left != nullptr && x < width / 2 ? *left : scene);
+      std::memcpy(pixels.data() + (y * width + x) * sizeof(PixelType), pixel.data(), sizeof(PixelType));
+    }
+  }
+  return pixels;
+}
+
+struct WorkerScript {
+  std::shared_ptr<vfg::Images> images = std::make_shared<vfg::Images>();
+  vfg::Worker* worker = nullptr;
+  std::promise<void> ready, exited;
+  std::promise<std::shared_ptr<vfg::Batch>> phases_published;
+  std::binary_semaphore release{0};
+  bool forced_release = false;
+  HRESULT retirement_result = E_PENDING;
+};
+
+inline std::atomic<std::shared_ptr<WorkerScript>> worker_script;
+
+inline void RunWorker(vfg::Worker& worker) {
+  const auto script = worker_script.load();
+  if (script == nullptr) return;
+  const auto exit = [&] { script->exited.set_value(); };
+  std::unique_lock lock(worker.mutex);
+  if (worker.stopping || !worker.request.enabled) {
+    exit();
+    return;
+  }
+  worker.images = script->images;
+  worker.availability = backend::VfgAvailability::READY;
+  script->worker = &worker;
+  script->ready.set_value();
+  worker.wake.wait(lock, [&] { return worker.stopping || worker.batch != nullptr; });
+  if (worker.stopping) {
+    exit();
+    return;
+  }
+  const auto batch = worker.batch;
+  lock.unlock();
+  const std::unique_ptr<void, decltype(&CloseHandle)> input_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+  const auto& input_fence = script->images->input_ready;
+  const bool inputs_ready = input_event != nullptr
+      && SUCCEEDED(input_fence->SetEventOnCompletion(batch->input_value, input_event.get()))
+      && WaitForSingleObject(input_event.get(), 1000) == WAIT_OBJECT_0;
+  lock.lock();
+  batch->ready_values = {1, 2, 3};
+  if (inputs_ready && SUCCEEDED(script->images->image_ready->Signal(1))
+      && SUCCEEDED(script->images->image_ready->Signal(2))) {
+    // Phase 2 advanced the real timeline during cleanup without a success
+    // receipt. Phase 3 has a value and a receipt but its fence is still held.
+    batch->ready_phases.store((1u << 1) | (1u << 3), std::memory_order_release);
+  }
+  script->phases_published.set_value(batch);
+  worker.wake.notify_all();
+  lock.unlock();
+  // Let a regressed future queue wait unwind so its failure stays observable.
+  script->forced_release = !script->release.try_acquire_for(8s);
+  script->retirement_result = script->images->image_ready->Signal(3);
+  lock.lock();
+  batch->finished.store(true, std::memory_order_release);
+  worker.wake.notify_all();
+  lock.unlock();
+  exit();
+}
+
+struct PhysicalPresent {
+  UINT before = 0, after = 0, flags = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  HRESULT result = E_PENDING;
+  std::vector<uint8_t> pixels;
+};
+
+struct Submission {
+  backend::WindowReceiptDx12 receipt;
+  uint64_t attempt = 0;
+  HRESULT result = E_PENDING;
+  DXGI_FORMAT source_format = DXGI_FORMAT_UNKNOWN;
+  DXGI_COLOR_SPACE_TYPE source_space = SDR_SPACE;
+};
+
+struct Case {
+  d3d12_test::Gpu* gpu = nullptr;
+  ComPtr<IDXGISwapChain4> physical;
+  DXGI_FORMAT format = FORMAT;
+  DXGI_COLOR_SPACE_TYPE window_color_space = SDR_SPACE;
+  vfg::Settings settings{.enabled = true, .model = 1, .multiplier = 4};
+  std::array<PhysicalPresent, 12> presents;
+  std::array<Submission, 12> submissions;
+  size_t present_count = 0, submission_count = 0, preparations = 0, physical_tests = 0;
+  bool physical_bound = false, busy_next_base = false, fake_worker = false;
+  std::exception_ptr capture_error;
+};
+
+using NativePresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, UINT, UINT);
+inline Case* active = nullptr;
+inline NativePresent native_present = nullptr;
+inline detours::Record native_present_record;
+
+inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, UINT sync, UINT flags) {
+  if (active == nullptr || chain != active->physical.Get()) return native_present(chain, sync, flags);
+  auto& test = *active;
+  if ((flags & DXGI_PRESENT_TEST) != 0) {
+    ++test.physical_tests;
+    return native_present(chain, sync, flags);
+  }
+  auto* gpu = test.gpu;
+  try {
+    Check(test.present_count < test.presents.size(), "VFG physical Present trace capacity");
+    auto& observed = test.presents[test.present_count++];
+    observed.before = chain->GetCurrentBackBufferIndex();
+    observed.flags = flags;
+    ComPtr<ID3D12Resource> target;
+    Check(SUCCEEDED(chain->GetBuffer(observed.before, IID_PPV_ARGS(&target))), "VFG current physical backbuffer");
+    observed.format = target->GetDesc().Format;
+    // Capture before the actual flip while this is still the writable DXGI buffer.
+    auto transfer = gpu->CreateTextureTransfer(target.Get());
+    gpu->Transition(target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu->RecordTextureReadback(target.Get(), transfer);
+    gpu->Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    gpu->Submit();
+    observed.pixels = gpu->ReadTexture(transfer);
+    if (test.busy_next_base && (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0) {
+      test.busy_next_base = false;
+      observed.result = DXGI_ERROR_WAS_STILL_DRAWING;
+    } else {
+      observed.result = native_present(chain, sync, flags);
+    }
+    observed.after = chain->GetCurrentBackBufferIndex();
+    return observed.result;
+  } catch (...) {
+    test.capture_error = std::current_exception();
+    return E_FAIL;
+  }
+}
+
+inline detours::Hook PresentHook() {
+  return {"test VFG physical Present retry", reinterpret_cast<void**>(&native_present),
+          reinterpret_cast<void*>(&ObservePhysicalPresent), &native_present_record};
+}
+
+inline constexpr DXGI_SWAP_CHAIN_DESC1 DESCRIPTION{.Width = WIDTH, .Height = HEIGHT, .Format = FORMAT,
+    .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = BUFFERS,
+    .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+
+inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_SPACE_TYPE requested_space = SDR_SPACE) {
+  auto description = DESCRIPTION;
+  description.Format = test->format;
+  const dxgi::CreateFrontendDx12 create{
+      .window = {.queue = test->gpu->queue.Get(), .factory = test->gpu->factory.Get(),
+                 .window = window, .description = &description, .color_space = requested_space},
+      .functions = {
+          .create = +[](const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
+            try {
+              ComPtr<IDXGIFactory2> factory;
+              ComPtr<IDXGISwapChain1> native;
+              auto& physical = active->physical;
+              if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))
+                  || FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, info->description,
+                        info->fullscreen, nullptr, &native))
+                  || FAILED(native.As(&physical))
+                  || FAILED(physical->SetPrivateData(backend::NVIDIA_VFG_PHYSICAL_OUTPUT,
+                        sizeof(backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION), &backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION))) {
+                return backend::WindowResult::FAILED;
+              }
+              auto window_owner = std::make_unique<vfg::Window>(+[]() noexcept { return active->settings; });
+              native_present = reinterpret_cast<NativePresent>((*reinterpret_cast<void***>(physical.Get()))[8]);
+              size_t failed = 0;
+              if (detours::AttachAll(std::array{PresentHook()}, &failed) != 1) return backend::WindowResult::FAILED;
+              active->physical_bound = true;
+              const auto initialized = (active->fake_worker
+                  ? window_owner->Initialize(info->queue, physical.Get(), info->color_space, nullptr, &RunWorker)
+                  : window_owner->Initialize(info->queue, physical.Get(), info->color_space, info->library_path));
+              if (FAILED(initialized)) {
+                return backend::WindowResult::FAILED;
+              }
+              active->window_color_space = info->color_space;
+              physical.CopyTo(output);
+              *owner = window_owner.release();
+              return backend::WindowResult::READY;
+            } catch (...) {
+              return backend::WindowResult::FAILED;
+            }
+          },
+          .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
+            try {
+              return static_cast<vfg::Window*>(owner)->Prepare(*frame, receipt);
+            } catch (...) {
+              return receipt->result = backend::WindowResult::FAILED;
+            }
+          },
+          .disable = +[](void* owner) noexcept { static_cast<vfg::Window*>(owner)->Disable(); },
+          .observe_present = +[](void*, HRESULT) noexcept {},
+          .begin_resize = +[](void* owner) noexcept { static_cast<vfg::Window*>(owner)->BeginResize(); },
+          .end_resize = +[](void* owner, DXGI_COLOR_SPACE_TYPE space) noexcept {
+            return static_cast<vfg::Window*>(owner)->EndResize(space);
+          },
+          .query = +[](void* owner, backend::WindowStatusDx12* status) noexcept { static_cast<vfg::Window*>(owner)->Query(status); },
+          .destroy = +[](void* owner) noexcept { delete static_cast<vfg::Window*>(owner); },
+          .present = +[](void* owner, UINT sync, UINT flags, backend::WindowReceiptDx12* receipt) noexcept {
+            return static_cast<vfg::Window*>(owner)->Present(sync, flags, receipt);
+          }},
+      .callbacks = {
+          .prepare = +[](const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* frame, void* context) noexcept {
+            ++static_cast<Case*>(context)->preparations;
+            frame->source_epoch = source->buffer_generation;
+            frame->source_sequence = source->application_attempt;
+            frame->color_version = source->application_attempt;
+            // Give all three phases time even on a loaded software adapter.
+            frame->frame_time_ms = 800.f;
+            frame->enabled = true;
+            return true;
+          },
+          .submitted = +[](const dxgi::Dx12SourceFrame* source, const backend::WindowReceiptDx12* receipt,
+                           HRESULT result, void* context) noexcept {
+            auto& test = *static_cast<Case*>(context);
+            if (test.submission_count < test.submissions.size()) {
+              test.submissions[test.submission_count++] = {
+                  .receipt = *receipt, .attempt = source->application_attempt, .result = result,
+                  .source_format = source->closed_color->GetDesc().Format, .source_space = source->color_space};
+            }
+          },
+          .context = test}};
+  ComPtr<IDXGISwapChain4> frontend;
+  void* owner = nullptr;
+  Check(NexusTemporalCreateNvidiaVfgFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::READY,
+        "VFG real DXGI frontend with isolated application buffers");
+  if (requested_space != SDR_SPACE) {
+    Check(frontend->SetColorSpace1(requested_space) == S_OK, "VFG real DXGI HDR color space");
+  }
+  return frontend;
+}
+
+inline backend::VfgStatusDxgi Status(IDXGISwapChain4* frontend) {
+  backend::VfgStatusDxgi result;
+  UINT size = sizeof(result);
+  Check(frontend->GetPrivateData(backend::NVIDIA_VFG_STATUS_DXGI, &size, &result) == S_OK
+            && size == sizeof(result), "VFG generation and presentation status");
+  return result;
+}
+
+inline void CheckPresent(const Case& test, size_t index, HRESULT result,
+                         const std::vector<uint8_t>& pixels, const char* message) {
+  if (test.capture_error != nullptr) std::rethrow_exception(test.capture_error);
+  Check(index < test.present_count, message);
+  const auto& observed = test.presents[index];
+  const UINT expected_index = (result == S_OK ? (observed.before + 1) % BUFFERS : observed.before);
+  Check(observed.result == result && observed.format == test.format
+            && observed.pixels == pixels && observed.after == expected_index, message);
+}
+
+inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::vector<uint8_t>& pixels) {
+  auto transfer = gpu->CreateTextureTransfer(resource);
+  gpu->Transition(resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  gpu->UploadTexture(resource, transfer, pixels.data(), pixels.size(), transfer.row_bytes);
+  gpu->Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+}
+
+inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE color_space) {
+  Check(active == nullptr && IsWindow(window), "VFG requires an unused real HWND fixture");
+  const auto frame_pixels = [format](UINT width, const Pixel& scene, const Pixel* left = nullptr) {
+    if (format != HDR10_FORMAT) return Pixels(width, scene, left);
+    const auto pack = [](const Pixel& rgba) -> Pixel {
+      // Preserve independent R/G/B codes in all ten bits and explicit A2.
+      const auto rgb10 = [](uint8_t value) { return (static_cast<uint32_t>(value) * 1023u + 127u) / 255u; };
+      const uint32_t word = rgb10(rgba[0]) | (rgb10(rgba[1]) << 10) | (rgb10(rgba[2]) << 20)
+          | (((static_cast<uint32_t>(rgba[3]) * 3u + 127u) / 255u) << 30);
+      return {static_cast<uint8_t>(word), static_cast<uint8_t>(word >> 8),
+              static_cast<uint8_t>(word >> 16), static_cast<uint8_t>(word >> 24)};
+    };
+    if (left == nullptr) return Pixels(width, pack(scene));
+    const auto packed_left = pack(*left);
+    return Pixels(width, pack(scene), &packed_left);
+  };
+  const auto script = std::make_shared<WorkerScript>();
+  auto ready = script->ready.get_future();
+  auto exited = script->exited.get_future();
+  auto phases_published = script->phases_published.get_future();
+  auto& images = *script->images;
+  const auto image_template = gpu->Texture(WIDTH, HEIGHT, format);
+  const auto texture = image_template->GetDesc();
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+  UINT64 required_bytes = 0;
+  gpu->device->GetCopyableFootprints(&texture, 0, 1, 0, &footprint, nullptr, nullptr, &required_bytes);
+  const auto bytes = footprint.Offset + static_cast<UINT64>(footprint.Footprint.RowPitch) * HEIGHT;
+  Check(bytes >= required_bytes && footprint.Footprint.RowPitch > WIDTH * sizeof(Pixel), "VFG padded footprint");
+  const auto allocate = [&] {
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+    const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
+        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    vfg::SharedImage result{.footprint = footprint};
+    Check(SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&result.buffer))), "VFG staging image buffer");
+    return result;
+  };
+  for (auto& input : images.inputs) input = allocate();
+  for (size_t phase = 0; phase < GENERATED_COLORS.size(); ++phase) {
+    auto& output = images.outputs[phase];
+    output = allocate();
+    const auto upload = gpu->Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
+    const auto pixels = frame_pixels(WIDTH, GENERATED_COLORS[phase]);
+    const D3D12_RANGE no_reads{};
+    uint8_t* mapped = nullptr;
+    Check(SUCCEEDED(upload->Map(0, &no_reads, reinterpret_cast<void**>(&mapped))), "VFG fake image upload");
+    std::memset(mapped, 0, static_cast<size_t>(bytes));
+    for (UINT row = 0; row < HEIGHT; ++row) {
+      std::memcpy(mapped + footprint.Offset + row * footprint.Footprint.RowPitch,
+                  pixels.data() + row * WIDTH * sizeof(Pixel), WIDTH * sizeof(Pixel));
+    }
+    upload->Unmap(0, nullptr);
+    gpu->Retain(upload.Get());
+    gpu->Transition(output.buffer.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu->list->CopyResource(output.buffer.Get(), upload.Get());
+    gpu->Transition(output.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  }
+  gpu->Submit();
+  Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&images.input_ready)))
+            && SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&images.image_ready))),
+        "VFG real input and phase fences");
+  images.compositor_ready = images.compositor.Initialize(gpu->device.Get(), format).result
+      == backend::fg_ui_composition::Result::READY;
+  Check(images.compositor_ready, "VFG real GUI compositor");
+
+  Case test{.gpu = gpu, .format = format, .fake_worker = true};
+  active = &test;
+  worker_script.store(script);
+  bool release_requested = false;
+  const auto release = [&] {
+    if (!release_requested) {
+      script->release.release();
+      release_requested = true;
+    }
+  };
+  const auto cleanup = [&](Case*) {
+    release();
+    if (test.physical_bound) {
+      exited.wait_for(10s);
+      detours::Detach(PresentHook());
+    }
+    active = nullptr;
+    worker_script.store(nullptr);
+  };
+  const std::unique_ptr<Case, decltype(cleanup)> scope(&test, cleanup);
+  auto frontend = OpenFrontend(&test, window, color_space);
+  Check(ready.wait_for(5s) == std::future_status::ready, "VFG fake generator warmed");
+  {
+    std::shared_lock lock(script->worker->mutex);
+    const auto& surface = script->worker->request.surface;
+    Check(surface.format == format && surface.GeneratorFormat() == format && surface.space == color_space,
+          "VFG generator request preserves the native input format and color space");
+  }
+  HWND physical_window = nullptr;
+  Check(test.physical->GetHwnd(&physical_window) == S_OK && physical_window == window, "VFG uses original HWND");
+  const auto latency = frontend->GetFrameLatencyWaitableObject();
+  Check(latency != nullptr && frontend->SetMaximumFrameLatency(BUFFERS) == S_OK, "VFG real frame capacity");
+  const std::unique_ptr<void, decltype(&CloseHandle)> latency_handle(latency, &CloseHandle);
+
+  const auto read_texture = [&](ID3D12Resource* resource) {
+    auto transfer = gpu->CreateTextureTransfer(resource);
+    gpu->Transition(resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu->RecordTextureReadback(resource, transfer);
+    gpu->Transition(resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu->Submit();
+    return gpu->ReadTexture(transfer);
+  };
+  const auto application_buffer = [&](UINT index) {
+    ComPtr<ID3D12Resource> buffer, physical;
+    Check(frontend->GetBuffer(index, IID_PPV_ARGS(&buffer)) == S_OK
+              && test.physical->GetBuffer(index, IID_PPV_ARGS(&physical)) == S_OK && buffer != physical
+              && buffer->GetDesc().Format == format && physical->GetDesc().Format == format,
+          "VFG app and physical buffers are separate resources in the requested format");
+    return buffer;
+  };
+  const auto identity = [&] {
+    backend::ApplicationFrameIdentityDxgi result;
+    UINT size = sizeof(result);
+    Check(frontend->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &result) == S_OK
+              && size == sizeof(result), "VFG application epoch and attempt");
+    return result;
+  };
+  const auto draw_gui = [&](const Pixel& scene, const Pixel& gui_color) {
+    const auto index = frontend->GetCurrentBackBufferIndex();
+    const auto app = application_buffer(index);
+    const auto clean = gpu->Texture(WIDTH, HEIGHT, format);
+    const auto layer = gpu->Texture(WIDTH, HEIGHT, format);
+    Upload(gpu, app.Get(), frame_pixels(WIDTH, scene, &gui_color));
+    Upload(gpu, clean.Get(), frame_pixels(WIDTH, scene));
+    Upload(gpu, layer.Get(), frame_pixels(WIDTH, CLEAR_PIXEL, &gui_color));
+    gpu->Submit();
+    const backend::HostGuiDrawDx12 draw{.frontend = frontend.Get(), .queue = gpu->queue.Get(),
+        .complete_base = app.Get(), .buffer_index = index};
+    const auto ticket = dxgi::ObserveHostGuiDx12(&draw);
+    ComPtr<ID3D12Fence> reader;
+    Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader)) == S_OK, "VFG GUI read fence");
+    const backend::HostGuiFrameDx12 capture{.draw = draw, .clean_fx = clean.Get(), .layer = layer.Get(),
+        .producer_fence = gpu->fence.Get(), .reader_fence = reader.Get(), .value = gpu->serial};
+    Check(ticket != 0 && dxgi::PublishHostGuiDx12(ticket, &capture), "VFG same-attempt clean scene and GUI publication");
+    return std::pair{app, reader};
+  };
+
+  constexpr Pixel BASE_0{17, 51, 129, 255}, BASE_1{193, 31, 61, 255}, BASE_2{47, 103, 177, 255};
+  constexpr Pixel GUI_0{30, 220, 73, 255}, GUI_1{209, 46, 64, 255}, GUI_2{172, 98, 24, 255};
+  draw_gui(BASE_0, GUI_0);
+  Check(frontend->Present(0, 0) == S_OK, "VFG B0 accepted");
+  CheckPresent(test, 0, S_OK, frame_pixels(WIDTH, BASE_0, &GUI_0), "VFG B0 pixels and physical flip");
+  Check(test.submission_count == 1 && !test.submissions[0].receipt.generation_scheduled, "VFG B0 only seeds history");
+  const auto after_b0 = identity();
+  if (color_space == HDR10_SPACE) {
+    DXGI_HDR_METADATA_HDR10 metadata{.RedPrimary = {34000, 16000}, .GreenPrimary = {13250, 34500},
+        .BluePrimary = {7500, 3000}, .WhitePoint = {15635, 16450}, .MaxMasteringLuminance = 10000000,
+        .MinMasteringLuminance = 1, .MaxContentLightLevel = 1000, .MaxFrameAverageLightLevel = 400};
+    Check(frontend->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(metadata), &metadata) == S_OK
+              && identity() == after_b0,
+          "VFG HDR10 metadata leaves the accepted B0 application lineage intact");
+  }
+  Check(WaitForSingleObject(latency, 5000) == WAIT_OBJECT_0, "VFG capacity for generated Present");
+  // Place I1's target at the B1 arrival, with later targets inside its deadline.
+  std::this_thread::sleep_for(220ms);
+
+  auto [app_1, reader_1] = draw_gui(BASE_1, GUI_1);
+  const auto busy_index = frontend->GetCurrentBackBufferIndex();
+  const auto busy_identity = identity();
+  Check(busy_identity.buffer_generation == after_b0.buffer_generation, "VFG B1 starts in B0's application generation");
+  const auto busy_gui_fence_value = gpu->serial;
+  test.busy_next_base = true;
+  const auto busy = frontend->Present(0, 0);
+  if (test.capture_error != nullptr) std::rethrow_exception(test.capture_error);
+  Check(busy == DXGI_ERROR_WAS_STILL_DRAWING && !test.busy_next_base, "VFG first B1 physical acceptance returns busy");
+  CheckPresent(test, 1, S_OK, frame_pixels(WIDTH, GENERATED_COLORS[0], &GUI_0), "VFG I1 keeps its own pixels and B0 GUI");
+  CheckPresent(test, 2, DXGI_ERROR_WAS_STILL_DRAWING, frame_pixels(WIDTH, BASE_1, &GUI_1),
+               "VFG B1 keeps full pixels after I1");
+  Check(phases_published.wait_for(0s) == std::future_status::ready && test.present_count == 3
+            && (test.presents[1].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0
+            && test.submission_count == 2 && test.preparations == 2, "VFG only I1 reaches physical Present");
+  for (size_t source = 0; source < 2; ++source) {
+    Check(test.submissions[source].source_format == format && test.submissions[source].source_space == color_space,
+          "VFG B0 and B1 retain color space and the original format at the frontend handoff");
+  }
+  const auto batch = phases_published.get();
+  const auto& first_b1 = test.submissions[1].receipt;
+  const auto b0_last_read = test.submissions[0].receipt.first_read_value;
+  Check(images.image_ready->GetCompletedValue() == 2 && batch->ready_values[1] == 2
+            && (batch->ready_phases.load() & (1u << 2)) == 0 && !batch->finished.load(),
+        "VFG I2 fence advanced without success and I3 is outstanding");
+  // One private input/GUI copy, the I1 copy, and the first B1 copy.
+  Check(first_b1.generation_scheduled && first_b1.first_read_value == b0_last_read + 3
+            && batch->display_read_done == b0_last_read + 2,
+        "VFG I2 and I3 never copy to a physical buffer");
+  Check(first_b1.first_read_fence != nullptr && first_b1.first_read_fence->GetCompletedValue() >= first_b1.first_read_value
+            && reader_1->GetCompletedValue() >= busy_gui_fence_value,
+        "VFG D3D last-read and borrowed GUI retire while I3 remains held");
+  const auto retry_identity = identity();
+  Check(frontend->GetCurrentBackBufferIndex() == busy_index
+            && test.physical->GetCurrentBackBufferIndex() != busy_index
+            && retry_identity == busy_identity
+            && application_buffer(busy_index) == app_1 && read_texture(app_1.Get()) == frame_pixels(WIDTH, BASE_1, &GUI_1),
+        "VFG busy B retains the exact application identity and pixels across I1's flip");
+  const auto pending_retry = [&] {
+    backend::ApplicationFrameIdentityDxgi pending;
+    UINT size = sizeof(pending);
+    Check(frontend->GetPrivateData(backend::NVIDIA_VFG_RETRY_DXGI, &size, &pending) == S_OK
+              && size == sizeof(pending), "VFG exposes the pending retry identity");
+    return pending;
+  };
+  Check(pending_retry() == busy_identity, "VFG retry token belongs to the busy B1");
+  const auto before_test = test.physical_tests;
+  Check(frontend->Present(0, DXGI_PRESENT_TEST) == S_OK && test.physical_tests == before_test + 1
+            && identity() == busy_identity && pending_retry() == busy_identity && test.present_count == 3,
+        "VFG TEST preserves the pending B");
+  const backend::HostGuiDrawDx12 retry_draw{.frontend = frontend.Get(), .queue = gpu->queue.Get(),
+      .complete_base = app_1.Get(), .buffer_index = busy_index};
+  Check(dxgi::ObserveHostGuiDx12(&retry_draw) == 0 && pending_retry() == busy_identity
+            && identity() == busy_identity && frontend->GetCurrentBackBufferIndex() == busy_index
+            && test.preparations == 2 && test.submission_count == 2 && test.present_count == 3,
+        "VFG second host GUI draw leaves the same closed B1 pending");
+  Check(frontend->Present(0, 0) == S_OK, "VFG same B retry succeeds with I3 held");
+  CheckPresent(test, 3, S_OK, frame_pixels(WIDTH, BASE_1, &GUI_1), "VFG retry flips the same B1 pixels");
+  backend::ApplicationFrameIdentityDxgi retired_retry;
+  UINT retry_size = sizeof(retired_retry);
+  Check(frontend->GetPrivateData(backend::NVIDIA_VFG_RETRY_DXGI, &retry_size, &retired_retry) == DXGI_ERROR_NOT_FOUND,
+        "VFG acceptance clears the pending retry identity");
+  Check(test.present_count == 4 && test.submission_count == 3 && test.preparations == 2
+            && test.submissions[1].attempt == busy_identity.application_attempt
+            && test.submissions[1].result == DXGI_ERROR_WAS_STILL_DRAWING
+            && test.submissions[2].attempt == busy_identity.application_attempt
+            && test.submissions[2].result == S_OK
+            && test.submissions[2].receipt.first_read_value == first_b1.first_read_value
+            && test.submissions[2].receipt.backend_sequence == 2
+            && frontend->GetCurrentBackBufferIndex() == (busy_index + 1) % BUFFERS
+            && identity().application_attempt == busy_identity.application_attempt + 1
+            && identity().buffer_generation == after_b0.buffer_generation
+            && images.image_ready->GetCompletedValue() == 2 && Status(frontend.Get()).generated_presents == 1,
+        "VFG B1 retry completes once without another copy, preparation, or I");
+
+  app_1.Reset();
+  draw_gui(BASE_2, GUI_2);
+  Check(frontend->Present(0, 0) == S_OK, "VFG next B succeeds while the old pair still owns two inputs");
+  CheckPresent(test, 4, S_OK, frame_pixels(WIDTH, BASE_2, &GUI_2), "VFG B2 flips in source order");
+  Check(test.present_count == 5 && !test.submissions[3].receipt.generation_scheduled && !batch->finished.load()
+            && images.input_ready->GetCompletedValue() >= batch->input_value && batch->previous != batch->current,
+        "VFG next B cannot rebind the unfinished pair");
+  const auto read_input = [&](uint32_t slot, const Pixel& expected) {
+    Check(slot < images.inputs.size(), "VFG private input slot");
+    const auto readback = gpu->Buffer(bytes, D3D12_HEAP_TYPE_READBACK);
+    const auto& input = images.inputs[slot].buffer;
+    gpu->Transition(input.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu->list->CopyResource(readback.Get(), input.Get());
+    gpu->Transition(input.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu->Submit();
+    const auto pixels = frame_pixels(WIDTH, expected);
+    const D3D12_RANGE read_range{0, static_cast<SIZE_T>(bytes)};
+    uint8_t* mapped = nullptr;
+    Check(SUCCEEDED(readback->Map(0, &read_range, reinterpret_cast<void**>(&mapped))),
+          "VFG private input readback");
+    bool matches = true;
+    for (UINT row = 0; row < HEIGHT; ++row) {
+      matches &= std::memcmp(mapped + footprint.Offset + row * footprint.Footprint.RowPitch,
+                             pixels.data() + row * WIDTH * sizeof(Pixel), WIDTH * sizeof(Pixel)) == 0;
+    }
+    const D3D12_RANGE no_writes{};
+    readback->Unmap(0, &no_writes);
+    Check(matches, "VFG held pair retains the original clean scene");
+  };
+  read_input(batch->previous, BASE_0);
+  read_input(batch->current, BASE_1);
+  Check(images.gui[batch->previous] != nullptr && images.gui[batch->current] != nullptr
+            && read_texture(images.gui[batch->previous].Get()) == frame_pixels(WIDTH, CLEAR_PIXEL, &GUI_0)
+            && read_texture(images.gui[batch->current].Get()) == frame_pixels(WIDTH, CLEAR_PIXEL, &GUI_1),
+        "VFG held pair retains its original private GUI layers");
+
+  const auto original_status = Status(frontend.Get());
+  {
+    std::unique_lock lock(script->worker->mutex);
+    script->worker->output_allocation_failed_generation = batch->generation;
+    script->worker->output_allocation_result = E_OUTOFMEMORY;
+  }
+  constexpr Pixel FALLBACK_BASE{58, 77, 171, 255};
+  draw_gui(FALLBACK_BASE, GUI_2);
+  Check(frontend->Present(0, 0) == S_OK, "VFG output slot allocation failure leaves B available");
+  CheckPresent(test, 5, S_OK, frame_pixels(WIDTH, FALLBACK_BASE, &GUI_2), "VFG unavailable slot falls back to B");
+  const auto failed_allocation = Status(frontend.Get());
+  Check(failed_allocation.availability == backend::VfgAvailability::EVALUATION_FAILED
+            && failed_allocation.runtime_result == E_OUTOFMEMORY && !test.submissions[4].receipt.generation_scheduled,
+        "VFG unavailable output slot suppresses generation in the failed presenter generation");
+  const auto base_only = [&](UINT width, const Pixel& color, size_t index, const Pixel* previous = nullptr) {
+    const auto app = application_buffer(frontend->GetCurrentBackBufferIndex());
+    const auto pixels = frame_pixels(width, color);
+    Upload(gpu, app.Get(), pixels);
+    gpu->Submit();
+    if (previous != nullptr) {
+      RECT dirty{0, 0, static_cast<LONG>(width / 2), HEIGHT};
+      const DXGI_PRESENT_PARAMETERS regions{.DirtyRectsCount = 1, .pDirtyRects = &dirty};
+      Check(frontend->Present1(0, 0, &regions) == S_OK, "VFG HDR10 partial Present1 succeeds after clearing metadata");
+      CheckPresent(test, index, S_OK, frame_pixels(width, *previous, &color),
+                   "VFG HDR10 dirty half updates while the prior accepted B supplies the other half");
+    } else {
+      Check(frontend->Present(0, 0) == S_OK, "VFG B-only Present succeeds");
+      CheckPresent(test, index, S_OK, pixels, "VFG B-only generation uses the current base and physical buffer");
+    }
+    Check(test.present_count == index + 1 && Status(frontend.Get()).generated_presents == 0,
+          "VFG invalidated I stays off the physical chain");
+  };
+  test.settings.multiplier = 2;
+  base_only(WIDTH, {74, 33, 119, 255}, 6);
+  const auto lower_rate = Status(frontend.Get());
+  Check(lower_rate.generation > failed_allocation.generation && lower_rate.multiplier == 2
+            && lower_rate.availability == backend::VfgAvailability::READY
+            && test.submissions[5].receipt.first_color_read_submitted,
+        "VFG lowering the multiplier resumes input without reloading the model");
+  test.settings.model = 2;
+  base_only(WIDTH, {80, 91, 112, 255}, 7);
+  const auto changed_model = Status(frontend.Get());
+  Check(changed_model.generation > original_status.generation && changed_model.model == 2 && batch->cancelled.load()
+            && !batch->finished.load() && images.image_ready->GetCompletedValue() == 2,
+        "VFG model change closes old I while B advances");
+  const auto before_resize = identity();
+  Check(frontend->ResizeBuffers(BUFFERS, RESIZED_WIDTH, HEIGHT, format, DESCRIPTION.Flags) == S_OK,
+        "VFG real ResizeBuffers succeeds with old phase still held");
+  const auto after_resize = identity();
+  DXGI_SWAP_CHAIN_DESC1 resized{};
+  Check(after_resize.buffer_generation == before_resize.buffer_generation + 1
+            && test.physical->GetDesc1(&resized) == S_OK && resized.Width == RESIZED_WIDTH
+            && application_buffer(frontend->GetCurrentBackBufferIndex())->GetDesc().Width == RESIZED_WIDTH,
+        "VFG Resize publishes a new application epoch and real physical dimensions");
+  constexpr Pixel RESIZED_BASE{101, 69, 157, 255};
+  base_only(RESIZED_WIDTH, RESIZED_BASE, 8);
+  Check(images.image_ready->GetCompletedValue() == 2 && !batch->finished.load(), "VFG post-resize B precedes old I3 retirement");
+  release();
+  Check(exited.wait_for(5s) == std::future_status::ready && !script->forced_release
+            && script->retirement_result == S_OK && images.image_ready->GetCompletedValue() == 3 && batch->finished.load(),
+        "VFG old I3 retires only on explicit late completion");
+  test.settings.enabled = false;
+  if (color_space == HDR10_SPACE) {
+    const auto before_clear = identity();
+    Check(frontend->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr) == S_OK && identity() == before_clear,
+          "VFG clearing HDR10 metadata preserves the current application identity");
+    base_only(RESIZED_WIDTH, {179, 123, 41, 255}, 9, &RESIZED_BASE);
+  } else {
+    base_only(RESIZED_WIDTH, {179, 123, 41, 255}, 9);
+  }
+}
+
+inline void RunMissingSdk(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE color_space) {
+  Check(active == nullptr && IsWindow(window), "VFG missing-SDK case requires an unused real HWND fixture");
+  Case test{.gpu = gpu, .format = format};
+  active = &test;
+  const auto cleanup = [](Case* test) {
+    if (test->physical_bound) {
+      detours::Detach(PresentHook());
+    }
+    active = nullptr;
+  };
+  const std::unique_ptr<Case, decltype(cleanup)> scope(&test, cleanup);
+  // Keep the default G22 create parameter and let the VFG frontend derive FP16 scRGB.
+  auto frontend = OpenFrontend(&test, window);
+  Check(test.window_color_space == color_space, "VFG derives the expected color space before creating the window owner");
+  const auto latency = frontend->GetFrameLatencyWaitableObject();
+  Check(latency != nullptr, "VFG missing SDK keeps the physical waitable");
+  const std::unique_ptr<void, decltype(&CloseHandle)> latency_handle(latency, &CloseHandle);
+  const vfg::Surface surface{.width = WIDTH, .height = HEIGHT, .format = format, .space = color_space,
+                             .alpha = DESCRIPTION.AlphaMode};
+  const auto fallback = (surface.SupportsInterpolation() ? backend::VfgAvailability::MISSING_RUNTIME
+                                                          : backend::VfgAvailability::UNSUPPORTED_COLOR);
+  bool settled = false;
+  for (size_t frame = 0; frame < 6 && (frame < 2 || !settled); ++frame) {
+    ComPtr<ID3D12Resource> app;
+    const UINT app_index = frontend->GetCurrentBackBufferIndex();
+    Check(frontend->GetBuffer(app_index, IID_PPV_ARGS(&app)) == S_OK && app->GetDesc().Format == format,
+          "VFG B-only keeps the application format");
+    const auto pixels = (format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        // Raw half-float bit patterns for negative, above-white and distinct blue values.
+        ? Pixels(WIDTH, std::array<uint16_t, 4>{0xB800, 0x4000, static_cast<uint16_t>(0x3400 + frame * 32), 0x3C00})
+        : Pixels(WIDTH, Pixel{static_cast<uint8_t>(18 + frame * 23), 94, 187, 255}));
+    Upload(gpu, app.Get(), pixels);
+    gpu->Submit();
+    const auto result = frontend->Present(0, 0);
+    CheckPresent(test, frame, S_OK, pixels, "VFG B-only still flips the exact native pixels");
+    const auto status = Status(frontend.Get());
+    settled = status.availability == fallback;
+    Check(result == S_OK && status.generated_presents == 0 && test.present_count == frame + 1
+              && test.submission_count == frame + 1 && !test.submissions[frame].receipt.generation_scheduled
+              && test.submissions[frame].source_format == format && test.submissions[frame].source_space == color_space
+              && frontend->GetCurrentBackBufferIndex() == (app_index + 1) % BUFFERS
+              && (settled || status.availability == backend::VfgAvailability::WARMING),
+          "VFG advances only B while the native source format and color space stay intact");
+    if (!settled) {
+      std::this_thread::sleep_for(100ms);
+    }
+  }
+  Check(settled, "VFG reports missing runtime or an unsupported color space");
+}
+
+inline void Run(d3d12_test::Gpu* gpu, HWND window) {
+  RunMissingSdk(gpu, window, FORMAT, SDR_SPACE);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE);
+  RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE);
+  RunMissingSdk(gpu, window, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+}
+}  // namespace standalone_vfg_window_cases

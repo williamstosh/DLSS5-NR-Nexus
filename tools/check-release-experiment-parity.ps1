@@ -231,13 +231,13 @@ function Assert-ReleaseParitySourceSection([string]$SourceRoot, [string]$Name, $
     }
 }
 
-function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [string]$PresetRuntime, [string[]]$IniSources, [string]$LookAccumulation) {
+function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [string]$PresetRuntime, [string[]]$IniSources, [string]$LookAccumulation, [string]$FgPanel) {
     $aliases = @{}
-    foreach ($alias in [regex]::Matches("$Config`n$Presets`n$PresetRuntime", '\bchar\s+(\w+)\[\]\s*=\s*"([A-Za-z_]\w*)"')) {
+    foreach ($alias in [regex]::Matches("$Config`n$Presets`n$PresetRuntime`n$FgPanel", '\bchar\s+(\w+)\[\]\s*=\s*"([A-Za-z_]\w*)"')) {
         $aliases[$alias.Groups[1].Value] = $alias.Groups[2].Value
     }
     $configSymbols = @{}
-    foreach ($setting in [regex]::Matches($Config, '\bSetting\s+(\w+)\s*[{(]\s*(?:"([A-Za-z_]\w*)"|(?:presets::)?(\w+))\s*,')) {
+    foreach ($setting in [regex]::Matches($Config, '\bSetting\s+(\w+)\s*[{(]\s*(?:"([A-Za-z_]\w*)"|(?:\w+::)*(\w+))\s*,')) {
         $key = $setting.Groups[2].Value
         if (-not $key) { $key = $aliases[$setting.Groups[3].Value] }
         if ($key) { $configSymbols[$setting.Groups[1].Value] = $key }
@@ -248,7 +248,7 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
         if ($setting.Groups[1].Success) { $setting.Groups[1].Value }
         elseif ($aliases.ContainsKey($setting.Groups[2].Value)) { $aliases[$setting.Groups[2].Value] }
     })
-    $presetKeys = @(foreach ($field in [regex]::Matches($Presets, '\.key\s*=\s*(?:"([A-Za-z_]\w*)"(?:\s*#PASS\s*"([A-Za-z_]\w*)")?|(\w+))\s*,')) {
+    $presetKeys = @(foreach ($field in [regex]::Matches($Presets, '\.key\s*=\s*(?:"([A-Za-z_]\w*)"(?:\s*#PASS\s*"([A-Za-z_]\w*)")?|(?:\w+::)*(\w+))\s*,')) {
         if ($field.Groups[2].Success) {
             foreach ($pass in [regex]::Matches($Presets, 'RENODX_DLSS5_PRESET_PASS_RULES\((\d+)\)')) {
                 $field.Groups[1].Value + $pass.Groups[1].Value + $field.Groups[2].Value
@@ -280,6 +280,15 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
         $iniKeys += @(foreach ($reader in [regex]::Matches($Config, '\bread_temporal_setting\(\s*(\w+)\s*,\s*&')) {
             $symbol = $reader.Groups[1].Value
             if ($configSymbols.ContainsKey($symbol)) { $configSymbols[$symbol] }
+        })
+    }
+    foreach ($loop in [regex]::Matches($Config,
+            '(?s)\bfor\s*\(const auto\* setting : \{(?<members>(?:\s*&\w+\s*,?)+)\}\)\s*\{(?<body>.*?)\r?\n  \}')) {
+        if ($loop.Groups['body'].Value -cnotmatch '\bReadPresentRestoreRaw\(setting->key\)') { continue }
+        $iniKeys += @(foreach ($entry in [regex]::Matches($loop.Groups['members'].Value, '&(\w+)')) {
+            $symbol = $entry.Groups[1].Value
+            if (-not $configSymbols.ContainsKey($symbol)) { throw "Unresolved frame generation INI setting: $symbol" }
+            $configSymbols[$symbol]
         })
     }
     $iniKeys += @([regex]::Matches($Config, '\{\s*"([A-Za-z_]\w*)"\s*,\s*IniKind::\w+\s*\}') | ForEach-Object { $_.Groups[1].Value })
@@ -363,7 +372,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         }
         $caseNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($case in $row.cases) {
-            if ($case.suite -cnotin @('fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','temporal-media') -or
+            if ($case.suite -cnotin @('fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media') -or
                 -not $caseNames.Add("$($case.suite)/$($case.name)") -or $case.log -cnotmatch '^[a-z0-9-]+$' -or
                 -not $case.receipt.StartsWith('^') -or @($case.scenarios).Count -eq 0 -or
                 @($case.scenarios | Sort-Object -Unique).Count -ne $case.scenarios.Count -or
@@ -408,7 +417,8 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         Select-String -Pattern '\b(get_config_value|set_config_value|ReadPresentRestoreRaw|configuration::Get|configuration::Set)\(' -List |
         ForEach-Object { Get-Content -LiteralPath $_.Path -Raw })
     $lookAccumulation = Get-Content -LiteralPath (Join-Path $SourceRoot 'look_accumulation_config.hpp') -Raw
-    $catalog = Get-ReleaseParitySettingCatalog $config $presets $presetRuntime $iniSources $lookAccumulation
+    $fgPanel = Get-Content -LiteralPath (Join-Path $SourceRoot 'ui/independent_fg_panel.hpp') -Raw
+    $catalog = Get-ReleaseParitySettingCatalog $config $presets $presetRuntime $iniSources $lookAccumulation $fgPanel
     foreach ($directory in $catalog.Keys) {
         $keys = $catalog[$directory]
         foreach ($key in $settings) {

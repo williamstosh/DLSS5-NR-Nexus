@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -76,6 +76,7 @@ $sources = [ordered]@{
     'temporal-guides'='temporal_guides_tests'
     'standalone-camera'='standalone_camera_source_tests'
     'standalone-xefg'='standalone_xefg_owner_tests'
+    'standalone-vfg'='standalone_vfg_window_tests'
     'standalone-depth-dx11'='standalone_depth_dx11_tests'
     'host-gui-dx12'='host_gui_dx12_tests'
     'temporal-submission'='temporal_guide_submission_tests'
@@ -84,7 +85,7 @@ $sources = [ordered]@{
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx')
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -ne 'vulkan-look-accumulation' -or $Suite -contains $_ })
 }
@@ -273,7 +274,7 @@ foreach ($item in $Suite) {
         $arguments += "/I$ShaderIncludeDirectory"
         $link = @('d3d12.lib','dxgi.lib')
     }
-    if ($item -in @('standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
+    if ($item -in @('standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
         $link += @('d3dcompiler.lib','user32.lib')
     }
     if ($item -eq 'host-gui-dx12') { $arguments += "/I$ShaderIncludeDirectory" }
@@ -312,7 +313,7 @@ foreach ($item in $Suite) {
             $arguments += '/DNR_NEXUS_TEST_XEFG_PRESENT_PROBE'
         }
         if ($item -eq 'vulkan-control-mask') { $arguments += "/I$VulkanIncludeDirectory" }
-        $link += @('user32.lib','gdi32.lib','ole32.lib','psapi.lib')
+        $link += @('user32.lib','gdi32.lib','ole32.lib','psapi.lib','d3dcompiler.lib')
         $ngxLink = $productionNgx
         if (($item -in @('fg-native','vulkan-control-mask') -or ($item -eq 'bridge-motion' -and $bridgeNativeNgx)) -and $NativeNgxSdkLibraryDirectory) {
             $arguments += '/DNR_NEXUS_TEST_NATIVE_NGX'
@@ -332,10 +333,8 @@ foreach ($item in $Suite) {
         }
         if ($item -eq 'fg-native' -and $foveatedNrNative) {
             $arguments += '/DNR_NEXUS_TEST_FOVEATED_NR_NATIVE'
-            $link += 'd3dcompiler.lib'
         }
         $link += 'mfuuid.lib'
-        if ($item -eq 'bridge-motion') { $link += 'd3dcompiler.lib' }
     }
     if ($explicitMode -and $DevControlMode -eq 'On') { $arguments += '/DNR_NEXUS_DEV_CONTROL' }
     if ($explicitMode -and $DevControlMode -eq 'Off') { $arguments += '/UNR_NEXUS_DEV_CONTROL' }

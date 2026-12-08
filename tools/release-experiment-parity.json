@@ -399,7 +399,7 @@
         ],
         [
           "temporal_window.hpp",
-          "const auto& functions = (use_xefg ? kStandaloneXeFGWindowFunctions : module->window)"
+          "const auto& functions = (use_xefg ? kStandaloneXeFGWindowFunctions"
         ],
         [
           "temporal/standalone_xefg_dx12.hpp",
@@ -452,6 +452,50 @@
             "intel-engine-and-xell-requests": "^(?<trace>PASS production Intel FG and XeLL request mapping)$",
             "intel-multiplier-live-preference": "^(?<trace>PASS production XeFG multiplier live preference)$",
             "submitted-interpolation-pacing-owner": "^(?<trace>PASS F11 pacing attribution 250ms generation-reset fg-off output-scope paced-vs-passthrough)$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "standalone-nvidia-vfg",
+      "state": "ready",
+      "intent": ["NRIndependentFGBackend", "NRIndependentVFGMultiplier", "NRIndependentVFGModel"],
+      "commands": [],
+      "producer": "The saved NVIDIA VFG engine can request the original DX12 window with guide estimation off. The frontend supplies consecutive complete SDR, HDR10 or scRGB colors from that window.",
+      "consumer": "The window loads the separately installed Maxine SDK and reads the selected model and multiplier. Its scRGB path uses 10-bit PQ through Maxine and restores scRGB before the generated image is presented. Both generated and base frames use the same physical swapchain.",
+      "success": "Ordinary and DEV use the same window and present functions. The paired UI case checks configuration round trips, invalid values, and validation and capture of the engine, multiplier and model in presets.",
+      "refusal": "A competing FG owner, an unsupported window or a mismatched color source cannot start VFG generation for that frame.",
+      "fallback": "The original window continues with base frames when the SDK or a generated frame is unavailable.",
+      "sources": [
+        ["dlssnr.hpp", "inline bool RequestedIndependentFgEnabled()"],
+        ["dlssnr.hpp", "&& (engine == kNvidiaVfgEngine || TemporalGuideEstimationEnabled());"],
+        ["temporal_window.hpp", "inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunctions"],
+        ["temporal_window.hpp", ": use_vfg ? kStandaloneVfgWindowFunctions : module->window);"],
+        ["temporal_window.hpp", "if (!source.Matches(reinterpret_cast<uintptr_t>(source_frame->application)"],
+        ["temporal/standalone_vfg_window.hpp", "if (chain_->Present(sync > 0 ? 1u : 0u, generated_flags) != S_OK) break;"],
+        ["temporal/standalone_vfg_window.hpp", "const auto result = chain_->Present(sync, flags);"]
+      ],
+      "cases": [
+        {
+          "suite": "ui",
+          "name": "monitor-session",
+          "log": "monitor-session",
+          "existingTrace": true,
+          "receipt": "^PASS production NVIDIA VFG configuration and preset ranges$",
+          "scenarios": ["vfg-configuration-and-presets"],
+          "expect": {
+            "vfg-configuration-and-presets": "^(?<trace>PASS production NVIDIA VFG configuration and preset ranges)$"
+          }
+        },
+        {
+          "suite": "standalone-vfg",
+          "name": "test",
+          "log": "test",
+          "existingTrace": true,
+          "receipt": "^PASS standalone NVIDIA VFG window evidence=WARP\\+MOCK dev={dev} phase-admission base-retry gui-retirement resize$",
+          "scenarios": ["vfg-window-handoff"],
+          "expect": {
+            "vfg-window-handoff": "^PASS standalone NVIDIA VFG window evidence=WARP\\+MOCK dev={dev} (?<trace>phase-admission base-retry gui-retirement resize)$"
           }
         }
       ]
@@ -1256,7 +1300,8 @@
   "nonGameplaySettings": {
     "AutoCheck": { "catalogs": ["ini"], "purpose": "Startup release checks in the independent RenoDX.DLSS5.Update section." },
     "DownloadDirectory": { "catalogs": ["ini"], "purpose": "Player-selected release ZIP directory, independent of image presets." },
-    "NextAutoCheckUtc": { "catalogs": ["ini"], "purpose": "Persisted startup check cooldown in complete UTC Unix seconds." }
+    "NextAutoCheckUtc": { "catalogs": ["ini"], "purpose": "Persisted startup check cooldown in complete UTC Unix seconds." },
+    "NRIndependentVFGSdkDirectory": { "catalogs": ["ini"], "purpose": "Local installation path for the separately installed NVIDIA Maxine SDK." }
   },
   "diagnosticCommands": {
     "status": "Snapshot readout.",

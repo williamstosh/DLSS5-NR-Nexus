@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <d3d12sdklayers.h>
 #include <windows.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -9,12 +10,14 @@
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "../temporal/fg_dx12.hpp"
 #define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
 #include "../temporal_dxgi.hpp"
 #include "d3d12_test_gpu.hpp"
+#include "temporal_vfg_frontend_fixture.hpp"
 
 namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
 namespace backend = renodx::addons::dlss5::temporal_backend;
@@ -231,10 +234,170 @@ HRESULT Create(const dxgi::FactoryRequest* request, IDXGISwapChain4** output, vo
   return (result == backend::WindowResult::READY ? S_OK : E_FAIL);
 }
 
+void RunNvidiaVfgFrontend() {
+  d3d12_test::Gpu gpu(false, 64, 64);
+  const auto window = CreateWindowExW(0, L"STATIC", L"Nexus VFG frontend fixture", WS_OVERLAPPEDWINDOW,
+                                     CW_USEDEFAULT, CW_USEDEFAULT, 96, 104, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  d3d12_test::Check(window != nullptr, "VFG fixture window");
+  const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window_owner(window, &DestroyWindow);
+  ShowWindow(window, SW_SHOWNOACTIVATE);
+  using d3d12_test::Check;
+  const DXGI_SWAP_CHAIN_DESC1 desc{.Width = 64, .Height = 64, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+      .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  temporal_vfg_frontend_test::FrontendFixture fixture(gpu, window, desc);
+  auto& app = fixture.application;
+  auto& physical = fixture.physical;
+  const std::unique_ptr<void, decltype(&CloseHandle)> cached_waitable(app->GetFrameLatencyWaitableObject(), &CloseHandle);
+  UINT latency = 0;
+  Check(cached_waitable != nullptr && app->SetMaximumFrameLatency(3) == S_OK
+          && physical->GetMaximumFrameLatency(&latency) == S_OK && latency == 3
+          && WaitForSingleObject(cached_waitable.get(), 3000) == WAIT_OBJECT_0,
+        "VFG proxies the physical waitable and latency controls");
+  const auto pixels = [](std::array<uint8_t, 4> rgba) {
+    std::vector<uint8_t> image(64 * 64 * rgba.size());
+    for (size_t offset = 0; offset < image.size(); offset += rgba.size()) {
+      std::copy(rgba.begin(), rgba.end(), image.begin() + offset);
+    }
+    return image;
+  };
+  const auto first = pixels({0x17, 0x31, 0xd2, 0xff});
+  const auto second = pixels({0xce, 0x34, 0x25, 0xff});
+  const auto generated = pixels({0x91, 0xb8, 0x27, 0xff});
+  const auto clean = pixels({0x51, 0x84, 0x19, 0xff});
+  auto original = fixture.ApplicationBuffer(0);
+  Check(original->GetDesc().Format == desc.Format, "VFG app preserves true BGRA");
+  fixture.Upload(original.Get(), first);
+  const auto initial = fixture.Identity();
+  Check(app->Present(0, DXGI_PRESENT_TEST) == S_OK && fixture.tests == 1 && fixture.prepares == 0
+            && fixture.Identity() == initial && app->GetCurrentBackBufferIndex() == 0,
+        "VFG TEST does not allocate a source or turn the app ring");
+  Check(app->Present(0, 0) == S_OK && fixture.prepares == 1 && fixture.closure_is_private
+            && !fixture.prepared_frame.enabled && fixture.submitted_base == first && fixture.accepted_bases == 1,
+        "VFG disabled still prepares and presents exact BGRA B");
+  const auto app_index = app->GetCurrentBackBufferIndex();
+  const auto physical_index = physical->GetCurrentBackBufferIndex();
+  auto source = fixture.ApplicationBuffer(app_index);
+  fixture.Upload(source.Get(), second);
+  fixture.interpolations[0] = gpu.Texture(desc.Width, desc.Height, desc.Format);
+  fixture.interpolations[1] = gpu.Texture(desc.Width, desc.Height, desc.Format);
+  fixture.Upload(fixture.interpolations[0].Get(), generated);
+  fixture.Upload(fixture.interpolations[1].Get(), clean);
+  Check(fixture.held_generation->Signal(1) == S_OK, "VFG only the first generated phase is ready");
+  fixture.admit_interpolation = true;
+  fixture.busy_base_once = true;
+  const auto turn = fixture.Identity();
+  RECT dirty{0, 0, 32, 64};
+  RECT scroll{0, 0, 64, 64};
+  POINT offset{1, 0};
+  const DXGI_PRESENT_PARAMETERS partial{1, &dirty, &scroll, &offset};
+  Check(app->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &partial) == DXGI_ERROR_WAS_STILL_DRAWING,
+        "VFG physical B reported busy after I");
+  const auto* stable_b = fixture.pending_base.Get();
+  Check(fixture.generated == 1 && fixture.withheld_phases == 1 && fixture.accepted_bases == 1 && fixture.submitted_image == generated
+            && fixture.Identity() == turn && fixture.last_submitted_identity == turn
+            && fixture.last_flags == DXGI_PRESENT_DO_NOT_WAIT && fixture.last_sync == 0
+            && app->GetCurrentBackBufferIndex() == app_index && app->GetCurrentBackBufferIndex() != physical->GetCurrentBackBufferIndex()
+            && physical->GetCurrentBackBufferIndex() == (physical_index + 1u) % desc.BufferCount
+            && fixture.ApplicationBuffer(app_index).Get() == source.Get() && fixture.Read(source.Get()) == second
+            && stable_b != nullptr && stable_b != source.Get(),
+        "I turns only the real ring and B retains its app texture and attempt");
+  Check(app->Present(0, DXGI_PRESENT_TEST) == S_OK && fixture.tests == 2 && fixture.Identity() == turn
+            && fixture.pending_base.Get() == stable_b,
+        "VFG TEST preserves a busy base");
+  Check(app->Present1(0, 0, &partial) == S_OK && fixture.last_submitted_base == stable_b
+            && fixture.last_submitted_identity == turn && fixture.prepares == 2 && fixture.generated == 1
+            && fixture.accepted_bases == 2 && fixture.held_generation->GetCompletedValue() == 1
+            && app->GetCurrentBackBufferIndex() == (app_index + 1u) % desc.BufferCount
+            && fixture.Identity().application_attempt == turn.application_attempt + 1u,
+        "VFG retries one stable B and advances the app once with later generation still held");
+  auto expected = first;
+  for (size_t row = 0; row < desc.Height; ++row) {
+    const auto start = row * desc.Width * 4u;
+    std::copy_n(second.begin() + start, 32u * 4u, expected.begin() + start);
+  }
+  Check(fixture.submitted_base == expected, "VFG Present1 reconstructs B against the prior accepted B");
+
+  auto gui_buffer = fixture.ApplicationBuffer(app->GetCurrentBackBufferIndex());
+  fixture.Upload(gui_buffer.Get(), second);
+  const backend::HostGuiDrawDx12 draw{.frontend = app.Get(), .queue = gpu.queue.Get(),
+      .complete_base = gui_buffer.Get(), .buffer_index = app->GetCurrentBackBufferIndex()};
+  Check(dxgi::ObserveHostGuiDx12(&draw) != 0 && app->Present(0, 0) == S_OK
+          && !fixture.prepared_frame.enabled && fixture.submitted_result == backend::WindowResult::HOST_GUI_FAILED
+          && fixture.submitted_base == second,
+        "VFG GUI capture failure still delivers complete B");
+  gui_buffer = fixture.ApplicationBuffer(app->GetCurrentBackBufferIndex());
+  fixture.Upload(gui_buffer.Get(), first);
+  auto scene = gpu.Texture(desc.Width, desc.Height, desc.Format);
+  auto layer = gpu.Texture(desc.Width, desc.Height, desc.Format);
+  fixture.Upload(scene.Get(), clean);
+  ComPtr<ID3D12Fence> gui_producer, gui_reader;
+  Check(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gui_producer)) == S_OK
+          && gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gui_reader)) == S_OK
+          && gpu.queue->Signal(gui_producer.Get(), 1) == S_OK,
+        "VFG GUI capture fences");
+  const backend::HostGuiFrameDx12 gui{
+      .draw = {.frontend = app.Get(), .queue = gpu.queue.Get(), .complete_base = gui_buffer.Get(),
+               .buffer_index = app->GetCurrentBackBufferIndex()},
+      .clean_fx = scene.Get(), .layer = layer.Get(), .producer_fence = gui_producer.Get(),
+      .reader_fence = gui_reader.Get(), .value = 1};
+  const auto ticket = dxgi::ObserveHostGuiDx12(&gui.draw);
+  fixture.busy_base_once = true;
+  Check(dxgi::PublishHostGuiDx12(ticket, &gui) && app->Present(0, 0) == DXGI_ERROR_WAS_STILL_DRAWING
+          && fixture.prepared_frame.enabled && fixture.prepared_frame.ui == layer.Get()
+          && fixture.prepared_frame.premultiplied_ui && fixture.prepared_clean == clean
+          && fixture.prepared_frame.producer_value > fixture.last_closed_color_value,
+        "VFG GUI Prepare gets independent clean color and premultiplied UI even while B is busy");
+  gpu.Submit();
+  Check(gui_reader->GetCompletedValue() >= 1 && fixture.held_generation->GetCompletedValue() == 1
+          && app->Present(0, 0) == S_OK && fixture.submitted_base == first,
+        "VFG short GPU read retires GUI and preserves the complete B across retry");
+
+  original.Reset();
+  source.Reset();
+  gui_buffer.Reset();
+  const auto previous_layout = fixture.Identity();
+  Check(app->ResizeBuffers(3, 64, 64, DXGI_FORMAT_UNKNOWN, desc.Flags) == S_OK
+          && fixture.Identity().buffer_generation == previous_layout.buffer_generation + 1u
+          && app->GetCurrentBackBufferIndex() == 0
+          && WaitForSingleObject(cached_waitable.get(), 3000) == WAIT_OBJECT_0,
+        "VFG Resize rebuilds the application ring and retains the physical waitable");
+  DXGI_SWAP_CHAIN_DESC1 resized{};
+  Check(physical->GetDesc1(&resized) == S_OK && resized.Format == desc.Format
+          && fixture.ApplicationBuffer(0)->GetDesc().Format == desc.Format,
+        "VFG physical and app buffers preserve BGRA after Resize");
+
+  ComPtr<ID3D12Fence> short_read;
+  Check(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&short_read)) == S_OK,
+        "VFG short-read receipt fence");
+  fixture.next_base_read_fence = short_read;
+  fixture.admit_interpolation = false;
+  // The frontend colors use one more slot than the application backbuffers.
+  for (UINT slot = 0; slot < resized.BufferCount + 1u; ++slot) {
+    const auto buffer = fixture.ApplicationBuffer(app->GetCurrentBackBufferIndex());
+    fixture.Upload(buffer.Get(), first);
+    Check(app->Present(0, 0) == S_OK, "VFG other slots remain usable while a short-read receipt is pending");
+  }
+  const auto before_slot_reuse = fixture.Identity();
+  const auto preparations_before_slot_reuse = fixture.prepares;
+  Check(app->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+          && fixture.Identity() == before_slot_reuse && fixture.prepares == preparations_before_slot_reuse,
+        "VFG cannot reuse a frontend color slot until the owner's read receipt retires");
+  Check(short_read->Signal(1) == S_OK && app->Present(0, 0) == S_OK
+          && fixture.last_submitted_identity == before_slot_reuse && fixture.held_generation->GetCompletedValue() == 1,
+        "VFG retires the frontend slot independently of the later generated phase");
+  std::cout << "PASS WARP NVIDIA VFG frontend BGRA, B-only, TEST, I/B retry, Present1, GUI, Resize and short-read retirement\n";
+}
+
 int wmain(int argc, wchar_t** argv) {
   try {
+    if (argc == 2 && std::wstring_view{argv[1]} == L"--nvidia-vfg") {
+      RunNvidiaVfgFrontend();
+      return 0;
+    }
     const bool resize_buffers1_only = argc == 3 && std::wstring_view{argv[2]} == L"--resize-buffers1";
-    if (argc != 2 && !resize_buffers1_only) throw std::runtime_error("pass signed AMD library path [--resize-buffers1]");
+    if (argc != 2 && !resize_buffers1_only) throw std::runtime_error("pass --nvidia-vfg or signed AMD library path [--resize-buffers1]");
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     d3d12_test::Gpu gpu(true, 256, 128);
