@@ -49,9 +49,9 @@ inline constexpr std::array<Pixel, 3> GENERATED_COLORS{{{25, 87, 219, 255}, {51,
 inline constexpr Pixel CLEAR_PIXEL{};
 
 inline void RunGamePacing() {
-  Check(vfg::MatchesBaseRefresh(7, 7, 42, 42) && !vfg::MatchesBaseRefresh(7, 8, 42, 42)
-            && !vfg::MatchesBaseRefresh(7, 7, 42, 43) && !vfg::MatchesBaseRefresh(0, 0, 42, 42)
-            && !vfg::MatchesBaseRefresh(7, 7, 0, 0),
+  Check(vfg::MatchesPresentRefresh(7, 7, 42, 42) && !vfg::MatchesPresentRefresh(7, 8, 42, 42)
+            && !vfg::MatchesPresentRefresh(7, 7, 42, 43) && !vfg::MatchesPresentRefresh(0, 0, 42, 42)
+            && !vfg::MatchesPresentRefresh(7, 7, 0, 0),
         "VFG anchors to SyncQPC only for the same nonzero B ordinal and refresh");
 
   constexpr vfg::Clock::time_point arrival{1s};
@@ -100,6 +100,11 @@ inline void RunGamePacing() {
   Check(unsynced_base == unsynced_second + refresh_120hz
             && unsynced_base > unsynced_limit && unsynced_base <= unsynced_limit + refresh_120hz,
         "VFG sync-zero gives B the next slot within one refresh beyond the source period");
+  constexpr vfg::GamePacing long_four_x(arrival, arrival - 51ms, 51ms, refresh_120hz, 4, false);
+  constexpr auto last_i = arrival + 38ms;
+  Check(long_four_x.BaseFeedbackTime(last_i) == arrival + 38250us
+            && long_four_x.BaseFeedbackTime(last_i) < long_four_x.BaseTarget(last_i),
+        "VFG can check the last I at the nominal 4x base time without advancing the unconfirmed fallback");
 
   constexpr auto late_run = arrival + 210ms;
   constexpr auto late_ready = late_run + 15ms;

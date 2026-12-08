@@ -278,7 +278,7 @@ class Window {
     Clock::time_point last_generated;
     bool interpolation_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    uint64_t arrival_qpc = 0, base_prepared_qpc = 0;
+    uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_scanned_qpc = 0;
     int64_t phase_deadline_us = 0, phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
     uint32_t considered_phases = 0, remaining_at_close = 0;
     InterpolationEnd end_reason = InterpolationEnd::NONE;
@@ -290,6 +290,8 @@ class Window {
   void PublishStatus() noexcept;
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
   void WaitForTarget(Clock::time_point target) const noexcept;
+  Clock::time_point PhysicalScanTime(uint32_t ordinal, Clock::time_point submit_begin,
+                                     uint64_t* observed_qpc = nullptr) const noexcept;
   Recording* StartRecording(bool nonblocking, HRESULT* result) noexcept;
   HRESULT SubmitRecording(Recording* recording, Clock::time_point target = {}, Clock::time_point deadline = {}) noexcept;
   HRESULT SealRecording() noexcept;
@@ -856,6 +858,24 @@ inline void Window::WaitForTarget(Clock::time_point target) const noexcept {
   std::this_thread::sleep_until(target);
 }
 
+inline Clock::time_point Window::PhysicalScanTime(
+    uint32_t ordinal, Clock::time_point submit_begin, uint64_t* observed_qpc) const noexcept {
+  DXGI_FRAME_STATISTICS stats{};
+  if (ordinal == 0 || chain_->GetFrameStatistics(&stats) != S_OK
+      || !MatchesPresentRefresh(ordinal, stats.PresentCount, stats.PresentRefreshCount, stats.SyncRefreshCount)
+      || stats.SyncQPCTime.QuadPart <= 0) return {};
+  LARGE_INTEGER qpc{}, frequency{};
+  if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 || !QueryPerformanceCounter(&qpc)
+      || qpc.QuadPart < stats.SyncQPCTime.QuadPart) return {};
+  const auto sampled = Clock::now();
+  const auto elapsed = std::chrono::duration<double>(
+      static_cast<double>(qpc.QuadPart - stats.SyncQPCTime.QuadPart) / static_cast<double>(frequency.QuadPart));
+  const auto scanned = sampled - std::chrono::duration_cast<Clock::duration>(elapsed);
+  if (scanned < submit_begin || scanned > sampled) return {};
+  if (observed_qpc != nullptr) *observed_qpc = static_cast<uint64_t>(stats.SyncQPCTime.QuadPart);
+  return scanned;
+}
+
 inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt) {
   *receipt = {.result = WindowResult::DISABLED, .source_epoch = frame.source_epoch,
               .source_sequence = frame.source_sequence, .color_version = frame.color_version};
@@ -1115,6 +1135,7 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(!generated ? pending.base_prepared_qpc : 0, "BasePreparedQpc"),
         TraceLoggingInt64(!generated ? pending.base_target_us : 0, "BaseTargetFromArrivalUs"),
         TraceLoggingInt64(!generated ? pending.base_wait_us : 0, "BasePacingWaitUs"),
+        TraceLoggingUInt64(!generated ? pending.previous_phase_scanned_qpc : 0, "PreviousPhaseScannedQpc"),
         TraceLoggingUInt64(batch != nullptr ? reinterpret_cast<uintptr_t>(pending.images->input_ready.Get()) : 0, "InputFence"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_ready_at_close_qpc : 0, "InputReadyAtCloseQpc"),
         TraceLoggingUInt64(batch != nullptr ? batch->input_value : 0, "InputFenceValue"),
@@ -1192,24 +1213,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   };
   std::optional<GamePacing> game_pacing;
   Clock::time_point base_target{};
+  Clock::time_point last_i_submit_begin{};
   if (!pending.interpolation_closed && pending.batch != nullptr) {
     auto& batch = *pending.batch;
     const auto multiplier = batch.multiplier;
     auto anchor = last_base_submitted_;
-    DXGI_FRAME_STATISTICS stats{};
-    if (last_base_ordinal_ != 0 && chain_->GetFrameStatistics(&stats) == S_OK
-        && MatchesBaseRefresh(last_base_ordinal_, stats.PresentCount, stats.PresentRefreshCount, stats.SyncRefreshCount)
-        && stats.SyncQPCTime.QuadPart > 0) {
-      LARGE_INTEGER qpc{}, frequency{};
-      if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0 && QueryPerformanceCounter(&qpc)
-          && qpc.QuadPart >= stats.SyncQPCTime.QuadPart) {
-        const auto sampled = Clock::now();
-        const auto elapsed = std::chrono::duration<double>(
-            static_cast<double>(qpc.QuadPart - stats.SyncQPCTime.QuadPart) / static_cast<double>(frequency.QuadPart));
-        const auto scanned = sampled - std::chrono::duration_cast<Clock::duration>(elapsed);
-        if (scanned >= last_base_submit_begin_ && scanned <= sampled) anchor = scanned;
-      }
-    }
+    const auto scanned = PhysicalScanTime(last_base_ordinal_, last_base_submit_begin_);
+    if (scanned != Clock::time_point{}) anchor = scanned;
     const auto& pacing = game_pacing.emplace(pending.source.arrival, anchor, source_period_, refresh_period_, multiplier, sync > 0);
     const auto deadline = (batch.media ? batch.media->base_due : pacing.PhaseDeadline());
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1301,6 +1311,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         break;
       }
+      last_i_submit_begin = submission_begin;
       last_generated = Clock::now();
       ++generated_presents_;
       ++counters_.generated_callbacks;
@@ -1343,6 +1354,23 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // Prepare the next physical buffer while the last I is being displayed.
     // Only the B flip itself needs to wait for its pacing target.
     const auto wait_begin = Clock::now();
+    if (!pending.batch->media && sync == 0 && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0
+        && last_i_submit_begin != Clock::time_point{}) {
+      const auto probe_time = game_pacing->BaseFeedbackTime(pending.last_generated);
+      UINT last_i = 0;
+      if (probe_time < base_target && Clock::now() < base_target && chain_->GetLastPresentCount(&last_i) == S_OK) {
+        WaitForTarget(probe_time);
+        // Only real same-chain display feedback can release the extra slot.
+        // Preserve the bounded pacing target when stats are missing or stale.
+        uint64_t scanned_qpc = 0;
+        if (PhysicalScanTime(last_i, last_i_submit_begin, &scanned_qpc) != Clock::time_point{}) {
+          base_target = std::min(base_target, Clock::now());
+#if defined(NR_NEXUS_DEV_CONTROL)
+          pending.previous_phase_scanned_qpc = scanned_qpc;
+#endif
+        }
+      }
+    }
     WaitForTarget(base_target);
     const auto waited_until = Clock::now();
     if (!pending.batch->media) pending.source.late_pacing_time += game_pacing->LateBaseWait(wait_begin, waited_until);

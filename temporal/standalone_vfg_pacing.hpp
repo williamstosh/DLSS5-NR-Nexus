@@ -9,7 +9,7 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr bool MatchesBaseRefresh(uint32_t ordinal, uint32_t present_count,
+constexpr bool MatchesPresentRefresh(uint32_t ordinal, uint32_t present_count,
                                   uint32_t present_refresh, uint32_t clock_refresh) noexcept {
   // DXGI can sample its clock on a different refresh from the one displaying B.
   return ordinal != 0 && present_count == ordinal && present_refresh != 0 && present_refresh == clock_refresh;
@@ -54,6 +54,10 @@ class GamePacing {
     // unsynchronized phase can move B by at most one slot past the source period.
     const auto nominal = std::min(nominal_base_, last_generated + spacing_);
     return std::min(phase_deadline_ + minimum_spacing_, std::max(nominal, last_generated + minimum_spacing_));
+  }
+
+  [[nodiscard]] constexpr Clock::time_point BaseFeedbackTime(Clock::time_point last_generated) const noexcept {
+    return std::max(nominal_base_, last_generated);
   }
 
   [[nodiscard]] constexpr Clock::duration UnusedLatePhaseWait(

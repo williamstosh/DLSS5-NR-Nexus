@@ -476,6 +476,7 @@ def reduce_vfg_timeline(trace, displays=None):
                       base_prepared_qpc=get("BasePreparedQpc") or None,
                       base_target_from_arrival_us=get("BaseTargetFromArrivalUs") or None,
                       base_pacing_wait_us=get("BasePacingWaitUs") if phase == 0 else None,
+                      previous_phase_scanned_qpc=get("PreviousPhaseScannedQpc") or None,
                       input_cpu_observed_at_close_qpc=get("InputReadyAtCloseQpc") or None,
                       input_fence_value=fence_value,
                       input_fence_completed_at_close=completed if phase_close and fence_value else None,

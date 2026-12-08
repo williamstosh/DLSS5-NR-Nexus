@@ -195,6 +195,8 @@ class VfgTimingTests(unittest.TestCase):
             self.attempt(140, phase=2, ImageReadyQpc=139),
             self.attempt(160, PhaseCloseQpc=155, SourceArrivalQpc=101, InputReadyAtCloseQpc=0,
                          LastWaitPhase=3, LastPhaseWaitWakeQpc=154,
+                         BasePreparedQpc=156, BaseTargetFromArrivalUs=57000, BasePacingWaitUs=1000,
+                         PreviousPhaseScannedQpc=157,
                          InputFence=90, InputFenceValue=11, InputFenceCompletedAtClose=12, ReadyPhaseMaskAtClose=6,
                          ConsideredPhaseMask=14, SubmittedPhaseMaskAtClose=6, RemainingPhaseMaskAtClose=8,
                          PhaseCloseReason=4, PhaseDeadlineFromArrivalUs=54000, PhaseTargetFromArrivalUs=48000,
@@ -230,6 +232,8 @@ class VfgTimingTests(unittest.TestCase):
         self.assertNotIn("input_gpu_completed_qpc", after)
         self.assertEqual(after["busy_phase_mask"], 2)
         self.assertEqual(after["source_arrival_qpc"], 101)
+        self.assertEqual((after["base_prepared_qpc"], after["base_target_from_arrival_us"],
+                          after["base_pacing_wait_us"], after["previous_phase_scanned_qpc"]), (156, 57000, 1000, 157))
         self.assertTrue(after["worker_finished_at_close"])
         self.assertIsNone(before["busy_phase_mask"])
 
