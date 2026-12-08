@@ -23,6 +23,8 @@
   见 [PAL7 运行方法及旧 110 对照](PAL7.md)。迁入组合已做无启动预检，首次实机待验。
 - **森林之子 Steam／DX11**：`./tools/game-test/run-steam-game.ps1 -Game forest -Scene day-00 -Preflight`。
   窗口或 4K 简中 Day 00 现场均可选；保护原档，逐阶段点击后，用现场图与新增 Unity 日志一起确认进场。见 [森林之子入口](FOREST.md)。固定 Steam 确权组合首次实机待验。
+- **四海兄弟：最终版 Steam／DX11**：`./tools/game-test/run-steam-game.ps1 -Game mafia-de -Scene window -Preflight`。
+  复用已证直启、主窗口和公共采集，保护实际存档及配置；要求 Steam 已运行。`window` 不发任何菜单输入。可附加现有采集脚本；迁入组合首次完整实机待验。
 - **博德之门 3 Vulkan**：见 [BG3 场景识别](BG3.md)。复用已保存 OCR 选项与精确存档到加载地图的日志校验；此工具不启动、输入或关闭游戏。
 - **如龙 8 Xbox／4K**：见 [如龙 8 手动 02 存档入口](LAD8.md)。已有受保护进程可复用完整的五键载档和六个阶段校验；独立 Xbox 启动入口仍待确权验证。
 - **Luto**：见 [Luto 标题验证](LUTO.md)。复用真实采集前后的主菜单 OCR 判据，仅核标题状态，不是进档或游戏入口。

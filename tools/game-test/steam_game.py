@@ -35,6 +35,13 @@ PROFILES = {
         "direct_steam_environment": True, "steam_arguments": ("-dx12",),
         "scenes": ("window", "continue"),
     },
+    "mafia-de": {
+        "app_id": "1030840", "install_dir": "Mafia Definitive Edition",
+        "exe": "mafiadefinitiveedition.exe", "direct_steam_environment": True,
+        "direct_window_titles": ("mafia: definitive edition", "mafia definitive edition",
+                                 "《四海兄弟: 最终版》"),
+        "scenes": ("window",),
+    },
     "forest": {
         "app_id": "1326470", "install_dir": "Sons Of The Forest", "exe": "SonsOfTheForest.exe",
         "scenes": ("window", "day-00"),
@@ -128,6 +135,13 @@ def bound_windows(owner):
             and Path(window["path"]) == Path(owner["path"])]
 
 
+def direct_window_matches(title, cfg):
+    options = cfg.get("direct_window_titles")
+    if options:
+        return title.replace("\u200b", "").strip().casefold() in options
+    return title.upper().startswith(cfg.get("direct_window_prefix", ""))
+
+
 def recover_launch(cfg, out, existing):
     # Parent watchdog can see a Steam child that appeared after the worker stopped.
     # Use only an existing receipt for the actual request and the same nonce proof.
@@ -179,9 +193,8 @@ class SteamSession(runner.Session):
         runner.dump(self.out / "owned-process.json", self.window)
         self.event("steam_direct_child_bound", **self.window)
         while time.monotonic() < deadline and self.steam_game_child.poll() is None:
-            title_prefix = self.cfg.get("direct_window_prefix", "")
             matches = [window for window in bound_windows(self.window)
-                       if window["title"].upper().startswith(title_prefix)]
+                       if direct_window_matches(window["title"], self.cfg)]
             if len(matches) > 1:
                 raise RuntimeError("Multiple render windows for this directly launched process")
             if matches and desktop.window_alive(matches[0]):
@@ -577,9 +590,25 @@ def resolve_target(args):
             raise ValueError("Stray Slot 1 does not point to the supported Dead City scene")
         cfg.update(save_path=str(save), save_sha256=runner.sha(save))
     if profile.get("direct_steam_environment"):
-        cfg.update(direct_steam_environment=True, direct_window_prefix=profile.get("direct_window_prefix", ""))
+        cfg.update(direct_steam_environment=True, direct_window_prefix=profile.get("direct_window_prefix", ""),
+                   direct_window_titles=profile.get("direct_window_titles", ()))
     if args.game == "ffxv":
         configure_ffxv(cfg, args)
+    if args.game == "mafia-de":
+        if args.launch_arg:
+            raise ValueError("The verified Mafia direct launch uses its installed EXE without extra arguments")
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+            documents = Path(os.path.expandvars(winreg.QueryValueEx(key, "Personal")[0]))
+        profile_path = documents / "My Games/Mafia Definitive Edition"
+        saves = sorted(path for path in profile_path.rglob("*") if path.is_file()
+                       and path.suffix.casefold() in (".sav", ".pf", ".cfg", ".vdf"))
+        if not any(path.suffix.casefold() == ".sav" for path in saves):
+            raise ValueError("Mafia's installed player-save files are missing")
+        modules = [binary / name for name in ("dxgi.dll", "renodx-mafiade.addon64", "nvngx_dlssnr.dll")
+                   if (binary / name).is_file()]
+        cfg["lock_files"].extend(str(path) for path in [*saves, *modules])
+        cfg.update(startup_timeout=55, run_timeout=90 + args.capture_seconds)
     if args.game == "forest":
         import forest_scene
 

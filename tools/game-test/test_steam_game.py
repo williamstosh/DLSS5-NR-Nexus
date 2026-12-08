@@ -62,6 +62,16 @@ class SteamLaunchTests(unittest.TestCase):
                              dict(pid=42, created=101, path=exe, hwnd=0, termination_authorized=True))
 
 
+    def test_mafia_direct_profile_requires_and_accepts_the_actual_render_window_title(self):
+        cfg = steam_game.PROFILES["mafia-de"]
+        self.assertEqual(cfg["app_id"], "1030840")
+        self.assertTrue(cfg["direct_steam_environment"])
+        self.assertEqual(cfg["scenes"], ("window",))
+        self.assertTrue(steam_game.direct_window_matches(" 《四海兄弟: 最终版》\u200b", cfg))
+        self.assertTrue(steam_game.direct_window_matches("Mafia: Definitive Edition", cfg))
+        self.assertFalse(steam_game.direct_window_matches("2K Launcher", cfg))
+        self.assertFalse(steam_game.direct_window_matches("Game Settings", cfg))
+
     def test_bridge_curse_launch_option_is_explicit_dx12(self):
         profile = steam_game.PROFILES["bridge-curse-dx12"]
         self.assertEqual(profile["steam_arguments"], ("-dx12",))
