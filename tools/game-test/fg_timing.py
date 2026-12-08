@@ -1,13 +1,18 @@
-"""Relate bounded FG observations to native Execute batches and GPU packet retirement."""
+"""Relate FG observations to native GPU execution and VFG physical presents."""
 import argparse
-from collections import defaultdict
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 import csv
+from decimal import Decimal
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
 from statistics import mean, median
+import subprocess
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree as ET
 
 
 def read_json(path):
@@ -327,6 +332,244 @@ def display_metrics(path, phase, frequency, pid):
     return result
 
 
+VFG_PROVIDER = "{c00e8f13-a380-4f1c-b763-765f852b4e1f}"
+DXGI_PROVIDER = "{ca11c036-0102-4a2d-a6ad-f03cfed5d3c9}"
+ETW_TRACE_PROVIDER = "{9e814aad-3204-11d2-9a82-006008a86939}"
+DXGI_START = {42, 55}
+DXGI_STOP = {43: 42, 56: 55}
+VFG_SOURCE_FIELDS = ("PhysicalSwapChain", "WindowGeneration", "SourceEpoch", "SourceSequence")
+
+
+def etw_int(value):
+    if isinstance(value, str):
+        value = value.strip()
+        if value:
+            return int(value, 16 if value.lower().startswith("0x") else 10)
+    return None
+
+
+def read_vfg_trace(path, pid):
+    """Read the VFG and canonical DXGI analytic events from tracerpt -rts XML."""
+    events = ET.iterparse(path, events=("start", "end"))
+    _, root = next(events)
+    tag = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+    headers, attempts, dxgi = [], [], []
+    for action, element in events:
+        if action != "end" or element.tag != tag + "Event":
+            continue
+        system = element.find(tag + "System")
+        provider = system.find(tag + "Provider").get("Guid", "").lower()
+        event_id = etw_int(system.findtext(tag + "EventID"))
+        identity = system.find(tag + "Execution")
+        event_pid = etw_int(identity.get("ProcessID"))
+        task = element.findtext(f"{tag}RenderingInfo/{tag}Task")
+        header = provider == ETW_TRACE_PROVIDER and system.findtext(tag + "Opcode") == "0"
+        vfg = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Present"
+        native = provider == DXGI_PROVIDER and (event_id in DXGI_START or event_id in DXGI_STOP)
+        if header or event_pid == pid and (vfg or native):
+            fields = {item.get("Name"): item.text for item in element.findall(f"{tag}EventData/{tag}Data")}
+            qpc = etw_int(system.find(tag + "TimeCreated").get("RawTime"))
+            if qpc is None:
+                raise ValueError("Expected raw QPC timestamps from tracerpt -rts")
+            row = dict(pid=event_pid, tid=etw_int(identity.get("ThreadID")), qpc=qpc, id=event_id)
+            if header:
+                headers.append(fields)
+            elif vfg:
+                attempts.append(dict(row, fields=fields))
+            else:
+                dxgi.append(dict(row, swapchain=etw_int(fields.get("pIDXGISwapChain")),
+                                 flags=etw_int(fields.get("Flags")), sync_interval=etw_int(fields.get("SyncInterval")),
+                                 result=etw_int(fields.get("Result"))))
+        root.remove(element)
+    if len(headers) != 1:
+        raise ValueError("Expected the header of one ETL session")
+    header = headers[0]
+    frequency = etw_int(header.get("PerfFreq"))
+    if not frequency or etw_int(header.get("ReservedFlags")) != 1:
+        raise ValueError("Expected a QPC-clocked ETL session")
+    losses = {name: etw_int(header.get(name)) for name in ("EventsLost", "BuffersLost")}
+    start_time, end_time = (etw_int(header.get(name)) for name in ("StartTime", "EndTime"))
+    valid = all(value == 0 for value in losses.values()) and bool(start_time and end_time and start_time < end_time)
+    return dict(pid=pid, qpc_frequency=frequency, losses=losses, valid=valid,
+                session=header.get("SessionNameString"), start_filetime=start_time,
+                end_filetime=end_time, attempts=attempts, dxgi=dxgi)
+
+
+def index_dxgi_presents(rows):
+    stacks = defaultdict(list)
+    calls = defaultdict(list)
+    for row in sorted(rows, key=lambda value: value["qpc"]):
+        event_id = row["id"]
+        stack = stacks[row["pid"], row["tid"], DXGI_STOP.get(event_id, event_id)]
+        if event_id in DXGI_START:
+            call = dict(begin=row, end=None)
+            stack.append(call)
+            calls[row["pid"], row["tid"], row["swapchain"]].append(call)
+        elif stack:
+            stack.pop()["end"] = row
+    return {key: ([call["begin"]["qpc"] for call in found], found) for key, found in calls.items()}
+
+
+def read_vfg_display(path, pid):
+    rows = defaultdict(list)
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not {"ProcessID", "SwapChainAddress", "QPCTime", "Runtime", "Dropped", "msUntilDisplayed"} <= set(reader.fieldnames or ()):
+            raise ValueError("Expected PresentMon v1 display metrics with raw QPC")
+        for row in reader:
+            if etw_int(row["ProcessID"]) == pid and row["Runtime"] == "DXGI":
+                rows[pid, etw_int(row["SwapChainAddress"]), etw_int(row["QPCTime"])].append(row)
+    return rows
+
+
+def reduce_vfg_timeline(trace, displays=None):
+    indexed_calls = index_dxgi_presents(trace["dxgi"])
+    native_counts = Counter((row["pid"], row["swapchain"], row["qpc"]) for row in trace["dxgi"]
+                            if row["id"] in DXGI_START)
+    attempts = []
+    matches = []
+    for row in sorted(trace["attempts"], key=lambda value: value["qpc"]):
+        fields = row["fields"]
+
+        def get(name):
+            return etw_int(fields.get(name))
+
+        chain, generation, epoch, sequence = (get(name) for name in VFG_SOURCE_FIELDS)
+        phase, multiplier = get("Phase"), get("Multiplier")
+        begin, end = get("PresentBeginQpc"), get("PresentEndQpc")
+        fence_value, completed = get("InputFenceValue") or None, get("InputFenceCompletedAtClose")
+        phase_close = get("PhaseCloseQpc") or None
+        fence_at_close = None
+        if phase_close and fence_value and completed is not None:
+            fence_at_close = ("device_removed" if completed == (1 << 64) - 1 else
+                              "reached" if completed >= fence_value else "pending")
+        worker_finished = fields.get("WorkerFinishedAtClose")
+        status = dict(pid=row["pid"], tid=row["tid"], physical_swapchain=chain, window_generation=generation,
+                      source_epoch=epoch, source_sequence=sequence, phase=phase, multiplier=multiplier,
+                      color_version=get("ColorVersion"), reference_sequence=get("ReferenceSequence") or None,
+                      event_qpc=row["qpc"], present_begin_qpc=begin, present_end_qpc=end,
+                      present_ordinal=get("PresentOrdinal") or None, physical_buffer_index=get("PhysicalBufferIndex"),
+                      hresult=get("HResult"), present_flags=get("PresentFlags"), sync_interval=get("SyncInterval"),
+                      source_arrival_qpc=get("SourceArrivalQpc") or None, preparation=get("Preparation"),
+                      image_ready_qpc=get("ImageReadyQpc") or None, copy_fence=get("CopyFence") or None,
+                      copy_fence_value=get("CopyFenceValue") or None, input_fence=get("InputFence") or None,
+                      phase_close_qpc=phase_close, input_cpu_observed_at_close_qpc=get("InputReadyAtCloseQpc") or None,
+                      input_fence_value=fence_value, input_fence_completed_at_close=completed if fence_value else None,
+                      input_fence_at_close=fence_at_close, late_pacing_us=get("LatePacingUs"),
+                      ready_phase_mask_at_close=get("ReadyPhaseMaskAtClose") if phase_close else None,
+                      duplicate_phase_mask_at_close=get("DuplicatePhaseMaskAtClose") if phase_close else None,
+                      accepted_phase_mask=get("AcceptedPhaseMask") if phase_close else None,
+                      busy_phase_mask=get("BusyPhaseMask") if phase_close else None,
+                      worker_finished_at_close={"true": True, "false": False, "1": True, "0": False}.get(worker_finished)
+                      if phase_close else None,
+                      dxgi_acceptance="unknown", display_status="unknown", displayed_qpc=None, display_phase=None)
+        attempts.append(status)
+        valid_identity = (chain and row["tid"] and None not in (generation, epoch, sequence, phase, multiplier)
+                          and 0 <= phase < multiplier and (phase == 0 or status["reference_sequence"]))
+        candidates = []
+        if trace["valid"] and valid_identity and begin and end and begin <= end <= row["qpc"]:
+            stamps, calls = indexed_calls.get((row["pid"], row["tid"], chain), ([], []))
+            candidates = calls[bisect_left(stamps, begin):bisect_right(stamps, end)]
+        matches.append(candidates)
+
+    candidate_counts = Counter(id(call) for candidates in matches for call in candidates)
+    accepted_by_phase = defaultdict(list)
+    for attempt, candidates in zip(attempts, matches, strict=True):
+        attempt["dxgi_candidates"] = len(candidates)
+        if len(candidates) != 1 or candidate_counts[id(candidates[0])] != 1:
+            continue
+        call = candidates[0]
+        stop = call["end"]
+        if not stop or stop["qpc"] > attempt["present_end_qpc"]:
+            continue
+        native = call["begin"]
+        if any(native.get(label) is not None and native[label] != attempt[field]
+               for label, field in (("flags", "present_flags"), ("sync_interval", "sync_interval"))):
+            continue
+        result = stop["result"]
+        if result is None or attempt["hresult"] is None or (result ^ attempt["hresult"]) & 0xffffffff:
+            continue
+        if attempt["present_flags"] is None:
+            continue
+        result &= 0xffffffff
+        start = native["qpc"]
+        attempt.update(dxgi_begin_qpc=start, dxgi_end_qpc=stop["qpc"],
+                       dxgi_acceptance=("test" if attempt["present_flags"] & 1 else
+                                        "accepted" if result == 0 else
+                                        "busy" if result == 0x887a000a else "not_accepted"))
+        if attempt["dxgi_acceptance"] != "accepted":
+            continue
+        key = tuple(attempt[name] for name in ("pid", "physical_swapchain", "window_generation", "source_epoch",
+                                              "source_sequence", "phase"))
+        accepted_by_phase[key].append(attempt)
+        display_key = attempt["pid"], attempt["physical_swapchain"], start
+        display_candidates = displays.get(display_key, []) if displays is not None else []
+        if native_counts[display_key] != 1 or len(display_candidates) != 1:
+            continue
+        display = display_candidates[0]
+        if display["Dropped"] == "1":
+            attempt["display_status"] = "dropped"
+        elif display["Dropped"] == "0" and display["msUntilDisplayed"]:
+            delay = Decimal(display["msUntilDisplayed"])
+            if delay.is_finite() and delay > 0:
+                attempt.update(display_status="displayed", display_mode=display.get("PresentMode"),
+                               displayed_qpc=start + round(delay * trace["qpc_frequency"] / 1000))
+
+    for key, same_phase in accepted_by_phase.items():
+        if not key[-1] or len(same_phase) != 1:
+            continue
+        generated = same_phase[0]
+        left = accepted_by_phase.get((*key[:-2], generated["reference_sequence"], 0), [])
+        right = accepted_by_phase.get((*key[:-1], 0), [])
+        if len(left) == len(right) == 1:
+            before, current, after = (row["displayed_qpc"] for row in (left[0], generated, right[0]))
+            if None not in (before, current, after) and before < current < after:
+                generated["display_phase"] = (current - before) / (after - before)
+    return dict(attempts=attempts, dxgi_acceptance_counts=dict(Counter(row["dxgi_acceptance"] for row in attempts)),
+                display_counts=dict(Counter(row["display_status"] for row in attempts)))
+
+
+def analyze_vfg_etl(path, pid, presentmon, receipt=None):
+    def digest():
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    sha256 = digest()
+    if receipt is not None and (receipt.get("pid") != pid or receipt.get("etl_sha256", "").lower() != sha256):
+        raise ValueError("VFG capture receipt does not match the PID and ETL hash")
+    tmp = Path(__file__).resolve().parents[2] / "tmp"
+    tmp.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="vfg-timing-", dir=tmp) as name:
+        xml = Path(name) / "trace.xml"
+        subprocess.run(["tracerpt.exe", str(path), "-o", str(xml), "-of", "XML", "-rts", "-lr", "-y"],
+                       check=True, stdout=subprocess.DEVNULL, cwd=name)
+        trace = read_vfg_trace(xml, pid)
+        if receipt is not None:
+            if receipt.get("qpc_frequency") != trace["qpc_frequency"]:
+                raise ValueError("VFG capture receipt does not match the ETL QPC frequency")
+            trace["process_created_filetime"] = receipt.get("created")
+            trace["hwnd"] = receipt.get("hwnd")
+        displays = None
+        display_export = "not_requested"
+        if presentmon:
+            csv_path = Path(name) / "display.csv"
+            result = subprocess.run([str(presentmon), "--etl_file", str(path), "--process_id", str(pid),
+                                     "--output_file", str(csv_path), "--qpc_time", "--v1_metrics", "--no_console_stats"],
+                                    stdout=subprocess.DEVNULL, cwd=name)
+            display_export = "failed" if result.returncode else "no_rows"
+            if not result.returncode and csv_path.exists():
+                displays = read_vfg_display(csv_path, pid)
+                display_export = "read" if displays else "no_rows"
+    if digest() != sha256:
+        raise ValueError("ETL changed during offline export")
+    timeline = reduce_vfg_timeline(trace, displays)
+    timeline["display_export"] = display_export
+    timeline["display_scope"] = "PresentMon displayed event on the matched DXGI present"
+    identity = {key: value for key, value in trace.items() if key not in ("attempts", "dxgi")}
+    return dict(schema="nr_fg_timing_1", trace=dict(identity, sha256=sha256, native_dxgi_events=len(trace["dxgi"])),
+                vfg_timeline=timeline)
+
+
 def analyze(trace_path, benchmark_path=None):
     trace = read_trace(trace_path)
     batches = execute_batches(trace)
@@ -345,13 +588,28 @@ def analyze(trace_path, benchmark_path=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--trace", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--trace", type=Path)
+    source.add_argument("--vfg-etl", type=Path, help="Read an existing VFG ETL without starting a capture")
+    parser.add_argument("--vfg-pid", type=int, help="PID from the VFG capture receipt")
+    parser.add_argument("--vfg-receipt", type=Path, help="Existing sealed ETW capture receipt with PID and ETL SHA-256")
+    parser.add_argument("--presentmon", type=Path, help="PresentMon executable for offline display attribution")
     parser.add_argument("--benchmark", type=Path)
     parser.add_argument("--observation", type=Path)
     parser.add_argument("--cadence", type=Path)
     parser.add_argument("--service", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if args.vfg_etl:
+        if not args.vfg_pid or args.vfg_pid < 0 or any((args.benchmark, args.observation, args.cadence, args.service)):
+            parser.error("--vfg-etl requires a positive --vfg-pid and runs separately from the XeFG inputs")
+        result = analyze_vfg_etl(args.vfg_etl.resolve(), args.vfg_pid,
+                                 args.presentmon.resolve() if args.presentmon else None,
+                                 read_json(args.vfg_receipt) if args.vfg_receipt else None)
+        write_result(args.output, result)
+        return
+    if args.vfg_pid is not None or args.vfg_receipt or args.presentmon:
+        parser.error("--vfg-pid, --vfg-receipt and --presentmon apply to --vfg-etl")
     if args.service and not args.cadence:
         parser.error("--service requires --cadence to select the measured phase windows")
     result, trace, batches = analyze(args.trace, args.benchmark)
@@ -382,7 +640,11 @@ def main():
             if service.get("scope") != "xefg_single_backbuffer_service" or service.get("status") != "terminal":
                 raise ValueError("Expected a terminal XeFG single-Backbuffer service export")
             result["present_service"] = service_metrics(service, phases)
-    with args.output.open("x", encoding="utf-8") as output:
+    write_result(args.output, result)
+
+
+def write_result(path, result):
+    with path.open("x", encoding="utf-8") as output:
         json.dump(result, output, ensure_ascii=False, indent=2)
         output.write("\n")
 

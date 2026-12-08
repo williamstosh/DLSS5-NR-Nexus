@@ -173,5 +173,107 @@ class TimingTests(unittest.TestCase):
             self.assertFalse((directory / "wrong-service.json").exists())
 
 
+class VfgTimingTests(unittest.TestCase):
+    def attempt(self, qpc, sequence=2, phase=0, result=0, **overrides):
+        fields = dict(PhysicalSwapChain=80, WindowGeneration=7, SourceEpoch=6, SourceSequence=sequence,
+                      Phase=phase, Multiplier=3, ReferenceSequence=sequence - 1 if phase else 0,
+                      HResult=result, PresentFlags=0, PresentBeginQpc=qpc - 1, PresentEndQpc=qpc + 3)
+        fields.update(overrides)
+        return dict(pid=12, tid=34, qpc=qpc + 4, fields={key: str(value) for key, value in fields.items()})
+
+    def call(self, qpc, result=0, **overrides):
+        fields = dict(pid=12, tid=34, swapchain=80)
+        fields.update(overrides)
+        return [dict(fields, id=42, qpc=qpc), dict(fields, id=43, qpc=qpc + 2, result=result)]
+
+    def fixture(self):
+        busy = 0x887a000a
+        trace = dict(valid=True, qpc_frequency=1000, attempts=[self.attempt(100, sequence=1),
+            self.attempt(110, phase=1, result=busy - (1 << 32), ImageReadyQpc=107),
+            self.attempt(120, phase=1, ImageReadyQpc=107), self.attempt(140, phase=2, ImageReadyQpc=139),
+            self.attempt(160, PhaseCloseQpc=155, SourceArrivalQpc=101, InputReadyAtCloseQpc=0,
+                         InputFenceValue=11, InputFenceCompletedAtClose=12, ReadyPhaseMaskAtClose=6,
+                         BusyPhaseMask=2, AcceptedPhaseMask=6, WorkerFinishedAtClose="true")],
+            dxgi=self.call(100) + self.call(110, busy) + self.call(120) + self.call(140) + self.call(160))
+        display = {(12, 80, qpc): [dict(Dropped="0", msUntilDisplayed="5.0")] for qpc in (100, 110, 120, 160)}
+        display[12, 80, 140] = [dict(Dropped="1", msUntilDisplayed="")]
+        return trace, display
+
+    def test_retry_acceptance_display_and_phase_stay_separate(self):
+        trace, display = self.fixture()
+        result = timing.reduce_vfg_timeline(trace, display)
+        before, busy, first, dropped, after = result["attempts"]
+        self.assertEqual(result["dxgi_acceptance_counts"], dict(accepted=4, busy=1))
+        self.assertEqual(result["display_counts"], dict(displayed=3, unknown=1, dropped=1))
+        self.assertEqual((before["displayed_qpc"], first["displayed_qpc"], after["displayed_qpc"]), (105, 125, 165))
+        self.assertEqual(first["display_phase"], 1 / 3)
+        self.assertEqual(first["image_ready_qpc"], busy["image_ready_qpc"])
+        self.assertEqual(dropped["dxgi_acceptance"], "accepted")
+        self.assertIsNone(dropped["displayed_qpc"])
+        self.assertIsNone(busy["displayed_qpc"])
+        self.assertEqual(after["input_fence_at_close"], "reached")
+        self.assertIsNone(after["input_cpu_observed_at_close_qpc"])
+        self.assertNotIn("input_gpu_completed_qpc", after)
+        self.assertEqual(after["busy_phase_mask"], 2)
+        self.assertEqual(after["source_arrival_qpc"], 101)
+        self.assertTrue(after["worker_finished_at_close"])
+        self.assertIsNone(before["busy_phase_mask"])
+
+    def test_loss_holds_attribution_and_preserves_observed_results(self):
+        trace, display = self.fixture()
+        trace["valid"] = False
+        result = timing.reduce_vfg_timeline(trace, display)
+        self.assertEqual(result["dxgi_acceptance_counts"], {"unknown": 5})
+        self.assertEqual(result["display_counts"], {"unknown": 5})
+        self.assertEqual(result["attempts"][1]["image_ready_qpc"], 107)
+        self.assertEqual(result["attempts"][0]["hresult"], 0)
+
+    def test_same_chain_thread_and_one_to_one_assignment_required(self):
+        trace, display = self.fixture()
+        trace["dxgi"] += self.call(120, tid=99) + self.call(120, swapchain=91) + self.call(120, pid=99)
+        result = timing.reduce_vfg_timeline(trace, display)["attempts"][2]
+        self.assertEqual(result["dxgi_acceptance"], "accepted")
+        self.assertEqual(result["display_status"], "unknown")
+        trace["attempts"].append(self.attempt(120, phase=1, WindowGeneration=8))
+        attempts = timing.reduce_vfg_timeline(trace, display)["attempts"]
+        same_call = [row for row in attempts if row["present_begin_qpc"] == 119]
+        self.assertEqual([row["dxgi_acceptance"] for row in same_call], ["unknown", "unknown"])
+
+    def test_base_from_other_source_epoch_or_window_cannot_bracket_phase(self):
+        for identity in (dict(WindowGeneration=8), dict(SourceEpoch=5), dict(PhysicalSwapChain=91)):
+            with self.subTest(identity=identity):
+                trace, display = self.fixture()
+                trace["attempts"][0] = self.attempt(100, sequence=1, **identity)
+                first = timing.reduce_vfg_timeline(trace, display)["attempts"][2]
+                self.assertEqual(first["display_status"], "displayed")
+                self.assertIsNone(first["display_phase"])
+
+    def test_missing_and_ambiguous_external_records_do_not_become_display(self):
+        trace, display = self.fixture()
+        display[12, 80, 120] *= 2
+        display[12, 80, 160][0]["msUntilDisplayed"] = "0"
+        trace["dxgi"] += self.call(100)
+        trace["dxgi"] = [row for row in trace["dxgi"] if row["qpc"] != 142]
+        before, _, first, missing, after = timing.reduce_vfg_timeline(trace, display)["attempts"]
+        self.assertEqual(before["dxgi_candidates"], 2)
+        self.assertEqual(before["dxgi_acceptance"], "unknown")
+        self.assertEqual(first["dxgi_acceptance"], "accepted")
+        self.assertEqual(first["display_status"], "unknown")
+        self.assertEqual(missing["dxgi_acceptance"], "unknown")
+        self.assertEqual(after["display_status"], "unknown")
+
+    def test_inconsistent_native_result_or_flags_do_not_confirm_acceptance(self):
+        trace, display = self.fixture()
+        trace["dxgi"][0]["flags"] = 1
+        trace["dxgi"][5]["result"] = 0x087a0001
+        rows = timing.reduce_vfg_timeline(trace, display)["attempts"]
+        self.assertEqual(rows[0]["dxgi_acceptance"], "unknown")
+        self.assertEqual(rows[2]["dxgi_acceptance"], "unknown")
+
+    def test_rejects_an_etl_receipt_for_different_artifact(self):
+        with self.assertRaisesRegex(ValueError, "PID and ETL hash"):
+            timing.analyze_vfg_etl(Path(__file__), 12, None, dict(pid=12, etl_sha256="a" * 64))
+
+
 if __name__ == "__main__":
     unittest.main()

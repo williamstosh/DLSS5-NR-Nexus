@@ -32,3 +32,16 @@
 - 仅当同游戏、同场景、同样的保护起点和采集工作一致时，比进档用时、采集净时或收尾用时。上表 Stray 4807 与 12/04 的总时长不同，采证也不同，不能据此比较手柄与键盘。旧 Stray 11/24 准备稿只有离线检查；12/07 新直启没得到游戏窗口，新 Steam 属性路线没发出启动。优先复用已经到达目标并留有恢复证明的一条。
 - 每次复用只需换候选、经批准的场景/目标和现有采集器。在 DEV 接口已有的设置/日志/诊断直接用现有功能；当前工作专用脚本、原始帧、日志和备份留项目的 D 盘 tmp。固定工具源码与必要软件测试才进入本目录。
 - 历史原始证据仍在原任务目录。这里整理了判断，实际工具不依赖旧任务脚本或把旧截图、存档、候选和日志提交进 Git。
+
+## NVIDIA VFG DX12 离线逐相时序
+
+在仓库根运行，PID 取自本次采集回执。使用同一份已封存 ETL 中的 Nexus VFG、DXGI Analytic 和显示跟踪事件。可用 `--vfg-receipt` 核对现有 `capture-receipt.json` 的 PID、ETL SHA-256 和 QPC 频率。工具只读 ETL，使用 Windows `tracerpt` 和指定的 PresentMon，临时导出保存在项目 `tmp/`，分析结束后清理。
+
+```powershell
+& $pythonPath -B ./tools/game-test/fg_timing.py --vfg-etl $etlPath --vfg-pid $capturePid `
+  --presentmon $presentMonPath --output tmp/vfg-timing.json
+```
+
+- `vfg_timeline.attempts` 按 PID、物理交换链、窗口代、源 epoch／序号及相位保留每次尝试。`phase=0` 为 B。`dxgi_acceptance` 取同 PID／TID／物理交换链且完全位于 Nexus 调用区间内的唯一 DXGI Start／Stop 对，并要求两侧 HRESULT 一致。省略 `--presentmon` 可只做接纳归约。返忙和随后成功保留为各自的记录。
+- `display_status` 取同 ETL 中 PID、交换链、Present Start QPC 精确相同的唯一 PresentMon 记录。只有显式丢弃才记 `dropped`。`displayed_qpc` 从该记录的显示延迟还原。`display_phase` 还要求两个同代 B 与该 I 的显示时间唯一且顺序有效。光学扫描、画面内容、完整窗倍率和跟手感须有相应的独立证据。
+- 源进入 QPC、派发结果、可读时点、结组掩码、复制围栏和延迟按原件保留。`input_cpu_observed_at_close_qpc` 属 CPU 观察。围栏完成值只用于判断结组时是否已达目标或设备是否移除，GPU 精确完成时点需单独关联。缺字段、丢事件、非唯一关联及缺显示行保留为未知。
