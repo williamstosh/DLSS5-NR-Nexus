@@ -132,8 +132,14 @@ class OutputLifecycleTests(unittest.TestCase):
             (run / 'fixed-sample.etl').write_bytes(b'necessary evidence')
             self.assertEqual(output_lifecycle.require_open_game_capture(run), run)
             output_lifecycle.register_disposable(run, [legacy_named, review / 'raw.etl'])
+            decoded_after_exit = run / 'legacy-reducer/events.jsonl'
+            with self.assertRaises(ValueError):
+                output_lifecycle.finish_game_capture(run, 'Passed', collectors_stopped=True, game_exited=True,
+                                                    originals_restored=True, review_only=[review])
             output_lifecycle.finish_game_capture(run, 'Passed', collectors_stopped=True, game_exited=True,
-                                                originals_restored=True, review_only=[legacy_named])
+                                                originals_restored=True, review_only=[legacy_named, decoded_after_exit])
+            decoded_after_exit.parent.mkdir()
+            decoded_after_exit.write_bytes(b'raw decode still used for review')
             self.assertFalse((work / 'repeat.bin').exists())
             self.assertTrue((review / 'raw.etl').exists())
             self.assertEqual(output_lifecycle._read(run)['captureReviewStatus'], 'AwaitingReview')
@@ -143,10 +149,11 @@ class OutputLifecycleTests(unittest.TestCase):
             state['ownerPid'] = 2**31 - 1
             output_lifecycle._write(run, state)
             self.assertEqual(output_lifecycle.close_game_capture_review(run),
-                             {'status': 'Released', 'releasedFiles': 2, 'releasedBytes': 11, 'errors': []})
+                             {'status': 'Released', 'releasedFiles': 3, 'releasedBytes': 43, 'errors': []})
             self.assertEqual(output_lifecycle.close_game_capture_review(run)['releasedFiles'], 0)
             self.assertFalse((review / 'raw.etl').exists())
             self.assertFalse(legacy_named.exists())
+            self.assertFalse(decoded_after_exit.exists())
             self.assertTrue((run / 'fixed-sample.etl').exists())
 
     def test_review_closure_preserves_unverified_data_and_can_retry_failed_unlink(self):

@@ -293,11 +293,11 @@ def finish_game_capture(directory: Path, status: str, *, collectors_stopped: boo
     if state.get("keepRawArtifacts") is not True:
         # Writing below capture-work explicitly marks those files as transient.
         _add_disposables(directory, state, _capture_bucket_files(directory, CAPTURE_WORK))
-    # Older collectors' output names are part of their reducers' input contract.
+    # Older collectors and deferred reducers may have exact output names outside the review bucket.
     review_files = []
     for candidate in review_only:
         relative, absolute = _relative_file(directory, candidate)
-        if not absolute.is_file() or relative.casefold() == "artifact-lifecycle.json":
+        if (absolute.exists() and not absolute.is_file()) or relative.casefold() == "artifact-lifecycle.json":
             raise ValueError(f"Review-only output must be a specific file: {candidate}")
         review_files.append(relative)
     if review_files:
