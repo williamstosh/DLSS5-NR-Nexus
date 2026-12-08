@@ -19,6 +19,9 @@
 #include <thread>
 
 #include "standalone_vfg_pacing.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
@@ -68,13 +71,17 @@ class PresentFence {
     return queue->Wait(fence_.Get(), value);
   }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uintptr_t Identity() const noexcept { return reinterpret_cast<uintptr_t>(fence_.Get()); }
+#endif
+
   void ReleasePending(bool disable = false) noexcept {
     std::scoped_lock lock(mutex_);
     if (disable) {
       available_ = false;
     }
     if (pending_ != targets_.size()) {
-      if (FAILED(fence_->Signal(last_))) {
+      if (FAILED(Signal(last_, true))) {
         available_ = false;
       }
       pending_ = targets_.size();
@@ -85,6 +92,18 @@ class PresentFence {
   }
 
  private:
+  HRESULT Signal(uint64_t value, [[maybe_unused]] bool forced) noexcept {
+    const auto result = fence_->Signal(value);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgPresentFenceSignal", TraceLoggingLevel(5),
+                        TraceLoggingUInt64(Identity(), "Fence"), TraceLoggingUInt64(value, "Value"),
+                        TraceLoggingUInt32(static_cast<uint32_t>(result), "HResult"), TraceLoggingBool(forced, "Forced"));
+    }
+#endif
+    return result;
+  }
+
   void Service(std::stop_token stop) noexcept {
     const HANDLE signals[]{wake_.get(), timer_.get()};
     while (!stop.stop_requested()) {
@@ -96,7 +115,7 @@ class PresentFence {
         while (pending_ < targets_.size() && targets_[pending_] <= now) {
           ++pending_;
         }
-        if (pending_ != first && FAILED(fence_->Signal(last_ - (targets_.size() - pending_)))) {
+        if (pending_ != first && FAILED(Signal(last_ - (targets_.size() - pending_), false))) {
           available_ = false;
         }
         if (pending_ != targets_.size()) {

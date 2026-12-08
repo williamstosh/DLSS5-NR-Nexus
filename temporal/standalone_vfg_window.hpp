@@ -280,6 +280,8 @@ class Window {
     bool interpolation_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_reported_qpc = 0;
+    uint64_t queued_generated_value = 0, queued_base_value = 0;
+    int64_t queued_generated_target_us = 0, queued_base_target_us = 0;
     uint32_t previous_phase_reported_ordinal = 0, base_feedback_probes = 0;
     uint32_t phase_feedback_ordinal = 0, deferred_for_predecessor = 0, skipped_for_predecessor = 0;
     int64_t phase_deadline_us = 0, phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
@@ -1140,6 +1142,8 @@ inline HRESULT Window::PresentPhysical(
     if (result == S_OK && FAILED(chain_->GetLastPresentCount(&ordinal))) ordinal = 0;
     const auto* batch = pending.batch.get();
     const bool generated = phase != 0 && batch != nullptr && history_.has_value();
+    const auto gate = (generated ? pending.queued_generated_value : pending.queued_base_value);
+    const auto gate_target = (generated ? pending.queued_generated_target_us : pending.queued_base_target_us);
     TraceLoggingWrite(
         trace::Provider(), "StandaloneVfgDx12Present", TraceLoggingLevel(5),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
@@ -1161,6 +1165,9 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(worker_->d3d_done.Get()), "CopyFence"),
         TraceLoggingUInt64(copy_value, "CopyFenceValue"),
         TraceLoggingUInt64(pending.arrival_qpc, "SourceArrivalQpc"),
+        TraceLoggingUInt64(gate == 0 ? 0 : present_fence_.Identity(), "QueuedPresentFence"),
+        TraceLoggingUInt64(gate, "QueuedPresentFenceValue"),
+        TraceLoggingInt64(gate == 0 ? 0 : gate_target, "QueuedPresentTargetFromArrivalUs"),
         TraceLoggingUInt32(static_cast<uint32_t>(preparation_), "Preparation"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->closed_qpc : 0, "PhaseCloseQpc"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->wait_wake_qpc : 0, "LastPhaseWaitWakeQpc"),
@@ -1266,6 +1273,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (!queued_tail) return;
     present_fence_.ReleasePending();
     queued_tail.reset();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    pending.queued_generated_value = 0;
+    pending.queued_base_value = 0;
+#endif
   };
   Clock::time_point base_target{};
   if (!pending.interpolation_closed && pending.batch != nullptr) {
@@ -1349,6 +1360,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           if (multiplier == 4 && phase + 1 == batch.EndPhase() && refresh_period_ > Clock::duration::zero()) {
             if (const auto plan = pacing.PlanQueuedTail(Clock::now(), earliest)) {
               queued_tail = present_fence_.Reserve(*plan);
+#if defined(NR_NEXUS_DEV_CONTROL)
+              if (tracing && queued_tail) {
+                pending.queued_generated_value = queued_tail->generated;
+                pending.queued_generated_target_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    plan->generated - pending.source.arrival).count();
+                pending.queued_base_target_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    plan->base - pending.source.arrival).count();
+              }
+#endif
             }
           }
           if (queued_tail) {
@@ -1435,9 +1455,16 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   // A busy B retains this attempt and any phase still eligible before it.
   const auto current = chain_->GetCurrentBackBufferIndex();
   if (pending.copied_to != current) {
-    if (queued_tail && FAILED(present_fence_.QueueWait(queue_.Get(), queued_tail->base))) {
-      abandon_queued_tail();
-      base_target = game_pacing->BaseTarget(pending.last_generated);
+    if (queued_tail) {
+      if (FAILED(present_fence_.QueueWait(queue_.Get(), queued_tail->base))) {
+        abandon_queued_tail();
+        base_target = game_pacing->BaseTarget(pending.last_generated);
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (queued_tail && xefg_stage_timing::Enabled()) {
+        pending.queued_base_value = queued_tail->base;
+      }
+#endif
     }
     uint32_t destination = 0;
     uint64_t last_read = 0;

@@ -355,7 +355,7 @@ def read_vfg_trace(path, pid):
     events = ET.iterparse(path, events=("start", "end"))
     _, root = next(events)
     tag = "{http://schemas.microsoft.com/win/2004/08/events/event}"
-    headers, attempts, work, dxgi = [], [], [], []
+    headers, attempts, work, pacing, dxgi = [], [], [], [], []
     for action, element in events:
         if action != "end" or element.tag != tag + "Event":
             continue
@@ -368,8 +368,9 @@ def read_vfg_trace(path, pid):
         header = provider == ETW_TRACE_PROVIDER and system.findtext(tag + "Opcode") == "0"
         vfg = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Present"
         worker = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Work"
+        release = provider == VFG_PROVIDER and task == "StandaloneVfgPresentFenceSignal"
         native = provider == DXGI_PROVIDER and (event_id in DXGI_START or event_id in DXGI_STOP)
-        if header or event_pid == pid and (vfg or worker or native):
+        if header or event_pid == pid and (vfg or worker or release or native):
             fields = {item.get("Name"): item.text for item in element.findall(f"{tag}EventData/{tag}Data")}
             qpc = etw_int(system.find(tag + "TimeCreated").get("RawTime"))
             if qpc is None:
@@ -381,6 +382,8 @@ def read_vfg_trace(path, pid):
                 attempts.append(dict(row, fields=fields))
             elif worker:
                 work.append(dict(row, fields=fields))
+            elif release:
+                pacing.append(dict(row, fields=fields))
             else:
                 dxgi.append(dict(row, swapchain=etw_int(fields.get("pIDXGISwapChain")),
                                  flags=etw_int(fields.get("Flags")), sync_interval=etw_int(fields.get("SyncInterval")),
@@ -397,7 +400,7 @@ def read_vfg_trace(path, pid):
     valid = all(value == 0 for value in losses.values()) and bool(start_time and end_time and start_time < end_time)
     return dict(pid=pid, qpc_frequency=frequency, losses=losses, valid=valid,
                 session=header.get("SessionNameString"), start_filetime=start_time,
-                end_filetime=end_time, attempts=attempts, work=work, dxgi=dxgi)
+                end_filetime=end_time, attempts=attempts, work=work, pacing=pacing, dxgi=dxgi)
 
 
 def index_dxgi_presents(rows):
@@ -434,6 +437,12 @@ def reduce_vfg_timeline(trace, displays=None):
     attempts = []
     matches = []
     work_by_batch = defaultdict(list)
+    pacing_by_fence = defaultdict(list)
+    for row in sorted(trace.get("pacing", []), key=lambda event: event["qpc"]):
+        fields = row["fields"]
+        fence, value = (etw_int(fields.get(label)) for label in ("Fence", "Value"))
+        if fence and value and etw_int(fields.get("HResult")) == 0:
+            pacing_by_fence[row["pid"], fence].append((row["qpc"], value, fields.get("Forced") in ("true", "1")))
     for row in trace.get("work", []):
         fields = {name: etw_int(value) or None for name, value in row["fields"].items()}
         key = (row["pid"], fields.get("WindowGeneration"), fields.get("InputFence"), fields.get("InputFenceValue"))
@@ -450,6 +459,14 @@ def reduce_vfg_timeline(trace, displays=None):
         begin, end = get("PresentBeginQpc"), get("PresentEndQpc")
         fence_value, completed = get("InputFenceValue") or None, get("InputFenceCompletedAtClose")
         phase_close = get("PhaseCloseQpc") or None
+        arrival = get("SourceArrivalQpc") or None
+        pacing_fence, pacing_value = (get(name) or None for name in ("QueuedPresentFence", "QueuedPresentFenceValue"))
+        release_qpc, forced = None, None
+        if trace["valid"] and arrival and pacing_fence and pacing_value:
+            for signal_qpc, signal_value, is_forced in pacing_by_fence[row["pid"], pacing_fence]:
+                if signal_qpc >= arrival and signal_value >= pacing_value:
+                    release_qpc, forced = signal_qpc, is_forced
+                    break
         close_reason = VFG_CLOSE_REASONS.get(get("PhaseCloseReason")) if phase_close else None
         image_value = get("ImageFenceValue") or None
         fence_at_close = None
@@ -463,7 +480,10 @@ def reduce_vfg_timeline(trace, displays=None):
                       event_qpc=row["qpc"], present_begin_qpc=begin, present_end_qpc=end,
                       present_ordinal=get("PresentOrdinal") or None, physical_buffer_index=get("PhysicalBufferIndex"),
                       hresult=get("HResult"), present_flags=get("PresentFlags"), sync_interval=get("SyncInterval"),
-                      source_arrival_qpc=get("SourceArrivalQpc") or None, preparation=get("Preparation"),
+                      source_arrival_qpc=arrival, preparation=get("Preparation"),
+                      queued_present_fence=pacing_fence, queued_present_fence_value=pacing_value,
+                      queued_present_target_from_arrival_us=get("QueuedPresentTargetFromArrivalUs") if pacing_value else None,
+                      queued_present_release_qpc=release_qpc, queued_present_release_forced=forced,
                       image_ready_qpc=get("ImageReadyQpc") or None, copy_fence=get("CopyFence") or None,
                       copy_fence_value=get("CopyFenceValue") or None, input_fence=get("InputFence") or None,
                       phase_close_qpc=phase_close, phase_close_reason=close_reason,
@@ -610,7 +630,7 @@ def analyze_vfg_etl(path, pid, presentmon, receipt=None):
     timeline = reduce_vfg_timeline(trace, displays)
     timeline["display_export"] = display_export
     timeline["display_scope"] = "PresentMon displayed event on the matched DXGI present"
-    identity = {key: value for key, value in trace.items() if key not in ("attempts", "work", "dxgi")}
+    identity = {key: value for key, value in trace.items() if key not in ("attempts", "work", "pacing", "dxgi")}
     return dict(schema="nr_fg_timing_1", trace=dict(identity, sha256=sha256, native_dxgi_events=len(trace["dxgi"])),
                 vfg_timeline=timeline)
 

@@ -246,6 +246,20 @@ class VfgTimingTests(unittest.TestCase):
         self.assertTrue(after["worker_finished_at_close"])
         self.assertIsNone(before["busy_phase_mask"])
 
+    def test_queued_gpu_release_requires_the_same_fence_and_success(self):
+        trace, display = self.fixture()
+        trace["attempts"][2]["fields"].update(SourceArrivalQpc="101", QueuedPresentFence="66",
+                                             QueuedPresentFenceValue="6", QueuedPresentTargetFromArrivalUs="20000")
+        trace["pacing"] = [dict(pid=12, qpc=qpc, fields=dict(Fence=str(fence), Value=str(value), HResult=str(result), Forced=forced))
+                           for qpc, fence, value, result, forced in (
+                               (99, 66, 6, 0, "false"), (114, 65, 8, 0, "false"), (118, 66, 6, 1, "false"),
+                               (122, 66, 7, 0, "true"))]
+        phase = timing.reduce_vfg_timeline(trace, display)["attempts"][2]
+        self.assertEqual((phase["queued_present_fence"], phase["queued_present_fence_value"]), (66, 6))
+        self.assertEqual(phase["queued_present_target_from_arrival_us"], 20000)
+        self.assertEqual(phase["queued_present_release_qpc"], 122)
+        self.assertTrue(phase["queued_present_release_forced"])
+
     def test_worker_timing_can_arrive_after_base_and_requires_the_same_fence(self):
         trace, display = self.fixture()
         worker_fields = dict(WindowGeneration="7", InputFence="90", InputFenceValue="11",
