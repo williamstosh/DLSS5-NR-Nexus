@@ -3182,7 +3182,7 @@ inline std::atomic_bool replay_job_ready{false};
 inline std::atomic_bool replay_has_live{false};
 inline std::array<std::unique_ptr<ReplayFrame>, kReplayLiveFrames> replay_slots;
 inline UpscaledReplayContext replay_first, replay_last;
-inline uint64_t replay_live_bytes = 0, replay_deadline = 0;
+inline uint64_t replay_live_bytes = 0, replay_deadline = 0, replay_next_id = 0;
 
 inline void StopReplayLocked(const char* reason) {
   replay_armed.store(false, std::memory_order_release);
@@ -5793,7 +5793,7 @@ inline bool StartUpscaledReplay(const std::filesystem::path& parent, uint32_t fr
   std::scoped_lock lock(replay_mutex);
   if (replay_armed.load() || replay_live_bytes != 0 || !EnsureWorkerStarted()) return false;
   const auto directory = resolved / (L"nr-replay-" + std::to_wstring(GetCurrentProcessId())
-                                      + L"-" + std::to_wstring(GetTickCount64()));
+                                      + L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++replay_next_id));
   if (!std::filesystem::create_directory(directory, ec)) return false;
   replay_first = {};
   replay_last = {};
