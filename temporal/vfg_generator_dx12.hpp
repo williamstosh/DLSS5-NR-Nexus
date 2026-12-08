@@ -30,7 +30,6 @@ inline constexpr uint32_t INPUT_SLOT_COUNT = 3;
 enum class Status : uint8_t {
   OK,
   INVALID_ARGUMENT,
-  INPUT_NOT_READY,
   SDK_NOT_INSTALLED,
   SDK_LOAD_FAILED,
   SDK_VERSION_MISMATCH,
@@ -605,9 +604,10 @@ class Generator {
     return (resources_ ? resources_->output_fence.Get() : nullptr);
   }
 
-  // One ordered D3D signal must cover both input copies in COMMON. The
-  // caller holds both inputs through EndPair and reserves each output through
-  // the actual D3D display read. INPUT_NOT_READY leaves the pair unbound.
+  // The caller has queued an ordered D3D signal covering both input copies
+  // in COMMON. The CUDA stream waits on that signal before running the effect.
+  // The caller holds both inputs through EndPair and reserves each output
+  // through the actual D3D display read.
   [[nodiscard]] Error BindPair(
       uint32_t previous, uint32_t current, uint64_t input_fence_value, uint32_t multiplier) noexcept {
     using namespace internal;
@@ -626,8 +626,6 @@ class Generator {
       failure_ = {Status::DEVICE_REMOVED, "InputFence", resources.device->GetDeviceRemovedReason()};
       return failure_;
     }
-    if (completed < input_fence_value) return {Status::INPUT_NOT_READY, "InputFence"};
-
     CurrentContext context(resources.cuda, resources.context);
     if (context.status != 0) {
       failure_ = {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};

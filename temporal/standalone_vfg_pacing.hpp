@@ -45,10 +45,6 @@ class GamePacing {
     return phase_deadline_;
   }
 
-  [[nodiscard]] constexpr Clock::time_point ReadyDeadline(bool phase_submitted) const noexcept {
-    return phase_submitted ? phase_deadline_ : source_limit_ - minimum_spacing_;
-  }
-
   [[nodiscard]] constexpr bool MissedWhileBusy(Clock::time_point now, Clock::time_point later_target) const noexcept {
     return now >= later_target && now + minimum_spacing_ >= phase_deadline_;
   }

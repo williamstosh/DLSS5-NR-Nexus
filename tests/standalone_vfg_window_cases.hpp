@@ -88,9 +88,6 @@ inline void RunGamePacing() {
             && output_120hz.BaseTarget(first_accepted) == first_accepted + refresh_120hz
             && output_120hz.BaseTarget(first_accepted) <= arrival + 26ms,
         "VFG 120 Hz reserves the following refresh for B when I2 has no slot");
-  Check(output_120hz.ReadyDeadline(false) == output_120hz.PhaseDeadline()
-            && output_120hz.ReadyDeadline(true) == output_120hz.PhaseDeadline(),
-        "VFG sync-one preserves the B slot even when a phase is already in flight");
 
   constexpr auto unsynced_limit = arrival + 26ms;
   constexpr vfg::GamePacing unsynced_120hz(arrival, arrival - 26ms, 26ms, refresh_120hz, 3, false);
@@ -104,10 +101,11 @@ inline void RunGamePacing() {
             && unsynced_base > unsynced_limit && unsynced_base <= unsynced_limit + refresh_120hz,
         "VFG sync-zero gives B the next slot within one refresh beyond the source period");
 
-  constexpr auto late_ready = arrival + 225ms;
+  constexpr auto late_run = arrival + 210ms;
+  constexpr auto late_ready = late_run + 15ms;
   constexpr auto legacy_late_deadline = arrival + (300ms / 3) * 2;
   constexpr vfg::GamePacing late_120hz(arrival, arrival - 300ms, 300ms, refresh_120hz, 3, false);
-  Check(late_120hz.Valid() && late_ready > legacy_late_deadline && late_120hz.Earliest(0, {}) <= late_ready
+  Check(late_120hz.Valid() && late_run > legacy_late_deadline && late_120hz.Earliest(0, {}) <= late_ready
             && late_ready < late_120hz.PhaseDeadline() && late_120hz.BaseTarget(late_ready) == late_ready + refresh_120hz,
         "VFG 120 Hz admits I1 past the old two-thirds cutoff with a slot for B");
   constexpr vfg::GamePacing late_unknown_refresh(arrival, arrival - 300ms, 300ms, {}, 3, false);
@@ -126,23 +124,23 @@ inline void RunGamePacing() {
 
   constexpr auto unknown_limit = arrival + 24ms;
   constexpr vfg::GamePacing unknown_output(arrival, arrival - 24ms, 24ms, {}, 3, false);
-  constexpr auto unsubmitted_deadline = unknown_output.ReadyDeadline(false);
+  constexpr auto old_unsubmitted_deadline = arrival + 16ms;
+  constexpr auto first_run = arrival + 16100us;
   constexpr auto unknown_second = unknown_output.Earliest(1, first_accepted);
   constexpr auto unknown_base = unknown_output.BaseTarget(first_accepted);
-  Check(unsubmitted_deadline == arrival + 16ms && unknown_output.ReadyDeadline(true) == unknown_limit
-            && unsubmitted_deadline < first_accepted && first_accepted < unknown_output.ReadyDeadline(true),
-        "VFG stops waiting at 16 ms without a submission and can use an in-flight I1 ready at 17 ms");
   Check(unknown_output.Valid() && unknown_output.Earliest(0, {}) <= first_accepted
+            && old_unsubmitted_deadline < first_run && first_run < first_accepted
             && first_accepted < unknown_output.PhaseDeadline() && unknown_output.PhaseDeadline() == unknown_limit
             && unknown_second == arrival + 25ms && unknown_second >= unknown_limit && unknown_base == unknown_second,
-        "VFG sync-zero with unknown refresh admits I1 at 17 ms and reserves the next slot for B");
+        "VFG admits I1 ready at 17 ms after Run starts at 16.1 ms, with B in the 25 ms slot");
   Check(unknown_output.Earliest(1, arrival + 16ms) == unknown_limit
             && unknown_output.BaseTarget(unknown_limit - 1us) == unknown_limit + 8ms - 1us,
         "VFG sync-zero excludes I at the source deadline and caps the latest B to one nominal slot");
 
   constexpr auto later_target = unknown_output.Earliest(1, {});
-  Check(!unknown_output.MissedWhileBusy(unsubmitted_deadline - 1us, later_target)
-            && unknown_output.MissedWhileBusy(unsubmitted_deadline, later_target),
+  constexpr auto last_two_phase_boundary = unknown_limit - 8ms;
+  Check(!unknown_output.MissedWhileBusy(last_two_phase_boundary - 1us, later_target)
+            && unknown_output.MissedWhileBusy(last_two_phase_boundary, later_target),
         "VFG busy I1 yields once the second phase would land at the strict group deadline");
   constexpr auto delayed_target = arrival + 18ms;
   Check(!unknown_output.MissedWhileBusy(first_accepted, delayed_target)
@@ -224,7 +222,7 @@ struct WorkerScript {
   std::promise<void> ready, exited;
   std::promise<std::shared_ptr<vfg::Batch>> phases_published;
   std::binary_semaphore release{0};
-  std::chrono::milliseconds first_phase_delay{};
+  std::chrono::milliseconds first_phase_prepare_delay{}, first_phase_delay{};
   bool withhold_phases = false, forced_release = false;
   HRESULT retirement_result = E_PENDING;
 };
@@ -259,7 +257,9 @@ inline void RunWorker(vfg::Worker& worker) {
   const bool produce_phases = inputs_ready && !script->withhold_phases && !batch->cancelled.load(std::memory_order_acquire);
   const bool delayed_first = script->first_phase_delay > 0ms;
   if (produce_phases && delayed_first) {
-    batch->submitted_phases.store(1u << 1, std::memory_order_release);
+    if (script->first_phase_prepare_delay > 0ms) {
+      std::this_thread::sleep_for(script->first_phase_prepare_delay);
+    }
     std::this_thread::sleep_for(script->first_phase_delay);
   }
   lock.lock();
@@ -692,7 +692,9 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   if (scenario == FixtureCase::LATE_FIRST_PHASE) {
     test.settings.multiplier = 3;
     test.frame_time_ms = 300.f;
-    script->first_phase_delay = 225ms;
+    // With unknown refresh, the former 200 ms cutoff expired before the simulated Run started.
+    script->first_phase_prepare_delay = 210ms;
+    script->first_phase_delay = 15ms;
   } else if (scenario == FixtureCase::GENERATED_RETRY) {
     test.settings.multiplier = 3;
     test.frame_time_ms = 180.f;

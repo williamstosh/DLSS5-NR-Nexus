@@ -114,7 +114,6 @@ struct Batch {
   std::optional<MediaMidpoint> media;
   std::atomic_bool cancelled{false};
   std::atomic_bool finished{false};
-  std::atomic_uint32_t submitted_phases{0};
   // A signal advanced during error cleanup does not set a ready bit.
   std::atomic_uint32_t ready_phases{0};
   std::atomic_uint32_t duplicate_phases{0};
@@ -122,8 +121,9 @@ struct Batch {
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_qpc{};
   std::atomic_uint64_t input_ready_qpc{0};
+  std::atomic_uint32_t submitted_phases{0};
   uint64_t closed_qpc = 0, input_ready_at_close_qpc = 0, input_completed_at_close = 0;
-  uint32_t ready_at_close = 0, duplicates_at_close = 0, accepted_phases = 0, busy_phases = 0;
+  uint32_t submitted_at_close = 0, ready_at_close = 0, duplicates_at_close = 0, accepted_phases = 0, busy_phases = 0;
   bool finished_at_close = false;
 #endif
   // Written and read only by the presenting owner.
@@ -202,6 +202,8 @@ struct Recording {
   uint64_t value = 0;
 };
 
+enum class InterpolationEnd : uint32_t { NONE, BASE_PRESENTED, BASE_FAILED, PHASES_RESOLVED, DEADLINE, NO_SLOT, OUTPUT_FAILED };
+
 // The native frontend serializes all calls that can copy or flip this chain.
 // The CUDA worker owns neither its queue nor any of its backbuffers.
 class Window {
@@ -241,13 +243,16 @@ class Window {
     bool interpolation_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0;
+    int64_t phase_deadline_us = 0, phase_target_us = 0;
+    uint32_t considered_phases = 0, remaining_at_close = 0;
+    InterpolationEnd end_reason = InterpolationEnd::NONE;
 #endif
   };
 
   void ResetHistory() noexcept;
   void ApplySettings(Settings settings) noexcept;
   void PublishStatus() noexcept;
-  void CloseInterpolation(Pending& pending) noexcept;
+  void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
   void WaitForTarget(Clock::time_point target) const noexcept;
   Recording* StartRecording(bool nonblocking, HRESULT* result) noexcept;
   HRESULT SubmitRecording(Recording* recording, Clock::time_point target = {}, Clock::time_point deadline = {}) noexcept;
@@ -386,63 +391,72 @@ inline void RunGeneratorWorker(Worker& worker) {
     vfg::Error error;
     bool can_retry_evaluation = false;
     bool certified_phase = false;
-    if (!batch.cancelled.load(std::memory_order_acquire)) {
-      const auto input = images->input_ready->SetEventOnCompletion(batch.input_value, nullptr);
-      if (FAILED(input)) error = {vfg::Status::D3D12_FAILED, "input fence", input};
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (SUCCEEDED(input) && xefg_stage_timing::Enabled() && images->input_ready->GetCompletedValue() != UINT64_MAX) {
+    const bool tracing = xefg_stage_timing::Enabled();
+    const auto observe_input = [&] {
+      if (!tracing || batch.input_ready_qpc.load(std::memory_order_relaxed) != 0) return;
+      const auto completed = images->input_ready->GetCompletedValue();
+      if (completed >= batch.input_value && completed != UINT64_MAX) {
         batch.input_ready_qpc.store(xefg_stage_timing::Qpc(), std::memory_order_release);
       }
+    };
 #endif
-      if (error.Ok() && !batch.cancelled.load(std::memory_order_acquire)) {
-        error = generator->BindPair(batch.previous, batch.current, batch.input_value, batch.multiplier);
-        if (error.Ok() && !batch.cancelled.load(std::memory_order_acquire)) {
-          const auto submit_phase = [&](uint32_t phase) {
-            const auto submitted = generator->SubmitPhase(phase);
-            if (submitted) batch.submitted_phases.fetch_or(1u << phase, std::memory_order_release);
-            return submitted;
-          };
-          auto submitted = submit_phase(batch.FirstPhase());
-          error = submitted.error;
-          while (submitted && !batch.cancelled.load(std::memory_order_acquire)) {
-            error = generator->BeginEndpointCheck(submitted);
-            if (!error.Ok()) break;
-
-            const auto phase = submitted.phase;
-            const auto next_phase = phase + 1;
-            const bool has_next = next_phase < batch.EndPhase() && !batch.cancelled.load(std::memory_order_acquire);
-            // Start the next CUDA phase while the compute queue checks this
-            // one. Publish first if the next slot still needs allocation.
-            const bool overlap = has_next && generator->OutputSlot(next_phase - 1).resource != nullptr;
-            auto next = (overlap ? submit_phase(next_phase) : vfg::PhaseSubmission{});
-            const auto result = generator->FinishEndpointCheck(submitted);
-            if (!result) {
-              error = result.error;
-              break;
-            }
-            certified_phase = true;
-            if (!batch.cancelled.load(std::memory_order_acquire)) {
-              if (!result.duplicate_endpoint) {
-                const auto output = generator->OutputSlot(result.output_slot);
-                images->outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
-                batch.ready_values[phase - 1] = result.ready_value;
+    if (!batch.cancelled.load(std::memory_order_acquire)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
-                if (xefg_stage_timing::Enabled()) batch.ready_qpc[phase - 1] = xefg_stage_timing::Qpc();
+      observe_input();
 #endif
-              }
-              std::unique_lock publish(worker.mutex);
-              auto& phases = (result.duplicate_endpoint ? batch.duplicate_phases : batch.ready_phases);
-              phases.fetch_or(1u << phase, std::memory_order_release);
-              worker.wake.notify_all();
-            }
-            if (has_next && !overlap && !batch.cancelled.load(std::memory_order_acquire)) next = submit_phase(next_phase);
-            submitted = next;
-            error = submitted.error;
+      error = generator->BindPair(batch.previous, batch.current, batch.input_value, batch.multiplier);
+      if (error.Ok() && !batch.cancelled.load(std::memory_order_acquire)) {
+        const auto submit_phase = [&](uint32_t phase) {
+          auto submitted = generator->SubmitPhase(phase);
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (submitted && tracing) batch.submitted_phases.fetch_or(1u << phase, std::memory_order_release);
+#endif
+          return submitted;
+        };
+        auto submitted = submit_phase(batch.FirstPhase());
+        error = submitted.error;
+        while (submitted && !batch.cancelled.load(std::memory_order_acquire)) {
+          error = generator->BeginEndpointCheck(submitted);
+#if defined(NR_NEXUS_DEV_CONTROL)
+          observe_input();
+#endif
+          if (!error.Ok()) break;
+
+          const auto phase = submitted.phase;
+          const auto next_phase = phase + 1;
+          const bool has_next = next_phase < batch.EndPhase() && !batch.cancelled.load(std::memory_order_acquire);
+          // Start the next CUDA phase while the compute queue checks this
+          // one. Publish first if the next slot still needs allocation.
+          const bool overlap = has_next && generator->OutputSlot(next_phase - 1).resource != nullptr;
+          auto next = (overlap ? submit_phase(next_phase) : vfg::PhaseSubmission{});
+          const auto result = generator->FinishEndpointCheck(submitted);
+          if (!result) {
+            error = result.error;
+            break;
           }
+          certified_phase = true;
+          if (!batch.cancelled.load(std::memory_order_acquire)) {
+            if (!result.duplicate_endpoint) {
+              const auto output = generator->OutputSlot(result.output_slot);
+              images->outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
+              batch.ready_values[phase - 1] = result.ready_value;
+#if defined(NR_NEXUS_DEV_CONTROL)
+              if (tracing) batch.ready_qpc[phase - 1] = xefg_stage_timing::Qpc();
+#endif
+            }
+            std::unique_lock publish(worker.mutex);
+            auto& phases = (result.duplicate_endpoint ? batch.duplicate_phases : batch.ready_phases);
+            phases.fetch_or(1u << phase, std::memory_order_release);
+            worker.wake.notify_all();
+          }
+          if (has_next && !overlap && !batch.cancelled.load(std::memory_order_acquire)) next = submit_phase(next_phase);
+          submitted = next;
+          error = submitted.error;
         }
-        const auto ended = generator->EndPair(&can_retry_evaluation);
-        if (!ended.Ok()) error = ended;
       }
+      const auto ended = generator->EndPair(&can_retry_evaluation);
+      if (!ended.Ok()) error = ended;
     }
     lock.lock();
     if (revision == worker.request.revision) worker.RecordPairResult(batch.generation, error, can_retry_evaluation, certified_phase);
@@ -937,18 +951,21 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   return result;
 }
 
-inline void Window::CloseInterpolation(Pending& pending) noexcept {
+inline void Window::CloseInterpolation(Pending& pending, [[maybe_unused]] InterpolationEnd reason) noexcept {
   if (pending.interpolation_closed) return;
   pending.interpolation_closed = true;
   if (pending.batch == nullptr) return;
   auto& batch = *pending.batch;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (xefg_stage_timing::Enabled()) {
+    pending.end_reason = reason;
+    pending.remaining_at_close = (1u << batch.EndPhase()) - (1u << pending.next_phase);
     batch.closed_qpc = xefg_stage_timing::Qpc();
     batch.input_ready_at_close_qpc = batch.input_ready_qpc.load(std::memory_order_acquire);
     batch.input_completed_at_close = pending.images->input_ready->GetCompletedValue();
     batch.ready_at_close = batch.ready_phases.load(std::memory_order_acquire);
     batch.duplicates_at_close = batch.duplicate_phases.load(std::memory_order_acquire);
+    batch.submitted_at_close = batch.submitted_phases.load(std::memory_order_acquire);
     batch.finished_at_close = batch.finished.load(std::memory_order_acquire);
   }
 #endif
@@ -967,7 +984,9 @@ inline HRESULT Window::PresentPhysical(
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto end = (tracing ? trace::Qpc() : 0);
 #endif
-  if (phase == 0 && result != DXGI_ERROR_WAS_STILL_DRAWING) CloseInterpolation(pending);
+  if (phase == 0 && result != DXGI_ERROR_WAS_STILL_DRAWING) {
+    CloseInterpolation(pending, result == S_OK ? InterpolationEnd::BASE_PRESENTED : InterpolationEnd::BASE_FAILED);
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (tracing) {
     UINT ordinal = 0;
@@ -997,9 +1016,19 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(pending.arrival_qpc, "SourceArrivalQpc"),
         TraceLoggingUInt32(static_cast<uint32_t>(preparation_), "Preparation"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->closed_qpc : 0, "PhaseCloseQpc"),
+        TraceLoggingUInt32(static_cast<uint32_t>(pending.end_reason), "PhaseCloseReason"),
+        TraceLoggingUInt32(pending.considered_phases, "ConsideredPhaseMask"),
+        TraceLoggingUInt32(pending.remaining_at_close, "RemainingPhaseMaskAtClose"),
+        TraceLoggingInt64(pending.phase_deadline_us, "PhaseDeadlineFromArrivalUs"),
+        TraceLoggingInt64(pending.phase_target_us, "PhaseTargetFromArrivalUs"),
+        TraceLoggingUInt64(batch != nullptr ? reinterpret_cast<uintptr_t>(pending.images->input_ready.Get()) : 0, "InputFence"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_ready_at_close_qpc : 0, "InputReadyAtCloseQpc"),
-        TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_value : 0, "InputFenceValue"),
+        TraceLoggingUInt64(batch != nullptr ? batch->input_value : 0, "InputFenceValue"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_completed_at_close : 0, "InputFenceCompletedAtClose"),
+        TraceLoggingUInt32(!generated && batch != nullptr ? batch->submitted_at_close : 0, "SubmittedPhaseMaskAtClose"),
+        TraceLoggingUInt64(generated ? reinterpret_cast<uintptr_t>(pending.images->image_ready.Get()) : 0, "ImageFence"),
+        TraceLoggingUInt64(generated ? batch->ready_values[phase - 1] : 0, "ImageFenceValue"),
+        TraceLoggingUInt64(generated ? pending.images->image_ready->GetCompletedValue() : 0, "ImageFenceCompletedAtPresent"),
         TraceLoggingInt64(std::chrono::duration_cast<std::chrono::microseconds>(pending.source.late_pacing_time).count(), "LatePacingUs"),
         TraceLoggingUInt32(!generated && batch != nullptr ? batch->ready_at_close : 0, "ReadyPhaseMaskAtClose"),
         TraceLoggingUInt32(!generated && batch != nullptr ? batch->duplicates_at_close : 0, "DuplicatePhaseMaskAtClose"),
@@ -1024,6 +1053,8 @@ inline HRESULT Window::PresentGenerated(Pending& pending, ID3D12Resource* gui,
       result = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &pending.images->outputs[phase - 1],
                                 gui, true, &image.destination, &image.read_done, target, deadline);
       if (result == S_OK) prepared = image;
+    } else if (target != Clock::time_point{}) {
+      WaitForTarget(target);
     }
     if (result == S_OK) {
       if (Clock::now() >= deadline) break;
@@ -1085,6 +1116,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     const GamePacing pacing(pending.source.arrival, anchor, source_period_, refresh_period_, multiplier, sync > 0);
     const auto deadline = (batch.media ? batch.media->base_due : pacing.PhaseDeadline());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const bool tracing = xefg_stage_timing::Enabled();
+    if (tracing) pending.phase_deadline_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - pending.source.arrival).count();
+#endif
     const bool can_schedule = (batch.media ? (batch.media->target < deadline
                                              && (sync == 0 || deadline - batch.media->target >= refresh_period_))
                                            : pacing.Valid());
@@ -1095,8 +1130,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto phase = pending.next_phase;
       if (batch.cancelled.load(std::memory_order_acquire)) break;
       const auto earliest = (batch.media ? batch.media->target : pacing.Earliest(phase - first_phase, last_generated));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (tracing) {
+        pending.considered_phases |= 1u << phase;
+        pending.phase_target_us = std::chrono::duration_cast<std::chrono::microseconds>(earliest - pending.source.arrival).count();
+      }
+#endif
       if (earliest >= deadline || Clock::now() >= deadline) {
-        CloseInterpolation(pending);
+        CloseInterpolation(pending, InterpolationEnd::DEADLINE);
         break;
       }
       // A game phase can still fit after its target while B has a slot.
@@ -1114,20 +1155,17 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto phase_resolved = [&] {
           return ready() || duplicate() || batch.finished.load(std::memory_order_acquire) || batch.cancelled.load(std::memory_order_acquire);
         };
-        if (batch.media) {
-          worker_->wake.wait_until(lock, ready_deadline, phase_resolved);
-        } else {
-          const auto submitted = [&] {
-            return (batch.submitted_phases.load(std::memory_order_acquire) & (1u << phase)) != 0;
-          };
-          if (!worker_->wake.wait_until(lock, pacing.ReadyDeadline(submitted()), phase_resolved) && submitted()) {
-            worker_->wake.wait_until(lock, ready_deadline, phase_resolved);
-          }
-        }
+        // The worker can finish preparing an admitted source after the
+        // nominal slot. Wait for useful output or a terminal result within B's budget.
+        worker_->wake.wait_until(lock, ready_deadline, phase_resolved);
         const auto wake = Clock::now();
         if (!batch.media && (!ready() || wake >= ready_deadline)) {
           pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(wait_begin, wake);
         }
+      }
+      if (Clock::now() >= deadline) {
+        CloseInterpolation(pending, InterpolationEnd::DEADLINE);
+        break;
       }
       if (!ready() && nonblocking && !duplicate() && !batch.finished.load(std::memory_order_acquire)) break;
       if (!ready() || batch.cancelled.load(std::memory_order_acquire)) continue;
@@ -1139,7 +1177,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (image_value == 0 || completed == UINT64_MAX || completed < image_value) continue;
       // This is an observed completed value, never a wait for future CUDA work.
       if ((!pending.generated_copy || pending.generated_copy->phase != phase) && FAILED(queue_->Wait(image_fence, image_value))) {
-        CloseInterpolation(pending);
+        CloseInterpolation(pending, InterpolationEnd::OUTPUT_FAILED);
         break;
       }
       auto* gui = batch.media ? (batch.media->has_ui ? pending.images->gui[batch.current].Get() : nullptr)
@@ -1154,7 +1192,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(submission_begin, Clock::now());
           continue;
         }
-        if (presented != DXGI_ERROR_WAS_STILL_DRAWING) CloseInterpolation(pending);
+        if (presented != DXGI_ERROR_WAS_STILL_DRAWING) {
+          CloseInterpolation(pending, presented == S_FALSE ? InterpolationEnd::DEADLINE : InterpolationEnd::OUTPUT_FAILED);
+        }
         break;
       }
       last_generated = Clock::now();
@@ -1164,7 +1204,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       batch.accepted_phases |= 1u << phase;
 #endif
     }
-    if (!can_schedule || pending.next_phase >= batch.EndPhase() || Clock::now() >= deadline) CloseInterpolation(pending);
+    if (!can_schedule) CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
+    else if (pending.next_phase >= batch.EndPhase()) CloseInterpolation(pending, InterpolationEnd::PHASES_RESOLVED);
+    else if (Clock::now() >= deadline) CloseInterpolation(pending, InterpolationEnd::DEADLINE);
     if (!nonblocking && last_generated != Clock::time_point{}) {
       const auto base_target = (batch.media ? deadline : pacing.BaseTarget(last_generated));
       const auto wait_begin = Clock::now();
@@ -1181,7 +1223,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                        &destination, &last_read);
     if (FAILED(copy)) {
       if (copy != DXGI_ERROR_WAS_STILL_DRAWING) {
-        CloseInterpolation(pending);
+        CloseInterpolation(pending, InterpolationEnd::BASE_FAILED);
         pending_.reset();
         ResetHistory();
       }
