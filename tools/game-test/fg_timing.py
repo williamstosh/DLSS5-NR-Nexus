@@ -355,7 +355,7 @@ def read_vfg_trace(path, pid):
     events = ET.iterparse(path, events=("start", "end"))
     _, root = next(events)
     tag = "{http://schemas.microsoft.com/win/2004/08/events/event}"
-    headers, attempts, work, pacing, dxgi = [], [], [], [], []
+    headers, attempts, work, pacing, application, dxgi = [], [], [], [], [], []
     for action, element in events:
         if action != "end" or element.tag != tag + "Event":
             continue
@@ -369,8 +369,9 @@ def read_vfg_trace(path, pid):
         vfg = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Present"
         worker = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Work"
         release = provider == VFG_PROVIDER and task == "StandaloneVfgPresentFenceSignal"
+        application_present = provider == VFG_PROVIDER and task == "Dx11ApplicationPresent"
         native = provider == DXGI_PROVIDER and (event_id in DXGI_START or event_id in DXGI_STOP)
-        if header or event_pid == pid and (vfg or worker or release or native):
+        if header or event_pid == pid and (vfg or worker or release or application_present or native):
             fields = {item.get("Name"): item.text for item in element.findall(f"{tag}EventData/{tag}Data")}
             qpc = etw_int(system.find(tag + "TimeCreated").get("RawTime"))
             if qpc is None:
@@ -384,6 +385,8 @@ def read_vfg_trace(path, pid):
                 work.append(dict(row, fields=fields))
             elif release:
                 pacing.append(dict(row, fields=fields))
+            elif application_present:
+                application.append(dict(row, fields=fields))
             else:
                 dxgi.append(dict(row, swapchain=etw_int(fields.get("pIDXGISwapChain")),
                                  flags=etw_int(fields.get("Flags")), sync_interval=etw_int(fields.get("SyncInterval")),
@@ -400,7 +403,8 @@ def read_vfg_trace(path, pid):
     valid = all(value == 0 for value in losses.values()) and bool(start_time and end_time and start_time < end_time)
     return dict(pid=pid, qpc_frequency=frequency, losses=losses, valid=valid,
                 session=header.get("SessionNameString"), start_filetime=start_time,
-                end_filetime=end_time, attempts=attempts, work=work, pacing=pacing, dxgi=dxgi)
+                end_filetime=end_time, attempts=attempts, work=work, pacing=pacing,
+                application=application, dxgi=dxgi)
 
 
 def index_dxgi_presents(rows):
@@ -430,8 +434,28 @@ def read_vfg_display(path, pid):
     return rows
 
 
+def index_dx11_application_presents(events):
+    calls = defaultdict(list)
+    for row in events:
+        fields = row["fields"]
+        if etw_int(fields.get("Result")) != 0:
+            continue
+        epoch, sequence, frontend, generation, attempt = (
+            etw_int(fields.get(name)) for name in ("SourceEpoch", "SourceSequence", "Frontend", "Generation", "Attempt"))
+        entry, owner_enter, owner_return, returned = (
+            etw_int(fields.get(name)) for name in ("EntryQpc", "OwnerEnterQpc", "OwnerReturnQpc", "ReturnQpc"))
+        identity = row["pid"], row["tid"], epoch, sequence
+        if (all(identity) and all((frontend, generation, attempt, entry, owner_enter, owner_return, returned))
+                and entry <= owner_enter <= owner_return <= returned <= row["qpc"]):
+            calls[identity].append(dict(frontend=frontend, generation=generation, attempt=attempt,
+                                        entry_qpc=entry, owner_enter_qpc=owner_enter,
+                                        owner_return_qpc=owner_return, return_qpc=returned))
+    return calls
+
+
 def reduce_vfg_timeline(trace, displays=None):
     indexed_calls = index_dxgi_presents(trace["dxgi"])
+    application_calls = index_dx11_application_presents(trace.get("application", []))
     native_counts = Counter((row["pid"], row["swapchain"], row["qpc"]) for row in trace["dxgi"]
                             if row["id"] in DXGI_START)
     attempts = []
@@ -558,6 +582,13 @@ def reduce_vfg_timeline(trace, displays=None):
                                         "busy" if result == 0x887a000a else "not_accepted"))
         if attempt["dxgi_acceptance"] != "accepted":
             continue
+        if attempt["phase"] == 0:
+            identity = attempt["pid"], attempt["tid"], attempt["source_epoch"], attempt["source_sequence"]
+            app = [candidate for candidate in application_calls.get(identity, ())
+                   if candidate["owner_enter_qpc"] <= attempt["present_begin_qpc"]
+                   <= attempt["present_end_qpc"] <= candidate["owner_return_qpc"]]
+            if len(app) == 1:
+                attempt["dx11_application_present"] = app[0]
         key = tuple(attempt[name] for name in ("pid", "physical_swapchain", "window_generation", "source_epoch",
                                               "source_sequence", "phase"))
         accepted_by_phase[key].append(attempt)
@@ -630,7 +661,8 @@ def analyze_vfg_etl(path, pid, presentmon, receipt=None):
     timeline = reduce_vfg_timeline(trace, displays)
     timeline["display_export"] = display_export
     timeline["display_scope"] = "PresentMon displayed event on the matched DXGI present"
-    identity = {key: value for key, value in trace.items() if key not in ("attempts", "work", "pacing", "dxgi")}
+    identity = {key: value for key, value in trace.items()
+                if key not in ("attempts", "work", "pacing", "application", "dxgi")}
     return dict(schema="nr_fg_timing_1", trace=dict(identity, sha256=sha256, native_dxgi_events=len(trace["dxgi"])),
                 vfg_timeline=timeline)
 

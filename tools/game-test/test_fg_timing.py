@@ -272,6 +272,25 @@ class VfgTimingTests(unittest.TestCase):
         trace["valid"] = False
         self.assertNotIn("worker_phases", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
 
+    def test_dx11_application_present_requires_unique_thread_source_and_owner_window(self):
+        trace, display = self.fixture()
+        fields = dict(Frontend=94, Generation=2, Attempt=11, SourceEpoch=6, SourceSequence=2,
+                      EntryQpc=103, OwnerEnterQpc=108, OwnerReturnQpc=164, ReturnQpc=166, Result=0)
+
+        def event(pid=12, tid=34, **overrides):
+            return dict(pid=pid, tid=tid, qpc=167,
+                        fields={key: str(value) for key, value in (fields | overrides).items()})
+
+        trace["application"] = [event(), event(tid=35), event(pid=13), event(SourceEpoch=8),
+                                event(OwnerReturnQpc=161), event(Result=1)]
+        attempts = timing.reduce_vfg_timeline(trace, display)["attempts"]
+        self.assertNotIn("dx11_application_present", attempts[2])
+        self.assertEqual(attempts[-1]["dx11_application_present"],
+                         dict(frontend=94, generation=2, attempt=11, entry_qpc=103, owner_enter_qpc=108,
+                              owner_return_qpc=164, return_qpc=166))
+        trace["application"].append(event(Frontend=95))
+        self.assertNotIn("dx11_application_present", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
+
     def test_loss_holds_attribution_and_preserves_observed_results(self):
         trace, display = self.fixture()
         trace["valid"] = False
