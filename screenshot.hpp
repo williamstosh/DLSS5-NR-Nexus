@@ -3270,7 +3270,7 @@ inline bool WriteUpscaledReplayFrame(const std::filesystem::path& directory, Rep
     raw.close();
     if (!raw) return false;
     meta << name << "=" << raw_path.filename().string() << '\n'
-         << name << ".dxgi=" << plane.source_format << '\n'
+         << name << ".dxgi=" << static_cast<uint32_t>(plane.source_format) << '\n'
          << name << ".width=" << plane.width << '\n' << name << ".height=" << plane.height << '\n'
          << name << ".row_bytes=" << row_bytes << '\n';
   }
