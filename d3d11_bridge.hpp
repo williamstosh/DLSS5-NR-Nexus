@@ -2479,6 +2479,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         // At the present the back buffer's twin rests where a DLSS output's
         // does, not in PRESENT.
         PresentTarget at_present = present != nullptr ? *present : PresentTarget{};
+#if defined(NR_NEXUS_DEV_CONTROL)
+        at_present.bridge_timing_source = {
+            .generation = at_present.temporal_source_generation,
+            .sequence = at_present.temporal_source_sequence,
+            .fence = reinterpret_cast<uintptr_t>(bridge.fence_done12),
+            .value = value};
+#endif
         at_present.output_state = nr_twin_state;
         at_present.d3d11_bridge = true;
         if (present != nullptr) {

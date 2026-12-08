@@ -33,6 +33,10 @@
 #include "look_accumulation_delivery.hpp"
 #include "output_framerate.hpp"
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "temporal/dev_xefg_stage_timing.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -163,6 +167,22 @@ struct PassStats {
 };
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+struct BridgeSource {
+  uint64_t generation = 0;
+  uint64_t sequence = 0;
+  uintptr_t fence = 0;
+  uint64_t value = 0;
+
+  explicit operator bool() const noexcept {
+    return generation != 0 && sequence != 0 && fence != 0 && value != 0;
+  }
+};
+
+struct BridgeClock {
+  uint64_t gpu = 0;
+  uint64_t cpu = 0;
+};
+
 struct AccumulationWork {
   std::shared_ptr<const look::ColorReceipt> receipt;
   uint32_t observation_count = 0;
@@ -200,6 +220,8 @@ struct Segment {
   uint64_t diagnostic_token = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t benchmark_token = 0;
+  BridgeSource bridge_source;
+  BridgeClock bridge_clock;
   AccumulationWork look_work;
 #endif
   adaptive_resolution::Frame adaptive;
@@ -496,6 +518,39 @@ inline void Reject(const Segment& s, SampleState state) {
   if (s.sequence >= stats.sequence) stats = target;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline void TraceBridgeStages(const Segment& s, const Stats& stats, const uint64_t* timestamps,
+                              const void* queue) noexcept {
+  namespace trace = temporal_backend::xefg_stage_timing;
+  std::array<uint64_t, kTimerMaxPasses> begin{}, end{};
+  uint32_t evaluation_mask = 0;
+  for (uint32_t pass = 0; pass < s.pass_count; ++pass) {
+    const auto& work = stats.passes[pass];
+    if (work.state != SampleState::VALID || work.edit_reused) continue;
+    begin[pass] = timestamps[PassEvalStart(pass)];
+    end[pass] = timestamps[PassEvalEnd(pass)];
+    evaluation_mask |= 1u << work.id;
+  }
+  TraceLoggingWrite(
+      trace::Provider(), "Dx11NrBridgeGpuStages", TraceLoggingLevel(5),
+      TraceLoggingUInt64(s.bridge_source.generation, "SourceGeneration"),
+      TraceLoggingUInt64(s.bridge_source.sequence, "SourceSequence"),
+      TraceLoggingUInt64(s.bridge_source.fence, "BridgeFence"),
+      TraceLoggingUInt64(s.bridge_source.value, "BridgeFenceValue"),
+      TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
+      TraceLoggingUInt64(static_cast<uint64_t>(frequency), "GpuFrequency"),
+      TraceLoggingUInt64(s.bridge_clock.cpu, "CpuCalibration"),
+      TraceLoggingUInt64(s.bridge_clock.gpu, "GpuCalibration"),
+      TraceLoggingUInt64(timestamps[kSlotFrameStart], "GpuBegin"),
+      TraceLoggingUInt64(timestamps[kSlotCopyBackEnd], "GpuEnd"),
+      TraceLoggingUInt32(s.pass_begin, "PassBegin"),
+      TraceLoggingUInt32(s.pass_count, "PassCount"),
+      TraceLoggingUInt32(evaluation_mask, "EvaluationMask"),
+      TraceLoggingUInt64Array(begin.data(), s.pass_count, "EvaluateBegin"),
+      TraceLoggingUInt64Array(end.data(), s.pass_count, "EvaluateEnd"));
+}
+#endif
+
 // `log` enables NRGpuTimers' rate-limited lines. Raw diagnostics still see
 // successful GPU execution when the output consumer rejects the result.
 inline bool Publish(const Segment& s, bool log, const void* queue) {
@@ -642,6 +697,9 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (s.benchmark_token != 0 && benchmark_observer != nullptr) benchmark_observer(next, s.benchmark_token);
+  if (complete && s.pass_count <= kTimerMaxPasses && s.bridge_clock.cpu != 0) {
+    TraceBridgeStages(s, next, q, queue);
+  }
 #endif
   if (!DeliveryReady(s)) return false;
   if (complete) {
@@ -876,6 +934,8 @@ inline bool Begin(
   s.diagnostic_token = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   s.benchmark_token = 0;
+  s.bridge_source = {};
+  s.bridge_clock = {};
   // The reused query slots must not carry the previous recording's Look receipt.
   s.look_work = {};
 #endif
@@ -1159,6 +1219,12 @@ inline void Poll(bool exact_proofs, bool log) {
             if (SUCCEEDED(queue->GetTimestampFrequency(&rate)) && rate != 0) {
               internal::frequency = static_cast<double>(rate);
               measured_queue = queue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+              if (log && s.bridge_source && temporal_backend::xefg_stage_timing::Enabled()
+                  && FAILED(queue->GetClockCalibration(&s.bridge_clock.gpu, &s.bridge_clock.cpu))) {
+                s.bridge_clock = {};
+              }
+#endif
             }
             break;
           }

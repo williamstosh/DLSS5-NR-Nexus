@@ -1409,6 +1409,9 @@ struct PresentTarget {
   DXGI_FORMAT swapchain_format = DXGI_FORMAT_UNKNOWN;
   bool d3d11_bridge = false;
   bool late_composed_bridge = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gpu_timers::BridgeSource bridge_timing_source;
+#endif
   // Granted only by the ordinary Present caller, never by pre-FG/B1.
   bool independent_resolution_pair = false;
   // The native pre-FG service owns its command list and must not borrow the
@@ -13347,6 +13350,9 @@ inline void BindComparisonContext(const FeatureState& feature, const FeatureStat
   if (!gpu_timers::internal::current.active) return;
   auto& segment = gpu_timers::internal::segments[gpu_timers::internal::current.idx];
   if (present != nullptr) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    segment.bridge_source = present->bridge_timing_source;
+#endif
     segment.guide_serial = present->guide_serial;
     if (present->domain == present_restore_scope::Domain::PRE_FG_BACKBUFFER) {
       segment.color_role = 1;
