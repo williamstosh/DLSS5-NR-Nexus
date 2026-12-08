@@ -379,7 +379,9 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 
 Scale applies to width and height; 50% is about one quarter of the pixels. Render uses the available render region, Upscaled the DLSS output region and Present the presented frame. Follow input disables the slider while retaining its value. Read current actual size in settings and history in Diagnostics.
 
-**Foveated NR (experimental)**, in development builds after v0.9.2, samples the center more densely and reduces detail around the edges. Select Classic upsampling. It uses native motion and depth on eligible paths and can be combined with fixed or adaptive resolution on DX12 and the DX11 bridge. After SR on DX12 and the DX11 bridge is eligible for one SDR pass or two consecutive SDR passes at the same working resolution. Compatible HDR uses one pass with Display and Feed v1. DX12 covers relative linear FP16, scRGB and HDR10 (PQ); choose Display explicitly for scRGB or HDR10. Relative linear FP16 has also been verified through the DX11 bridge in offline testing. Vulkan After SR and DX12 frame-generation inputs use a single compatible SDR pass. Other configurations use the regular layout. F11 detail shows the completed layout beside its actual model size. These newer paths are pending game testing.
+**Foveated NR (experimental)**, in development builds after v0.9.2, samples the center more densely and reduces detail around the edges. Select Classic upsampling. It uses native motion and depth on eligible paths and can be combined with fixed or adaptive resolution on DX12 and the DX11 bridge. After SR on DX12 and the DX11 bridge is eligible for one SDR pass or two consecutive SDR passes at the same working resolution. Compatible HDR uses one pass with Display and Feed v1. DX12 covers relative linear FP16, scRGB and HDR10 (PQ); choose Display explicitly for scRGB or HDR10. Vulkan After SR and DX12 frame-generation inputs use a single compatible SDR pass. Other configurations use the regular layout. F11 detail shows the completed layout beside its actual model size.
+
+Game testing has verified the fixed 67% scale with Foveated NR in The Witcher 3 (DX12) and Stray (DX11 bridge), using one After SR pass and relative linear FP16 in both games. Same-resolution SDR two-pass and DX12 frame-generation inputs passed offline checks. Vulkan SDR After SR passed an off-screen GPU test with the NVIDIA NR runtime. Game testing for those paths and human review of motion and HDR appearance are pending.
 
 <a id="en-adaptive-resolution"></a>
 
@@ -1053,7 +1055,9 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 比例作用于宽高，50% 约四分之一像素。Render 基准为可用渲染区域，Upscaled 为 DLSS 输出区域，Present 为呈现帧。跟随输入时禁用比例滑条，保留其保存值。设置区显示已确认的实际尺寸，历史在诊断页。
 
-**空间分区 NR（实验性）**见于 v0.9.2 之后的开发版。它在所选工作分辨率内给中心分配更密的采样，减少外围细节。上采样选「经典」。兼容路径需要原生运动和深度。DX12 和 DX11 桥接可同时使用固定或自适应分辨率。DX12 和 DX11 桥接的超分后路径适用于 SDR 单 Pass，或相同工作分辨率的连续双 Pass。兼容的 HDR 路径使用单 Pass、「显示」色彩处理和 Feed v1。DX12 覆盖相对线性 FP16、scRGB 和 HDR10（PQ），scRGB 或 HDR10 请明确选择「显示」。DX11 桥接的相对线性 FP16 已通过离线验证。Vulkan 超分后和 DX12 补帧输入使用兼容的 SDR 单 Pass。其他配置沿用常规布局。F11 详细视图可看到已完成帧的布局和实际送模尺寸。新增路径待实机验证。
+**空间分区 NR（实验性）**见于 v0.9.2 之后的开发版。它在所选工作分辨率内给中心分配更密的采样，减少外围细节。上采样选「经典」。兼容路径需要原生运动和深度。DX12 和 DX11 桥接可同时使用固定或自适应分辨率。DX12 和 DX11 桥接的超分后路径适用于 SDR 单 Pass，或相同工作分辨率的连续双 Pass。兼容的 HDR 路径使用单 Pass、「显示」色彩处理和 Feed v1。DX12 覆盖相对线性 FP16、scRGB 和 HDR10（PQ），scRGB 或 HDR10 请明确选择「显示」。Vulkan 超分后和 DX12 补帧输入使用兼容的 SDR 单 Pass。其他配置沿用常规布局。F11 详细视图可看到已完成帧的布局和实际送模尺寸。
+
+《巫师 3》（DX12）和《Stray》（DX11 桥接）均已实机验证固定 67% 与空间分区 NR 叠加，使用超分后单 Pass 和相对线性 FP16。同工作分辨率的 SDR 双 Pass、DX12 补帧输入已通过离线验证；Vulkan SDR 超分后已使用 NVIDIA NR 运行库通过显卡离屏验证。上述路径仍待游戏内验证，动态画面和 HDR 观感还需人工对照。
 
 <a id="zh-adaptive-resolution"></a>
 
