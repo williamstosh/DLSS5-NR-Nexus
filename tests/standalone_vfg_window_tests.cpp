@@ -31,10 +31,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     d3d12_test::Gpu gpu;
-    if (!dx11_bridge_only) {
-      standalone_vfg_window_cases::RunPresentFence(&gpu);
-      standalone_vfg_window_cases::RunCancellableInputWait(&gpu);
-    }
+    if (!dx11_bridge_only) standalone_vfg_window_cases::RunCancellableInputWait(&gpu);
     if (endpoints_only) {
       standalone_vfg_window_cases::RunEndpointComparison(&gpu);
       std::cout << "PASS standalone NVIDIA VFG endpoint comparison evidence=WARP\n";

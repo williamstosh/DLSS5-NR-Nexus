@@ -121,17 +121,6 @@ inline void RunGamePacing() {
             && long_four_x.Earliest(1, arrival + 20ms) == arrival + 20ms + refresh_120hz,
         "VFG retries the late phase at the nominal target only when the predecessor is actually displayed");
 
-  constexpr vfg::GamePacing queued_four_x(arrival, arrival - 8ms, 42ms, refresh_120hz, 4, false);
-  constexpr auto ready_i3 = arrival + 22900us;
-  constexpr auto planned_i3 = queued_four_x.Earliest(2, arrival + 20ms);
-  constexpr auto queued_targets = queued_four_x.PlanQueuedTail(ready_i3, planned_i3);
-  Check(queued_targets.has_value() && queued_targets->generated == arrival + 20ms + refresh_120hz
-            && queued_targets->base == arrival + 31500us && queued_targets->base < queued_four_x.PhaseDeadline(),
-        "VFG queues a ready 4x tail without moving B past its existing target");
-  Check(!queued_four_x.PlanQueuedTail(ready_i3, arrival + 30ms)
-            && !queued_four_x.PlanQueuedTail(ready_i3, arrival + 22ms),
-        "VFG keeps software pacing when the remaining visibility budget or future GPU opportunity is missing");
-
   constexpr auto late_run = arrival + 210ms;
   constexpr auto late_ready = late_run + 15ms;
   constexpr auto legacy_late_deadline = arrival + (300ms / 3) * 2;
@@ -1091,43 +1080,6 @@ inline void RunMissingSdk(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT format,
     }
   }
   Check(settled, "VFG reports missing runtime or an unsupported color space");
-}
-
-inline void RunPresentFence(d3d12_test::Gpu* gpu) {
-  vfg::PresentFence fence;
-  fence.Initialize(gpu->device.Get());
-  ComPtr<ID3D12Fence> observed;
-  Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&observed)) == S_OK,
-        "VFG presentation fence test observation");
-  const std::unique_ptr<void, decltype(&CloseHandle)> ready(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
-  Check(ready != nullptr, "VFG presentation fence test event");
-
-  const auto start = vfg::Clock::now();
-  const auto first_due = start + 20ms;
-  const auto base_due = start + 400ms;
-  const auto values = fence.Reserve({.generated = first_due, .base = base_due});
-  Check(values.has_value() && !fence.Reserve({.generated = first_due, .base = base_due}),
-        "VFG retains the existing release pair while it is outstanding");
-  Check(fence.QueueWait(gpu->queue.Get(), values->generated) == S_OK && gpu->queue->Signal(observed.Get(), 1) == S_OK
-            && fence.QueueWait(gpu->queue.Get(), values->base) == S_OK && gpu->queue->Signal(observed.Get(), 2) == S_OK,
-        "VFG queues both independent GPU release dependencies");
-  Check(observed->SetEventOnCompletion(1, ready.get()) == S_OK && WaitForSingleObject(ready.get(), 1000) == WAIT_OBJECT_0
-            && vfg::Clock::now() >= first_due && observed->GetCompletedValue() == 1,
-        "VFG first release reaches the GPU independently of the later B release");
-  fence.ReleasePending();
-  Check(observed->SetEventOnCompletion(2, ready.get()) == S_OK && WaitForSingleObject(ready.get(), 1000) == WAIT_OBJECT_0
-            && vfg::Clock::now() < base_due,
-        "VFG cancellation releases a queued B dependency promptly");
-
-  const auto next = vfg::Clock::now();
-  const auto next_base_due = next + 20ms;
-  const auto next_values = fence.Reserve({.generated = next + 10ms, .base = next_base_due});
-  Check(next_values && next_values->generated > values->base
-            && fence.QueueWait(gpu->queue.Get(), next_values->base) == S_OK && gpu->queue->Signal(observed.Get(), 3) == S_OK,
-        "VFG schedules a fresh pair after cancellation without reusing release values");
-  Check(observed->SetEventOnCompletion(3, ready.get()) == S_OK && WaitForSingleObject(ready.get(), 1000) == WAIT_OBJECT_0
-            && vfg::Clock::now() >= next_base_due,
-        "VFG normally releases the B dependency at its assigned time");
 }
 
 inline void RunCancellableInputWait(d3d12_test::Gpu* gpu) {

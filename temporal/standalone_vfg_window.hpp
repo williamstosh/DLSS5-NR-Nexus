@@ -30,7 +30,6 @@
 #include "dev_xefg_stage_timing.hpp"
 #include "fg_ui_composition_dx12.hpp"
 #include "standalone_vfg_pacing.hpp"
-#include "standalone_vfg_present_fence.hpp"
 #include "vfg_generator_dx12.hpp"
 #include "vfg_scrgb_codec_dx12.hpp"
 
@@ -280,8 +279,6 @@ class Window {
     bool interpolation_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_reported_qpc = 0;
-    uint64_t queued_generated_value = 0, queued_base_value = 0;
-    int64_t queued_generated_target_us = 0, queued_base_target_us = 0;
     uint32_t previous_phase_reported_ordinal = 0, base_feedback_probes = 0;
     uint32_t phase_feedback_ordinal = 0, deferred_for_predecessor = 0, skipped_for_predecessor = 0;
     int64_t phase_deadline_us = 0, phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
@@ -317,7 +314,6 @@ class Window {
   ComPtr<IDXGISwapChain4> chain_;
   ComPtr<ID3D12CommandQueue> queue_;
   std::unique_ptr<void, decltype(&CloseHandle)> timer_{nullptr, &CloseHandle};
-  PresentFence present_fence_;
   std::shared_ptr<Worker> worker_;
   Surface surface_;
   std::array<Recording, 8> recordings_;
@@ -593,7 +589,6 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
                                       TIMER_MODIFY_STATE | SYNCHRONIZE));
   worker_ = worker;
   if (EndResize(space) != WindowResult::READY) return E_FAIL;
-  present_fence_.Initialize(worker->device.Get());
   // The caller pins this module before publication. A stalled CUDA stream
   // can retain its private operands after the game has released the HWND.
   std::thread([worker = std::move(worker), run_worker] {
@@ -788,7 +783,6 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
 }
 
 inline void Window::ResetHistory() noexcept {
-  present_fence_.ReleasePending();
   std::unique_lock lock(worker_->mutex);
   if (worker_->batch != nullptr) worker_->Cancel(*worker_->batch);
   if (pending_.has_value()) {
@@ -1142,8 +1136,6 @@ inline HRESULT Window::PresentPhysical(
     if (result == S_OK && FAILED(chain_->GetLastPresentCount(&ordinal))) ordinal = 0;
     const auto* batch = pending.batch.get();
     const bool generated = phase != 0 && batch != nullptr && history_.has_value();
-    const auto gate = (generated ? pending.queued_generated_value : pending.queued_base_value);
-    const auto gate_target = (generated ? pending.queued_generated_target_us : pending.queued_base_target_us);
     TraceLoggingWrite(
         trace::Provider(), "StandaloneVfgDx12Present", TraceLoggingLevel(5),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
@@ -1165,9 +1157,6 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(worker_->d3d_done.Get()), "CopyFence"),
         TraceLoggingUInt64(copy_value, "CopyFenceValue"),
         TraceLoggingUInt64(pending.arrival_qpc, "SourceArrivalQpc"),
-        TraceLoggingUInt64(gate == 0 ? 0 : present_fence_.Identity(), "QueuedPresentFence"),
-        TraceLoggingUInt64(gate, "QueuedPresentFenceValue"),
-        TraceLoggingInt64(gate == 0 ? 0 : gate_target, "QueuedPresentTargetFromArrivalUs"),
         TraceLoggingUInt32(static_cast<uint32_t>(preparation_), "Preparation"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->closed_qpc : 0, "PhaseCloseQpc"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->wait_wake_qpc : 0, "LastPhaseWaitWakeQpc"),
@@ -1268,16 +1257,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     receipt->first_read_value = pending.last_read;
   };
   std::optional<GamePacing> game_pacing;
-  std::optional<PresentFence::Values> queued_tail;
-  const auto abandon_queued_tail = [&] {
-    if (!queued_tail) return;
-    present_fence_.ReleasePending();
-    queued_tail.reset();
-#if defined(NR_NEXUS_DEV_CONTROL)
-    pending.queued_generated_value = 0;
-    pending.queued_base_value = 0;
-#endif
-  };
   Clock::time_point base_target{};
   if (!pending.interpolation_closed && pending.batch != nullptr) {
     auto& batch = *pending.batch;
@@ -1357,38 +1336,22 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (feedback == PresentFeedback::DISPLAYED) {
           earliest = Clock::now();
         } else if (feedback == PresentFeedback::QUEUED) {
-          if (multiplier == 4 && phase + 1 == batch.EndPhase() && refresh_period_ > Clock::duration::zero()) {
-            if (const auto plan = pacing.PlanQueuedTail(Clock::now(), earliest)) {
-              queued_tail = present_fence_.Reserve(*plan);
+          // Sync-zero DXGI may accept another image while the previous one
+          // is still queued. Give the predecessor the remaining opportunity
+          // before placing another I behind it or handing off B. An accepted
+          // predecessor uses that display time even if this phase misses.
+          const auto observed = ObservePredecessor(earliest, deadline, &confirmed_phase, nullptr, true);
+          const auto after = Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
-              if (tracing && queued_tail) {
-                pending.queued_generated_value = queued_tail->generated;
-                pending.queued_generated_target_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                    plan->generated - pending.source.arrival).count();
-                pending.queued_base_target_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                    plan->base - pending.source.arrival).count();
-              }
+          if (tracing) pending.deferred_for_predecessor |= 1u << phase;
 #endif
-            }
+          if (observed != PresentFeedback::DISPLAYED || after >= deadline) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+            if (tracing) pending.skipped_for_predecessor |= 1u << phase;
+#endif
+            continue;
           }
-          if (queued_tail) {
-            earliest = Clock::now();
-          } else {
-            // An accepted predecessor uses that display time even if this
-            // phase misses. Keep following it inside the existing cutoff.
-            const auto observed = ObservePredecessor(earliest, deadline, &confirmed_phase, nullptr, true);
-            const auto after = Clock::now();
-#if defined(NR_NEXUS_DEV_CONTROL)
-            if (tracing) pending.deferred_for_predecessor |= 1u << phase;
-#endif
-            if (observed != PresentFeedback::DISPLAYED || after >= deadline) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-              if (tracing) pending.skipped_for_predecessor |= 1u << phase;
-#endif
-              continue;
-            }
-            earliest = after;
-          }
+          earliest = after;
         }
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1397,25 +1360,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         pending.phase_target_us = std::chrono::duration_cast<std::chrono::microseconds>(earliest - pending.source.arrival).count();
       }
 #endif
-      if (earliest >= deadline || Clock::now() >= deadline) {
-        abandon_queued_tail();
-        continue;
-      }
+      if (earliest >= deadline || Clock::now() >= deadline) continue;
       const auto image_value = batch.ready_values[phase - 1];
       auto* image_fence = pending.images->image_ready.Get();
       const auto completed = image_fence->GetCompletedValue();
-      if (image_value == 0 || completed == UINT64_MAX || completed < image_value) {
-        abandon_queued_tail();
-        continue;
-      }
+      if (image_value == 0 || completed == UINT64_MAX || completed < image_value) continue;
       // This is an observed completed value, never a wait for future CUDA work.
       if ((!pending.generated_copy || pending.generated_copy->phase != phase) && FAILED(queue_->Wait(image_fence, image_value))) {
-        abandon_queued_tail();
-        CloseInterpolation(pending, InterpolationEnd::OUTPUT_FAILED);
-        break;
-      }
-      if (queued_tail && FAILED(present_fence_.QueueWait(queue_.Get(), queued_tail->generated))) {
-        abandon_queued_tail();
         CloseInterpolation(pending, InterpolationEnd::OUTPUT_FAILED);
         break;
       }
@@ -1427,7 +1378,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                               phase, (nonblocking ? Clock::time_point{} : earliest), deadline,
                                               retry_pacing, last_generated);
       if (presented != S_OK) {
-        abandon_queued_tail();
         if ((presented == S_FALSE || presented == DXGI_ERROR_WAS_STILL_DRAWING) && !batch.media && !nonblocking) {
           pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(
               submission_begin, Clock::now(), batch.observed_input_ready.load(std::memory_order_acquire));
@@ -1448,24 +1398,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (!can_schedule) CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
     else if (pending.next_phase >= batch.EndPhase()) CloseInterpolation(pending, InterpolationEnd::PHASES_RESOLVED);
     else if (Clock::now() >= deadline) CloseInterpolation(pending, InterpolationEnd::DEADLINE);
-    if (!nonblocking && !queued_tail && last_generated != Clock::time_point{}) {
+    if (!nonblocking && last_generated != Clock::time_point{}) {
       base_target = (batch.media ? deadline : pacing.BaseTarget(last_generated));
     }
   }
   // A busy B retains this attempt and any phase still eligible before it.
   const auto current = chain_->GetCurrentBackBufferIndex();
   if (pending.copied_to != current) {
-    if (queued_tail) {
-      if (FAILED(present_fence_.QueueWait(queue_.Get(), queued_tail->base))) {
-        abandon_queued_tail();
-        base_target = game_pacing->BaseTarget(pending.last_generated);
-      }
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (queued_tail && xefg_stage_timing::Enabled()) {
-        pending.queued_base_value = queued_tail->base;
-      }
-#endif
-    }
     uint32_t destination = 0;
     uint64_t last_read = 0;
     const auto copy = CopyToBackbuffer(pending.base.Get(), pending.base_state, nullptr, nullptr, nonblocking,
@@ -1554,7 +1493,6 @@ inline void Window::Disable() noexcept {
 
 inline void Window::BeginResize() noexcept {
   if (worker_ == nullptr) return;
-  present_fence_.ReleasePending();
   auto result = SealRecording();
   if (SUCCEEDED(result) && worker_->d3d_done->GetCompletedValue() < d3d_value_) {
     result = worker_->d3d_done->SetEventOnCompletion(d3d_value_, nullptr);

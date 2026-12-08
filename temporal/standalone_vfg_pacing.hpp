@@ -4,18 +4,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <optional>
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 using Clock = std::chrono::steady_clock;
 
 enum class PresentFeedback { UNKNOWN, QUEUED, DISPLAYED };
-
-struct QueuedTailTiming {
-  Clock::time_point generated;
-  Clock::time_point base;
-};
 
 constexpr PresentFeedback ReadPresentFeedback(uint32_t ordinal, uint32_t present_count, uint32_t present_refresh) noexcept {
   if (ordinal == 0 || present_count == 0 || present_refresh == 0) return PresentFeedback::UNKNOWN;
@@ -87,14 +81,6 @@ class GamePacing {
 
   [[nodiscard]] constexpr Clock::time_point BaseFeedbackTime(Clock::time_point last_generated) const noexcept {
     return std::max(nominal_base_, last_generated);
-  }
-
-  [[nodiscard]] constexpr std::optional<QueuedTailTiming> PlanQueuedTail(
-      Clock::time_point now, Clock::time_point generated_target) const noexcept {
-    // The 120 Hz output probe separated the images using 3 ms between GPU
-    // releases. Where that gap fits, keep B's existing nominal target.
-    if (generated_target <= now || nominal_base_ - generated_target < std::chrono::milliseconds(3)) return {};
-    return QueuedTailTiming{.generated = generated_target, .base = nominal_base_};
   }
 
   [[nodiscard]] constexpr Clock::duration UnusedLatePhaseWait(
