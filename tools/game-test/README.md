@@ -69,6 +69,16 @@
   时当轮停止，不继续盲发按键。11 月 24 日 4807 已用 A 三次进死城并采集和退出；
   该局自动制图失败。原始导航／采集、后续离线图、迁入代码的软件回归分别记录。
 
+## 通用大转镜采集
+
+已进入自带验收脚本核准的世界场景时，可直接用 `-CaptureScript tools/game-test/camera_sweep.py`。例如：
+
+```powershell
+./tools/game-test/run-steam-game.ps1 -Game stray -Scene dead-city -CaptureScript tools/game-test/camera_sweep.py -CaptureSeconds 15
+```
+
+同一前台窗口内采集起始、三次 +180 鼠标增量后的转镜、三次 -180 反转后三张图，同时记录每次输入的 QPC。沿用巫师3已实际采集过的相对移动序列；此通用版已做软件验证，首次跟随场景实机待验。目录只保留三张检查图和回执；该工具不启动 ETW、不报告帧率或显示延迟。窗口／标题场景拒绝发移动。
+
 ## 巫师3测试入口
 
 本入口支持 Steam／巫师3 DX12。自动启动先用 OCR 确认片头／标题主菜单，再通过游戏脚本桥精确加载存档及正常退出；runner 在受保护会话中临时部署本仓库的 source-only bridge Mod，使用 -net -debugscripts 与本机 loopback 调试端口通信。现有存档／配置保护、进程归属、崩溃检查、恢复流程继续复用。它不是通用游戏驱动，不包含悟空无人选档。

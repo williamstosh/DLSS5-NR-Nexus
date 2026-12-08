@@ -163,7 +163,7 @@ def configure_stage(client, request, deadline):
     return latest_receipt if latest_receipt is not None else snapshot
 
 
-def context(run, entry_script, now=None):
+def context(run, entry_script, now=None, *, static_budget=True):
     run = Path(run).resolve(strict=True)
     if (not run.is_dir() or not any(run.is_relative_to((ROOT / name).resolve())
                                      for name in ('tmp', 'artifacts'))):
@@ -184,7 +184,8 @@ def context(run, entry_script, now=None):
             or any(type(owner.get(key)) is not type(window.get(key)) or owner[key] != window[key] for key in keys)
             or Path(window['path']) != Path(target['executable'])):
         raise RuntimeError('Automatic capture identity mismatch')
-    settings = budget(target)
+    settings = (budget(target) if static_budget else
+                {'hold_seconds': integer(target['capture_hold_seconds'], 'capture_hold_seconds', 10, 900)})
     started = datetime.fromisoformat(ready['time'])
     if started.tzinfo is None:
         raise ValueError('Capture-ready time must include its timezone')
