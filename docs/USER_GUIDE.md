@@ -461,7 +461,7 @@ Expand **Temporal stability** in the result editor. It smooths the changes made 
 | Response time | **80 ms** on fresh installs; **10–250 ms** | Higher values keep the changes steadier but react more slowly to new lighting. |
 | Also before upscaling | **Off** on fresh installs | By default, stabilization applies to compatible Upscaled and Present paths. Turn this on to use it at Render too. |
 
-NR uses the game's motion for the current frame when available, or reuses AMD or NVIDIA optical flow already prepared for that frame. While temporal stability waits for motion or builds history after a cut or a change to the setup, NR still uses the current frame. An amber notice means a previously working history has lost matching motion for more than two seconds. An active motion source does not mean every pixel matched; newly revealed or unmatched areas use the current result.
+NR uses the game's motion for the current frame when available, or reuses AMD or NVIDIA optical flow already prepared for that frame. While temporal stability waits for motion or builds history after a cut or a change to the setup, NR still uses the current frame. An amber notice means a previously working history has lost matching motion for more than two seconds. Ordinary optical-flow confidence controls how much history is used. Unmatched areas use the current NR result, and newly revealed areas keep their own protection.
 
 Upgrading converts saved settings to the new controls without selecting **+** automatically. The old **Static** mode now follows usable motion and uses the current result when motion is missing. Partial presets that lack enough information keep the current mode; the preview shows why.
 
@@ -1137,7 +1137,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 响应时间 | 全新安装为 **80 ms**；**10–250 ms** | 越长越稳，但响应新光照也越慢。 |
 | 也用于超分前 | 全新安装默认**关** | 默认用于兼容的超分后和 Present 路径；开启后，Render 阶段也可使用。 |
 
-NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准备好的 AMD 或 NVIDIA 光流。等待运动，或切镜、切换设置后重新建立历史时，NR 仍处理当前帧。黄色提示表示原本生效的时域稳定已连续超过两秒缺少可用运动。状态显示的是运动来源；新显露和无法可靠匹配的区域仍用当前帧结果。
+NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准备好的 AMD 或 NVIDIA 光流。等待运动，或切镜、切换设置后重新建立历史时，NR 仍处理当前帧。黄色提示表示原本生效的时域稳定已连续超过两秒缺少可用运动。光流的普通置信度只影响历史占比。无法可靠匹配的区域使用当前 NR 结果，新显露区域仍有独立保护。
 
 升级会将旧设置转换为新控件，不会自动选用**累积+**。旧版**静态**模式现在也会跟随可用运动；缺少运动时使用当前帧结果。部分旧预设如果缺少判断模式所需的信息，保留当前模式，并在预览中说明原因。
 

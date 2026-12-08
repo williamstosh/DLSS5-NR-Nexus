@@ -414,6 +414,8 @@ int wmain(int argc, wchar_t** argv) {
     confidence_reveal[kTarget] = -.5f;
     auto confidence = Upload(gpu, kWidth, kHeight, DXGI_FORMAT_R32_FLOAT, confidence_full);
     auto reveal = Upload(gpu, kWidth, kHeight, DXGI_FORMAT_R32_FLOAT, confidence_reveal);
+    auto low_confidence = Upload(gpu, kWidth, kHeight, DXGI_FORMAT_R32_FLOAT, std::vector<float>(kPixels, .125f));
+    auto mid_confidence = Upload(gpu, kWidth, kHeight, DXGI_FORMAT_R32_FLOAT, std::vector<float>(kPixels, .425f));
     std::vector<uint32_t> keep_all(kPixels, 0xffffffffu), blocked_mask(keep_all);
     blocked_mask[kTarget] = 0xffffff00u;
     auto mask = Upload(gpu, kWidth, kHeight, DXGI_FORMAT_R8G8B8A8_UNORM, keep_all);
@@ -430,7 +432,7 @@ int wmain(int argc, wchar_t** argv) {
     gpu.Submit();
 
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        .NumDescriptors = 30, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+        .NumDescriptors = 32, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     ComPtr<ID3D12DescriptorHeap> heap;
     Check(SUCCEEDED(gpu.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap))), "descriptor heap");
     const auto stride = gpu.device->GetDescriptorHandleIncrementSize(heap_desc.Type);
@@ -460,6 +462,8 @@ int wmain(int argc, wchar_t** argv) {
       gpu.device->CreateUnorderedAccessView(slot == 0 ? output.Get() : nullptr, nullptr, &v, cpu_at(12 + slot));
     }
     srv(21, motion.Get()); srv(22, confidence.Get()); srv(23, reveal.Get()); srv(24, mask.Get()); srv(25, masked.Get());
+    srv(30, low_confidence.Get());
+    srv(31, mid_confidence.Get());
     constexpr uint32_t kTemporal = 1u << 1, kMotion = 1u << 2, kValid = 1u << 6, kMasked = 1u << 7;
     constexpr uint32_t kConfidence = 1u << 8, kTransportOnly = 1u << 9, kNeutral = 1u << 10;
     constexpr uint32_t kFlags = kNeutral | kTemporal | kMotion;
@@ -583,6 +587,39 @@ int wmain(int argc, wchar_t** argv) {
     Check(((packed & 1023u) == expected) && (((packed >> 10u) & 1023u) == expected)
           && (((packed >> 20u) & 1023u) == expected), "HDR signed source-space guide keeps negative taps");
     std::cout << "WARP HDR Compose signed mean .30, nonnegative transport mean .40\n";
+
+    UINT version = 10;
+    for (const auto mode : {look::AccumulationMode::OPTICAL_FLOW, look::AccumulationMode::OPTICAL_FLOW_PLUS}) {
+      const UINT held_version = version++;
+      auto seed_dispatch = stamp(kFlags, held_version, 0);
+      seed_dispatch.a.mode = mode;
+      dispatch(gpu.list.Get(), seed_dispatch, 0, b.Get(), a.Get());
+      const auto held = ReadHistory(gpu, a.Get());
+      const auto run_confidence = [&](UINT descriptor, bool read_prior) {
+        auto controls = stamp(kFlags | kConfidence | (read_prior ? kValid : 0u),
+                              version++, read_prior ? held_version : 0u);
+        controls.a.mode = mode;
+        dispatch(gpu.list.Get(), controls, 4, a.Get(), b.Get(), descriptor);
+        return color();
+      };
+      const float cold_high = run_confidence(22, false);
+      if (mode == look::AccumulationMode::OPTICAL_FLOW) {
+        Equal(cold_high, q, .00045f, "fresh ordinary accumulation returns current NR");
+      }
+      Equal(run_confidence(30, false), cold_high, 0.f, "low ordinary confidence must not dim the current NR edit");
+      Equal(run_confidence(31, false), cold_high, 0.f, "partial ordinary confidence must not dim the current NR edit");
+
+      const float warm_high = run_confidence(22, true);
+      const float warm_mid = run_confidence(31, true);
+      Equal(run_confidence(30, true), cold_high, 0.f, "untrusted ordinary motion ignores old edit but keeps current NR");
+      Check(warm_high + .001f < warm_mid && warm_mid + .001f < cold_high,
+            "steady historical pixels still respond continuously to ordinary confidence");
+      Equal(run_confidence(23, true), trimmed, .00055f, "signed reveal still rejects history and protects current color");
+      Check(ReadHistory(gpu, a.Get()) == held, "all confidence cases used identical physical previous history");
+      std::cout << "WARP " << (mode == look::AccumulationMode::OPTICAL_FLOW ? "ordinary" : "plus")
+                << " estimated confidence: fresh=" << cold_high << ", high history=" << warm_high
+                << ", mid history=" << warm_mid << ", low history=current, signed reveal=" << trimmed << '\n';
+    }
     TestStatusReceipts();
     TestGroupSelection(gpu, argv[2]);
     CheckDebug(validation.Get());

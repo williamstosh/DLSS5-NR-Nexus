@@ -80,17 +80,20 @@ PreparedEdit PrepareCurrent(int2 pixel) {
   const float3 neural_encoded = Neural.Load(int3(pixel, 0)).rgb;
   result.proxy_linear = SrgbDecode(result.proxy_encoded);
   result.motion_quality = 1.0;
+  float reveal_trim = 0.0;
   if ((Flags & kFlagEstimatedConfidence) != 0u) {
     uint2 size;
     EstimatedConfidence.GetDimensions(size.x, size.y);
     const uint2 guide_pixel = min(uint2((float2(pixel) + 0.5) * float2(size) / float2(NrSize)), size - 1u);
-    result.motion_quality = smoothstep(0.20, 0.65, EstimatedConfidence.Load(int3(guide_pixel, 0)));
+    const float confidence = EstimatedConfidence.Load(int3(guide_pixel, 0));
+    result.motion_quality = smoothstep(0.20, 0.65, confidence);
+    // Ordinary confidence is for history. The signed reveal marker keeps its current-frame protection.
+    reveal_trim = confidence < 0.0 ? 0.30 : 0.0;
   }
-  const float trim = 0.30 * (1.0 - result.motion_quality);
-  if ((Flags & kFlagSpatialNeutral) != 0u && trim == 0.0) {
+  if ((Flags & kFlagSpatialNeutral) != 0u && reveal_trim == 0.0) {
     result.encoded = neural_encoded;
   } else {
-    result.encoded = ShapeCurrentEdit(pixel, DecodeEdit(result.proxy_linear, SrgbDecode(neural_encoded)), trim);
+    result.encoded = ShapeCurrentEdit(pixel, DecodeEdit(result.proxy_linear, SrgbDecode(neural_encoded)), reveal_trim);
   }
   result.delta = SrgbDecode(result.encoded) - result.proxy_linear;
   result.guide = result.proxy_encoded;
