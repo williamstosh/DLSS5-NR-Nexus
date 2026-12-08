@@ -587,7 +587,7 @@ struct Context {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   uint64_t generation = 0, sequence = 0, dispatched_sources = 0, requested_anchor = 0;
   uint64_t flow_sequence = 0, flow_sources = 0;
-  uint64_t feedback_sequence = 0, uncovered_depth_sequence = 0, anchor_floor = 0;
+  uint64_t feedback_sequence = 0, anchor_floor = 0;
   uint64_t depth_anchor_sequence = 0, depth_failure_sequence = 0;
   static constexpr uint64_t ANCHOR_INTERVAL = 15;
   static constexpr uint64_t EARLIEST_ANCHOR_REFRESH = 5;
@@ -1401,7 +1401,6 @@ struct Context {
       // motion sequence; its producer did not change here.
       depth_history_valid = false;
       depth_support_low = false;
-      uncovered_depth_sequence = 0;
       requested_anchor = 0;
       verified_media_anchor.reset();
       anchor_floor = input.source_sequence;
@@ -1514,7 +1513,6 @@ struct Context {
       dispatched_sources = flow_sequence = flow_sources = 0;
       depth_history_valid = false;
       depth_support_low = false;
-      uncovered_depth_sequence = 0;
       requested_anchor = 0;
       verified_media_anchor.reset();
       feedback_sequence = 0;
@@ -1545,12 +1543,12 @@ struct Context {
           || prior.feedback_sequence <= feedback_sequence) continue;
       const auto completed = prior.feedback_fence->GetCompletedValue();
       if (completed == UINT64_MAX || completed < prior.feedback_value) continue;
-      const D3D12_RANGE read{0, DEPTH_COVERAGE_OFFSET + sizeof(uint32_t)};
+      const D3D12_RANGE read{0, 5 * sizeof(float)};
       const D3D12_RANGE unchanged{0, 0};
-      uint32_t* samples = nullptr;
+      float* samples = nullptr;
       if (FAILED(prior.feedback->Map(0, &read, reinterpret_cast<void**>(&samples)))) continue;
       feedback_sequence = prior.feedback_sequence;
-      const auto cut_history = static_cast<uint32_t>(std::bit_cast<float>(samples[4]));
+      const auto cut_history = static_cast<uint32_t>(samples[4]);
       if (cut_history != 0) {
         // A later readback can still identify the cut on its original source frame.
         const auto distance = static_cast<uint64_t>(std::countr_zero(cut_history));
@@ -1561,21 +1559,12 @@ struct Context {
           anchor_refresh_due = true;
         }
       }
-      depth_support_low = (cut_history & 0x0fu) == 0 && std::bit_cast<float>(samples[3]) < 0.65f;
+      depth_support_low = (cut_history & 0x0fu) == 0 && samples[3] < 0.65f;
       if (depth_support_low && requested_anchor != 0 && input.source_sequence - requested_anchor >= EARLIEST_ANCHOR_REFRESH) {
         anchor_refresh_due = true;
       }
-      if (prior.coverage_depth != nullptr) {
-        uncovered_depth_sequence = (samples[DEPTH_COVERAGE_OFFSET / sizeof(uint32_t)] != 0 ? prior.feedback_sequence : 0);
-      }
       prior.feedback->Unmap(0, &unchanged);
     }
-    const auto needs_anchor_refresh = [&] {
-      // A newer full candidate clears only the coverage-driven request. Cuts,
-      // sparse-support requests and resets still follow their own refresh rules.
-      return anchor_refresh_due || requested_anchor == 0
-          || (uncovered_depth_sequence >= requested_anchor && uncovered_depth_sequence - requested_anchor >= RING_SIZE);
-    };
     const auto current_source = 1u - previous_source;
     auto& current = source_color[current_source];
     auto& previous = source_color[previous_source];
@@ -2095,7 +2084,7 @@ struct Context {
       }
     }
     if (infer_depth && !media_anchor && anchor_mapping
-        && (needs_anchor_refresh() || input.source_sequence - requested_anchor >= ANCHOR_INTERVAL)) {
+        && (anchor_refresh_due || requested_anchor == 0 || input.source_sequence - requested_anchor >= ANCHOR_INTERVAL)) {
       {
         std::unique_lock lock(anchor_worker->mutex);
         if (anchor_worker->initialized && !anchor_worker->busy) {
@@ -2262,7 +2251,7 @@ struct Context {
     output.media_anchor = media_anchor && use_anchor;
     // This advisory uses the confirmed Present cadence, never the decoder's order.
     stage_refresh.store(infer_depth && !output.media_anchor
-                            && (needs_anchor_refresh()
+                            && (anchor_refresh_due || requested_anchor == 0
                                 || sequence - requested_anchor >= ((depth_support_low ? EARLIEST_ANCHOR_REFRESH : ANCHOR_INTERVAL) - 1)),
                         std::memory_order_relaxed);
     receipts[input.slot] = *result;
