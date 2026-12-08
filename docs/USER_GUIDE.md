@@ -113,7 +113,7 @@ AMD FSR inserts at most one frame between adjacent game frames. **XeLL output FP
 
 At 3× or 4× in a compatible NVIDIA DX12 window, **Prefer NVIDIA driver** tries driver pacing first. The Intel SDK can pace a batch the driver declines. If the SDK cannot resume direct presentation after a multiplier change, Nexus can receive and present its generated frames. Choose **Intel SDK** or **NVIDIA driver** to require that particular pacing path. If it is unavailable, the game continues with base frames. **Current pacing** shows who handled the latest confirmed interpolation on this output. Returning to 2× preserves your higher-multiplier preference.
 
-**Development builds after v0.9.2** also offer **Nexus pacing** at 3× and 4×. Intel generates the interpolated frames, and Nexus schedules each one and the following game frame individually.
+Since v1.0.0, you can also select **Nexus pacing** at 3× and 4×. Intel generates the interpolated frames, and Nexus schedules each one and the following game frame individually.
 
 **Intel XeSS-FG multiplier** offers 2× (default), 3× and 4×. Compatible windowed NVIDIA DX12 games can switch between them while running. The game may briefly show only its base frames during the switch. 5× and 6× are disabled because the generated frames have not consistently matched the required timing between base frames.
 
@@ -379,7 +379,7 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 
 Scale applies to width and height; 50% is about one quarter of the pixels. Render uses the available render region, Upscaled the DLSS output region and Present the presented frame. Follow input disables the slider while retaining its value. Read current actual size in settings and history in Diagnostics.
 
-**Foveated NR** is optional in development builds after v0.9.2 and off by default. Enable it to preserve more detail in a chosen area and reduce NR work toward the edges. The spatial controls are separate from working resolution.
+**Foveated NR** is available from v1.0.0 and off by default. Enable it to preserve more detail in a chosen area and reduce NR work toward the edges. The spatial controls are separate from working resolution.
 
 - **Center position X / Y** moves the high-detail area. The default position is **56%** from the left and **43%** from the top.
 - **Center area size** uses the default width and height at **100%**. Making it larger preserves detail over more of the image and increases NR GPU time.
@@ -798,7 +798,7 @@ AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率�
 
 在兼容的 NVIDIA DX12 窗口下，3× 和 4× 默认采用 **NVIDIA 驱动优先**。驱动拒绝某一批时，Intel SDK 可接手排帧。切换倍率后，如果 SDK 无法恢复直接送显，Nexus 可接收并呈现 SDK 生成的帧。单选 **Intel SDK** 或 **NVIDIA 驱动** 会指定该排帧方；所选路径不可用时，游戏继续显示基础帧。下方的**当前排帧方**显示最近一批实际提交插帧的归属。切回 2× 会保留高倍率偏好。
 
-**v0.9.2 之后的开发版**在 3× 和 4× 下还可选择 **Nexus 排帧**。Intel 负责生成插帧，Nexus 为每张插帧和随后的游戏基础帧逐张安排送显。
+从 v1.0.0 起，3× 和 4× 还可选择 **Nexus 排帧**。Intel 负责生成插帧，Nexus 为每张插帧和随后的游戏基础帧逐张安排送显。
 
  **Intel XeSS-FG 倍率**可选 2×（默认）、3× 和 4×。兼容的 NVIDIA DX12 游戏可在窗口模式下运行时换档，切换期间可能短暂只显示基础帧。5× 和 6× 暂时置灰，这两档生成的画面还不能稳定对应两张基础帧之间的各个时间点。
 
@@ -1064,7 +1064,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 比例作用于宽高，50% 约四分之一像素。Render 基准为可用渲染区域，Upscaled 为 DLSS 输出区域，Present 为呈现帧。跟随输入时禁用比例滑条，保留其保存值。设置区显示已确认的实际尺寸，历史在诊断页。
 
-**中心画质优先**见于 v0.9.2 之后的开发版，默认关闭。开启后可在画面中指定一个区域保留更多细节，减少外围的 NR 处理开销。空间布局与工作分辨率分开调整。
+**中心画质优先**从 v1.0.0 起可用，默认关闭。开启后可在画面中指定一个区域保留更多细节，减少外围的 NR 处理开销。空间布局与工作分辨率分开调整。
 
 - **中心横向位置／中心纵向位置**移动高细节区域。横向默认距画面左边缘 **56%**，纵向默认距上边缘 **43%**。
 - **中心区域大小**在 **100%** 时使用默认宽高。调大可在更广的区域保留细节，也会增加 NR 的 GPU 耗时。
