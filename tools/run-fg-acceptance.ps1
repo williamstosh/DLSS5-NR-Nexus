@@ -978,8 +978,9 @@ try {
     if ($NrPass3Stage -ge 0) { $taskModelSettings.NRPass3Stage = $NrPass3Stage }
     if ($NrPass4Stage -ge 0) { $taskModelSettings.NRPass4Stage = $NrPass4Stage }
     if ($taskLookReplaySettings) {
+        # Keep the title labels visible to the game runner; the original INI is restored afterward.
         foreach ($taskSetting in @{
-            NeuralUplift=1; NRFollowInputRes=0; NRResolutionScale=1; NRPass2ResolutionMode=0
+            UiMonitorVisible=0; NeuralUplift=1; NRFollowInputRes=0; NRResolutionScale=1; NRPass2ResolutionMode=0
             NRLookUpsample=2; NRColorStrength=1; NRPass2Color=1; NRSourceEncoding=0; NRLinearUnitNits=0
             NRFoveatedEnabled=0; NRAdaptiveEnabled=0; NREditReuse=0; NRControlMaskEnabled=0; NRIndependentFG=0
             NREditAccumulationMode=1; NREditAccumulationMs=80; NRPass2LookFollowPass1=1
