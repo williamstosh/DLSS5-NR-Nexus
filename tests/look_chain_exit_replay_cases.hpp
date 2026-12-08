@@ -462,8 +462,15 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
                       {"copies_us", sample.copies_us}});
 #if defined(NR_NEXUS_DEV_CONTROL)
           const auto& work = sample.look_work;
+          const bool accepted_color = work.receipt != nullptr
+              && work.receipt->verdict.load() == addon::look::ColorAcceptance::ACCEPTED;
+          if (arm.mode != 0 && i >= 4 && !f.reset) {
+            Check(accepted_color && work.observation_count == (arm.endpoint ? 1u : 2u)
+                && work.transport_count == 0 && work.pass_mask == 3u && work.chain_exit == arm.endpoint,
+                "the completed query ring slot carries only this accepted two-model Look recording");
+          }
           row["actual_look_work"] = {{"observations", work.observation_count}, {"transports", work.transport_count},
-                                     {"pass_mask", work.pass_mask}, {"chain_exit", work.chain_exit}};
+              {"pass_mask", work.pass_mask}, {"chain_exit", work.chain_exit}, {"color_accepted", accepted_color}};
 #endif
         } else {
           const auto pixels = final->Pixels();

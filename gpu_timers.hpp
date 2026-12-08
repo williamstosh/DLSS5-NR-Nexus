@@ -876,6 +876,8 @@ inline bool Begin(
   s.diagnostic_token = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   s.benchmark_token = 0;
+  // The reused query slots must not carry the previous recording's Look receipt.
+  s.look_work = {};
 #endif
   s.adaptive = {};
   s.adaptive_stable = true;
