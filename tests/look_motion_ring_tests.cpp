@@ -129,8 +129,8 @@ int main() {
       native::look_mode = false;
       using Mode = addon::look::AccumulationMode;
       using Motion = addon::temporal_backend::MotionSourceDx12;
-      Check(native::look_accumulation_mode == static_cast<uint32_t>(Mode::AUTO),
-            "the untouched setting preserves the automatic choice");
+      Check(native::look_accumulation_mode == static_cast<uint32_t>(Mode::OPTICAL_FLOW),
+            "the untouched setting defaults to ordinary optical-flow accumulation");
       native::pass_look_result[0].follow = true;
       for (const auto motion_source : {std::optional{Motion::NATIVE}, std::optional<Motion>{},
                                       std::optional{Motion::UNAVAILABLE}, std::optional{Motion::AMD_ESTIMATED},
@@ -138,18 +138,21 @@ int main() {
         const bool estimated = motion_source == Motion::AMD_ESTIMATED || motion_source == Motion::NV_ESTIMATED;
         const bool bound = native::UsesEstimatedLookMotion(motion_source);
         Check(bound == estimated, "only a bound estimated motion identity suppresses the automatic mode");
+        const auto defaults = native::LookSettingsSnapshots(true, false, 0, bound);
+        Check(defaults[0].accumulation == Mode::OPTICAL_FLOW && defaults[1].accumulation == Mode::OPTICAL_FLOW,
+              "the default accumulation mode keeps its request for all sources on Pass 1 and followers");
+        native::look_accumulation_mode = static_cast<uint32_t>(Mode::AUTO);
         const auto actual = native::LookSettingsSnapshots(true, false, 0, bound);
         const auto expected = (estimated ? Mode::OFF : Mode::OPTICAL_FLOW);
         Check(actual[0].accumulation == expected && actual[1].accumulation == expected,
-              "automatic mode uses the actual frame motion source for Pass 1 and followers");
-        for (const auto explicit_mode : {Mode::OFF, Mode::OPTICAL_FLOW, Mode::OPTICAL_FLOW_PLUS}) {
+              "an explicit Auto choice uses the actual frame motion source for Pass 1 and followers");
+        for (const auto explicit_mode : {Mode::OFF, Mode::OPTICAL_FLOW_PLUS}) {
           native::look_accumulation_mode = static_cast<uint32_t>(explicit_mode);
           Check(native::LookSettingsSnapshots(true, false, 0, bound)[0].accumulation == explicit_mode,
-                "an explicit temporal mode ignores the source-aware default");
+                "explicit Off and Plus are not changed by the motion source");
         }
-        native::look_accumulation_mode = static_cast<uint32_t>(Mode::AUTO);
+        native::look_accumulation_mode = static_cast<uint32_t>(Mode::OPTICAL_FLOW);
       }
-      native::look_accumulation_mode = 1;
       native::look_accumulation_pre_sr = false;
       native::pass_look_result[0].follow = true;
       Check(native::LookSettingsSnapshots(false)[0].accumulation == Mode::OFF,
