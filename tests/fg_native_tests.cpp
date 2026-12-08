@@ -1104,11 +1104,14 @@ int main(int argc, char** argv) {
       struct LifetimeList final : nr::test::vk::CommandListApiStubs {
         reshade::api::device* device = nullptr;
         uint64_t identity = 0;
+        uint64_t private_data = 0;
         uint64_t get_native() const override { return identity; }
         reshade::api::device* get_device() override { return device; }
-        void get_private_data(const uint8_t[16],
-                              uint64_t* data) const override {
-          *data = 0;
+        void get_private_data(const uint8_t[16], uint64_t* data) const override {
+          *data = private_data;
+        }
+        void set_private_data(const uint8_t[16], uint64_t data) override {
+          private_data = data;
         }
       };
       LifetimeList first_list;
@@ -1199,7 +1202,8 @@ int main(int argc, char** argv) {
                 nullptr)
                     == reset_result
                 && native::vk::RecordedUseComplete(use_id) && !look_recording->recording_ended.load()
-                && native::vk::released_features.size() == 1 && model_releases == 0 && device.destroyed_images == 0,
+                && native::vk::released_features.size() == 1 && model_releases == 0 && device.destroyed_images == 0
+                && first_list.private_data != 0 && second_list.private_data == 0,
             "successful native Begin closes only its own old lifetime");
       Check(native::vk::HookedResetCommandBuffer(
                 reinterpret_cast<VkCommandBuffer>(second_list.identity), 0)
@@ -1212,6 +1216,8 @@ int main(int argc, char** argv) {
             "without another source callback or touching its replacement");
       native::vk::ForgetCommandList(&first_list);
       native::vk::ForgetCommandList(&second_list);
+      Check(first_list.private_data == 0 && second_list.private_data == 0,
+            "forgetting command lists also releases their real ReShade shadow data");
       native::vk::features.erase(source);
       std::cout << "VULKAN_SOURCE_RETIREMENT evidence=MOCK "
                    "failed_release=preserved pre_begin=unproven"
