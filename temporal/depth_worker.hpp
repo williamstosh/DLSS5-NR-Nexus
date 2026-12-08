@@ -46,11 +46,12 @@ struct CurrentDepthModel {
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> preferred_queue;
   std::filesystem::path assets;
   HMODULE module = nullptr;
+  DepthModelInput model_input = DepthModelInput::ORIGINAL;
 
   std::shared_ptr<DepthSession> OpenSession() const {
     const auto open = [&](ID3D12CommandQueue* target, std::string_view purpose) -> std::shared_ptr<DepthSession> {
       auto session = std::make_shared<DepthSession>();
-      const bool initialized = session->Initialize(device.Get(), target, assets, true);
+      const bool initialized = session->Initialize(device.Get(), target, assets, true, model_input);
       session->ReportSelection(purpose);
       if (!initialized) return {};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -140,6 +141,7 @@ struct AnchorWorker {
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   std::filesystem::path assets;
   HMODULE worker_module = nullptr;
+  DepthModelInput model_input = DepthModelInput::ORIGINAL;
   std::array<std::shared_ptr<Anchor>, 3> pool;
   std::shared_ptr<Anchor> pending;
   std::shared_ptr<Anchor> completed;
@@ -203,7 +205,8 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
     if (!queue_ready) {
       session->error = "Depth worker compute queue creation failed";
     }
-    const bool initialized = queue_ready && session->Initialize(state->device.Get(), queue.Get(), state->assets);
+    const bool initialized = queue_ready
+                           && session->Initialize(state->device.Get(), queue.Get(), state->assets, false, state->model_input);
     session->ReportSelection("anchor worker");
     auto& completed = dispatch->completed;
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);

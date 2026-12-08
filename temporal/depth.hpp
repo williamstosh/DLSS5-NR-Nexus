@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include "../brand.h"
+#include "depth_graph_shape.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
@@ -117,7 +118,15 @@ struct DepthSession {
   // Initialize on a worker, before using the session on the frame path.
   // DirectML uses the supplied queue on the same native device.
   bool Initialize(ID3D12Device* device, ID3D12CommandQueue* command_queue,
-                  const std::filesystem::path& assets, bool gpu_only = false) {
+                  const std::filesystem::path& assets, bool gpu_only = false,
+                  DepthModelInput model_input = DepthModelInput::ORIGINAL) {
+    const auto profile = static_cast<uint32_t>(model_input);
+    if (!ValidDepthModelInput(profile)) {
+      error = "Invalid DA2 input resolution";
+      return false;
+    }
+    const auto [model_width, model_height] = DEPTH_MODEL_EXTENTS[profile];
+    const bool specialize = model_input != DepthModelInput::ORIGINAL;
     auto graph_path = assets / PACKED_ATTENTION_GRAPH;
     if (GetFileAttributesW(graph_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
       const auto attribute_error = GetLastError();
@@ -138,11 +147,13 @@ struct DepthSession {
       error = "Invalid size for " + graph_path.filename().string();
       return false;
     }
-    // Load the same read-only bytes that were checked against the Nexus graph.
+    // Higher profiles specialize a private view after checking the locked
+    // graph. The packaged file and the baseline mapping remain read-only.
     const std::unique_ptr<void, decltype(&CloseHandle)> mapping(
-        CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr), &CloseHandle);
+        CreateFileMappingW(file, nullptr, specialize ? PAGE_WRITECOPY : PAGE_READONLY, 0, 0, nullptr), &CloseHandle);
     const std::unique_ptr<void, decltype(&UnmapViewOfFile)> graph_bytes(
-        (mapping ? MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0) : nullptr), &UnmapViewOfFile);
+        (mapping ? MapViewOfFile(mapping.get(), specialize ? FILE_MAP_COPY : FILE_MAP_READ, 0, 0, 0) : nullptr),
+        &UnmapViewOfFile);
     const auto graph_size = static_cast<ULONG>(file_size.QuadPart);
     std::array<UCHAR, PACKED_ATTENTION_SHA256.size()> digest{};
     if (graph_bytes == nullptr
@@ -153,6 +164,11 @@ struct DepthSession {
     }
     if (digest != PACKED_ATTENTION_SHA256) {
       error = "Packed attention SHA-256 mismatch for " + graph_path.filename().string();
+      return false;
+    }
+    if (specialize && !depth_graph_shape::SpecializeVerifiedGraph(
+                          {static_cast<uint8_t*>(graph_bytes.get()), graph_size}, {model_width, model_height})) {
+      error = "Cannot specialize the packed depth graph";
       return false;
     }
 
@@ -183,7 +199,6 @@ struct DepthSession {
     if (gpu_only && (!Check(api->CreateRunOptions(&queued_options_))
                      || !Check(api->AddRunConfigEntry(queued_options_, "disable_synchronize_execution_providers", "1")))) return false;
 
-    constexpr uint32_t model_height = 294, model_width = 518;
     {
       OrtSessionOptions* options = nullptr;
       if (!Check(api->CreateSessionOptions(&options))) return false;
@@ -229,7 +244,8 @@ struct DepthSession {
           || !check_tensor(api->SessionGetOutputCount, api->SessionGetOutputName, api->SessionGetOutputTypeInfo,
                            OUTPUT_NAME, std::array<int64_t, 3>{1, model_height, model_width})) {
         if (error.empty()) {
-          error = "Depth graph must bind FP32 image [1,3,294,518] and inverse_depth [1,294,518]";
+          error = "Depth graph does not expose matching FP32 image and inverse_depth tensors for "
+                  + std::to_string(model_width) + 'x' + std::to_string(model_height);
         }
         return false;
       }
@@ -245,7 +261,8 @@ struct DepthSession {
     std::string message = "[" NR_NEXUS_NAME "] DA2 ";
     message += purpose;
     if (session != nullptr) {
-      message += " selected packed attention (" + graph_name + ')';
+      message += " selected packed attention (" + graph_name + ", input "
+                 + std::to_string(width) + 'x' + std::to_string(height) + ')';
     } else {
       message += " unavailable; " + error;
     }

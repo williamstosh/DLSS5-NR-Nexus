@@ -22,6 +22,7 @@
 #include "temporal/ffx_pacing_types.hpp"
 #include "temporal/standalone_xefg_guides.hpp"
 #include "temporal_backend_api.hpp"
+#include "temporal_depth_policy.hpp"
 #include "temporal_dxgi.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::client {
@@ -113,8 +114,16 @@ struct Modules {
   std::shared_mutex mutex;
   std::shared_ptr<Module> current;
   CompanionStatus status = CompanionStatus::NOT_CHECKED;
+  DepthModelInput depth_model_input = DepthModelInput::ORIGINAL;
 };
 inline Modules modules;
+
+// Configuration is read before device hooks register. A device context uses
+// that launch selection for the lifetime of its two model workers.
+inline void ConfigureDepthModelInput(DepthModelInput input) {
+  std::unique_lock lock(modules.mutex);
+  modules.depth_model_input = input;
+}
 
 inline output_framerate::DisplayIntervals ReadDisplayIntervalsDxgi(uintptr_t frontend, HWND window, uint64_t generation) {
   if (frontend == 0 || window == nullptr || generation == 0) return {};
@@ -252,6 +261,9 @@ inline void Load() {
   candidate->retain_frontend_module = reinterpret_cast<decltype(Module::retain_frontend_module)>(
       symbol("NexusTemporalRetainFrontendModule"));
   if (candidate->create && candidate->record && candidate->commit && candidate->destroy) {
+    using SetDepthModelInput = void (*)(uint32_t) noexcept;
+    const auto set_depth_model_input = reinterpret_cast<SetDepthModelInput>(symbol("NexusTemporalSetDepthModelInput"));
+    if (set_depth_model_input != nullptr) set_depth_model_input(static_cast<uint32_t>(modules.depth_model_input));
     modules.current = std::move(candidate);
     modules.status = CompanionStatus::READY;
   } else {

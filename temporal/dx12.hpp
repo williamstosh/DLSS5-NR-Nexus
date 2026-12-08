@@ -566,6 +566,7 @@ struct Context {
   std::array<std::shared_ptr<Anchor>, RING_SIZE> pending_anchors;
   std::shared_ptr<AnchorWorker> anchor_worker;
   std::shared_ptr<CurrentDepthModel> current_depth;
+  DepthModelInput depth_model_input = DepthModelInput::ORIGINAL;
   std::array<std::unique_ptr<StandaloneEstimateSlot>, RING_SIZE> standalone_estimates;
   std::atomic<AnchorWorker*> stage_worker{nullptr};
   std::atomic<bool> stage_refresh{false};
@@ -634,6 +635,7 @@ struct Context {
     state->queue = queue;
     state->preferred_queue = preferred;
     state->assets = assets;
+    state->model_input = depth_model_input;
     auto argument = std::make_unique<std::shared_ptr<CurrentDepthModel>>(state);
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                             reinterpret_cast<LPCWSTR>(&LoadCurrentDepthModel), &state->module)) return;
@@ -1380,6 +1382,7 @@ struct Context {
       anchor_worker = std::make_shared<AnchorWorker>();
       anchor_worker->device = device;
       anchor_worker->assets = assets;
+      anchor_worker->model_input = depth_model_input;
       anchor_worker->guide_root = root;
       anchor_worker->guide_pipeline = pipeline;
       if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
