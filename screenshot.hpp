@@ -91,6 +91,7 @@
 #include "control_mask_capture.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include <iomanip>
+#include <locale>
 #include <sstream>
 
 #include "report_bundle.hpp"
@@ -123,6 +124,32 @@ enum class HdrCaptureMode { COMMIT_CORE, MODEL_TRACE };
 struct CaptureRect {
   uint32_t x = 0, y = 0, width = 0, height = 0;
 };
+
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct UpscaledReplayContext {
+  uint64_t source = 0, source_generation = 0, sequence = 0, output = 0, output_epoch = 0, source_ns = 0;
+  CaptureRect color_rect, motion_rect, depth_rect, application_color_rect;
+  uint32_t input_width = 0, input_height = 0, output_width = 0, output_height = 0;
+  uint32_t create_flags = 0, encoding = 0, feed = 0;
+  float motion_scale_x = 0.f, motion_scale_y = 0.f, jitter_x = 0.f, jitter_y = 0.f;
+  float pre_exposure = 1.f, exposure_scale = 1.f, reference_white_nits = 0.f, codec_divisor = 1.f;
+  bool has_jitter = false, reset = false, exposure_bound = false, confidence_bound = false;
+};
+
+struct UpscaledReplayPlane {
+  ID3D12Resource* resource = nullptr;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+};
+
+struct UpscaledReplayStatus {
+  std::filesystem::path directory;
+  uint32_t requested = 0, recorded = 0, saved = 0;
+  uint64_t payload_bytes = 0;
+  const char* phase = "idle";
+  const char* reason = "";
+};
+#endif
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 struct FgConsumerContext {
@@ -3125,6 +3152,183 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
   ReleaseReadbacks(*work);
 }
 
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+constexpr uint64_t kReplayMaxBytes = 1536ull * 1024 * 1024;
+constexpr uint64_t kReplayLiveBytes = 128ull * 1024 * 1024;
+constexpr uint32_t kReplayLiveFrames = 4;
+constexpr uint32_t kReplayMinFrames = 24;
+constexpr uint32_t kReplayMaxFrames = 48;
+constexpr std::array<const char*, 5> kReplayPlaneNames{"S", "M", "D", "E", "C"};
+
+struct ReplayFrame {
+  UpscaledReplayContext context;
+  uint32_t index = 0;
+  bool sealed = false, export_ready = false;
+  uint64_t allocation_bytes = 0;
+  std::array<DiagnosticPlane, 5> planes;
+  std::shared_ptr<submission::RecordingStatus> recording;
+  ~ReplayFrame() {
+    for (auto& plane : planes) {
+      if (plane.readback != nullptr) plane.readback->Release();
+    }
+  }
+};
+
+inline std::mutex replay_mutex;
+inline UpscaledReplayStatus replay_status;
+inline std::atomic_bool replay_armed{false};
+inline std::atomic_bool replay_job_ready{false};
+inline std::atomic_bool replay_has_live{false};
+inline std::array<std::unique_ptr<ReplayFrame>, kReplayLiveFrames> replay_slots;
+inline UpscaledReplayContext replay_first, replay_last;
+inline uint64_t replay_live_bytes = 0, replay_deadline = 0;
+
+inline void StopReplayLocked(const char* reason) {
+  replay_armed.store(false, std::memory_order_release);
+  if (std::strcmp(replay_status.phase, "failed") == 0) return;
+  replay_status.phase = "failed";
+  replay_status.reason = reason;
+}
+
+inline bool WriteUpscaledReplayFrame(const std::filesystem::path& directory, ReplayFrame& frame) {
+  const auto prefix = directory / ("frame-" + std::to_string(frame.index));
+  auto path = prefix;
+  path += ".meta";
+  std::ofstream meta(path, std::ios::binary);
+  if (!meta) return false;
+  const auto& c = frame.context;
+  meta.imbue(std::locale::classic());
+  meta << std::setprecision(std::numeric_limits<float>::max_digits10)
+       << "schema=nr-nexus-upscaled-replay-v1\nindex=" << frame.index
+       << "\nsource=" << c.source << "\nsource_generation=" << c.source_generation << "\nsequence=" << c.sequence
+       << "\noutput=" << c.output << "\noutput_epoch=" << c.output_epoch << "\nsource_ns=" << c.source_ns
+       << "\ninput_width=" << c.input_width << "\ninput_height=" << c.input_height
+       << "\noutput_width=" << c.output_width << "\noutput_height=" << c.output_height
+       << "\ncreate_flags=" << c.create_flags << "\nencoding=" << c.encoding << "\nfeed=" << c.feed
+       << "\nmotion_scale_x=" << c.motion_scale_x << "\nmotion_scale_y=" << c.motion_scale_y
+       << "\nhas_jitter=" << c.has_jitter << "\njitter_x=" << c.jitter_x << "\njitter_y=" << c.jitter_y
+       << "\nreset=" << c.reset << "\npre_exposure=" << c.pre_exposure << "\nexposure_scale=" << c.exposure_scale
+       << "\nreference_white_nits=" << c.reference_white_nits << "\ncodec_divisor=" << c.codec_divisor
+       << "\nrecording=" << frame.recording->list << "\nrecording_generation=" << frame.recording->generation << '\n';
+  const auto rect = [&meta](const char* name, CaptureRect value) {
+    meta << name << '=' << value.x << ',' << value.y << ',' << value.width << ',' << value.height << '\n';
+  };
+  rect("color_rect", c.color_rect);
+  rect("application_color_rect", c.application_color_rect);
+  rect("motion_rect", c.motion_rect);
+  rect("depth_rect", c.depth_rect);
+  for (size_t i = 0; i != frame.planes.size(); ++i) {
+    auto& plane = frame.planes[i];
+    const auto* name = kReplayPlaneNames[i];
+    if (plane.readback == nullptr) {
+      meta << name << "=null\n";
+      continue;
+    }
+    const auto row_bytes = size_t(plane.width) * DiagnosticPixelBytes(plane.format);
+    auto raw_path = prefix;
+    raw_path += std::string(".") + name + ".raw";
+    std::ofstream raw(raw_path, std::ios::binary);
+    if (!raw) return false;
+    void* mapped = nullptr;
+    if (FAILED(plane.readback->Map(0, nullptr, &mapped)) || mapped == nullptr) return false;
+    const auto* base = static_cast<const char*>(mapped) + plane.footprint.Offset;
+    for (uint32_t y = 0; y != plane.height && raw; ++y) {
+      raw.write(base + size_t(y) * plane.footprint.Footprint.RowPitch, static_cast<std::streamsize>(row_bytes));
+    }
+    const D3D12_RANGE no_writes{0, 0};
+    plane.readback->Unmap(0, &no_writes);
+    raw.close();
+    if (!raw) return false;
+    meta << name << "=" << raw_path.filename().string() << '\n'
+         << name << ".dxgi=" << plane.source_format << '\n'
+         << name << ".width=" << plane.width << '\n' << name << ".height=" << plane.height << '\n'
+         << name << ".row_bytes=" << row_bytes << '\n';
+  }
+  meta << "complete=1\n";
+  meta.close();
+  return static_cast<bool>(meta);
+}
+
+// The ordinary screenshot worker also drains this mailbox, outside the render thread.
+inline void DrainUpscaledReplay() noexcept {
+  std::unique_ptr<ReplayFrame> frame;
+  std::filesystem::path directory;
+  try {
+    {
+      std::scoped_lock lock(replay_mutex);
+      const auto pos = std::find_if(replay_slots.begin(), replay_slots.end(), [](const auto& slot) {
+        return slot != nullptr && slot->export_ready;
+      });
+      replay_job_ready.store(false, std::memory_order_release);
+      if (pos == replay_slots.end()) return;
+      frame = std::move(*pos);
+      replay_job_ready.store(std::ranges::any_of(replay_slots, [](const auto& slot) {
+        return slot != nullptr && slot->export_ready;
+      }), std::memory_order_release);
+      directory = replay_status.directory;
+    }
+    const bool saved = WriteUpscaledReplayFrame(directory, *frame);
+    std::scoped_lock lock(replay_mutex);
+    replay_live_bytes -= frame->allocation_bytes;
+    replay_has_live.store(replay_live_bytes != 0, std::memory_order_release);
+    if (!saved) {
+      StopReplayLocked("write_failed");
+    } else if (++replay_status.saved == replay_status.requested && std::strcmp(replay_status.phase, "draining") == 0) {
+      replay_status.phase = "complete";
+    }
+  } catch (...) {
+    std::scoped_lock lock(replay_mutex);
+    if (frame != nullptr) {
+      replay_live_bytes -= frame->allocation_bytes;
+      replay_has_live.store(replay_live_bytes != 0, std::memory_order_release);
+    }
+    StopReplayLocked("write_exception");
+  }
+}
+
+inline void PollUpscaledReplay() {
+  if (!replay_armed.load(std::memory_order_acquire) && !replay_has_live.load(std::memory_order_acquire)) return;
+  std::scoped_lock lock(replay_mutex);
+  if (replay_armed.load() && GetTickCount64() >= replay_deadline) {
+    StopReplayLocked("source_timeout");
+  }
+  if (replay_status.recorded != replay_status.saved && GetTickCount64() >= replay_deadline
+      && std::strcmp(replay_status.phase, "draining") == 0) {
+    StopReplayLocked("completion_timeout");
+  }
+  for (auto& frame : replay_slots) {
+    if (!frame || frame->export_ready) continue;
+    // A completed but replayable recording could still change the readback bytes.
+    if (!std::ranges::all_of(frame->planes, [](const auto& plane) {
+          return submission::ResourceReleasable(plane.readback);
+        })) continue;
+    std::vector<std::pair<FenceRef, uint64_t>> tokens;
+    if (!frame->sealed || !std::ranges::all_of(frame->planes, [&](const auto& plane) {
+          return plane.readback == nullptr
+              || submission::UseSubmissionTokens(plane.readback, &tokens, frame->recording.get(), true)
+                   == submission::UseSubmission::kRetiredOnce;
+        })) {
+      replay_live_bytes -= frame->allocation_bytes;
+      replay_has_live.store(replay_live_bytes != 0, std::memory_order_release);
+      frame.reset();
+      StopReplayLocked("recording_not_retired_once");
+      continue;
+    }
+    frame->export_ready = true;
+  }
+  if (std::ranges::any_of(replay_slots, [](const auto& frame) {
+        return frame != nullptr && frame->export_ready;
+      })) {
+    {
+      std::scoped_lock queue_lock(job_mutex);
+      replay_job_ready.store(true, std::memory_order_release);
+    }
+    job_signal.notify_one();
+  }
+}
+#endif
+
 inline void WorkerLoop() noexcept {
   // Pin the addon module for the lifetime of this thread.  The worker is
   // detached by design (see the header contract), so a mid-session FreeLibrary
@@ -3147,6 +3351,9 @@ inline void WorkerLoop() noexcept {
         return shutdown_requested.load(std::memory_order_acquire) || job.has_value() || !hdr_jobs.empty()
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
                || xefg_control_pending.load()
+#endif
+#if defined(NR_NEXUS_DEV_CONTROL)
+               || replay_job_ready.load(std::memory_order_acquire)
 #endif
                || sequence_manifest_dirty.load() || control_mask_capture::WorkPending();
       });
@@ -3192,6 +3399,9 @@ inline void WorkerLoop() noexcept {
     if (control_mask_capture::WorkPending()) {
       control_mask_capture::ProcessPending(renodx::utils::path::GetReShadeBasePath() / L"NR Diagnostics");
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (replay_job_ready.load(std::memory_order_acquire)) DrainUpscaledReplay();
+#endif
     if (work) ProcessJob(std::move(work));
     sequence_manifest_busy.store(true);
     if (sequence_manifest_dirty.exchange(false)) {
@@ -3231,6 +3441,9 @@ inline void WorkerLoop() noexcept {
     sequence_manifest_busy.store(false);
     if (shutdown_requested.load(std::memory_order_acquire)) {
       std::scoped_lock lock(job_mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (replay_job_ready.load(std::memory_order_acquire)) continue;
+#endif
       if (!job && hdr_jobs.empty() && !sequence_manifest_dirty.load() && !control_mask_capture::WorkPending()) return;
     }
   }
@@ -5553,7 +5766,192 @@ inline void AbortPending() {
 // hook's exact submission proofs are live (dlssnr's queue_tracking_active).
 // Fast path when idle is a few atomic loads. Settled captures are moved to the
 // worker; all heavy work happens off this thread.
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline bool StartUpscaledReplay(const std::filesystem::path& parent, uint32_t frame_count) {
+  using namespace internal;
+  if (frame_count < kReplayMinFrames || frame_count > kReplayMaxFrames
+      || shutdown_requested.load() || !parent.is_absolute()
+      || _wcsicmp(parent.root_name().c_str(), L"D:") != 0) return false;
+  std::error_code ec;
+  const auto resolved = std::filesystem::canonical(parent, ec);
+  if (ec || _wcsicmp(resolved.root_name().c_str(), L"D:") != 0
+      || !std::filesystem::is_directory(resolved, ec)) return false;
+  auto ancestor = resolved;
+  bool inside_project_tmp = false;
+  while (ancestor.has_relative_path()) {
+    if (ancestor.filename() == L"tmp" && std::filesystem::is_regular_file(ancestor.parent_path() / L"screenshot.hpp", ec)
+        && std::filesystem::is_regular_file(ancestor.parent_path() / L"AGENTS.md", ec)) {
+      inside_project_tmp = true;
+      break;
+    }
+    ancestor = ancestor.parent_path();
+  }
+  if (!inside_project_tmp) return false;
+  const auto space = std::filesystem::space(resolved, ec);
+  if (ec || space.available < kReplayMaxBytes + 128ull * 1024 * 1024) return false;
+  std::scoped_lock lock(replay_mutex);
+  if (replay_armed.load() || replay_live_bytes != 0 || !EnsureWorkerStarted()) return false;
+  const auto directory = resolved / (L"nr-replay-" + std::to_wstring(GetCurrentProcessId())
+                                      + L"-" + std::to_wstring(GetTickCount64()));
+  if (!std::filesystem::create_directory(directory, ec)) return false;
+  replay_first = {};
+  replay_last = {};
+  replay_status = {.directory = directory, .requested = frame_count, .phase = "armed"};
+  replay_deadline = GetTickCount64() + 30000;
+  replay_armed.store(true, std::memory_order_release);
+  return true;
+}
+
+inline UpscaledReplayStatus ReadUpscaledReplay() {
+  std::scoped_lock lock(internal::replay_mutex);
+  return internal::replay_status;
+}
+
+inline void CancelUpscaledReplay() {
+  std::scoped_lock lock(internal::replay_mutex);
+  if (internal::replay_armed.load() || std::strcmp(internal::replay_status.phase, "draining") == 0) {
+    internal::StopReplayLocked("cancelled");
+  }
+}
+
+inline bool WantsUpscaledReplay() {
+  return internal::replay_armed.load(std::memory_order_acquire);
+}
+
+inline bool RecordUpscaledReplay(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+                                 const UpscaledReplayContext& c,
+                                 const std::array<UpscaledReplayPlane, 5>& input) noexcept {
+  using namespace internal;
+  if (!WantsUpscaledReplay() || device == nullptr || list == nullptr) return false;
+  try {
+    std::scoped_lock lock(replay_mutex);
+    if (!replay_armed.load()) return false;
+    const auto fail = [](const char* reason) {
+      StopReplayLocked(reason);
+      return false;
+    };
+    if (GetTickCount64() >= replay_deadline) return fail("source_timeout");
+    if (c.source == 0 || c.source_generation == 0 || c.sequence == 0 || c.output == 0 || c.output_epoch == 0
+        || c.source_ns == 0 || c.input_width == 0 || c.input_height == 0 || c.output_width == 0 || c.output_height == 0
+        || !std::isfinite(c.motion_scale_x) || !std::isfinite(c.motion_scale_y)
+        || (c.has_jitter && (!std::isfinite(c.jitter_x) || !std::isfinite(c.jitter_y)))
+        || !std::isfinite(c.pre_exposure) || !std::isfinite(c.exposure_scale)
+        || !std::isfinite(c.reference_white_nits) || !std::isfinite(c.codec_divisor)) return fail("invalid_source_contract");
+    if (replay_status.recorded != 0) {
+      if (c.source != replay_first.source || c.output != replay_first.output) return false;
+      if (c.source_generation != replay_first.source_generation || c.output_epoch != replay_first.output_epoch) {
+        return fail("source_generation_changed");
+      }
+      if (c.sequence == replay_last.sequence && c.source_ns == replay_last.source_ns) return false;
+      if (c.sequence != replay_last.sequence + 1 || c.source_ns <= replay_last.source_ns) return fail("source_gap");
+    }
+    if (input[0].resource == nullptr || input[1].resource == nullptr || input[2].resource == nullptr
+        || c.exposure_bound != (input[3].resource != nullptr)
+        || c.confidence_bound != (input[4].resource != nullptr)) return fail("missing_or_unbound_plane");
+    auto pos = std::find(replay_slots.begin(), replay_slots.end(), nullptr);
+    if (pos == replay_slots.end()) return fail("capture_ring_full");
+    auto frame = std::make_unique<ReplayFrame>();
+    frame->context = c;
+    frame->index = replay_status.recorded;
+    frame->recording = submission::ObserveRecording(list);
+    if (!frame->recording || frame->recording->list == 0 || (frame->recording->list >> 63) != 0
+        || frame->recording->closed.load()) return fail("recording_unknown");
+    const std::array visible{c.color_rect, c.motion_rect, c.depth_rect, CaptureRect{}, CaptureRect{}};
+    uint64_t payload = 0;
+    for (size_t i = 0; i != input.size(); ++i) {
+      if (input[i].resource == nullptr) continue;
+      if (std::any_of(input.begin(), input.begin() + i, [&](const auto& earlier) {
+            return earlier.resource == input[i].resource;
+          })) return fail("aliased_input_planes");
+      auto& plane = frame->planes[i];
+      const auto desc = input[i].resource->GetDesc();
+      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width == 0 || desc.Width > 1920
+          || desc.Height == 0 || desc.Height > 1080 || desc.DepthOrArraySize != 1
+          || desc.SampleDesc.Count != 1 || DiagnosticPixelBytes(desc.Format) == 0) return fail("input_plane_layout_unsupported");
+      if (i < 3 && (visible[i].width == 0 || visible[i].height == 0
+          || visible[i].x >= desc.Width || visible[i].y >= desc.Height
+          || visible[i].width > desc.Width - visible[i].x
+          || visible[i].height > desc.Height - visible[i].y)) return fail("invalid_visible_rect");
+      plane.format = desc.Format;
+      plane.source_format = desc.Format;
+      plane.width = static_cast<uint32_t>(desc.Width);
+      plane.height = desc.Height;
+      uint64_t unpadded_row = 0;
+      uint32_t rows = 0;
+      device->GetCopyableFootprints(&desc, 0, 1, 0, &plane.footprint, &rows, &unpadded_row, &plane.total_bytes);
+      if (unpadded_row != uint64_t(plane.width) * DiagnosticPixelBytes(plane.format)
+          || rows != plane.height || !DiagnosticFootprintValid(plane)) return fail("input_plane_footprint_unsupported");
+      frame->allocation_bytes += plane.total_bytes;
+      payload += unpadded_row * rows;
+    }
+    if (replay_live_bytes + frame->allocation_bytes > kReplayLiveBytes) return fail("capture_live_budget");
+    if (replay_status.payload_bytes + payload > kReplayMaxBytes) return fail("capture_disk_budget");
+
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+    for (auto& plane : frame->planes) {
+      if (plane.total_bytes == 0) continue;
+      const D3D12_RESOURCE_DESC buffer{
+          .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+          .Width = plane.total_bytes, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+          .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&plane.readback)))) return fail("readback_allocation_failed");
+    }
+    // Move into the bounded owner before recording any GPU references.
+    *pos = std::move(frame);
+    auto& recorded = **pos;
+    replay_live_bytes += recorded.allocation_bytes;
+    replay_has_live.store(true, std::memory_order_release);
+    for (size_t i = 0; i != input.size(); ++i) {
+      const auto& src = input[i];
+      if (src.resource == nullptr) continue;
+      const auto& plane = recorded.planes[i];
+      const auto before_copy = src.state;
+      D3D12_RESOURCE_BARRIER transition{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+          .Transition = {.pResource = src.resource, .Subresource = 0,
+                         .StateBefore = before_copy, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+      submission::TrackUse(list, plane.readback);
+      if (before_copy != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+        list->ResourceBarrier(1, &transition);
+      }
+      const D3D12_TEXTURE_COPY_LOCATION from{
+          .pResource = src.resource, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+      const D3D12_TEXTURE_COPY_LOCATION to{
+          .pResource = plane.readback, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = plane.footprint};
+      list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+      if (before_copy != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+        std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+        list->ResourceBarrier(1, &transition);
+      }
+    }
+    recorded.sealed = true;
+    if (replay_status.recorded == 0) replay_first = c;
+    replay_last = c;
+    replay_status.payload_bytes += payload;
+    if (++replay_status.recorded == replay_status.requested) {
+      replay_armed.store(false, std::memory_order_release);
+      replay_status.phase = "draining";
+    } else {
+      replay_status.phase = "recording";
+    }
+    return true;
+  } catch (...) {
+    std::scoped_lock lock(replay_mutex);
+    StopReplayLocked("recording_exception");
+    return false;
+  }
+}
+#endif
+
 inline void OnPresent(uint64_t generation, bool exact_proofs) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  try {
+    internal::PollUpscaledReplay();
+  } catch (...) {
+    CancelUpscaledReplay();
+  }
+#endif
   ConsumeDeferredDeviceAbort();
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
   struct XefgGateCleanup {
