@@ -123,6 +123,8 @@ struct Batch {
   std::atomic_uint64_t input_ready_qpc{0};
   std::atomic_uint32_t submitted_phases{0};
   uint64_t closed_qpc = 0, input_ready_at_close_qpc = 0, input_completed_at_close = 0;
+  uint64_t wait_wake_qpc = 0;
+  uint32_t wait_phase = 0;
   uint32_t submitted_at_close = 0, ready_at_close = 0, duplicates_at_close = 0, accepted_phases = 0, busy_phases = 0;
   bool finished_at_close = false;
 #endif
@@ -393,6 +395,13 @@ inline void RunGeneratorWorker(Worker& worker) {
     bool certified_phase = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool tracing = xefg_stage_timing::Enabled();
+    const auto stamp = [&] { return (tracing ? xefg_stage_timing::Qpc() : 0); };
+    const auto worker_begin = stamp();
+    uint64_t bound_at = 0;
+    struct PhaseWork {
+      uint64_t submit_begin = 0, submit_end = 0, endpoint_enqueued = 0, endpoint_complete = 0, published = 0;
+    };
+    std::array<PhaseWork, vfg::MAX_OUTPUT_SLOTS> phase_work{};
     const auto observe_input = [&] {
       if (!tracing || batch.input_ready_qpc.load(std::memory_order_relaxed) != 0) return;
       const auto completed = images->input_ready->GetCompletedValue();
@@ -406,10 +415,18 @@ inline void RunGeneratorWorker(Worker& worker) {
       observe_input();
 #endif
       error = generator->BindPair(batch.previous, batch.current, batch.input_value, batch.multiplier);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      bound_at = stamp();
+#endif
       if (error.Ok() && !batch.cancelled.load(std::memory_order_acquire)) {
         const auto submit_phase = [&](uint32_t phase) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          auto& work = phase_work[phase - 1];
+          work.submit_begin = stamp();
+#endif
           auto submitted = generator->SubmitPhase(phase);
 #if defined(NR_NEXUS_DEV_CONTROL)
+          work.submit_end = stamp();
           if (submitted && tracing) batch.submitted_phases.fetch_or(1u << phase, std::memory_order_release);
 #endif
           return submitted;
@@ -419,6 +436,7 @@ inline void RunGeneratorWorker(Worker& worker) {
         while (submitted && !batch.cancelled.load(std::memory_order_acquire)) {
           error = generator->BeginEndpointCheck(submitted);
 #if defined(NR_NEXUS_DEV_CONTROL)
+          phase_work[submitted.phase - 1].endpoint_enqueued = stamp();
           observe_input();
 #endif
           if (!error.Ok()) break;
@@ -431,6 +449,9 @@ inline void RunGeneratorWorker(Worker& worker) {
           const bool overlap = has_next && generator->OutputSlot(next_phase - 1).resource != nullptr;
           auto next = (overlap ? submit_phase(next_phase) : vfg::PhaseSubmission{});
           const auto result = generator->FinishEndpointCheck(submitted);
+#if defined(NR_NEXUS_DEV_CONTROL)
+          phase_work[phase - 1].endpoint_complete = stamp();
+#endif
           if (!result) {
             error = result.error;
             break;
@@ -447,6 +468,9 @@ inline void RunGeneratorWorker(Worker& worker) {
             }
             std::unique_lock publish(worker.mutex);
             auto& phases = (result.duplicate_endpoint ? batch.duplicate_phases : batch.ready_phases);
+#if defined(NR_NEXUS_DEV_CONTROL)
+            phase_work[phase - 1].published = stamp();
+#endif
             phases.fetch_or(1u << phase, std::memory_order_release);
             worker.wake.notify_all();
           }
@@ -458,12 +482,33 @@ inline void RunGeneratorWorker(Worker& worker) {
       const auto ended = generator->EndPair(&can_retry_evaluation);
       if (!ended.Ok()) error = ended;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto retired_at = stamp();
+#endif
     lock.lock();
     if (revision == worker.request.revision) worker.RecordPairResult(batch.generation, error, can_retry_evaluation, certified_phase);
     // An uncertain CUDA retirement makes this instance ineligible for any
     // later pair. Its mappings stay with the worker until real teardown.
     batch.finished.store(true, std::memory_order_release);
     worker.wake.notify_all();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (tracing) {
+      lock.unlock();
+      const auto fence = reinterpret_cast<uintptr_t>(images->input_ready.Get());
+      for (auto phase = batch.FirstPhase(); phase < batch.EndPhase(); ++phase) {
+        const auto& work = phase_work[phase - 1];
+        if (phase != batch.FirstPhase() && work.submit_begin == 0) break;
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgDx12Work", TraceLoggingLevel(5),
+            TraceLoggingUInt64(batch.generation, "WindowGeneration"), TraceLoggingUInt64(fence, "InputFence"),
+            TraceLoggingUInt64(batch.input_value, "InputFenceValue"), TraceLoggingUInt32(phase, "Phase"),
+            TraceLoggingUInt64(worker_begin, "WorkerBeginQpc"), TraceLoggingUInt64(bound_at, "BoundAtQpc"),
+            TraceLoggingUInt64(work.submit_begin, "SubmitBeginQpc"), TraceLoggingUInt64(work.submit_end, "SubmitEndQpc"),
+            TraceLoggingUInt64(work.endpoint_enqueued, "EndpointEnqueuedQpc"),
+            TraceLoggingUInt64(work.endpoint_complete, "EndpointCompleteQpc"),
+            TraceLoggingUInt64(work.published, "PhasePublishedQpc"), TraceLoggingUInt64(retired_at, "RetiredAtQpc"));
+      }
+    }
+#endif
   }
 }
 
@@ -1016,6 +1061,8 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(pending.arrival_qpc, "SourceArrivalQpc"),
         TraceLoggingUInt32(static_cast<uint32_t>(preparation_), "Preparation"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->closed_qpc : 0, "PhaseCloseQpc"),
+        TraceLoggingUInt64(!generated && batch != nullptr ? batch->wait_wake_qpc : 0, "LastPhaseWaitWakeQpc"),
+        TraceLoggingUInt32(!generated && batch != nullptr ? batch->wait_phase : 0, "LastWaitPhase"),
         TraceLoggingUInt32(static_cast<uint32_t>(pending.end_reason), "PhaseCloseReason"),
         TraceLoggingUInt32(pending.considered_phases, "ConsideredPhaseMask"),
         TraceLoggingUInt32(pending.remaining_at_close, "RemainingPhaseMaskAtClose"),
@@ -1159,6 +1206,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         // nominal slot. Wait for useful output or a terminal result within B's budget.
         worker_->wake.wait_until(lock, ready_deadline, phase_resolved);
         const auto wake = Clock::now();
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (tracing) {
+          batch.wait_wake_qpc = xefg_stage_timing::Qpc();
+          batch.wait_phase = phase;
+        }
+#endif
         if (!batch.media && (!ready() || wake >= ready_deadline)) {
           pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(wait_begin, wake);
         }

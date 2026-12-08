@@ -194,6 +194,7 @@ class VfgTimingTests(unittest.TestCase):
                          ImageFenceCompletedAtPresent=4, InputFence=90, InputFenceValue=11),
             self.attempt(140, phase=2, ImageReadyQpc=139),
             self.attempt(160, PhaseCloseQpc=155, SourceArrivalQpc=101, InputReadyAtCloseQpc=0,
+                         LastWaitPhase=3, LastPhaseWaitWakeQpc=154,
                          InputFence=90, InputFenceValue=11, InputFenceCompletedAtClose=12, ReadyPhaseMaskAtClose=6,
                          ConsideredPhaseMask=14, SubmittedPhaseMaskAtClose=6, RemainingPhaseMaskAtClose=8,
                          PhaseCloseReason=4, PhaseDeadlineFromArrivalUs=54000, PhaseTargetFromArrivalUs=48000,
@@ -231,6 +232,18 @@ class VfgTimingTests(unittest.TestCase):
         self.assertEqual(after["source_arrival_qpc"], 101)
         self.assertTrue(after["worker_finished_at_close"])
         self.assertIsNone(before["busy_phase_mask"])
+
+    def test_worker_timing_can_arrive_after_base_and_requires_the_same_fence(self):
+        trace, display = self.fixture()
+        worker_fields = dict(WindowGeneration="7", InputFence="90", InputFenceValue="11",
+                             Phase="3", PhasePublishedQpc="156", SubmitBeginQpc="147")
+        trace["work"] = [dict(pid=12, tid=99, qpc=169, fields=worker_fields),
+                         dict(pid=12, tid=99, qpc=170, fields=dict(worker_fields, InputFence="89"))]
+        after = timing.reduce_vfg_timeline(trace, display)["attempts"][-1]
+        self.assertEqual((after["last_wait_phase"], after["last_phase_wait_wake_qpc"]), (3, 154))
+        self.assertEqual([work["PhasePublishedQpc"] for work in after["worker_phases"]], [156])
+        trace["valid"] = False
+        self.assertNotIn("worker_phases", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
 
     def test_loss_holds_attribution_and_preserves_observed_results(self):
         trace, display = self.fixture()
