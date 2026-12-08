@@ -2533,7 +2533,7 @@ inline constexpr bool kCostMeter = true;
 // so the resolve reads the model's output bit for bit.
 inline constexpr bool kLookMode = false;
 inline constexpr look::Settings kLook{};
-inline constexpr uint32_t kAccumulationMode = static_cast<uint32_t>(look::AccumulationMode::AUTO);
+inline constexpr uint32_t kAccumulationMode = static_cast<uint32_t>(look::kAccumulationDefaultMode);
 inline constexpr bool kEditReuse = false;
 // NREditTrace: observe-only statistics of the model's edit, off.
 inline constexpr bool kEditTrace = false;
@@ -40994,8 +40994,9 @@ inline void LoadConfiguration() {
       configuration::Get(nullptr, kConfigSection, keys.old_manual, old.manual_mode);
       configuration::Get(nullptr, kConfigSection, keys.old_time, old.manual_ms);
       uint32_t detail = 0;
-      configuration::Get(nullptr, kConfigSection, keys.old_detail, detail);
-      old.detail = static_cast<look::LegacyDetail>(SanitizeEnumKey(detail, 0u, 0u, 2u, keys.old_detail));
+      if (configuration::Get(nullptr, kConfigSection, keys.old_detail, detail)) {
+        old.detail = static_cast<look::LegacyDetail>(SanitizeEnumKey(detail, 0u, 0u, 2u, keys.old_detail));
+      }
       old.manual_mode = SanitizeEnumKey(old.manual_mode, 0u, 0u, 2u, keys.old_manual);
       old.manual_ms = SanitizeFloatKey(old.manual_ms, 60.f, look::kAccumulationMinMs, look::kAccumulationMaxMs, keys.old_time);
       parsed = look::MigrateLegacyAccumulation(old);

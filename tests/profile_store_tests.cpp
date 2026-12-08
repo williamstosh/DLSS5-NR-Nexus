@@ -107,7 +107,7 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
   for (std::size_t pass = 0; pass < look::kAccumulationKeys.size(); ++pass) {
     const auto& keys = look::kAccumulationKeys[pass];
     defaults[keys.result] = false;
-    defaults[keys.mode] = static_cast<uint32_t>(look::AccumulationMode::AUTO);
+    defaults[keys.mode] = static_cast<uint32_t>(look::kAccumulationDefaultMode);
     defaults[keys.time] = 80.f;
     defaults[keys.pre_sr] = false;
     for (const auto* key : {keys.mode, keys.time, keys.pre_sr}) {
@@ -126,6 +126,12 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
             && empty.slots[1].snapshot.empty() && empty.slots[1].overrides.empty()
             && profiles::Resolve(1, empty.slots[1], defaults, Validate).at("NREditAccumulationMs") == 80.f,
         "Unused first-install recipe keeps the current default without causing a write");
+  for (std::size_t index = 0; index < 3; ++index) {
+    const auto recipe = profiles::Resolve(index, empty.slots[index], defaults, Validate);
+    for (const auto& keys : look::kAccumulationKeys) {
+      Check(recipe.at(keys.mode) == 1u, "Official recipes use ordinary accumulation by default on each Pass");
+    }
+  }
 
   auto old = profiles::EmptyState("legacy-temporal-owner");
   old.slots[0].template_version = 3;
@@ -137,7 +143,7 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
       {"NRPass2DetailStability", 1u}, {"NRPass3EditAccumulationMode", 2u}, {"NRPass3EditAccumulationMs", 70.f},
       {"NRPass3EditAccumulationPreSR", false}};
   old.slots[1].template_version = 2;
-  old.slots[1].overrides = {{"NRIntensity", .71}};  // sparse pre-feature recipe
+  old.slots[1].overrides = {{"NRIntensity", .71}, {"NRPass2DetailStability", 0u}};  // sparse pre-feature recipe
   old.slots[3].template_version = 3;
   old.slots[3].populated = true;
   old.slots[3].name = "Kept custom snapshot";
@@ -174,11 +180,13 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
   Check(resolved["NRPass4EditAccumulationMode"] == 0u && resolved["NRPass4LookFollowPass1"] == true
             && loaded.slots[0].snapshot == resolved,
         "Dormant Pass 4 temporal choice survives inheritance and full template recomputation");
-  Check(loaded.slots[1].snapshot["NREditAccumulationMode"] == 3u
+  Check(loaded.slots[1].snapshot["NREditAccumulationMode"] == 1u
             && !loaded.slots[1].overrides.contains("NREditAccumulationMode")
             && loaded.slots[1].snapshot["NREditAccumulationMs"] == 103.f
-            && loaded.slots[1].overrides["NREditAccumulationMs"] == 103.f,
-        "A previously used sparse official template keeps old Auto intent and its response");
+            && loaded.slots[1].overrides["NREditAccumulationMs"] == 103.f
+            && loaded.slots[1].snapshot["NRPass2EditAccumulationMode"] == 3u
+            && loaded.slots[1].overrides["NRPass2EditAccumulationMode"] == 3u,
+        "A sparse official template preserves explicit Auto but adopts ordinary for an absent choice");
   Check(loaded.slots[3].snapshot["NREditAccumulationMode"] == 1u
             && loaded.slots[3].snapshot["NREditAccumulationMs"] == 116.f
             && loaded.slots[3].snapshot["NREditAccumulationPreSR"] == true

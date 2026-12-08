@@ -466,7 +466,7 @@ Expand **Temporal stability** in the result editor. It smooths the changes made 
 
 | Temporal control | Default / options | Use |
 | --- | --- | --- |
-| NR temporal stabilization | **Auto**, **Off**, **Optical flow accumulation**, **Optical flow accumulation+** | **Auto** uses regular accumulation with game motion and turns it off when NR uses estimated AMD or NVIDIA optical flow. Choose a mode directly to override Auto. **+** favors consistent changes over weak, short-lived ones. |
+| NR temporal stabilization | **Optical flow accumulation** (default), **Optical flow accumulation+**, **Auto**, **Off** | The default works with game motion or an available AMD/NVIDIA estimate. **Auto** uses regular accumulation with game motion and turns it off when NR uses estimated optical flow. **+** favors consistent changes over weak, short-lived ones. Saved choices are kept. |
 | Response time | **80 ms** on fresh installs; **10–250 ms** | Higher values keep the changes steadier but react more slowly to new lighting. |
 | Also before upscaling | **Off** on fresh installs | By default, stabilization applies to compatible Upscaled and Present paths. Turn this on to use it at Render too. |
 
@@ -1151,7 +1151,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 时域控件 | 默认／选项 | 用途 |
 | --- | --- | --- |
-| NR 时域稳定 | **自动**、**关**、**光流累积**、**光流累积+** | **自动**在使用游戏运动矢量时采用普通累积，在 NR 实际使用 AMD 或 NVIDIA 估算光流时关闭。直接选择模式可覆盖自动行为。**累积+**更倾向于保留持续的变化。 |
+| NR 时域稳定 | **光流累积**（默认）、**光流累积+**、**自动**、**关** | 默认模式使用游戏运动矢量，也可使用已就绪的 AMD／NVIDIA 估算光流。**自动**在使用游戏运动矢量时采用普通累积，在 NR 实际使用估算光流时关闭。**累积+**更倾向于保留持续的变化。已保存的选择会保留。 |
 | 响应时间 | 全新安装为 **80 ms**；**10–250 ms** | 越长越稳，但响应新光照也越慢。 |
 | 也用于超分前 | 全新安装默认**关** | 默认用于兼容的超分后和 Present 路径；开启后，Render 阶段也可使用。 |
 

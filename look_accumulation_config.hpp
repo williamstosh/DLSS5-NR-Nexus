@@ -18,7 +18,7 @@
 namespace renodx::addons::dlss5::look {
 
 struct AccumulationSettings {
-  AccumulationMode mode = AccumulationMode::AUTO;
+  AccumulationMode mode = kAccumulationDefaultMode;
   float response_ms = kAccumulationDefaultMs;
   bool pre_sr = false;
 };
@@ -29,7 +29,7 @@ struct LegacyAccumulation {
   bool adjust_results = false;
   uint32_t manual_mode = 0;
   float manual_ms = 60.f;
-  LegacyDetail detail = LegacyDetail::AUTO;
+  std::optional<LegacyDetail> detail;
 };
 
 inline constexpr float kLegacyAutoResponseMs = 103.f;  // -1/(60 * log(0.85))
@@ -42,7 +42,7 @@ inline AccumulationSettings MigrateLegacyAccumulation(LegacyAccumulation old) {
   }
   if (old.detail == LegacyDetail::OFF) return {AccumulationMode::OFF, kAccumulationDefaultMs, false};
   if (old.detail == LegacyDetail::ALWAYS) return {AccumulationMode::OPTICAL_FLOW, kLegacyAutoResponseMs, true};
-  return {AccumulationMode::AUTO, kLegacyAutoResponseMs, false};
+  return {(old.detail.has_value() ? AccumulationMode::AUTO : kAccumulationDefaultMode), kLegacyAutoResponseMs, false};
 }
 
 struct AccumulationKeys {
@@ -146,7 +146,7 @@ inline std::array<bool, kAccumulationKeys.size()> MigrateAccumulationSettings(
 
     if (input == Input::COMPLETE) {
       const auto config = MigrateLegacyAccumulation({adjust.value_or(false), manual.value_or(0),
-          time.value_or(60.f), static_cast<LegacyDetail>(detail.value_or(0))});
+          time.value_or(60.f), detail.has_value() ? std::optional{static_cast<LegacyDetail>(*detail)} : std::nullopt});
       SetStrategy(settings, f, config);
       SetMissing(settings, f.time, config.response_ms);
     } else {

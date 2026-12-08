@@ -134,7 +134,8 @@ inline bool MigrateEditAccumulation(State* state, const Json& registered_default
     for (const auto& keys : look::kAccumulationKeys) {
       if (!old_slot && !look::accumulation_migration::HasLegacy(slot.snapshot, keys)
           && !look::accumulation_migration::HasLegacy(slot.overrides, keys)) continue;
-      old_effective.emplace(keys.old_detail, static_cast<uint32_t>(look::LegacyDetail::AUTO));
+      // Keep the legacy response without turning an absent choice into an explicit Auto.
+      old_effective.emplace(keys.old_time, look::LegacyAccumulation{}.manual_ms);
       for (const auto* key : {keys.result, keys.old_manual, keys.old_time, keys.old_manual_detail,
                               keys.old_detail, keys.mode, keys.time, keys.pre_sr}) {
         if (const auto value = slot.snapshot.find(key); value != slot.snapshot.end()) {
