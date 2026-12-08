@@ -28,7 +28,7 @@ JSON 与插件内部文本使用 UTF-8，Windows 文件操作使用宽路径；�
 
 | `scope` | 包含内容 |
 | --- | --- |
-| `quality` | `QUALITY`：基础模型强度、模型、style/tone/structure/skin/mask/model UI correction、全局 ControlMask 参数、基础层的全局 Look 结果，以及介入点、跟随输入尺寸、共同分辨率比例、上采样和中心画质优先 |
+| `quality` | `QUALITY`：基础模型强度、模型、style/tone/structure/skin/mask/model UI correction、全局 ControlMask 参数、基础层的全局 Look 结果，以及介入点、跟随输入尺寸、共同分辨率比例和上采样 |
 | `quality-multipass` | 上述画质，加 `MULTIPASS`：`NRPasses`（含基础层的总数）以及当前启用层的阶段、工作分辨率模式／比例、模型、强度、Transfer/Color、steering、独立结果和继承开关 |
 | `full` | 所有非 `EXCLUDED` 字段，包括未启用层保存的独立值、`COMPATIBILITY` 和 `GENERAL`；仅已接入读取／应用入口的字段能够实际恢复 |
 

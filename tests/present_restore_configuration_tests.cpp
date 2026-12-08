@@ -996,7 +996,9 @@ int main(int argc, char** argv) {
       }
       for (const auto& section : runtime::kSettingSections) {
         for (const auto* setting : section) {
-          Check(rule_counts[setting->key] == 1, (std::string("Registry coverage: ") + setting->key).c_str());
+          const bool global_intent = setting == &runtime::kSetFoveatedEnabled || setting->spatial_field != nullptr;
+          Check(rule_counts[setting->key] == (global_intent ? 0u : 1u),
+                (std::string("Registry coverage: ") + setting->key).c_str());
         }
       }
       for (const auto& setting : adapter::kExtraSettings) {
@@ -1162,36 +1164,30 @@ int main(int argc, char** argv) {
       }
       Check(apply(quality_original.settings), "Restore configuration after four-field Quality regression.");
       {
-        const auto original = capture();
-        const Json narrow{{"NRFoveatedEnabled", true}, {"NRFoveatedCenterX", 90u}, {"NRFoveatedCenterY", 30u},
-                          {"NRFoveatedTransitionWidth", 2u}, {"NRFoveatedCenterSize", 40u},
-                          {"NRFoveatedOuterDensity", 70u}};
-        Check(apply(narrow, presets::Scope::QUALITY, false), "Apply a narrow foveated layout as one quality preset.");
-        const auto narrow_preset = adapter::Capture(presets::Scope::QUALITY, Json::object());
-        for (const auto& [key, value] : narrow.items()) {
-          Check(narrow_preset.settings.contains(key) && narrow_preset.settings[key] == value,
-                ("Capture the applied foveated field: " + key).c_str());
+        const auto original_enabled = runtime::kSetFoveatedEnabled.Get();
+        const auto original_size = runtime::kSetFoveatedCenterSize.Get();
+        runtime::kSetFoveatedEnabled.Commit(1.f);
+        runtime::kSetFoveatedCenterSize.Commit(125.f);
+        const auto layout = runtime::ReadFoveatedLayout();
+        Check(runtime::kSetFoveatedEnabled.Get() == 1.f && layout.center_size == 125u,
+              "Prepare nondefault global foveated intent through the real settings.");
+        const auto full = capture();
+        const auto slot = runtime::profile_ui::Snapshot();
+        const Json excluded{{"NRFoveatedEnabled", false}, {"NRFoveatedCenterX", 56u}, {"NRFoveatedCenterY", 43u},
+                            {"NRFoveatedTransitionWidth", 11u}, {"NRFoveatedCenterSize", 100u},
+                            {"NRFoveatedOuterDensity", 100u}};
+        for (const auto& [key, value] : excluded.items()) {
+          Check(!full.settings.contains(key) && !slot.contains(key), ("Foveated intent stays out of Full/Slot: " + key).c_str());
         }
-        const auto narrow_bytes = Bytes();
-        const auto narrow_runtime = capture().settings;
-        std::string error;
-        Check(!adapter::Apply({.scope = presets::Scope::QUALITY, .settings = {{"NRFoveatedCenterSize", 200u}}},
-                              false, true, &error)
-                  && !error.empty() && Bytes() == narrow_bytes && capture().settings == narrow_runtime,
-              "Reject an impossible partial foveated import without changing runtime or disk.");
-        Check(apply({{"NRFoveatedCenterX", 50u}, {"NRFoveatedCenterSize", 200u}}, presets::Scope::QUALITY, false),
-              "Apply a valid foveated layout even when the new width does not fit the old center.");
-        Check(adapter::ReadSetting("NRFoveatedCenterSize") == 200u
-                  && adapter::ReadSetting("NRFoveatedCenterX") == 50u,
-              "Publish both foveated edits immediately.");
+        const auto ini = Bytes();
+        Check(apply(excluded) && Bytes() == ini && runtime::ReadFoveatedLayout() == layout
+                  && runtime::kSetFoveatedEnabled.Get() == 1.f,
+              "Explicit foveated values in an external Full preset leave the player's global settings untouched.");
         runtime::LoadConfiguration();
-        Check(adapter::ReadSetting("NRFoveatedCenterSize") == 200u
-                  && adapter::ReadSetting("NRFoveatedCenterX") == 50u,
-              "The same foveated geometry survives reload.");
-        Check(adapter::Undo(&error) && adapter::ReadSetting("NRFoveatedCenterSize") == 40u
-                  && adapter::ReadSetting("NRFoveatedCenterX") == 90u,
-              "Undo restores both narrow foveated edits.");
-        Check(apply(original.settings), "Restore the original foveated settings for other preset cases.");
+        Check(runtime::ReadFoveatedLayout() == layout && runtime::kSetFoveatedEnabled.Get() == 1.f,
+              "Foveated settings are read back from their own persistent configuration.");
+        runtime::kSetFoveatedCenterSize.Commit(original_size);
+        runtime::kSetFoveatedEnabled.Commit(original_enabled);
       }
       const auto saved_passes = runtime::stack_passes.load();
       Check(apply({{"NRPasses", 1u}}), "Prepare multipass expansion preview.");

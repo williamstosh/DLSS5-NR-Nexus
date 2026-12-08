@@ -38,7 +38,7 @@ inline Json Snapshot(bool defaults = false) {
       result[rule.key] = preset_ui::ReadSetting(rule.key);
     } else if (setting->b != nullptr) {
       result[rule.key] = setting->fallback != 0.f;
-    } else if (setting->IsInteger()) {
+    } else if (setting->u != nullptr) {
       result[rule.key] = static_cast<uint32_t>(setting->fallback);
     } else {
       result[rule.key] = setting->fallback;

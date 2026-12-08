@@ -284,6 +284,17 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
     }
     $iniKeys += @([regex]::Matches($Config, '\{\s*"([A-Za-z_]\w*)"\s*,\s*IniKind::\w+\s*\}') | ForEach-Object { $_.Groups[1].Value })
 
+    # The spatial layout is read through an actual Settings table iteration.
+    $layoutReader = '(?s)\bfor\s*\(const auto\* setting : kFoveatedLayoutSettings\)\s*\{\s*configuration::Get\(nullptr, kConfigSection, setting->key, saved_foveated_layout\.\*setting->spatial_field\);\s*\}'
+    if ($Config -cmatch $layoutReader) {
+        $layoutTable = [regex]::Match($Config, '\bconst Setting\*\s+kFoveatedLayoutSettings\[\]\s*=\s*\{(?<members>[^{}]+)\};')
+        $iniKeys += @(foreach ($entry in [regex]::Matches($layoutTable.Groups['members'].Value, '&(\w+)')) {
+            $symbol = $entry.Groups[1].Value
+            if (-not $configSymbols.ContainsKey($symbol)) { throw "Unresolved spatial layout INI setting: $symbol" }
+            $configSymbols[$symbol]
+        })
+    }
+
     # These real setting initializers and the indexed INI reader share one C++ key table.
     # Count only the new keys which actually feed each catalog, not the migration-only names.
     $accumulationFields = @([regex]::Match($LookAccumulation, '(?s)\bstruct AccumulationKeys\s*\{(?<fields>.*?)\}').Groups['fields'].Value |
