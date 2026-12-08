@@ -1170,7 +1170,8 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     const bool spatial_single_color = nr_foveated_enabled.load(std::memory_order_relaxed)
         && i == 0 && !has_hudless && !coupled_ui && input.ui == nullptr
         && !input.ui_composition && real_depth && target.look_native_motion
-        && input.position_jitter_known && target.hdr_mode == 0
+        && input.position_jitter_known
+        && (target.hdr_mode == 0 || (target.hdr_mode == 2 && target.hdr_curve == 1u))
         && present_frame_policy::Known(base_frame) && base_frame.pass_count == 1 && base_frame.roles == 1;
     if (!spatial_single_color) {
       target.spatial_frame = {};
@@ -1283,7 +1284,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
             : adaptive_resolution::Sizes::value_type{.width = work_width, .height = work_height});
         const auto physical_flags = (model.spatial_model
             ? NrCreateFlags(contract.create_flags & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered
-                | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes), false) : flags);
+                | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes), target.hdr_mode != 0) : flags);
         const bool current_spatial = !model.spatial_model || (nr_foveated_enabled.load(std::memory_order_relaxed)
             && present_frame_policy::Known(target.spatial_frame) && !control_mask_enabled.load()
             && !look_mode.load() && look_upsample.load() == look::kUpsampleClassic && !edit_reuse_enabled.load());

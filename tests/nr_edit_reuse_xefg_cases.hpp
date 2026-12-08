@@ -143,7 +143,11 @@ NVSDK_NGX_Result NVSDK_CONV EditedModel(ID3D12GraphicsCommandList* list, const N
   return result;
 }
 
-int Run(bool spatial_case = false) {
+enum class SpatialCase { OFF, SDR, HDR10 };
+
+int Run(SpatialCase spatial = SpatialCase::OFF) {
+  const bool spatial_case = spatial != SpatialCase::OFF;
+  const bool spatial_pq = spatial == SpatialCase::HDR10;
   ComPtr<ID3D12InfoQueue> info;
   try {
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
@@ -239,15 +243,22 @@ int Run(bool spatial_case = false) {
       native::edit_reuse_enabled = false;
       native::look_upsample = renodx::addons::dlss5::look::kUpsampleClassic;
       native::nr_foveated_enabled = true;
-      auto depth = gpu.Texture(width, height, DXGI_FORMAT_R32_FLOAT);
-      auto motion = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
-      upload(depth.Get(), std::vector<float>(width * height, .5f), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, width * 4);
-      upload(motion.Get(), std::vector<uint32_t>(width * height, 0), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, width * 4);
+      const uint32_t guide_width = (spatial_pq ? width / 2u : width);
+      const uint32_t guide_height = (spatial_pq ? (height + 1u) / 2u : height);
+      auto depth = gpu.Texture(guide_width, guide_height, DXGI_FORMAT_R32_FLOAT);
+      auto motion = gpu.Texture(guide_width, guide_height, DXGI_FORMAT_R16G16_FLOAT);
+      upload(depth.Get(), std::vector<float>(guide_width * guide_height, .5f),
+             D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, guide_width * 4);
+      upload(motion.Get(), std::vector<uint32_t>(guide_width * guide_height, 0),
+             D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, guide_width * 4);
       gpu.Submit();
-      Session session(&gpu, 3, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-      Check(Hooks::UiState(session.handle, 0) == 0, "XeFG owns one actual SDR color role");
-      session.context->color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-      static thread_local std::vector<std::array<uint32_t, 4>> spatial_models;
+      const auto format = (spatial_pq ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM);
+      Session session(&gpu, 3, 0, format);
+      Check(Hooks::UiState(session.handle, 0) == 0, "XeFG owns one actual color role");
+      session.context->color_space = (spatial_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                                  : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+      native::codec_mode = (spatial_pq ? 3u : 0u);
+      static thread_local std::vector<std::array<uint32_t, 6>> spatial_models;
       spatial_models.clear();
       edit_model_behavior = +[](ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* model,
                                 const NVSDK_NGX_Parameter* block, PFN_NVSDK_NGX_ProgressCallback callback) {
@@ -255,17 +266,20 @@ int Run(bool spatial_case = false) {
         const auto m = native::GetD3D12Resource(block, "DLSSNR.MVec")->GetDesc();
         const auto d = native::GetD3D12Resource(block, "DLSSNR.Depth")->GetDesc();
         spatial_models.push_back({static_cast<uint32_t>(p.Width), p.Height,
-            static_cast<uint32_t>(m.Width), static_cast<uint32_t>(d.Width)});
-        Check(m.Height == p.Height && d.Height == p.Height, "both XeFG NR guides use physical model height");
+            static_cast<uint32_t>(m.Width), m.Height, static_cast<uint32_t>(d.Width), d.Height});
         return EvaluatePresentEdit(list, model, block, callback);
       };
       std::vector<uint32_t> colors(width * height);
       for (size_t i = 0; i < colors.size(); ++i) {
-        colors[i] = ((33u + static_cast<uint32_t>(i) % 180) << 24) | (104u << 16) | (146u << 8) | 112u;
+        const auto pixel = static_cast<uint32_t>(i);
+        colors[i] = (spatial_pq ? ((pixel % 4u) << 30) | (474u << 20) | (570u << 10) | 526u
+                               : ((33u + pixel % 180) << 24) | (104u << 16) | (146u << 8) | 112u);
       }
       std::vector<uint8_t> sdk_bytes;
       uint32_t delivered = 0;
-      for (uint32_t token = 1; token <= native::kContractDebounceFrames + 12 && delivered < 2; ++token) {
+      const uint32_t expected_deliveries = (spatial_pq ? 4u : 2u);
+      const uint32_t alpha_shift = (spatial_pq ? 30u : 24u);
+      for (uint32_t token = 1; token <= native::kContractDebounceFrames + 20 && delivered < expected_deliveries; ++token) {
         ComPtr<ID3D12Resource> backbuffer;
         Check(SUCCEEDED(session.proxy->GetBuffer(session.proxy->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer))),
               "XeFG proxy's full application Backbuffer");
@@ -273,7 +287,7 @@ int Run(bool spatial_case = false) {
         gpu.Submit();
         for (auto [type, resource] : {std::pair{DEPTH, depth.Get()}, std::pair{MOTION, motion.Get()}}) {
           const xefg::abi::Resource tag{.type = type, .validity = UNTIL_NEXT_PRESENT, .base = {0, 0},
-              .size = {width, height}, .resource = resource, .state = NATIVE_INPUT_STATE};
+              .size = {guide_width, guide_height}, .resource = resource, .state = NATIVE_INPUT_STATE};
           Check(Hooks::Resource(session.handle, gpu.list.Get(), token, &tag) == 0, "actual XeFG SDK guides");
         }
         const xefg::abi::Constants constants{.motion_scale_x = 1.f, .motion_scale_y = 1.f, .frame_time_ms = 1000.f / 60.f};
@@ -281,7 +295,16 @@ int Run(bool spatial_case = false) {
               "new XeFG application ID and exact zero jitter");
         sdk_bytes.clear();
         const auto old_consumer = std::exchange(consume_sdk_present, [&](IDXGISwapChain* swapchain) {
-          Check(swapchain == session.proxy.Get(), "same physical proxy owns the SDK color");
+          Check(swapchain == session.proxy.Get() && backbuffer->GetDesc().Format == format,
+                "same physical proxy consumes the original color format");
+          for (auto [type, resource] : {std::pair{DEPTH, depth.Get()}, std::pair{MOTION, motion.Get()}}) {
+            const auto call = std::ranges::find_if(sdk_calls.rbegin(), sdk_calls.rend(), [&](const auto& tag) {
+              return tag.context == session.handle && tag.id == token && tag.resource.type == type;
+            });
+            Check(call != sdk_calls.rend() && call->resource.resource == resource
+                      && call->resource.size.x == guide_width && call->resource.size.y == guide_height,
+                  "XeFG consumes its native guide textures and extents");
+          }
           sdk_bytes = ConsumeGeneratedOutput(&gpu, backbuffer.Get());
         });
         const auto result = adapter::ProxyHooks<0>::Present(session.proxy.Get(), 0, 0);
@@ -296,17 +319,46 @@ int Run(bool spatial_case = false) {
         for (size_t i = 0; i < colors.size(); ++i) {
           uint32_t out = 0;
           std::memcpy(&out, sdk_bytes.data() + i * sizeof(out), sizeof(out));
-          Check((out >> 24) == (colors[i] >> 24), "XeFG SDK observes every original alpha");
+          Check((out >> alpha_shift) == (colors[i] >> alpha_shift), "XeFG SDK observes every original alpha");
           changed |= out != colors[i];
         }
-        Check(changed && spatial_models.back() == std::array<uint32_t, 4>{45, 30, 45, 45},
-              "SDK sees edited color while only NR reads compact guides");
+        const bool compact = !spatial_pq || delivered < 2;
+        const auto expected = (compact ? std::array<uint32_t, 6>{45, 30, 45, 30, 45, 30}
+                                      : std::array<uint32_t, 6>{width, height, guide_width, guide_height,
+                                                               guide_width, guide_height});
+        Check(changed && spatial_models.size() == delivered + 1 && spatial_models.back() == expected,
+              "one NR edit of the expected physical grid reaches the application SDK read");
         ++delivered;
+        if (spatial_pq && delivered == 2) {
+          // PQ in Auto uses the ordinary divisor curve, even with spatial NR requested.
+          native::codec_mode = 2;
+          ++native::configuration_generation;
+        } else if (spatial_pq && delivered == 3) {
+          // Feed v2 has a distinct final divisor contract.
+          native::codec_mode = 3;
+          native::feed_mode = 2;
+          ++native::configuration_generation;
+        }
       }
-      Check(delivered == 2 && spatial_models.size() == 2, "one spatial evaluate per complete real XeFG input");
+      Check(delivered == expected_deliveries, "expected completed XeFG application frames");
       Check(SUCCEEDED(gpu.device->GetDeviceRemovedReason()), "healthy WARP device");
+      if (info != nullptr) {
+        for (UINT64 index = 0; index < info->GetNumStoredMessages(); ++index) {
+          SIZE_T bytes = 0;
+          info->GetMessage(index, nullptr, &bytes);
+          std::vector<uint8_t> storage(bytes);
+          auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+          Check(SUCCEEDED(info->GetMessage(index, message, &bytes)), "spatial XeFG debug message");
+          Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, message->pDescription);
+        }
+      }
       model_gpu = nullptr;
-      std::cout << "PASS foveated-xefg-prefg WARP+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 same-application=1\n";
+      if (spatial_pq) {
+        std::cout << "PASS foveated-xefg-prefg-hdr10 WARP+MOCK model=45x30 sdk-base=64x43 alpha-exact=1"
+                     " native-guides=32x22 auto=uniform feed-v2=uniform\n";
+      } else {
+        std::cout << "PASS foveated-xefg-prefg WARP+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 same-application=1\n";
+      }
       return 0;
     }
     bool sdk_failure_recovered = false;

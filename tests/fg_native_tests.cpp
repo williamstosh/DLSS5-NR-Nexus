@@ -906,7 +906,10 @@ int main(int argc, char** argv) {
     return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(); });
   }
   if (argc == 2 && std::strcmp(argv[1], "--foveated-xefg-prefg") == 0) {
-    return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(true); });
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(nr_edit_reuse_xefg_cases::SpatialCase::SDR); });
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-xefg-prefg-hdr10") == 0) {
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(nr_edit_reuse_xefg_cases::SpatialCase::HDR10); });
   }
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-render-contracts") == 0) {
     return run_edit_reuse_case(nr_edit_reuse_render_cases::Run);

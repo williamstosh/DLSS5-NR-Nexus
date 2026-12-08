@@ -740,6 +740,8 @@ Feature18 Create／Evaluate 并发安全；结束后恢复环境变量。
 
 `-Suite fg-native -NativeCase foveated-native-prefg,foveated-xefg-prefg,present-stage-resolution -SoftwareOnly` 核对补帧消费者实际收到空间 NR 编辑的完整 SDR 画面，保留原 alpha 和原生引导域。原生 DLSS-G 核对同一基础帧的后续生成阶段不会再跑 NR；独立补帧核对真实生产 fence、帧身份和 GPU 模拟消费者的首读像素。SDK 与模型计算为替身。
 
+`-Suite fg-native -NativeCase foveated-xefg-prefg-hdr10 -SoftwareOnly` 核对同一外部 XeFG 实际提交边界：64×43 RGB10/PQ 底帧的 NR 在 45×30 网格求值，SDK 替身首读真正改过的全尺寸 PQ 底帧，保留所有 2 位 alpha 和原本 32×22 的运动、深度标签。同输入切换 Auto 或选择 Feed v2 时恢复常规 NR 网格。
+
 `-Suite fg-native -NativeCase foveated-nr-host-cost-native` 用真实 Feature 18 测量固定 67% 工作分辨率时，空间布局叠加后的 GPU 开销。提供 `-NativeNgxProjectIdPath`、`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxSrRuntimePath`；按原工具约定引用只读 SDK／Runtime。该用例采用确定性合成 SR 结果、原生导引和生产 NR 路径，检查每臂实际采用的尺寸、GPU 完成和历史发布。
 
 `-NativeCase foveated-nr-host-cost-v6-relative-native` 沿用同一套运行时和三臂计时方法，改用真实相对线性 FP16 V6／Feed v1 输入；另核对换用紧凑布局后的实际 HDR 模型合同、非恒等 RGB 写回和逐像素原 alpha。两项原生用例按输出目录分别保存同名 JSON。

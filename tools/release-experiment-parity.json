@@ -113,7 +113,7 @@
       "state": "ready",
       "intent": [],
       "commands": [],
-      "producer": "Native DLSS-G, external XeFG and independent FG accept a complete current SDR base image with matching real source and native guides.",
+      "producer": "Native DLSS-G, external XeFG and independent FG use complete current SDR bases with native guides; external XeFG also supports a single genuine HDR10 application-color base in Display / Feed v1.",
       "consumer": "The NR model reads the compact grid, but each frame-generation consumer gets the full edited color and its original guide domain.",
       "success": "Both builds deliver the complete edited RGB with original alpha. Native DLSS-G reuses the same base for the later generated phase; ordinary independent FG binds its own application epoch, sequence, version and producer fence.",
       "refusal": "An unrelated output or backbuffer, stale application sequence or competing writer cannot authorize the independent FG route.",
@@ -144,6 +144,17 @@
           "scenarios": ["xefg-spatial-read"],
           "expect": {
             "xefg-spatial-read": "^(?<trace>PASS foveated-xefg-prefg WARP\\+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 same-application=1)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-xefg-prefg-hdr10",
+          "log": "foveated-xefg-prefg-hdr10",
+          "existingTrace": true,
+          "receipt": "^PASS case=foveated-xefg-prefg-hdr10 evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["xefg-spatial-hdr10-read"],
+          "expect": {
+            "xefg-spatial-hdr10-read": "^(?<trace>PASS foveated-xefg-prefg-hdr10 WARP\\+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 native-guides=32x22 auto=uniform feed-v2=uniform)$"
           }
         },
         {

@@ -16684,7 +16684,7 @@ inline bool RecordInline(
     const struct {
       uint8_t hdr_mode;
       codec::SourceUnits units;
-    } source{hdr_mode, InterpretSourceUnits(hdr_mode)};
+    } source{hdr_mode, (present != nullptr ? present->units : InterpretSourceUnits(hdr_mode))};
     const auto& units = source.units;
     const bool supported_linear = hdr_mode == 1 && output_format == DXGI_FORMAT_R16G16B16A16_FLOAT
         && units.encoding == codec::Encoding::Linear && (!units.absolute || units.unit_nits == 80.f);
@@ -16692,17 +16692,24 @@ inline bool RecordInline(
         && units.encoding == codec::Encoding::Pq && units.absolute;
     // Spatial V6 uses the Display resolve; absolute sources don't select it in Auto.
     // Feed v2 can use a different final divisor, and keeps the ordinary path.
-    spatial_v6 = (supported_linear || supported_pq) && FrameDisplayCodec(source, codec_mode.load(std::memory_order_relaxed))
+    const bool display_codec = (present != nullptr ? present->hdr_curve == 1u
+        : FrameDisplayCodec(source, codec_mode.load(std::memory_order_relaxed)));
+    spatial_v6 = (supported_linear || supported_pq) && display_codec
         && (frame_feed_mode == 1u || (frame_feed_mode == 0u && exposure == nullptr));
   }
   const bool current_sr_color = (bridge_source != nullptr
       ? BridgeHasCurrentSrFrame(*bridge_source, feature, handle, device, command_list, output)
       : successful_sr_device == device);
+  // A pre-FG application-color owner can preserve the calibrated PQ contract.
+  // Other HDR Present roles still use the regular path.
   const bool spatial_present = present != nullptr && execution_stage == stage_plan::Stage::PRESENT
       && (present->domain == present_restore_scope::Domain::FINAL_PRESENT
           || present->domain == present_restore_scope::Domain::PRE_FG_BACKBUFFER)
       && present_frame_policy::Known(present->spatial_frame) && present->spatial_frame.roles == 1
-      && requested_stack == 1 && hdr_mode == 0 && !present->warm_neutral_guides
+      && (hdr_mode == 0 || (present->domain == present_restore_scope::Domain::PRE_FG_BACKBUFFER
+          && present->spatial_frame.kind == present_frame_policy::SourceKind::APPLICATION
+          && hdr_mode == 2 && spatial_v6))
+      && requested_stack == 1 && !present->warm_neutral_guides
       && !present->temporal_motion_bound && !present->temporal_depth_bound;
   const bool spatial_inline = present == nullptr && execution_stage == stage_plan::Stage::UPSCALED
       && (bridge_source == nullptr || current_sr_color) && (hdr_mode == 0 || spatial_v6)
