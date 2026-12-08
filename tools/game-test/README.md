@@ -380,6 +380,8 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 巫师3的 P0 SR 定向可加 `-SrOnly`，在完整备份的游戏配置中临时请求关闭 RR、DLSS FG、
 XeFG 和 FSR FG；保持 HDR／分辨率。退出后完整恢复，日志须另外确认真实源 Feature 与运行路径。
 同场若配置了 OptiScaler，可追加 `-DisableOptiScalerFg` 仅临时关闭其 `[FrameGen] Enabled`，不隔离其他 add-on、设置或文件。这个覆盖必须与 `-RestoreInstallation` 同用；工具在已验证的原文件备份上生成测试设置，退出后核对并恢复。
+同源逐 Pass／链尾对照的《巫师3》FP16 补证可用 `-LookReplaySourceResolution 1920x1080`，须配合受保护的 `-CaptureScript`、`-SrOnly -DisableOptiScalerFg -RestoreInstallation -NrHookPoint 0 -NrPasses 2 -NrPass2Stage 0 -NrCodecMode 3 -NrFeedMode 1`。仅暂调游戏内分辨率和两层 NR 设置，保留无边框和 Windows HDR；实际颜色格式、可读辅助面及逐帧尺寸由 DEV 录制清单核对。结束恢复本次配置；并发新值保留并留证。
+
 实测目标是游戏自己的 DLSS-G 时，使用 `-PassThroughOptiScalerFg -RestoreInstallation` 临时把 OptiScaler 的补帧输入和输出都设为 `NoFG`。只关 `Enabled` 会保留其已选的 DLSS-G 输入拦截。此模式保留 OptiScaler 的 DLL 和其他设置，退出后按原哈希恢复 INI；用实际 SDK 回执确认游戏启用了原生 DLSS-G。DEV 的 `fg_consumer_capture` 用 `native_receiver` 返回当次已登记的唯一句柄及代次；`armed` 表示等待实际消费。读取完成后以原始 SDK 采样中的 `feature_handle`、API 返回及 GPU 回执核对。
 `-TelemetrySeconds 1` 可为短场景临时请求逐秒性能／阶段遥测，沿用完整恢复保护；默认不覆盖游戏现有值。
 

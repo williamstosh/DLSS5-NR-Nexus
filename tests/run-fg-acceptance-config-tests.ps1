@@ -5,7 +5,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
-foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherUnlimitedFps','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
+foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherUnlimitedFps','Get-WitcherLookReplaySettings','Set-WitcherLookReplaySettings','Restore-WitcherLookReplaySettings','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
     $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     if ($null -eq $definition) { throw "Missing production transform: $name" }
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -35,6 +35,23 @@ foreach ($invalidSession in @(@(), @('-RestoreInstallation','-InstallOnly'))) {
     if ($LASTEXITCODE -eq 0 -or ($rejection -join "`n") -notmatch 'UncapGameFps requires a restored test session') {
         throw 'FPS override must reject unprotected sessions before touching installation inputs'
     }
+}
+$replayGameFixture = "[Viewport]`r`nResolution=`"3840x2160`"`r`nFullScreenMode=1`r`nHdrEnabled=true`r`nEnableDLSSRR=true`r`nDLSSGMode=1`r`nXessFrameGeneration=true`r`nFSRFramegen=1`r`nLimitFPS=120`r`n"
+$replayPlan = Get-WitcherLookReplaySettings '1920x1080' $true
+$replayEdited = Set-WitcherLookReplaySettings $replayGameFixture $replayPlan
+if ($replayEdited -notmatch 'Resolution="1920x1080"' -or $replayEdited -notmatch 'FullScreenMode=1' -or
+        $replayEdited -notmatch 'HdrEnabled=false' -or $replayEdited -notmatch 'DLSSGMode=0' -or
+        $replayEdited -notmatch 'LimitFPS=120') { throw 'Look replay changed the wrong game settings' }
+$replayRestored = Restore-WitcherLookReplaySettings $replayGameFixture $replayEdited $replayPlan
+if ($replayRestored.conflicts.Count -or $replayRestored.text -cne $replayGameFixture) { throw 'Look replay settings did not roundtrip' }
+$replayDrift = Restore-WitcherLookReplaySettings $replayGameFixture ($replayEdited.Replace('LimitFPS=120','LimitFPS=90').Replace('1920x1080','1600x900')) $replayPlan
+if ($replayDrift.conflicts -cne 'Resolution' -or $replayDrift.text -cne $replayGameFixture.Replace('LimitFPS=120','LimitFPS=90').Replace('3840x2160','1600x900')) {
+    throw 'Look replay recovery overwrote unrelated/current settings'
+}
+foreach ($badSize in '3840x2160','1920x1200','0x1080') {
+    $rejected = $false
+    try { Get-WitcherLookReplaySettings $badSize $true | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw "Look replay accepted $badSize" }
 }
 $defaultColor = Get-NrTestColorSettings -1 -1
 $displayV1 = Get-NrTestColorSettings 3 1

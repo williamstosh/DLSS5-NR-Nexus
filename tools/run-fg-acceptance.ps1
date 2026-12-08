@@ -35,6 +35,7 @@ param(
     [ValidateRange(-1,1)][int]$NrEditReuse = -1,
     [ValidateRange(-1,3)][int]$NrCodecMode = -1,
     [ValidateRange(-1,2)][int]$NrFeedMode = -1,
+    [string]$LookReplaySourceResolution,
     [switch]$UncapGameFps,
     [switch]$XeFgGpuCapture,
     [switch]$XeFgExtensionLogging,
@@ -56,6 +57,12 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($PSBoundParameters.ContainsKey('UpdatePreferencesPath') -and (-not $RestoreInstallation -or $InstallOnly)) {
     throw '-UpdatePreferencesPath requires -RestoreInstallation and a game run; -InstallOnly is not supported.'
+}
+if ($LookReplaySourceResolution -and (-not $RestoreInstallation -or $InstallOnly -or -not $SrOnly -or
+        -not $DisableOptiScalerFg -or -not $CaptureScript -or $NrHookPoint -ne 0 -or $NrPasses -ne 2 -or
+        $NrPass2Stage -ne 0 -or $NrCodecMode -ne 3 -or $NrFeedMode -ne 1 -or $StartNrDisabled -or
+        $UncapGameFps -or $ShowGameHud -or $NrEditReuse -ge 0 -or $ControlMaskCase)) {
+    throw 'Look replay source requires a restored automatic two-pass Upscaled Display/Feed v1 capture without frame generation.'
 }
 if ($UncapGameFps -and (-not $RestoreInstallation -or $InstallOnly)) {
     throw 'UncapGameFps requires a restored test session, not InstallOnly.'
@@ -335,6 +342,44 @@ function Set-WitcherUnlimitedFps([string]$Text) {
         throw 'Expected one explicit LimitFPS game setting'
     }
     return [regex]::Replace($Text, '(?m)^LimitFPS=[0-9]+(?=\r?$)', 'LimitFPS=0')
+}
+function Get-WitcherLookReplaySettings([string]$Resolution, [bool]$RequestSdr) {
+    $size = [regex]::Match($Resolution, '^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$')
+    if (-not $size.Success -or [int]$size.Groups[1].Value -gt 1920 -or [int]$size.Groups[2].Value -gt 1080) {
+        throw 'Look replay source resolution must fit each capture plane within 1920x1080.'
+    }
+    $settings = [ordered]@{
+        Resolution='"' + $Resolution + '"'
+        EnableDLSSRR='false'; DLSSGMode='0'; XessFrameGeneration='false'; FSRFramegen='0'
+    }
+    if ($RequestSdr) { $settings.HdrEnabled = 'false' }
+    return $settings
+}
+function Set-WitcherLookReplaySettings([string]$Text, $Settings) {
+    foreach ($setting in $Settings.GetEnumerator()) {
+        $pattern = '(?m)^' + [regex]::Escape($setting.Key) + '=([^\r\n]+)(?=\r?$)'
+        if ([regex]::Matches($Text, $pattern).Count -ne 1) {
+            throw "Expected one explicit $($setting.Key) game setting"
+        }
+        $Text = [regex]::Replace($Text, $pattern, $setting.Key + '=' + $setting.Value)
+    }
+    return $Text
+}
+function Restore-WitcherLookReplaySettings([string]$Original, [string]$Current, $Settings) {
+    $conflicts = @()
+    foreach ($setting in $Settings.GetEnumerator()) {
+        $pattern = '(?m)^' + [regex]::Escape($setting.Key) + '=([^\r\n]+)(?=\r?$)'
+        $before = [regex]::Matches($Original, $pattern)
+        $after = [regex]::Matches($Current, $pattern)
+        if ($before.Count -ne 1 -or $after.Count -ne 1) {
+            $conflicts += $setting.Key
+        } elseif ($after[0].Groups[1].Value -ceq $setting.Value) {
+            $Current = $Current.Substring(0, $after[0].Index) + $before[0].Value + $Current.Substring($after[0].Index + $after[0].Length)
+        } elseif ($after[0].Value -cne $before[0].Value) {
+            $conflicts += $setting.Key
+        }
+    }
+    return @{text=$Current; conflicts=$conflicts}
 }
 function Get-NrTestColorSettings([ValidateRange(-1,3)][int]$CodecMode, [ValidateRange(-1,2)][int]$FeedMode) {
     $settings = @{}
@@ -704,6 +749,11 @@ if ($SdrGameOutput -or $ShowGameHud -or $SrOnly -or $UncapGameFps) {
     if (-not (Test-Path -LiteralPath $taskGameConfig -PathType Leaf)) { throw 'Missing game HDR settings file' }
     $taskBackupFiles += $taskGameConfig
 }
+$taskLookReplaySettings = $null
+if ($LookReplaySourceResolution) {
+    $taskLookReplaySettings = Get-WitcherLookReplaySettings $LookReplaySourceResolution ([bool]$SdrGameOutput)
+    $null = Set-WitcherLookReplaySettings ([IO.File]::ReadAllText($taskGameConfig)) $taskLookReplaySettings
+}
 if ($SdrGameOutput) {
     $taskHdrMatches = [regex]::Matches([IO.File]::ReadAllText($taskGameConfig), '(?m)^HdrEnabled=(true|false)\r?$')
     if ($taskHdrMatches.Count -ne 1) { throw 'Expected one explicit HdrEnabled game setting' }
@@ -777,6 +827,7 @@ $taskReceipt = [ordered]@{
     control_mask_gpu_capture=@{target_valid_samples=$ControlMaskGpuSamples; seconds=$ControlMaskGpuSeconds; warmup_seconds=$ControlMaskGpuWarmupSeconds}
     xefg_gpu_capture=[bool]$XeFgGpuCapture
     xefg_extension_logging=[bool]$XeFgExtensionLogging
+    look_replay_game_settings=$taskLookReplaySettings
     temporary_game_sdr=[bool]$SdrGameOutput
     game_fps_limit=$(if ($UncapGameFps) { @{original=$taskOriginalFpsLimit; requested=0; configured=$false} } else { $null })
     start_nr_disabled=[bool]$StartNrDisabled
@@ -926,6 +977,16 @@ try {
     if ($NrPass2Stage -ge 0) { $taskModelSettings.NRPass2Stage = $NrPass2Stage }
     if ($NrPass3Stage -ge 0) { $taskModelSettings.NRPass3Stage = $NrPass3Stage }
     if ($NrPass4Stage -ge 0) { $taskModelSettings.NRPass4Stage = $NrPass4Stage }
+    if ($taskLookReplaySettings) {
+        foreach ($taskSetting in @{
+            NeuralUplift=1; NRFollowInputRes=0; NRResolutionScale=1; NRPass2ResolutionMode=0
+            NRLookUpsample=2; NRColorStrength=1; NRPass2Color=1; NRSourceEncoding=0; NRLinearUnitNits=0
+            NRFoveatedEnabled=0; NRAdaptiveEnabled=0; NREditReuse=0; NRControlMaskEnabled=0; NRIndependentFG=0
+            NREditAccumulationMode=1; NREditAccumulationMs=80; NRPass2LookFollowPass1=1
+        }.GetEnumerator()) {
+            $taskModelSettings[$taskSetting.Key] = $taskSetting.Value
+        }
+    }
     if ($NrEditReuse -ge 0) {
         foreach ($taskSetting in (Get-NrEditReuseSettings $NrEditReuse).GetEnumerator()) {
             $taskModelSettings[$taskSetting.Key] = $taskSetting.Value
@@ -992,7 +1053,16 @@ try {
     } else {
         [IO.File]::WriteAllText($taskConfig, $taskConfigText, [Text.UTF8Encoding]::new($false))
     }
-    if ($SdrGameOutput) {
+    if ($taskLookReplaySettings) {
+        $taskGameConfigText = [IO.File]::ReadAllText($taskGameConfig)
+        $taskReplayOriginal = $taskOriginal | Where-Object { $_.path -eq $taskGameConfig }
+        if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $taskReplayOriginal.sha256) {
+            throw 'Look replay game configuration changed after backup'
+        }
+        [IO.File]::WriteAllText($taskGameConfig, (Set-WitcherLookReplaySettings $taskGameConfigText $taskLookReplaySettings),
+            [Text.UTF8Encoding]::new($false))
+        $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
+    } elseif ($SdrGameOutput) {
         $taskGameConfigText = [IO.File]::ReadAllText($taskGameConfig)
         $taskGameConfigText = [regex]::Replace($taskGameConfigText, '(?m)^HdrEnabled=(true|false)(?=\r?$)', 'HdrEnabled=false')
         [IO.File]::WriteAllText($taskGameConfig, $taskGameConfigText, [Text.UTF8Encoding]::new($false))
@@ -1022,7 +1092,7 @@ try {
         [IO.File]::WriteAllText($taskGameConfig, $taskGameConfigText, [Text.UTF8Encoding]::new($false))
         $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
     }
-    if ($SrOnly) {
+    if ($SrOnly -and -not $taskLookReplaySettings) {
         $taskGameConfigText = [IO.File]::ReadAllText($taskGameConfig)
         foreach ($taskMode in @{EnableDLSSRR='false'; DLSSGMode='0'; XessFrameGeneration='false'; FSRFramegen='0'}.GetEnumerator()) {
             $taskModePattern = '(?m)^' + $taskMode.Key + '=[^\r\n]*'
@@ -1105,6 +1175,32 @@ try {
                 } catch {
                     $taskRestoreIssues += "Restore of $taskName failed; preserve its original backup: $($_.Exception.Message)"
                 }
+                continue
+            }
+            if ($taskLookReplaySettings -and $taskFile.path -eq $taskGameConfig) {
+                if ((Get-FileHash -LiteralPath $taskFile.backup).Hash -ne $taskFile.sha256) {
+                    throw 'Look replay game configuration backup mismatch'
+                }
+                $currentHash = (Get-FileHash -LiteralPath $taskGameConfig).Hash
+                if ($currentHash -eq $taskReceipt.test_game_config_sha256) {
+                    Copy-Item -LiteralPath $taskFile.backup -Destination $taskGameConfig
+                    if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $taskFile.sha256) { throw 'Look replay restore hash mismatch' }
+                } elseif ($currentHash -ne $taskFile.sha256 -and $taskReceipt.test_game_config_sha256) {
+                    $current = [IO.File]::ReadAllText($taskGameConfig)
+                    $restore = Restore-WitcherLookReplaySettings ([IO.File]::ReadAllText($taskFile.backup)) $current $taskLookReplaySettings
+                    if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $currentHash) {
+                        $taskRestoreIssues += 'Game configuration changed during look replay restoration; retained untouched.'
+                    } else {
+                        if ($current -cne $restore.text) {
+                            [IO.File]::WriteAllText($taskGameConfig, $restore.text, [Text.UTF8Encoding]::new($false))
+                        }
+                        if ($restore.conflicts.Count) {
+                            $taskRestoreIssues += ('Game configuration changed outside look replay: ' + ($restore.conflicts -join ', '))
+                        }
+                    }
+                }
+                $taskReceipt.look_replay_game_config_restored_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
+                $taskReceipt.look_replay_original_bytes_restored = ($taskReceipt.look_replay_game_config_restored_sha256 -eq $taskFile.sha256)
                 continue
             }
             if ($taskUpdatePreferences -and $taskFile.path -eq $taskConfig) {
