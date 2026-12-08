@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "../detour_guard.hpp"
+#include "../temporal/standalone_vfg_pacing.hpp"
 #include "../temporal/standalone_vfg_window.hpp"
 #if defined(NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT)
 #include "../temporal_dxgi.hpp"
@@ -46,6 +48,67 @@ inline constexpr UINT WIDTH = 72, RESIZED_WIDTH = 80, HEIGHT = 32, BUFFERS = 3;
 inline constexpr std::array<Pixel, 3> GENERATED_COLORS{{{25, 87, 219, 255}, {51, 199, 32, 255}, {92, 9, 165, 255}}};
 inline constexpr Pixel CLEAR_PIXEL{};
 
+inline void RunGamePacing() {
+  constexpr vfg::Clock::time_point arrival{1s};
+  constexpr auto anchor = arrival - 25ms;
+  constexpr auto refresh = 3999us;
+  constexpr vfg::GamePacing pacing(arrival, anchor, 25ms, refresh, 3, true);
+  Check(pacing.Valid() && pacing.Earliest(0, {}) == arrival, "VFG fixed-refresh pacing starts at the source arrival");
+  Check(pacing.PhaseDeadline() == arrival + 25ms - refresh, "VFG phase deadline reserves a full display slot for B");
+
+  constexpr auto first_accepted = arrival + 17ms;
+  constexpr auto second_ready = arrival + 21ms;
+  constexpr auto second_earliest = pacing.Earliest(1, first_accepted);
+  constexpr auto second_target = std::max(second_ready, second_earliest);
+  constexpr auto legacy_short_deadline = arrival + std::chrono::duration_cast<vfg::Clock::duration>(25ms) / 3 * 2;
+  Check(first_accepted > legacy_short_deadline && second_earliest == first_accepted + refresh
+            && second_target == second_ready && second_target < pacing.PhaseDeadline(),
+        "VFG late I1 leaves room for ready I2 under the same source deadline");
+  Check(pacing.BaseTarget(second_target) == second_target + refresh && pacing.BaseTarget(second_target) <= arrival + 25ms,
+        "VFG I2 leaves the next display slot for B within one source period");
+
+  constexpr auto latest_first = pacing.PhaseDeadline() - refresh;
+  Check(pacing.Earliest(1, latest_first - 1us) < pacing.PhaseDeadline()
+            && pacing.Earliest(1, latest_first) == pacing.PhaseDeadline()
+            && pacing.Earliest(1, latest_first + 1us) > pacing.PhaseDeadline(),
+        "VFG late-phase admission has a strict upper deadline");
+
+  constexpr auto refresh_120hz = std::chrono::duration_cast<vfg::Clock::duration>(1s) / 120;
+  constexpr vfg::GamePacing output_120hz(arrival, arrival - 26ms, 26ms, refresh_120hz, 3, true);
+  Check(output_120hz.Valid() && output_120hz.Earliest(0, {}) <= first_accepted
+            && first_accepted < output_120hz.PhaseDeadline()
+            && output_120hz.PhaseDeadline() == arrival + 26ms - refresh_120hz,
+        "VFG 120 Hz can still accept I1 at 17 ms in a 26 ms source period");
+  Check(output_120hz.Earliest(1, first_accepted) >= output_120hz.PhaseDeadline()
+            && output_120hz.BaseTarget(first_accepted) == first_accepted + refresh_120hz
+            && output_120hz.BaseTarget(first_accepted) <= arrival + 26ms,
+        "VFG 120 Hz reserves the following refresh for B when I2 has no slot");
+
+  constexpr auto late_ready = arrival + 225ms;
+  constexpr auto legacy_late_deadline = arrival + (300ms / 3) * 2;
+  constexpr vfg::GamePacing late_120hz(arrival, arrival - 300ms, 300ms, refresh_120hz, 3, false);
+  Check(late_120hz.Valid() && late_ready > legacy_late_deadline && late_120hz.Earliest(0, {}) <= late_ready
+            && late_ready < late_120hz.PhaseDeadline() && late_120hz.BaseTarget(late_ready) == late_ready + refresh_120hz,
+        "VFG 120 Hz admits I1 past the old two-thirds cutoff with a slot for B");
+  constexpr vfg::GamePacing late_unknown_refresh(arrival, arrival - 300ms, 300ms, {}, 3, false);
+  Check(late_unknown_refresh.PhaseDeadline() == legacy_late_deadline && late_ready >= late_unknown_refresh.PhaseDeadline(),
+        "VFG can reject a late I1 when no output refresh interval is available");
+
+  constexpr vfg::GamePacing fast_unsynced(arrival, arrival - 6ms, 6ms, refresh_120hz, 3, false);
+  Check(fast_unsynced.Valid() && fast_unsynced.Earliest(1, {}) == arrival + 2ms
+            && fast_unsynced.Earliest(1, arrival + 1ms) == arrival + 3ms
+            && fast_unsynced.PhaseDeadline() == arrival + 4ms
+            && fast_unsynced.BaseTarget(arrival + 3ms) == arrival + 5ms,
+        "VFG sync-zero keeps T/M pacing when the source already exceeds the nominal refresh rate");
+
+  constexpr auto nominal = std::chrono::duration_cast<vfg::Clock::duration>(25ms) / 3;
+  constexpr vfg::GamePacing unknown_output(arrival, anchor, 25ms, {}, 3, false);
+  Check(unknown_output.PhaseDeadline() == arrival + 25ms - nominal
+            && unknown_output.Earliest(1, first_accepted) == first_accepted + nominal
+            && unknown_output.Earliest(1, first_accepted) >= unknown_output.PhaseDeadline(),
+        "VFG uses the source cadence when no refresh interval is known");
+}
+
 template <typename PixelType>
 std::vector<uint8_t> Pixels(UINT width, const PixelType& scene, const PixelType* left = nullptr) {
   std::vector<uint8_t> pixels(static_cast<size_t>(width) * HEIGHT * sizeof(PixelType));
@@ -65,7 +128,7 @@ struct WorkerScript {
   std::promise<std::shared_ptr<vfg::Batch>> phases_published;
   std::binary_semaphore release{0};
   std::chrono::milliseconds first_phase_delay{};
-  bool forced_release = false;
+  bool withhold_phases = false, forced_release = false;
   HRESULT retirement_result = E_PENDING;
 };
 
@@ -96,14 +159,17 @@ inline void RunWorker(vfg::Worker& worker) {
   const bool inputs_ready = input_event != nullptr
       && SUCCEEDED(input_fence->SetEventOnCompletion(batch->input_value, input_event.get()))
       && WaitForSingleObject(input_event.get(), 1000) == WAIT_OBJECT_0;
-  if (script->first_phase_delay > 0ms) std::this_thread::sleep_for(script->first_phase_delay);
+  if (inputs_ready && script->first_phase_delay > 0ms) {
+    std::this_thread::sleep_for(script->first_phase_delay);
+  }
   lock.lock();
   batch->ready_values = {1, 2, 3};
-  if (inputs_ready && script->first_phase_delay > 0ms && SUCCEEDED(script->images->image_ready->Signal(1))) {
+  if (inputs_ready && !script->withhold_phases && script->first_phase_delay > 0ms
+      && SUCCEEDED(script->images->image_ready->Signal(1))) {
     batch->ready_phases.store((1u << 1), std::memory_order_release);
-  } else if (inputs_ready && batch->media && SUCCEEDED(script->images->image_ready->Signal(3))) {
+  } else if (inputs_ready && !script->withhold_phases && batch->media && SUCCEEDED(script->images->image_ready->Signal(3))) {
     batch->ready_phases.store((1u << 1) | (1u << 2) | (1u << 3), std::memory_order_release);
-  } else if (inputs_ready && SUCCEEDED(script->images->image_ready->Signal(1))
+  } else if (inputs_ready && !script->withhold_phases && SUCCEEDED(script->images->image_ready->Signal(1))
       && SUCCEEDED(script->images->image_ready->Signal(2))) {
     // Phase 2 advanced the real timeline during cleanup without a success
     // receipt. Phase 3 has a value and a receipt but its fence is still held.
@@ -123,6 +189,7 @@ inline void RunWorker(vfg::Worker& worker) {
 }
 
 struct PhysicalPresent {
+  vfg::Clock::time_point entered;
   UINT before = 0, after = 0, flags = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   HRESULT result = E_PENDING;
@@ -145,10 +212,11 @@ struct Case {
   vfg::Settings settings{.enabled = true, .model = 1, .multiplier = 4};
   backend::WindowMediaTimingDx12 media;
   float frame_time_ms = 800.f;
+  vfg::Clock::time_point application_present_begin;
   std::array<PhysicalPresent, 12> presents;
   std::array<Submission, 12> submissions;
   size_t present_count = 0, submission_count = 0, preparations = 0, physical_tests = 0;
-  bool physical_bound = false, busy_next_base = false, fake_worker = false;
+  bool physical_bound = false, busy_next_base = false, busy_next_generated = false, fake_worker = false;
   std::exception_ptr capture_error;
 };
 
@@ -168,6 +236,7 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
   try {
     Check(test.present_count < test.presents.size(), "VFG physical Present trace capacity");
     auto& observed = test.presents[test.present_count++];
+    observed.entered = vfg::Clock::now();
     observed.before = chain->GetCurrentBackBufferIndex();
     observed.flags = flags;
     ComPtr<ID3D12Resource> target;
@@ -180,8 +249,10 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
     gpu->Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
     gpu->Submit();
     observed.pixels = gpu->ReadTexture(transfer);
-    if (test.busy_next_base && (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0) {
-      test.busy_next_base = false;
+    const bool generated_attempt = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+    auto& inject_busy = (generated_attempt ? test.busy_next_generated : test.busy_next_base);
+    if (inject_busy) {
+      inject_busy = false;
       observed.result = DXGI_ERROR_WAS_STILL_DRAWING;
     } else {
       observed.result = native_present(chain, sync, flags);
@@ -318,14 +389,15 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
   gpu->Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 }
 
-enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE };
+enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE, GENERATED_RETRY, NONBLOCKING };
 
-inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color) {
+inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color, UINT flags = 0) {
   ComPtr<ID3D12Resource> app;
   Check(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&app)) == S_OK, "fixture B buffer");
   Upload(test->gpu, app.Get(), Pixels(WIDTH, color));
   test->gpu->Submit();
-  Check(frontend->Present(0, 0) == S_OK, "fixture B accepted");
+  test->application_present_begin = vfg::Clock::now();
+  Check(frontend->Present(0, flags) == S_OK, "fixture B accepted");
 }
 
 inline void RunMediaMidpoint(Case* test, IDXGISwapChain4* frontend, FixtureCase scenario) {
@@ -366,15 +438,46 @@ inline void RunMediaMidpoint(Case* test, IDXGISwapChain4* frontend, FixtureCase 
         "unknown layer never reuses the preceding midpoint or becomes known empty");
 }
 
-inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend) {
+inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, bool retry_generated) {
   constexpr Pixel BASE_A{53, 69, 94, 255}, BASE_B{185, 29, 69, 255};
   SubmitBase(test, frontend, BASE_A);
   std::this_thread::sleep_for(80ms);
+  test->busy_next_generated = retry_generated;
   SubmitBase(test, frontend, BASE_B);
-  CheckPresent(*test, 1, S_OK, Pixels(WIDTH, GENERATED_COLORS[0]),
+  const auto generated_pixels = Pixels(WIDTH, GENERATED_COLORS[0]);
+  const size_t accepted_phase = (retry_generated ? 2 : 1);
+  if (retry_generated) {
+    CheckPresent(*test, 1, DXGI_ERROR_WAS_STILL_DRAWING, generated_pixels, "VFG physical I1 returns busy once");
+  }
+  CheckPresent(*test, accepted_phase, S_OK, generated_pixels,
                "VFG admits a completed phase that still fits before the base deadline");
-  CheckPresent(*test, 2, S_OK, Pixels(WIDTH, BASE_B), "late VFG phase preserves the base");
-  Check(test->present_count == 3, "unfinished phases cannot hold the base beyond its deadline");
+  CheckPresent(*test, accepted_phase + 1, S_OK, Pixels(WIDTH, BASE_B), "late VFG phase preserves the base");
+  Check(test->present_count == accepted_phase + 2, "unfinished phases cannot hold the base beyond its deadline");
+  if (retry_generated) {
+    Check(test->presents[1].before == test->presents[2].before
+              && (test->presents[1].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0
+              && test->presents[1].flags == test->presents[2].flags
+              && Status(frontend).generated_presents == 1,
+          "VFG retries the same unflipped I1 buffer and records exactly one generated acceptance");
+    Check(test->submission_count == 2 && test->preparations == 2 && test->submissions[1].receipt.generation_scheduled
+              && test->submissions[1].receipt.first_read_value == test->submissions[0].receipt.first_read_value + 3,
+          "VFG retry uses one private input copy, one I1 copy, and one B copy");
+  }
+}
+
+inline void RunNonblocking(Case* test, IDXGISwapChain4* frontend, HANDLE frame_capacity) {
+  constexpr Pixel BASE_A{53, 69, 94, 255}, BASE_B{185, 29, 69, 255};
+  SubmitBase(test, frontend, BASE_A);
+  Check(WaitForSingleObject(frame_capacity, 5000) == WAIT_OBJECT_0, "VFG physical capacity for nonblocking B");
+  SubmitBase(test, frontend, BASE_B, DXGI_PRESENT_DO_NOT_WAIT);
+  CheckPresent(*test, 1, S_OK, Pixels(WIDTH, BASE_B), "VFG nonblocking B does not need a generated phase");
+  Check(test->present_count == 2 && test->submission_count == 2 && test->submissions[1].receipt.generation_scheduled
+            && (test->presents[1].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0 && Status(frontend).generated_presents == 0,
+        "VFG preserves DO_NOT_WAIT and delivers only B while the worker withholds all phases");
+  // The fake worker holds all phase receipts. A phase wait would spend the
+  // multi-second pacing window before even reaching the physical B call.
+  Check(test->presents[1].entered - test->application_present_begin < 1s,
+        "VFG nonblocking Present reaches the real B call without waiting for the phase deadline");
 }
 
 inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE color_space,
@@ -444,10 +547,14 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.compositor_ready, "VFG real GUI compositor");
 
   Case test{.gpu = gpu, .format = format, .fake_worker = true};
-  if (scenario == FixtureCase::LATE_FIRST_PHASE) {
+  if (scenario == FixtureCase::LATE_FIRST_PHASE || scenario == FixtureCase::GENERATED_RETRY) {
     test.settings.multiplier = 3;
     test.frame_time_ms = 180.f;
     script->first_phase_delay = 50ms;
+  }
+  if (scenario == FixtureCase::NONBLOCKING) {
+    test.frame_time_ms = 3000.f;
+    script->withhold_phases = true;
   }
   active = &test;
   worker_script.store(script);
@@ -481,8 +588,12 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   const auto latency = frontend->GetFrameLatencyWaitableObject();
   Check(latency != nullptr && frontend->SetMaximumFrameLatency(BUFFERS) == S_OK, "VFG real frame capacity");
   const std::unique_ptr<void, decltype(&CloseHandle)> latency_handle(latency, &CloseHandle);
-  if (scenario == FixtureCase::LATE_FIRST_PHASE) {
-    RunLateFirstPhase(&test, frontend.Get());
+  if (scenario == FixtureCase::LATE_FIRST_PHASE || scenario == FixtureCase::GENERATED_RETRY) {
+    RunLateFirstPhase(&test, frontend.Get(), scenario == FixtureCase::GENERATED_RETRY);
+    return;
+  }
+  if (scenario == FixtureCase::NONBLOCKING) {
+    RunNonblocking(&test, frontend.Get(), latency_handle.get());
     return;
   }
   if (scenario != FixtureCase::ORDINARY) {
@@ -831,6 +942,8 @@ inline void Run(d3d12_test::Gpu* gpu, HWND window) {
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_CAPTION);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_EMPTY);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::LATE_FIRST_PHASE);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::GENERATED_RETRY);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::NONBLOCKING);
   RunMissingSdk(gpu, window, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
 }
 }  // namespace standalone_vfg_window_cases
