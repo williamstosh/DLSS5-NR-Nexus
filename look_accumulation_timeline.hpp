@@ -23,6 +23,7 @@ struct AccumulationLayout {
   float reference_white = 1.f;
   AccumulationMode mode = AccumulationMode::OFF;
   bool mask = false;
+  uint32_t chain_passes = 0;  // Zero for the per-model lattice.
   bool operator==(const AccumulationLayout&) const = default;
 };
 

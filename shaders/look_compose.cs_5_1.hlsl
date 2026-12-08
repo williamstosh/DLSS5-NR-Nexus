@@ -6,6 +6,9 @@
 #define NR_LOOK_COMPOSE 1
 #include "look_common.hlsli"
 #include "look_accumulation.hlsli"
+#if defined(NR_LOOK_CHAIN_EXIT)
+#include "v6_color.hlsli"
+#endif
 
 VK_BINDING(16) Texture2D<float> EstimatedConfidence : register(t6);
 VK_BINDING(17) Texture2D<float4> ActualControlMask : register(t7);
@@ -39,6 +42,11 @@ struct PreparedEdit {
   float transport_guide;
   float motion_quality;
   uint guide_valid;
+#if defined(NR_LOOK_CHAIN_EXIT)
+  float4 original;
+  float alpha;
+  float edit_strength;
+#endif
 };
 
 struct PatchTap {
@@ -56,6 +64,65 @@ void CachePatchTap(uint index, PreparedEdit sample) {
   CurrentTile[index].guide_valid = sample.guide_valid;
 }
 
+#if defined(NR_LOOK_CHAIN_EXIT)
+float3 DecodeChainColor(float3 encoded) {
+  float3 decoded = encoded;
+  switch (MidRadius) {
+    case 0u: decoded = SrgbDecode(encoded); break;
+    case 2u: decoded = PQToLinear(encoded); break;
+    case 3u: decoded = SrgbDecodeExtended(encoded); break;
+    case 4u: decoded = Bt2020ToBt709(PQToLinear(encoded)); break;
+  }
+  return decoded;
+}
+
+float3 EncodeChainColor(float3 linear_color) {
+  float3 encoded = linear_color;
+  switch (MidRadius) {
+    case 0u: encoded = SrgbEncode(linear_color); break;
+    case 2u: encoded = LinearToPQ(linear_color); break;
+    case 3u: encoded = SrgbEncodeExtended(linear_color); break;
+    case 4u: encoded = LinearToPQ(Bt709ToBt2020(linear_color)); break;
+  }
+  return encoded;
+}
+
+PreparedEdit PrepareCurrent(int2 pixel) {
+  PreparedEdit result = (PreparedEdit)0;
+  const uint2 base = uint2(asuint(Strength), asuint(Brighten));
+  result.original = Reference.Load(int3(pixel + int2(base), 0));
+  const float4 raw = Neural.Load(int3(pixel, 0));
+  result.encoded = raw.rgb;
+  result.alpha = raw.a;
+  result.motion_quality = 1.0;
+  if ((Flags & kFlagEstimatedConfidence) != 0u) {
+    uint2 size;
+    EstimatedConfidence.GetDimensions(size.x, size.y);
+    const uint2 sample = min(uint2((float2(pixel) + 0.5) * float2(size) / float2(NrSize)), size - 1u);
+    const float confidence = EstimatedConfidence.Load(int3(sample, 0));
+    result.motion_quality = isfinite(confidence) ? smoothstep(0.20, 0.65, confidence) : 0.0;
+  }
+
+  const bool hdr = (Flags & kFlagRefLinear) != 0u;
+  const float white = hdr ? HdrGuideWhite : 1.0;
+  if (all(isfinite(raw.rgb)) && all(isfinite(result.original.rgb))
+      && isfinite(white) && white > 0.0) {
+    const float3 base_linear = DecodeChainColor(result.original.rgb);
+    const float3 raw_linear = DecodeChainColor(raw.rgb);
+    const float3 delta = (raw_linear - base_linear) / white;
+    if (all(isfinite(delta)) && all(abs(delta) <= 65504.0)) {
+      result.proxy_linear = base_linear;
+      result.delta = delta;
+      result.guide = hdr ? CompressTemporalGuide(base_linear, white) : result.original.rgb;
+      const float3 current_guide = hdr ? CompressTemporalGuide(raw_linear, white) : raw.rgb;
+      result.guide_valid = all(isfinite(result.guide)) && all(isfinite(current_guide)) ? 1u : 0u;
+      const float3 change = abs(current_guide - result.guide);
+      result.edit_strength = smoothstep(0.005, 0.020, max(max(change.r, change.g), change.b));
+    }
+  }
+  return result;
+}
+#else
 float3 ShapeCurrentEdit(int2 pixel, Edit edit, float trim) {
   float base = edit.a;
   float detail = 0.0;
@@ -134,6 +201,8 @@ PreparedEdit PrepareCurrent(int2 pixel) {
   }
   return result;
 }
+
+#endif
 
 uint HistoryTagOffset(uint2 tile, bool masked) {
   return AccumulationTileAddress(NrSize, tile, masked ? 16u : 12u);
@@ -330,9 +399,22 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID,
 #endif
 
   float3 encoded = current.encoded;
+#if defined(NR_LOOK_CHAIN_EXIT)
+  const uint mask = (masked ? PackTemporalMask(ActualControlMask.Load(int3(pixel, 0))) : 0u);
+  const bool transport_only = (Flags & kFlagTransportOnly) != 0u;
+  bool bypass = masked && (mask & 0xffu) == 0u;
+#ifndef RENODX_VULKAN
+  if (transport_only) {
+    const uint offset = (dispatch_id.y * NrSize.x + dispatch_id.x) * 4u;
+    bypass = bypass || ReuseValidity.Load(offset) == 0u;
+  }
+#endif
+  if (bypass) encoded = current.original.rgb;
+#endif
   if (wants_history && WriteAccepted != 0u) {
     const bool hdr = (Flags & kFlagRefLinear) != 0u;
     const bool plus = (Flags & kFlagAccumulationPlus) != 0u;
+#if !defined(NR_LOOK_CHAIN_EXIT)
     const uint mask = (masked ? PackTemporalMask(ActualControlMask.Load(int3(pixel, 0))) : 0u);
     const bool transport_only = (Flags & kFlagTransportOnly) != 0u;
     bool bypass = masked && (mask & 0xffu) == 0u;
@@ -341,6 +423,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID,
       const uint offset = (dispatch_id.y * NrSize.x + dispatch_id.x) * 4u;
       bypass = bypass || ReuseValidity.Load(offset) == 0u;
     }
+#endif
 #endif
     const bool clear = bypass || (!transport_only && ClearTemporalEdit(false, hdr, current.delta))
         || current.guide_valid == 0u;
@@ -361,21 +444,54 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID,
           edit_valid = true;
         }
       } else {
+#if defined(NR_LOOK_CHAIN_EXIT)
+        const float edit_strength = current.edit_strength;
+#else
         const float3 proxy_change = abs(current.encoded - current.proxy_encoded);
         const float edit_strength = smoothstep(0.005, 0.020, max(max(proxy_change.r, proxy_change.g), proxy_change.b));
+#endif
         result = ObserveTemporalEdit(current.delta, edit_strength, match.previous,
             ClipTemporalEdit(match.previous.amplitude, match.lower, match.upper, quality),
             HistoryWeight, quality, quality > 0.0, plus);
         edit_valid = true;
       }
       // An ordinary seed is exactly current Q. Re-encoding it would only add
-    // rounding, not stabilization.
+      // rounding, not stabilization.
     if (edit_valid && (plus || transport_only || quality > 0.0)) {
+#if defined(NR_LOOK_CHAIN_EXIT)
+      const float3 applied = result.amplitude * result.support;
+      const float white = hdr ? HdrGuideWhite : 1.0;
+      const float3 linear_color = current.proxy_linear + applied * white;
+      // Keep Raw exactly when the update applies the same edit. Re-encoding
+      // the already quantized Raw is unnecessary and can change its bits.
+      if (any(applied != current.delta)) {
+        const float3 candidate = EncodeChainColor(linear_color);
+        const bool representable = all(isfinite(linear_color)) && all(isfinite(candidate))
+            && all(abs(candidate) <= 65504.0);
+        if (representable) {
+          encoded = candidate;
+        } else {
+          result = (TemporalEdit)0;
+          edit_valid = false;
+        }
+      }
+#else
       encoded = SrgbEncode(current.proxy_linear + result.amplitude * result.support);
+#endif
       }
     }
     const uint packed_guide = PackTemporalGuide(current.guide, hdr, current.guide_valid != 0u, edit_valid);
     WriteTemporalWords(dispatch_id.xy, masked, uint4(PackTemporalEdit(result), packed_guide, mask));
   }
+#if defined(NR_LOOK_CHAIN_EXIT)
+#ifdef RENODX_VULKAN
+  // U and R are cropped scratch inputs; only the output uses the game's subrect.
+  const uint2 output_base = uint2(asuint(Darken), asuint(MaxBrighten));
+#else
+  const uint2 output_base = 0u;
+#endif
+  LookOutput[pixel + int2(output_base)] = float4(encoded, bypass ? current.original.a : current.alpha);
+#else
   LookOutput[pixel] = float4(encoded, current.transport_guide);
+#endif
 }

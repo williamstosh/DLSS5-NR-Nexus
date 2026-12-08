@@ -1,6 +1,7 @@
 #define DEBUG_LEVEL_0
 #define NR_NEXUS_TEST_SUBMISSION_FAILURE
 #define NR_NEXUS_TEST_NATIVE_SDK_CLOCK
+#define NR_NEXUS_TEST_LOOK_CHAIN_CLOCK
 #include <numeric>
 #include <windows.h>
 #include <d3d12sdklayers.h>
@@ -796,6 +797,7 @@ static NVSDK_NGX_Result NVSDK_CONV EvaluateEditModelFixture(
 }
 
 #include "nr_edit_reuse_gpu_cases.hpp"
+#include "look_chain_exit_cases.hpp"
 #include "nr_edit_reuse_render_cases.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "nr_fg_output_marker_gpu_cases.hpp"
@@ -910,6 +912,9 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--foveated-xefg-prefg-hdr10") == 0) {
     return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(nr_edit_reuse_xefg_cases::SpatialCase::HDR10); });
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--look-chain-exit") == 0) {
+    return run_edit_reuse_case(look_chain_exit_cases::Run);
   }
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-render-contracts") == 0) {
     return run_edit_reuse_case(nr_edit_reuse_render_cases::Run);

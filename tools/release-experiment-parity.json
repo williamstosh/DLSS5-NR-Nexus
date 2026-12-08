@@ -651,7 +651,7 @@
       ],
       "commands": [],
       "producer": "The normal and DEV paths resolve the same Pass settings, base-frame identity and usable motion.",
-      "consumer": "Compose records candidate history per executed Pass and color role. The color owner accepts the complete ordered group.",
+      "consumer": "Compose defaults to candidate history per executed Pass and color role. A comparison build can place one history at a compatible NR chain exit. The color owner accepts the complete ordered group.",
       "success": "A real base frame records an observation; x2 reuse can carry existing history without recording a new observation. Compatible full-resolution groups retain their x2 cadence in both builds.",
       "refusal": "A repeated, stale or generated frame cannot commit an observation. Missing motion, discarded recordings or rejected color delivery cannot publish candidate history.",
       "fallback": "Unmatched pixels use the current spatial edit. x2 keeps its legal low-resolution or group-terminal cadence with accumulation paused.",
@@ -679,6 +679,17 @@
           "scenarios": ["full-resolution-x2-cadence"],
           "expect": {
             "full-resolution-x2-cadence": "^PASS two-Pass Upscaled owner-free SetOptions Off/On/Off: model_calls=2/0/2/0/2, stable history, nonzero RGB, exact alpha; evidence=WARP\\+MOCK$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "look-chain-exit",
+          "log": "look-chain-exit",
+          "receipt": "^PASS case=look-chain-exit evidence=WARP\\+MOCK dev={dev}$",
+          "existingTrace": true,
+          "scenarios": ["same-stage-experimental-position"],
+          "expect": {
+            "same-stage-experimental-position": "^PASS look-chain-exit evidence=WARP\\+MOCK two-actual-evaluates two-vs-one-history fixed-source-clock cancellation exact-alpha rejected-tail$"
           }
         }
       ]

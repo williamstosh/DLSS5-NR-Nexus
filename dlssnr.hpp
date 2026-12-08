@@ -993,13 +993,17 @@ constexpr uint32_t kDescriptorTemporalConfidence = kDescriptorControlMaskDepthPr
 // One view per potential in-flight estimate from the shared backend.
 constexpr uint32_t kEstimatedConfidenceRingSize = temporal_backend::RING_SIZE;
 constexpr uint32_t kDescriptorLookControlMask = kDescriptorTemporalConfidence + kEstimatedConfidenceRingSize;
-constexpr uint32_t kDescriptorHeapSize = kDescriptorLookControlMask + 1;
+constexpr uint32_t kDescriptorChainASet = kDescriptorLookControlMask + 1;
+constexpr uint32_t kDescriptorChainBSet = kDescriptorChainASet + kCodecSrvSetStride;
+constexpr uint32_t kDescriptorChainUav = kDescriptorChainBSet + kCodecSrvSetStride;
+constexpr uint32_t kDescriptorHeapSize = kDescriptorChainUav + look::kUavCount;
 
 // FinalResources::look_surfaces bits: what a workset allocated for the look.
 constexpr uint32_t kLookSurfaceOutput = 1u;     // look_output, the look set
 constexpr uint32_t kLookSurfaceBands = 2u;      // the four band surfaces
 constexpr uint32_t kLookSurfaceTransport = 4u;  // the up pair, the transport set
 constexpr uint32_t kLookSurfaceTrace = 8u;      // the trace block statistics
+constexpr uint32_t kLookSurfaceChainExit = 16u;
 // legacy_encode's Padding.x (dword 16) for the explicit area-input transport:
 // SDR uses the NR pixel's linear-light area mean instead of the v7 point
 // sample.  Edge-aware (1) must keep its v7 input; v8.0.2's unversioned change
@@ -1144,6 +1148,8 @@ struct FinalResources {
   uint32_t look_surfaces = 0;
   // N' at the NR resolution (RGBA16F; alpha = G_low under transport).
   ID3D12Resource* look_output = nullptr;
+  ID3D12Resource* chain_output = nullptr;
+  D3D12_RESOURCE_STATES chain_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   D3D12_RESOURCE_STATES look_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   // The guided-filter bands at half the NR resolution; UAV their whole life.
   ID3D12Resource* look_band_a = nullptr;
@@ -6307,6 +6313,7 @@ inline void ReleaseFinalResources(FinalResources& resources) {
   ReleaseCom(resources.work_a);
   ReleaseCom(resources.work0);
   ReleaseCom(resources.look_output);
+  ReleaseCom(resources.chain_output);
   ReleaseCom(resources.look_band_a);
   ReleaseCom(resources.look_band_b);
   ReleaseCom(resources.look_band_max_a);
@@ -6355,7 +6362,7 @@ inline const std::vector<const void*>& CollectWorksetGpuObjects(const FinalResou
   for (const FinalResources* current = &res; current != nullptr; current = current->resolution_tail) {
     const auto& res = *current;
     for (const ID3D12Resource* look_object :
-         {res.look_output, res.look_band_a, res.look_band_b, res.look_band_max_a,
+         {res.look_output, res.chain_output, res.look_band_a, res.look_band_b, res.look_band_max_a,
           res.look_band_max_b, res.look_up_proxy, res.look_up_neural,
           res.look_trace_histogram, res.look_trace_blocks}) {
       if (look_object != nullptr) objects.push_back(look_object);
@@ -7149,6 +7156,7 @@ inline void VisitCodecObjects(CodecPipeline* codec, auto visit) {
   visit(codec->look.compose_anchor);
   visit(codec->look.anchor_root_signature);
   visit(codec->look.compose);
+  visit(codec->look.chain_exit);
   visit(codec->look.band);
   visit(codec->look.upsample);
   visit(codec->look.trace);
@@ -9430,6 +9438,26 @@ inline FinalResources* EnsureWorkset(
         "NR look stage off for this session: its surfaces could not be created;"
         " Neural Rendering continues without it");
   }
+  if ((look_alloc & kLookSurfaceChainExit) != 0) {
+    if (!CreateScratchTexture(device, output_width, output_height, concrete_format,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            &resources.chain_output, L"" NR_NEXUS_NAME " chain temporal output")) {
+      look_alloc &= ~kLookSurfaceChainExit;
+    } else if (hdr_mode != 0 && !create_pre_sr_color) {
+      // The encoded original must remain readable after Commit. The ordinary
+      // HDR workset aliases these surfaces because Commit used to be last.
+      ID3D12Resource* raw = nullptr;
+      if (CreateScratchTexture(device, output_width, output_height, concrete_format,
+              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+              &raw, L"" NR_NEXUS_NAME " raw chain endpoint")) {
+        ReleaseCom(resources.decoded);
+        resources.decoded = raw;
+      } else {
+        ReleaseCom(resources.chain_output);
+        look_alloc &= ~kLookSurfaceChainExit;
+      }
+    }
+  }
   resources.look_surfaces = look_alloc;
 
   D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
@@ -9438,7 +9466,7 @@ inline FinalResources* EnsureWorkset(
   // comment.  Only the sets for passes this workset can run are populated,
   // and every descriptor is written exactly once here; nothing may rewrite
   // heap slots while a command list that reads them is being recorded.
-  heap_desc.NumDescriptors = kDescriptorHeapSize;
+  heap_desc.NumDescriptors = ((look_alloc & kLookSurfaceChainExit) != 0 ? kDescriptorHeapSize : kDescriptorChainASet);
   heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
   ColdCpuTraceScope descriptor_trace("D3D12.CreateDescriptorHeap");
@@ -9737,6 +9765,25 @@ inline FinalResources* EnsureWorkset(
               heap_start, kDescriptorLookUav + index, resources.descriptor_size));
     }
   }
+  if (resources.chain_output != nullptr) {
+    srv.Format = codec_format;
+    const auto bind_chain_set = [&](uint32_t set, ID3D12Resource* raw) {
+      ID3D12Resource* const inputs[] = {resources.original, resources.original, raw, resources.original};
+      for (uint32_t index = 0; index < kCodecSrvSetStride; ++index) {
+        resources.bound_sources[set + index] = inputs[index];
+        device->CreateShaderResourceView(inputs[index], &srv,
+            DescriptorHeapSlot(heap_start, set + index, resources.descriptor_size));
+      }
+    };
+    bind_chain_set(kDescriptorChainASet, resources.decoded);
+    bind_chain_set(kDescriptorChainBSet, resources.decoded_alt != nullptr ? resources.decoded_alt : resources.decoded);
+    for (uint32_t index = 0; index < look::kUavCount; ++index) {
+      D3D12_UNORDERED_ACCESS_VIEW_DESC chain_view{
+          .Format = codec_format, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+      device->CreateUnorderedAccessView(index == 0 ? resources.chain_output : nullptr, nullptr, &chain_view,
+          DescriptorHeapSlot(heap_start, kDescriptorChainUav + index, resources.descriptor_size));
+    }
+  }
   resources.descriptors->SetName(L"" NR_NEXUS_NAME " Control codec descriptors");
   resources.id = next_workset_id++;
   for (ID3D12Resource* surface :
@@ -9745,7 +9792,7 @@ inline FinalResources* EnsureWorkset(
         resources.decoded_alt, resources.pre_sr_color, resources.control_mask, resources.control_mask_depth_range,
         resources.block_mean, resources.work0, resources.work_a,
         resources.work_b, resources.norm_scale, resources.norm_commit,
-        resources.look_output, resources.look_band_a, resources.look_band_b,
+        resources.look_output, resources.chain_output, resources.look_band_a, resources.look_band_b,
         resources.look_band_max_a, resources.look_band_max_b, resources.look_up_proxy,
         resources.look_up_neural, resources.look_trace_histogram,
         resources.look_trace_blocks}) {
@@ -12048,6 +12095,11 @@ inline uint32_t LookSurfacesWanted(
 }
 
 
+inline auto& look_chain_exit_experiment = look::chain_exit_experiment;
+#if defined(NR_NEXUS_TEST_LOOK_CHAIN_CLOCK)
+inline int64_t look_chain_test_clock_ns = 0;
+#endif
+
 // Per-pass history is published by the real color owner. The command list
 // may have been discarded, repeated, or followed by a rejected tail.
 struct LookChain {
@@ -12068,6 +12120,7 @@ struct LookChain {
   float reference_white_nits = 0.f;
   bool suspended = false;
   bool suspension_low_grid = false;
+  uint32_t chain_passes = 0;
   std::shared_ptr<look::ColorDelivery> delivery;
 };
 
@@ -12095,6 +12148,9 @@ inline void DescribeLookSource(
       .encoding = (hdr_mode == 0 ? temporal_guides::Encoding::SDR
                                   : hdr_mode == 2 ? temporal_guides::Encoding::PQ : temporal_guides::Encoding::SCRGB),
       .discontinuity = frame.frame_reset != 0};
+#if defined(NR_NEXUS_TEST_LOOK_CHAIN_CLOCK)
+  if (look_chain_test_clock_ns > 0) source.time.ticks = look_chain_test_clock_ns;
+#endif
   if (present != nullptr) {
     const auto base = present_frame_policy::Known(present->look_native_fg_frame)
         ? present->look_native_fg_frame : present->base_frame;
@@ -12192,6 +12248,19 @@ inline bool PrepareLookOrder(LookChain* chain, FeatureState* owner, ID3D12Device
   return true;
 }
 
+inline bool ChooseD3D12LookChainExit(ID3D12Device* device, const LookChain& chain, uint32_t passes,
+                                    bool clean_reference, bool actual_mask_possible) {
+  if (!look_chain_exit_experiment.load(std::memory_order_relaxed) || !clean_reference || actual_mask_possible
+      || passes < 2 || chain.settings[0].accumulation == look::AccumulationMode::OFF) return false;
+  const auto& first = chain.settings[0];
+  if (!std::ranges::all_of(std::span{chain.settings}.first(passes), [&](const look::Settings& layer) {
+        return layer.accumulation == first.accumulation && layer.accumulation_ms == first.accumulation_ms;
+      })) return false;
+  return EnsureLookPipeline(device)
+      && CreateCodecPipelineState(device, __look_chain_exit, &codec_pipeline.look.chain_exit,
+          L"" NR_NEXUS_NAME " chain temporal accumulation", "chain temporal accumulation", codec_pipeline.look.root_signature);
+}
+
 inline uint64_t ControlMaskIdentity(const ControlMaskParameters& mask) {
   uint64_t result = 14695981039346656037ull;
   const auto include = [&](uint32_t word) { result = (result ^ word) * 1099511628211ull; };
@@ -12242,6 +12311,212 @@ struct LookRoute {
   edit_reuse::AccumulationWrite history_write;
 };
 
+struct PreparedLookHistory {
+  look::AccumulationDispatch dispatch;
+  edit_reuse::AccumulationWrite write;
+};
+
+inline PreparedLookHistory PrepareD3D12LookHistory(
+    ID3D12GraphicsCommandList* command_list, ID3D12Device* device, FinalResources& res,
+    NrFeatureSlot& slot, const LookChain& chain, const EvaluationContract& frame,
+    const look::Settings& settings, uint64_t edit_definition, uint32_t logical_pass,
+    uint32_t history_width, uint32_t history_height, bool reused_edit, bool actual_mask,
+    bool reset_model, D3D12_GPU_VIRTUAL_ADDRESS reuse_validity, look::Bindings* bindings, look::Status* status) {
+  PreparedLookHistory result;
+  LookHistory& history = slot.look_history;
+  const bool had_published_history = history.state.timeline.published != 0;
+  const auto heap_gpu = res.descriptors->GetGPUDescriptorHandleForHeapStart();
+  if (!chain.gpu_ordered || chain.delivery == nullptr || chain.origin == look::AccumulationMotion::NONE
+      || frame.motion == nullptr || frame.motion != chain.motion_resource || (reused_edit && reuse_validity == 0)) return {};
+  const auto motion_desc = frame.motion->GetDesc();
+  // The bridge widens a non-shareable RG32 texture without changing either
+  // component. Compose reads XY; arbitrary four-channel guides stay rejected.
+  const bool xy_format = motion_desc.Format == DXGI_FORMAT_R16G16_FLOAT
+      || motion_desc.Format == DXGI_FORMAT_R32G32_FLOAT
+      || (chain.motion_is_bridge_expanded && motion_desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT);
+  if (motion_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || motion_desc.Width > UINT32_MAX
+      || motion_desc.DepthOrArraySize != 1 || motion_desc.SampleDesc.Count != 1
+      || (motion_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 || !xy_format) return {};
+  const bool game_raster = chain.origin == look::AccumulationMotion::NATIVE && !chain.motion_is_full_source_uv;
+  const look::MotionRaster color_raster = (chain.stage == static_cast<uint32_t>(stage_plan::Stage::RENDER)
+      ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED);
+  const bool jitter_in_motion = game_raster && (frame.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+  const std::array<uint32_t, 2> extent{static_cast<uint32_t>(motion_desc.Width), motion_desc.Height};
+  // The temporal companion publishes canonical, unjittered full-source
+  // flow; share the visible colour rectangle rather than stretch it.
+  if (chain.motion_is_full_source_uv && extent != chain.motion_source_size) return {};
+  look::AccumulationMotionInput motion_input{
+      .origin = chain.origin,
+      .units = game_raster ? look::MotionDisplacement::GRID_PIXELS : look::MotionDisplacement::FULL_SOURCE_UV,
+      .sample_raster = game_raster ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED,
+      .displacement_raster = jitter_in_motion ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED,
+      .color_raster = color_raster,
+      .sampled_region = game_raster ? temporal_guides::Rect{frame.motion_x, frame.motion_y, frame.motion_width, frame.motion_height}
+                                    : chain.source_pair.current.region,
+      .visible_source = game_raster ? temporal_guides::Rect{0, 0, res.width, res.height}
+                                    : chain.source_pair.current.region,
+      .texture_size = extent,
+      .full_source_size = game_raster ? std::array{res.width, res.height} : chain.motion_source_size,
+      .work_size = {history_width, history_height},
+      // A compact spatial guide already includes the game's scale and the
+      // user's velocity multiplier. Its displacement is in model pixels.
+      .velocity_scale = (game_raster && !frame.spatial_motion_in_model_pixels
+          ? std::array{chain.motion_scale[0] * motion_scale_x_multiplier.load(),
+                       chain.motion_scale[1] * motion_scale_y_multiplier.load()}
+          : std::array{1.f, 1.f}),
+      .current_jitter = chain.current_jitter,
+      .previous_jitter = chain.previous_jitter,
+  };
+  if (!motion_input.previous_jitter && !history.state.timeline.published) {
+    motion_input.previous_jitter = motion_input.current_jitter;  // an empty history only seeds
+  }
+  const auto map = look::MapAccumulationMotion(motion_input);
+  if (!map) return {};
+  if (res.look_motion_slots == nullptr) res.look_motion_slots = std::make_unique<std::array<uint8_t, kMotionRingSize>>();
+  const uint32_t ring = RingSlot(res.motion_views, frame.motion, &look_motion_ring_recycled,
+      &look_motion_ring_full, "this frame uses current NR instead of old edit history", res.look_motion_slots.get());
+  if (ring >= kMotionRingSize) return {};
+  if (res.motion_views[ring] == nullptr) {
+    frame.motion->AddRef();
+    res.motion_views[ring] = frame.motion;
+    SetSourceView(device, res, frame.motion, kDescriptorMotionRing + ring);
+  }
+  const uint64_t bytes = look::AccumulationHistoryHalfBytes(history_width, history_height, actual_mask);
+  if (bytes == 0) return {};
+  if (history.buffers[0] == nullptr) {
+    if (!CreateScratchBuffer(device, bytes, &history.buffers[0], L"" NR_NEXUS_NAME " edit accumulation")
+        || !CreateScratchBuffer(device, bytes, &history.buffers[1], L"" NR_NEXUS_NAME " edit accumulation")) {
+      for (auto*& half : history.buffers) ReleaseCom(half);
+      return {};
+    }
+    history.width = history_width;
+    history.height = history_height;
+    history.mask = actual_mask;
+    history.physical_output = chain.source_pair.current.output;
+  }
+  const float reference_white = (res.units.absolute && res.units.unit_nits > 0.f
+      ? (chain.reference_white_nits > 0.f ? chain.reference_white_nits : diffuse_white_nits.load(std::memory_order_relaxed))
+          / res.units.unit_nits
+      : 1.f);
+  // A transported edit did not evaluate the model or issue a reset.
+  if (!reused_edit && reset_model) history.state.Invalidate();
+  const auto candidate = history.state.timeline.Prepare(
+      {.edit_definition = edit_definition, .width = history_width, .height = history_height,
+       .pass = logical_pass, .color_role = chain.color_role, .stage = chain.stage,
+       .reference_white = reference_white, .mode = settings.accumulation, .mask = actual_mask, .chain_passes = chain.chain_passes},
+      chain.source_pair, reused_edit ? look::AccumulationOperation::TRANSPORT : look::AccumulationOperation::OBSERVE,
+      chain.origin, settings.accumulation_ms);
+  if (!candidate) return {};
+  if (had_published_history && !reused_edit && !candidate->read_prior) ++look_history_restarts;
+  if (status != nullptr) *status = look::CandidateStatus(*candidate);
+  history.state.pending = look::PendingAccumulation{*candidate, chain.delivery->receipt};
+  auto* const half_in = history.buffers[candidate->write_half ^ 1u];
+  auto* const half_out = history.buffers[candidate->write_half];
+  bindings->history_in = half_in->GetGPUVirtualAddress();
+  bindings->history_out = half_out->GetGPUVirtualAddress();
+  bindings->motion = DescriptorHeapSlot(heap_gpu, kDescriptorMotionRing + ring, res.descriptor_size);
+  bindings->actual_mask = DescriptorHeapSlot(heap_gpu, kDescriptorLookControlMask, res.descriptor_size);
+  if (reuse_validity != 0) {
+    bindings->reuse_validity = reuse_validity;
+  }
+  result.write = {half_out, candidate->write_version};
+  for (auto* half : history.buffers) submission::TrackUse(command_list, half);
+  submission::TrackUse(command_list, frame.motion);
+  submission::TrackUse(command_list, &(*res.look_motion_slots)[ring]);
+  result.dispatch = {.mode = settings.accumulation, .read_version = candidate->read_version,
+      .write_version = candidate->write_version, .weight = candidate->history_weight, .reference_white = reference_white,
+      .sampled_mask = actual_mask, .transport_only = reused_edit,
+      .motion_scale = {map->scale[0], map->scale[1]}, .motion_base = {map->base[0], map->base[1]},
+      .motion_grid = {map->grid[0], map->grid[1]},
+      .motion_sample_bias = {map->sample_bias[0], map->sample_bias[1]},
+      .motion_displacement_bias = {map->displacement_bias[0], map->displacement_bias[1]}};
+  look::UavBarrierAll(command_list);
+  return result;
+}
+
+inline void RetireLookLattice(NrFeatureSlot& slot, const FinalResources& res) {
+  slot.look_history.state.Invalidate();
+  retired_nr_features.push_back(NrRetirement(slot, res.adaptive_recording_token));
+  nr_retirement_pending.store(true, std::memory_order_relaxed);
+  slot.look_history = {};
+}
+
+inline bool RecordD3D12LookChainExit(
+    ID3D12GraphicsCommandList* list, ID3D12Device* device, FinalResources& res,
+    const LookChain& chain, const EvaluationContract& frame, NrFeatureSlot* slots,
+    uint32_t first_pass, uint64_t edit_definition, uint32_t encoding, uint32_t confidence_slot,
+    ID3D12Resource* raw, D3D12_RESOURCE_STATES raw_state, ID3D12Resource* source = nullptr,
+    const std::array<uint32_t, 2>& source_base = {}, D3D12_GPU_VIRTUAL_ADDRESS reuse_validity = 0,
+    edit_reuse::AccumulationWrite* selection_history = nullptr) {
+  if (chain.chain_passes == 0 || res.chain_output == nullptr || chain.suspended
+      || codec_pipeline.look.chain_exit == nullptr) return false;
+  const uint32_t tail = chain.chain_passes - 1;
+  NrFeatureSlot& slot = slots[tail];
+  auto& history = slot.look_history;
+  history.state.Poll();
+  if (history.buffers[0] != nullptr
+      && (history.state.timeline.layout.chain_passes == 0 || history.width != res.width || history.height != res.height
+          || history.mask || history.state.timeline.NeedsNewPhysicalHistory()
+          || (chain.source_pair.current.output && history.physical_output != chain.source_pair.current.output))) {
+    RetireLookLattice(slot, res);
+  }
+  const auto heap_gpu = res.descriptors->GetGPUDescriptorHandleForHeapStart();
+  const uint32_t set = raw == res.decoded_alt ? kDescriptorChainBSet : kDescriptorChainASet;
+  const auto srv = DescriptorHeapSlot(heap_gpu, set, res.descriptor_size);
+  if (source != nullptr) SetSourceView(device, res, source, set);
+  look::Bindings bindings{
+      .heap = res.descriptors, .codec_set = srv,
+      .uav_table = DescriptorHeapSlot(heap_gpu, kDescriptorChainUav, res.descriptor_size),
+      .motion = srv,
+      .history_in = res.look_trace_histogram->GetGPUVirtualAddress(),
+      .history_out = res.look_trace_histogram->GetGPUVirtualAddress()};
+  const bool reused = reuse_validity != 0;
+  const bool reset_model = !reused && std::ranges::any_of(std::span{slots, chain.chain_passes}, [](const auto& layer) {
+    return layer.model_reset && layer.model_reset_reasons != kResetEditReuseGap;
+  });
+  look::Status status = look::Status::MISSING;
+  const auto prepared = PrepareD3D12LookHistory(list, device, res, slot, chain, frame, chain.settings[0],
+      edit_definition, first_pass + tail, res.width, res.height, reused, false, reset_model, reuse_validity,
+      &bindings, &status);
+  if (chain.delivery != nullptr) {
+    for (uint32_t pass = 0; pass < chain.chain_passes; ++pass) {
+      chain.delivery->statuses[first_pass + pass] = status;
+    }
+  }
+  ++look_motion_wanted_passes;
+  if (prepared.write.buffer == nullptr) {
+    ++look_motion_missing_passes;
+    return false;
+  }
+  ++look_stability_passes;
+  if (selection_history != nullptr) *selection_history = prepared.write;
+  const bool confidence = confidence_slot < kEstimatedConfidenceRingSize;
+  if (confidence) bindings.estimated_confidence =
+      DescriptorHeapSlot(heap_gpu, kDescriptorTemporalConfidence + confidence_slot, res.descriptor_size);
+  auto constants = look::MakeComposeConstants(look::MakeConstants({}, {
+      .nr_width = res.width, .nr_height = res.height, .full_width = res.width, .full_height = res.height,
+      .reference_linear = res.hdr_mode != 0, .estimated_confidence = confidence}), prepared.dispatch);
+  constants.mid_radius = (res.hdr_mode != 0 ? encoding : 0u);
+  constants.strength = std::bit_cast<float>(source_base[0]);
+  constants.brighten = std::bit_cast<float>(source_base[1]);
+  gpu_timers::Mark(list, gpu_timers::kSlotChainLookStart);
+  Transition(list, raw, raw_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  if (source == nullptr) {
+    Transition(list, res.original, res.original_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  }
+  Transition(list, res.chain_output, res.chain_output_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  res.chain_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  look::Bind(list, codec_pipeline.look, codec_pipeline.look.chain_exit, bindings, srv, constants);
+  list->Dispatch((res.width + 15) / 16, (res.height + 15) / 16, 1);
+  look::UavBarrierAll(list);
+  if (source == nullptr) {
+    Transition(list, res.original, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, res.original_state);
+  }
+  Transition(list, raw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, raw_state);
+  gpu_timers::Mark(list, gpu_timers::kSlotChainLookEnd);
+  return true;
+}
+
 // The NR look stage for one pass, recorded after the model's output is in a
 // shader-resource state and before the pass's resolve (look_stage.hpp):
 //   - NREditTrace first, on the codec set, so it measures the RAW edit
@@ -12283,19 +12558,18 @@ inline LookRoute RunLookStage(
   const bool transport = (live & kLookSurfaceTransport) != 0;
   const bool shape =
       (live & kLookSurfaceOutput) != 0 && look::Dispatched(settings, transport);
-  const bool temporal = shape && !chain.suspended && settings.accumulation != look::AccumulationMode::OFF;
+  const bool temporal = shape && chain.chain_passes == 0 && !chain.suspended
+      && settings.accumulation != look::AccumulationMode::OFF;
   LookHistory& history = slot.look_history;
   history.state.Poll();
-  const bool had_published_history = history.state.timeline.published != 0;
   actual_mask = actual_mask && res.control_mask != nullptr;
-  if (history.buffers[0] != nullptr
-      && (!temporal || history.width != res.input_width || history.height != res.input_height
+  const bool is_chain_lattice = history.state.timeline.layout.chain_passes != 0;
+  const bool keep_chain_lattice = chain.chain_passes != 0 && pass + 1 == chain.chain_passes && is_chain_lattice;
+  if (history.buffers[0] != nullptr && !keep_chain_lattice
+      && (!temporal || is_chain_lattice || history.width != res.input_width || history.height != res.input_height
           || history.mask != actual_mask || history.state.timeline.NeedsNewPhysicalHistory()
           || (chain.source_pair.current.output && history.physical_output != chain.source_pair.current.output))) {
-    history.state.Invalidate();
-    retired_nr_features.push_back(NrRetirement(slot, res.adaptive_recording_token));
-    nr_retirement_pending.store(true, std::memory_order_relaxed);
-    history = {};
+    RetireLookLattice(slot, res);
   }
   if (live == 0 || codec_pipeline.look.compose == nullptr) {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -12356,121 +12630,22 @@ inline LookRoute RunLookStage(
 
   look::AccumulationDispatch accumulation;
   edit_reuse::AccumulationWrite history_write;
-  auto* status = (chain.delivery != nullptr && settings.accumulation != look::AccumulationMode::OFF
+  auto* status = (chain.chain_passes == 0 && chain.delivery != nullptr && settings.accumulation != look::AccumulationMode::OFF
       ? &chain.delivery->statuses[pass_offset + pass] : nullptr);
   if (status != nullptr) {
     *status = (chain.suspended ? (chain.suspension_low_grid ? look::Status::LOW_GRID_X2 : look::Status::TERMINAL_X2)
                               : look::Status::MISSING);
   }
-  const auto prepare_history = [&] {
-    if (!temporal || !chain.gpu_ordered || chain.delivery == nullptr || chain.origin == look::AccumulationMotion::NONE
-        || frame.motion == nullptr || frame.motion != chain.motion_resource || (reused_edit && reuse_cache == nullptr)) return;
-    const auto motion_desc = frame.motion->GetDesc();
-    // The bridge widens a non-shareable RG32 texture without changing either
-    // component. Compose reads XY; arbitrary four-channel guides stay rejected.
-    const bool xy_format = motion_desc.Format == DXGI_FORMAT_R16G16_FLOAT
-        || motion_desc.Format == DXGI_FORMAT_R32G32_FLOAT
-        || (chain.motion_is_bridge_expanded && motion_desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT);
-    if (motion_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || motion_desc.Width > UINT32_MAX
-        || motion_desc.DepthOrArraySize != 1 || motion_desc.SampleDesc.Count != 1
-        || (motion_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 || !xy_format) return;
-    const bool game_raster = chain.origin == look::AccumulationMotion::NATIVE && !chain.motion_is_full_source_uv;
-    const look::MotionRaster color_raster = (chain.stage == static_cast<uint32_t>(stage_plan::Stage::RENDER)
-        ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED);
-    const bool jitter_in_motion = game_raster && (frame.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
-    const std::array<uint32_t, 2> extent{static_cast<uint32_t>(motion_desc.Width), motion_desc.Height};
-    // The temporal companion publishes canonical, unjittered full-source
-    // flow; share the visible colour rectangle rather than stretch it.
-    if (chain.motion_is_full_source_uv && extent != chain.motion_source_size) return;
-    look::AccumulationMotionInput motion_input{
-        .origin = chain.origin,
-        .units = game_raster ? look::MotionDisplacement::GRID_PIXELS : look::MotionDisplacement::FULL_SOURCE_UV,
-        .sample_raster = game_raster ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED,
-        .displacement_raster = jitter_in_motion ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED,
-        .color_raster = color_raster,
-        .sampled_region = game_raster ? temporal_guides::Rect{frame.motion_x, frame.motion_y, frame.motion_width, frame.motion_height}
-                                      : chain.source_pair.current.region,
-        .visible_source = game_raster ? temporal_guides::Rect{0, 0, res.width, res.height}
-                                      : chain.source_pair.current.region,
-        .texture_size = extent,
-        .full_source_size = game_raster ? std::array{res.width, res.height} : chain.motion_source_size,
-        .work_size = {res.input_width, res.input_height},
-        // A compact spatial guide already includes the game's scale and the
-        // user's velocity multiplier. Its displacement is in model pixels.
-        .velocity_scale = (game_raster && !frame.spatial_motion_in_model_pixels
-            ? std::array{chain.motion_scale[0] * motion_scale_x_multiplier.load(),
-                         chain.motion_scale[1] * motion_scale_y_multiplier.load()}
-            : std::array{1.f, 1.f}),
-        .current_jitter = chain.current_jitter,
-        .previous_jitter = chain.previous_jitter,
-    };
-    if (!motion_input.previous_jitter && !history.state.timeline.published) {
-      motion_input.previous_jitter = motion_input.current_jitter;  // an empty history only seeds
-    }
-    const auto map = look::MapAccumulationMotion(motion_input);
-    if (!map) return;
-    if (res.look_motion_slots == nullptr) res.look_motion_slots = std::make_unique<std::array<uint8_t, kMotionRingSize>>();
-    const uint32_t ring = RingSlot(res.motion_views, frame.motion, &look_motion_ring_recycled,
-        &look_motion_ring_full, "this frame uses current NR instead of old edit history", res.look_motion_slots.get());
-    if (ring >= kMotionRingSize) return;
-    if (res.motion_views[ring] == nullptr) {
-      frame.motion->AddRef();
-      res.motion_views[ring] = frame.motion;
-      SetSourceView(device, res, frame.motion, kDescriptorMotionRing + ring);
-    }
-    const uint64_t bytes = look::AccumulationHistoryHalfBytes(res.input_width, res.input_height, actual_mask);
-    if (bytes == 0) return;
-    if (history.buffers[0] == nullptr) {
-      if (!CreateScratchBuffer(device, bytes, &history.buffers[0], L"" NR_NEXUS_NAME " edit accumulation")
-          || !CreateScratchBuffer(device, bytes, &history.buffers[1], L"" NR_NEXUS_NAME " edit accumulation")) {
-        for (auto*& half : history.buffers) ReleaseCom(half);
-        return;
-      }
-      history.width = res.input_width;
-      history.height = res.input_height;
-      history.mask = actual_mask;
-      history.physical_output = chain.source_pair.current.output;
-    }
-    const float reference_white = (res.units.absolute && res.units.unit_nits > 0.f
-        ? (chain.reference_white_nits > 0.f ? chain.reference_white_nits : diffuse_white_nits.load(std::memory_order_relaxed))
-            / res.units.unit_nits
-        : 1.f);
-    // A transported edit did not evaluate the model or issue a reset.
-    if (!reused_edit && slot.model_reset && slot.model_reset_reasons != kResetEditReuseGap) history.state.Invalidate();
-    const auto candidate = history.state.timeline.Prepare(
-        {.edit_definition = edit_definition, .width = res.input_width, .height = res.input_height,
-         .pass = pass_offset + pass, .color_role = chain.color_role, .stage = chain.stage,
-         .reference_white = reference_white, .mode = settings.accumulation, .mask = actual_mask},
-        chain.source_pair, reused_edit ? look::AccumulationOperation::TRANSPORT : look::AccumulationOperation::OBSERVE,
-        chain.origin, settings.accumulation_ms);
-    if (!candidate) return;
-    if (had_published_history && !reused_edit && !candidate->read_prior) ++look_history_restarts;
-    if (status != nullptr) *status = look::CandidateStatus(*candidate);
-    history.state.pending = look::PendingAccumulation{*candidate, chain.delivery->receipt};
-    auto* const half_in = history.buffers[candidate->write_half ^ 1u];
-    auto* const half_out = history.buffers[candidate->write_half];
-    bindings.history_in = half_in->GetGPUVirtualAddress();
-    bindings.history_out = half_out->GetGPUVirtualAddress();
-    bindings.motion = DescriptorHeapSlot(heap_gpu, kDescriptorMotionRing + ring, res.descriptor_size);
-    bindings.actual_mask = DescriptorHeapSlot(heap_gpu, kDescriptorLookControlMask, res.descriptor_size);
-    if (reuse_cache != nullptr && reuse_cache->validity != nullptr) {
-      bindings.reuse_validity = reuse_cache->validity->GetGPUVirtualAddress();
-    }
-    history_write = {half_out, candidate->write_version};
-    for (auto* half : history.buffers) submission::TrackUse(command_list, half);
-    submission::TrackUse(command_list, frame.motion);
-    submission::TrackUse(command_list, &(*res.look_motion_slots)[ring]);
-    accumulation = {.mode = settings.accumulation, .read_version = candidate->read_version,
-        .write_version = candidate->write_version, .weight = candidate->history_weight, .reference_white = reference_white,
-        .sampled_mask = actual_mask, .transport_only = reused_edit,
-        .motion_scale = {map->scale[0], map->scale[1]}, .motion_base = {map->base[0], map->base[1]},
-        .motion_grid = {map->grid[0], map->grid[1]},
-        .motion_sample_bias = {map->sample_bias[0], map->sample_bias[1]},
-        .motion_displacement_bias = {map->displacement_bias[0], map->displacement_bias[1]}};
-    look::UavBarrierAll(command_list);
-  };
-  prepare_history();
-  if (settings.accumulation != look::AccumulationMode::OFF) {
+  if (temporal) {
+    const auto prepared = PrepareD3D12LookHistory(command_list, device, res, slot, chain, frame,
+        settings, edit_definition, pass_offset + pass, res.input_width, res.input_height,
+        reused_edit, actual_mask, slot.model_reset && slot.model_reset_reasons != kResetEditReuseGap,
+        reuse_cache != nullptr && reuse_cache->validity != nullptr ? reuse_cache->validity->GetGPUVirtualAddress() : 0,
+        &bindings, status);
+    accumulation = prepared.dispatch;
+    history_write = prepared.write;
+  }
+  if (chain.chain_passes == 0 && settings.accumulation != look::AccumulationMode::OFF) {
     ++look_motion_wanted_passes;
     if (!history_write.buffer) ++look_motion_missing_passes;
   }
@@ -17514,6 +17689,10 @@ inline bool RecordInline(
       look_chain.wanted |= pass_look_wanted[pass];
     }
   }
+  if (codec_ok && ChooseD3D12LookChainExit(device, look_chain, requested_stack,
+          !plan.mixed && !edit_reuse_enabled.load(std::memory_order_relaxed), control_mask_eligible)) {
+    look_chain.wanted |= kLookSurfaceChainExit;
+  }
   const bool split_working_sizes = independent_pair
       && (pass_widths[1] != nr_input_width || pass_heights[1] != nr_input_height);
   {
@@ -17983,6 +18162,9 @@ inline bool RecordInline(
       && (look_chain.suspension_low_grid || edit_group_decision.suspend_accumulation);
   if (look_chain.suspended) {
     for (auto& slot : feature.slots) slot.look_history.state.Invalidate();
+  }
+  if ((look_chain.wanted & res.look_surfaces & kLookSurfaceChainExit) != 0 && !look_chain.suspended) {
+    look_chain.chain_passes = requested_stack;
   }
   PrepareLookOrder(&look_chain, &feature, device, command_list, IsPrivateLookRecording(command_list));
   if (spatial_owned_delivery && spatial_requested && (spatial_active || timers_active)) {
@@ -19502,18 +19684,24 @@ inline bool RecordInline(
              .chain_reset_epoch = chain_reset_epoch,
              .last_model_pass_reset = last_model_pass >= 0 && feature.slots[last_model_pass].model_reset});
       }
+      const bool composed_chain = executed + 1 == static_cast<int32_t>(requested_stack) && model_evaluated
+          && !edit_reuse_delivery_failed && NVSDK_NGX_SUCCEED(stack_failure)
+          && RecordD3D12LookChainExit(command_list, device, res, look_chain, one_step_look_frame,
+              feature.slots, group.begin, look_edit_definition, v6_encoding, estimated_confidence_slot,
+              res.decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      auto* final_encoded = (composed_chain ? res.chain_output : res.decoded);
       Transition(
-          command_list, res.decoded,
+          command_list, final_encoded,
           D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
           D3D12_RESOURCE_STATE_COPY_SOURCE);
       if (capture_this_eval) {
         // The commit has completed and decoded is COPY_SOURCE until it is
         // written back.  Both copies land on this same command list, so the
         // pair always describes this full NR stack.
-        screenshot::RecordPostCopy(command_list, res.decoded);
+        screenshot::RecordPostCopy(command_list, final_encoded);
       }
       if (capture_this_eval || capture_service_role) {
-        capture_stage("packed_final", res.decoded, D3D12_RESOURCE_STATE_COPY_SOURCE, width, height);
+        capture_stage("packed_final", final_encoded, D3D12_RESOURCE_STATE_COPY_SOURCE, width, height);
       }
       if (edit_reuse_low_grid) {
         // Only these commands modify the successful SR result. The copy
@@ -19524,7 +19712,7 @@ inline bool RecordInline(
             && !NativeOwnsExecutionOutput(adaptive_output_owner) && !auto_fg_fallback_active.load()) {
           fg::xefg::WithHostWritePermission(adaptive_output_owner, edit_off.available ? &edit_off : nullptr, [&] {
             copied = output_framerate::WithCurrentOutput(adaptive_output_owner, !edit_off.available, [&] {
-              copy_output(res.decoded, output_rect.x, output_rect.y);
+              copy_output(final_encoded, output_rect.x, output_rect.y);
               Transition(command_list, output, D3D12_RESOURCE_STATE_COPY_DEST, output_rest, 0u);
             });
           });
@@ -19539,7 +19727,7 @@ inline bool RecordInline(
           ++edit_reuse_fallbacks;
         }
       } else {
-        copy_output(res.decoded, output_rect.x, output_rect.y);
+        copy_output(final_encoded, output_rect.x, output_rect.y);
         if (hdr_capture_plan) {
           screenshot::RecordHdrReceiverCopy(device, command_list, output, output_rect.x, output_rect.y);
         }
@@ -19549,10 +19737,9 @@ inline bool RecordInline(
         gpu_timers::Mark(command_list, gpu_timers::kSlotCopyBackEnd);
       }
       Transition(
-          command_list, res.decoded,
+          command_list, final_encoded,
           D3D12_RESOURCE_STATE_COPY_SOURCE,
           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      *res.DecodedState() = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       // Park the read work surface back to its UAV resting state; work0
       // stays SRV until the next frame's linearize transition reclaims it.
       Transition(
@@ -19561,8 +19748,14 @@ inline bool RecordInline(
           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       *work_final_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     } else {
-      ID3D12Resource* const final_surface = stack_surfaces[executed & 1];
-      D3D12_RESOURCE_STATES* const final_state = stack_states[executed & 1];
+      auto* final_surface = stack_surfaces[executed & 1];
+      auto* final_state = stack_states[executed & 1];
+      if (executed + 1 == static_cast<int32_t>(requested_stack) && model_evaluated && NVSDK_NGX_SUCCEED(stack_failure)
+          && RecordD3D12LookChainExit(command_list, device, res, look_chain, one_step_look_frame,
+              feature.slots, group.begin, look_edit_definition, 0u, estimated_confidence_slot, final_surface, *final_state)) {
+        final_surface = res.chain_output;
+        final_state = &res.chain_output_state;
+      }
       Transition(
           command_list, final_surface,
           D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -20794,6 +20987,10 @@ inline bool RecordInlinePreSR(
       look_chain.wanted |= pass_look_wanted[pass];
     }
   }
+  if (codec_ok && ChooseD3D12LookChainExit(device, look_chain, requested_stack,
+          !plan.mixed && !edit_reuse_enabled.load(std::memory_order_relaxed), control_mask_eligible)) {
+    look_chain.wanted |= kLookSurfaceChainExit;
+  }
   const bool split_working_sizes = independent_pair
       && (pass_widths[1] != nr_input_width || pass_heights[1] != nr_input_height);
   const char* workset_rejection = nullptr;
@@ -21117,6 +21314,9 @@ inline bool RecordInlinePreSR(
   }
   if (look_chain.suspended) {
     for (auto& slot : feature.slots) slot.look_history.state.Invalidate();
+  }
+  if ((look_chain.wanted & res.look_surfaces & kLookSurfaceChainExit) != 0 && !look_chain.suspended) {
+    look_chain.chain_passes = requested_stack;
   }
   PrepareLookOrder(&look_chain, &feature, device, command_list, IsPrivateLookRecording(command_list));
   if (look_chain.suspended && look_chain.delivery != nullptr) {
@@ -21865,6 +22065,12 @@ inline bool RecordInlinePreSR(
 #endif
   if (terminal_reuse && timers_active) {
     gpu_timers::MarkGroupEditReuse(command_list);
+  }
+  if (complete_stack && model_evaluated && RecordD3D12LookChainExit(command_list, device, res, look_chain,
+          one_step_look_frame, feature.slots, group.begin, look_edit_definition, v6_encoding,
+          kEstimatedConfidenceRingSize, final_surface, *final_state, color)) {
+    final_surface = res.chain_output;
+    final_state = &res.chain_output_state;
   }
   Transition(
       command_list,

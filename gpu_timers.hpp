@@ -74,7 +74,9 @@ constexpr uint32_t kSlotCommitEnd = kSlotCommitStart + 1;
 constexpr uint32_t kSlotCopyBackEnd = kSlotCommitEnd + 1;
 constexpr uint32_t kSlotServiceStart = kSlotCopyBackEnd + 1;
 constexpr uint32_t kSlotServiceEnd = kSlotServiceStart + 1;
-constexpr uint32_t kSlotCount = kSlotServiceEnd + 1;
+constexpr uint32_t kSlotChainLookStart = kSlotServiceEnd + 1;
+constexpr uint32_t kSlotChainLookEnd = kSlotChainLookStart + 1;
+constexpr uint32_t kSlotCount = kSlotChainLookEnd + 1;
 
 // 64 slots per segment keeps the readback stride at 512 bytes, the alignment
 // ResolveQueryData requires for its buffer offset.
@@ -203,6 +205,8 @@ struct Stats {
   uint32_t encode_us = 0;
   uint32_t resolve_us = 0;
   uint32_t look_us = 0;  // part of resolve_us: the look stage's own span
+  uint32_t chain_look_us = 0;  // Separate output dispatch; included in total_us.
+  bool chain_look_measured = false;
   uint32_t linearize_us = 0;
   uint32_t commit_us = 0;
   uint32_t copies_us = 0;
@@ -565,6 +569,19 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
   if (next.eval_us > next.total_us) {
     Reject(s, SampleState::INVALID_TIMESTAMPS);
     return false;
+  }
+  const uint64_t chain_slots = (uint64_t{1} << kSlotChainLookStart) | (uint64_t{1} << kSlotChainLookEnd);
+  if ((s.written & chain_slots) != 0) {
+    if (!has_span(kSlotChainLookStart, kSlotChainLookEnd)
+        || q[kSlotChainLookStart] < q[kSlotFrameStart] || q[kSlotChainLookEnd] > q[kSlotCopyBackEnd]) {
+      Reject(s, SampleState::INVALID_TIMESTAMPS);
+      return false;
+    }
+    next.chain_look_us = delta_us(kSlotChainLookStart, kSlotChainLookEnd);
+    next.chain_look_measured = true;
+    if ((s.written >> kSlotCommitEnd & 1) != 0 && q[kSlotChainLookStart] >= q[kSlotCommitEnd]) {
+      next.copies_us -= std::min(next.copies_us, next.chain_look_us);
+    }
   }
   next.commit_us = delta_us(kSlotCommitStart, kSlotCommitEnd);
   next.own_us = next.total_us - next.eval_us;

@@ -357,6 +357,7 @@ inline HRESULT SerializeRootSignature(
 struct Pipeline {
   ID3D12RootSignature* root_signature = nullptr;
   ID3D12PipelineState* compose = nullptr;
+  ID3D12PipelineState* chain_exit = nullptr;
   ID3D12PipelineState* band = nullptr;
   ID3D12PipelineState* upsample = nullptr;
   ID3D12PipelineState* trace = nullptr;

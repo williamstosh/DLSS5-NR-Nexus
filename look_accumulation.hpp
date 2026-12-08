@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -22,6 +23,12 @@ constexpr AccumulationMode ResolveAccumulationMode(AccumulationMode choice, bool
   if (choice != AccumulationMode::AUTO) return choice;
   return estimated_motion_bound ? AccumulationMode::OFF : AccumulationMode::OPTICAL_FLOW;
 }
+
+#if defined(NR_NEXUS_CHAIN_EXIT_DEFAULT)
+inline std::atomic<bool> chain_exit_experiment{true};
+#else
+inline std::atomic<bool> chain_exit_experiment{false};
+#endif
 
 constexpr float kAccumulationDefaultMs = 80.f;
 constexpr float kAccumulationMinMs = 10.f;

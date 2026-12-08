@@ -143,7 +143,7 @@ inline Json Snapshot(bool include_spatial = false) {
         if (pass.id >= kMaxNrPasses || pass.state != gpu_timers::SampleState::VALID) continue;
         Json observed_pass{{"pass", pass.id + 1}, {"width", pass.width}, {"height", pass.height},
             {"model_request", pass.model}, {"internal_model", nullptr},
-            {"look_us", pass.look_measured ? Json(pass.look_us) : Json(nullptr)}, {"resolve_us", pass.resolve_us}};
+            {"look_us", pass.look_measured ? Json(pass.look_us) : Json(nullptr)}, {"resolve_us", pass.resolve_us}, {"eval_us", pass.eval_us}};
         if (include_spatial) {
           const char* layout = "regular";
           using gpu_timers::SpatialLayout;
@@ -170,6 +170,7 @@ inline Json Snapshot(bool include_spatial = false) {
         const auto& raw = gpu_timers::completed_stats[index];
         const bool timed = raw.sequence == latest->sequence && raw.recorded_ns == latest->recorded_ns && raw.total_us != 0;
         completion["gpu_total_us"] = (timed ? Json(raw.total_us) : Json(nullptr));
+        completion["chain_look_us"] = (timed && raw.chain_look_measured ? Json(raw.chain_look_us) : Json(nullptr));
       }
     }
     stages.push_back({{"stage", stage_plan::Name(static_cast<stage_plan::Stage>(index))},
