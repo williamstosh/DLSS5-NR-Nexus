@@ -1817,7 +1817,7 @@ int main(int argc, char** argv) {
       native::ngx_loader_staging.core_ready = true;
       native::PublishNgxLoaderSymbols();
       if (registered_upscaled) {
-        native::look_accumulation_mode.store(1);
+        native::look_accumulation_mode.store(foveated_upscaled && !foveated_sdr_dual ? 0u : 1u);
         native::look_accumulation_pre_sr.store(false);
         native::feed_mode.store(1);
         native::norm_governor.store(0);
@@ -1926,6 +1926,12 @@ int main(int argc, char** argv) {
       if (foveated_upscaled) {
         namespace timer = renodx::addons::dlss5::gpu_timers;
         namespace accumulation = renodx::addons::dlss5::look;
+        if (!foveated_sdr_dual) {
+          Check(!native::edit_reuse_enabled.load() && !native::nr_adaptive_enabled.load()
+                    && native::features.at(handle).adaptive_session == nullptr
+                    && native::LookSettingsSnapshot(true, false, 0).accumulation == accumulation::AccumulationMode::OFF,
+              "fixed-resolution HDR foveation must acquire its own ordered SR without x2, adaptive size or temporal accumulation");
+        }
         const auto expect_frame = [&](bool compact, int reset, timer::SpatialLayout layout) {
           auto before = model_calls;
           auto prior_gpu = timer::completed_stats[1].sequence;

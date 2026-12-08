@@ -3100,8 +3100,11 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
   for (uint32_t pass = 0; pass < plan.pass_count; ++pass) {
     look_wanted |= LookSettingsSnapshot(true, false, pass).accumulation != look::AccumulationMode::OFF;
   }
+  // Spatial sampling also needs the current SR color and guides to stay owned through the Bridge copies.
   const bool ordered_upscaled = plan.valid && !plan.mixed && plan.At(stage_plan::Stage::UPSCALED).count == plan.pass_count
-      && enabled.load() && (edit_reuse_enabled.load() || nr_adaptive_enabled.load() || has_adaptive_session || look_wanted)
+      && enabled.load()
+      && (edit_reuse_enabled.load() || nr_adaptive_enabled.load() || has_adaptive_session || look_wanted
+          || nr_foveated_enabled.load(std::memory_order_relaxed))
       && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp && NgxLoaderView().nr_ready;
   const NVSDK_NGX_Result result = call_real(ordered_upscaled);
   if (NVSDK_NGX_FAILED(result)) {
