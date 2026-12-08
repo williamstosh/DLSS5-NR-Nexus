@@ -33107,6 +33107,8 @@ struct Setting {
     if (u != nullptr) return static_cast<float>(u->load());
     return b->load() ? 1.f : 0.f;
   }
+  constexpr bool IsInteger() const noexcept { return u != nullptr || spatial_field != nullptr; }
+
   bool Modified() const {
     // Mask thresholds preserve exact preset values below the ordinary slider tolerance.
     if (std::string_view(key).ends_with("ControlMaskDepthNear")
@@ -39648,9 +39650,9 @@ inline void ReadIniRawValues() {
   };
   for (const SettingGroup& section : kSettingSections) {
     for (const Setting* setting : section) {
-      check(setting->key, setting->f != nullptr   ? IniKind::kFloat
-                          : setting->u != nullptr ? IniKind::kUint
-                                                  : IniKind::kBool);
+      check(setting->key, setting->f != nullptr ? IniKind::kFloat
+                          : setting->IsInteger() ? IniKind::kUint
+                                                 : IniKind::kBool);
     }
   }
   for (const Key& extra : kExtraKeys) check(extra.key, extra.kind);

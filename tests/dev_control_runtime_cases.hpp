@@ -1381,7 +1381,15 @@
           "the configurable geometry does not expand default status responses");
     }
     runtime::LoadConfiguration();
-    check(runtime::ReadFoveatedLayout() == adjusted, "the normal loader retains the saved off-center layout");
+    const auto density_key = std::make_pair(std::string(runtime::kConfigSection), std::string(runtime::kSetFoveatedOuterDensity.key));
+    check(runtime::ReadFoveatedLayout() == adjusted && configuration_fixture::cache.at(density_key) == "60",
+        "the normal loader retains the saved off-center layout and its integer density");
+    configuration_fixture::cache.at(density_key) = "on";
+    runtime::LoadConfiguration();
+    auto with_default_density = adjusted;
+    with_default_density.outer_density = addon::foveated_nr::kDefaultLayout.outer_density;
+    check(runtime::ReadFoveatedLayout() == with_default_density && configuration_fixture::cache.at(density_key) == "on",
+        "invalid density text keeps the default density and is not rewritten as a Boolean");
     const auto prior_reset = runtime::configuration_generation.load();
     runtime::ResetSettings({runtime::kFoveatedLayoutSettings});
     check(runtime::ReadFoveatedLayout() == addon::foveated_nr::kDefaultLayout

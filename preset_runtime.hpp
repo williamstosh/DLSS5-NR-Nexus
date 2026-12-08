@@ -55,7 +55,7 @@ inline Json ReadSetting(std::string_view key) {
     if (setting->b != nullptr) {
       return value != 0.f;
     }
-    if (setting->u != nullptr || setting->spatial_field != nullptr) {
+    if (setting->IsInteger()) {
       return static_cast<uint32_t>(value);
     }
     return value;
@@ -256,7 +256,7 @@ inline presets::Document DefaultsDocument(int target) {
     if (setting != nullptr) {
       if (setting->b != nullptr) {
         document.settings[key] = setting->fallback != 0.f;
-      } else if (setting->u != nullptr) {
+      } else if (setting->IsInteger()) {
         document.settings[key] = static_cast<uint32_t>(setting->fallback);
       } else {
         document.settings[key] = setting->fallback;
