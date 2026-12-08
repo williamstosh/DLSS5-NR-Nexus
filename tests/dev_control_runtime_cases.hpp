@@ -70,6 +70,23 @@
     }
     return reply;
   };
+  if (std::getenv("NR_NEXUS_VFG_CONTROL_ONLY") != nullptr) {
+    const auto& multiplier = runtime::kSetIndependentVfgMultiplier;
+    const auto previous = static_cast<uint32_t>(multiplier.Get());
+    const auto reply = set(multiplier.key, 4u);
+    check(reply["ok"] && reply["state"]["settings"][multiplier.key] == 4u && multiplier.Get() == 4.f,
+          "the VFG live command uses the player's multiplier setting");
+    check(!control::Snapshot()["settings"].contains(multiplier.key),
+          "plain status does not duplicate the multiplier from its setting receipt");
+    check(set(multiplier.key, 9u)["reason"] == "invalid_value" && multiplier.Get() == 4.f,
+          "the VFG live command rejects an unsupported multiplier");
+    check(set(multiplier.key, previous)["ok"] && multiplier.Get() == static_cast<float>(previous),
+          "the VFG live command restores the initial multiplier");
+    configuration_fixture::use_cache = false;
+    configuration_fixture::cache.clear();
+    std::puts("PASS VFG development control setting");
+    return;
+  }
   auto status = control::Execute({{"id", "status-1"}, {"op", "status"}});
   check(status["ok"] && status["state"]["available"] && status["state"]["pid"] == GetCurrentProcessId(),
       "status captures configuration without Home or a device");

@@ -17,6 +17,7 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
+      kSetIndependentVfgMultiplier.key,
       kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
       kSetFoveatedEnabled.key, kSetLookUpsample.key,
@@ -40,6 +41,7 @@ inline bool Allowed(std::string_view key) {
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
   if (key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
+      || key == kSetIndependentVfgMultiplier.key
       || key == kSetFoveatedEnabled.key || key == kSetLookUpsample.key || IsFoveatedLayoutSetting(key)) return true;
   // A mode switch reports its applied value without expanding every FG
   // trace status and its cached receipt with all four passes' settings.
@@ -1460,7 +1462,8 @@ inline Json Execute(const Json& request) {
       setting->Commit(value.get<bool>() ? 1.f : 0.f);
     }
     applied = preset_ui::ReadSetting(key) == value;
-  } else if (is_foveated_layout || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
+  } else if (is_foveated_layout || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
+             || setting == &kSetIndependentVfgMultiplier) {
     if (!unchanged) {
       setting->Commit(value.get<float>());
     }
