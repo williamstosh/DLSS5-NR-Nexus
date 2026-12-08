@@ -1349,7 +1349,8 @@
             && fallback["passes"][0]["width"] == 2573,
         "a newer completed regular layout reports its reason but never borrows the older compact timing");
     const auto old_layout_generation = runtime::configuration_generation.load();
-    check(!set("NRFoveatedCenterSize", 0)["ok"].get<bool>()
+    check(set("NRFoveatedCenterSize", 0)["reason"] == "invalid_value"
+            && set("NRFoveatedCenterSize", 100.5)["reason"] == "invalid_value"
             && runtime::nr_foveated_center_size.load() == 100u
             && runtime::configuration_generation.load() == old_layout_generation,
         "an invalid center area keeps the current layout and its status");
@@ -1357,8 +1358,9 @@
     check(changed_area["ok"] && changed_area["state"]["settings"]["NRFoveatedCenterSize"] == 150u
             && runtime::configuration_generation.load() == old_layout_generation + 1u
             && runtime::nr_resolution_scale.load() == saved_scale
+            && !control::Snapshot()["settings"].contains("NRFoveatedCenterSize")
             && !read_spatial()["current"].get<bool>(),
-        "committing a new center area does not change the cap or report an old disposition as current");
+        "the center-area setting is receipt-only, maintains the cap and invalidates the old completion");
     check(set("NRFoveatedCenterSize", 150u)["ok"] && runtime::configuration_generation.load() == old_layout_generation + 1u,
         "reapplying the same area does not restart NR");
     check(set("NRFoveatedCenterSize", 100u)["ok"]

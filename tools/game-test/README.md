@@ -96,8 +96,9 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 
 独立 FG 同窗口对照可用 `Client.set("NRIndependentFG", 0)` 关闭、`Client.set("NRIndependentFG", 1)` 开启，均调用正式的设置事务。先用开启配置启动一次，确认已建立所需窗口所有权；热切只改变生成请求，不将状态回执当成 FG 实际生成或显示。首次冷启动没有接管的窗口不会被事后热切替换。
 
-空间取样对照用同一 DEV 接口提交 `set NRLookUpsample 2`（经典）、`set NRFoveatedEnabled true|false`，保持
-`NRResolutionScale` 不变。这两项设置的值随各自修改回执报告。用 `status --spatial` 在现有状态响应中读取空间细节；`state.stages[].completion` 中的
+空间取样对照用同一 DEV 接口提交 `set NRLookUpsample 2`（经典）和 `set NRFoveatedEnabled true|false`。
+`set NRFoveatedCenterSize 150` 可单独调大中心宽高，100 为默认；保持 `NRResolutionScale` 不变即可对照同一全局档。
+这些设置的值随各自修改回执报告。用 `status --spatial` 在现有状态响应中读取空间细节；`state.stages[].completion` 中的
 `current` 为真才有已完成证据；`passes[]` 的 `global_work_size`（全局档尺寸）和 `width/height`（实际模型尺寸）独立，
 `spatial_layout=center` 表示中心优先，`regular` 表示未请求空间取样，`path/guides/resource/size/retry` 表示对应回退。
 同一已完成记录带原始时间戳时才给 `gpu_total_us`，否则为 `null`；它是 NR 整链 GPU 时间，不是屏幕帧时间。

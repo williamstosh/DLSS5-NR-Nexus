@@ -15,7 +15,7 @@ inline bool Allowed(std::string_view key) {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
       kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
-      kSetFoveatedEnabled.key, kSetLookUpsample.key,
+      kSetFoveatedEnabled.key, kSetFoveatedCenterSize.key, kSetLookUpsample.key,
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
       kSetLookAccumulationMode.key, kSetLookAccumulationMs.key, kSetLookAccumulationPreSR.key,
       "NRControlMaskEnabled",
@@ -36,7 +36,7 @@ inline bool Allowed(std::string_view key) {
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
   if (key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
-      || key == kSetFoveatedEnabled.key || key == kSetLookUpsample.key) return true;
+      || key == kSetFoveatedEnabled.key || key == kSetFoveatedCenterSize.key || key == kSetLookUpsample.key) return true;
   // A mode switch reports its applied value without expanding every FG
   // trace status and its cached receipt with all four passes' settings.
   if (key.starts_with("NRPass") && key.size() > 7 && key.substr(7) == "LookFollowPass1") return true;
@@ -1353,8 +1353,13 @@ inline Json Execute(const Json& request) {
   const auto* setting = preset_ui::FindSetting(key);
   const auto* rule = presets::FindRule(key);
   const bool is_foveated_toggle = setting == &kSetFoveatedEnabled;
-  if (!Allowed(key) || setting == nullptr || (rule == nullptr && !is_foveated_toggle)) return finish();
-  const bool valid_value = (is_foveated_toggle ? value.is_boolean() : preset_ui::ValidateValue(*rule, value));
+  const bool is_foveated_center_size = setting == &kSetFoveatedCenterSize;
+  if (!Allowed(key) || setting == nullptr || (rule == nullptr && !is_foveated_toggle && !is_foveated_center_size)) return finish();
+  const bool valid_value = [&] {
+    if (is_foveated_toggle) return value.is_boolean();
+    if (is_foveated_center_size) return value.is_number_integer() && setting->AcceptsValue(value.get<float>());
+    return preset_ui::ValidateValue(*rule, value);
+  }();
   if ((resource_strategy_command && !value.is_number_integer()) || !valid_value) {
     response["reason"] = (resource_strategy_command ? "invalid_mode" : "invalid_value");
     return finish();
@@ -1429,12 +1434,12 @@ inline Json Execute(const Json& request) {
     error = resolution_edit::error;
     resolution_edit::Cancel();
   } else if (is_foveated_toggle) {
-    // This experimental setting is not exported as part of a quality preset.
+    // Spatial settings are global preferences, separate from quality presets.
     if (!unchanged) {
       setting->Commit(value.get<bool>() ? 1.f : 0.f);
     }
     applied = preset_ui::ReadSetting(key) == value;
-  } else if (setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
+  } else if (is_foveated_center_size || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
     if (!unchanged) {
       setting->Commit(value.get<float>());
     }
