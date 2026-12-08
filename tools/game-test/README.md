@@ -288,6 +288,11 @@ Windows 入口在替换安装文件前只读核对 `LocalAppData` 与已存在�
 
 已经运行的平台客户端可能保留旧启动环境；首次切换前须正常退出并从普通桌面环境重启 Steam，不接管已有游戏。预设仍保存到普通 `%LOCALAPPDATA%\NR Nexus\Presets`。在仓库根目录使用上文指定的 Python 执行 `-B tools/game-test/normal_process.py --probe` 可单独排查（正常返回0，重定向返回2，检查失败返回1）。直接调用 `runner.py` 遇到重定向会拒绝启动，应改用上述 PowerShell 入口。
 
+测试尚未安装 Nexus 的游戏时，可以使用 ReShade 已有的 `[INSTALL] BasePath` 指向独立 D 盘测试目录，在该目录存放测试版 ReShade
+配置与候选。要让 DEV 候选的早期异常日志和自动初始化的档位也留在 D 盘，在该 DEV add-on 同目录预建普通目录
+`nr-nexus-dev-isolated-output`。没有该目录的 DEV 和普通构建沿用现有路径；非法 DEV 目录不会回退写入玩家路径。该目录不重定向
+游戏存档、Steam 或 ReShade 自身的文件。只在原文件受保护、完成恢复可核验时临时设置 BasePath；定向测试为
+`tools/run-tests.ps1 -Suite lastgasp -DevControlMode Off|On`（两种模式分别执行）。
 ## 不启动游戏的回归
 
 在仓库根运行，`$pythonPath` 为已核验的解释器绝对路径：

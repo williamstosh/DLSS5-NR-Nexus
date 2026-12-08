@@ -84,7 +84,7 @@ $sources = [ordered]@{
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx')
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -ne 'vulkan-look-accumulation' -or $Suite -contains $_ })
 }
@@ -277,6 +277,7 @@ foreach ($item in $Suite) {
         $link += @('d3dcompiler.lib','user32.lib')
     }
     if ($item -eq 'host-gui-dx12') { $arguments += "/I$ShaderIncludeDirectory" }
+    if ($item -eq 'lastgasp') { $arguments += "/I$HostRoot/external/json/include" }
     if ($item -eq 'standalone-xefg') {
         $intelSdkRoot = if ($NativeXeFgSdkRoot) { $NativeXeFgSdkRoot } else { Join-Path $SourceRoot '.local/temporal/intel-xess-v3.0.2' }
         if (-not (Test-Path -LiteralPath (Join-Path $intelSdkRoot 'inc/xess_fg/xefg_swapchain_d3d12.h'))) {
