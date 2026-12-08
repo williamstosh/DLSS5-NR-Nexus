@@ -1543,12 +1543,12 @@ struct Context {
           || prior.feedback_sequence <= feedback_sequence) continue;
       const auto completed = prior.feedback_fence->GetCompletedValue();
       if (completed == UINT64_MAX || completed < prior.feedback_value) continue;
-      const D3D12_RANGE read{0, 5 * sizeof(float)};
+      const D3D12_RANGE read{0, DEPTH_COVERAGE_OFFSET + sizeof(uint32_t)};
       const D3D12_RANGE unchanged{0, 0};
-      float* samples = nullptr;
+      uint32_t* samples = nullptr;
       if (FAILED(prior.feedback->Map(0, &read, reinterpret_cast<void**>(&samples)))) continue;
       feedback_sequence = prior.feedback_sequence;
-      const auto cut_history = static_cast<uint32_t>(samples[4]);
+      const auto cut_history = static_cast<uint32_t>(std::bit_cast<float>(samples[4]));
       if (cut_history != 0) {
         // A later readback can still identify the cut on its original source frame.
         const auto distance = static_cast<uint64_t>(std::countr_zero(cut_history));
@@ -1559,8 +1559,15 @@ struct Context {
           anchor_refresh_due = true;
         }
       }
-      depth_support_low = (cut_history & 0x0fu) == 0 && samples[3] < 0.65f;
-      if (depth_support_low && requested_anchor != 0 && input.source_sequence - requested_anchor >= EARLIEST_ANCHOR_REFRESH) {
+      depth_support_low = (cut_history & 0x0fu) == 0 && std::bit_cast<float>(samples[3]) < 0.65f;
+      // Sparse overlap can miss holes. Once direct reprojection is out of range,
+      // a new anchor can recover coverage that the partial history cannot supply.
+      const bool uncovered_past_direct_chain = prior.coverage_depth != nullptr
+          && samples[DEPTH_COVERAGE_OFFSET / sizeof(uint32_t)] != 0
+          && prior.feedback_sequence >= requested_anchor
+          && prior.feedback_sequence - requested_anchor >= RING_SIZE;
+      if (requested_anchor != 0 && (uncovered_past_direct_chain
+          || (depth_support_low && input.source_sequence - requested_anchor >= EARLIEST_ANCHOR_REFRESH))) {
         anchor_refresh_due = true;
       }
       prior.feedback->Unmap(0, &unchanged);
