@@ -129,9 +129,6 @@ struct Batch {
   uint32_t submitted_at_close = 0, ready_at_close = 0, duplicates_at_close = 0, accepted_phases = 0, busy_phases = 0;
   bool finished_at_close = false;
 #endif
-  // Written and read only by the presenting owner.
-  uint64_t display_read_done = 0;
-
   uint32_t FirstPhase() const noexcept { return media ? multiplier / 2 : 1; }
   uint32_t EndPhase() const noexcept { return media ? multiplier / 2 + 1 : multiplier; }
 };
@@ -776,7 +773,6 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
   if (result == S_OK || unsealed_ == recording) {
     pending_->copied_to.reset();
     pending_->generated_copy.reset();
-    if (image != nullptr) pending_->batch->display_read_done = (result == S_OK ? recording->value : d3d_value_ + 1);
   }
   if (result == S_OK) *last_read = recording->value;
   return result;
@@ -980,14 +976,11 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
       inflight = worker_->batch;
     }
     if (images == nullptr) return WindowResult::WARMING;
-    const auto completed = worker_->d3d_done->GetCompletedValue();
-    if (completed == UINT64_MAX) return WindowResult::FAILED;
-    const bool batch_busy = inflight != nullptr && (!inflight->finished.load(std::memory_order_acquire)
-        || inflight->display_read_done > completed);
+    const bool worker_busy = inflight != nullptr && !inflight->finished.load(std::memory_order_acquire);
     std::optional<uint32_t> index;
     for (uint32_t candidate = 0; candidate < images->inputs.size(); ++candidate) {
       if ((history_.has_value() && history_->input_slot == candidate)
-          || (batch_busy && (inflight->previous == candidate || inflight->current == candidate))) continue;
+          || (worker_busy && (inflight->previous == candidate || inflight->current == candidate))) continue;
       index = candidate;
       break;
     }
@@ -1059,11 +1052,14 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
     receipt->first_read_value = pending.last_read;
     receipt->first_color_read_submitted = true;
     ++counters_.prepared_sources;
+    // This signal follows the preceding batch's display reads on the same
+    // queue. The next CUDA pair cannot overwrite an output before those reads
+    // finish. Recordings retain the GPU resources independently of admission.
     if (FAILED(queue_->Signal(images->input_ready.Get(), input_value_ + 1))) return WindowResult::FAILED;
     ++input_value_;
     pending.source.input_slot = index;
     if (frame.media.identified && !media) return WindowResult::MEDIA_BASE_ONLY;
-    if (frame.discontinuity || batch_busy || !history_.has_value() || !history_->input_slot.has_value()) return WindowResult::WARMING;
+    if (frame.discontinuity || worker_busy || !history_.has_value() || !history_->input_slot.has_value()) return WindowResult::WARMING;
     auto batch = std::make_shared<Batch>();
     batch->generation = generation_;
     batch->previous = *history_->input_slot;

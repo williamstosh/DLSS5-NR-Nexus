@@ -18,11 +18,12 @@ int main(int argc, char** argv) {
     const bool pacing_only = mode == "--pacing-only";
     const bool endpoints_only = mode == "--endpoints-only";
     const bool dx11_bridge_only = mode == "--dx11-bridge-only";
-    if (argc != 1 && !pacing_only && !endpoints_only && !dx11_bridge_only) {
-      std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only | --dx11-bridge-only]\n";
+    const bool ordered_input_only = mode == "--ordered-input-only";
+    if (argc != 1 && !pacing_only && !endpoints_only && !dx11_bridge_only && !ordered_input_only) {
+      std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only | --dx11-bridge-only | --ordered-input-only]\n";
       return 2;
     }
-    if (!endpoints_only && !dx11_bridge_only) {
+    if (!endpoints_only && !dx11_bridge_only && !ordered_input_only) {
       standalone_vfg_window_cases::RunGamePacing();
       standalone_vfg_window_cases::RunWorkerPairResults();
     }
@@ -31,6 +32,17 @@ int main(int argc, char** argv) {
       return 0;
     }
     d3d12_test::Gpu gpu;
+    if (ordered_input_only || argc == 1) {
+      const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> hidden(
+          CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"NVIDIA VFG input ordering", WS_POPUP,
+                          0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),
+          &DestroyWindow);
+      d3d12_test::Check(hidden != nullptr, "VFG ordered-input hidden HWND");
+      using namespace standalone_vfg_window_cases;
+      RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::ORDERED_INPUT);
+      std::cout << "PASS standalone NVIDIA VFG input fence behind previous display reads evidence=WARP+MOCK\n";
+      if (ordered_input_only) return 0;
+    }
     if (!dx11_bridge_only) standalone_vfg_window_cases::RunCancellableInputWait(&gpu);
     if (endpoints_only) {
       standalone_vfg_window_cases::RunEndpointComparison(&gpu);

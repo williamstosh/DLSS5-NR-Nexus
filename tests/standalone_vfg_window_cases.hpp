@@ -342,6 +342,7 @@ struct Submission {
 struct Case {
   d3d12_test::Gpu* gpu = nullptr;
   ComPtr<IDXGISwapChain4> physical;
+  vfg::Window* window_owner = nullptr;
   DXGI_FORMAT format = FORMAT;
   DXGI_COLOR_SPACE_TYPE window_color_space = SDR_SPACE;
   vfg::Settings settings{.enabled = true, .model = 1, .multiplier = 4};
@@ -353,6 +354,7 @@ struct Case {
   size_t present_count = 0, submission_count = 0, preparations = 0, physical_tests = 0;
   size_t busy_physical_calls = 0;
   bool physical_bound = false, busy_next_base = false, busy_next_generated = false, fake_worker = false;
+  bool mock_physical_present = false;
   std::future<std::shared_ptr<vfg::Batch>>* phase_before_present = nullptr;
   std::exception_ptr capture_error;
 };
@@ -365,6 +367,10 @@ inline detours::Record native_present_record;
 inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, UINT sync, UINT flags) {
   if (active == nullptr || chain != active->physical.Get()) return native_present(chain, sync, flags);
   auto& test = *active;
+  if (test.mock_physical_present) {
+    ++test.present_count;
+    return S_OK;
+  }
   if ((flags & DXGI_PRESENT_TEST) != 0) {
     ++test.physical_tests;
     return native_present(chain, sync, flags);
@@ -448,6 +454,7 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
               }
               active->window_color_space = info->color_space;
               physical.CopyTo(output);
+              active->window_owner = window_owner.get();
               *owner = window_owner.release();
               return backend::WindowResult::READY;
             } catch (...) {
@@ -534,7 +541,7 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
   gpu->Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 }
 
-enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE, GENERATED_RETRY, NONBLOCKING, DBL_BUSY };
+enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE, GENERATED_RETRY, NONBLOCKING, DBL_BUSY, ORDERED_INPUT };
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color, UINT flags = 0, HRESULT expected = S_OK) {
   ComPtr<ID3D12Resource> app;
@@ -723,6 +730,10 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.compositor_ready, "VFG real GUI compositor");
 
   Case test{.gpu = gpu, .format = format, .fake_worker = true};
+  if (scenario == FixtureCase::ORDERED_INPUT) {
+    test.settings.multiplier = 2;
+    test.mock_physical_present = true;
+  }
   if (scenario == FixtureCase::LATE_FIRST_PHASE) {
     test.settings.multiplier = 3;
     test.frame_time_ms = 300.f;
@@ -767,6 +778,44 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   }
   HWND physical_window = nullptr;
   Check(test.physical->GetHwnd(&physical_window) == S_OK && physical_window == window, "VFG uses original HWND");
+  if (scenario == FixtureCase::ORDERED_INPUT) {
+    ComPtr<ID3D12Fence> read_gate;
+    Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&read_gate)) == S_OK,
+          "VFG ordered-input display read gate");
+    const auto open_gate = [](ID3D12Fence* fence) { fence->Signal(1); };
+    const std::unique_ptr<ID3D12Fence, decltype(open_gate)> unblock(read_gate.Get(), open_gate);
+    auto& owner = *test.window_owner;
+    backend::WindowFrameDx12 frame{.final_color = image_template.Get(), .color_state = D3D12_RESOURCE_STATE_COMMON,
+        .producer_fence = gpu->fence.Get(), .producer_value = gpu->serial,
+        .source_epoch = 1, .source_sequence = 1, .color_version = 1, .frame_time_ms = 80.f,
+        .complete_base = image_template.Get()};
+    backend::WindowReceiptDx12 receipt;
+    Check(owner.Prepare(frame, &receipt) == backend::WindowResult::WARMING && owner.Present(0, 0, &receipt) == S_OK,
+          "VFG ordered-input seed B");
+    ++frame.source_sequence;
+    ++frame.color_version;
+    Check(owner.Prepare(frame, &receipt) == backend::WindowResult::READY
+              && phases_published.wait_for(1s) == std::future_status::ready,
+          "VFG ordered-input previous pair produces I1");
+    release();
+    Check(exited.wait_for(1s) == std::future_status::ready, "VFG ordered-input previous worker retires");
+    Check(gpu->queue->Wait(read_gate.Get(), 1) == S_OK && owner.Present(0, 0, &receipt) == S_OK && test.present_count == 3,
+          "VFG queues one generated read and B behind the held graphics queue");
+    const auto previous_base_read = receipt.first_read_value;
+    Check(receipt.first_read_fence->GetCompletedValue() + 1 < previous_base_read,
+          "VFG previous generated read is still outstanding");
+    ++frame.source_sequence;
+    ++frame.color_version;
+    Check(owner.Prepare(frame, &receipt) == backend::WindowResult::READY && receipt.generation_scheduled
+              && script->images->input_ready->GetCompletedValue() == 2,
+          "VFG admits the next pair without letting CUDA read before graphics retirement");
+    const auto& next = script->worker->batch;
+    Check(next->input_value == 3 && read_gate->Signal(1) == S_OK
+              && script->images->input_ready->SetEventOnCompletion(next->input_value, nullptr) == S_OK
+              && receipt.first_read_fence->GetCompletedValue() >= previous_base_read,
+          "VFG publishes the next CUDA input only after the previous graphics reads");
+    return;
+  }
   const auto latency = frontend->GetFrameLatencyWaitableObject();
   Check(latency != nullptr && frontend->SetMaximumFrameLatency(BUFFERS) == S_OK, "VFG real frame capacity");
   const std::unique_ptr<void, decltype(&CloseHandle)> latency_handle(latency, &CloseHandle);
@@ -876,7 +925,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
         "VFG I2 fence advanced without success and I3 is outstanding");
   // One private input/GUI copy, the I1 copy, and the first B1 copy.
   Check(first_b1.generation_scheduled && first_b1.first_read_value == b0_last_read + 3
-            && batch->display_read_done == b0_last_read + 2,
+            && images.last_d3d_use.load(std::memory_order_acquire) == b0_last_read + 2,
         "VFG I2 and I3 never copy to a physical buffer");
   Check(first_b1.first_read_fence != nullptr && first_b1.first_read_fence->GetCompletedValue() >= first_b1.first_read_value
             && reader_1->GetCompletedValue() >= busy_gui_fence_value,
