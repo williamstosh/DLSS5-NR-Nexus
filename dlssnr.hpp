@@ -11632,6 +11632,10 @@ struct FrameScalePlan {
   bool v2_snap = false;
   uint64_t measurement_identity = 1;
 };
+#if defined(NR_NEXUS_TEST_LOOK_CHAIN_CLOCK)
+inline int64_t look_chain_test_clock_ns = 0;
+#endif
+
 inline FrameScalePlan PlanFrameScale(
     NormStream* stream, uint64_t* snaps, const EvaluationContract& frame) {
   FrameScalePlan plan;
@@ -11646,7 +11650,12 @@ inline FrameScalePlan PlanFrameScale(
   const bool stable = governor_mode >= 2u;
   const bool cut_aware = governor_mode >= 3u;
   const uint64_t epoch = history_reset_epoch.load(std::memory_order_relaxed);
+#if defined(NR_NEXUS_TEST_LOOK_CHAIN_CLOCK)
+  // The replayed observation and HDR meter see the same source interval.
+  const int64_t now_ns = (look_chain_test_clock_ns > 0 ? look_chain_test_clock_ns : SteadyNowNs());
+#else
   const int64_t now_ns = SteadyNowNs();
+#endif
   bool reset_snap = !stable && frame.frame_reset != 0;
   if (cut_aware && frame.frame_reset != 0) {
     reset_snap = stream->last_reset_ns == 0
@@ -12122,9 +12131,6 @@ inline uint32_t LookSurfacesWanted(
 
 
 inline auto& look_chain_exit_experiment = look::chain_exit_experiment;
-#if defined(NR_NEXUS_TEST_LOOK_CHAIN_CLOCK)
-inline int64_t look_chain_test_clock_ns = 0;
-#endif
 
 // Per-pass history is published by the real color owner. The command list
 // may have been discarded, repeated, or followed by a rejected tail.
@@ -18328,19 +18334,37 @@ inline bool RecordInline(
   // PQ bridge anchor snapshot (nits): consumed only by the hdr_mode == 2
   // legacy codec branches; see NRDiffuseWhiteNits.
   const float frame_diffuse_white = diffuse_white_nits.load();
+  // v6 constant snapshots (HDR worksets): the source transfer
+  // (V6EncodingConstant), the 1-nit dark gate expressed in source units, and
+  // the calibrated pedestal cap.
+  const float v6_dark_gate = (present != nullptr ? present->hdr_dark_gate : V6DarkGate(res.units));
+  const float v6_pedestal_cap = (present != nullptr ? present->hdr_pedestal_cap : codec::BlackPedestalCap(res.units));
+  const float frame_divisor = res.hdr_mode == 0 ? 1.f
+      : present != nullptr && present->divisor > 0.f ? present->divisor
+      : FrameCodecDivisor(res);
+  if (present_snapshot) {
+    present_snapshot->hdr_effective_divisor = frame_divisor;
+    present_snapshot->hdr_feed = frame.feed;
+  }
+  // Resolve-side chroma bound.  NR transfer otherwise runs at full authority.
+  const float v6_chroma_clamp = chroma_clamp_stops.load(std::memory_order_relaxed);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (screenshot::WantsUpscaledReplay() && execution_stage == stage_plan::Stage::UPSCALED
       && present == nullptr && bridge_source == nullptr && !plan.mixed && requested_stack == 2u
       && pass_widths[0] == width && pass_heights[0] == height && pass_widths[1] == width && pass_heights[1] == height
-      && hdr_mode == 0 && codec_mode.load(std::memory_order_relaxed) == 0u && !spatial_requested
+      && ((hdr_mode == 0 && codec_mode.load(std::memory_order_relaxed) == 0u)
+          || (hdr_mode == 1 && res.units.encoding == codec::Encoding::Linear
+              && output_format == DXGI_FORMAT_R16G16B16A16_FLOAT)) && !spatial_requested
       && !adaptive.preparing && adaptive.session == nullptr && !prepare_models_only && !control_mask_eligible
       && !edit_reuse_enabled.load(std::memory_order_relaxed) && !EffectiveIndependentFgEnabled() && !native_fg_owns.load()
       && look_chain.origin == look::AccumulationMotion::NATIVE && look_chain.gpu_ordered
-      && look_chain.motion_resource == frame.motion && temporal_guides::Known(look_chain.source_pair.current)) {
+      && look_chain.motion_resource == frame.motion && frame.has_jitter
+      && temporal_guides::Known(look_chain.source_pair.current)) {
     const auto& source = look_chain.source_pair.current;
     // The workset contains the untouched real SR destination. Guides here
     // are the original shader-readable inputs, before any per-model remap.
-    const bool exposure_bound = frame.exposure != nullptr && frame.feed != FeedSource::kV1;
+    const bool exposure_bound = frame.feed == FeedSource::kTexture && frame.exposure != nullptr;
+    const uint32_t governor = norm_governor.load(std::memory_order_relaxed);
     screenshot::RecordUpscaledReplay(device, command_list, {
         .source = source.source.source, .source_generation = source.source.generation,
         .sequence = source.source.sequence, .output = source.output.swapchain,
@@ -18358,24 +18382,25 @@ inline bool RecordInline(
         .reference_white_nits = frame_diffuse_white, .codec_divisor = frame_paper_white,
         .has_jitter = frame.has_jitter, .reset = frame.frame_reset != 0,
         .exposure_bound = exposure_bound, .confidence_bound = false,
+        .hdr = {
+            .source_unit_nits = (res.units.absolute ? res.units.unit_nits : 0.f),
+            .model_divisor = frame_divisor,
+            .paper_white_scale = paper_white_scale.load(std::memory_order_relaxed),
+            .proxy_anchor_nits = proxy_anchor_nits.load(std::memory_order_relaxed),
+            .chroma_clamp_stops = v6_chroma_clamp,
+            .norm_slew_stops = norm_slew_stops.load(std::memory_order_relaxed),
+            .norm_attack_stops = norm_attack_stops.load(std::memory_order_relaxed),
+            .norm_release_stops = norm_release_stops.load(std::memory_order_relaxed),
+            .codec_mode = codec_mode.load(std::memory_order_relaxed),
+            .feed_mode = frame_feed_mode,
+            .governor_mode = (governor == 2u && norm_cut_aware.load(std::memory_order_relaxed) ? 3u : governor),
+            .transfer_mode = transfer_mode.load(std::memory_order_relaxed),
+            .force_pedestal = display_pedestal.load(std::memory_order_relaxed) == 1u,
+        },
     }, {{{res.original, res.original_state}, {frame.motion}, {frame.depth},
          {exposure_bound ? frame.exposure : nullptr}, {}}});
   }
 #endif
-  // v6 constant snapshots (HDR worksets): the source transfer
-  // (V6EncodingConstant), the 1-nit dark gate expressed in source units, and
-  // the calibrated pedestal cap.
-  const float v6_dark_gate = (present != nullptr ? present->hdr_dark_gate : V6DarkGate(res.units));
-  const float v6_pedestal_cap = (present != nullptr ? present->hdr_pedestal_cap : codec::BlackPedestalCap(res.units));
-  const float frame_divisor = res.hdr_mode == 0 ? 1.f
-      : present != nullptr && present->divisor > 0.f ? present->divisor
-      : FrameCodecDivisor(res);
-  if (present_snapshot) {
-    present_snapshot->hdr_effective_divisor = frame_divisor;
-    present_snapshot->hdr_feed = frame.feed;
-  }
-  // Resolve-side chroma bound.  NR transfer otherwise runs at full authority.
-  const float v6_chroma_clamp = chroma_clamp_stops.load(std::memory_order_relaxed);
   LogFrameContract(game_parameters, current, res, frame_divisor, frame.feed, path_name, present);
   if (recording != nullptr) recording->prepared = true;
   if (capture_this_eval || capture_service_role) {

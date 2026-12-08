@@ -126,6 +126,23 @@ struct CaptureRect {
 };
 
 
+#if defined(NR_NEXUS_DEV_CONTROL) || defined(NR_NEXUS_TEST_LOOK_CHAIN_CLOCK)
+// The signed FP16 input is already linear. A zero source unit records the
+// game's relative scale; it is not an implicit scRGB reference.
+struct UpscaledReplayHdrPolicy {
+  float source_unit_nits = 0.f;
+  float model_divisor = 0.f;
+  float paper_white_scale = 1.f;
+  float proxy_anchor_nits = 203.f;
+  float chroma_clamp_stops = 0.f;
+  float norm_slew_stops = 0.f, norm_attack_stops = 0.f, norm_release_stops = 0.f;
+  uint32_t codec_mode = 0, feed_mode = 1, governor_mode = 0, transfer_mode = 0;
+  bool force_pedestal = false;
+
+  bool operator==(const UpscaledReplayHdrPolicy&) const = default;
+};
+#endif
+
 #if defined(NR_NEXUS_DEV_CONTROL)
 struct UpscaledReplayContext {
   uint64_t source = 0, source_generation = 0, sequence = 0, output = 0, output_epoch = 0, source_ns = 0;
@@ -135,6 +152,7 @@ struct UpscaledReplayContext {
   float motion_scale_x = 0.f, motion_scale_y = 0.f, jitter_x = 0.f, jitter_y = 0.f;
   float pre_exposure = 1.f, exposure_scale = 1.f, reference_white_nits = 0.f, codec_divisor = 1.f;
   bool has_jitter = false, reset = false, exposure_bound = false, confidence_bound = false;
+  UpscaledReplayHdrPolicy hdr;
 };
 
 struct UpscaledReplayPlane {
@@ -3212,6 +3230,16 @@ inline bool WriteUpscaledReplayFrame(const std::filesystem::path& directory, Rep
        << "\nreset=" << c.reset << "\npre_exposure=" << c.pre_exposure << "\nexposure_scale=" << c.exposure_scale
        << "\nreference_white_nits=" << c.reference_white_nits << "\ncodec_divisor=" << c.codec_divisor
        << "\nrecording=" << frame.recording->list << "\nrecording_generation=" << frame.recording->generation << '\n';
+  if (c.encoding == 1u) {
+    const auto& hdr = c.hdr;
+    meta << "source_unit_nits=" << hdr.source_unit_nits << "\nhdr_model_divisor=" << hdr.model_divisor
+         << "\nhdr_paper_white_scale=" << hdr.paper_white_scale << "\nhdr_proxy_anchor_nits=" << hdr.proxy_anchor_nits
+         << "\nhdr_chroma_clamp_stops=" << hdr.chroma_clamp_stops
+         << "\nhdr_norm_slew_stops=" << hdr.norm_slew_stops << "\nhdr_norm_attack_stops=" << hdr.norm_attack_stops
+         << "\nhdr_norm_release_stops=" << hdr.norm_release_stops << "\nhdr_codec_mode=" << hdr.codec_mode
+         << "\nhdr_feed_mode=" << hdr.feed_mode << "\nhdr_governor_mode=" << hdr.governor_mode
+         << "\nhdr_transfer_mode=" << hdr.transfer_mode << "\nhdr_force_pedestal=" << hdr.force_pedestal << '\n';
+  }
   const auto rect = [&meta](const char* name, CaptureRect value) {
     meta << name << '=' << value.x << ',' << value.y << ',' << value.width << ',' << value.height << '\n';
   };
@@ -5846,6 +5874,9 @@ inline bool RecordUpscaledReplay(ID3D12Device* device, ID3D12GraphicsCommandList
       }
       if (c.sequence == replay_last.sequence && c.source_ns == replay_last.source_ns) return false;
       if (c.sequence != replay_last.sequence + 1 || c.source_ns <= replay_last.source_ns) return fail("source_gap");
+      if (c.encoding != replay_first.encoding
+          || (c.encoding == 1u && (c.hdr != replay_first.hdr || c.feed != replay_first.feed
+              || c.reference_white_nits != replay_first.reference_white_nits))) return fail("color_contract_changed");
     }
     if (input[0].resource == nullptr || input[1].resource == nullptr || input[2].resource == nullptr
         || c.exposure_bound != (input[3].resource != nullptr)
