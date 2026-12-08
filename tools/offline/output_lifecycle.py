@@ -182,13 +182,18 @@ def retain(directory: Path, paths: Iterable[Path]) -> None:
     _write(directory, state)
 
 
+def _path_key(path: str) -> str:
+    return os.path.normcase(path).replace(os.sep, "/")
+
+
 def _cleanup(directory: Path, state: dict[str, Any]) -> None:
     if state.get("keepRawArtifacts") is True:
         return
     remaining = []
+    retained = tuple(_path_key(saved) for saved in state.get("retainedPaths", []))
     for record in state.get("disposables", []):
-        if any(record.get("path") == saved or record.get("path", "").startswith(saved.rstrip("/") + "/")
-               for saved in state.get("retainedPaths", [])):
+        key = _path_key(record.get("path", ""))
+        if any(key == saved or key.startswith(saved.rstrip("/") + "/") for saved in retained):
             remaining.append(record)
             continue
         try:
@@ -304,6 +309,12 @@ def finish_game_capture(directory: Path, status: str, *, collectors_stopped: boo
     return True
 
 
+def _ordinary_game_disposables(state: dict[str, Any]) -> list[dict[str, Any]]:
+    review_paths = {_path_key(path) for path in state.get("captureReviewPaths", [])}
+    return [item for item in state.get("disposables", [])
+            if _path_key(item["path"]) not in review_paths and not _path_key(item["path"]).startswith(CAPTURE_REVIEW + "/")]
+
+
 def _release_game_capture_work(directory: Path, state: dict[str, Any]) -> dict[str, Any]:
     if state.get("keepRawArtifacts") is True:
         state["captureWorkCleanupStatus"] = "Pinned"
@@ -311,9 +322,7 @@ def _release_game_capture_work(directory: Path, state: dict[str, Any]) -> dict[s
         return {"work_cleanup": "Pinned", "cleanup_errors": []}
 
     # Review material wins if an existing collector also registered it as disposable.
-    review_paths = set(state.get("captureReviewPaths", []))
-    state["disposables"] = [item for item in state["disposables"]
-                            if item["path"] not in review_paths and not item["path"].startswith(CAPTURE_REVIEW + "/")]
+    state["disposables"] = _ordinary_game_disposables(state)
     # Save the verified outcome, pending cleanup and file inventory before unlinking.
     state["captureWorkCleanupStatus"] = "ReleasePending"
     _write(directory, state)
@@ -364,8 +373,8 @@ def close_game_capture_review(directory: Path) -> dict[str, Any]:
 
     # Keep earlier disposables separate: this operation is scoped to CAPTURE_REVIEW.
     review_paths = state.get("captureReviewPaths", [])
-    old_disposables = [item for item in state.pop("disposables", [])
-                       if not item["path"].startswith(CAPTURE_REVIEW + "/") and item["path"] not in review_paths]
+    old_disposables = _ordinary_game_disposables(state)
+    state["disposables"] = []
     before = len(state["cleanup"])
     errors = len(state["cleanupErrors"])
     _add_disposables(directory, state, _capture_bucket_files(directory, CAPTURE_REVIEW))

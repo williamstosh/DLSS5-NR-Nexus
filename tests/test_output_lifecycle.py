@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 import subprocess
@@ -90,6 +91,32 @@ class OutputLifecycleTests(unittest.TestCase):
                 self.assertTrue(raw.exists())
                 self.assertEqual(output_lifecycle._read(run)['status'],
                                  'Running' if missing == 'controller_died' else 'AwaitingRecovery')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows case-insensitive paths')
+    def test_early_disposable_registration_cannot_override_review_or_retained_case(self):
+        with project_temporary_directory() as temp:
+            root = Path(temp)
+            run = output_lifecycle.open_game_capture(root, root / 'tmp/capture')
+            output_lifecycle.register_disposable(run, [
+                Path('CAPTURE-REVIEW/Foo.etl'), Path('PRODUCER.bin'), Path('CAPTURE-WORK/Keep.RGBA')])
+            work = run / 'capture-work'
+            review = run / 'capture-review'
+            work.mkdir()
+            review.mkdir()
+            raw = (review / 'foo.etl', run / 'producer.bin')
+            keep = work / 'keep.rgba'
+            for entry in (*raw, keep):
+                entry.write_bytes(b'exact filesystem identity')
+            output_lifecycle.finish_game_capture(run, 'Passed', collectors_stopped=True,
+                game_exited=True, originals_restored=True, review_only=[raw[1]], retained=[keep])
+            self.assertTrue(all(entry.is_file() for entry in (*raw, keep)))
+            state = output_lifecycle._read(run)
+            state['ownerPid'] = 2**31 - 1
+            output_lifecycle._write(run, state)
+            close = output_lifecycle.close_game_capture_review(run)
+            self.assertEqual((close['status'], close['releasedFiles']), ('Released', 2))
+            self.assertFalse(any(entry.exists() for entry in raw))
+            self.assertTrue(keep.is_file())
 
     def test_review_closure_releases_only_the_closed_runs_review_bucket(self):
         with project_temporary_directory() as temp:
