@@ -336,7 +336,10 @@ DEV 命令 `{"op":"upscaled_replay_capture","action":"arm","output_directory":"<
 只观察真实 D3D12 Upscaled、两个 1:1 SDR Pass、已绑定原生运动的输入。命令沿用现有请求 ID；`status` 查完成数，`cancel` 终止。
 保存同一真实录制中 NR 前的 S、原生 M/D 和实际使用的 E（若有），以及帧号、时间、格式、源框、运动比例、jitter 和 Reset；
 C 缺省时清单明确为 null。采用完整、连续、录制唯一的会话；窗口视频不能代替同源输入。
-抓取上限 24–48 帧、1920×1080、1.5 GiB。原始输入通过现有产物生命周期保护、登记及收尾，仅保存进行 A/B 和必要复查的材料。
+抓取上限 24–48 帧、1920×1080、1.5 GiB。实机复用受保护 runner，将其输出根指定到项目 D 盘 `tmp/`，
+用本次已登记的 `capture-review/` 作为采集命令的现有父目录；其中的同源输入在离屏回放和复核前保留。
+五臂图像的派生原始色按 4 或 8 字节/像素另计峰值；输入与 48 帧 1080p FP16 输出同时在盘上时约 5.3 GiB。
+分析完成保留逐帧归约、哈希和所需样本，按[实机收尾](../game-test/README.md)结案释放其余输入。
 原生回放从仓库根调用 `tools/run-tests.ps1 -Suite fg-native -NativeCase look-chain-exit-replay -DevControlMode On`，
 传入上述 `-LookChainReplayInput` 和常规 `-NativeNgx*` 参数。两层用真实 Feature 18 执行，原超分回调直接复制已录的 S；
 这轮测试的是两层 NR，而非重新运行超分算法。每臂独立准备模型，随后按同一录制时间与 Reset 重放。
