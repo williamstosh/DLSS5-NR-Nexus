@@ -162,6 +162,8 @@ struct GeneratorRequest {
 struct Worker {
   std::shared_mutex mutex;
   std::condition_variable_any wake;
+  std::unique_ptr<void, decltype(&CloseHandle)> input_arrived{nullptr, &CloseHandle};
+  std::unique_ptr<void, decltype(&CloseHandle)> input_cancelled{nullptr, &CloseHandle};
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12Fence> d3d_done;
   std::filesystem::path sdk_directory;
@@ -174,6 +176,30 @@ struct Worker {
   uint64_t output_allocation_failed_generation = 0;
   int32_t output_allocation_result = 0;
   bool retrying_evaluation = false;
+
+  void Cancel(Batch& batch) const noexcept {
+    if (!batch.cancelled.exchange(true, std::memory_order_acq_rel)
+        && !batch.finished.load(std::memory_order_acquire)) SetEvent(input_cancelled.get());
+  }
+
+  HRESULT WaitForInput(ID3D12Fence* fence, const Batch& batch, uint64_t* registered_value) const noexcept {
+    // NvVFX_Run can block on a queued CUDA input wait. Keep this wait on the
+    // worker and let a closed source pair leave before entering the SDK.
+    while (!batch.cancelled.load(std::memory_order_acquire)) {
+      const auto completed = fence->GetCompletedValue();
+      if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+      if (completed >= batch.input_value) return S_OK;
+      if (*registered_value != batch.input_value) {
+        const auto result = fence->SetEventOnCompletion(batch.input_value, input_arrived.get());
+        if (FAILED(result)) return result;
+        *registered_value = batch.input_value;
+      }
+      const HANDLE events[]{input_cancelled.get(), input_arrived.get()};
+      if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+      // A late wake from a prior pair is not this pair's fence completion.
+    }
+    return S_FALSE;
+  }
 
   void RecordPairResult(uint64_t generation, const vfg::Error& error, bool can_retry_evaluation, bool certified_phase) noexcept {
     if (certified_phase) retrying_evaluation = false;
@@ -317,14 +343,19 @@ inline void RunGeneratorWorker(Worker& worker) {
   std::shared_ptr<Batch> handled_batch;
   std::shared_ptr<Images> images;
   std::unique_ptr<vfg::Generator> generator;
+  uint64_t registered_input = 0;
   const auto retire = [&] {
     if (generator == nullptr) return;
+    const auto wait_for_fence = [&](ID3D12Fence* fence, uint64_t value) {
+      while (fence->GetCompletedValue() < value) {
+        if (SUCCEEDED(fence->SetEventOnCompletion(value, nullptr)) || FAILED(worker.device->GetDeviceRemovedReason())) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    };
     const auto last_read = images->last_d3d_use.load(std::memory_order_acquire);
-    while (worker.d3d_done->GetCompletedValue() < last_read) {
-      if (SUCCEEDED(worker.d3d_done->SetEventOnCompletion(last_read, nullptr))
-          || FAILED(worker.device->GetDeviceRemovedReason())) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    wait_for_fence(worker.d3d_done.Get(), last_read);
+    wait_for_fence(images->input_ready.Get(), registered_input);
+    registered_input = 0;
     generator.reset();
     images.reset();
   };
@@ -410,7 +441,12 @@ inline void RunGeneratorWorker(Worker& worker) {
       }
     };
 #endif
-    if (!batch.cancelled.load(std::memory_order_acquire)) {
+    const auto input_status = worker.WaitForInput(images->input_ready.Get(), batch, &registered_input);
+    if (FAILED(input_status)) {
+      error = {input_status == DXGI_ERROR_DEVICE_REMOVED ? vfg::Status::DEVICE_REMOVED : vfg::Status::D3D12_FAILED,
+               "Wait for VFG input", input_status};
+    }
+    if (input_status == S_OK && !batch.cancelled.load(std::memory_order_acquire)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       observe_input();
 #endif
@@ -516,6 +552,10 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
                                   const wchar_t* sdk_directory, void (*run_worker)(Worker&)) {
   if (queue == nullptr || chain == nullptr || settings_ == nullptr) return E_INVALIDARG;
   auto worker = std::make_shared<Worker>();
+  worker->input_arrived.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  if (worker->input_arrived == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+  worker->input_cancelled.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  if (worker->input_cancelled == nullptr) return HRESULT_FROM_WIN32(GetLastError());
   auto result = queue->GetDevice(IID_PPV_ARGS(&worker->device));
   if (FAILED(result)) return result;
   result = worker->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&worker->d3d_done));
@@ -735,7 +775,7 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
 
 inline void Window::ResetHistory() noexcept {
   std::unique_lock lock(worker_->mutex);
-  if (worker_->batch != nullptr) worker_->batch->cancelled.store(true, std::memory_order_release);
+  if (worker_->batch != nullptr) worker_->Cancel(*worker_->batch);
   if (pending_.has_value()) {
     pending_->interpolation_closed = true;
     pending_->source.input_slot.reset();
@@ -1014,7 +1054,7 @@ inline void Window::CloseInterpolation(Pending& pending, [[maybe_unused]] Interp
     batch.finished_at_close = batch.finished.load(std::memory_order_acquire);
   }
 #endif
-  batch.cancelled.store(true, std::memory_order_release);
+  worker_->Cancel(batch);
 }
 
 inline HRESULT Window::PresentPhysical(

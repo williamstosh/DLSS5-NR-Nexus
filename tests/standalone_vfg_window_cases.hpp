@@ -1048,6 +1048,37 @@ inline void RunMissingSdk(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT format,
   Check(settled, "VFG reports missing runtime or an unsupported color space");
 }
 
+inline void RunCancellableInputWait(d3d12_test::Gpu* gpu) {
+  vfg::Worker worker;
+  worker.input_arrived.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  worker.input_cancelled.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  ComPtr<ID3D12Fence> fence;
+  Check(worker.input_arrived && worker.input_cancelled
+            && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)) == S_OK,
+        "VFG cancellable input wait fixture");
+  uint64_t registered = 0;
+
+  vfg::Batch expired;
+  expired.input_value = 1;
+  auto first = std::async(std::launch::async, [&] { return worker.WaitForInput(fence.Get(), expired, &registered); });
+  const bool waiting_for_input = first.wait_for(10ms) == std::future_status::timeout;
+  worker.Cancel(expired);
+  const bool cancelled_before_fence = first.wait_for(200ms) == std::future_status::ready;
+  if (!cancelled_before_fence) fence->Signal(1);
+  Check(first.get() == S_FALSE && waiting_for_input && cancelled_before_fence && fence->GetCompletedValue() == 0,
+        "VFG retires the cancelled worker wait without waiting for its final color");
+
+  vfg::Batch next;
+  next.input_value = 2;
+  auto second = std::async(std::launch::async, [&] { return worker.WaitForInput(fence.Get(), next, &registered); });
+  const auto old_signal = fence->Signal(1);
+  const bool old_signal_ignored = second.wait_for(10ms) == std::future_status::timeout;
+  const auto new_signal = fence->Signal(2);
+  if (FAILED(new_signal)) worker.Cancel(next);
+  Check(second.get() == S_OK && old_signal == S_OK && new_signal == S_OK && old_signal_ignored,
+        "VFG accepts the next pair only after its own final color fence");
+}
+
 inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
   constexpr UINT WIDTH = 67, HEIGHT = 11, ROW_PITCH = 512;
   constexpr size_t WORDS = ROW_PITCH / sizeof(uint32_t);
