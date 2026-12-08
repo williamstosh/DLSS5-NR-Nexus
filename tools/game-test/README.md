@@ -380,6 +380,7 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 巫师3的 P0 SR 定向可加 `-SrOnly`，在完整备份的游戏配置中临时请求关闭 RR、DLSS FG、
 XeFG 和 FSR FG；保持 HDR／分辨率。退出后完整恢复，日志须另外确认真实源 Feature 与运行路径。
 同场若配置了 OptiScaler，可追加 `-DisableOptiScalerFg` 仅临时关闭其 `[FrameGen] Enabled`，不隔离其他 add-on、设置或文件。这个覆盖必须与 `-RestoreInstallation` 同用；工具在已验证的原文件备份上生成测试设置，退出后核对并恢复。
+实测目标是游戏自己的 DLSS-G 时，使用 `-PassThroughOptiScalerFg -RestoreInstallation` 临时把 OptiScaler 的补帧输入和输出都设为 `NoFG`。只关 `Enabled` 会保留其已选的 DLSS-G 输入拦截。此模式保留 OptiScaler 的 DLL 和其他设置，退出后按原哈希恢复 INI；用实际 SDK 回执确认游戏启用了原生 DLSS-G。
 `-TelemetrySeconds 1` 可为短场景临时请求逐秒性能／阶段遥测，沿用完整恢复保护；默认不覆盖游戏现有值。
 
 固定场景的 XeFG 编辑复用成本对照可在同一候选下分别使用 `-NrEditReuse 0|1 -StartNrDisabled -XeFgGpuCapture -GpuTimers`，并通过既有 `-ControlMaskGpuSamples/-ControlMaskGpuSeconds/-ControlMaskGpuWarmupSeconds` 限定采样。采集器确认场景后开启 NR，等待 `control-mask-*.json` 的 `xefg_single_backbuffer_service` 终态，再关闭 NR 和退出；有效记录包含原色暂存至最终写回的 GPU 成本、刷新／复用身份及基础帧 Service 入口间隔。后者与 ReShade Present 入口间隔、XeFG SDK 输出帧计数均分别报告，不作为屏幕 scanout 测量。游戏和驱动限帧／同步按本节前置与恢复步骤处理；上述覆盖只允许完整恢复的测试会话，工具参数默认均不启用，测量窗口内不截图。

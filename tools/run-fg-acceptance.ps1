@@ -16,6 +16,7 @@ param(
     [switch]$EnableStreamlineFallback,
     [switch]$SrOnly,
     [switch]$DisableOptiScalerFg,
+    [switch]$PassThroughOptiScalerFg,
     [switch]$CleanEnvironment,
     [switch]$BlockOptionalHudless,
     [ValidateRange(-1,1)][int]$XeFGUiComposition = -1,
@@ -61,6 +62,10 @@ if ($UncapGameFps -and (-not $RestoreInstallation -or $InstallOnly)) {
 }
 if ($DisableOptiScalerFg -and (-not $RestoreInstallation -or $InstallOnly)) {
     throw 'DisableOptiScalerFg requires a restored test session, not InstallOnly.'
+}
+if ($PassThroughOptiScalerFg -and (-not $RestoreInstallation -or $InstallOnly -or $DisableOptiScalerFg -or
+        $CleanEnvironment -or $SrOnly -or $ControlMaskCase -or $XeFGUiComposition -ge 0)) {
+    throw 'PassThroughOptiScalerFg requires a restored game run without another FG override.'
 }
 if ($NrEditReuse -ge 0 -and (-not $RestoreInstallation -or $InstallOnly -or $ControlMaskCase -or $SrOnly -or
         $NrPreset -ne 2 -or $NrPasses -ne 1 -or $NrHookPoint -ne 2 -or
@@ -398,7 +403,7 @@ function Set-ModelDiagnosticSection([string]$Text) {
     }
     return $Text
 }
-function Set-OptiFgDisabled([string]$Text) {
+function Set-OptiFgDisabled([string]$Text, [switch]$PassThrough) {
     $sections = [regex]::Matches($Text, '(?ms)^\[FrameGen\]\r?\n(?:(?!^\[).)*')
     if ($sections.Count -ne 1) { throw 'Expected one OptiScaler FrameGen section' }
     $section = $sections[0]
@@ -406,6 +411,16 @@ function Set-OptiFgDisabled([string]$Text) {
         throw 'Expected one explicit OptiScaler FrameGen Enabled setting'
     }
     $updated = [regex]::Replace($section.Value, '(?m)^Enabled\s*=[^\r\n]*', 'Enabled = false')
+    if ($PassThrough) {
+        # OptiScaler selects its Streamline FG interception from these routes, even when Enabled is false.
+        foreach ($key in @('FGInput','FGOutput')) {
+            $pattern = '(?im)^' + $key + '[ \t]*=[^\r\n]*'
+            if ([regex]::Matches($updated, $pattern).Count -ne 1) {
+                throw "Expected one explicit OptiScaler FrameGen $key setting"
+            }
+            $updated = [regex]::Replace($updated, $pattern, "$key = NoFG")
+        }
+    }
     return $Text.Substring(0,$section.Index) + $updated + $Text.Substring($section.Index+$section.Length)
 }
 function Copy-ControlMaskGpuEvidence([string]$Directory, [string]$OutputDirectory, [string[]]$BeforeNames, [int]$Target, [switch]$XeFg) {
@@ -678,7 +693,7 @@ if ($NrRuntimePath) {
     if (-not $taskRuntimePlan.reused) { $taskBackupFiles += Join-Path $taskGame 'nvngx_dlssnr.dll' }
 }
 $taskOptiPath = Join-Path $taskGame 'OptiScaler.ini'
-if ($DisableOptiScalerFg -or $CleanEnvironment -or $XeFGUiComposition -ge 0 -or
+if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg -or $CleanEnvironment -or $XeFGUiComposition -ge 0 -or
     ($ControlMaskCase -and $ControlMaskCase -notin @('DepthFar','DepthFarOff'))) {
     $taskBackupFiles += $taskOptiPath
 }
@@ -765,6 +780,7 @@ $taskReceipt = [ordered]@{
     game_fps_limit=$(if ($UncapGameFps) { @{original=$taskOriginalFpsLimit; requested=0; configured=$false} } else { $null })
     start_nr_disabled=[bool]$StartNrDisabled
     requested_sr_only=[bool]$SrOnly
+    pass_through_optiscaler_fg_requested=[bool]$PassThroughOptiScalerFg
     clean_environment=[bool]$CleanEnvironment
     block_optional_hudless=[bool]$BlockOptionalHudless
     requested_xefg_ui_composition=$XeFGUiComposition
@@ -800,14 +816,14 @@ if ($taskUpdatePreferences) {
     if ($AddonAbsentControl) { $taskFixtureArguments += '--addon-absent-control' }
 }
 $taskOptiPlan = $null
-if ($DisableOptiScalerFg) {
+if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg) {
     $taskOptiOriginal = $taskOriginal | Where-Object { $_.path -eq $taskOptiPath }
     $taskOptiBytes = [IO.File]::ReadAllBytes($taskOptiOriginal.backup)
     if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskOptiBytes)) -ne $taskOptiOriginal.sha256) {
         throw 'OptiScaler configuration backup hash mismatch'
     }
     $taskOptiUtf8 = [Text.UTF8Encoding]::new($false, $true)
-    $taskOptiText = Set-OptiFgDisabled ($taskOptiUtf8.GetString($taskOptiBytes))
+    $taskOptiText = Set-OptiFgDisabled ($taskOptiUtf8.GetString($taskOptiBytes)) -PassThrough:$PassThroughOptiScalerFg
     if ($XeFGUiComposition -ge 0) { $taskOptiText = Set-XeFgUiComposition $taskOptiText ($XeFGUiComposition -eq 1) }
     $taskOptiBytes = $taskOptiUtf8.GetBytes($taskOptiText)
     $taskOptiPlan = @{

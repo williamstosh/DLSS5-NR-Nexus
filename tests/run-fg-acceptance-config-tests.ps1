@@ -157,6 +157,25 @@ foreach ($invalid in @('[Other]', "[FrameGen]`n", "[FrameGen]`nEnabled=true`nEna
     try { Set-OptiFgDisabled $invalid | Out-Null } catch { $rejected = $true }
     if (-not $rejected) { throw 'Ambiguous OptiScaler FrameGen configuration accepted' }
 }
+$native = "[FrameGen]`r`nEnabled=true`r`nFGInput=dlssg`r`nFGOutput=xefg`r`n[Other]`r`nFGOutput=other`r`n"
+$nativeExpected = $native.Replace('Enabled=true','Enabled = false').Replace('FGInput=dlssg','FGInput = NoFG').Replace('FGOutput=xefg','FGOutput = NoFG')
+if ((Set-OptiFgDisabled $native -PassThrough) -cne $nativeExpected) {
+    throw 'OptiScaler FG pass-through changed unrelated settings or left an interception route selected'
+}
+foreach ($invalidNative in @($native.Replace('FGInput=dlssg',''), $native.Replace('FGOutput=xefg',"FGOutput=xefg`r`nfgoutput=nofg"))) {
+    $rejected = $false
+    try { Set-OptiFgDisabled $invalidNative -PassThrough | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Missing or ambiguous OptiScaler native FG route accepted' }
+}
+foreach ($invalidNativeSession in @(@(), @('-RestoreInstallation','-InstallOnly'), @('-RestoreInstallation','-DisableOptiScalerFg'), @('-RestoreInstallation','-SrOnly'))) {
+    $rejection = & pwsh.exe -NoProfile -File (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1') `
+        -CandidateManifest 'unused-synthetic-candidate' -GameBinaryDirectory 'unused-synthetic-game' -Python 'unused-synthetic-python' `
+        -PassThroughOptiScalerFg @invalidNativeSession 2>&1
+    if ($LASTEXITCODE -eq 0 -or ($rejection -join "`n") -notmatch 'PassThroughOptiScalerFg requires a restored game run') {
+        throw 'Native FG pass-through did not reject before changing installation inputs'
+    }
+}
+$global:LASTEXITCODE = 0
 $disabled = Set-XeFgUiComposition $fixture $false
 if ($disabled -cne $fixture.Replace("[XeFG]`nUIComposition = true", "[XeFG]`nUIComposition = false")) {
     throw 'XeFG override changed unrelated sections or settings'

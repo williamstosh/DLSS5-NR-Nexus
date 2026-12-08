@@ -219,7 +219,7 @@ try {
 
     $plannedOpti = $ast.Find({param($node)
         $node -is [Management.Automation.Language.IfStatementAst] -and
-            $node.Extent.Text.StartsWith('if ($DisableOptiScalerFg)') -and $node.Extent.Text.Contains('$taskOptiPlan =')
+            $node.Extent.Text.StartsWith('if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg)') -and $node.Extent.Text.Contains('$taskOptiPlan =')
     }, $true)
     $applyOpti = $ast.Find({param($node)
         $node -is [Management.Automation.Language.IfStatementAst] -and
@@ -230,7 +230,7 @@ try {
     $disableOptiFg = [scriptblock]::Create($applyOpti.Extent.Text)
     $taskOptiPath = Join-Path $oldGame 'OptiScaler.ini'
     $optiSaved = Join-Path $root 'original-OptiScaler.ini'
-    $optiText = '[FrameGen]', 'Enabled = true', 'Input = Auto', '[DLSS]', 'Quality = 2', '' -join [char]10
+    $optiText = '[FrameGen]', 'Enabled = true', 'FGInput=dlssg', 'FGOutput=xefg', '[DLSS]', 'Quality = 2', '' -join [char]10
     [IO.File]::WriteAllText($taskOptiPath, $optiText)
     [IO.File]::WriteAllText($optiSaved, $optiText)
     $optiOriginal = @{path=$taskOptiPath; backup=$optiSaved; sha256=(Get-FileHash -LiteralPath $optiSaved).Hash}
@@ -238,6 +238,7 @@ try {
     $taskOptiPlan = $null
     $XeFGUiComposition = -1
     $DisableOptiScalerFg = $false
+    $PassThroughOptiScalerFg = $false
     . $planOptiFg
     . $disableOptiFg
     Assert-BackupTest ($null -eq $taskOptiPlan -and [IO.File]::ReadAllText($taskOptiPath) -ceq $optiText) 'Omitting the OptiScaler switch changed the game configuration'
@@ -248,6 +249,15 @@ try {
         $taskReceipt.test_optiscaler_fg_config_sha256 -eq (Get-FileHash -LiteralPath $taskOptiPath).Hash) 'Guarded OptiScaler fixture changed unrelated settings or did not verify actual bytes'
     . $restoreFiles
     Assert-BackupTest ($taskReceipt.restored -and (Get-FileHash -LiteralPath $taskOptiPath).Hash -eq $optiOriginal.sha256) 'OptiScaler fixture original was not restored'
+    $DisableOptiScalerFg = $false
+    $PassThroughOptiScalerFg = $true
+    . $planOptiFg
+    . $disableOptiFg
+    $nativeOpti = $optiText.Replace('Enabled = true','Enabled = false').Replace('FGInput=dlssg','FGInput = NoFG').Replace('FGOutput=xefg','FGOutput = NoFG')
+    Assert-BackupTest ([IO.File]::ReadAllText($taskOptiPath) -ceq $nativeOpti -and
+        $taskReceipt.test_optiscaler_fg_config_sha256 -eq (Get-FileHash -LiteralPath $taskOptiPath).Hash) 'OptiScaler FG pass-through did not install the exact requested bytes'
+    . $restoreFiles
+    Assert-BackupTest ($taskReceipt.restored -and (Get-FileHash -LiteralPath $taskOptiPath).Hash -eq $optiOriginal.sha256) 'OptiScaler pass-through did not restore the original'
     . $disableOptiFg
     [IO.File]::WriteAllText($taskOptiPath, $optiText + 'external edit')
     . $restoreFiles
