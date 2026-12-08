@@ -1690,6 +1690,8 @@ def run_attempt(cfg, out):
             worker_sources += ('pal7_scene.py',)
         if cfg.get('game') == 'forest':
             worker_sources += ('forest_scene.py',)
+        if cfg.get('game') == 'bg3-vulkan':
+            worker_sources += ('bg3_scene.py', 'bg3_steam.py')
     for name in worker_sources:
         shutil.copyfile(HERE / name, source / name)
         sources.append(dict(name=name, sha256=sha(source / name)))

@@ -1,9 +1,15 @@
 import contextlib
 import io
+import os
+from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
 import bg3_scene as bg
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from project_temp import project_temporary_directory
 
 
 def ocr(*texts):
@@ -52,6 +58,31 @@ class Bg3LoadTests(unittest.TestCase):
         self.assertTrue(bg.loaded_exact_target(self.request + b"\r\n" + self.enter, self.target))
         self.assertFalse(bg.loaded_exact_target(self.enter + b"\n" + self.request, self.target))
         self.assertFalse(bg.loaded_exact_target(self.enter, self.target))
+
+    def test_current_load_can_require_both_running_transitions_in_order(self):
+        good = b"\n".join((self.request, self.enter, bg.SERVER_READY, bg.CLIENT_READY))
+        self.assertTrue(bg.loaded_exact_target(good, self.target, require_running=True))
+        wrong_order = b"\n".join((self.request, self.enter, bg.CLIENT_READY, bg.SERVER_READY))
+        self.assertFalse(bg.loaded_exact_target(wrong_order, self.target, require_running=True))
+        self.assertFalse(bg.loaded_exact_target(good + b"\n" + self.request, self.target, require_running=True))
+
+    def test_continue_binds_the_actual_save_directory_and_rejects_a_tie(self):
+        with project_temporary_directory() as temporary:
+            profile = Path(temporary)
+            story = profile / "Public/Savegames/Story"
+            target = story / "Actor-1__Main/Main.lsv"
+            older = story / "Actor-0__Autosave/Autosave.lsv"
+            for path in (target, older):
+                path.parent.mkdir(parents=True)
+                path.touch()
+            os.utime(target, ns=(3_000_000_000, 3_000_000_000))
+            os.utime(older, ns=(2_000_000_000, 2_000_000_000))
+            self.assertEqual(bg.latest_story_save(profile, target.parent.name)[0], target)
+            with self.assertRaisesRegex(ValueError, "save directory"):
+                bg.latest_story_save(profile, target.stem)
+            os.utime(older, ns=(3_000_000_000, 3_000_000_000))
+            with self.assertRaisesRegex(ValueError, "unique newest"):
+                bg.latest_story_save(profile, target.parent.name)
 
     def test_wrong_or_repeated_incomplete_request(self):
         with self.assertRaises(ValueError):

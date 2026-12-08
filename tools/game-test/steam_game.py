@@ -35,6 +35,10 @@ PROFILES = {
         "direct_steam_environment": True, "steam_arguments": ("-dx12",),
         "scenes": ("window", "continue"),
     },
+    "bg3-vulkan": {
+        "app_id": "1086940", "install_dir": "Baldurs Gate 3", "exe": "bin/bg3.exe",
+        "scenes": ("window", "continue-save"),
+    },
     "mafia-de": {
         "app_id": "1030840", "install_dir": "Mafia Definitive Edition",
         "exe": "mafiadefinitiveedition.exe", "direct_steam_environment": True,
@@ -100,6 +104,9 @@ def has_flag(command, flag):
 
 def find_owned(cfg, launch):
     """The launch nonce, real Windows creation time and executable identify the child."""
+    if launch.get("bg3_broker"):
+        import bg3_steam
+        return bg3_steam.find_owned(cfg, launch)
     exe = Path(cfg["executable"])
     candidates = []
     nonce = launch.get("nonce")
@@ -213,7 +220,16 @@ class SteamSession(runner.Session):
             self.launch_direct_steam_game()
             return
         deadline = time.monotonic() + self.cfg["startup_timeout"]
-        if self.cfg.get("steam_uri"):
+        if self.cfg.get("bg3_launcher"):
+            import bg3_steam
+
+            related = (self.cfg["bg3_launcher"], str(Path(self.cfg["executable"]).with_name("bg3_dx11.exe")))
+            if any(runner.process_inventory(path) for path in related):
+                raise RuntimeError("BG3 launcher or DirectX process is already running")
+            self.bg3_before_logs = set(Path(self.cfg["executable"]).parent.glob("network.*.log"))
+            argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"]]
+            proof = dict(bg3_broker=bg3_steam.log_start(self.cfg["steam"]))
+        elif self.cfg.get("steam_uri"):
             argv = [self.cfg["steam"], self.cfg["steam_uri"]]
             proof = dict(steam_log=steam_tracking.log_start(self.cfg["steam"]),
                          required_argument=self.cfg["required_argument"])
@@ -239,12 +255,16 @@ class SteamSession(runner.Session):
                     windows = self.pal7_render_windows(windows)
                 if self.cfg.get("game") == "forest":
                     windows = [window for window in windows if window["title"] == "SonsOfTheForest"]
+                if self.cfg.get("bg3_launcher"):
+                    windows = [window for window in windows if self.bg3_window_title(window)]
                 if len(windows) > 1:
                     raise RuntimeError("Multiple windows belong to this game; refusing input")
                 if windows:
                     self.window.update(windows[0])
                     runner.dump(self.out / "owned-process.json", self.window)
-                    self.status["startup"] = ("steam_app_tracking_and_window_confirmed" if self.cfg.get("steam_uri")
+                    self.status["startup"] = ("steam_bg3_ancestry_and_window_confirmed"
+                                              if self.cfg.get("bg3_launcher") else
+                                              "steam_app_tracking_and_window_confirmed" if self.cfg.get("steam_uri")
                                               else "steam_nonce_and_window_confirmed")
                     self.event("window", **self.window)
                     return
@@ -366,6 +386,99 @@ class SteamSession(runner.Session):
         runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window,
                     save_sha256=self.cfg["forest_save_sha256"], **scene))
 
+    @staticmethod
+    def bg3_window_title(window):
+        title = window["title"].casefold()
+        return title.startswith("baldur") and "(vulkan)" in title
+
+    def bg3_continue(self):
+        import bg3_scene
+
+        save = Path(self.cfg["save_path"])
+        profile = Path(self.cfg["bg3_profiles"])
+        expected = self.cfg["bg3_save_name"]
+        started = False
+        needs_focus = True
+        previous = None
+        image = self.out / "bg3-latest-menu.png"
+        deadline = time.monotonic() + self.cfg["load_timeout"]
+        while time.monotonic() < deadline:
+            try:
+                if needs_focus:
+                    self.activate(startup_observation=True)
+                    needs_focus = False
+                desktop.capture(self.window, image, activate=False)
+            except desktop.WindowDestroyed:
+                if started:
+                    raise
+                # Some launches replace the first render HWND before any input.
+                if self.refresh_startup_window():
+                    if not self.bg3_window_title(self.window):
+                        raise RuntimeError("Recreated BG3 window is not the bound Vulkan renderer")
+                    needs_focus = True
+                previous = None
+                time.sleep(.25)
+                continue
+            proc = subprocess.run([self.cfg["ocr_executable"], str(image)], cwd=self.out,
+                                  capture_output=True, check=True, timeout=8)
+            observation = json.loads(proc.stdout.decode("utf-8-sig"))
+            if not started and bg3_scene.choose(observation["lines"], "title", ""):
+                desktop.key(self.window, "ENTER", seconds=.18, activate=False)
+                started = True
+                previous = None
+                self.event("bg3_title_started")
+                time.sleep(.9)
+                continue
+            decision = bg3_scene.choose(observation["lines"], "main", "", continue_target_proven=True)
+            if decision and decision[0] == "continue":
+                x, y = bg3_scene.point(decision[1])
+                if previous and abs(previous[0] - x) <= 12 and abs(previous[1] - y) <= 12:
+                    runner.dump(self.out / "bg3-menu.json", observation)
+                    break
+                previous = (x, y)
+            else:
+                previous = None
+            time.sleep(.55)
+        else:
+            raise TimeoutError("No unique BG3 Continue in two stable verified menu observations")
+        target, _ = bg3_scene.latest_story_save(profile, expected)
+        if target != save or runner.sha(save) != self.cfg["save_sha256"]:
+            raise RuntimeError("BG3 expected Continue save changed after preflight")
+        logs = [path for path in Path(self.cfg["executable"]).parent.glob("network.*.log")
+                if path not in self.bg3_before_logs
+                and path.stat().st_mtime_ns // 100 + FILETIME_EPOCH >= self.window["created"]]
+        if len(logs) != 1:
+            raise RuntimeError("Expected one newly created network log for the owned BG3 renderer")
+        log = logs[0]
+        with log.open("rb") as stream:
+            initial = os.fstat(stream.fileno())
+            if initial.st_size > 1 << 20:
+                raise RuntimeError("BG3 new network log already exceeds the startup bound")
+            prefix = stream.read(initial.st_size)
+            if len(prefix) != initial.st_size:
+                raise RuntimeError("BG3 network-log offset changed before Continue")
+            desktop.click(self.window, x, y, activate=False)
+            self.event("bg3_continue", point=[x, y], log_name=log.name, offset=len(prefix))
+            finish = time.monotonic() + 46
+            while time.monotonic() < finish:
+                desktop.require_foreground(self.window, "BG3 exact Continue confirmation")
+                current = log.stat()
+                if (current.st_dev, current.st_ino) != (initial.st_dev, initial.st_ino):
+                    raise RuntimeError("BG3 network log changed identity during Continue")
+                stream.seek(0)
+                raw = stream.read((1 << 21) + 1)
+                if len(raw) > (1 << 21) or not raw.startswith(prefix):
+                    raise RuntimeError("BG3 network log prefix changed during Continue or exceeded the guard")
+                suffix = raw[len(prefix):].rpartition(b"\n")[0]
+                if bg3_scene.loaded_exact_target(suffix, expected, require_running=True):
+                    self.status["save_load"] = "bg3_exact_save_and_both_running_confirmed"
+                    runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="continue-save",
+                        save_name=expected, save_sha256=self.cfg["save_sha256"], identity=self.window,
+                        network_log=log.name, log_offset=len(prefix), server_running=True, client_running=True))
+                    return
+                time.sleep(.3)
+        raise TimeoutError("BG3 did not confirm the expected save and both Running transitions")
+
     def verify_module(self):
         # Candidate matching and module loading are separate evidence; neither
         # implies that NR or FG ran. Companions can load later, in the collector.
@@ -408,13 +521,17 @@ class SteamSession(runner.Session):
                     slot=5, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
 
     def smoke(self):
-        self.activate()
+        # BG3 observes and may rebind its initial Vulkan HWND before any input.
+        if self.cfg["steam_scene"] != "continue-save":
+            self.activate()
         if self.cfg["steam_scene"] == "continue":
             scene = bridge_curse_scene.navigate(
                 self.window, self.out, bridge_curse_scene.load_references(self.cfg["reference_dir"]),
                 time.monotonic() + self.cfg["load_timeout"], self.event)
             self.status["save_load"] = "bridge_curse_checkpoint_confirmed"
             runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window, **scene))
+        if self.cfg["steam_scene"] == "continue-save":
+            self.bg3_continue()
         if self.cfg["steam_scene"] == "day-00":
             self.forest_day_00()
         if self.cfg["steam_scene"] == "continue-103":
@@ -594,6 +711,37 @@ def resolve_target(args):
                    direct_window_titles=profile.get("direct_window_titles", ()))
     if args.game == "ffxv":
         configure_ffxv(cfg, args)
+    if args.game == "bg3-vulkan":
+        import bg3_scene
+        import bg3_steam
+
+        if args.launch_arg:
+            raise ValueError("The verified BG3 launch relies on the already configured Steam options")
+        launcher = (install / "Launcher/LariLauncher.exe").resolve(strict=True)
+        if not launcher.is_file() or not launcher.is_relative_to(install):
+            raise ValueError("BG3 registered launcher escaped its Steam installation")
+        data = Path(os.environ["LOCALAPPDATA"]) / "Larian Studios/Baldur's Gate 3"
+        profiles = data / "PlayerProfiles"
+        graphics = (data / "graphicSettings.lsx").resolve(strict=True)
+        cfg.update(bg3_launcher=str(launcher), bg3_profiles=str(profiles),
+                   bg3_steam_logs={name: value["path"] for name, value in bg3_steam.log_start(cfg["steam"]).items()},
+                   startup_timeout=55, load_timeout=66, run_timeout=198 + args.capture_seconds)
+        cfg["lock_files"].append(str(graphics))
+        saves = sorted(profiles.glob("*/Savegames/Story/*/*.lsv"))
+        if args.scene == "continue-save":
+            selected = args.save_name
+            local = None
+            if not selected:
+                path = runner.ROOT / ".local/game-test/bg3-vulkan.json"
+                local = json.loads(path.read_text(encoding="utf-8-sig"))
+                selected = local["save_name"]
+            target, saves = bg3_scene.latest_story_save(profiles, selected)
+            digest = runner.sha(target)
+            if local and digest != local["save_sha256"].lower():
+                raise ValueError("BG3 local exact Continue save hash changed")
+            cfg.update(bg3_save_name=selected, save_path=str(target), save_sha256=digest,
+                       navigation_input="keyboard-and-mouse")
+        cfg["lock_files"].extend(str(path) for path in saves)
     if args.game == "mafia-de":
         if args.launch_arg:
             raise ValueError("The verified Mafia direct launch uses its installed EXE without extra arguments")
@@ -676,6 +824,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", required=True, choices=PROFILES)
     parser.add_argument("--scene", default="window")
+    parser.add_argument("--save-name", help="Exact existing BG3 Continue save directory name (otherwise local profile)")
     parser.add_argument("--reference-dir", type=Path)
     parser.add_argument("--input-mode", choices=("auto", "controller", "keyboard"), default="auto")
     parser.add_argument("--controller-path", type=Path)
@@ -693,6 +842,8 @@ def main():
         parser.error("Controller options require the Stray Dead City or FF XV Hammerhead scene")
     if args.controller_path and args.input_mode == "keyboard":
         parser.error("--controller-path requires controller or auto input")
+    if args.save_name is not None and (args.game, args.scene) != ("bg3-vulkan", "continue-save"):
+        parser.error("--save-name applies to BG3 continue-save only")
     if not args.preflight and PROFILES[args.game].get("steam_uri"):
         parser.error("Steam URI entry is preflight-only until launch-request ownership can be verified")
     verify_write_scope(args.output_root)
@@ -708,6 +859,8 @@ def main():
         if runner.process_inventory(cfg["executable"]):
             raise RuntimeError("An existing game session cannot be adopted")
         output = runner.local_output_root(args.output_root)
+        if args.game == "bg3-vulkan" and args.scene == "continue-save":
+            cfg["ocr_executable"] = runner.prepare_ocr(cfg, output)
         out = output / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
         return runner.run_trials(cfg, out, retries=0)
 
