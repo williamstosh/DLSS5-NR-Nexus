@@ -3348,11 +3348,13 @@ struct FgOutputMarkerWindow {
   bool enabled = false;
   bool bound = false;
   bool stopped = false;
+  bool spatial_witness = false;
   const char* reason = "disabled";
 
-  void Arm(int64_t now) {
+  void Arm(int64_t now, bool spatial = false) {
     const auto generation = request_generation + 1;
-    *this = {.request_generation = generation, .armed_ns = now, .enabled = true, .reason = "armed"};
+    *this = {.request_generation = generation, .armed_ns = now, .enabled = true,
+        .spatial_witness = spatial, .reason = "armed"};
   }
 
   void Stop(const char* failure) {
@@ -19422,33 +19424,45 @@ inline bool RecordInline(
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
       const bool edit_reuse_xefg_route = edit_reuse_prefg_route && !present->native_fg_inputs;
-      if (fg_output_marker_window.enabled && !fg_output_marker_window.stopped
-          && (edit_reuse_dev_inline_route || edit_reuse_xefg_route) && edit_reuse_route_eligible && !adaptive.preparing
-          && executed + 1 == static_cast<int32_t>(requested_stack) && !NVSDK_NGX_FAILED(stack_failure)
+      const bool spatial_marker = fg_output_marker_window.spatial_witness && spatial_active && model_evaluated
+          && present == nullptr && bridge_source == nullptr && execution_stage == stage_plan::Stage::UPSCALED
+          && requested_stack == 1 && res.hdr_mode == 1 && feature.sr_sequence != 0;
+      const bool reuse_marker = !fg_output_marker_window.spatial_witness
+          && (edit_reuse_dev_inline_route || edit_reuse_xefg_route) && edit_reuse_route_eligible
           && (model_evaluated || edit_reused) && feature.slots[0].edit_reuse != nullptr
-          && feature.slots[0].edit_reuse->valid) {
-        auto marker_environment = edit_fg_environment;
-        if (edit_reuse_xefg_route) {
-          marker_environment = ReadEditReuseFgEnvironmentLocked();
-        }
+          && feature.slots[0].edit_reuse->valid;
+      if (fg_output_marker_window.enabled && !fg_output_marker_window.stopped
+          && (spatial_marker || reuse_marker) && !adaptive.preparing
+          && executed + 1 == static_cast<int32_t>(requested_stack) && !NVSDK_NGX_FAILED(stack_failure)) {
+        const auto marker_environment = (spatial_marker || edit_reuse_xefg_route
+            ? ReadEditReuseFgEnvironmentLocked() : edit_fg_environment);
+        const auto marker_sequence = (spatial_marker ? feature.sr_sequence : edit_reuse_sequence);
         const bool route_ready = marker_environment.available
-            && marker_environment.provider == (edit_reuse_xefg_route ? 2u : 1u);
+            && marker_environment.provider == (!spatial_marker && edit_reuse_xefg_route ? 2u : 1u);
         if (fg_output_marker_window.Admit(
                 {.source = reinterpret_cast<uintptr_t>(handle), .source_generation = feature.source_generation,
                     .provider = marker_environment.provider, .context = marker_environment.context,
                     .environment_generation = marker_environment.generation}, route_ready, SteadyNowNs())) {
-          if (res.fg_output_marker == nullptr) {
-            res.fg_output_marker = std::make_shared<fg_output_marker::State>();
-          }
-          // This diagnostic runs after cache capture/apply and original-color
-          // selection. Its code never enters the anchor or the model proxy.
-          const auto result = fg_output_marker::Record(device, command_list, res.fg_output_marker.get(),
-              res.decoded, width, height, res.hdr_mode, edit_reused);
-          if (result == fg_output_marker::Result::RECORDED) {
-            fg_output_marker_window.Recorded(edit_reused, edit_reuse_sequence, SteadyNowNs());
+          const auto first = fg_output_marker_window.first_sequence;
+          if (spatial_marker && first != 0
+              && (marker_sequence <= fg_output_marker_window.last_sequence
+                  || marker_sequence - first > fg_output_marker::kSpatialSequenceMask)) {
+            fg_output_marker_window.Stop("spatial_marker_sequence_changed");
           } else {
-            fg_output_marker_window.Stop(result == fg_output_marker::Result::NOT_SUPPORTED
-                ? "marker_contract_not_supported" : "marker_recording_failed");
+            if (res.fg_output_marker == nullptr) {
+              res.fg_output_marker = std::make_shared<fg_output_marker::State>();
+            }
+            // The full resolved color is marked only for this diagnostic. It
+            // never enters the model or its anchor; the spatial code names one source.
+            const auto bits = (spatial_marker ? fg_output_marker::SpatialPattern(marker_sequence) : fg_output_marker::kPatternBits);
+            const auto result = fg_output_marker::Record(device, command_list, res.fg_output_marker.get(),
+                res.decoded, width, height, res.hdr_mode, edit_reused, bits);
+            if (result == fg_output_marker::Result::RECORDED) {
+              fg_output_marker_window.Recorded(edit_reused, marker_sequence, SteadyNowNs());
+            } else {
+              fg_output_marker_window.Stop(result == fg_output_marker::Result::NOT_SUPPORTED
+                  ? "marker_contract_not_supported" : "marker_recording_failed");
+            }
           }
         }
       }

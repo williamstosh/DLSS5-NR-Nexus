@@ -25,6 +25,11 @@ inline constexpr uint32_t kMarkerWidth = 128;
 inline constexpr uint32_t kMarkerHeight = 64;
 inline constexpr uint32_t kCellSize = 16;
 inline constexpr uint32_t kPatternBits = 0x19D64EB3u;
+inline constexpr uint32_t kSpatialSequenceMask = 0xFFFu;
+
+inline constexpr uint32_t SpatialPattern(uint64_t sequence) {
+  return kPatternBits ^ (static_cast<uint32_t>(sequence) & kSpatialSequenceMask);
+}
 
 struct Region {
   uint32_t x = 0;
@@ -62,7 +67,7 @@ struct State {
 // UAV-loaded value; the caller has already established the output encoding.
 inline Result Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, State* state,
                      ID3D12Resource* target, uint32_t width, uint32_t height,
-                     uint8_t hdr_mode, bool reused) {
+                     uint8_t hdr_mode, bool reused, uint32_t pattern_bits = kPatternBits) {
   if (device == nullptr || list == nullptr || state == nullptr || target == nullptr) return Result::FAILED;
   const auto region = RegionFor(width, height);
   const auto desc = target->GetDesc();
@@ -137,7 +142,7 @@ inline Result Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, Stat
   list->SetComputeRootSignature(state->root.Get());
   list->SetPipelineState(state->pipeline.Get());
   list->SetComputeRootDescriptorTable(0, state->heap->GetGPUDescriptorHandleForHeapStart());
-  const std::array<uint32_t, 5> constants{region.x, region.y, reused ? 1u : 0u, kPatternBits, hdr_mode};
+  const std::array<uint32_t, 5> constants{region.x, region.y, reused ? 1u : 0u, pattern_bits, hdr_mode};
   list->SetComputeRoot32BitConstants(1, static_cast<UINT>(constants.size()), constants.data(), 0);
   list->Dispatch(kMarkerWidth / 8, kMarkerHeight / 8, 1);
   list->ResourceBarrier(1, &barrier);

@@ -182,6 +182,7 @@ native在游戏本次已知版本的On选项中加入官方生成帧显示标志
 标记最多覆盖128个合格源帧及3秒，区分刷新／复用；支持完成写回后的RGBA16F scRGB和RGB10A2 HDR10/PQ，保留alpha、ROI外画面及原缓存锚点。
 源或FG环境变化、时间／帧数到限和资源准备失败均停止本次标记；关闭实验也会停止。它使用工作集的实际提交与退休，正式构建不包含此入口。
 此专用构建的`fg_observation.events`仅序列化前16项并报告`serialized_event_limit`，给SDK回执保留管道空间；完整事件数量仍单独记录。
+原 DEV 操作可显式传 `mode=foveated`，只给当前原生 DLSS-G 游戏的本机超分后 FP16 空间单 Pass 写回加标记。标记对应 SR 基础帧序号，与下方真实 SDK 读回配对；空间回退时无标记。原有 x2 操作不变。
 SDK成功和标记录制不等于屏幕像素确认，XeFG生成失败还可能显示应用帧。软件像素验证沿用
 `tools/run-tests.ps1 -Suite fg-native -NativeCase nr-fg-output-marker -SoftwareOnly -UiPreview None`，使用当前生成的shader；不运行游戏或模型。
 

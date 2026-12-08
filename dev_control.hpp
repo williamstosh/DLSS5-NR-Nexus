@@ -825,6 +825,7 @@ inline Json Execute(const Json& request) {
         {"source", marker.binding.source}, {"source_generation", marker.binding.source_generation},
         {"provider", marker.binding.provider}, {"context", marker.binding.context},
         {"environment_generation", marker.binding.environment_generation},
+        {"mode", marker.spatial_witness ? "foveated" : "x2"},
         {"evidence", "marker_recording_not_GPU_completion_or_FG_pixels"}};
   };
   if (marker_operation && request.value("action", Json(nullptr)) == "status") {
@@ -1182,6 +1183,9 @@ inline Json Execute(const Json& request) {
     const auto action = request.find("action");
     response["reason"] = "invalid_marker_action";
     if (action == request.end() || !action->is_string() || (*action != "arm" && *action != "stop")) return finish();
+    const auto marker_mode = request.value("mode", Json("x2"));
+    if (marker_mode != "x2" && marker_mode != "foveated") return finish();
+    const bool spatial = marker_mode == "foveated";
     {
       RuntimeTryLock lock(runtime_mutex);
       if (!lock.owns_lock()) {
@@ -1192,17 +1196,19 @@ inline Json Execute(const Json& request) {
           response.update({{"ok", true}, {"status", "stopped"}, {"reason", "marker_stopped"}});
         } else if (configuration_busy) {
           response["reason"] = "configuration_busy";
-        } else if (!enabled.load() || !edit_reuse_enabled.load()) {
-          response["reason"] = "nr_x2_not_running";
+        } else if (!enabled.load() || (spatial
+            ? (!nr_foveated_enabled.load() || edit_reuse_enabled.load()) : !edit_reuse_enabled.load())) {
+          response["reason"] = (spatial ? "foveated_nr_not_running" : "nr_x2_not_running");
         } else {
           const auto environment = ReadEditReuseFgEnvironmentLocked();
-          const bool route = (environment.provider == 1 && hook_point.load() == kHookUpscaled
-                  && edit_reuse_fg_experiment.load())
-              || (environment.provider == 2 && hook_point.load() == kHookPresent);
+          const bool native_upscaled = environment.provider == 1 && hook_point.load() == kHookUpscaled;
+          const bool route = (spatial ? native_upscaled && stack_passes.load() == 1
+              : ((native_upscaled && edit_reuse_fg_experiment.load())
+                  || (environment.provider == 2 && hook_point.load() == kHookPresent)));
           if (!environment.available || !route) {
             response["reason"] = "marker_route_unavailable";
           } else {
-            fg_output_marker_window.Arm(SteadyNowNs());
+            fg_output_marker_window.Arm(SteadyNowNs(), spatial);
             response.update({{"ok", true}, {"status", "armed"}, {"reason", "marker_requested"}});
           }
         }
