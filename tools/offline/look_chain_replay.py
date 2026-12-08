@@ -43,6 +43,45 @@ def color(raw, width, height, dxgi, encoding):
     return values
 
 
+def fp16_source_unit(raw):
+    """Normalize the producer's float32 metadata without assuming scRGB."""
+    if isinstance(raw, bool) or raw is None:
+        raise ContractError("FP16 source_unit_nits must be a finite nonnegative number")
+    try:
+        number = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ContractError("Invalid FP16 source_unit_nits") from exc
+    if not np.isfinite(number) or not 0 <= number <= np.finfo(np.float32).max:
+        raise ContractError("FP16 source_unit_nits must be finite and nonnegative")
+    normalized = float(np.float32(number))
+    if number > 0 and normalized == 0:
+        raise ContractError("FP16 source_unit_nits underflows the producer's float32 scale")
+    return normalized
+
+
+def color_units(encoding, dxgi, source_unit_nits):
+    if (encoding, dxgi) == (1, 10):
+        label = ("source-linear FP16 RGB; BT.709-weighted luma in source-linear units"
+                 if source_unit_nits else
+                 "relative source-linear FP16 RGB; BT.709-weighted luma; no absolute nit scale")
+        return label, {
+            "space": "source-linear FP16",
+            "luma_weights": LUMA.tolist(),
+            "source_unit_nits": source_unit_nits,
+            "luma_nits_per_report_unit": source_unit_nits or None,
+        }
+    if encoding == 2:
+        return "linear BT.709 RGB and luminance after PQ decode (1 = 80 nits)", {
+            "space": "PQ BT.2020 decoded to linear BT.709",
+            "luma_weights": LUMA.tolist(),
+            "luma_nits_per_report_unit": 80,
+        }
+    return "relative linear SDR RGB and BT.709-weighted luma", {
+        "space": "sRGB decoded to relative linear SDR",
+        "luma_weights": LUMA.tolist(),
+        "luma_nits_per_report_unit": None,
+    }
+
 def bounds(rect, width, height):
     x, y, w, h = rect
     if any(type(v) is not int for v in rect) or min(x, y) < 0 or min(w, h) < 1 or x + w > width or y + h > height:
@@ -142,6 +181,8 @@ def reduce(capture, run, roi):
         raise ContractError("Expected a replay image receipt, not the timed run")
     sources = report["source_frames"]
     width, height, dxgi, encoding = (report[k] for k in ("width", "height", "color_dxgi", "hdr_mode"))
+    fp16_linear = (encoding, dxgi) == (1, 10)
+    source_unit_nits = fp16_source_unit(report.get("source_unit_nits")) if fp16_linear else None
     entries = {arm["name"]: arm for arm in report["arms"]}
     if len(report["arms"]) != len(ARMS) or entries.keys() != ARMS.keys():
         raise ContractError("Missing or duplicate image arms")
@@ -177,6 +218,8 @@ def reduce(capture, run, roi):
                       or actual[:2] != [sources[i-1]["source"], sources[i-1]["generation"]]
                       or fields["output"] != old_fields["output"] or fields["output_epoch"] != old_fields["output_epoch"]):
             raise ContractError("Replay source sequence, output or time changed")
+        if fp16_linear and fp16_source_unit(fields.get("source_unit_nits")) != source_unit_nits:
+            raise ContractError(f"FP16 source_unit_nits mismatch at frame {i}")
         times.append(source["source_ns"])
 
         values = {"original": color(exact_bytes(capture / fields["S"], source["plane_sha256"][0]),
@@ -229,8 +272,9 @@ def reduce(capture, run, roi):
         summaries.append(summary)
         previous, old_fields = values, fields
 
+    units, unit_contract = color_units(encoding, dxgi, source_unit_nits)
     summary = {"schema": "nr-nexus-look-chain-roi-reduction/1",
-               "units": "linear RGB and BT.709 luminance; HDR scRGB (1 = 80 nits)",
+               "units": units, "unit_contract": unit_contract,
                "runtime_sha256": report["runtime_sha256"], "source_frames": sources,
                "rois": roi, "frames": summaries}
     for field in ("reveals", "edges", "stable", "light"):
