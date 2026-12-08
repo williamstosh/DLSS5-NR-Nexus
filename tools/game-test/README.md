@@ -11,7 +11,11 @@
   前台窗口和模块绑定，不操作菜单；`dead-city` 用本地参考图确认主界面、存档卡、继续、
   实际游戏画面，再放行采集。任何一次只操作确认属于本轮的游戏。
 - **女鬼桥 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game bridge-curse-dx12 -Scene window`。
-  当前仅开放 `-Preflight`：检查已实机用过的 Steam DX12 启动选项和安装身份。启动及退出需先验证进程确由本次请求创建；自动载档待迁移。
+  要求 Steam 已运行。runner 从已核对的 Steam 安装直接创建游戏进程，传入 `-dx12`，按子进程身份保护启动、窗口和退出。
+  `-Preflight` 可先检查安装和候选；`-Scene continue -ReferenceDirectory <本地 D 盘参考图目录>`
+  用同一 3840×2160 场景的 `content-screen.png`、`main-menu.png`、`checkpoint.png` 确认警告页、继续和进档。
+  参考图与当前游戏语言和 HDR／SDR 模式对应。识别到本次进程的已知存档保护警告时，runner 会确认该对话框再继续，
+  并保护配置和存档至进程退出。进档后可传 `-CaptureScript` 和 `-CaptureSeconds` 启动采集。
 - **最终幻想 XV Steam**：`./tools/game-test/run-steam-game.ps1 -Game ffxv -Scene hammerhead-05 -Preflight`。
   复用已实机用过的游戏直启和手柄进 05 存档流程。需要通过本地存档、配置、参考图和手柄工具预检。`window` 仅检查窗口入口；迁入版尚待正式实机验证。
 - **仙剑奇侠传 7 DX12**：见 [PAL7 场景识别](PAL7.md)。可离线识别 4K 继续画面并按本局日志核对 110 号存档和地图 1001；此工具不启动、输入或关闭游戏。
@@ -387,6 +391,12 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 巫师3的 P0 SR 定向可加 `-SrOnly`，在完整备份的游戏配置中临时请求关闭 RR、DLSS FG、
 XeFG 和 FSR FG；保持 HDR／分辨率。退出后完整恢复，日志须另外确认真实源 Feature 与运行路径。
 同场若配置了 OptiScaler，可追加 `-DisableOptiScalerFg` 仅临时关闭其 `[FrameGen] Enabled`，不隔离其他 add-on、设置或文件。这个覆盖必须与 `-RestoreInstallation` 同用；工具在已验证的原文件备份上生成测试设置，退出后核对并恢复。
+
+《巫师 3》的独立 NVIDIA VFG 诊断可在 `run-fg-acceptance.ps1` 追加 `-RestoreInstallation -NvidiaVfgSdkDirectory <已安装的 SDK 根目录> -NvidiaVfgMultiplier 2`。临时配置选择 NVIDIA VFG 和指定倍率，关闭光流与深度估算。模型档用 `-NvidiaVfgModel` 选择，0、1、2 分别为 Low、Medium、High，默认 Medium。可组合 `-StartNrDisabled -SrOnly -DisableOptiScalerFg`，关闭 Nexus NR、游戏帧生成和 OptiScaler 帧生成，保留游戏原超分及 OptiScaler 其余配置。按显示容量需要，可加 `-NvidiaVfgSourceFps 30` 暂调游戏基础帧上限。`receipt.json` 的 `nvidia_vfg_test` 记录请求档。
+
+DEV `status` 的 `nvidia_vfg` 记录当前原窗的实际倍率、模型和呈现代。按同一呈现代比较 `prepared_sources`、`scheduled_pairs` 与 `generated_presents_accepted` 的增量，可分别核对源帧准备、分组进入生成及中间帧获物理交换链接纳。`preparation` 和 `application_present_flags` 用于解释当前入队条件。
+
+实际 HDR 以该窗口的 DXGI 格式和色彩空间为准。DEV 的 `status.nvidia_vfg` 提供当前窗口、当前呈现代的 `generated_presents_accepted`，以及运行状态、模型和倍率。接纳计数核对实际提交，内容和显示时刻由对应捕获判定。
 同源逐 Pass／链尾对照的《巫师3》FP16 补证可用 `-LookReplaySourceResolution 1920x1080`，须配合受保护的 `-CaptureScript`、`-SrOnly -DisableOptiScalerFg -RestoreInstallation -NrHookPoint 0 -NrPasses 2 -NrPass2Stage 0 -NrCodecMode 3 -NrFeedMode 1`。仅暂调游戏内分辨率和两层 NR 设置，保留无边框和 Windows HDR；实际颜色格式、可读辅助面及逐帧尺寸由 DEV 录制清单核对。结束恢复本次配置；并发新值保留并留证。
 
 实测目标是游戏自己的 DLSS-G 时，使用 `-PassThroughOptiScalerFg -RestoreInstallation` 临时把 OptiScaler 的补帧输入和输出都设为 `NoFG`。只关 `Enabled` 会保留其已选的 DLSS-G 输入拦截。此模式保留 OptiScaler 的 DLL 和其他设置，退出后按原哈希恢复 INI；用实际 SDK 回执确认游戏启用了原生 DLSS-G。DEV 的 `fg_consumer_capture` 用 `native_receiver` 返回当次已登记的唯一句柄及代次；`armed` 表示等待实际消费。读取完成后以原始 SDK 采样中的 `feature_handle`、API 返回及 GPU 回执核对。

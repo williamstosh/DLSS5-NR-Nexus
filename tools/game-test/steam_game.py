@@ -19,20 +19,21 @@ import stray_scene
 import ffxv_scene
 import steam_tracking
 import virtual_controller
+import bridge_curse_scene
 
 
 PROFILES = {
     "ffxv": {
         "app_id": "637650", "install_dir": "FINAL FANTASY XV", "exe": "ffxv_s.exe",
-        "direct_steam_environment": True,
+        "direct_steam_environment": True, "direct_window_prefix": "FINAL FANTASY XV",
         "scenes": ("window", "hammerhead-05"),
     },
     "bridge-curse-dx12": {
         "app_id": "1611430", "install_dir": "TheBridgeCurse",
         "exe": "TBC/Binaries/Win64/TBC-Win64-Shipping.exe",
         "save_dir": "TBC/Saved/SaveGames", "save_glob": "*.sav",
-        "steam_uri": "steam://launch/1611430/option2", "required_argument": "-dx12",
-        "scenes": ("window",),
+        "direct_steam_environment": True, "steam_arguments": ("-dx12",),
+        "scenes": ("window", "continue"),
     },
     "stray": {
         "app_id": "1332010", "install_dir": "Stray",
@@ -142,15 +143,14 @@ class SteamSession(runner.Session):
     def launch_direct_steam_game(self):
         self.launch_started = time.monotonic()
         deadline = self.launch_started + self.cfg["startup_timeout"]
-        # Match the verified FFXV route: the already running Steam client,
-        # the installed game EXE, and only a child-local Steam app environment.
+        # Bind the original process handle and use only a child-local Steam app environment.
         expected_steam = Path(self.cfg["steam"])
         steam = [row for row in runner.process_inventory(expected_steam)
                  if row.get("ExecutablePath") and Path(row["ExecutablePath"]) == expected_steam]
         if len(steam) != 1:
-            raise RuntimeError("FFXV requires its exact already running Steam client")
+            raise RuntimeError("Direct Steam launch requires its exact already running client")
         executable = Path(self.cfg["executable"])
-        argv = [str(executable)]
+        argv = [str(executable), *self.cfg["steam_args"]]
         runner.dump(self.out / "startup-pending.json", dict(time=runner.stamp(), command=argv,
                     deadline=deadline, direct_child=True))
         env = os.environ | dict(SteamAppId=self.cfg["app_id"], SteamGameId=self.cfg["app_id"])
@@ -160,19 +160,20 @@ class SteamSession(runner.Session):
         actual = desktop.process_path(pid)
         identity = desktop.process_metrics(pid)
         if not actual or Path(actual) != executable or not identity:
-            raise RuntimeError("The directly launched PID was not the actual FFXV executable")
+            raise RuntimeError("The directly launched PID did not map the configured game executable")
         self.window = dict(pid=pid, created=identity["created"], path=str(executable), hwnd=0,
                            termination_authorized=True)
         if not desktop.same_process(self.window):
             self.window = None
-            raise RuntimeError("FFXV process identity changed before binding")
+            raise RuntimeError("Directly launched process identity changed before binding")
         runner.dump(self.out / "owned-process.json", self.window)
         self.event("steam_direct_child_bound", **self.window)
         while time.monotonic() < deadline and self.steam_game_child.poll() is None:
+            title_prefix = self.cfg.get("direct_window_prefix", "")
             matches = [window for window in bound_windows(self.window)
-                       if window["title"].upper().startswith("FINAL FANTASY XV")]
+                       if window["title"].upper().startswith(title_prefix)]
             if len(matches) > 1:
-                raise RuntimeError("Multiple FF XV render windows for this process")
+                raise RuntimeError("Multiple render windows for this directly launched process")
             if matches and desktop.window_alive(matches[0]):
                 self.window = self.window | matches[0]
                 runner.dump(self.out / "owned-process.json", self.window)
@@ -266,6 +267,12 @@ class SteamSession(runner.Session):
 
     def smoke(self):
         self.activate()
+        if self.cfg["steam_scene"] == "continue":
+            scene = bridge_curse_scene.navigate(
+                self.window, self.out, bridge_curse_scene.load_references(self.cfg["reference_dir"]),
+                time.monotonic() + self.cfg["load_timeout"], self.event)
+            self.status["save_load"] = "bridge_curse_checkpoint_confirmed"
+            runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window, **scene))
         if self.cfg["steam_scene"] == "hammerhead-05":
             self.ffxv_05()
         if self.cfg["steam_scene"] == "dead-city":
@@ -410,6 +417,20 @@ def resolve_target(args):
             raise ValueError("This Steam launch option is fixed; app arguments are not added to its URI")
         cfg.update(steam_uri=profile["steam_uri"], required_argument=profile["required_argument"])
         cfg["steam_tracking_log"] = steam_tracking.log_start(cfg["steam"])["path"]
+    if profile.get("steam_arguments"):
+        if args.launch_arg:
+            raise ValueError("The Bridge Curse profile supplies the fixed DX12 argument")
+        cfg["steam_args"] = list(profile["steam_arguments"])
+        settings = Path(os.environ["LOCALAPPDATA"]) / "TBC/Saved/Config/WindowsNoEditor"
+        cfg["lock_files"].extend(str(path) for path in sorted(settings.glob("*.ini")))
+        if savedir is not None:
+            cloud_index = savedir / "steam_autocloud.vdf"
+            if cloud_index.is_file():
+                cfg["lock_files"].append(str(cloud_index))
+    if args.scene == "continue":
+        references = args.reference_dir or runner.ROOT / ".local/game-test/bridge-curse-reference"
+        bridge_curse_scene.load_references(references)
+        cfg["reference_dir"] = str(references.resolve())
     if args.scene == "dead-city":
         cfg.update(input_profile(args))
         if cfg.get("controller_path"):
@@ -423,6 +444,8 @@ def resolve_target(args):
             raise ValueError("Stray Slot 1 does not point to the supported Dead City scene")
         cfg.update(save_path=str(save), save_sha256=runner.sha(save))
     if profile.get("direct_steam_environment"):
+        cfg.update(direct_steam_environment=True, direct_window_prefix=profile.get("direct_window_prefix", ""))
+    if args.game == "ffxv":
         configure_ffxv(cfg, args)
     if args.capture_script:
         script = runner.capture_script_path(args.capture_script)
