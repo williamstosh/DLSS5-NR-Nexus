@@ -297,12 +297,12 @@ class Window {
                                      uint32_t* observed_ordinal = nullptr, uint32_t* probes = nullptr,
                                      bool follow_queued = false) const noexcept;
   Recording* StartRecording(bool nonblocking, HRESULT* result) noexcept;
-  HRESULT SubmitRecording(Recording* recording, Clock::time_point target = {}, Clock::time_point deadline = {}) noexcept;
+  HRESULT SubmitRecording(Recording* recording, Clock::time_point deadline = {}) noexcept;
   HRESULT SealRecording() noexcept;
   HRESULT CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
                            const SharedImage* image, ID3D12Resource* ui, bool nonblocking,
                            uint32_t* destination_index, uint64_t* last_read,
-                           Clock::time_point target = {}, Clock::time_point deadline = {}) noexcept;
+                           Clock::time_point deadline = {}) noexcept;
   HRESULT PresentPhysical(Pending& pending, UINT sync, UINT flags, uint32_t phase,
                           uint32_t buffer_index, uint64_t copy_value) noexcept;
   HRESULT PresentGenerated(Pending& pending, ID3D12Resource* gui, UINT sync, UINT flags, uint32_t phase,
@@ -690,9 +690,8 @@ inline HRESULT Window::SealRecording() noexcept {
   return S_OK;
 }
 
-inline HRESULT Window::SubmitRecording(Recording* recording, Clock::time_point target, Clock::time_point deadline) noexcept {
+inline HRESULT Window::SubmitRecording(Recording* recording, Clock::time_point deadline) noexcept {
   const auto close = recording->commands->Close();
-  if (SUCCEEDED(close) && target != Clock::time_point{}) WaitForTarget(target);
   const bool expired = deadline != Clock::time_point{} && Clock::now() >= deadline;
   if (FAILED(close) || expired) {
     recording->gui_binding.DiscardRecording();
@@ -712,7 +711,7 @@ inline HRESULT Window::SubmitRecording(Recording* recording, Clock::time_point t
 inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
                                         const SharedImage* image, ID3D12Resource* ui, bool nonblocking,
                                         uint32_t* destination_index, uint64_t* last_read,
-                                        Clock::time_point target, Clock::time_point deadline) noexcept {
+                                        Clock::time_point deadline) noexcept {
   *destination_index = chain_->GetCurrentBackBufferIndex();
   ComPtr<ID3D12Resource> backbuffer;
   auto result = chain_->GetBuffer(*destination_index, IID_PPV_ARGS(&backbuffer));
@@ -771,7 +770,7 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
       return E_FAIL;
     }
   }
-  result = SubmitRecording(recording, target, deadline);
+  result = SubmitRecording(recording, deadline);
   // ExecuteCommandLists can succeed before its fence signal fails. Retain
   // that read and invalidate any previous copy of the physical buffer then too.
   if (result == S_OK || unsealed_ == recording) {
@@ -1206,12 +1205,17 @@ inline HRESULT Window::PresentGenerated(Pending& pending, ID3D12Resource* gui,
     if (!prepared || prepared->phase != phase) {
       GeneratedCopy image{.phase = phase};
       result = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &pending.images->outputs[phase - 1],
-                                gui, true, &image.destination, &image.read_done, target, deadline);
-      if (result == S_OK) prepared = image;
-    } else if (target != Clock::time_point{}) {
-      WaitForTarget(target);
+                                gui, true, &image.destination, &image.read_done, deadline);
+      if (result == S_OK) {
+        prepared = image;
+      }
     }
     if (result == S_OK) {
+      // The GPU can fill the current buffer during the pacing wait. The
+      // prepared read stays fenced even if the flip misses its slot.
+      if (target != Clock::time_point{}) {
+        WaitForTarget(target);
+      }
       if (Clock::now() >= deadline) break;
       result = PresentPhysical(pending, sync, flags, phase, prepared->destination, prepared->read_done);
       if (result == S_OK) prepared.reset();
