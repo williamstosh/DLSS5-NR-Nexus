@@ -1072,6 +1072,7 @@ inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
   const auto current = make_input(B, 0u, B);
   const auto copy = make_input(A & 0x3fffffffu, 0xffffffffu, A & 0x3fffffffu);
   const auto moved = make_input(A, 0u, A ^ 0x10000000u);
+  const auto interpolated = make_input(A ^ 0x00100000u, 0u, A ^ 0x00100000u);
   backend::vfg::EndpointComparison endpoints;
   Check(endpoints.Initialize(gpu->device.Get(), WIDTH, HEIGHT, ROW_PITCH, HDR10_FORMAT) == S_OK,
         "VFG endpoint shader creates on WARP");
@@ -1083,6 +1084,10 @@ inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
         "VFG rejects a repeated Begin and finishes the original endpoint comparison despite alpha and padding changes");
   Check(endpoints.Compare(previous.Get(), current.Get(), current.Get(), &duplicate) == S_OK && duplicate,
         "VFG drops an exact copy of the next endpoint");
+  Check(endpoints.Compare(previous.Get(), current.Get(), interpolated.Get(), &duplicate) == S_OK && !duplicate,
+        "VFG keeps an image proven distinct from both endpoints by the sparse dispatch");
+  Check(endpoints.Compare(previous.Get(), moved.Get(), copy.Get(), &duplicate) == S_OK && duplicate,
+        "VFG restores the full dispatch when only the last pixel distinguishes the endpoints");
   Check(endpoints.Begin(previous.Get(), current.Get(), copy.Get()) == S_OK && endpoints.Retire() == S_OK,
         "VFG retires a comparison without reading its result");
   Check(endpoints.Begin(previous.Get(), current.Get(), moved.Get()) == S_OK

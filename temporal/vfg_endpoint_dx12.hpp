@@ -50,14 +50,17 @@ cbuffer Geometry : register(b0) {
   uint Height;
   uint RowPitch;
   uint RgbMask;
-  uint SampleOnly;
 };
 ByteAddressBuffer Previous : register(t0);
 ByteAddressBuffer Current : register(t1);
 ByteAddressBuffer Generated : register(t2);
 RWByteAddressBuffer Flags : register(u0);
-
+#if SAMPLE_ONLY
+RWByteAddressBuffer FullDispatch : register(u1);
+#else
 groupshared uint KnownDifferences;
+#endif
+
 groupshared uint LaneDifferences[128];
 
 uint ComparePixel(uint address, uint known) {
@@ -76,18 +79,16 @@ uint ComparePixel(uint address, uint known) {
 void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_DispatchThreadID,
                       uint lane : SV_GroupIndex) {
   uint differences = 0;
-  if (SampleOnly != 0) {
+#if SAMPLE_ONLY
     const uint x = (2 * local.x + 1) * Width / 32;
     const uint y = (2 * local.y + 1) * Height / 16;
     differences = ComparePixel(y * RowPitch + x * 4, 0);
-  } else {
+#else
     if (lane == 0) {
       KnownDifferences = Flags.Load(0);
     }
     GroupMemoryBarrierWithGroupSync();
     const uint known = KnownDifferences;
-    if (known == 3) return;
-
     const uint x = pixel_thread.x * 4;
     const uint y = pixel_thread.y;
     if (y < Height && x < Width) {
@@ -106,7 +107,7 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
         }
       }
     }
-  }
+#endif
 
   LaneDifferences[lane] = differences;
   [unroll] for (uint stride = 32; stride >= 2; stride /= 4) {
@@ -120,39 +121,53 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
   GroupMemoryBarrierWithGroupSync();
   if (lane == 0) {
     const uint mask = LaneDifferences[0] | LaneDifferences[1];
-    if (SampleOnly != 0) {
+#if SAMPLE_ONLY
       // Keep the sample decision immutable while full groups update the result.
       Flags.Store2(0, uint2(mask, mask));
-    } else if (mask != 0) {
+      FullDispatch.Store3(0, uint3(mask == 3 ? 0 : (Width + 63) / 64, (Height + 7) / 8, 1));
+#else
+    if (mask != 0) {
       uint ignored;
       Flags.InterlockedOr(4, mask, ignored);
     }
+#endif
   }
 }
 )";
-    Microsoft::WRL::ComPtr<ID3DBlob> compute;
-    auto hr = D3DCompile(shader, sizeof(shader) - 1, "vfg_endpoint", nullptr, nullptr,
-                         "CompareEndpoints", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compute, nullptr);
-    if (FAILED(hr)) return hr;
-
     const D3D12_ROOT_PARAMETER parameters[]{
-        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {.Num32BitValues = 5}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {.Num32BitValues = 4}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, .Descriptor = {.ShaderRegister = 0}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, .Descriptor = {.ShaderRegister = 1}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, .Descriptor = {.ShaderRegister = 2}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {.ShaderRegister = 0}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {.ShaderRegister = 1}},
     };
-    const D3D12_ROOT_SIGNATURE_DESC signature_desc{.NumParameters = 5, .pParameters = parameters};
+    const D3D12_ROOT_SIGNATURE_DESC signature_desc{.NumParameters = 6, .pParameters = parameters};
     Microsoft::WRL::ComPtr<ID3DBlob> signature;
-    hr = D3D12SerializeRootSignature(&signature_desc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr);
+    auto hr = D3D12SerializeRootSignature(&signature_desc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr);
     if (FAILED(hr)) return hr;
 
     State next;
     hr = device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&next.root));
     if (FAILED(hr)) return hr;
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc{.pRootSignature = next.root.Get(),
-                                                         .CS = {compute->GetBufferPointer(), compute->GetBufferSize()}};
-    hr = device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(&next.pipeline));
+    const auto create_pipeline = [&](const char* sample_only, ID3D12PipelineState** pipeline) {
+      const D3D_SHADER_MACRO definitions[]{{"SAMPLE_ONLY", sample_only}, {nullptr, nullptr}};
+      Microsoft::WRL::ComPtr<ID3DBlob> compute;
+      const auto compiled = D3DCompile(shader, sizeof(shader) - 1, "vfg_endpoint", definitions, nullptr,
+                                       "CompareEndpoints", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compute, nullptr);
+      if (FAILED(compiled)) return compiled;
+      const D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc{.pRootSignature = next.root.Get(),
+                                                           .CS = {compute->GetBufferPointer(), compute->GetBufferSize()}};
+      return device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(pipeline));
+    };
+    hr = create_pipeline("1", next.sample_pipeline.GetAddressOf());
+    if (FAILED(hr)) return hr;
+    hr = create_pipeline("0", next.full_pipeline.GetAddressOf());
+    if (FAILED(hr)) return hr;
+    const D3D12_INDIRECT_ARGUMENT_DESC dispatch_argument{.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+    const D3D12_COMMAND_SIGNATURE_DESC dispatch_signature{
+        .ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS), .NumArgumentDescs = 1, .pArgumentDescs = &dispatch_argument};
+    hr = device->CreateCommandSignature(&dispatch_signature, nullptr, IID_PPV_ARGS(&next.full_dispatch_signature));
     if (FAILED(hr)) return hr;
     constexpr auto queue_type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
     const D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = queue_type};
@@ -161,7 +176,7 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     next.queue->SetName(L"VFG endpoint comparison");
     hr = device->CreateCommandAllocator(queue_type, IID_PPV_ARGS(&next.allocator));
     if (FAILED(hr)) return hr;
-    hr = device->CreateCommandList(0, queue_type, next.allocator.Get(), next.pipeline.Get(), IID_PPV_ARGS(&next.commands));
+    hr = device->CreateCommandList(0, queue_type, next.allocator.Get(), next.sample_pipeline.Get(), IID_PPV_ARGS(&next.commands));
     if (FAILED(hr)) return hr;
     hr = next.commands->Close();
     if (FAILED(hr)) return hr;
@@ -180,6 +195,9 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     };
     hr = create_buffer(D3D12_HEAP_TYPE_DEFAULT, 2 * sizeof(uint32_t), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                        D3D12_RESOURCE_STATE_COMMON, next.flags.GetAddressOf());
+    if (FAILED(hr)) return hr;
+    hr = create_buffer(D3D12_HEAP_TYPE_DEFAULT, sizeof(D3D12_DISPATCH_ARGUMENTS), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_COMMON, next.full_dispatch.GetAddressOf());
     if (FAILED(hr)) return hr;
     hr = create_buffer(D3D12_HEAP_TYPE_READBACK, sizeof(uint32_t), D3D12_RESOURCE_FLAG_NONE,
                        D3D12_RESOURCE_STATE_COPY_DEST, next.readback.GetAddressOf());
@@ -214,15 +232,16 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     auto hr = state.allocator->Reset();
     if (FAILED(hr)) return hr;
     auto* commands = state.commands.Get();
-    hr = commands->Reset(state.allocator.Get(), state.pipeline.Get());
+    hr = commands->Reset(state.allocator.Get(), state.sample_pipeline.Get());
     if (FAILED(hr)) return hr;
 
-    const auto transition_flags = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    const auto transition_buffer = [&](ID3D12Resource* buffer, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
       const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-          .Transition = {state.flags.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after}};
+          .Transition = {buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after}};
       commands->ResourceBarrier(1, &barrier);
     };
-    transition_flags(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition_buffer(state.flags.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition_buffer(state.full_dispatch.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // Buffer SRVs promote from COMMON and decay at batch completion. These
     // reads can overlap the CUDA stream reading the same immutable endpoints.
     commands->SetComputeRootSignature(state.root.Get());
@@ -230,14 +249,19 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     commands->SetComputeRootShaderResourceView(2, current->GetGPUVirtualAddress());
     commands->SetComputeRootShaderResourceView(3, generated->GetGPUVirtualAddress());
     commands->SetComputeRootUnorderedAccessView(4, state.flags->GetGPUVirtualAddress());
-    const uint32_t sample_constants[]{state.width, state.height, state.row_pitch, state.rgb_mask, 1};
-    commands->SetComputeRoot32BitConstants(0, 5, sample_constants, 0);
+    commands->SetComputeRootUnorderedAccessView(5, state.full_dispatch->GetGPUVirtualAddress());
+    const uint32_t constants[]{state.width, state.height, state.row_pitch, state.rgb_mask};
+    commands->SetComputeRoot32BitConstants(0, 4, constants, 0);
     commands->Dispatch(1, 1, 1);
     const D3D12_RESOURCE_BARRIER sample_ready{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {state.flags.Get()}};
     commands->ResourceBarrier(1, &sample_ready);
-    commands->SetComputeRoot32BitConstant(0, 0, 4);
-    commands->Dispatch((state.width + 63) / 64, (state.height + 7) / 8, 1);
-    transition_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    // Comparing both unequal endpoints needs no full-grid dispatch. In the
+    // other cases, the GPU still checks every unresolved pixel.
+    transition_buffer(state.full_dispatch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    commands->SetPipelineState(state.full_pipeline.Get());
+    commands->ExecuteIndirect(state.full_dispatch_signature.Get(), 1, state.full_dispatch.Get(), 0, nullptr, 0);
+    transition_buffer(state.full_dispatch.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+    transition_buffer(state.flags.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     commands->CopyBufferRegion(state.readback.Get(), 0, state.flags.Get(), sizeof(uint32_t), sizeof(uint32_t));
     hr = commands->Close();
     if (FAILED(hr)) return hr;
@@ -316,12 +340,15 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
   struct State {
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> sample_pipeline;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> full_pipeline;
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature> full_dispatch_signature;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     Microsoft::WRL::ComPtr<ID3D12Resource> flags;
+    Microsoft::WRL::ComPtr<ID3D12Resource> full_dispatch;
     Microsoft::WRL::ComPtr<ID3D12Resource> readback;
     uint32_t width = 0;
     uint32_t height = 0;
