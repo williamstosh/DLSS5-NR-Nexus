@@ -2448,7 +2448,7 @@ inline constexpr Translation kSl[] = {
     {"The compact NR model is temporarily unavailable.", "Kompaktni model NR začasno ni na voljo."},
     {"The working size does not shrink with this layout.", "Ta postavitev ne zmanjša delovne velikosti."},
     {"Complete NR stage GPU time", "Čas GPU za celotno stopnjo NR"},
-    {"Foveated NR (experimental)", "Fovealni NR (poskusno)"},
+    {"Foveated NR", "Fovealni NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Poveča gostoto vzorčenja v sredini pri izbrani delovni ločljivosti. Zahteva klasično povečavo in združljivo pot NR z izvornimi podatki o gibanju in globini. Sicer NR uporablja običajno razporeditev."},
     {"Adaptive resolution", "Prilagodljiva ločljivost"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Prilagaja delovno ločljivost NR ciljnemu izhodnemu FPS, vključno z ustvarjenimi sličicami. Ročne ločljivosti določajo zgornje meje. Dodatni program ni potreben."},

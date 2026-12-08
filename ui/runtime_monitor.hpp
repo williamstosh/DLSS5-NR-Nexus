@@ -583,7 +583,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           }
           field("Observed working size", pass.actual_size);
           if (!pass.spatial_layout.empty()) {
-            field("Foveated NR (experimental)", pass.spatial_layout);
+            field("Foveated NR", pass.spatial_layout);
             if (!pass.spatial_reason.empty()) {
               ItemTooltip("%s", pass.spatial_reason.c_str());
             }

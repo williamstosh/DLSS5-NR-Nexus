@@ -2448,7 +2448,7 @@ inline constexpr Translation kIt[] = {
     {"The compact NR model is temporarily unavailable.", "Il modello NR compatto è temporaneamente indisponibile."},
     {"The working size does not shrink with this layout.", "Questo layout non riduce ulteriormente la dimensione di lavoro."},
     {"Complete NR stage GPU time", "Tempo GPU dell’intera fase NR"},
-    {"Foveated NR (experimental)", "NR foveato (sperimentale)"},
+    {"Foveated NR", "NR foveato"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Campiona il centro più densamente entro la risoluzione di lavoro scelta. Richiede l’upscaling classico e un percorso NR compatibile, con dati nativi di movimento e profondità. Negli altri casi, NR usa la disposizione standard."},
     {"Adaptive resolution", "Risoluzione adattiva"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Regola la risoluzione di lavoro NR verso gli FPS di uscita desiderati, inclusi i fotogrammi generati. Le risoluzioni manuali sono i limiti superiori. Non richiede programmi aggiuntivi."},

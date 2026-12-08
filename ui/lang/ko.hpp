@@ -2448,7 +2448,7 @@ inline constexpr Translation kKo[] = {
     {"The compact NR model is temporarily unavailable.", "소형 NR 모델을 일시적으로 사용할 수 없습니다."},
     {"The working size does not shrink with this layout.", "이 레이아웃은 작업 해상도를 더 줄이지 않습니다."},
     {"Complete NR stage GPU time", "전체 NR 단계 GPU 시간"},
-    {"Foveated NR (experimental)", "중앙 집중형 NR(실험적)"},
+    {"Foveated NR", "중앙 집중형 NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "선택한 작업 해상도 내에서 화면 중앙을 더 촘촘히 샘플링합니다. 클래식 업샘플링과 네이티브 모션 및 깊이를 지원하는 호환되는 NR 경로가 필요합니다. 그 외에는 일반 레이아웃을 사용합니다."},
     {"Adaptive resolution", "적응형 해상도"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "생성된 프레임을 포함한 목표 출력 FPS에 맞춰 NR 작업 해상도를 조정합니다. 수동 해상도가 상한입니다. 추가 프로그램은 필요하지 않습니다."},

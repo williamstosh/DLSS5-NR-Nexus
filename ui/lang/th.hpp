@@ -2448,7 +2448,7 @@ inline constexpr Translation kTh[] = {
     {"The compact NR model is temporarily unavailable.", "โมเดล NR แบบกะทัดรัดไม่พร้อมใช้งานชั่วคราว"},
     {"The working size does not shrink with this layout.", "เลย์เอาต์นี้ไม่ลดขนาดการทำงานลงอีก"},
     {"Complete NR stage GPU time", "เวลา GPU ของขั้นตอน NR ทั้งหมด"},
-    {"Foveated NR (experimental)", "NR เน้นกลางภาพ (ทดลอง)"},
+    {"Foveated NR", "NR เน้นกลางภาพ"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "เพิ่มความหนาแน่นของการสุ่มตัวอย่างตรงกลางภายในความละเอียดที่เลือก ต้องใช้อัปแซมปลิงแบบคลาสสิกและเส้นทาง NRที่รองรับข้อมูลการเคลื่อนไหวและความลึกจากเกม หากไม่ตรงเงื่อนไข NR จะใช้รูปแบบปกติ"},
     {"Adaptive resolution", "ความละเอียดแบบปรับอัตโนมัติ"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "ปรับความละเอียดการทำงานของ NR เพื่อเข้าใกล้ FPS เอาต์พุตเป้าหมาย รวมเฟรมที่สร้างขึ้น โดยใช้ความละเอียดที่ตั้งเองเป็นเพดาน ไม่ต้องใช้โปรแกรมเพิ่มเติม"},

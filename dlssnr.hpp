@@ -36350,7 +36350,7 @@ inline void DrawResolutionControls(const ui::PanelText& text) {
       }
     }
   }
-  ToggleSetting(text, kSetFoveatedEnabled, "Foveated NR (experimental)",
+  ToggleSetting(text, kSetFoveatedEnabled, "Foveated NR",
       "Sample the center more densely within the selected working resolution. "
       "Requires Classic upsampling and a compatible NR path with native motion and depth. "
       "Otherwise, NR uses the regular layout.");

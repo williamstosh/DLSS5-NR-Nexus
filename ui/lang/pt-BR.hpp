@@ -2448,7 +2448,7 @@ inline constexpr Translation kPtBr[] = {
     {"The compact NR model is temporarily unavailable.", "O modelo compacto de NR está temporariamente indisponível."},
     {"The working size does not shrink with this layout.", "Este layout não reduz mais o tamanho de trabalho."},
     {"Complete NR stage GPU time", "Tempo de GPU de toda a etapa de NR"},
-    {"Foveated NR (experimental)", "NR foveado (experimental)"},
+    {"Foveated NR", "NR foveado"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Aumenta a densidade de amostragem no centro dentro da resolução de trabalho escolhida. Requer escalonamento clássico e um caminho de NR compatível, com dados nativos de movimento e profundidade. Nos outros casos, o NR usa a distribuição padrão."},
     {"Adaptive resolution", "Resolução adaptativa"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Ajusta a resolução de trabalho do NR para o FPS de saída desejado, incluindo quadros gerados. As resoluções manuais são os limites superiores. Não requer programas adicionais."},

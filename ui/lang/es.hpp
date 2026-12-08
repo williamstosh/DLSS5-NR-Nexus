@@ -2448,7 +2448,7 @@ inline constexpr Translation kEs[] = {
     {"The compact NR model is temporarily unavailable.", "El modelo compacto de NR no está disponible temporalmente."},
     {"The working size does not shrink with this layout.", "Este diseño no reduce más el tamaño de trabajo."},
     {"Complete NR stage GPU time", "Tiempo de GPU de toda la etapa de NR"},
-    {"Foveated NR (experimental)", "NR foveado (experimental)"},
+    {"Foveated NR", "NR foveado"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Aumenta la densidad de muestreo del centro dentro de la resolución de trabajo elegida. Requiere escalado clásico y una ruta de NR compatible, con datos nativos de movimiento y profundidad. En los demás casos, NR usa la distribución habitual."},
     {"Adaptive resolution", "Resolución adaptativa"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Ajusta la resolución de trabajo de NR hacia los FPS de salida objetivo, incluidos los fotogramas generados. Las resoluciones manuales son los límites superiores. No requiere programas adicionales."},

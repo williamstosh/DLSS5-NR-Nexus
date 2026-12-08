@@ -2448,7 +2448,7 @@ inline constexpr Translation kRu[] = {
     {"The compact NR model is temporarily unavailable.", "Компактная модель NR временно недоступна."},
     {"The working size does not shrink with this layout.", "Эта разметка не уменьшает рабочее разрешение."},
     {"Complete NR stage GPU time", "Время GPU для всего этапа NR"},
-    {"Foveated NR (experimental)", "Фовеальный NR (экспериментальный)"},
+    {"Foveated NR", "Фовеальный NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Повышает плотность выборки в центре при выбранном рабочем разрешении. Требуются классическое масштабирование и совместимый режим NR с нативными данными движения и глубины. В остальных случаях NR использует обычную схему."},
     {"Adaptive resolution", "Адаптивное разрешение"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Подстраивает рабочее разрешение NR под целевой выходной FPS с учётом сгенерированных кадров. Ручные разрешения задают верхние пределы. Дополнительные программы не нужны."},

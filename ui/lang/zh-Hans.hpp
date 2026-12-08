@@ -2459,7 +2459,7 @@ inline constexpr Translation kZhHans[] = {
     {"The compact NR model is temporarily unavailable.", "紧凑 NR 模型暂不可用。"},
     {"The working size does not shrink with this layout.", "此布局无法进一步缩小当前工作尺寸。"},
     {"Complete NR stage GPU time", "完整 NR 阶段 GPU 时间"},
-    {"Foveated NR (experimental)", "空间分区 NR（实验性）"},
+    {"Foveated NR", "中心画质优先"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "在所选工作分辨率下，给画面中心分配更密的采样。上采样需选「经典」，并使用具备原生运动矢量和深度的兼容 NR 路径。条件不符时，沿用常规布局。"},
     {"Adaptive resolution", "自适应分辨率"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "自动调整 NR 工作分辨率，尽量达到包含生成帧的目标输出帧率。手动分辨率作为上限，无需额外程序。"},
