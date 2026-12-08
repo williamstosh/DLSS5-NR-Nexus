@@ -968,7 +968,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         return window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr;
       });
       check(quality_window != windows.end(), "foveated control uses the production quality settings child");
-      const auto table_scope = ImHashStr("##quality_columns", 0, (*quality_window)->ID);
+      auto* const foveated_window = *quality_window;
+      const auto table_scope = ImHashStr("##quality_columns", 0, foveated_window->ID);
       const auto foveated_scope = ImHashStr(runtime::kSetFoveatedEnabled.key, 0, table_scope);
       const auto foveated_switch = ImHashStr("##value", 0, foveated_scope);
       check(items.contains(foveated_switch), "foveated request switch is drawn alongside adaptive resolution");
@@ -988,6 +989,41 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::nr_foveated_enabled.load() && persisted_foveated && profile::Snapshot() == original
                 && runtime::look_upsample.load() == original_upsample,
             "enabling foveated NR preserves upsampling, global resolution and adaptive profile");
+      const auto center_scope = ImHashStr(runtime::kSetFoveatedCenterSize.key, 0, table_scope);
+      const auto center_slider = ImHashStr("##value", 0, center_scope);
+      check(items.contains(center_slider), "the enabled foveated layout exposes its center-area slider");
+      for (int attempt = 0; attempt < 4; ++attempt) {
+        const auto& slider = items.at(center_slider);
+        const float y = slider.rect.GetCenter().y;
+        if (y >= foveated_window->InnerClipRect.Min.y + 1.f && y < foveated_window->InnerClipRect.Max.y - 1.f) break;
+        ImGui::SetScrollY(slider.window, slider.window->Scroll.y + y - foveated_window->InnerClipRect.GetCenter().y);
+        frame();
+        frame();
+      }
+      const auto track = items.at(center_slider).rect;
+      const auto old_area = runtime::nr_foveated_center_size.load();
+      const auto old_config = runtime::configuration_generation.load();
+      const auto old_persisted = runtime::ReadPresentRestoreRaw(runtime::kSetFoveatedCenterSize.key);
+      io.AddMousePosEvent(track.GetCenter().x, track.GetCenter().y);
+      frame();
+      io.AddMouseButtonEvent(0, true);
+      frame();
+      io.AddMousePosEvent(track.Max.x - 8.f, track.GetCenter().y);
+      frame();
+      check(runtime::deferred_slider_edit.setting == &runtime::kSetFoveatedCenterSize
+                && runtime::deferred_slider_edit.preview > old_area && runtime::nr_foveated_center_size.load() == old_area
+                && runtime::ReadPresentRestoreRaw(runtime::kSetFoveatedCenterSize.key) == old_persisted
+                && runtime::configuration_generation.load() == old_config,
+            "a real center-area drag changes the preview without updating live geometry or history");
+      io.AddMouseButtonEvent(0, false);
+      settle();
+      uint32_t persisted_area = 0;
+      reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedCenterSize.key, persisted_area);
+      check(persisted_area > old_area && runtime::nr_foveated_center_size.load() == persisted_area
+                && runtime::configuration_generation.load() == old_config + 1u && profile::Snapshot() == original,
+            "release commits exactly one layout change without changing the adaptive profile");
+      runtime::kSetFoveatedCenterSize.Commit(static_cast<float>(old_area));
+      settle();
       click(items.at(foveated_switch));
       reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedEnabled.key, persisted_foveated);
       check(!runtime::nr_foveated_enabled.load() && !persisted_foveated && profile::Snapshot() == original,
@@ -1524,8 +1560,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       frame();
       io.AddMousePosEvent(track.Max.x - 7.f, track.GetCenter().y);
       frame();
-      check(runtime::temporal_slider_edit.setting == &runtime::kSetNvofSourcePercent
-                && runtime::temporal_slider_edit.preview > previous_scale
+      check(runtime::deferred_slider_edit.setting == &runtime::kSetNvofSourcePercent
+                && runtime::deferred_slider_edit.preview > previous_scale
                 && runtime::kSetNvofSourcePercent.Get() == previous_scale
                 && runtime::ReadPresentRestoreRaw(runtime::kSetNvofSourcePercent.key) == previous_raw_scale,
             "the real drag changes the preview without changing live or persistent configuration");

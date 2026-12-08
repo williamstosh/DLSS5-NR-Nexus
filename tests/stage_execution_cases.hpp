@@ -348,7 +348,8 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
     const auto* source_handle = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x1FE51});
     native::RegisterCreatedFeatureLocked(source_handle, native::kFeatureDlss, &parameters);
     constexpr uint32_t GLOBAL_W = 64, GLOBAL_H = 43;
-    const auto compact = native::FoveatedWorkSize({.width = GLOBAL_W, .height = GLOBAL_H});
+    const auto compact = native::FoveatedWorkSize(
+        {.width = GLOBAL_W, .height = GLOBAL_H}, addon::foveated_nr::MakeCenterAxes());
     Check(compact.width != 0 && compact.height != 0
         && compact.width < GLOBAL_W && compact.height < GLOBAL_H,
         "fixed 67% cap leaves enough physical room for the spatial mapping");
@@ -358,13 +359,19 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
     if (hdr) {
       constants_observer = std::make_unique<ConstantsObserver>(gpu);
     }
-    enum class Phase : uint32_t { UNIFORM, SPATIAL, LIFT, PEDESTAL, RESTORE, CREATE_REFUSAL, FEED_V2, ABS_AUTO_BASE, ABS_AUTO };
-    std::array<bool, 9> published_history{};
+    enum class Phase : uint32_t {
+      UNIFORM, SPATIAL, SAME_GRID_AREA, LARGER_AREA, STOCK_AREA,
+      LIFT, PEDESTAL, RESTORE, CREATE_REFUSAL, FEED_V2, ABS_AUTO_BASE, ABS_AUTO,
+    };
+    std::array<bool, static_cast<size_t>(Phase::ABS_AUTO) + 1u> published_history{};
     std::vector<uint8_t> absolute_auto_reference;
     uint16_t lowest_unrestored_dark = UINT16_MAX;
     uint16_t highest_restored_dark = 0u;
-    for (const auto phase : {Phase::UNIFORM, Phase::SPATIAL, Phase::LIFT, Phase::PEDESTAL,
-             Phase::RESTORE, Phase::CREATE_REFUSAL, Phase::FEED_V2, Phase::ABS_AUTO_BASE, Phase::ABS_AUTO}) {
+    for (const auto phase : {Phase::UNIFORM, Phase::SPATIAL, Phase::SAME_GRID_AREA, Phase::LARGER_AREA,
+             Phase::STOCK_AREA, Phase::LIFT, Phase::PEDESTAL, Phase::RESTORE, Phase::CREATE_REFUSAL,
+             Phase::FEED_V2, Phase::ABS_AUTO_BASE, Phase::ABS_AUTO}) {
+      const bool area_change = phase == Phase::SAME_GRID_AREA || phase == Phase::LARGER_AREA || phase == Phase::STOCK_AREA;
+      if (hdr && area_change) continue;
       const bool compare_dark = phase == Phase::LIFT || phase == Phase::PEDESTAL;
       const bool force_pedestal = phase == Phase::PEDESTAL;
       const bool refusing_feed = phase == Phase::FEED_V2;
@@ -385,8 +392,16 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
       refused_spatial_create_width = (refusing_create ? compact.width : 0u);
       refused_spatial_create_height = (refusing_create ? compact.height : 0u);
       native::nr_foveated_enabled.store(requested_spatial);
-      const uint32_t w = (spatial ? compact.width : GLOBAL_W);
-      const uint32_t h = (spatial ? compact.height : GLOBAL_H);
+      if (area_change) {
+        const float area = (phase == Phase::SAME_GRID_AREA ? 101.f : phase == Phase::LARGER_AREA ? 150.f : 100.f);
+        const auto old_configuration = native::configuration_generation.load();
+        native::kSetFoveatedCenterSize.Commit(area);
+        Check(native::nr_foveated_center_size.load() == static_cast<uint32_t>(area)
+                  && native::configuration_generation.load() == old_configuration + 1u,
+              "an accepted center-area commit advances the render configuration exactly once");
+      }
+      const uint32_t w = (phase == Phase::LARGER_AREA ? 50u : spatial ? compact.width : GLOBAL_W);
+      const uint32_t h = (phase == Phase::LARGER_AREA ? 32u : spatial ? compact.height : GLOBAL_H);
       bool observed = false, reset = false, accumulated = false;
       uint32_t steady = 0;
       for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 18 && steady < 2; ++attempt) {
@@ -568,6 +583,10 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
     const auto published = [&](Phase phase) { return published_history[static_cast<uint32_t>(phase)]; };
     Check(published(Phase::UNIFORM), "ordinary layout publishes matching default optical-flow history");
     Check(published(Phase::SPATIAL), "the default temporal stage uses the compact guide and publishes compact history");
+    if (!hdr) {
+      Check(published(Phase::SAME_GRID_AREA) && published(Phase::LARGER_AREA) && published(Phase::STOCK_AREA),
+            "a new center area publishes fresh temporal history even if rounding leaves the work grid unchanged");
+    }
     if (absolute_v6) {
       Check(published(Phase::ABS_AUTO_BASE) && published(Phase::ABS_AUTO) && published(Phase::FEED_V2),
             "Auto for absolute HDR or Feed v2 keeps the ordinary geometry and its own history");
@@ -643,7 +662,7 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
           }
           const auto applied = adaptive->status.applied[0];
           const auto& receipt = done.passes[0];
-          const auto compact_size = native::FoveatedWorkSize(applied);
+          const auto compact_size = native::FoveatedWorkSize(applied, addon::foveated_nr::MakeCenterAxes());
           Check(adaptive->ladder.count == 2 && adaptive->status.applied == adaptive->ladder.sizes[requested_slot]
               && receipt.state == addon::gpu_timers::SampleState::VALID
               && receipt.spatial.layout == SpatialLayout::CENTER

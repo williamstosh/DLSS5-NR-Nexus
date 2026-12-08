@@ -56,6 +56,26 @@ void CheckLayout() {
 }
 
 void CheckGlobalScaleComposition() {
+  const auto stock = layout::MakeCenterAxes();
+  const auto smallest = layout::MakeCenterAxes(layout::kMinCenterSizePercent);
+  const auto largest = layout::MakeCenterAxes(layout::kMaxCenterSizePercent);
+  const auto old_y = layout::MakeAxis(.43f, .12f, .11f, .52f);
+  const auto old_x = layout::MakeAxis(.56f, .15f, .11f, .49f);
+  Check(stock[0].weighted_extent == old_x.weighted_extent && stock[1].weighted_extent == old_y.weighted_extent
+            && layout::CompactExtent(2573, stock[0]) == 1799 && layout::CompactExtent(1447, stock[1]) == 996,
+        "100 percent preserves the original foveated layout and work grid");
+  for (size_t axis = 0; axis < stock.size(); ++axis) {
+    Check(smallest[axis].weighted_extent < stock[axis].weighted_extent
+            && stock[axis].weighted_extent < largest[axis].weighted_extent && largest[axis].weighted_extent < 1.f
+            && largest[axis].core_half + largest[axis].shoulder <= std::min(largest[axis].focus, 1.f - largest[axis].focus) + 1.e-6f,
+          "center size reallocates sampling while retaining a valid full-frame map");
+    for (const auto selected : {smallest[axis], largest[axis]}) {
+      Check(std::abs(layout::MapToSource(.1f, selected) - layout::MapToSource(.9f, selected)) > .5f
+                && std::abs(layout::MapToSource(0.f, selected)) < 1.e-6f
+                && std::abs(layout::MapToSource(1.f, selected) - 1.f) < 1.e-6f,
+            "both adjustable endpoints remain monotone and cover the whole frame");
+    }
+  }
   const auto uniform = layout::MakeAxis(.5f, .2f, .1f, 1.f);
   const auto full_layout = layout::MakeAxis(.56f, .15f, .11f, .49f);
   const auto crop_layout = layout::MakeAxis(.56f, .15f, .11f, 1.f, .21f, .91f);

@@ -2450,6 +2450,8 @@ inline constexpr Translation kBg[] = {
     {"Complete NR stage GPU time", "Време на GPU за целия етап на NR"},
     {"Foveated NR", "Фовеално NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Сгъстява семплите в центъра в рамките на избраната работна резолюция. Изисква класическо увеличаване и съвместим режим на NR с оригинални данни за движение и дълбочина. В останалите случаи NR използва обичайното разпределение."},
+    {"Center area size", "Размер на централната зона"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "При 100% се използват стандартните ширина и височина. По-голямата централна зона запазва детайлите в по-голяма част от изображението, но увеличава времето за NR обработка на графичния процесор."},
     {"Adaptive resolution", "Адаптивна резолюция"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Настройва работната резолюция на NR към целевия изходен FPS, включително генерираните кадри. Ръчните резолюции са горни граници. Не е нужна допълнителна програма."},
     {"Target output FPS", "Целеви изходен FPS"},

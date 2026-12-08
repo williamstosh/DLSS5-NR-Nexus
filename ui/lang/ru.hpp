@@ -2450,6 +2450,8 @@ inline constexpr Translation kRu[] = {
     {"Complete NR stage GPU time", "Время GPU для всего этапа NR"},
     {"Foveated NR", "Фовеальный NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Повышает плотность выборки в центре при выбранном рабочем разрешении. Требуются классическое масштабирование и совместимый режим NR с нативными данными движения и глубины. В остальных случаях NR использует обычную схему."},
+    {"Center area size", "Размер центральной области"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "При 100% используются ширина и высота по умолчанию. Увеличение центральной области сохраняет детали на большей части изображения, но увеличивает время обработки NR на GPU."},
     {"Adaptive resolution", "Адаптивное разрешение"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Подстраивает рабочее разрешение NR под целевой выходной FPS с учётом сгенерированных кадров. Ручные разрешения задают верхние пределы. Дополнительные программы не нужны."},
     {"Target output FPS", "Целевой выходной FPS"},

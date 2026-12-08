@@ -301,6 +301,7 @@ struct Feature {
     temporal_guides::Rect region;
     std::array<float, 2> jitter;
     std::shared_ptr<GuideSubmitProof> submission;
+    uint32_t center_size;
   };
   std::optional<SpatialObservation> spatial_previous;
   std::vector<RetiredNrHandle> retired_nr;
@@ -2952,7 +2953,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed) && !input.vulkan_present_route;
   const auto jitter = (spatial_requested ? read_jitter() : std::nullopt);
   const temporal_guides::Rect spatial_region{output_x, output_y, width, height};
-  const auto compact = (spatial_requested ? FoveatedWorkSize({width, height}) : adaptive_resolution::Sizes::value_type{});
+  const uint32_t spatial_center_size = nr_foveated_center_size.load(std::memory_order_relaxed);
+  const auto spatial_work_axes = (spatial_requested ? foveated_nr::MakeCenterAxes(spatial_center_size)
+                                                    : std::array<foveated_nr::FoveatedAxis, 2>{});
+  const auto compact = (spatial_requested ? FoveatedWorkSize({width, height}, spatial_work_axes)
+                                          : adaptive_resolution::Sizes::value_type{});
   const auto* shadow = cmd->get_private_data<ComputeShadow>();
   VkQueue spatial_queue = VK_NULL_HANDLE;
   std::optional<look::AccumulationMotionMap> spatial_mapping;
@@ -2990,7 +2995,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     }
     if (spatial_queue != VK_NULL_HANDLE) {
       const auto& previous = feature.spatial_previous;
-      spatial_history_ready = previous && previous->region == spatial_region
+      spatial_history_ready = previous && previous->region == spatial_region && previous->center_size == spatial_center_size
           && previous->sequence + 1 == feature.ngx.sr_sequence && previous->submission->expected == spatial_queue
           && previous->submission->latest.load(std::memory_order_acquire) != 0;
       spatial_mapping = look::MapAccumulationMotion({
@@ -3425,10 +3430,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   }
 
   using SpatialLayout = gpu_timers::SpatialLayout;
-  const auto requested_spatial = (!input.vulkan_present_route && nr_foveated_enabled.load(std::memory_order_relaxed));
   const auto spatial_layout = [&] {
     if (spatial) return SpatialLayout::CENTER;
-    if (!requested_spatial) return SpatialLayout::NOT_REQUESTED;
+    if (!spatial_requested) return SpatialLayout::NOT_REQUESTED;
     if (hdr_mode != 0 || group.count != 1 || group.stage != stage_plan::Stage::UPSCALED
         || control_mask_enabled.load() || look_mode.load() || look_upsample.load() != look::kUpsampleClassic
         || edit_reuse_enabled.load()) return SpatialLayout::PATH;
@@ -3438,7 +3442,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     return SpatialLayout::RESOURCE;
   }();
   bool record_spatial_monitor = false;
-  if (requested_spatial && monitor_requested.load(std::memory_order_relaxed) && group.count == 1
+  if (spatial_requested && monitor_requested.load(std::memory_order_relaxed) && group.count == 1
       && group.stage == stage_plan::Stage::UPSCALED && shadow != nullptr && shadow->one_time_submit) {
     const auto now = SteadyNowNs();
     if (auto queue = (spatial ? spatial_queue : BorrowedPrimaryQueue(device, command_buffer));
@@ -3470,7 +3474,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       }
     }
   }
-  if (requested_spatial && monitor_requested.load(std::memory_order_relaxed)) {
+  if (spatial_requested && monitor_requested.load(std::memory_order_relaxed)) {
     if (spatial_monitor.completed.valid
         && (spatial_monitor.completed.identity.source_generation != feature.ngx.source_generation
             || spatial_monitor.completed.passes[0].spatial.layout != spatial_layout)) {
@@ -3578,8 +3582,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                  diffuse_white_nits.load()};
   static_assert(sizeof(Constants) == 80);
   const std::array spatial_axes{
-      kFoveatedWorkAxes[0].focus, kFoveatedWorkAxes[0].core_half, kFoveatedWorkAxes[0].shoulder, kFoveatedWorkAxes[0].outer_density,
-      kFoveatedWorkAxes[1].focus, kFoveatedWorkAxes[1].core_half, kFoveatedWorkAxes[1].shoulder, kFoveatedWorkAxes[1].outer_density};
+      spatial_work_axes[0].focus, spatial_work_axes[0].core_half, spatial_work_axes[0].shoulder, spatial_work_axes[0].outer_density,
+      spatial_work_axes[1].focus, spatial_work_axes[1].core_half, spatial_work_axes[1].shoulder, spatial_work_axes[1].outer_density};
   struct SpatialCodecConstants {
     Constants codec;
     std::array<float, 8> axes;
@@ -4431,7 +4435,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       feature.ngx.spatial_retry.reset();
     }
     feature.spatial_previous = Feature::SpatialObservation{
-        .sequence = feature.ngx.sr_sequence, .region = spatial_region, .jitter = *jitter, .submission = workset->spatial_use};
+        .sequence = feature.ngx.sr_sequence, .region = spatial_region, .jitter = *jitter, .submission = workset->spatial_use, .center_size = spatial_center_size};
   }
   if (evaluated_model != nullptr) {
     *evaluated_model = (recorded_passes != 0);

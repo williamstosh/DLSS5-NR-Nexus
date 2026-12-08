@@ -2450,6 +2450,8 @@ inline constexpr Translation kIt[] = {
     {"Complete NR stage GPU time", "Tempo GPU dell’intera fase NR"},
     {"Foveated NR", "NR foveato"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Campiona il centro più densamente entro la risoluzione di lavoro scelta. Richiede l’upscaling classico e un percorso NR compatibile, con dati nativi di movimento e profondità. Negli altri casi, NR usa la disposizione standard."},
+    {"Center area size", "Dimensione dell’area centrale"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "Il 100% usa la larghezza e l’altezza predefinite. Un’area centrale più grande preserva i dettagli in una porzione maggiore dell’immagine e aumenta il tempo di elaborazione NR sulla GPU."},
     {"Adaptive resolution", "Risoluzione adattiva"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Regola la risoluzione di lavoro NR verso gli FPS di uscita desiderati, inclusi i fotogrammi generati. Le risoluzioni manuali sono i limiti superiori. Non richiede programmi aggiuntivi."},
     {"Target output FPS", "FPS di uscita desiderati"},

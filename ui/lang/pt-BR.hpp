@@ -2450,6 +2450,8 @@ inline constexpr Translation kPtBr[] = {
     {"Complete NR stage GPU time", "Tempo de GPU de toda a etapa de NR"},
     {"Foveated NR", "NR foveado"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Aumenta a densidade de amostragem no centro dentro da resolução de trabalho escolhida. Requer escalonamento clássico e um caminho de NR compatível, com dados nativos de movimento e profundidade. Nos outros casos, o NR usa a distribuição padrão."},
+    {"Center area size", "Tamanho da área central"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "100% usa a largura e a altura padrão. Uma área central maior preserva os detalhes em uma parte maior da imagem e aumenta o tempo de processamento do NR na GPU."},
     {"Adaptive resolution", "Resolução adaptativa"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Ajusta a resolução de trabalho do NR para o FPS de saída desejado, incluindo quadros gerados. As resoluções manuais são os limites superiores. Não requer programas adicionais."},
     {"Target output FPS", "FPS de saída desejado"},

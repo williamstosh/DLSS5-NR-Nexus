@@ -2450,6 +2450,8 @@ inline constexpr Translation kJa[] = {
     {"Complete NR stage GPU time", "NR ステージ全体の GPU 時間"},
     {"Foveated NR", "フォビエート NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "選択した作業解像度の範囲内で画面中央をより密にサンプリングします。クラシックのアップサンプリングと、ネイティブのモーションと深度を使える対応する NR 処理が必要です。それ以外では通常の配置を使います。"},
+    {"Center area size", "中央領域のサイズ"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "100% では既定の幅と高さを使います。中央領域を広げると、画像のより広い範囲で細部を保てますが、NR の GPU 処理時間が長くなります。"},
     {"Adaptive resolution", "適応解像度"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "生成フレームを含む目標出力 FPS に向けて NR の処理解像度を調整します。手動解像度が上限です。追加プログラムは不要です。"},
     {"Target output FPS", "目標出力 FPS"},

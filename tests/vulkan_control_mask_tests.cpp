@@ -1611,8 +1611,13 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                 "Vulkan F11 published its completed recording exactly once");
         }
       };
-      const auto compact = addon::FoveatedWorkSize({width, height});
-      Check(compact.width < width && compact.height < height, "fixture can distinguish compact dimensions");
+      namespace spatial_layout = renodx::addons::dlss5::foveated_nr;
+      constexpr uint32_t CENTER_SIZE = 150u;
+      addon::nr_foveated_center_size = CENTER_SIZE;
+      const auto compact = addon::FoveatedWorkSize({width, height}, spatial_layout::MakeCenterAxes(CENTER_SIZE));
+      const auto stock = addon::FoveatedWorkSize({width, height}, spatial_layout::MakeCenterAxes());
+      Check(compact.width > stock.width && compact.height > stock.height && compact.width < width && compact.height < height,
+            "the production Vulkan probe distinguishes a larger center from stock and ordinary sizes");
       const auto verify = [&](bool spatial, int reset) {
         Check(mock.evaluates.size() == 1 && mock.evaluates[0].reset == reset, "Vulkan model evaluated with expected reset");
         const auto& recorded = mock.spatial;

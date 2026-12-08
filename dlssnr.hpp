@@ -564,6 +564,7 @@ struct FeatureState {
     std::array<float, 2> jitter_uv{};
     std::shared_ptr<submission::RecordingStatus> recording;
     std::shared_ptr<look::ColorReceipt> delivery;
+    uint32_t center_size = 0;
   };
   SpatialJitterReceipt spatial_jitter;
   struct SpatialRetry {
@@ -3485,6 +3486,7 @@ inline std::atomic_bool nr_follow_input_res = defaults::kFollowInputRes;
 inline std::atomic<float> nr_resolution_scale = defaults::kResolutionScale;
 inline std::atomic_bool nr_adaptive_enabled{false};
 inline std::atomic_bool nr_foveated_enabled{false};
+inline std::atomic_uint32_t nr_foveated_center_size{foveated_nr::kDefaultCenterSizePercent};
 inline std::atomic<float> nr_adaptive_target_fps{60.f};
 inline std::atomic<float> nr_adaptive_min_scale{0.67f};
 inline std::atomic_uint32_t nr_adaptive_selected_levels{0};
@@ -15767,7 +15769,11 @@ __declspec(noinline) inline void SetPresentCaptureMeta(
 struct AdaptiveDelivery {
   adaptive_resolution::Frame frame;
   adaptive_resolution::Sizes actual{};
-  std::optional<adaptive_resolution::Sizes> spatial_global;
+  struct SpatialGeometry {
+    adaptive_resolution::Sizes global{};
+    adaptive_resolution::Sizes expected{};
+  };
+  std::optional<SpatialGeometry> spatial_geometry;
   const NVSDK_NGX_Handle* source = nullptr;
   uint64_t source_generation = 0;
   uint64_t source_sequence = 0;
@@ -15781,13 +15787,10 @@ struct AdaptiveDelivery {
   uint32_t borrowed_edit_encoding = 0;
 };
 
-inline const std::array<foveated_nr::FoveatedAxis, 2> kFoveatedWorkAxes{
-    foveated_nr::MakeAxis(.56f, .15f, .11f, .49f),
-    foveated_nr::MakeAxis(.43f, .12f, .11f, .52f)};
-
-inline adaptive_resolution::Sizes::value_type FoveatedWorkSize(adaptive_resolution::Sizes::value_type global) {
-  return {.width = foveated_nr::CompactExtent(global.width, kFoveatedWorkAxes[0]),
-          .height = foveated_nr::CompactExtent(global.height, kFoveatedWorkAxes[1])};
+inline adaptive_resolution::Sizes::value_type FoveatedWorkSize(
+    adaptive_resolution::Sizes::value_type global, const std::array<foveated_nr::FoveatedAxis, 2>& axes) {
+  return {.width = foveated_nr::CompactExtent(global.width, axes[0]),
+          .height = foveated_nr::CompactExtent(global.height, axes[1])};
 }
 
 inline void ObserveEditReuse(edit_reuse::State* cache, DXGI_FORMAT color_format, uint8_t hdr_mode, uint32_t encoding);
@@ -15818,16 +15821,9 @@ inline void ResolveAdaptiveDelivery(const AdaptiveDelivery& delivery, bool deliv
       }
     }
   }
-  auto expected = frame.sizes;
-  if (delivery.spatial_global) {
-    for (size_t pass = 0; pass < expected.size(); ++pass) {
-      if ((*delivery.spatial_global)[pass].width != 0u) {
-        expected[pass] = FoveatedWorkSize(frame.sizes[pass]);
-      }
-    }
-  }
+  const auto& expected = (delivery.spatial_geometry ? delivery.spatial_geometry->expected : frame.sizes);
   const bool model_size_matches = delivery.actual == expected;
-  const bool original_tier_matches = (!delivery.spatial_global || *delivery.spatial_global == frame.sizes);
+  const bool original_tier_matches = (!delivery.spatial_geometry || delivery.spatial_geometry->global == frame.sizes);
   if (delivered && delivery.complete && model_size_matches && original_tier_matches) {
     if (frame.delivery != nullptr) {
       *frame.delivery = adaptive_resolution::DeliveryReceipt::DELIVERED;
@@ -15835,7 +15831,7 @@ inline void ResolveAdaptiveDelivery(const AdaptiveDelivery& delivery, bool deliv
     const int64_t now = SteadyNowNs();
     // The outer controller applies the chosen uniform tier, while 'actual'
     // and stage telemetry retain the physical NR dimensions used by NGX.
-    const auto& delivered_tier = (delivery.spatial_global ? *delivery.spatial_global : delivery.actual);
+    const auto& delivered_tier = (delivery.spatial_geometry ? delivery.spatial_geometry->global : delivery.actual);
     const bool same_grid = session.applied_ns != 0 && session.status.applied == delivered_tier;
     session.Applied(frame.generation, delivered_tier, now);
     if (delivery.upscaled_edit_cadence.has_value() && session.status.applied == delivered_tier) {
@@ -16940,6 +16936,9 @@ inline bool RecordInline(
   DXGI_FORMAT spatial_motion_format = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT spatial_depth_format = DXGI_FORMAT_UNKNOWN;
   const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed);
+  const uint32_t spatial_center_size = nr_foveated_center_size.load(std::memory_order_relaxed);
+  const auto spatial_work_axes = (spatial_requested ? foveated_nr::MakeCenterAxes(spatial_center_size)
+                                                    : std::array<foveated_nr::FoveatedAxis, 2>{});
   const uint32_t frame_feed_mode = feed_mode.load(std::memory_order_relaxed);
   bool spatial_v6 = false;
   if (spatial_requested && hdr_mode != 0) {
@@ -17012,7 +17011,8 @@ inline bool RecordInline(
       spatial_jitter_uv.reset();
     } else {
       const auto& prior = feature.spatial_jitter;
-      spatial_history_ready = current.frame_reset == 0 && present_frame_policy::Known(prior.source)
+      spatial_history_ready = current.frame_reset == 0 && prior.center_size == spatial_center_size
+          && present_frame_policy::Known(prior.source)
           && present_frame_policy::SameSource(prior.source, spatial_frame)
           && prior.source.sequence + 1 == spatial_frame.sequence
           && prior.recording != nullptr && (prior.recording->submitted.load()
@@ -17049,7 +17049,7 @@ inline bool RecordInline(
             .motion_sample_bias_uv = {mapping->sample_bias[0] / static_cast<float>(mapping->grid[0]),
                                       mapping->sample_bias[1] / static_cast<float>(mapping->grid[1])},
             .history_displacement_bias_uv = mapping->displacement_bias,
-            .x = kFoveatedWorkAxes[0], .y = kFoveatedWorkAxes[1]};
+            .x = spatial_work_axes[0], .y = spatial_work_axes[1]};
       }
     }
   }
@@ -17516,7 +17516,7 @@ inline bool RecordInline(
       contract.input_height = pass_heights[pass];
     }
   }
-  const auto spatial_size = FoveatedWorkSize(global_size);
+  const auto spatial_size = FoveatedWorkSize(global_size, spatial_work_axes);
   const bool spatial_smaller = spatial_size.width != 0 && spatial_size.height != 0
       && (spatial_size.width < global_size.width || spatial_size.height < global_size.height);
   if (spatial_jitter_uv.has_value()) {
@@ -17571,9 +17571,11 @@ inline bool RecordInline(
       adaptive_recording->delivery.actual[group.begin + pass] = {.width = pass_widths[pass], .height = pass_heights[pass]};
     }
     if (spatial_active) {
-      auto& original_tier = adaptive_recording->delivery.spatial_global.emplace();
+      auto& geometry = adaptive_recording->delivery.spatial_geometry.emplace();
+      geometry.expected = adaptive.sizes;
       for (uint32_t pass = 0; pass < requested_stack; ++pass) {
-        original_tier[group.begin + pass] = global_size;
+        geometry.global[group.begin + pass] = global_size;
+        geometry.expected[group.begin + pass] = FoveatedWorkSize(adaptive.sizes[group.begin + pass], spatial_work_axes);
       }
     }
   }
@@ -20109,7 +20111,8 @@ inline bool RecordInline(
     if (SpatialRetryMatches(feature, nr_input_width, nr_input_height)) feature.spatial_retry.reset();
     feature.spatial_jitter = {.source = spatial_frame, .jitter_uv = *spatial_jitter_uv,
         .recording = submission::ObserveRecording(command_list),
-        .delivery = (spatial_owned_delivery ? look_chain.delivery->receipt : nullptr)};
+        .delivery = (spatial_owned_delivery ? look_chain.delivery->receipt : nullptr),
+        .center_size = spatial_center_size};
   }
   if (executed < 0 || spatial_group_incomplete) {
     // A warming compact group can record private work, but the game color
@@ -33184,6 +33187,7 @@ struct Setting {
         && !present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
     const bool model_selection = IsModelSelection();
     const bool model_steering = IsModelSteering();
+    const bool spatial_geometry = u == &nr_foveated_center_size;
     bool steering_changed = false;
     if (model_selection) {
       RuntimeLock lock(runtime_mutex);
@@ -33196,6 +33200,11 @@ struct Setting {
         if (requests_changed) ++present_restore_configuration.epoch;
       }
       if (requests_changed) RecreateFeaturesLocked();
+    } else if (spatial_geometry) {
+      RuntimeLock lock(runtime_mutex);
+      if (Get() == static_cast<float>(std::lround(value))) return;
+      Store(value);
+      if (nr_foveated_enabled.load()) RecreateFeaturesLocked();
     } else if (model_steering) {
       std::unique_lock config_lock(present_restore_configuration.mutex);
       const auto before = ActiveNrModelSteering();
@@ -33209,7 +33218,7 @@ struct Setting {
     }
     Persist();
     DropIniIssue(key);
-    if (!model_selection && (!model_steering || steering_changed)) {
+    if (!model_selection && !spatial_geometry && (!model_steering || steering_changed)) {
       ApplySettingEffect(effect);
     }
     if (!model_steering || steering_changed) {
@@ -33218,6 +33227,10 @@ struct Setting {
   }
 
   bool AcceptsValue(float value) const noexcept {
+    if (u == &nr_foveated_center_size) {
+      return value >= static_cast<float>(foveated_nr::kMinCenterSizePercent)
+          && value <= static_cast<float>(foveated_nr::kMaxCenterSizePercent);
+    }
     if (u == &standalone_xefg_high_multiplier_pacing) {
       return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)
              && std::floor(value) == value;
@@ -33429,6 +33442,8 @@ inline constexpr Setting kSetResolutionScale{
     SettingEffect::kNone};
 inline constexpr Setting kSetFoveatedEnabled{
     "NRFoveatedEnabled", &nr_foveated_enabled, false, SettingEffect::kRecreate};
+inline constexpr Setting kSetFoveatedCenterSize{
+    "NRFoveatedCenterSize", &nr_foveated_center_size, foveated_nr::kDefaultCenterSizePercent, SettingEffect::kRecreate};
 inline constexpr Setting kSetAdaptiveEnabled{
     "NRAdaptiveEnabled", &nr_adaptive_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetAdaptiveTargetFps{
@@ -33933,7 +33948,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
 };
 inline constexpr const Setting* kPerformanceSettings[] = {
-    &kSetFollowInputRes, &kSetResolutionScale, &kSetLookUpsample, &kSetFoveatedEnabled,
+    &kSetFollowInputRes, &kSetResolutionScale, &kSetLookUpsample, &kSetFoveatedEnabled, &kSetFoveatedCenterSize,
     &kSetAdaptiveEnabled, &kSetAdaptiveTargetFps, &kSetAdaptiveMinScale, &kSetAdaptiveLevelCount,
     &kSetAdaptiveLimitedResidency, &kSetAdaptiveResourceStrategy, &kSetEditReuse};
 inline constexpr const Setting* kStackingSettings[] = {
@@ -34260,6 +34275,7 @@ inline void ResetSettings(std::initializer_list<SettingGroup> groups) {
   SettingEffect effect = SettingEffect::kNone;
   {
     RuntimeLock lock(runtime_mutex);
+    bool spatial_geometry = false;
     const auto before = ActiveNrModelRequests();
     for (const SettingGroup& group : groups) {
       for (const Setting* setting : group) {
@@ -34269,6 +34285,7 @@ inline void ResetSettings(std::initializer_list<SettingGroup> groups) {
           setting->StoreLocked(setting->fallback);
         } else {
           setting->Store(setting->fallback);
+          spatial_geometry |= setting->u == &nr_foveated_center_size;
           effect = (std::max)(effect, setting->effect);
         }
         setting->Persist();
@@ -34279,6 +34296,10 @@ inline void ResetSettings(std::initializer_list<SettingGroup> groups) {
       std::unique_lock config_lock(present_restore_configuration.mutex);
       ++present_restore_configuration.epoch;
       config_lock.unlock();
+      RecreateFeaturesLocked();
+      return;
+    }
+    if (spatial_geometry) {
       RecreateFeaturesLocked();
       return;
     }
@@ -35217,49 +35238,49 @@ inline void DrawFgRoute(bool stacking = false, bool detailed = false) {
   ImGui::PopID();
 }
 
-struct TemporalSliderEdit {
+struct DeferredSliderEdit {
   const Setting* setting = nullptr;
   float preview = 0.f;
   float initial = 0.f;
 };
-inline TemporalSliderEdit temporal_slider_edit;
+inline DeferredSliderEdit deferred_slider_edit;
 
-inline void SettleTemporalSlider(bool force) {
-  if (temporal_slider_edit.setting == nullptr || (!force && ImGui::IsMouseDown(0))) return;
-  const auto edit = temporal_slider_edit;
-  temporal_slider_edit = {};
+inline void SettleDeferredSlider(bool force) {
+  if (deferred_slider_edit.setting == nullptr || (!force && ImGui::IsMouseDown(0))) return;
+  const auto edit = deferred_slider_edit;
+  deferred_slider_edit = {};
   if (edit.setting->Get() == edit.initial && CanChooseSetting(*edit.setting, edit.preview)) {
     edit.setting->Commit(edit.preview);
   }
 }
 
-inline void DeferredTemporalSliderSetting(const ui::PanelText& text, const Setting& setting,
-                                          const char* label, float minimum, float maximum,
-                                          const char* format, const char* tooltip, bool wrap_label = false) {
+inline void DeferredSliderSetting(const ui::PanelText& text, const Setting& setting,
+                                  const char* label, float minimum, float maximum,
+                                  const char* format, const char* tooltip, bool wrap_label = false) {
   ImGui::PushID(setting.key);
-  float value = (temporal_slider_edit.setting == &setting ? temporal_slider_edit.preview : setting.Get());
+  float value = (deferred_slider_edit.setting == &setting ? deferred_slider_edit.preview : setting.Get());
   bool changed = false;
   if (text.modern) {
     ui::RowLabel(label, tooltip, wrap_label);
     changed = ui::Slider("##value", &value, minimum, maximum, format, tooltip);
   } else {
     changed = ImGui::SliderFloat(ui::ControlLabel(label).c_str(), &value, minimum, maximum, format);
-    if (tooltip != nullptr) ui::ItemTooltip("%s", tooltip);
+    if (tooltip != nullptr) ui::ItemTooltip("%s", text.Tr(tooltip));
   }
   if (changed) {
-    if (temporal_slider_edit.setting != &setting) {
-      SettleTemporalSlider(true);
-      temporal_slider_edit = {.setting = &setting, .preview = value, .initial = setting.Get()};
+    if (deferred_slider_edit.setting != &setting) {
+      SettleDeferredSlider(true);
+      deferred_slider_edit = {.setting = &setting, .preview = value, .initial = setting.Get()};
     } else {
-      temporal_slider_edit.preview = value;
+      deferred_slider_edit.preview = value;
     }
   }
-  SettleTemporalSlider(false);
+  SettleDeferredSlider(false);
   if (text.modern && setting.Modified()) {
     char stock[32];
     std::snprintf(stock, sizeof(stock), ui::Tr(format), setting.fallback);
     if (ui::ResetButton("reset", stock)) {
-      if (temporal_slider_edit.setting == &setting) temporal_slider_edit = {};
+      if (deferred_slider_edit.setting == &setting) deferred_slider_edit = {};
       setting.Commit(setting.fallback);
     }
   }
@@ -35668,7 +35689,7 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
       const auto source_minimum = std::min(observation.amd.width, observation.amd.height);
       const float minimum = (source_minimum != 0
           ? std::min(100.f, std::ceil(6400.f / static_cast<float>(source_minimum))) : 1.f);
-      DeferredTemporalSliderSetting(text, kSetNvofSourcePercent, "NVOF source scale", minimum, 100.f, "%.0f%%",
+      DeferredSliderSetting(text, kSetNvofSourcePercent, "NVOF source scale", minimum, 100.f, "%.0f%%",
           "Share of the active source width and height used for motion analysis. Each axis is at least 64 pixels and aligned to 8. Drag to preview; release or confirm to apply.",
           /*wrap_label=*/true);
     }
@@ -35718,7 +35739,7 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
       const auto source_minimum = std::min(observation.amd.width, observation.amd.height);
       const auto minimum = (source_minimum != 0
           ? std::min(100.f, std::ceil(6400.f / static_cast<float>(source_minimum))) : 1.f);
-      DeferredTemporalSliderSetting(text, kSetAmdAnalysisPercent, "AMD source scale", minimum, 100.f, "%.0f%%",
+      DeferredSliderSetting(text, kSetAmdAnalysisPercent, "AMD source scale", minimum, 100.f, "%.0f%%",
           "Share of the active source width and height used for motion analysis. Each axis is at least 64 pixels and aligned to 8. Drag to preview; release or confirm to apply.");
     }
   }
@@ -36354,6 +36375,13 @@ inline void DrawResolutionControls(const ui::PanelText& text) {
       "Sample the center more densely within the selected working resolution. "
       "Requires Classic upsampling and a compatible NR path with native motion and depth. "
       "Otherwise, NR uses the regular layout.");
+  if (nr_foveated_enabled.load()) {
+    ImGui::Indent();
+    DeferredSliderSetting(text, kSetFoveatedCenterSize, "Center area size",
+        static_cast<float>(foveated_nr::kMinCenterSizePercent), static_cast<float>(foveated_nr::kMaxCenterSizePercent), "%.0f%%",
+        "100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.");
+    ImGui::Unindent();
+  }
   ToggleSetting(text, kSetAdaptiveEnabled, "Adaptive resolution",
       "Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.");
   if (nr_adaptive_enabled.load()) {
@@ -39272,7 +39300,7 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
     ImGui::EndChild();
   }
   SettleSlider(false);
-  SettleTemporalSlider(false);
+  SettleDeferredSlider(false);
   nr_adaptive_editing.store(slider_pending != nullptr, std::memory_order_relaxed);
   profile_ui::Tick();
   if (!ui_capture_dir.empty()) {
@@ -39928,6 +39956,7 @@ inline void LoadConfiguration() {
   float saved_res_scale = defaults::kResolutionScale;
   bool saved_adaptive_enabled = false;
   bool saved_foveated_enabled = false;
+  uint32_t saved_foveated_center_size = foveated_nr::kDefaultCenterSizePercent;
   float saved_adaptive_target_fps = 60.f;
   float saved_adaptive_min_scale = 0.67f;
   uint32_t saved_adaptive_selected_levels = 0u;
@@ -40285,6 +40314,7 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRResolutionScale", saved_res_scale);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveEnabled", saved_adaptive_enabled);
   configuration::Get(nullptr, kConfigSection, "NRFoveatedEnabled", saved_foveated_enabled);
+  configuration::Get(nullptr, kConfigSection, "NRFoveatedCenterSize", saved_foveated_center_size);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveTargetFPS", saved_adaptive_target_fps);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveMinScale", saved_adaptive_min_scale);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveLevelCount", saved_adaptive_selected_levels);
@@ -40780,6 +40810,8 @@ inline void LoadConfiguration() {
       "NRResolutionScale");
   nr_adaptive_enabled = saved_adaptive_enabled;
   nr_foveated_enabled = saved_foveated_enabled;
+  nr_foveated_center_size = SanitizeEnumKey(saved_foveated_center_size, foveated_nr::kDefaultCenterSizePercent,
+      foveated_nr::kMinCenterSizePercent, foveated_nr::kMaxCenterSizePercent, "NRFoveatedCenterSize");
   nr_adaptive_target_fps = SanitizeFloatKey(saved_adaptive_target_fps, 60.f, 30.f, 360.f,
       "NRAdaptiveTargetFPS");
   nr_adaptive_min_scale = SanitizeFloatKey(saved_adaptive_min_scale, 0.67f, 0.33f, 1.f,

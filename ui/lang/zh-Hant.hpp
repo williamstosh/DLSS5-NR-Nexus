@@ -2451,6 +2451,8 @@ inline constexpr Translation kZhHant[] = {
     {"Complete NR stage GPU time", "完整 NR 階段 GPU 時間"},
     {"Foveated NR", "中央畫質優先"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "在所選工作解析度下，給畫面中心分配更密的取樣。上採樣需選「經典」，並使用具備原生動作向量與深度的相容 NR 路徑。不符條件時，沿用一般配置。"},
+    {"Center area size", "中央區域大小"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "100% 使用預設寬高。調大可在畫面更廣的範圍內保留細節，也會增加 NR 的 GPU 處理時間。"},
     {"Adaptive resolution", "自適應解析度"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "自動調整 NR 工作解析度，盡量達到包含生成影格的目標輸出影格率。手動解析度作為上限，無需額外程式。"},
     {"Target output FPS", "目標輸出影格率"},

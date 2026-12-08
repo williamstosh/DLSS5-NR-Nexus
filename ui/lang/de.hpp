@@ -2450,6 +2450,8 @@ inline constexpr Translation kDe[] = {
     {"Complete NR stage GPU time", "GPU-Zeit der gesamten NR-Stufe"},
     {"Foveated NR", "Foveated NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Tastet die Bildmitte innerhalb der gewählten Arbeitsauflösung dichter ab. Erfordert klassische Hochskalierung und einen kompatiblen NR-Pfad mit nativen Bewegungs- und Tiefendaten. Sonst verwendet NR das normale Layout."},
+    {"Center area size", "Größe des Zentralbereichs"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "100 % entsprechen der voreingestellten Breite und Höhe. Ein größerer Zentralbereich erhält Details in einem größeren Bildbereich und erhöht die GPU-Zeit für NR."},
     {"Adaptive resolution", "Adaptive Auflösung"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Passt die NR-Arbeitsauflösung an die Ziel-Ausgabe-FPS einschließlich erzeugter Frames an. Manuelle Auflösungen sind die Obergrenzen. Kein Zusatzprogramm erforderlich."},
     {"Target output FPS", "Ziel-Ausgabe-FPS"},

@@ -3,7 +3,9 @@
 
 #ifdef __cplusplus
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 namespace renodx::addons::dlss5::foveated_nr {
 using std::abs;
@@ -89,6 +91,34 @@ inline FoveatedAxis MakeAxis(float focus, float core_half, float shoulder, float
   axis.weighted_begin = IntegrateDensity(support_begin - focus, axis);
   axis.weighted_extent = IntegrateDensity(support_end - focus, axis) - axis.weighted_begin;
   return axis;
+}
+
+inline constexpr std::array<uint32_t, 2> kCenterFocusPercent{56u, 43u};
+inline constexpr std::array<uint32_t, 2> kCenterHalfWidthPercent{15u, 12u};
+inline constexpr std::array<uint32_t, 2> kOuterDensityPercent{49u, 52u};
+inline constexpr uint32_t kShoulderPercent = 11u;
+inline constexpr uint32_t kDefaultCenterSizePercent = 100u;
+inline constexpr uint32_t kMinCenterSizePercent = 1u;
+// Keep both shoulders inside the viewport; the nearest edge determines the
+// largest usable center at the current focus and shoulder width.
+inline constexpr uint32_t kMaxCenterSizePercent = [] {
+  uint32_t maximum = UINT32_MAX;
+  for (std::size_t axis = 0; axis < kCenterFocusPercent.size(); ++axis) {
+    const auto edge = std::min(kCenterFocusPercent[axis], 100u - kCenterFocusPercent[axis]);
+    maximum = std::min(maximum, 100u * (edge - kShoulderPercent) / kCenterHalfWidthPercent[axis]);
+  }
+  return maximum;
+}();
+
+inline std::array<FoveatedAxis, 2> MakeCenterAxes(uint32_t size_percent = kDefaultCenterSizePercent) {
+  const float scale = static_cast<float>(std::clamp(size_percent, kMinCenterSizePercent, kMaxCenterSizePercent)) / 100.f;
+  std::array<FoveatedAxis, 2> axes{};
+  for (std::size_t axis = 0; axis < axes.size(); ++axis) {
+    axes[axis] = MakeAxis(static_cast<float>(kCenterFocusPercent[axis]) / 100.f,
+        (static_cast<float>(kCenterHalfWidthPercent[axis]) / 100.f) * scale,
+        static_cast<float>(kShoulderPercent) / 100.f, static_cast<float>(kOuterDensityPercent[axis]) / 100.f);
+  }
+  return axes;
 }
 
 // Preserve the global controller's selected density at the center. Integrating

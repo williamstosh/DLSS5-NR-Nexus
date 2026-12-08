@@ -2450,6 +2450,8 @@ inline constexpr Translation kTh[] = {
     {"Complete NR stage GPU time", "เวลา GPU ของขั้นตอน NR ทั้งหมด"},
     {"Foveated NR", "NR เน้นกลางภาพ"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "เพิ่มความหนาแน่นของการสุ่มตัวอย่างตรงกลางภายในความละเอียดที่เลือก ต้องใช้อัปแซมปลิงแบบคลาสสิกและเส้นทาง NRที่รองรับข้อมูลการเคลื่อนไหวและความลึกจากเกม หากไม่ตรงเงื่อนไข NR จะใช้รูปแบบปกติ"},
+    {"Center area size", "ขนาดพื้นที่กลางภาพ"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "100% ใช้ความกว้างและความสูงเริ่มต้น การขยายพื้นที่กลางภาพช่วยรักษารายละเอียดในบริเวณที่กว้างขึ้น แต่ใช้เวลาประมวลผล NR บน GPU มากขึ้น"},
     {"Adaptive resolution", "ความละเอียดแบบปรับอัตโนมัติ"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "ปรับความละเอียดการทำงานของ NR เพื่อเข้าใกล้ FPS เอาต์พุตเป้าหมาย รวมเฟรมที่สร้างขึ้น โดยใช้ความละเอียดที่ตั้งเองเป็นเพดาน ไม่ต้องใช้โปรแกรมเพิ่มเติม"},
     {"Target output FPS", "FPS เอาต์พุตเป้าหมาย"},

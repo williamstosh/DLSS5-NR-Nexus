@@ -2450,6 +2450,8 @@ inline constexpr Translation kSl[] = {
     {"Complete NR stage GPU time", "Čas GPU za celotno stopnjo NR"},
     {"Foveated NR", "Fovealni NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Poveča gostoto vzorčenja v sredini pri izbrani delovni ločljivosti. Zahteva klasično povečavo in združljivo pot NR z izvornimi podatki o gibanju in globini. Sicer NR uporablja običajno razporeditev."},
+    {"Center area size", "Velikost osrednjega območja"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "Pri 100 % se uporabita privzeta širina in višina. Večje osrednje območje ohrani podrobnosti na večjem delu slike, vendar podaljša čas obdelave NR na grafičnem procesorju."},
     {"Adaptive resolution", "Prilagodljiva ločljivost"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Prilagaja delovno ločljivost NR ciljnemu izhodnemu FPS, vključno z ustvarjenimi sličicami. Ročne ločljivosti določajo zgornje meje. Dodatni program ni potreben."},
     {"Target output FPS", "Ciljni izhodni FPS"},

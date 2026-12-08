@@ -2450,6 +2450,8 @@ inline constexpr Translation kTr[] = {
     {"Complete NR stage GPU time", "Tüm NR aşamasının GPU süresi"},
     {"Foveated NR", "Merkez odaklı NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "Seçilen çalışma çözünürlüğü içinde merkezi daha yoğun örnekler. Klasik yükseltme ve yerel hareket ile derinlik verilerini kullanan uyumlu bir NR yolu gerektirir. Diğer durumlarda NR normal düzeni kullanır."},
+    {"Center area size", "Merkez alanının boyutu"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "%100, varsayılan genişlik ve yüksekliği kullanır. Merkez alanı büyüdükçe görüntünün daha büyük bir bölümündeki ayrıntılar korunur, ancak NR için GPU işlem süresi artar."},
     {"Adaptive resolution", "Uyarlanabilir çözünürlük"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Üretilen kareler dahil hedef çıkış FPS değerine ulaşmak için NR çalışma çözünürlüğünü ayarlar. Elle seçilen çözünürlükler üst sınırdır. Ek program gerekmez."},
     {"Target output FPS", "Hedef çıkış FPS"},

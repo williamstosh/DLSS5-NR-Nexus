@@ -290,7 +290,8 @@ inline int Run(const char* project_id_path, bool relative_v6) {
           {.follow_input = false, .scale = SCALE},
           {.reference_width = W, .reference_height = H, .guide_width = GW, .guide_height = GH});
       const UINT global_w = global.width, global_h = global.height;
-      const auto compact = native::FoveatedWorkSize({.width = global_w, .height = global_h});
+      const auto compact = native::FoveatedWorkSize(
+          {.width = global_w, .height = global_h}, api::foveated_nr::MakeCenterAxes());
       Check(compact.width < global_w && compact.height < global_h, "nontrivial compact production layout");
       report["resolved_global"] = {global_w, global_h};
       report["compact"] = {compact.width, compact.height};

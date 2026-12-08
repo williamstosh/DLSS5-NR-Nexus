@@ -2450,6 +2450,8 @@ inline constexpr Translation kKo[] = {
     {"Complete NR stage GPU time", "전체 NR 단계 GPU 시간"},
     {"Foveated NR", "중앙 집중형 NR"},
     {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible NR path with native motion and depth. Otherwise, NR uses the regular layout.", "선택한 작업 해상도 내에서 화면 중앙을 더 촘촘히 샘플링합니다. 클래식 업샘플링과 네이티브 모션 및 깊이를 지원하는 호환되는 NR 경로가 필요합니다. 그 외에는 일반 레이아웃을 사용합니다."},
+    {"Center area size", "중앙 영역 크기"},
+    {"100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.", "100%는 기본 너비와 높이를 사용합니다. 중앙 영역을 넓히면 화면의 더 넓은 범위에서 디테일을 유지할 수 있지만 NR의 GPU 처리 시간이 늘어납니다."},
     {"Adaptive resolution", "적응형 해상도"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "생성된 프레임을 포함한 목표 출력 FPS에 맞춰 NR 작업 해상도를 조정합니다. 수동 해상도가 상한입니다. 추가 프로그램은 필요하지 않습니다."},
     {"Target output FPS", "목표 출력 FPS"},
