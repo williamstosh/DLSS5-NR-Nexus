@@ -114,6 +114,7 @@ struct Batch {
   std::optional<MediaMidpoint> media;
   std::atomic_bool cancelled{false};
   std::atomic_bool finished{false};
+  std::atomic<Clock::time_point> observed_input_ready{};
   // A signal advanced during error cleanup does not set a ready bit.
   std::atomic_uint32_t ready_phases{0};
   std::atomic_uint32_t duplicate_phases{0};
@@ -453,6 +454,7 @@ inline void RunGeneratorWorker(Worker& worker) {
       error = {input_status == DXGI_ERROR_DEVICE_REMOVED ? vfg::Status::DEVICE_REMOVED : vfg::Status::D3D12_FAILED,
                "Wait for VFG input", input_status};
     }
+    if (input_status == S_OK) batch.observed_input_ready.store(Clock::now(), std::memory_order_release);
     if (input_status == S_OK && !batch.cancelled.load(std::memory_order_acquire)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       observe_input();
@@ -1255,7 +1257,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
 #endif
         if (!batch.media && (!ready() || wake >= ready_deadline)) {
-          pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(wait_begin, wake);
+          pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(
+              wait_begin, wake, batch.observed_input_ready.load(std::memory_order_acquire));
         }
       }
       if (Clock::now() >= deadline) {
@@ -1284,7 +1287,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                               retry_pacing, last_generated);
       if (presented != S_OK) {
         if ((presented == S_FALSE || presented == DXGI_ERROR_WAS_STILL_DRAWING) && !batch.media && !nonblocking) {
-          pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(submission_begin, Clock::now());
+          pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(
+              submission_begin, Clock::now(), batch.observed_input_ready.load(std::memory_order_acquire));
           continue;
         }
         if (presented != DXGI_ERROR_WAS_STILL_DRAWING) {

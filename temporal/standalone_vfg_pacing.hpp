@@ -56,8 +56,12 @@ class GamePacing {
     return std::min(phase_deadline_ + minimum_spacing_, std::max(nominal, last_generated + minimum_spacing_));
   }
 
-  [[nodiscard]] constexpr Clock::duration UnusedLatePhaseWait(Clock::time_point begin, Clock::time_point end) const noexcept {
-    const auto started = std::max(begin, source_limit_ - minimum_spacing_);
+  [[nodiscard]] constexpr Clock::duration UnusedLatePhaseWait(
+      Clock::time_point begin, Clock::time_point end, Clock::time_point observed_input_ready) const noexcept {
+    // Time overlapped by the GPU producing the final color is still part of
+    // the source cadence. Only charge optional waits after color is readable.
+    if (observed_input_ready == Clock::time_point{}) return {};
+    const auto started = std::max({begin, observed_input_ready, source_limit_ - minimum_spacing_});
     const auto finished = std::min(end, phase_deadline_);
     return std::max(Clock::duration::zero(), finished - started);
   }

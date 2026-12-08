@@ -147,15 +147,29 @@ inline void RunGamePacing() {
             && unknown_output.MissedWhileBusy(delayed_target, delayed_target),
         "VFG busy I1 keeps its retry until the ready later phase reaches its target");
 
-  Check(unknown_output.UnusedLatePhaseWait(arrival, arrival + 16ms) == 0ms
-            && unknown_output.UnusedLatePhaseWait(arrival + 15ms, arrival + 20ms) == 4ms
-            && unknown_output.UnusedLatePhaseWait(arrival + 15ms, unknown_limit + 3ms) == 8ms,
+  Check(unknown_output.UnusedLatePhaseWait(arrival, arrival + 16ms, arrival) == 0ms
+            && unknown_output.UnusedLatePhaseWait(arrival + 15ms, arrival + 20ms, arrival) == 4ms
+            && unknown_output.UnusedLatePhaseWait(arrival + 15ms, unknown_limit + 3ms, arrival) == 8ms,
         "VFG unused phase wait counts only the final source slot and clips a late wake to the phase deadline");
+  constexpr auto measured_source = 20721us;
+  constexpr vfg::GamePacing two_x_recovery(arrival, arrival - measured_source, measured_source, refresh_120hz, 2, false);
+  constexpr auto closed_at = two_x_recovery.PhaseDeadline();
+  constexpr auto late_wait = arrival + 14ms;
+  Check(two_x_recovery.UnusedLatePhaseWait(late_wait, closed_at, {}) == 0ms
+            && two_x_recovery.UnusedLatePhaseWait(late_wait, closed_at, closed_at + 1ms) == 0ms
+            && two_x_recovery.UnusedLatePhaseWait(late_wait, closed_at, arrival + 18500us) == 2221us,
+        "VFG keeps GPU-bound source cadence while the input fence is pending and deducts only confirmed idle time");
+  constexpr auto false_short_period = 13813us;
+  constexpr auto two_x_ready = arrival + 19100us;
+  constexpr vfg::GamePacing short_two_x(arrival, arrival - measured_source, false_short_period, refresh_120hz, 2, false);
+  Check(two_x_ready >= short_two_x.PhaseDeadline() && two_x_recovery.Earliest(0, {}) <= two_x_ready
+            && two_x_ready < closed_at && two_x_recovery.BaseTarget(two_x_ready) <= closed_at + refresh_120hz,
+        "VFG admits a phase within the measured 2x source period and preserves the bounded B slot");
   Check(unknown_output.LateBaseWait(arrival, unknown_limit) == 0ms
             && unknown_output.LateBaseWait(first_accepted, unknown_base) == 1ms
             && unknown_output.LateBaseWait(unknown_limit + 2ms, unknown_limit + 10ms) == 6ms,
         "VFG base wait counts only the extra time within the reserved slot before the first B attempt");
-  Check(output_120hz.UnusedLatePhaseWait(arrival, unsynced_limit + refresh_120hz) == 0ms
+  Check(output_120hz.UnusedLatePhaseWait(arrival, unsynced_limit + refresh_120hz, arrival) == 0ms
             && output_120hz.LateBaseWait(arrival, unsynced_limit + refresh_120hz) == 0ms,
         "VFG synchronized pacing has no late phase or base wait budget");
 }
