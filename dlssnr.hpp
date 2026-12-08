@@ -35420,13 +35420,20 @@ inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const 
   }
   if (active) {
     ImGui::TextWrapped("%s · %s", ui::Tr("Current"), ui::Tr(kPolicies[static_cast<uint32_t>(*active)]));
-    if (native) {
-      ImGui::TextUnformatted(ui::Tr("Game depth"));
-    } else if (plane) {
-      ImGui::TextUnformatted(ui::Tr("Fixed plane"));
-    } else if (!ready) {
-      ImGui::TextUnformatted(ui::Tr("Waiting for first valid frame"));
-    }
+  } else {
+    const auto policy = static_cast<uint32_t>(RequestedTemporalDepthPolicy());
+    const auto line = std::string(ui::Tr("Current")) + " · " + ui::Tr(kPolicies[policy]);
+    ImGui::Dummy({0.f, ImGui::CalcTextSize(line.c_str(), nullptr, false, ImGui::GetContentRegionAvail().x).y});
+  }
+  if (native) {
+    ImGui::TextUnformatted(ui::Tr("Game depth"));
+  } else if (plane) {
+    ImGui::TextUnformatted(ui::Tr("Fixed plane"));
+  } else if (active && !ready) {
+    ImGui::TextUnformatted(ui::Tr("Waiting for first valid frame"));
+  } else {
+    // The live coverage state can change on every frame.
+    ImGui::Dummy({0.f, ImGui::GetTextLineHeight()});
   }
 }
 
