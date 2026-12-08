@@ -776,6 +776,11 @@ int Run() {
       };
       std::array<BaseResult, FRAME_COUNT> dx12_bases;
       uint64_t previous_source_generation = 0;
+      const auto saved_accumulation = native::look_accumulation_mode.load();
+      const auto saved_accumulation_pre_sr = native::look_accumulation_pre_sr.load();
+      // The paired D3D11 bridge exercises the same optical-flow history.
+      native::look_accumulation_mode = static_cast<uint32_t>(addon::look::AccumulationMode::OPTICAL_FLOW);
+      native::look_accumulation_pre_sr = false;
       for (const bool foreign : {false, true}) {
         const char* route = (foreign ? "foreign" : "dx12");
         // Change the presentation observation on the same D3D12 producer and textures.
@@ -870,6 +875,7 @@ int Run() {
         auto anchor_generation = generation_origin;
         auto anchor_sequence = anchor->source_sequence;
         std::vector<uint8_t> refresh_rgba;
+        uint64_t observed_edit = 0;
         for (size_t index = 0; index < FRAME_COUNT; ++index) {
           if (index == 1) {
             const auto configuration = native::configuration_generation.load();
@@ -906,6 +912,15 @@ int Run() {
                     && base.trace.anchor_base == (index / 2) * 2 + 1 && base.trace.anchor_generation == index / 2 + 1
                     && base.trace.anchor_age == index % 2,
                 "inline delivery preserves source clock, exact NR/Reset cadence and anchor identity");
+          auto& history = native::features.at(sr).slots[0].look_history.state;
+          history.Poll();
+          if (refresh) {
+            observed_edit = feature.sr_sequence;
+          }
+          Check(history.timeline.published != 0 && history.timeline.spatial.source.sequence == feature.sr_sequence
+                    && history.timeline.observation.source.sequence == observed_edit
+                    && history.accepted_motion == addon::look::AccumulationMotion::NATIVE,
+                "the paired inline route observes native-motion history on refresh and transports it on reuse");
           Check(base.rgba.size() == sizeof(inline_trace::SOURCE_RGBA), "inline readback contains the entire FP16 RGBA output");
           if (refresh) {
             refresh_rgba = base.rgba;
@@ -982,6 +997,8 @@ int Run() {
         Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeatureSlot<0>(sr)), "inline SR release uses the production wrapper");
         native::DrainRetiredResources(true);
       }
+      native::look_accumulation_mode = saved_accumulation;
+      native::look_accumulation_pre_sr = saved_accumulation_pre_sr;
       std::cout << "PASS fixed single-Pass Upscaled DX12/foreign equivalence and route/Core/jitter contrasts evidence=WARP+MOCK\n";
 
       funnel_accounting_tests::Restore source_restore;
