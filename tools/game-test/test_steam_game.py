@@ -62,6 +62,12 @@ class SteamLaunchTests(unittest.TestCase):
                              dict(pid=42, created=101, path=exe, hwnd=0, termination_authorized=True))
 
 
+    def test_mhr_title_needs_the_real_prompt_and_game_name(self):
+        self.assertTrue(steam_game.mhr_title_text("MONSTER HUNTER R I S E SUNBREAK 按 任 意 键 LTD"))
+        self.assertTrue(steam_game.mhr_title_text("怪物獵人：按任意鍵"))
+        self.assertFalse(steam_game.mhr_title_text("MONSTER HUNTER RISE Auto Save Warning"))
+        self.assertFalse(steam_game.mhr_title_text("Press any button to continue"))
+
     def test_mafia_direct_profile_requires_and_accepts_the_actual_render_window_title(self):
         cfg = steam_game.PROFILES["mafia-de"]
         self.assertEqual(cfg["app_id"], "1030840")

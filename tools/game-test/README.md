@@ -28,6 +28,8 @@
 - **博德之门 3 Steam／Vulkan**：`./tools/game-test/run-steam-game.ps1 -Game bg3-vulkan -Scene continue-save -Preflight`。
   `window` 核验实际 Vulkan 窗口；`continue-save` 使用两次相同「继续」识别及指定存档进入 Running 的日志确认。详见 [BG3 入口与实机状态](BG3.md)，迁入组合首次实机待验。
 - **如龙 8 Xbox／4K**：见 [如龙 8 手动 02 存档入口](LAD8.md)。已有受保护进程可复用完整的五键载档和六个阶段校验；独立 Xbox 启动入口仍待确权验证。
+- **怪物猎人：崛起 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game mhr -Scene window -Preflight`。
+  `title-probe` 可自动识别真实标题并读回一次虚拟手柄 A；这是输入验证，暂未验按键实际推进到菜单或进档。没有安装 Nexus 时，窗口预检可核当前已安装的游戏 RenoDX add-on，不会安装或替换任何东西。
 - **Luto**：见 [Luto 标题验证](LUTO.md)。复用真实采集前后的主菜单 OCR 判据，仅核标题状态，不是进档或游戏入口。
 - 新场景优先扩展现有入口、参数或独立采集脚本。游戏导航优先采用已经验证的虚拟手柄，
   保留证明更可靠的专用入口（例如巫师3脚本桥）。Nexus 业务设置走 DEV 命令；

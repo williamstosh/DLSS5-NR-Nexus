@@ -39,6 +39,10 @@ PROFILES = {
         "app_id": "1086940", "install_dir": "Baldurs Gate 3", "exe": "bin/bg3.exe",
         "scenes": ("window", "continue-save"),
     },
+    "mhr": {
+        "app_id": "1446780", "install_dir": "MonsterHunterRise", "exe": "MonsterHunterRise.exe",
+        "scenes": ("window", "title-probe"), "installed_mod": "renodx-mhrise.addon64",
+    },
     "mafia-de": {
         "app_id": "1030840", "install_dir": "Mafia Definitive Edition",
         "exe": "mafiadefinitiveedition.exe", "direct_steam_environment": True,
@@ -149,6 +153,13 @@ def direct_window_matches(title, cfg):
     return title.upper().startswith(cfg.get("direct_window_prefix", ""))
 
 
+def mhr_title_text(text):
+    visible = re.sub(r"[^\w]", "", text.casefold())
+    name = any(w in visible for w in ("monsterhunterrise", "怪物猎人", "怪物獵人"))
+    prompt = any(w in visible for w in ("pressanykey", "pressanybutton", "按任意键", "按任意鍵"))
+    return name and prompt
+
+
 def recover_launch(cfg, out, existing):
     # Parent watchdog can see a Steam child that appeared after the worker stopped.
     # Use only an existing receipt for the actual request and the same nonce proof.
@@ -257,6 +268,8 @@ class SteamSession(runner.Session):
                     windows = [window for window in windows if window["title"] == "SonsOfTheForest"]
                 if self.cfg.get("bg3_launcher"):
                     windows = [window for window in windows if self.bg3_window_title(window)]
+                if self.cfg.get("game") == "mhr":
+                    windows = [window for window in windows if window["title"].strip() == "Monster Hunter Rise"]
                 if len(windows) > 1:
                     raise RuntimeError("Multiple windows belong to this game; refusing input")
                 if windows:
@@ -479,10 +492,33 @@ class SteamSession(runner.Session):
                 time.sleep(.3)
         raise TimeoutError("BG3 did not confirm the expected save and both Running transitions")
 
+    def mhr_title_probe(self):
+        helper = Path(self.cfg["controller_path"])
+        if runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+            raise RuntimeError("Qualified title controller changed after preflight")
+        deadline = time.monotonic() + self.cfg["load_timeout"]
+        while time.monotonic() < deadline:
+            reading = self.observe("mhr-title")
+            if mhr_title_text(reading["text"]):
+                break
+            time.sleep(.55)
+        else:
+            raise TimeoutError("The owned Monster Hunter Rise window did not show the verified title prompt")
+        self.evidence("mhr-title")
+        pad = virtual_controller.BoundController(self.window, helper, self.out)
+        try:
+            pad.attach()
+            pad.press("A")
+        finally:
+            pad.close()
+        runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window,
+                    scene="title-probe", controller_a_readback=True))
+        self.status["functionality"] = "title_and_controller_readback_only"
+
     def verify_module(self):
         # Candidate matching and module loading are separate evidence; neither
         # implies that NR or FG ran. Companions can load later, in the collector.
-        required = Path(self.cfg["executable"]).parent / MODULES[0]
+        required = Path(self.cfg["executable"]).parent / self.cfg.get("required_module", MODULES[0])
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             if not desktop.same_process(self.window):
@@ -574,8 +610,11 @@ class SteamSession(runner.Session):
             runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="dead-city",
                 slot=1, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
         self.verify_module()
+        if self.cfg["steam_scene"] == "title-probe":
+            self.mhr_title_probe()
         self.capture_hold()
-        self.status["functionality"] = "game_entry_only_or_caller_capture"
+        if self.cfg["steam_scene"] != "title-probe":
+            self.status["functionality"] = "game_entry_only_or_caller_capture"
 
     def shutdown(self):
         if not self.window:
@@ -653,17 +692,21 @@ def resolve_target(args):
     save_glob = profile.get("save_glob", "*/Slots/Slot_*/Data.sav")
     saves = sorted(savedir.glob(save_glob)) if savedir is not None and savedir.is_dir() else []
     protected += [str(path) for path in saves]
+    primary = MODULES[0]
+    if not args.candidate_dir and not (binary / primary).is_file() and profile.get("installed_mod"):
+        primary = profile["installed_mod"]
+    modules = (primary, *MODULES[1:])
     expected = {}
-    for relative in MODULES:
+    for relative in modules:
         path = binary / relative
-        if relative == MODULES[0] or path.is_file():
+        if relative == primary or path.is_file():
             expected[relative] = runner.sha(path)
             protected.append(str(path))
     if args.candidate_dir:
         declared = args.candidate_dir.resolve(strict=True)
-        for relative in MODULES:
+        for relative in modules:
             path = declared / relative
-            if relative == MODULES[0] or path.is_file():
+            if relative == primary or path.is_file():
                 if relative not in expected or runner.sha(path) != expected[relative]:
                     raise ValueError("Selected candidate is not installed: " + relative)
     cfg = dict(game=args.game, platform="steam", steam_scene=args.scene, app_id=profile["app_id"],
@@ -671,7 +714,7 @@ def resolve_target(args):
                steam=str(steam / "steam.exe"), steam_args=args.launch_arg, steam_build_id=build_id,
                manifest_sha256=runner.sha(manifest), lock_files=protected,
                logs=["ReShade.log", "OptiScaler.log", "RenoDX-DLSS5-crash.log"],
-               required_module=MODULES[0], addon_sha256=expected[MODULES[0]], module_sha256=expected,
+               required_module=primary, addon_sha256=expected[primary], module_sha256=expected,
                candidate_dir=str(args.candidate_dir.resolve()) if args.candidate_dir else None,
                startup_timeout=65, load_timeout=70, capture_hold_seconds=args.capture_seconds,
                run_timeout=175 + args.capture_seconds)
@@ -742,6 +785,20 @@ def resolve_target(args):
             cfg.update(bg3_save_name=selected, save_path=str(target), save_sha256=digest,
                        navigation_input="keyboard-and-mouse")
         cfg["lock_files"].extend(str(path) for path in saves)
+    if args.game == "mhr":
+        saves = sorted((steam / "userdata").glob("*/1446780/remote/win64_save/*.bin"))
+        if not saves:
+            raise ValueError("Expected Monster Hunter Rise Steam save files")
+        cfg["lock_files"].extend(str(path) for path in saves)
+        cfg.update(startup_timeout=45, load_timeout=65, run_timeout=132 + args.capture_seconds)
+        if args.scene == "title-probe":
+            if args.input_mode == "keyboard":
+                raise ValueError("The verified Monster Hunter Rise title probe uses the virtual controller")
+            helper = (args.controller_path or runner.ROOT / ".local/game-test/xinput-readback.exe").resolve(strict=True)
+            if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+                raise ValueError("Use the qualified local D: XInput helper")
+            cfg.update(controller_path=str(helper), navigation_input="controller")
+            cfg["lock_files"].append(str(helper))
     if args.game == "mafia-de":
         if args.launch_arg:
             raise ValueError("The verified Mafia direct launch uses its installed EXE without extra arguments")
@@ -838,8 +895,8 @@ def main():
     if bool(args.capture_script) != bool(args.capture_seconds) or not (
             args.capture_seconds == 0 or 10 <= args.capture_seconds <= 360):
         parser.error("Provide --capture-script and --capture-seconds (10-360) together")
-    if args.scene not in ("dead-city", "hammerhead-05") and (args.input_mode != "auto" or args.controller_path):
-        parser.error("Controller options require the Stray Dead City or FF XV Hammerhead scene")
+    if args.scene not in ("dead-city", "hammerhead-05", "title-probe") and (args.input_mode != "auto" or args.controller_path):
+        parser.error("Controller options require a matching game navigation or title-probe scene")
     if args.controller_path and args.input_mode == "keyboard":
         parser.error("--controller-path requires controller or auto input")
     if args.save_name is not None and (args.game, args.scene) != ("bg3-vulkan", "continue-save"):
@@ -859,7 +916,7 @@ def main():
         if runner.process_inventory(cfg["executable"]):
             raise RuntimeError("An existing game session cannot be adopted")
         output = runner.local_output_root(args.output_root)
-        if args.game == "bg3-vulkan" and args.scene == "continue-save":
+        if (args.game, args.scene) in (("bg3-vulkan", "continue-save"), ("mhr", "title-probe")):
             cfg["ocr_executable"] = runner.prepare_ocr(cfg, output)
         out = output / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
         return runner.run_trials(cfg, out, retries=0)
