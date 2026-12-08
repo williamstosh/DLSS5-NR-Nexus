@@ -105,6 +105,8 @@ Choose a location for your goal: **Upscaled**, after game DLSS output, is useful
 
 Use **Frame generation** as its own tab. It separates saved settings from the engine actually attached to this window. Changing the attached engine, or enabling frame generation for a window that was created without it, requires a game restart. The warning stays on the relevant control until the setting is reverted or the new window adopts it. If a game or OptiScaler already owns presentation, **Provide inputs to external FG** controls only Nexus’s contribution on a supported route. **External frame input submitted** confirms the handoff, while the external generator’s use of the input and actual display remain unconfirmed.
 
+**Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Press **F11** to check whether frame generation is active in your scene.
+
 Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG** when no engine choice is saved. Vulkan uses **AMD FSR**. Independent frame generation starts off. When estimation is off, the button is grey and displays “Enable optical flow and depth estimation to use independent frame generation.” Enable [Optical flow and depth estimation](#en-present) to use it. The button matches the NR toggle on the Quality tab; **F6** still toggles NR.
 
 AMD FSR inserts at most one frame between adjacent game frames. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL. A disabled control indicates that the limiter is inactive. These settings apply to Nexus independent FG.
@@ -789,6 +791,8 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 #### 补帧：查看所选引擎和当前窗口
 
 使用独立**补帧**页签，分开显示已保存的设置与当前窗口实际接入的引擎。更换引擎，或窗口创建时未装配补帧而现在开启，需要重启游戏。对应控件会持续提示，改回当前值或新窗口采用设置后才撤下。若游戏或 OptiScaler 已经负责出画，**向外部补帧提供输入**只控制 Nexus 在可用路径上的供帧。**已向外部补帧提交输入**表示 Nexus 已经提交，外部补帧方是否使用、生成画面是否实际显示仍未确认。
+
+**菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可按 **F11** 查看当前场景的补帧状态。
 
 没有保存引擎选择时，兼容 DX11 Bridge 和 DX12 窗口默认使用 **Intel XeSS-FG**；Vulkan 使用 **AMD FSR**。独立补帧默认关闭。关闭估算时，按钮变灰并提示「需开启光流和深度估算开关」。开启[光流和深度估算](#zh-present)后才可使用。按钮样式和画质页 NR 开关一致；**F6** 仍用于切换 NR。
 
