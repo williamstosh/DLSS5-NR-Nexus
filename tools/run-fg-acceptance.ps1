@@ -32,6 +32,8 @@ param(
     [ValidateRange(-1,3)][int]$NrPass3Stage = -1,
     [ValidateRange(-1,3)][int]$NrPass4Stage = -1,
     [ValidateRange(-1,1)][int]$NrEditReuse = -1,
+    [ValidateRange(-1,3)][int]$NrCodecMode = -1,
+    [ValidateRange(-1,2)][int]$NrFeedMode = -1,
     [switch]$UncapGameFps,
     [switch]$XeFgGpuCapture,
     [switch]$XeFgExtensionLogging,
@@ -148,7 +150,8 @@ if ($XeFGUiComposition -ge 0 -and (-not $RestoreInstallation -or $InstallOnly)) 
     throw 'UI Composition tests require a protected session and -RestoreInstallation'
 }
 if (($TelemetrySeconds -ge 0 -or $SrOnly -or $NrRuntimePath -or $NrPreset -ge 0 -or $NrPass2Preset -ge 0 -or $NrPasses -gt 0 -or
-        $EnableStreamlineFallback -or $NrHookPoint -ge 0 -or $NrPass2Stage -ge 0 -or $NrPass3Stage -ge 0 -or $NrPass4Stage -ge 0) -and
+        $EnableStreamlineFallback -or $NrHookPoint -ge 0 -or $NrPass2Stage -ge 0 -or $NrPass3Stage -ge 0 -or
+        $NrPass4Stage -ge 0 -or $NrCodecMode -ge 0 -or $NrFeedMode -ge 0) -and
     (-not $RestoreInstallation -or $InstallOnly)) {
     throw 'Model tests require a protected session and -RestoreInstallation; -InstallOnly is not supported.'
 }
@@ -327,6 +330,12 @@ function Set-WitcherUnlimitedFps([string]$Text) {
         throw 'Expected one explicit LimitFPS game setting'
     }
     return [regex]::Replace($Text, '(?m)^LimitFPS=[0-9]+(?=\r?$)', 'LimitFPS=0')
+}
+function Get-NrTestColorSettings([ValidateRange(-1,3)][int]$CodecMode, [ValidateRange(-1,2)][int]$FeedMode) {
+    $settings = @{}
+    if ($CodecMode -ge 0) { $settings.NRCodecMode = $CodecMode }
+    if ($FeedMode -ge 0) { $settings.NRFeedMode = $FeedMode }
+    return $settings
 }
 function Get-NrEditReuseSettings([ValidateRange(0,1)][int]$Enabled) {
     return @{
@@ -738,6 +747,7 @@ $taskReceipt = [ordered]@{
     gpu_timers_requested=[bool]$GpuTimers
     requested_telemetry_seconds=$TelemetrySeconds
     nr_model_test=@{runtime=$NrRuntimePath; main=$NrPreset; pass2=$NrPass2Preset; passes=$NrPasses}
+    nr_color_test=(Get-NrTestColorSettings $NrCodecMode $NrFeedMode)
     nr_runtime_test=$taskRuntimePlan
     temporal_companion_test=$taskCompanionPlan
     nr_stage_test=@{hook=$NrHookPoint; pass2=$NrPass2Stage; pass3=$NrPass3Stage; pass4=$NrPass4Stage}
@@ -889,7 +899,7 @@ try {
     $taskSectionText = Set-FgPresentSection $taskSectionText ([bool]$BlockOptionalHudless)
     $taskSectionText = Set-XeFgDetourSetting $taskSectionText (-not [bool]$DisableXeFGSdkDetours)
     if ($EnableStreamlineFallback) { $taskSectionText = Set-StreamlineFallback $taskSectionText }
-    $taskModelSettings = @{}
+    $taskModelSettings = Get-NrTestColorSettings $NrCodecMode $NrFeedMode
     if ($TelemetrySeconds -ge 0) { $taskModelSettings.NRTelemetrySeconds = $TelemetrySeconds }
     if ($NrPreset -ge 0) { $taskModelSettings.NRPreset = $NrPreset }
     if ($NrPass2Preset -ge 0) { $taskModelSettings.NRPass2Preset = $NrPass2Preset }

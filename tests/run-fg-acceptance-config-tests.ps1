@@ -5,7 +5,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
-foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrEditReuseSettings','Set-WitcherUnlimitedFps','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
+foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherUnlimitedFps','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
     $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     if ($null -eq $definition) { throw "Missing production transform: $name" }
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -34,6 +34,23 @@ foreach ($invalidSession in @(@(), @('-RestoreInstallation','-InstallOnly'))) {
         -UncapGameFps @invalidSession 2>&1
     if ($LASTEXITCODE -eq 0 -or ($rejection -join "`n") -notmatch 'UncapGameFps requires a restored test session') {
         throw 'FPS override must reject unprotected sessions before touching installation inputs'
+    }
+}
+$defaultColor = Get-NrTestColorSettings -1 -1
+$displayV1 = Get-NrTestColorSettings 3 1
+$legacy = Get-NrTestColorSettings 0 -1
+$feedOnly = Get-NrTestColorSettings -1 2
+if ($defaultColor.Count -ne 0 -or $displayV1.Count -ne 2 -or $displayV1.NRCodecMode -ne 3 -or $displayV1.NRFeedMode -ne 1 -or
+        $legacy.Count -ne 1 -or $legacy.NRCodecMode -ne 0 -or $feedOnly.Count -ne 1 -or $feedOnly.NRFeedMode -ne 2) {
+    throw 'Protected HDR defaults or explicit startup color overrides changed'
+}
+foreach ($optionalColor in @(@('-NrCodecMode','3'), @('-NrFeedMode','1'))) {
+    foreach ($invalidSession in @(@(), @('-RestoreInstallation','-InstallOnly'))) {
+        $rejection = & pwsh.exe -NoProfile -File (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1') `
+            -CandidateManifest 'unused-synthetic-candidate' -GameBinaryDirectory 'unused-synthetic-game' @optionalColor @invalidSession 2>&1
+        if ($LASTEXITCODE -eq 0 -or ($rejection -join "`n") -notmatch 'Model tests require a protected session') {
+            throw 'Color override must reject permanent installation before accessing inputs'
+        }
     }
 }
 $cacheBaseline = Get-NrEditReuseSettings 0
