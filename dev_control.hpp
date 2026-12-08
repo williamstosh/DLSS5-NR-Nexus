@@ -809,6 +809,31 @@ inline Json Execute(const Json& request) {
     return {{"id", *id}, {"ok", true}, {"status", "observed"}, {"state", ProcessIdentityState()}, {"probe", xefg_snapshot()}};
   }
 #endif
+  if (*operation == "upscaled_replay_capture") {
+    const auto action = request.value("action", Json(nullptr));
+    bool accepted = action == "status";
+    if (action == "cancel") {
+      screenshot::CancelUpscaledReplay();
+      accepted = true;
+    } else if (action == "arm") {
+      const auto directory = request.find("output_directory");
+      const auto frames = request.find("frames");
+      if (directory != request.end() && directory->is_string() && frames != request.end()
+          && frames->is_number_unsigned() && *frames >= 24u && *frames <= 48u) {
+        const auto& utf8 = directory->get_ref<const std::string&>();
+        accepted = screenshot::StartUpscaledReplay(
+            std::filesystem::path(std::u8string(utf8.begin(), utf8.end())), frames->get<uint32_t>());
+      }
+    }
+    const auto capture = screenshot::ReadUpscaledReplay();
+    const auto directory = capture.directory.u8string();
+    return {{"id", *id}, {"ok", accepted}, {"status", accepted ? capture.phase : "rejected"},
+        {"reason", accepted ? capture.reason : "invalid_or_unavailable_replay_request"},
+        {"state", ProcessIdentityState()},
+        {"capture", {{"directory", std::string(directory.begin(), directory.end())},
+             {"requested", capture.requested}, {"recorded", capture.recorded}, {"saved", capture.saved},
+             {"payload_bytes", capture.payload_bytes}, {"status", capture.phase}, {"reason", capture.reason}}}};
+  }
   const bool marker_operation = *operation == "fg_output_marker";
   const bool consumer_operation = *operation == "fg_consumer_capture";
   const bool benchmark_operation = *operation == "sr_benchmark";

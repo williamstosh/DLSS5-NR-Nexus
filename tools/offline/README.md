@@ -324,6 +324,20 @@ SR 输出与最终结果为线性 HDR；v6 proxy 与 raw neural 虽用 RGBA16F �
 Standard 在分析后回收登记的原始平面，保留 JSON、日志、预览和配对失败样本；
 完整原始集只由显式 `NR_NEXUS_TEST_KEEP_RAW=1` 保留。使用 GPU 前应避开其他游戏或性能测试窗口。
 
+## 时域稳定：逐 Pass／链尾 A/B
+
+同源码普通构建默认逐 Pass；构建脚本的 `-LookChainExit` 只将符合条件的多 Pass 指向同一生产链尾。两个候选使用相同运行库与参数。
+`fg-native -NativeCase look-chain-exit` 验证固定时钟和真实 D3D12 提交上的两个模型调用、实际历史与交色，模型用替身。
+`nr-edit-reuse-render-contracts` 另验真正 SR 拷贝后的已知干净参考及隔帧搬运，`present-chain` 检查未知写色后保留原策略。
+这些结果分别记录为 WARP＋MOCK，和真实素材、真实模型与主观实机验收分开。
+
+DEV 命令 `{"op":"upscaled_replay_capture","action":"arm","output_directory":"<现有 D 盘项目 tmp 内目录>","frames":36}`
+只观察真实 D3D12 Upscaled、两个 1:1 SDR Pass、已绑定原生运动的输入。命令沿用现有请求 ID；`status` 查完成数，`cancel` 终止。
+保存同一真实录制中 NR 前的 S、原生 M/D 和实际使用的 E（若有），以及帧号、时间、格式、源框、运动比例、jitter 和 Reset；
+C 缺省时清单明确为 null。采用完整、连续、录制唯一的会话；窗口视频不能代替同源输入。
+抓取上限 24–48 帧、1920×1080、1.5 GiB。原始输入通过现有产物生命周期保护、登记及收尾，仅保存进行 A/B 和必要复查的材料。
+计时另开无画质读回一轮，按同一源序列与真实提交比较。
+
 ## NR x2 编辑缓存候选
 
 `nr-edit-reuse-contracts` 在 WARP＋MOCK 上检查生产 Shader 的已知编辑、运动缩放、边界／深度／颜色拒绝、

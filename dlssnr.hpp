@@ -18266,6 +18266,40 @@ inline bool RecordInline(
       }
     }
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (screenshot::WantsUpscaledReplay() && execution_stage == stage_plan::Stage::UPSCALED
+      && present == nullptr && bridge_source == nullptr && !plan.mixed && requested_stack == 2u
+      && pass_widths[0] == width && pass_heights[0] == height && pass_widths[1] == width && pass_heights[1] == height
+      && hdr_mode == 0 && codec_mode.load(std::memory_order_relaxed) == 0u && !spatial_requested
+      && !adaptive.preparing && adaptive.session == nullptr && !prepare_models_only && !control_mask_eligible
+      && !edit_reuse_enabled.load(std::memory_order_relaxed) && !EffectiveIndependentFgEnabled() && !native_fg_owns.load()
+      && look_chain.origin == look::AccumulationMotion::NATIVE && look_chain.gpu_ordered
+      && look_chain.motion_resource == frame.motion && temporal_guides::Known(look_chain.source_pair.current)) {
+    const auto& source = look_chain.source_pair.current;
+    // The workset contains the untouched real SR destination. Guides here
+    // are the original shader-readable inputs, before any per-model remap.
+    const bool exposure_bound = frame.exposure != nullptr && frame.feed != FeedSource::kV1;
+    screenshot::RecordUpscaledReplay(device, command_list, {
+        .source = source.source.source, .source_generation = source.source.generation,
+        .sequence = source.source.sequence, .output = source.output.swapchain,
+        .output_epoch = source.source.output_epoch, .source_ns = static_cast<uint64_t>(source.time.ticks),
+        .color_rect = {0, 0, width, height},
+        .motion_rect = {frame.motion_x, frame.motion_y, frame.motion_width, frame.motion_height},
+        .depth_rect = {frame.depth_x, frame.depth_y, frame.DepthWidth(), frame.DepthHeight()},
+        .application_color_rect = {output_rect.x, output_rect.y, width, height},
+        .input_width = frame.input_width, .input_height = frame.input_height,
+        .output_width = width, .output_height = height, .create_flags = frame.create_flags,
+        .encoding = hdr_mode, .feed = static_cast<uint32_t>(frame.feed),
+        .motion_scale_x = frame.motion_scale_x, .motion_scale_y = frame.motion_scale_y,
+        .jitter_x = frame.jitter_x, .jitter_y = frame.jitter_y,
+        .pre_exposure = frame.pre_exposure, .exposure_scale = frame.exposure_scale,
+        .reference_white_nits = frame_diffuse_white, .codec_divisor = frame_paper_white,
+        .has_jitter = frame.has_jitter, .reset = frame.frame_reset != 0,
+        .exposure_bound = exposure_bound, .confidence_bound = false,
+    }, {{{res.original, res.original_state}, {frame.motion}, {frame.depth},
+         {exposure_bound ? frame.exposure : nullptr}, {}}});
+  }
+#endif
   uint64_t look_edit_definition = (plan.mixed && group.begin != 0 && evaluate_chain.render_complete
       && evaluate_chain.render_look_definition != 0
       ? evaluate_chain.render_look_definition : 14695981039346656037ull);
