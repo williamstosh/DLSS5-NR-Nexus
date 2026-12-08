@@ -1,7 +1,9 @@
 """Protocol mocks and an optional owned-process native pipe interoperability test."""
+from contextlib import redirect_stderr, redirect_stdout
 import ctypes as C
 from ctypes import wintypes as W
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -83,6 +85,77 @@ class ClientTests(unittest.TestCase):
             with self.subTest(action=action, options=options), self.assertRaises(ValueError):
                 client.online_update(action, **options)
         self.assertEqual(self.transport.requests, [])
+
+    def test_upscaled_replay_cli_preserves_native_phases_and_arguments(self):
+        output_directory = r'D:\Nexus\tmp\配对'
+        phases = iter(('armed', 'complete', 'failed', 'rejected'))
+
+        def capture_reply(request):
+            status = next(phases)
+            reason = {'failed': 'cancelled', 'rejected': 'invalid_or_unavailable_replay_request'}.get(status, '')
+            return dict(id=request['id'], ok=status != 'rejected', status=status, reason=reason,
+                        state=dict(pid=42, process_created='123'),
+                        capture=dict(directory=output_directory, requested=24,
+                                     recorded=24 if status == 'complete' else 0,
+                                     saved=24 if status == 'complete' else 0, payload_bytes=0,
+                                     status=status, reason=reason))
+
+        client = self.client(capture_reply)
+        args = ['dev_control.py', '--pid', '42', '--process-created', '123', 'upscaled-replay-capture']
+        for action, extra, phase in (('arm', [output_directory, '--frames', '24'], 'armed'),
+                                     ('status', [], 'complete'), ('cancel', [], 'failed'),
+                                     ('arm', [output_directory, '--frames', '48'], 'rejected')):
+            with (mock.patch.object(dev, 'Client', return_value=client),
+                  mock.patch.object(sys, 'argv', [*args, action, *extra]),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(dev.main(), int(phase == 'rejected'))
+            self.assertEqual(errors.getvalue(), '')
+            reply = json.loads(output.getvalue())
+            self.assertEqual(reply['status'], phase)
+            self.assertEqual(reply['capture']['status'], phase)
+        arm, status, cancel, rejected = self.transport.requests
+        self.assertEqual([r['op'] for r in (arm, status, cancel, rejected)], ['upscaled_replay_capture'] * 4)
+        self.assertEqual((arm['output_directory'], arm['frames']), (output_directory, 24))
+        self.assertEqual((rejected['output_directory'], rejected['frames']), (output_directory, 48))
+        self.assertEqual(set(status), {'id', 'op', 'action'})
+        self.assertEqual(set(cancel), {'id', 'op', 'action'})
+        self.assertEqual(len({r['id'] for r in self.transport.requests}), 4)
+
+    def test_upscaled_replay_invalid_options_never_reach_pipe(self):
+        client = self.client()
+        for action, options in (('arm', {}), ('arm', {'output_directory': 'path', 'frames': 23}),
+                                ('arm', {'output_directory': 'path', 'frames': True}),
+                                ('arm', {'output_directory': 'bad\0path', 'frames': 24}),
+                                ('cancel', {'frames': 24}), ('status', {'output_directory': 'path'}),
+                                ('stop', {})):
+            with self.subTest(action=action, options=options), self.assertRaises(ValueError):
+                client.upscaled_replay_capture(action, **options)
+        args = ['dev_control.py', '--pid', '42', '--process-created', '123', 'upscaled-replay-capture']
+        with (mock.patch.object(dev, 'Client', return_value=client),
+              mock.patch.object(sys, 'argv', [*args, 'status', '--frames', '24']),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors,
+              self.assertRaises(SystemExit) as exit_info):
+            dev.main()
+        self.assertEqual(exit_info.exception.code, 2)
+        self.assertIn('--frames requires upscaled-replay-capture arm', errors.getvalue())
+        self.assertEqual(output.getvalue(), '')
+        self.assertEqual(self.transport.requests, [])
+
+    def test_upscaled_replay_lost_mutation_only_queries_original_id(self):
+        def missing_receipt(request):
+            if request['op'] == 'upscaled_replay_capture' and request['action'] == 'cancel':
+                raise OSError('lost pipe reply')
+            return response(request)
+
+        client = self.client(missing_receipt)
+        with self.assertRaises(dev.OutcomeUnknown) as lost:
+            client.upscaled_replay_capture('cancel')
+        cancel, query = self.transport.requests
+        self.assertEqual(cancel['action'], 'cancel')
+        self.assertEqual(query['op'], 'status')
+        self.assertEqual(query['query_id'], cancel['id'])
+        self.assertEqual(lost.exception.request_id, cancel['id'])
+        self.assertEqual(*self.transport.deadlines)
 
     def test_compact_marker_replies_preserve_the_native_process_identity_contract(self):
         for action, accepted, status in (('arm', True, 'armed'), ('stop', True, 'stopped'),
