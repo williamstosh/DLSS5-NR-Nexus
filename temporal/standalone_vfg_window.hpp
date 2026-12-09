@@ -548,7 +548,8 @@ class Window {
   void NotifySourceAccepted() noexcept {
     worker_->NotifyOutput();
   }
-  void Disable(bool reset_model = true) noexcept;
+  enum class ResetScope { OUTPUT, SOURCE };
+  void Disable(ResetScope scope = ResetScope::OUTPUT) noexcept;
   void BeginResize() noexcept;
   WindowResult EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept;
   void Query(WindowStatusDx12* status) const noexcept { *status = counters_; }
@@ -648,6 +649,7 @@ class Window {
   void ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept;
   HRESULT PrepareBaseCopy(Pending& pending, bool nonblocking) noexcept;
   void ObserveOutput() noexcept;
+  bool HasOwnedOutputDebt(const Settings& settings, Clock::time_point now) const noexcept;
   void RefreshDisplayVrr() noexcept;
   void RefineSourceToOutput(Clock::duration sample, uint64_t source, bool from_scan) noexcept;
   void ResetDisplayClock() noexcept;
@@ -2534,11 +2536,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   for (;;) {
     ApplySettings(settings_());
     const bool cancel_output = cancelled();
-    // A cancelled generation still owes its accepted B while this window
-    // owns the same active output budget. Disable/Resize clears ownership.
-    const bool retaining_cap = cancel_output && output_limit_.owner == PacingOwner::NEXUS
-        && output_limit_.target_fps == current_settings_.output_fps;
-    const auto cap = (current_settings_.enabled && (cancel_output ? retaining_cap : counters_.enabled)
+    // A cancelled generation or a replacement B on the same owner can
+    // still owe slots from frames that already reached physical Present.
+    const bool retaining_cap = (cancel_output && output_limit_.owner == PacingOwner::NEXUS
+        && output_limit_.target_fps == current_settings_.output_fps)
+        || (!counters_.enabled && HasOwnedOutputDebt(current_settings_, Clock::now()));
+    const auto cap = (current_settings_.enabled && ((!cancel_output && counters_.enabled) || retaining_cap)
                           && surface_.SupportsInterpolation() ? current_settings_.output_fps : 0u);
     if (cap != output_limit_.target_fps) {
       output_limit_ = {.target_fps = cap, .owner = (cap != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
@@ -3155,24 +3158,34 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   }
 }
 
-inline void Window::Disable(bool reset_model) noexcept {
+inline bool Window::HasOwnedOutputDebt(const Settings& settings, Clock::time_point now) const noexcept {
+  if (!settings.enabled || settings.output_fps == 0 || output_limit_.owner != PacingOwner::NEXUS
+      || output_limit_.target_fps != settings.output_fps || !next_budget_submission_
+      || last_output_submit_begin_ == Clock::time_point{}) return false;
+  return *next_budget_submission_ > Milliseconds(now);
+}
+
+inline void Window::Disable(ResetScope scope) noexcept {
   ResetHistory();
   pending_.reset();
-  last_output_submit_begin_ = {};
-  last_output_submitted_ = {};
-  last_output_ordinal_ = 0;
-  last_output_scan_ = {};
-  last_output_was_base_ = false;
-  last_output_budget_wait_ = {};
-  next_budget_submission_.reset();
-  output_period_ = {};
-  fixed_clock_ = {};
-  last_fixed_slot_.reset();
-  output_limit_ = {};
-  if (reset_model) {
+  const auto settings = settings_();
+  if (scope == ResetScope::OUTPUT || !HasOwnedOutputDebt(settings, Clock::now())) {
+    last_output_submit_begin_ = {};
+    last_output_submitted_ = {};
+    last_output_ordinal_ = 0;
+    last_output_scan_ = {};
+    last_output_was_base_ = false;
+    last_output_budget_wait_ = {};
+    next_budget_submission_.reset();
+    output_period_ = {};
+    fixed_clock_ = {};
+    last_fixed_slot_.reset();
+    output_limit_ = {};
+  }
+  if (scope == ResetScope::OUTPUT) {
     DisableModel();
   }
-  ApplySettings(settings_());
+  ApplySettings(settings);
   counters_.enabled = false;
   PublishStatus();
 }

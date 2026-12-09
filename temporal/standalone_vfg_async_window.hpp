@@ -609,7 +609,9 @@ inline void AsyncWindow::Consume() noexcept {
     if (queued_ == nullptr && stop_) return;
     if (reset_requested_) {
       reset_requested_ = false;
-      output_.Disable(false);
+      // Discard the source attempt while the same window still owns the
+      // physical chain. BeginResize and destruction release the output.
+      output_.Disable(Window::ResetScope::SOURCE);
     }
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
