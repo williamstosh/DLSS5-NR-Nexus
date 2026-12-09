@@ -580,6 +580,13 @@ inline void CheckRollingPhysicalLimit() {
     Check(std::abs(next_call - i * interval) < 1.e-8, "an equal one-ms tail still delivers 116 pictures/second");
     equal_tail = equal_tail.After(next_call, 1.);
   }
+  const auto refresh = 1000. / 120.;
+  const auto late_latch = open.WithVrrSpacing(interval + .6, interval, refresh);
+  Check(late_latch.next_scan_at == interval + .6 + refresh
+            && std::abs(open.WithVrrSpacing(interval + .1, interval, refresh).next_scan_at - 2. * interval) < 1.e-9,
+        "a late VRR latch recovers only actual 120/116 headroom, without accumulating each timer wake");
+  Check(open.WithVrrSpacing(3. * interval, interval, refresh).next_scan_at == 4. * interval,
+        "a missed full VRR interval restarts at actual time rather than claiming idle slots");
 }
 
 inline void CheckNaturallyPaidSourceBudget() {

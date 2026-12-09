@@ -98,6 +98,7 @@ struct SubmitBudget {
   double next_at = 0., interval_ms = 0.;
   Mode mode = Mode::PER_FRAME;
   double next_scan_at = 0.;
+  double refresh_minimum_ms = 0.;
 
   double Earliest(uint32_t source_phase_allowance, double call_to_scan_ms = 0.) const noexcept {
     if (mode == Mode::VRR_INTERVAL) return std::max(next_at, next_scan_at - call_to_scan_ms);
@@ -106,13 +107,21 @@ struct SubmitBudget {
     return next_at - (mode == Mode::SOURCE_GROUP ? source_phase_allowance * interval_ms : 0.);
   }
 
-  SubmitBudget WithVrrSpacing(double previous_display) const noexcept {
-    return {next_at, interval_ms, Mode::VRR_INTERVAL, previous_display + interval_ms};
+  SubmitBudget WithVrrSpacing(double previous_display, std::optional<double> last_reserved = {},
+                              double refresh_minimum = 0.) const noexcept {
+    const auto period_due = last_reserved.value_or(previous_display) + interval_ms;
+    // A late latch may recover only the headroom between C and this output's
+    // real maximum refresh. A missed whole period cannot fund a catch-up burst.
+    const auto minimum = (refresh_minimum > 0. ? refresh_minimum : interval_ms);
+    const auto next_scan = (previous_display >= period_due ? previous_display + interval_ms
+        : std::max(period_due, previous_display + minimum));
+    return {next_at, interval_ms, Mode::VRR_INTERVAL, next_scan, minimum};
   }
 
   SubmitBudget After(double submitted_at, double call_to_scan_ms = 0.) const noexcept {
     if (mode == Mode::VRR_INTERVAL) {
-      return {submitted_at, interval_ms, mode, std::max(next_scan_at, submitted_at + call_to_scan_ms) + interval_ms};
+      return SubmitBudget{submitted_at, interval_ms}.WithVrrSpacing(
+          submitted_at + call_to_scan_ms, next_scan_at, refresh_minimum_ms);
     }
     if (mode == Mode::SOURCE_GROUP) return AfterUnpaced(submitted_at);
     // The existing per-frame route preserves its phase through a late wake.
@@ -466,8 +475,14 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         const auto preferred_start = nominal - phase.tail_ms;
         // With a real output budget the next call may already have a slot.
         // Prepare the next image for that slot if the pair still fits.
-        const auto budget_start = (capped != nullptr ? capped->budget.Earliest(0, phase.call_to_scan_ms)
-                                                          - capped->image.record_ms : preferred_start);
+        auto budget_start = (capped != nullptr ? capped->budget.Earliest(0, phase.call_to_scan_ms)
+                                                     - capped->image.record_ms : preferred_start);
+        if (capped != nullptr && capped->budget.mode == SubmitBudget::Mode::VRR_INTERVAL
+            && !phase.not_before && !phase.copy_enqueued && start < budget_start) {
+          // A readable I can finish its backbuffer work before the reserved
+          // call. Recheck the same opportunity and B after staging; do not flip early.
+          budget_start = start;
+        }
         start = std::max(start, std::min(preferred_start, budget_start));
       }
       auto image_display = start + scan_tail;

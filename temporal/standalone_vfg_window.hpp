@@ -761,6 +761,7 @@ class Window {
   std::optional<BaseTime> previous_base_scan_, previous_base_estimate_;
   Clock::time_point last_output_budget_wait_;
   std::optional<double> next_budget_submission_;
+  std::optional<double> last_vrr_scan_slot_;
   PhysicalPresentHistory physical_presents_;
   Clock::time_point cap_idle_begin_, cap_idle_end_;
   bool last_output_was_base_ = false;
@@ -1747,6 +1748,7 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
 inline void Window::ResetDisplayClock() noexcept {
   base_display_timing_ = {};
   call_to_scan_ = {};
+  last_vrr_scan_slot_.reset();
   source_to_output_.reset();
   previous_base_scan_.reset();
   display_vrr_ = {};
@@ -1902,6 +1904,7 @@ inline void Window::RefreshDisplayVrr() noexcept {
   const auto reanchor = [&] {
     base_display_timing_ = {};
     call_to_scan_ = {};
+    last_vrr_scan_slot_.reset();
     fixed_clock_ = {};
     last_fixed_slot_.reset();
     fixed_classifier_.Reset(refresh_rate_.Numerator, refresh_rate_.Denominator);
@@ -1953,6 +1956,7 @@ inline void Window::ObserveOutput() noexcept {
   if (status == DXGI_ERROR_FRAME_STATISTICS_DISJOINT || (!has_clock && fixed_clock_.IsValid())) {
     base_display_timing_ = {};
     call_to_scan_ = {};
+    last_vrr_scan_slot_.reset();
     fixed_clock_ = {};
     last_fixed_slot_.reset();
     refresh_clock_at_ = {};
@@ -2468,6 +2472,8 @@ inline HRESULT Window::PresentPhysical(
     } else {
       next_budget_submission_.reset();
     }
+    last_vrr_scan_slot_ = (budget != nullptr && budget->mode == pacing::playout::SubmitBudget::Mode::VRR_INTERVAL
+                               ? std::optional(budget->next_scan_at) : std::nullopt);
     last_output_ordinal_ = ordinal;
     last_output_scan_ = {};
     last_physical_phase_ = phase;
@@ -2646,6 +2652,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       output_limit_ = {.target_fps = cap, .owner = (cap != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
       last_output_budget_wait_ = {};
       next_budget_submission_.reset();
+      last_vrr_scan_slot_.reset();
       // The new cap applies prospectively. The first new call still uses
       // the last physical call as its pacing anchor.
       physical_presents_.Reset();
@@ -2731,7 +2738,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       physical_budget = playout::SubmitBudget{next_submit, cap_period};
       if (vrr_cap && last_output_submit_begin_ != Clock::time_point{}) {
-        physical_budget = physical_budget->WithVrrSpacing(Milliseconds(last_output_submit_begin_ + previous_call_tail));
+        physical_budget = physical_budget->WithVrrSpacing(Milliseconds(last_output_submit_begin_ + previous_call_tail),
+            last_vrr_scan_slot_, 1000. * refresh_rate_.Denominator / refresh_rate_.Numerator);
       }
     }
     // Above the active VRR range a paid source keeps its playout contract.
@@ -2759,6 +2767,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto limited = capped_base_work.Project(now, capped_output->budget.Earliest(0, call_tail(0)));
         if (limited.display_at > open.display_at) {
           pending.base_blocked_by_output_limit = true;
+          if (!pending.first_base_opportunity && !output_queued_ && !pending.generated_copy
+              && (last_picture_.source != pending.source.sequence || last_picture_.IsBase())) {
+            // This B is ready on the writable original buffer. Its *uncapped*
+            // projected opportunity still teaches the source clock; the wait we own does not.
+            pending.first_base_opportunity = SlotTime{open.display_at,
+                pacing::exact::Rational::FromLegacyMilliseconds(open.display_at)};
+          }
         }
       }
     }
@@ -3372,6 +3387,7 @@ inline void Window::Disable(ResetScope scope) noexcept {
     last_output_was_base_ = false;
     last_output_budget_wait_ = {};
     next_budget_submission_.reset();
+    last_vrr_scan_slot_.reset();
     physical_presents_.Reset();
     output_period_ = {};
     fixed_clock_ = {};
