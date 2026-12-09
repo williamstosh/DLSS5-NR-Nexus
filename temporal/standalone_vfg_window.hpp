@@ -380,8 +380,8 @@ struct PhaseWorkTiming {
 };
 #endif
 
-// The SDK may block while submitting a later phase. Keep earlier pictures
-// readable as soon as their own CUDA event and endpoint comparison complete.
+// Advance the effect once this phase's CUDA commands have completed. The
+// comparison can then publish the earlier phase while the next Run submits.
 class PhaseVerifier {
  public:
   struct Work {
@@ -406,9 +406,13 @@ class PhaseVerifier {
     std::unique_lock lock(mutex_);
     wake_.wait(lock, [&] { return !work_; });
     if (!result_.error.Ok() || work.batch.cancelled.load(std::memory_order_acquire)) return false;
+    comparison_started_ = false;
     work_.emplace(work);
     wake_.notify_all();
-    return true;
+    // A later SDK call can contend with the execution of an earlier phase.
+    // The completion event gives the earlier phase priority on the effect's stream.
+    wake_.wait(lock, [&] { return comparison_started_ || !work_; });
+    return result_.error.Ok();
   }
 
   Result Finish() {
@@ -418,7 +422,7 @@ class PhaseVerifier {
   }
 
  private:
-  static Result Verify(const Work& work) {
+  Result Verify(const Work& work) {
     auto& batch = work.batch;
     auto& generator = work.generator;
     const auto& submitted = work.submitted;
@@ -430,6 +434,11 @@ class PhaseVerifier {
     }
 #endif
     if (!started.Ok()) return {.error = started};
+    {
+      std::unique_lock lock(mutex_);
+      comparison_started_ = true;
+      wake_.notify_all();
+    }
     const auto result = generator.FinishEndpointCheck(submitted);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (work.timing != nullptr) {
@@ -480,6 +489,7 @@ class PhaseVerifier {
   std::condition_variable_any wake_;
   std::optional<Work> work_;
   Result result_;
+  bool comparison_started_ = false;
   std::jthread thread_;
 };
 
