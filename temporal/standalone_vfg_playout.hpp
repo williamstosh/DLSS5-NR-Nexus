@@ -80,11 +80,11 @@ struct Phase {
 struct SubmitBudget {
   double next_at = 0., interval_ms = 0.;
 
-  double After(double submitted_at) const noexcept {
+  SubmitBudget After(double submitted_at) const noexcept {
     const auto next = next_at + interval_ms;
     // Preserve cadence through a late wake. After a missed whole interval,
     // start again at the real submit so idle time cannot fund a burst.
-    return (submitted_at < next ? next : submitted_at + interval_ms);
+    return {submitted_at < next ? next : submitted_at + interval_ms, interval_ms};
   }
 };
 
@@ -111,6 +111,7 @@ struct PresentationWork {
 struct CappedOutput {
   SubmitBudget budget;
   PresentationWork image, following_base;
+  std::optional<double> first_scan_at;
 };
 
 struct Opportunity {
@@ -127,7 +128,8 @@ struct Observation {
   std::span<const Phase> phases;
   uint32_t last_phase = 0;  // Highest actually accepted I for this source.
   bool base_ready = false, base_retry = false, invalidated = false, older_base_owed = false;
-  // Set only for an accepted successor with a real, competing B opportunity.
+  // Set only for a ready successor with a competing B opportunity. The
+  // capped route compares its third physical call against this display time.
   std::optional<double> successor_base_at;
   Output output = Output::CONTINUOUS;
   std::optional<CappedOutput> capped_output;
@@ -399,12 +401,19 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         if (phase.copy_enqueued) work.record_ms = 0.;
         if (phase.copy_retired) work.gpu_copy_ms = 0.;
         const auto image = work.Project(start, capped->budget.next_at);
-        const auto next_submit = capped->budget.After(image.submit_at);
-        const auto following_base = capped->following_base.Project(image.accepted_at, next_submit);
-        // B can start its copy after I's receipt, during the next budget
-        // interval. Reserve its real work against the original B deadline.
-        image_display = image.display_at;
-        if (following_base.display_at > output_bound || image_display >= last_image_display) continue;
+        const auto base_budget = capped->budget.After(image.submit_at);
+        const auto following_base = capped->following_base.Project(image.accepted_at, base_budget.next_at);
+        // Copies can start after the preceding receipt. A short corrected
+        // submit interval cannot shorten a known whole-frame scan interval.
+        image_display = std::max(image.display_at, capped->first_scan_at.value_or(image.display_at));
+        const auto base_display = std::max(following_base.display_at, image_display + full_scan_gap);
+        if (base_display > output_bound || image_display >= last_image_display) continue;
+        if (input.successor_base_at) {
+          const auto successor_budget = base_budget.After(following_base.submit_at);
+          const auto successor = capped->following_base.Project(following_base.accepted_at, successor_budget.next_at);
+          const auto successor_display = std::max(successor.display_at, base_display + full_scan_gap);
+          if (successor_display > *input.successor_base_at) continue;
+        }
         stop = std::min(last_image_display, output_bound) - work.display_ms;
       } else if (start > stop || (!fixed && full_scan_gap == 0. && start >= image_cutoff)) {
         continue;

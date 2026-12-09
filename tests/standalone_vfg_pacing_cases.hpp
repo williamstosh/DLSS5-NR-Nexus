@@ -293,7 +293,8 @@ inline void CheckContinuousCap() {
   const SubmitBudget budget{.next_at = I1_CALL + 2. * PERIOD, .interval_ms = PERIOD};
   const auto ready_at = budget.next_at - image.record_ms;
   const auto i3 = image.Project(ready_at, budget.next_at);
-  const auto with_i3 = base.Project(i3.accepted_at, budget.After(i3.submit_at));
+  const auto after_i3 = budget.After(i3.submit_at);
+  const auto with_i3 = base.Project(i3.accepted_at, after_i3.next_at);
   const auto without_i3 = base.Project(I2_RETURN, budget.next_at);
   Check(I2_RETURN + 2. * PERIOD + OLD_B_SCAN - OLD_B_CALL > B_DEADLINE
             && with_i3.display_at < B_DEADLINE && i3.submit_at == budget.next_at,
@@ -313,16 +314,33 @@ inline void CheckContinuousCap() {
   phase.copy_enqueued = phase.copy_retired = true;
   observed.now = budget.next_at;
   Check(Choose(group, observed).action == Action::IMAGE, "VFG does not reapply the copy lead to an already staged I3");
-  const auto next = base.Project(without_i3.accepted_at, budget.After(without_i3.submit_at));
-  observed.successor_base_at = next.display_at;
+  const auto successor_without_i3 = base.Project(without_i3.accepted_at, budget.After(without_i3.submit_at).next_at);
+  const auto successor_with_i3 = base.Project(with_i3.accepted_at, after_i3.After(with_i3.submit_at).next_at);
+  Check(with_i3.display_at == successor_without_i3.display_at
+            && std::abs(successor_with_i3.display_at - 60.355538462) < 1.e-7,
+        "VFG 1834 I3 and B appear to fit if the third capped call is omitted");
+  observed.successor_base_at = successor_without_i3.display_at;
+  Check(Choose(group, observed).action == Action::BASE,
+        "VFG declines I3 rather than pushing the ready successor's 50.74 ms slot to 60.36 ms");
+  observed.successor_base_at = 60.5;
   Check(Choose(group, observed).action == Action::IMAGE,
-        "VFG composes a ready successor's cap slot using the same cost as the pending B");
-  observed.successor_base_at = next.display_at - .1;
-  Check(Choose(group, observed).action == Action::BASE, "VFG protects an earlier real successor B opportunity");
+        "VFG keeps I3 when a ready successor has natural slack through its actual third slot");
+  observed.successor_base_at = 60.3;
+  Check(Choose(group, observed).action == Action::BASE,
+        "VFG declines I3 when the third scan exceeds even a later successor deadline");
+  auto slower_scan = group;
+  slower_scan.base_at = 54.;
+  observed.successor_base_at = 61.;
+  observed.scan_mode = ScanMode::FULL_FRAME;
+  observed.minimum_full_scan_interval_ms = 12.;
+  Check(Choose(slower_scan, observed).action == Action::BASE,
+        "VFG requires three distinct whole-frame scans even when all three capped calls fit");
+  observed.scan_mode = ScanMode::UNCONFIRMED;
+  observed.minimum_full_scan_interval_ms.reset();
   observed.successor_base_at.reset();
   observed.capped_output->budget.next_at += .5;
   Check(Choose(group, observed).action == Action::BASE, "VFG falls back to B when cap pressure really displaces I3");
-  observed.capped_output->budget.next_at = budget.After(i3.submit_at);
+  observed.capped_output->budget = after_i3;
   observed.now = i3.accepted_at;
   observed.last_phase = 3;
   opportunity = {.display_at = with_i3.display_at + 1., .writable_at = observed.now};
@@ -334,13 +352,13 @@ inline void CheckContinuousCap() {
 
   SubmitBudget clock{0., PERIOD};
   for (size_t i = 0; i < 1040; ++i) {
-    clock.next_at = clock.After(clock.next_at + (i % 2 == 0 ? .6 : 0.));
+    clock = clock.After(clock.next_at + (i % 2 == 0 ? .6 : 0.));
   }
   Check(std::abs(clock.next_at - 10000.) < 1.e-7, "VFG 104 budget retains exactly 1040 opportunities over 10 seconds");
   const auto missed_slot = clock.next_at + PERIOD;
-  Check(clock.After(missed_slot) == missed_slot + PERIOD, "VFG misses one full slot without banking a second call");
+  Check(clock.After(missed_slot).next_at == missed_slot + PERIOD, "VFG misses one full slot without banking a second call");
   const auto after_idle = clock.next_at + 50. * PERIOD;
-  clock.next_at = clock.After(after_idle);
+  clock = clock.After(after_idle);
   Check(clock.next_at == after_idle + PERIOD, "VFG 104 budget accrues no slots while idle");
 }
 

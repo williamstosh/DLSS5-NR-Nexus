@@ -2350,7 +2350,7 @@ inline HRESULT Window::PresentPhysical(
     }
     last_output_submit_begin_ = called;
     last_output_submitted_ = returned;
-    next_budget_submission_ = (budget != nullptr ? std::optional(budget->After(Milliseconds(called))) : std::nullopt);
+    next_budget_submission_ = (budget != nullptr ? std::optional(budget->After(Milliseconds(called)).next_at) : std::nullopt);
     last_output_ordinal_ = ordinal;
     last_output_scan_ = {};
     last_output_was_base_ = phase == 0;
@@ -2585,7 +2585,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       auto image_work = base_work;
       image_work.after_receipt_ms = Milliseconds(display_cost_);
       capped_output = playout::CappedOutput{.budget = {next_submit, cap_period}, .image = image_work,
-                                             .following_base = base_work};
+                                            .following_base = base_work,
+                                            .first_scan_at = (full_scan_ms > 0. ? std::optional(earliest_distinct_scan) : std::nullopt)};
       capped_base_work = base_work;
       if (base_staged) {
         capped_base_work.record_ms = 0.;
@@ -2640,20 +2641,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     uint32_t readable = 0;
     std::array<playout::Phase, vfg::MAX_OUTPUT_SLOTS> phases{};
     size_t phase_count = 0;
-    std::optional<double> successor_due;
+    std::optional<double> successor_due, capped_successor_natural;
     const auto* next = (backpressure != nullptr ? backpressure->queued_base.load(std::memory_order_acquire) : nullptr);
     if (next != nullptr && next->epoch == pending.source.epoch && next->sequence == pending.source.sequence + 1) {
       const auto completed = backpressure->snapshots->GetCompletedValue();
       if (completed != UINT64_MAX && completed >= next->value) {
         const auto next_interval = std::max(Clock::duration{1}, next->arrival - pending.source.arrival - pending.source.late_pacing_time);
         const auto natural_next = Milliseconds(pending.source.source_clock + next_interval + source_to_output_.value_or(Clock::duration{}));
-        // It is a factual queued B with a completed producer. It only claims
-        // opportunity after this B can leave and after its own normal clock.
         if (capped_output) {
-          const auto& budget = capped_output->budget;
-          const auto base_only = capped_base_work.Project(now, budget.next_at);
-          const auto after_base = capped_output->following_base.Project(base_only.accepted_at, budget.After(base_only.submit_at));
-          successor_due = std::max(natural_next, after_base.display_at);
+          capped_successor_natural = natural_next;
         } else {
           successor_due = std::max(natural_next, baseline_b + (fixed ? step : cap_period));
         }
@@ -2768,6 +2764,16 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const bool invalid = pending.playout_clock_epoch != pacing_epoch_ || cancel_output;
       const bool retry_base = pending.retry_phase == 0u;
       const auto natural_base = group.natural_base_at.value_or(group.base_at);
+      if (capped_successor_natural) {
+        const auto& cap = *capped_output;
+        const auto base_only = capped_base_work.Project(std::max(now, natural_base - group.base_tail_ms), cap.budget.next_at);
+        const auto next_budget = cap.budget.After(base_only.submit_at);
+        const auto successor = cap.following_base.Project(base_only.accepted_at, next_budget.next_at);
+        const auto base_scan = std::max(base_only.display_at, earliest_distinct_scan);
+        // Spend only slack up to the successor's natural time or lateness
+        // the two actual bases already incur without inserting an image.
+        successor_due = std::max({*capped_successor_natural, successor.display_at, base_scan + full_scan_ms});
+      }
       const bool exhausted_without_image = finished && readable == 0 && last_phase == 0;
       const auto due = std::max(natural_base, std::min(group.base_at, successor_due.value_or(group.base_at)));
       auto base_slot = due;
