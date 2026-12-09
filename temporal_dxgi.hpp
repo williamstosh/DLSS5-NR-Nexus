@@ -1134,7 +1134,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
               } else {
                 frame.final_color = complete_base;
                 frame.ui = nullptr;
-                frame.enabled = false;
               }
             }
             functions.prepare(window_owner, &frame, &pending_receipt);
@@ -1142,17 +1141,15 @@ class FrontendDx12 final : public IDXGISwapChain4 {
               // The VFG owner queues every GUI read during Prepare on this
               // queue. The capture can retire while a physical B is busy.
               CompleteHostGui(&capture, true);
-              if (!frame.enabled) {
-                pending_receipt.result = backend::WindowResult::HOST_GUI_FAILED;
-              }
             }
           }
+        } else if (nvidia_vfg_output) {
+          // The closed B is still the same final NR/FX color with GUI baked in.
+          frame.ui = nullptr;
+          functions.prepare(window_owner, &frame, &pending_receipt);
         } else {
-          if (nvidia_vfg_output || xefg_handoff.select_base != nullptr) {
+          if (xefg_handoff.select_base != nullptr) {
             frame.enabled = false;
-            if (nvidia_vfg_output) {
-              frame.ui = nullptr;
-            }
             functions.prepare(window_owner, &frame, &pending_receipt);
           } else {
             functions.disable(window_owner);

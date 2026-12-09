@@ -235,10 +235,14 @@ inline void Run(d3d12_test::Gpu* gpu, bool metadata_prepare = false) {
             && frontend->GetCurrentBackBufferIndex() == 0,
         "DX11 VFG accepted B clears retry while the application buffer stays stable");
 
-  Check(frontend->Present(0, 0) == S_OK && test.source_prepares == 2 && test.owner_prepares == 2
+  Check(NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr)
+            && frontend->Present(0, 0) == S_OK && test.source_prepares == 2 && test.owner_prepares == 2
             && test.source.application_attempt == initial_source.application_attempt + 1
-            && test.source.producer_value > initial_source.producer_value,
-        "DX11 VFG closes the next source only after accepting the first B");
+            && test.source.producer_value > initial_source.producer_value
+            && test.prepared.enabled && test.prepared.ui == nullptr
+            && test.prepared.final_color == test.prepared.complete_base
+            && test.prepared.producer_value == test.source.producer_value,
+        "DX11 VFG missing GUI layer uses the next exact closed B as its final color");
   expect_closed_color(PACKED_BLUE);
 
   ComPtr<ID3D11Device5> fence_device;

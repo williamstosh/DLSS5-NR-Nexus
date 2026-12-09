@@ -327,9 +327,11 @@ void RunNvidiaVfgFrontend() {
   const backend::HostGuiDrawDx12 draw{.frontend = app.Get(), .queue = gpu.queue.Get(),
       .complete_base = gui_buffer.Get(), .buffer_index = app->GetCurrentBackBufferIndex()};
   Check(dxgi::ObserveHostGuiDx12(&draw) != 0 && app->Present(0, 0) == S_OK
-          && !fixture.prepared_frame.enabled && fixture.submitted_result == backend::WindowResult::HOST_GUI_FAILED
+          && fixture.prepared_frame.enabled && fixture.submitted_result == backend::WindowResult::READY
+          && fixture.prepared_frame.ui == nullptr && fixture.prepared_frame.final_color == fixture.prepared_frame.complete_base
+          && fixture.prepared_frame.producer_value == fixture.last_closed_color_value
           && fixture.submitted_base == second,
-        "VFG GUI capture failure still delivers complete B");
+        "VFG missing GUI layer uses the exact closed B as its final color");
   gui_buffer = fixture.ApplicationBuffer(app->GetCurrentBackBufferIndex());
   fixture.Upload(gui_buffer.Get(), first);
   auto scene = gpu.Texture(desc.Width, desc.Height, desc.Format);

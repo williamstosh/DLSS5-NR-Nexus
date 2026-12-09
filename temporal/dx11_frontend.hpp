@@ -1746,7 +1746,6 @@ class Frontend final : public IDXGISwapChain4 {
           input.discontinuity = true;
         }
         const bool gui_drawn = host_gui_draw_attempt == pending_source.application_attempt;
-        bool gui_missing = false;
         if (!input.enabled) {
           input.ui = nullptr;
         } else if (input.media.identified) {
@@ -1763,9 +1762,10 @@ class Frontend final : public IDXGISwapChain4 {
           input.premultiplied_ui = true;
           queued_gui_read = true;
         } else if (gui_drawn) {
-          input.enabled = false;
+          // The closed B still provides the final NR/FX color with GUI baked in.
+          input.final_color = input.complete_base;
+          input.color_state = D3D12_RESOURCE_STATE_COMMON;
           input.ui = nullptr;
-          gui_missing = true;
         }
         if (can_prepare_before_base) {
           // The metadata callback has no GPU reads. The VFG owner imports
@@ -1778,9 +1778,6 @@ class Frontend final : public IDXGISwapChain4 {
           }
         }
         window_functions.prepare(window_owner, &input, &pending_receipt);
-        if (gui_missing) {
-          pending_receipt.result = WindowResult::HOST_GUI_FAILED;
-        }
       } else if (managed && (host_base || !prepared || !input.enabled || !full_source)) {
         input.enabled = false;
         window_functions.prepare(window_owner, &input, &pending_receipt);
