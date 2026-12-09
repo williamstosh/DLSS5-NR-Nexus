@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg::pacing::playout {
 
@@ -29,9 +30,16 @@ enum class Action : uint8_t { WAIT, IMAGE, BASE, RETRY_BASE, OLDER_BASE };
 // period of the next pair. Two new intervals carry a sustained cadence change.
 struct GameCadence {
   std::array<double, 3> periods{};
-  unsigned count = 0, next = 0;
+  size_t count = 0, next = 0;
+  bool previous_uncapped = false;
 
-  void Record(double period) noexcept {
+  void Advance(bool uncapped_source, double period) noexcept {
+    if (!uncapped_source) {
+      *this = {};
+      return;
+    }
+    // The first arrival after a transition still spans the old source meter.
+    if (!std::exchange(previous_uncapped, true)) return;
     if (!(period > 0.) || !std::isfinite(period)) return;
     periods[next] = period;
     next = (next + 1) % periods.size();

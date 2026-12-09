@@ -2434,14 +2434,15 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
       || history_->sequence + 1 != frame.source_sequence || history_->color_version >= frame.color_version))) {
     ResetHistory();
   }
+  Clock::duration observed{};
   if (history_ && history_->arrival < now) {
-    auto observed = now - history_->arrival;
+    observed = now - history_->arrival;
     if (observed > history_->late_pacing_time) {
       observed -= history_->late_pacing_time;
     }
     MeasureDuration(observed, &source_period_);
-    game_cadence_.Record(Milliseconds(observed));
   }
+  game_cadence_.Advance(settings.output_fps == 0 && prepared_model != nullptr && !frame.media.identified, Milliseconds(observed));
 
   PreparedModel direct;
   if (prepared_model == nullptr) {
@@ -2781,6 +2782,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         reported_base_timing_ = {};
         display_cost_ = {};
       }
+      if (cap != 0) game_cadence_ = {};
       output_limit_ = {.target_fps = cap, .owner = (cap != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
       last_output_budget_wait_ = {};
       next_budget_submission_.reset();
@@ -3100,9 +3102,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             }
           }
         }
-        const auto game_period = cap == 0 && pending.async_intake && prepare_continuous ? game_cadence_.Period() : 0.;
+        const bool unrestricted_game = cap == 0 && pending.async_intake && prepare_continuous;
         const auto source_cycle = (batch->media ? Milliseconds(batch->media->base_due - batch->media->previous_due)
-                                   : game_period > 0. ? game_period : exact_cycle > 0. ? exact_cycle : Milliseconds(source_period_));
+                                   : unrestricted_game ? game_cadence_.Period()
+                                   : exact_cycle > 0. ? exact_cycle : Milliseconds(source_period_));
         const auto first = batch->FirstPhase();
         const bool i1_ready = (readable & (1u << first)) != 0;
         const auto prior = playout_service_cache_[first - 1].Durations();
