@@ -209,6 +209,8 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 
 用 `SourceArrivalQpc` 和 `Preparation` 对齐源帧进入原窗与派发结果。`InputFence / InputFenceValue` 标识同组最终色输入，`ImageFence / ImageFenceValue` 标识生成图的 CUDA 信号，`ImageFenceCompletedAtPresent` 记录交图时观测到的完成值。`Phase=0` 的 `PhaseCloseQpc` 记结组时刻，`PhaseCloseReason` 区分真实帧接纳、真实帧失败、逐相处理完毕、期限已到、无可用时隙和输出失败。`PhaseDeadlineFromArrivalUs` 与 `PhaseTargetFromArrivalUs` 分别记录该组期限和最近所查相位的目标。
 
+`ProductPlayoutPreferredAdvanceUs` 记录已验插帧借用前一基础帧的物理提交时间择时时，比原名义最早提交时刻提前的微秒数。正值随该次物理调用记录。实际换图提前量需再按相同画面的扫描时刻计算。旧轨迹的 `UsedRollingPlan` 继续按原字段解读。
+
 `LastWaitPhase` 和 `LastPhaseWaitWakeQpc` 标记呈现线程最后一次相位等待返回。归约中的 `worker_phases` 以同进程、同代和同一输入围栏及值关联，保留 SDK 提交、端点检查、相位发布和退休 QPC，即使工作线程在 B 提交后才完成。0 或缺值表示该点未观察，GPU 输入完成仍用围栏观测或 GPU 事件核对。
 
 `BasePreparedQpc` 标记真实帧复制提交完成的 CPU 观测时间。结合 `BaseTargetFromArrivalUs`、`BasePacingWaitUs`、物理调用与显示时间，可以区分备图成本、尾相等待和显示队列耗时。允许撕裂时，`PhaseFeedbackOrdinal` 或 `PreviousPhaseReportedOrdinal` 表示原交换链已报告显示的前驱 Present ID。`PreviousPhaseReportedQpc` 是 CPU 读到该回报的时间，`BaseFeedbackProbes` 记录检查次数。`DeferredForPredecessorMask` 和 `SkippedForPredecessorMask` 标记已知前驱仍排队时的后相延候及跳过。实际显示时间仍以同 ETL 匹配的显示记录为准。

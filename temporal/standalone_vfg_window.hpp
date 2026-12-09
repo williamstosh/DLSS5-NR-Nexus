@@ -626,7 +626,7 @@ class Window {
     int64_t playout_previous_base_scan_us = 0, playout_preferred_advance_us = 0;
     int64_t playout_i1_forecast_us = 0, playout_wait_us = 0, playout_source_period_us = 0;
     int64_t opportunity_us = 0, opportunity_width_us = 0, natural_base_us = 0;
-    bool reachable_base = false, used_rolling_plan = false, fixed_opportunity = false, observed_cadence = false;
+    bool reachable_base = false, fixed_opportunity = false, observed_cadence = false;
     InterpolationEnd end_reason = InterpolationEnd::NONE;
 #endif
   };
@@ -2373,7 +2373,6 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt32(pending.considered_phases, "ConsideredPhaseMask"),
         TraceLoggingUInt32(pending.reachable_phases, "ReachablePhaseMask"),
         TraceLoggingBool(pending.reachable_base, "ReachableBase"),
-        TraceLoggingBool(pending.used_rolling_plan, "UsedRollingPlan"),
         TraceLoggingUInt32(pending.playout_reason, "ProductPlayoutReason"),
         TraceLoggingUInt32(pending.playout_wake_count, "ProductPlayoutWakeCount"),
         TraceLoggingUInt32(pending.playout_calibrated_phases, "ProductPlayoutCalibratedPhaseMask"),
