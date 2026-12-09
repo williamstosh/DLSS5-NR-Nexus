@@ -169,6 +169,7 @@ struct Worker {
   bool stopping = false;
   std::shared_ptr<Images> images;
   std::shared_ptr<Batch> batch;
+  std::shared_ptr<Batch> active_batch;
   VfgAvailability availability = VfgAvailability::DISABLED;
   int32_t runtime_result = 0;
   uint64_t output_allocation_failed_generation = 0;
@@ -180,10 +181,15 @@ struct Worker {
         && !batch.finished.load(std::memory_order_acquire)) SetEvent(input_cancelled.get());
   }
 
+  void CancelBatches() const noexcept {
+    if (batch != nullptr) Cancel(*batch);
+    if (active_batch != nullptr && active_batch != batch) Cancel(*active_batch);
+  }
+
   void Stop() noexcept {
     std::unique_lock lock(mutex);
     stopping = true;
-    if (batch != nullptr) Cancel(*batch);
+    CancelBatches();
     wake.notify_all();
   }
 
@@ -261,7 +267,7 @@ class Window {
   void CancelPreparedInterpolation() noexcept {
     if (worker_ == nullptr) return;
     std::unique_lock lock(worker_->mutex);
-    if (worker_->batch != nullptr) worker_->Cancel(*worker_->batch);
+    worker_->CancelBatches();
     worker_->wake.notify_all();
   }
   void Disable() noexcept;
@@ -406,6 +412,7 @@ inline void RunGeneratorWorker(Worker& worker) {
       revision = request.revision;
       worker.retrying_evaluation = false;
       handled_batch.reset();
+      worker.active_batch.reset();
       lock.unlock();
       retire();
       if (!request.enabled) continue;
@@ -450,6 +457,7 @@ inline void RunGeneratorWorker(Worker& worker) {
       continue;
     }
     handled_batch = worker.batch;
+    worker.active_batch = handled_batch;
     auto& batch = *handled_batch;
     lock.unlock();
     vfg::Error error;
@@ -800,7 +808,7 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
 
 inline void Window::ResetHistory() noexcept {
   std::unique_lock lock(worker_->mutex);
-  if (worker_->batch != nullptr) worker_->Cancel(*worker_->batch);
+  worker_->CancelBatches();
   if (pending_.has_value()) {
     pending_->interpolation_closed = true;
     pending_->source.input_slot.reset();
@@ -998,7 +1006,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
       source_period_ = (source_period_.count() > 0 ? (source_period_ * 3 + observed) / 4 : observed);
     }
     std::shared_ptr<Images> images;
-    std::shared_ptr<Batch> inflight;
+    std::shared_ptr<Batch> requested, active;
     {
       std::shared_lock lock(worker_->mutex);
       if (worker_->availability != VfgAvailability::READY) {
@@ -1006,14 +1014,22 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
       }
       if (worker_->output_allocation_failed_generation == generation_) return WindowResult::FAILED;
       images = worker_->images;
-      inflight = worker_->batch;
+      requested = worker_->batch;
+      active = worker_->active_batch;
     }
     if (images == nullptr) return WindowResult::WARMING;
-    const bool worker_busy = inflight != nullptr && !inflight->finished.load(std::memory_order_acquire);
+    const auto pending_reads = [](const auto& batch) {
+      return batch != nullptr && !batch->finished.load(std::memory_order_acquire);
+    };
+    const bool requested_busy = pending_reads(requested);
+    const bool active_busy = pending_reads(active);
     std::optional<uint32_t> index;
     for (uint32_t candidate = 0; candidate < images->inputs.size(); ++candidate) {
+      // The requested pair can become active while this source is recording.
+      // An earlier cancelled pair can also still own its actual CUDA reads.
       if ((history_.has_value() && history_->input_slot == candidate)
-          || (worker_busy && (inflight->previous == candidate || inflight->current == candidate))) continue;
+          || (requested_busy && (requested->previous == candidate || requested->current == candidate))
+          || (active_busy && (active->previous == candidate || active->current == candidate))) continue;
       index = candidate;
       break;
     }
@@ -1092,7 +1108,8 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
     ++input_value_;
     pending.source.input_slot = index;
     if (frame.media.identified && !media) return WindowResult::MEDIA_BASE_ONLY;
-    if (frame.discontinuity || worker_busy || !history_.has_value() || !history_->input_slot.has_value()) return WindowResult::WARMING;
+    const bool can_queue = !requested_busy || (async_intake && requested->cancelled.load(std::memory_order_acquire));
+    if (frame.discontinuity || !can_queue || !history_.has_value() || !history_->input_slot.has_value()) return WindowResult::WARMING;
     auto batch = std::make_shared<Batch>();
     batch->generation = generation_;
     batch->previous = *history_->input_slot;

@@ -301,6 +301,7 @@ inline void RunWorker(vfg::Worker& worker) {
     return;
   }
   const auto batch = worker.batch;
+  worker.active_batch = batch;
   lock.unlock();
   const std::unique_ptr<void, decltype(&CloseHandle)> input_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
   const auto& input_fence = script->images->input_ready;
@@ -614,7 +615,8 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
   gpu->Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 }
 
-enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE, GENERATED_RETRY, NONBLOCKING, DBL_BUSY, ORDERED_INPUT };
+enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE, GENERATED_RETRY, NONBLOCKING, DBL_BUSY,
+                         ORDERED_INPUT, QUEUED_INPUT };
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color, UINT flags = 0, HRESULT expected = S_OK) {
   ComPtr<ID3D12Resource> app;
@@ -803,7 +805,8 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.compositor_ready, "VFG real GUI compositor");
 
   Case test{.gpu = gpu, .format = format, .fake_worker = true};
-  if (scenario == FixtureCase::ORDERED_INPUT) {
+  const bool queued_input = scenario == FixtureCase::QUEUED_INPUT;
+  if (scenario == FixtureCase::ORDERED_INPUT || queued_input) {
     test.settings.multiplier = 2;
     test.mock_physical_present = true;
   }
@@ -851,7 +854,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   }
   HWND physical_window = nullptr;
   Check(test.physical->GetHwnd(&physical_window) == S_OK && physical_window == window, "VFG uses original HWND");
-  if (scenario == FixtureCase::ORDERED_INPUT) {
+  if (scenario == FixtureCase::ORDERED_INPUT || queued_input) {
     ComPtr<ID3D12Fence> read_gate;
     Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&read_gate)) == S_OK,
           "VFG ordered-input display read gate");
@@ -870,8 +873,11 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     Check(owner.Prepare(frame, &receipt) == backend::WindowResult::READY
               && phases_published.wait_for(1s) == std::future_status::ready,
           "VFG ordered-input previous pair produces I1");
-    release();
-    Check(exited.wait_for(1s) == std::future_status::ready, "VFG ordered-input previous worker retires");
+    const auto old = phases_published.get();
+    if (!queued_input) {
+      release();
+      Check(exited.wait_for(1s) == std::future_status::ready, "VFG ordered-input previous worker retires");
+    }
     Check(gpu->queue->Wait(read_gate.Get(), 1) == S_OK && owner.Present(0, 0, &receipt) == S_OK && test.present_count == 3,
           "VFG queues one generated read and B behind the held graphics queue");
     const auto previous_base_read = receipt.first_read_value;
@@ -879,10 +885,19 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
           "VFG previous generated read is still outstanding");
     ++frame.source_sequence;
     ++frame.color_version;
-    Check(owner.Prepare(frame, &receipt) == backend::WindowResult::READY && receipt.generation_scheduled
+    Check(owner.Prepare(frame, &receipt, vfg::Clock::now(), 0, nullptr, 0, queued_input) == backend::WindowResult::READY
+              && receipt.generation_scheduled
               && script->images->input_ready->GetCompletedValue() == 2,
           "VFG admits the next pair without letting CUDA read before graphics retirement");
     const auto& next = script->worker->batch;
+    if (queued_input) {
+      Check(old->cancelled.load(std::memory_order_acquire) && !old->finished.load(std::memory_order_acquire)
+                && script->worker->active_batch == old && next->previous == old->current
+                && next->current != old->previous && next->current != old->current,
+            "VFG queues a new input without replacing either image still borrowed by the retiring pair");
+      release();
+      Check(exited.wait_for(1s) == std::future_status::ready, "VFG retires old CUDA ownership before rebind");
+    }
     Check(next->input_value == 3 && read_gate->Signal(1) == S_OK
               && script->images->input_ready->SetEventOnCompletion(next->input_value, nullptr) == S_OK
               && receipt.first_read_fence->GetCompletedValue() >= previous_base_read,
