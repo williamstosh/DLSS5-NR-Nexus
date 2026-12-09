@@ -2827,15 +2827,18 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     // A paid source reserves one group; B-only and unpaid sources reserve
     // individual calls. Both spend the same one-second physical allowance.
-    std::optional<playout::CappedOutput> capped_output, source_credit;
+    std::optional<playout::CappedOutput> capped_output;
+    std::optional<playout::SourceGroupCredit> source_credit;
     if (group_borrow && !vrr_cap && physical_budget && !cancel_output) {
       const bool matched = call_to_scan_[0] > Clock::duration{};
       auto meter = *physical_budget;
       meter.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
-      source_credit = playout::CappedOutput{.budget = meter,
+      source_credit = playout::SourceGroupCredit{.budget = meter,
           .following_base = {.record_ms = Milliseconds(copy_cost_), .gpu_copy_ms = Milliseconds(base_copy_gpu_cost_),
                             .submit_ms = Milliseconds(submit_cost_), .display_ms = matched ? 0. : Milliseconds(base_display_cost)},
-          .base_call_to_scan_ms = matched ? Milliseconds(call_to_scan_[0]) : 0.};
+          .base_call_to_scan_ms = matched ? Milliseconds(call_to_scan_[0]) : 0.,
+          .following_writable = Milliseconds(physical_presents_.Earliest(cap, sampled)),
+          .successor_writable = Milliseconds(physical_presents_.Earliest(cap, sampled, sampled)), .fps = cap};
     }
     playout::PresentationWork capped_base_work;
     if (physical_budget && !fixed && !cancel_output && !group_borrow) {

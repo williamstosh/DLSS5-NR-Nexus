@@ -198,6 +198,13 @@ struct CappedOutput {
   }
 };
 
+struct SourceGroupCredit {
+  SubmitBudget budget;
+  PresentationWork following_base;
+  double base_call_to_scan_ms = 0., following_writable = 0., successor_writable = 0.;
+  uint32_t fps = 0;
+};
+
 struct Opportunity {
   // The owner provides these in chronological order and removes unavailable
   // capacity/cap slots. For continuous output display_at may be an estimate;
@@ -263,7 +270,7 @@ struct Observation {
   bool prepare_continuous = false;
   // A source may borrow phase credit above the refresh range as well. Its
   // accepted I still advances the shared meter before its own B can submit.
-  std::optional<CappedOutput> source_credit;
+  std::optional<SourceGroupCredit> source_credit;
 };
 
 struct Choice {
@@ -633,12 +640,17 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         const auto image_call = preparable_call.value_or(std::max(
             start + std::max(0., submit_tail - phase.physical_submit_ms), phase.paid_call_floor));
         const auto charged = credit.budget.After(image_call);
-        const auto following = credit.following_base.Project(image_call + phase.physical_submit_ms, charged.Earliest(allowance));
+        const auto next_write = std::max(credit.following_writable, credit.fps == 1 ? image_call + 1000. : 0.);
+        const auto following = credit.following_base.Project(std::max(image_call + phase.physical_submit_ms, next_write),
+                                                             charged.Earliest(allowance));
         const auto following_display = std::max(following.display_at, following.submit_at + credit.base_call_to_scan_ms);
         if (std::max(following_display, image_display + full_scan_gap) > output_bound) continue;
         if (input.successor_base_at) {
           // A different B has no credit for images accepted from this source.
-          const auto next = credit.following_base.Project(following.accepted_at, charged.After(following.submit_at).Earliest(0));
+          const auto third_write = std::max(credit.successor_writable, credit.fps == 1 ? following.submit_at + 1000.
+                                                            : credit.fps == 2 ? image_call + 1000. : 0.);
+          const auto next = credit.following_base.Project(std::max(following.accepted_at, third_write),
+                                                         charged.After(following.submit_at).Earliest(0));
           if (std::max({next.display_at, next.submit_at + credit.base_call_to_scan_ms,
                         following_display + full_scan_gap}) > *input.successor_base_at) continue;
         }
