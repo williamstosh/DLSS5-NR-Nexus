@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <future>
 #include <iostream>
@@ -48,15 +49,15 @@ struct SdkCall {
   abi::CudaPointer copied_from = 0, copied_to = 0;
   size_t copied_bytes = 0;
   abi::CudaStream copy_stream = nullptr;
+  uint64_t output_value = 0;
 };
 
 struct PhaseProbe {
-  std::atomic<DWORD> worker_thread{0};
-  HANDLE gate_handle = nullptr;
-  abi::CudaSemaphore gate = nullptr;
+  std::atomic<DWORD> worker_thread{0}, verifier_thread{0};
+  std::array<abi::SharedHandle, PHASE_STAMPS.size()> verify_permits;
+  std::array<std::atomic<abi::CudaEvent>, PHASE_STAMPS.size()> output_events{};
+  std::atomic_uint verify_entered{0}, verify_released{0};
   abi::CudaStream stream = nullptr;
-  decltype(abi::CudaApi::import_fence) import_fence = nullptr;
-  decltype(abi::CudaApi::destroy_fence) destroy_fence = nullptr;
   int (WINAPI* stamp_pixel)(abi::CudaPointer, unsigned char, size_t, abi::CudaStream) = nullptr;
   SdkCall binding;
   std::array<SdkCall, PHASE_STAMPS.size()> calls;
@@ -65,7 +66,7 @@ struct PhaseProbe {
   std::atomic_uint injected_maps{0};
   const vfg::Batch* pair = nullptr;
   unsigned int destination_binds = 0;
-  bool pending_export = false;
+  bool pending_export = false, pending_event = false;
 };
 
 inline std::atomic<PhaseProbe*> active{nullptr};
@@ -75,7 +76,8 @@ inline decltype(abi::VfxApi::run) real_run = nullptr;
 inline decltype(abi::CudaApi::copy_device_to_device) real_copy = nullptr;
 inline decltype(abi::CudaApi::wait) real_wait = nullptr;
 inline decltype(abi::CudaApi::signal) real_signal = nullptr;
-inline decltype(abi::CudaApi::synchronize) real_sync = nullptr;
+inline decltype(abi::CudaApi::record_event) real_record_event = nullptr;
+inline decltype(abi::CudaApi::synchronize_event) real_sync_event = nullptr;
 using ResourceMap = HRESULT(STDMETHODCALLTYPE*)(ID3D12Resource*, UINT, const D3D12_RANGE*, void**);
 inline ResourceMap real_map = nullptr;
 
@@ -157,41 +159,63 @@ inline int WINAPI RecordExportCopy(abi::CudaPointer destination, abi::CudaPointe
   return result;
 }
 
-inline int WINAPI HoldCompletion(const abi::CudaSemaphore* fences, const abi::FenceSignal* values,
-                                 unsigned int count, abi::CudaStream stream) {
-  auto* probe = OnWorker();
-  if (probe == nullptr || !probe->pending_export || probe->stream != stream) {
-    return real_signal(fences, values, count, stream);
-  }
-  probe->pending_export = false;
-  if (probe->gate == nullptr) {
-    const abi::FenceImport import{.type = abi::D3D12_FENCE_HANDLE, .win32 = {.handle = probe->gate_handle}};
-    if (const int result = probe->import_fence(&probe->gate, &import); result != 0) return result;
-  }
-  const auto index = probe->exported.load(std::memory_order_relaxed);
-  const abi::FenceWait gate{.value = index + 1};
-  if (const int result = real_wait(&probe->gate, &gate, 1, stream); result != 0) return result;
+inline int WINAPI RecordOutputSignal(const abi::CudaSemaphore* fences, const abi::FenceSignal* values,
+                                     unsigned int count, abi::CudaStream stream) {
   const auto result = real_signal(fences, values, count, stream);
-  if (result == 0) {
+  auto* probe = OnWorker();
+  if (probe == nullptr || !probe->pending_export || probe->stream != stream) return result;
+  probe->pending_export = false;
+  if (result == 0 && count == 1) {
+    const auto index = probe->exported.load(std::memory_order_relaxed);
+    probe->calls[index].output_value = values[0].value;
+    probe->pending_event = true;
     probe->exported.store(index + 1, std::memory_order_release);
   }
   return result;
 }
 
-inline int WINAPI RetireGate(abi::CudaStream stream) {
-  const auto result = real_sync(stream);
-  if (auto* probe = OnWorker(); result == 0 && probe != nullptr && probe->stream == stream && probe->gate != nullptr) {
-    const auto retired = probe->destroy_fence(probe->gate);
-    if (retired != 0) return retired;
-    probe->gate = nullptr;
+inline int WINAPI RecordOutputEvent(abi::CudaEvent event, abi::CudaStream stream) {
+  const auto result = real_record_event(event, stream);
+  if (auto* probe = OnWorker(); probe != nullptr && probe->pending_event && probe->stream == stream) {
+    probe->pending_event = false;
+    if (result == 0) {
+      probe->output_events[probe->exported.load(std::memory_order_relaxed) - 1].store(event, std::memory_order_release);
+    }
   }
   return result;
+}
+
+inline int WINAPI HoldVerifierObservation(abi::CudaEvent event) {
+  auto* probe = active.load(std::memory_order_acquire);
+  const auto thread = GetCurrentThreadId();
+  if (probe == nullptr || event == nullptr || thread == probe->worker_thread.load(std::memory_order_acquire)) {
+    return real_sync_event(event);
+  }
+  for (size_t index = 0; index < probe->output_events.size(); ++index) {
+    if (probe->output_events[index].load(std::memory_order_acquire) != event) continue;
+    // Gate only the named worker's observation of this pair's own events.
+    // The SDK, submitter and actual CUDA stream can all continue.
+    PWSTR description = nullptr;
+    if (FAILED(GetThreadDescription(GetCurrentThread(), &description))) break;
+    const bool verifier = description != nullptr && std::wcscmp(description, L"" NR_NEXUS_NAME L" NVIDIA VFG verification") == 0;
+    LocalFree(description);
+    if (!verifier) break;
+    probe->verifier_thread.store(thread, std::memory_order_release);
+    const auto bit = 1u << (index + 1);
+    probe->verify_entered.fetch_or(bit, std::memory_order_release);
+    if (WaitForSingleObject(probe->verify_permits[index].handle, 20000) == WAIT_OBJECT_0) {
+      probe->verify_released.fetch_or(bit, std::memory_order_release);
+    }
+    break;
+  }
+  return real_sync_event(event);
 }
 
 inline HRESULT STDMETHODCALLTYPE FailFirstEndpointMap(ID3D12Resource* resource, UINT subresource,
                                                        const D3D12_RANGE* reads, void** mapped) {
   auto* probe = active.load(std::memory_order_acquire);
-  if (probe != nullptr && probe->fail_first_map.load(std::memory_order_acquire) && subresource == 0
+  if (probe != nullptr && probe->fail_first_map.load(std::memory_order_acquire)
+      && GetCurrentThreadId() == probe->verifier_thread.load(std::memory_order_acquire) && subresource == 0
       && reads != nullptr && reads->Begin == 0 && reads->End > 0
       && reads->End == resource->GetDesc().Width && mapped != nullptr
       && probe->pair->phases[0].entered[static_cast<size_t>(vfg::ModelStage::VERIFYING)].load(std::memory_order_acquire)
@@ -215,11 +239,6 @@ inline void Run(const std::filesystem::path& sdk_root, bool fail_first_map = fal
   constexpr auto FORMAT = native::fixture::FORMAT;
   Check(sdk_root.is_absolute() && std::filesystem::is_directory(sdk_root), "VFG same-pair requires an absolute SDK root");
   d3d12_test::Gpu gpu(true, WIDTH, HEIGHT);
-  ComPtr<ID3D12Fence> gate;
-  abi::SharedHandle gate_handle;
-  Check(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&gate)) == S_OK
-            && gpu.device->CreateSharedHandle(gate.Get(), nullptr, GENERIC_ALL, nullptr, &gate_handle.handle) == S_OK,
-        "VFG same-pair shared CUDA completion gate");
   auto pair = std::make_shared<vfg::Batch>();
   pair->generation = 1;
   pair->previous = 0;
@@ -239,21 +258,26 @@ inline void Run(const std::filesystem::path& sdk_root, bool fail_first_map = fal
   worker.input_cancelled.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
   worker.output_changed.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
   Check(worker.input_arrived && worker.input_cancelled && worker.output_changed, "VFG same-pair worker events");
-  PhaseProbe probe{.gate_handle = gate_handle.handle, .pair = pair.get()};
+  PhaseProbe probe{.pair = pair.get()};
+  for (auto& permit : probe.verify_permits) {
+    permit.handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Check(permit.handle != nullptr, "VFG same-pair verifier CPU permit");
+  }
   abi::Module driver, core;
   ComPtr<ID3D12Resource> map_vtable_source;
   detours::Record map_record;
   const detours::Hook map_hook{"VFG fixture endpoint Map", reinterpret_cast<void**>(&real_map),
                                reinterpret_cast<void*>(&FailFirstEndpointMap), &map_record};
-  std::array<detours::Record, 7> records;
+  std::array<detours::Record, 8> records;
   const std::array hooks{
       detours::Hook{"VFG fixture phase index", reinterpret_cast<void**>(&real_set_u32), reinterpret_cast<void*>(&RecordPhase), &records[0]},
       detours::Hook{"VFG fixture image", reinterpret_cast<void**>(&real_set_image), reinterpret_cast<void*>(&RecordImage), &records[1]},
       detours::Hook{"VFG fixture Run", reinterpret_cast<void**>(&real_run), reinterpret_cast<void*>(&StampRun), &records[2]},
       detours::Hook{"VFG fixture stream", reinterpret_cast<void**>(&real_wait), reinterpret_cast<void*>(&RecordStream), &records[3]},
-      detours::Hook{"VFG fixture output fence", reinterpret_cast<void**>(&real_signal), reinterpret_cast<void*>(&HoldCompletion), &records[4]},
-      detours::Hook{"VFG fixture stream retirement", reinterpret_cast<void**>(&real_sync), reinterpret_cast<void*>(&RetireGate), &records[5]},
+      detours::Hook{"VFG fixture output fence", reinterpret_cast<void**>(&real_signal), reinterpret_cast<void*>(&RecordOutputSignal), &records[4]},
+      detours::Hook{"VFG fixture output event", reinterpret_cast<void**>(&real_record_event), reinterpret_cast<void*>(&RecordOutputEvent), &records[5]},
       detours::Hook{"VFG fixture output copy", reinterpret_cast<void**>(&real_copy), reinterpret_cast<void*>(&RecordExportCopy), &records[6]},
+      detours::Hook{"VFG fixture verifier", reinterpret_cast<void**>(&real_sync_event), reinterpret_cast<void*>(&HoldVerifierObservation), &records[7]},
   };
   std::promise<void> stopped;
   auto worker_stopped = stopped.get_future();
@@ -263,9 +287,9 @@ inline void Run(const std::filesystem::path& sdk_root, bool fail_first_map = fal
     stopped.set_value();
   });
   const auto cleanup = [&](void*) {
-    // Release the complete timeline before Stop or join. A later NvVFX_Run
-    // may itself wait for the stream, including on an error path.
-    gate->Signal(PHASE_STAMPS.size());
+    for (const auto& permit : probe.verify_permits) {
+      SetEvent(permit.handle);
+    }
     pair->output_closed.store(true, std::memory_order_release);
     worker.Stop();
     if (!native::PumpUntil(15s, [&] { return worker_stopped.wait_for(0s) == std::future_status::ready; })) {
@@ -305,9 +329,8 @@ inline void Run(const std::filesystem::path& sdk_root, bool fail_first_map = fal
   resolve(driver.handle, "cuMemcpyDtoDAsync_v2", &real_copy);
   resolve(driver.handle, "cuWaitExternalSemaphoresAsync", &real_wait);
   resolve(driver.handle, "cuSignalExternalSemaphoresAsync", &real_signal);
-  resolve(driver.handle, "cuStreamSynchronize", &real_sync);
-  resolve(driver.handle, "cuImportExternalSemaphore", &probe.import_fence);
-  resolve(driver.handle, "cuDestroyExternalSemaphore", &probe.destroy_fence);
+  resolve(driver.handle, "cuEventRecord", &real_record_event);
+  resolve(driver.handle, "cuEventSynchronize", &real_sync_event);
   resolve(driver.handle, "cuMemsetD8Async", &probe.stamp_pixel);
   size_t failed = 0;
   Check(detours::AttachAll(hooks, &failed) == hooks.size(), "VFG same-pair observation detours");
@@ -346,20 +369,32 @@ inline void Run(const std::filesystem::path& sdk_root, bool fail_first_map = fal
     return pair->phases[phase - 1].entered[static_cast<size_t>(vfg::ModelStage::CUDA)].load(std::memory_order_acquire)
         != vfg::Clock::time_point{};
   };
-  if (!native::PumpUntil(8s, [&] { return probe.exported.load(std::memory_order_acquire) == 3 && submitted(3); })) {
+  if (!native::PumpUntil(8s, [&] {
+        return probe.exported.load(std::memory_order_acquire) == PHASE_STAMPS.size() && submitted(3)
+            && probe.verify_entered.load(std::memory_order_acquire) == FIRST_PHASE_BIT;
+      })) {
     const auto returned = probe.returned_phase.load(std::memory_order_acquire);
     const auto entered = probe.entered_phase.load(std::memory_order_acquire);
-    std::cerr << "VFG gate held: SDK Run entered=" << entered << " returned=" << returned
+    std::cerr << "VFG verifier held: SDK Run entered=" << entered << " returned=" << returned
               << " exports=" << probe.exported.load(std::memory_order_acquire)
+              << " verifier_entered=" << probe.verify_entered.load(std::memory_order_acquire)
+              << " verifier_released=" << probe.verify_released.load(std::memory_order_acquire)
               << " fence=" << images->image_ready->GetCompletedValue() << '\n';
-    Check(entered <= returned, "VFG native gate timed out inside NvVFX_Run with the stream held");
-    Check(false, "VFG timed out reaching three submitted phases while CUDA completion was held");
+    Check(entered <= returned, "VFG timed out inside NvVFX_Run while only verifier observation was held");
+    Check(false, "VFG timed out reaching three submitted phases with the verifier still at I1");
   }
   const auto& first = probe.calls.front();
   Check(probe.destination_binds == 1 && first.destination != nullptr,
         "VFG binds one shared SDK destination for the three-phase pair");
   for (uint32_t phase = 1; phase <= PHASE_STAMPS.size(); ++phase) {
     const auto& call = probe.calls[phase - 1];
+    const auto output_event = probe.output_events[phase - 1].load(std::memory_order_acquire);
+    Check(output_event != nullptr && call.output_value != 0, "VFG records a real CUDA event and fence value for each export");
+    for (uint32_t earlier = 0; earlier + 1 < phase; ++earlier) {
+      Check(output_event != probe.output_events[earlier].load(std::memory_order_acquire)
+                && probe.calls[earlier].output_value < call.output_value,
+            "VFG uses different CUDA events and ordered export fence values");
+    }
     Check(submitted(phase) && call.phase == phase && call.asynchronous == 1 && call.effect != nullptr
               && call.effect == first.effect && call.previous != nullptr && call.current != nullptr
               && call.previous != call.current && call.previous == first.previous && call.current == first.current
@@ -375,9 +410,23 @@ inline void Run(const std::filesystem::path& sdk_root, bool fail_first_map = fal
     }
   }
   Check(probe.calls[0].copied_to != probe.calls[1].copied_to, "VFG exports the first two phases to distinct CUDA destinations");
-  Check(images->image_ready->GetCompletedValue() == 0 && pair->ready_phases.load() == 0
-            && pair->duplicate_phases.load() == 0 && pair->HoldsInput(pair->previous) && pair->HoldsInput(pair->current),
-        "VFG does not publish or release either input with all CUDA completion points held");
+  Check(native::PumpUntil(8s, [&] {
+          return images->image_ready->GetCompletedValue() == probe.calls.back().output_value;
+        }), "VFG GPU completes all exports independently of the held I1 verifier");
+  Check(probe.verify_released.load(std::memory_order_acquire) == 0 && pair->ready_phases.load() == 0
+            && pair->duplicate_phases.load() == 0 && pair->unverified_phases.load() == 0
+            && !pair->finished.load() && pair->HoldsInput(pair->previous) && pair->HoldsInput(pair->current),
+        "VFG keeps both inputs and publishes nothing before the verifier observes the completed exports");
+
+  namespace playout = vfg::pacing::playout;
+  constexpr playout::Group group{.source = {1, 1, 2, 1}, .base_at = 32., .base_tail_ms = 1., .step_ms = 8.,
+                                 .multiplier = 4, .natural_base_at = 32.};
+  constexpr std::array opportunities{playout::Opportunity{16., 15.}, playout::Opportunity{24., 23.},
+                                      playout::Opportunity{32., 31.}};
+  const auto held_base = playout::Choose(group, {.source = group.source, .now = opportunities.back().writable_at,
+      .opportunities = std::span(opportunities).last(1), .base_ready = true, .output = playout::Output::FIXED_GRID});
+  Check(held_base.action == playout::Action::BASE && held_base.display_at == group.base_at,
+        "VFG can select the ready B at its opportunity while the verifier is held");
 
   const uint32_t expected_unverified = (fail_first_map ? FIRST_PHASE_BIT : 0u);
   probe.fail_first_map.store(fail_first_map, std::memory_order_release);
@@ -385,29 +434,32 @@ inline void Run(const std::filesystem::path& sdk_root, bool fail_first_map = fal
     const auto mask = ((1u << (phase + 1)) - 1u) & ALL_PHASES;
     const auto unverified = mask & expected_unverified;
     const auto ready = mask & ~unverified;
-    Check(gate->Signal(phase) == S_OK, "release one VFG completion point");
+    Check(native::PumpUntil(5s, [&] { return probe.verify_entered.load(std::memory_order_acquire) == mask; })
+              && probe.verify_released.load(std::memory_order_acquire) == (mask & ~(1u << phase)),
+          "VFG verifier reaches each output event in order before it is released");
+    Check(SetEvent(probe.verify_permits[phase - 1].handle) != FALSE, "release one VFG verifier observation");
     Check(native::PumpUntil(5s, [&] {
-            return pair->ready_phases.load(std::memory_order_acquire) == ready
+            return probe.verify_released.load(std::memory_order_acquire) == mask
+                && pair->ready_phases.load(std::memory_order_acquire) == ready
                 && pair->unverified_phases.load(std::memory_order_acquire) == unverified;
-          }), "VFG reports the released phase without waiting for later CUDA work");
+          }), "VFG reports the released phase without waiting for later verifier observations");
     Check(pair->duplicate_phases.load() == 0, "VFG Map failure must not masquerade as a duplicate endpoint");
     if ((unverified & (1u << phase)) != 0) {
-      Check(probe.injected_maps.load(std::memory_order_acquire) == 1 && images->image_ready->GetCompletedValue() != 0
+      Check(probe.injected_maps.load(std::memory_order_acquire) == 1
                 && pair->outputs[phase - 1].buffer == nullptr && pair->ready_values[phase - 1] == 0,
             "VFG reports only I1 as unverified after its completed export and failed Map");
     } else {
-      Check(pair->outputs[phase - 1].buffer != nullptr && pair->ready_values[phase - 1] != 0
-                && images->image_ready->GetCompletedValue() == pair->ready_values[phase - 1],
+      Check(pair->outputs[phase - 1].buffer != nullptr
+                && pair->ready_values[phase - 1] == probe.calls[phase - 1].output_value,
             "VFG publishes genuinely completed, endpoint-checked phase output");
     }
     if (phase < PHASE_STAMPS.size()) {
       Check(!pair->finished.load() && pair->HoldsInput(pair->previous) && pair->HoldsInput(pair->current),
-            "VFG retains both inputs while a later submitted phase still has GPU work");
+            "VFG retains both inputs while a later phase still needs verification");
     }
   }
   Check(native::PumpUntil(5s, [&] { return pair->finished.load(std::memory_order_acquire); })
-            && pair->inputs_retired.load() && !pair->HoldsInput(pair->previous) && !pair->HoldsInput(pair->current)
-            && probe.gate == nullptr,
+            && pair->inputs_retired.load() && !pair->HoldsInput(pair->previous) && !pair->HoldsInput(pair->current),
         "VFG retires the pair and its CUDA stream dependencies after the last phase");
 
   if (fail_first_map) {
@@ -418,11 +470,6 @@ inline void Run(const std::filesystem::path& sdk_root, bool fail_first_map = fal
     }
     // Feed the actual verifier masks to the production selector on three
     // known opportunities, using the same eligibility as the window.
-    namespace playout = vfg::pacing::playout;
-    constexpr playout::Group group{.source = {1, 1, 2, 1}, .base_at = 32., .base_tail_ms = 1., .step_ms = 8.,
-                                   .multiplier = 4, .natural_base_at = 32.};
-    constexpr std::array opportunities{playout::Opportunity{16., 15.}, playout::Opportunity{24., 23.},
-                                        playout::Opportunity{32., 31.}};
     std::array<playout::Phase, PHASE_STAMPS.size()> phases{};
     const auto verified = pair->ready_phases.load(std::memory_order_acquire);
     const auto unavailable = pair->unverified_phases.load(std::memory_order_acquire);
@@ -476,6 +523,7 @@ inline void Run(const std::filesystem::path& sdk_root, bool fail_first_map = fal
   std::cout << "PASS standalone NVIDIA VFG same-pair async SDK Run, per-phase publication and pixels"
             << " sdk_destination_binds=" << probe.destination_binds
             << " export_copies=" << probe.calls[0].copies << '/' << probe.calls[1].copies << '/' << probe.calls[2].copies
+            << " verifier_entered=" << probe.verify_entered.load() << " verifier_released=" << probe.verify_released.load()
             << " injected_endpoint_maps=" << probe.injected_maps.load()
             << " evidence=NATIVE_GPU\n";
 }
