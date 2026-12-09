@@ -2867,7 +2867,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                             .submit_ms = Milliseconds(submit_cost_), .display_ms = matched ? 0. : Milliseconds(base_display_cost)},
           .base_call_to_scan_ms = matched ? Milliseconds(call_to_scan_[0]) : 0.,
           .following_writable = Milliseconds(physical_presents_.Earliest(cap, sampled)),
-          .successor_writable = Milliseconds(physical_presents_.Earliest(cap, sampled, sampled)), .fps = cap};
+          .successor_writable = Milliseconds(physical_presents_.Earliest(cap, sampled, sampled)),
+          .first_scan = full_scan_ms > 0. ? earliest_distinct_scan : 0., .fps = cap};
     }
     playout::PresentationWork capped_base_work;
     if (physical_budget && !fixed && !cancel_output && !group_borrow) {
@@ -3199,7 +3200,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto image_limit = (retry_base && pending.base_retry_recovery_until
           ? std::min(std::max(group.base_at, *pending.base_retry_recovery_until),
                      successor_due.value_or(std::numeric_limits<double>::infinity())) : due);
-      if (!fixed && !base_source_pending && full_scan_ms > 0. && earliest_distinct_scan + full_scan_ms > image_limit) {
+      if (!fixed && !source_credit && !base_source_pending && full_scan_ms > 0.
+          && earliest_distinct_scan + full_scan_ms > image_limit) {
         // Even an instant I cannot leave room for B after the known
         // predecessor's earliest distinct scan. The write remains available.
         for (auto& phase : std::span(phases.data(), phase_count)) {

@@ -730,6 +730,15 @@ inline void CheckRollingPhysicalLimit() {
   open_time.successor_base_at = 24.;
   Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
         "VFG does not spend that opening when a ready successor owns it");
+  open_time.successor_base_at.reset();
+  open_time.scan_mode = playout::ScanMode::FULL_FRAME;
+  open_time.minimum_full_scan_interval_ms = 1000. / 120.;
+  open_time.source_credit->first_scan = 9. + 1000. / 120.;
+  Check(playout::Choose(open_group, open_time).action == playout::Action::IMAGE,
+        "VFG a paid full-frame source can show I then B before the hard B-only slot while keeping 120 Hz separation");
+  open_time.source_credit->first_scan = 27.;
+  Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
+        "VFG yields when the next legal full scan pushes the following B past the hard source credit");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");

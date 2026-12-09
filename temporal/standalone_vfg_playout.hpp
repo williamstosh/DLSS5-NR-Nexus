@@ -201,7 +201,7 @@ struct CappedOutput {
 struct SourceGroupCredit {
   SubmitBudget budget;
   PresentationWork following_base;
-  double base_call_to_scan_ms = 0., following_writable = 0., successor_writable = 0.;
+  double base_call_to_scan_ms = 0., following_writable = 0., successor_writable = 0., first_scan = 0.;
   uint32_t fps = 0;
 };
 
@@ -650,8 +650,10 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         const auto next_write = std::max(credit.following_writable, credit.fps == 1 ? image_call + 1000. : 0.);
         const auto following = credit.following_base.Project(std::max(image_call + phase.physical_submit_ms, next_write),
                                                              charged.Earliest(allowance));
-        const auto following_display = std::max(following.display_at, following.submit_at + credit.base_call_to_scan_ms);
-        if (std::max(following_display, image_display + full_scan_gap) > output_bound) continue;
+        image_display = std::max(image_display, credit.first_scan);
+        const auto following_display = std::max({following.display_at, following.submit_at + credit.base_call_to_scan_ms,
+                                                 image_display + full_scan_gap});
+        if (following_display > output_bound) continue;
         if (input.successor_base_at) {
           // A different B has no credit for images accepted from this source.
           const auto third_write = std::max(credit.successor_writable, credit.fps == 1 ? following.submit_at + 1000.
