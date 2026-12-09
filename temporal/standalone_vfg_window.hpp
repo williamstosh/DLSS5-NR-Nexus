@@ -462,6 +462,7 @@ class Window {
   void Query(WindowStatusDx12* status) const noexcept { *status = counters_; }
 
  private:
+  friend struct WindowPacingFixture;
   struct ModelSource {
     Source source;
     std::shared_ptr<const SourceTextures> textures;
@@ -2538,6 +2539,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             });
           }
         }
+        if (nonblocking && action == pacing::HOLD) from_plan = false;
         if (!from_plan) held_plan_.reset();
       }
       if (!held_plan_ && (submit_at > now || !full_base_ready)) {
@@ -2664,7 +2666,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #endif
       continue;
     }
-    if (hold && held_plan_ && !nonblocking && held_plan_->step + 1 < held_plan_->slot.slot_count) {
+    if (hold && held_plan_ && held_plan_->step + 1 < held_plan_->slot.slot_count) {
       pending.used_optional_slot = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (xefg_stage_timing::Enabled()) ++pending.optional_holds;

@@ -10,6 +10,7 @@
 #define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
 #include "../temporal_dxgi.hpp"
 #include "standalone_vfg_dx11_cases.hpp"
+#include "standalone_vfg_fixed_window_cases.hpp"
 #include "standalone_vfg_native_intake_cases.hpp"
 #include "standalone_vfg_pacing_cases.hpp"
 #include "standalone_vfg_window_cases.hpp"
@@ -35,13 +36,14 @@ int main(int argc, char** argv) {
     const bool ordered_input_only = mode == "--ordered-input-only";
     const bool async_intake_only = mode == "--async-intake-only";
     const bool media_only = mode == "--media-only";
+    const bool fixed_window_only = mode == "--fixed-window-only";
     if (argc != 1 && !pacing_only && !endpoints_only && !dx11_bridge_only
-        && !ordered_input_only && !async_intake_only && !media_only) {
+        && !ordered_input_only && !async_intake_only && !media_only && !fixed_window_only) {
       std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only | --dx11-bridge-only | "
-                   "--ordered-input-only | --async-intake-only | --media-only]\n";
+                   "--ordered-input-only | --async-intake-only | --media-only | --fixed-window-only]\n";
       return 2;
     }
-    if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only) {
+    if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only && !fixed_window_only) {
       standalone_vfg_pacing_cases::Run();
       standalone_vfg_window_cases::RunGamePacing();
       standalone_vfg_window_cases::RunWorkerPairResults();
@@ -51,13 +53,21 @@ int main(int argc, char** argv) {
       return 0;
     }
     d3d12_test::Gpu gpu;
-    if (ordered_input_only || async_intake_only || argc == 1) {
+    if (fixed_window_only || ordered_input_only || async_intake_only || argc == 1) {
       const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> hidden(
           CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"NVIDIA VFG input ordering", WS_POPUP,
                           0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),
           &DestroyWindow);
       d3d12_test::Check(hidden != nullptr, "VFG ordered-input hidden HWND");
       using namespace standalone_vfg_window_cases;
+      if (fixed_window_only || argc == 1) {
+        using Scenario = vfg::WindowPacingFixture::Scenario;
+        vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::LONG_BASE_COPY);
+        vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::LATE_PHASE_REACHES);
+        vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::LATE_PHASE_MISSES);
+        std::cout << "PASS standalone NVIDIA VFG fixed-slot liveness and late phase evidence=WARP+MOCK\n";
+        if (fixed_window_only) return 0;
+      }
       if (!ordered_input_only) {
         RunAsyncIntake(&gpu, hidden.get());
         RunAsyncIntake(&gpu, hidden.get(), true);

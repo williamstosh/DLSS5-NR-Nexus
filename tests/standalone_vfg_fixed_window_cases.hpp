@@ -1,0 +1,216 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <thread>
+
+#include "standalone_vfg_window_cases.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
+
+struct WindowPacingFixture {
+  enum class Scenario { LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES };
+
+  using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
+  inline static GetStatistics native_statistics = nullptr;
+  inline static detour_guard::Record statistics_record;
+  inline static DXGI_FRAME_STATISTICS feedback{};
+
+  static HRESULT STDMETHODCALLTYPE ObserveStatistics(IDXGISwapChain4* chain, DXGI_FRAME_STATISTICS* statistics) {
+    const auto* test = standalone_vfg_window_cases::active;
+    if (test == nullptr || test->physical.Get() != chain) return native_statistics(chain, statistics);
+    *statistics = feedback;
+    return S_OK;
+  }
+
+  static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {
+    using namespace std::chrono_literals;
+    using namespace standalone_vfg_window_cases;
+    constexpr UINT SYNC = 1;
+    constexpr UINT FLAGS = DXGI_PRESENT_DO_NOT_WAIT;
+    constexpr UINT ANCHOR_REFRESH = 100;
+    constexpr UINT PREVIOUS_PRESENT = 7;
+    constexpr uint8_t PHASE_BYTE = 0x58;
+    const bool phase_reaches = scenario == Scenario::LATE_PHASE_REACHES;
+    const bool phase_misses = scenario == Scenario::LATE_PHASE_MISSES;
+    const bool use_phase = phase_reaches || phase_misses;
+    const UINT refresh_hz = (use_phase ? 10 : 120);
+    const auto source_interval = (use_phase ? 400ms : 33ms);
+
+    Case test{.gpu = gpu, .mock_physical_present = true};
+    ComPtr<IDXGISwapChain1> chain;
+    Check(active == nullptr
+              && gpu->factory->CreateSwapChainForHwnd(gpu->queue.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &chain) == S_OK
+              && SUCCEEDED(chain.As(&test.physical)),
+          "VFG fixed pacing creates a WARP swap chain on the fixture window");
+    auto** vtable = *reinterpret_cast<void***>(test.physical.Get());
+    native_present = reinterpret_cast<NativePresent>(vtable[8]);
+    native_statistics = reinterpret_cast<GetStatistics>(vtable[16]);
+    const detours::Hook statistics_hook{"test VFG fixed refresh feedback", reinterpret_cast<void**>(&native_statistics),
+        reinterpret_cast<void*>(&ObserveStatistics), &statistics_record};
+    active = &test;
+    const auto unhook = [&](Case*) {
+      detours::Detach(statistics_hook);
+      detours::Detach(PresentHook());
+      active = nullptr;
+    };
+    const std::unique_ptr<Case, decltype(unhook)> registration(&test, unhook);
+    size_t failed = 0;
+    Check(detours::AttachAll(std::array{PresentHook(), statistics_hook}, &failed) == 2, "VFG fixed pacing hooks");
+
+    Window window(+[]() noexcept { return active->settings; });
+    Check(window.Initialize(gpu->queue.Get(), test.physical.Get(), SDR_SPACE, nullptr, +[](Worker&) {}) == S_OK,
+          "VFG fixed pacing initializes production Window");
+    auto base = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+    const auto base_pixels = Pixels(WIDTH, Pixel{20, 153, 52, 255});
+    Upload(gpu, base.Get(), base_pixels);
+    const auto images = std::make_shared<Images>();
+    const auto batch = std::make_shared<Batch>();
+    batch->generation = window.model_generation_;
+    batch->reference_sequence = 1;
+    batch->multiplier = test.settings.multiplier;
+    Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&images->image_ready))),
+          "VFG fixed pacing uses a WARP output fence");
+    if (use_phase) {
+      auto& output = batch->outputs[0];
+      const auto desc = base->GetDesc();
+      UINT64 bytes = 0;
+      gpu->device->GetCopyableFootprints(&desc, 0, 1, 0, &output.footprint, nullptr, nullptr, &bytes);
+      const auto upload = gpu->Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
+      void* mapped = nullptr;
+      const D3D12_RANGE no_reads{};
+      Check(SUCCEEDED(upload->Map(0, &no_reads, &mapped)), "VFG late phase maps WARP staging pixels");
+      std::memset(mapped, PHASE_BYTE, static_cast<size_t>(bytes));
+      upload->Unmap(0, nullptr);
+      output.buffer = gpu->Buffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
+      gpu->Retain(upload.Get());
+      gpu->list->CopyResource(output.buffer.Get(), upload.Get());
+      gpu->Transition(output.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      batch->ready_values[0] = 1;
+    }
+    gpu->Submit();
+    ComPtr<ID3D12Resource> backbuffer;
+    Check(SUCCEEDED(test.physical->GetBuffer(test.physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer))),
+          "VFG fixed pacing writable WARP backbuffer");
+    const auto expect_pixels = [&](const auto& pixels, const char* message) {
+      auto transfer = gpu->CreateTextureTransfer(backbuffer.Get());
+      gpu->Transition(backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu->RecordTextureReadback(backbuffer.Get(), transfer);
+      gpu->Transition(backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+      gpu->Submit();
+      Check(gpu->ReadTexture(transfer) == pixels, message);
+    };
+
+    const auto arrival = Clock::now();
+    window.history_ = Source{.epoch = 1, .sequence = 1, .color_version = 1, .arrival = arrival - source_interval,
+                             .source_clock = arrival - source_interval};
+    window.last_picture_ = {.source = 1, .phase = pacing::BASE_PHASE};
+    const Window::PreparedModel prepared{.batch = batch, .images = images, .result = WindowResult::READY,
+                                         .generation = batch->generation};
+    const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = 2, .color_version = 2, .complete_base = base.Get()};
+    WindowReceiptDx12 receipt;
+    Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared) == WindowResult::READY
+              && receipt.generation_scheduled && gpu->fence->GetCompletedValue() >= gpu->serial,
+          "VFG fixed pacing has a readable B and an active pair");
+    if (phase_misses) {
+      Check(window.PrepareBaseCopy(*window.pending_, true) == S_OK && window.pending_->last_read != 0
+                && SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(window.pending_->last_read, nullptr)),
+            "VFG missed phase fixture has a completed B copy");
+    }
+
+    // Reuse one matched scan from this chain without reporting future scans.
+    const auto since_anchor = (phase_reaches ? 60ms : phase_misses ? 90ms : 2ms);
+    LARGE_INTEGER qpc{}, frequency{};
+    Check(QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&qpc), "VFG fixed pacing QPC");
+    const auto anchor = Clock::now() - since_anchor;
+    feedback = {.PresentCount = PREVIOUS_PRESENT, .PresentRefreshCount = ANCHOR_REFRESH,
+                .SyncRefreshCount = ANCHOR_REFRESH};
+    feedback.SyncQPCTime.QuadPart = qpc.QuadPart - (frequency.QuadPart * since_anchor.count()) / 1000;
+    window.pacing_sync_ = SYNC;
+    window.refresh_rate_ = {refresh_hz, 1};
+    window.refresh_raw_ = ANCHOR_REFRESH;
+    window.refresh_ordinal_ = ANCHOR_REFRESH;
+    window.refresh_clock_at_ = anchor;
+    const double anchor_ms = Milliseconds(anchor);
+    window.fixed_clock_.Reset(ANCHOR_REFRESH, anchor_ms, refresh_hz, 1);
+    window.fixed_classifier_.Reset(refresh_hz, 1);
+    for (int preceding = 2; preceding >= 0; --preceding) {
+      window.fixed_classifier_.Observe(ANCHOR_REFRESH - preceding,
+                                      anchor_ms - preceding * window.fixed_clock_.PeriodMs(), true);
+    }
+    window.last_output_ordinal_ = PREVIOUS_PRESENT;
+    window.last_output_was_base_ = true;
+    window.last_output_submit_begin_ = anchor - 2ms;
+    window.last_output_submitted_ = anchor - 2ms;
+    window.source_to_output_ = anchor - window.history_->source_clock;
+    window.base_copy_gpu_cost_ = (phase_reaches ? 4ms : phase_misses ? 24ms : 10ms);
+
+    const auto publish = [&] {
+      // Submit already completed the image. Set its fence at the chosen time.
+      Check(SUCCEEDED(images->image_ready->Signal(1)), "VFG publishes late I1 on the WARP timeline");
+      batch->ready_phases.store(1u << 1, std::memory_order_release);
+      window.worker_->NotifyOutput();
+    };
+    if (phase_misses) publish();
+    if (phase_reaches) {
+      // Scale 5, 7.4 and 8.333 ms to 60, 88.8 and 100 ms. Allow for
+      // timer wake latency while retaining a real copy-to-scan budget.
+      window.timer_latency_ = 6ms;
+      bool base_attempted = false;
+      Check(window.Present(SYNC, FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+                && !base_attempted && test.present_count == 0,
+            "VFG keeps the first fixed slot open while only B is readable");
+      const auto publication = anchor + 88800us;
+      std::this_thread::sleep_until(publication - 16ms);
+      while (Clock::now() < publication) std::this_thread::yield();
+      publish();
+
+      HRESULT result = DXGI_ERROR_WAS_STILL_DRAWING;
+      while (test.present_count == 0 && result == DXGI_ERROR_WAS_STILL_DRAWING && Clock::now() < anchor + 100ms) {
+        result = window.Present(SYNC, FLAGS, &receipt, &base_attempted);
+      }
+      if (test.present_count != 1 || base_attempted || window.last_fixed_slot_ != ANCHOR_REFRESH + 1) {
+        std::cerr << "fixed fixture elapsed_ms=" << Milliseconds(Clock::now() - anchor)
+                  << " physical_calls=" << test.present_count << " result=" << result
+                  << " B=" << base_attempted << " slot=" << window.last_fixed_slot_.value_or(-1)
+                  << " phase_copy=" << batch->last_display_read.load() << " phase_ready=" << images->image_ready->GetCompletedValue()
+                  << " generation_closed=" << batch->output_closed.load() << " fixed=" << window.fixed_clock_.IsValid() << '\n';
+      }
+      Check(result == DXGI_ERROR_WAS_STILL_DRAWING && !base_attempted && test.present_count == 1
+                && window.last_fixed_slot_ == ANCHOR_REFRESH + 1 && batch->last_display_read.load() != 0,
+            "VFG submits late I1 to physical Present in the first fixed slot before B");
+      expect_pixels(Pixels(WIDTH, Pixel{PHASE_BYTE, PHASE_BYTE, PHASE_BYTE, PHASE_BYTE}), "VFG late I1 copy pixels");
+      batch->Finish(true);
+      window.worker_->NotifyOutput();
+    }
+
+    const auto retry_until = Clock::now() + 500ms;
+    HRESULT result = DXGI_ERROR_WAS_STILL_DRAWING;
+    bool base_attempted = false;
+    while (result == DXGI_ERROR_WAS_STILL_DRAWING && Clock::now() < retry_until) {
+      result = window.Present(SYNC, FLAGS, &receipt, &base_attempted);
+      if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+        std::this_thread::sleep_for(1ms);
+      }
+    }
+    WindowStatusDx12 status;
+    window.Query(&status);
+    const size_t generated = (phase_reaches ? 1 : 0);
+    Check(result == S_OK && base_attempted && window.last_fixed_slot_.has_value()
+              && receipt.backend_sequence == 1 && receipt.first_read_fence != nullptr && receipt.first_read_value != 0
+              && status.base_callbacks == 1 && status.generated_callbacks == generated && test.present_count == generated + 1,
+          "VFG stages and accepts one B on the fixed grid via bounded nonblocking retries");
+    if (phase_misses) {
+      Check(window.last_fixed_slot_ == ANCHOR_REFRESH + 1 && test.presents[0].entered < anchor + 100ms,
+            "VFG selects prepared B for the slot that the published I1 cannot reach");
+    }
+    expect_pixels(base_pixels, "VFG fixed-grid B copy pixels");
+    Check(receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value, "VFG fixed-grid B copy retired on WARP");
+  }
+};
+
+}  // namespace renodx::addons::dlss5::temporal_backend::standalone_vfg
