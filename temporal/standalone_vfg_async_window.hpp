@@ -319,7 +319,10 @@ inline void AsyncWindow::Consume() noexcept {
     presenting_ = &slot;
     slot.state = State::PRESENTING;
     lock.unlock();
-    HRESULT result = physical_->Wait(copied_.Get(), slot.frame.producer_value);
+    // The available physical turn starts when the certified scene is
+    // readable. The gameplay thread can already render the next source.
+    HRESULT result = slot.frame.enabled ? WaitForFence(copied_.Get(), slot.frame.producer_value) : S_OK;
+    if (SUCCEEDED(result)) result = physical_->Wait(copied_.Get(), slot.frame.producer_value);
     if (SUCCEEDED(result)) {
       try {
         WindowReceiptDx12 receipt;
