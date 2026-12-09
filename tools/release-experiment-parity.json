@@ -477,7 +477,7 @@
         ["temporal/dx11_frontend.hpp", "NexusTemporalCreateNvidiaVfgFrontendDx11("],
         ["temporal_window.hpp", "NexusTemporalCreateNvidiaVfgMetadataFrontendDx11"],
         ["temporal/dx11_frontend.hpp", "input.producer_value = host_gui_ready_value;"],
-        ["temporal/standalone_vfg_window.hpp", "result = PresentPhysical(pending, sync, flags, phase, prepared->destination, prepared->read_done);"],
+        ["temporal/standalone_vfg_window.hpp", "result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done);"],
         ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, sync, flags, 0, current, pending.last_read)"],
         ["temporal/standalone_vfg_window.hpp", "generator.BeginEndpointCheck(submitted)"],
         ["temporal/standalone_vfg_window.hpp", "generator.FinishEndpointCheck(submitted)"],

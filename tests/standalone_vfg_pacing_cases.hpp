@@ -59,6 +59,29 @@ static_assert([] {
 
 static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
+  constexpr vfg::GamePacing::Image base{.readable_at = start};
+  constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3,
+      .minimum_display_interval = 8ms}, start, base);
+  constexpr auto run = start + 16100us;
+  constexpr auto read = start + 17ms;
+  constexpr auto late = schedule.Plan(run, base, vfg::GamePacing::Phase{.index = 1, .image = {.readable_at = read}});
+  constexpr auto missing = schedule.Plan(run, base, vfg::GamePacing::Phase{.index = 1});
+  return late.phase && late.phase->submit_at == read && late.base_after_phase
+         && late.base_after_phase->submit_at == start + 25ms && missing.base && missing.base->submit_at == run;
+}(), "An I that becomes readable after the old cutoff can still precede B. A missing I leaves B free.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point now{100ms};
+  constexpr vfg::GamePacing::Image image{.readable_at = now, .submit_cost = 1ms, .display_cost = 1ms};
+  constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3,
+      .minimum_display_interval = 8ms}, now, image);
+  constexpr vfg::GamePacing::Accepted previous{.accepted_at = now - 3ms, .display_at = now - 1ms};
+  constexpr auto base = schedule.Plan(now, image, {}, {}, previous).base;
+  return base && base->submit_at == now + 5ms && base->display_at == now + 7ms;
+}(), "Sync-zero leaves distinct submission opportunities as well as estimated display times.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point start{100ms};
   vfg::OutputLimiter limiter;
   limiter.SetFps(120);
   const auto interval = limiter.Interval();

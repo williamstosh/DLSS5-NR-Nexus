@@ -97,6 +97,7 @@ class GamePacing {
   struct Phase {
     uint32_t index = 0;
     Image image;
+    std::optional<Clock::time_point> target;
   };
 
   struct Opportunity {
@@ -140,6 +141,11 @@ class GamePacing {
 
     [[nodiscard]] constexpr Clock::time_point BaseBoundary() const noexcept { return base_boundary_; }
 
+    [[nodiscard]] constexpr Clock::duration SlotInterval() const noexcept {
+      return std::max({Clock::duration{1}, settings_.refresh_period,
+                       settings_.minimum_display_interval, settings_.output_interval});
+    }
+
     // Reuse this schedule across retries and phase decisions for one real B.
     // A new capacity prediction can make B unavoidably late without granting
     // a fresh extension to I. Re-evaluate with the actual acceptance after a flip.
@@ -153,7 +159,7 @@ class GamePacing {
       Decision result{.base = Place(now, base, previous, now)};
       if (!result.base || !phase || phase->index == 0 || phase->index >= settings_.multiplier
           || settings_.source_period <= Clock::duration{}) return result;
-      const auto candidate = Place(now, phase->image, previous, NominalPhaseTime(phase->index));
+      const auto candidate = Place(now, phase->image, previous, phase->target.value_or(NominalPhaseTime(phase->index)));
       if (!candidate) return result;
       auto following_base = base;
       following_base.budget_at = std::max(base.budget_at, candidate->accepted_at + settings_.output_interval);
@@ -195,8 +201,10 @@ class GamePacing {
         previous_display = previous->display_at.value_or(previous->accepted_at);
         if (settings_.refresh_period <= Clock::duration{}) {
           // Unsynchronized replacement may discard the predecessor if it
-          // has not yet had its current scan opportunity.
-          submit = std::max(submit, previous_display);
+          // has not had a scan opportunity. A later predicted scan alone
+          // does not reserve a distinct physical slot for this submission.
+          submit = std::max({submit, previous_display,
+                             previous_display + settings_.minimum_display_interval - tail});
         }
       }
       auto display = submit + tail;
@@ -217,100 +225,6 @@ class GamePacing {
     Clock::time_point base_boundary_;
   };
 
-  struct DeferredTail {
-    Clock::time_point generated;
-    Clock::time_point base_probe;
-    Clock::time_point base_limit;
-  };
-
-  constexpr GamePacing(Clock::time_point arrival, Clock::time_point base_anchor, Clock::duration source_period,
-                       Clock::duration refresh_period, uint32_t multiplier, bool synchronized,
-                       bool async_intake = false) noexcept
-      : spacing_(synchronized ? std::max(source_period / multiplier, refresh_period) : source_period / multiplier),
-        minimum_spacing_(refresh_period > Clock::duration::zero() ? std::min(refresh_period, spacing_) : spacing_),
-        first_target_(std::max(arrival, base_anchor + spacing_)),
-        nominal_base_(std::min(arrival + source_period, arrival + spacing_ * (multiplier - 1))),
-        source_limit_(arrival + source_period),
-        // Unsynchronized Present can use the tail of the source period for
-        // a ready phase. Its base slot is reserved after that phase instead.
-        phase_deadline_(source_limit_ - (synchronized ? minimum_spacing_ : Clock::duration::zero())),
-        base_limit_(async_intake ? source_limit_ : phase_deadline_ + minimum_spacing_) {}
-
-  [[nodiscard]] constexpr bool Valid() const noexcept {
-    return spacing_ > Clock::duration::zero() && first_target_ < PhaseDeadline();
-  }
-
-  [[nodiscard]] constexpr Clock::time_point Earliest(
-      uint32_t phase_offset, Clock::time_point previous_generated) const noexcept {
-    const auto target = first_target_ + spacing_ * phase_offset;
-    if (previous_generated == Clock::time_point{}) return target;
-    // Catch up to the nominal cadence after a late phase while preserving
-    // the minimum gap between physical submissions.
-    return std::max(target, previous_generated + minimum_spacing_);
-  }
-
-  [[nodiscard]] constexpr Clock::time_point PhaseFeedbackTime(
-      uint32_t phase_offset, Clock::time_point previous_generated) const noexcept {
-    return std::max(first_target_ + spacing_ * phase_offset, previous_generated);
-  }
-
-  [[nodiscard]] constexpr Clock::time_point PhaseDeadline() const noexcept {
-    return phase_deadline_;
-  }
-
-  [[nodiscard]] constexpr bool MissedWhileBusy(Clock::time_point now, Clock::time_point later_target) const noexcept {
-    return now >= later_target && now + minimum_spacing_ >= phase_deadline_;
-  }
-
-  [[nodiscard]] constexpr Clock::time_point BaseTarget(Clock::time_point last_generated) const noexcept {
-    // Keep one pacing slot for B once an I is actually accepted. The last
-    // unsynchronized phase can move B by at most one slot past the source period.
-    const auto nominal = std::min(nominal_base_, last_generated + spacing_);
-    return std::min(base_limit_, std::max(nominal, last_generated + minimum_spacing_));
-  }
-
-  [[nodiscard]] constexpr Clock::time_point BaseFeedbackTime(Clock::time_point last_generated) const noexcept {
-    return std::max(nominal_base_, last_generated);
-  }
-
-  [[nodiscard]] constexpr std::optional<DeferredTail> BalanceDeferredTail(Clock::time_point predecessor_observed) const noexcept {
-    // Keep the B limit from an immediate tail submission. Share the time until
-    // its second ordinary feedback probe with the already readable last I.
-    const auto first_probe = BaseFeedbackTime(predecessor_observed);
-    const auto base_limit = BaseTarget(predecessor_observed);
-    if (first_probe >= base_limit) return std::nullopt;
-    const auto base_probe = first_probe + (base_limit - first_probe) / 2;
-    const auto generated = predecessor_observed + (base_probe - predecessor_observed) / 2;
-    const auto delay = generated - predecessor_observed;
-    // Leave at least as much time to submit or retry as the optional wait uses.
-    if (delay <= Clock::duration::zero() || PhaseDeadline() - generated < delay) return std::nullopt;
-    return DeferredTail{.generated = generated, .base_probe = base_probe, .base_limit = base_limit};
-  }
-
-  [[nodiscard]] constexpr Clock::duration UnusedLatePhaseWait(
-      Clock::time_point begin, Clock::time_point end, Clock::time_point observed_input_ready) const noexcept {
-    // Time overlapped by the GPU producing the final color is still part of
-    // the source cadence. Only charge optional waits after color is readable.
-    if (observed_input_ready == Clock::time_point{}) return {};
-    const auto started = std::max({begin, observed_input_ready, source_limit_ - minimum_spacing_});
-    const auto finished = std::min(end, phase_deadline_);
-    return std::max(Clock::duration::zero(), finished - started);
-  }
-
-  [[nodiscard]] constexpr Clock::duration LateBaseWait(Clock::time_point begin, Clock::time_point end) const noexcept {
-    const auto started = std::max(begin, source_limit_);
-    const auto finished = std::min(end, base_limit_);
-    return std::max(Clock::duration::zero(), finished - started);
-  }
-
- private:
-  Clock::duration spacing_;
-  Clock::duration minimum_spacing_;
-  Clock::time_point first_target_;
-  Clock::time_point nominal_base_;
-  Clock::time_point source_limit_;
-  Clock::time_point phase_deadline_;
-  Clock::time_point base_limit_;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_vfg

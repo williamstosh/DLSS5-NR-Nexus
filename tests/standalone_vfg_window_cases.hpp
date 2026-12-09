@@ -69,148 +69,6 @@ inline void RunGamePacing() {
             && vfg::InPhysicalPresentInterval(arrival + 38100us, arrival + 38ms, arrival + 39ms)
             && !vfg::InPhysicalPresentInterval(arrival + 40ms, arrival + 38ms, arrival + 39ms),
         "VFG rejects a refresh between preparation and the actual DXGI Present call");
-  constexpr auto anchor = arrival - 25ms;
-  constexpr auto refresh = 3999us;
-  constexpr vfg::GamePacing pacing(arrival, anchor, 25ms, refresh, 3, true);
-  Check(pacing.Valid() && pacing.Earliest(0, {}) == arrival, "VFG fixed-refresh pacing starts at the source arrival");
-  Check(pacing.PhaseDeadline() == arrival + 25ms - refresh, "VFG phase deadline reserves a full display slot for B");
-
-  constexpr auto first_accepted = arrival + 17ms;
-  constexpr auto second_ready = arrival + 21ms;
-  constexpr auto second_earliest = pacing.Earliest(1, first_accepted);
-  constexpr auto second_target = std::max(second_ready, second_earliest);
-  constexpr auto legacy_short_deadline = arrival + std::chrono::duration_cast<vfg::Clock::duration>(25ms) / 3 * 2;
-  Check(first_accepted > legacy_short_deadline && second_earliest == first_accepted + refresh
-            && second_target == second_ready && second_target < pacing.PhaseDeadline(),
-        "VFG late I1 leaves room for ready I2 under the same source deadline");
-  Check(pacing.BaseTarget(second_target) == second_target + refresh && pacing.BaseTarget(second_target) <= arrival + 25ms,
-        "VFG I2 leaves the next display slot for B within one source period");
-
-  constexpr auto latest_first = pacing.PhaseDeadline() - refresh;
-  Check(pacing.Earliest(1, latest_first - 1us) < pacing.PhaseDeadline()
-            && pacing.Earliest(1, latest_first) == pacing.PhaseDeadline()
-            && pacing.Earliest(1, latest_first + 1us) > pacing.PhaseDeadline(),
-        "VFG late-phase admission has a strict upper deadline");
-
-  constexpr auto refresh_120hz = std::chrono::duration_cast<vfg::Clock::duration>(1s) / 120;
-  constexpr vfg::GamePacing output_120hz(arrival, arrival - 26ms, 26ms, refresh_120hz, 3, true);
-  Check(output_120hz.Valid() && output_120hz.Earliest(0, {}) <= first_accepted
-            && first_accepted < output_120hz.PhaseDeadline()
-            && output_120hz.PhaseDeadline() == arrival + 26ms - refresh_120hz,
-        "VFG 120 Hz can still accept I1 at 17 ms in a 26 ms source period");
-  Check(output_120hz.Earliest(1, first_accepted) >= output_120hz.PhaseDeadline()
-            && output_120hz.BaseTarget(first_accepted) == first_accepted + refresh_120hz
-            && output_120hz.BaseTarget(first_accepted) <= arrival + 26ms,
-        "VFG 120 Hz reserves the following refresh for B when I2 has no slot");
-
-  constexpr auto unsynced_limit = arrival + 26ms;
-  constexpr vfg::GamePacing unsynced_120hz(arrival, arrival - 26ms, 26ms, refresh_120hz, 3, false);
-  constexpr auto unsynced_second = unsynced_120hz.Earliest(1, first_accepted);
-  constexpr auto unsynced_base = unsynced_120hz.BaseTarget(unsynced_second);
-  Check(unsynced_120hz.Valid() && unsynced_120hz.Earliest(0, {}) <= first_accepted
-            && unsynced_120hz.PhaseDeadline() == unsynced_limit
-            && unsynced_second == first_accepted + refresh_120hz && unsynced_second < unsynced_limit,
-        "VFG sync-zero fits both I1 at 17 ms and I2 at 25.333 ms at 120 Hz");
-  Check(unsynced_base == unsynced_second + refresh_120hz
-            && unsynced_base > unsynced_limit && unsynced_base <= unsynced_limit + refresh_120hz,
-        "VFG sync-zero gives B the next slot within one refresh beyond the source period");
-  constexpr auto physical_turn = arrival + 19ms;
-  constexpr vfg::GamePacing async_output(physical_turn, physical_turn - 1ms, 20ms, refresh_120hz, 2, false, true);
-  Check(async_output.Valid() && async_output.Earliest(0, {}) == physical_turn + 9ms
-            && async_output.PhaseDeadline() == physical_turn + 20ms
-            && async_output.BaseTarget(physical_turn + 17ms) == async_output.PhaseDeadline(),
-        "VFG gives asynchronously accepted phases an output turn and keeps B inside that turn's source period");
-  constexpr vfg::GamePacing long_four_x(arrival, arrival - 51ms, 51ms, refresh_120hz, 4, false);
-  constexpr vfg::GamePacing tail_four_x(arrival, arrival - 40ms, 40ms, 8ms, 4, false);
-  constexpr auto predecessor_observed = arrival + 35ms;
-  constexpr auto balanced = tail_four_x.BalanceDeferredTail(predecessor_observed);
-  Check(balanced && balanced->generated == arrival + 37ms && balanced->base_probe == arrival + 39ms
-            && balanced->base_limit == tail_four_x.BaseTarget(predecessor_observed)
-            && balanced->base_limit < tail_four_x.BaseTarget(balanced->generated),
-        "VFG shares an existing deferred tail wait and keeps the original B limit");
-  Check(!tail_four_x.BalanceDeferredTail(arrival + 39ms),
-        "VFG offers the immediately available late phase when a share would cross the phase deadline");
-  Check(!tail_four_x.BalanceDeferredTail(arrival + 37500us),
-        "VFG keeps the immediate phase when the proposed share leaves too little retry time");
-  constexpr auto last_i = arrival + 38ms;
-  Check(long_four_x.BaseFeedbackTime(last_i) == arrival + 38250us
-            && long_four_x.BaseFeedbackTime(last_i) < long_four_x.BaseTarget(last_i),
-        "VFG can check the last I at the nominal 4x base time without advancing the unconfirmed fallback");
-  Check(long_four_x.PhaseFeedbackTime(1, arrival + 20ms) == arrival + 20ms
-            && long_four_x.Earliest(1, arrival + 20ms) == arrival + 20ms + refresh_120hz,
-        "VFG retries the late phase at the nominal target only when the predecessor is actually displayed");
-
-  constexpr auto late_run = arrival + 210ms;
-  constexpr auto late_ready = late_run + 15ms;
-  constexpr auto legacy_late_deadline = arrival + (300ms / 3) * 2;
-  constexpr vfg::GamePacing late_120hz(arrival, arrival - 300ms, 300ms, refresh_120hz, 3, false);
-  Check(late_120hz.Valid() && late_run > legacy_late_deadline && late_120hz.Earliest(0, {}) <= late_ready
-            && late_ready < late_120hz.PhaseDeadline() && late_120hz.BaseTarget(late_ready) == late_ready + refresh_120hz,
-        "VFG 120 Hz admits I1 past the old two-thirds cutoff with a slot for B");
-  constexpr vfg::GamePacing late_unknown_refresh(arrival, arrival - 300ms, 300ms, {}, 3, false);
-  Check(late_unknown_refresh.Valid() && late_unknown_refresh.Earliest(0, {}) <= late_ready
-            && late_unknown_refresh.PhaseDeadline() == arrival + 300ms && late_ready < late_unknown_refresh.PhaseDeadline()
-            && late_unknown_refresh.BaseTarget(late_ready) == late_ready + 100ms,
-        "VFG sync-zero admits I1 after the old two-thirds cutoff without refresh data");
-
-  constexpr vfg::GamePacing fast_unsynced(arrival, arrival - 6ms, 6ms, refresh_120hz, 3, false);
-  Check(fast_unsynced.Valid() && fast_unsynced.Earliest(1, {}) == arrival + 2ms
-            && fast_unsynced.Earliest(1, arrival + 1ms) == arrival + 3ms
-            && fast_unsynced.PhaseDeadline() == arrival + 6ms
-            && fast_unsynced.BaseTarget(arrival + 3ms) == arrival + 5ms
-            && fast_unsynced.BaseTarget(arrival + 5ms) == arrival + 7ms,
-        "VFG sync-zero keeps T/M pacing when the source already exceeds the nominal refresh rate");
-
-  constexpr auto unknown_limit = arrival + 24ms;
-  constexpr vfg::GamePacing unknown_output(arrival, arrival - 24ms, 24ms, {}, 3, false);
-  constexpr auto old_unsubmitted_deadline = arrival + 16ms;
-  constexpr auto first_run = arrival + 16100us;
-  constexpr auto unknown_second = unknown_output.Earliest(1, first_accepted);
-  constexpr auto unknown_base = unknown_output.BaseTarget(first_accepted);
-  Check(unknown_output.Valid() && unknown_output.Earliest(0, {}) <= first_accepted
-            && old_unsubmitted_deadline < first_run && first_run < first_accepted
-            && first_accepted < unknown_output.PhaseDeadline() && unknown_output.PhaseDeadline() == unknown_limit
-            && unknown_second == arrival + 25ms && unknown_second >= unknown_limit && unknown_base == unknown_second,
-        "VFG admits I1 ready at 17 ms after Run starts at 16.1 ms, with B in the 25 ms slot");
-  Check(unknown_output.Earliest(1, arrival + 16ms) == unknown_limit
-            && unknown_output.BaseTarget(unknown_limit - 1us) == unknown_limit + 8ms - 1us,
-        "VFG sync-zero excludes I at the source deadline and caps the latest B to one nominal slot");
-
-  constexpr auto later_target = unknown_output.Earliest(1, {});
-  constexpr auto last_two_phase_boundary = unknown_limit - 8ms;
-  Check(!unknown_output.MissedWhileBusy(last_two_phase_boundary - 1us, later_target)
-            && unknown_output.MissedWhileBusy(last_two_phase_boundary, later_target),
-        "VFG busy I1 yields once the second phase would land at the strict group deadline");
-  constexpr auto delayed_target = arrival + 18ms;
-  Check(!unknown_output.MissedWhileBusy(first_accepted, delayed_target)
-            && unknown_output.MissedWhileBusy(delayed_target, delayed_target),
-        "VFG busy I1 keeps its retry until the ready later phase reaches its target");
-
-  Check(unknown_output.UnusedLatePhaseWait(arrival, arrival + 16ms, arrival) == 0ms
-            && unknown_output.UnusedLatePhaseWait(arrival + 15ms, arrival + 20ms, arrival) == 4ms
-            && unknown_output.UnusedLatePhaseWait(arrival + 15ms, unknown_limit + 3ms, arrival) == 8ms,
-        "VFG unused phase wait counts only the final source slot and clips a late wake to the phase deadline");
-  constexpr auto measured_source = 20721us;
-  constexpr vfg::GamePacing two_x_recovery(arrival, arrival - measured_source, measured_source, refresh_120hz, 2, false);
-  constexpr auto closed_at = two_x_recovery.PhaseDeadline();
-  constexpr auto late_wait = arrival + 14ms;
-  Check(two_x_recovery.UnusedLatePhaseWait(late_wait, closed_at, {}) == 0ms
-            && two_x_recovery.UnusedLatePhaseWait(late_wait, closed_at, closed_at + 1ms) == 0ms
-            && two_x_recovery.UnusedLatePhaseWait(late_wait, closed_at, arrival + 18500us) == 2221us,
-        "VFG keeps GPU-bound source cadence while the input fence is pending and deducts only confirmed idle time");
-  constexpr auto false_short_period = 13813us;
-  constexpr auto two_x_ready = arrival + 19100us;
-  constexpr vfg::GamePacing short_two_x(arrival, arrival - measured_source, false_short_period, refresh_120hz, 2, false);
-  Check(two_x_ready >= short_two_x.PhaseDeadline() && two_x_recovery.Earliest(0, {}) <= two_x_ready
-            && two_x_ready < closed_at && two_x_recovery.BaseTarget(two_x_ready) <= closed_at + refresh_120hz,
-        "VFG admits a phase within the measured 2x source period and preserves the bounded B slot");
-  Check(unknown_output.LateBaseWait(arrival, unknown_limit) == 0ms
-            && unknown_output.LateBaseWait(first_accepted, unknown_base) == 1ms
-            && unknown_output.LateBaseWait(unknown_limit + 2ms, unknown_limit + 10ms) == 6ms,
-        "VFG base wait counts only the extra time within the reserved slot before the first B attempt");
-  Check(output_120hz.UnusedLatePhaseWait(arrival, unsynced_limit + refresh_120hz, arrival) == 0ms
-            && output_120hz.LateBaseWait(arrival, unsynced_limit + refresh_120hz) == 0ms,
-        "VFG synchronized pacing has no late phase or base wait budget");
 }
 
 inline void RunWorkerPairResults() {
@@ -394,7 +252,9 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
   if (active == nullptr || chain != active->physical.Get()) return native_present(chain, sync, flags);
   auto& test = *active;
   if (test.mock_physical_present) {
-    const bool first = test.present_count++ == 0;
+    const auto index = test.present_count++;
+    const bool first = index == 0;
+    test.presents[index].entered = vfg::Clock::now();
     if (first && test.physical_entered != nullptr) {
       test.physical_entered->release();
       test.physical_release->acquire();
@@ -457,7 +317,7 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
   ComPtr<IDXGISwapChain1> swapchain;
-  Case test{.gpu = gpu, .mock_physical_present = true};
+  Case test{.gpu = gpu, .settings = {.enabled = false}, .mock_physical_present = true};
   Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
             && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
             && SUCCEEDED(swapchain.As(&test.physical)), "VFG async physical chain");
@@ -470,8 +330,8 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
   std::binary_semaphore entered(0), release(0);
   test.physical_entered = &entered;
   test.physical_release = &release;
-  vfg::AsyncWindow window(+[]() noexcept { return vfg::Settings{.enabled = false}; });
-  Check(window.Initialize(gpu->queue.Get(), output.Get(), test.physical.Get(), SDR_SPACE, nullptr) == S_OK,
+  vfg::AsyncWindow window(+[]() noexcept { return active->settings; });
+  Check(window.Initialize(gpu->queue.Get(), output.Get(), test.physical.Get(), SDR_SPACE, nullptr, +[](vfg::Worker&) {}) == S_OK,
         "VFG async window initialization");
   bool released = false;
   const auto open = [&] { if (!std::exchange(released, true)) release.release(); };
@@ -553,6 +413,39 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
     window.Query(&status);
     Check(resize_state == std::future_status::timeout && test.present_count == 2 && status.base_callbacks == 4,
           "VFG resize retries an already accepted busy B");
+
+    test.present_count = 0;
+    test.mock_first_result = S_OK;
+    test.physical_entered = nullptr;
+    test.settings = {.enabled = true, .multiplier = 4, .output_fps = 100};
+    frame.enabled = true;
+    Check(window.EndResize(SDR_SPACE) == backend::WindowResult::READY, "VFG cap fixture resumes the output");
+    for (uint32_t source = 1; source <= 3; ++source) {
+      frame.source_epoch = 1;
+      frame.source_sequence = source;
+      frame.color_version = source;
+      window.Prepare(frame, &receipt);
+      Check(window.Present(0, 0, &receipt) == S_OK, "VFG capped B-only source is accepted");
+    }
+    const auto limit = vfg::Clock::now() + 2s;
+    do {
+      window.Query(&status);
+      if (status.base_callbacks >= 7) break;
+      std::this_thread::sleep_for(1ms);
+    } while (vfg::Clock::now() < limit);
+    backend::VfgOutputLimitDxgi cap;
+    UINT size = sizeof(cap);
+    Check(status.base_callbacks == 7 && test.present_count == 3 && test.presents[0].entered != vfg::Clock::time_point{}
+              && test.presents[1].entered - test.presents[0].entered >= 10ms
+              && test.presents[2].entered - test.presents[1].entered >= 10ms
+              && test.physical->GetPrivateData(backend::NVIDIA_VFG_OUTPUT_LIMIT_DXGI, &size, &cap) == S_OK
+              && cap.target_fps == 100 && cap.owner == backend::PacingOwner::NEXUS && cap.software_waits != 0
+              && cap.accepted_fps > 0.f && cap.accepted_fps <= 100.f,
+          "VFG software limits actual B-only output without dividing by the requested 4x");
+    window.BeginResize();
+    Check(test.physical->GetPrivateData(backend::NVIDIA_VFG_OUTPUT_LIMIT_DXGI, &size, &cap) == S_OK
+              && cap.target_fps == 0 && cap.owner == backend::PacingOwner::UNCONFIRMED,
+          "VFG resize releases the software cap and its ownership");
   }
 }
 

@@ -10,6 +10,7 @@
 #define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
 #include "../temporal_dxgi.hpp"
 #include "standalone_vfg_dx11_cases.hpp"
+#include "standalone_vfg_pacing_cases.hpp"
 #include "standalone_vfg_window_cases.hpp"
 
 int main(int argc, char** argv) {

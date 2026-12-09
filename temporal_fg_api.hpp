@@ -118,6 +118,15 @@ inline constexpr GUID NVIDIA_VFG_RETRY_DXGI{0x96fe864f, 0xe21f, 0x451a, {0x89, 0
 // Switching from an unsynchronized retry to a synchronized one requires dropping ALLOW_TEARING.
 inline constexpr UINT NVIDIA_VFG_RETRY_PACING_FLAGS = DXGI_PRESENT_DO_NOT_WAIT | DXGI_PRESENT_ALLOW_TEARING;
 inline constexpr GUID NVIDIA_VFG_STATUS_DXGI{0x0006afac, 0x4c8d, 0x4ee7, {0xaa, 0x2f, 0xb3, 0x8d, 0xbd, 0xa5, 0xdd, 0xb5}};
+inline constexpr GUID NVIDIA_VFG_OUTPUT_LIMIT_DXGI{0x3cf5e8af, 0x4efb, 0x46c5, {0x8a, 0xb6, 0x1a, 0xfa, 0xf8, 0x60, 0x9f, 0x81}};
+
+struct VfgOutputLimitDxgi {
+  uint32_t target_fps = 0;
+  PacingOwner owner = PacingOwner::UNCONFIRMED;
+  uint64_t software_waits = 0;
+  float accepted_fps = 0.f;
+  bool operator==(const VfgOutputLimitDxgi&) const = default;
+};
 enum class VfgAvailability : uint32_t {
   DISABLED,
   WARMING,

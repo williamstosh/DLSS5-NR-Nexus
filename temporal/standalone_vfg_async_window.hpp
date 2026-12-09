@@ -34,6 +34,7 @@ class AsyncWindow {
     State state = State::FREE;
     WindowFrameDx12 frame;
     Clock::time_point arrival;
+    Clock::duration intake_wait{};
     uint64_t arrival_qpc = 0;
     Snapshot base, scene, gui, media;
     std::shared_ptr<SourceTextures> textures;
@@ -73,6 +74,7 @@ class AsyncWindow {
   HRESULT transfer_error_ = S_OK;
   bool stop_ = false, reset_requested_ = false;
   std::atomic_bool draining_{false};
+  std::atomic_uint64_t queued_snapshot_{0};
   mutable std::mutex mutex_;
   std::condition_variable wake_;
   WindowStatusDx12 status_;
@@ -237,6 +239,7 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
   }
   auto& slot = *staged_;
   slot.arrival = arrival;
+  slot.intake_wait = {};
   slot.base_closed = false;
   slot.arrival_qpc = arrival_qpc;
   slot.frame = frame;
@@ -293,6 +296,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       available->frame.final_color = nullptr;
       available->frame.color_state = D3D12_RESOURCE_STATE_COMMON;
       available->arrival = unstaged_->arrival;
+      available->intake_wait = {};
       available->arrival_qpc = unstaged_->arrival_qpc;
       available->base_closed = false;
       staged_ = &*available;
@@ -340,7 +344,12 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) return DXGI_ERROR_WAS_STILL_DRAWING;
     if (FAILED(transfer_error_)) return transfer_error_;
     if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+    // Charge only capacity wait during which the source is already copied.
+    // Earlier GPU production still belongs to the real source interval.
+    const auto before = Clock::now();
+    const auto copied = copied_->GetCompletedValue();
     wake_.wait_for(lock, std::chrono::milliseconds(1));
+    if (copied != UINT64_MAX && copied >= slot.copy_value) slot.intake_wait += Clock::now() - before;
   }
   if (FAILED(transfer_error_)) {
     DiscardStaged();
@@ -358,6 +367,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.flags = flags;
   slot.state = State::QUEUED;
   queued_ = std::exchange(staged_, nullptr);
+  queued_snapshot_.store(slot.copy_value, std::memory_order_release);
   receipt->backend_sequence = ++intake_count_;
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto accepted_qpc = (slot.arrival_qpc != 0 ? xefg_stage_timing::Qpc() : 0);
@@ -394,6 +404,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
 
 inline void AsyncWindow::Consume() noexcept {
   SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG Present");
+  const Window::Backpressure backpressure{copied_.Get(), queued_snapshot_, draining_};
   std::unique_lock lock(mutex_);
   for (;;) {
     wake_.wait(lock, [&] { return queued_ != nullptr || reset_requested_ || stop_; });
@@ -404,6 +415,7 @@ inline void AsyncWindow::Consume() noexcept {
     }
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
+    queued_snapshot_.store(0, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;
     lock.unlock();
@@ -417,7 +429,8 @@ inline void AsyncWindow::Consume() noexcept {
       }
       try {
         if (!prepared) {
-          output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, copied_.Get(), slot.copy_value, &slot.model);
+          output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, copied_.Get(), slot.copy_value,
+                          &slot.model, slot.intake_wait);
           prepared = true;
         }
         if (prepared) {
@@ -425,7 +438,7 @@ inline void AsyncWindow::Consume() noexcept {
           // Intake already honored the application's DO_NOT_WAIT. The
           // accepted B still belongs to this owner during a resize or handoff.
           bool base_attempted = false;
-          result = output_.Present(slot.sync, slot.flags & ~DXGI_PRESENT_DO_NOT_WAIT, &receipt, &base_attempted);
+          result = output_.Present(slot.sync, slot.flags & ~DXGI_PRESENT_DO_NOT_WAIT, &receipt, &base_attempted, &backpressure);
           if (base_attempted && result != DXGI_ERROR_WAS_STILL_DRAWING) break;
         }
       } catch (...) {
