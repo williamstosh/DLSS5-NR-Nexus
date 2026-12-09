@@ -115,14 +115,16 @@ inline void RunWorkerPairResults() {
   vfg::PhysicalPresentHistory::Entry receipt{.called = queued, .reported_by = queued + 7ms, .ordinal = 5,
                                               .phase = 0, .epoch = 8, .preceding_report = queued + 3ms};
   clock.Observe(receipt);
-  Check(clock.Tail(8) == 3. && clock.Position(8, 5) == vfg::Milliseconds(queued + 3ms)
-            && !clock.Position(8, 4) && !clock.Tail(9),
-        "VFG uses a bracket from the same reported B, not the late first report or another clock or ordinal");
+  const auto position = [&](int ms) { return vfg::Milliseconds(queued + std::chrono::milliseconds(ms)); };
+  Check(clock.Tail(8) == 3. && clock.Constrain(8, 5, position(1)) == position(3)
+            && clock.Constrain(8, 5, position(5)) == position(5) && clock.Constrain(8, 5, position(9)) == position(7)
+            && clock.Constrain(8, 4, position(1)) == position(1) && clock.Constrain(9, 5, position(1)) == position(1)
+            && !clock.Tail(9), "VFG only corrects a soft estimate outside the same reported B interval");
   receipt.phase = 1;
   receipt.ordinal = 6;
   receipt.preceding_report = queued + 6ms;
   clock.Observe(receipt);
-  Check(clock.Tail(8) == 3. && !clock.Position(8, 6), "VFG does not train B dispatch from a reported I");
+  Check(clock.Tail(8) == 3. && clock.Constrain(8, 6, position(1)) == position(1), "VFG does not train B dispatch from a reported I");
   vfg::PhasePublicationHistory finished;
   for (const auto latency : {4ms, 5ms, 7ms}) {
     vfg::PhaseProgress old;

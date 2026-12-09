@@ -197,7 +197,7 @@ struct PhaseProgress {
 struct ReportedBaseTiming {
   uint64_t epoch = 0;
   uint32_t ordinal = 0;
-  Clock::time_point anchor;
+  Clock::time_point anchor, reported_by;
   pacing::SampleHistory tails;
   double tail_ms = 0.;
 
@@ -208,6 +208,7 @@ struct ReportedBaseTiming {
     epoch = entry.epoch;
     ordinal = entry.ordinal;
     anchor = entry.preceding_report;
+    reported_by = entry.reported_by;
     tails.Record(Milliseconds(anchor - entry.called));
     std::array<double, pacing::MAX_FORECAST_SAMPLES> samples{};
     const auto values = tails.Durations();
@@ -220,8 +221,9 @@ struct ReportedBaseTiming {
     return clock_epoch == epoch && tail_ms > 0. ? std::optional(tail_ms) : std::nullopt;
   }
 
-  std::optional<double> Position(uint64_t clock_epoch, uint32_t physical_ordinal) const noexcept {
-    return Tail(clock_epoch) && physical_ordinal == ordinal ? std::optional(Milliseconds(anchor)) : std::nullopt;
+  double Constrain(uint64_t clock_epoch, uint32_t physical_ordinal, double estimate) const noexcept {
+    if (!Tail(clock_epoch) || physical_ordinal != ordinal) return estimate;
+    return std::clamp(estimate, Milliseconds(anchor), Milliseconds(reported_by));
   }
 };
 
@@ -2858,17 +2860,22 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     std::optional<playout::SubmitBudget> physical_budget;
     const auto previous_call_tail = (prior_scan_here
         ? last_output_scan_ - last_output_submit_begin_ : call_to_scan_[last_physical_phase_]);
-    const auto call_tail = [&](uint32_t phase) {
+    const auto quota_tail = [&](uint32_t phase) {
       if (!vrr_cap) return 0.;
-      if (paid_vrr && phase == 0) {
-        if (const auto observed = reported_base_timing_.Tail(pacing_epoch_)) return *observed;
-      }
       if (call_to_scan_[phase] > Clock::duration{}) return Milliseconds(call_to_scan_[phase]);
       if (paid_vrr) {
         const auto residual = phase == 0 ? base_display_cost : display_cost_;
         return Milliseconds(submit_cost_ + residual);
       }
       return Milliseconds(previous_call_tail);
+    };
+    // Scheduling can learn from the polling interval without changing the
+    // one-second display ledger or spending the same allowance any earlier.
+    const auto call_tail = [&](uint32_t phase) {
+      if (paid_vrr && phase == 0) {
+        if (const auto observed = reported_base_timing_.Tail(pacing_epoch_)) return *observed;
+      }
+      return quota_tail(phase);
     };
     if (cap != 0) {
       auto next_submit = next_budget_submission_.value_or(now);
@@ -2892,7 +2899,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           ? 0. : Milliseconds(base_display_cost);
       const auto base_tail_ms = call_tail(0);
       const auto following_floor = std::max(physical_presents_.Earliest(cap, sampled),
-          physical_presents_.DisplayCallFloor(cap, TimeAt(base_tail_ms).time_since_epoch(), sampled));
+          physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(0)).time_since_epoch(), sampled));
       paid_output.emplace(playout::PaidGroupOutput{.period_ms = cap_period, .full_scan_ms = full_scan_ms,
           .first_scan = earliest_distinct_scan, .base_call_tail_ms = base_tail_ms,
           .following_base_call_floor = Milliseconds(following_floor), .source_next = physical_budget->next_at,
@@ -3059,7 +3066,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             auto budget = *physical_budget;
             if (group_borrow) budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
             phases[phase_count - 1].paid_call_floor = std::max({rolling_floor, budget.Earliest(multiplier - 1, call_tail(i)),
-                Milliseconds(physical_presents_.DisplayCallFloor(cap, TimeAt(call_tail(i)).time_since_epoch()))});
+                Milliseconds(physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(i)).time_since_epoch()))});
           }
         }
       }
@@ -3239,10 +3246,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             : std::max(Milliseconds(last_output_submitted_), Milliseconds(last_output_submit_begin_) + call_tail(last_phase)));
         paid_output->preceding_queued = last_output_scan_ == Clock::time_point{} && output_queued_;
         if (last_is_reference_base) {
-          if (const auto observed = reported_base_timing_.Position(pacing_epoch_, last_output_ordinal_)) {
-            paid_output->preceding_display = *observed;
-            paid_output->preceding_queued = false;
-          }
+          paid_output->preceding_display = reported_base_timing_.Constrain(pacing_epoch_, last_output_ordinal_,
+              *paid_output->preceding_display);
         }
       }
       const auto previous_base_estimate = (!batch->media && last_is_reference_base && !output_queued_
@@ -3442,7 +3447,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         ? std::max(rolling_due, TimeAt(submit_budget->Earliest(source_phase_allowance, call_tail(phase)))) : rolling_due);
     if (choice.call_at && !cancelled()) budget_target = std::max(budget_target, TimeAt(*choice.call_at));
     if (vrr_cap && !cancelled()) {
-      budget_target = std::max(budget_target, physical_presents_.DisplayCallFloor(cap, TimeAt(call_tail(phase)).time_since_epoch()));
+      budget_target = std::max(budget_target, physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(phase)).time_since_epoch()));
     }
 
     auto current = chain_->GetCurrentBackBufferIndex();
