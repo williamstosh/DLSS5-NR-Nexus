@@ -85,13 +85,29 @@ inline void RunWorkerPairResults() {
   vfg::Batch measuring{.generation = generation};
   worker.request.revision = 9;
   worker.timing_generation = generation;
+  constexpr auto queued = vfg::Clock::time_point{1s};
+  measuring.phases[0].Enter(vfg::ModelStage::QUEUED, queued);
+  measuring.phases[0].Enter(vfg::ModelStage::INPUT_READY, queued + 4ms);
+  measuring.phases[0].Enter(vfg::ModelStage::SUBMITTING, queued + 5ms);
+  measuring.phases[0].Enter(vfg::ModelStage::CUDA, queued + 10ms);
+  const auto& samples = worker.phase_times[0];
+  const auto& submitted = samples[static_cast<size_t>(vfg::ModelStage::SUBMITTING)];
   measuring.cancelled.store(true);
   Check(!worker.CanTimeClosedPhase(measuring, 9), "VFG does not sample a phase cancelled by invalidation");
+  worker.RecordSubmittedPhase(measuring, 1, 9);
+  Check(submitted.Durations().empty(), "VFG excludes cancelled input without normal B acceptance from timing");
   measuring.base_presented.store(true);
   Check(worker.CanTimeClosedPhase(measuring, 9) && !worker.CanTimeClosedPhase(measuring, 8),
         "VFG first phase timing can finish after actual B acceptance only in its own model request");
   worker.first_phase_timed = true;
   Check(!worker.CanTimeClosedPhase(measuring, 9), "VFG does not repeatedly time phases after B");
+  worker.RecordSubmittedPhase(measuring, 1, 8);
+  Check(submitted.Durations().empty(), "VFG excludes SDK timings from an obsolete model revision");
+  worker.RecordSubmittedPhase(measuring, 1, 9);
+  Check(submitted.Durations().size() == 1 && submitted.Durations().front() == 5.
+            && samples[static_cast<size_t>(vfg::ModelStage::CUDA)].Durations().empty()
+            && samples[static_cast<size_t>(vfg::ModelStage::VERIFYING)].Durations().empty(),
+        "VFG learns actual SDK time after B without treating CUDA or validation as complete");
   worker.RecordPairResult(generation, run_failed, true, false);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == -1 && worker.retrying_evaluation,
         "VFG keeps the worker ready for a fresh pair after a safely retired Run failure");

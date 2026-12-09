@@ -15,6 +15,7 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg::pacing {
 
 inline constexpr std::size_t MAX_FORECAST_SAMPLES = 16;
+inline constexpr std::size_t MAX_FORECAST_STAGES = 5;
 inline constexpr std::size_t MAX_FORECAST_WORLDS =
     1 + (MAX_FORECAST_SAMPLES * (MAX_FORECAST_SAMPLES - 1) / 2);
 
@@ -38,8 +39,8 @@ class SampleHistory {
 };
 
 struct CandidateForecast {
-  // Comparable durations from the current milestone to usable publication.
-  // A measured total preserves the stage overlap and dependencies of that path.
+  // Condition the active stage on elapsed time. Later stages carry their
+  // measured duration from entry, with the same workload rank.
   SampleHistory stage_samples;
   double sampled_at = 0.;
   double elapsed = 0.;
@@ -52,6 +53,7 @@ struct CandidateForecast {
   std::optional<double> not_before;
   // Exclusive upper bound. A currently ready phase can lose future eligibility.
   std::optional<double> expires_before;
+  std::span<const SampleHistory> following_stages;
 };
 
 [[nodiscard]] inline double EarliestCompletion(const CandidateForecast& candidate, double publication) noexcept {
@@ -97,13 +99,26 @@ struct WorldSet {
     }
   }
 
-  struct ReadyTimes {
+  struct StageTimes {
     std::array<double, MAX_FORECAST_SAMPLES> sorted{};
     std::size_t count = 0;
   };
 
+  struct ReadyTimes {
+    std::array<StageTimes, MAX_FORECAST_STAGES> stages{};
+    std::size_t count = 0;
+    double measured = std::numeric_limits<double>::infinity();
+  };
+
   std::array<ReadyTimes, MAX_CANDIDATES> times{};
   std::array<bool, MAX_FORECAST_SAMPLES + 1> counts_seen{};
+  const auto sample_stage = [](const SampleHistory& history, double elapsed, StageTimes& stage) {
+    for (const auto duration : history.Durations()) {
+      if (duration > elapsed) stage.sorted[stage.count++] = duration - elapsed;
+    }
+    std::sort(stage.sorted.begin(), stage.sorted.begin() + stage.count);
+    return stage.count != 0;
+  };
   for (std::size_t i = 0; i < candidate_count; ++i) {
     if ((root_ready & (ReadyMask{1} << i)) != 0) continue;
 
@@ -115,17 +130,24 @@ struct WorldSet {
     auto& ready = times[i];
     if (candidate.ready_at) {
       if (std::isfinite(*candidate.ready_at)) {
-        ready.sorted[ready.count++] = std::max(not_before, EarliestCompletion(candidate, *candidate.ready_at));
+        ready.measured = std::max(not_before, EarliestCompletion(candidate, *candidate.ready_at));
       }
-    } else if (std::isfinite(candidate.sampled_at) && std::isfinite(candidate.elapsed) && candidate.elapsed >= 0.) {
-      for (const auto duration : candidate.stage_samples.Durations()) {
-        if (duration <= candidate.elapsed) continue;
-        const auto publication = candidate.sampled_at + (duration - candidate.elapsed);
-        ready.sorted[ready.count++] = std::max(not_before, EarliestCompletion(candidate, publication));
-      }
+      continue;
     }
-    std::sort(ready.sorted.begin(), ready.sorted.begin() + ready.count);
-    counts_seen[ready.count] = true;
+    if (!std::isfinite(candidate.sampled_at) || !std::isfinite(candidate.elapsed) || candidate.elapsed < 0.
+        || candidate.following_stages.size() >= MAX_FORECAST_STAGES
+        || !sample_stage(candidate.stage_samples, candidate.elapsed, ready.stages[0])) continue;
+    ready.count = 1;
+    for (const auto& history : candidate.following_stages) {
+      if (!sample_stage(history, 0., ready.stages[ready.count])) {
+        ready.count = 0;
+        break;
+      }
+      ++ready.count;
+    }
+    for (std::size_t stage = 0; stage < ready.count; ++stage) {
+      counts_seen[ready.stages[stage].count] = true;
+    }
   }
 
   // Every j/n is exact on this scale, so coincident rank breaks share one cut.
@@ -154,6 +176,21 @@ struct WorldSet {
 
     World world{};
     world.ready[0] = root_ready;
+    std::array<double, MAX_CANDIDATES> predicted{};
+    for (std::size_t c = 0; c < candidate_count; ++c) {
+      const auto& candidate = candidates[c];
+      const auto& ready = times[c];
+      predicted[c] = ready.measured;
+      if (ready.count == 0) continue;
+
+      double publication = candidate.sampled_at;
+      for (std::size_t s = 0; s < ready.count; ++s) {
+        const auto& stage = ready.stages[s];
+        publication += stage.sorted[(lo * stage.count) / RANK_SCALE];
+      }
+      predicted[c] = std::max(candidate.not_before.value_or(-std::numeric_limits<double>::infinity()),
+                              EarliestCompletion(candidate, publication));
+    }
     for (std::size_t j = (forecast_first ? 0 : 1); j < slot_count; ++j) {
       world.ready[j] = root_ready;
       for (std::size_t c = 0; c < candidate_count; ++c) {
@@ -164,12 +201,7 @@ struct WorldSet {
           continue;
         }
 
-        const auto& ready = times[c];
-        if (ready.count == 0) continue;
-
-        // Marginal histories share a workload rank when no joint history is available.
-        const auto predicted = ready.sorted[(lo * ready.count) / RANK_SCALE];
-        if (predicted <= opportunities[j].time) {
+        if (predicted[c] <= opportunities[j].time) {
           world.ready[j] |= bit;
         }
       }

@@ -158,6 +158,7 @@ struct EarlyModelColor {
 
 enum class ModelStage { QUEUED, INPUT_READY, SUBMITTING, CUDA, VERIFYING, COUNT };
 inline constexpr size_t MODEL_STAGE_COUNT = static_cast<size_t>(ModelStage::COUNT);
+static_assert(MODEL_STAGE_COUNT <= pacing::MAX_FORECAST_STAGES);
 
 struct PhaseProgress {
   std::array<std::atomic<Clock::time_point>, MODEL_STAGE_COUNT> entered{};
@@ -263,6 +264,24 @@ struct Worker {
   bool CanTimeClosedPhase(const Batch& batch, uint64_t request_revision) const noexcept {
     return !stopping && request.revision == request_revision && timing_generation == batch.generation
         && !first_phase_timed && batch.base_presented.load(std::memory_order_acquire);
+  }
+
+  void RecordSubmittedPhase(const Batch& batch, uint32_t phase, uint64_t revision) {
+    std::unique_lock lock(mutex);
+    if (stopping || request.revision != revision || timing_generation != batch.generation
+        || (batch.cancelled.load(std::memory_order_acquire) && !batch.base_presented.load(std::memory_order_acquire))) return;
+
+    // These milestones already occurred, even if B overtook the Run. Learn
+    // their durations without processing another image from a closed pair.
+    const auto& progress = batch.phases[phase - 1].entered;
+    auto& samples = phase_times[phase - 1];
+    for (size_t stage = 0; stage < static_cast<size_t>(ModelStage::CUDA); ++stage) {
+      const auto entered = progress[stage].load(std::memory_order_acquire);
+      const auto advanced = progress[stage + 1].load(std::memory_order_acquire);
+      if (entered != Clock::time_point{} && advanced > entered) {
+        samples[stage].Record(Milliseconds(advanced - entered));
+      }
+    }
   }
 
   void NotifyOutput() noexcept {
@@ -856,13 +875,14 @@ class PhaseVerifier {
       if (work.worker.timing_generation == batch.generation && work.worker.request.revision == work.request_revision) {
         const auto published = Clock::now();
         auto& samples = work.worker.phase_times[phase - 1];
-        for (size_t stage = 0; stage < samples.size(); ++stage) {
-          const auto entered = progress.entered[stage].load(std::memory_order_acquire);
-          if (entered != Clock::time_point{}) {
-            samples[stage].Record(Milliseconds(published - entered));
-          }
+        const auto cuda = static_cast<size_t>(ModelStage::CUDA);
+        const auto verifying = static_cast<size_t>(ModelStage::VERIFYING);
+        const auto submitted_at = progress.entered[cuda].load(std::memory_order_acquire);
+        if (submitted_at != Clock::time_point{}) {
+          samples[cuda].Record(Milliseconds(cuda_complete - submitted_at));
         }
-        if (phase == batch.FirstPhase() && !samples[static_cast<size_t>(ModelStage::SUBMITTING)].Durations().empty()) {
+        samples[verifying].Record(Milliseconds(published - cuda_complete));
+        if (phase == batch.FirstPhase() && !samples[cuda].Durations().empty() && !samples[verifying].Durations().empty()) {
           work.worker.first_phase_timed = true;
         }
       }
@@ -1098,6 +1118,7 @@ inline void RunGeneratorWorker(Worker& worker) {
           const auto submitted = generator->SubmitPhase(phase, *bank * vfg::MAX_OUTPUT_SLOTS + phase - 1, run_trace);
           if (submitted) {
             batch.phases[phase - 1].Enter(ModelStage::CUDA);
+            worker.RecordSubmittedPhase(batch, phase, revision);
             worker.NotifyOutput();
           }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1756,6 +1777,7 @@ inline void Window::RunPlanner(std::stop_token stop) noexcept {
     lock.unlock();
     pacing::Plan plan;
     try {
+      std::array<std::array<pacing::SampleHistory, MODEL_STAGE_COUNT - 1>, pacing::MAX_CANDIDATES> following_stages{};
       {
         std::shared_lock samples_lock(worker_->mutex);
         for (size_t i = 0; i < request.slot.candidate_count; ++i) {
@@ -1765,8 +1787,12 @@ inline void Window::RunPlanner(std::stop_token stop) noexcept {
           auto& forecast = request.forecasts[i];
           forecast.elapsed = request.now - Milliseconds(phase.entered);
           forecast.sampled_at = request.now;
-          forecast.stage_samples = worker_->phase_times[request.slot.candidates[i].picture.phase - 1]
-                                                       [static_cast<size_t>(phase.stage)];
+          const auto stage = static_cast<size_t>(phase.stage);
+          const auto& samples = worker_->phase_times[request.slot.candidates[i].picture.phase - 1];
+          const auto* first_following = samples.data() + stage + 1;
+          forecast.stage_samples = samples[stage];
+          std::copy(first_following, samples.data() + samples.size(), following_stages[i].begin());
+          forecast.following_stages = {following_stages[i].data(), samples.size() - stage - 1};
         }
       }
       const auto input = request.slot.Input(request.multiplier, request.reference);

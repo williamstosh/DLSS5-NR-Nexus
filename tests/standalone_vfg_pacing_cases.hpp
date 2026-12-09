@@ -96,6 +96,41 @@ inline void Run() {
   }
 
   {
+    constexpr std::array slots{
+        Opportunity{.time = 10., .width = 4.},
+        Opportunity{.time = 14., .width = .25},
+        Opportunity{.time = 14.25, .width = 2.},
+        Opportunity{.time = 16.25, .width = 2.},
+    };
+    CandidateForecast phase{.sampled_at = 10., .elapsed = 4., .copy_tail = .5};
+    phase.stage_samples.Record(3.);
+    phase.stage_samples.Record(6.);
+    std::array<SampleHistory, 2> suffix;
+    suffix[0].Record(1.5);
+    suffix[0].Record(3.);
+    suffix[1].Record(.25);
+    suffix[1].Record(.75);
+    phase.following_stages = suffix;
+
+    const auto conditional = BuildWorlds(std::span(&phase, 1), slots, 0);
+    const auto outcomes = conditional.View();
+    check(outcomes.size() == 2 && outcomes[0].probability == .5 && outcomes[1].probability == .5
+              && outcomes[0].ready[1] == 0 && outcomes[0].ready[2] == 1
+              && outcomes[1].ready[2] == 0 && outcomes[1].ready[3] == 1,
+          "VFG forecasts the remaining SDK time plus measured CUDA, verification and copy work");
+
+    phase.elapsed = 6.;
+    const auto elapsed = BuildWorlds(std::span(&phase, 1), slots, 0);
+    check(elapsed.View().size() == 1 && elapsed.View().front().ready[3] == 0,
+          "VFG cannot predict an unfinished SDK stage from exhausted samples");
+    phase.elapsed = 4.;
+    suffix[1] = {};
+    const auto missing = BuildWorlds(std::span(&phase, 1), slots, 0);
+    check(missing.View().size() == 1 && missing.View().front().ready[3] == 0,
+          "VFG does not treat an unmeasured verification suffix as zero");
+  }
+
+  {
     auto tail_slots = input.opportunities.subspan(2);
     constexpr double PUBLISHED = 24.9;
     std::array<CandidateForecast, candidates.size()> forecasts{};
