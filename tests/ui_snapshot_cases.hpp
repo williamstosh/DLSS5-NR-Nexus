@@ -477,20 +477,28 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto wait_for_fg_disk = [&](std::optional<uint32_t> expected = std::nullopt,
                                      fg_panel::SettingState fg_panel::Settings::* field = &fg_panel::Settings::engine) {
       for (int attempt = 0; attempt < 250; ++attempt) {
+        {
+          std::shared_lock lock(runtime::independent_fg_saved.mutex);
+          const auto& saved = runtime::independent_fg_saved.values.*field;
+          if (expected ? (saved.confirmed == expected && !saved.awaiting_disk && !saved.save_failed)
+                       : !runtime::independent_fg_saved.disk_check_running) {
+            return true;
+          }
+        }
         if (expected) {
           // The test shim writes synchronously; exercise the real observer
           // without sleeping through its production cadence on a stale read.
           runtime::ObserveIndependentFgConfigurationFile(runtime::SteadyNowNs() + 1'100'000'000);
         }
-        {
-          std::shared_lock lock(runtime::independent_fg_saved.mutex);
-          const auto& saved = runtime::independent_fg_saved.values.*field;
-          if (!runtime::independent_fg_saved.disk_check_running
-              && (!expected || (saved.confirmed == expected && !saved.awaiting_disk && !saved.save_failed))) {
-            return true;
-          }
-        }
         Sleep(2);
+      }
+      if (expected) {
+        std::shared_lock lock(runtime::independent_fg_saved.mutex);
+        const auto& saved = runtime::independent_fg_saved.values.*field;
+        const auto confirmed = (saved.confirmed ? std::to_string(*saved.confirmed) : "none");
+        std::fprintf(stderr, "%s INI confirmation: expected=%u confirmed=%s awaiting=%d failed=%d worker=%d\n",
+                     scenario.id.c_str(), *expected, confirmed.c_str(), saved.awaiting_disk, saved.save_failed,
+                     runtime::independent_fg_saved.disk_check_running);
       }
       return false;
     };
