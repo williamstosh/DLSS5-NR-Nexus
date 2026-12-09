@@ -16,6 +16,14 @@
 namespace renodx::addons::dlss5::temporal_backend::vfg {
 
 class EndpointComparison {
+  // DEV traces fingerprint the same RGB sample positions across displayed phases.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  static constexpr uint32_t WITNESS_WORDS = 128;
+#else
+  static constexpr uint32_t WITNESS_WORDS = 0;
+#endif
+  static constexpr size_t RESULT_BYTES = (1 + WITNESS_WORDS) * sizeof(uint32_t);
+
  public:
   EndpointComparison() = default;
   EndpointComparison(const EndpointComparison&) = delete;
@@ -83,6 +91,9 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     const uint x = (2 * local.x + 1) * Width / 32;
     const uint y = (2 * local.y + 1) * Height / 16;
     differences = ComparePixel(y * RowPitch + x * 4, 0);
+#if CAPTURE_WITNESS
+    Flags.Store(8 + 4 * lane, Generated.Load(y * RowPitch + x * 4) & RgbMask);
+#endif
 #else
     if (lane == 0) {
       KnownDifferences = Flags.Load(0);
@@ -151,7 +162,8 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     hr = device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&next.root));
     if (FAILED(hr)) return hr;
     const auto create_pipeline = [&](const char* sample_only, ID3D12PipelineState** pipeline) {
-      const D3D_SHADER_MACRO definitions[]{{"SAMPLE_ONLY", sample_only}, {nullptr, nullptr}};
+      const D3D_SHADER_MACRO definitions[]{{"SAMPLE_ONLY", sample_only},
+          {"CAPTURE_WITNESS", WITNESS_WORDS ? "1" : "0"}, {nullptr, nullptr}};
       Microsoft::WRL::ComPtr<ID3DBlob> compute;
       const auto compiled = D3DCompile(shader, sizeof(shader) - 1, "vfg_endpoint", definitions, nullptr,
                                        "CompareEndpoints", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compute, nullptr);
@@ -193,13 +205,13 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
       return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc, initial, nullptr,
                                              IID_PPV_ARGS(resource));
     };
-    hr = create_buffer(D3D12_HEAP_TYPE_DEFAULT, 2 * sizeof(uint32_t), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    hr = create_buffer(D3D12_HEAP_TYPE_DEFAULT, sizeof(uint32_t) + RESULT_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                        D3D12_RESOURCE_STATE_COMMON, next.flags.GetAddressOf());
     if (FAILED(hr)) return hr;
     hr = create_buffer(D3D12_HEAP_TYPE_DEFAULT, sizeof(D3D12_DISPATCH_ARGUMENTS), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                        D3D12_RESOURCE_STATE_COMMON, next.full_dispatch.GetAddressOf());
     if (FAILED(hr)) return hr;
-    hr = create_buffer(D3D12_HEAP_TYPE_READBACK, sizeof(uint32_t), D3D12_RESOURCE_FLAG_NONE,
+    hr = create_buffer(D3D12_HEAP_TYPE_READBACK, RESULT_BYTES, D3D12_RESOURCE_FLAG_NONE,
                        D3D12_RESOURCE_STATE_COPY_DEST, next.readback.GetAddressOf());
     if (FAILED(hr)) return hr;
 
@@ -262,7 +274,7 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     commands->ExecuteIndirect(state.full_dispatch_signature.Get(), 1, state.full_dispatch.Get(), 0, nullptr, 0);
     transition_buffer(state.full_dispatch.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
     transition_buffer(state.flags.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    commands->CopyBufferRegion(state.readback.Get(), 0, state.flags.Get(), sizeof(uint32_t), sizeof(uint32_t));
+    commands->CopyBufferRegion(state.readback.Get(), 0, state.flags.Get(), sizeof(uint32_t), RESULT_BYTES);
     hr = commands->Close();
     if (FAILED(hr)) return hr;
 
@@ -309,22 +321,30 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     return S_OK;
   }
 
-  [[nodiscard]] HRESULT Finish(bool* duplicate_endpoint) noexcept {
+  [[nodiscard]] HRESULT Finish(bool* duplicate_endpoint, uint32_t* observed_differences = nullptr,
+                               uint64_t* witness = nullptr) noexcept {
     if (duplicate_endpoint == nullptr) return E_POINTER;
     *duplicate_endpoint = false;
     auto& state = state_;
     if (!state.pending) return E_UNEXPECTED;
     if (const auto hr = Retire(); FAILED(hr)) return hr;
     void* mapped = nullptr;
-    const D3D12_RANGE reads{0, sizeof(uint32_t)};
+    const D3D12_RANGE reads{0, RESULT_BYTES};
     const auto hr = state.readback->Map(0, &reads, &mapped);
     if (FAILED(hr)) return hr;
     uint32_t differences = 0;
     std::memcpy(&differences, mapped, sizeof(differences));
+    if (witness != nullptr && WITNESS_WORDS != 0) {
+      const auto* words = static_cast<const uint32_t*>(mapped) + 1;
+      uint64_t value = 14695981039346656037ull;
+      for (uint32_t i = 0; i < WITNESS_WORDS; ++i) value = (value ^ words[i]) * 1099511628211ull;
+      *witness = value;
+    }
     const D3D12_RANGE no_writes{0, 0};
     state.readback->Unmap(0, &no_writes);
     // Zero means both endpoints equal I. Three means neither does.
     *duplicate_endpoint = differences == 1 || differences == 2;
+    if (observed_differences != nullptr) *observed_differences = differences;
     return S_OK;
   }
 

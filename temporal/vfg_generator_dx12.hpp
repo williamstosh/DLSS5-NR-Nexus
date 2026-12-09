@@ -104,6 +104,8 @@ struct PhaseResult {
   uint32_t output_slot = 0;
   uint64_t ready_value = 0;
   bool duplicate_endpoint = false;
+  uint32_t endpoint_differences = 0;
+  uint64_t sample_witness = 0;
 
   explicit operator bool() const noexcept { return error.Ok() && ready_value != 0; }
 };
@@ -842,7 +844,9 @@ class Generator {
     }
     auto& resources = *resources_;
     bool duplicate_endpoint = false;
-    const auto hr = resources.endpoints.Finish(&duplicate_endpoint);
+    uint32_t endpoint_differences = 0;
+    uint64_t sample_witness = 0;
+    const auto hr = resources.endpoints.Finish(&duplicate_endpoint, &endpoint_differences, &sample_witness);
     pending_endpoint_phase_ = {};
     const auto completed = resources.output_fence->GetCompletedValue();
     Error error;
@@ -858,7 +862,8 @@ class Generator {
     if (!error.Ok()) return {.error = error};
     return {.output_slot = submission.output_slot,
             .ready_value = submission.submitted_value,
-            .duplicate_endpoint = duplicate_endpoint};
+            .duplicate_endpoint = duplicate_endpoint, .endpoint_differences = endpoint_differences,
+            .sample_witness = sample_witness};
   }
 
   [[nodiscard]] PhaseResult GeneratePhase(uint32_t phase) noexcept {
