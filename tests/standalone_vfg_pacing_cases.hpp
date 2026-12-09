@@ -12,13 +12,12 @@ using namespace std::chrono_literals;
 static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
   constexpr auto source_period = std::chrono::duration_cast<vfg::Clock::duration>(25ms);
-  constexpr vfg::GamePacing::Image base{.readable_at = start};
   constexpr vfg::GamePacing::Settings settings{.source_period = source_period, .multiplier = 3,
       .previous_base = vfg::GamePacing::Accepted{.accepted_at = start - 3ms},
       .scanned_base_at = start - 50ms, .scanned_base_to_previous = 50ms};
-  constexpr vfg::GamePacing::Schedule projected(settings, start, base);
+  constexpr vfg::GamePacing::Schedule projected(settings, start);
   constexpr vfg::GamePacing::Schedule fallback(
-      {.source_period = source_period, .multiplier = 3, .previous_base = settings.previous_base}, start, base);
+      {.source_period = source_period, .multiplier = 3, .previous_base = settings.previous_base}, start);
   return projected.NominalPhaseTime(2) == start + source_period * 2 / 3
          && fallback.NominalPhaseTime(2) == start - 3ms + source_period * 2 / 3;
 }(), "Use a projected matching scan or physical B acceptance, preserving the model phase.");
@@ -26,7 +25,7 @@ static_assert([] {
 static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
   constexpr vfg::GamePacing::Image base{.readable_at = start};
-  constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3}, start, base);
+  constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3}, start);
   constexpr auto late = start + 17ms;
   constexpr auto absent = schedule.Plan(late, base, vfg::GamePacing::Phase{.index = 1});
   constexpr auto reachable = schedule.Plan(late, base, vfg::GamePacing::Phase{.index = 1,
@@ -44,15 +43,14 @@ static_assert([] {
   constexpr auto now = start + 18ms;
   constexpr vfg::GamePacing::Image base{.readable_at = start};
   constexpr vfg::GamePacing::Schedule schedule(
-      {.source_period = 24ms, .multiplier = 3, .refresh_anchor = start, .refresh_period = 8ms}, start, base);
+      {.source_period = 24ms, .multiplier = 3, .refresh_anchor = start, .refresh_period = 8ms}, start);
   constexpr vfg::GamePacing::Accepted first{.accepted_at = start + 12ms, .display_at = start + 16ms};
   constexpr vfg::GamePacing::Phase second{.index = 2, .image = {.readable_at = now}};
   constexpr auto spare = schedule.Plan(now, base, second, {}, first);
   constexpr auto queued = schedule.Plan(now, base, second, now, first);
   constexpr auto no_capacity = schedule.Plan(start + 25ms, base, second, {}, first);
-  return schedule.BaseBoundary() == start + 32ms
-         && spare.phase && spare.phase->display_at == start + 24ms
-         && spare.base_after_phase && spare.base_after_phase->display_at == schedule.BaseBoundary()
+  return spare.phase && spare.phase->display_at == start + 24ms
+         && spare.base_after_phase && spare.base_after_phase->display_at == start + 32ms
          && queued.base && queued.base->display_at == start + 24ms && !queued.phase
          && no_capacity.base && no_capacity.base->display_at == start + 32ms && !no_capacity.phase;
 }(), "A late I can move B by one refresh, subject to already-ready sources and a fixed B boundary.");
@@ -62,7 +60,7 @@ static_assert([] {
   constexpr auto now = start + 26ms;
   constexpr vfg::GamePacing::Image initial_base{.readable_at = start};
   constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3,
-      .minimum_display_interval = 8ms}, start, initial_base);
+      .minimum_display_interval = 8ms}, start);
   constexpr vfg::GamePacing::Phase ready_i{.index = 2, .image = {.readable_at = now}};
   constexpr auto already_readable = schedule.Plan(now, initial_base, ready_i, now);
   constexpr vfg::GamePacing::Image pending_base{.readable_at = start + 35ms};
@@ -76,7 +74,7 @@ static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
   constexpr vfg::GamePacing::Image base{.readable_at = start};
   constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3,
-      .minimum_display_interval = 8ms}, start, base);
+      .minimum_display_interval = 8ms}, start);
   constexpr auto run = start + 16100us;
   constexpr auto read = start + 17ms;
   constexpr auto late = schedule.Plan(run, base, vfg::GamePacing::Phase{.index = 1, .image = {.readable_at = read}});
@@ -89,7 +87,7 @@ static_assert([] {
   constexpr vfg::Clock::time_point now{100ms};
   constexpr vfg::GamePacing::Image image{.readable_at = now, .submit_cost = 1ms, .display_cost = 1ms};
   constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3,
-      .minimum_display_interval = 8ms}, now, image);
+      .minimum_display_interval = 8ms}, now);
   constexpr vfg::GamePacing::Accepted previous{.accepted_at = now - 3ms, .display_at = now - 1ms};
   constexpr auto base = schedule.Plan(now, image, {}, {}, previous).base;
   return base && base->submit_at == now + 5ms && base->display_at == now + 7ms;
@@ -123,7 +121,7 @@ static_assert([] {
   limiter.SetFps(100);
   constexpr vfg::GamePacing::Image base{.readable_at = start};
   const vfg::GamePacing::Schedule schedule(
-      {.refresh_anchor = start, .refresh_period = 8ms, .output_interval = limiter.Interval()}, start, base);
+      {.refresh_anchor = start, .refresh_period = 8ms, .output_interval = limiter.Interval()}, start);
   auto accepted = vfg::GamePacing::Accepted{.accepted_at = start, .display_at = start};
   limiter.RecordSuccess(accepted.accepted_at);
   auto capped = base;
@@ -144,11 +142,43 @@ static_assert([] {
   limiter.RecordSuccess(start);
   const vfg::GamePacing::Image base{.readable_at = start, .budget_at = limiter.Earliest(start)};
   const vfg::GamePacing::Schedule schedule(
-      {.source_period = 40ms, .multiplier = 4, .output_interval = limiter.Interval()}, start, base);
+      {.source_period = 40ms, .multiplier = 4, .output_interval = limiter.Interval()}, start);
   const auto turn = schedule.Plan(start, base, vfg::GamePacing::Phase{.index = 1,
       .image = {.readable_at = start, .budget_at = limiter.Earliest(start), .submit_cost = 1ms}});
   return turn.base && turn.base->submit_at == start + 10ms
          && turn.phase && turn.phase->submit_at == start + 10ms && turn.phase->accepted_at == start + 11ms
          && turn.base_after_phase && turn.base_after_phase->submit_at == start + 21ms;
 }(), "A 4x I and the following B share one final-output interval measured from acceptance.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point arrival{100ms};
+  constexpr vfg::GamePacing::Accepted predecessor{.accepted_at = arrival - 10ms, .display_at = arrival + 16ms};
+  constexpr vfg::GamePacing::Schedule schedule({.source_period = 18ms, .multiplier = 4,
+      .previous_base = predecessor, .minimum_display_interval = 4500us, .optional_base_delay = 8ms}, arrival + 3ms);
+  constexpr vfg::GamePacing::Image base{.readable_at = arrival + 33ms, .base_producer_at = arrival + 33ms};
+  constexpr auto model_ready = arrival + 35ms;
+  constexpr vfg::GamePacing::Phase first{.index = 1, .image = {.readable_at = model_ready}};
+  constexpr auto paced = schedule.Plan(model_ready, base, first);
+  constexpr auto no_phase = schedule.Plan(model_ready, base);
+  constexpr auto stale = schedule.Plan(arrival + 39ms, base, first);
+  constexpr auto successor_ready = schedule.Plan(model_ready, base, first, model_ready);
+  return schedule.NominalPhaseTime(1) == arrival + 20500us
+         && paced.phase && paced.phase->display_at == model_ready
+         && paced.base_after_phase && paced.base_after_phase->display_at == arrival + 39500us
+         && no_phase.base && no_phase.base->display_at == model_ready
+         && stale.base && stale.base->display_at == arrival + 39ms && !stale.phase
+         && successor_ready.base && !successor_ready.phase;
+}(), "A GPU-late B admits a late I once, while retries and ready successors preserve the earliest B.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point arrival{100ms};
+  constexpr vfg::GamePacing::Schedule schedule({.source_period = 18ms, .multiplier = 4,
+      .previous_base = vfg::GamePacing::Accepted{.accepted_at = arrival, .display_at = arrival + 26ms},
+      .minimum_display_interval = 4500us, .optional_base_delay = 8ms}, arrival + 3ms);
+  constexpr vfg::GamePacing::Image base{.readable_at = arrival + 33ms, .base_producer_at = arrival + 33ms};
+  constexpr auto now = arrival + 42ms;
+  constexpr vfg::GamePacing::Phase first{.index = 1, .image = {.readable_at = now}};
+  constexpr auto decision = schedule.Plan(now, base, first);
+  return decision.base && decision.base->display_at == now && !decision.phase;
+}(), "A predecessor's late scan does not authorize another optional delay of B.");
 }  // namespace standalone_vfg_pacing_cases

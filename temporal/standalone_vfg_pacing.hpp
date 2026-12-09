@@ -81,6 +81,7 @@ class GamePacing {
     Clock::duration refresh_period{};
     Clock::duration minimum_display_interval{};
     Clock::duration output_interval{};
+    Clock::duration optional_base_delay{};
   };
 
   struct Image {
@@ -92,6 +93,9 @@ class GamePacing {
     Clock::duration copy_cost{};
     Clock::duration submit_cost{};
     Clock::duration display_cost{};
+    // The current B's projected producer completion before a CPU-side wait.
+    // It is measured from that source, so advancing `now` cannot extend it.
+    std::optional<Clock::time_point> base_producer_at;
   };
 
   struct Phase {
@@ -117,33 +121,37 @@ class GamePacing {
 
   class Schedule {
    public:
-    constexpr Schedule(Settings settings, Clock::time_point started, const Image& base) noexcept
+    constexpr Schedule(Settings settings, Clock::time_point started) noexcept
         : settings_(settings), anchor_(started) {
       if (settings_.scanned_base_at) {
         anchor_ = *settings_.scanned_base_at + settings_.scanned_base_to_previous;
       } else if (settings_.previous_base) {
         anchor_ = settings_.previous_base->display_at.value_or(settings_.previous_base->accepted_at);
       }
-      const auto nominal_base = Align(std::max(started, anchor_ + settings_.source_period));
-      const auto initial_base = Place(started, base, settings_.previous_base, started);
-      const auto first_boundary = (initial_base ? std::max(nominal_base, initial_base->display_at) : nominal_base);
-      const auto next_opportunity = (settings_.refresh_period > Clock::duration{} ? settings_.refresh_period
-          : std::max({settings_.minimum_display_interval, settings_.output_interval,
-                      settings_.source_period / std::max(1u, settings_.multiplier)}));
-      // Reserve only one optional B extension for the group, independent of
-      // how many phases become ready or need retries.
-      base_boundary_ = first_boundary + next_opportunity;
+      nominal_base_ = Align(std::max(started, anchor_ + settings_.source_period));
+      base_slack_ = std::max(settings_.optional_base_delay, settings_.refresh_period);
+      if (base_slack_ <= Clock::duration{}) {
+        base_slack_ = std::max({settings_.minimum_display_interval, settings_.output_interval,
+                                settings_.source_period / std::max(1u, settings_.multiplier)});
+      }
     }
 
     [[nodiscard]] constexpr Clock::time_point NominalPhaseTime(uint32_t phase) const noexcept {
       return anchor_ + settings_.source_period * phase / std::max(1u, settings_.multiplier);
     }
 
-    [[nodiscard]] constexpr Clock::time_point BaseBoundary() const noexcept { return base_boundary_; }
-
     [[nodiscard]] constexpr Clock::time_point BaseBoundary(
-        Clock::time_point earliest_base, std::optional<Clock::time_point> next_base_ready) const noexcept {
-      const auto boundary = std::max(base_boundary_, earliest_base);
+        const Image& base, Clock::time_point earliest_base,
+        std::optional<Clock::time_point> next_base_ready = {}) const noexcept {
+      auto limit = nominal_base_ + base_slack_;
+      if (base.base_producer_at) {
+        const auto produced = *base.base_producer_at + base.prepare_cost + base.copy_cost
+            + base.submit_cost + base.display_cost;
+        // Do not add optional delay to the predecessor's forecast or scan.
+        // Otherwise each group can compound delay introduced by the last.
+        limit = std::max(nominal_base_, Align(produced) + base_slack_);
+      }
+      const auto boundary = std::max(limit, earliest_base);
       // An already-ready successor limits optional delay. An unavailable
       // current B can still leave time for a distinct I before it.
       return next_base_ready ? std::min(boundary, std::max(earliest_base, *next_base_ready)) : boundary;
@@ -173,7 +181,7 @@ class GamePacing {
       following_base.budget_at = std::max(base.budget_at, candidate->accepted_at + settings_.output_interval);
       const auto after = Place(now, following_base,
                                Accepted{.accepted_at = candidate->accepted_at, .display_at = candidate->display_at}, now);
-      const auto boundary = BaseBoundary(result.base->display_at, next_base_ready);
+      const auto boundary = BaseBoundary(base, result.base->display_at, next_base_ready);
       if (after->display_at > boundary || candidate->display_at >= after->display_at) return result;
       result.phase = candidate;
       result.base_after_phase = after;
@@ -225,7 +233,8 @@ class GamePacing {
 
     Settings settings_;
     Clock::time_point anchor_;
-    Clock::time_point base_boundary_;
+    Clock::time_point nominal_base_;
+    Clock::duration base_slack_;
   };
 
 };
