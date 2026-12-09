@@ -617,6 +617,12 @@ inline void CheckRollingPhysicalLimit() {
   Check(room.action == playout::Action::IMAGE && room.phase == 2 && room.display_at
             && std::abs(*room.display_at - (37. - interval)) < 1.e-9,
         "VFG admits staged I2 against the paid group and current B work after the original 9.2 ms forecast expired");
+  paying.paid_output->preceding_display = 13.;
+  paying.paid_output->preceding_queued = true;
+  Check(playout::Choose(paid_group, paying).call_at == room.call_at,
+        "VFG an estimated queued predecessor cannot move a paid I earlier than its own source time");
+  paying.paid_output->preceding_display.reset();
+  paying.paid_output->preceding_queued = false;
   ready_i2.paid_call_floor = 31.;
   Check(playout::Choose(paid_group, paying).action == playout::Action::BASE,
         "VFG an unavailable rolling display slot cannot consume the buffer or delay the reserved B");

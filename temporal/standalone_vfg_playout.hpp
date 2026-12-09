@@ -210,6 +210,7 @@ struct PaidGroupOutput {
   bool one_per_second = false;
   PresentationWork image, base;
   std::optional<double> preceding_display;
+  bool preceding_queued = false;
 
   double Terminal(const Group& group, std::optional<double> successor) const noexcept {
     // The successor is an already ready, different B. If it has not generated
@@ -338,8 +339,14 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
         || (input.retry_phase && input.retry_phase != phase.index)) continue;
     const double start = std::max({input.now, *phase.readable_at, input.opportunities.front().writable_at});
     const auto work = output.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
-    const auto call = std::max(phase.paid_call_floor, group.PaidCallAt(phase.index, output.period_ms,
-                                    phase.call_to_scan_ms, due, output.preceding_display, input.last_phase));
+    auto call = group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due,
+                                 output.preceding_display, input.last_phase);
+    if (output.preceding_queued) {
+      // A queued predecessor's estimated display can warn that I is early;
+      // it cannot establish that the next physical slot opened sooner.
+      call = std::max(call, group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due));
+    }
+    call = std::max(call, phase.paid_call_floor);
     const auto image = work.Project(start, call);
     const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
     const auto base_floor = output.one_per_second

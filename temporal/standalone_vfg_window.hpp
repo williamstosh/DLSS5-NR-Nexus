@@ -3091,6 +3091,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         // own source clock. A returned call without a scan is an estimate.
         paid_output->preceding_display = (last_output_scan_ != Clock::time_point{} ? Milliseconds(last_output_scan_)
             : std::max(Milliseconds(last_output_submitted_), Milliseconds(last_output_submit_begin_) + call_tail(last_phase)));
+        paid_output->preceding_queued = last_output_scan_ == Clock::time_point{} && output_queued_;
       }
       const auto previous_base_estimate = (!batch->media && last_is_reference_base && !output_queued_
                                                ? previous_time(previous_base_estimate_) : std::nullopt);
