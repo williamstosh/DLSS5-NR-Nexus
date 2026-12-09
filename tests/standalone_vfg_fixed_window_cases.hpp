@@ -45,6 +45,20 @@ struct WindowPacingFixture {
     d3d12_test::Check(!before.Matches(live, 0, timer, 29.), "VFG Window does not carry a plan into the next scan");
   }
 
+  static void CheckSourceAnchor() {
+    using namespace std::chrono_literals;
+    Window window(nullptr);
+    window.source_knots_.push_back({.time = 10.4, .source = 1});
+    window.RefineSourceToOutput(10400us, false);
+    window.RefineSourceToOutput(22400us, false);
+    d3d12_test::Check(window.source_to_output_ == 13400us && std::abs(window.source_knots_[0].time - 13.4) < 1e-9,
+                      "VFG Window updates an intake estimate from the B-only opportunity");
+    window.RefineSourceToOutput(24100us, true);
+    window.RefineSourceToOutput(18400us, false);
+    d3d12_test::Check(window.source_to_output_ == 24100us && std::abs(window.source_knots_[0].time - 24.1) < 1e-9,
+                      "VFG Window uses matched actual scan in preference to an estimated B opportunity");
+  }
+
   static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {
     using namespace std::chrono_literals;
     using namespace standalone_vfg_window_cases;

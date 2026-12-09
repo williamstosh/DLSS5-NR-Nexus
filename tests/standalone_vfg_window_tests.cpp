@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only && !fixed_window_only) {
       standalone_vfg_pacing_cases::Run();
       standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckContinuousWake();
+      standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckSourceAnchor();
       standalone_vfg_window_cases::RunGamePacing();
       standalone_vfg_window_cases::RunWorkerPairResults();
     }

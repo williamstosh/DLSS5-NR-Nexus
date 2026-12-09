@@ -589,6 +589,7 @@ class Window {
   void ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept;
   HRESULT PrepareBaseCopy(Pending& pending, bool nonblocking) noexcept;
   void ObserveOutput() noexcept;
+  void RefineSourceToOutput(Clock::duration sample, bool from_scan) noexcept;
   void ResetDisplayClock() noexcept;
   void RunPlanner(std::stop_token stop) noexcept;
   HRESULT CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
@@ -619,6 +620,7 @@ class Window {
   std::optional<Source> history_;
   std::vector<pacing::SourceKnot> source_knots_;
   std::optional<Clock::duration> source_to_output_;
+  bool source_to_output_from_scan_ = false;
   std::optional<std::pair<uint64_t, double>> successor_opportunity_;
   std::optional<Pending> pending_;
   // At most two accepted B packets can be in flight in AsyncWindow.
@@ -1399,6 +1401,7 @@ inline void Window::ResetHistory() noexcept {
   history_.reset();
   source_knots_.clear();
   source_to_output_.reset();
+  source_to_output_from_scan_ = false;
   successor_opportunity_.reset();
   requested_slot_.reset();
   held_plan_.reset();
@@ -1540,6 +1543,7 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
 }
 
 inline void Window::ResetDisplayClock() noexcept {
+  source_to_output_from_scan_ = false;
   fixed_clock_ = {};
   last_fixed_slot_.reset();
   next_held_slot_.reset();
@@ -1708,6 +1712,17 @@ inline HRESULT Window::PrepareBaseCopy(Pending& pending, bool nonblocking) noexc
   return S_OK;
 }
 
+inline void Window::RefineSourceToOutput(Clock::duration sample, bool from_scan) noexcept {
+  if (sample < Clock::duration{} || (source_to_output_from_scan_ && !from_scan)) return;
+  const auto prior = source_to_output_.value_or(sample);
+  const auto next = (from_scan && !source_to_output_from_scan_ ? sample : (prior * 3 + sample) / 4);
+  source_to_output_ = next;
+  source_to_output_from_scan_ = from_scan;
+  for (auto& knot : source_knots_) {
+    knot.time += Milliseconds(next - prior);
+  }
+}
+
 inline void Window::ObserveOutput() noexcept {
   const auto now = Clock::now();
   for (auto& base : accepted_base_readiness_) {
@@ -1788,15 +1803,7 @@ inline void Window::ObserveOutput() noexcept {
     MeasureDuration(last_output_scan_ - std::max(base.display_ready, last_output_submitted_), &base_display_cost_);
   }
   if (!last_base_used_optional_slot_ && history_->source_clock != Clock::time_point{}) {
-    const auto sample = last_output_scan_ - history_->source_clock;
-    if (sample >= Clock::duration{}) {
-      const auto prior = source_to_output_.value_or(sample);
-      const auto next = (prior * 3 + sample) / 4;
-      source_to_output_ = next;
-      for (auto& knot : source_knots_) {
-        knot.time += Milliseconds(next - prior);
-      }
-    }
+    RefineSourceToOutput(last_output_scan_ - history_->source_clock, true);
   }
 }
 
@@ -2783,8 +2790,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       last_picture_ = {pending.source.sequence, pacing::BASE_PHASE};
       last_base_used_optional_slot_ = pending.used_optional_slot
           || (pending.first_base_opportunity && first > *pending.first_base_opportunity);
-      if (!source_to_output_ && pending.source.sequence != 0) {
-        source_to_output_ = last_output_submitted_ - pending.source.source_clock;
+      if (pending.source.sequence != 0 && !last_base_used_optional_slot_) {
+        if (pending.first_base_opportunity) {
+          // Under missing scan feedback, a verified opportunity for B
+          // reflects the producer's readiness better than the intake seed.
+          RefineSourceToOutput(TimeAt(*pending.first_base_opportunity) - pending.source.source_clock, false);
+        } else if (!source_to_output_) {
+          RefineSourceToOutput(last_output_submitted_ - pending.source.source_clock, false);
+        }
       }
       ++counters_.accepted_app_presents;
       ++counters_.base_callbacks;
