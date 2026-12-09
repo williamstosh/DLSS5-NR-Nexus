@@ -41,14 +41,15 @@ def clock(name="QueryPerformanceCounter"):
 
 
 @contextmanager
-def trace(out, owner):
+def trace(out, owner, stage_count):
     logman = Path(os.environ["SystemRoot"]) / "System32/logman.exe"
     etl = out / "vfg-display.etl"
     providers = out / "vfg-providers.txt"
     providers.write_text(PROVIDERS, encoding="ascii")
     session = "NexusVfg-" + uuid.uuid4().hex
+    size_mib = max(384, 256 * stage_count) if stage_count > 2 else 384
     receipt = dict(session=session, **owner, qpc_frequency=clock("QueryPerformanceFrequency"),
-                   providers_sha256=runner.sha(providers), etl=str(etl))
+                   providers_sha256=runner.sha(providers), etl=str(etl), size_limit_mib=size_mib)
     runner.dump(out / "vfg-trace-intent.json", receipt)
 
     def run(name, *args):
@@ -67,7 +68,7 @@ def trace(out, owner):
     started = False
     try:
         run("start", "create", "trace", session, "-ets", "-o", str(etl), "-f", "bin", "-ct", "perf",
-            "-bs", "128", "-nb", "32", "128", "-max", "384", "-pf", str(providers)).check_returncode()
+            "-bs", "128", "-nb", "32", "128", "-max", str(size_mib), "-pf", str(providers)).check_returncode()
         started = True
         receipt["start_qpc"] = clock()
         yield receipt
@@ -215,7 +216,7 @@ def capture(run):
     check()
     rows = []
     mapped = False
-    with trace(out, owner) as receipt:
+    with trace(out, owner, len(phases)) as receipt:
         for multiplier in phases:
             changes, beginning = selected_phase(client, multiplier, check)
             if multiplier and not mapped:

@@ -700,7 +700,7 @@ def analyze_vfg_etl(path, pid, presentmon, receipt=None):
     timeline["display_export"] = display_export
     timeline["display_scope"] = "PresentMon displayed event on the matched DXGI present"
     identity = {key: value for key, value in trace.items()
-                if key not in ("attempts", "work", "pacing", "application", "dxgi")}
+                if key not in ("attempts", "work", "pacing", "application", "intake", "dxgi")}
     return dict(schema="nr_fg_timing_1", trace=dict(identity, sha256=sha256, native_dxgi_events=len(trace["dxgi"])),
                 vfg_timeline=timeline)
 

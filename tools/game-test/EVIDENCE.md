@@ -39,6 +39,8 @@
 
 采集时在启用 DEV VFG 提供者 `NRNexusXeFGGpu`（`{C00E8F13-A380-4F1C-B763-765F852B4E1F}`，Verbose）和 DXGI Analytic（`{CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}`，关键字 `0x2`）的同一个 QPC 会话里启用 PresentMon 所需的显示提供者。保留应用 PID、进程创建时间和文件哈希，在同一 ETL 上导出 PresentMon 记录。DX12 与 DX11 Bridge 使用同一个 D3D12 物理呈现事件。
 
+一档或两档的 ETL 上限为 384 MiB。包含更多档位的同窗采集按每档 256 MiB 预留，实际上限写在采集回执中。
+
 ```powershell
 & $pythonPath -B ./tools/game-test/fg_timing.py --vfg-etl $etlPath --vfg-pid $capturePid `
   --presentmon $presentMonPath --output tmp/vfg-timing.json
