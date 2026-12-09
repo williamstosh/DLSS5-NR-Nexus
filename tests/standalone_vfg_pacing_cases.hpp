@@ -9,338 +9,253 @@
 #include <span>
 #include <stdexcept>
 
-#include "../temporal/standalone_vfg_forecast.hpp"
 #include "../temporal/standalone_vfg_opportunities.hpp"
-#include "../temporal/standalone_vfg_schedule.hpp"
+#include "../temporal/standalone_vfg_playout.hpp"
 
 namespace standalone_vfg_pacing_cases {
 namespace pacing = renodx::addons::dlss5::temporal_backend::standalone_vfg::pacing;
+namespace playout = pacing::playout;
 
-inline void Run() {
+inline void Check(bool condition, const char* message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+inline void CheckContinuous() {
+  using namespace playout;
+  constexpr std::array samples{5., 5., 5.};
+  for (const auto multiplier : {2u, 3u, 4u}) {
+    for (uint64_t sequence = 1; sequence <= 2; ++sequence) {
+      const auto group = Admit({.source = {1, 2, sequence, 3}, .source_at = 100. + (sequence - 1) * 23.,
+                                .source_period_ms = 23., .first_image_tail_ms = .75, .base_tail_ms = .5,
+                                .multiplier = multiplier, .sample_model_generation = 3,
+                                .first_phase_samples_ms = samples});
+      std::array<Phase, 3> phases{};
+      for (uint32_t i = 1; i < multiplier; ++i) {
+        const auto now = group.PhaseAt(i) - .75;
+        phases[i - 1] = {.index = i, .state = PhaseState::READABLE, .readable_at = now, .tail_ms = .75};
+        const Opportunity slot{.display_at = group.PhaseAt(i), .writable_at = now};
+        const auto result = Choose(group, {.source = group.source, .now = now, .opportunities = {&slot, 1},
+                                           .phases = phases, .last_phase = i - 1, .base_ready = true});
+        Check(result.action == Action::IMAGE && result.phase == i && result.display_at == slot.display_at,
+              "VFG continuous playout sends each verified phase of consecutive sources");
+      }
+      const auto now = group.base_at - group.base_tail_ms;
+      const Opportunity slot{.display_at = group.base_at, .writable_at = now};
+      const auto result = Choose(group, {.source = group.source, .now = now, .opportunities = {&slot, 1},
+                                         .phases = phases, .last_phase = multiplier - 1, .base_ready = true});
+      Check(result.action == Action::BASE && result.display_at == group.base_at,
+            "VFG continuous playout preserves the independent B deadline for each source");
+    }
+  }
+
+  const auto cold = Admit({.source = {1, 2, 3, 3}, .source_at = 20., .source_period_ms = 23.,
+                           .first_image_tail_ms = .75, .base_tail_ms = .5, .sample_model_generation = 3});
+  constexpr Opportunity cold_slot{.display_at = 20.5, .writable_at = 20.};
+  constexpr Phase late_input{.index = 1, .state = PhaseState::IN_FLIGHT, .readable_at = 21., .tail_ms = .75};
+  Check(cold.timing == Timing::UNMEASURED && cold.base_at == 20.5
+            && Choose(cold, {.source = cold.source, .now = 20., .opportunities = {&cold_slot, 1},
+                             .phases = {&late_input, 1}, .base_ready = true}).action == Action::BASE,
+        "VFG sends the cold B without reserving an interval for unverified input after B");
+
+  const auto group = Admit({.source = cold.source, .source_at = 20., .source_period_ms = 33.,
+                            .first_image_tail_ms = .75, .base_tail_ms = .5, .multiplier = 4,
+                            .sample_model_generation = 3, .first_phase_samples_ms = samples});
+  constexpr Opportunity early_slot{.display_at = 25.5, .writable_at = 25.};
+  constexpr Phase in_flight{.index = 1, .state = PhaseState::IN_FLIGHT, .readable_at = 25., .tail_ms = .75};
+  Observation observed{.source = group.source, .now = 25., .opportunities = {&early_slot, 1},
+                       .phases = {&in_flight, 1}, .base_ready = true};
+  const auto wait = Choose(group, observed);
+  Check(wait.action == Action::WAIT && wait.wake_at == group.base_at - group.base_tail_ms - .75,
+        "VFG can recheck a reachable live estimate but cannot submit unverified pixels");
+  constexpr Phase verified{.index = 2, .state = PhaseState::READABLE, .readable_at = 33.,
+                           .tail_ms = .75, .submit_tail_ms = .5};
+  constexpr Opportunity second_slot{.display_at = 34., .writable_at = 33.25};
+  observed.now = 33.25;
+  observed.opportunities = {&second_slot, 1};
+  observed.phases = {&verified, 1};
+  observed.retry_phase = 2;
+  const auto retry_image = Choose(group, observed);
+  Check(retry_image.action == Action::IMAGE && retry_image.phase == 2,
+        "VFG can preserve a verified I2 after missing I1 and retain the attempted phase on retry");
+  observed.successor_base_at = 34.;
+  Check(Choose(group, observed).action == Action::BASE,
+        "VFG yields to real successor B pressure rather than borrowing its opportunity");
+  observed.successor_base_at.reset();
+  observed.invalidated = true;
+  Check(Choose(group, observed).action == Action::BASE, "VFG preserves the real B when its model pair is invalidated");
+  observed.invalidated = false;
+  observed.base_retry = true;
+  observed.retry_phase = 0;
+  observed.phases = {};
+  observed.opportunities = {};
+  Check(Choose(group, observed).action == Action::WAIT, "VFG never submits a busy B without capacity");
+  observed.opportunities = {&second_slot, 1};
+  Check(Choose(group, observed).action == Action::RETRY_BASE, "VFG retries the same B when capacity returns");
+  observed.older_base_owed = true;
+  Check(Choose(group, observed).action == Action::OLDER_BASE, "VFG cannot cross an older B");
+  observed.older_base_owed = false;
+  observed.source.model_generation++;
+  Check(Choose(group, observed).action == Action::WAIT, "VFG discards choices for an obsolete model generation");
+
+  const auto ample = Admit({.source = group.source, .source_at = 30., .source_period_ms = 10.,
+                            .first_image_tail_ms = 0., .base_tail_ms = .5, .sample_model_generation = 3,
+                            .first_phase_samples_ms = samples, .natural_base_at = 30.});
+  constexpr Opportunity live_slot{.display_at = 34.5, .writable_at = 34.};
+  constexpr Phase costly_i{.index = 1, .state = PhaseState::READABLE, .readable_at = 33.,
+                           .tail_ms = 6.2, .submit_tail_ms = 6.1};
+  observed = {.source = ample.source, .now = 34., .opportunities = {&live_slot, 1},
+              .phases = {&costly_i, 1}, .base_ready = true};
+  const auto base = Choose(ample, observed);
+  Check(ample.base_at == 40. && base.action == Action::BASE && base.display_at == 34.5,
+        "VFG immediately sends a ready B when a real verified I cannot pay its submission tail");
+  observed.base_ready = false;
+  Check(Choose(ample, observed).action == Action::WAIT, "VFG does not infer complete B color from its nominal clock");
+}
+
+inline void CheckDisplayOpportunities() {
   using namespace pacing;
-  const auto check = [](bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-  };
-  const auto check_path = [&](const Plan& plan, const World& world, std::span<const uint8_t> expected,
-                              const char* message) {
-    const auto branch = std::ranges::find_if(plan.branches, [&](const Branch& candidate_branch) {
-      return std::ranges::equal(std::span(candidate_branch.ready).first(expected.size()),
-                                std::span(world.ready).first(expected.size()));
-    });
-    check(plan.first == expected.front() && branch != plan.branches.end()
-              && std::ranges::equal(std::span(branch->actions).first(expected.size()), expected),
-          message);
-  };
-
-  constexpr uint8_t I1 = 0, I2 = 1, I3 = 2, B1 = 3;
-  constexpr ReadyMask BASE = ReadyMask{1} << B1;
-  constexpr ReadyMask THROUGH_I1 = BASE | (ReadyMask{1} << I1);
-  constexpr ReadyMask THROUGH_I2 = THROUGH_I1 | (ReadyMask{1} << I2);
-  constexpr ReadyMask ALL = THROUGH_I2 | (ReadyMask{1} << I3);
-  constexpr double REFRESH = 1000.0 / 120.0;
-  constexpr std::array candidates{
-      Candidate{.picture = {.source = 1, .phase = 1}, .nominal = REFRESH},
-      Candidate{.picture = {.source = 1, .phase = 2}, .nominal = 2 * REFRESH},
-      Candidate{.picture = {.source = 1, .phase = 3}, .nominal = 3 * REFRESH},
-      Candidate{.picture = {.source = 1}, .nominal = 4 * REFRESH},
-  };
-  constexpr std::array reference{SourceKnot{.time = 0, .source = 0}, SourceKnot{.time = 4 * REFRESH, .source = 1}};
-  std::array<Opportunity, 6> opportunities{};
-  for (std::size_t slot = 0; slot < opportunities.size(); ++slot) {
-    opportunities[slot] = {.time = (slot + 1) * REFRESH, .width = REFRESH};
-  }
-  const Input input{.multiplier = 4, .last = {.source = 0}, .candidates = candidates,
-                    .reference = reference, .opportunities = opportunities};
-  check(SameContinuousOpportunity(20.5, 20.501, REFRESH, 20.5, .001)
-            && !SameContinuousOpportunity(20.5, 20.51, REFRESH, 20.5, .001)
-            && !SameContinuousOpportunity(20.5, 20.501, REFRESH, 20., .001)
-            && !SameContinuousOpportunity(20.5, 20.5 + REFRESH, REFRESH, 20.5, REFRESH),
-        "VFG carries the live continuous slot through its own timer wake and discards unrelated or expired slots");
-
-  const World on_time{.ready = {THROUGH_I1, THROUGH_I2, ALL, ALL, ALL, ALL}};
-  check_path(Solve(input, std::span(&on_time, 1)), on_time, std::array{I1, I2, I3, B1, HOLD, HOLD},
-             "VFG on-time phases fill their physical slots");
-  auto immediate = input;
-  constexpr std::array on_time_actions{I1, I2, I3, B1};
-  for (std::size_t slot = 0; slot < on_time_actions.size(); ++slot) {
-    immediate.opportunities = input.opportunities.subspan(slot);
-    const uint8_t action = ChooseReady(immediate, on_time.ready[slot]);
-    check(action == on_time_actions[slot], "VFG immediate fallback preserves each on-time phase and B");
-    immediate.last = candidates[action].picture;
-  }
-
-  {
-    const FixedOpportunityClock clock(0, 0., 120, 1);
-    const auto refresh = clock.FirstAllowedAtOrAfter(5.);
-    check(refresh == 1, "VFG 120 Hz schedules the first opportunity at 8.333 ms");
-    const double scan = clock.TimeOf(*refresh);
-    const double decision = FixedDecisionAt(scan, clock.PeriodMs(), .5, 0.);
-    check(decision > 7.4 && std::abs(decision - (scan - .5)) < 1.e-9,
-          "VFG does not lock the first refresh while only B is ready at 5 ms");
-    const CandidateForecast published{.sampled_at = decision, .copy_tail = .5, .ready_at = 7.4};
-    const auto ready = (CanReach(published, scan) ? THROUGH_I1 : BASE);
-    immediate = input;
-    immediate.opportunities = immediate.opportunities.first(1);
-    check(ChooseReady(immediate, ready) == I1,
-          "VFG I1 published at 7.4 ms still owns a reachable 8.333 ms opportunity");
-
-    std::array<CandidateForecast, candidates.size()> forecasts{};
-    forecasts[I1] = {.sampled_at = -3., .copy_tail = 2., .writable_at = 4.};
-    forecasts[I1].stage_samples.Record(7.);
-    const auto worlds = BuildWorlds(forecasts, input.opportunities, 0);
-    check(worlds.View().size() == 1 && worlds.View()[0].ready[1] == (ReadyMask{1} << I1)
-              && worlds.View()[0].ready[0] == 0,
-          "VFG never substitutes a predicted I for a published one at the live opportunity");
-    check(EarliestCompletion(forecasts[I1], 4.) == 6.,
-          "VFG GPU preparation can overlap the wait for physical write ownership");
-  }
-
-  {
-    constexpr std::array slots{
-        Opportunity{.time = 10., .width = 4.},
-        Opportunity{.time = 14., .width = .25},
-        Opportunity{.time = 14.25, .width = 2.},
-        Opportunity{.time = 16.25, .width = 2.},
-    };
-    CandidateForecast phase{.sampled_at = 10., .elapsed = 4., .copy_tail = .5};
-    phase.stage_samples.Record(3.);
-    phase.stage_samples.Record(6.);
-    std::array<SampleHistory, 2> suffix;
-    suffix[0].Record(1.5);
-    suffix[0].Record(3.);
-    suffix[1].Record(.25);
-    suffix[1].Record(.75);
-    phase.following_stages = suffix;
-
-    const auto conditional = BuildWorlds(std::span(&phase, 1), slots, 0);
-    const auto outcomes = conditional.View();
-    check(outcomes.size() == 2 && outcomes[0].probability == .5 && outcomes[1].probability == .5
-              && outcomes[0].ready[1] == 0 && outcomes[0].ready[2] == 1
-              && outcomes[1].ready[2] == 0 && outcomes[1].ready[3] == 1,
-          "VFG forecasts the remaining SDK time plus measured CUDA, verification and copy work");
-
-    phase.elapsed = 6.;
-    const auto elapsed = BuildWorlds(std::span(&phase, 1), slots, 0);
-    check(elapsed.View().size() == 1 && elapsed.View().front().ready[3] == 0,
-          "VFG cannot predict an unfinished SDK stage from exhausted samples");
-    phase.elapsed = 4.;
-    suffix[1] = {};
-    const auto missing = BuildWorlds(std::span(&phase, 1), slots, 0);
-    check(missing.View().size() == 1 && missing.View().front().ready[3] == 0,
-          "VFG does not treat an unmeasured verification suffix as zero");
-  }
-
-  {
-    auto tail_slots = input.opportunities.subspan(2);
-    constexpr double PUBLISHED = 24.9;
-    std::array<CandidateForecast, candidates.size()> forecasts{};
-    forecasts[I3] = {.sampled_at = PUBLISHED, .copy_tail = 2., .ready_at = PUBLISHED};
-    forecasts[B1] = {.sampled_at = PUBLISHED, .ready_at = PUBLISHED};
-    const auto reachable = [&](double time) {
-      ReadyMask mask = 0;
-      for (const uint8_t index : {I3, B1}) {
-        if (CanReach(forecasts[index], time)) {
-          mask |= ReadyMask{1} << index;
-        }
-      }
-      return mask;
-    };
-    constexpr ReadyMask PUBLISHED_MASK = BASE | (ReadyMask{1} << I3);
-    const auto current_ready = reachable(tail_slots[0].time);
-    const auto next_ready = reachable(tail_slots[1].time);
-    check(current_ready == BASE && next_ready == PUBLISHED_MASK,
-          "VFG 2 ms publication tail misses the 25 ms refresh but reaches the 33.333 ms refresh");
-
-    // The forecast must apply the same tail even if its caller supplies a publication mask.
-    const auto forecast_worlds = BuildWorlds(forecasts, tail_slots, PUBLISHED_MASK);
-    const auto worlds_view = forecast_worlds.View();
-    check(worlds_view.size() == 1 && worlds_view.front().ready[0] == current_ready
-              && worlds_view.front().ready[1] == next_ready,
-          "VFG forecast and immediate reachability agree across the missed refresh");
-
-    auto tail_input = input;
-    tail_input.last = candidates[I2].picture;
-    tail_input.opportunities = tail_slots;
-    const auto plan = Solve(tail_input, worlds_view);
-    tail_input.opportunities = tail_slots.first(1);
-    check(plan.first == B1 && ChooseReady(tail_input, current_ready) == plan.first,
-          "VFG both paths send the reachable B at 25 ms instead of the published but late I3");
-  }
-
-  {
-    const CandidateForecast first_base{.ready_at = 0.};
-    const CandidateForecast second_base{.ready_at = 10.};
-    const auto first_at_zero = ObserveBaseOpportunity({}, {}, first_base, 0.);
-    check(first_at_zero == 0. && !ObserveBaseOpportunity({}, first_at_zero, first_base, 0.),
-          "VFG shadow B queue assigns at most one base to the first opportunity");
-    check(!ObserveBaseOpportunity({}, first_at_zero, second_base, 5.),
-          "VFG shadow B queue cannot assign the successor before its actual readiness");
-
-    // B1 has not been physically accepted, but its no-interpolation slot was already used in the shadow queue.
-    const auto first_at_ten = ObserveBaseOpportunity(first_at_zero, {}, first_base, 10.);
-    const auto second_at_ten = ObserveBaseOpportunity({}, first_at_ten, second_base, 10.);
-    check(first_at_ten == 0. && second_at_ten == 10.,
-          "VFG delayed B1 does not push a readable B2's original opportunity from 10 ms to 20 ms");
-    const auto first_at_twenty = ObserveBaseOpportunity(first_at_ten, {}, first_base, 20.);
-    const auto second_at_twenty = ObserveBaseOpportunity(second_at_ten, first_at_twenty, second_base, 20.);
-    check(first_at_twenty == 0. && second_at_twenty == 10.,
-          "VFG rolling forward preserves both original base debt boundaries");
-  }
-
-  const World late{.ready = {THROUGH_I1, THROUGH_I2, THROUGH_I2, THROUGH_I2, THROUGH_I2, ALL}};
-  check_path(Solve(input, std::span(&late, 1)), late, std::array{I1, I2, B1, HOLD, HOLD, HOLD},
-             "VFG sends B when late I3 cannot improve the remaining slots");
-  opportunities[2].capacity = false;
-  check_path(Solve(input, std::span(&on_time, 1)), on_time, std::array{I1, I2, HOLD, B1, HOLD, HOLD},
-             "VFG uses neither B nor a ready phase while physical capacity is unavailable");
-
-  auto hold_candidates = candidates;
-  constexpr double HOLD_BASE_NOMINAL = 26;
-  for (std::size_t i = 0; i < hold_candidates.size(); ++i) {
-    hold_candidates[i].nominal = HOLD_BASE_NOMINAL * (i + 1) / 4;
-  }
-  constexpr std::array hold_reference{
-      SourceKnot{.time = 0, .source = 0}, SourceKnot{.time = HOLD_BASE_NOMINAL, .source = 1}};
-  for (std::size_t slot = 0; slot < opportunities.size(); ++slot) {
-    opportunities[slot] = {.time = 10.0 * (slot + 1), .width = 10};
-  }
-  const Input hold_input{.multiplier = 4, .last = {.source = 0}, .candidates = hold_candidates,
-                         .reference = hold_reference, .opportunities = opportunities};
-  std::array worlds{
-      World{.ready = {BASE, THROUGH_I2, ALL, ALL, ALL, ALL}, .probability = 0.5},
-      World{.ready = {BASE, BASE, BASE, BASE, BASE, BASE}, .probability = 0.5},
-  };
-  const Plan conditional = Solve(hold_input, worlds);
-  check_path(conditional, worlds[0], std::array{HOLD, I2, B1, HOLD, HOLD, HOLD},
-             "VFG optional hold is redeemed by a useful same-source phase");
-  check_path(conditional, worlds[1], std::array{HOLD, B1, HOLD, HOLD, HOLD, HOLD},
-             "VFG optional hold has the same first action before observation and sends B after a miss");
-  check(ChooseReady(hold_input, BASE) == B1, "VFG immediate fallback never waits for a forecast phase");
-
-  worlds[0].probability = 0.1;
-  worlds[1].probability = 0.9;
-  check(Solve(hold_input, worlds).first == B1,
-        "VFG rare forecast gain does not pay for an otherwise empty physical opportunity");
-  worlds[1].probability = 1.0;
-  check(Solve(hold_input, std::span(&worlds[1], 1)).first == B1,
-        "VFG does not hold B for its nominal time when no new phase is available");
-
-  constexpr uint8_t NEXT_I2 = 5, NEXT_I3 = 6, B2 = 7;
-  constexpr ReadyMask SECOND_BASE = ReadyMask{1} << B2;
-  constexpr ReadyMask BOTH_GROUPS = (SECOND_BASE << 1) - 1;
-  const auto check_clock_replay = [&](std::span<const Opportunity> slots, const std::array<SourceKnot, 3>& knots,
-                                      const World& world, std::span<const uint8_t> expected, const char* message) {
-    std::array<Candidate, 8> replay_candidates{};
-    for (std::size_t group = 0; group < 2; ++group) {
-      for (uint32_t phase = 1; phase <= 4; ++phase) {
-        const uint32_t picture_phase = (phase == 4 ? BASE_PHASE : phase);
-        replay_candidates[group * 4 + phase - 1] = {
-            .picture = {.source = knots[group + 1].source, .phase = picture_phase},
-            .nominal = knots[group].time + (knots[group + 1].time - knots[group].time) * phase / 4,
-        };
-      }
-    }
-    replay_candidates[B1].first_base_opportunity = slots.front().time;
-    Input replay{.multiplier = 4, .last = {.source = knots.front().source}, .candidates = replay_candidates,
-                 .reference = knots, .opportunities = slots};
-    check(Solve(replay, std::span(&world, 1)).first == expected.front(), message);
-
-    for (std::size_t slot = 0; slot < expected.size(); ++slot) {
-      replay.opportunities = slots.subspan(slot);
-      if ((world.ready[slot] & SECOND_BASE) != 0 && !replay_candidates[B2].first_base_opportunity) {
-        replay_candidates[B2].first_base_opportunity = slots[slot].time;
-      }
-      const uint8_t action = ChooseReady(replay, world.ready[slot]);
-      check(action == expected[slot], message);
-      replay.last = replay_candidates[action].picture;
-    }
-  };
-
+  constexpr double REFRESH = 1000. / 120.;
   constexpr uint32_t OUTPUT_CAP = 80;
   const FixedOpportunityClock fixed_clock(0, 0, 120, 1, OUTPUT_CAP);
-  constexpr std::array<int64_t, 8> refresh_ordinals{3, 5, 6, 8, 9, 11, 12, 14};
-  std::array<Opportunity, refresh_ordinals.size() - 1> clock_slots{};
-  auto ordinal = fixed_clock.FirstAllowedAtOrAfter(25);
-  check(fixed_clock.FirstAtOrAfter(26.) == 4 && fixed_clock.FirstAllowedAtOrAfter(26.) == 5
+  constexpr std::array<int64_t, 8> ordinals{3, 5, 6, 8, 9, 11, 12, 14};
+  auto ordinal = fixed_clock.FirstAllowedAtOrAfter(25.);
+  Check(fixed_clock.FirstAtOrAfter(26.) == 4 && fixed_clock.FirstAllowedAtOrAfter(26.) == 5
             && fixed_clock.FirstAtOrAfter(42.) == fixed_clock.FirstAllowedAtOrAfter(42.),
-        "VFG cap delay is the difference between available physical and entitled slots");
-  for (std::size_t slot = 0; slot < clock_slots.size(); ++slot) {
-    check(ordinal == refresh_ordinals[slot], "VFG 120 Hz / 80 FPS uses fractional refresh entitlement");
+        "VFG cap delay distinguishes the next unfettered refresh from the entitled one");
+  for (size_t i = 0; i + 1 < ordinals.size(); ++i) {
+    Check(ordinal == ordinals[i], "VFG 120 Hz / 80 FPS uses fractional refresh entitlement");
     const auto next = fixed_clock.NextAllowed(*ordinal);
-    check(next == refresh_ordinals[slot + 1], "VFG fixed clock supplies a distinct trailing opportunity for slot width");
-    const double time = fixed_clock.TimeOf(*ordinal);
-    clock_slots[slot] = {.time = time, .width = fixed_clock.TimeOf(*next) - time};
+    Check(next == ordinals[i + 1] && fixed_clock.TimeOf(*next) > fixed_clock.TimeOf(*ordinal),
+          "VFG capped fixed-grid opportunities remain distinct across fractional refresh counts");
     ordinal = next;
   }
-  constexpr std::array fixed_knots{
-      SourceKnot{.time = 7, .source = 0}, SourceKnot{.time = 32, .source = 1}, SourceKnot{.time = 57, .source = 2}};
-  const World fixed{.ready = {ALL, BOTH_GROUPS, BOTH_GROUPS, BOTH_GROUPS, BOTH_GROUPS, BOTH_GROUPS, BOTH_GROUPS}};
-  check_clock_replay(clock_slots, fixed_knots, fixed, std::array{B1, NEXT_I2, NEXT_I3, B2},
-                     "VFG long and short capped refresh slots change the visible phase choice");
+  const std::array fixed_slots{fixed_clock.TimeOf(3), fixed_clock.TimeOf(5), fixed_clock.TimeOf(6)};
+  const auto group = playout::Admit({
+      .source = {1, 2, 6, 3}, .source_period_ms = 56., .first_image_tail_ms = 1., .base_tail_ms = .5,
+      .sample_model_generation = 3, .first_phase_estimate_ms = 24.25, .fixed_base_slots = fixed_slots});
+  const std::array opportunities{
+      playout::Opportunity{.display_at = fixed_slots[0], .writable_at = 24.},
+      playout::Opportunity{.display_at = fixed_slots[1], .writable_at = 40.},
+      playout::Opportunity{.display_at = fixed_slots[2], .writable_at = 49.},
+  };
+  constexpr playout::Phase i1{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 23.75, .tail_ms = 1.};
+  playout::Observation observed{.source = group.source, .now = 24., .opportunities = opportunities,
+                                .phases = {&i1, 1}, .base_ready = true, .output = playout::Output::FIXED_GRID};
+  const auto fixed = playout::Choose(group, observed);
+  Check(fixed.action == playout::Action::IMAGE && fixed.phase == 1 && fixed.display_at == 25.
+            && group.PhaseAt(1) > 25. && group.base_at > fixed_slots.back(),
+        "VFG sends I1 on the nearest feasible fixed refresh despite a small early phase error");
+  observed.last_phase = 1;
+  observed.now = 49.5;
+  const auto base = playout::Choose(group, observed);
+  Check(base.action == playout::Action::BASE && base.display_at == fixed_slots[2],
+        "VFG preserves the last feasible fixed slot for B");
 
+  // The output clock is confirmed by composition feedback even with SyncInterval zero.
+  const FixedOpportunityClock composed_clock(0, 0., 120, 1);
+  const std::array composed_slots{composed_clock.TimeOf(1), composed_clock.TimeOf(2), composed_clock.TimeOf(3)};
+  const auto composed = playout::Admit({
+      .source = {1, 2, 7, 3}, .source_period_ms = 12., .first_image_tail_ms = .5, .base_tail_ms = .5, .multiplier = 3,
+      .sample_model_generation = 3, .first_phase_estimate_ms = 7., .natural_base_at = 25.,
+      .fixed_base_slots = composed_slots});
+  const std::array composed_opportunities{
+      playout::Opportunity{.display_at = composed_slots[0], .writable_at = 7.},
+      playout::Opportunity{.display_at = composed_slots[1], .writable_at = composed_slots[0]},
+      playout::Opportunity{.display_at = composed_slots[2], .writable_at = composed_slots[1]},
+  };
+  constexpr std::array ready_at_seven{
+      playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 7., .tail_ms = .5},
+      playout::Phase{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 7., .tail_ms = .5},
+  };
+  constexpr std::array actions{playout::Action::IMAGE, playout::Action::IMAGE, playout::Action::BASE};
+  for (size_t i = 0; i < actions.size(); ++i) {
+    const auto opportunities = std::span(composed_opportunities).subspan(i);
+    const auto choice = playout::Choose(composed, {.source = composed.source, .now = composed_slots[i] - .5,
+                                                  .opportunities = opportunities, .phases = ready_at_seven,
+                                                  .last_phase = static_cast<uint32_t>(i), .base_ready = true,
+                                                  .output = playout::Output::FIXED_GRID, .previous_base_output_at = 0.});
+    Check(choice.action == actions[i] && choice.display_at == composed_slots[i] && (i == 2 || choice.phase == i + 1),
+          "VFG confirmed composed 120 Hz sends distinct 3x phases at 8.333 and 16.667 ms, then B at 25 ms");
+  }
+
+  const FixedOpportunityClock tied_clock(0, 0., 125, 1);
+  const std::array tied_slots{tied_clock.TimeOf(1), tied_clock.TimeOf(2), tied_clock.TimeOf(3)};
+  const auto tied_group = playout::Admit({
+      .source = {1, 2, 8, 3}, .source_period_ms = 24., .first_image_tail_ms = .5, .base_tail_ms = .5, .multiplier = 4,
+      .sample_model_generation = 3, .first_phase_estimate_ms = 6., .latest_base_at = 24., .natural_base_at = 24.,
+      .fixed_base_slots = tied_slots});
+  const std::array tied_opportunities{
+      playout::Opportunity{.display_at = tied_slots[0], .writable_at = 7.},
+      playout::Opportunity{.display_at = tied_slots[1], .writable_at = 8.},
+      playout::Opportunity{.display_at = tied_slots[2], .writable_at = 16.},
+  };
+  constexpr std::array tied_phases{
+      playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 6., .tail_ms = .5},
+      playout::Phase{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 7., .tail_ms = .5},
+      playout::Phase{.index = 3, .state = playout::PhaseState::UNAVAILABLE},
+  };
+  for (size_t i = 0; i < actions.size(); ++i) {
+    const auto opportunities = std::span(tied_opportunities).subspan(i);
+    const auto choice = playout::Choose(tied_group, {.source = tied_group.source, .now = tied_slots[i] - .5,
+                                                   .opportunities = opportunities, .phases = tied_phases,
+                                                   .last_phase = static_cast<uint32_t>(i), .base_ready = true,
+                                                   .output = playout::Output::FIXED_GRID, .previous_base_output_at = 0.});
+    Check(choice.action == actions[i] && choice.display_at == tied_slots[i] && (i == 2 || choice.phase == i + 1),
+          "VFG fixed 125 Hz assigns I1 and I2 to 8 and 16 ms when their nearest refresh ties, then B at 24 ms");
+  }
 
   FixedRefreshClassifier classifier;
   classifier.Reset(120, 1);
   constexpr double QPC_ORIGIN = 1000.;
   for (int64_t refresh = 0; refresh < 8; ++refresh) {
-    check(!classifier.Observe(100 + refresh, QPC_ORIGIN + 10. * refresh, true) && !classifier.IsFixed(),
-          "VFG advancing ordinals at real 10 ms steps do not confirm reported 120 Hz");
+    Check(!classifier.Observe(100 + refresh, QPC_ORIGIN + 10. * refresh, true) && !classifier.IsFixed(),
+          "VFG 10 ms feedback does not confirm a reported 120 Hz fixed grid");
   }
-  classifier.Reset(120, 1);
-  check(!classifier.Observe(100, QPC_ORIGIN, true)
-            && !classifier.Observe(101, QPC_ORIGIN + REFRESH, true)
-            && classifier.Observe(102, QPC_ORIGIN + 2 * REFRESH, true) && classifier.IsFixed(),
-        "VFG consistent ordinal and QPC observations confirm the 120 Hz fixed grid");
-  check(!classifier.Observe(103, QPC_ORIGIN + 2 * REFRESH + 10., true) && !classifier.IsFixed(),
-        "VFG real cadence shift invalidates the previously confirmed fixed grid");
   classifier.Reset(120, 1);
   for (int64_t refresh = 0; refresh < 3; ++refresh) {
     const auto time = QPC_ORIGIN + REFRESH * refresh;
-    check(!classifier.Observe(100 + refresh, time, false),
-          "VFG a nominal clock or unmatched feedback alone cannot prove fixed output");
+    Check(!classifier.Observe(100 + refresh, time, false), "VFG unmatched feedback alone cannot prove fixed output");
     const auto matched = classifier.Observe(100 + refresh, time, true);
-    check(matched == (refresh == 2),
-          "VFG trusts matched fixed cadence without a SyncInterval request");
-    check(classifier.Observe(100 + refresh, time, true) == matched,
-          "VFG does not count a repeated read of the same refresh as evidence");
+    Check(matched == (refresh == 2) && classifier.Observe(100 + refresh, time, true) == matched,
+          "VFG uses independent matched samples to confirm the fixed grid");
   }
-  check(!classifier.Observe(103, QPC_ORIGIN + 2 * REFRESH + 10., false),
-        "VFG a contrary physical clock sample invalidates an earlier fixed grid");
-
-  VariableRefresh capped_vrr(4, REFRESH);
-  constexpr double CAP_PERIOD = 1000. / OUTPUT_CAP;
-  const auto observe_capped_interval = [&](double interval, bool queue_backed, bool cap_gap) {
-    return CanObserveVariableRefresh(queue_backed, cap_gap) && capped_vrr.Observe(interval);
-  };
-  check(!observe_capped_interval(2 * CAP_PERIOD, true, true) && !observe_capped_interval(20., false, false)
-            && capped_vrr.PeriodMs() == REFRESH && !capped_vrr.HasObservations(),
-        "VFG cap idle and intervals without queue-backed evidence do not change the VRR seed");
-  for (int refresh = 0; refresh < 5; ++refresh) {
-    check(observe_capped_interval(20., true, false), "VFG an active cap admits real queue-backed refresh intervals");
-  }
-  check(capped_vrr.HasObservations() && capped_vrr.PeriodMs() == 20.
-            && std::max(capped_vrr.PeriodMs(), CAP_PERIOD) == 20.,
-        "VFG adjacent measured 50 Hz opportunities control pacing under an 80 FPS cap");
+  Check(!classifier.Observe(103, QPC_ORIGIN + 2 * REFRESH + 10., false) && !classifier.IsFixed(),
+        "VFG contradictory real feedback invalidates a confirmed fixed grid");
 
   VariableRefresh vrr(4, REFRESH);
-  for (int refresh = 0; refresh < 20; ++refresh) {
-    vrr.Observe(REFRESH);
-  }
-  vrr.Observe(20);
-  check(std::abs(vrr.PeriodMs() - REFRESH) < 1e-9, "VFG VRR clock ignores an isolated long observation");
+  constexpr double CAP_PERIOD = 1000. / OUTPUT_CAP;
+  const auto observe = [&](double interval, bool queue_backed, bool cap_gap) {
+    return CanObserveVariableRefresh(queue_backed, cap_gap) && vrr.Observe(interval);
+  };
+  Check(!observe(2 * CAP_PERIOD, true, true) && !observe(20., false, false)
+            && vrr.PeriodMs() == REFRESH && !vrr.HasObservations(),
+        "VFG cap idle and unbacked observations do not affect the VRR seed");
+  for (int refresh = 0; refresh < 20; ++refresh) observe(REFRESH, true, false);
+  observe(20., true, false);
+  Check(std::abs(vrr.PeriodMs() - REFRESH) < 1.e-9, "VFG VRR clock ignores an isolated long interval");
   for (int refresh = 0; refresh < 4; ++refresh) {
-    vrr.Observe(20);
+    Check(observe(20., true, false), "VFG accepts queue-backed VRR feedback with an active cap");
   }
-  check(vrr.PeriodMs() == 20, "VFG VRR clock follows a sustained refresh change");
-  const double period = vrr.PeriodMs();
-  for (std::size_t slot = 0; slot < clock_slots.size(); ++slot) {
-    clock_slots[slot] = {.time = slot * period, .width = period};
-  }
-  constexpr std::array vrr_knots{
-      SourceKnot{.time = -28, .source = 0}, SourceKnot{.time = 5, .source = 1}, SourceKnot{.time = 38, .source = 2}};
-  const World variable{
-      .ready = {ALL, BOTH_GROUPS & ~SECOND_BASE, BOTH_GROUPS, BOTH_GROUPS, BOTH_GROUPS, BOTH_GROUPS, BOTH_GROUPS}};
-  check_clock_replay(clock_slots, vrr_knots, variable, std::array{B1, NEXT_I3, B2},
-                     "VFG VRR replay uses the observed slower scan before choosing B and the next legal phase");
+  Check(vrr.HasObservations() && vrr.PeriodMs() == 20. && std::max(vrr.PeriodMs(), CAP_PERIOD) == 20.,
+        "VFG uses sustained 50 Hz observations under an 80 FPS cap");
+
+  const playout::Group variable_group{.source = group.source, .base_at = 50., .base_tail_ms = .5,
+                                      .step_ms = 20., .timing = playout::Timing::MEASURED};
+  constexpr playout::Opportunity variable_slot{.display_at = 31., .writable_at = 30.};
+  constexpr playout::Phase variable_i{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 30.,
+                                      .tail_ms = 1.};
+  observed = {.source = group.source, .now = 30., .opportunities = {&variable_slot, 1}, .phases = {&variable_i, 1},
+              .base_ready = true, .scan_mode = playout::ScanMode::FULL_FRAME, .minimum_full_scan_interval_ms = REFRESH};
+  Check(playout::Choose(variable_group, observed).action == playout::Action::IMAGE,
+        "VFG sends I when the observed continuous output allows a distinct scan before B");
+  observed.minimum_full_scan_interval_ms = vrr.PeriodMs();
+  Check(playout::Choose(variable_group, observed).action == playout::Action::BASE,
+        "VFG sends B when slower continuous output cannot scan I separately before it");
 }
+
+inline void Run() {
+  CheckContinuous();
+  CheckDisplayOpportunities();
+}
+
 }  // namespace standalone_vfg_pacing_cases

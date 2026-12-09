@@ -174,6 +174,7 @@ struct WorkerScript {
   vfg::Worker* worker = nullptr;
   std::promise<void> ready, exited;
   std::promise<std::shared_ptr<vfg::Batch>> phases_published;
+  uint64_t published_qpc = 0;
   std::binary_semaphore publish_permit{0};
   std::binary_semaphore release{0};
   std::chrono::milliseconds first_phase_prepare_delay{}, first_phase_delay{};
@@ -242,6 +243,9 @@ inline void RunWorker(vfg::Worker& worker) {
     // receipt. Phase 3 has a value and a receipt but its fence is still held.
     batch->ready_phases.store((1u << 1) | (1u << 3), std::memory_order_release);
   }
+  LARGE_INTEGER published{};
+  QueryPerformanceCounter(&published);
+  script->published_qpc = static_cast<uint64_t>(published.QuadPart);
   script->phases_published.set_value(batch);
   worker.wake.notify_all();
   SetEvent(worker.output_changed.get());
@@ -259,6 +263,7 @@ inline void RunWorker(vfg::Worker& worker) {
 
 struct PhysicalPresent {
   vfg::Clock::time_point entered;
+  uint64_t begin_qpc = 0, return_qpc = 0;
   UINT before = 0, after = 0, flags = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   HRESULT result = E_PENDING;
@@ -316,6 +321,9 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
     const bool held = index == test.mock_held_index;
     auto& observed = test.presents[index];
     observed.entered = vfg::Clock::now();
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    observed.begin_qpc = static_cast<uint64_t>(qpc.QuadPart);
     observed.flags = flags;
     observed.result = (held ? test.mock_held_result : S_OK);
     if (index == 0 && test.seed_entered != nullptr) {
@@ -329,6 +337,8 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
       test.physical_entered->release();
       test.physical_release->acquire();
     }
+    QueryPerformanceCounter(&qpc);
+    observed.return_qpc = static_cast<uint64_t>(qpc.QuadPart);
     return observed.result;
   }
   if ((flags & DXGI_PRESENT_TEST) != 0) {
@@ -798,12 +808,16 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
         && test.presents[3].flags == 0 && test.presents[3].result == S_OK;
     if (!in_order) {
       std::cerr << "VFG busy B app=" << delivered.accepted_app_presents << " B=" << delivered.base_callbacks
-                << " I=" << delivered.generated_callbacks << " source=" << delivered.last_source_sequence;
+                << " I=" << delivered.generated_callbacks << " source=" << delivered.last_source_sequence
+                << " I_publication_qpc=" << script->published_qpc
+                << " I_fence_completed=" << script->images->image_ready->GetCompletedValue()
+                << " I_fence_required=" << pair->ready_values[0];
       if (delivered.base_callbacks == 2) {
         std::cerr << " physical_calls=" << test.present_count;
         for (size_t index = 0; index < test.present_count; ++index) {
           const auto& call = test.presents[index];
-          std::cerr << " [flags=" << call.flags << " result=" << call.result << ']';
+          std::cerr << " [flags=" << call.flags << " result=" << call.result
+                    << " begin_qpc=" << call.begin_qpc << " return_qpc=" << call.return_qpc << ']';
         }
       }
       std::cerr << '\n';
@@ -1520,6 +1534,18 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
               && phases_published.wait_for(1s) == std::future_status::ready,
           "VFG ordered-input previous pair produces I1");
     const auto old = phases_published.get();
+    if (queued_input) {
+      std::unique_lock lock(script->worker->mutex);
+      const auto first_image = old->ready_values[0];
+      Check(script->worker->timing_generation == old->generation && test.present_count == 1 && !old->base_presented.load()
+                && script->images->input_ready->GetCompletedValue() == old->input_value
+                && (old->ready_phases.load() & (1u << 1)) != 0 && first_image != 0
+                && script->images->image_ready->GetCompletedValue() >= first_image,
+            "VFG ordered-input mock certifies I1 after its real input and output fences and before the paired B");
+      // The real verifier times I1 before publishing it. This mock keeps the
+      // pair active to exercise retirement, so provide that completed timing state.
+      script->worker->first_phase_timed = true;
+    }
     if (!queued_input) {
       release();
       Check(exited.wait_for(1s) == std::future_status::ready, "VFG ordered-input previous worker retires");
@@ -1930,6 +1956,58 @@ inline void RunCancellableInputWait(d3d12_test::Gpu* gpu) {
         "VFG stop wakes the invalidated pair and a real late fence signal only retires its lease");
 }
 
+inline void RunColdCalibration(d3d12_test::Gpu* gpu) {
+  constexpr uint64_t GENERATION = 7, REVISION = 3;
+  vfg::Worker worker{.availability = backend::VfgAvailability::READY};
+  worker.timing_generation = GENERATION;
+  worker.request.revision = REVISION;
+  worker.input_arrived.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  worker.input_cancelled.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  ComPtr<ID3D12Fence> fence;
+  Check(worker.input_arrived && worker.input_cancelled
+            && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)) == S_OK,
+        "VFG cold calibration uses a real WARP input fence");
+
+  vfg::Batch first{.generation = GENERATION, .input_value = 1};
+  uint64_t registered = 0;
+  std::promise<vfg::Clock::time_point> started;
+  auto first_wait = std::async(std::launch::async, [&] {
+    started.set_value(vfg::Clock::now());
+    return worker.WaitForInput(fence.Get(), first, &registered);
+  });
+  const auto start = started.get_future().get();
+  std::this_thread::sleep_until(start + 20ms);
+  const auto before_input = fence->GetCompletedValue();
+  first.base_presented.store(true, std::memory_order_release);
+  worker.CloseOutput(first);
+  worker.CloseOutput(first);
+  const bool kept_waiting = first_wait.wait_for(0ms) == std::future_status::timeout;
+  const bool kept_first = first.output_closed.load() && !first.cancelled.load()
+      && first.first_phase_calibration.load() && worker.calibration_input == 1
+      && worker.CanTimeClosedPhase(first, REVISION);
+
+  std::this_thread::sleep_until(start + 21ms);
+  const auto signaled_first = fence->Signal(1);
+  if (FAILED(signaled_first)) worker.Cancel(first);
+  const auto finished_first = first_wait.get();
+  Check(before_input == 0 && kept_waiting && kept_first && signaled_first == S_OK
+            && finished_first == S_OK && registered == 1 && first.ready_phases.load() == 0,
+        "VFG closes output at the scripted 20 ms B acceptance and retains the registered 21 ms input for timing");
+
+  vfg::Batch second{.generation = GENERATION, .input_value = 2};
+  auto second_wait = std::async(std::launch::async, [&] {
+    return worker.WaitForInput(fence.Get(), second, &registered);
+  });
+  worker.Cancel(first);
+  const bool still_waits = second_wait.wait_for(10ms) == std::future_status::timeout;
+  const auto signaled_second = fence->Signal(2);
+  if (FAILED(signaled_second)) worker.Cancel(second);
+  Check(second_wait.get() == S_OK && signaled_second == S_OK && still_waits && registered == 2
+            && first.cancelled.load() && !worker.CanTimeClosedPhase(first, REVISION)
+            && !second.cancelled.load() && !second.output_closed.load() && !second.first_phase_calibration.load(),
+        "VFG hard cancellation revokes the old calibration and leaves the next source live until its own fence");
+}
+
 inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
   constexpr UINT WIDTH = 67, HEIGHT = 11, ROW_PITCH = 512;
   constexpr size_t WORDS = ROW_PITCH / sizeof(uint32_t);
@@ -1980,6 +2058,28 @@ inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
 }
 
 inline void RunMedia(d3d12_test::Gpu* gpu, HWND window) {
+  namespace playout = vfg::pacing::playout;
+  constexpr uint32_t MIDPOINT = 2, MULTIPLIER = 4;
+  const vfg::MediaMidpoint timing{.previous_due = vfg::Clock::time_point{}, .target = vfg::Clock::time_point{20ms},
+                                  .base_due = vfg::Clock::time_point{40ms}};
+  const auto cold = playout::Admit({.source = {1, 1, 2, 3}, .source_period_ms = 40.,
+                                   .first_image_tail_ms = .5, .base_tail_ms = .5, .multiplier = MULTIPLIER,
+                                   .sample_model_generation = 3, .natural_base_at = 40.});
+  playout::Phase midpoint{.index = MIDPOINT, .state = playout::PhaseState::READABLE, .readable_at = 10., .tail_ms = .5};
+  midpoint.not_before = vfg::Milliseconds(timing.PhaseDue(MIDPOINT, MULTIPLIER));
+  constexpr playout::Opportunity early{.display_at = 10.5, .writable_at = 10.};
+  playout::Observation observed{.source = cold.source, .now = 10., .opportunities = {&early, 1},
+                                .phases = {&midpoint, 1}, .base_ready = true};
+  Check(cold.timing == playout::Timing::UNMEASURED && cold.base_at == 40. && midpoint.not_before == 20.
+            && playout::Choose(cold, observed).action == playout::Action::WAIT,
+        "VFG cold media does not expose a verified midpoint before its authorized phase time");
+  constexpr playout::Opportunity due{.display_at = 20.5, .writable_at = 20.};
+  observed.now = 20.;
+  observed.opportunities = {&due, 1};
+  const auto selected = playout::Choose(cold, observed);
+  Check(selected.action == playout::Action::IMAGE && selected.phase == MIDPOINT,
+        "VFG cold media can present its verified I2 at the authorized 20 ms opportunity");
+
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_CAPTION);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_EMPTY);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_FULL_COLOR);

@@ -27,48 +27,6 @@ struct WindowPacingFixture {
     return S_OK;
   }
 
-  static void CheckContinuousWake() {
-    using namespace std::chrono_literals;
-    Window::PlannedSlot before{.generation = 1, .last = {.source = 8}, .candidate_count = 1, .slot_count = 1};
-    before.candidates[0] = {.picture = {.source = 9}, .nominal = 28.};
-    before.opportunities[0] = {.time = 20.5, .width = 8.333};
-    auto live = before;
-    live.opportunities[0].time = 20.501;
-    const Window::OpportunityWake timer{20.5, 20.};
-    d3d12_test::Check(before.Matches(live, 0, timer, 20.001)
-                          && !before.Matches(live, 0)
-                          && !before.Matches(live, 0, Window::OpportunityWake{19.5, 19.}, 20.001),
-                      "VFG Window keeps a plan only through the wake of that same continuous opportunity");
-    live.opportunities[0].capacity = false;
-    d3d12_test::Check(!before.Matches(live, 0, timer, 20.001), "VFG Window invalidates a plan when capacity changes");
-    live = before;
-    live.opportunities[0].time += live.opportunities[0].width;
-    d3d12_test::Check(!before.Matches(live, 0, timer, 29.), "VFG Window does not carry a plan into the next scan");
-
-    // A forecast made before B's fence can include B's true readiness when
-    // the physical slot opens. Lack of samples leaves that readiness unknown.
-    live = before;
-    live.ready = 1;
-    ++live.observed_revision;
-    std::array<pacing::CandidateForecast, 1> forecasts{{{.sampled_at = 10.5, .copy_tail = 1.}}};
-    const std::span<const pacing::Opportunity> slot(before.opportunities.data(), 1);
-    d3d12_test::Check(pacing::BuildWorlds(forecasts, slot, 0, true).worlds[0].ready[0] == 0,
-                      "a pending B is not inferred without observation");
-    forecasts[0].stage_samples.Record(8.);
-    d3d12_test::Check(pacing::BuildWorlds(forecasts, slot, 0, true).worlds[0].ready[0] == live.ready
-                         && before.Matches(live, 0),
-                      "a confirmed B at the same planned opportunity selects its predicted observed branch");
-    before.candidates[0].picture.phase = 1;
-    before.phase_progress[0] = {3, ModelStage::SUBMITTING, Clock::time_point{10ms}};
-    live = before;
-    live.phase_progress[0] = {3, ModelStage::CUDA, Clock::time_point{15ms}};
-    d3d12_test::Check(!before.Matches(live, 0),
-                      "progress of an unready phase invalidates its old forecast");
-    live.ready = 1;
-    d3d12_test::Check(before.Matches(live, 0),
-                      "an actually readable phase can match a previously forecast observation");
-  }
-
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
     Window window(nullptr);
@@ -99,17 +57,19 @@ struct WindowPacingFixture {
   static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {
     using namespace std::chrono_literals;
     using namespace standalone_vfg_window_cases;
-    constexpr UINT SYNC = 1;
     constexpr UINT FLAGS = DXGI_PRESENT_DO_NOT_WAIT;
     constexpr UINT ANCHOR_REFRESH = 100;
     constexpr UINT PREVIOUS_PRESENT = 7;
     constexpr uint8_t PHASE_BYTE = 0x58;
     const bool phase_reaches = scenario == Scenario::LATE_PHASE_REACHES;
     const bool phase_misses = scenario == Scenario::LATE_PHASE_MISSES;
+    const UINT sync = (phase_reaches ? 0u : 1u);
     const bool slow_copy = scenario == Scenario::PENDING_BASE_COPY;
     const bool use_phase = phase_reaches || phase_misses;
     const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
-    const auto source_interval = (use_phase ? 400ms : 33ms);
+    // Keep the synthetic source dates away from a refresh boundary so QPC
+    // conversion differences do not move the reserved B into a different slot.
+    const auto source_interval = (phase_reaches ? 110ms : phase_misses ? 95ms : 33ms);
 
     Case test{.gpu = gpu, .mock_physical_present = true};
     ComPtr<IDXGISwapChain1> chain;
@@ -176,6 +136,7 @@ struct WindowPacingFixture {
     };
 
     const auto arrival = Clock::now();
+    batch->queued_at = arrival;
     window.history_ = Source{.epoch = 1, .sequence = 1, .color_version = 1, .arrival = arrival - source_interval,
                              .source_clock = arrival - source_interval};
     window.last_picture_ = {.source = 1, .phase = pacing::BASE_PHASE};
@@ -200,7 +161,7 @@ struct WindowPacingFixture {
     feedback = {.PresentCount = PREVIOUS_PRESENT, .PresentRefreshCount = ANCHOR_REFRESH,
                 .SyncRefreshCount = ANCHOR_REFRESH};
     feedback.SyncQPCTime.QuadPart = qpc.QuadPart - (frequency.QuadPart * since_anchor.count()) / 1000;
-    window.pacing_sync_ = SYNC;
+    window.pacing_sync_ = sync;
     window.refresh_rate_ = {refresh_hz, 1};
     window.refresh_raw_ = ANCHOR_REFRESH;
     window.refresh_ordinal_ = ANCHOR_REFRESH;
@@ -218,6 +179,12 @@ struct WindowPacingFixture {
     window.last_output_submitted_ = anchor - 2ms;
     window.source_to_output_ = anchor - window.history_->source_clock;
     window.base_copy_gpu_cost_ = (phase_reaches ? 4ms : phase_misses ? 24ms : slow_copy ? 2ms : 10ms);
+    if (phase_reaches) {
+      // Seed a measured earlier pair so the first fixed opportunity is reachable
+      // in the clock before this pair's image is verified on its own fence.
+      window.worker_->timing_generation = batch->generation;
+      window.worker_->playout_service_times[0].Record(28.);
+    }
 
     if (slow_copy) {
       ComPtr<ID3D12Fence> gate;
@@ -229,9 +196,20 @@ struct WindowPacingFixture {
             "VFG stages B while the physical copy waits on the GPU");
       window.timer_latency_ = 55ms;
       std::this_thread::sleep_for(5ms);
+      const auto staged_read = window.pending_->last_read;
       bool base_attempted = false;
-      Check(window.Present(SYNC, FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
-                && !base_attempted && !window.pending_->first_base_opportunity && test.present_count == 0,
+      const auto deferred = window.Present(sync, FLAGS, &receipt, &base_attempted);
+      const bool recorded = window.pending_ && window.pending_->first_base_opportunity.has_value();
+      if (deferred != DXGI_ERROR_WAS_STILL_DRAWING || base_attempted || !window.pending_ || recorded
+          || test.present_count != 0) {
+        std::cerr << "fixed staged B result=" << deferred << " B_attempted=" << base_attempted
+                  << " has_pending=" << window.pending_.has_value() << " recorded_slot=" << recorded
+                  << " physical_calls=" << test.present_count
+                  << " copy_completed=" << window.worker_->CompletedDisplayReads() << " copy_required=" << staged_read
+                  << " fixed=" << window.fixed_clock_.IsValid() << '\n';
+      }
+      Check(deferred == DXGI_ERROR_WAS_STILL_DRAWING && !base_attempted && window.pending_ && !recorded
+                && test.present_count == 0,
             "VFG does not book an earlier B opportunity when its staged copy outlasts the measured mean");
       Check(SUCCEEDED(gate->Signal(1))
                 && SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(window.pending_->last_read, nullptr)),
@@ -244,15 +222,20 @@ struct WindowPacingFixture {
       batch->ready_phases.store(1u << 1, std::memory_order_release);
       window.worker_->NotifyOutput();
     };
-    if (phase_misses) publish();
+    if (phase_misses) {
+      window.timer_latency_ = 6ms;
+      publish();
+    }
     if (phase_reaches) {
       // Scale 5, 7.4 and 8.333 ms to 60, 88.8 and 100 ms. Allow for
       // timer wake latency while retaining a real copy-to-scan budget.
       window.timer_latency_ = 6ms;
       bool base_attempted = false;
-      Check(window.Present(SYNC, FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+      Check(window.Present(sync, FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
                 && !base_attempted && test.present_count == 0,
             "VFG keeps the first fixed slot open while only B is readable");
+      const auto planned_base = (window.pending_ && window.pending_->playout
+                                     ? window.pending_->playout->base_at - anchor_ms : -1.);
       const auto publication = anchor + 88800us;
       std::this_thread::sleep_until(publication - 16ms);
       while (Clock::now() < publication) std::this_thread::yield();
@@ -260,14 +243,15 @@ struct WindowPacingFixture {
 
       HRESULT result = DXGI_ERROR_WAS_STILL_DRAWING;
       while (test.present_count == 0 && result == DXGI_ERROR_WAS_STILL_DRAWING && Clock::now() < anchor + 100ms) {
-        result = window.Present(SYNC, FLAGS, &receipt, &base_attempted);
+        result = window.Present(sync, FLAGS, &receipt, &base_attempted);
       }
       if (test.present_count != 1 || base_attempted || window.last_fixed_slot_ != ANCHOR_REFRESH + 1) {
         std::cerr << "fixed fixture elapsed_ms=" << Milliseconds(Clock::now() - anchor)
                   << " physical_calls=" << test.present_count << " result=" << result
                   << " B=" << base_attempted << " slot=" << window.last_fixed_slot_.value_or(-1)
                   << " phase_copy=" << batch->last_display_read.load() << " phase_ready=" << images->image_ready->GetCompletedValue()
-                  << " generation_closed=" << batch->output_closed.load() << " fixed=" << window.fixed_clock_.IsValid() << '\n';
+                  << " generation_closed=" << batch->output_closed.load() << " fixed=" << window.fixed_clock_.IsValid()
+                  << " admitted_B_ms=" << planned_base << '\n';
       }
       Check(result == DXGI_ERROR_WAS_STILL_DRAWING && !base_attempted && test.present_count == 1
                 && window.last_fixed_slot_ == ANCHOR_REFRESH + 1 && batch->last_display_read.load() != 0,
@@ -281,21 +265,40 @@ struct WindowPacingFixture {
     HRESULT result = DXGI_ERROR_WAS_STILL_DRAWING;
     bool base_attempted = false;
     while (result == DXGI_ERROR_WAS_STILL_DRAWING && Clock::now() < retry_until) {
-      result = window.Present(SYNC, FLAGS, &receipt, &base_attempted);
+      result = window.Present(sync, FLAGS, &receipt, &base_attempted);
       if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
-        std::this_thread::sleep_for(1ms);
+        window.WaitForTarget(Clock::now() + 1ms, nullptr);
       }
     }
     WindowStatusDx12 status;
     window.Query(&status);
     const size_t generated = (phase_reaches ? 1 : 0);
-    Check(result == S_OK && base_attempted && window.last_fixed_slot_.has_value()
-              && receipt.backend_sequence == 1 && receipt.first_read_fence != nullptr && receipt.first_read_value != 0
-              && status.base_callbacks == 1 && status.generated_callbacks == generated && test.present_count == generated + 1,
-          "VFG stages and accepts one B on the fixed grid via bounded nonblocking retries");
+    const bool delivered = result == S_OK && base_attempted && window.last_fixed_slot_.has_value()
+        && receipt.backend_sequence == 1 && receipt.first_read_fence != nullptr && receipt.first_read_value != 0
+        && status.base_callbacks == 1 && status.generated_callbacks == generated && test.present_count == generated + 1;
+    if (!delivered) {
+      std::cerr << "fixed scenario=" << static_cast<int>(scenario) << " result=" << result << " B_attempted=" << base_attempted
+                << " fixed=" << window.fixed_clock_.IsValid() << " selected_slot=" << window.last_fixed_slot_.value_or(-1)
+                << " backend_sequence=" << receipt.backend_sequence << " has_read_fence=" << (receipt.first_read_fence != nullptr)
+                << " read_value=" << receipt.first_read_value << " B=" << status.base_callbacks
+                << " I=" << status.generated_callbacks << " expected_I=" << generated << " calls=" << test.present_count
+                << " has_pending=" << window.pending_.has_value()
+                << " admitted_B_ms=" << (window.pending_ && window.pending_->playout
+                                             ? window.pending_->playout->base_at - anchor_ms : -1.)
+                << " staged_copy=" << (window.pending_ ? window.pending_->last_read : 0)
+                << " copy_completed=" << window.worker_->CompletedDisplayReads()
+                << " timer_ms=" << Milliseconds(window.timer_latency_) << '\n';
+    }
+    Check(delivered, "VFG stages and accepts one B on the fixed grid via bounded nonblocking retries");
     if (phase_misses) {
+      if (window.last_fixed_slot_ != ANCHOR_REFRESH + 1 || test.presents[0].entered >= anchor + 100ms) {
+        std::cerr << "fixed missed I chose slot=" << window.last_fixed_slot_.value_or(-1)
+                  << " B_entry_ms=" << Milliseconds(test.presents[0].entered - anchor)
+                  << " physical_calls=" << test.present_count << " generated=" << status.generated_callbacks
+                  << " retired_copy=" << window.worker_->CompletedDisplayReads() << '\n';
+      }
       Check(window.last_fixed_slot_ == ANCHOR_REFRESH + 1 && test.presents[0].entered < anchor + 100ms,
-            "VFG selects prepared B for the slot that the published I1 cannot reach");
+            "VFG selects the retired B copy for the slot the published I1 cannot reach");
     }
     expect_pixels(base_pixels, "VFG fixed-grid B copy pixels");
     Check(receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value, "VFG fixed-grid B copy retired on WARP");

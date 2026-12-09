@@ -459,12 +459,12 @@
     {
       "id": "standalone-nvidia-vfg",
       "state": "ready",
-      "intent": ["NRIndependentFGBackend", "NRIndependentVFGMultiplier", "NRIndependentVFGModel"],
+      "intent": ["NRIndependentFGBackend", "NRIndependentVFGMultiplier", "NRIndependentVFGModel", "NRIndependentFGOutputFps"],
       "commands": [],
       "producer": "The saved NVIDIA VFG engine can request the original DX12 or DX11 Bridge window with guide estimation off. The frontend supplies consecutive complete SDR, HDR10 or scRGB colors from that window.",
       "consumer": "The window loads the bundled Maxine runtime or an explicit SDK override and reads the selected model and multiplier. Its scRGB path uses 10-bit PQ through Maxine and restores scRGB before the generated image is presented. Both generated and base frames use the same physical swapchain.",
-      "success": "Ordinary and DEV share one physical owner, fractional fixed-refresh output budget and rolling base/interpolation decision. A background plan uses observed phase and base availability. The submitting thread can choose a reachable ready image immediately. Busy results retain the unaccepted source and its copy ownership. A matched DX11 clean scene can prepare CUDA input before the complete base is readable. Physical Present retains the complete base's own producer fence. The paired UI case checks configuration round trips and validation of the engine, multiplier and model in presets.",
-      "refusal": "A competing FG owner, an unsupported output format or a mismatched color source prevents generation. The physical owner skips copies of distinct source endpoints and uses the known media layer only in its authorized phase.",
+      "success": "Ordinary and DEV share one physical owner, fractional fixed-refresh output budget and source-clock playout. Admission uses the same source and model generation. The physical owner chooses verified images or the real base from current readiness and output opportunities. Busy results retain the unaccepted frame and its copy ownership. Normal B acceptance can leave one cold input outstanding for timing with its output closed. A matched DX11 clean scene can prepare CUDA input before the complete base is readable. Physical Present retains the complete base's own producer fence. The paired UI case checks configuration round trips and validation of the engine, multiplier and model in presets.",
+      "refusal": "A competing FG owner, an unsupported output format or a mismatched color source prevents generation. The physical owner excludes generated endpoint duplicates and uses the known media layer only in its authorized phase.",
       "fallback": "The original window continues with base frames when the SDK or a generated frame is unavailable.",
       "sources": [
         ["dlssnr.hpp", "inline bool RequestedIndependentFgEnabled()"],
@@ -472,24 +472,29 @@
         ["temporal_window.hpp", "inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunctions"],
         ["temporal_window.hpp", ": use_vfg ? kStandaloneVfgWindowFunctions : module->window);"],
         ["temporal_window.hpp", "library = module->assets / L\"nvidia-vfg\";"],
+        ["temporal_window.hpp", ".output_fps = ConfiguredIndependentFgOutputFps()"],
         ["temporal_window.hpp", "return source.Matches(reinterpret_cast<uintptr_t>(candidate.application)"],
         ["temporal_window.hpp", "matches_closed_color(*bridge_frame, bridge_frame->shared_color)"],
         ["temporal/dx11_frontend.hpp", "NexusTemporalCreateNvidiaVfgFrontendDx11("],
         ["temporal_window.hpp", "NexusTemporalCreateNvidiaVfgMetadataFrontendDx11"],
         ["temporal/dx11_frontend.hpp", "input.producer_value = host_gui_ready_value;"],
-        ["temporal/standalone_vfg_window.hpp", "result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done);"],
+        ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done)"],
         ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, sync, flags, 0, current, pending.last_read)"],
         ["temporal/standalone_vfg_window.hpp", "generator.BeginEndpointCheck(submitted, &cuda_complete)"],
         ["temporal/standalone_vfg_window.hpp", "generator.FinishEndpointCheck(submitted)"],
-        ["temporal/standalone_vfg_window.hpp", "pacing::CanReach(forecast, first)"],
-        ["temporal/standalone_vfg_window.hpp", "pacing::ChooseReady(immediate, slot.ready)"],
-        ["temporal/standalone_vfg_window.hpp", "pacing::Solve(input, worlds.View())"],
-        ["temporal/standalone_vfg_window.hpp", "fixed_clock_.NextAllowed(*last_fixed_slot_)"],
+        ["temporal/standalone_vfg_window.hpp", "pending.playout = playout::Admit({"],
+        ["temporal/standalone_vfg_window.hpp", "choice = playout::Choose(group, {"],
+        ["temporal/standalone_vfg_window.hpp", "batch->ready_values[i - 1] <= completed"],
+        ["temporal/standalone_vfg_window.hpp", "Milliseconds(batch->media->PhaseDue(i, batch->multiplier))"],
+        ["temporal/standalone_vfg_window.hpp", "ordinal = fixed_clock_.NextAllowed(*ordinal)"],
+        ["temporal/standalone_vfg_window.hpp", "worker_->CloseOutput(batch)"],
+        ["temporal/standalone_vfg_window.hpp", "calibration_input = batch.input_value"],
         ["temporal/vfg_generator_dx12.hpp", "resources.cuda.synchronize_event"],
         ["temporal/standalone_vfg_window.hpp", "if (!result.duplicate_endpoint)"],
         ["temporal/vfg_generator_dx12.hpp", "resources.cuda.wait(&resources.input_semaphore"],
         ["temporal/standalone_vfg_async_window.hpp", "output_.PrepareModel(slot.frame, textures, &slot.model_cancelled)"],
-        ["temporal/standalone_vfg_window.hpp", "frame.media.interpolation_ui_known && previous->source.media_clock"]
+        ["temporal/standalone_vfg_window.hpp", "frame.media.identified && previous->source.media_clock == frame.media.clock"],
+        ["temporal/standalone_vfg_window.hpp", "media_clean = settings.multiplier % 2 == 0 && frame.media.interpolation_ui_known"]
       ],
       "cases": [
         {
@@ -508,10 +513,12 @@
           "name": "test",
           "log": "test",
           "existingTrace": true,
-          "receipt": "^PASS standalone NVIDIA VFG window evidence=WARP\\+MOCK dev={dev} phase-admission base-retry generated-retry nonblocking gui-retirement resize endpoint-duplicates media-midpoint rolling-opportunities$",
-          "scenarios": ["vfg-window-handoff"],
+          "receipt": "^PASS standalone NVIDIA VFG window evidence=WARP\\+MOCK dev={dev} phase-admission base-retry generated-retry nonblocking gui-retirement resize endpoint-duplicates media-midpoint source-clock-playout$",
+          "scenarios": ["vfg-window-handoff", "vfg-source-clock-playout", "vfg-cold-calibration"],
           "expect": {
-            "vfg-window-handoff": "^PASS standalone NVIDIA VFG window evidence=WARP\\+MOCK dev={dev} (?<trace>phase-admission base-retry generated-retry nonblocking gui-retirement resize endpoint-duplicates media-midpoint rolling-opportunities)$"
+            "vfg-window-handoff": "^PASS standalone NVIDIA VFG window evidence=WARP\\+MOCK dev={dev} (?<trace>phase-admission base-retry generated-retry nonblocking gui-retirement resize endpoint-duplicates media-midpoint source-clock-playout)$",
+            "vfg-source-clock-playout": "^(?<trace>PASS standalone NVIDIA VFG source-clock playout evidence=CPU)$",
+            "vfg-cold-calibration": "^(?<trace>PASS standalone NVIDIA VFG cold calibration input lifetime evidence=WARP)$"
           }
         }
       ]

@@ -45,16 +45,17 @@ int main(int argc, char** argv) {
     }
     if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only && !fixed_window_only) {
       standalone_vfg_pacing_cases::Run();
-      standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckContinuousWake();
       standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckSourceAnchor();
       standalone_vfg_window_cases::RunGamePacing();
       standalone_vfg_window_cases::RunWorkerPairResults();
+      std::cout << "PASS standalone NVIDIA VFG source-clock playout evidence=CPU\n";
     }
-    if (pacing_only) {
-      std::cout << "PASS standalone NVIDIA VFG game pacing evidence=CPU\n";
-      return 0;
-    }
+    if (pacing_only) return 0;
     d3d12_test::Gpu gpu;
+    if (argc == 1) {
+      standalone_vfg_window_cases::RunColdCalibration(&gpu);
+      std::cout << "PASS standalone NVIDIA VFG cold calibration input lifetime evidence=WARP\n";
+    }
     if (fixed_window_only || ordered_input_only || async_intake_only || argc == 1) {
       const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> hidden(
           CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"NVIDIA VFG input ordering", WS_POPUP,
@@ -116,7 +117,7 @@ int main(int argc, char** argv) {
 #endif
     std::cout << "PASS standalone NVIDIA VFG window evidence=WARP+MOCK dev=" << dev
               << " phase-admission base-retry generated-retry nonblocking gui-retirement resize"
-                 " endpoint-duplicates media-midpoint rolling-opportunities\n";
+                 " endpoint-duplicates media-midpoint source-clock-playout\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';
