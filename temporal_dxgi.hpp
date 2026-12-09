@@ -771,14 +771,27 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         if (FAILED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&conversion_pipeline)))) return false;
       }
     }
+    auto closed_texture = texture;
+    const bool shared_closed_color = nvidia_vfg_output && !convert
+        && (texture.Format == DXGI_FORMAT_R10G10B10A2_UNORM || texture.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+            || texture.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+    if (shared_closed_color) closed_texture.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     for (auto& slot : slots) {
       if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
           || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
                                               IID_PPV_ARGS(&slot.commands)))) return false;
       backend::MarkCameraNeutralCommandsDx12(slot.commands.Get());
-      if (FAILED(slot.commands->Close())
-          || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
-                                                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.closed_color)))) return false;
+      if (FAILED(slot.commands->Close())) return false;
+      const auto make_closed = [&](const D3D12_RESOURCE_DESC& resource) {
+        return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource,
+                                                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.closed_color));
+      };
+      if (shared_closed_color && SUCCEEDED(make_closed(closed_texture))) {
+        slot.closed_color->SetPrivateData(backend::NVIDIA_VFG_CLOSED_COLOR_READS, sizeof(backend::NVIDIA_VFG_CLOSED_COLOR_READS_VERSION),
+                                          &backend::NVIDIA_VFG_CLOSED_COLOR_READS_VERSION);
+      } else if (FAILED(make_closed(texture))) {
+        return false;
+      }
       if (convert) {
         auto converted = texture;
         converted.Format = description.Format;
