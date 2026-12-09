@@ -348,9 +348,9 @@ using ObserveHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, DXGI_COLOR_SPACE
 
 using CreateWindowDx12Fn = WindowResult (*)(const CreateWindowDx12*, void**, IDXGISwapChain4**) noexcept;
 using PrepareWindowDx12Fn = WindowResult (*)(void*, const WindowFrameDx12*, WindowReceiptDx12*) noexcept;
-// Submits at most one new application base. Any physical interpolation is
-// performed by this same window owner before the base and updates the receipt.
-// The caller still observes the returned base result exactly once.
+// Accepts at most one application base. Synchronous owners return the actual
+// base Present result. An asynchronous VFG owner returns its bounded intake
+// result and records physical B and I independently on the same chain.
 using PresentWindowDx12Fn = HRESULT (*)(void*, UINT, UINT, WindowReceiptDx12*) noexcept;
 using DisableWindowDx12Fn = void (*)(void*) noexcept;
 using ObserveWindowPresentDx12Fn = void (*)(void*, HRESULT) noexcept;
