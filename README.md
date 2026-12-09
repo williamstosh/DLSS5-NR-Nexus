@@ -44,7 +44,7 @@ The Witcher 3 — Velen · Crookback Bog
 <a id="en-features"></a>
 ### What makes Nexus different
 
-This page describes the features in v1.0.0. See the guide for compatibility conditions on specific combinations.
+The table reflects the current development build. It uses a fixed plane when game depth is missing and labels the switch **Optical flow estimation**. The published v1.0.0 ZIP still includes DA2 and uses **Optical flow and depth estimation**. See the guide for compatibility conditions on specific combinations.
 
 | Feature | What you can use it for |
 | --- | --- |
@@ -87,7 +87,7 @@ Choose the Windows x64 installation ZIP under **Assets** on the release page.
 3. Copy **`renodx-dlss5.addon64`** and the entire **`nexus-temporal/`** folder to the active ReShade Add-on directory. Follow `AddonPath` if configured.
 4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Put `nvngx_dlssnr.dll` beside the add-on or game EXE without renaming it. This community build targets GeForce RTX 20–50 series.
 5. **For Nexus optical-flow DLAA:** Put the bundled `nvngx_dlss.dll` beside the add-on only if there is no compatible SR DLL there. Keep the game's own SR files.
-6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** if needed. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
+6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow and depth estimation** if needed. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
 
 Use full Add-on ReShade only in single-player environments that permit modifications. Install a single NR add-on for the game and keep the bundled license files.
 
@@ -305,7 +305,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-features"></a>
 ### 核心特色
 
-本页介绍 v1.0.0 的功能。特殊组合的兼容性条件见指南。
+下表按当前开发版说明。缺少游戏深度时，开发版使用固定平面，开关名为**光流估算**。已发布的 v1.0.0 ZIP 仍包含 DA2，开关名为**光流和深度估算**。特殊组合的兼容性条件见指南。
 
 | 能力 | 玩家用途 |
 | --- | --- |
@@ -348,7 +348,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 3. 将 **`renodx-dlss5.addon64`** 和整个 **`nexus-temporal/`** 放到 ReShade 实际加载的 Add-on 目录；已配置 `AddonPath` 时使用该路径。
 4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原文件名，放到插件旁或游戏 EXE 旁。这个社区版本面向 GeForce RTX 20–50 系列。
 5. **用于 Nexus 光流 DLAA：** 插件旁缺少兼容 SR DLL 时，放入包内的 `nvngx_dlss.dll`。保留游戏自带 SR 文件。
-6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 按需开启**光流估算**。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
+6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 按需开启**光流和深度估算**。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
 
 完整 Add-on ReShade 仅用于允许修改的单机环境。同一游戏只保留一套生效的 NR 插件，并保留随包许可文件。
 

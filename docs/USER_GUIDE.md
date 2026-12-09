@@ -127,7 +127,7 @@ In **F11**, the FG cell shows the observed multiplier with the pacing owner bene
 
 **XeSS-FG display queue priority** applies to independent XeSS-FG 2× with asynchronous presentation. **Normal priority** is the default. The choice is saved per game and applies after restart. If High is unavailable, Nexus tries Normal. Without a separate display queue, it uses the original XeSS-FG queue. High improved interval consistency in *The Bridge Curse: Road to Salvation* (DX11) and worsened it in *Stray* in testing.
 
-The Intel engine needs compatible camera and motion inputs for the current game frame. When depth alone is missing, it follows the shared depth setting. The game continues to show its base frames if another required input is unavailable. Opening Home or F11 is supported only when the window can also supply the separate host interface layer. Game compatibility and HDR interface output are still being validated.
+The Intel engine needs compatible camera and motion inputs for the current game frame. When depth alone is missing, it uses a fixed depth plane. The game continues to show its base frames if another required input is unavailable. Opening Home or F11 is supported only when the window can also supply the separate host interface layer. Game compatibility and HDR interface output are still being validated.
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
@@ -828,7 +828,7 @@ AMD FSR 在每对相邻游戏帧之间最多插入一张。**补帧输出上限�
 
 **XeSS-FG 送显队列优先级**用于开启异步送显的独立 XeSS-FG 2×。默认**常规**，按游戏保存，重启生效。高优先级不可用时尝试常规；独立队列不可用时沿用原队列。实测《女鬼桥：开魂路》（DX11）的间隔更均匀，《迷失》的间隔波动则增大。
 
-Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深度时采用共用深度设置。其他必要输入缺失时，游戏继续显示基础帧。开启 Home 或 F11 时，还需要窗口能提供独立的宿主界面图层。游戏兼容性与 HDR 界面输出仍在验证。
+Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深度时使用固定平面。其他必要输入缺失时，游戏继续显示基础帧。开启 Home 或 F11 时，还需要窗口能提供独立的宿主界面图层。游戏兼容性与 HDR 界面输出仍在验证。
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
