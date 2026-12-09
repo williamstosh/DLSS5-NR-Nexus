@@ -608,6 +608,14 @@ inline void CheckRollingPhysicalLimit() {
   ready_i2.paid_call_floor = 31.;
   Check(playout::Choose(paid_group, paying).action == playout::Action::BASE,
         "VFG an unavailable rolling display slot cannot consume the buffer or delay the reserved B");
+  ready_i2.paid_call_floor = 0.;
+  paid_group.base_at = 45.;
+  paying.successor_base_at = 37.;
+  Check(playout::Choose(paid_group, paying).action == playout::Action::BASE,
+        "VFG the present B cannot consume the ready successor's 37 ms slot to save I2");
+  paying.successor_base_at = 55.;
+  Check(playout::Choose(paid_group, paying).action == playout::Action::IMAGE,
+        "VFG a ready successor with a later free slot does not discard the current I2");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");

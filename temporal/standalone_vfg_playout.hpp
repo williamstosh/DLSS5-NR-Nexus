@@ -203,6 +203,12 @@ struct PaidGroupOutput {
   double base_call_tail_ms = 0., following_base_call_floor = 0., source_next = 0.;
   bool one_per_second = false;
   PresentationWork image, base;
+
+  double Terminal(const Group& group, std::optional<double> successor) const noexcept {
+    // The successor is an already ready, different B. If it has not generated
+    // its own I it cannot spend this source's phase credit.
+    return successor ? std::min(group.base_at, *successor - std::max(period_ms, full_scan_ms)) : group.base_at;
+  }
 };
 
 struct Observation {
@@ -316,7 +322,7 @@ inline Group Admit(const Admission& input) noexcept {
 // A paid source already has one ordered group, not a second per-image admission
 // budget. Compare I and the B that follows it on that group's actual call slots.
 inline Choice ChoosePaidGroup(const Group& group, const Observation& input, const PaidGroupOutput& output) noexcept {
-  const double due = std::min(group.base_at, input.successor_base_at.value_or(group.base_at));
+  const double due = output.Terminal(group, input.successor_base_at);
   double wake = std::numeric_limits<double>::infinity();
   for (const auto& phase : input.phases) {
     if (phase.index <= input.last_phase || phase.index >= group.multiplier || !phase.readable_at

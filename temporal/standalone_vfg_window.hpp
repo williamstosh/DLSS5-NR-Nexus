@@ -2868,13 +2868,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     std::array<playout::Phase, vfg::MAX_OUTPUT_SLOTS> phases{};
     size_t phase_count = 0;
     std::optional<double> successor_due, capped_successor_natural;
+    std::optional<double> paid_terminal;
     const auto* next = (backpressure != nullptr ? backpressure->queued_base.load(std::memory_order_acquire) : nullptr);
     if (next != nullptr && next->epoch == pending.source.epoch && next->sequence == pending.source.sequence + 1) {
       const auto completed = backpressure->snapshots->GetCompletedValue();
       if (completed != UINT64_MAX && completed >= next->value) {
         const auto next_interval = std::max(Clock::duration{1}, next->arrival - pending.source.arrival - pending.source.late_pacing_time);
         const auto natural_next = Milliseconds(pending.source.source_clock + next_interval + source_to_output_.value_or(Clock::duration{}));
-        if (capped_output) {
+        if (capped_output || paid_output) {
           capped_successor_natural = natural_next;
         } else {
           successor_due = std::max(natural_next, baseline_b + (fixed ? step : 0.));
@@ -3023,7 +3024,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const bool invalid = pending.playout_clock_epoch != pacing_epoch_ || cancel_output;
       const bool retry_base = pending.retry_phase == 0u;
       const auto natural_base = group.natural_base_at.value_or(group.base_at);
-      if (capped_successor_natural) {
+      const bool use_paid = paid_output && base_slot_ready && !retry_base && !invalid;
+      if (capped_successor_natural && capped_output) {
         const auto& cap = *capped_output;
         const auto base_only = capped_base_work.Project(std::max(now, natural_base - group.base_tail_ms),
                                                         cap.budget.Earliest(0, cap.base_call_to_scan_ms));
@@ -3033,7 +3035,20 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         // Spend only slack up to the successor's natural time or lateness
         // the two actual bases already incur without inserting an image.
         successor_due = std::max({*capped_successor_natural, successor.display_at, base_scan + full_scan_ms});
+      } else if (capped_successor_natural && use_paid) {
+        const auto& paid = *paid_output;
+        const auto work = paid.base.WithCopyProgress(base_staged, base_staged && !staged_copy_pending);
+        const auto base = work.Project(std::max(now, natural_base - base_tail), std::max(rolling_floor, paid.source_next));
+        const auto base_scan = std::max({base.display_at, base.submit_at + paid.base_call_tail_ms, paid.first_scan});
+        const auto next_call = std::max(paid.following_base_call_floor,
+                                        std::max(paid.source_next, base.submit_at) + paid.period_ms);
+        const auto successor = paid.base.Project(base.accepted_at, next_call);
+        successor_due = std::max({*capped_successor_natural, successor.display_at, successor.submit_at + paid.base_call_tail_ms,
+                                  base_scan + std::max(paid.period_ms, paid.full_scan_ms)});
+      } else if (capped_successor_natural) {
+        successor_due = std::max(*capped_successor_natural, baseline_b);
       }
+      if (use_paid) paid_terminal = paid_output->Terminal(group, successor_due);
       const bool exhausted_without_image = finished && readable == 0 && last_phase == 0;
       const auto due = std::max(natural_base, std::min(group.base_at, successor_due.value_or(group.base_at)));
       auto base_slot = due;
@@ -3080,7 +3095,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       .base_ready = base_slot_ready, .base_retry = retry_base, .invalidated = invalid,
                                       .successor_base_at = successor_due,
                                       .output = (fixed ? playout::Output::FIXED_GRID : playout::Output::CONTINUOUS),
-                                       .capped_output = capped_output, .paid_output = paid_output,
+                                       .capped_output = capped_output, .paid_output = (use_paid ? paid_output : std::nullopt),
                                       .retry_phase = pending.retry_phase.value_or(0),
                                       .previous_base_output_at = previous_base_output,
                                       .scan_mode = scan_mode,
@@ -3094,7 +3109,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           ? std::optional(Milliseconds(last_output_submitted_)) : std::nullopt),
                                       .uncapped_base_start = (!fixed && cap == 0 && base_slot_ready && !base_staged && !batch->media
                                           ? std::optional(base_start) : std::nullopt)});
-      if (cap != 0 && !paid_output && choice.action == playout::Action::IMAGE && base_slot_ready) {
+      if (cap != 0 && !use_paid && choice.action == playout::Action::IMAGE && base_slot_ready) {
         // Evaluate the next real B against the same history after taking this I.
         // Use the proposed I call, so this also covers caps of one frame/s.
         auto image_call = std::max(sampled, rolling_due);
@@ -3112,11 +3127,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         choice.display_at = std::max(*choice.display_at, earliest_distinct_scan);
       }
       if (choice.action == playout::Action::WAIT) {
-        if (!paid_output && base_slot_ready && now >= base_start) {
+        if (!use_paid && base_slot_ready && now >= base_start) {
           // The reserved B opportunity wins if an estimate still asks for
           // time. An earlier BASE from Choose keeps its own natural slot.
           choice = {.action = (retry_base ? playout::Action::RETRY_BASE : playout::Action::BASE), .display_at = base_slot};
-        } else if (!paid_output && base_start > now) {
+        } else if (!use_paid && base_start > now) {
           choice.wake_at = std::min(choice.wake_at.value_or(base_start), base_start);
         }
       }
@@ -3251,13 +3266,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
     auto budget_target = (submit_budget != nullptr && !fixed
         ? std::max(rolling_due, TimeAt(submit_budget->Earliest(source_phase_allowance, call_tail(phase)))) : rolling_due);
-    if (paid_vrr && pending.playout && !cancelled() && (generated || delivered_image)) {
+    if (paid_terminal && !cancelled() && (generated || delivered_image)) {
       // A partial group does not delay B to make room for an image that will
       // never be used. On a complete group the terminal slot belongs to B.
       const auto last_image = last_picture_.source == pending.source.sequence ? last_picture_.phase : 0u;
       if (generated || last_image + 1 == multiplier) {
         budget_target = std::max(budget_target, TimeAt(pending.playout->PaidCallAt(
-            phase, cap_period, call_tail(phase), successor_due)));
+            phase, cap_period, call_tail(phase), paid_terminal)));
       }
     }
     if (vrr_cap && !cancelled()) {
@@ -3281,7 +3296,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                              &copy.destination, &copy.read_done, deadline);
         if (result == S_OK) {
           MeasureDuration(Clock::now() - start, &copy_cost_);
-          if (pending.copied_to == copy.destination) pending.copied_to.reset();
           pending.generated_copy = copy;
         } else {
           if (result != DXGI_ERROR_WAS_STILL_DRAWING && result != S_FALSE) {
