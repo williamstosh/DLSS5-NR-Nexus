@@ -46,4 +46,12 @@ inline Clock::time_point TimeAt(double milliseconds) noexcept {
   return Clock::time_point(std::chrono::ceil<Clock::duration>(std::chrono::duration<double, std::milli>(milliseconds)));
 }
 
+// Repay a timer wake's lateness on the next source. A late producer, a
+// cancelled wait or a whole missed period starts a fresh cadence.
+constexpr Clock::time_point SourcePeriodAnchor(Clock::time_point due, Clock::time_point returned,
+                                               Clock::duration period, bool waited) noexcept {
+  if (waited && returned >= due && returned - due < period) return due;
+  return returned;
+}
+
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_vfg

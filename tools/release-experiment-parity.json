@@ -511,7 +511,7 @@
         ["temporal/standalone_vfg_window.hpp", "if (!result.duplicate_endpoint)"],
         ["temporal/vfg_generator_dx12.hpp", "resources.cuda.wait(&resources.input_semaphore"],
         ["temporal/standalone_vfg_async_window.hpp", "output_.PrepareModel(slot.frame, textures, &slot.model_cancelled)"],
-        ["temporal/standalone_vfg_async_window.hpp", "source_cadence_.returned"],
+        ["temporal/standalone_vfg_async_window.hpp", "source_cadence_.anchor = SourcePeriodAnchor("],
         ["temporal/standalone_vfg_window.hpp", "frame.media.identified && previous->source.media_clock == frame.media.clock"],
         ["temporal/standalone_vfg_window.hpp", "media_clean = settings.multiplier % 2 == 0 && frame.media.interpolation_ui_known"]
       ],

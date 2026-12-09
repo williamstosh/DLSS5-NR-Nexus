@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "../temporal/standalone_vfg_opportunities.hpp"
+#include "../temporal/standalone_vfg_pacing.hpp"
 #include "../temporal/standalone_vfg_playout.hpp"
 
 namespace standalone_vfg_pacing_cases {
@@ -280,6 +281,23 @@ inline void CheckDisplayOpportunities() {
 }
 
 inline void CheckContinuousCap() {
+  {
+    namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;
+    using namespace std::chrono_literals;
+    constexpr auto period = 38461539ns;
+    const vfg::Clock::time_point start{};
+    auto anchor = start;
+    for (int i = 1; i <= 115; ++i) {
+      const auto due = anchor + period;
+      anchor = vfg::SourcePeriodAnchor(due, due + 286us, period, true);
+      Check(anchor == start + i * period, "VFG a source timer wake does not add its overshoot to every following frame");
+    }
+    const auto due = anchor + period;
+    Check(vfg::SourcePeriodAnchor(due, due + 3ms, period, false) == due + 3ms
+              && vfg::SourcePeriodAnchor(due, due + period, period, true) == due + period
+              && vfg::SourcePeriodAnchor(due, due - 7ms, period, true) == due - 7ms,
+          "VFG a late producer, a missed period and a cancelled wait start from the actual return");
+  }
   using namespace playout;
   constexpr double PERIOD = 1000. / 104.;
   // Stray PID 46668 / source 1834, in milliseconds from source intake.

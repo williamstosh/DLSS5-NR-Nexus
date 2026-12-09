@@ -63,7 +63,7 @@ class AsyncWindow {
   struct SourceCadence {
     Settings settings;
     uint64_t epoch = 0, sequence = 0;
-    Clock::time_point returned;
+    Clock::time_point anchor;
   };
   struct SourceFeedback {
     Settings settings;
@@ -440,12 +440,13 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       && slot.frame.color_space == source_surface_.space && source_surface_.SupportsInterpolation();
   const bool limit_source = budget_candidate && SourceBudgetAvailable(settings, source.epoch);
   Clock::time_point deadline;
-  if (limit_source && !slot.frame.discontinuity && source_cadence_.returned != Clock::time_point{}
+  Clock::duration period{};
+  if (limit_source && !slot.frame.discontinuity && source_cadence_.anchor != Clock::time_point{}
       && source_cadence_.settings == settings && source_cadence_.epoch == source.epoch
       && source_cadence_.sequence == source.sequence - 1) {
-    const auto period = std::chrono::ceil<Clock::duration>(
+    period = std::chrono::ceil<Clock::duration>(
         std::chrono::duration<double>(static_cast<double>(settings.multiplier) / settings.output_fps));
-    deadline = source_cadence_.returned + period;
+    deadline = source_cadence_.anchor + period;
   }
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
   if (nonblocking && Clock::now() < deadline) {
@@ -493,6 +494,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
 #endif
   source_cadence_ = (budget_candidate ? source : SourceCadence{});
   wake_.notify_all();
+  bool waited_for_source = false;
   if (!nonblocking && deadline != Clock::time_point{}) {
     // The B is already owned by the backend. Time since the previous return
     // includes rendering and any intake backpressure, while physical playout
@@ -502,6 +504,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
            && settings_() == settings) {
       const auto now = Clock::now();
       if (now >= deadline) break;
+      waited_for_source = true;
       // Settings are read from atomics and have no event of their own.
       const auto recheck = std::min(deadline, now + std::chrono::milliseconds(16));
       const auto ticks = std::chrono::ceil<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(recheck - now);
@@ -520,8 +523,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     }
   }
   if (budget_candidate && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence) {
-    // Re-anchor to the actual return so a long frame cannot bank catch-up turns.
-    source_cadence_.returned = Clock::now();
+    source_cadence_.anchor = SourcePeriodAnchor(deadline, Clock::now(), period, waited_for_source);
   }
   return S_OK;
 }
