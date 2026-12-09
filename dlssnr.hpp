@@ -2620,13 +2620,14 @@ inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kS
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
 inline constexpr char kMissingDepthPolicyKey[] = "NRMissingDepthPolicy";
 inline constexpr char kDepthModelInputKey[] = "NRDepthModelInput";
-inline constexpr std::array<std::string_view, 29> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 30> independent_temporal_parameters{
     kMissingDepthPolicyKey, kDepthModelInputKey,
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
     "NRPresentGuides",
     "NRPresentFrames", "NRPresentFgSource", "NRIndependentXeFGFrames", "NRIndependentXeLLOutputFps",
+    ui::independent_fg_panel::kOutputFpsKey,
     presets::XEFG_PRESENT_PACING_KEY, presets::XEFG_DX11_COPY_ORDER_KEY, presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY,
     presets::XEFG_HIGH_MULTIPLIER_PACING_KEY,
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
@@ -2670,6 +2671,25 @@ inline std::atomic_uint32_t amd_flow_refinement{0};
 inline std::atomic_uint32_t nvof_preset{defaults::kNvofPreset};
 inline std::atomic_uint32_t xefg_interpolations{1};
 inline std::atomic_uint32_t xell_output_fps{0};
+inline constexpr uint32_t kUnconfiguredIndependentFgOutputFps = UINT32_MAX;
+inline std::atomic_uint32_t independent_fg_output_fps{kUnconfiguredIndependentFgOutputFps};
+
+inline std::optional<uint32_t> SavedIndependentFgOutputFps() noexcept {
+  const auto fps = independent_fg_output_fps.load(std::memory_order_relaxed);
+  if (fps == kUnconfiguredIndependentFgOutputFps) return std::nullopt;
+  return fps;
+}
+
+inline uint32_t ConfiguredIndependentFgOutputFps() noexcept {
+  return SavedIndependentFgOutputFps().value_or(0);
+}
+
+inline uint32_t ConfiguredXeLLOutputFps() noexcept {
+  // The legacy target only applies to XeFG. A saved unified target supersedes
+  // it without requesting a new XeLL interval or changing the pacing route.
+  if (SavedIndependentFgOutputFps()) return 0;
+  return xell_output_fps.load(std::memory_order_relaxed);
+}
 inline std::atomic_uint32_t nvof_output_grid{4};
 inline std::atomic_uint32_t nvof_input_width{960};
 inline std::atomic_uint32_t nvof_analysis_size{static_cast<uint32_t>(temporal_backend::NvofAnalysisSize::COMPATIBLE)};
@@ -32987,6 +33007,7 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY) && number > 1) return {};
   if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
       && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)) return {};
+  if (key == ui::independent_fg_panel::kOutputFpsKey && number > ui::independent_fg_panel::kMaxOutputFps) return {};
   return static_cast<double>(number);
 }
 
@@ -33185,6 +33206,7 @@ struct Setting {
         effect(SettingEffect::kRecreate), spatial_field(field) {}
 
   float Get() const {
+    if (u == &independent_fg_output_fps) return static_cast<float>(ConfiguredIndependentFgOutputFps());
     if (spatial_field != nullptr) return static_cast<float>(ReadFoveatedLayout().*spatial_field);
     if (f != nullptr) return f->load();
     if (u != nullptr) return static_cast<float>(u->load());
@@ -33271,7 +33293,10 @@ struct Setting {
       configuration::Set(nullptr, kConfigSection, key, requested);
       ConfirmIndependentFgSetting(key, requested);
     };
-    if (spatial_field != nullptr) {
+    if (u == &independent_fg_output_fps) {
+      // Unrelated saves must preserve a legacy configuration's missing key.
+      if (const auto fps = SavedIndependentFgOutputFps()) persist(*fps);
+    } else if (spatial_field != nullptr) {
       persist(ReadFoveatedLayout().*spatial_field);
     } else if (f != nullptr) {
       persist(f->load());
@@ -33340,7 +33365,8 @@ struct Setting {
       return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)
              && std::floor(value) == value;
     }
-    if (u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model) {
+    if (u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model
+        || u == &independent_fg_output_fps) {
       const auto* rule = presets::FindRule(key);
       return rule != nullptr && value >= rule->minimum && value <= rule->maximum && std::floor(value) == value;
     }
@@ -33456,6 +33482,8 @@ inline constexpr Setting kSetXeFGDisplayQueuePriority{
     presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY, &standalone_xefg_high_priority_display_queue,
     defaults::kStandaloneXeFGHighPriorityDisplayQueue, SettingEffect::kNone};
 inline constexpr Setting kSetXeLLOutputFps{"NRIndependentXeLLOutputFps", &xell_output_fps, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentFgOutputFps{
+    ui::independent_fg_panel::kOutputFpsKey, &independent_fg_output_fps, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofOutputGrid{"NRNvofOutputGrid", &nvof_output_grid, 4u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofInputWidth{"NRNvofAnalysisWidth", &nvof_input_width, 960u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofTemporalHints{"NRNvofTemporalHints", &nvof_temporal_hints, true, SettingEffect::kNone};
@@ -34070,7 +34098,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetPresentFgSource, &kSetPresentBlockHudless,
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
-    &kSetXeFGHighMultiplierPacing,
+    &kSetXeFGHighMultiplierPacing, &kSetIndependentFgOutputFps,
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
 };
 inline constexpr const Setting* kPerformanceSettings[] = {
@@ -35431,9 +35459,9 @@ inline void DeferredSliderSetting(const ui::PanelText& text, const Setting& sett
 }
 
 inline void EditTemporalIntegerSetting(const char* id, const Setting& setting, int minimum, int maximum,
-                                       bool allow_zero = false) {
+                                       bool allow_zero = false, std::optional<uint32_t> displayed_value = std::nullopt) {
   char input[16];
-  std::snprintf(input, sizeof(input), "%.0f", setting.Get());
+  std::snprintf(input, sizeof(input), "%.0f", displayed_value ? static_cast<float>(*displayed_value) : setting.Get());
   if (!ImGui::InputText(id, input, sizeof(input), ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue)) return;
   int value = 0;
   const auto* end = input + std::strlen(input);
@@ -36069,6 +36097,19 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
         ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
   };
+  ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
+  const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
+  const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG
+                              ? legacy_fps : 0u);
+  EditTemporalIntegerSetting("##independent_fg_output_fps", kSetIndependentFgOutputFps, 0, panel::kMaxOutputFps,
+                             false, SavedIndependentFgOutputFps().value_or(inherited_fps));
+  if (const auto fps = SavedIndependentFgOutputFps()) {
+    ImGui::TextWrapped("%u FPS · %s", *fps, ui::Tr(*fps == 0 ? "No independent FG limit" : "Supported independent FG"));
+  } else if (legacy_fps != 0) {
+    ImGui::TextWrapped("%u FPS · %s", legacy_fps, ui::Tr("Legacy value, XeSS-FG only"));
+  } else {
+    ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+  }
   if (vfg_controls) {
     constexpr const char* kVfgMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
     constexpr uint32_t kVfgMultiplierValues[] = {panel::kMinVfgMultiplier, 3u, 4u, 5u, 6u, 7u, panel::kMaxVfgMultiplier};
@@ -36187,17 +36228,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (actual.owner == panel::Owner::NEXUS_XEFG && runtime != nullptr) {
       ui::DrawDisplayedFrameIntervals(temporal_backend::client::ReadDisplayIntervalsDxgi(
           xefg_frontend, static_cast<HWND>(runtime->get_hwnd()), xefg_generation));
-    }
-    const bool limiter_available = intel && intel->settings.xell_limiter_available;
-    ui::RowLabel("XeLL output FPS limit",
-                 "Caps base and generated frames together. Zero adds no cap.");
-    ImGui::BeginDisabled(!limiter_available);
-    EditTemporalIntegerSetting("##independent_xell_fps", kSetXeLLOutputFps, 0, 1'000'000);
-    ImGui::EndDisabled();
-    if (!limiter_available) {
-      ImGui::TextWrapped("%s", ui::Tr("This window has no confirmed XeLL timing point for an output limit."));
-    } else if (intel->settings.xell_minimum_interval_us != 0) {
-      ImGui::Text("%s: %u", ui::Tr("This window"), 1'000'000u / intel->settings.xell_minimum_interval_us);
     }
   }
   if (!external && (vulkan_output || actual.owner == panel::Owner::NEXUS_FSR || requested_engine == panel::Engine::AMD_FSR)
@@ -40258,6 +40288,8 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetXeFGDx11CopyOrder, &saved_xefg_dx11_copy_order);
   read_temporal_setting(kSetXeFGDisplayQueuePriority, &saved_xefg_high_priority_display_queue);
   read_temporal_setting(kSetXeLLOutputFps, &saved_xell_output_fps);
+  auto saved_independent_fg_output_fps = kUnconfiguredIndependentFgOutputFps;
+  read_temporal_setting(kSetIndependentFgOutputFps, &saved_independent_fg_output_fps);
   read_temporal_setting(kSetNvofOutputGrid, &saved_nvof_output_grid);
   read_temporal_setting(kSetNvofInputWidth, &saved_nvof_input_width);
   const bool saved_nvof_size_mode = read_temporal_setting(kSetNvofAnalysisSize, &saved_nvof_analysis_size);
@@ -41209,6 +41241,7 @@ inline void LoadConfiguration() {
   standalone_xefg_dx11_copy_order.store(saved_xefg_dx11_copy_order, std::memory_order_relaxed);
   standalone_xefg_high_priority_display_queue.store(saved_xefg_high_priority_display_queue, std::memory_order_relaxed);
   xell_output_fps = std::min(saved_xell_output_fps, 1'000'000u);
+  independent_fg_output_fps = saved_independent_fg_output_fps;
   if (!saved_nvof_size_mode && nvof_input_width.load(std::memory_order_relaxed) != 960u) {
     saved_nvof_analysis_size = static_cast<uint32_t>(temporal_backend::NvofAnalysisSize::FIXED_WIDTH);
   }

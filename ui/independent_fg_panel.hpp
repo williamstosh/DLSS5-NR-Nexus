@@ -45,6 +45,8 @@ constexpr std::optional<int> ResetTarget(Page page) {
 
 inline constexpr char kVfgMultiplierKey[] = "NRIndependentVFGMultiplier";
 inline constexpr char kVfgModelKey[] = "NRIndependentVFGModel";
+inline constexpr char kOutputFpsKey[] = "NRIndependentFGOutputFps";
+inline constexpr uint32_t kMaxOutputFps = 1'000'000;
 inline constexpr uint32_t kMinVfgMultiplier = temporal_backend::vfg::MIN_MULTIPLIER;
 inline constexpr uint32_t kMaxVfgMultiplier = temporal_backend::vfg::MAX_MULTIPLIER;
 inline constexpr uint32_t kDefaultVfgMultiplier = temporal_backend::vfg::DEFAULT_MULTIPLIER;
@@ -57,7 +59,7 @@ constexpr bool OwnsSetting(std::string_view key) {
       || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeFGPresentPacing"
       || key == "NRIndependentXeFGHighMultiplierPacing"
       || key == "NRIndependentXeFGDx11CopyOrder"
-      || key == "NRIndependentXeFGDisplayQueuePriority" || key == "NRIndependentXeLLOutputFps"
+      || key == "NRIndependentXeFGDisplayQueuePriority" || key == "NRIndependentXeLLOutputFps" || key == kOutputFpsKey
       || key == "NRIndependentFfxSafetyMarginMs" || key == "NRIndependentFfxVariance" || key == "NRIndependentFfxHybridSleep"
       || key == "NRIndependentFfxHybridSpin" || key == "NRIndependentFfxFenceEvent";
 }

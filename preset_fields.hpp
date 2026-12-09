@@ -163,6 +163,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = XEFG_HIGH_MULTIPLIER_PACING_KEY, .label = "Frame pacing", .group = "Frame generation", .minimum = 0, .maximum = 3, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_DX11_COPY_ORDER_KEY, .label = "DX11 copy ordering (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_DISPLAY_QUEUE_PRIORITY_KEY, .label = "XeSS-FG display queue priority", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = ui::independent_fg_panel::kOutputFpsKey, .label = "FG output FPS limit", .group = "Frame generation", .minimum = 0, .maximum = ui::independent_fg_panel::kMaxOutputFps, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentXeLLOutputFps", .label = "XeLL output FPS limit", .group = "Frame generation", .minimum = 0, .maximum = 1000000, .category = FieldRule::COMPATIBILITY},
       {.key = "NRPresentGuides", .label = "Depth and motion", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::COMPATIBILITY},
       {.key = "NRPresentEncoding", .label = "Frame encoding", .group = "HDR", .minimum = 0, .maximum = 3, .category = FieldRule::COMPATIBILITY},

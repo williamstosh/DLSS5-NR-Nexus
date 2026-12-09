@@ -1283,7 +1283,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(!items.at(toggle_id(runtime::kSetIndependentFg)).disabled && shows(restart_line)
                   && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_FSR)))
                   && shows(ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."))
-                  && !shows(ui::Tr("Depth estimator")) && !shows(ui::Tr("XeLL output FPS limit")),
+                  && !shows(ui::Tr("Depth estimator")) && shows(ui::Tr("FG output FPS limit")),
               "VFG can be staged with estimation Off while AMD still owns this window");
         toggle_fg(false);
         toggle_fg(true);
@@ -1359,7 +1359,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows(restart_line) && shows(ui::Tr("Unmeasured")), "pending engine keeps real output rate unmeasured");
       fit_settings_page();
       const auto multiplier_combo = find(xefg_multiplier_combo);
-      check(!multiplier_combo.disabled && shows(ui::Tr("XeLL output FPS limit")) && shows(ui::Tr("FG engine")),
+      check(!multiplier_combo.disabled && shows(ui::Tr("FG output FPS limit")) && shows(ui::Tr("FG engine")),
             "a saved Intel engine exposes its controls when Nexus owns frame generation");
       check(shows(ui::Tr("If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.")),
             "the XeSS-FG pacing guidance is visible without a tooltip");
@@ -1461,7 +1461,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows(ui::Tr("Provide inputs to external FG"))
                 && runtime::kSetIndependentDxgiBackend.Get() == 1,
             "the actual external owner is rendered without changing the saved Intel engine");
-      check(!items.contains(multiplier_combo.id) && !shows(ui::Tr("XeLL output FPS limit"))
+      check(!items.contains(multiplier_combo.id) && shows(ui::Tr("FG output FPS limit"))
                 && !items.contains(copy_order_id) && !shows(ui::Tr("XeSS-FG display queue priority"))
                 && !shows(ui::Tr("FG engine")),
             "external frame generation hides saved Intel controls and the independent engine summary");

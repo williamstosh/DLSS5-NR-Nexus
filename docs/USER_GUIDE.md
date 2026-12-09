@@ -109,7 +109,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG** when no engine choice is saved. Vulkan uses **AMD FSR**. Independent frame generation starts off. With either of these engines selected, the button is disabled until [Optical flow and depth estimation](#en-present) is on. The button matches the NR toggle on the Quality tab. **F6** toggles NR.
 
-AMD FSR inserts at most one frame between adjacent game frames. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL. A disabled control indicates that the limiter is inactive. These settings apply to Nexus independent FG.
+AMD FSR inserts at most one frame between adjacent game frames. **FG output FPS limit** sets the target for base and generated frames combined. For example, 120 FPS at 4× allows about 30 base frames per second when every phase fits. Press Enter to save, or enter 0 to remove the add-on's limit. This control applies to independent NVIDIA VFG in builds that include it. AMD FSR keeps its existing pacing. An older nonzero XeLL limit stays specific to XeSS-FG until you save a value in the unified control. The status below the control shows the saved scope. The current window's measured output rate is shown separately when available.
 
 **Frame pacing** controls who schedules Intel XeSS-FG output. At 2×, Nexus handles the frame queue. The separate experimental 2× timing switch keeps its saved value and applies after restarting the game.
 
@@ -123,7 +123,7 @@ For the best frame generation experience, set the frame rate limit in your graph
 
 In **F11**, the FG cell shows the observed multiplier with the pacing owner beneath it. **Pending confirmation** means the monitor is waiting for a submission it can attribute. Switching multipliers or rebuilding the output clears the previous owner.
 
-**DX11 copy ordering (experimental)** is a separate switch, off by default. It changes when generated frames are copied for display. It applies with experimental pacing on DX11 Bridge at independent XeSS-FG 2×, VSync off, and the XeLL output FPS limit at 0. It can remove a long copy wait; pacing and camera response vary by game. Restart after changing it.
+**DX11 copy ordering (experimental)** is a separate switch, off by default. It changes when generated frames are copied for display. It applies with experimental pacing on DX11 Bridge at independent XeSS-FG 2×, with VSync and the legacy XeLL limit off. It can remove a long copy wait; pacing and camera response vary by game. Restart after changing it.
 
 **XeSS-FG display queue priority** applies to independent XeSS-FG 2× with asynchronous presentation. **Normal priority** is the default. The choice is saved per game and applies after restart. If High is unavailable, Nexus tries Normal. Without a separate display queue, it uses the original XeSS-FG queue. High improved interval consistency in *The Bridge Curse: Road to Salvation* (DX11) and worsened it in *Stray* in testing.
 
@@ -812,7 +812,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 没有保存引擎选择时，兼容 DX11 Bridge 和 DX12 窗口默认使用 **Intel XeSS-FG**，Vulkan 使用 **AMD FSR**。独立补帧默认关闭。选择这两种引擎时，需开启[光流和深度估算](#zh-present)才可使用按钮。按钮样式和画质页 NR 开关一致。**F6** 用于切换 NR。
 
-AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用。控件变灰时限帧未生效。这些设置用于 Nexus 独立补帧。
+AMD FSR 在每对相邻游戏帧之间最多插入一张。**补帧输出上限（FPS）**设置基础帧和生成帧的合计帧率。例如 4× 设为 120 FPS 时，每组播齐约对应每秒 30 张基础帧。按 Enter 保存，填 0 可清除插件施加的上限。此控件适用于包含独立 NVIDIA VFG 的构建，AMD FSR 沿用原有排帧。旧版非零 XeLL 上限仍仅用于 XeSS-FG，直到你在统一入口保存数值。控件下方显示保存值的作用域，本局输出帧率在有实测数据时另行显示。
 
 **帧队列方案**用于选择谁为 Intel XeSS-FG 排帧。2× 由 Nexus 排帧。独立的 2× 实验性择时开关保留原有设置，修改后重启游戏生效。
 
@@ -826,7 +826,7 @@ AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率�
 
 **F11** 的补帧栏上方显示观测到的倍率，下方显示排帧方。**待确认**表示还没有可归属的插帧提交。切换倍率或重建输出后，监视器会清除旧归属。
 
-**DX11 拷贝排序（实验性）**有独立开关，默认关闭。对启用实验性送显的 DX11 Bridge 独立 XeSS-FG 2×，在关闭游戏垂直同步、XeLL 输出帧率上限为 0 时，它会调整拷贝排队时机，可减少部分游戏的复制长等待。帧节奏和转镜手感因游戏而异，修改后重启。
+**DX11 拷贝排序（实验性）**有独立开关，默认关闭。对启用实验性送显的 DX11 Bridge 独立 XeSS-FG 2×，在关闭游戏垂直同步且旧版 XeLL 上限未启用时，它会调整拷贝排队时机，可减少部分游戏的复制长等待。帧节奏和转镜手感因游戏而异，修改后重启。
 
 **XeSS-FG 送显队列优先级**用于开启异步送显的独立 XeSS-FG 2×。默认**常规**，按游戏保存，重启生效。高优先级不可用时尝试常规；独立队列不可用时沿用原队列。实测《女鬼桥：开魂路》（DX11）的间隔更均匀，《迷失》的间隔波动则增大。
 

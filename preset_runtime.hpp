@@ -47,6 +47,10 @@ inline const Setting* FindSetting(std::string_view key) {
 }
 
 inline Json ReadSetting(std::string_view key) {
+  if (key == kSetIndependentFgOutputFps.key) {
+    const auto value = SavedIndependentFgOutputFps();
+    return (value ? Json(*value) : Json(nullptr));
+  }
   if (key == "UiHudAnchor") return GetHudPosition().anchor;
   if (key == "UiHudOffsetX") return GetHudPosition().offset.x;
   if (key == "UiHudOffsetY") return GetHudPosition().offset.y;
@@ -328,7 +332,7 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
       inherited_scope = present_restore_configuration.scope.inherited;
     }
     const bool startup = key == "EnableHooks" || key == "DX11Source" || key == "ForeignNr";
-    if (rule == nullptr || (row.before.is_null() && !startup)
+    if (rule == nullptr || (row.before.is_null() && !startup && key != kSetIndependentFgOutputFps.key)
         || (startup && !row.before.is_null() && !ValidateValue(*rule, row.before))) {
       row.status = "Unsupported";
     } else if (!builtin_reset && !InScope(*rule, document.scope, passes)) {
@@ -436,7 +440,8 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   if (restore_missing) {
     for (auto& row : differences) {
       const bool scope_restore = row.key == "NRPresentRestoreScope" && restore_scope != nullptr;
-      if (row.after.is_null() && (row.key == "EnableHooks" || row.key == "DX11Source" || row.key == "ForeignNr" || scope_restore)) {
+      if (row.after.is_null() && (row.key == "EnableHooks" || row.key == "DX11Source" || row.key == "ForeignNr"
+                                || row.key == kSetIndependentFgOutputFps.key || scope_restore)) {
         row.status = "Will change";
         row.apply = scope_restore || !row.before.is_null();
       }
@@ -624,7 +629,9 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
         ++nr_resolution_commit_epochs[pass];
       }
     }
-    if (const auto* setting = FindSetting(row.key)) {
+    if (row.key == kSetIndependentFgOutputFps.key && row.after.is_null()) {
+      independent_fg_output_fps.store(kUnconfiguredIndependentFgOutputFps, std::memory_order_relaxed);
+    } else if (const auto* setting = FindSetting(row.key)) {
       setting->StoreLocked(row.after.is_boolean() ? (row.after.get<bool>() ? 1.f : 0.f) : row.after.get<float>());
     } else if (row.key == "UiHudAnchor" || row.key == "UiHudOffsetX" || row.key == "UiHudOffsetY") {
       auto position = GetHudPosition();

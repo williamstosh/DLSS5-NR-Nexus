@@ -558,6 +558,52 @@ int main() {
               "invalid saved engine, VFG multiplier and model values fall back to their defaults");
         std::puts("PASS production NVIDIA VFG configuration and preset ranges");
       }
+      {
+        namespace presets = renodx::addons::dlss5::presets;
+        namespace preset_ui = runtime::preset_ui;
+        const auto& limit = runtime::kSetIndependentFgOutputFps;
+        const auto* const legacy_key = runtime::kSetXeLLOutputFps.key;
+        const auto input = section + "UiTheme=cyber_neon\nNRIndependentXeLLOutputFps=120\n";
+        load_theme_case(input.c_str(), ui::ThemeId::CYBER_NEON);
+        limit.Persist();
+        const auto captured = preset_ui::Capture(presets::Scope::FULL, preset_ui::Json::object());
+        check(!runtime::ReadPresentRestoreRaw(limit.key) && !captured.settings.contains(limit.key)
+                  && captured.settings.at(legacy_key) == 120u && runtime::ConfiguredXeLLOutputFps() == 120
+                  && runtime::ConfiguredIndependentFgOutputFps() == 0 && !runtime::profile_ui::Managed(limit.key),
+              "legacy INI and full backup preserve the XeFG-only scope and the Local Profile allowlist");
+        presets::Document preset{.metadata = preset_ui::Json::object(), .scope = presets::Scope::FULL,
+                                 .settings = {{limit.key, 120u}}};
+        const auto rows = preset_ui::Preview(preset, true);
+        check(std::ranges::any_of(rows, [&](const auto& row) {
+                return row.key == limit.key && row.apply && row.before.is_null() && row.after == 120u;
+              }), "preview can adopt the existing legacy number into the unified scope");
+        std::string error;
+        check(preset_ui::Apply(preset, false, false, &error) && !runtime::SavedIndependentFgOutputFps(),
+              "compatibility-disabled import preserves absence");
+        check(preset_ui::Apply(preset, true, true, &error)
+                  && runtime::ConfiguredIndependentFgOutputFps() == 120 && runtime::ConfiguredXeLLOutputFps() == 0,
+              "same numeric value selects unified VFG scope without assigning an XeLL interval");
+        check(preset_ui::Undo(&error) && !runtime::ReadPresentRestoreRaw(limit.key)
+                  && !runtime::SavedIndependentFgOutputFps() && runtime::ConfiguredXeLLOutputFps() == 120,
+              "preset undo restores the absent field and the prior XeFG scope");
+        limit.Commit(0.f);
+        runtime::LoadConfiguration();
+        check(runtime::ReadPresentRestoreRaw(limit.key) == "0" && runtime::SavedIndependentFgOutputFps() == 0u
+                  && runtime::ConfiguredXeLLOutputFps() == 0
+                  && preset_ui::Capture(presets::Scope::FULL, preset_ui::Json::object()).settings.at(limit.key) == 0u,
+              "explicit zero persists, suppresses the old XeLL value and exports as a value");
+        preset.settings = {{legacy_key, 90u}};
+        check(preset_ui::Apply(preset, true, false, &error) && runtime::SavedIndependentFgOutputFps() == 0u
+                  && runtime::ReadPresentRestoreRaw(legacy_key) == "90" && runtime::ConfiguredXeLLOutputFps() == 0,
+              "legacy-only import updates the dormant XeLL value without displacing unified zero");
+        preset.settings = {{limit.key, 2.5}};
+        check(!preset_ui::Apply(preset, true, false, &error) && runtime::SavedIndependentFgOutputFps() == 0u,
+              "unified output limits reject a fractional preset value");
+        load_theme_case((input + "NRIndependentFGOutputFps=1000001\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(!runtime::SavedIndependentFgOutputFps() && runtime::ConfiguredXeLLOutputFps() == 120,
+              "an invalid unified value preserves the valid legacy scope");
+        std::puts("PASS independent FG output limit scope, presets and legacy values");
+      }
       const std::string controls =
           "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRIndependentFG=1\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=1\nNRAmdAnalysisSize=3\nNRAmdAnalysisWidth=1280\nNRAmdAnalysisPercent=70\nNRAmdFlowRefinement=1\n"
