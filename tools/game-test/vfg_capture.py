@@ -90,6 +90,24 @@ def capture_arms(options):
     if not isinstance(phases, (list, tuple)) or not phases or not any(phases) or any(
             type(phase) is not int or phase not in PHASES for phase in phases):
         raise ValueError("VFG capture multipliers must include a supported generation mode")
+    if "cap_fps_by_multiplier" in options:
+        limits = options["cap_fps_by_multiplier"]
+        if "cap_fps" in options or not isinstance(limits, dict) or not limits:
+            raise ValueError("Specify one set of per-multiplier VFG output limits")
+        supported = {str(phase) for phase in phases if phase}
+        if not limits.keys() <= supported or len(set(phases)) != len(phases):
+            raise ValueError("Each output-limit comparison needs one matching multiplier")
+        arms = []
+        for phase in phases:
+            arms.append((phase, 0))
+            caps = limits.get(str(phase), [])
+            if not isinstance(caps, list):
+                raise ValueError("Expected an array of output limits for this multiplier")
+            values = [integer(value, "output FPS", 1, 1_000_000) for value in caps]
+            if len(set(values)) != len(values):
+                raise ValueError("Repeated output limits would overwrite the same pixel evidence")
+            arms.extend((phase, value) for value in values)
+        return arms
     if "cap_fps" not in options:
         return [(multiplier, None) for multiplier in phases]
     cap = integer(options["cap_fps"], "vfg_capture.cap_fps", 1, 1_000_000)
@@ -238,6 +256,7 @@ def capture(run):
 
     check()
     rows = []
+    capped_rows = []
     mapped = False
     with trace(out, owner, len(arms)) as receipt:
         for multiplier, output_fps in arms:
@@ -264,7 +283,11 @@ def capture(run):
                                for state in (baseline["before"], baseline["after"], beginning, after)]
                 row["baseline_start_qpc"] = baseline["start_qpc"]
                 row["same_presenter_generation"] = bool(generations[0]) and len(set(generations)) == 1
-                runner.dump(out / "vfg-cap-stage.json", row)
+                if "cap_fps_by_multiplier" in options:
+                    capped_rows.append(row)
+                    runner.dump(out / "vfg-cap-stages.json", capped_rows)
+                else:
+                    runner.dump(out / "vfg-cap-stage.json", row)
             else:
                 rows.append(row)
                 runner.dump(out / "vfg-stages.json", rows)

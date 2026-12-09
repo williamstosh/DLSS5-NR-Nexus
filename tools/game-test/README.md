@@ -125,6 +125,8 @@ NVIDIA VFG 倍率可用 `Client.set("NRIndependentVFGMultiplier", 3)` 调整。�
 
 用同一 ETL 做逐相归约。用 `vfg-cap-stage.json` 的 `baseline_start_qpc` 在 `vfg-stages.json` 中定位 4×／0 对照臂，再用限帧回执自身的起止 QPC 定位限帧臂。限帧像素样本在 `capture-review/vfg-4-cap-<FPS>/`。`output_fps_setting_held` 记录保存设置读回，`same_presenter_generation` 检查两臂首尾的呈现代。另用 ETL 核对实际物理链、接纳与实显，用运行回执归因于主动限帧等待或容量返忙。
 
+同一局比较多个倍率时，传入 `"multipliers": [2, 3], "cap_fps_by_multiplier": {"2": [116, 70], "3": [130, 110]}`。每档先采 0 上限，再依次采该档指定的上限。`vfg-cap-stages.json` 保留所有有限档的时间窗、实际读回和对应同倍率 0 上限起点。
+
 启用像素采样时，采集器在既有采样时间内先留转镜前画面。每个方向的第一笔输入与后续同方向输入间隔 450 ms，供首响应归因。`vfg-stages.json` 的 `missing_pre_turn_frame` 表示本段仍保留转镜输入和 ETL，像素样本缺少可用于首响应对照的转镜前画面。
 
 空间取样对照用同一 DEV 接口提交 `set NRLookUpsample 2`（经典）和 `set NRFoveatedEnabled true|false`。

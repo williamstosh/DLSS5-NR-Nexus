@@ -8,6 +8,14 @@ import vfg_capture
 
 
 class VfgCapCaptureTests(unittest.TestCase):
+    def test_each_multiplier_has_its_own_natural_rate_and_distinct_cap_samples(self):
+        self.assertEqual(vfg_capture.capture_arms({
+            "multipliers": [2, 3], "cap_fps_by_multiplier": {"2": [116, 70], "3": [130, 110]}}),
+            [(2, 0), (2, 116), (2, 70), (3, 0), (3, 130), (3, 110)])
+        for limits in ({"4": [90]}, {"2": [70, 70]}, {"2": [False]}):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                vfg_capture.capture_arms({"multipliers": [2, 3], "cap_fps_by_multiplier": limits})
+
     def test_cap_arm_follows_the_uncapped_4x_in_the_same_capture(self):
         self.assertEqual(vfg_capture.capture_arms({}), [(3, None), (0, None), (2, None), (4, None)])
         self.assertEqual(vfg_capture.capture_arms({"multipliers": [4, 2], "cap_fps": 90}),
