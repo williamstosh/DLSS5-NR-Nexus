@@ -82,6 +82,15 @@
           "the VFG live command rejects an unsupported multiplier");
     check(set(multiplier.key, previous)["ok"] && multiplier.Get() == static_cast<float>(previous),
           "the VFG live command restores the initial multiplier");
+    const auto& output_fps = runtime::kSetIndependentFgOutputFps;
+    check(control::Snapshot()["settings"].contains(output_fps.key),
+          "VFG capture sees the common output cap in ordinary DEV status");
+    for (const auto fps : {0u, 80u, 0u}) {
+      const auto cap_reply = set(output_fps.key, fps);
+      check(cap_reply["ok"] && control::Snapshot()["settings"][output_fps.key] == fps
+                && runtime::SavedIndependentFgOutputFps() == fps,
+            "the DEV cap command commits the same explicit VFG output FPS as the player's setting");
+    }
     configuration_fixture::use_cache = false;
     configuration_fixture::cache.clear();
     std::puts("PASS VFG development control setting");

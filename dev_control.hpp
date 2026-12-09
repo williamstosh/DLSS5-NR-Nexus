@@ -1463,7 +1463,7 @@ inline Json Execute(const Json& request) {
     }
     applied = preset_ui::ReadSetting(key) == value;
   } else if (is_foveated_layout || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
-             || setting == &kSetIndependentVfgMultiplier) {
+             || setting == &kSetIndependentVfgMultiplier || setting == &kSetIndependentFgOutputFps) {
     if (!unchanged) {
       setting->Commit(value.get<float>());
     }
