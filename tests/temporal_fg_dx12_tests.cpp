@@ -452,6 +452,8 @@ int wmain(int count, wchar_t** arguments) {
         backend::fg_dx12::Window* owner = nullptr;
         uint64_t ready_i = 0;
         UINT native_presents = 0, base_calls = 0, tests = 0;
+        UINT live_fps = 20, cap_reads = 0, withdraw_on_read = 0;
+        bool owns_limit = true;
         HRESULT next_result = S_OK;
 
         HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
@@ -489,6 +491,8 @@ int wmain(int count, wchar_t** arguments) {
           *count = native_presents;
           return S_OK;
         }
+
+        UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return 0; }
       } chain;
 
       using namespace std::chrono_literals;
@@ -497,6 +501,12 @@ int wmain(int count, wchar_t** arguments) {
       owner.primary_owned = false;
       owner.output_limit_source_active = true;
       chain.owner = &owner;
+      chain.request.read_current = +[](uintptr_t frontend) noexcept -> uint32_t {
+        auto& limit = *reinterpret_cast<LimitSwapchain*>(frontend);
+        if (++limit.cap_reads == limit.withdraw_on_read) limit.live_fps = 0;
+        return limit.owns_limit ? limit.live_fps : 0u;
+      };
+      chain.request.frontend = reinterpret_cast<uintptr_t>(&chain);
       backend::WindowReceiptDx12 receipt{.backend_sequence = 1, .generation_scheduled = true};
       const auto present = [&](UINT flags = 0) { return NexusTemporalPresentWindowDx12(&owner, 0, flags, &receipt); };
       require(present(DXGI_PRESENT_TEST) == S_OK && chain.tests == 1 && chain.base_calls == 0
@@ -525,18 +535,81 @@ int wmain(int count, wchar_t** arguments) {
       require(present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
                   && owner.output_limit_clock.Deadline(20, 1) == before_busy,
               "SDK busy does not advance the source clock");
-      chain.request = {.buffer_generation = 2, .target_fps = 20};
+      chain.request.buffer_generation = 2;
       require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.buffer_generation == 2
                   && chain.status.limit.software_waits == 0,
               "new physical generation starts with zero old budget debt");
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING, "the same retained B has cap debt");
+      chain.live_fps = 0;
+      const auto cap_reads = chain.cap_reads;
+      require(present(DXGI_PRESENT_TEST) == S_OK && chain.cap_reads == cap_reads
+                  && chain.status.limit.target_fps == 20,
+              "DXGI TEST does not refresh or mutate the held budget");
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.request.target_fps == 20
+                  && chain.status.limit.target_fps == 0 && chain.status.limit.owner == backend::PacingOwner::UNCONFIRMED,
+              "the same B sees zero without a new Prepare or private request");
+      chain.live_fps = 20;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.target_fps == 20
+                  && present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING,
+              "same bound frontend can re-enable the cap and acquire new debt");
+      chain.owns_limit = false;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.target_fps == 0
+                  && chain.status.limit.owner == backend::PacingOwner::UNCONFIRMED,
+              "foreign takeover withdraws the cap before retrying the same B");
+      chain.owns_limit = true;
+      chain.live_fps = 2;
+      require(present() == S_OK && chain.status.limit.target_fps == 2, "blocking cap begins with an accepted B");
+      chain.withdraw_on_read = chain.cap_reads + 2;
+      require(present() == S_OK && chain.cap_reads == chain.withdraw_on_read && chain.status.limit.target_fps == 0
+                  && chain.status.limit.software_waits == 0,
+              "blocking Present re-reads zero while waiting and discards the former turn");
+      chain.live_fps = 20;
       NexusTemporalDisableWindowDx12(&owner);
       require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.target_fps == 0
                   && chain.status.limit.owner == backend::PacingOwner::UNCONFIRMED,
               "revoked ownership ignores a stale nonzero request");
       owner.output_limit_source_active = true;
-      chain.request.target_fps = 0;
+      chain.live_fps = 0;
       require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.software_waits == 0,
               "zero cap passes the original call");
+
+      chain.live_fps = 5;
+      const auto begin_media = [&](uint64_t sequence) {
+        owner.media_present = {.source = {.timing = {.identified = true}, .epoch = 3, .sequence = sequence},
+                               .missed_interpolation = true};
+        receipt = {.source_epoch = 3, .source_sequence = sequence};
+        owner.PresentMediaInterpolation(0, 0, chain.native_presents, receipt);
+      };
+      const auto native_before_media = chain.native_presents;
+      begin_media(1);
+      const auto due_b = owner.output_limit_clock.Deadline(5, 1);
+      const auto two_more_turns = owner.output_limit_clock.Deadline(5, 2);
+      require(chain.status.limit.owner == backend::PacingOwner::NEXUS && owner.status.media_generated_presents == 1
+                  && chain.native_presents == native_before_media + 1 && receipt.generation_scheduled,
+              "real manual I starts its own cap turn before B attempts to present");
+      chain.next_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      const auto busy_b = present();
+      NexusTemporalObserveWindowPresentDx12(&owner, busy_b);
+      require(busy_b == DXGI_ERROR_WAS_STILL_DRAWING && owner.output_limit_clock.Deadline(5, 1) == due_b
+                  && owner.status.media_generated_presents == 1 && owner.status.accepted_app_presents == 0,
+              "busy B leaves accepted I charged and leaves B pending");
+      const auto accepted_b = present();
+      const auto returned_b = backend::fg_limit::Clock::now();
+      NexusTemporalObserveWindowPresentDx12(&owner, accepted_b);
+      require(accepted_b == S_OK && returned_b >= due_b && returned_b < two_more_turns
+                  && chain.native_presents == native_before_media + 2 && owner.status.media_generated_presents == 1
+                  && owner.status.accepted_app_presents == 1 && chain.status.limit.software_waits == 1,
+              "retried B spends only one turn without sending or charging I again");
+
+      begin_media(2);
+      const auto due_after_second_i = owner.output_limit_clock.Deadline(5, 1);
+      chain.next_result = DXGI_ERROR_DEVICE_REMOVED;
+      const auto failed_b = present();
+      NexusTemporalObserveWindowPresentDx12(&owner, failed_b);
+      require(failed_b == DXGI_ERROR_DEVICE_REMOVED && owner.output_limit_clock.Deadline(5, 1) == due_after_second_i
+                  && chain.native_presents == native_before_media + 3 && owner.status.media_generated_presents == 2
+                  && owner.status.accepted_app_presents == 1 && !owner.media_present.source.timing.identified,
+              "terminal B clears the pending source while preserving its already accepted manual I");
 
       backend::ffx_pacing::SourceGroupFeedback feedback;
       for (uint32_t count = 100; count < 109; ++count) {

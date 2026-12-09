@@ -75,9 +75,18 @@ int main() {
               && work->output_limit.Read().target_fps == 0
               && work->output_limit.Read().software_waits == 0 && driver_calls == 7,
           "zero cap restores unpaced owner calls without dropping any call");
+    work->output_limit.Configure(20);
+    next_result = VK_ERROR_OUT_OF_DATE_KHR;
+    Check(present() == VK_ERROR_OUT_OF_DATE_KHR && work->output_limit.Read().target_fps == 20
+              && !work->output_limit.Read().executing && work->output_limit.Read().software_waits == 0,
+          "a newly bound cap has no inherited execution status after a rejected attempt");
+    next_result = VK_SUCCESS;
+    Check(present() == VK_SUCCESS && work->output_limit.Read().executing
+              && work->output_limit.Read().software_waits == 0 && driver_calls == 9,
+          "the accepted retry starts the new cap without old debt");
     sdk::UnregisterWindow(owned);
     sdk::Unregister(device.device);
-    std::cout << "PASS ffx Vulkan output limit evidence=MOCK calls=7 owned_i=1\n";
+    std::cout << "PASS ffx Vulkan output limit evidence=MOCK calls=9 owned_i=1\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
