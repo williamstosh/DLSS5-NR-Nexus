@@ -23,6 +23,10 @@
 #include "vfg_endpoint_dx12.hpp"
 #include "vfg_generator_dx12_abi.hpp"
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
+
 namespace renodx::addons::dlss5::temporal_backend::vfg {
 
 // Two neighbouring pairs normally share B. A transition between clean and
@@ -70,6 +74,13 @@ struct CreateInfo {
 struct SlotView {
   ID3D12Resource* resource = nullptr;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+};
+
+struct RunTraceContext {
+  uintptr_t physical_swapchain = 0;
+  uint64_t model_generation = 0, source_epoch = 0;
+  uint64_t reference_sequence = 0, reference_color_version = 0;
+  uint64_t source_sequence = 0, color_version = 0;
 };
 
 struct PhaseSubmission {
@@ -682,7 +693,8 @@ class Generator {
 
   // Calls are ordered on one effect and stream. Each Run gets an immutable
   // destination and completion event for this pair.
-  [[nodiscard]] PhaseSubmission SubmitPhase(uint32_t phase, uint32_t output_slot) noexcept {
+  [[nodiscard]] PhaseSubmission SubmitPhase(
+      uint32_t phase, uint32_t output_slot, [[maybe_unused]] const RunTraceContext* trace = nullptr) noexcept {
     using namespace internal;
     if (!resources_ || GetCurrentThreadId() != worker_ || multiplier_ == 0) {
       return {.error = {Status::INVALID_STATE, "SubmitPhase"}};
@@ -727,11 +739,30 @@ class Generator {
       if (const int result = api.set_image(effect, "DstImage0", &output.image); result != 0) {
         return {Status::EVALUATION_FAILED, "DstImage0", result};
       }
-      if (const int result = api.run(effect, 1); result != 0) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto run_begin = (trace != nullptr ? xefg_stage_timing::Qpc() : 0);
+#endif
+      const int run_result = api.run(effect, 1);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (trace != nullptr) {
+        const auto run_end = xefg_stage_timing::Qpc();
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgSdkRun", TraceLoggingLevel(5),
+            TraceLoggingUInt64(trace->physical_swapchain, "PhysicalSwapChain"),
+            TraceLoggingUInt64(trace->model_generation, "ModelGeneration"),
+            TraceLoggingUInt64(trace->source_epoch, "SourceEpoch"),
+            TraceLoggingUInt64(trace->reference_sequence, "ReferenceSequence"),
+            TraceLoggingUInt64(trace->reference_color_version, "ReferenceColorVersion"),
+            TraceLoggingUInt64(trace->source_sequence, "SourceSequence"),
+            TraceLoggingUInt64(trace->color_version, "ColorVersion"),
+            TraceLoggingUInt32(phase, "Phase"), TraceLoggingUInt64(run_begin, "RunBeginQpc"),
+            TraceLoggingUInt64(run_end, "RunEndQpc"), TraceLoggingInt32(run_result, "SdkResult"));
+      }
+#endif
+      if (run_result != 0) {
         // A generic SDK error may be local to this pair. Explicit SDK/CUDA
         // failures retain their status until the instance is retired.
-        retryable_run_failure_ = (result == NVCV_ERR_GENERAL);
-        return {Status::EVALUATION_FAILED, "NvVFX_Run", result};
+        retryable_run_failure_ = (run_result == NVCV_ERR_GENERAL);
+        return {Status::EVALUATION_FAILED, "NvVFX_Run", run_result};
       }
       const FenceSignal signal{.value = output_value};
       if (const int result = resources.cuda.signal(&resources.output_semaphore, &signal, 1, resources.stream); result != 0) {

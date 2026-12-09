@@ -1,4 +1,5 @@
 """Synthetic checks for attribution boundaries used by the FG timing report."""
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -207,6 +208,85 @@ class VfgTimingTests(unittest.TestCase):
         display = {(12, 80, qpc): [dict(Dropped="0", msUntilDisplayed="5.0")] for qpc in (100, 110, 120, 160)}
         display[12, 80, 140] = [dict(Dropped="1", msUntilDisplayed="")]
         return trace, display
+
+    def sdk_fixture(self):
+        trace, display = self.fixture()
+        busy = 0x887a000a
+        trace["attempts"].append(self.attempt(85, sequence=1, result=busy))
+        trace["dxgi"] += self.call(85, busy)
+        for row in trace["attempts"]:
+            fields = row["fields"]
+            fields.update(ModelGeneration="9", OutputGeneration="3", ColorVersion=fields["SourceSequence"])
+            if fields["SourceSequence"] == "1":
+                fields["WindowGeneration"] = "8"
+        trace["sdk_runs"] = [dict(pid=12, tid=98, qpc=105, fields=dict(
+            PhysicalSwapChain="80", ModelGeneration="9", SourceEpoch="6", ReferenceSequence="1",
+            ReferenceColorVersion="1", SourceSequence="2", ColorVersion="2", Phase="1",
+            RunBeginQpc="95", RunEndQpc="104", SdkResult="0"))]
+        return trace, display
+
+    def test_sdk_entry_and_result_are_independent_of_base_acceptance_and_display(self):
+        trace, display = self.sdk_fixture()
+        trace["sdk_runs"].append(dict(trace["sdk_runs"][0], qpc=110,
+            fields=dict(trace["sdk_runs"][0]["fields"], Phase="2", RunBeginQpc="106", RunEndQpc="109", SdkResult="-1")))
+        result = timing.reduce_vfg_timeline(trace, display)
+        first, failed = result["sdk_runs"]
+        self.assertEqual((first["run_begin_qpc"], first["run_end_qpc"], first["sdk_result"]), (95, 104, 0))
+        self.assertEqual((first["reference_base_dxgi_begin_qpc"], first["reference_base_accept_qpc"],
+                          first["reference_base_displayed_qpc"]), (100, 102, 105))
+        self.assertEqual(first["reference_base_busy_attempts"], [dict(begin_qpc=85, end_qpc=87)])
+        self.assertTrue(first["run_before_reference_accept"])
+        self.assertFalse(failed["run_before_reference_accept"])
+        self.assertEqual(failed["sdk_result"], -1)
+        self.assertEqual(result["attempts"][3]["display_phase"], 1 / 3)
+        trace["sdk_runs"][0]["fields"]["RunBeginQpc"] = "102"
+        self.assertIsNone(timing.reduce_vfg_timeline(trace, display)["sdk_runs"][0]["run_before_reference_accept"])
+
+    def test_sdk_join_requires_exact_source_pair_and_output_generation(self):
+        for change in (dict(PhysicalSwapChain="81"), dict(ReferenceColorVersion="3", ColorVersion="4"),
+                       dict(SourceEpoch="7"), dict(ModelGeneration="8")):
+            with self.subTest(change=change):
+                trace, display = self.sdk_fixture()
+                trace["sdk_runs"][0]["fields"].update(change)
+                run, = timing.reduce_vfg_timeline(trace, display)["sdk_runs"]
+                self.assertNotIn("reference_base_accept_qpc", run)
+        trace, display = self.sdk_fixture()
+        trace["attempts"][-2]["fields"]["OutputGeneration"] = "4"
+        run, = timing.reduce_vfg_timeline(trace, display)["sdk_runs"]
+        self.assertNotIn("reference_base_accept_qpc", run)
+        trace, display = self.sdk_fixture()
+        trace["dxgi"] = [row for row in trace["dxgi"] if row["qpc"] != 87]
+        run, = timing.reduce_vfg_timeline(trace, display)["sdk_runs"]
+        self.assertNotIn("reference_base_accept_qpc", run)
+
+    def test_old_submit_timing_and_lost_events_do_not_supply_sdk_entry(self):
+        trace, display = self.sdk_fixture()
+        trace["work"] = [dict(pid=12, tid=98, qpc=105,
+            fields=dict(WindowGeneration="7", InputFence="90", InputFenceValue="11", Phase="1", SubmitBeginQpc="95"))]
+        trace["valid"] = False
+        self.assertEqual(timing.reduce_vfg_timeline(trace, display)["sdk_runs"], [])
+        trace["valid"] = True
+        del trace["sdk_runs"]
+        self.assertEqual(timing.reduce_vfg_timeline(trace, display)["sdk_runs"], [])
+
+    def test_trace_reader_collects_only_the_requested_process_sdk_events(self):
+        def xml_event(provider, pid, qpc, task, fields):
+            data = "".join(f'<Data Name="{name}">{value}</Data>' for name, value in fields.items())
+            return (f'<Event><System><Provider Guid="{provider}"/><EventID>0</EventID><Opcode>0</Opcode>'
+                    f'<Execution ProcessID="{pid}" ThreadID="98"/><TimeCreated RawTime="{qpc}"/></System>'
+                    f'<EventData>{data}</EventData><RenderingInfo><Task>{task}</Task></RenderingInfo></Event>')
+
+        fixture, _ = self.sdk_fixture()
+        fields = fixture["sdk_runs"][0]["fields"]
+        header = xml_event(timing.ETW_TRACE_PROVIDER, 0, 10, "", dict(
+            PerfFreq=1000, ReservedFlags=1, EventsLost=0, BuffersLost=0, StartTime=1, EndTime=2))
+        xml = '<Events xmlns="http://schemas.microsoft.com/win/2004/08/events/event">' + header
+        xml += xml_event(timing.VFG_PROVIDER, 13, 105, "StandaloneVfgSdkRun", fields)
+        xml += xml_event(timing.VFG_PROVIDER, 12, 105, "StandaloneVfgSdkRun", fields) + '</Events>'
+        trace = timing.read_vfg_trace(StringIO(xml), 12)
+        self.assertTrue(trace["valid"])
+        run, = timing.reduce_vfg_timeline(trace)["sdk_runs"]
+        self.assertEqual((run["pid"], run["tid"], run["run_begin_qpc"], run["sdk_result"]), (12, 98, 95, 0))
 
     def test_retry_acceptance_display_and_phase_stay_separate(self):
         trace, display = self.fixture()

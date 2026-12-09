@@ -356,6 +356,7 @@ def read_vfg_trace(path, pid):
     _, root = next(events)
     tag = "{http://schemas.microsoft.com/win/2004/08/events/event}"
     headers, attempts, work, pacing, application, intake, dxgi = [], [], [], [], [], [], []
+    sdk_runs = []
     for action, element in events:
         if action != "end" or element.tag != tag + "Event":
             continue
@@ -368,11 +369,12 @@ def read_vfg_trace(path, pid):
         header = provider == ETW_TRACE_PROVIDER and system.findtext(tag + "Opcode") == "0"
         vfg = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Present"
         worker = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Work"
+        sdk_run = provider == VFG_PROVIDER and task == "StandaloneVfgSdkRun"
         release = provider == VFG_PROVIDER and task == "StandaloneVfgPresentFenceSignal"
         application_present = provider == VFG_PROVIDER and task in ("Dx11ApplicationPresent", "Dx12ApplicationPresent")
         intake_event = provider == VFG_PROVIDER and task == "StandaloneVfgIntake"
         native = provider == DXGI_PROVIDER and (event_id in DXGI_START or event_id in DXGI_STOP)
-        if header or event_pid == pid and (vfg or worker or release or application_present or intake_event or native):
+        if header or event_pid == pid and (vfg or worker or sdk_run or release or application_present or intake_event or native):
             fields = {item.get("Name"): item.text for item in element.findall(f"{tag}EventData/{tag}Data")}
             qpc = etw_int(system.find(tag + "TimeCreated").get("RawTime"))
             if qpc is None:
@@ -384,6 +386,8 @@ def read_vfg_trace(path, pid):
                 attempts.append(dict(row, fields=fields))
             elif worker:
                 work.append(dict(row, fields=fields))
+            elif sdk_run:
+                sdk_runs.append(dict(row, fields=fields))
             elif release:
                 pacing.append(dict(row, fields=fields))
             elif application_present:
@@ -407,7 +411,7 @@ def read_vfg_trace(path, pid):
     return dict(pid=pid, qpc_frequency=frequency, losses=losses, valid=valid,
                 session=header.get("SessionNameString"), start_filetime=start_time,
                 end_filetime=end_time, attempts=attempts, work=work, pacing=pacing,
-                application=application, intake=intake, dxgi=dxgi)
+                 application=application, intake=intake, dxgi=dxgi, sdk_runs=sdk_runs)
 
 
 def index_dxgi_presents(rows):
@@ -464,6 +468,53 @@ def index_application_presents(events, include_bridge_b_only=False):
     return calls
 
 
+def reduce_vfg_sdk_runs(trace, attempts):
+    if not trace["valid"]:
+        return []
+    bases = defaultdict(list)
+    for attempt in attempts:
+        if attempt["phase"] == 0 and attempt["model_generation"] and attempt["output_generation"]:
+            key = tuple(attempt[name] for name in ("pid", "physical_swapchain", "model_generation",
+                                                   "source_epoch", "source_sequence", "color_version"))
+            bases[key].append(attempt)
+
+    runs = []
+    for row in sorted(trace.get("sdk_runs", []), key=lambda event: event["qpc"]):
+        fields = row["fields"]
+        chain, model_generation, epoch, reference, reference_color, source, color, phase, begin, end, result = (
+            etw_int(fields.get(name)) for name in ("PhysicalSwapChain", "ModelGeneration", "SourceEpoch",
+                "ReferenceSequence", "ReferenceColorVersion", "SourceSequence", "ColorVersion", "Phase",
+                "RunBeginQpc", "RunEndQpc", "SdkResult"))
+        if not all((chain, model_generation, epoch, reference, reference_color, source, color, phase, begin, end)):
+            continue
+        if (source != reference + 1 or color <= reference_color or phase < 1 or result is None
+                or not 0 < begin <= end <= row["qpc"]):
+            continue
+        run = dict(pid=row["pid"], tid=row["tid"], physical_swapchain=chain, model_generation=model_generation,
+                   source_epoch=epoch, reference_sequence=reference, reference_color_version=reference_color,
+                   source_sequence=source, color_version=color, phase=phase, run_begin_qpc=begin,
+                   run_end_qpc=end, sdk_result=result)
+        runs.append(run)
+        pair_identity = row["pid"], chain, model_generation, epoch
+        left = bases[(*pair_identity, reference, reference_color)]
+        right = bases[(*pair_identity, source, color)]
+        generations = {base["output_generation"] for base in left + right}
+        accepted = [base for base in left if base["dxgi_acceptance"] == "accepted"]
+        if not right or len(generations) != 1 or len(accepted) != 1:
+            continue
+        base = accepted[0]
+        accept_qpc = base["dxgi_end_qpc"]
+        if any(candidate["dxgi_acceptance"] == "unknown"
+               and (candidate["present_begin_qpc"] or 0) < accept_qpc for candidate in left):
+            continue
+        run.update(output_generation=base["output_generation"], reference_base_dxgi_begin_qpc=base["dxgi_begin_qpc"],
+                   reference_base_accept_qpc=accept_qpc, reference_base_displayed_qpc=base["displayed_qpc"],
+                   run_before_reference_accept=(begin < accept_qpc if begin != accept_qpc else None),
+                   reference_base_busy_attempts=[dict(begin_qpc=attempt["dxgi_begin_qpc"], end_qpc=attempt["dxgi_end_qpc"])
+                       for attempt in left if attempt["dxgi_acceptance"] == "busy" and attempt["dxgi_end_qpc"] <= accept_qpc])
+    return runs
+
+
 def reduce_vfg_timeline(trace, displays=None):
     indexed_calls = index_dxgi_presents(trace["dxgi"])
     intake_rows = trace.get("intake", [])
@@ -518,6 +569,7 @@ def reduce_vfg_timeline(trace, displays=None):
                               "reached" if completed >= fence_value else "pending")
         worker_finished = fields.get("WorkerFinishedAtClose")
         status = dict(pid=row["pid"], tid=row["tid"], physical_swapchain=chain, window_generation=generation,
+                      model_generation=get("ModelGeneration") or None, output_generation=get("OutputGeneration") or None,
                       source_epoch=epoch, source_sequence=sequence, phase=phase, multiplier=multiplier,
                       color_version=get("ColorVersion"), reference_sequence=get("ReferenceSequence") or None,
                       event_qpc=row["qpc"], present_begin_qpc=begin, present_end_qpc=end,
@@ -627,8 +679,10 @@ def reduce_vfg_timeline(trace, displays=None):
                 attempt[name] = candidate
                 if accepted is not None:
                     attempt["intake_qpc"] = accepted
-        key = tuple(attempt[name] for name in ("pid", "physical_swapchain", "window_generation", "source_epoch",
-                                              "source_sequence", "phase"))
+        generation_key = (("output", attempt["output_generation"]) if attempt["output_generation"] is not None
+                          else ("window", attempt["window_generation"]))
+        key = (attempt["pid"], attempt["physical_swapchain"], generation_key,
+               attempt["source_epoch"], attempt["source_sequence"], attempt["phase"])
         accepted_by_phase[key].append(attempt)
         display_key = attempt["pid"], attempt["physical_swapchain"], start
         display_candidates = displays.get(display_key, []) if displays is not None else []
@@ -659,7 +713,8 @@ def reduce_vfg_timeline(trace, displays=None):
             before, current, after = (row["displayed_qpc"] for row in (left[0], generated, right[0]))
             if None not in (before, current, after) and before < current < after:
                 generated["display_phase"] = (current - before) / (after - before)
-    return dict(attempts=attempts, dxgi_acceptance_counts=dict(Counter(row["dxgi_acceptance"] for row in attempts)),
+    return dict(attempts=attempts, sdk_runs=reduce_vfg_sdk_runs(trace, attempts),
+                dxgi_acceptance_counts=dict(Counter(row["dxgi_acceptance"] for row in attempts)),
                 display_counts=dict(Counter(row["display_status"] for row in attempts)))
 
 
