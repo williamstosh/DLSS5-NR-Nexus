@@ -16,6 +16,7 @@ namespace renodx::addons::dlss5::temporal_backend::vfg::internal {
 static_assert(sizeof(void*) == 8);
 using CudaContext = struct CudaContextHandle*;
 using CudaStream = struct CudaStreamHandle*;
+using CudaEvent = struct CudaEventHandle*;
 using CudaMemory = struct CudaMemoryHandle*;
 using CudaSemaphore = struct CudaSemaphoreHandle*;
 using CudaPointer = unsigned long long;
@@ -25,6 +26,8 @@ inline constexpr int D3D12_FENCE_HANDLE = 4;
 inline constexpr unsigned int DEDICATED_MEMORY = 1;
 inline constexpr unsigned int BLOCKING_CONTEXT_SYNC = 4;
 inline constexpr unsigned int NON_BLOCKING_STREAM = 1;
+inline constexpr unsigned int BLOCKING_EVENT_SYNC = 1;
+inline constexpr unsigned int DISABLE_EVENT_TIMING = 2;
 inline constexpr int COMPUTE_CAPABILITY_MAJOR = 75;
 inline constexpr int COMPUTE_CAPABILITY_MINOR = 76;
 inline constexpr int CUDA_CONTEXT_IS_DESTROYED = 709;
@@ -95,6 +98,10 @@ struct CudaApi {
   int (WINAPI* create_stream)(CudaStream*, unsigned int) = nullptr;
   int (WINAPI* destroy_stream)(CudaStream) = nullptr;
   int (WINAPI* synchronize)(CudaStream) = nullptr;
+  int (WINAPI* create_event)(CudaEvent*, unsigned int) = nullptr;
+  int (WINAPI* record_event)(CudaEvent, CudaStream) = nullptr;
+  int (WINAPI* synchronize_event)(CudaEvent) = nullptr;
+  int (WINAPI* destroy_event)(CudaEvent) = nullptr;
   int (WINAPI* import_memory)(CudaMemory*, const MemoryImport*) = nullptr;
   int (WINAPI* map_buffer)(CudaPointer*, CudaMemory, const BufferMapping*) = nullptr;
   int (WINAPI* free_buffer)(CudaPointer) = nullptr;

@@ -374,6 +374,115 @@ inline bool MatchesSurface(const D3D12_RESOURCE_DESC& description, const Surface
       && description.SampleDesc.Count == 1 && format_matches;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct PhaseWorkTiming {
+  uint64_t submit_begin = 0, submit_end = 0, endpoint_enqueued = 0, endpoint_complete = 0, published = 0;
+};
+#endif
+
+// The SDK may block while submitting a later phase. Keep earlier pictures
+// readable as soon as their own CUDA event and endpoint comparison complete.
+class PhaseVerifier {
+ public:
+  struct Work {
+    Worker& worker;
+    Batch& batch;
+    Images& images;
+    vfg::Generator& generator;
+    vfg::PhaseSubmission submitted;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    PhaseWorkTiming* timing = nullptr;
+#endif
+  };
+
+  struct Result {
+    vfg::Error error;
+    bool certified_phase = false;
+  };
+
+  PhaseVerifier() : thread_([this](std::stop_token stop) { Run(stop); }) {}
+
+  bool Enqueue(const Work& work) {
+    std::unique_lock lock(mutex_);
+    wake_.wait(lock, [&] { return !work_; });
+    if (!result_.error.Ok() || work.batch.cancelled.load(std::memory_order_acquire)) return false;
+    work_.emplace(work);
+    wake_.notify_all();
+    return true;
+  }
+
+  Result Finish() {
+    std::unique_lock lock(mutex_);
+    wake_.wait(lock, [&] { return !work_; });
+    return std::exchange(result_, {});
+  }
+
+ private:
+  static Result Verify(const Work& work) {
+    auto& batch = work.batch;
+    auto& generator = work.generator;
+    const auto& submitted = work.submitted;
+    if (batch.cancelled.load(std::memory_order_acquire)) return {};
+    const auto started = generator.BeginEndpointCheck(submitted);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (work.timing != nullptr) {
+      work.timing->endpoint_enqueued = xefg_stage_timing::Qpc();
+    }
+#endif
+    if (!started.Ok()) return {.error = started};
+    const auto result = generator.FinishEndpointCheck(submitted);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (work.timing != nullptr) {
+      work.timing->endpoint_complete = xefg_stage_timing::Qpc();
+    }
+#endif
+    if (!result) return {.error = result.error};
+    std::unique_lock publish(work.worker.mutex);
+    if (batch.cancelled.load(std::memory_order_acquire)) return {.certified_phase = true};
+    const auto phase = submitted.phase;
+    if (!result.duplicate_endpoint) {
+      const auto output = generator.OutputSlot(result.output_slot);
+      work.images.outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
+      batch.ready_values[phase - 1] = result.ready_value;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (work.timing != nullptr) {
+        batch.ready_qpc[phase - 1] = xefg_stage_timing::Qpc();
+      }
+#endif
+    }
+    auto& phases = (result.duplicate_endpoint ? batch.duplicate_phases : batch.ready_phases);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (work.timing != nullptr) {
+      work.timing->published = xefg_stage_timing::Qpc();
+    }
+#endif
+    phases.fetch_or(1u << phase, std::memory_order_release);
+    work.worker.wake.notify_all();
+    return {.certified_phase = true};
+  }
+
+  void Run(std::stop_token stop) {
+    SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG verification");
+    std::unique_lock lock(mutex_);
+    while (wake_.wait(lock, stop, [&] { return work_.has_value(); })) {
+      const auto work = *work_;
+      lock.unlock();
+      const auto verified = Verify(work);
+      lock.lock();
+      result_.error = verified.error;
+      result_.certified_phase |= verified.certified_phase;
+      work_.reset();
+      wake_.notify_all();
+    }
+  }
+
+  std::shared_mutex mutex_;
+  std::condition_variable_any wake_;
+  std::optional<Work> work_;
+  Result result_;
+  std::jthread thread_;
+};
+
 inline void RunGeneratorWorker(Worker& worker) {
   SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG");
   uint64_t revision = 0;
@@ -381,6 +490,7 @@ inline void RunGeneratorWorker(Worker& worker) {
   std::shared_ptr<Images> images;
   std::unique_ptr<vfg::Generator> generator;
   uint64_t registered_input = 0;
+  PhaseVerifier verifier;
   const auto retire = [&] {
     if (generator == nullptr) return;
     const auto wait_for_fence = [&](ID3D12Fence* fence, uint64_t value) {
@@ -470,10 +580,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     const auto stamp = [&] { return (tracing ? xefg_stage_timing::Qpc() : 0); };
     const auto worker_begin = stamp();
     uint64_t bound_at = 0;
-    struct PhaseWork {
-      uint64_t submit_begin = 0, submit_end = 0, endpoint_enqueued = 0, endpoint_complete = 0, published = 0;
-    };
-    std::array<PhaseWork, vfg::MAX_OUTPUT_SLOTS> phase_work{};
+    std::array<PhaseWorkTiming, vfg::MAX_OUTPUT_SLOTS> phase_work{};
     const auto observe_input = [&] {
       if (!tracing || batch.input_ready_qpc.load(std::memory_order_relaxed) != 0) return;
       const auto completed = images->input_ready->GetCompletedValue();
@@ -497,65 +604,39 @@ inline void RunGeneratorWorker(Worker& worker) {
       bound_at = stamp();
 #endif
       if (error.Ok() && !batch.cancelled.load(std::memory_order_acquire)) {
-        const auto submit_phase = [&](uint32_t phase) {
+        for (auto phase = batch.FirstPhase(); phase < batch.EndPhase(); ++phase) {
+          if (batch.cancelled.load(std::memory_order_acquire)) break;
 #if defined(NR_NEXUS_DEV_CONTROL)
           auto& work = phase_work[phase - 1];
           work.submit_begin = stamp();
 #endif
-          auto submitted = generator->SubmitPhase(phase);
+          const auto submitted = generator->SubmitPhase(phase);
 #if defined(NR_NEXUS_DEV_CONTROL)
           work.submit_end = stamp();
-          if (submitted && tracing) batch.submitted_phases.fetch_or(1u << phase, std::memory_order_release);
-#endif
-          return submitted;
-        };
-        auto submitted = submit_phase(batch.FirstPhase());
-        error = submitted.error;
-        while (submitted && !batch.cancelled.load(std::memory_order_acquire)) {
-          error = generator->BeginEndpointCheck(submitted);
-#if defined(NR_NEXUS_DEV_CONTROL)
-          phase_work[submitted.phase - 1].endpoint_enqueued = stamp();
-          observe_input();
-#endif
-          if (!error.Ok()) break;
-
-          const auto phase = submitted.phase;
-          const auto result = generator->FinishEndpointCheck(submitted);
-#if defined(NR_NEXUS_DEV_CONTROL)
-          phase_work[phase - 1].endpoint_complete = stamp();
-#endif
-          if (!result) {
-            error = result.error;
-            break;
+          if (submitted && tracing) {
+            batch.submitted_phases.fetch_or(1u << phase, std::memory_order_release);
           }
-          certified_phase = true;
-          if (!batch.cancelled.load(std::memory_order_acquire)) {
-            if (!result.duplicate_endpoint) {
-              const auto output = generator->OutputSlot(result.output_slot);
-              images->outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
-              batch.ready_values[phase - 1] = result.ready_value;
-#if defined(NR_NEXUS_DEV_CONTROL)
-              if (tracing) batch.ready_qpc[phase - 1] = xefg_stage_timing::Qpc();
 #endif
-            }
-            std::unique_lock publish(worker.mutex);
-            auto& phases = (result.duplicate_endpoint ? batch.duplicate_phases : batch.ready_phases);
-#if defined(NR_NEXUS_DEV_CONTROL)
-            phase_work[phase - 1].published = stamp();
-#endif
-            phases.fetch_or(1u << phase, std::memory_order_release);
-            worker.wake.notify_all();
-          }
-          const auto next_phase = phase + 1;
-          if (next_phase >= batch.EndPhase() || batch.cancelled.load(std::memory_order_acquire)) break;
-          // A warm SDK call can block for longer than the comparison. Publish
-          // this image before letting a later phase use its display opportunity.
-          submitted = submit_phase(next_phase);
           error = submitted.error;
+          if (!submitted) break;
+          PhaseVerifier::Work check{
+              .worker = worker, .batch = batch, .images = *images, .generator = *generator, .submitted = submitted,
+          };
+#if defined(NR_NEXUS_DEV_CONTROL)
+          check.timing = (tracing ? &work : nullptr);
+#endif
+          if (!verifier.Enqueue(check)) break;
         }
       }
+      const auto verification = verifier.Finish();
+      certified_phase = verification.certified_phase;
       const auto ended = generator->EndPair(&can_retry_evaluation);
-      if (!ended.Ok()) error = ended;
+      if (!ended.Ok()) {
+        error = ended;
+      } else if (!verification.error.Ok()) {
+        error = verification.error;
+        can_retry_evaluation = false;
+      }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto retired_at = stamp();
