@@ -1,0 +1,116 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <chrono>
+
+#include "../temporal/standalone_vfg_pacing.hpp"
+
+namespace standalone_vfg_pacing_cases {
+namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;
+using namespace std::chrono_literals;
+
+static_assert([] {
+  constexpr vfg::Clock::time_point start{100ms};
+  constexpr auto source_period = std::chrono::duration_cast<vfg::Clock::duration>(25ms);
+  constexpr vfg::GamePacing::Image base{.readable_at = start};
+  constexpr vfg::GamePacing::Settings settings{.source_period = source_period, .multiplier = 3,
+      .previous_base = vfg::GamePacing::Accepted{.accepted_at = start - 3ms},
+      .scanned_base_at = start - 50ms, .scanned_base_to_previous = 50ms};
+  constexpr vfg::GamePacing::Schedule projected(settings, start, base);
+  constexpr vfg::GamePacing::Schedule fallback(
+      {.source_period = source_period, .multiplier = 3, .previous_base = settings.previous_base}, start, base);
+  return projected.NominalPhaseTime(2) == start + source_period * 2 / 3
+         && fallback.NominalPhaseTime(2) == start - 3ms + source_period * 2 / 3;
+}(), "Use a projected matching scan or physical B acceptance, preserving the model phase.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point start{100ms};
+  constexpr vfg::GamePacing::Image base{.readable_at = start};
+  constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3}, start, base);
+  constexpr auto late = start + 17ms;
+  constexpr auto absent = schedule.Plan(late, base, vfg::GamePacing::Phase{.index = 1});
+  constexpr auto reachable = schedule.Plan(late, base, vfg::GamePacing::Phase{.index = 1,
+      .image = {.readable_at = late, .capacity_at = late + 2ms, .prepare_cost = 1ms,
+                .copy_cost = 1ms, .submit_cost = 1ms, .display_cost = 1ms}});
+  return absent.base && absent.base->submit_at == late && !absent.phase
+         && reachable.phase && reachable.phase->copy_at == late + 2ms
+         && reachable.phase->submit_at == late + 3ms && reachable.phase->accepted_at == late + 4ms
+         && reachable.phase->display_at == late + 5ms && reachable.phase->readable_by == late + 1ms
+         && reachable.base_after_phase && reachable.base_after_phase->display_at <= start + 24ms;
+}(), "No estimated phase leaves B early. A late phase can use an actual remaining slot.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point start{100ms};
+  constexpr auto now = start + 18ms;
+  constexpr vfg::GamePacing::Image base{.readable_at = start};
+  constexpr vfg::GamePacing::Schedule schedule(
+      {.source_period = 24ms, .multiplier = 3, .refresh_anchor = start, .refresh_period = 8ms}, start, base);
+  constexpr vfg::GamePacing::Accepted first{.accepted_at = start + 12ms, .display_at = start + 16ms};
+  constexpr vfg::GamePacing::Phase second{.index = 2, .image = {.readable_at = now}};
+  constexpr auto spare = schedule.Plan(now, base, second, {}, first);
+  constexpr auto queued = schedule.Plan(now, base, second, now, first);
+  constexpr auto no_capacity = schedule.Plan(start + 25ms, base, second, {}, first);
+  return schedule.BaseBoundary() == start + 32ms
+         && spare.phase && spare.phase->display_at == start + 24ms
+         && spare.base_after_phase && spare.base_after_phase->display_at == schedule.BaseBoundary()
+         && queued.base && queued.base->display_at == start + 24ms && !queued.phase
+         && no_capacity.base && no_capacity.base->display_at == start + 32ms && !no_capacity.phase;
+}(), "A late I can move B by one refresh, subject to already-ready sources and a fixed B boundary.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point start{100ms};
+  vfg::OutputLimiter limiter;
+  limiter.SetFps(120);
+  const auto interval = limiter.Interval();
+  if (interval < 8'333'334ns || limiter.Earliest(start) != start) return false;
+  limiter.RecordSuccess(start);
+  if (limiter.Earliest(start + 2ms) != start + interval
+      || limiter.Earliest(start + 7ms) != start + interval) return false;
+  const auto after_idle = limiter.Earliest(start + 90ms);
+  if (after_idle != start + 90ms) return false;
+  limiter.RecordSuccess(after_idle);
+  if (limiter.Earliest(after_idle) != after_idle + interval) return false;
+  limiter.SetFps(0);
+  if (limiter.Earliest(after_idle) != after_idle) return false;
+  limiter.RecordSuccess(after_idle + 1ms);
+  limiter.SetFps(50);
+  if (limiter.Earliest(after_idle + 1ms) != after_idle + 21ms) return false;
+  limiter.Reset();
+  return limiter.Earliest(after_idle) == after_idle;
+}(), "All physical images share one interval. Polling, busy, and idle do not bank credit.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point start{100ms};
+  vfg::OutputLimiter limiter;
+  limiter.SetFps(100);
+  constexpr vfg::GamePacing::Image base{.readable_at = start};
+  const vfg::GamePacing::Schedule schedule(
+      {.refresh_anchor = start, .refresh_period = 8ms, .output_interval = limiter.Interval()}, start, base);
+  auto accepted = vfg::GamePacing::Accepted{.accepted_at = start, .display_at = start};
+  limiter.RecordSuccess(accepted.accepted_at);
+  auto capped = base;
+  for (const auto& display : {start + 16ms, start + 24ms, start + 32ms, start + 40ms, start + 56ms}) {
+    capped.budget_at = limiter.Earliest(accepted.accepted_at);
+    const auto next = schedule.Plan(accepted.accepted_at, capped, {}, {}, accepted).base;
+    if (!next || next->submit_at != capped.budget_at || next->display_at != display) return false;
+    accepted = {.accepted_at = next->accepted_at, .display_at = next->display_at};
+    limiter.RecordSuccess(accepted.accepted_at);
+  }
+  return true;
+}(), "A non-dividing final cap permits mixed fixed-refresh scan gaps in B-only mode.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point start{100ms};
+  vfg::OutputLimiter limiter;
+  limiter.SetFps(100);
+  limiter.RecordSuccess(start);
+  const vfg::GamePacing::Image base{.readable_at = start, .budget_at = limiter.Earliest(start)};
+  const vfg::GamePacing::Schedule schedule(
+      {.source_period = 40ms, .multiplier = 4, .output_interval = limiter.Interval()}, start, base);
+  const auto turn = schedule.Plan(start, base, vfg::GamePacing::Phase{.index = 1,
+      .image = {.readable_at = start, .budget_at = limiter.Earliest(start), .submit_cost = 1ms}});
+  return turn.base && turn.base->submit_at == start + 10ms
+         && turn.phase && turn.phase->submit_at == start + 10ms && turn.phase->accepted_at == start + 11ms
+         && turn.base_after_phase && turn.base_after_phase->submit_at == start + 21ms;
+}(), "A 4x I and the following B share one final-output interval measured from acceptance.");
+}  // namespace standalone_vfg_pacing_cases
