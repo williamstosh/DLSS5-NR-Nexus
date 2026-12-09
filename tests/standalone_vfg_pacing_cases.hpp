@@ -35,7 +35,7 @@ static_assert([] {
 static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
   constexpr vfg::GamePacing::Image base{.readable_at = start};
-  constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3}, start);
+  constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3, .display_interval = 8ms}, start);
   constexpr auto late = start + 17ms;
   constexpr auto absent = schedule.Plan(late, base, vfg::GamePacing::Phase{.index = 1});
   constexpr auto reachable = schedule.Plan(late, base, vfg::GamePacing::Phase{.index = 1,
@@ -58,12 +58,13 @@ static_assert([] {
   constexpr vfg::GamePacing::Phase second{.index = 2, .image = {.readable_at = now}};
   constexpr auto spare = schedule.Plan(now, base, second, {}, first);
   constexpr auto queued = schedule.Plan(now, base, second, now, first);
-  constexpr auto no_capacity = schedule.Plan(start + 25ms, base, second, {}, first);
+  constexpr auto later_slot = schedule.Plan(start + 25ms, base, second, {}, first);
   return spare.phase && spare.phase->display_at == start + 24ms
          && spare.base_after_phase && spare.base_after_phase->display_at == start + 32ms
          && queued.base && queued.base->display_at == start + 24ms && !queued.phase
-         && no_capacity.base && no_capacity.base->display_at == start + 32ms && !no_capacity.phase;
-}(), "A late I can move B by one refresh, subject to already-ready sources and a fixed B boundary.");
+         && later_slot.phase && later_slot.phase->display_at == start + 32ms
+         && later_slot.base_after_phase && later_slot.base_after_phase->display_at == start + 40ms;
+}(), "A past nominal slot leaves an eligible later refresh when the successor has room.");
 
 static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
@@ -98,7 +99,7 @@ static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
   constexpr vfg::GamePacing::Image base{.readable_at = start};
   constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3,
-      .minimum_display_interval = 8ms}, start);
+      .minimum_display_interval = 8ms, .display_interval = 9ms}, start);
   constexpr auto run = start + 16100us;
   constexpr auto read = start + 17ms;
   constexpr auto late = schedule.Plan(run, base, vfg::GamePacing::Phase{.index = 1, .image = {.readable_at = read}});
@@ -166,7 +167,7 @@ static_assert([] {
   limiter.RecordSuccess(start);
   const vfg::GamePacing::Image base{.readable_at = start, .budget_at = limiter.Earliest(start)};
   const vfg::GamePacing::Schedule schedule(
-      {.source_period = 40ms, .multiplier = 4, .output_interval = limiter.Interval()}, start);
+      {.source_period = 40ms, .multiplier = 4, .output_interval = limiter.Interval(), .display_interval = 11ms}, start);
   const auto turn = schedule.Plan(start, base, vfg::GamePacing::Phase{.index = 1,
       .image = {.readable_at = start, .budget_at = limiter.Earliest(start), .submit_cost = 1ms}});
   return turn.base && turn.base->submit_at == start + 10ms
@@ -178,33 +179,33 @@ static_assert([] {
   constexpr vfg::Clock::time_point arrival{100ms};
   constexpr vfg::GamePacing::Accepted predecessor{.accepted_at = arrival - 10ms, .display_at = arrival + 16ms};
   constexpr vfg::GamePacing::Schedule schedule({.source_period = 18ms, .multiplier = 4,
-      .previous_base = predecessor, .minimum_display_interval = 4500us, .optional_base_delay = 8ms}, arrival + 3ms);
-  constexpr vfg::GamePacing::Image base{.readable_at = arrival + 33ms, .base_producer_at = arrival + 33ms};
+      .previous_base = predecessor, .minimum_display_interval = 4500us, .display_interval = 8ms}, arrival + 3ms);
+  constexpr vfg::GamePacing::Image base{.readable_at = arrival + 33ms};
   constexpr auto model_ready = arrival + 35ms;
   constexpr vfg::GamePacing::Phase first{.index = 1, .image = {.readable_at = model_ready}};
   constexpr auto paced = schedule.Plan(model_ready, base, first);
   constexpr auto no_phase = schedule.Plan(model_ready, base);
-  constexpr auto stale = schedule.Plan(arrival + 39ms, base, first);
+  constexpr auto retried = schedule.Plan(arrival + 39ms, base, first);
   constexpr auto successor_ready = schedule.Plan(model_ready, base, first, model_ready);
   return schedule.NominalPhaseTime(1) == arrival + 20500us
          && paced.phase && paced.phase->display_at == model_ready
          && paced.base_after_phase && paced.base_after_phase->display_at == arrival + 39500us
          && no_phase.base && no_phase.base->display_at == model_ready
-         && stale.base && stale.base->display_at == arrival + 39ms && !stale.phase
+         && retried.phase && retried.phase->display_at == arrival + 39ms
          && successor_ready.base && !successor_ready.phase;
-}(), "A GPU-late B admits a late I once, while retries and ready successors preserve the earliest B.");
+}(), "An unaccepted B can still use later physical capacity, subject to the successor's actual age.");
 
 static_assert([] {
   constexpr vfg::Clock::time_point arrival{100ms};
   constexpr vfg::GamePacing::Schedule schedule({.source_period = 18ms, .multiplier = 4,
       .previous_base = vfg::GamePacing::Accepted{.accepted_at = arrival, .display_at = arrival + 26ms},
-      .minimum_display_interval = 4500us, .optional_base_delay = 8ms}, arrival + 3ms);
-  constexpr vfg::GamePacing::Image base{.readable_at = arrival + 33ms, .base_producer_at = arrival + 33ms};
+      .minimum_display_interval = 4500us, .display_interval = 8ms}, arrival + 3ms);
+  constexpr vfg::GamePacing::Image base{.readable_at = arrival + 33ms};
   constexpr auto now = arrival + 42ms;
   constexpr vfg::GamePacing::Phase first{.index = 1, .image = {.readable_at = now}};
-  constexpr auto decision = schedule.Plan(now, base, first);
+  constexpr auto decision = schedule.Plan(now, base, first, {}, {}, 8ms);
   return decision.base && decision.base->display_at == now && !decision.phase;
-}(), "A predecessor's late scan does not authorize another optional delay of B.");
+}(), "An already-spent B delay cannot be charged again for another phase.");
 
 static_assert([] {
   using vfg::Clock;
@@ -218,23 +219,19 @@ static_assert([] {
   constexpr auto verified = arrival + 46300us;
   constexpr GamePacing::Accepted predecessor{.accepted_at = arrival + 19931us, .display_at = arrival + 22911us};
   constexpr GamePacing::Schedule schedule({.source_period = 20713us, .multiplier = 4, .previous_base = predecessor,
-      .minimum_display_interval = 5178us, .optional_base_delay = 8333us}, arrival + 3ms);
+      .minimum_display_interval = 5178us, .display_interval = 8333us}, arrival + 3ms);
   constexpr GamePacing::Image base{.readable_at = old_close, .copy_cost = 350us, .submit_cost = 165us,
-      .display_cost = 2200us, .base_producer_at = old_close};
+      .display_cost = 2200us};
   constexpr GamePacing::Phase pending{.index = 1, .image = {.readable_at = verified, .copy_cost = 250us,
       .submit_cost = 170us, .display_cost = 900us}};
-  constexpr auto unreserved = schedule.Plan(old_close, base, pending, {}, predecessor);
-  constexpr auto cost = verified - sdk_entry;
-  constexpr auto reserved = schedule.ReserveLateBaseSlot(old_close, base, pending, cost, {}, predecessor);
-  constexpr auto before_publish = schedule.Plan(sdk_return, base, {}, {}, predecessor, reserved);
-  constexpr auto after_publish = schedule.Plan(verified, base, pending, {}, predecessor, reserved);
-  constexpr auto successor_needs_slot = schedule.ReserveLateBaseSlot(
-      old_close, base, pending, cost, arrival + 51ms, predecessor);
+  constexpr auto before_publish = schedule.Plan(sdk_return, base, {}, {}, predecessor);
+  constexpr auto after_publish = schedule.Plan(verified, base, pending, {}, predecessor);
+  constexpr auto successor_needs_slot = schedule.Plan(verified, base, pending, arrival + 51ms, predecessor, 3ms);
   return sdk_entry < old_close && old_close < sdk_return && sdk_return < verified
-         && !unreserved.phase && reserved != Clock::time_point{} && !before_publish.phase
+         && !before_publish.phase
          && before_publish.base && before_publish.base->submit_at == sdk_return + base.copy_cost
          && after_publish.phase && after_publish.base_after_phase
          && after_publish.phase->display_at < after_publish.base_after_phase->display_at
-         && after_publish.base_after_phase->display_at <= reserved && successor_needs_slot == Clock::time_point{};
-}(), "A measured in-flight phase can use a later real B slot; an occupied successor slot keeps B early.");
+         && successor_needs_slot.base && !successor_needs_slot.phase;
+}(), "After the prior close time a verified I can still precede B if it adds a visible opportunity.");
 }  // namespace standalone_vfg_pacing_cases

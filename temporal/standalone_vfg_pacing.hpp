@@ -81,7 +81,7 @@ class GamePacing {
     Clock::duration refresh_period{};
     Clock::duration minimum_display_interval{};
     Clock::duration output_interval{};
-    Clock::duration optional_base_delay{};
+    Clock::duration display_interval{};
   };
 
   struct Image {
@@ -93,9 +93,6 @@ class GamePacing {
     Clock::duration copy_cost{};
     Clock::duration submit_cost{};
     Clock::duration display_cost{};
-    // The current B's projected producer completion before a CPU-side wait.
-    // It is measured from that source, so advancing `now` cannot extend it.
-    std::optional<Clock::time_point> base_producer_at;
   };
 
   struct Phase {
@@ -117,22 +114,17 @@ class GamePacing {
     std::optional<Opportunity> base;
     std::optional<Opportunity> phase;
     std::optional<Opportunity> base_after_phase;
+    Clock::duration extra_base_age{};
   };
 
   class Schedule {
    public:
     constexpr Schedule(Settings settings, Clock::time_point started) noexcept
-        : settings_(settings), started_(started), anchor_(started) {
+        : settings_(settings), anchor_(started) {
       if (settings_.scanned_base_at) {
         anchor_ = *settings_.scanned_base_at + settings_.scanned_base_to_previous;
       } else if (settings_.previous_base) {
         anchor_ = settings_.previous_base->display_at.value_or(settings_.previous_base->accepted_at);
-      }
-      nominal_base_ = Align(std::max(started, anchor_ + settings_.source_period));
-      base_slack_ = std::max(settings_.optional_base_delay, settings_.refresh_period);
-      if (base_slack_ <= Clock::duration{}) {
-        base_slack_ = std::max({settings_.minimum_display_interval, settings_.output_interval,
-                                settings_.source_period / std::max(1u, settings_.multiplier)});
       }
     }
 
@@ -144,25 +136,6 @@ class GamePacing {
       if (anchor_ == projected_previous_base && settings_.refresh_anchor == matched_scan) return;
       anchor_ = projected_previous_base;
       settings_.refresh_anchor = matched_scan;
-      nominal_base_ = Align(std::max(started_, anchor_ + settings_.source_period));
-    }
-
-    [[nodiscard]] constexpr Clock::time_point BaseBoundary(
-        const Image& base, Clock::time_point earliest_base,
-        std::optional<Clock::time_point> successor_due = {},
-        Clock::time_point reserved_base_slot = {}) const noexcept {
-      auto limit = nominal_base_ + base_slack_;
-      if (base.base_producer_at) {
-        const auto produced = *base.base_producer_at + base.prepare_cost + base.copy_cost
-            + base.submit_cost + base.display_cost;
-        // Do not add optional delay to the predecessor's forecast or scan.
-        // Otherwise each group can compound delay introduced by the last.
-        limit = std::max(nominal_base_, Align(produced) + base_slack_);
-      }
-      const auto boundary = std::max({limit, earliest_base, reserved_base_slot});
-      // Leave a distinct slot for a successor whose source is ready. A
-      // successor that can still scan on time leaves room for a useful I.
-      return successor_due ? std::min(boundary, std::max(earliest_base, *successor_due - SlotInterval())) : boundary;
     }
 
     [[nodiscard]] constexpr Clock::duration SlotInterval() const noexcept {
@@ -170,46 +143,48 @@ class GamePacing {
                        settings_.minimum_display_interval, settings_.output_interval});
     }
 
-    // Reuse this schedule across retries and phase decisions for one real B.
-    // A new capacity prediction can make B unavoidably late without granting
-    // a fresh extension to I. Re-evaluate with the actual acceptance after a flip.
+    // Price the extra age caused by this choice against the B that could
+    // actually go next. The phase clock only sets a preferred slot.
     [[nodiscard]] constexpr Decision Plan(Clock::time_point now, const Image& base,
                                           std::optional<Phase> phase = {},
                                           std::optional<Clock::time_point> successor_due = {},
                                           std::optional<Accepted> previous = {},
-                                          Clock::time_point reserved_base_slot = {}) const noexcept {
+                                          Clock::duration added_base_age = {}) const noexcept {
       if (!previous) {
         previous = settings_.previous_base;
       }
       Decision result{.base = Place(now, base, previous, now)};
       if (!result.base || !phase || phase->index == 0 || phase->index >= settings_.multiplier
           || settings_.source_period <= Clock::duration{}) return result;
-      const auto candidate = Place(now, phase->image, previous, phase->target.value_or(NominalPhaseTime(phase->index)));
-      if (!candidate) return result;
-      auto following_base = base;
-      following_base.capacity_at = std::max(base.capacity_at, candidate->accepted_at);
-      following_base.budget_at = std::max(base.budget_at, candidate->accepted_at + settings_.output_interval);
-      const auto after = Place(now, following_base,
-                               Accepted{.accepted_at = candidate->accepted_at, .display_at = candidate->display_at}, now);
-      const auto boundary = BaseBoundary(base, result.base->display_at, successor_due, reserved_base_slot);
-      if (after->display_at > boundary || candidate->display_at >= after->display_at) return result;
-      result.phase = candidate;
-      result.base_after_phase = after;
-      return result;
-    }
+      const auto interval = SlotInterval();
+      const auto allowance = std::max(interval, settings_.display_interval);
+      const auto try_slot = [&](Clock::time_point target) {
+        const auto candidate = Place(now, phase->image, previous, target);
+        if (!candidate) return;
+        auto following_base = base;
+        following_base.capacity_at = std::max(base.capacity_at, candidate->accepted_at);
+        following_base.budget_at = std::max(base.budget_at, candidate->accepted_at + settings_.output_interval);
+        const auto after = Place(now, following_base,
+                                Accepted{.accepted_at = candidate->accepted_at, .display_at = candidate->display_at}, now);
+        if (candidate->display_at >= after->display_at) return;
 
-    [[nodiscard]] constexpr Clock::time_point ReserveLateBaseSlot(
-        Clock::time_point now, const Image& base, const Phase& started_phase, Clock::duration phase_cost,
-        std::optional<Clock::time_point> successor_due, std::optional<Accepted> previous) const noexcept {
-      if (!base.base_producer_at || phase_cost <= Clock::duration{}) return {};
-      const auto independent_base = *base.base_producer_at + base.prepare_cost + base.copy_cost
-          + base.submit_cost + base.display_cost;
-      // Allow the demonstrated model work and one physical opportunity,
-      // subject to one source period and the successor's own display time.
-      // This is a single upper bound, never the requested B submit time.
-      const auto limit = Align(independent_base) + std::min(settings_.source_period, phase_cost + base_slack_);
-      const auto possible = Plan(now, base, started_phase, successor_due, previous, limit);
-      return (possible.phase ? limit : Clock::time_point{});
+        const auto extra = std::max(Clock::duration{}, after->display_at - result.base->display_at);
+        const auto successor_age = successor_due
+            ? std::max(*successor_due, after->display_at + interval)
+                - std::max(*successor_due, result.base->display_at + interval)
+            : Clock::duration{};
+        const auto phase_tail = phase->image.prepare_cost + phase->image.copy_cost
+            + phase->image.submit_cost + phase->image.display_cost;
+        if (extra > Clock::duration{} && added_base_age + extra + successor_age > allowance + phase_tail) return;
+        result.phase = candidate;
+        result.base_after_phase = after;
+        result.extra_base_age = extra;
+      };
+      try_slot(phase->target.value_or(NominalPhaseTime(phase->index)));
+      if (!result.phase && !phase->target) {
+        try_slot(now);
+      }
+      return result;
     }
 
    private:
@@ -256,10 +231,7 @@ class GamePacing {
     }
 
     Settings settings_;
-    Clock::time_point started_;
     Clock::time_point anchor_;
-    Clock::time_point nominal_base_;
-    Clock::duration base_slack_;
   };
 
 };

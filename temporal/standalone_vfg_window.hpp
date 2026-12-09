@@ -354,7 +354,7 @@ class RecordingPool {
   uint64_t value_ = 0;
 };
 
-enum class InterpolationEnd : uint32_t { NONE, BASE_PRESENTED, BASE_FAILED, PHASES_RESOLVED, DEADLINE, NO_SLOT, OUTPUT_FAILED };
+enum class InterpolationEnd : uint32_t { NONE, BASE_PRESENTED, BASE_FAILED, NO_SLOT = 5 };
 
 // The native frontend serializes all calls that can copy or flip this chain.
 // The CUDA worker owns neither its queue nor any of its backbuffers.
@@ -484,7 +484,8 @@ class Window {
     uint32_t next_phase = 0;
     Clock::time_point pacing_start;
     Clock::time_point generated_capacity;
-    Clock::time_point reserved_base_slot;
+    Clock::duration added_base_age{};
+    uint32_t failed_phases = 0;
     std::optional<GamePacing::Schedule> schedule;
     std::optional<GamePacing::Accepted> latest_generated;
     UINT schedule_sync = 0;
@@ -495,7 +496,7 @@ class Window {
     uint64_t final_color_producer_fence = 0, final_color_producer_value = 0, producer_completed_at_arrival = 0;
     uint32_t previous_phase_reported_ordinal = 0, base_feedback_probes = 0;
     uint32_t phase_feedback_ordinal = 0, deferred_for_predecessor = 0, skipped_for_predecessor = 0;
-    int64_t phase_deadline_us = 0, phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
+    int64_t phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
     int64_t balanced_tail_base_probe_us = 0;
     uint32_t considered_phases = 0, remaining_at_close = 0;
     InterpolationEnd end_reason = InterpolationEnd::NONE;
@@ -1506,10 +1507,7 @@ inline GamePacing::Image Window::DescribeBase(Pending& pending, Clock::time_poin
     image.readable_at.reset();
   } else if (base.Pending()) {
     const auto delay = (base_ready_delay_ > Clock::duration{} ? base_ready_delay_ : std::max(source_period_, refresh_period_));
-    image.base_producer_at = base.arrival + delay;
-    image.readable_at = std::max(now, *image.base_producer_at);
-  } else if (base.fence != nullptr) {
-    image.base_producer_at = (base.last_pending == Clock::time_point{} ? base.arrival : base.observed_ready);
+    image.readable_at = std::max(now, base.arrival + delay);
   }
   return image;
 }
@@ -1925,7 +1923,6 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt32(static_cast<uint32_t>(pending.end_reason), "PhaseCloseReason"),
         TraceLoggingUInt32(pending.considered_phases, "ConsideredPhaseMask"),
         TraceLoggingUInt32(pending.remaining_at_close, "RemainingPhaseMaskAtClose"),
-        TraceLoggingInt64(pending.phase_deadline_us, "PhaseDeadlineFromArrivalUs"),
         TraceLoggingInt64(pending.phase_target_us, "PhaseTargetFromArrivalUs"),
         TraceLoggingUInt64(!generated ? pending.base_prepared_qpc : 0, "BasePreparedQpc"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(pending.base_readiness.fence.Get()), "CompleteBaseFence"),
@@ -1961,64 +1958,38 @@ inline HRESULT Window::PresentPhysical(
 
 inline Clock::time_point Window::PaceInterpolation(
     Pending& pending, UINT sync, UINT flags, const Backpressure* backpressure) noexcept {
-  if (pending.batch == nullptr) return {};
+  if (pending.batch == nullptr || pending.interpolation_closed) return {};
   auto& batch = *pending.batch;
-  const auto closing = [&] {
+  const auto cancelled = [&] {
     return batch.cancelled.load(std::memory_order_acquire)
         || (backpressure != nullptr && backpressure->Cancelled());
   };
-  if (closing()) {
-    CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
-    return {};
-  }
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
   const UINT generated_flags = DXGI_PRESENT_DO_NOT_WAIT | (flags & DXGI_PRESENT_ALLOW_TEARING);
-  const auto now = Clock::now();
-  const auto observe_output = [&] {
-    const auto observed = ObserveOutput();
-    if (pending.schedule && last_base_scan_ != Clock::time_point{} && history_
-        && last_scanned_base_sequence_ <= history_->sequence) {
-      const auto projected = last_base_scan_ + (history_->arrival - last_scanned_base_arrival_);
-      if (projected >= last_base_submit_begin_ && projected <= Clock::now()) {
-        pending.schedule->ObserveBaseScan(projected, last_base_scan_);
-      }
-    }
-    return observed;
-  };
   auto previous = ObserveOutput();
   if (!pending.schedule || pending.schedule_sync != sync) {
-    const auto period = std::max(source_period_, limiter_.Interval() * batch.multiplier);
-    const auto spacing = period / batch.multiplier;
+    const auto spacing = source_period_ / batch.multiplier;
     const auto gap = (refresh_period_ > Clock::duration{} ? std::min(refresh_period_, spacing) : spacing);
-    GamePacing::Settings pacing{
-        .source_period = period, .multiplier = batch.multiplier,
+    const GamePacing::Settings pacing{
+        .source_period = source_period_,
+        .multiplier = batch.multiplier,
+        .previous_base = (last_output_was_base_ ? previous : std::nullopt),
         .refresh_period = (sync > 0 ? refresh_period_ : Clock::duration{}),
-        .minimum_display_interval = gap, .output_interval = limiter_.Interval(),
-        .optional_base_delay = std::max(refresh_period_, limiter_.Interval())};
-    pacing.previous_base = (last_output_was_base_ ? previous : std::nullopt);
-    if (last_base_scan_ != Clock::time_point{} && history_ && last_scanned_base_sequence_ <= history_->sequence) {
-      const auto projected = last_base_scan_ + (history_->arrival - last_scanned_base_arrival_);
-      if (projected >= last_base_submit_begin_ && projected <= now) pacing.scanned_base_at = projected;
-      pacing.refresh_anchor = last_base_scan_;
-    }
+        .minimum_display_interval = gap,
+        .output_interval = limiter_.Interval(),
+        .display_interval = refresh_period_,
+    };
     pending.schedule.emplace(pacing, pending.pacing_start);
     pending.schedule_sync = sync;
   }
-  const auto& schedule = *pending.schedule;
-  const auto next_base = [&](Clock::time_point sampled) -> std::optional<Clock::time_point> {
-    if (batch.media || backpressure == nullptr) return std::nullopt;
-    const auto* next = backpressure->NextReadyBase();
-    if (next == nullptr) return std::nullopt;
-    const auto spacing = std::max(Clock::duration::zero(), next->arrival - pending.source.arrival);
-    const auto queued_due = (base_ready_delay_ > Clock::duration{}
-        ? next->arrival + base_ready_delay_ + copy_cost_ + base_copy_gpu_cost_ + submit_cost_ + base_display_cost_
-        : schedule.NominalPhaseTime(batch.multiplier) + spacing);
-    return std::max(sampled, queued_due);
-  };
-  const auto resolved = [&](uint32_t phase) {
-    return ((batch.ready_phases.load(std::memory_order_acquire)
-             | batch.duplicate_phases.load(std::memory_order_acquire)) & (1u << phase)) != 0
-        || batch.finished.load(std::memory_order_acquire) || closing();
+  auto& schedule = *pending.schedule;
+  const auto sample_predecessor = [&] {
+    previous = ObserveOutput();
+    if (last_base_scan_ == Clock::time_point{} || !history_ || last_scanned_base_sequence_ > history_->sequence) return;
+    const auto projected = last_base_scan_ + (history_->arrival - last_scanned_base_arrival_);
+    if (projected >= last_base_submit_begin_ && projected <= Clock::now()) {
+      schedule.ObserveBaseScan(projected, last_base_scan_);
+    }
   };
   const auto describe_base = [&](Clock::time_point at) {
     auto base = DescribeBase(pending, at);
@@ -2027,234 +1998,192 @@ inline Clock::time_point Window::PaceInterpolation(
     }
     return base;
   };
-  const auto media_slot_missed = [&](const GamePacing::Decision& decision) {
-    return batch.media && (decision.phase->display_at >= batch.media->base_due
-        || decision.base_after_phase->display_at > decision.base->display_at);
+  const auto plan_phase = [&](Clock::time_point at, const GamePacing::Image& base, uint32_t index,
+                              Clock::time_point readable, bool copied,
+                              std::optional<GamePacing::Accepted> after_phase = {}, Clock::duration phase_age = {}) {
+    std::optional<Clock::time_point> successor_due;
+    if (!batch.media && backpressure != nullptr) {
+      if (const auto* next = backpressure->NextReadyBase()) {
+        successor_due = (base_ready_delay_ > Clock::duration{}
+            ? next->arrival + base_ready_delay_ + copy_cost_ + base_copy_gpu_cost_ + submit_cost_ + base_display_cost_
+            : next->arrival + source_period_);
+      }
+    }
+    const GamePacing::Phase phase{
+        .index = index,
+        .image = {.readable_at = readable, .capacity_at = pending.generated_capacity,
+                  .budget_at = limiter_.Earliest(at), .copy_cost = (copied ? Clock::duration{} : copy_cost_),
+                  .submit_cost = submit_cost_, .display_cost = display_cost_},
+        .target = (batch.media ? std::optional(batch.media->target) : std::nullopt),
+    };
+    auto decision = schedule.Plan(at, base, phase, successor_due, (after_phase ? after_phase : previous),
+                                  pending.added_base_age + phase_age);
+    if (decision.phase && batch.media && (decision.phase->display_at >= batch.media->base_due
+        || decision.base_after_phase->display_at > decision.base->display_at)) {
+      decision.phase.reset();
+    }
+    return decision;
   };
-  auto make_phase = [&](uint32_t phase, Clock::time_point at, bool copied = false) -> GamePacing::Phase {
-    return {.index = phase,
-            .image = {.readable_at = at, .capacity_at = pending.generated_capacity,
-                      .budget_at = limiter_.Earliest(at), .copy_cost = (copied ? Clock::duration{} : copy_cost_),
-                      .submit_cost = submit_cost_, .display_cost = display_cost_},
-            .target = (batch.media ? std::optional(batch.media->target) : std::nullopt)};
-  };
-  bool missed = false;
+  const auto wait_for_change = [&](Clock::time_point wake_at, Clock::time_point base_submit, [[maybe_unused]] uint32_t phase) {
+    const auto before_wait = Clock::now();
+    WaitForTarget(wake_at, backpressure);
+    const auto requested_end = std::min(Clock::now(), wake_at);
+    pending.added_base_age += std::max(Clock::duration{}, requested_end - std::max(before_wait, base_submit));
 #if defined(NR_NEXUS_DEV_CONTROL)
-  const bool tracing = xefg_stage_timing::Enabled();
-  const auto since_arrival = [&](Clock::time_point time) {
-    return std::chrono::duration_cast<std::chrono::microseconds>(time - pending.source.arrival).count();
-  };
+    if (xefg_stage_timing::Enabled()) {
+      batch.wait_wake_qpc = xefg_stage_timing::Qpc();
+      batch.wait_phase = phase;
+    }
 #endif
-  while (!pending.interpolation_closed && pending.next_phase < batch.EndPhase() && !closing()) {
-    const auto phase = pending.next_phase;
-    const auto bit = 1u << phase;
+  };
+
+  while (pending.next_phase < batch.EndPhase() && !cancelled() && settings_() == current_settings_) {
+    sample_predecessor();
     const auto sampled = Clock::now();
-    previous = observe_output();
     const auto base = describe_base(sampled);
-    const auto queued = next_base(sampled);
-    const auto ready_mask = batch.ready_phases.load(std::memory_order_acquire);
-    const bool ready = (ready_mask & bit) != 0;
-    const bool copied = pending.generated_copy && pending.generated_copy->phase == phase
-        && pending.generated_copy->destination == chain_->GetCurrentBackBufferIndex();
-    const auto candidate = make_phase(phase, sampled, copied);
-    auto choice = schedule.Plan(sampled, base, candidate, queued, previous, pending.reserved_base_slot);
-    const auto latest_readable = [&] {
-      const auto boundary = schedule.BaseBoundary(base, choice.base ? choice.base->display_at : Clock::time_point{},
-                                                  queued, pending.reserved_base_slot);
-      return boundary - schedule.SlotInterval() - candidate.image.copy_cost
-          - candidate.image.submit_cost - candidate.image.display_cost;
-    };
-    auto cutoff = latest_readable();
-    if (pending.async_intake && !batch.media && !nonblocking && limiter_.Interval() == Clock::duration{}
-        && pending.reserved_base_slot == Clock::time_point{} && phase == batch.FirstPhase()) {
-      const auto started = batch.started_at[phase - 1].load(std::memory_order_acquire);
-      if (started != Clock::time_point{}) {
-        Clock::duration cost{};
-        {
-          std::shared_lock lock(worker_->mutex);
-          cost = std::max(worker_->phase_cost[phase - 1], worker_->first_submission_cost);
+    const auto base_only = schedule.Plan(sampled, base, {}, {}, previous).base;
+    if (!base_only) break;
+
+    const auto ready = batch.ready_phases.load(std::memory_order_acquire);
+    const auto duplicates = batch.duplicate_phases.load(std::memory_order_acquire);
+    const bool finished = batch.finished.load(std::memory_order_acquire);
+    auto* image_fence = pending.images->image_ready.Get();
+    const auto completed = image_fence->GetCompletedValue();
+    if (completed == UINT64_MAX) break;
+    const auto current_buffer = chain_->GetCurrentBackBufferIndex();
+    uint32_t phase = 0;
+    uint32_t preparing = 0;
+    bool copied = false;
+    GamePacing::Decision choice;
+    for (auto index = pending.next_phase; index < batch.EndPhase(); ++index) {
+      const uint32_t bit = 1u << index;
+      if (((duplicates | pending.failed_phases) & bit) != 0) continue;
+      if ((ready & bit) == 0) {
+        if (!finished && preparing == 0) {
+          preparing = index;
         }
-        if (ready) cost = std::max(cost, sampled - started);
-        const auto predicted = (ready ? sampled : std::max(sampled, started + cost));
-        if (!choice.phase || predicted > cutoff) {
-          pending.reserved_base_slot = schedule.ReserveLateBaseSlot(
-              sampled, base, make_phase(phase, predicted, copied), cost, queued, previous);
-          if (pending.reserved_base_slot != Clock::time_point{}) {
-            choice = schedule.Plan(sampled, base, candidate, queued, previous, pending.reserved_base_slot);
-            cutoff = latest_readable();
-          }
-        }
+        continue;
       }
-    }
-    if (batch.media) cutoff = std::min(cutoff, batch.media->target);
+      if (batch.ready_values[index - 1] == 0 || completed < batch.ready_values[index - 1]) continue;
+      const bool has_copy = (pending.generated_copy && pending.generated_copy->phase == index
+          && pending.generated_copy->destination == current_buffer);
+      choice = plan_phase(sampled, base, index, sampled, has_copy);
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (tracing) {
-      pending.considered_phases |= bit;
-      pending.phase_deadline_us = since_arrival(cutoff);
-      if (choice.phase) pending.phase_target_us = since_arrival(choice.phase->submit_at);
-    }
-#endif
-    const bool producer_pending = pending.base_readiness.Pending();
-    const bool can_wait_for_producer = producer_pending && !queued && !batch.media && !nonblocking;
-    if (!choice.phase && can_wait_for_producer && (ready || !resolved(phase))) {
-      // A forecast has no right to close a source whose own B cannot scan
-      // yet. Actual D3D completion, a successor, and cancellation all replan.
-      WaitForTarget(sampled + std::chrono::milliseconds(1), backpressure);
-      if (settings_() != current_settings_) break;
-      continue;
-    }
-    if (!choice.phase || media_slot_missed(choice)) {
-      missed = true;
-      ++pending.next_phase;
-      continue;
-    }
-    const auto later = ready_mask >> (phase + 1);
-    const auto later_ready = (later != 0 ? phase + 1 + std::countr_zero(later) : 0);
-    const auto next_without_phase = later_ready != 0 && (!ready || sampled < pending.generated_capacity)
-        ? schedule.Plan(sampled, base, make_phase(later_ready, sampled), queued, previous, pending.reserved_base_slot).phase
-        : std::nullopt;
-    const auto fits_before_later = [&](const GamePacing::Opportunity& first) {
-      return !next_without_phase || schedule.Plan(sampled, base, make_phase(later_ready, sampled), queued,
-          GamePacing::Accepted{.accepted_at = first.accepted_at, .display_at = first.display_at},
-          pending.reserved_base_slot).phase.has_value();
-    };
-    if (!ready) {
-      if (!resolved(phase) && !nonblocking && (sampled < cutoff || can_wait_for_producer)) {
-        const auto started = batch.started_at[phase - 1].load(std::memory_order_acquire);
-        Clock::duration cost{};
-        {
-          std::shared_lock lock(worker_->mutex);
-          cost = worker_->phase_cost[phase - 1];
-        }
-        const auto estimated_ready = (started != Clock::time_point{} && cost > Clock::duration{}
-            ? std::max(sampled, started + cost) : sampled);
-        if (next_without_phase) {
-          const auto first = schedule.Plan(sampled, base, make_phase(phase, estimated_ready), queued, previous,
-                                           pending.reserved_base_slot).phase;
-          cutoff = (first && fits_before_later(*first)
-              ? std::min(cutoff, next_without_phase->readable_by - schedule.SlotInterval()) : sampled);
-        }
-        if (sampled < cutoff || (can_wait_for_producer && !next_without_phase)) {
-          // Observe current B's producer during the existing cutoff window.
-          // A successor's fence is armed by WaitForTarget itself.
-          const auto poll = sampled + std::chrono::milliseconds(1);
-          const auto recheck = (can_wait_for_producer && sampled >= cutoff) ? poll
-              : (producer_pending ? std::min(cutoff, poll) : cutoff);
-          WaitForTarget(recheck, backpressure);
-#if defined(NR_NEXUS_DEV_CONTROL)
-          if (tracing) {
-            batch.wait_wake_qpc = xefg_stage_timing::Qpc();
-            batch.wait_phase = phase;
-          }
-#endif
-          if (!pending.async_intake && Clock::now() >= cutoff
-              && (batch.ready_phases.load(std::memory_order_acquire) & bit) == 0) {
-            const auto input = batch.observed_input_ready.load(std::memory_order_acquire);
-            if (input != Clock::time_point{}) pending.source.late_pacing_time += std::max(Clock::duration{}, cutoff - std::max(input, sampled));
-          }
-          if (settings_() == current_settings_) continue;
-          break;
-        }
+      if (xefg_stage_timing::Enabled()) {
+        pending.considered_phases |= bit;
       }
-      if ((batch.ready_phases.load(std::memory_order_acquire) & bit) != 0) continue;
-      missed |= !resolved(phase);
-      ++pending.next_phase;
-      continue;
+#endif
+      if (choice.phase) {
+        phase = index;
+        copied = has_copy;
+        break;
+      }
     }
 
-    if (Clock::now() < pending.generated_capacity) {
-      if (!fits_before_later(*choice.phase)) {
-        missed = true;
-        ++pending.next_phase;
+    if (!nonblocking && preparing != 0) {
+      if (phase == 0 && pending.base_readiness.Pending() && !batch.media) {
+        // The usable B still depends on its submitted D3D producer.
+        const auto recheck = sampled + std::chrono::milliseconds(1);
+        wait_for_change(recheck, recheck, preparing);
         continue;
       }
-      if (nonblocking) break;
-      WaitForTarget(std::min(pending.generated_capacity, choice.phase->submit_at), backpressure);
-      if (settings_() != current_settings_) break;
-      continue;
+      if (phase == 0 && batch.media && sampled < batch.media->target) {
+        wait_for_change(batch.media->target, base_only->submit_at, preparing);
+        continue;
+      }
+      Clock::duration cost;
+      {
+        std::shared_lock lock(worker_->mutex);
+        cost = worker_->phase_cost[preparing - 1];
+        if (preparing == batch.FirstPhase()) {
+          cost = std::max(cost, worker_->first_submission_cost);
+        }
+      }
+      const auto started = batch.started_at[preparing - 1].load(std::memory_order_acquire);
+      const auto expected = started + cost;
+      if (started != Clock::time_point{} && expected > sampled) {
+        const auto forecast = plan_phase(sampled, base, preparing, expected, false);
+        if (forecast.phase && (phase == 0 || plan_phase(sampled, base, phase, sampled, false,
+                GamePacing::Accepted{.accepted_at = forecast.phase->accepted_at, .display_at = forecast.phase->display_at},
+                forecast.extra_base_age).phase)) {
+          wait_for_change(expected, base_only->submit_at, preparing);
+          continue;
+        }
+      }
     }
-    HRESULT result = S_OK;
+    if (phase == 0) break;
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      pending.phase_target_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          choice.phase->submit_at - pending.source.arrival).count();
+    }
+#endif
     if (!copied) {
-      const auto value = batch.ready_values[phase - 1];
-      auto* fence = pending.images->image_ready.Get();
-      const auto completed = fence->GetCompletedValue();
-      if (value == 0 || completed == UINT64_MAX || completed < value) {
-        ++pending.next_phase;
+      if (pending.generated_capacity > sampled) {
+        if (nonblocking) break;
+        wait_for_change(pending.generated_capacity, base_only->submit_at, phase);
         continue;
       }
-      // D3D only receives a wait for an already completed image value.
-      result = queue_->Wait(fence, value);
+      auto* gui = (batch.overlay == nullptr ? nullptr
+          : (batch.media ? batch.overlay->media_ui.Get() : batch.overlay->ui.Get()));
+      GeneratedCopy copy{.phase = phase};
+      auto result = queue_->Wait(image_fence, batch.ready_values[phase - 1]);
       if (SUCCEEDED(result)) {
-        auto* gui = (batch.overlay == nullptr ? nullptr
-            : (batch.media ? batch.overlay->media_ui.Get() : batch.overlay->ui.Get()));
-        GeneratedCopy copy{.phase = phase};
         const auto begin = Clock::now();
         result = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &batch.outputs[phase - 1],
-                                  gui, true, &copy.destination, &copy.read_done,
-                                  std::max(choice.phase->submit_by, cutoff + candidate.image.copy_cost));
+                                  gui, true, &copy.destination, &copy.read_done);
         if (result == S_OK) {
           MeasureDuration(Clock::now() - begin, &copy_cost_);
           pending.generated_copy = copy;
           continue;
         }
       }
-    } else {
-      const auto waited = WaitForOutput(choice.phase->submit_at, nonblocking, backpressure);
-      if (waited == OutputWait::BUSY) break;
-      if (settings_() != current_settings_) break;
-      if (waited == OutputWait::REPLAN) continue;
-      if (closing()) break;
-      const auto turn = Clock::now();
-      const auto observed = observe_output();
-      const auto current = schedule.Plan(turn, describe_base(turn), make_phase(phase, turn, true),
-                                         next_base(turn), observed, pending.reserved_base_slot);
-      if (!current.phase || media_slot_missed(current)) {
-        missed = true;
-        ++pending.next_phase;
-        continue;
+      if (result == DXGI_ERROR_WAS_STILL_DRAWING || result == S_FALSE) {
+        pending.generated_capacity = Clock::now() + std::chrono::milliseconds(1);
+        if (nonblocking) break;
+      } else {
+        pending.failed_phases |= 1u << phase;
       }
-      if (current.phase->submit_at > turn) continue;
-      const auto copy = *pending.generated_copy;
-      result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done);
-      if (result == S_OK) {
-        pending.generated_copy.reset();
-        pending.generated_capacity = {};
-        pending.latest_generated = ObserveOutput();
-        ++pending.next_phase;
-        ++generated_presents_;
-        ++counters_.generated_callbacks;
-#if defined(NR_NEXUS_DEV_CONTROL)
-        batch.accepted_phases |= bit;
-#endif
-        continue;
-      }
-    }
-    if (result == DXGI_ERROR_WAS_STILL_DRAWING || result == S_FALSE) {
-      if (nonblocking) break;
-      // Busy leaves the prepared pixels in their actual physical buffer.
-      // Re-evaluate this phase and the base with the next capacity estimate.
-      pending.generated_capacity = Clock::now() + std::chrono::milliseconds(1);
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (result == DXGI_ERROR_WAS_STILL_DRAWING) batch.busy_phases |= bit;
-#endif
       continue;
     }
-    CloseInterpolation(pending, InterpolationEnd::OUTPUT_FAILED);
+
+    if (choice.phase->submit_at > Clock::now()) {
+      if (nonblocking) break;
+      wait_for_change(choice.phase->submit_at, base_only->submit_at, phase);
+      continue;
+    }
+    if (cancelled()) break;
+    const auto copy = *pending.generated_copy;
+    const auto result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done);
+    if (result == S_OK) {
+      pending.generated_copy.reset();
+      pending.generated_capacity = {};
+      pending.latest_generated = ObserveOutput();
+      pending.added_base_age += choice.extra_base_age;
+      pending.next_phase = phase + 1;
+      ++generated_presents_;
+      ++counters_.generated_callbacks;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      batch.accepted_phases |= 1u << phase;
+#endif
+    } else if (result == DXGI_ERROR_WAS_STILL_DRAWING || result == S_FALSE) {
+      pending.generated_capacity = Clock::now() + std::chrono::milliseconds(1);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+        batch.busy_phases |= 1u << phase;
+      }
+#endif
+      if (nonblocking) break;
+    } else {
+      pending.failed_phases |= 1u << phase;
+    }
   }
-  if (closing()) {
-    CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
-    return {};
-  }
-  if (pending.next_phase >= batch.EndPhase()) {
-    CloseInterpolation(pending, missed ? InterpolationEnd::DEADLINE : InterpolationEnd::PHASES_RESOLVED);
-  }
-  if (!pending.latest_generated || nonblocking) return {};
+  if (!pending.latest_generated || nonblocking || cancelled() || settings_() != current_settings_) return {};
+  sample_predecessor();
   const auto after = Clock::now();
-  const auto observed = observe_output();
-  const auto base = schedule.Plan(after, describe_base(after), {}, {}, observed).base;
-  if (!base) return {};
-  return (batch.media ? std::max(base->submit_at, batch.media->base_due - submit_cost_ - display_cost_)
-                      : base->submit_at);
+  const auto base = schedule.Plan(after, describe_base(after), {}, {}, previous).base;
+  return (base ? base->submit_at : Clock::time_point{});
 }
 
 inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted,
@@ -2278,72 +2207,77 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     limiter_.SetFps(target_fps);
   };
-  configure_limit(current_settings_);
-  DescribeBase(pending, Clock::now());
-  auto base_target = PaceInterpolation(pending, sync, flags, backpressure);
-  const auto current = chain_->GetCurrentBackBufferIndex();
-  if (pending.copied_to != current) {
-    if (pending.base_readiness.fence != nullptr && !pending.base_dependency_queued) {
-      const auto ready = queue_->Wait(pending.base_readiness.fence.Get(), pending.base_readiness.value);
-      if (FAILED(ready)) return ready;
-      pending.base_dependency_queued = true;
-    }
-    uint32_t destination = 0;
-    uint64_t last_read = 0;
-    const auto begin = Clock::now();
-    const auto copy = CopyToBackbuffer(pending.base.Get(), pending.base_state, nullptr, nullptr, nonblocking,
-                                       &destination, &last_read);
-    if (FAILED(copy)) {
-      if (!pending.async_intake && copy != DXGI_ERROR_WAS_STILL_DRAWING) {
-        CloseInterpolation(pending, InterpolationEnd::BASE_FAILED);
-        pending_.reset();
-        ResetHistory();
-      }
-      PublishStatus();
-      return copy;
-    }
-    MeasureDuration(Clock::now() - begin, &copy_cost_);
-    pending.last_read = last_read;
-    pending.copied_to = destination;
-    pending.generated_copy.reset();
-    pending.base_readiness.display_copy = last_read;
-    pending.base_readiness.display_submitted = Clock::now();
-    pending.base_readiness.display_pending = {};
-    pending.base_readiness.display_ready = {};
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (xefg_stage_timing::Enabled()) pending.base_prepared_qpc = xefg_stage_timing::Qpc();
-#endif
-  }
-  if (pending.last_read != 0) {
-    receipt->first_read_fence = worker_->d3d_done.Get();
-    receipt->first_read_value = pending.last_read;
-  }
-  if (base_target != Clock::time_point{} && pending.schedule && !pending.batch->media) {
-    // The B copy can overlap the preceding scan. Reuse its real completion
-    // of recording and refresh the predecessor instead of waiting twice.
-    const auto now = Clock::now();
-    auto queued_base = DescribeBase(pending, now);
-    // This B has a physical copy in the queue behind its submitted D3D
-    // dependency. Only order and output pacing can limit CPU submission now.
-    queued_base.readable_at = now;
-    const auto base = pending.schedule->Plan(now, queued_base, {}, {}, ObserveOutput()).base;
-    if (base) base_target = base->submit_at;
-  }
-  [[maybe_unused]] const auto wait_begin = Clock::now();
+  UINT current = 0;
   for (;;) {
+    ApplySettings(settings_());
+    configure_limit(current_settings_);
+    auto base_target = PaceInterpolation(pending, sync, flags, backpressure);
+    current = chain_->GetCurrentBackBufferIndex();
+    if (pending.copied_to != current) {
+      if (pending.base_readiness.fence != nullptr && !pending.base_dependency_queued) {
+        const auto ready = queue_->Wait(pending.base_readiness.fence.Get(), pending.base_readiness.value);
+        if (FAILED(ready)) return ready;
+        pending.base_dependency_queued = true;
+      }
+      uint32_t destination = 0;
+      uint64_t last_read = 0;
+      const auto begin = Clock::now();
+      const auto copy = CopyToBackbuffer(pending.base.Get(), pending.base_state, nullptr, nullptr, nonblocking,
+                                         &destination, &last_read);
+      if (FAILED(copy)) {
+        if (!pending.async_intake && copy != DXGI_ERROR_WAS_STILL_DRAWING) {
+          CloseInterpolation(pending, InterpolationEnd::BASE_FAILED);
+          pending_.reset();
+          ResetHistory();
+        }
+        PublishStatus();
+        return copy;
+      }
+      MeasureDuration(Clock::now() - begin, &copy_cost_);
+      pending.last_read = last_read;
+      pending.copied_to = destination;
+      pending.generated_copy.reset();
+      pending.base_readiness.display_copy = last_read;
+      pending.base_readiness.display_submitted = Clock::now();
+      pending.base_readiness.display_pending = {};
+      pending.base_readiness.display_ready = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) pending.base_prepared_qpc = xefg_stage_timing::Qpc();
+#endif
+    }
+    if (pending.last_read != 0) {
+      receipt->first_read_fence = worker_->d3d_done.Get();
+      receipt->first_read_value = pending.last_read;
+    }
+    if (base_target != Clock::time_point{} && pending.schedule && !pending.batch->media) {
+      // The B copy can overlap the preceding scan. Reuse its real completion
+      // of recording and refresh the predecessor instead of waiting twice.
+      const auto now = Clock::now();
+      auto queued_base = DescribeBase(pending, now);
+      // This B has a physical copy in the queue behind its submitted D3D
+      // dependency. Only order and output pacing can limit CPU submission now.
+      queued_base.readable_at = now;
+      const auto base = pending.schedule->Plan(now, queued_base, {}, {}, ObserveOutput()).base;
+      if (base) base_target = base->submit_at;
+    }
+    [[maybe_unused]] const auto wait_begin = Clock::now();
     const auto now_settings = settings_();
-    if (now_settings != current_settings_ || (backpressure != nullptr && backpressure->Cancelled())) base_target = {};
+    if (now_settings != current_settings_ || (backpressure != nullptr && backpressure->Cancelled())) {
+      base_target = {};
+    }
     configure_limit(now_settings);
     const auto waited = WaitForOutput(base_target, nonblocking, backpressure);
-    if (waited == OutputWait::DUE) break;
     if (waited == OutputWait::BUSY) return DXGI_ERROR_WAS_STILL_DRAWING;
-  }
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (xefg_stage_timing::Enabled() && base_target != Clock::time_point{}) {
-    pending.base_target_us = std::chrono::duration_cast<std::chrono::microseconds>(base_target - pending.source.arrival).count();
-    pending.base_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - wait_begin).count();
-  }
+    if (xefg_stage_timing::Enabled() && base_target != Clock::time_point{}) {
+      pending.base_target_us = std::chrono::duration_cast<std::chrono::microseconds>(base_target - pending.source.arrival).count();
+      pending.base_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - wait_begin).count();
+    }
 #endif
+    if (waited == OutputWait::DUE) break;
+    // An I or a successor may have changed the next physical turn. Keep
+    // the closed B and recheck before committing it to DXGI.
+  }
   if (base_attempted != nullptr) *base_attempted = true;
   const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read);
   ObserveBaseReadiness(&pending.base_readiness, Clock::now());
