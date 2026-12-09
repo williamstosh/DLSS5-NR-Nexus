@@ -173,8 +173,9 @@ struct CappedOutput {
   double base_call_to_scan_ms = 0.;
 
   double BaseDisplayAt(const PresentationWork& work, double now, double call_at) const noexcept {
-    const auto projected = work.Project(now, call_at).display_at;
-    return std::max(projected, first_scan_at.value_or(projected));
+    const auto projected = work.Project(now, call_at);
+    return std::max({projected.display_at, projected.submit_at + base_call_to_scan_ms,
+                     first_scan_at.value_or(projected.display_at)});
   }
 };
 

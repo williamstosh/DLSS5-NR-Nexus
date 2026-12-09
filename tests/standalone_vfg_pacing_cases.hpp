@@ -400,6 +400,11 @@ inline void CheckContinuousCap() {
             && full_frame.BaseDisplayAt(scan_work, 1., 7.) == full_scan
             && std::abs(full_frame.BaseDisplayAt(scan_work, 1., 9.) - 9.4) < 1.e-9,
         "VFG a ready B and its capped counterfactual share the physical full-frame floor; only a later scan is cap wait");
+  full_frame.base_call_to_scan_ms = 2.;
+  Check(full_frame.BaseDisplayAt(scan_work, 1., 1.) == full_scan
+            && std::abs(full_frame.BaseDisplayAt(scan_work, 1., 6.621) - 8.621) < 1.e-9,
+        "VFG a measured B call-to-scan tail can carry the capped projection beyond its next full scan");
+  full_frame.base_call_to_scan_ms = 0.;
   full_frame.first_scan_at.reset();
   Check(std::abs(full_frame.BaseDisplayAt(scan_work, 1., 1.) - 1.4) < 1.e-9,
         "VFG Sync0 without a distinct whole-scan floor retains the natural B projection");
