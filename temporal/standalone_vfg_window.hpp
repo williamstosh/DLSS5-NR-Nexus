@@ -2968,7 +2968,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       .base_retry_recovery_until = pending.base_retry_recovery_until,
                                       .previous_base_estimate_at = previous_base_estimate,
                                       .last_phase_accepted_at = (last_phase != 0 && last_output_submitted_ != Clock::time_point{}
-                                          ? std::optional(Milliseconds(last_output_submitted_)) : std::nullopt)});
+                                          ? std::optional(Milliseconds(last_output_submitted_)) : std::nullopt),
+                                      .uncapped_base_start = (!fixed && cap == 0 && base_slot_ready && !base_staged && !batch->media
+                                          ? std::optional(base_start) : std::nullopt)});
       if (cap != 0 && choice.action == playout::Action::IMAGE && base_slot_ready) {
         // Evaluate the next real B against the same history after taking this I.
         // Use the proposed I call, so this also covers caps of one frame/s.

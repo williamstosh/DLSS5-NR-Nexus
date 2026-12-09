@@ -197,6 +197,8 @@ struct Observation {
   std::optional<double> previous_base_estimate_at;
   // Successful physical handoff of last_phase for this pair, on the submit clock.
   std::optional<double> last_phase_accepted_at;
+  // A ready, unstaged B's current start on the continuous, uncapped route.
+  std::optional<double> uncapped_base_start;
 };
 
 struct Choice {
@@ -430,22 +432,23 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
       const auto image_cutoff = (fixed ? opportunity.display_at : last_image_display) - scan_tail;
       auto stop = std::min(image_cutoff, latest_base_start - (fixed ? phase.tail_ms : submit_tail));
       auto start = start_for(phase, opportunity);
-      const bool next_ready = !fixed && !current_image_only && capped == nullptr && !phase.not_before
-          && input.last_phase != 0 && phase.index == input.last_phase + 1 && phase.state == PhaseState::READABLE;
-      if (next_ready && start <= stop) {
-        if (!input.previous_base_output_at && input.last_phase_accepted_at
-            && *input.last_phase_accepted_at <= input.now && *input.last_phase_accepted_at < latest_base_start) {
-          // Distribute the remaining handoffs from the last real I to the
-          // time the physical writer must start B. Neither endpoint moves.
-          const auto handoff = std::lerp(*input.last_phase_accepted_at, latest_base_start,
-                                         1. / (group.multiplier - input.last_phase));
-          nominal = std::min(nominal, handoff - submit_tail + phase.tail_ms);
-        }
-        // A verified image can use the current opening when its preferred
-        // time would miss it. The scan and following B still have to fit.
+      if (!fixed && !current_image_only && capped == nullptr && input.uncapped_base_start && !phase.not_before
+          && input.last_phase != 0 && phase.index == input.last_phase + 1 && phase.state == PhaseState::READABLE) {
+        const auto base_start = std::min(latest_base_start, *input.uncapped_base_start);
+        const auto last_start = std::min(stop, base_start - submit_tail);
         const auto preferred = nominal - phase.tail_ms;
-        if (preferred > stop || (full_scan_gap == 0. && preferred >= image_cutoff)) {
-          nominal = std::min(nominal, start + phase.tail_ms);
+        if (start <= last_start && (preferred > last_start || (full_scan_gap == 0. && preferred >= image_cutoff))) {
+          // Keep a feasible nominal phase. If it would miss the reserved B,
+          // choose an earlier handoff within the remaining real opening.
+          auto earlier = start;
+          if (!input.previous_base_output_at && input.last_phase_accepted_at
+              && *input.last_phase_accepted_at <= input.now && *input.last_phase_accepted_at < base_start) {
+            const auto handoff = std::lerp(*input.last_phase_accepted_at, base_start,
+                                           1. / (group.multiplier - input.last_phase));
+            const auto spaced = handoff - submit_tail;
+            if (spaced < last_start) earlier = std::max(earlier, spaced);
+          }
+          nominal = std::min(nominal, earlier + phase.tail_ms);
         }
       }
       if (!fixed && !source_gap) {

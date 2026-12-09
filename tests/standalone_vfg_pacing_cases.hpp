@@ -179,10 +179,16 @@ inline void CheckContinuous() {
   Phase next_i{.index = 2, .state = PhaseState::READABLE, .readable_at = 23.,
                .tail_ms = 1.5, .submit_tail_ms = 1.};
   Observation remaining{.source = tail.source, .now = 24., .opportunities = {&writable, 1},
-                        .phases = {&next_i, 1}, .last_phase = 1, .base_ready = true, .successor_base_at = 34.};
+                        .phases = {&next_i, 1}, .last_phase = 1, .base_ready = true, .successor_base_at = 34.,
+                        .uncapped_base_start = 26.};
   const auto rescued = Choose(tail, remaining);
   Check(rescued.action == Action::IMAGE && rescued.phase == 2 && rescued.display_at == 25.5,
         "VFG uses a writable I2 before its nominal time would consume the reserved B preparation");
+  remaining.uncapped_base_start = 23.;
+  Check(Choose(tail, remaining).action != Action::IMAGE, "VFG yields when the current B preparation already owns the writer");
+  remaining.uncapped_base_start.reset();
+  Check(Choose(tail, remaining).action != Action::IMAGE, "VFG preserves the phase preference with a source-paid output cap");
+  remaining.uncapped_base_start = 26.;
   remaining.successor_base_at = 27.;
   Check(Choose(tail, remaining).action != Action::IMAGE, "VFG retains the earlier successor bound for I2");
   remaining.successor_base_at = 34.;
@@ -199,6 +205,9 @@ inline void CheckContinuous() {
         "VFG spaces the remaining real handoffs between the actual I1 acceptance and the reserved B start");
   remaining.now = 22.5;
   Check(Choose(tail, remaining).action == Action::IMAGE, "VFG can commit the ready I2 at its adjusted time");
+  auto healthy = tail;
+  healthy.step_ms = 5.;
+  Check(Choose(healthy, remaining).wake_at == 23.5, "VFG keeps an already feasible nominal handoff");
   remaining.now = 26.;
   writable = {.display_at = 30., .writable_at = 26.};
   Check(Choose(tail, remaining).action == Action::BASE, "VFG still starts B at its original deadline");
