@@ -134,9 +134,10 @@ struct WorkerScript {
   vfg::Worker* worker = nullptr;
   std::promise<void> ready, exited;
   std::promise<std::shared_ptr<vfg::Batch>> phases_published;
+  std::binary_semaphore publish_permit{0};
   std::binary_semaphore release{0};
   std::chrono::milliseconds first_phase_prepare_delay{}, first_phase_delay{};
-  bool withhold_phases = false, forced_release = false;
+  bool withhold_phases = false, hold_publication = false, forced_release = false;
   HRESULT retirement_result = E_PENDING;
 };
 
@@ -169,7 +170,9 @@ inline void RunWorker(vfg::Worker& worker) {
   const bool inputs_ready = input_event != nullptr
       && SUCCEEDED(input_fence->SetEventOnCompletion(batch->input_value, input_event.get()))
       && WaitForSingleObject(input_event.get(), 1000) == WAIT_OBJECT_0;
-  const bool produce_phases = inputs_ready && !script->withhold_phases && !batch->cancelled.load(std::memory_order_acquire);
+  const bool produce_phases = inputs_ready && !script->withhold_phases
+      && (!script->hold_publication || script->publish_permit.try_acquire_for(4s))
+      && !batch->cancelled.load(std::memory_order_acquire);
   const bool delayed_first = script->first_phase_delay > 0ms;
   if (produce_phases && delayed_first) {
     if (script->first_phase_prepare_delay > 0ms) {
@@ -239,7 +242,8 @@ struct Case {
   size_t busy_physical_calls = 0;
   bool physical_bound = false, busy_next_base = false, busy_next_generated = false, fake_worker = false;
   bool mock_physical_present = false;
-  HRESULT mock_first_result = S_OK;
+  size_t mock_held_index = 0;
+  HRESULT mock_held_result = S_OK;
   std::binary_semaphore* physical_entered = nullptr;
   std::binary_semaphore* physical_release = nullptr;
   std::binary_semaphore* generated_entered = nullptr;
@@ -257,17 +261,19 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
   auto& test = *active;
   if (test.mock_physical_present) {
     const auto index = test.present_count++;
-    const bool first = index == 0;
-    test.presents[index].entered = vfg::Clock::now();
-    test.presents[index].flags = flags;
+    const bool held = index == test.mock_held_index;
+    auto& observed = test.presents[index];
+    observed.entered = vfg::Clock::now();
+    observed.flags = flags;
+    observed.result = (held ? test.mock_held_result : S_OK);
     if (index == 1 && test.generated_entered != nullptr && (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
       test.generated_entered->release();
     }
-    if (first && test.physical_entered != nullptr) {
+    if (held && test.physical_entered != nullptr) {
       test.physical_entered->release();
       test.physical_release->acquire();
     }
-    return first ? test.mock_first_result : S_OK;
+    return observed.result;
   }
   if ((flags & DXGI_PRESENT_TEST) != 0) {
     ++test.physical_tests;
@@ -470,13 +476,15 @@ struct ModelInputGate {
   }
 };
 
-enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER };
+enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE };
 
 inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED) {
   const bool disable = scenario == AsyncModelCase::DISABLED;
   const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER;
+  const bool busy_base = scenario == AsyncModelCase::BUSY_BASE;
   const auto script = std::make_shared<WorkerScript>();
-  script->withhold_phases = !delayed;
+  script->withhold_phases = !delayed && !busy_base;
+  script->hold_publication = busy_base;
   auto ready = script->ready.get_future();
   auto received_pair = script->phases_published.get_future();
   auto worker_exited = script->exited.get_future();
@@ -505,15 +513,27 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
               nullptr, IID_PPV_ARGS(&input.buffer)) == S_OK, "VFG async model input buffer");
     input.footprint = footprint;
   }
-  if (delayed) {
+  if (delayed || busy_base) {
     auto& phase = script->outputs[0];
     phase.footprint = footprint;
     Check(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON,
               nullptr, IID_PPV_ARGS(&phase.buffer)) == S_OK
               && script->images->compositor.Initialize(gpu->device.Get(), FORMAT).result
                      == backend::fg_ui_composition::Result::READY,
-          "VFG delayed producer has a private phase output and GUI compositor");
+          "VFG async model has a private phase output and GUI compositor");
     script->images->compositor_ready = true;
+    if (busy_base) {
+      const D3D12_TEXTURE_COPY_LOCATION source{.pResource = base.Get(),
+          .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+      const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = phase.buffer.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+          .PlacedFootprint = footprint};
+      gpu->Transition(base.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu->Transition(phase.buffer.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      gpu->list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+      gpu->Transition(phase.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      gpu->Transition(base.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      gpu->Submit();
+    }
   }
   Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&script->images->input_ready)) == S_OK
             && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&script->images->image_ready)) == S_OK,
@@ -526,6 +546,10 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
             && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
             && SUCCEEDED(swapchain.As(&test.physical)), "VFG async model physical chain");
   std::binary_semaphore present_entered(0), present_release(0), generated_entered(0);
+  if (busy_base) {
+    test.mock_held_index = 1;
+    test.mock_held_result = DXGI_ERROR_WAS_STILL_DRAWING;
+  }
   test.physical_entered = &present_entered;
   test.physical_release = &present_release;
   test.generated_entered = (delayed ? &generated_entered : nullptr);
@@ -549,15 +573,19 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   size_t failed = 0;
   Check(detours::AttachAll(std::array{PresentHook(), signal_hook}, &failed) == 2, "VFG async model hooks");
   vfg::AsyncWindow window(+[]() noexcept { return active->settings; });
-  bool models_released = false, physical_released = false;
+  bool models_released = false, physical_released = false, publication_released = false;
   const auto release_model = [&] { if (!std::exchange(models_released, true)) gate.release.release(); };
   const auto release_physical = [&] { if (!std::exchange(physical_released, true)) present_release.release(); };
+  const auto release_publication = [&] {
+    if (busy_base && !std::exchange(publication_released, true)) script->publish_permit.release();
+  };
   const auto unblock = [&](Case*) {
     if (producer_gate != nullptr) {
       producer_gate->Signal(3);
     }
     release_model();
     release_physical();
+    release_publication();
     script->release.release();
   };
   const std::unique_ptr<Case, decltype(unblock)> permits(&test, unblock);
@@ -575,7 +603,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   };
   backend::WindowFrameDx12 frame{.final_color = clean.Get(), .color_state = D3D12_RESOURCE_STATE_COMMON,
       .source_epoch = 1, .source_sequence = 1, .color_version = 1,
-      .frame_time_ms = (delayed ? 80.f : 100.f), .color_space = SDR_SPACE,
+      .frame_time_ms = (delayed || busy_base ? 80.f : 100.f), .color_space = SDR_SPACE,
       .ui = gui.Get(), .complete_base = base.Get()};
   backend::WindowReceiptDx12 receipt;
   window.Prepare(frame, &receipt);
@@ -583,7 +611,13 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     Check(gpu->queue->Wait(producer_gate.Get(), 1) == S_OK, "VFG warm-up B has outstanding producer work");
   }
   Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 1
-            && present_entered.try_acquire_for(2s), "VFG seed B reached the held physical Present");
+            && (busy_base || present_entered.try_acquire_for(2s)), "VFG seed B reaches physical Present");
+  constexpr Pixel RETRY_BASE{74, 39, 164, 255};
+  if (busy_base) {
+    Check(wait_for_bases(1).base_callbacks == 1, "VFG accepts the seed B before the retry source");
+    Upload(gpu, base.Get(), Pixels(WIDTH, RETRY_BASE));
+    gpu->Submit();
+  }
   if (delayed) {
     release_physical();
     Check(wait_for_bases(1).base_callbacks == 1 && receipt.first_read_fence != nullptr
@@ -664,6 +698,60 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     Check(delivered.base_callbacks == 2 && delivered.generated_callbacks == 1 && test.present_count == 3
               && test.presents[0].flags == 0 && test.presents[1].flags == DXGI_PRESENT_DO_NOT_WAIT && test.presents[2].flags == 0,
           "VFG delivers B0, I1 and B1 exactly once in physical order");
+  } else if (busy_base) {
+    release_model();
+    Check(present_entered.try_acquire_for(2s) && test.presents[1].flags == 0
+              && test.presents[1].result == DXGI_ERROR_WAS_STILL_DRAWING,
+          "VFG attempts the same B while the pair has no verified phase");
+    // Let the 80 ms nominal source budget elapse while this call cannot accept B.
+    Check(received_pair.wait_for(150ms) == std::future_status::timeout
+              && script->images->input_ready->GetCompletedValue() >= 2
+              && script->images->image_ready->GetCompletedValue() == 0
+              && receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value,
+          "VFG holds the busy B call with its source ready and I1 still unverified");
+    release_publication();
+    Check(received_pair.wait_for(2s) == std::future_status::ready, "VFG publishes I1 during the busy B call");
+    const auto pair = received_pair.get();
+    Check(pair->reference_sequence == 1 && (pair->ready_phases.load(std::memory_order_acquire) & (1u << 1)) != 0,
+          "VFG retains a verified I1 for the same source pair");
+    release_physical();
+    const auto delivered = wait_for_bases(2);
+    const bool in_order = delivered.accepted_app_presents == 2 && delivered.base_callbacks == 2
+        && delivered.generated_callbacks == 1 && delivered.last_source_epoch == 1 && delivered.last_source_sequence == 2
+        && test.present_count == 4 && test.presents[2].flags == DXGI_PRESENT_DO_NOT_WAIT && test.presents[2].result == S_OK
+        && test.presents[3].flags == 0 && test.presents[3].result == S_OK;
+    if (!in_order) {
+      std::cerr << "VFG busy B app=" << delivered.accepted_app_presents << " B=" << delivered.base_callbacks
+                << " I=" << delivered.generated_callbacks << " source=" << delivered.last_source_sequence;
+      if (delivered.base_callbacks == 2) {
+        std::cerr << " physical_calls=" << test.present_count;
+        for (size_t index = 0; index < test.present_count; ++index) {
+          const auto& call = test.presents[index];
+          std::cerr << " [flags=" << call.flags << " result=" << call.result << ']';
+        }
+      }
+      std::cerr << '\n';
+    }
+    Check(in_order, "VFG retries with B0, busy B1, valid I1, then the same accepted B1");
+
+    ComPtr<ID3D12Fence> physical_tail;
+    const std::unique_ptr<void, decltype(&CloseHandle)> retired(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+    Check(retired != nullptr && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&physical_tail)) == S_OK
+              && output->Signal(physical_tail.Get(), 1) == S_OK
+              && physical_tail->SetEventOnCompletion(1, retired.get()) == S_OK
+              && WaitForSingleObject(retired.get(), 2000) == WAIT_OBJECT_0
+              && script->images->image_ready->GetCompletedValue() < 3 && !pair->finished.load(std::memory_order_acquire),
+          "VFG retires the physical B without waiting for the unfinished model batch");
+    ComPtr<ID3D12Resource> displayed;
+    Check(test.physical->GetBuffer(test.physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&displayed)) == S_OK,
+          "VFG retains the physical retry buffer for readback");
+    auto readback = gpu->CreateTextureTransfer(displayed.Get());
+    gpu->Transition(displayed.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu->RecordTextureReadback(displayed.Get(), readback);
+    gpu->Transition(displayed.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    gpu->Submit();
+    Check(gpu->ReadTexture(readback) == Pixels(WIDTH, RETRY_BASE),
+          "VFG restores the exact B1 pixels after I1 overwrites the physical buffer");
   } else {
     release_model();
     Check(received_pair.wait_for(2s) == std::future_status::ready && received_pair.get()->reference_sequence == 1,
@@ -685,6 +773,7 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
     RunAsyncModelPreparation(gpu, hwnd);
     RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::DISABLED);
     RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::DELAYED_PRODUCER);
+    RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::BUSY_BASE);
   }
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
@@ -772,7 +861,7 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
 
   if (change_attempt) {
     test.present_count = 0;
-    test.mock_first_result = DXGI_ERROR_WAS_STILL_DRAWING;
+    test.mock_held_result = DXGI_ERROR_WAS_STILL_DRAWING;
     released = false;
     Check(window.EndResize(SDR_SPACE) == backend::WindowResult::READY
               && window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
@@ -787,7 +876,7 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
           "VFG resize retries an already accepted busy B");
 
     test.present_count = 0;
-    test.mock_first_result = S_OK;
+    test.mock_held_result = S_OK;
     test.physical_entered = nullptr;
     test.settings = {.enabled = true, .multiplier = 4, .output_fps = 100};
     frame.enabled = true;
