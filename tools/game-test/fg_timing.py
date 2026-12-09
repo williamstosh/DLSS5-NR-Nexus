@@ -7,12 +7,22 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shutil
 from statistics import mean, median
 import subprocess
-from tempfile import TemporaryDirectory
+import sys
+from tempfile import mkdtemp
 from xml.etree import ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
+import output_lifecycle
+from suites import _WindowsProcessJob
+
+VFG_WORK_ROOT = Path(__file__).resolve().parents[2] / "tmp" / "vfg-analysis"
+TRACERPT_XML_LIMIT = 512 * 1024 * 1024
 
 
 def read_json(path):
@@ -723,7 +733,47 @@ def reduce_vfg_timeline(trace, displays=None):
                 display_counts=dict(Counter(row["display_status"] for row in attempts)))
 
 
-def analyze_vfg_etl(path, pid, presentmon, receipt=None):
+def run_vfg_export(argv, output, stderr_path, *, size_limit=None):
+    directory = output.parent
+    limit = shutil.disk_usage(directory).free // 2
+    if size_limit is not None:
+        limit = min(limit, size_limit)
+    env = dict(os.environ, TEMP=str(directory), TMP=str(directory), TMPDIR=str(directory))
+    job = _WindowsProcessJob() if os.name == "nt" else None
+    try:
+        with stderr_path.open("xb") as stderr, subprocess.Popen(
+                argv, cwd=directory, env=env, stdout=subprocess.DEVNULL, stderr=stderr,
+                creationflags=subprocess.CREATE_NO_WINDOW if job is not None else 0) as process:
+            assigned = False
+            try:
+                if job is not None:
+                    job.assign(process)
+                    assigned = True
+                while True:
+                    try:
+                        result = process.wait(timeout=0.05)
+                    except subprocess.TimeoutExpired:
+                        result = None
+                    try:
+                        size = output.stat().st_size
+                    except FileNotFoundError:
+                        size = 0
+                    if size > limit:
+                        raise OSError(f"VFG export exceeded its {limit}-byte limit: {output.name}")
+                    if result is not None:
+                        return result
+            except BaseException:
+                if process.poll() is None:
+                    if not assigned or not job.terminate():
+                        process.kill()
+                    process.wait()
+                raise
+    finally:
+        if job is not None:
+            job.close()
+
+
+def analyze_vfg_etl(path, pid, presentmon, receipt=None, *, etl_reader=None):
     def digest():
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -731,12 +781,34 @@ def analyze_vfg_etl(path, pid, presentmon, receipt=None):
     sha256 = digest()
     if receipt is not None and (receipt.get("pid") != pid or receipt.get("etl_sha256", "").lower() != sha256):
         raise ValueError("VFG capture receipt does not match the PID and ETL hash")
-    tmp = Path(__file__).resolve().parents[2] / "tmp"
-    tmp.mkdir(exist_ok=True)
-    with TemporaryDirectory(prefix="vfg-timing-", dir=tmp) as name:
-        xml = Path(name) / "trace.xml"
-        subprocess.run(["tracerpt.exe", str(path), "-o", str(xml), "-of", "XML", "-rts", "-lr", "-y"],
-                       check=True, stdout=subprocess.DEVNULL, cwd=name)
+    exporter = {"kind": "tracerpt"}
+    if etl_reader is not None:
+        etl_reader = etl_reader.resolve(strict=True)
+        with etl_reader.open("rb") as stream:
+            exporter = {"kind": "filtered_etw", "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+    if any(output_lifecycle._is_link(parent) for parent in (VFG_WORK_ROOT, *VFG_WORK_ROOT.parents)):
+        raise ValueError("VFG analysis work directory crosses a reparse point")
+    VFG_WORK_ROOT.mkdir(parents=True, exist_ok=True)
+    # finish() maintains its parent. Give each analysis a private parent so
+    # releasing this work cannot visit other analyses or captures.
+    work = Path(mkdtemp(prefix="run-", dir=VFG_WORK_ROOT)) / "work"
+    output_lifecycle.initialize(work)
+    xml, csv_path = work / "trace.xml", work / "display.csv"
+    status = "Failed"
+    try:
+        output_lifecycle.register_disposable(work, [xml, csv_path])
+        print(f"VFG analysis work: {work}", file=sys.stderr, flush=True)
+        if etl_reader is None:
+            command = ["tracerpt.exe", str(path), "-o", str(xml), "-of", "XML", "-rts", "-lr", "-y"]
+            try:
+                result = run_vfg_export(command, xml, work / "etl-export.log", size_limit=TRACERPT_XML_LIMIT)
+            except OSError as error:
+                raise OSError(f"{error}. Use --vfg-etl-reader for large ETLs.") from error
+        else:
+            command = [str(etl_reader), str(path), str(pid), str(xml)]
+            result = run_vfg_export(command, xml, work / "etl-export.log")
+        if result != 0:
+            raise subprocess.CalledProcessError(result, command)
         trace = read_vfg_trace(xml, pid)
         if receipt is not None:
             if receipt.get("qpc_frequency") != trace["qpc_frequency"]:
@@ -746,23 +818,27 @@ def analyze_vfg_etl(path, pid, presentmon, receipt=None):
         displays = None
         display_export = "not_requested"
         if presentmon:
-            csv_path = Path(name) / "display.csv"
-            result = subprocess.run([str(presentmon), "--etl_file", str(path), "--process_id", str(pid),
+            result = run_vfg_export([str(presentmon), "--etl_file", str(path), "--process_id", str(pid),
                                      "--output_file", str(csv_path), "--qpc_time", "--v1_metrics", "--no_console_stats"],
-                                    stdout=subprocess.DEVNULL, cwd=name)
-            display_export = "failed" if result.returncode else "no_rows"
-            if not result.returncode and csv_path.exists():
+                                    csv_path, work / "presentmon-export.log")
+            display_export = "failed" if result else "no_rows"
+            if not result and csv_path.exists():
                 displays = read_vfg_display(csv_path, pid)
                 display_export = "read" if displays else "no_rows"
-    if digest() != sha256:
-        raise ValueError("ETL changed during offline export")
-    timeline = reduce_vfg_timeline(trace, displays)
-    timeline["display_export"] = display_export
-    timeline["display_scope"] = "PresentMon displayed event on the matched DXGI present"
+        if digest() != sha256:
+            raise ValueError("ETL changed during offline export")
+        timeline = reduce_vfg_timeline(trace, displays)
+        timeline["display_export"] = display_export
+        timeline["display_scope"] = "PresentMon displayed event on the matched DXGI present"
+        status = "Passed"
+    finally:
+        # Includes format errors and Ctrl+C after owned exporters have exited.
+        output_lifecycle.finish(work, status)
     identity = {key: value for key, value in trace.items()
                 if key not in ("attempts", "work", "pacing", "application", "intake", "dxgi")}
-    return dict(schema="nr_fg_timing_1", trace=dict(identity, sha256=sha256, native_dxgi_events=len(trace["dxgi"])),
-                vfg_timeline=timeline)
+    return dict(schema="nr_fg_timing_1",
+                trace=dict(identity, sha256=sha256, native_dxgi_events=len(trace["dxgi"]), exporter=exporter),
+                analysis_work_receipt=str(work / "artifact-lifecycle.json"), vfg_timeline=timeline)
 
 
 def analyze(trace_path, benchmark_path=None):
@@ -788,6 +864,7 @@ def main():
     source.add_argument("--vfg-etl", type=Path, help="Read an existing VFG ETL without starting a capture")
     parser.add_argument("--vfg-pid", type=int, help="PID from the VFG capture receipt")
     parser.add_argument("--vfg-receipt", type=Path, help="Existing sealed ETW capture receipt with PID and ETL SHA-256")
+    parser.add_argument("--vfg-etl-reader", type=Path, help="Filtered reader executable accepting ETL, PID and XML output")
     parser.add_argument("--presentmon", type=Path, help="PresentMon executable for offline display attribution")
     parser.add_argument("--benchmark", type=Path)
     parser.add_argument("--observation", type=Path)
@@ -800,11 +877,11 @@ def main():
             parser.error("--vfg-etl requires a positive --vfg-pid and runs separately from the XeFG inputs")
         result = analyze_vfg_etl(args.vfg_etl.resolve(), args.vfg_pid,
                                  args.presentmon.resolve() if args.presentmon else None,
-                                 read_json(args.vfg_receipt) if args.vfg_receipt else None)
+                                 read_json(args.vfg_receipt) if args.vfg_receipt else None, etl_reader=args.vfg_etl_reader)
         write_result(args.output, result)
         return
-    if args.vfg_pid is not None or args.vfg_receipt or args.presentmon:
-        parser.error("--vfg-pid, --vfg-receipt and --presentmon apply to --vfg-etl")
+    if args.vfg_pid is not None or args.vfg_receipt or args.presentmon or args.vfg_etl_reader:
+        parser.error("--vfg-pid, --vfg-receipt, --vfg-etl-reader and --presentmon apply to --vfg-etl")
     if args.service and not args.cadence:
         parser.error("--service requires --cadence to select the measured phase windows")
     result, trace, batches = analyze(args.trace, args.benchmark)

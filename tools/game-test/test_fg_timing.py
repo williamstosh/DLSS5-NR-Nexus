@@ -1,11 +1,16 @@
 """Synthetic checks for attribution boundaries used by the FG timing report."""
+import hashlib
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
+from xml.etree.ElementTree import ParseError
 
 import fg_timing as timing
 
@@ -484,6 +489,120 @@ class VfgTimingTests(unittest.TestCase):
     def test_rejects_an_etl_receipt_for_different_artifact(self):
         with self.assertRaisesRegex(ValueError, "PID and ETL hash"):
             timing.analyze_vfg_etl(Path(__file__), 12, None, dict(pid=12, etl_sha256="a" * 64))
+
+
+class VfgAnalysisCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.capture = self.root / "capture"
+        self.capture.mkdir()
+        self.etl = self.capture / "original.etl"
+        self.etl.write_bytes(b"original ETL")
+        self.pixel = self.capture / "original.png"
+        self.pixel.write_bytes(b"retained pixels")
+        self.work_root = self.root / "analysis"
+        self.enterContext(patch.object(timing, "VFG_WORK_ROOT", self.work_root))
+        self.enterContext(patch.dict(os.environ, {"NR_NEXUS_TEST_KEEP_RAW": "0"}))
+
+    def work_marker(self):
+        marker, = self.work_root.glob("run-*/work/artifact-lifecycle.json")
+        return marker
+
+    def assert_released(self, status):
+        marker = self.work_marker()
+        state = timing.read_json(marker)
+        self.assertEqual(state["status"], status)
+        self.assertEqual(state["disposables"], [])
+        self.assertFalse((marker.parent / "trace.xml").exists())
+        self.assertFalse((marker.parent / "display.csv").exists())
+        self.assertEqual(self.etl.read_bytes(), b"original ETL")
+        self.assertEqual(self.pixel.read_bytes(), b"retained pixels")
+        return {entry["path"] for entry in state["cleanup"]}
+
+    def test_filtered_export_and_display_release_only_registered_files(self):
+        reader = self.root / "read-vfg-etl.exe"
+        reader.write_bytes(b"same filter build")
+        seen = []
+
+        def export(command, output, stderr, **kwargs):
+            state = timing.read_json(self.work_marker())
+            self.assertEqual(state["status"], "Running")
+            self.assertEqual({entry["path"] for entry in state["disposables"]}, {"trace.xml", "display.csv"})
+            seen.append(command)
+            stderr.write_text("exported", encoding="utf-8")
+            output.write_text("exported", encoding="utf-8")
+            return 0
+
+        capture_receipt = dict(pid=12, qpc_frequency=1000, etl_sha256=hashlib.sha256(self.etl.read_bytes()).hexdigest())
+        trace = dict(valid=True, dxgi=[], attempts=[], qpc_frequency=1000)
+        with (patch.object(timing, "run_vfg_export", side_effect=export),
+              patch.object(timing, "read_vfg_trace", return_value=trace),
+              patch.object(timing, "read_vfg_display", return_value={})):
+            result = timing.analyze_vfg_etl(self.etl, 12, Path("presentmon.exe"), capture_receipt, etl_reader=reader)
+        self.assertEqual(seen[0][:3], [str(reader.resolve()), str(self.etl), "12"])
+        self.assertEqual(seen[1][0], "presentmon.exe")
+        self.assertEqual(result["trace"]["exporter"]["kind"], "filtered_etw")
+        self.assertEqual(Path(result["analysis_work_receipt"]), self.work_marker())
+        self.assertEqual(self.assert_released("Passed"), {"trace.xml", "display.csv"})
+        self.assertTrue((self.work_marker().parent / "etl-export.log").exists())
+
+    def test_parse_error_releases_partial_export(self):
+        def export(command, output, stderr, **kwargs):
+            self.assertEqual(command[0], "tracerpt.exe")
+            self.assertEqual(kwargs["size_limit"], timing.TRACERPT_XML_LIMIT)
+            output.write_text("<partial>", encoding="utf-8")
+            return 0
+
+        with patch.object(timing, "run_vfg_export", side_effect=export), self.assertRaises(ParseError):
+            timing.analyze_vfg_etl(self.etl, 12, None)
+        self.assertEqual(self.assert_released("Failed"), {"trace.xml"})
+
+    def test_cancellation_releases_partial_export(self):
+        def export(command, output, stderr, **kwargs):
+            output.write_bytes(b"partial")
+            raise KeyboardInterrupt
+
+        with patch.object(timing, "run_vfg_export", side_effect=export), self.assertRaises(KeyboardInterrupt):
+            timing.analyze_vfg_etl(self.etl, 12, None)
+        self.assertEqual(self.assert_released("Failed"), {"trace.xml"})
+
+    def test_oversized_file_stops_owned_exporter(self):
+        xml = self.root / "trace.xml"
+        code = "from pathlib import Path; import sys, time; Path(sys.argv[1]).write_bytes(b'x' * 256); time.sleep(20)"
+        with self.assertRaisesRegex(OSError, "exceeded its 64-byte limit"):
+            timing.run_vfg_export([sys.executable, "-B", "-c", code, str(xml)], xml, self.root / "export.log", size_limit=64)
+        self.assertEqual(xml.stat().st_size, 256)
+
+    @unittest.skipUnless(os.name == "nt", "Windows exporter lifetime")
+    def test_existing_maintenance_reclaims_only_exited_analysis(self):
+        self.etl.write_text("import os, sys, time\nfrom pathlib import Path\n"
+                            "Path(sys.argv[2]).write_text(str(os.getpid()))\ntime.sleep(20)\n", encoding="utf-8")
+        code = ("from pathlib import Path; import sys; import fg_timing; "
+                "fg_timing.VFG_WORK_ROOT = Path(sys.argv[2]); "
+                "fg_timing.analyze_vfg_etl(Path(sys.argv[1]), 12, None, etl_reader=Path(sys.executable))")
+        with subprocess.Popen([sys.executable, "-B", "-c", code, str(self.etl), str(self.work_root)],
+                              cwd=Path(timing.__file__).parent, stderr=subprocess.DEVNULL) as owner:
+            try:
+                deadline = time.monotonic() + 5
+                while not (xml := next(self.work_root.glob("run-*/work/trace.xml"), None)) or not xml.stat().st_size:
+                    self.assertIsNone(owner.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                exporter_pid = int(xml.read_text())
+                timing.output_lifecycle.maintain(xml.parent, limit=0)
+                self.assertTrue(xml.exists())
+            finally:
+                owner.kill()
+                owner.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while timing.output_lifecycle._owner_active(exporter_pid):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        timing.output_lifecycle.maintain(xml.parent, limit=0)
+        self.assertFalse(xml.exists())
+        self.assertEqual(timing.read_json(self.work_marker())["status"], "Failed")
+        self.assertIn(b"time.sleep(20)", self.etl.read_bytes())
+        self.assertEqual(self.pixel.read_bytes(), b"retained pixels")
 
 
 if __name__ == "__main__":

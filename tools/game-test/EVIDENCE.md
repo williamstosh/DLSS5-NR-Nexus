@@ -35,7 +35,7 @@
 
 ## NVIDIA VFG 原窗离线逐相时序
 
-在仓库根运行，PID 取自本次采集回执。使用同一份已封存 ETL 中的 Nexus VFG、DXGI Analytic 和显示跟踪事件。可用 `--vfg-receipt` 核对现有 `capture-receipt.json` 的 PID、ETL SHA-256 和 QPC 频率。工具只读 ETL，使用 Windows `tracerpt` 和指定的 PresentMon，临时导出保存在项目 `tmp/`，分析结束后清理。
+在仓库根运行，PID 取自本次采集回执。用同一份已封存 ETL 中的 Nexus VFG、DXGI Analytic 和显示跟踪事件。`--vfg-receipt` 核对采集回执的 PID、ETL SHA-256 和 QPC 频率。大 ETL 用 `--vfg-etl-reader`，传入接受 `ETL 路径、十进制 PID、新 XML 路径` 的过滤器。过滤器保留原始 QPC，并按目标 PID 和归约所需的提供者导出。PresentMon 仍离线读取同一原始 ETL。省略过滤器时用 Windows `tracerpt`，完整 XML 到达 512 MiB 上限时停止。各导出还受启动时工作卷剩余空间一半的限制，运行中按文件大小采样检查。
 
 采集时在启用 DEV VFG 提供者 `NRNexusXeFGGpu`（`{C00E8F13-A380-4F1C-B763-765F852B4E1F}`，Verbose）和 DXGI Analytic（`{CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}`，关键字 `0x2`）的同一个 QPC 会话里启用 PresentMon 所需的显示提供者。保留应用 PID、进程创建时间和文件哈希，在同一 ETL 上导出 PresentMon 记录。DX12 与 DX11 Bridge 使用同一个 D3D12 物理呈现事件。
 
@@ -43,7 +43,14 @@
 
 ```powershell
 & $pythonPath -B ./tools/game-test/fg_timing.py --vfg-etl $etlPath --vfg-pid $capturePid `
+  --vfg-receipt $captureReceipt --vfg-etl-reader $etlReader `
   --presentmon $presentMonPath --output tmp/vfg-timing.json
+```
+
+每次解析在 `tmp/vfg-analysis/run-*/work/` 预先登记 XML 和 CSV。导出器退出后，成功、解析失败和 Ctrl+C 都收尾本次登记项，保留原始 ETL、像素、归约 JSON 和工作回执。`artifact-lifecycle.json` 在工作期间为 `Running`，成功或失败收尾后可核对 `disposables`、`cleanup` 和 `cleanupErrors`。`NR_NEXUS_TEST_KEEP_RAW=1` 时按项目规则保留导出。命令开始会打印该次工作目录。若分析进程被强制结束，确认其导出器已退出后，可把**该次 `work` 的绝对路径**传给现有登记回收，`limit=0` 关闭额外容量回收。
+
+```powershell
+& $pythonPath -B -c 'import sys; from pathlib import Path; sys.path.insert(0, "tools/offline"); import output_lifecycle; output_lifecycle.maintain(Path(sys.argv[1]), limit=0)' $work
 ```
 
 同窗限帧对照用 `vfg-cap-stage.json` 的起止 QPC 选限帧臂，用 `baseline_start_qpc` 在 `vfg-stages.json` 找对应的 4× 自然输出臂。按同一物理链及呈现代分别统计接纳与实显。`output_limit_fps`、`output_limit_owner` 和 `output_limit_wait_count` 来自该次物理尝试。结合 B/I 间隔和计数确定软件上限是否生效。`output_fps_setting_held` 记录保存值读回。
