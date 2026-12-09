@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -330,6 +331,26 @@ struct WindowPacingFixture {
               && base_attempted && test.present_count == calls_before_cap + 2 && receipt.first_read_value == staged_read
               && test.presents[calls_before_cap].entered >= budget_due && window.next_budget_submission_,
           "VFG retries the same staged B without another cap wait and consumes one opportunity on success");
+
+    std::atomic<const Window::QueuedBase*> queued_base = nullptr;
+    const std::atomic_bool draining = false, cancelled = true;
+    const pacing::playout::SourceBudgetLease source_budget;
+    const Window::Backpressure cancellation{gpu->fence.Get(), queued_base, draining, cancelled, {}, source_budget, 0};
+    test.settings.multiplier = 3;
+    const auto calls_before_cancel = test.present_count;
+    const auto previous_budget = window.next_budget_submission_;
+    const WindowFrameDx12 cancelled_frame{.source_epoch = 1, .source_sequence = 4, .color_version = 4, .complete_base = base.Get()};
+    Check(window.Prepare(cancelled_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING,
+          "VFG preserves the full B while replacing an interpolation source");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted, &cancellation) == DXGI_ERROR_WAS_STILL_DRAWING
+              && !base_attempted && test.present_count == calls_before_cancel && window.pending_
+              && window.next_budget_submission_ == previous_budget,
+          "VFG retains the real output cap when the current B's interpolation is cancelled during a hot change");
+    test.settings.output_fps = 0;
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted, &cancellation) == S_OK
+              && base_attempted && test.present_count == calls_before_cancel + 1 && !window.next_budget_submission_
+              && window.physical_presents_.Earliest(1) == Clock::time_point{},
+          "VFG clearing the cap releases the same cancelled group's B without another cap wait");
     window.BeginResize();
     Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
           "VFG output rebuild discards the prior output's budget and submit anchor");

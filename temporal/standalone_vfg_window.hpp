@@ -615,6 +615,7 @@ class Window {
     bool async_intake = false;
     bool interpolation_closed = false;
     bool used_optional_slot = false;
+    bool base_blocked_by_output_limit = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_reported_qpc = 0;
     uint64_t final_color_producer_fence = 0, final_color_producer_value = 0, producer_completed_at_arrival = 0;
@@ -647,7 +648,6 @@ class Window {
   void ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept;
   HRESULT PrepareBaseCopy(Pending& pending, bool nonblocking) noexcept;
   void ObserveOutput() noexcept;
-  bool HasOwnedOutputDebt(const Settings& settings, Clock::time_point now) const noexcept;
   void RefreshDisplayVrr() noexcept;
   void RefineSourceToOutput(Clock::duration sample, uint64_t source, bool from_scan) noexcept;
   void ResetDisplayClock() noexcept;
@@ -657,7 +657,7 @@ class Window {
                            Clock::time_point deadline = {}) noexcept;
   HRESULT PresentPhysical(Pending& pending, UINT sync, UINT flags, uint32_t phase,
                           uint32_t buffer_index, uint64_t copy_value,
-                          const pacing::playout::SubmitBudget* budget, bool bypass_budget_wait,
+                          const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
                           const Backpressure* source_grant, bool* source_deferred) noexcept;
 
   ReadSettings settings_ = nullptr;
@@ -693,6 +693,7 @@ class Window {
   std::optional<BaseTime> previous_base_scan_, previous_base_estimate_;
   Clock::time_point last_output_budget_wait_;
   std::optional<double> next_budget_submission_;
+  PhysicalPresentHistory physical_presents_;
   Clock::time_point cap_idle_begin_, cap_idle_end_;
   bool last_output_was_base_ = false;
   bool last_base_used_optional_slot_ = false, output_queued_ = false;
@@ -2295,7 +2296,7 @@ inline void Window::CloseInterpolation(Pending& pending, [[maybe_unused]] Interp
 inline HRESULT Window::PresentPhysical(
     Pending& pending, UINT sync, UINT flags, uint32_t phase,
     [[maybe_unused]] uint32_t buffer_index, [[maybe_unused]] uint64_t copy_value,
-    const pacing::playout::SubmitBudget* budget, bool bypass_budget_wait,
+    const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
     const Backpressure* source_grant, bool* source_deferred) noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = xefg_stage_timing;
@@ -2311,11 +2312,12 @@ inline HRESULT Window::PresentPhysical(
       ObserveBaseReadiness(&pending.base_readiness, Clock::now());
       pending.base_readiness.pending_at_present = pending.base_readiness.Pending();
     }
-    if (source_grant != nullptr && (source_grant->Cancelled() || !source_grant->SourceBudgetMatches(current_settings_))) {
+    called = Clock::now();
+    if (called < budget_target
+        || (source_grant != nullptr && (source_grant->Cancelled() || !source_grant->SourceBudgetMatches(current_settings_)))) {
       *source_deferred = true;
       return S_FALSE;
     }
-    called = Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) begin = trace::Qpc();
 #endif
@@ -2338,9 +2340,11 @@ inline HRESULT Window::PresentPhysical(
     }
     last_output_submit_begin_ = called;
     last_output_submitted_ = returned;
+    if (output_limit_.target_fps != 0) {
+      physical_presents_.Record(called);
+    }
     if (budget != nullptr) {
-      const auto submitted_at = Milliseconds(called);
-      next_budget_submission_ = (bypass_budget_wait ? budget->AfterUnpaced(submitted_at) : budget->After(submitted_at)).next_at;
+      next_budget_submission_ = budget->After(Milliseconds(called)).next_at;
     } else {
       next_budget_submission_.reset();
     }
@@ -2487,6 +2491,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   const auto source_budget_active = [&] {
     return backpressure != nullptr && backpressure->SourceBudgetMatches(current_settings_);
   };
+  const auto retiring_output = [&] {
+    return backpressure != nullptr && backpressure->draining.load(std::memory_order_acquire);
+  };
   const auto base_copy_failed = [&](HRESULT result) {
     if (!pending.async_intake && result != DXGI_ERROR_WAS_STILL_DRAWING) {
       CloseInterpolation(pending, InterpolationEnd::BASE_FAILED);
@@ -2507,17 +2514,20 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   for (;;) {
     ApplySettings(settings_());
     const bool cancel_output = cancelled();
-    // A cancelled generation or a replacement B on the same owner can
-    // still owe slots from frames that already reached physical Present.
-    const bool retaining_cap = (cancel_output && output_limit_.owner == PacingOwner::NEXUS
-        && output_limit_.target_fps == current_settings_.output_fps)
-        || (!counters_.enabled && HasOwnedOutputDebt(current_settings_, Clock::now()));
-    const auto cap = (current_settings_.enabled && ((!cancel_output && counters_.enabled) || retaining_cap)
+    const bool retire_output = retiring_output();
+    // An actual resize/close drains accepted B and retires the clock.
+    // A canceled model/source still owes its B on the live physical clock.
+    const auto cap = (!retire_output && current_settings_.enabled
+                          && (counters_.enabled || output_limit_.owner == PacingOwner::NEXUS)
                           && surface_.SupportsInterpolation() ? current_settings_.output_fps : 0u);
     if (cap != output_limit_.target_fps) {
       output_limit_ = {.target_fps = cap, .owner = (cap != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
       last_output_budget_wait_ = {};
       next_budget_submission_.reset();
+      // The new cap applies prospectively. The first new call still uses
+      // the last physical call as its pacing anchor.
+      physical_presents_.Reset();
+      output_period_ = {};
       if (fixed_clock_.IsValid()) {
         const auto phase = fixed_clock_.PhaseAt(refresh_ordinal_);
         fixed_clock_.Reset(refresh_ordinal_, Milliseconds(refresh_clock_at_),
@@ -2572,6 +2582,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const double base_tail = (base_staged && !staged_copy_pending ? Milliseconds(submit_cost_) : copy_submit)
         + (fixed ? 0. : Milliseconds(base_display_cost_));
     const double timer_tail = Milliseconds(timer_latency_);
+    const auto rolling_due = physical_presents_.Earliest(cap);
+    const auto rolling_floor = Milliseconds(rolling_due);
+    if (rolling_due > sampled && full_base_ready && !staged_copy_pending) {
+      // A ready B held by this shared output budget must not teach the source
+      // clock to aim later on subsequent pairs.
+      pending.base_blocked_by_output_limit = true;
+    }
     std::optional<playout::SubmitBudget> physical_budget;
     if (cap != 0) {
       auto next_submit = next_budget_submission_.value_or(now);
@@ -2593,16 +2610,19 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       capped_output = playout::CappedOutput{.budget = *physical_budget, .image = image_work,
                                             .following_base = base_work,
                                             .first_scan_at = (full_scan_ms > 0. ? std::optional(earliest_distinct_scan) : std::nullopt)};
+      capped_output->budget.next_at = std::max(capped_output->budget.next_at, rolling_floor);
       capped_base_work = base_work;
       if (base_staged) {
         capped_base_work.record_ms = 0.;
         if (!staged_copy_pending) capped_base_work.gpu_copy_ms = 0.;
       }
     }
-    const double fixed_carry_floor = (fixed && physical_budget && next_budget_submission_
+    const double carried_floor = (fixed && physical_budget && next_budget_submission_
         && last_output_submit_begin_ != Clock::time_point{}
         ? physical_budget->FixedCarryFloor(now, Milliseconds(last_output_submit_begin_)) : now);
-    const double writable = std::max({now, fixed_budget_wait_floor, fixed_carry_floor});
+    const auto fixed_carry_floor = (fixed ? std::max(carried_floor, rolling_floor) : carried_floor);
+    const double writable = std::max({now, fixed_budget_wait_floor, fixed_carry_floor,
+                                      (source_paced ? rolling_floor : now)});
 
     std::array<playout::Opportunity, pacing::MAX_SLOTS> opportunities{};
     std::array<int64_t, pacing::MAX_SLOTS> ordinals{};
@@ -2638,7 +2658,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         });
     const auto base_opportunities_end = opportunities.begin() + opportunity_count;
     const auto baseline_b = (first_base != base_opportunities_end ? first_base->display_at : opportunities[0].display_at);
-    if (!pending.first_base_opportunity && full_base_ready && !staged_copy_pending && first_base != base_opportunities_end
+    if (!pending.first_base_opportunity && !pending.base_blocked_by_output_limit
+        && full_base_ready && !staged_copy_pending && first_base != base_opportunities_end
         && (last_picture_.source != pending.source.sequence || last_picture_.IsBase())
         && first_base->writable_at <= now) {
       const auto i = static_cast<size_t>(first_base - opportunities.begin());
@@ -2838,6 +2859,20 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       .base_retry_tail_ms = copy_submit + (fixed ? 0. : Milliseconds(base_display_cost_)),
                                       .base_retry_recovery_until = pending.base_retry_recovery_until,
                                       .previous_base_estimate_at = previous_base_estimate});
+      if (cap != 0 && choice.action == playout::Action::IMAGE && base_slot_ready) {
+        // Evaluate the next real B against the same history after taking this I.
+        // Use the proposed I call, so this also covers caps of one frame/s.
+        auto image_call = std::max(sampled, rolling_due);
+        if (capped_output) {
+          image_call = std::max(image_call, TimeAt(capped_output->budget.next_at));
+        }
+        const auto after_image = physical_presents_.Earliest(cap, image_call);
+        const auto base_after_window = Milliseconds(after_image) + Milliseconds(submit_cost_)
+            + (fixed ? 0. : Milliseconds(base_display_cost_));
+        if (after_image > std::max(sampled, rolling_due) && base_after_window > image_limit) {
+          choice = {.action = (retry_base ? playout::Action::RETRY_BASE : playout::Action::BASE), .display_at = baseline_b};
+        }
+      }
       if (!fixed && choice.action == playout::Action::IMAGE && choice.display_at) {
         choice.display_at = std::max(*choice.display_at, earliest_distinct_scan);
       }
@@ -2950,8 +2985,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     };
     if (submit_at > now) {
       if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
-      wait_for_submit(TimeAt(submit_at), cap != 0 && (fixed_carry_floor > now || fixed_budget_wait_floor > now
-                                                    || (fixed && step > min_display_step)));
+      wait_for_submit(TimeAt(submit_at), cap != 0 && (rolling_floor > now || fixed_carry_floor > now
+                                                    || fixed_budget_wait_floor > now || (fixed && step > min_display_step)));
       continue;
     }
     // A legal copy into the owner's current buffer may run during this
@@ -2961,7 +2996,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (source_phase_allowance != 0) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
     const auto budget_target = (submit_budget != nullptr && !fixed
-        ? TimeAt(submit_budget->Earliest(source_phase_allowance)) : Clock::time_point{});
+        ? std::max(rolling_due, TimeAt(submit_budget->Earliest(source_phase_allowance))) : rolling_due);
 
     auto current = chain_->GetCurrentBackBufferIndex();
     if (generated) {
@@ -2997,7 +3032,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
       }
       if (cancelled() || settings_() != current_settings_ || (source_paced && !source_budget_active())) continue;
-      if (submit_budget != nullptr && !fixed && Clock::now() < budget_target) {
+      if (Clock::now() < budget_target) {
         if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
         wait_for_submit(budget_target, true);
         continue;
@@ -3009,7 +3044,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto copy = *pending.generated_copy;
       bool source_deferred = false;
       const auto result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done,
-                                          fixed ? nullptr : submit_budget, false,
+                                          fixed ? nullptr : submit_budget, budget_target,
                                           source_phase_allowance != 0 ? backpressure : nullptr, &source_deferred);
       if (source_deferred) continue;
       if (result == S_OK) {
@@ -3044,8 +3079,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       current = *pending.copied_to;
     }
     const bool cancel_base = cancelled();
-    if (!cancel_base && source_paced && !source_budget_active()) continue;
-    if (submit_budget != nullptr && !fixed && !cancel_base && Clock::now() < budget_target) {
+    if (cancel_base != cancel_output || retiring_output() != retire_output || settings_() != current_settings_
+        || (source_paced && !source_budget_active())) continue;
+    if (Clock::now() < budget_target) {
       if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
       wait_for_submit(budget_target, true);
       continue;
@@ -3054,11 +3090,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       receipt->first_read_fence = worker_->d3d_done.Get();
       receipt->first_read_value = pending.last_read;
     }
-    if (cancel_base) chosen_slot.reset();
     bool source_deferred = false;
     const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read,
-                                        fixed && !cancel_base ? nullptr : submit_budget, cancel_base,
-                                        !cancel_base && source_phase_allowance != 0 ? backpressure : nullptr, &source_deferred);
+                                         fixed ? nullptr : submit_budget, budget_target,
+                                         source_phase_allowance != 0 ? backpressure : nullptr, &source_deferred);
     if (source_deferred) continue;
     if (base_attempted != nullptr) *base_attempted = true;
     ObserveBaseReadiness(&pending.base_readiness, Clock::now());
@@ -3074,14 +3109,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                            .clock_epoch = pacing_epoch_,
                                            .at = std::max(last_output_submitted_, TimeAt(now + base_tail))};
       }
-      last_base_used_optional_slot_ = pending.used_optional_slot;
+      last_base_used_optional_slot_ = pending.used_optional_slot || pending.base_blocked_by_output_limit;
       if (pending.source.sequence != 0) {
         // The earliest legitimate B-only opportunity remains a clock sample
         // even when playout chose to use a later opportunity for this B.
         if (pending.first_base_opportunity) {
           RefineSourceToOutput(TimeAt(pending.first_base_opportunity->time) - pending.source.source_clock,
                                pending.source.sequence, false);
-        } else if (!source_to_output_ && !pending.used_optional_slot) {
+        } else if (!source_to_output_ && !last_base_used_optional_slot_) {
           RefineSourceToOutput(last_output_submitted_ - pending.source.source_clock, pending.source.sequence, false);
         }
       }
@@ -3128,18 +3163,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   }
 }
 
-inline bool Window::HasOwnedOutputDebt(const Settings& settings, Clock::time_point now) const noexcept {
-  if (!settings.enabled || settings.output_fps == 0 || output_limit_.owner != PacingOwner::NEXUS
-      || output_limit_.target_fps != settings.output_fps || !next_budget_submission_
-      || last_output_submit_begin_ == Clock::time_point{}) return false;
-  return *next_budget_submission_ > Milliseconds(now);
-}
-
 inline void Window::Disable(ResetScope scope) noexcept {
   ResetHistory();
   pending_.reset();
   const auto settings = settings_();
-  if (scope == ResetScope::OUTPUT || !HasOwnedOutputDebt(settings, Clock::now())) {
+  if (scope == ResetScope::OUTPUT || !settings.enabled || settings.output_fps == 0
+      || output_limit_.owner != PacingOwner::NEXUS) {
     last_output_submit_begin_ = {};
     last_output_submitted_ = {};
     last_output_ordinal_ = 0;
@@ -3147,6 +3176,7 @@ inline void Window::Disable(ResetScope scope) noexcept {
     last_output_was_base_ = false;
     last_output_budget_wait_ = {};
     next_budget_submission_.reset();
+    physical_presents_.Reset();
     output_period_ = {};
     fixed_clock_ = {};
     last_fixed_slot_.reset();

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <optional>
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
@@ -45,6 +46,31 @@ constexpr double Milliseconds(Clock::time_point time) noexcept {
 inline Clock::time_point TimeAt(double milliseconds) noexcept {
   return Clock::time_point(std::chrono::ceil<Clock::duration>(std::chrono::duration<double, std::milli>(milliseconds)));
 }
+
+class PhysicalPresentHistory {
+ public:
+  Clock::time_point Earliest(uint32_t fps, std::optional<Clock::time_point> preceding = {}) const noexcept {
+    if (fps == 0) return {};
+    const auto count = accepted_.size() + (preceding ? 1u : 0u);
+    if (count < fps) return {};
+    const auto index = count - fps;
+    return (index == accepted_.size() ? *preceding : accepted_[index]) + std::chrono::seconds(1);
+  }
+
+  void Record(Clock::time_point called) {
+    while (!accepted_.empty() && accepted_.front() + std::chrono::seconds(1) <= called) {
+      accepted_.pop_front();
+    }
+    accepted_.push_back(called);
+  }
+
+  void Reset() noexcept { accepted_.clear(); }
+
+ private:
+  // The same output and configured cap share one second of successful calls
+  // across source changes. Failed attempts do not spend that budget.
+  std::deque<Clock::time_point> accepted_;
+};
 
 // Repay a timer wake's lateness on the next source. A late producer, a
 // cancelled wait or a whole missed period starts a fresh cadence.

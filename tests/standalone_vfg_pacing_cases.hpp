@@ -432,14 +432,50 @@ inline void CheckBudgetTransitions() {
         "VFG fixed transition after an ordinary call incurs no additional floor");
   Check(budget.FixedCarryFloor(50., 3.) == 50., "VFG expired debt adds no fixed slot restriction");
 
-  // A forced B at 7 ms bypasses the current wait, but its successful call
-  // still charges that same ledger. A busy receipt leaves the old value.
-  const auto after_cancelled_base = budget.AfterUnpaced(7.);
-  Check(after_cancelled_base.next_at == budget.next_at + PERIOD && after_cancelled_base.mode == SubmitBudget::Mode::PER_FRAME,
-        "VFG cancellation can deliver B without refunding the accepted source group's debt");
-  Check(after_cancelled_base.FixedCarryFloor(9., 7.) == after_cancelled_base.next_at
+  // The B after withdrawal has no source grant. It uses the owed slot and
+  // keeps its identity if the physical call at that slot comes back busy.
+  Check(budget.Earliest(0) == budget.next_at && budget.Earliest(0) > 7.,
+        "VFG a cancelled group's B uses its outstanding physical deadline");
+  const auto after_base = budget.After(budget.Earliest(0));
+  Check(after_base.next_at == budget.next_at + PERIOD && after_base.mode == SubmitBudget::Mode::PER_FRAME,
+        "VFG a successful retry spends only one outstanding physical slot");
+  Check(after_base.FixedCarryFloor(9., budget.Earliest(0)) == 9.
             && budget.FixedCarryFloor(9., 3.) == budget.next_at,
-        "VFG only an accepted forced B increases the inherited debt");
+        "VFG a successful B settles carried source-group debt");
+}
+
+inline void CheckRollingPhysicalLimit() {
+  namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;
+  using namespace std::chrono_literals;
+  const auto start = vfg::Clock::time_point{} + 10s;
+  vfg::PhysicalPresentHistory history;
+  // Three B/I calls from a paid source expire individually. The source grant
+  // can still shape the group, but it cannot create more calls in this window.
+  history.Record(start);
+  history.Record(start + 1ms);
+  history.Record(start + 9ms);
+  Check(history.Earliest(3) == start + 1s && history.Earliest(0) == vfg::Clock::time_point{},
+        "VFG accepts an elapsed rolling quota and honors explicit unlimited");
+  Check(history.Earliest(2) == start + 1s + 1ms && history.Earliest(4) == vfg::Clock::time_point{},
+        "VFG reads the allowance from the requested number of successful calls");
+  Check(history.Earliest(3, start + 1s) == start + 1s + 1ms
+            && history.Earliest(1, start + 1s) == start + 2s,
+        "VFG projects the following B after an additional I without consuming that I");
+  Check(history.Earliest(3) == start + 1s, "VFG a busy or predicted Present consumes no allowance");
+  history.Record(start + 5s);
+  Check(history.Earliest(1) == start + 6s && history.Earliest(2) == vfg::Clock::time_point{},
+        "VFG a late wake expires old calls and records just the current success");
+  history.Reset();
+  Check(history.Earliest(1) == vfg::Clock::time_point{}, "VFG a new physical owner starts without old output history");
+
+  constexpr uint32_t VRR_CAP = 116;
+  for (uint32_t i = 0; i < VRR_CAP; ++i) {
+    history.Record(start + i * 8600us);
+  }
+  const playout::SubmitBudget paid{vfg::Milliseconds(start + 998ms), 1000. / VRR_CAP,
+                                    playout::SubmitBudget::Mode::SOURCE_GROUP};
+  Check(vfg::TimeAt(paid.Earliest(2)) < start + 998ms && history.Earliest(VRR_CAP) == start + 1s,
+        "VFG a paid 3x source cannot spend a 117th physical call inside the first second");
 }
 
 inline void Run() {
@@ -447,6 +483,7 @@ inline void Run() {
   CheckDisplayOpportunities();
   CheckContinuousCap();
   CheckBudgetTransitions();
+  CheckRollingPhysicalLimit();
 }
 
 }  // namespace standalone_vfg_pacing_cases
