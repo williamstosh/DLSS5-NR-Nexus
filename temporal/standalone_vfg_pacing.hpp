@@ -49,19 +49,45 @@ inline Clock::time_point TimeAt(double milliseconds) noexcept {
 
 class PhysicalPresentHistory {
  public:
+  struct Entry {
+    Clock::time_point called, display;
+    uint32_t ordinal = 0, phase = 0;
+    bool matched = false;
+  };
+
   Clock::time_point Earliest(uint32_t fps, std::optional<Clock::time_point> preceding = {}) const noexcept {
     if (fps == 0) return {};
     const auto count = accepted_.size() + (preceding ? 1u : 0u);
     if (count < fps) return {};
     const auto index = count - fps;
-    return (index == accepted_.size() ? *preceding : accepted_[index]) + std::chrono::seconds(1);
+    return (index == accepted_.size() ? *preceding : accepted_[index].called) + std::chrono::seconds(1);
   }
 
-  void Record(Clock::time_point called) {
-    while (!accepted_.empty() && accepted_.front() + std::chrono::seconds(1) <= called) {
+  Clock::time_point DisplayCallFloor(uint32_t fps, Clock::duration tail,
+                                     std::optional<Clock::time_point> preceding_display = {}) const noexcept {
+    const auto count = accepted_.size() + (preceding_display ? 1u : 0u);
+    if (fps == 0 || count < fps) return {};
+    const auto index = count - fps;
+    const auto display = index == accepted_.size() ? *preceding_display : accepted_[index].display;
+    return display + std::chrono::seconds(1) - tail;
+  }
+
+  const Entry* Match(uint32_t ordinal, Clock::time_point scan, Clock::time_point observed) noexcept {
+    if (!ordinal || accepted_.empty() || !accepted_.back().ordinal) return nullptr;
+    const uint32_t behind = accepted_.back().ordinal - ordinal;
+    if (behind >= accepted_.size()) return nullptr;
+    auto& entry = accepted_[accepted_.size() - 1 - behind];
+    if (entry.ordinal != ordinal || entry.matched || !InPhysicalPresentInterval(scan, entry.called, observed)) return nullptr;
+    entry.display = scan;
+    entry.matched = true;
+    return &entry;
+  }
+
+  void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {}) {
+    while (!accepted_.empty() && accepted_.front().display + std::chrono::seconds(1) <= called) {
       accepted_.pop_front();
     }
-    accepted_.push_back(called);
+    accepted_.push_back({called, called + predicted_tail, ordinal, phase});
   }
 
   void Reset() noexcept { accepted_.clear(); }
@@ -69,7 +95,7 @@ class PhysicalPresentHistory {
  private:
   // The same output and configured cap share one second of successful calls
   // across source changes. Failed attempts do not spend that budget.
-  std::deque<Clock::time_point> accepted_;
+  std::deque<Entry> accepted_;
 };
 
 constexpr bool SourceBudgetOffer(Clock::time_point now, Clock::time_point due, bool wait_for_source) noexcept {

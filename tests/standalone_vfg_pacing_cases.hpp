@@ -543,6 +543,16 @@ inline void CheckRollingPhysicalLimit() {
   using namespace std::chrono_literals;
   const auto start = vfg::Clock::time_point{} + 10s;
   vfg::PhysicalPresentHistory history;
+  vfg::PhysicalPresentHistory receipts;
+  receipts.Record(start, 40, 0, 1ms);
+  receipts.Record(start + 9ms, 41, 1, 2ms);
+  const auto* matched = receipts.Match(40, start + 3ms, start + 10ms);
+  Check(matched && matched->phase == 0 && matched->matched && matched->display == start + 3ms
+            && !receipts.Match(40, start + 4ms, start + 10ms)
+            && !receipts.Match(41, start + 8ms, start + 10ms)
+            && receipts.Earliest(2) == start + 1s
+            && receipts.DisplayCallFloor(2, 500us) == start + 1s + 2500us,
+        "VFG a delayed matching ordinal refines that output's one-second display floor, not the newest phase or its call time");
   // Three B/I calls from a paid source expire individually. The source grant
   // can still shape the group, but it cannot create more calls in this window.
   history.Record(start);

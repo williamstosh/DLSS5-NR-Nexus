@@ -1972,6 +1972,10 @@ inline void Window::ObserveOutput() noexcept {
       || qpc.QuadPart < statistics.SyncQPCTime.QuadPart || frequency.QuadPart <= 0) return;
   const auto observed_at = TimeFromQpc(qpc.QuadPart, frequency.QuadPart);
   const auto clock_sample = TimeFromQpc(statistics.SyncQPCTime.QuadPart, frequency.QuadPart);
+  const auto* recent = (MatchesPresentRefresh(statistics.PresentCount, statistics.PresentCount,
+                                               statistics.PresentRefreshCount, statistics.SyncRefreshCount)
+                            ? physical_presents_.Match(statistics.PresentCount, clock_sample, observed_at) : nullptr);
+  if (recent != nullptr) MeasureDuration(recent->display - recent->called, &call_to_scan_[recent->phase]);
   const bool matched_scan = MatchesPresentRefresh(last_output_ordinal_, statistics.PresentCount,
                                                   statistics.PresentRefreshCount, statistics.SyncRefreshCount)
       && InPhysicalPresentInterval(clock_sample, last_output_submit_begin_, observed_at);
@@ -2021,7 +2025,7 @@ inline void Window::ObserveOutput() noexcept {
   base_display_timing_.ObserveReceipt(feedback, last_output_submitted_, observed_at);
   if (last_output_scan_ != Clock::time_point{} || !matched_scan) return;
   last_output_scan_ = clock_sample;
-  MeasureDuration(last_output_scan_ - last_output_submit_begin_, &call_to_scan_[last_physical_phase_]);
+  if (recent == nullptr) MeasureDuration(last_output_scan_ - last_output_submit_begin_, &call_to_scan_[last_physical_phase_]);
   if (fixed_clock_.IsValid()) {
     const auto retired_slot = refresh_ordinal_ + (last_output_was_base_ && pacing_sync_ > 1 ? pacing_sync_ - 1 : 0);
     if (!last_fixed_slot_ || *last_fixed_slot_ < retired_slot) {
@@ -2465,7 +2469,7 @@ inline HRESULT Window::PresentPhysical(
     last_output_submit_begin_ = called;
     last_output_submitted_ = returned;
     if (output_limit_.target_fps != 0) {
-      physical_presents_.Record(called);
+      physical_presents_.Record(called, ordinal, phase, call_to_scan_[phase]);
     }
     if (budget != nullptr && budget->mode != pacing::playout::SubmitBudget::Mode::VRR_INTERVAL) {
       next_budget_submission_ = budget->After(Milliseconds(called)).next_at;
@@ -2649,6 +2653,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                           && (counters_.enabled || output_limit_.owner == PacingOwner::NEXUS)
                           && surface_.SupportsInterpolation() ? current_settings_.output_fps : 0u);
     if (cap != output_limit_.target_fps) {
+      if (display_vrr_.status == DisplayVrrStatus::OK && display_vrr_.in_vrr_mode) {
+        // A new source pacing contract changes queue residency. Timing from
+        // the saturated queue is not a display-tail sample of the new one.
+        base_display_timing_ = {};
+        call_to_scan_ = {};
+        display_cost_ = {};
+      }
       output_limit_ = {.target_fps = cap, .owner = (cap != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
       last_output_budget_wait_ = {};
       next_budget_submission_.reset();
@@ -3060,7 +3071,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (capped_output) {
           image_call = std::max(image_call, TimeAt(capped_output->budget.Earliest(0, call_tail(choice.phase))));
         }
-        const auto after_image = physical_presents_.Earliest(cap, image_call);
+        if (paid_vrr) {
+          image_call = std::max(image_call, TimeAt(group.PaidCallAt(choice.phase, cap_period,
+                                                                    call_tail(choice.phase), successor_due)));
+        }
+        auto after_image = physical_presents_.Earliest(cap, image_call);
+        if (paid_vrr) {
+          after_image = std::max(after_image, physical_presents_.DisplayCallFloor(cap, call_to_scan_[0],
+                                     image_call + call_to_scan_[choice.phase]));
+        }
         const auto base_after_window = Milliseconds(after_image) + Milliseconds(submit_cost_)
             + (fixed ? 0. : Milliseconds(base_display_cost));
         if (after_image > std::max(sampled, rolling_due) && base_after_window > image_limit) {
@@ -3218,6 +3237,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         budget_target = std::max(budget_target, TimeAt(pending.playout->PaidCallAt(
             phase, cap_period, call_tail(phase), successor_due)));
       }
+    }
+    if (vrr_cap && !cancelled()) {
+      budget_target = std::max(budget_target, physical_presents_.DisplayCallFloor(cap, call_to_scan_[phase]));
     }
 
     auto current = chain_->GetCurrentBackBufferIndex();
