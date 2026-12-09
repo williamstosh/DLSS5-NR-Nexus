@@ -17,6 +17,7 @@
 namespace renodx::addons::dlss5::temporal_backend::xefg_stage_timing {
 
 inline constexpr uint32_t OUTPUT_COPY_GROUP = 3;
+inline constexpr uint32_t VFG_OUTPUT_COPY_GROUP = 4;
 
 inline TraceLoggingHProvider Provider() noexcept {
   TRACELOGGING_DEFINE_PROVIDER_STORAGE(
@@ -193,6 +194,13 @@ class Sample {
   }
 
   bool Active() const noexcept { return active_; }
+
+  void AbandonInFlight() noexcept {
+    if (!active_ && (fence_ == nullptr || fence_->GetCompletedValue() >= fence_value_)) return;
+    // A submitted list without a proven retirement can still write both objects.
+    queries_.Detach();
+    readback_.Detach();
+  }
 
   void Mark(ID3D12GraphicsCommandList* commands, uint32_t index) noexcept {
     if (!active_ || commands == nullptr || index >= count_) return;

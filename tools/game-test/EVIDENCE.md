@@ -57,6 +57,7 @@
   - 异步呈现以 `StandaloneVfgIntake` 的同链、同源和入站 QPC 关联游戏线程与呈现线程。`intake_qpc` 表示 Nexus 接收基础帧的时点，`dxgi_acceptance` 仍由物理调用核定。游戏调用耗时使用游戏线程的入口和返回时间。
   - DX11 Bridge 的 `BorrowedClean` 表示入站取得 GUI 合成前场景图的读权。用过滤读取器导出 XML，按物理链、源 epoch、序号和颜色版本关联 `StandaloneVfgBorrowedCleanPack`，可确认哪张场景图实际提交了模型输入复制。事件保留源围栏、复制围栏及各自的值，复制完成时间和实显时间分别从 GPU 和显示记录取证。
   - DEV 的 `StandaloneVfgOrdinalObservation` 用物理链及成功序号关联同图：上一序号最后一次查询、本序号首次查询与 DXGI 同步钟分别计时，和原 ETL 的同图硬件呈现核对。查询区间本身不是硬件扫描区间。`StandaloneVfgBaseCopyAtPresent` 单列实际调用前是否已经观察到基础图复制围栏完成。
+  - 原窗备图 `StandaloneVfgOutputPrepare / StandaloneVfgOutputChoice` 提供每次真实 CPU 录制/调用的选择时点；`FrameGpuStages`（StageGroup 4）仅在同源复制围栏退役后读回实际 GPU 指令时间。用相同复制围栏和值关联同图物理 Present，区分 CPU 开销、GPU 启动前排队、图像转换及 GUI，再按原 ETL 的同图实显判断显示尾段。
   - 已接纳同源插帧后，`StandaloneVfgRemainingHandoff` 记录仍有可读相时准备提交的选择。源入站是各 `FromArrivalUs` 的零点。`AdmissionBaseTailMs` 为入组时预留的基础帧尾耗，`CurrentBaseTailMs` 和各成本字段为本次选择的估计。按同源序号和相位对照随后的物理 Present、GPU 退役和实扫，可以复核一次选择实际用去的时间。
   - `display_status` 取同 ETL 中 PID、交换链、Present Start QPC 精确相同的唯一 PresentMon 记录。只有显式丢弃才记 `dropped`。`displayed_qpc` 从该记录的显示延迟还原。`presentmon_render_complete_qpc` 仅在同一实显记录给出有效的渲染完成时间时填写，用于分开物理 Present 的 GPU 完成与后续翻转等待。VFG 图像就绪与 NR 输入围栏仍各用自身的时间字段。`display_phase` 还要求两个同代 B 与该 I 的显示时间唯一且顺序有效。光学扫描、画面内容、完整窗倍率和跟手感须有相应的独立证据。
   - `online_pixel_witness_available` 取物理呈现事件的显式声明。新路径记录 `false`，旧事件缺声明时为 `null`。GPU 可读、接纳、实显计数与该值独立。同图是否不同于两个端点、各相像素是否互异，仍须原有端点证据或独立采得且能归属到该图的像素。采集回执的 `pixels=captured` 仅表示取得带转镜前基准的采样，逐相内容或首响仍需核对相应画面。

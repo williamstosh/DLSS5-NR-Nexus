@@ -530,10 +530,20 @@ struct Recording {
   std::atomic_uint64_t* last_use = nullptr;
   std::atomic_uint64_t* last_image_read = nullptr;
   bool submitted = false, recovery = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  xefg_stage_timing::Sample output_sample;
+  uint64_t trace_epoch = 0, trace_source = 0, close_end_qpc = 0, execute_qpc = 0, executed_qpc = 0;
+  bool trace_output = false;
+#endif
 
   void CommitSubmitted(ID3D12Fence* fence, uint64_t completed_value) noexcept {
     completion = fence;
     value = completed_value;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (trace_output) {
+      output_sample.Submitted(fence, value, trace_epoch, trace_source);
+    }
+#endif
     if (gui_binding.recorded) {
       gui_binding.CommitSubmitted(fence, value);
     }
@@ -558,6 +568,10 @@ struct Recording {
     completion = nullptr;
     value = 0;
     submitted = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace_output = false;
+    close_end_qpc = execute_qpc = executed_qpc = 0;
+#endif
   }
 };
 
@@ -754,6 +768,7 @@ class Window {
     bool base_blocked_by_output_limit = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_reported_qpc = 0;
+    uint64_t decision_begin_qpc = 0, decision_end_qpc = 0;
     uint64_t final_color_producer_fence = 0, final_color_producer_value = 0, producer_completed_at_arrival = 0;
     uint32_t previous_phase_reported_ordinal = 0, base_feedback_probes = 0;
     uint32_t phase_feedback_ordinal = 0, deferred_for_predecessor = 0, skipped_for_predecessor = 0;
@@ -1438,6 +1453,10 @@ inline void RecordingPool::AbandonInFlight() noexcept {
     if (recording.submitted) {
       // An unprovable read must also keep the Bridge writer's lease busy.
       recording.bridge_clean_read.Detach();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      // A query heap/readback used by this unresolved list has the same lifetime.
+      recording.output_sample.AbandonInFlight();
+#endif
     }
     recording.destination.Detach();
     recording.gui_source.Detach();
@@ -1510,6 +1529,9 @@ inline HRESULT RecordingPool::Seal() noexcept {
 
 inline HRESULT RecordingPool::Submit(Recording* recording, Clock::time_point deadline) noexcept {
   const auto close = recording->commands->Close();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (recording->trace_output) recording->close_end_qpc = xefg_stage_timing::Qpc();
+#endif
   const bool expired = deadline != Clock::time_point{} && Clock::now() >= deadline;
   if (FAILED(close) || expired) {
     recording->gui_binding.DiscardRecording();
@@ -1525,7 +1547,16 @@ inline HRESULT RecordingPool::Submit(Recording* recording, Clock::time_point dea
     }
   }
   ID3D12CommandList* commands = recording->commands.Get();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (recording->trace_output) recording->execute_qpc = xefg_stage_timing::Qpc();
+#endif
   queue_->ExecuteCommandLists(1, &commands);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (recording->trace_output) {
+    recording->executed_qpc = xefg_stage_timing::Qpc();
+    recording->output_sample.RecordCpu(recording->execute_qpc, recording->executed_qpc);
+  }
+#endif
   recording->submitted = true;
   if (recording->recovery) return S_OK;
   unsealed_ = recording;
@@ -1592,14 +1623,38 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
                                         const SharedImage* image, ID3D12Resource* ui, bool nonblocking,
                                         uint32_t* destination_index, uint64_t* last_read,
                                         Clock::time_point deadline) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const bool tracing = xefg_stage_timing::Enabled();
+  const auto stamp = [tracing]() -> uint64_t { return tracing ? xefg_stage_timing::Qpc() : 0; };
+  const auto entry_qpc = stamp();
+#endif
   *destination_index = chain_->GetCurrentBackBufferIndex();
   ComPtr<ID3D12Resource> backbuffer;
   auto result = chain_->GetBuffer(*destination_index, IID_PPV_ARGS(&backbuffer));
   if (FAILED(result)) return result;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto buffer_qpc = stamp();
+#endif
   if (texture != nullptr && !MatchesSurface(texture->GetDesc(), surface_)) return E_INVALIDARG;
   const bool async_base = image == nullptr && pending_->async_intake;
   auto* recording = display_recordings_.Start(nonblocking, &result, async_base);
   if (recording == nullptr) return result;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto slot_qpc = stamp();
+  recording->trace_output = tracing;
+  if (tracing) {
+    recording->trace_epoch = pending_->source.epoch;
+    recording->trace_source = pending_->source.sequence;
+  }
+  auto* gpu = (tracing ? &recording->output_sample : nullptr);
+  if (gpu != nullptr) {
+    gpu->Start(worker_->device.Get(), queue_.Get(),
+               {.group = xefg_stage_timing::VFG_OUTPUT_COPY_GROUP, .epoch = pending_->source.epoch,
+                .sequence = pending_->source.sequence, .color_version = pending_->source.color_version}, 3);
+    gpu->Mark(recording->commands.Get(), 0);
+  }
+  const auto probe_qpc = stamp();
+#endif
   recording->destination = std::move(backbuffer);
   if (image != nullptr) {
     recording->images = pending_->images;
@@ -1643,6 +1698,10 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
         Transition(recording->source.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, source_state)};
     recording->commands->ResourceBarrier(barriers, after.data());
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (gpu != nullptr) gpu->Mark(recording->commands.Get(), 1);
+  const auto color_qpc = stamp();
+#endif
   if (ui != nullptr) {
     auto& compositor = pending_->images->compositor;
     const auto descriptors = compositor.PrepareOwnedFfxDescriptors(&recording->gui_binding, ui);
@@ -1659,7 +1718,34 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
       return E_FAIL;
     }
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto gui_qpc = stamp();
+  if (gpu != nullptr) {
+    gpu->Mark(recording->commands.Get(), 2);
+    gpu->Resolve(recording->commands.Get());
+  }
+  const auto close_qpc = stamp();
+#endif
   result = display_recordings_.Submit(recording, deadline);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (tracing) {
+    const auto sealed_qpc = stamp();
+    const auto phase = (image != nullptr ? static_cast<uint32_t>(image - pending_->batch->outputs.data()) + 1 : 0u);
+    TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgOutputPrepare", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+        TraceLoggingUInt64(pending_->source.epoch, "SourceEpoch"), TraceLoggingUInt64(pending_->source.sequence, "SourceSequence"),
+        TraceLoggingUInt32(phase, "Phase"), TraceLoggingBool(ui != nullptr, "HasGui"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(recording->completion), "CopyFence"),
+        TraceLoggingUInt64(recording->value, "CopyFenceValue"), TraceLoggingInt32(result, "HResult"),
+        TraceLoggingBool(recording->submitted, "Executed"), TraceLoggingUInt64(pending_->decision_begin_qpc, "DecisionBeginQpc"),
+        TraceLoggingUInt64(pending_->decision_end_qpc, "DecisionEndQpc"), TraceLoggingUInt64(entry_qpc, "EntryQpc"),
+        TraceLoggingUInt64(buffer_qpc, "BufferAcquiredQpc"), TraceLoggingUInt64(slot_qpc, "RecordingAcquiredQpc"),
+        TraceLoggingUInt64(probe_qpc, "ProbeSetupEndQpc"), TraceLoggingUInt64(color_qpc, "ColorRecordedQpc"),
+        TraceLoggingUInt64(gui_qpc, "GuiRecordedQpc"), TraceLoggingUInt64(close_qpc, "CloseBeginQpc"),
+        TraceLoggingUInt64(recording->close_end_qpc, "CloseEndQpc"), TraceLoggingUInt64(recording->execute_qpc, "ExecuteBeginQpc"),
+        TraceLoggingUInt64(recording->executed_qpc, "ExecuteEndQpc"), TraceLoggingUInt64(sealed_qpc, "SubmitEndQpc"));
+  }
+#endif
   // ExecuteCommandLists can succeed before its fence signal fails. Retain
   // that read and invalidate any previous copy of the physical buffer then too.
   if (recording->submitted) {
@@ -2562,6 +2648,15 @@ inline HRESULT Window::PresentPhysical(
     if (result == S_OK && FAILED(chain_->GetLastPresentCount(&ordinal))) ordinal = 0;
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
+  if (tracing) {
+    // A copy may have been prepared by an earlier decision. Record the actual calling turn separately.
+    TraceLoggingWrite(trace::Provider(), "StandaloneVfgOutputChoice", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+        TraceLoggingUInt64(pending.source.epoch, "SourceEpoch"), TraceLoggingUInt64(pending.source.sequence, "SourceSequence"),
+        TraceLoggingUInt32(phase, "Phase"), TraceLoggingUInt32(ordinal, "PresentOrdinal"),
+        TraceLoggingUInt64(copy_value, "CopyFenceValue"), TraceLoggingUInt64(pending.decision_begin_qpc, "DecisionBeginQpc"),
+        TraceLoggingUInt64(pending.decision_end_qpc, "DecisionEndQpc"), TraceLoggingUInt64(begin, "PresentBeginQpc"));
+  }
   if (tracing && phase == 0 && ordinal != 0) {
     const auto& copy = pending.base_readiness;
     TraceLoggingWrite(trace::Provider(), "StandaloneVfgBaseCopyAtPresent", TraceLoggingLevel(5),
@@ -2801,6 +2896,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     ObserveOutput();
     physical_presents_.SetDisplayEpoch(pacing_epoch_);
     const auto sampled = Clock::now();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    pending.decision_begin_qpc = (xefg_stage_timing::Enabled() ? xefg_stage_timing::Qpc() : 0);
+#endif
     const auto now = Milliseconds(sampled);
     ObserveBaseReadiness(&pending.base_readiness, sampled);
     const bool full_base_ready = !pending.base_readiness.Pending() && pending.base_readiness.completed != UINT64_MAX;
@@ -3385,6 +3483,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                                 || choice.action == playout::Action::RETRY_BASE)) {
       choice = {};
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    pending.decision_end_qpc = (pending.decision_begin_qpc != 0 ? xefg_stage_timing::Qpc() : 0);
+#endif
     if (fixed && full_base_ready && !base_staged && !pending.generated_copy
         && first_base == base_opportunities_end && !cancel_output && choice.action != playout::Action::IMAGE) {
       // A long B copy can span refreshes. Start it on the writable buffer;

@@ -39,7 +39,8 @@ bool IsVfgTask(std::wstring_view name) {
       || name == L"Dx11ApplicationPresent" || name == L"Dx12ApplicationPresent"
       || name == L"StandaloneVfgIntake" || name == L"StandaloneVfgBorrowedCleanPack"
       || name == L"StandaloneVfgRemainingHandoff" || name == L"StandaloneVfgOrdinalObservation"
-      || name == L"StandaloneVfgBaseCopyAtPresent";
+      || name == L"StandaloneVfgBaseCopyAtPresent" || name == L"StandaloneVfgOutputPrepare"
+      || name == L"StandaloneVfgOutputChoice" || name == L"FrameGpuStages";
 }
 
 void AppendXml(std::string& xml, std::wstring_view value) {
