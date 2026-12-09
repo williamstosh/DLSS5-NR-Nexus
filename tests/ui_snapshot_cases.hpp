@@ -1674,8 +1674,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check_motion_label("NVOF source scale", "NVIDIA光流源画面比例");
       }
       const auto& estimator_label = check_motion_label("Motion estimator", "运动估算器");
-      check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
-            "the quality page omits the retired depth estimator controls");
+      check(std::ranges::none_of(rendered_text, [](const auto& row) {
+        return row.text == "Depth estimator" || row.text == "深度估算器"
+            || row.text == "DA2 input resolution" || row.text == "DA2 推理分辨率";
+      }), "the quality page omits the retired depth estimator controls");
       check_motion_label("NVOF preset", "NVIDIA光流档位");
       check_motion_label("NVOF analysis size", "NVIDIA光流分析尺寸");
       check_motion_label("NVOF output grid", "NVIDIA光流输出网格");
