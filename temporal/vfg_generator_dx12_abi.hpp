@@ -104,6 +104,7 @@ struct CudaApi {
   int (WINAPI* destroy_event)(CudaEvent) = nullptr;
   int (WINAPI* import_memory)(CudaMemory*, const MemoryImport*) = nullptr;
   int (WINAPI* map_buffer)(CudaPointer*, CudaMemory, const BufferMapping*) = nullptr;
+  int (WINAPI* copy_device_to_device)(CudaPointer, CudaPointer, std::size_t, CudaStream) = nullptr;
   int (WINAPI* free_buffer)(CudaPointer) = nullptr;
   int (WINAPI* destroy_memory)(CudaMemory) = nullptr;
   int (WINAPI* import_fence)(CudaSemaphore*, const FenceImport*) = nullptr;

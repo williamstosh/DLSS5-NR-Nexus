@@ -743,8 +743,8 @@ struct PhaseWorkTiming {
 };
 #endif
 
-// Advance the effect once this phase's CUDA commands have completed. The
-// comparison can then publish the earlier phase while the next Run submits.
+// A pair owns at most one submission per generated phase. The SDK worker
+// can fill those slots while the verifier certifies and publishes them in order.
 class PhaseVerifier {
  public:
   struct Work {
@@ -768,27 +768,23 @@ class PhaseVerifier {
 
   bool Enqueue(const Work& work) {
     std::unique_lock lock(mutex_);
-    wake_.wait(lock, [&] { return !work_; });
-    if (!result_.error.Ok()) return false;
+    if (!result_.error.Ok() || submitted_ == work_.size()) return false;
     if (work.batch.cancelled.load(std::memory_order_acquire)
         && (!work.time_after_base || !work.batch.base_presented.load(std::memory_order_acquire))) return false;
-    comparison_started_ = false;
-    work_.emplace(work);
-    wake_.notify_all();
-    // A later SDK call can contend with the execution of an earlier phase.
-    // The completion event gives the earlier phase priority on the effect's stream.
-    wake_.wait(lock, [&] { return comparison_started_ || !work_; });
-    return result_.error.Ok();
+    work_[submitted_++].emplace(work);
+    wake_.notify_one();
+    return true;
   }
 
   Result Finish() {
     std::unique_lock lock(mutex_);
-    wake_.wait(lock, [&] { return !work_; });
+    wake_.wait(lock, [&] { return retired_ == submitted_; });
+    retired_ = submitted_ = 0;
     return std::exchange(result_, {});
   }
 
  private:
-  Result Verify(const Work& work) {
+  static Result Verify(const Work& work) {
     auto& batch = work.batch;
     auto& generator = work.generator;
     const auto& submitted = work.submitted;
@@ -808,11 +804,6 @@ class PhaseVerifier {
     auto& progress = batch.phases[phase - 1];
     progress.Enter(ModelStage::VERIFYING, cuda_complete);
     work.worker.NotifyOutput();
-    {
-      std::unique_lock lock(mutex_);
-      comparison_started_ = true;
-      wake_.notify_all();
-    }
     const auto result = generator.FinishEndpointCheck(submitted);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (work.timing != nullptr) {
@@ -872,23 +863,28 @@ class PhaseVerifier {
   void Run(std::stop_token stop) {
     SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG verification");
     std::unique_lock lock(mutex_);
-    while (wake_.wait(lock, stop, [&] { return work_.has_value(); })) {
-      const auto work = *work_;
-      lock.unlock();
-      const auto verified = Verify(work);
-      lock.lock();
-      result_.error = verified.error;
-      result_.certified_phase |= verified.certified_phase;
-      work_.reset();
-      wake_.notify_all();
+    while (wake_.wait(lock, stop, [&] { return retired_ < submitted_; })) {
+      auto& entry = work_[retired_];
+      if (result_.error.Ok()) {
+        lock.unlock();
+        const auto verified = Verify(*entry);
+        lock.lock();
+        result_.error = verified.error;
+        result_.certified_phase |= verified.certified_phase;
+      }
+      entry.reset();
+      ++retired_;
+      if (retired_ == submitted_) {
+        wake_.notify_all();
+      }
     }
   }
 
   std::shared_mutex mutex_;
   std::condition_variable_any wake_;
-  std::optional<Work> work_;
+  std::array<std::optional<Work>, vfg::MAX_OUTPUT_SLOTS> work_;
+  size_t submitted_ = 0, retired_ = 0;
   Result result_;
-  bool comparison_started_ = false;
   std::jthread thread_;
 };
 
@@ -1057,7 +1053,12 @@ inline void RunGeneratorWorker(Worker& worker) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       observe_input();
 #endif
-      error = generator->BindPair(batch.previous, batch.current, batch.input_value, batch.multiplier);
+      const uint32_t bank_offset = *bank * vfg::MAX_OUTPUT_SLOTS;
+      std::optional<uint32_t> last_output_slot;
+      if (batch.EndPhase() - batch.FirstPhase() > 1) {
+        last_output_slot = bank_offset + batch.EndPhase() - 2;
+      }
+      error = generator->BindPair(batch.previous, batch.current, batch.input_value, batch.multiplier, last_output_slot);
 #if defined(NR_NEXUS_DEV_CONTROL)
       bound_at = stamp();
 #endif
@@ -1076,7 +1077,7 @@ inline void RunGeneratorWorker(Worker& worker) {
             std::shared_lock timing_lock(worker.mutex);
             time_after_base = !worker.first_phase_timed && worker.timing_generation == batch.generation;
           }
-          const auto submitted = generator->SubmitPhase(phase, *bank * vfg::MAX_OUTPUT_SLOTS + phase - 1, run_trace);
+          const auto submitted = generator->SubmitPhase(phase, bank_offset + phase - 1, run_trace);
           if (submitted) {
             batch.phases[phase - 1].Enter(ModelStage::CUDA);
             worker.RecordSubmittedPhase(batch, phase, revision);

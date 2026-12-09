@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -430,6 +431,8 @@ class Generator {
         || !bind(driver, "cuSignalExternalSemaphoresAsync", &cuda.signal)) {
       return fail(bind_error);
     }
+    // The direct-output path also works without this optional export.
+    (void)bind(driver, "cuMemcpyDtoDAsync_v2", &cuda.copy_device_to_device);
     if (const int result = cuda.init(0); result != 0) return fail({Status::CUDA_FAILED, "cuInit", result});
     int device_count = 0;
     if (const int result = cuda.device_count(&device_count); result != 0) {
@@ -636,9 +639,12 @@ class Generator {
   // The caller has queued an ordered D3D signal covering both input copies
   // in COMMON. The CUDA stream waits on that signal before running the effect.
   // The caller holds both inputs through EndPair and reserves each output
-  // through the actual D3D display read.
+  // through the actual D3D display read. For multiple phases, the caller
+  // reserves last_output_slot for this pair from BindPair through EndPair
+  // and uses it as the destination of the final phase.
   [[nodiscard]] Error BindPair(
-      uint32_t previous, uint32_t current, uint64_t input_fence_value, uint32_t multiplier) noexcept {
+      uint32_t previous, uint32_t current, uint64_t input_fence_value, uint32_t multiplier,
+      std::optional<uint32_t> last_output_slot = std::nullopt) noexcept {
     using namespace internal;
     if (!resources_ || GetCurrentThreadId() != worker_ || multiplier_ != 0) {
       return {Status::INVALID_STATE, "BindPair"};
@@ -646,7 +652,8 @@ class Generator {
     if (!failure_.Ok()) return failure_;
     if (previous >= INPUT_SLOT_COUNT || current >= INPUT_SLOT_COUNT || previous == current
         || multiplier < MIN_MULTIPLIER || multiplier > MAX_MULTIPLIER
-        || input_fence_value == 0 || input_fence_value == REMOVED_FENCE_VALUE) {
+        || input_fence_value == 0 || input_fence_value == REMOVED_FENCE_VALUE
+        || (last_output_slot && *last_output_slot >= OUTPUT_SLOT_COUNT)) {
       return {Status::INVALID_ARGUMENT, "BindPair"};
     }
     auto& resources = *resources_;
@@ -684,7 +691,9 @@ class Generator {
     previous_slot_ = previous;
     current_slot_ = current;
     failure_ = prepare();
-    if (!failure_.Ok() && resources.Drain().Ok()) {
+    if (failure_.Ok()) {
+      last_output_slot_ = (multiplier > MIN_MULTIPLIER ? last_output_slot : std::nullopt);
+    } else if (resources.Drain().Ok()) {
       multiplier_ = 0;
     }
     return failure_;
@@ -694,8 +703,8 @@ class Generator {
     return SubmitPhase(phase, phase - 1);
   }
 
-  // Calls are ordered on one effect and stream. Each Run gets an immutable
-  // destination and completion event for this pair.
+  // Calls are ordered on one effect and stream. Each submitted phase keeps
+  // its own output and completion event, even when the SDK reuses a destination.
   [[nodiscard]] PhaseSubmission SubmitPhase(
       uint32_t phase, uint32_t output_slot, [[maybe_unused]] const RunTraceContext* trace = nullptr) noexcept {
     using namespace internal;
@@ -707,6 +716,9 @@ class Generator {
         || (used_outputs_ & (1u << output_slot)) != 0) {
       return {.error = {Status::INVALID_ARGUMENT, "SubmitPhase"}};
     }
+    if (last_output_slot_ && ((*last_output_slot_ == output_slot) != (phase == multiplier_ - 1))) {
+      return {.error = {Status::INVALID_ARGUMENT, "SubmitPhase last output slot"}};
+    }
     if (next_output_value_ == REMOVED_FENCE_VALUE) return {.error = {Status::INVALID_STATE, "OutputFence value"}};
 
     auto& resources = *resources_;
@@ -716,12 +728,27 @@ class Generator {
       return {.error = failure_};
     }
     // Allocate phases on first use so a low multiplier keeps its smaller GPU working set.
+    const auto ensure_allocated = [&](Slot* slot) -> Error {
+      if (slot->buffer != nullptr) return {};
+      if (const auto allocated = resources.AllocateSlot(*slot); !allocated.Ok()) {
+        if (const auto released = resources.FreeSlot(*slot); !released.Ok()) {
+          failure_ = released;
+          return released;
+        }
+        return {Status::OUTPUT_ALLOCATION_FAILED, allocated.operation, allocated.native_code};
+      }
+      return {};
+    };
     auto& output = resources.outputs[output_slot];
-    if (output.buffer == nullptr) {
-      if (const auto allocated = resources.AllocateSlot(output); !allocated.Ok()) {
-        failure_ = resources.FreeSlot(output);
-        if (!failure_.Ok()) return {.error = failure_};
-        return {.error = {Status::OUTPUT_ALLOCATION_FAILED, allocated.operation, allocated.native_code}};
+    if (const auto error = ensure_allocated(&output); !error.Ok()) return {.error = error};
+    if (last_phase_ == 0 && last_output_slot_ && resources.cuda.copy_device_to_device != nullptr) {
+      // Give the current phase first claim on memory. If the reserved slot
+      // cannot be allocated, keep direct outputs for the rest of this pair.
+      auto& work = resources.outputs[*last_output_slot_];
+      if (const auto error = ensure_allocated(&work); error.Ok()) {
+        work_output_ = &work;
+      } else if (!failure_.Ok()) {
+        return {.error = error};
       }
     }
     if (output.completion == nullptr) {
@@ -734,13 +761,23 @@ class Generator {
     const auto output_value = next_output_value_++;
     const auto submit = [&]() -> Error {
       resources.stream_pending = true;
+      // The pipelined caller may submit before the verifier reaches this event.
+      // The direct fallback must retire the preceding Run before rebinding Dst.
+      if (last_direct_output_completion_ != nullptr) {
+        if (const int result = resources.cuda.synchronize_event(last_direct_output_completion_); result != 0) {
+          return {Status::CUDA_FAILED, "cuEventSynchronize(previous VFG output)", result};
+        }
+      }
       const auto effect = resources.effect;
       auto& api = resources.vfx;
       if (const int result = api.set_u32(effect, "FrameIndex", phase); result != 0) {
         return {Status::EVALUATION_FAILED, "FrameIndex", result};
       }
-      if (const int result = api.set_image(effect, "DstImage0", &output.image); result != 0) {
-        return {Status::EVALUATION_FAILED, "DstImage0", result};
+      auto& sdk_output = (work_output_ != nullptr ? *work_output_ : output);
+      if (work_output_ == nullptr || last_phase_ == 0) {
+        if (const int result = api.set_image(effect, "DstImage0", &sdk_output.image); result != 0) {
+          return {Status::EVALUATION_FAILED, "DstImage0", result};
+        }
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto run_begin = (trace != nullptr ? xefg_stage_timing::Qpc() : 0);
@@ -767,6 +804,14 @@ class Generator {
         retryable_run_failure_ = (run_result == NVCV_ERR_GENERAL);
         return {Status::EVALUATION_FAILED, "NvVFX_Run", run_result};
       }
+      // Preserve this phase before the next Run can overwrite the work slot.
+      if (&sdk_output != &output) {
+        if (const int result = resources.cuda.copy_device_to_device(
+                output.pixels, sdk_output.pixels, static_cast<std::size_t>(resources.buffer_desc.Width), resources.stream);
+            result != 0) {
+          return {Status::CUDA_FAILED, "cuMemcpyDtoDAsync_v2", result};
+        }
+      }
       const FenceSignal signal{.value = output_value};
       if (const int result = resources.cuda.signal(&resources.output_semaphore, &signal, 1, resources.stream); result != 0) {
         return {Status::CUDA_FAILED, "cuSignalExternalSemaphoresAsync", result};
@@ -788,6 +833,9 @@ class Generator {
 
     last_phase_ = phase;
     used_outputs_ |= 1u << output_slot;
+    if (last_output_slot_ && work_output_ == nullptr) {
+      last_direct_output_completion_ = output.completion;
+    }
     return {.phase = phase, .output_slot = output_slot, .submitted_value = output_value};
   }
 
@@ -924,6 +972,9 @@ class Generator {
     multiplier_ = 0;
     last_phase_ = 0;
     used_outputs_ = 0;
+    last_output_slot_.reset();
+    work_output_ = nullptr;
+    last_direct_output_completion_ = nullptr;
     if (retryable_run_failure_ && failure_.status == Status::EVALUATION_FAILED) {
       failure_ = {};
       if (can_retry_evaluation != nullptr) {
@@ -995,6 +1046,9 @@ class Generator {
   uint32_t previous_slot_ = 0, current_slot_ = 0;
   uint32_t last_phase_ = 0;
   uint32_t used_outputs_ = 0;
+  std::optional<uint32_t> last_output_slot_;
+  internal::Slot* work_output_ = nullptr;
+  internal::CudaEvent last_direct_output_completion_ = nullptr;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::vfg
