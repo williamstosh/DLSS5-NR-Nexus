@@ -149,7 +149,7 @@ class GamePacing {
 
     [[nodiscard]] constexpr Clock::time_point BaseBoundary(
         const Image& base, Clock::time_point earliest_base,
-        std::optional<Clock::time_point> next_base_ready = {}) const noexcept {
+        std::optional<Clock::time_point> successor_due = {}) const noexcept {
       auto limit = nominal_base_ + base_slack_;
       if (base.base_producer_at) {
         const auto produced = *base.base_producer_at + base.prepare_cost + base.copy_cost
@@ -159,9 +159,9 @@ class GamePacing {
         limit = std::max(nominal_base_, Align(produced) + base_slack_);
       }
       const auto boundary = std::max(limit, earliest_base);
-      // An already-ready successor limits optional delay. An unavailable
-      // current B can still leave time for a distinct I before it.
-      return next_base_ready ? std::min(boundary, std::max(earliest_base, *next_base_ready)) : boundary;
+      // Leave a distinct slot for a successor whose source is ready. A
+      // successor that can still scan on time leaves room for a useful I.
+      return successor_due ? std::min(boundary, std::max(earliest_base, *successor_due - SlotInterval())) : boundary;
     }
 
     [[nodiscard]] constexpr Clock::duration SlotInterval() const noexcept {
@@ -174,7 +174,7 @@ class GamePacing {
     // a fresh extension to I. Re-evaluate with the actual acceptance after a flip.
     [[nodiscard]] constexpr Decision Plan(Clock::time_point now, const Image& base,
                                           std::optional<Phase> phase = {},
-                                          std::optional<Clock::time_point> next_base_ready = {},
+                                          std::optional<Clock::time_point> successor_due = {},
                                           std::optional<Accepted> previous = {}) const noexcept {
       if (!previous) {
         previous = settings_.previous_base;
@@ -188,7 +188,7 @@ class GamePacing {
       following_base.budget_at = std::max(base.budget_at, candidate->accepted_at + settings_.output_interval);
       const auto after = Place(now, following_base,
                                Accepted{.accepted_at = candidate->accepted_at, .display_at = candidate->display_at}, now);
-      const auto boundary = BaseBoundary(base, result.base->display_at, next_base_ready);
+      const auto boundary = BaseBoundary(base, result.base->display_at, successor_due);
       if (after->display_at > boundary || candidate->display_at >= after->display_at) return result;
       result.phase = candidate;
       result.base_after_phase = after;

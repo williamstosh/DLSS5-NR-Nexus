@@ -67,6 +67,20 @@ static_assert([] {
 
 static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
+  constexpr auto now = start + 24ms;
+  constexpr vfg::GamePacing::Image base{.readable_at = now};
+  constexpr vfg::GamePacing::Schedule schedule(
+      {.source_period = 24ms, .multiplier = 3, .minimum_display_interval = 8ms}, start);
+  constexpr vfg::GamePacing::Phase phase{.index = 1, .image = {.readable_at = now}};
+  constexpr auto next_has_room = schedule.Plan(now, base, phase, start + 40ms);
+  constexpr auto next_would_wait = schedule.Plan(now, base, phase, start + 32ms);
+  return next_has_room.phase && next_has_room.phase->display_at == now
+         && next_has_room.base_after_phase && next_has_room.base_after_phase->display_at == start + 32ms
+         && next_would_wait.base && next_would_wait.base->display_at == now && !next_would_wait.phase;
+}(), "A GPU-ready successor leaves its own slot while a useful I and the current B fit before it.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point start{100ms};
   constexpr auto now = start + 26ms;
   constexpr vfg::GamePacing::Image initial_base{.readable_at = start};
   constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3,

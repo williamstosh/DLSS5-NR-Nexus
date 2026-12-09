@@ -39,6 +39,7 @@ class AsyncWindow {
     Snapshot base, scene, gui, media;
     std::shared_ptr<SourceTextures> textures;
     Window::PreparedModel model;
+    Window::QueuedBase queued_base;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
     uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
@@ -77,7 +78,7 @@ class AsyncWindow {
   HRESULT transfer_error_ = S_OK;
   bool stop_ = false, reset_requested_ = false, model_reset_requested_ = false;
   std::atomic_bool draining_{false};
-  std::atomic_uint64_t queued_snapshot_{0};
+  std::atomic<const Window::QueuedBase*> queued_base_{nullptr};
   mutable std::mutex mutex_;
   std::condition_variable wake_;
   WindowStatusDx12 status_;
@@ -380,9 +381,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.flags = flags;
   slot.model_prepared = false;
   slot.model_cancelled.store(false, std::memory_order_relaxed);
+  slot.queued_base = {.value = slot.copy_value, .arrival = slot.arrival};
   slot.state = State::QUEUED;
   queued_ = std::exchange(staged_, nullptr);
-  queued_snapshot_.store(slot.copy_value, std::memory_order_release);
+  queued_base_.store(&slot.queued_base, std::memory_order_release);
   output_.NotifySourceAccepted();
   receipt->backend_sequence = ++intake_count_;
   receipt->result = slot.frame.enabled ? WindowResult::WARMING : WindowResult::DISABLED;
@@ -473,8 +475,8 @@ inline void AsyncWindow::Consume() noexcept {
     }
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
-    const Window::Backpressure backpressure{copied_.Get(), queued_snapshot_, draining_, slot.model_cancelled};
-    queued_snapshot_.store(0, std::memory_order_release);
+    const Window::Backpressure backpressure{copied_.Get(), queued_base_, draining_, slot.model_cancelled};
+    queued_base_.store(nullptr, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;
     wake_.notify_all();

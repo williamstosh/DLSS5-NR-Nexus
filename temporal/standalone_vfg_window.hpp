@@ -369,9 +369,14 @@ class Window {
     bool layered = false;
   };
 
+  struct QueuedBase {
+    uint64_t value = 0;
+    Clock::time_point arrival;
+  };
+
   struct Backpressure {
     ID3D12Fence* snapshots;
-    const std::atomic_uint64_t& queued_snapshot;
+    const std::atomic<const QueuedBase*>& queued_base;
     const std::atomic_bool& draining;
     const std::atomic_bool& source_cancelled;
 
@@ -379,11 +384,11 @@ class Window {
       return draining.load(std::memory_order_acquire) || source_cancelled.load(std::memory_order_acquire);
     }
 
-    bool NextBaseReady() const noexcept {
-      const auto queued = queued_snapshot.load(std::memory_order_acquire);
-      if (queued == 0) return false;
+    const QueuedBase* NextReadyBase() const noexcept {
+      const auto* queued = queued_base.load(std::memory_order_acquire);
+      if (queued == nullptr) return nullptr;
       const auto completed = snapshots->GetCompletedValue();
-      return completed != UINT64_MAX && completed >= queued;
+      return completed != UINT64_MAX && completed >= queued->value ? queued : nullptr;
     }
   };
 
@@ -1359,10 +1364,10 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
   if (remaining <= Clock::duration::zero()) return;
   const auto changed = worker_->output_changed.get();
   if (backpressure != nullptr) {
-    const auto snapshot = backpressure->queued_snapshot.load(std::memory_order_acquire);
-    if (snapshot != 0 && snapshot != armed_snapshot_
-        && SUCCEEDED(backpressure->snapshots->SetEventOnCompletion(snapshot, changed))) {
-      armed_snapshot_ = snapshot;
+    const auto* next = backpressure->queued_base.load(std::memory_order_acquire);
+    if (next != nullptr && next->value != armed_snapshot_
+        && SUCCEEDED(backpressure->snapshots->SetEventOnCompletion(next->value, changed))) {
+      armed_snapshot_ = next->value;
     }
   }
   const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
@@ -1989,9 +1994,14 @@ inline Clock::time_point Window::PaceInterpolation(
   }
   const auto& schedule = *pending.schedule;
   const auto next_base = [&](Clock::time_point sampled) -> std::optional<Clock::time_point> {
-    if (batch.media) return std::nullopt;
-    if (backpressure == nullptr || !backpressure->NextBaseReady()) return std::nullopt;
-    return sampled;
+    if (batch.media || backpressure == nullptr) return std::nullopt;
+    const auto* next = backpressure->NextReadyBase();
+    if (next == nullptr) return std::nullopt;
+    const auto spacing = std::max(Clock::duration::zero(), next->arrival - pending.source.arrival);
+    const auto queued_due = (base_ready_delay_ > Clock::duration{}
+        ? next->arrival + base_ready_delay_ + copy_cost_ + base_copy_gpu_cost_ + submit_cost_ + base_display_cost_
+        : schedule.NominalPhaseTime(batch.multiplier) + spacing);
+    return std::max(sampled, queued_due);
   };
   const auto resolved = [&](uint32_t phase) {
     return ((batch.ready_phases.load(std::memory_order_acquire)
