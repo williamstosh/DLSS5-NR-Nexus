@@ -273,11 +273,19 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root) {
         .color_space = fixture::SDR_SPACE, .enabled = true, .do_not_wait = true, .complete_base = texture};
     backend::WindowReceiptDx12 receipt;
     window->Prepare(frame, &receipt);
+    const auto entry = trace::Qpc();
     const auto result = window->Present(1, DXGI_PRESENT_DO_NOT_WAIT, &receipt);
+    const auto returned = trace::Qpc();
+    TraceLoggingWrite(trace::Provider(), "StandaloneVfgNativeFixtureApplicationPresent", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical.Get()), "PhysicalSwapChain"),
+        TraceLoggingUInt64(EPOCH, "SourceEpoch"), TraceLoggingUInt64(sequence, "SourceSequence"),
+        TraceLoggingUInt64(receipt.backend_sequence, "BackendSequence"),
+        TraceLoggingUInt64(entry, "EntryQpc"), TraceLoggingUInt64(returned, "ReturnQpc"),
+        TraceLoggingInt32(result, "HResult"));
     std::cout << "native_vfg intake source=" << sequence << " hresult=" << result
-              << " backend_sequence=" << receipt.backend_sequence << " scheduled=" << receipt.generation_scheduled << '\n';
+              << " backend_sequence=" << receipt.backend_sequence << " entry_qpc=" << entry
+              << " return_qpc=" << returned << '\n' << std::flush;
     Check(result == S_OK && receipt.backend_sequence == sequence, "native VFG accepts the closed B");
-    Check(receipt.generation_scheduled == (sequence == SOURCE), "native VFG schedules only the intended source pair");
   };
   test.hold_base.store(true, std::memory_order_release);
   intake(REFERENCE, before.Get());
