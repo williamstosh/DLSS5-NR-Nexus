@@ -2207,13 +2207,15 @@ inline void UpdateDxgiFfxPacing(IDXGISwapChain4* chain, uint64_t generation) {
       || bytes != sizeof(engine) || engine != 0) return;
   const auto frontend = reinterpret_cast<uintptr_t>(chain);
   const auto fps = StandaloneDxgiOutputFps(frontend, ui::independent_fg_panel::Owner::NEXUS_FSR);
+  // This source may be retained while the player changes an initially zero
+  // cap. Retrying the source does not call Prepare or rewrite private data.
   const temporal_backend::OutputLimitRequestDxgi limit{.buffer_generation = generation, .target_fps = fps,
-      .read_current = (fps != 0 && fg::PinRuntimeCallback() ? &LiveStandaloneDxgiOutputFps : nullptr), .frontend = frontend};
+      .read_current = (fg::PinRuntimeCallback() ? &LiveStandaloneDxgiOutputFps : nullptr), .frontend = frontend};
   temporal_backend::OutputLimitRequestDxgi previous_limit;
   UINT limit_bytes = sizeof(previous_limit);
   const bool has_limit = SUCCEEDED(chain->GetPrivateData(temporal_backend::INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI,
                                                          &limit_bytes, &previous_limit)) && limit_bytes == sizeof(previous_limit);
-  if (has_limit ? previous_limit != limit : limit.target_fps != 0) {
+  if (!has_limit || previous_limit != limit) {
     chain->SetPrivateData(temporal_backend::INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI, sizeof(limit), &limit);
   }
   std::shared_ptr<temporal_backend::client::Module> module;

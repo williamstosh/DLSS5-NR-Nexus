@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -14,47 +15,42 @@
 
 namespace renodx::addons::dlss5::temporal_backend::ffx_pacing {
 
-class SourceGroupFeedback {
+class SourceOutputBudget {
  public:
-  uint32_t Expected(bool requests_interpolation) const noexcept {
-    return requests_interpolation && (!last_requested_ || last_submitted_) && !base_only_ ? 2u : 1u;
+  bool HasBaseline() const noexcept { return last_physical_.has_value(); }
+
+  void Observe(std::optional<uint32_t> count) noexcept {
+    if (!count) return;
+    if (last_physical_) physical_ += static_cast<uint32_t>(*count - *last_physical_);
+    last_physical_ = count;
+    if (physical_ > known_pictures_) {
+      // A later B may still be queued. Keep the extra already proved by an
+      // earlier sample even when that B temporarily reduces the difference.
+      proved_extra_ = (std::max)(proved_extra_, physical_ - known_pictures_);
+    }
   }
 
-  uint32_t Observe(bool requests_interpolation, bool sdk_submitted_interpolation,
-                   std::optional<uint32_t> native_count, uint64_t composed_interpolations) noexcept {
-    last_requested_ = requests_interpolation;
-    last_submitted_ = sdk_submitted_interpolation;
-    if (!requests_interpolation || !native_count) {
-      sample_ = native_count;
-      sources_since_sample_ = 0;
-      composed_at_sample_ = composed_interpolations;
-      base_only_ = false;
-    } else if (!sample_) {
-      sample_ = native_count;
-      composed_at_sample_ = composed_interpolations;
-    } else {
-      ++sources_since_sample_;
-      const uint32_t presented = *native_count - *sample_;
-      // The DXGI counter includes both pictures and may lag asynchronous
-      // groups. Require a sustained comparison, with composition as positive
-      // evidence on the paths that supply a Nexus compositor callback.
-      constexpr uint32_t OBSERVATION_SOURCES = 8;
-      const bool saw_interpolation = composed_interpolations > composed_at_sample_ || presented > sources_since_sample_;
-      if (saw_interpolation || sources_since_sample_ >= OBSERVATION_SOURCES) {
-        base_only_ = !saw_interpolation;
-        sample_ = native_count;
-        sources_since_sample_ = 0;
-        composed_at_sample_ = composed_interpolations;
-      }
-    }
-    return sdk_submitted_interpolation && !base_only_ ? 2u : 1u;
+  uint32_t NextBaseFrames(bool allow_extra) const noexcept {
+    return 1u + uint32_t(allow_extra && charged_extra_ < proved_extra_);
+  }
+
+  uint32_t AcceptBase(std::optional<uint32_t> count, bool allow_extra) noexcept {
+    ++known_pictures_;
+    Observe(count);
+    const auto frames = NextBaseFrames(allow_extra);
+    charged_extra_ += frames - 1;
+    return frames;
+  }
+
+  void AcceptManualInterpolation(uint32_t before, uint32_t after) noexcept {
+    Observe(before);
+    ++known_pictures_;
+    Observe(after);
   }
 
  private:
-  std::optional<uint32_t> sample_;
-  uint32_t sources_since_sample_ = 0;
-  uint64_t composed_at_sample_ = 0;
-  bool last_requested_ = false, last_submitted_ = false, base_only_ = false;
+  std::optional<uint32_t> last_physical_;
+  uint64_t physical_ = 0, known_pictures_ = 0, proved_extra_ = 0, charged_extra_ = 0;
 };
 
 // The caller owns the clock and its state lock. Waking only asks it to
