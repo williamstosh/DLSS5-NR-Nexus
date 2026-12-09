@@ -393,6 +393,16 @@ inline void CheckContinuousCap() {
   const auto after_i3 = budget.After(i3.submit_at);
   const auto with_i3 = base.Project(i3.accepted_at, after_i3.next_at);
   const auto without_i3 = base.Project(I2_RETURN, budget.next_at);
+  constexpr double full_scan = 1000. / 120.;
+  const PresentationWork scan_work{.submit_ms = .1, .display_ms = .3};
+  CappedOutput full_frame{.following_base = scan_work, .first_scan_at = full_scan};
+  Check(full_frame.BaseDisplayAt(scan_work, 1., 1.) == full_scan
+            && full_frame.BaseDisplayAt(scan_work, 1., 7.) == full_scan
+            && std::abs(full_frame.BaseDisplayAt(scan_work, 1., 9.) - 9.4) < 1.e-9,
+        "VFG a ready B and its capped counterfactual share the physical full-frame floor; only a later scan is cap wait");
+  full_frame.first_scan_at.reset();
+  Check(std::abs(full_frame.BaseDisplayAt(scan_work, 1., 1.) - 1.4) < 1.e-9,
+        "VFG Sync0 without a distinct whole-scan floor retains the natural B projection");
   Check(I2_RETURN + 2. * PERIOD + OLD_B_SCAN - OLD_B_CALL > B_DEADLINE
             && with_i3.display_at < B_DEADLINE && i3.submit_at == budget.next_at,
         "VFG 104 cap can fit I3 and B within the original deadline on a common submit clock");

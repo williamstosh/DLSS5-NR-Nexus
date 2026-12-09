@@ -171,6 +171,11 @@ struct CappedOutput {
   PresentationWork image, following_base;
   std::optional<double> first_scan_at;
   double base_call_to_scan_ms = 0.;
+
+  double BaseDisplayAt(const PresentationWork& work, double now, double call_at) const noexcept {
+    const auto projected = work.Project(now, call_at).display_at;
+    return std::max(projected, first_scan_at.value_or(projected));
+  }
 };
 
 struct Opportunity {

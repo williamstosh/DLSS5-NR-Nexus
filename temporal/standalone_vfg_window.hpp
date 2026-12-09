@@ -2719,7 +2719,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const double timer_tail = Milliseconds(timer_latency_);
     const auto rolling_due = physical_presents_.Earliest(cap);
     const auto rolling_floor = Milliseconds(rolling_due);
-    if (rolling_due > sampled && full_base_ready && !staged_copy_pending) {
+    const bool compare_full_scan_budget = vrr_cap && full_scan_ms > 0. && !cancel_output;
+    if (rolling_due > sampled && full_base_ready && !staged_copy_pending && !compare_full_scan_budget) {
       // A ready B held by this shared output budget must not teach the source
       // clock to aim later on subsequent pairs.
       pending.base_blocked_by_output_limit = true;
@@ -2763,16 +2764,16 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (!staged_copy_pending) capped_base_work.gpu_copy_ms = 0.;
       }
       if (vrr_cap && full_base_ready && !staged_copy_pending) {
-        const auto open = capped_base_work.Project(now, now);
-        const auto limited = capped_base_work.Project(now, capped_output->budget.Earliest(0, call_tail(0)));
-        if (limited.display_at > open.display_at) {
+        const auto open = capped_output->BaseDisplayAt(capped_base_work, now, now);
+        const auto limited = capped_output->BaseDisplayAt(capped_base_work, now,
+                                                          capped_output->budget.Earliest(0, call_tail(0)));
+        if (limited > open) {
           pending.base_blocked_by_output_limit = true;
           if (!pending.first_base_opportunity && !output_queued_ && !pending.generated_copy
               && (last_picture_.source != pending.source.sequence || last_picture_.IsBase())) {
             // This B is ready on the writable original buffer. Its *uncapped*
             // projected opportunity still teaches the source clock; the wait we own does not.
-            pending.first_base_opportunity = SlotTime{open.display_at,
-                pacing::exact::Rational::FromLegacyMilliseconds(open.display_at)};
+            pending.first_base_opportunity = SlotTime{open, pacing::exact::Rational::FromLegacyMilliseconds(open)};
           }
         }
       }
@@ -2808,7 +2809,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       // acquisition and Present report pressure; the estimated B tail is not
       // a minimum time between two writes or proof that either will scan.
       const auto capped_display = (capped_output
-          ? capped_base_work.Project(now, capped_output->budget.Earliest(0, call_tail(0))).display_at : now);
+          ? capped_output->BaseDisplayAt(capped_base_work, now, capped_output->budget.Earliest(0, call_tail(0))) : now);
       opportunities[0] = {.display_at = std::max({writable + base_tail, earliest_distinct_scan, capped_display}),
                           .writable_at = writable};
       opportunity_count = 1;
