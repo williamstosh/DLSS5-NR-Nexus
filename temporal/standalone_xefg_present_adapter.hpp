@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "fg_source_limit.hpp"
+#include "fg_source_wait.hpp"
 #include "standalone_xefg_dx12.hpp"
 #include "../temporal_backend_api.hpp"
 #include "../temporal_depth_policy.hpp"
@@ -180,7 +181,7 @@ struct Owner {
   UINT retry_interval = 0;
   WindowReceiptDx12 receipt;
   fg_limit::SourceClock output_limit_clock;
-  std::condition_variable_any output_limit_changed;
+  fg_limit::OutputLimitWake output_limit_wake;
   uint32_t output_fps = 0;
   uint32_t last_group_frames = 1;
   uint64_t output_limit_revision = 0;
@@ -190,7 +191,7 @@ struct Owner {
     last_group_frames = 1;
     ++output_limit_revision;
     diagnostics.output_limit.reset();
-    output_limit_changed.notify_all();
+    output_limit_wake.Notify();
   }
 
   void SetOutputFps(uint32_t fps) noexcept {
@@ -1013,7 +1014,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         limit_waited = true;
         const auto revision = owner.output_limit_revision;
         const auto recheck = (read_output_fps == nullptr ? due : (std::min)(due, now + std::chrono::milliseconds(16)));
-        owner.output_limit_changed.wait_until(lock, recheck);
+        owner.output_limit_wake.Until(lock, recheck);
         if (read_output_fps != nullptr && revision == owner.output_limit_revision) {
           lock.unlock();
           const auto fps = read_output_fps(owner.options.context);

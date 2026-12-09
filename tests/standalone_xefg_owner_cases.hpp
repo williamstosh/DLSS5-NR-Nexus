@@ -2,9 +2,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -67,7 +69,7 @@ struct Mock {
   uint32_t max_supported_interpolations = 1;
   std::optional<uint32_t> format_max_interpolations;
   uint32_t sdk_interpolations = 0;
-  uint32_t output_fps = 0;
+  std::atomic_uint32_t output_fps{0};
   backend::fg_limit::Clock::time_point proxy_entered;
   std::optional<uint32_t> reported_frames;
   std::optional<DXGI_FRAME_STATISTICS> display_statistics;
@@ -482,7 +484,7 @@ void RunOutputLimit(Check check) {
   mock.output_fps = 20;
   adapter::Owner owner;
   owner.options = {.resolve = &Mock::Resolve, .context = &mock,
-      .read_output_fps = +[](void* context) noexcept { return static_cast<Mock*>(context)->output_fps; }};
+      .read_output_fps = +[](void* context) noexcept { return static_cast<Mock*>(context)->output_fps.load(); }};
   const sdk::Settings settings{.interpolations = 3, .output_fps = mock.output_fps};
   const bool initialized = mock.Initialize(owner.window.get(), settings) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(initialized, "initialize the owner with a unified cap and a 4x request");
@@ -551,7 +553,17 @@ void RunOutputLimit(Check check) {
     check(selection.applied_interpolations == count && seeded && generated && owner.last_group_frames == count + 1,
           "a hot switch charges the actual 3x or 2x group and retains the shared output target");
   }
-  mock.output_fps = 0;
+  const bool ready_to_cancel = prepare(next_sequence);
+  const auto cancelled_deadline = Clock::now() + std::chrono::seconds(3);
+  owner.output_limit_clock.Accepted(mock.output_fps, owner.last_group_frames, cancelled_deadline, false);
+  std::jthread ownership_change([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    mock.output_fps = 0;
+  });
+  check(ready_to_cancel && present() == S_OK && mock.proxy_entered < cancelled_deadline
+            && !adapter::QueryDiagnostics(&owner).output_limit,
+        "an explicit zero or loss of ownership cancels a blocking source wait before its old deadline");
+  ownership_change.join();
   adapter::Disable(&owner);
   check(!adapter::QueryDiagnostics(&owner).output_limit,
         "loss of independent ownership clears this output's limit state");
