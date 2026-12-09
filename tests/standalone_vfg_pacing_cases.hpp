@@ -553,6 +553,14 @@ inline void CheckRollingPhysicalLimit() {
             && receipts.Earliest(2) == start + 1s
             && receipts.DisplayCallFloor(2, 500us) == start + 1s + 2500us,
         "VFG a delayed matching ordinal refines that output's one-second display floor, not the newest phase or its call time");
+  receipts.ObserveDisplayed(41, start + 11ms);
+  Check(receipts.DisplayCallFloor(2, 500us) == start + 1s + 11ms,
+        "VFG an earlier refresh timestamp cannot retire the rolling display quota before DXGI actually reported that ordinal");
+  receipts.SetDisplayEpoch(9);
+  receipts.ObserveDisplayed(41, start + 15ms);
+  Check(!receipts.Match(41, start + 10ms, start + 15ms) && receipts.DisplayCallFloor(2, 4ms) == start + 1s
+            && receipts.Earliest(2) == start + 1s,
+        "VFG a mode change preserves the physical calls without training the new phase clock from previous output receipts");
   // Three B/I calls from a paid source expire individually. The source grant
   // can still shape the group, but it cannot create more calls in this window.
   history.Record(start);

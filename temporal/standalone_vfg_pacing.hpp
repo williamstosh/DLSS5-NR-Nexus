@@ -50,10 +50,13 @@ inline Clock::time_point TimeAt(double milliseconds) noexcept {
 class PhysicalPresentHistory {
  public:
   struct Entry {
-    Clock::time_point called, display;
+    Clock::time_point called, display, reported_by;
     uint32_t ordinal = 0, phase = 0;
+    uint64_t epoch = 0;
     bool matched = false;
   };
+
+  void SetDisplayEpoch(uint64_t epoch) noexcept { epoch_ = epoch; }
 
   Clock::time_point Earliest(uint32_t fps, std::optional<Clock::time_point> preceding = {}) const noexcept {
     if (fps == 0) return {};
@@ -68,8 +71,29 @@ class PhysicalPresentHistory {
     const auto count = accepted_.size() + (preceding_display ? 1u : 0u);
     if (fps == 0 || count < fps) return {};
     const auto index = count - fps;
-    const auto display = index == accepted_.size() ? *preceding_display : accepted_[index].display;
-    return display + std::chrono::seconds(1) - tail;
+    if (index == accepted_.size()) return *preceding_display + std::chrono::seconds(1) - tail;
+    const auto& entry = accepted_[index];
+    if (entry.epoch != epoch_) return entry.called + std::chrono::seconds(1);
+    // SyncQPCTime may precede the presentation event even when the ordinal
+    // matches. Once DXGI reports the ordinal, retire its rolling allowance
+    // against the actual observation time. The next call has no guaranteed tail.
+    if (entry.reported_by != Clock::time_point{}) return entry.reported_by + std::chrono::seconds(1);
+    return entry.display + std::chrono::seconds(1) - tail;
+  }
+
+  void ObserveDisplayed(uint32_t ordinal, Clock::time_point observed) noexcept {
+    if (!ordinal || accepted_.empty() || !accepted_.back().ordinal) return;
+    const uint32_t behind = accepted_.back().ordinal - ordinal;
+    if (behind >= accepted_.size()) return;
+    auto i = accepted_.size() - behind;
+    if (accepted_[i - 1].ordinal != ordinal) return;
+    // Earlier accepted ordinals were either displayed by this receipt or
+    // skipped. This is a quota bound only, not a claim that they were scanned.
+    while (i > 0) {
+      auto& entry = accepted_[--i];
+      if (entry.epoch != epoch_ || entry.reported_by != Clock::time_point{} || observed < entry.called) break;
+      entry.reported_by = observed;
+    }
   }
 
   const Entry* Match(uint32_t ordinal, Clock::time_point scan, Clock::time_point observed) noexcept {
@@ -77,17 +101,19 @@ class PhysicalPresentHistory {
     const uint32_t behind = accepted_.back().ordinal - ordinal;
     if (behind >= accepted_.size()) return nullptr;
     auto& entry = accepted_[accepted_.size() - 1 - behind];
-    if (entry.ordinal != ordinal || entry.matched || !InPhysicalPresentInterval(scan, entry.called, observed)) return nullptr;
+    if (entry.epoch != epoch_ || entry.ordinal != ordinal || entry.matched
+        || !InPhysicalPresentInterval(scan, entry.called, observed)) return nullptr;
     entry.display = scan;
     entry.matched = true;
     return &entry;
   }
 
   void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {}) {
-    while (!accepted_.empty() && accepted_.front().display + std::chrono::seconds(1) <= called) {
+    while (!accepted_.empty() && std::max(accepted_.front().display, accepted_.front().reported_by)
+                                    + std::chrono::seconds(1) <= called) {
       accepted_.pop_front();
     }
-    accepted_.push_back({called, called + predicted_tail, ordinal, phase});
+    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_});
   }
 
   void Reset() noexcept { accepted_.clear(); }
@@ -96,6 +122,7 @@ class PhysicalPresentHistory {
   // The same output and configured cap share one second of successful calls
   // across source changes. Failed attempts do not spend that budget.
   std::deque<Entry> accepted_;
+  uint64_t epoch_ = 0;
 };
 
 constexpr bool SourceBudgetOffer(Clock::time_point now, Clock::time_point due, bool wait_for_source) noexcept {

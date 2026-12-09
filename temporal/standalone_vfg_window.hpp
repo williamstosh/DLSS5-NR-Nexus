@@ -757,6 +757,7 @@ class Window {
   Clock::time_point last_output_submit_begin_, last_output_submitted_;
   Clock::time_point last_output_scan_;
   uint32_t last_physical_phase_ = 0;
+  uint64_t last_physical_epoch_ = 0;
   std::array<Clock::duration, vfg::MAX_OUTPUT_SLOTS + 1> call_to_scan_{};
   std::optional<BaseTime> previous_base_scan_, previous_base_estimate_;
   Clock::time_point last_output_budget_wait_;
@@ -1972,11 +1973,13 @@ inline void Window::ObserveOutput() noexcept {
       || qpc.QuadPart < statistics.SyncQPCTime.QuadPart || frequency.QuadPart <= 0) return;
   const auto observed_at = TimeFromQpc(qpc.QuadPart, frequency.QuadPart);
   const auto clock_sample = TimeFromQpc(statistics.SyncQPCTime.QuadPart, frequency.QuadPart);
+  physical_presents_.SetDisplayEpoch(pacing_epoch_);
+  if (statistics.PresentRefreshCount != 0) physical_presents_.ObserveDisplayed(statistics.PresentCount, observed_at);
   const auto* recent = (MatchesPresentRefresh(statistics.PresentCount, statistics.PresentCount,
                                                statistics.PresentRefreshCount, statistics.SyncRefreshCount)
                             ? physical_presents_.Match(statistics.PresentCount, clock_sample, observed_at) : nullptr);
   if (recent != nullptr) MeasureDuration(recent->display - recent->called, &call_to_scan_[recent->phase]);
-  const bool matched_scan = MatchesPresentRefresh(last_output_ordinal_, statistics.PresentCount,
+  const bool matched_scan = last_physical_epoch_ == pacing_epoch_ && MatchesPresentRefresh(last_output_ordinal_, statistics.PresentCount,
                                                   statistics.PresentRefreshCount, statistics.SyncRefreshCount)
       && InPhysicalPresentInterval(clock_sample, last_output_submit_begin_, observed_at);
   const bool previously_queued = output_queued_;
@@ -2022,6 +2025,7 @@ inline void Window::ObserveOutput() noexcept {
     }
   }
 
+  if (last_physical_epoch_ != pacing_epoch_) return;
   base_display_timing_.ObserveReceipt(feedback, last_output_submitted_, observed_at);
   if (last_output_scan_ != Clock::time_point{} || !matched_scan) return;
   last_output_scan_ = clock_sample;
@@ -2469,6 +2473,7 @@ inline HRESULT Window::PresentPhysical(
     last_output_submit_begin_ = called;
     last_output_submitted_ = returned;
     if (output_limit_.target_fps != 0) {
+      physical_presents_.SetDisplayEpoch(pacing_epoch_);
       physical_presents_.Record(called, ordinal, phase, call_to_scan_[phase]);
     }
     if (budget != nullptr && budget->mode != pacing::playout::SubmitBudget::Mode::VRR_INTERVAL) {
@@ -2481,6 +2486,7 @@ inline HRESULT Window::PresentPhysical(
     last_output_ordinal_ = ordinal;
     last_output_scan_ = {};
     last_physical_phase_ = phase;
+    last_physical_epoch_ = pacing_epoch_;
     last_output_was_base_ = phase == 0;
     base_display_timing_.OnAccepted(last_output_was_base_);
     output_queued_ = false;
