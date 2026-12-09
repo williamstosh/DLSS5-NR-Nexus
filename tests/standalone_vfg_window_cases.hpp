@@ -293,6 +293,7 @@ struct Case {
   std::optional<vfg::Clock::time_point> source_time;
   std::array<PhysicalPresent, 12> presents;
   std::array<Submission, 12> submissions;
+  Submission last_accepted_submission;
   size_t present_count = 0, submission_count = 0, preparations = 0, physical_tests = 0;
   size_t busy_physical_calls = 0;
   bool physical_bound = false, busy_next_base = false, busy_next_generated = false, fake_worker = false;
@@ -1130,10 +1131,11 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
           .submitted = +[](const dxgi::Dx12SourceFrame* source, const backend::WindowReceiptDx12* receipt,
                            HRESULT result, void* context) noexcept {
             auto& test = *static_cast<Case*>(context);
+            const Submission submission{.receipt = *receipt, .attempt = source->application_attempt, .result = result,
+                                        .source_format = source->closed_color->GetDesc().Format, .source_space = source->color_space};
+            if (result == S_OK) test.last_accepted_submission = submission;
             if (test.submission_count < test.submissions.size()) {
-              test.submissions[test.submission_count++] = {
-                  .receipt = *receipt, .attempt = source->application_attempt, .result = result,
-                  .source_format = source->closed_color->GetDesc().Format, .source_space = source->color_space};
+              test.submissions[test.submission_count++] = submission;
             }
           },
           .context = test}};
@@ -1173,7 +1175,8 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
 }
 
 enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, MEDIA_FULL_COLOR, LATE_FIRST_PHASE, GENERATED_RETRY,
-                         NONBLOCKING, DBL_BUSY, ORDERED_INPUT, QUEUED_INPUT, FINISHED_INPUT_PENDING };
+                         NONBLOCKING, DBL_BUSY, ORDERED_INPUT, QUEUED_INPUT, FINISHED_INPUT_PENDING,
+                         LATE_FIRST_PHASE_PROJECTED_CLOCK };
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const std::vector<uint8_t>& pixels, UINT flags = 0,
                        HRESULT expected = S_OK) {
@@ -1182,7 +1185,13 @@ inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const std::vector<
   Upload(test->gpu, app.Get(), pixels);
   test->gpu->Submit();
   test->application_present_begin = vfg::Clock::now();
-  Check(frontend->Present(0, flags) == expected, "fixture B result");
+  const auto result = frontend->Present(0, flags);
+  if (result != expected) {
+    std::cerr << "VFG fixture B flags=" << flags << " expected=" << expected << " result=" << result
+              << " physical_calls=" << test->present_count << " submissions=" << test->submission_count
+              << " scripted_busy_remaining=" << test->busy_physical_calls << '\n';
+  }
+  Check(result == expected, "fixture B result");
 }
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color, UINT flags = 0, HRESULT expected = S_OK) {
@@ -1295,20 +1304,40 @@ inline void RunMediaPhases(Case* test, IDXGISwapChain4* frontend, FixtureCase sc
         "separated media does not generate across unrelated clocks");
 }
 
-inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, bool retry_generated,
+inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, FixtureCase scenario,
                               std::future<std::shared_ptr<vfg::Batch>>* publication) {
+  const bool retry_generated = scenario == FixtureCase::GENERATED_RETRY;
+  const bool projected_clock = retry_generated || scenario == FixtureCase::LATE_FIRST_PHASE_PROJECTED_CLOCK;
   constexpr Pixel BASE_A{53, 69, 94, 255}, BASE_B{185, 29, 69, 255};
   const auto source_clock = vfg::Clock::now();
-  test->source_time = source_clock - 400ms;
+  if (projected_clock) test->source_time = source_clock - 400ms;
   SubmitBase(test, frontend, BASE_A);
   std::this_thread::sleep_for(80ms);
-  test->source_time = source_clock;
+  if (projected_clock) test->source_time = source_clock;
   if (retry_generated) test->phase_before_present = publication;
   test->busy_next_generated = retry_generated;
   SubmitBase(test, frontend, BASE_B);
   if (!retry_generated) {
-    CheckPresent(*test, 1, S_OK, Pixels(WIDTH, BASE_B), "VFG directly sends B while the late phase is unverified");
-    Check(test->present_count == 2, "VFG does not wait for an unverified phase merely to fill a slot");
+    const auto pixels = Pixels(WIDTH, BASE_B);
+    const bool published = publication->wait_for(0ms) == std::future_status::ready;
+    if (published || test->present_count != 2 || test->presents[1].pixels != pixels || test->presents[1].result != S_OK) {
+      std::cerr << "VFG late first I projected_clock=" << projected_clock
+                << " physical_calls=" << test->present_count << " published_at_return=" << published;
+      for (size_t index = 0; index < test->present_count; ++index) {
+        const auto& call = test->presents[index];
+        std::cerr << " [flags=" << call.flags << " result=" << call.result
+                  << " entry_from_B1_app_ms=" << vfg::Milliseconds(call.entered - test->application_present_begin)
+                  << " before=" << call.before << " after=" << call.after
+                  << " matches_B1=" << (call.pixels == pixels)
+                  << " matches_I1=" << (call.pixels == Pixels(WIDTH, GENERATED_COLORS[0])) << ']';
+      }
+      std::cerr << '\n';
+    }
+    CheckPresent(*test, 1, S_OK, pixels, "VFG directly sends B while the late phase is unverified");
+    Check(test->present_count == 2 && !published, "VFG does not wait for an unverified phase merely to fill a slot");
+    std::cout << "PASS VFG cold B precedes unpublished I projected_clock=" << projected_clock
+              << " B_entry_from_B1_app_ms=" << vfg::Milliseconds(test->presents[1].entered - test->application_present_begin)
+              << " physical_B_interval_ms=" << vfg::Milliseconds(test->presents[1].entered - test->presents[0].entered) << '\n';
     return;
   }
   const auto generated_pixels = Pixels(WIDTH, GENERATED_COLORS[0]);
@@ -1383,15 +1412,27 @@ inline void RunDoubleBusy(Case* test, IDXGISwapChain4* frontend, HANDLE frame_ca
     Check(next == S_OK, "VFG eventually accepts the original B on a later nonblocking opportunity");
   }
   CheckPresent(*test, 4, S_OK, base, "VFG accepts the original B after I1");
-  Check(test->present_count == 5 && test->submission_count >= 4 && test->preparations == 2
-            && test->submissions[1].attempt == test->submissions[2].attempt
-            && test->presents[1].before == test->presents[2].before && test->presents[2].before == test->presents[3].before
-            && test->submissions[test->submission_count - 1].receipt.first_read_fence
-                == test->submissions[0].receipt.first_read_fence
-            && test->submissions[test->submission_count - 1].receipt.first_read_value
-                == test->submissions[0].receipt.first_read_value + 2
-            && frontend->GetCurrentBackBufferIndex() == (app_index + 1) % BUFFERS && Status(frontend).generated_presents == 1,
-        "VFG retries one application attempt with one I1 recopy and one B copy");
+  const auto& first = test->submissions[0].receipt;
+  const auto& last_accepted = test->last_accepted_submission;
+  const auto& last = last_accepted.receipt;
+  const auto current = frontend->GetCurrentBackBufferIndex();
+  const auto generated = Status(frontend).generated_presents;
+  const bool preserved = test->present_count == 5 && test->submission_count >= 4 && test->preparations == 2
+      && test->submissions[1].attempt == test->submissions[2].attempt
+      && last_accepted.attempt == test->submissions[1].attempt && last_accepted.result == S_OK
+      && test->presents[1].before == test->presents[2].before && test->presents[2].before == test->presents[3].before
+      && last.first_read_fence == first.first_read_fence && last.first_read_value == first.first_read_value + 2
+      && current == (app_index + 1) % BUFFERS && generated == 1;
+  auto& details = preserved ? std::cout : std::cerr;
+  details << "VFG double busy physical_calls=" << test->present_count << " recorded_submissions=" << test->submission_count
+              << " preparations=" << test->preparations << " attempts=" << test->submissions[1].attempt
+              << ',' << test->submissions[2].attempt << ',' << last_accepted.attempt
+              << " final_hresult=" << last_accepted.result << " I_buffers=" << test->presents[1].before
+              << ',' << test->presents[2].before << ',' << test->presents[3].before
+              << " same_read_fence=" << (last.first_read_fence == first.first_read_fence)
+              << " B_read_values=" << first.first_read_value << ',' << last.first_read_value
+              << " app_index_before=" << app_index << " app_index_after=" << current << " generated=" << generated << '\n';
+  Check(preserved, "VFG retries one application attempt with one I1 recopy and one B copy");
 }
 
 inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE color_space,
@@ -1468,7 +1509,8 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     test.settings.multiplier = 2;
     test.mock_physical_present = true;
   }
-  if (scenario == FixtureCase::LATE_FIRST_PHASE) {
+  const bool late_first_phase = scenario == FixtureCase::LATE_FIRST_PHASE || scenario == FixtureCase::LATE_FIRST_PHASE_PROJECTED_CLOCK;
+  if (late_first_phase) {
     test.settings.multiplier = 3;
     test.frame_time_ms = 300.f;
     // With unknown refresh, the former 200 ms cutoff expired before the simulated Run started.
@@ -1587,8 +1629,8 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   const auto latency = frontend->GetFrameLatencyWaitableObject();
   Check(latency != nullptr && frontend->SetMaximumFrameLatency(BUFFERS) == S_OK, "VFG real frame capacity");
   const std::unique_ptr<void, decltype(&CloseHandle)> latency_handle(latency, &CloseHandle);
-  if (scenario == FixtureCase::LATE_FIRST_PHASE || scenario == FixtureCase::GENERATED_RETRY) {
-    RunLateFirstPhase(&test, frontend.Get(), scenario == FixtureCase::GENERATED_RETRY, &phases_published);
+  if (late_first_phase || scenario == FixtureCase::GENERATED_RETRY) {
+    RunLateFirstPhase(&test, frontend.Get(), scenario, &phases_published);
     return;
   }
   if (scenario == FixtureCase::NONBLOCKING) {
@@ -2085,13 +2127,18 @@ inline void RunMedia(d3d12_test::Gpu* gpu, HWND window) {
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_FULL_COLOR);
 }
 
+inline void RunColdSourceClocks(d3d12_test::Gpu* gpu, HWND window) {
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::LATE_FIRST_PHASE);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::LATE_FIRST_PHASE_PROJECTED_CLOCK);
+}
+
 inline void Run(d3d12_test::Gpu* gpu, HWND window) {
   RunEndpointComparison(gpu);
   RunMissingSdk(gpu, window, FORMAT, SDR_SPACE);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE);
   RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE);
   RunMedia(gpu, window);
-  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::LATE_FIRST_PHASE);
+  RunColdSourceClocks(gpu, window);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::GENERATED_RETRY);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::NONBLOCKING);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::DBL_BUSY);

@@ -37,13 +37,17 @@ int main(int argc, char** argv) {
     const bool async_intake_only = mode == "--async-intake-only";
     const bool media_only = mode == "--media-only";
     const bool fixed_window_only = mode == "--fixed-window-only";
+    const bool double_busy_only = mode == "--double-busy-only";
+    const bool cold_clocks_only = mode == "--cold-clocks-only";
     if (argc != 1 && !pacing_only && !endpoints_only && !dx11_bridge_only
-        && !ordered_input_only && !async_intake_only && !media_only && !fixed_window_only) {
+        && !ordered_input_only && !async_intake_only && !media_only && !fixed_window_only && !double_busy_only && !cold_clocks_only) {
       std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only | --dx11-bridge-only | "
-                   "--ordered-input-only | --async-intake-only | --media-only | --fixed-window-only]\n";
+                   "--ordered-input-only | --async-intake-only | --media-only | --fixed-window-only | "
+                   "--double-busy-only | --cold-clocks-only]\n";
       return 2;
     }
-    if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only && !fixed_window_only) {
+    if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only && !fixed_window_only
+        && !double_busy_only && !cold_clocks_only) {
       standalone_vfg_pacing_cases::Run();
       standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckSourceAnchor();
       standalone_vfg_window_cases::RunGamePacing();
@@ -86,7 +90,7 @@ int main(int argc, char** argv) {
       }
       if (ordered_input_only || async_intake_only) return 0;
     }
-    if (!media_only) {
+    if (!media_only && !double_busy_only && !cold_clocks_only) {
       if (!dx11_bridge_only) standalone_vfg_window_cases::RunCancellableInputWait(&gpu);
       if (endpoints_only) {
         standalone_vfg_window_cases::RunEndpointComparison(&gpu);
@@ -104,6 +108,15 @@ int main(int argc, char** argv) {
         &DestroyWindow);
     d3d12_test::Check(window != nullptr, "VFG fixture HWND");
     ShowWindow(window.get(), SW_SHOWNOACTIVATE);
+    if (double_busy_only) {
+      using namespace standalone_vfg_window_cases;
+      RunPhaseLifecycle(&gpu, window.get(), FORMAT, SDR_SPACE, FixtureCase::DBL_BUSY);
+      return 0;
+    }
+    if (cold_clocks_only) {
+      standalone_vfg_window_cases::RunColdSourceClocks(&gpu, window.get());
+      return 0;
+    }
     if (media_only) {
       standalone_vfg_window_cases::RunMedia(&gpu, window.get());
       std::cout << "PASS standalone NVIDIA VFG media midpoint evidence=WARP+MOCK\n";
