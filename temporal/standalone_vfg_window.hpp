@@ -69,6 +69,33 @@ inline void MeasureDuration(Clock::duration sample, Clock::duration* estimate) n
   *estimate = (*estimate > Clock::duration::zero() ? (*estimate * 3 + sample) / 4 : sample);
 }
 
+class BaseDisplayTiming {
+  enum class Observation { NO_BASE, AWAITING_RECEIPT, RECEIVED };
+
+ public:
+  void OnAccepted(bool base) noexcept { observation_ = base ? Observation::AWAITING_RECEIPT : Observation::NO_BASE; }
+
+  void ObserveReceipt(PresentFeedback feedback, Clock::time_point returned, Clock::time_point observed) noexcept {
+    if (observation_ != Observation::AWAITING_RECEIPT || feedback != PresentFeedback::DISPLAYED) return;
+    observation_ = Observation::RECEIVED;
+    // The first matching displayed ordinal bounds the post-Present tail from
+    // above, including any copy still in flight. It supplies no scan timestamp.
+    MeasureDuration(observed - returned, &receipt_age_);
+  }
+
+  void ObserveScan(Clock::duration after_ready) noexcept {
+    if (observation_ != Observation::NO_BASE) MeasureDuration(after_ready, &scan_tail_);
+  }
+
+  [[nodiscard]] Clock::duration Estimate() const noexcept {
+    return receipt_age_ > Clock::duration{} ? std::min(scan_tail_, receipt_age_) : scan_tail_;
+  }
+
+ private:
+  Clock::duration scan_tail_{}, receipt_age_{};
+  Observation observation_ = Observation::NO_BASE;
+};
+
 struct Surface {
   uint32_t width = 0, height = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -756,7 +783,8 @@ class Window {
   std::optional<int64_t> last_fixed_slot_;
   pacing::Picture last_picture_{};
   pacing::SampleHistory base_ready_samples_, base_copy_ready_samples_;
-  Clock::duration base_copy_gpu_cost_{}, base_display_cost_{};
+  Clock::duration base_copy_gpu_cost_{};
+  BaseDisplayTiming base_display_timing_;
   Clock::duration copy_cost_{}, submit_cost_{}, display_cost_{}, output_period_{};
   Clock::duration timer_latency_{};
   uint32_t last_output_ordinal_ = 0;
@@ -1588,7 +1616,7 @@ inline void Window::ResetHistory() noexcept {
   base_ready_samples_ = {};
   base_copy_ready_samples_ = {};
   base_copy_gpu_cost_ = {};
-  base_display_cost_ = {};
+  base_display_timing_ = {};
   display_cost_ = {};
   generated_presents_ = 0;
   ++generation_;
@@ -1715,6 +1743,7 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
 }
 
 inline void Window::ResetDisplayClock() noexcept {
+  base_display_timing_ = {};
   source_to_output_.reset();
   previous_base_scan_.reset();
   display_vrr_ = {};
@@ -1868,6 +1897,7 @@ inline void Window::RefineSourceToOutput(Clock::duration sample, uint64_t source
 
 inline void Window::RefreshDisplayVrr() noexcept {
   const auto reanchor = [&] {
+    base_display_timing_ = {};
     fixed_clock_ = {};
     last_fixed_slot_.reset();
     fixed_classifier_.Reset(refresh_rate_.Numerator, refresh_rate_.Denominator);
@@ -1916,6 +1946,7 @@ inline void Window::ObserveOutput() noexcept {
   const auto status = chain_->GetFrameStatistics(&statistics);
   const bool has_clock = (status == S_OK && statistics.SyncQPCTime.QuadPart > 0 && statistics.SyncRefreshCount != 0);
   if (status == DXGI_ERROR_FRAME_STATISTICS_DISJOINT || (!has_clock && fixed_clock_.IsValid())) {
+    base_display_timing_ = {};
     fixed_clock_ = {};
     last_fixed_slot_.reset();
     refresh_clock_at_ = {};
@@ -1958,6 +1989,7 @@ inline void Window::ObserveOutput() noexcept {
         && !(display_vrr_.status == DisplayVrrStatus::OK && display_vrr_.enabled)
         && fixed_classifier_.Observe(refresh_ordinal_, Milliseconds(clock_sample), matched_scan);
     if (fixed != fixed_clock_.IsValid()) {
+      base_display_timing_ = {};
       if (fixed) {
         fixed_clock_.Reset(refresh_ordinal_, Milliseconds(clock_sample),
                             refresh_rate_.Numerator, refresh_rate_.Denominator, output_limit_.target_fps, 0.,
@@ -1976,6 +2008,7 @@ inline void Window::ObserveOutput() noexcept {
     }
   }
 
+  base_display_timing_.ObserveReceipt(feedback, last_output_submitted_, observed_at);
   if (last_output_scan_ != Clock::time_point{} || !matched_scan) return;
   last_output_scan_ = clock_sample;
   if (fixed_clock_.IsValid()) {
@@ -1995,7 +2028,7 @@ inline void Window::ObserveOutput() noexcept {
   }
   const auto& base = accepted_base_readiness_[history_->sequence % accepted_base_readiness_.size()];
   if (base.display_ready != Clock::time_point{}) {
-    MeasureDuration(last_output_scan_ - std::max(base.display_ready, last_output_submitted_), &base_display_cost_);
+    base_display_timing_.ObserveScan(last_output_scan_ - std::max(base.display_ready, last_output_submitted_));
   }
   if (!last_base_used_optional_slot_ && history_->source_clock != Clock::time_point{}) {
     RefineSourceToOutput(last_output_scan_ - history_->source_clock, history_->sequence, true);
@@ -2431,6 +2464,7 @@ inline HRESULT Window::PresentPhysical(
     last_output_ordinal_ = ordinal;
     last_output_scan_ = {};
     last_output_was_base_ = phase == 0;
+    base_display_timing_.OnAccepted(last_output_was_base_);
     output_queued_ = false;
     last_output_displayed_ = false;
     if (output_limit_.owner == PacingOwner::NEXUS && output_period_ > Clock::duration::zero()) {
@@ -2656,13 +2690,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // The source can be ready while the copy into this particular backbuffer
     // is still queued. Only a retired copy can certify its fixed scan slot.
     const bool base_slot_ready = full_base_ready && (!fixed || !staged_copy_pending);
+    const auto base_display_cost = base_display_timing_.Estimate();
     const playout::PresentationWork image_work{.record_ms = Milliseconds(copy_cost_),
         .gpu_copy_ms = Milliseconds(base_copy_gpu_cost_), .submit_ms = Milliseconds(submit_cost_),
-        .display_ms = (fixed ? 0. : Milliseconds(display_cost_ > Clock::duration{} ? display_cost_ : base_display_cost_))};
+        .display_ms = (fixed ? 0. : Milliseconds(display_cost_ > Clock::duration{} ? display_cost_ : base_display_cost))};
     const double copy_submit = Milliseconds(copy_cost_ + submit_cost_ + base_copy_gpu_cost_);
     const double image_tail = copy_submit + image_work.display_ms;
     const double base_tail = (base_staged && !staged_copy_pending ? Milliseconds(submit_cost_) : copy_submit)
-        + (fixed ? 0. : Milliseconds(base_display_cost_));
+        + (fixed ? 0. : Milliseconds(base_display_cost));
     const double timer_tail = Milliseconds(timer_latency_);
     const auto rolling_due = physical_presents_.Earliest(cap);
     const auto rolling_floor = Milliseconds(rolling_due);
@@ -2686,7 +2721,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (physical_budget && !fixed && !cancel_output && !source_paced) {
       const playout::PresentationWork base_work{.record_ms = Milliseconds(copy_cost_),
           .gpu_copy_ms = Milliseconds(base_copy_gpu_cost_), .submit_ms = Milliseconds(submit_cost_),
-          .display_ms = Milliseconds(base_display_cost_)};
+          .display_ms = Milliseconds(base_display_cost)};
       auto image_work = base_work;
       image_work.after_receipt_ms = Milliseconds(display_cost_);
       capped_output = playout::CappedOutput{.budget = *physical_budget, .image = image_work,
@@ -2964,7 +2999,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       .minimum_full_scan_interval_ms = (full_scan_ms > 0.
                                           ? std::optional(full_scan_ms) : std::nullopt),
                                       .base_source_pending = base_source_pending,
-                                      .base_retry_tail_ms = copy_submit + (fixed ? 0. : Milliseconds(base_display_cost_)),
+                                      .base_retry_tail_ms = copy_submit + (fixed ? 0. : Milliseconds(base_display_cost)),
                                       .base_retry_recovery_until = pending.base_retry_recovery_until,
                                       .previous_base_estimate_at = previous_base_estimate,
                                       .last_phase_accepted_at = (last_phase != 0 && last_output_submitted_ != Clock::time_point{}
@@ -2980,7 +3015,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         const auto after_image = physical_presents_.Earliest(cap, image_call);
         const auto base_after_window = Milliseconds(after_image) + Milliseconds(submit_cost_)
-            + (fixed ? 0. : Milliseconds(base_display_cost_));
+            + (fixed ? 0. : Milliseconds(base_display_cost));
         if (after_image > std::max(sampled, rolling_due) && base_after_window > image_limit) {
           choice = {.action = (retry_base ? playout::Action::RETRY_BASE : playout::Action::BASE), .display_at = baseline_b};
         }
@@ -3040,7 +3075,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
               TraceLoggingFloat64(group.base_tail_ms, "AdmissionBaseTailMs"),
               TraceLoggingFloat64(base_tail, "CurrentBaseTailMs"), TraceLoggingFloat64(image_work.record_ms, "RecordMs"),
               TraceLoggingFloat64(image_work.gpu_copy_ms, "GpuCopyMs"), TraceLoggingFloat64(image_work.submit_ms, "SubmitMs"),
-              TraceLoggingFloat64(Milliseconds(base_display_cost_), "BaseDisplayMs"),
+              TraceLoggingFloat64(Milliseconds(base_display_cost), "BaseDisplayMs"),
               TraceLoggingFloat64(image_work.display_ms, "ImageDisplayMs"),
               TraceLoggingFloat64(choice.preferred_advance_ms, "PreferredAdvanceMs"));
         }

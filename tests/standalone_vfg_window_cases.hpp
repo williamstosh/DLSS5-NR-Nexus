@@ -69,6 +69,25 @@ inline void RunGamePacing() {
         "VFG distinguishes a reported queued predecessor from missing feedback and preserves ordinal wrap");
 
   constexpr vfg::Clock::time_point arrival{1s};
+  vfg::BaseDisplayTiming base_timing;
+  base_timing.OnAccepted(true);
+  base_timing.ObserveScan(8ms);
+  base_timing.ObserveReceipt(vfg::ReadPresentFeedback(7, 6, 42), arrival, arrival + 1ms);
+  Check(base_timing.Estimate() == 8ms, "VFG retains the scan tail while B is still queued");
+  base_timing.ObserveReceipt(vfg::ReadPresentFeedback(7, 7, 43), arrival, arrival + 2ms);
+  base_timing.ObserveReceipt(vfg::ReadPresentFeedback(7, 7, 43), arrival, arrival + 20ms);
+  base_timing.OnAccepted(false);
+  base_timing.ObserveReceipt(vfg::ReadPresentFeedback(8, 8, 44), arrival, arrival + 1ms);
+  Check(base_timing.Estimate() == 2ms, "VFG bounds a stale B scan tail once with its own displayed ordinal");
+  base_timing.OnAccepted(true);
+  base_timing.ObserveReceipt(vfg::ReadPresentFeedback(9, 9, 45), arrival, arrival + 10ms);
+  Check(base_timing.Estimate() == 4ms, "VFG's observed B allowance can grow again with a slower output");
+  base_timing = {};
+  base_timing.ObserveReceipt(vfg::ReadPresentFeedback(9, 9, 45), arrival, arrival + 10ms);
+  base_timing.ObserveScan(8ms);
+  base_timing.OnAccepted(true);
+  base_timing.ObserveReceipt(vfg::ReadPresentFeedback(10, 10, 46), arrival, arrival + 9ms);
+  Check(base_timing.Estimate() == 0ms, "VFG adds no display wait from an uncalibrated CPU observation");
   Check(!vfg::InPhysicalPresentInterval(arrival + 30ms, arrival + 38ms, arrival + 39ms)
             && vfg::InPhysicalPresentInterval(arrival + 38100us, arrival + 38ms, arrival + 39ms)
             && !vfg::InPhysicalPresentInterval(arrival + 40ms, arrival + 38ms, arrival + 39ms),
