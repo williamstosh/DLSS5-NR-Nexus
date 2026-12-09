@@ -359,7 +359,7 @@ The add-on reports locations available through the actual input path. Standalone
 | --- | --- | --- |
 | Independent frame generation | **Off** / On | Nexus can insert frames between game frames in a compatible window, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
 | DLAA (Estimated Motion) | **Off** / On | Runs NVIDIA DLAA at the current output size using Nexus optical flow, including with NR and independent FG off. Requires the DLSS Super Resolution runtime. Use it in games without temporal upscaling or DLAA. |
-| Depth and motion | **Optional** / Required / Never | Optional prefers matching game depth and motion and can fill in missing inputs. Required needs valid game motion vectors for the current frame. If only depth is missing, Required follows the shared depth setting below. Never uses neutral depth and motion for Present NR. |
+| Depth and motion | **Optional** / Required / Never | Optional prefers matching game depth and motion and can fill in missing inputs. Required needs valid game motion vectors for the current frame. If only depth is missing, Required uses a fixed plane. Never uses neutral depth and motion for Present NR. |
 | Independent FG engine | **Intel XeSS-FG** / AMD FSR / NVIDIA VFG (unreleased) | Select the independent backend and restart. DX11 Bridge and DX12 prefer Intel when compatible. Vulkan uses AMD FSR. Intel can run without OptiScaler. Game or external FG keeps control of its output. [NVIDIA VFG setup](#en-nvidia-vfg) |
 | Motion estimator | **NVIDIA Optical Flow** / AMD FidelityFX | Select the estimator if game motion is unavailable. AMD works across compatible GPUs. Settings are kept for both estimators. **Motion vectors** shows the confirmed source separately for NR and independent FG. |
 | NVOF analysis size | **Compatible (960 pixels)** / Half source / Original source / Custom source scale / Fixed width | Nexus may scale both axes to fit device limits. Actual grid and size appear in Motion settings. Preset (**Quality** / Balanced / Performance), supported output grids (**4 × 4** by default), and temporal hints (**on**) are separate. |
@@ -1060,7 +1060,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | --- | --- | --- |
 | 独立帧生成 | **关** / 开 | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
 | DLAA（估算运动） | **关** / 开 | 在当前输出尺寸运行 NVIDIA DLAA，使用 Nexus 光流。关闭 NR 和独立补帧时也可单独使用。需要 DLSS Super Resolution 运行时。适合未使用时域超分或 DLAA 的游戏。 |
-| 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选模式优先使用匹配的游戏深度和运动，也可补足缺项。必需模式要求当前帧有有效的游戏运动矢量。若只缺深度，就按下方的共用深度设置补足。从不模式为 Present NR 使用中性深度和运动。 |
+| 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选模式优先使用匹配的游戏深度和运动，也可补足缺项。必需模式要求当前帧有有效的游戏运动矢量。若只缺深度，就用固定平面补足。从不模式为 Present NR 使用中性深度和运动。 |
 | 独立帧生成引擎 | **Intel XeSS-FG**／AMD FSR／NVIDIA VFG（未发布） | 选择后重启。兼容 DX11 Bridge 和 DX12 默认用 Intel，Vulkan 使用 AMD FSR。Intel 无需 OptiScaler。游戏或外部补帧仍负责各自的输出。[NVIDIA VFG 设置](#zh-nvidia-vfg) |
 | 运动估算器 | **NVIDIA光流**／AMD光流 | 游戏运动矢量不可用时选择估算器。AMD 适用于兼容显卡。菜单分别保存各估算器的设置；**运动矢量**分开显示 NR 和独立补帧已确认的来源。 |
 | NVIDIA光流分析尺寸 | **兼容（960 像素）**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | Nexus 按设备限制等比调整；实际尺寸和网格见运动设置。档位（**画质**／均衡／性能）、支持的输出网格（默认 **4×4**）和时序提示（默认**开**）可分别选择。 |

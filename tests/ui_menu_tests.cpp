@@ -864,7 +864,7 @@ int main() {
     load_theme_case((section + "UiTheme=\n").c_str(), ui::ThemeId::NEXUS_DARK);
     const std::string future_ini = section + "ConfigVersion=4294967295\nNRIntensity=1.3\nNRMissingDepthPolicy=2\n";
     load_theme_case(future_ini.c_str(), ui::ThemeId::NEXUS_DARK);
-    check(runtime::RequestedTemporalDepthPolicy() == temporal::DepthPolicy::FIXED_PLANE,
+    check(runtime::RequestedTemporalDepthPolicy() == renodx::addons::dlss5::temporal_backend::DepthPolicy::FIXED_PLANE,
           "future schema cannot reactivate the retired depth policy");
     {
       std::ifstream input("ReShade.ini", std::ios::binary);
