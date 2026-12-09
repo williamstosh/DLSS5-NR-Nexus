@@ -596,6 +596,7 @@ class Window {
     std::optional<uint32_t> copied_to;
     std::optional<GeneratedCopy> generated_copy;
     std::optional<uint32_t> retry_phase;
+    std::optional<double> base_retry_recovery_until;
     std::optional<pacing::playout::Group> playout;
     uint64_t playout_clock_epoch = 0;
     double playout_baseline_b = 0.;
@@ -2523,10 +2524,18 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto previous_output_lower_bound = (last_output_scan_ != Clock::time_point{} ? last_output_scan_ : last_output_submit_begin_);
     const auto earliest_distinct_scan = (!fixed && full_scan_ms > 0. && previous_output_lower_bound != Clock::time_point{}
         ? Milliseconds(previous_output_lower_bound) + full_scan_ms : now);
+    const auto current_buffer = chain_->GetCurrentBackBufferIndex();
+    const bool base_staged = pending.copied_to == current_buffer;
+    const auto& base_copy = pending.base_readiness;
+    const bool staged_copy_pending = base_staged && base_copy.display_copy != 0 && base_copy.display_ready == Clock::time_point{};
+    // The source can be ready while the copy into this particular backbuffer
+    // is still queued. Only a retired copy can certify its fixed scan slot.
+    const bool base_slot_ready = full_base_ready && (!fixed || !staged_copy_pending);
     const double copy_submit = Milliseconds(copy_cost_ + submit_cost_ + base_copy_gpu_cost_);
     const double image_tail = copy_submit + (fixed ? 0. : Milliseconds(display_cost_ > Clock::duration{}
                                                                             ? display_cost_ : base_display_cost_));
-    const double base_tail = copy_submit + (fixed ? 0. : Milliseconds(base_display_cost_));
+    const double base_tail = (base_staged && !staged_copy_pending ? Milliseconds(submit_cost_) : copy_submit)
+        + (fixed ? 0. : Milliseconds(base_display_cost_));
     const double timer_tail = Milliseconds(timer_latency_);
     const double writable = (cancel_output ? now : std::max(now, user_floor));
 
@@ -2562,7 +2571,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         });
     const auto base_opportunities_end = opportunities.begin() + opportunity_count;
     const auto baseline_b = (first_base != base_opportunities_end ? first_base->display_at : opportunities[0].display_at);
-    if (!pending.first_base_opportunity && full_base_ready && first_base != base_opportunities_end
+    if (!pending.first_base_opportunity && full_base_ready && !staged_copy_pending && first_base != base_opportunities_end
         && (last_picture_.source != pending.source.sequence || last_picture_.IsBase())
         && first_base->writable_at <= now) {
       const auto i = static_cast<size_t>(first_base - opportunities.begin());
@@ -2586,7 +2595,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         successor_due = std::max(natural_next, baseline_b + (fixed ? step : cap_period));
       }
     }
-    const auto current_buffer = chain_->GetCurrentBackBufferIndex();
     if (paired) {
       const auto ready = batch->ready_phases.load(std::memory_order_acquire);
       const auto completed = pending.images->image_ready->GetCompletedValue();
@@ -2709,7 +2717,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           && previous_base_scan_->sequence == history_->sequence && previous_base_scan_->clock_epoch == pacing_epoch_) {
         previous_base_output = Milliseconds(previous_base_scan_->at);
       }
-      if (!fixed && full_scan_ms > 0. && earliest_distinct_scan + full_scan_ms > due) {
+      const bool base_source_pending = base_copy.Pending() && !pending.base_dependency_queued && !base_staged;
+      const auto image_limit = (retry_base && pending.base_retry_recovery_until
+          ? std::min(std::max(group.base_at, *pending.base_retry_recovery_until),
+                     successor_due.value_or(std::numeric_limits<double>::infinity())) : due);
+      if (!fixed && !base_source_pending && full_scan_ms > 0. && earliest_distinct_scan + full_scan_ms > image_limit) {
         // Even an instant I cannot leave room for B after the known
         // predecessor's earliest distinct scan. The write remains available.
         for (auto& phase : std::span(phases.data(), phase_count)) {
@@ -2719,7 +2731,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       choice = playout::Choose(group, {.source = identity, .now = now,
                                       .opportunities = {opportunities.data(), opportunity_count},
                                       .phases = {phases.data(), phase_count}, .last_phase = last_phase,
-                                      .base_ready = full_base_ready, .base_retry = retry_base, .invalidated = invalid,
+                                      .base_ready = base_slot_ready, .base_retry = retry_base, .invalidated = invalid,
                                       .successor_base_at = successor_due,
                                       .output = (fixed ? playout::Output::FIXED_GRID : playout::Output::CONTINUOUS),
                                       .continuous_interval_ms = (!fixed && cap != 0 ? std::optional(cap_period) : std::nullopt),
@@ -2730,12 +2742,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           : std::nullopt),
                                       .scan_mode = scan_mode,
                                       .minimum_full_scan_interval_ms = (full_scan_ms > 0.
-                                          ? std::optional(full_scan_ms) : std::nullopt)});
+                                          ? std::optional(full_scan_ms) : std::nullopt),
+                                      .base_source_pending = base_source_pending,
+                                      .base_retry_tail_ms = copy_submit + (fixed ? 0. : Milliseconds(base_display_cost_)),
+                                      .base_retry_recovery_until = pending.base_retry_recovery_until});
       if (!fixed && choice.action == playout::Action::IMAGE && choice.display_at) {
         choice.display_at = std::max(*choice.display_at, earliest_distinct_scan);
       }
       if (choice.action == playout::Action::WAIT) {
-        if (full_base_ready && now >= base_start) {
+        if (base_slot_ready && now >= base_start) {
           // The reserved B opportunity wins if an estimate still asks for
           // time. An earlier BASE from Choose keeps its own natural slot.
           choice = {.action = (retry_base ? playout::Action::RETRY_BASE : playout::Action::BASE), .display_at = base_slot};
@@ -2769,7 +2784,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           pending.playout_i1_forecast_us = from_arrival(*phases[0].readable_at);
         }
         pending.reachable_phases = readable;
-        pending.reachable_base = full_base_ready;
+        pending.reachable_base = base_slot_ready;
         pending.fixed_opportunity = fixed;
         pending.observed_cadence = fixed || variable_refresh_.HasObservations();
         pending.opportunity_us = from_arrival(baseline_b);
@@ -2783,12 +2798,23 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (cancelled()) {
       choice = {.action = playout::Action::BASE, .display_at = now};
       pending.retry_phase.reset();
+    } else if (fixed && staged_copy_pending && (choice.action == playout::Action::BASE
+                                                || choice.action == playout::Action::RETRY_BASE)) {
+      choice = {};
+    }
+    if (fixed && full_base_ready && !base_staged && !pending.generated_copy
+        && first_base == base_opportunities_end && !cancel_output && choice.action != playout::Action::IMAGE) {
+      // A long B copy can span refreshes. Start it on the writable buffer;
+      // the actual fence will then tell us which remaining slot it can use.
+      const auto copy = PrepareBaseCopy(pending, true);
+      if (copy == S_OK) continue;
+      if (copy != DXGI_ERROR_WAS_STILL_DRAWING && copy != S_FALSE) return base_copy_failed(copy);
     }
     if (choice.action == playout::Action::WAIT || choice.action == playout::Action::OLDER_BASE) {
-      if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
-      if (!full_base_ready && pending.base_readiness.completed == UINT64_MAX) {
+      if (base_copy.completed == UINT64_MAX || (staged_copy_pending && worker_->d3d_done->GetCompletedValue() == UINT64_MAX)) {
         return base_copy_failed(DXGI_ERROR_DEVICE_REMOVED);
       }
+      if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
       const auto target = (choice.wake_at && *choice.wake_at > now
                                ? TimeAt(*choice.wake_at) : sampled + std::chrono::milliseconds(1));
       WaitForTarget(target, backpressure);
@@ -2813,9 +2839,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
       }
     }
+    // A selected fixed slot opens after the preceding refresh. Its latest
+    // safe starting time is a deadline, not a wake time for nonblocking calls.
     const auto submit_at = (cancelled() ? now
-        : chosen_slot ? pacing::FixedDecisionAt(target_display, fixed_clock_.PeriodMs(), generated ? image_tail : base_tail, timer_tail)
-        : writable);
+        : chosen_slot ? target_display - fixed_clock_.PeriodMs() : writable);
     if (submit_at > now) {
       if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
       const auto target = TimeAt(submit_at);
@@ -2939,6 +2966,23 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         history_.reset();
       }
     } else if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+      if (paired && !batch->media && pending.playout && !pending.base_retry_recovery_until
+          && pending.playout_source_period > 0.) {
+        // Present did not consume B. Anchor once to the preceding real output;
+        // a later retry cannot extend the time available to restore this B.
+        std::optional<double> prior_base;
+        if (previous_base_scan_ && previous_base_scan_->epoch == history_->epoch
+            && previous_base_scan_->sequence == history_->sequence && previous_base_scan_->clock_epoch == pacing_epoch_) {
+          prior_base = Milliseconds(previous_base_scan_->at);
+        } else if (last_picture_.IsBase() && last_picture_.source == history_->sequence
+                   && last_output_submitted_ != Clock::time_point{}) {
+          prior_base = Milliseconds(last_output_submitted_);
+        }
+        if (prior_base && pending.playout->natural_base_at) {
+          pending.base_retry_recovery_until = std::min(*prior_base, *pending.playout->natural_base_at)
+                                            + pending.playout_source_period;
+        }
+      }
       pending.retry_phase = 0;
       if (!pending.used_optional_slot && pending.first_base_opportunity && pending.first_base_opportunity->time == baseline_b) {
         pending.first_base_opportunity.reset();

@@ -109,6 +109,16 @@ struct Observation {
   // Minimum separation between whole-frame scan starts in the proven active
   // no-tear mode. Use a physical bound, not the measured B→B/source cadence.
   std::optional<double> minimum_full_scan_interval_ms;
+  // The independent complete source fence is pending and no B copy is holding
+  // the writable backbuffer. A physical retry or outstanding B copy is separate.
+  bool base_source_pending = false;
+  // B's copy-to-output tail after a successful I takes the current buffer.
+  // The already staged B copy cannot be credited to that later opportunity.
+  std::optional<double> base_retry_tail_ms;
+  // Fixed for this B from the preceding same-source accept/scan and one
+  // original source period, capped at this B's natural time plus that period.
+  // Only evaluates a currently writable I after a real busy B; never wakes B.
+  std::optional<double> base_retry_recovery_until;
 };
 
 struct Choice {
@@ -185,7 +195,14 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
   const bool fixed = input.output == Output::FIXED_GRID;
   const auto baseline = group.natural_base_at.value_or(-std::numeric_limits<double>::infinity());
   const auto due = std::min(group.base_at, input.successor_base_at.value_or(group.base_at));
+  const auto retry_limit = (input.base_retry && input.base_retry_recovery_until
+                                && std::isfinite(*input.base_retry_recovery_until)
+                            ? std::max(group.base_at, *input.base_retry_recovery_until) : group.base_at);
+  const auto image_due = std::min(retry_limit, input.successor_base_at.value_or(retry_limit));
   const auto base_cutoff = due - group.base_tail_ms;
+  const auto base_action = (input.base_retry ? Action::RETRY_BASE : Action::BASE);
+  const auto after_image_base_tail = (input.base_retry
+      ? input.base_retry_tail_ms.value_or(group.base_tail_ms) : group.base_tail_ms);
   const Opportunity* next_base = nullptr;
   const Opportunity* reserved_base = nullptr;
   for (const auto& opportunity : input.opportunities) {
@@ -193,31 +210,53 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         || (fixed && opportunity.display_at < baseline)
         || std::max(input.now, opportunity.writable_at) > opportunity.display_at - group.base_tail_ms) continue;
     if (next_base == nullptr) next_base = &opportunity;
-    if (opportunity.display_at >= baseline && opportunity.display_at <= due
+    if (opportunity.display_at >= baseline && opportunity.display_at <= image_due
+        && (!input.base_retry || std::max(input.now, opportunity.writable_at) <= opportunity.display_at - after_image_base_tail)
         && (!input.successor_base_at || opportunity.display_at < *input.successor_base_at)) reserved_base = &opportunity;
   }
-  const auto base = [&](Action action) -> Choice {
-    if (!input.base_ready || next_base == nullptr) return {};
-    const auto start = (fixed ? next_base->writable_at : std::max(next_base->writable_at, baseline - group.base_tail_ms));
+  const auto base = [&](Action action, const Opportunity* opportunity) -> Choice {
+    if (!input.base_ready || opportunity == nullptr) return {};
+    const auto start = (fixed ? opportunity->writable_at : std::max(opportunity->writable_at, baseline - group.base_tail_ms));
     if (start > input.now) return {.wake_at = start};
-    return {.action = action, .display_at = std::max(baseline, next_base->display_at)};
+    return {.action = action, .display_at = std::max(baseline, opportunity->display_at)};
   };
-  if (input.base_retry) return base(Action::RETRY_BASE);
-  if (input.invalidated || input.now >= base_cutoff || (fixed && reserved_base == nullptr)) return base(Action::BASE);
+  if (input.invalidated || (input.base_retry && !input.base_ready)) return base(base_action, next_base);
+  const bool complete = input.last_phase == group.multiplier - 1;
+  if (fixed && complete && !input.base_retry && reserved_base != nullptr) return base(base_action, reserved_base);
+  const bool base_due = input.now >= base_cutoff || (fixed && reserved_base == nullptr);
+  const bool source_gap = base_due && !input.base_ready && input.base_source_pending && !input.base_retry;
+  const bool image_time_left = (input.base_retry
+      ? input.now < image_due - after_image_base_tail && (!fixed || reserved_base != nullptr)
+      : !base_due);
+  if (!image_time_left && !source_gap) return base(base_action, next_base);
+  // A retry can give the current slot to a verified I without reserving
+  // a future image slot or changing the immediate B fallback.
+  const bool current_image_only = source_gap || input.base_retry;
 
   const auto interval = input.minimum_full_scan_interval_ms.value_or(0.);
   const auto full_scan_gap = (!fixed && input.scan_mode == ScanMode::FULL_FRAME
                                   && std::isfinite(interval) && interval > 0. ? interval : 0.);
-  const auto last_image_display = (fixed ? reserved_base->display_at : due - full_scan_gap);
-  const auto latest_base_start = (fixed ? reserved_base->display_at - group.base_tail_ms : base_cutoff);
+  // Once B has actually missed its opportunity, that time no longer limits
+  // I. An independently blocked B opens only the current writable slot; a
+  // known successor still owns its own opportunity.
+  const auto output_bound = (source_gap ? input.successor_base_at.value_or(std::numeric_limits<double>::infinity())
+                                        : fixed ? reserved_base->display_at : image_due);
+  const auto last_image_display = output_bound - full_scan_gap;
+  const auto latest_base_start = output_bound - after_image_base_tail;
   if (!fixed && input.following_base_writable_at && *input.following_base_writable_at > latest_base_start) {
-    return base(Action::BASE);
+    return base(base_action, next_base);
   }
   const auto valid_phase = [&](const Phase& phase) {
     return phase.index > input.last_phase && phase.index < group.multiplier && phase.index < 8
            && phase.state != PhaseState::UNAVAILABLE && phase.readable_at && std::isfinite(*phase.readable_at)
            && std::isfinite(phase.tail_ms) && phase.tail_ms >= 0.
-           && (!phase.not_before || std::isfinite(*phase.not_before));
+           && (!phase.not_before || std::isfinite(*phase.not_before))
+           && (!current_image_only || (phase.state == PhaseState::READABLE && *phase.readable_at <= input.now));
+  };
+  const auto valid_opportunity = [&](const Opportunity& opportunity) {
+    return std::isfinite(opportunity.display_at) && std::isfinite(opportunity.writable_at)
+           && (!current_image_only || opportunity.writable_at <= input.now)
+           && (!source_gap || !fixed || input.now >= opportunity.display_at - group.base_tail_ms);
   };
   const auto nominal_for = [&](const Phase& phase, const Opportunity& opportunity) {
     const auto nominal = (group.timing == Timing::UNMEASURED && !input.previous_base_output_at
@@ -261,7 +300,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
     const auto last_index = std::min<size_t>(group.multiplier - 1, best.size() - 1);
     for (const auto& opportunity : input.opportunities) {
       if (opportunity.display_at >= last_image_display) break;
-      if (!std::isfinite(opportunity.display_at) || !std::isfinite(opportunity.writable_at)) continue;
+      if (!valid_opportunity(opportunity)) continue;
       const auto cutoff = std::min(opportunity.display_at, latest_base_start);
       const auto earlier = best;
       for (size_t index = 1; index <= last_index; ++index) {
@@ -269,7 +308,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         const auto* phase = readable[index];
         if (phase == nullptr || (phase->not_before && opportunity.display_at < *phase->not_before)) continue;
         const auto start = start_for(*phase, opportunity);
-        if (start > cutoff - phase->tail_ms) continue;
+        if (start > cutoff - phase->tail_ms || (current_image_only && start > input.now)) continue;
         auto match = earlier[index - 1];
         if (match.first == nullptr) {
           match.first = &opportunity;
@@ -291,7 +330,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
   }
   for (const auto& opportunity : input.opportunities) {
     if (fixed && opportunity.display_at >= last_image_display) break;
-    if (!std::isfinite(opportunity.display_at) || !std::isfinite(opportunity.writable_at)) continue;
+    if (!valid_opportunity(opportunity)) continue;
     uint32_t ready = 0;
     double expected_display = opportunity.display_at;
     for (const auto& phase : input.phases) {
@@ -300,19 +339,20 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
       if (fixed && phase.not_before && opportunity.display_at < *phase.not_before) continue;
       const auto nominal = nominal_for(phase, opportunity);
       auto start = start_for(phase, opportunity);
-      if (!fixed) start = std::max(start, nominal - phase.tail_ms);
+      if (!fixed && !source_gap) start = std::max(start, nominal - phase.tail_ms);
       const auto submit_tail = phase.submit_tail_ms.value_or(phase.tail_ms);
       if (!fixed && (!std::isfinite(submit_tail) || submit_tail < 0.)) continue;
       const auto scan_tail = (fixed ? phase.tail_ms : std::max(phase.tail_ms, submit_tail));
       const auto image_cutoff = (fixed ? opportunity.display_at : last_image_display) - scan_tail;
       const auto stop = std::min(image_cutoff, latest_base_start - (fixed ? phase.tail_ms : submit_tail));
-      if (start > stop || (!fixed && full_scan_gap == 0. && start >= image_cutoff)) continue;
+      if (start > stop || (!fixed && full_scan_gap == 0. && start >= image_cutoff)
+          || (current_image_only && start > input.now)) continue;
       if (phase.state == PhaseState::READABLE && start <= input.now) {
         // A later useful phase that is already due may salvage the same slot.
         if (ready == input.retry_phase && ready != 0) continue;
         if (phase.index == input.retry_phase || phase.index > ready) {
           ready = phase.index;
-          if (!fixed) expected_display = std::max(nominal, start + scan_tail);
+          if (!fixed) expected_display = (source_gap ? start + scan_tail : std::max(nominal, start + scan_tail));
         }
       } else {
         const auto next = (start > input.now ? start : stop);
@@ -324,10 +364,10 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
   if (std::isfinite(wake)) return {.wake_at = wake};
   // A complete sequence keeps its last I-to-B interval. If a later phase
   // could not fit, the physical owner can return the unused time to B.
-  if (input.last_phase == group.multiplier - 1 && latest_base_start > input.now) {
+  if (!fixed && !current_image_only && complete && latest_base_start > input.now) {
     return {.wake_at = latest_base_start};
   }
-  return base(Action::BASE);
+  return base(base_action, next_base);
 }
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_vfg::pacing::playout
