@@ -548,7 +548,7 @@ def reduce_vfg_timeline(trace, displays=None):
         fence, value = (etw_int(fields.get(label)) for label in ("Fence", "Value"))
         if fence and value and etw_int(fields.get("HResult")) == 0:
             pacing_by_fence[row["pid"], fence].append((row["qpc"], value, fields.get("Forced") in ("true", "1")))
-    work_flags = ("InputPackedOnCopyQueue", "FirstPhaseCalibration")
+    work_flags = ("InputPackedOnCopyQueue", "FirstPhaseCalibration", "OnlinePixelWitnessAvailable")
     for row in trace.get("work", []):
         fields = {name: etw_int(value) or None for name, value in row["fields"].items()
                   if name not in work_flags}
@@ -599,6 +599,8 @@ def reduce_vfg_timeline(trace, displays=None):
                       queued_present_target_from_arrival_us=get("QueuedPresentTargetFromArrivalUs") if pacing_value else None,
                       queued_present_release_qpc=release_qpc, queued_present_release_forced=forced,
                       image_ready_qpc=get("ImageReadyQpc") or None, copy_fence=get("CopyFence") or None,
+                      online_pixel_witness_available={"true": True, "false": False, "1": True, "0": False}.get(
+                          fields.get("OnlinePixelWitnessAvailable")),
                       copy_fence_value=get("CopyFenceValue") or None, input_fence=get("InputFence") or None,
                       phase_close_qpc=phase_close, phase_close_reason=close_reason,
                       last_phase_wait_wake_qpc=get("LastPhaseWaitWakeQpc") or None,

@@ -205,17 +205,17 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 `observation.json` 保存 `Client.fg_execution_observation('status')` 的完整 JSON 回执，包含 `state.pid` 和 `state.edit_reuse.fg_observation`。工具核对进程身份后关联提交；溢出、缺字段和无法唯一关联的结果保留为未知。SDK 区间末次启用状态与完整区间的状态覆盖分别记录，缺状态样本时不估算整窗 SDK 帧率或倍率。
 `NRGpuTimers=1` 的 DEV 版在 `NRNexusXeFGGpu` 提供者启用时记录 `Dx11NrBridgeGpuStages`。该事件来自已完成的单次命令列表读回，保存同帧来源、桥返回围栏及值、GPU 时钟校准，以及整个 NR 链和各遍 Evaluate 的原始时戳。用 `SourceGeneration / SourceSequence` 关联同窗 `Dx11ApplicationPresent`，用桥返回围栏值和实际等待对象核对 DXGI 侧。Evaluate 区间含驱动调度和该遍标记之间的工作，实际颜色写回与扫描另取凭据。
 
-在 DEV 版使用同一 `NRNexusXeFGGpu` 提供者可采集 `StandaloneVfgDx12Present`。按进程、线程、`PhysicalSwapChain`、`WindowGeneration` 和提交 QPC 区间关联同次 DXGI Present，再使用该物理链的显示事件确认实际翻转。`SourceEpoch / SourceSequence` 标识右端基础帧，`ReferenceSequence` 标识生成图的左端，`Phase=0` 表示基础帧，生成图的目标相位是 `Phase / Multiplier`。`ImageReadyQpc` 记录生成图已可读的时点，`CopyFence / CopyFenceValue` 用于关联背缓复制退休。缺少唯一显示事件或对应画面的样本保留为不可判。
+在 DEV 版使用同一 `NRNexusXeFGGpu` 提供者可采集 `StandaloneVfgDx12Present`。按进程、线程、`PhysicalSwapChain`、`WindowGeneration` 和提交 QPC 区间关联同次 DXGI Present，再使用该物理链的显示事件确认实际翻转。`SourceEpoch / SourceSequence` 标识右端基础帧，`ReferenceSequence` 标识生成图的左端，`Phase=0` 表示基础帧，生成图的目标相位是 `Phase / Multiplier`。`ImageReadyQpc` 记录生成图已可读的时点，`CopyFence / CopyFenceValue` 用于关联背缓复制退休。`OnlinePixelWitnessAvailable=false` 表示该构建没有实时像素见证，缺字段保留为未知。像素见证缺失时仍可用唯一的 DXGI 与显示事件分别核对接纳和实显。判断图像内容须另有同图像素，缺显示事件则实显状态未知。
 
 用 `SourceArrivalQpc` 和 `Preparation` 对齐源帧进入原窗与派发结果。`InputFence / InputFenceValue` 标识同组最终色输入，`ImageFence / ImageFenceValue` 标识生成图的 CUDA 信号，`ImageFenceCompletedAtPresent` 记录交图时观测到的完成值。`Phase=0` 的 `PhaseCloseQpc` 记结组时刻，`PhaseCloseReason` 区分真实帧接纳、真实帧失败、逐相处理完毕、期限已到、无可用时隙和输出失败。`PhaseDeadlineFromArrivalUs` 与 `PhaseTargetFromArrivalUs` 分别记录该组期限和最近所查相位的目标。
 
-`ProductPlayoutPreferredAdvanceUs` 记录已验插帧借用前一基础帧的物理提交时间择时时，比原名义最早提交时刻提前的微秒数。正值随该次物理调用记录。实际换图提前量需再按相同画面的扫描时刻计算。旧轨迹的 `UsedRollingPlan` 继续按原字段解读。
+`ProductPlayoutPreferredAdvanceUs` 记录可读插帧利用前一基础帧的物理提交时间择时时，比原名义最早提交时刻提前的微秒数。正值随该次物理调用记录。实际换图提前量需再按相同画面的扫描时刻计算。旧轨迹的 `UsedRollingPlan` 继续按原字段解读。
 
-`LastWaitPhase` 和 `LastPhaseWaitWakeQpc` 标记呈现线程最后一次相位等待返回。归约中的 `worker_phases` 以同进程、同代和同一输入围栏及值关联，保留 SDK 提交、端点检查、相位发布和退休 QPC，即使工作线程在 B 提交后才完成。0 或缺值表示该点未观察，GPU 输入完成仍用围栏观测或 GPU 事件核对。
+`LastWaitPhase` 和 `LastPhaseWaitWakeQpc` 标记呈现线程最后一次相位等待返回。归约中的 `worker_phases` 以同进程、同代和同一输入围栏及值关联，保留 SDK 提交、输出可读、相位发布和退休 QPC，即使工作线程在 B 提交后才完成。历史记录若含端点检查时点，仍按原字段解读。时点为零或缺值表示该点未观察。GPU 输入完成仍用围栏观测或 GPU 事件核对。
 
 `BasePreparedQpc` 标记真实帧复制提交完成的 CPU 观测时间。结合 `BaseTargetFromArrivalUs`、`BasePacingWaitUs`、物理调用与显示时间，可以区分备图成本、尾相等待和显示队列耗时。允许撕裂时，`PhaseFeedbackOrdinal` 或 `PreviousPhaseReportedOrdinal` 表示原交换链已报告显示的前驱 Present ID。`PreviousPhaseReportedQpc` 是 CPU 读到该回报的时间，`BaseFeedbackProbes` 记录检查次数。`DeferredForPredecessorMask` 和 `SkippedForPredecessorMask` 标记已知前驱仍排队时的后相延候及跳过。实际显示时间仍以同 ETL 匹配的显示记录为准。
 
-`InputReadyAtCloseQpc` 记录工作线程此前看到输入围栏达标的时点，零值表示缺少该观察。比较 `InputFenceCompletedAtClose` 与本组 `InputFenceValue` 可判断结组时输入围栏是否已达标，`UINT64_MAX` 表示设备移除。相位掩码的第 `i` 位对应时相 `i`。`ConsideredPhaseMask` 和 `RemainingPhaseMaskAtClose` 记录检查过和结组时尚未处理完的相位，`SubmittedPhaseMaskAtClose`、`ReadyPhaseMaskAtClose`、`DuplicatePhaseMaskAtClose` 分别记录 CUDA 已接纳提交、图已可读和端点重复。`AcceptedPhaseMask` 记录物理接纳，`BusyPhaseMask` 记录复制或 Present 返忙。先返忙再接纳时，两项可同时置位。`WorkerFinishedAtClose` 标明生成任务是否已结，`LatePacingUs` 记录超出名义窗口后未换来插帧的等待和 B 超过源周期的主动等待。用同次采集的显示事件定位漏显。
+`InputReadyAtCloseQpc` 记录工作线程此前看到输入围栏达标的时点，零值表示缺少该观察。比较 `InputFenceCompletedAtClose` 与本组 `InputFenceValue` 可判断结组时输入围栏是否已达标，`UINT64_MAX` 表示设备移除。相位掩码的第 `i` 位对应时相 `i`。`ConsideredPhaseMask` 和 `RemainingPhaseMaskAtClose` 记录检查过和结组时尚未处理完的相位，`SubmittedPhaseMaskAtClose` 与 `ReadyPhaseMaskAtClose` 分别记录 CUDA 已接纳提交和图已可读。只有历史端点比较路径提供 `DuplicatePhaseMaskAtClose`，缺值保留为未知。`AcceptedPhaseMask` 记录物理接纳，`BusyPhaseMask` 记录复制或 Present 返忙。先返忙再接纳时，两项可同时置位。`WorkerFinishedAtClose` 标明生成任务是否已结，`LatePacingUs` 记录超出名义窗口后未换来插帧的等待和 B 超过源周期的主动等待。用同次采集的显示事件定位漏显。
 
 离线归约已封存的 x64 VFG ETL 时，可显式传入过滤读取器，避免将整份跟踪展开为 XML。从 D 盘仓库根用 PowerShell 7 执行。构建使用 MSVC 14.44／Windows SDK 26100，可执行文件保存在 `.local/game-test/`，构建临时文件留在本仓库 `tmp/` 并按测试生命周期收尾。
 

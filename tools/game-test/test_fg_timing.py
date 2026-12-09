@@ -373,6 +373,35 @@ class VfgTimingTests(unittest.TestCase):
         trace["valid"] = False
         self.assertNotIn("worker_phases", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
 
+    def test_no_online_pixel_witness_preserves_readiness_acceptance_and_display(self):
+        trace, display = self.fixture()
+        trace["attempts"][2]["fields"]["OnlinePixelWitnessAvailable"] = "false"
+        trace["attempts"][-1]["fields"]["OnlinePixelWitnessAvailable"] = "0"
+        trace["work"] = [dict(pid=12, tid=99, qpc=170, fields=dict(
+            WindowGeneration="7", InputFence="90", InputFenceValue="11", Phase="1",
+            CudaObservedQpc="104", OutputReadableQpc="106", PhasePublishedQpc="107",
+            OnlinePixelWitnessAvailable="false"))]
+
+        historical, _, image, dropped, base = timing.reduce_vfg_timeline(trace, display)["attempts"]
+        self.assertIsNone(historical["online_pixel_witness_available"])
+        self.assertIs(image["online_pixel_witness_available"], False)
+        self.assertEqual((image["image_ready_qpc"], image["dxgi_acceptance"], image["displayed_qpc"]),
+                         (107, "accepted", 125))
+        self.assertEqual((dropped["dxgi_acceptance"], dropped["display_status"]), ("accepted", "dropped"))
+        self.assertIs(base["online_pixel_witness_available"], False)
+        self.assertIsNone(base["duplicate_phase_mask_at_close"])
+        self.assertEqual((base["ready_phase_mask_at_close"], base["accepted_phase_mask"]), (6, 6))
+        work, = base["worker_phases"]
+        self.assertEqual(work["OutputReadableQpc"], 106)
+        self.assertIs(work["OnlinePixelWitnessAvailable"], False)
+
+        trace["attempts"][-1]["fields"].pop("OnlinePixelWitnessAvailable")
+        trace["attempts"][-1]["fields"]["DuplicatePhaseMaskAtClose"] = "8"
+        base = timing.reduce_vfg_timeline(trace)["attempts"][-1]
+        self.assertIsNone(base["online_pixel_witness_available"])
+        self.assertEqual(base["duplicate_phase_mask_at_close"], 8)
+        self.assertEqual((base["dxgi_acceptance"], base["display_status"]), ("accepted", "unknown"))
+
     def test_dx11_application_present_requires_unique_thread_source_and_owner_window(self):
         trace, display = self.fixture()
         fields = dict(Frontend=94, Generation=2, Attempt=11, SourceEpoch=6, SourceSequence=2,
