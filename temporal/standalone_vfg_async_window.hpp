@@ -39,7 +39,7 @@ class AsyncWindow {
     WindowFrameDx12 frame;
     Settings source_settings;
     pacing::playout::SourceBudgetLease source_budget;
-    Clock::time_point arrival;
+    Clock::time_point source_budget_due, arrival;
     Clock::duration intake_wait{};
     uint64_t arrival_qpc = 0;
     Snapshot base, scene, gui, media;
@@ -78,6 +78,7 @@ class AsyncWindow {
   void Reclaim() noexcept;
   void DiscardStaged() noexcept;
   void UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexcept;
+  bool SourceBudgetEligible(const Settings& settings) const noexcept;
   bool SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept;
   void NotifySourceCadenceChange() noexcept {
     if (source_waiting_) {
@@ -267,14 +268,18 @@ inline void AsyncWindow::UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexce
   }
 }
 
-inline bool AsyncWindow::SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept {
+inline bool AsyncWindow::SourceBudgetEligible(const Settings& settings) const noexcept {
   if (stop_ || reset_requested_ || draining_.load(std::memory_order_relaxed) || FAILED(transfer_error_)) return false;
-  if (source_feedback_.suspended && source_feedback_.epoch == epoch && source_feedback_.settings == settings) return false;
   if (source_status_.model != settings.model || source_status_.multiplier != settings.multiplier) return true;
   // Warm-up is eligible. Only a reported unusable backend withdraws this budget.
   return source_status_.availability == VfgAvailability::DISABLED
       || source_status_.availability == VfgAvailability::WARMING
       || source_status_.availability == VfgAvailability::READY;
+}
+
+inline bool AsyncWindow::SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept {
+  if (source_feedback_.suspended && source_feedback_.epoch == epoch && source_feedback_.settings == settings) return false;
+  return SourceBudgetEligible(settings);
 }
 
 inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt) {
@@ -461,7 +466,8 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   const bool limit_source = budget_candidate && SourceBudgetAvailable(settings, source.epoch);
   Clock::time_point deadline;
   Clock::duration period{};
-  if (limit_source && !slot.frame.discontinuity && source_cadence_.anchor != Clock::time_point{}
+  if (budget_candidate && SourceBudgetEligible(settings) && !slot.frame.discontinuity
+      && source_cadence_.anchor != Clock::time_point{}
       && source_cadence_.settings == settings && source_cadence_.epoch == source.epoch
       && source_cadence_.sequence == source.sequence - 1) {
     period = std::chrono::ceil<Clock::duration>(
@@ -469,7 +475,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     deadline = source_cadence_.anchor + period;
   }
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
-  if (nonblocking && Clock::now() < deadline) {
+  if (nonblocking && limit_source && Clock::now() < deadline) {
     // Keep the copied B and its receipt for a retry. Only acceptance advances cadence.
     return DXGI_ERROR_WAS_STILL_DRAWING;
   }
@@ -483,7 +489,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.frame.producer_value = slot.early_scene_value != 0 && slot.frame.enabled ? slot.early_scene_value : slot.copy_value;
   slot.source_settings = (budget_candidate ? settings : Settings{});
   const auto admission = ++intake_count_;
-  const bool source_budgeted = deadline != Clock::time_point{} && !slot.frame.media.identified;
+  slot.source_budget_due = deadline;
+  // Withdrawal stops imposing a source wait. A source that already spent
+  // the interval may still use the shared physical pacing route.
+  const bool source_budgeted = !slot.frame.media.identified && SourceBudgetOffer(Clock::now(), deadline, limit_source);
   slot.source_budget.Publish(source_budgeted ? admission : 0);
   slot.sync = sync;
   slot.flags = flags;
@@ -520,7 +529,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   source_cadence_ = (budget_candidate ? source : SourceCadence{});
   wake_.notify_all();
   bool waited_for_source = false;
-  if (!nonblocking && deadline != Clock::time_point{}) {
+  if (!nonblocking && limit_source && deadline != Clock::time_point{}) {
     // The B is already owned by the backend. Time since the previous return
     // includes rendering and any intake backpressure, while physical playout
     // can use the remainder of this period concurrently.
@@ -547,7 +556,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       wake_.wait_until(lock, recheck);
     }
   }
-  if (source_budgeted && (Clock::now() < deadline || !SourceBudgetAvailable(settings, source.epoch)
+  if (source_budgeted && (Clock::now() < deadline || !SourceBudgetEligible(settings)
       || source_cadence_.epoch != source.epoch || source_cadence_.sequence != source.sequence || settings_() != settings)) {
     if (slot.source_budget.Revoke(admission)) output_.NotifySourceAccepted();
   }
@@ -737,7 +746,9 @@ inline void AsyncWindow::Consume() noexcept {
     }
     // The preceding result can withdraw the offer while this B is already
     // queued and its application's source wait has not returned yet.
-    if (queued_ != nullptr && (!SourceBudgetAvailable(queued_->source_settings, queued_->frame.source_epoch)
+    if (queued_ != nullptr && (!SourceBudgetEligible(queued_->source_settings)
+        || !SourceBudgetOffer(Clock::now(), queued_->source_budget_due,
+                              SourceBudgetAvailable(queued_->source_settings, queued_->frame.source_epoch))
         || source_cadence_.epoch != queued_->frame.source_epoch || source_cadence_.sequence != queued_->frame.source_sequence)) {
       queued_->source_budget.Publish(0);
     }

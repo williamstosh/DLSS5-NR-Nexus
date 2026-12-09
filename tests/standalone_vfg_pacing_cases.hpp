@@ -494,12 +494,52 @@ inline void CheckRollingPhysicalLimit() {
         "VFG a paid 3x source cannot spend a 117th physical call inside the first second");
 }
 
+inline void CheckNaturallyPaidSourceBudget() {
+  namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;
+  using namespace std::chrono_literals;
+  using namespace playout;
+  // PID 50952 / source 2673: 31.9059 ms has elapsed at intake, with a
+  // 3/130 s source period. I1 published at 44.4349 ms, B was called at
+  // 45.8716 ms, and its planned display was 52.297 ms after source arrival.
+  const auto anchor = vfg::Clock::time_point{} + 10s;
+  const auto due = anchor + std::chrono::ceil<vfg::Clock::duration>(std::chrono::duration<double>(3. / 130.));
+  Check(vfg::SourceBudgetOffer(anchor + 31905900ns, due, false),
+        "VFG can use a naturally paid source allowance with the source wait suspended");
+  Check(!vfg::SourceBudgetOffer(due - 1us, due, false) && vfg::SourceBudgetOffer(due, due, false)
+            && vfg::SourceBudgetOffer(due - 1us, due, true) && !vfg::SourceBudgetOffer(due, {}, true),
+        "VFG no-wait source cannot borrow from an unpaid or unidentified interval");
+
+  const Group group{.source = {1, 2, 2673, 7}, .base_at = 52.297, .base_tail_ms = 1.1,
+                    .step_ms = 24.458 / 3., .multiplier = 3, .timing = Timing::MEASURED, .natural_base_at = 44.};
+  constexpr double READABLE = 44.4349, CAP_INTERVAL = 1000. / 130.;
+  constexpr Phase i1{.index = 1, .state = PhaseState::READABLE, .readable_at = READABLE,
+                     .tail_ms = 1.1, .submit_tail_ms = .2};
+  constexpr Opportunity slot{.display_at = READABLE + 1.11, .writable_at = READABLE};
+  // The 1.1 ms copy-to-display costs are illustrative. This exercises the
+  // exact chooser and budget paths, rather than predicting a missed scan.
+  constexpr PresentationWork work{.record_ms = .03, .submit_ms = .17, .display_ms = .9};
+  const SubmitBudget per_frame{.next_at = 16.5153 + CAP_INTERVAL, .interval_ms = CAP_INTERVAL};
+  Observation observation{.source = group.source, .now = READABLE, .opportunities = {&slot, 1},
+                          .phases = {&i1, 1}, .base_ready = true, .capped_output = CappedOutput{per_frame, work, work}};
+  Check(Choose(group, observation).action == Action::BASE,
+        "VFG the unpaid physical route reserves B when another per-frame interval does not fit");
+  observation.capped_output.reset();
+  Check(Choose(group, observation).action == Action::IMAGE,
+        "VFG a ready I can use a naturally paid group without extending the B deadline");
+  auto paid = per_frame;
+  paid.mode = SubmitBudget::Mode::SOURCE_GROUP;
+  const auto next = paid.After(READABLE);
+  Check(READABLE >= paid.Earliest(2) && READABLE + 1.1 >= next.Earliest(2) && next.next_at > READABLE,
+        "VFG shares the paid group time without refunding the physical allowance");
+}
+
 inline void Run() {
   CheckContinuous();
   CheckDisplayOpportunities();
   CheckContinuousCap();
   CheckBudgetTransitions();
   CheckRollingPhysicalLimit();
+  CheckNaturallyPaidSourceBudget();
 }
 
 }  // namespace standalone_vfg_pacing_cases

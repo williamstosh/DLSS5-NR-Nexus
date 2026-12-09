@@ -72,6 +72,10 @@ class PhysicalPresentHistory {
   std::deque<Clock::time_point> accepted_;
 };
 
+constexpr bool SourceBudgetOffer(Clock::time_point now, Clock::time_point due, bool wait_for_source) noexcept {
+  return due != Clock::time_point{} && (wait_for_source || now >= due);
+}
+
 // Repay a timer wake's lateness on the next source. A late producer, a
 // cancelled wait or a whole missed period starts a fresh cadence.
 constexpr Clock::time_point SourcePeriodAnchor(Clock::time_point due, Clock::time_point returned,
