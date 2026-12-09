@@ -37,6 +37,8 @@ struct Swapchain {
   bool custom_allocator = false;
   bool initialized = false;
   uint64_t sequence = 0;
+  uint64_t last_async_source = 0;
+  bool last_async_capped = false;
   std::unordered_map<uint64_t, std::shared_ptr<SubmittedPresent>> pending;
   ffx_pacing::Application pacing;
   std::atomic_uint64_t base_count{0}, generated_count{0};
@@ -52,6 +54,7 @@ struct Swapchain {
 
   ~Swapchain() {
     if (initialized) {
+      work->present_handoff.Stop(VK_ERROR_OUT_OF_DATE_KHR);
       work->output_limit.Configure(0);
       const WindowWorkScope scoped(work.get());
       sdk.destroySwapchain(device.device, custom_allocator ? &allocator : nullptr);
@@ -87,6 +90,7 @@ struct Swapchain {
 
   static FfxErrorCode Compose(const FfxPresentCallbackDescription* info, void* context) {
     auto* self = static_cast<Swapchain*>(context);
+    completing = {};
     {
       std::shared_lock lock(self->mutex);
       const auto found = self->pending.find(info->frameID);
@@ -95,9 +99,15 @@ struct Swapchain {
       }
     }
     const auto* submit = completing.submission.get();
+    if (active_window_work == nullptr && !info->isInterpolatedFrame && submit != nullptr) {
+      // The present-queue worker has removed this source from the SDK's
+      // single scheduled slot. The proxy may enqueue the next source now.
+      self->work->present_handoff.Taken(info->frameID);
+    }
     native_present = {.context = self, .swapchain = self->native,
         .extensions = (submit == nullptr ? nullptr : info->isInterpolatedFrame ? submit->generated.first : submit->base.first),
-        .completed = Complete, .generated = info->isInterpolatedFrame, .owner = self->work.get()};
+        .completed = Complete, .generated = info->isInterpolatedFrame, .owner = self->work.get(),
+        .composition = static_cast<VkCommandBuffer>(info->commandList)};
 
     if (info->currentUI.resource != nullptr) return ffxFrameInterpolationUiComposition(info, nullptr);
     // The input already contains any inseparable game HUD or subtitles. Copy
@@ -174,6 +184,17 @@ struct Swapchain {
 
   VkResult Present(VkQueue queue, const VkPresentInfoKHR& original, const SdkConfiguration& config) {
     const WindowWorkScope scoped(work.get());
+    const bool capped = work->output_limit.Read().target_fps != 0;
+    if (last_async_source != 0 && (capped || last_async_capped)) {
+      const auto acquire_failure = work->present_handoff.Await(last_async_source);
+      if (acquire_failure != VK_SUCCESS) {
+        if (acquire_failure < 0) return acquire_failure;
+        // A failed real-image acquire can suppress Compose. Let the SDK's
+        // own timeline retire this exceptional group before offering another.
+        if (!sdk.waitForPresents()) return acquire_failure;
+        work->present_handoff.Taken(last_async_source);
+      }
+    }
     auto submission = std::make_shared<SubmittedPresent>(original, config);
     // Actual Present failure may prevent an SDK compositor callback. Retire
     // exceptional backlog against SDK completion instead of a frame-age guess.
@@ -219,7 +240,35 @@ struct Swapchain {
     request.pNext = nullptr;
     request.pSwapchains = &proxy;
     request.pResults = nullptr;
+    PhysicalLimit::Turn base_turn;
+    const auto previous_turn = synchronous_present_turn;
+    const auto previous_publication = sdk_source_published;
+    bool published = false;
+    sdk_source_published = (config.enabled ? &published : nullptr);
+    if (!config.enabled) {
+      // The SDK presents B inline in this mode. Take its one physical turn
+      // on the caller before entering the SDK's critical sections.
+      base_turn = work->output_limit.BeforePresent();
+      synchronous_present_turn = &base_turn;
+    }
+    const auto restore_call = [&](int*) {
+      synchronous_present_turn = previous_turn;
+      sdk_source_published = previous_publication;
+    };
+    int scope = 0;
+    const std::unique_ptr<int, decltype(restore_call)> call_scope(&scope, restore_call);
     const auto result = sdk.queuePresent(queue, &request);
+    if (published) {
+      last_async_source = id;
+      last_async_capped = capped;
+    } else if (config.enabled) {
+      std::unique_lock lock(mutex);
+      pending.erase(id);
+      return (result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : result);
+    } else {
+      last_async_source = 0;
+      last_async_capped = false;
+    }
     const auto driver = unreported_result.exchange(VK_SUCCESS, std::memory_order_relaxed);
     if (result == VK_SUCCESS && driver != VK_SUCCESS) return driver;
     return result;
@@ -287,7 +336,7 @@ inline const SdkApi API{
         const WindowWorkScope scoped(owner->work.get());
         const auto result = owner->sdk.init(&adjusted, &queues);
         if (result != VK_SUCCESS) return result;
-        if (owner->native == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+        if (owner->native == VK_NULL_HANDLE || owner->work->sdk_present_event == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
         RegisterWindow(owner->native, owner->work);
         {
           std::unique_lock lock(active_swapchains.mutex);
@@ -329,7 +378,15 @@ inline const SdkApi API{
       auto* owner = static_cast<Swapchain*>(context);
       owner->work->output_limit.Configure(0);
       const WindowWorkScope scoped(owner->work.get());
-      return owner->sdk.waitForPresents(); },
+      const auto drained = owner->sdk.waitForPresents();
+      if (drained) {
+        owner->work->present_handoff.Taken(owner->last_async_source);
+        owner->last_async_source = 0;
+        owner->last_async_capped = false;
+      } else {
+        owner->work->present_handoff.Stop(VK_ERROR_UNKNOWN);
+      }
+      return drained; },
     .counts = [](void* context, SdkPresentCounts* output) noexcept {
       const auto* owner = static_cast<Swapchain*>(context);
       *output = {.base = owner->base_count.load(std::memory_order_relaxed),

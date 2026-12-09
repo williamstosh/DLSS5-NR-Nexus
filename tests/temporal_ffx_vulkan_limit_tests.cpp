@@ -25,6 +25,34 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceProc(VkDevice, const char* name) 
 void Check(bool value, const char* message) {
   if (!value) throw std::runtime_error(message);
 }
+
+void CheckPrivateSdkEvents(const vk::Device& device) {
+  sdk::WindowWork first(device), second(device);
+  const auto create = [](sdk::WindowWork& work, LPCTSTR name, BOOL initially_signaled) {
+    const sdk::WindowWorkScope scoped(&work);
+    VkSwapchainKHR native = VK_NULL_HANDLE;
+    auto* previous = std::exchange(sdk::created_native, &native);
+    std::unique_ptr<void, decltype(&CloseHandle)> event(CreateEvent(nullptr, FALSE, initially_signaled, name), CloseHandle);
+    sdk::created_native = previous;
+    Check(event != nullptr, "private SDK event creation failed");
+    return event;
+  };
+  for (const auto* name : {TEXT("PresentEvent"), TEXT("InterpolationEvent"), TEXT("PacerEvent")}) {
+    const bool initially_signaled = std::basic_string_view(name) == TEXT("InterpolationEvent");
+    const auto a = create(first, name, initially_signaled);
+    const auto b = create(second, name, initially_signaled);
+    if (std::basic_string_view(name) == TEXT("PresentEvent")) {
+      Check(first.sdk_present_event == a.get() && second.sdk_present_event == b.get(),
+            "each owner keeps its own publication event");
+    }
+    const auto initial = (initially_signaled ? WAIT_OBJECT_0 : WAIT_TIMEOUT);
+    Check(WaitForSingleObject(a.get(), 0) == initial && WaitForSingleObject(b.get(), 0) == initial,
+          "both owners receive the SDK's initial event state");
+    Check(SetEvent(a.get()) && WaitForSingleObject(b.get(), 0) == WAIT_TIMEOUT
+              && WaitForSingleObject(a.get(), 0) == WAIT_OBJECT_0 && WaitForSingleObject(a.get(), 0) == WAIT_TIMEOUT,
+          "one owner's auto-reset event cannot release another owner");
+  }
+}
 }  // namespace
 
 int main() {
@@ -32,6 +60,7 @@ int main() {
     uintptr_t ids[4]{};
     const vk::Device device{.device = reinterpret_cast<VkDevice>(&ids[0]), .device_proc = DeviceProc,
                             .game_queue = reinterpret_cast<VkQueue>(&ids[1])};
+    CheckPrivateSdkEvents(device);
     auto owned = reinterpret_cast<VkSwapchainKHR>(&ids[2]);
     auto foreign = reinterpret_cast<VkSwapchainKHR>(&ids[3]);
     sdk::Register(device);

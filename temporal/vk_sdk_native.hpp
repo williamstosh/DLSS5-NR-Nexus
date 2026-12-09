@@ -8,10 +8,12 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include "../temporal_vulkan_api.hpp"
@@ -24,10 +26,53 @@ struct QueueBinding {
   std::shared_ptr<std::shared_mutex> private_calls;
 };
 
+// FidelityFX 1.1.4 has one scheduled present slot. Its presenter takes the
+// slot before touching the physical image, even when native acquisition fails.
+class PresentHandoff {
+ public:
+  VkResult Await(uint64_t source) {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return taken_ >= source || acquire_failure_ != VK_SUCCESS || terminal_ != VK_SUCCESS; });
+    if (terminal_ != VK_SUCCESS) return terminal_;
+    return (taken_ >= source ? VK_SUCCESS : acquire_failure_);
+  }
+
+  void Taken(uint64_t source) {
+    std::scoped_lock lock(mutex_);
+    taken_ = (std::max)(taken_, source);
+    acquire_failure_ = VK_SUCCESS;
+    changed_.notify_all();
+  }
+
+  void AcquireFailed(VkResult result) {
+    std::scoped_lock lock(mutex_);
+    if (result < 0) terminal_ = result;
+    else acquire_failure_ = result;
+    changed_.notify_all();
+  }
+
+  void Stop(VkResult result) {
+    std::scoped_lock lock(mutex_);
+    terminal_ = result;
+    changed_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  uint64_t taken_ = 0;
+  VkResult acquire_failure_ = VK_SUCCESS;
+  VkResult terminal_ = VK_SUCCESS;
+};
+
+using PhysicalLimit = ffx_pacing::PhysicalOutputLimit;
+
 struct WindowWork {
   QueueReceipts receipts;
   PhysicalBinaryWait present_wait;
-  ffx_pacing::PhysicalOutputLimit output_limit;
+  PhysicalLimit output_limit;
+  PresentHandoff present_handoff;
+  HANDLE sdk_present_event = nullptr;
 
   explicit WindowWork(const Device& device)
       : receipts{.device = device.device, .proc = device.device_proc},
@@ -35,6 +80,7 @@ struct WindowWork {
 };
 
 inline thread_local WindowWork* active_window_work = nullptr;
+inline thread_local bool* sdk_source_published = nullptr;
 
 struct WindowWorkScope {
   WindowWork* previous = nullptr;
@@ -61,8 +107,11 @@ struct NativePresentHook {
   void (*completed)(void*, bool, VkResult) noexcept = nullptr;
   bool generated = false;
   WindowWork* owner = nullptr;
+  VkCommandBuffer composition = VK_NULL_HANDLE;
+  PhysicalLimit::Turn turn;
 };
 inline thread_local NativePresentHook native_present;
+inline thread_local PhysicalLimit::Turn* synchronous_present_turn = nullptr;
 inline thread_local VkCommandBuffer generation_commands = VK_NULL_HANDLE;
 inline thread_local SdkDependency generation_dependency;
 
@@ -181,11 +230,26 @@ inline VkResult vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
   return result;
 }
 
+inline VkResult vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+    VkSemaphore semaphore, VkFence fence, uint32_t* index) {
+  namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
+  const auto acquire = reinterpret_cast<PFN_vkAcquireNextImageKHR>(sdk::Resolve(device, "vkAcquireNextImageKHR"));
+  const auto result = (acquire != nullptr ? acquire(device, swapchain, timeout, semaphore, fence, index)
+                                         : VK_ERROR_INITIALIZATION_FAILED);
+  if (sdk::active_window_work == nullptr && result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+    std::shared_lock lock(sdk::registry.mutex);
+    if (const auto found = sdk::registry.windows.find(swapchain); found != sdk::registry.windows.end()) {
+      found->second->present_handoff.AcquireFailed(result);
+    }
+  }
+  return result;
+}
+
 inline VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
   namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
   const auto present = reinterpret_cast<PFN_vkQueuePresentKHR>(sdk::Resolve(queue, "vkQueuePresentKHR"));
   if (present == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
-  const auto armed = std::exchange(sdk::native_present, {});
+  auto armed = std::exchange(sdk::native_present, {});
   auto native_info = *info;
   const bool matched = armed.context != nullptr && info->swapchainCount == 1 && info->pSwapchains[0] == armed.swapchain;
   std::shared_ptr<sdk::WindowWork> owner;
@@ -211,14 +275,21 @@ inline VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     native_info.pWaitSemaphores = nullptr;
   }
   if (result == VK_SUCCESS) {
-    using Limit = renodx::addons::dlss5::temporal_backend::ffx_pacing::PhysicalOutputLimit;
-    // The SDK's pacing and binary handling have already spent part of the
-    // interval. Wait outside its shared native queue lock.
-    const auto turn = (owner != nullptr ? owner->output_limit.BeforePresent() : Limit::Turn{});
-    Limit::Clock::time_point called_at;
+    sdk::PhysicalLimit::Turn turn;
+    if (owner != nullptr) {
+      if (sdk::active_window_work == owner.get() && sdk::synchronous_present_turn != nullptr) {
+        turn = std::move(*sdk::synchronous_present_turn);
+      } else if (matched && armed.owner == owner.get()) {
+        turn = std::move(armed.turn);
+      }
+      if (!turn.writer.owns_lock()) {
+        turn = owner->output_limit.BeforePresent();
+      }
+    }
+    sdk::PhysicalLimit::Clock::time_point called_at;
     result = sdk::WithPrivateQueue(queue, [&] {
       if (turn.writer.owns_lock()) {
-        called_at = Limit::Clock::now();
+        called_at = sdk::PhysicalLimit::Clock::now();
       }
       return present(queue, &native_info);
     });
@@ -226,6 +297,7 @@ inline VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
       owner->output_limit.Accepted(turn, called_at);
     }
   }
+  if (owner != nullptr && result < 0) owner->present_handoff.Stop(result);
   if (matched) {
     armed.completed(armed.context, armed.generated, result);
   }
@@ -255,10 +327,27 @@ inline VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo*
       return sdk::WithPrivateQueue(queue, [&] { return submit(queue, count, request, completion); });
     });
   };
+  const auto submit_and_prepare_present = [&](const VkSubmitInfo* request) {
+    const auto result = native_submit(request);
+    auto& armed = sdk::native_present;
+    if (result == VK_ERROR_DEVICE_LOST) {
+      if (auto* window = (sdk::active_window_work != nullptr ? sdk::active_window_work : armed.owner); window != nullptr) {
+        window->present_handoff.Stop(result);
+      }
+    }
+    if (result == VK_SUCCESS && sdk::active_window_work == nullptr && armed.owner != nullptr
+        && armed.composition != VK_NULL_HANDLE && count == 1 && request->commandBufferCount == 1
+        && request->pCommandBuffers[0] == armed.composition) {
+      // The presenter just submitted this image and has yet to enter the
+      // SDK's swapchain critical section around vkQueuePresentKHR.
+      armed.turn = armed.owner->output_limit.BeforePresent();
+    }
+    return result;
+  };
   if (count != 1 || info->commandBufferCount != 1
       || info->pCommandBuffers[0] != sdk::generation_commands
       || sdk::generation_dependency.semaphore == VK_NULL_HANDLE) {
-    return native_submit(info);
+    return submit_and_prepare_present(info);
   }
   // FidelityFX 1.1.4 submits the callback's one command buffer with a
   // timeline descriptor and at most six internal waits. Append the GPU fence
@@ -288,7 +377,7 @@ inline VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo*
   request.pNext = &timeline;
   request.pWaitSemaphores = waits.data();
   request.pWaitDstStageMask = stages.data();
-  return native_submit(&request);
+  return submit_and_prepare_present(&request);
 }
 
 inline VkResult vkQueueWaitIdle(VkQueue queue) {
@@ -360,7 +449,6 @@ inline void vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, con
     if (function == nullptr) throw std::runtime_error("Pinned Vulkan WSI native dispatch missing: " #name); \
     return function(first, std::forward<Rest>(rest)...); \
   }
-NEXUS_SDK_NATIVE(vkAcquireNextImageKHR)
 NEXUS_SDK_NATIVE(vkAllocateDescriptorSets)
 NEXUS_SDK_NATIVE(vkAllocateMemory)
 NEXUS_SDK_NATIVE(vkBeginCommandBuffer)
@@ -422,3 +510,36 @@ inline VkResult vkWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* inf
       sdk::Resolve(device, "vkWaitSemaphores", "vkWaitSemaphoresKHR"));
   return (wait != nullptr ? wait(device, info, timeout) : VK_ERROR_EXTENSION_NOT_PRESENT);
 }
+
+// The pinned WSI publishes scheduledInterpolations by signalling this event.
+// Its proxy result can instead describe an earlier physical Present.
+inline HANDLE NexusFfxCreateEvent(LPSECURITY_ATTRIBUTES attributes, BOOL manual_reset, BOOL initial_state, LPCTSTR name) {
+  namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
+  if (sdk::active_window_work == nullptr || sdk::created_native == nullptr || name == nullptr) {
+    return ::CreateEvent(attributes, manual_reset, initial_state, name);
+  }
+  const std::basic_string_view event_name(name);
+  const bool present_event = event_name == TEXT("PresentEvent");
+  // FidelityFX owns these handles per swapchain. A fixed Win32 name would
+  // let an unrelated swapchain consume the auto-reset signal.
+  const bool private_event = present_event || event_name == TEXT("InterpolationEvent") || event_name == TEXT("PacerEvent");
+  const auto event = ::CreateEvent(attributes, manual_reset, initial_state, private_event ? nullptr : name);
+  if (present_event) {
+    sdk::active_window_work->sdk_present_event = event;
+  }
+  return event;
+}
+
+inline BOOL NexusFfxSetEvent(HANDLE event) {
+  namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
+  const auto result = ::SetEvent(event);
+  if (sdk::sdk_source_published != nullptr && sdk::active_window_work != nullptr
+      && event == sdk::active_window_work->sdk_present_event) {
+    *sdk::sdk_source_published = (result != FALSE);
+  }
+  return result;
+}
+
+#undef CreateEvent
+#define CreateEvent(...) NexusFfxCreateEvent(__VA_ARGS__)
+#define SetEvent(...) NexusFfxSetEvent(__VA_ARGS__)
