@@ -59,6 +59,21 @@ static_assert([] {
 
 static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
+  constexpr auto now = start + 26ms;
+  constexpr vfg::GamePacing::Image initial_base{.readable_at = start};
+  constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3,
+      .minimum_display_interval = 8ms}, start, initial_base);
+  constexpr vfg::GamePacing::Phase ready_i{.index = 2, .image = {.readable_at = now}};
+  constexpr auto already_readable = schedule.Plan(now, initial_base, ready_i, now);
+  constexpr vfg::GamePacing::Image pending_base{.readable_at = start + 35ms};
+  constexpr auto pending = schedule.Plan(now, pending_base, ready_i, now);
+  return already_readable.base && !already_readable.phase && pending.phase && pending.base_after_phase
+         && pending.phase->display_at == now && pending.base->display_at == start + 35ms
+         && pending.base_after_phase->display_at == pending.base->display_at;
+}(), "A readable I can use the pending complete B producer's remaining time without delaying B.");
+
+static_assert([] {
+  constexpr vfg::Clock::time_point start{100ms};
   constexpr vfg::GamePacing::Image base{.readable_at = start};
   constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3,
       .minimum_display_interval = 8ms}, start, base);

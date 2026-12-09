@@ -141,6 +141,14 @@ class GamePacing {
 
     [[nodiscard]] constexpr Clock::time_point BaseBoundary() const noexcept { return base_boundary_; }
 
+    [[nodiscard]] constexpr Clock::time_point BaseBoundary(
+        Clock::time_point earliest_base, std::optional<Clock::time_point> next_base_ready) const noexcept {
+      const auto boundary = std::max(base_boundary_, earliest_base);
+      // An already-ready successor limits optional delay. An unavailable
+      // current B can still leave time for a distinct I before it.
+      return next_base_ready ? std::min(boundary, std::max(earliest_base, *next_base_ready)) : boundary;
+    }
+
     [[nodiscard]] constexpr Clock::duration SlotInterval() const noexcept {
       return std::max({Clock::duration{1}, settings_.refresh_period,
                        settings_.minimum_display_interval, settings_.output_interval});
@@ -165,12 +173,7 @@ class GamePacing {
       following_base.budget_at = std::max(base.budget_at, candidate->accepted_at + settings_.output_interval);
       const auto after = Place(now, following_base,
                                Accepted{.accepted_at = candidate->accepted_at, .display_at = candidate->display_at}, now);
-      auto boundary = std::max(base_boundary_, result.base->display_at);
-      if (next_base_ready) {
-        // Once the next true source is waiting, spend only capacity that does
-        // not further delay it. A ready I may still fit in front of a delayed B.
-        boundary = std::min(boundary, std::max(result.base->display_at, *next_base_ready));
-      }
+      const auto boundary = BaseBoundary(result.base->display_at, next_base_ready);
       if (after->display_at > boundary || candidate->display_at >= after->display_at) return result;
       result.phase = candidate;
       result.base_after_phase = after;
