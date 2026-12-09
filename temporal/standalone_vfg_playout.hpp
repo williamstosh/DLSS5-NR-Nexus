@@ -261,6 +261,9 @@ struct Observation {
   // A ready, unstaged B's current start on the continuous, uncapped route.
   std::optional<double> uncapped_base_start;
   bool prepare_continuous = false;
+  // A source may borrow phase credit above the refresh range as well. Its
+  // accepted I still advances the shared meter before its own B can submit.
+  std::optional<CappedOutput> source_credit;
 };
 
 struct Choice {
@@ -623,6 +626,22 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         if (visible >= last_image_display) continue;
         preparable_call = actual_call;
         image_display = visible;
+      }
+      if (input.source_credit) {
+        const auto& credit = *input.source_credit;
+        const auto allowance = group.multiplier - 1;
+        const auto image_call = preparable_call.value_or(std::max(
+            start + std::max(0., submit_tail - phase.physical_submit_ms), phase.paid_call_floor));
+        const auto charged = credit.budget.After(image_call);
+        const auto following = credit.following_base.Project(image_call + phase.physical_submit_ms, charged.Earliest(allowance));
+        const auto following_display = std::max(following.display_at, following.submit_at + credit.base_call_to_scan_ms);
+        if (std::max(following_display, image_display + full_scan_gap) > output_bound) continue;
+        if (input.successor_base_at) {
+          // A different B has no credit for images accepted from this source.
+          const auto next = credit.following_base.Project(following.accepted_at, charged.After(following.submit_at).Earliest(0));
+          if (std::max({next.display_at, next.submit_at + credit.base_call_to_scan_ms,
+                        following_display + full_scan_gap}) > *input.successor_base_at) continue;
+        }
       }
       if (current_image_only && start > input.now) continue;
       if (phase.state == PhaseState::READABLE && (start <= input.now || can_prepare)) {

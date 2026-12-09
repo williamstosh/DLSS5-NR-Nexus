@@ -684,6 +684,21 @@ inline void CheckRollingPhysicalLimit() {
   open_time.successor_base_at = 19.;
   Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
         "VFG rechecks the staged I when a newly arrived successor tightens the available slot");
+  open_time.successor_base_at.reset();
+  open_group.multiplier = 3;
+  open_group.first_image_at = 18.;
+  open_time.now = 17.9;
+  constexpr double high_period = 1000. / 130.;
+  near_b.paid_call_floor = 17.9;
+  open_time.source_credit = playout::CappedOutput{
+      .budget = {.next_at = 17.9 + 2. * high_period, .interval_ms = high_period,
+                 .mode = playout::SubmitBudget::Mode::SOURCE_GROUP},
+      .following_base = {.submit_ms = .15, .display_ms = 1.55}};
+  Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
+        "VFG 3x130 on 120 Hz charges the actual selected I before reserving B; 25.59 ms cannot fit D20");
+  open_group.base_at = 30.;
+  Check(playout::Choose(open_group, open_time).action == playout::Action::IMAGE,
+        "VFG above-refresh source credit retains a real I when B can repay before D30");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");

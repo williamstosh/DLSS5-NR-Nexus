@@ -2827,7 +2827,16 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     // A paid source reserves one group; B-only and unpaid sources reserve
     // individual calls. Both spend the same one-second physical allowance.
-    std::optional<playout::CappedOutput> capped_output;
+    std::optional<playout::CappedOutput> capped_output, source_credit;
+    if (group_borrow && !vrr_cap && physical_budget && !cancel_output) {
+      const bool matched = call_to_scan_[0] > Clock::duration{};
+      auto meter = *physical_budget;
+      meter.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
+      source_credit = playout::CappedOutput{.budget = meter,
+          .following_base = {.record_ms = Milliseconds(copy_cost_), .gpu_copy_ms = Milliseconds(base_copy_gpu_cost_),
+                            .submit_ms = Milliseconds(submit_cost_), .display_ms = matched ? 0. : Milliseconds(base_display_cost)},
+          .base_call_to_scan_ms = matched ? Milliseconds(call_to_scan_[0]) : 0.};
+    }
     playout::PresentationWork capped_base_work;
     if (physical_budget && !fixed && !cancel_output && !group_borrow) {
       const playout::PresentationWork base_work{.record_ms = Milliseconds(copy_cost_),
@@ -2966,7 +2975,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       : std::nullopt),
                                    .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = phase_call_tail,
                                    .physical_submit_ms = work.submit_ms};
-          if (vrr_cap && physical_budget) {
+          if (source_credit) {
+            phases[phase_count - 1].paid_call_floor = std::max(rolling_floor, source_credit->budget.Earliest(multiplier - 1));
+          } else if (vrr_cap && physical_budget) {
             auto budget = *physical_budget;
             if (group_borrow) budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
             phases[phase_count - 1].paid_call_floor = std::max({rolling_floor, budget.Earliest(multiplier - 1, call_tail(i)),
@@ -3183,11 +3194,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           ? std::optional(Milliseconds(last_output_submitted_)) : std::nullopt),
                                       .uncapped_base_start = (!fixed && cap == 0 && base_slot_ready && !base_staged && !batch->media
                                            ? std::optional(base_start) : std::nullopt),
-                                       .prepare_continuous = prepare_continuous});
+                                       .prepare_continuous = prepare_continuous, .source_credit = source_credit});
       if (cap != 0 && !use_paid && choice.action == playout::Action::IMAGE && base_slot_ready) {
         // Evaluate the next real B against the same history after taking this I.
         // Use the proposed I call, so this also covers caps of one frame/s.
         auto image_call = std::max(sampled, rolling_due);
+        if (choice.call_at) image_call = std::max(image_call, TimeAt(*choice.call_at));
+        if (source_credit) image_call = std::max(image_call, TimeAt(source_credit->budget.Earliest(multiplier - 1)));
         if (capped_output) {
           image_call = std::max(image_call, TimeAt(capped_output->budget.Earliest(0, call_tail(choice.phase))));
         }
