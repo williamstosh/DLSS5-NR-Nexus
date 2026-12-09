@@ -40,6 +40,7 @@ class AsyncWindow {
     ComPtr<ID3D12GraphicsCommandList> commands;
     uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
     UINT sync = 0, flags = 0;
+    bool base_closed = false;
   };
 
   static HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value) noexcept;
@@ -191,6 +192,7 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
   }
   auto& slot = *staged_;
   slot.arrival = Clock::now();
+  slot.base_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   slot.arrival_qpc = xefg_stage_timing::Enabled() ? xefg_stage_timing::Qpc() : 0;
 #endif
@@ -239,17 +241,34 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   if (FAILED(transfer_error_)) return transfer_error_;
   if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
   if (staged_ == nullptr) return DXGI_ERROR_INVALID_CALL;
-  const auto previous = std::exchange(deferred_result_, S_OK);
-  if (previous != S_OK) {
-    DiscardStaged();
-    return previous;
+  auto& slot = *staged_;
+  if (!slot.base_closed) {
+    lock.unlock();
+    // Bridge has now enqueued B's dependency even when the clean scene was
+    // available during Prepare. Stage it while the preceding B can still be
+    // on the worker, and retain this copy across a nonblocking intake retry.
+    auto result = slot.copy_value == 0 ? slot.allocator->Reset() : S_OK;
+    if (SUCCEEDED(result)) result = slot.commands->Reset(slot.allocator.Get(), nullptr);
+    if (SUCCEEDED(result)) {
+      result = Copy(slot.base, slot.base.source.Get(), D3D12_RESOURCE_STATE_COMMON, slot);
+      if (SUCCEEDED(result)) result = Execute(slot);
+      else slot.commands->Close();
+    }
+    lock.lock();
+    if (FAILED(result)) {
+      DiscardStaged();
+      return result;
+    }
+    slot.base_closed = true;
   }
+  receipt->first_read_fence = copied_.Get();
+  receipt->first_read_value = slot.copy_value;
   const auto capacity = [&] {
     Reclaim();
-    const auto outstanding = std::ranges::count_if(slots_, [](const Slot& slot) {
-      return slot.state == State::QUEUED || slot.state == State::PRESENTING || slot.state == State::RETIRING;
-    });
-    return queued_ == nullptr && outstanding < 2;
+    const auto retiring = std::ranges::count(slots_, State::RETIRING, &Slot::state);
+    // One admitted base keeps the display work current. The producer can
+    // render and close the next base, and GPU read retirement may overlap it.
+    return queued_ == nullptr && presenting_ == nullptr && retiring < 2;
   };
   while (!capacity()) {
     if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) return DXGI_ERROR_WAS_STILL_DRAWING;
@@ -257,21 +276,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
     wake_.wait_for(lock, std::chrono::milliseconds(1));
   }
-  auto& slot = *staged_;
-  lock.unlock();
-  // The frontend enqueues the complete B's producer dependency before this
-  // call, including when Bridge Prepare had an earlier clean scene and GUI.
-  auto result = slot.copy_value == 0 ? slot.allocator->Reset() : S_OK;
-  if (SUCCEEDED(result)) result = slot.commands->Reset(slot.allocator.Get(), nullptr);
-  if (SUCCEEDED(result)) {
-    result = Copy(slot.base, slot.base.source.Get(), D3D12_RESOURCE_STATE_COMMON, slot);
-    if (SUCCEEDED(result)) result = Execute(slot);
-    else slot.commands->Close();
-  }
-  lock.lock();
-  if (FAILED(result)) {
+  const auto previous = FAILED(transfer_error_) ? transfer_error_ : std::exchange(deferred_result_, S_OK);
+  if (previous != S_OK) {
     DiscardStaged();
-    return result;
+    return previous;
   }
   slot.frame.complete_base = slot.base.image.Get();
   if (!slot.frame.enabled || slot.frame.final_color == nullptr) slot.frame.final_color = slot.frame.complete_base;
@@ -285,8 +293,6 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.flags = flags;
   slot.state = State::QUEUED;
   queued_ = std::exchange(staged_, nullptr);
-  receipt->first_read_fence = copied_.Get();
-  receipt->first_read_value = slot.copy_value;
   receipt->backend_sequence = ++intake_count_;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (slot.arrival_qpc != 0) {
