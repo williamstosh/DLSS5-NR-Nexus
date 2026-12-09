@@ -313,7 +313,120 @@ inline constexpr DXGI_SWAP_CHAIN_DESC1 DESCRIPTION{.Width = WIDTH, .Height = HEI
 
 inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::vector<uint8_t>& pixels);
 
+struct DisplaySignalFault {
+  using Signal = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+  static inline Signal native = nullptr;
+  static inline detours::Record record;
+  static inline DisplaySignalFault* active = nullptr;
+  ID3D12CommandQueue* queue = nullptr;
+  ComPtr<ID3D12Fence> primary, tail;
+  std::atomic_bool armed{true};
+  unsigned refused = 0;
+
+  static HRESULT STDMETHODCALLTYPE Invoke(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
+    auto* fault = active;
+    if (fault != nullptr && queue == fault->queue && fault->armed.load()) {
+      if (fault->primary == nullptr) fault->primary = fence;
+      if (fence == fault->primary.Get()) {
+        ++fault->refused;
+        return E_FAIL;
+      }
+      if (fault->tail == nullptr) {
+        fault->tail = fence;
+        // The second accepted B must survive even before the first tail is sealed.
+        return E_FAIL;
+      }
+    }
+    return native(queue, fence, value);
+  }
+};
+
+inline void RunAsyncBaseAfterDisplaySealFailure(d3d12_test::Gpu* gpu, HWND hwnd) {
+  const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  ComPtr<ID3D12CommandQueue> output;
+  ComPtr<IDXGISwapChain1> swapchain;
+  ComPtr<ID3D12Fence> gate;
+  Case test{.gpu = gpu, .settings = {.enabled = false}, .mock_physical_present = true};
+  Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
+            && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
+            && SUCCEEDED(swapchain.As(&test.physical))
+            && SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))),
+        "VFG seal fault creates a WARP physical queue and gate");
+  auto source = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+  auto next = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+  const auto pixels = Pixels(WIDTH, Pixel{24, 183, 64, 255});
+  Upload(gpu, source.Get(), Pixels(WIDTH, Pixel{101, 42, 16, 255}));
+  Upload(gpu, next.Get(), pixels);
+  gpu->Submit();
+
+  DisplaySignalFault fault{.queue = output.Get()};
+  DisplaySignalFault::active = &fault;
+  DisplaySignalFault::native = reinterpret_cast<DisplaySignalFault::Signal>((*reinterpret_cast<void***>(output.Get()))[14]);
+  const detours::Hook signal_hook{"test VFG physical recording Signal", reinterpret_cast<void**>(&DisplaySignalFault::native),
+      reinterpret_cast<void*>(&DisplaySignalFault::Invoke), &DisplaySignalFault::record};
+  active = &test;
+  native_present = reinterpret_cast<NativePresent>((*reinterpret_cast<void***>(test.physical.Get()))[8]);
+  const auto unhook = [&](Case*) {
+    detours::Detach(signal_hook);
+    detours::Detach(PresentHook());
+    DisplaySignalFault::active = nullptr;
+    active = nullptr;
+  };
+  const std::unique_ptr<Case, decltype(unhook)> registration(&test, unhook);
+  size_t failed = 0;
+  Check(detours::AttachAll(std::array{PresentHook(), signal_hook}, &failed) == 2, "VFG async seal fault hooks");
+  std::binary_semaphore entered(0), release(0);
+  test.physical_entered = &entered;
+  test.physical_release = &release;
+  vfg::AsyncWindow window(+[]() noexcept { return active->settings; });
+  Check(window.Initialize(gpu->queue.Get(), output.Get(), test.physical.Get(), SDR_SPACE, nullptr,
+                          +[](vfg::Worker&) {}) == S_OK, "VFG async seal fault owner");
+  bool opened = false;
+  const auto permit = [&](ID3D12Fence* fence) {
+    fault.armed.store(false);
+    if (!std::exchange(opened, true)) release.release();
+    fence->Signal(1);
+  };
+  const std::unique_ptr<ID3D12Fence, decltype(permit)> unblock(gate.Get(), permit);
+  Check(output->Wait(gate.Get(), 1) == S_OK, "VFG physical GPU read remains in flight");
+  backend::WindowFrameDx12 frame{.enabled = false, .complete_base = source.Get()};
+  backend::WindowReceiptDx12 receipt;
+  window.Prepare(frame, &receipt);
+  Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 1 && entered.try_acquire_for(2s),
+        "VFG sends the first actual B despite failure after Execute");
+  frame.complete_base = next.Get();
+  window.Prepare(frame, &receipt);
+  Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 2,
+        "VFG retains the second accepted B while the first physical call is pending");
+  opened = true;
+  release.release();
+  backend::WindowStatusDx12 status;
+  const auto limit = vfg::Clock::now() + 2s;
+  do {
+    window.Query(&status);
+    if (status.base_callbacks == 2) break;
+    std::this_thread::sleep_for(1ms);
+  } while (vfg::Clock::now() < limit);
+  Check(status.base_callbacks == 2 && test.present_count == 2 && fault.refused >= 2
+            && fault.primary->GetCompletedValue() == 0 && fault.tail != nullptr && fault.tail->GetCompletedValue() == 0,
+        "VFG executes both physical B calls while both fences remain uncompleted");
+  Check(gate->Signal(1) == S_OK, "VFG physical reads may retire on the GPU");
+  window.BeginResize();
+  Check(fault.primary->GetCompletedValue() == 0 && fault.tail->GetCompletedValue() > 0,
+        "VFG retires the failed primary read only through the independent physical queue tail");
+  ComPtr<ID3D12Resource> displayed;
+  Check(test.physical->GetBuffer(test.physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&displayed)) == S_OK,
+        "VFG fault recovery updated the physical buffer");
+  auto readback = gpu->CreateTextureTransfer(displayed.Get());
+  gpu->Transition(displayed.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu->RecordTextureReadback(displayed.Get(), readback);
+  gpu->Transition(displayed.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+  gpu->Submit();
+  Check(gpu->ReadTexture(readback) == pixels, "VFG fault recovery copies the actual second B pixels");
+}
+
 inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt = false) {
+  if (!change_attempt) RunAsyncBaseAfterDisplaySealFailure(gpu, hwnd);
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
   ComPtr<IDXGISwapChain1> swapchain;

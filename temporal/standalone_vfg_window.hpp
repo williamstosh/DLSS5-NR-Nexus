@@ -192,7 +192,7 @@ struct Worker {
   std::unique_ptr<void, decltype(&CloseHandle)> input_arrived{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> input_cancelled{nullptr, &CloseHandle};
   ComPtr<ID3D12Device> device;
-  ComPtr<ID3D12Fence> d3d_done, model_done;
+  ComPtr<ID3D12Fence> d3d_done, display_tail, model_done;
   std::filesystem::path sdk_directory;
   GeneratorRequest request;
   bool stopping = false;
@@ -205,6 +205,11 @@ struct Worker {
   uint64_t output_allocation_failed_generation = 0;
   int32_t output_allocation_result = 0;
   bool retrying_evaluation = false;
+
+  uint64_t CompletedDisplayReads() const noexcept {
+    const auto completed = d3d_done->GetCompletedValue();
+    return display_tail != nullptr ? std::max(completed, display_tail->GetCompletedValue()) : completed;
+  }
 
   void Cancel(Batch& batch) const noexcept {
     if (!batch.cancelled.exchange(true, std::memory_order_acq_rel)
@@ -288,9 +293,21 @@ struct Recording {
   fg_ui_composition::Binding gui_binding;
   vfg::ScRgbCodec::Binding color_binding;
   uint64_t value = 0;
+  ID3D12Fence* completion = nullptr;
   std::atomic_uint64_t* last_use = nullptr;
   std::atomic_uint64_t* last_image_read = nullptr;
-  bool submitted = false;
+  bool submitted = false, recovery = false;
+
+  void CommitSubmitted(ID3D12Fence* fence, uint64_t completed_value) noexcept {
+    completion = fence;
+    value = completed_value;
+    if (gui_binding.recorded) {
+      gui_binding.CommitSubmitted(fence, value);
+    }
+    if (color_binding.recorded) {
+      color_binding.CommitSubmitted(fence, value);
+    }
+  }
 
   void RetireViews() noexcept {
     gui_binding.RetireCompleted();
@@ -304,15 +321,18 @@ struct Recording {
     gui_destination.Reset();
     last_use = nullptr;
     last_image_read = nullptr;
+    completion = nullptr;
+    value = 0;
     submitted = false;
   }
 };
 
 class RecordingPool {
  public:
-  HRESULT Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) noexcept;
-  Recording* Start(bool nonblocking, HRESULT* result) noexcept;
+  HRESULT Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Fence* display_tail = nullptr) noexcept;
+  Recording* Start(bool nonblocking, HRESULT* result, bool async_base = false) noexcept;
   HRESULT Submit(Recording* recording, Clock::time_point deadline = {}) noexcept;
+  HRESULT SignalDisplayTail(uint64_t* value) noexcept;
   HRESULT Drain() noexcept;
   void RetireCompleted() noexcept;
   void AbandonInFlight() noexcept;
@@ -320,10 +340,14 @@ class RecordingPool {
 
  private:
   HRESULT Seal() noexcept;
+  void CommitDisplayTail(uint64_t value) noexcept;
   ComPtr<ID3D12CommandQueue> queue_;
-  ComPtr<ID3D12Fence> fence_;
+  ComPtr<ID3D12Fence> fence_, display_tail_;
   std::array<Recording, 8> recordings_;
+  // The async owner can owe one presenting B and one queued B after a seal failure.
+  std::array<Recording, 2> recovery_recordings_;
   Recording* unsealed_ = nullptr;
+  HRESULT seal_error_ = S_OK;
   uint64_t value_ = 0;
 };
 
@@ -360,7 +384,7 @@ class Window {
 
   HRESULT Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
                      const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
-                     ID3D12CommandQueue* input_queue = nullptr);
+                     ID3D12CommandQueue* input_queue = nullptr, ID3D12Fence* display_tail = nullptr);
   ~Window();
 
   PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures);
@@ -373,6 +397,7 @@ class Window {
       worker_->CloseOutput(*model.batch);
     }
   }
+  HRESULT SignalDisplayTail(uint64_t* value) noexcept { return display_recordings_.SignalDisplayTail(value); }
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,
                        Clock::time_point arrival = Clock::now(), uint64_t arrival_qpc = 0,
                        ID3D12Fence* base_ready = nullptr, uint64_t base_ready_value = 0,
@@ -671,7 +696,13 @@ inline void RunGeneratorWorker(Worker& worker) {
       }
     };
     const auto last_read = images->last_d3d_use.load(std::memory_order_acquire);
-    wait_for_fence(worker.d3d_done.Get(), last_read);
+    if (worker.display_tail != nullptr) {
+      while (worker.CompletedDisplayReads() < last_read && SUCCEEDED(worker.device->GetDeviceRemovedReason())) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    } else {
+      wait_for_fence(worker.d3d_done.Get(), last_read);
+    }
     wait_for_fence(worker.model_done.Get(), images->last_model_use.load(std::memory_order_acquire));
     wait_for_fence(images->input_ready.Get(), registered_input);
     registered_input = 0;
@@ -684,7 +715,7 @@ inline void RunGeneratorWorker(Worker& worker) {
       const auto& previous = banks[index];
       if (previous == nullptr || (previous->inputs_retired.load(std::memory_order_acquire)
           && previous->output_closed.load(std::memory_order_acquire)
-          && worker.d3d_done->GetCompletedValue() >= previous->last_display_read.load(std::memory_order_acquire))) {
+          && worker.CompletedDisplayReads() >= previous->last_display_read.load(std::memory_order_acquire))) {
         return index;
       }
     }
@@ -872,26 +903,38 @@ inline void RunGeneratorWorker(Worker& worker) {
   }
 }
 
-inline HRESULT RecordingPool::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) noexcept {
+inline HRESULT RecordingPool::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
+                                         ID3D12Fence* display_tail) noexcept {
   queue_ = queue;
+  display_tail_ = display_tail;
   auto result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
   if (FAILED(result)) return result;
-  for (auto& recording : recordings_) {
-    result = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&recording.allocator));
-    if (FAILED(result)) return result;
-    result = device->CreateCommandList(queue->GetDesc().NodeMask, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                              recording.allocator.Get(), nullptr, IID_PPV_ARGS(&recording.commands));
-    if (FAILED(result)) return result;
+  const auto initialize = [&](Recording& recording) {
+    auto created = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&recording.allocator));
+    if (FAILED(created)) return created;
+    created = device->CreateCommandList(queue->GetDesc().NodeMask, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                        recording.allocator.Get(), nullptr, IID_PPV_ARGS(&recording.commands));
+    if (FAILED(created)) return created;
     MarkCameraNeutralCommandsDx12(recording.commands.Get());
-    result = recording.commands->Close();
+    return recording.commands->Close();
+  };
+  for (auto& recording : recordings_) {
+    result = initialize(recording);
     if (FAILED(result)) return result;
+  }
+  if (display_tail_ != nullptr) {
+    for (auto& recording : recovery_recordings_) {
+      recording.recovery = true;
+      result = initialize(recording);
+      if (FAILED(result)) return result;
+    }
   }
   return S_OK;
 }
 
 inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
                                   const wchar_t* sdk_directory, void (*run_worker)(Worker&),
-                                  ID3D12CommandQueue* input_queue) {
+                                   ID3D12CommandQueue* input_queue, ID3D12Fence* display_tail) {
   if (queue == nullptr || chain == nullptr || settings_ == nullptr) return E_INVALIDARG;
   auto worker = std::make_shared<Worker>();
   worker->input_arrived.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -900,9 +943,11 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   if (worker->input_cancelled == nullptr) return HRESULT_FROM_WIN32(GetLastError());
   auto result = queue->GetDevice(IID_PPV_ARGS(&worker->device));
   if (FAILED(result)) return result;
-  result = display_recordings_.Initialize(worker->device.Get(), queue);
+  result = display_recordings_.Initialize(worker->device.Get(), queue, display_tail);
   if (FAILED(result)) return result;
   worker->d3d_done = display_recordings_.Fence();
+  // Both fences use the same sequence of commands on this physical queue.
+  worker->display_tail = display_tail;
   input_queue_ = (input_queue != nullptr ? input_queue : queue);
   result = model_recordings_.Initialize(worker->device.Get(), input_queue_.Get());
   if (FAILED(result)) return result;
@@ -947,7 +992,7 @@ inline Window::~Window() {
 
 inline void RecordingPool::AbandonInFlight() noexcept {
   // A failed queue tail cannot make a submitted D3D list safe to destroy.
-  for (auto& recording : recordings_) {
+  const auto abandon = [](Recording& recording) {
     recording.allocator.Detach();
     recording.commands.Detach();
     recording.source.Detach();
@@ -963,26 +1008,41 @@ inline void RecordingPool::AbandonInFlight() noexcept {
     if (recording.color_binding.recorded) {
       recording.color_binding.AbandonInFlight();
     }
-  }
+  };
+  for (auto& recording : recordings_) abandon(recording);
+  for (auto& recording : recovery_recordings_) abandon(recording);
 }
 
-inline Recording* RecordingPool::Start(bool nonblocking, HRESULT* result) noexcept {
+inline Recording* RecordingPool::Start(bool nonblocking, HRESULT* result, bool async_base) noexcept {
+  // After a failed display seal, only B may attempt recovery. Model copies
+  // and the direct (non-async) presenter keep their ordinary receipt contract.
+  if (display_tail_ != nullptr && FAILED(seal_error_) && !async_base) {
+    *result = seal_error_;
+    return nullptr;
+  }
   *result = Seal();
-  if (FAILED(*result)) return nullptr;
-  auto completed = fence_->GetCompletedValue();
+  const bool recovery = FAILED(*result) && async_base && display_tail_ != nullptr;
+  if (FAILED(*result) && !recovery) return nullptr;
+  const auto retirement_value = [](const Recording& recording) {
+    return recording.submitted && recording.completion == nullptr ? UINT64_MAX : recording.value;
+  };
+  auto* slot = recovery ? std::addressof(*std::ranges::min_element(recovery_recordings_, {}, retirement_value))
+                        : std::addressof(*std::ranges::min_element(recordings_, {}, retirement_value));
+  if (retirement_value(*slot) == UINT64_MAX) return nullptr;
+  auto* fence = (slot->completion != nullptr ? slot->completion : fence_.Get());
+  auto completed = fence->GetCompletedValue();
   if (completed == UINT64_MAX) {
     *result = DXGI_ERROR_DEVICE_REMOVED;
     return nullptr;
   }
-  auto slot = std::ranges::min_element(recordings_, {}, &Recording::value);
   if (slot->value > completed) {
     if (nonblocking) {
       *result = DXGI_ERROR_WAS_STILL_DRAWING;
       return nullptr;
     }
-    *result = fence_->SetEventOnCompletion(slot->value, nullptr);
+    *result = fence->SetEventOnCompletion(slot->value, nullptr);
     if (FAILED(*result)) return nullptr;
-    completed = fence_->GetCompletedValue();
+    completed = fence->GetCompletedValue();
     if (completed == UINT64_MAX) {
       *result = DXGI_ERROR_DEVICE_REMOVED;
       return nullptr;
@@ -992,24 +1052,17 @@ inline Recording* RecordingPool::Start(bool nonblocking, HRESULT* result) noexce
   *result = slot->allocator->Reset();
   if (FAILED(*result)) return nullptr;
   *result = slot->commands->Reset(slot->allocator.Get(), nullptr);
-  return (SUCCEEDED(*result) ? std::addressof(*slot) : nullptr);
+  return (SUCCEEDED(*result) ? slot : nullptr);
 }
 
 inline HRESULT RecordingPool::Seal() noexcept {
-  if (unsealed_ == nullptr) return S_OK;
-  const auto value = value_ + 1;
-  const auto result = queue_->Signal(fence_.Get(), value);
-  if (FAILED(result)) return result;
-  value_ = value;
-  unsealed_->value = value;
-  if (unsealed_->gui_binding.recorded) {
-    unsealed_->gui_binding.CommitSubmitted(fence_.Get(), value);
+  if (unsealed_ == nullptr && SUCCEEDED(seal_error_)) return S_OK;
+  seal_error_ = queue_->Signal(fence_.Get(), value_);
+  if (SUCCEEDED(seal_error_) && unsealed_ != nullptr) {
+    unsealed_->CommitSubmitted(fence_.Get(), value_);
+    unsealed_ = nullptr;
   }
-  if (unsealed_->color_binding.recorded) {
-    unsealed_->color_binding.CommitSubmitted(fence_.Get(), value);
-  }
-  unsealed_ = nullptr;
-  return S_OK;
+  return seal_error_;
 }
 
 inline HRESULT RecordingPool::Submit(Recording* recording, Clock::time_point deadline) noexcept {
@@ -1020,28 +1073,64 @@ inline HRESULT RecordingPool::Submit(Recording* recording, Clock::time_point dea
     recording->color_binding.DiscardRecording();
     return (FAILED(close) ? close : S_FALSE);
   }
-  // A failed queue Signal is retried with these same reserved values.
+  // Reserve the lease before Execute. A later signal on either fence must
+  // come from this queue after the read it proves.
+  recording->value = ++value_;
   for (auto* lease : {recording->last_use, recording->last_image_read}) {
     if (lease != nullptr) {
-      lease->store(value_ + 1, std::memory_order_release);
+      lease->store(recording->value, std::memory_order_release);
     }
   }
   ID3D12CommandList* commands = recording->commands.Get();
   queue_->ExecuteCommandLists(1, &commands);
   recording->submitted = true;
+  if (recording->recovery) return S_OK;
   unsealed_ = recording;
   return Seal();
 }
 
+inline void RecordingPool::CommitDisplayTail(uint64_t value) noexcept {
+  if (unsealed_ != nullptr) {
+    unsealed_->CommitSubmitted(display_tail_.Get(), value);
+    unsealed_ = nullptr;
+  }
+  for (auto& recording : recovery_recordings_) {
+    if (recording.submitted && recording.completion == nullptr) {
+      recording.CommitSubmitted(display_tail_.Get(), value);
+    }
+  }
+}
+
+inline HRESULT RecordingPool::SignalDisplayTail(uint64_t* value) noexcept {
+  *value = ++value_;
+  const auto result = queue_->Signal(display_tail_.Get(), *value);
+  if (SUCCEEDED(result)) CommitDisplayTail(*value);
+  return result;
+}
+
 inline HRESULT RecordingPool::Drain() noexcept {
-  auto result = Seal();
-  if (SUCCEEDED(result) && fence_->GetCompletedValue() < value_) {
-    result = fence_->SetEventOnCompletion(value_, nullptr);
+  HRESULT result = S_OK;
+  if (display_tail_ != nullptr) {
+    const auto completed = display_tail_->GetCompletedValue();
+    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    if (completed >= value_) {
+      CommitDisplayTail(value_);
+    } else {
+      uint64_t value = 0;
+      result = SignalDisplayTail(&value);
+      if (SUCCEEDED(result)) result = display_tail_->SetEventOnCompletion(value, nullptr);
+    }
+  } else {
+    result = Seal();
+    if (SUCCEEDED(result) && fence_->GetCompletedValue() < value_) {
+      result = fence_->SetEventOnCompletion(value_, nullptr);
+    }
   }
   if (FAILED(result)) return result;
   for (auto& recording : recordings_) {
     recording.RetireViews();
   }
+  for (auto& recording : recovery_recordings_) recording.RetireViews();
   return S_OK;
 }
 
@@ -1064,7 +1153,8 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
   auto result = chain_->GetBuffer(*destination_index, IID_PPV_ARGS(&backbuffer));
   if (FAILED(result)) return result;
   if (texture != nullptr && !MatchesSurface(texture->GetDesc(), surface_)) return E_INVALIDARG;
-  auto* recording = display_recordings_.Start(nonblocking, &result);
+  const bool async_base = image == nullptr && pending_->async_intake;
+  auto* recording = display_recordings_.Start(nonblocking, &result, async_base);
   if (recording == nullptr) return result;
   recording->destination = std::move(backbuffer);
   if (image != nullptr) {
@@ -1131,8 +1221,13 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
   if (recording->submitted) {
     pending_->copied_to.reset();
     pending_->generated_copy.reset();
+    // The copy and the ensuing physical Present are ordered on the same
+    // queue. The async owner publishes their independent tail after Present.
+    if (async_base && FAILED(result)) return S_OK;
   }
-  if (result == S_OK) *last_read = recording->value;
+  if (result == S_OK && recording->completion == display_recordings_.Fence()) {
+    *last_read = recording->value;
+  }
   return result;
 }
 

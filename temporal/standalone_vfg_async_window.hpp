@@ -108,7 +108,7 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   model_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
   device_->CreateCommandQueue(&model_desc, IID_PPV_ARGS(&model_queue));
   result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
-                              (model_queue != nullptr ? model_queue.Get() : producer));
+                              (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get());
   if (FAILED(result)) return result;
   thread_ = std::thread([this] { Consume(); });
   return S_OK;
@@ -448,9 +448,10 @@ inline void AsyncWindow::Consume() noexcept {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     output_.CloseModelOutput(slot.model);
-    const auto value = ++read_value_;
-    const auto sealed = physical_->Signal(displayed_reads_.Get(), value);
+    uint64_t value = 0;
+    const auto sealed = output_.SignalDisplayTail(&value);
     lock.lock();
+    read_value_ = value;
     slot.read_value = value;
     slot.state = State::RETIRING;
     presenting_ = nullptr;
