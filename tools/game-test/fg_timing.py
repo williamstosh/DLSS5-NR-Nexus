@@ -2,6 +2,7 @@
 import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from contextlib import ExitStack, contextmanager
 import csv
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -733,16 +734,81 @@ def reduce_vfg_timeline(trace, displays=None):
                 display_counts=dict(Counter(row["display_status"] for row in attempts)))
 
 
-def run_vfg_export(argv, output, stderr_path, *, scratch, size_limit=None):
+@contextmanager
+def vfg_work_lease(work):
+    if os.name != "nt":
+        yield None
+        return
+    import _winapi
+    import msvcrt
+
+    state = read_json(work / "artifact-lifecycle.json")
+    read_fd, write_fd = os.pipe()
+    owner_handle = None
+    reaper = None
+    try:
+        reader = msvcrt.get_osfhandle(read_fd)
+        writer = msvcrt.get_osfhandle(write_fd)
+        os.set_handle_inheritable(reader, True)
+        os.set_handle_inheritable(writer, True)
+        owner_handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, True, os.getpid())
+        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [reader, owner_handle]})
+        reaper = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "--vfg-work-reaper",
+                                   str(work), state["runId"], str(os.getpid()), str(reader), str(owner_handle)],
+                                  cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  creationflags=subprocess.CREATE_NO_WINDOW, startupinfo=startup)
+        yield writer
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+        if owner_handle is not None:
+            _winapi.CloseHandle(owner_handle)
+        if reaper is not None:
+            # On normal completion the terminal marker lets the reaper exit
+            # without waiting for an interpreter that may have more work.
+            try:
+                reaper.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def reap_vfg_work(path, run_id, pid, reader, owner_handle):
+    import _winapi
+    import msvcrt
+
+    work = Path(os.path.abspath(path))
+    marker = work / "artifact-lifecycle.json"
+    if (not work.is_relative_to(VFG_WORK_ROOT.parent) or work.name != "work"
+            or not work.parent.name.startswith("run-")
+            or any(output_lifecycle._is_link(item) for item in (marker, work, *work.parents))):
+        raise ValueError("expected one registered VFG work directory")
+    try:
+        with os.fdopen(msvcrt.open_osfhandle(reader, os.O_RDONLY | os.O_BINARY), "rb") as pipe:
+            # The analyzer and every launched exporter hold only the write end.
+            # EOF means even an exporter started just before job assignment left.
+            if pipe.read(1):
+                raise ValueError("unexpected data on VFG work lease")
+        state = read_json(marker)
+        if (state.get("schema"), state.get("runId"), state.get("ownerPid")) != (output_lifecycle.SCHEMA, run_id, pid):
+            raise ValueError("VFG work ownership changed")
+        if state["status"] == "Running" and not state.get("keepRawArtifacts"):
+            _winapi.WaitForSingleObject(owner_handle, _winapi.INFINITE)
+            output_lifecycle.recover_orphaned_work(work, run_id, pid)
+    finally:
+        _winapi.CloseHandle(owner_handle)
+
+
+def run_vfg_export(argv, output, stderr_path, *, scratch, size_limit=None, lease=None):
     limit = shutil.disk_usage(scratch).free // 2
     if size_limit is not None:
         limit = min(limit, size_limit)
     env = dict(os.environ, TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
     job = _WindowsProcessJob() if os.name == "nt" else None
+    startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [lease]}) if lease is not None else None
     try:
         with stderr_path.open("xb") as stderr, subprocess.Popen(
                 argv, cwd=scratch, env=env, stdout=subprocess.DEVNULL, stderr=stderr,
-                creationflags=subprocess.CREATE_NO_WINDOW if job is not None else 0) as process:
+                creationflags=subprocess.CREATE_NO_WINDOW if job is not None else 0, startupinfo=startup) as process:
             assigned = False
             try:
                 if job is not None:
@@ -793,48 +859,50 @@ def analyze_vfg_etl(path, pid, presentmon, receipt=None, *, etl_reader=None):
     work = Path(mkdtemp(prefix="run-", dir=VFG_WORK_ROOT)) / "work"
     output_lifecycle.initialize(work)
     xml, csv_path = work / "trace.xml", work / "display.csv"
-    status = "Failed"
-    try:
-        output_lifecycle.register_disposable(work, [xml, csv_path])
-        scratch = output_lifecycle.register_private_scratch(work, "scratch")
-        print(f"VFG analysis work: {work}", file=sys.stderr, flush=True)
-        if etl_reader is None:
-            command = ["tracerpt.exe", str(path), "-o", str(xml), "-of", "XML", "-rts", "-lr", "-y"]
-            try:
-                result = run_vfg_export(command, xml, work / "etl-export.log",
-                                        scratch=scratch, size_limit=TRACERPT_XML_LIMIT)
-            except OSError as error:
-                raise OSError(f"{error}. Use --vfg-etl-reader for large ETLs.") from error
-        else:
-            command = [str(etl_reader), str(path), str(pid), str(xml)]
-            result = run_vfg_export(command, xml, work / "etl-export.log", scratch=scratch)
-        if result != 0:
-            raise subprocess.CalledProcessError(result, command)
-        trace = read_vfg_trace(xml, pid)
-        if receipt is not None:
-            if receipt.get("qpc_frequency") != trace["qpc_frequency"]:
-                raise ValueError("VFG capture receipt does not match the ETL QPC frequency")
-            trace["process_created_filetime"] = receipt.get("created")
-            trace["hwnd"] = receipt.get("hwnd")
-        displays = None
-        display_export = "not_requested"
-        if presentmon:
-            result = run_vfg_export([str(presentmon), "--etl_file", str(path), "--process_id", str(pid),
-                                     "--output_file", str(csv_path), "--qpc_time", "--v1_metrics", "--no_console_stats"],
-                                    csv_path, work / "presentmon-export.log", scratch=scratch)
-            display_export = "failed" if result else "no_rows"
-            if not result and csv_path.exists():
-                displays = read_vfg_display(csv_path, pid)
-                display_export = "read" if displays else "no_rows"
-        if digest() != sha256:
-            raise ValueError("ETL changed during offline export")
-        timeline = reduce_vfg_timeline(trace, displays)
-        timeline["display_export"] = display_export
-        timeline["display_scope"] = "PresentMon displayed event on the matched DXGI present"
-        status = "Passed"
-    finally:
-        # Includes format errors and Ctrl+C after owned exporters have exited.
-        output_lifecycle.finish(work, status)
+    with ExitStack() as lifetime:
+        status = "Failed"
+        try:
+            output_lifecycle.register_disposable(work, [xml, csv_path])
+            scratch = output_lifecycle.register_private_scratch(work, "scratch")
+            print(f"VFG analysis work: {work}", file=sys.stderr, flush=True)
+            lease = lifetime.enter_context(vfg_work_lease(work))
+            if etl_reader is None:
+                command = ["tracerpt.exe", str(path), "-o", str(xml), "-of", "XML", "-rts", "-lr", "-y"]
+                try:
+                    result = run_vfg_export(command, xml, work / "etl-export.log",
+                                            scratch=scratch, size_limit=TRACERPT_XML_LIMIT, lease=lease)
+                except OSError as error:
+                    raise OSError(f"{error}. Use --vfg-etl-reader for large ETLs.") from error
+            else:
+                command = [str(etl_reader), str(path), str(pid), str(xml)]
+                result = run_vfg_export(command, xml, work / "etl-export.log", scratch=scratch, lease=lease)
+            if result != 0:
+                raise subprocess.CalledProcessError(result, command)
+            trace = read_vfg_trace(xml, pid)
+            if receipt is not None:
+                if receipt.get("qpc_frequency") != trace["qpc_frequency"]:
+                    raise ValueError("VFG capture receipt does not match the ETL QPC frequency")
+                trace["process_created_filetime"] = receipt.get("created")
+                trace["hwnd"] = receipt.get("hwnd")
+            displays = None
+            display_export = "not_requested"
+            if presentmon:
+                result = run_vfg_export([str(presentmon), "--etl_file", str(path), "--process_id", str(pid),
+                                         "--output_file", str(csv_path), "--qpc_time", "--v1_metrics", "--no_console_stats"],
+                                        csv_path, work / "presentmon-export.log", scratch=scratch, lease=lease)
+                display_export = "failed" if result else "no_rows"
+                if not result and csv_path.exists():
+                    displays = read_vfg_display(csv_path, pid)
+                    display_export = "read" if displays else "no_rows"
+            if digest() != sha256:
+                raise ValueError("ETL changed during offline export")
+            timeline = reduce_vfg_timeline(trace, displays)
+            timeline["display_export"] = display_export
+            timeline["display_scope"] = "PresentMon displayed event on the matched DXGI present"
+            status = "Passed"
+        finally:
+            # Mark terminal before releasing the reaper's write lease.
+            output_lifecycle.finish(work, status)
     identity = {key: value for key, value in trace.items()
                 if key not in ("attempts", "work", "pacing", "application", "intake", "dxgi")}
     return dict(schema="nr_fg_timing_1",
@@ -923,4 +991,7 @@ def write_result(path, result):
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 7 and sys.argv[1] == "--vfg-work-reaper":
+        reap_vfg_work(sys.argv[2], sys.argv[3], *map(int, sys.argv[4:]))
+    else:
+        main()

@@ -49,11 +49,7 @@
 
 每次解析在 `tmp/vfg-analysis/run-*/work/` 预先登记 XML、CSV 和独占的 `scratch/`。导出器的工作目录和临时目录均指向 `scratch/`，包括 `tracerpt` 留下的 `RPT*.tmp`。成功、解析失败和 Ctrl+C 均在导出器退出后释放登记的 XML、CSV 和 `scratch/` 内的直接普通文件。遇到未知目录或重解析点时保留并记录到 `cleanupErrors`。`work/` 中其他未登记文件、原始 ETL、像素、归约 JSON 和工作回执继续保留。`NR_NEXUS_TEST_KEEP_RAW=1` 时按项目规则保留导出。
 
-命令开始会打印该次工作目录。若分析进程被强制结束，确认其导出器已退出后，把**该次 `work` 的绝对路径**传给现有登记回收。它会把已退出的 `Running` 标记为 `Failed` 并回收本次登记项。`limit=0` 关闭额外容量回收。可从 `artifact-lifecycle.json` 的 `disposables`、`cleanup` 和 `cleanupErrors` 核对结果。
-
-```powershell
-& $pythonPath -B -c 'import sys; from pathlib import Path; sys.path.insert(0, "tools/offline"); import output_lifecycle; output_lifecycle.maintain(Path(sys.argv[1]), limit=0)' $work
-```
+命令开始会打印该次工作目录。Windows 为本次解析启动一个一次性回收进程。正常结束或 Ctrl+C 由分析进程当场收尾，回收进程随即退出。分析进程被强制结束时，回收进程凭继承的进程句柄和导出器写租约确认本次写入方已退出，再仅对该次 `work` 执行现有登记回收，将 `Running` 标记为 `Failed`。可从 `artifact-lifecycle.json` 的 `disposables`、`cleanup` 和 `cleanupErrors` 核对结果。
 
 同窗限帧对照用 `vfg-cap-stage.json` 的起止 QPC 选限帧臂，用 `baseline_start_qpc` 在 `vfg-stages.json` 找对应的 4× 自然输出臂。按同一物理链及呈现代分别统计接纳与实显。`output_limit_fps`、`output_limit_owner` 和 `output_limit_wait_count` 来自该次物理尝试。结合 B/I 间隔和计数确定软件上限是否生效。`output_fps_setting_held` 记录保存值读回。
 

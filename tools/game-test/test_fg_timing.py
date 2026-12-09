@@ -1,13 +1,17 @@
 """Synthetic checks for attribution boundaries used by the FG timing report."""
+from _thread import interrupt_main
 import hashlib
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from xml.etree.ElementTree import ParseError
@@ -493,7 +497,9 @@ class VfgTimingTests(unittest.TestCase):
 
 class VfgAnalysisCleanupTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tmp = timing.VFG_WORK_ROOT.parent
+        tmp.mkdir(exist_ok=True)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=tmp)))
         self.capture = self.root / "capture"
         self.capture.mkdir()
         self.etl = self.capture / "original.etl"
@@ -539,10 +545,21 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
 
         capture_receipt = dict(pid=12, qpc_frequency=1000, etl_sha256=hashlib.sha256(self.etl.read_bytes()).hexdigest())
         trace = dict(valid=True, dxgi=[], attempts=[], qpc_frequency=1000)
-        with (patch.object(timing, "run_vfg_export", side_effect=export),
+        reapers = []
+        launch = subprocess.Popen
+
+        def observe_reaper(argv, **options):
+            self.assertIn("--vfg-work-reaper", argv)
+            process = launch(argv, **options)
+            reapers.append(process)
+            return process
+
+        with (patch.object(timing.subprocess, "Popen", side_effect=observe_reaper),
+              patch.object(timing, "run_vfg_export", side_effect=export),
               patch.object(timing, "read_vfg_trace", return_value=trace),
               patch.object(timing, "read_vfg_display", return_value={})):
             result = timing.analyze_vfg_etl(self.etl, 12, Path("presentmon.exe"), capture_receipt, etl_reader=reader)
+        self.assertEqual([process.poll() for process in reapers], [0] if os.name == "nt" else [])
         self.assertEqual(seen[0][:3], [str(reader.resolve()), str(self.etl), "12"])
         self.assertEqual(seen[1][0], "presentmon.exe")
         self.assertEqual(result["trace"]["exporter"]["kind"], "filtered_etw")
@@ -593,6 +610,35 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in state["cleanupErrors"]], ["scratch/unknown-directory"])
         self.assertEqual((marker.parent / "scratch/unknown-directory/retained.dat").read_bytes(), b"unknown data")
 
+    def test_private_scratch_preserves_reparse_entry_and_its_in_tree_target(self):
+        lifecycle = timing.output_lifecycle
+        work = self.root / "work"
+        lifecycle.initialize(work)
+        scratch = lifecycle.register_private_scratch(work, "scratch")
+        entry = scratch / "unknown.tmp"
+        entry.touch()
+        target = work / "original.txt"
+        target.write_bytes(b"keep target")
+        resolve, lstat = Path.resolve, Path.lstat
+
+        def resolve_entry(path, *args, **kwargs):
+            return target if path == entry else resolve(path, *args, **kwargs)
+
+        def lstat_entry(path, *args, **kwargs):
+            if path == entry:
+                return SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return lstat(path, *args, **kwargs)
+
+        # Model an unclassified Windows file reparse point without needing
+        # SeCreateSymbolicLinkPrivilege on the test host.
+        with patch.object(Path, "resolve", resolve_entry), patch.object(Path, "lstat", lstat_entry):
+            lifecycle.finish(work, "Passed")
+        state = timing.read_json(work / "artifact-lifecycle.json")
+        self.assertEqual(target.read_bytes(), b"keep target")
+        self.assertTrue(entry.exists())
+        self.assertEqual(state["cleanup"], [])
+        self.assertEqual([item["path"] for item in state["cleanupErrors"]], ["scratch/unknown.tmp"])
+
     def test_oversized_file_stops_owned_exporter(self):
         xml = self.root / "trace.xml"
         scratch = self.root / "scratch"
@@ -603,16 +649,50 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
                                   scratch=scratch, size_limit=64)
         self.assertEqual(xml.stat().st_size, 256)
 
+    def waiting_exporter(self):
+        script = self.root / "waiting_exporter.py"
+        script.write_text("import os, sys, time\nfrom pathlib import Path\n"
+                          "(Path.cwd() / 'RPT7A65.tmp').touch()\n"
+                          "(Path(os.environ['TEMP']) / 'RPT7A66.tmp').touch()\n"
+                          "Path(sys.argv[2]).write_text(str(os.getpid()))\ntime.sleep(20)\n", encoding="utf-8")
+        return script
+
     @unittest.skipUnless(os.name == "nt", "Windows exporter lifetime")
-    def test_existing_maintenance_reclaims_only_exited_analysis(self):
-        self.etl.write_text("import os, sys, time\nfrom pathlib import Path\n"
-                            "(Path.cwd() / 'RPT7A65.tmp').touch()\n"
-                            "(Path(os.environ['TEMP']) / 'RPT7A66.tmp').touch()\n"
-                            "Path(sys.argv[2]).write_text(str(os.getpid()))\ntime.sleep(20)\n", encoding="utf-8")
+    def test_interrupt_stops_live_exporter_and_releases_without_maintenance(self):
+        script = self.waiting_exporter()
+        done = Event()
+        exporters = []
+
+        def interrupt_when_exporting():
+            while not done.wait(0.02):
+                for xml in self.work_root.glob("run-*/work/trace.xml"):
+                    contents = xml.read_text()
+                    if contents:
+                        exporters.append(int(contents))
+                        interrupt_main()
+                        return
+
+        interrupter = Thread(target=interrupt_when_exporting, daemon=True)
+        interrupter.start()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                timing.analyze_vfg_etl(script, 12, None, etl_reader=Path(sys.executable))
+        finally:
+            done.set()
+            interrupter.join(timeout=5)
+        exporter_pid, = exporters
+        self.assertFalse(timing.output_lifecycle._owner_active(exporter_pid))
+        self.assertEqual(self.assert_released("Failed"),
+                         {"trace.xml", "scratch/RPT7A65.tmp", "scratch/RPT7A66.tmp"})
+
+    @unittest.skipUnless(os.name == "nt", "Windows exporter lifetime")
+    def test_force_killed_analysis_is_reaped_without_manual_maintenance(self):
+        script = self.waiting_exporter()
+        lifecycle = timing.output_lifecycle
         code = ("from pathlib import Path; import sys; import fg_timing; "
                 "fg_timing.VFG_WORK_ROOT = Path(sys.argv[2]); "
                 "fg_timing.analyze_vfg_etl(Path(sys.argv[1]), 12, None, etl_reader=Path(sys.executable))")
-        with subprocess.Popen([sys.executable, "-B", "-c", code, str(self.etl), str(self.work_root)],
+        with subprocess.Popen([sys.executable, "-B", "-c", code, str(script), str(self.work_root)],
                               cwd=Path(timing.__file__).parent, stderr=subprocess.DEVNULL) as owner:
             try:
                 deadline = time.monotonic() + 5
@@ -621,10 +701,17 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.01)
                 exporter_pid = int(xml.read_text())
-                timing.output_lifecycle.maintain(xml.parent, limit=0)
+                marker = xml.parent / "artifact-lifecycle.json"
+                self.assertEqual(timing.read_json(marker)["status"], "Running")
                 self.assertTrue(xml.exists())
                 self.assertTrue((xml.parent / "scratch/RPT7A65.tmp").exists())
                 self.assertTrue((xml.parent / "scratch/RPT7A66.tmp").exists())
+                neighbor = xml.parent / "unrelated"
+                lifecycle.initialize(neighbor)
+                lifecycle.register_disposable(neighbor, [Path("sidecar.tmp")])
+                (neighbor / "sidecar.tmp").write_bytes(b"separate abandoned work")
+                neighbor_state = timing.read_json(neighbor / "artifact-lifecycle.json")
+                lifecycle._write(neighbor, dict(neighbor_state, ownerPid=0))
             finally:
                 owner.kill()
                 owner.wait(timeout=5)
@@ -632,14 +719,24 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
         while timing.output_lifecycle._owner_active(exporter_pid):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
-        timing.output_lifecycle.maintain(xml.parent, limit=0)
+        while True:
+            try:
+                state = timing.read_json(marker)
+                if state["status"] == "Failed":
+                    break
+            except json.JSONDecodeError:
+                pass
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
         self.assertFalse(xml.exists())
         self.assertFalse((xml.parent / "scratch").exists())
-        state = timing.read_json(self.work_marker())
-        self.assertEqual(state["status"], "Failed")
+        self.assertEqual(state["failureReason"], "owner process no longer exists")
+        self.assertEqual(state["disposables"], [])
         self.assertEqual({item["path"] for item in state["cleanup"]},
                          {"trace.xml", "scratch/RPT7A65.tmp", "scratch/RPT7A66.tmp"})
-        self.assertIn(b"time.sleep(20)", self.etl.read_bytes())
+        self.assertEqual((neighbor / "sidecar.tmp").read_bytes(), b"separate abandoned work")
+        self.assertEqual(timing.read_json(neighbor / "artifact-lifecycle.json")["status"], "Running")
+        self.assertEqual(self.etl.read_bytes(), b"original ETL")
         self.assertEqual(self.pixel.read_bytes(), b"retained pixels")
 
 
