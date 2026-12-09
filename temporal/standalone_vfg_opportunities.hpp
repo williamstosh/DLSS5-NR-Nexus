@@ -16,6 +16,12 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg::pacing {
   return (std::max)(scan - refresh_period, scan - remaining_work - timer_latency);
 }
 
+[[nodiscard]] inline bool SameContinuousOpportunity(
+    double planned, double live, double width, double waited_for, double observed_lateness) noexcept {
+  return planned == waited_for && observed_lateness >= 0. && live >= planned && live < planned + width
+      && live <= std::nextafter(planned + observed_lateness, std::numeric_limits<double>::infinity());
+}
+
 class FixedOpportunityClock {
  public:
   FixedOpportunityClock() = default;

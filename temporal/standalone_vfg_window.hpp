@@ -521,6 +521,11 @@ class Window {
 #endif
   };
 
+  struct OpportunityWake {
+    double opportunity;
+    double submit_at;
+  };
+
   struct PlannedSlot {
     uint64_t generation = 0, observed_revision = 0;
     pacing::Picture last{};
@@ -528,11 +533,19 @@ class Window {
     std::array<pacing::Candidate, pacing::MAX_CANDIDATES> candidates{};
     std::array<pacing::Opportunity, pacing::MAX_SLOTS> opportunities{};
     size_t candidate_count = 0, slot_count = 0;
+    bool fixed_grid = false;
 
-    bool Matches(const PlannedSlot& other, size_t step) const noexcept {
-      if (generation != other.generation || last != other.last || step >= slot_count
-          || opportunities[step].time != other.opportunities[0].time
-          || opportunities[step].width != other.opportunities[0].width || candidate_count != other.candidate_count) {
+    bool Matches(const PlannedSlot& other, size_t step, const std::optional<OpportunityWake>& wake = {},
+                 double sampled = 0.) const noexcept {
+      if (generation != other.generation || last != other.last || step >= slot_count || fixed_grid != other.fixed_grid
+          || candidate_count != other.candidate_count) {
+        return false;
+      }
+      const auto& planned = opportunities[step];
+      const auto& live = other.opportunities[0];
+      if (planned.width != live.width || planned.capacity != live.capacity) return false;
+      if (planned.time != live.time && (fixed_grid || !wake || !pacing::SameContinuousOpportunity(
+          planned.time, live.time, planned.width, wake->opportunity, sampled - wake->submit_at))) {
         return false;
       }
       for (size_t i = 0; i < candidate_count; ++i) {
@@ -2287,6 +2300,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     ResetDisplayClock();
   }
 
+  std::optional<OpportunityWake> waited_opportunity;
   for (;;) {
     ApplySettings(settings_());
     const auto cap = (current_settings_.enabled && counters_.enabled && surface_.SupportsInterpolation() && !cancelled()
@@ -2306,6 +2320,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     ObserveOutput();
     const auto sampled = Clock::now();
+    const auto wake = std::exchange(waited_opportunity, std::nullopt);
     const auto now = Milliseconds(sampled);
     ObserveBaseReadiness(&pending.base_readiness, sampled);
     const bool full_base_ready = !pending.base_readiness.Pending() && pending.base_readiness.completed != UINT64_MAX;
@@ -2362,6 +2377,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
     }
 
+    const double opportunity_submit_at = submit_at;
     const bool output_budget_wait = (cap != 0 && (fixed_slot ? fixed_budget_wait : budget_floor > physical_submit_at));
 #if defined(NR_NEXUS_DEV_CONTROL)
     pending.fixed_opportunity = fixed_slot.has_value();
@@ -2379,6 +2395,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     PlannedSlot slot{};
     if (planning) {
       slot.generation = pacing_epoch_;
+      slot.fixed_grid = fixed_slot.has_value();
       slot.observed_revision = worker_->output_revision.load(std::memory_order_acquire);
       slot.last = last_picture_;
       slot.slot_count = batch->multiplier + 1 + (next != nullptr ? 2 : 1);
@@ -2390,7 +2407,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           following = fixed_clock_.NextAllowed(*following);
           if (following) end = fixed_clock_.TimeOf(*following);
         }
-        slot.opportunities[j] = {.time = time, .width = end - time};
+        slot.opportunities[j] = {.time = time, .width = fixed_slot ? end - time : period};
         time = end;
       }
 
@@ -2521,7 +2538,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       bool from_plan = false;
       if (!held_plan_ && submit_at <= now) {
         std::unique_lock lock(planner_mutex_, std::try_to_lock);
-        if (lock.owns_lock() && planner_result_ && planner_result_->slot.Matches(slot, 0)
+        if (lock.owns_lock() && planner_result_ && planner_result_->slot.Matches(slot, 0, wake, now)
             && planner_result_->slot.observed_revision == slot.observed_revision
             && planner_result_->slot.ready == slot.ready) {
           held_plan_ = std::exchange(planner_result_, std::nullopt);
@@ -2529,7 +2546,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       if (held_plan_ && submit_at <= now) {
         auto& result = *held_plan_;
-        if (result.slot.Matches(slot, result.step)) {
+        if (result.slot.Matches(slot, result.step, wake, now)) {
           auto& branches = result.plan.branches;
           std::erase_if(branches, [&](const auto& branch) { return branch.ready[result.step] != slot.ready; });
           if (!branches.empty()) {
@@ -2650,6 +2667,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
 #endif
       WaitForTarget(target, backpressure);
+      if (planning && !fixed_slot && submit_at == opportunity_submit_at) {
+        waited_opportunity = OpportunityWake{first, submit_at};
+      }
       if (output_budget_wait && !output_queued_) {
         cap_idle_begin_ = sampled;
         cap_idle_end_ = std::min(Clock::now(), target);
@@ -2676,7 +2696,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto resume_at = (fixed_slot ? pacing::FixedDecisionAt(*next_held_slot_, fixed_clock_.PeriodMs(),
                                                                    continuous_lead, wake_latency)
                                          : *next_held_slot_ - continuous_lead);
-      WaitForTarget(TimeAt(resume_at), backpressure);
+      const auto target = TimeAt(resume_at);
+      WaitForTarget(target, backpressure);
+      if (!fixed_slot) waited_opportunity = OpportunityWake{*next_held_slot_, resume_at};
       continue;
     }
 

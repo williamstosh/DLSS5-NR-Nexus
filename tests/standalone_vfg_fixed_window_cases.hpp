@@ -27,6 +27,24 @@ struct WindowPacingFixture {
     return S_OK;
   }
 
+  static void CheckContinuousWake() {
+    Window::PlannedSlot before{.generation = 1, .last = {.source = 8}, .candidate_count = 1, .slot_count = 1};
+    before.candidates[0] = {.picture = {.source = 9}, .nominal = 28.};
+    before.opportunities[0] = {.time = 20.5, .width = 8.333};
+    auto live = before;
+    live.opportunities[0].time = 20.501;
+    const Window::OpportunityWake timer{20.5, 20.};
+    d3d12_test::Check(before.Matches(live, 0, timer, 20.001)
+                          && !before.Matches(live, 0)
+                          && !before.Matches(live, 0, Window::OpportunityWake{19.5, 19.}, 20.001),
+                      "VFG Window keeps a plan only through the wake of that same continuous opportunity");
+    live.opportunities[0].capacity = false;
+    d3d12_test::Check(!before.Matches(live, 0, timer, 20.001), "VFG Window invalidates a plan when capacity changes");
+    live = before;
+    live.opportunities[0].time += live.opportunities[0].width;
+    d3d12_test::Check(!before.Matches(live, 0, timer, 29.), "VFG Window does not carry a plan into the next scan");
+  }
+
   static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {
     using namespace std::chrono_literals;
     using namespace standalone_vfg_window_cases;

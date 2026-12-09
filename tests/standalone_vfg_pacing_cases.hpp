@@ -51,6 +51,11 @@ inline void Run() {
   }
   const Input input{.multiplier = 4, .last = {.source = 0}, .candidates = candidates,
                     .reference = reference, .opportunities = opportunities};
+  check(SameContinuousOpportunity(20.5, 20.501, REFRESH, 20.5, .001)
+            && !SameContinuousOpportunity(20.5, 20.51, REFRESH, 20.5, .001)
+            && !SameContinuousOpportunity(20.5, 20.501, REFRESH, 20., .001)
+            && !SameContinuousOpportunity(20.5, 20.5 + REFRESH, REFRESH, 20.5, REFRESH),
+        "VFG carries the live continuous slot through its own timer wake and discards unrelated or expired slots");
 
   const World on_time{.ready = {THROUGH_I1, THROUGH_I2, ALL, ALL, ALL, ALL}};
   check_path(Solve(input, std::span(&on_time, 1)), on_time, std::array{I1, I2, I3, B1, HOLD, HOLD},
