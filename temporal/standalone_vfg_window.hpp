@@ -2918,10 +2918,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       ? std::optional(Milliseconds(batch->media->PhaseDue(i, batch->multiplier)))
                                       : std::nullopt),
                                    .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = call_tail(i)};
-          if (paid_output) {
-            auto paid_budget = *physical_budget;
-            paid_budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
-            phases[phase_count - 1].paid_call_floor = std::max({rolling_floor, paid_budget.Earliest(multiplier - 1),
+          if (vrr_cap && physical_budget) {
+            auto budget = *physical_budget;
+            if (group_borrow) budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
+            phases[phase_count - 1].paid_call_floor = std::max({rolling_floor, budget.Earliest(multiplier - 1, call_tail(i)),
                 Milliseconds(physical_presents_.DisplayCallFloor(cap, TimeAt(call_tail(i)).time_since_epoch()))});
           }
         }

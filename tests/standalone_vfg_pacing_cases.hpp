@@ -624,6 +624,12 @@ inline void CheckRollingPhysicalLimit() {
   paying.successor_base_at = 55.;
   Check(playout::Choose(paid_group, paying).action == playout::Action::IMAGE,
         "VFG a ready successor with a later free slot does not discard the current I2");
+  paying.successor_base_at.reset();
+  paying.paid_output.reset();
+  paying.base_retry = true;
+  ready_i2.paid_call_floor = paying.now + 1.;
+  Check(playout::Choose(paid_group, paying).action != playout::Action::IMAGE,
+        "VFG a busy B cannot give its backbuffer to an I that is only allowed a future physical call");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");

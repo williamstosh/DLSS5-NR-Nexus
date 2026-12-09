@@ -435,6 +435,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
   };
   const auto start_for = [&](const Phase& phase, const Opportunity& opportunity) {
     auto start = std::max({input.now, opportunity.writable_at, *phase.readable_at});
+    if (!fixed && current_image_only && phase.paid_call_floor > 0.) start = std::max(start, phase.paid_call_floor);
     if (phase.not_before) {
       // Fixed scan slots can accept preparation before their media time.
       // Without a proven scan slot, start only once the media time has arrived.
