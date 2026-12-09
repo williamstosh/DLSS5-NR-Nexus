@@ -111,17 +111,17 @@ Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG** when no eng
 
 **FG output FPS limit** sets one ceiling for base and generated frames together on independent AMD FSR, Intel XeSS-FG and NVIDIA VFG. At 4×, delivering 104 FPS takes 26 game frames per second. You can leave the game's limiter off. AMD FSR inserts at most one frame per base frame. Slow rendering or late generated frames can lower the displayed rate. Press Enter to save. Saving **0** clears the Nexus limit. Until you save a value, an older XeLL limit applies only to XeSS-FG. **Current output limit** shows which limiter is active when confirmed. The window’s measured FPS is shown separately.
 
-**Frame pacing** controls who schedules Intel XeSS-FG output. At 2×, Nexus handles the frame queue. The separate experimental 2× timing switch keeps its saved value and applies after restarting the game.
+**Frame pacing** controls who schedules Intel XeSS-FG output. The NVIDIA Control Panel’s **Max Frame Rate** applies separately through the game’s driver profile. At 2×, Nexus handles the frame queue. The separate experimental 2× timing switch keeps its saved value and applies after restarting the game.
 
 At 3× or 4× in a compatible NVIDIA DX11 Bridge or DX12 window, **Prefer NVIDIA driver** tries driver pacing first. The Intel SDK can pace a batch the driver declines. If the SDK cannot resume direct presentation after a multiplier change, Nexus can receive and present its generated frames. Choose **Intel SDK** or **NVIDIA driver** to require that particular pacing path. If it is unavailable, the game continues with base frames. **Current pacing** shows who handled the latest confirmed interpolation on this output. Returning to 2× preserves your higher-multiplier preference.
 
 Since v1.0.0, you can also select **Nexus pacing** at 3× and 4×. Intel generates the interpolated frames, and Nexus schedules each one and the following game frame individually.
 
-**Intel XeSS-FG multiplier** offers 2× (default), 3× and 4×. Compatible windowed DX11 Bridge and DX12 games can switch between them while running. The game may briefly show only its base frames during the switch. 5× and 6× are disabled because the generated frames have not consistently matched the required timing between base frames.
+**FG multiplier** shows the choices for the engine selected on this page. AMD FSR uses 2×, Intel XeSS-FG offers 2×, 3× and 4×, and NVIDIA VFG offers 2× through 8×. Selecting an engine immediately shows its controls. **This window** identifies the engine currently presenting until the game restarts. Compatible DX11 Bridge and DX12 windows can switch XeSS-FG multipliers during play. The game can briefly show base frames while the new mode starts.
 
 For the best frame generation experience, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
 
-In **F11**, the FG cell shows the observed multiplier with the pacing owner beneath it. **Pending confirmation** means the monitor is waiting for a submission it can attribute. Switching multipliers or rebuilding the output clears the previous owner.
+In **F11**, the FG cell shows the XeSS-FG multiplier and its latest confirmed pacing owner. For VFG, it shows the mode once the current output has accepted a generated frame in that mode. **Pending confirmation** appears while a new mode is awaiting its first attributable submission.
 
 **DX11 copy ordering (experimental)** is a separate switch, off by default. It changes when generated frames are copied for display. It applies with experimental pacing on DX11 Bridge at independent XeSS-FG 2×, with VSync and the legacy XeLL limit off. It can remove a long copy wait; pacing and camera response vary by game. Restart after changing it.
 
@@ -131,7 +131,7 @@ The Intel engine needs compatible camera and motion inputs for the current game 
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
-The **F11** monitor keeps one **Game FPS** readout. When Nexus independent frame generation owns the window, it shows the rate of base and generated frames accepted by that presentation chain. Third-party XeFG, such as OptiScaler's, uses the actual base and generated frame counts reported by Intel for the current output when available. Neither number measures screen refresh. The Nexus-owned path shows a dash while waiting for the first accepted-rate sample and 0 when it can measure zero accepted frames; other routes without a current third-party XeFG reading show the game's base rate when available.
+**F11** labels its FPS readout by source. With Nexus in control, **Submitted FPS** counts base and generated frames accepted on the current presentation chain. A dash means the first sample is pending. Zero means a valid interval contained no new submissions. For external XeFG, such as OptiScaler, an available Intel report supplies the submitted rate. **Game FPS** uses the game's frame rate. For XeSS-FG display timing, see **Displayed frame intervals** below.
 
 With Nexus independent XeSS-FG active, **F11** and **Frame generation** also show **Displayed frame intervals**. The P50 and P95 reflect recent adjacent frames whose display timestamps Windows confirmed. Both base and generated frames contribute to the sample count. The reading is available while the relevant panel is open and enough display feedback is available.
 
@@ -142,7 +142,7 @@ NVIDIA VFG uses two consecutive color frames to generate intermediate frames in 
 
 1. Extract the full Nexus package with NVIDIA VFG into the folder containing the game executable. Keep the `nexus-temporal/nvidia-vfg/nvvfx/libs` folder structure. The package includes the runtime and model.
 2. In **NR Nexus → Frame generation**, select **NVIDIA VFG** as the engine (`NRIndependentFGBackend=2`), enable **Independent frame generation**, and restart the game.
-3. Set **NVIDIA VFG multiplier** (`NRIndependentVFGMultiplier`) to any whole-number multiplier from 2× to 8×. The default is **2×**. Initial runtime validation targets 2×–4×. Set **NVIDIA VFG model** (`NRIndependentVFGModel`) to **Low (0)**, **Medium (1, default)** or **High (2)**. Check **This window** for the active settings.
+3. Choose **FG multiplier** (`NRIndependentVFGMultiplier`, default **2×**) and **NVIDIA VFG model** (`NRIndependentVFGModel`), with **Low (0)**, **Medium (1, default)** or **High (2)**. Initial runtime validation covers 2×–4×. Check **This window** for the active settings.
 
 VFG interpolates HDR frames in 10-bit PQ. For scRGB, Nexus converts the inputs to PQ and converts the generated frames back to FP16 scRGB for presentation. The game's base frames retain their original HDR signal and continue to display if VFG components are missing or a frame cannot be generated. HDR10 interpolation has been observed in games on both DirectX 12 and DX11 Bridge. scRGB has been verified in a DirectX 12 test window.
 
@@ -812,17 +812,17 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 **补帧输出上限（FPS）**设置基础帧和生成帧的合计上限，适用于独立 AMD FSR、Intel XeSS-FG 和 NVIDIA VFG。选 4× 并填 104 FPS，每秒 26 张游戏基础帧即可供满，游戏自带的限帧可以关闭。AMD FSR 每张基础帧最多补一张。渲染跟不上或插帧晚到时，实际出屏帧率会更低。按 Enter 保存，保存 **0** 可解除 Nexus 限帧。在这里保存数值前，旧 XeLL 上限仍只适用于 XeSS-FG。**本局输出上限**在确认后显示实际限帧方，窗口实测帧率另行显示。
 
-**帧队列方案**用于选择谁为 Intel XeSS-FG 排帧。2× 由 Nexus 排帧。独立的 2× 实验性择时开关保留原有设置，修改后重启游戏生效。
+**帧队列方案**用于选择谁为 Intel XeSS-FG 排帧。NVIDIA 控制面板的**最大帧速率**由游戏的驱动配置单独控制。2× 由 Nexus 排帧。独立的 2× 实验性择时开关保留原有设置，修改后重启游戏生效。
 
 在兼容的 NVIDIA DX11 Bridge 或 DX12 窗口下，3× 和 4× 可选择 **NVIDIA 驱动优先**。驱动拒绝某一批时，Intel SDK 可接手排帧。切换倍率后，如果 SDK 无法恢复直接送显，Nexus 可接收并呈现 SDK 生成的帧。单选 **Intel SDK** 或 **NVIDIA 驱动** 会指定该排帧方；所选路径不可用时，游戏继续显示基础帧。下方的**当前排帧方**显示最近一批实际提交插帧的归属。切回 2× 会保留高倍率偏好。
 
 从 v1.0.0 起，3× 和 4× 还可选择 **Nexus 排帧**。Intel 负责生成插帧，Nexus 为每张插帧和随后的游戏基础帧逐张安排送显。
 
- **Intel XeSS-FG 倍率**可选 2×（默认）、3× 和 4×。兼容的 DX11 Bridge 和 DX12 游戏可在窗口模式下运行时换档，切换期间可能短暂只显示基础帧。5× 和 6× 暂时置灰，这两档生成的画面还不能稳定对应两张基础帧之间的各个时间点。
+**补帧倍率**按本页选中的引擎显示。AMD FSR 固定 2×，Intel XeSS-FG 可选 2×、3×、4×，NVIDIA VFG 可选 2× 至 8×。更换引擎后即可设置它的参数，**本局**显示重启前仍在送显的引擎。兼容的 DX11 Bridge 和 DX12 窗口可在游戏中切换 XeSS-FG 倍率，新档启动期间可能短暂只显示基础帧。
 
 使用补帧时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。按 F11 可查看最近一批已确认的插帧实际由谁排帧。
 
-**F11** 的补帧栏上方显示观测到的倍率，下方显示排帧方。**待确认**表示还没有可归属的插帧提交。切换倍率或重建输出后，监视器会清除旧归属。
+**F11** 的补帧栏显示 XeSS-FG 倍率和最近确认的排帧方。使用 VFG 时，当前窗口成功接纳该档第一张插帧后显示生效倍率。新档仍在等待可归属的插帧时显示**待确认**。
 
 **DX11 拷贝排序（实验性）**有独立开关，默认关闭。对启用实验性送显的 DX11 Bridge 独立 XeSS-FG 2×，在关闭游戏垂直同步且旧版 XeLL 上限未启用时，它会调整拷贝排队时机，可减少部分游戏的复制长等待。帧节奏和转镜手感因游戏而异，修改后重启。
 
@@ -832,7 +832,7 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
-**F11** 只有一个**游戏帧率**读数。Nexus 独立补帧接管窗口时，显示该呈现链实际接受的基础帧和插帧速率。使用 OptiScaler 等第三方 XeFG 时，有当前窗口的数据就显示 Intel SDK 实际报告的基础帧和插帧总速率。两者都不是屏幕实显帧率。Nexus 接管时，等待取数显示横线，测得未接受新帧时显示 0；其他路径没有有效的第三方 XeFG 读数时，仍显示可取得的游戏基础帧率。
+**F11** 按取数来源标注帧率。Nexus 接管时，**提交帧率**统计当前呈现链接纳的基础帧和插帧。首个样本到来前显示横线，有效采样期间未接纳新帧则显示 0。使用 OptiScaler 等外部 XeFG 时，有 Intel 回报就显示它的提交帧率。**游戏帧率**使用游戏自身的帧率。XeSS-FG 的显示时间可看下方的**实显帧间隔**。
 
 Nexus 独立 XeSS-FG 生效时，**F11** 和**补帧**页还会显示**实显帧间隔**。P50 和 P95 来自最近有 Windows 出屏时间反馈的相邻帧，样本包含基础帧和生成帧。打开相应面板且取得有效反馈时才显示读数。
 
@@ -843,7 +843,7 @@ NVIDIA VFG 用相邻两张颜色帧生成中间画面，并在游戏原窗口呈
 
 1. 将包含 NVIDIA VFG 的完整 Nexus 包解压到游戏 EXE 所在目录。保留 `nexus-temporal/nvidia-vfg/nvvfx/libs` 目录结构。运行时和模型随包提供。
 2. 在 **NR Nexus → 补帧**选择 **NVIDIA VFG** 引擎（`NRIndependentFGBackend=2`），开启**独立帧生成**，然后重启游戏。
-3. **NVIDIA VFG 倍率**（`NRIndependentVFGMultiplier`）可选 2× 至 8× 的整数倍率，默认 **2×**。首轮运行验证范围为 2×–4×。**NVIDIA VFG 模型**（`NRIndependentVFGModel`）可选**低（0）**、**中（1，默认）**、**高（2）**。在**本局**查看实际生效的设置。
+3. 设置**补帧倍率**（`NRIndependentVFGMultiplier`，默认 **2×**）和 **NVIDIA VFG 模型**（`NRIndependentVFGModel`）。模型可选**低（0）**、**中（1，默认）**或**高（2）**。首轮运行验证覆盖 2×–4×。在**本局**查看实际生效的设置。
 
 VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输入转换为 PQ，再将生成帧转换回 FP16 scRGB 呈现。游戏基础帧保留原始 HDR 信号，缺少 VFG 组件或某一帧无法生成时仍继续显示。HDR10 插帧已在 DirectX 12 和 DX11 Bridge 游戏中观察到实际出屏。scRGB 已在 DirectX 12 测试窗口验证。
 
