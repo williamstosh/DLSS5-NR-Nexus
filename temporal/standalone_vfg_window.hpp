@@ -1565,11 +1565,15 @@ inline Window::PreparedModel Window::PrepareModel(
         && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
   };
   std::optional<MediaMidpoint> media;
-  if (previous && frame.media.identified && settings.multiplier == 2 && !frame.do_not_wait
+  if (previous && frame.media.identified && settings.multiplier % 2 == 0 && !frame.do_not_wait
       && frame.media.interpolation_ui_known && previous->source.media_clock == frame.media.clock
       && has_scene(current) && has_scene(*previous)
       && (current.textures->media_ui == nullptr || valid_layer(current.textures->media_ui.Get()))) {
     media = ResolveMediaMidpoint(previous->source.media_due_qpc, media_due, current.textures->media_ui != nullptr);
+  }
+  if (frame.media.identified && !media) {
+    prepared.result = WindowResult::MEDIA_BASE_ONLY;
+    return prepared;
   }
   const bool ordinary_layer = !frame.media.identified && current.premultiplied_ui && has_scene(current)
       && valid_layer(current.textures->ui.Get()) && (!previous || (previous->premultiplied_ui && has_scene(*previous)
@@ -1985,7 +1989,7 @@ inline Clock::time_point Window::PaceInterpolation(
   }
   const auto& schedule = *pending.schedule;
   const auto next_base = [&](Clock::time_point sampled) -> std::optional<Clock::time_point> {
-    if (batch.media) return batch.media->base_due;
+    if (batch.media) return std::nullopt;
     if (backpressure == nullptr || !backpressure->NextBaseReady()) return std::nullopt;
     return sampled;
   };
@@ -1993,6 +1997,17 @@ inline Clock::time_point Window::PaceInterpolation(
     return ((batch.ready_phases.load(std::memory_order_acquire)
              | batch.duplicate_phases.load(std::memory_order_acquire)) & (1u << phase)) != 0
         || batch.finished.load(std::memory_order_acquire) || closing();
+  };
+  const auto describe_base = [&](Clock::time_point at) {
+    auto base = DescribeBase(pending, at);
+    if (batch.media) {
+      base.budget_at = std::max(base.budget_at, batch.media->base_due - base.submit_cost - base.display_cost);
+    }
+    return base;
+  };
+  const auto media_slot_missed = [&](const GamePacing::Decision& decision) {
+    return batch.media && (decision.phase->display_at >= batch.media->base_due
+        || decision.base_after_phase->display_at > decision.base->display_at);
   };
   auto make_phase = [&](uint32_t phase, Clock::time_point at, bool copied = false) -> GamePacing::Phase {
     return {.index = phase,
@@ -2013,7 +2028,7 @@ inline Clock::time_point Window::PaceInterpolation(
     const auto bit = 1u << phase;
     const auto sampled = Clock::now();
     previous = observe_output();
-    const auto base = DescribeBase(pending, sampled);
+    const auto base = describe_base(sampled);
     const auto queued = next_base(sampled);
     const auto ready_mask = batch.ready_phases.load(std::memory_order_acquire);
     const bool ready = (ready_mask & bit) != 0;
@@ -2041,7 +2056,7 @@ inline Clock::time_point Window::PaceInterpolation(
       if (settings_() != current_settings_) break;
       continue;
     }
-    if (!choice.phase || (batch.media && choice.phase->display_at >= batch.media->base_due)) {
+    if (!choice.phase || media_slot_missed(choice)) {
       missed = true;
       ++pending.next_phase;
       continue;
@@ -2141,9 +2156,9 @@ inline Clock::time_point Window::PaceInterpolation(
       if (closing()) break;
       const auto turn = Clock::now();
       const auto observed = observe_output();
-      const auto current = schedule.Plan(turn, DescribeBase(pending, turn), make_phase(phase, turn, true),
+      const auto current = schedule.Plan(turn, describe_base(turn), make_phase(phase, turn, true),
                                          next_base(turn), observed);
-      if (!current.phase || (batch.media && current.phase->display_at >= batch.media->base_due)) {
+      if (!current.phase || media_slot_missed(current)) {
         missed = true;
         ++pending.next_phase;
         continue;
@@ -2186,7 +2201,7 @@ inline Clock::time_point Window::PaceInterpolation(
   if (!pending.latest_generated || nonblocking) return {};
   const auto after = Clock::now();
   const auto observed = observe_output();
-  const auto base = schedule.Plan(after, DescribeBase(pending, after), {}, {}, observed).base;
+  const auto base = schedule.Plan(after, describe_base(after), {}, {}, observed).base;
   if (!base) return {};
   return (batch.media ? std::max(base->submit_at, batch.media->base_due - submit_cost_ - display_cost_)
                       : base->submit_at);
