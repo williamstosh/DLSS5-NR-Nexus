@@ -553,11 +553,13 @@ inline void CheckRollingPhysicalLimit() {
             && receipts.Earliest(2) == start + 1s
             && receipts.DisplayCallFloor(2, 500us) == start + 1s + 2500us,
         "VFG a delayed matching ordinal refines that output's one-second display floor, not the newest phase or its call time");
-  receipts.ObserveDisplayed(40, start + 10500us);
-  const auto* exact_report = receipts.ObserveDisplayed(41, start + 11ms);
+  auto brackets = receipts;
+  brackets.ObserveDisplayed(40, start + 10500us);
+  const auto* exact_report = brackets.ObserveDisplayed(41, start + 11ms);
   Check(exact_report && exact_report->ordinal == 41 && exact_report->preceding_report == start + 10500us
-            && exact_report->reported_by == start + 11ms && !receipts.ObserveDisplayed(41, start + 12ms),
+            && exact_report->reported_by == start + 11ms && !brackets.ObserveDisplayed(41, start + 12ms),
         "VFG distinguishes a bracket on the OS ordinal report from the scan clock or a skipped ordinal");
+  receipts.ObserveDisplayed(41, start + 11ms);
   Check(receipts.DisplayCallFloor(2, 500us) == start + 1s + 11ms,
         "VFG an earlier refresh timestamp cannot retire the rolling display quota before DXGI actually reported that ordinal");
   receipts.SetDisplayEpoch(9);
