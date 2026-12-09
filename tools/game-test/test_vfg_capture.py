@@ -24,7 +24,7 @@ class VfgCapCaptureTests(unittest.TestCase):
                   for fps in (0, 0, 90)]
         client = mock.Mock()
         client.set.return_value = {"ok": True}
-        client.status.side_effect = states
+        client.status.side_effect = [{"state": {"available": False, "reason": "runtime_busy"}}, *states]
         with mock.patch.object(vfg_capture.time, "sleep"):
             changes, before = vfg_capture.selected_phase(client, 4, mock.Mock(), 90)
         client.set.assert_called_once_with(key, 90)

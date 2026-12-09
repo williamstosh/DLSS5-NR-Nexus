@@ -109,8 +109,13 @@ def selected_phase(client, multiplier, check, output_fps=None):
         return result
 
     changes = []
+    until = time.monotonic() + 9
     check()
     observed = client.status()["state"]
+    while observed.get("reason") in {"runtime_busy", "configuration_changed"} and time.monotonic() < until:
+        time.sleep(.06)
+        check()
+        observed = client.status()["state"]
     saved = observed.get("settings", {})
     vfg = observed.get("nvidia_vfg") or {}
     if output_fps is not None:
@@ -122,7 +127,6 @@ def selected_phase(client, multiplier, check, output_fps=None):
         changes.append(set_value("NRIndependentVFGMultiplier", multiplier))
     if saved.get("NRIndependentFG") != int(multiplier != 0):
         changes.append(set_value("NRIndependentFG", int(multiplier != 0)))
-    until = time.monotonic() + 9
     while True:
         check()
         state = client.status()["state"]
