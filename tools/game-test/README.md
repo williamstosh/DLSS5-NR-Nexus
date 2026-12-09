@@ -215,6 +215,17 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 
 `InputReadyAtCloseQpc` 记录工作线程此前看到输入围栏达标的时点，零值表示缺少该观察。比较 `InputFenceCompletedAtClose` 与本组 `InputFenceValue` 可判断结组时输入围栏是否已达标，`UINT64_MAX` 表示设备移除。相位掩码的第 `i` 位对应时相 `i`。`ConsideredPhaseMask` 和 `RemainingPhaseMaskAtClose` 记录检查过和结组时尚未处理完的相位，`SubmittedPhaseMaskAtClose`、`ReadyPhaseMaskAtClose`、`DuplicatePhaseMaskAtClose` 分别记录 CUDA 已接纳提交、图已可读和端点重复。`AcceptedPhaseMask` 记录物理接纳，`BusyPhaseMask` 记录复制或 Present 返忙。先返忙再接纳时，两项可同时置位。`WorkerFinishedAtClose` 标明生成任务是否已结，`LatePacingUs` 记录超出名义窗口后未换来插帧的等待和 B 超过源周期的主动等待。用同次采集的显示事件定位漏显。
 
+离线归约已封存的 x64 VFG ETL 时，可显式传入过滤读取器，避免将整份跟踪展开为 XML。从 D 盘仓库根用 PowerShell 7 执行。构建使用 MSVC 14.44／Windows SDK 26100，可执行文件保存在 `.local/game-test/`，构建临时文件留在本仓库 `tmp/` 并按测试生命周期收尾。
+
+```powershell
+./tools/game-test/build-filtered-reader.ps1
+$reader = (Resolve-Path .local/game-test/read-vfg-etl.exe).Path
+& $pythonPath -B tools/game-test/fg_timing.py --vfg-etl $etl --vfg-pid $gamePid `
+    --vfg-receipt $captureReceipt --vfg-etl-reader $reader --output $summary
+```
+
+将 `$etl` 和 `$captureReceipt` 指向同一场的原件，`$gamePid` 使用回执 PID，`$summary` 指向 D 盘任务目录。需要关联显示事件时可加 `--presentmon $presentmonPath`，PresentMon 同样直接读原 ETL。过滤读取器保留真实会话头、目标 PID 的 VFG 事件与 DXGI Present 42／43、55／56 的原始 QPC。也可用 `read-vfg-etl.exe <etl> <pid> <新建的输出.xml>` 单独排查。读取或解码失败返回非零，输入 ETL 只读。
+
 `--cadence cadence.json` 接收同一 PID 的分窗记录：`phases` 每项包含 `name`、`start.ns`、`end.ns` 和 `sdk_intervals` 原日志行；相邻成功 SR 的 GPU 成本另由 `--benchmark` 读取。配合 `--service present-service.json` 时，分窗文件还须保留 `service_export.name`（原始 `control-mask-<pid>-<stamp>-<capture>.json` 文件名）及 `service_export.sha256`，工具先核对来源与内容再统计私有服务。与分窗文件同目录的 `<name>-display.csv` 可提供 PresentMon 显示事件；工具按同一 PID 及各交换链分组，显示间隔只使用 Present 与重建 displayed 时间都落在同一 QPC 窗的事件；`displayed_events_outside_phase` 单列排除的跨阶段事件。显示事件不标识逐张生成帧或物理扫描。
 开始计时前先核对目标阶段的实际 NR 接受计数持续增长；x2 窗还须有实际刷新和复用增量。设置已应用的窗口可能仍在等待运行时切换，只有 SR 旁路的样本不纳入该阶段的 NR 性能对照。跨阶段对照先停止并导出前一份 benchmark；每份最多 16 个阶段标记（含初始 `unmarked`），转镜与静止窗口分批保存。
 原受保护 `run-fg-acceptance.ps1` 入口的 `-XeFgGpuCapture` 可配合单 Pass A、Upscaled／Present 和 `-CaptureScript` 采集同场对照；四个 GPU 诊断键由安装事务备份并恢复。已安装 XeFGUnlock 时，`-XeFgExtensionLogging` 只打开该扩展的日志，配置也纳入同一事务，保留原倍率和节奏设置。记录启用配置与实际分支回执时仍须分开判断。
