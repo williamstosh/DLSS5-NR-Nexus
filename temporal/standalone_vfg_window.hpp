@@ -1992,7 +1992,23 @@ inline void Window::ObserveOutput() noexcept {
   const auto status = chain_->GetFrameStatistics(&statistics);
   physical_presents_.SetDisplayEpoch(pacing_epoch_);
   if (status == S_OK && statistics.PresentRefreshCount != 0) {
-    physical_presents_.ObserveDisplayed(statistics.PresentCount, Clock::now());
+    [[maybe_unused]] const auto* reported = physical_presents_.ObserveDisplayed(statistics.PresentCount, Clock::now());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (reported != nullptr && xefg_stage_timing::Enabled()) {
+      LARGE_INTEGER frequency{};
+      const bool clock_ok = statistics.SyncQPCTime.QuadPart > 0 && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0;
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgOrdinalObservation", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+          TraceLoggingUInt64(reported->epoch, "ClockEpoch"), TraceLoggingUInt32(reported->ordinal, "PresentOrdinal"),
+          TraceLoggingUInt32(reported->phase, "Phase"),
+          TraceLoggingFloat64(reported->preceding_report == Clock::time_point{} ? -1.
+              : Milliseconds(reported->preceding_report - reported->called), "PreviousOrdinalPollAfterCallMs"),
+          TraceLoggingFloat64(Milliseconds(reported->reported_by - reported->called), "ReportedAfterCallMs"),
+          TraceLoggingFloat64(clock_ok ? Milliseconds(TimeFromQpc(statistics.SyncQPCTime.QuadPart, frequency.QuadPart)
+                                                       - reported->called) : -1., "SyncClockAfterCallMs"),
+          TraceLoggingBool(statistics.SyncRefreshCount == statistics.PresentRefreshCount, "SameRefresh"));
+    }
+#endif
   }
   const bool has_clock = (status == S_OK && statistics.SyncQPCTime.QuadPart > 0 && statistics.SyncRefreshCount != 0);
   if (status == DXGI_ERROR_FRAME_STATISTICS_DISJOINT || (!has_clock && fixed_clock_.IsValid())) {
@@ -2499,6 +2515,19 @@ inline HRESULT Window::PresentPhysical(
 #endif
     if (result == S_OK && FAILED(chain_->GetLastPresentCount(&ordinal))) ordinal = 0;
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (tracing && phase == 0 && ordinal != 0) {
+    const auto& copy = pending.base_readiness;
+    TraceLoggingWrite(trace::Provider(), "StandaloneVfgBaseCopyAtPresent", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+        TraceLoggingUInt32(ordinal, "PresentOrdinal"), TraceLoggingUInt64(pending.source.sequence, "SourceSequence"),
+        TraceLoggingBool(copy.display_copy != 0 && copy.display_ready != Clock::time_point{}, "RetiredBeforeCall"),
+        TraceLoggingFloat64(copy.display_ready == Clock::time_point{} ? -1. : Milliseconds(called - copy.display_ready),
+                            "SeenReadyBeforeCallMs"),
+        TraceLoggingFloat64(copy.display_submitted == Clock::time_point{} ? -1. : Milliseconds(called - copy.display_submitted),
+                            "RecordedBeforeCallMs"));
+  }
+#endif
   if (result == S_OK) {
     if (last_output_submitted_ != Clock::time_point{}) {
       const auto accepted_interval = (budget != nullptr ? called - last_output_submit_begin_ : returned - last_output_submitted_);

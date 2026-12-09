@@ -54,6 +54,7 @@ class PhysicalPresentHistory {
     uint32_t ordinal = 0, phase = 0;
     uint64_t epoch = 0;
     bool matched = false;
+    Clock::time_point preceding_report;
   };
 
   void SetDisplayEpoch(uint64_t epoch) noexcept { epoch_ = epoch; }
@@ -84,12 +85,19 @@ class PhysicalPresentHistory {
     return entry.display + std::chrono::seconds(1) - tail;
   }
 
-  void ObserveDisplayed(uint32_t ordinal, Clock::time_point observed) noexcept {
-    if (!ordinal || accepted_.empty() || !accepted_.back().ordinal) return;
+  const Entry* ObserveDisplayed(uint32_t ordinal, Clock::time_point observed) noexcept {
+    if (!ordinal || accepted_.empty() || !accepted_.back().ordinal) return nullptr;
     const uint32_t behind = accepted_.back().ordinal - ordinal;
-    if (behind >= accepted_.size()) return;
+    if (behind > accepted_.size()) return nullptr;
     auto i = accepted_.size() - behind;
-    if (accepted_[i - 1].ordinal != ordinal) return;
+    if (behind > 0) {
+      auto& next = accepted_[i];
+      if (next.ordinal == ordinal + 1 && next.epoch == epoch_ && next.reported_by == Clock::time_point{}
+          && observed >= next.called) next.preceding_report = observed;
+    }
+    if (i == 0 || accepted_[i - 1].ordinal != ordinal) return nullptr;
+    auto* reported = &accepted_[i - 1];
+    if (reported->epoch != epoch_ || reported->reported_by != Clock::time_point{} || observed < reported->called) return nullptr;
     // Earlier accepted ordinals were either displayed by this receipt or
     // skipped. This is a quota bound only, not a claim that they were scanned.
     while (i > 0) {
@@ -97,6 +105,7 @@ class PhysicalPresentHistory {
       if (entry.epoch != epoch_ || entry.reported_by != Clock::time_point{} || observed < entry.called) break;
       entry.reported_by = observed;
     }
+    return reported;
   }
 
   const Entry* Match(uint32_t ordinal, Clock::time_point scan, Clock::time_point observed) noexcept {
