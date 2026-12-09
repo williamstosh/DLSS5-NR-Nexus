@@ -570,11 +570,19 @@ class Window {
     double submit_at;
   };
 
+  struct ForecastPhase {
+    uint64_t generation = 0;
+    ModelStage stage = ModelStage::COUNT;
+    Clock::time_point entered;
+    bool operator==(const ForecastPhase&) const = default;
+  };
+
   struct PlannedSlot {
     uint64_t generation = 0, observed_revision = 0;
     pacing::Picture last{};
     pacing::ReadyMask ready = 0;
     std::array<pacing::Candidate, pacing::MAX_CANDIDATES> candidates{};
+    std::array<ForecastPhase, pacing::MAX_CANDIDATES> phase_progress{};
     std::array<pacing::Opportunity, pacing::MAX_SLOTS> opportunities{};
     size_t candidate_count = 0, slot_count = 0;
     std::optional<uint64_t> next_base_was_pending;
@@ -601,6 +609,8 @@ class Window {
         if (candidates[i].picture != other.candidates[i].picture
             || candidates[i].exact_nominal != other.candidates[i].exact_nominal
             || (!candidates[i].exact_nominal && candidates[i].nominal != other.candidates[i].nominal)) return false;
+        const auto bit = pacing::ReadyMask{1} << i;
+        if (!(other.ready & bit) && phase_progress[i] != other.phase_progress[i]) return false;
         const auto& predicted_base = candidates[i].exact_first_base_opportunity;
         const auto& observed_base = other.candidates[i].exact_first_base_opportunity;
         if (predicted_base && predicted_base != observed_base) return false;
@@ -615,18 +625,12 @@ class Window {
     }
   };
 
-  struct ForecastPhase {
-    std::shared_ptr<Batch> batch;
-    size_t phase_index = 0;
-  };
-
   struct PlanRequest {
     PlannedSlot slot;
     uint32_t multiplier = 0;
     double now = 0.;
     std::vector<pacing::SourceKnot> reference;
     std::array<pacing::CandidateForecast, pacing::MAX_CANDIDATES> forecasts{};
-    std::array<ForecastPhase, pacing::MAX_CANDIDATES> phases{};
   };
 
   struct PlanResult {
@@ -645,7 +649,7 @@ class Window {
   void ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept;
   HRESULT PrepareBaseCopy(Pending& pending, bool nonblocking) noexcept;
   void ObserveOutput() noexcept;
-  void RefineSourceToOutput(Clock::duration sample, bool from_scan) noexcept;
+  void RefineSourceToOutput(Clock::duration sample, uint64_t source, bool from_scan) noexcept;
   void ResetDisplayClock() noexcept;
   void RunPlanner(std::stop_token stop) noexcept;
   HRESULT CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
@@ -678,6 +682,7 @@ class Window {
   std::optional<Source> history_;
   std::vector<pacing::SourceKnot> source_knots_;
   std::optional<Clock::duration> source_to_output_;
+  uint64_t source_to_output_sample_ = 0;
   bool source_to_output_from_scan_ = false;
   std::optional<std::pair<uint64_t, SlotTime>> successor_opportunity_;
   std::optional<uint64_t> next_base_was_pending_;
@@ -690,7 +695,7 @@ class Window {
   Clock::time_point cap_idle_begin_, cap_idle_end_;
   bool last_output_was_base_ = false;
   bool last_base_used_optional_slot_ = false, output_queued_ = false;
-  bool last_output_displayed_ = false, last_output_on_fixed_grid_ = false;
+  bool last_output_displayed_ = false;
   Clock::duration source_period_{};
   DXGI_RATIONAL refresh_rate_{};
   HMONITOR monitor_ = nullptr;
@@ -706,7 +711,7 @@ class Window {
   std::optional<int64_t> last_fixed_slot_;
   std::optional<SlotTime> next_held_slot_;
   pacing::Picture last_picture_{};
-  pacing::SampleHistory base_ready_samples_;
+  pacing::SampleHistory base_ready_samples_, base_copy_ready_samples_;
   Clock::duration base_copy_gpu_cost_{}, base_display_cost_{};
   Clock::duration copy_cost_{}, submit_cost_{}, display_cost_{}, output_period_{};
   Clock::duration timer_latency_{};
@@ -1506,6 +1511,7 @@ inline void Window::ResetHistory() noexcept {
   history_.reset();
   source_knots_.clear();
   source_to_output_.reset();
+  source_to_output_sample_ = 0;
   source_to_output_from_scan_ = false;
   successor_opportunity_.reset();
   next_base_was_pending_.reset();
@@ -1519,6 +1525,7 @@ inline void Window::ResetHistory() noexcept {
   source_period_ = {};
   accepted_base_readiness_ = {};
   base_ready_samples_ = {};
+  base_copy_ready_samples_ = {};
   base_copy_gpu_cost_ = {};
   base_display_cost_ = {};
   display_cost_ = {};
@@ -1650,8 +1657,8 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
 }
 
 inline void Window::ResetDisplayClock() noexcept {
+  source_to_output_sample_ = 0;
   source_to_output_from_scan_ = false;
-  last_output_on_fixed_grid_ = false;
   last_output_displayed_ = false;
   fixed_clock_ = {};
   last_fixed_slot_.reset();
@@ -1736,19 +1743,14 @@ inline void Window::RunPlanner(std::stop_token stop) noexcept {
       {
         std::shared_lock samples_lock(worker_->mutex);
         for (size_t i = 0; i < request.slot.candidate_count; ++i) {
-          const auto& phase = request.phases[i];
-          if (phase.batch == nullptr || phase.batch->generation != worker_->timing_generation
+          const auto& phase = request.slot.phase_progress[i];
+          if (phase.stage == ModelStage::COUNT || phase.generation != worker_->timing_generation
               || (request.slot.ready & (pacing::ReadyMask{1} << i)) != 0) continue;
           auto& forecast = request.forecasts[i];
-          const auto& progress = phase.batch->phases[phase.phase_index];
-          for (size_t stage = MODEL_STAGE_COUNT; stage-- > 0;) {
-            const auto entered = progress.entered[stage].load(std::memory_order_acquire);
-            if (entered == Clock::time_point{} || Milliseconds(entered) > request.now) continue;
-            forecast.elapsed = request.now - Milliseconds(entered);
-            forecast.sampled_at = request.now;
-            forecast.stage_samples = worker_->phase_times[phase.phase_index][stage];
-            break;
-          }
+          forecast.elapsed = request.now - Milliseconds(phase.entered);
+          forecast.sampled_at = request.now;
+          forecast.stage_samples = worker_->phase_times[request.slot.candidates[i].picture.phase - 1]
+                                                       [static_cast<size_t>(phase.stage)];
         }
       }
       const auto input = request.slot.Input(request.multiplier, request.reference);
@@ -1794,6 +1796,8 @@ inline void Window::ObserveBaseReadiness(BaseReadiness* base, Clock::time_point 
     // already completed. Only charge time the actual fence was still pending.
     const auto copy_start = std::max(base->display_submitted, base->observed_ready);
     MeasureDuration(base->display_pending - copy_start, &base_copy_gpu_cost_);
+    const auto completed_at = base->display_pending + (now - base->display_pending) / 2;
+    base_copy_ready_samples_.Record(Milliseconds(completed_at - copy_start));
   }
 }
 
@@ -1824,11 +1828,13 @@ inline HRESULT Window::PrepareBaseCopy(Pending& pending, bool nonblocking) noexc
   return S_OK;
 }
 
-inline void Window::RefineSourceToOutput(Clock::duration sample, bool from_scan) noexcept {
-  if (sample < Clock::duration{} || (source_to_output_from_scan_ && !from_scan)) return;
+inline void Window::RefineSourceToOutput(Clock::duration sample, uint64_t source, bool from_scan) noexcept {
+  if (sample < Clock::duration{} || source < source_to_output_sample_
+      || (source == source_to_output_sample_ && source_to_output_from_scan_ && !from_scan)) return;
   const auto prior = source_to_output_.value_or(sample);
   const auto next = (from_scan && !source_to_output_from_scan_ ? sample : (prior * 3 + sample) / 4);
   source_to_output_ = next;
+  source_to_output_sample_ = source;
   source_to_output_from_scan_ = from_scan;
   for (auto& knot : source_knots_) {
     if (!knot.exact_time) knot.exact_time.emplace(pacing::exact::Rational::FromLegacyMilliseconds(knot.time));
@@ -1852,7 +1858,6 @@ inline void Window::ObserveOutput() noexcept {
     refresh_exact_time_.reset();
     fixed_classifier_.Reset(refresh_rate_.Numerator, refresh_rate_.Denominator);
     output_queued_ = false;
-    last_output_on_fixed_grid_ = false;
     last_output_displayed_ = false;
     ++pacing_epoch_;
   }
@@ -1893,7 +1898,6 @@ inline void Window::ObserveOutput() noexcept {
         fixed_clock_ = {};
       }
       last_fixed_slot_.reset();
-      last_output_on_fixed_grid_ = false;
       next_held_slot_.reset();
       ++pacing_epoch_;
     }
@@ -1923,7 +1927,7 @@ inline void Window::ObserveOutput() noexcept {
     MeasureDuration(last_output_scan_ - std::max(base.display_ready, last_output_submitted_), &base_display_cost_);
   }
   if (!last_base_used_optional_slot_ && history_->source_clock != Clock::time_point{}) {
-    RefineSourceToOutput(last_output_scan_ - history_->source_clock, true);
+    RefineSourceToOutput(last_output_scan_ - history_->source_clock, history_->sequence, true);
   }
 }
 
@@ -2001,19 +2005,14 @@ inline Window::PreparedModel Window::PrepareModel(
   bool media_full_color = false;
   bool media_clean = false;
   if (previous && frame.media.identified && previous->source.media_clock == frame.media.clock) {
-    const auto closed_color = [](const ModelSource& source) {
-      const auto& textures = *source.textures;
-      return (textures.clean == nullptr || textures.clean == textures.complete_base)
-          && textures.ui == nullptr && textures.media_ui == nullptr;
-    };
-    media_full_color = closed_color(current) && closed_color(*previous);
     media_clean = settings.multiplier % 2 == 0 && frame.media.interpolation_ui_known
         && has_scene(current) && has_scene(*previous)
         && (current.textures->media_ui == nullptr || valid_layer(current.textures->media_ui.Get()));
-    if (media_full_color || media_clean) {
-      media = ResolveMediaMidpoint(previous->source.media_due_qpc, media_due,
-                                   media_clean && current.textures->media_ui != nullptr);
-    }
+    // Both sources have their complete color from the same stage. An extra
+    // scene or GUI snapshot does not change the stage of either complete B.
+    media_full_color = !media_clean;
+    media = ResolveMediaMidpoint(previous->source.media_due_qpc, media_due,
+                                 media_clean && current.textures->media_ui != nullptr);
   }
   if (frame.media.identified && !media) {
     prepared.result = WindowResult::MEDIA_BASE_ONLY;
@@ -2324,7 +2323,6 @@ inline HRESULT Window::PresentPhysical(
     last_output_was_base_ = phase == 0;
     output_queued_ = false;
     last_output_displayed_ = false;
-    last_output_on_fixed_grid_ = false;
     if (output_limit_.owner == PacingOwner::NEXUS && output_period_ > Clock::duration::zero()) {
       output_limit_.accepted_fps = static_cast<float>(1. / std::chrono::duration<double>(output_period_).count());
     }
@@ -2476,8 +2474,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const bool full_base_ready = !pending.base_readiness.Pending() && pending.base_readiness.completed != UINT64_MAX;
     const bool active_pair = (pending.batch != nullptr && !pending.interpolation_closed && !cancelled()
                               && pending.next_phase < pending.batch->EndPhase());
-    const bool prior_picture = (last_picture_.source != 0
-        && (last_output_displayed_ || (last_output_on_fixed_grid_ && !output_queued_)));
+    const bool prior_picture = (last_picture_.source != 0 && last_output_displayed_);
     const bool retained_picture = (prior_picture && counters_.enabled && !cancelled()
         && (!last_picture_.IsBase() || next_base_was_pending_ == pending.source.sequence));
     const bool planning = ((active_pair || retained_picture) && pending.source.sequence != 0);
@@ -2607,16 +2604,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         next_ready = (completed != UINT64_MAX && completed >= next->value);
       }
 
-      std::array<ForecastPhase, pacing::MAX_CANDIDATES> phase_info{};
       std::array<pacing::CandidateForecast, pacing::MAX_CANDIDATES> forecasts{};
       const auto writable_buffer = chain_->GetCurrentBackBufferIndex();
       const bool base_staged = (pending.copied_to == writable_buffer);
       const auto& base_copy = pending.base_readiness;
       const bool base_copy_pending = (base_staged && base_copy.display_copy != 0
                                       && base_copy.display_ready == Clock::time_point{});
-      const auto remaining_base_gpu = (base_copy_pending
-          ? std::max(Clock::duration{}, base_copy_gpu_cost_ - (sampled - base_copy.display_submitted))
-          : Clock::duration{});
       const auto writable_at = (fixed_slot ? std::optional(first - fixed_clock_.PeriodMs()) : std::nullopt);
       const auto append_pair = [&](uint64_t source, Clock::time_point nominal, uint32_t from, uint32_t failed,
                                    const std::shared_ptr<Batch>& model, const std::shared_ptr<Images>& images,
@@ -2645,7 +2638,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             const auto phase_due = (model->media ? std::optional(Milliseconds(model->media->PhaseDue(k, model->multiplier)))
                                                  : std::nullopt);
             const auto media_end = (model->media ? std::optional(Milliseconds(model->media->base_due)) : std::nullopt);
-            phase_info[slot.candidate_count] = {model, k - 1};
+            if (!readable) {
+              const auto& progress = model->phases[k - 1];
+              for (size_t stage = MODEL_STAGE_COUNT; stage-- > 0;) {
+                const auto entered = progress.entered[stage].load(std::memory_order_acquire);
+                if (entered == Clock::time_point{} || entered > sampled) continue;
+                slot.phase_progress[slot.candidate_count] = {model->generation, static_cast<ModelStage>(stage), entered};
+                break;
+              }
+            }
             const bool prepared = (source == pending.source.sequence && pending.generated_copy
                                    && pending.generated_copy->phase == k
                                    && pending.generated_copy->destination == writable_buffer);
@@ -2657,12 +2658,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         const auto not_before = (model != nullptr && model->media
                                      ? std::optional(Milliseconds(model->media->base_due)) : std::nullopt);
-        const auto remaining = (source == pending.source.sequence && base_staged
-            ? Milliseconds(remaining_base_gpu + submit_cost_ + (fixed_slot ? Clock::duration{} : base_display_cost_))
+        const bool staged = (source == pending.source.sequence && base_staged);
+        const bool waiting_copy = (staged && base_copy_pending);
+        const auto remaining = (staged
+             ? Milliseconds(submit_cost_ + (fixed_slot ? Clock::duration{} : base_display_cost_))
             : base_tail);
-        const pacing::CandidateForecast base{.stage_samples = base_ready_samples_, .sampled_at = now,
-            .elapsed = Milliseconds(sampled - arrived), .copy_tail = remaining,
-            .ready_at = (base_readable ? std::optional(now) : std::nullopt),
+        const auto stage_started_at = (waiting_copy ? std::max(base_copy.display_submitted, base_copy.observed_ready) : arrived);
+        const pacing::CandidateForecast base{.stage_samples = (waiting_copy ? base_copy_ready_samples_ : base_ready_samples_),
+             .sampled_at = now, .elapsed = Milliseconds(sampled - stage_started_at), .copy_tail = remaining,
+             .ready_at = (base_readable && !waiting_copy ? std::optional(now) : std::nullopt),
             .writable_at = writable_at, .not_before = not_before};
         if (submit_at <= now && !base_opportunity && pacing::CanReach(base, first)) {
           if (source == pending.source.sequence) {
@@ -2778,7 +2782,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             try {
               planner_request_ = PlanRequest{.slot = slot, .multiplier = multiplier, .now = now,
                   .reference = {reference.begin(), reference.end()},
-                   .forecasts = forecasts, .phases = std::move(phase_info)};
+                   .forecasts = forecasts};
               requested_slot_ = slot;
               planner_wake_.notify_one();
             } catch (const std::bad_alloc&) {
@@ -2983,7 +2987,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           phase, copy.destination, copy.read_done);
       if (result == S_OK) {
         last_fixed_slot_ = fixed_slot;
-        last_output_on_fixed_grid_ = fixed_slot.has_value();
         last_picture_ = {pending.source.sequence, phase};
         next_base_was_pending_.reset();
         pending.used_optional_slot |= base_reachable;
@@ -3021,7 +3024,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     counters_.last_present_result = result;
     if (result == S_OK) {
       last_fixed_slot_ = fixed_slot;
-      last_output_on_fixed_grid_ = fixed_slot.has_value();
       if (last_fixed_slot_ && sync > 1) *last_fixed_slot_ += sync - 1;
       last_picture_ = {pending.source.sequence, pacing::BASE_PHASE};
       next_base_was_pending_.reset();
@@ -3036,9 +3038,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (pending.first_base_opportunity) {
           // Under missing scan feedback, a verified opportunity for B
           // reflects the producer's readiness better than the intake seed.
-          RefineSourceToOutput(TimeAt(pending.first_base_opportunity->time) - pending.source.source_clock, false);
+          RefineSourceToOutput(TimeAt(pending.first_base_opportunity->time) - pending.source.source_clock,
+                               pending.source.sequence, false);
         } else if (!source_to_output_) {
-          RefineSourceToOutput(last_output_submitted_ - pending.source.source_clock, false);
+          RefineSourceToOutput(last_output_submitted_ - pending.source.source_clock, pending.source.sequence, false);
         }
       }
       ++counters_.accepted_app_presents;

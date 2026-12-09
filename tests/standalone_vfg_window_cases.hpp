@@ -1176,6 +1176,10 @@ inline void RunMediaPhases(Case* test, IDXGISwapChain4* frontend, FixtureCase sc
       Upload(gpu, layer.Get(), Pixels(WIDTH, CLEAR_PIXEL, &CAPTION));
     }
     gpu->Submit();
+  } else {
+    clean[1] = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+    Upload(gpu, clean[1].Get(), Pixels(WIDTH, SCENES[1]));
+    gpu->Submit();
   }
   LARGE_INTEGER frequency{}, qpc{};
   Check(QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&qpc), "media fixture clock");
@@ -1191,14 +1195,21 @@ inline void RunMediaPhases(Case* test, IDXGISwapChain4* frontend, FixtureCase sc
         "first media B seeds timing without scheduling a generated frame");
 
   test->media.base_due_qpc += interval;
+  const auto buffer_index = frontend->GetCurrentBackBufferIndex();
+  ComPtr<ID3D12Resource> application;
+  Check(frontend->GetBuffer(buffer_index, IID_PPV_ARGS(&application)) == S_OK, "media host GUI application buffer");
+  const backend::HostGuiDrawDx12 draw{.frontend = frontend, .queue = gpu->queue.Get(),
+      .complete_base = application.Get(), .buffer_index = buffer_index};
+  Check(dxgi::ObserveHostGuiDx12(&draw) != 0, "host GUI is observed on the second media base");
+  test->media_clean_scene = clean[1].Get();
   if (full_color) {
-    // The first endpoint had no separate scene. This endpoint aliases the complete base.
+    // Both bases are complete. Only the second endpoint also carries a separate clean scene.
     test->omit_media_scene = false;
     const auto multiplier = test->settings.multiplier;
     const auto base = MediaTile(multiplier);
     SubmitBase(test, frontend, base);
     Check(test->submissions[1].receipt.generation_scheduled && test->present_count == multiplier + 1,
-          "same-stage full color presents all generated phases with unknown midpoint UI");
+          "same-stage complete bases present every phase despite one extra clean scene and unknown midpoint UI");
     for (uint32_t phase = 1; phase < multiplier; ++phase) {
       Check((test->presents[phase].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0,
             "full-color media phase reaches physical DXGI Present as generated");
@@ -1206,6 +1217,7 @@ inline void RunMediaPhases(Case* test, IDXGISwapChain4* frontend, FixtureCase sc
     }
     CheckPresent(*test, multiplier, S_OK, base, "full-color media preserves the following base tile");
 
+    test->media_clean_scene = nullptr;
     test->media.interpolation_ui_known = true;
     const auto repeated = MediaTile(multiplier + 1);
     SubmitBase(test, frontend, repeated);
@@ -1222,7 +1234,6 @@ inline void RunMediaPhases(Case* test, IDXGISwapChain4* frontend, FixtureCase sc
     return;
   }
 
-  test->media_clean_scene = clean[1].Get();
   test->media.interpolation_ui_known = true;
   test->media.interpolation_ui = layer.Get();
   const auto base = Pixels(WIDTH, SCENES[1], layer != nullptr ? &CAPTION : nullptr);
@@ -1244,14 +1255,14 @@ inline void RunMediaPhases(Case* test, IDXGISwapChain4* frontend, FixtureCase sc
   CheckPresent(*test, 2, S_OK, base, "media midpoint leaves the source B untouched");
 
   test->media_clean_scene = clean[2].Get();
+  test->media.clock = 2;
   test->media.base_due_qpc += interval;
-  test->media.interpolation_ui_known = false;
   test->media.interpolation_ui = nullptr;
-  const auto unknown = Pixels(WIDTH, SCENES[2], &CAPTION);
-  SubmitBase(test, frontend, unknown);
-  CheckPresent(*test, 3, S_OK, unknown, "separated media with unknown midpoint layer retains full B");
+  const auto unrelated_clock = Pixels(WIDTH, SCENES[2], &CAPTION);
+  SubmitBase(test, frontend, unrelated_clock);
+  CheckPresent(*test, 3, S_OK, unrelated_clock, "separated media with a different clock retains full B");
   Check(test->present_count == 4 && !test->submissions[2].receipt.generation_scheduled,
-        "unknown separated layer never reuses the preceding midpoint or becomes known empty");
+        "separated media does not generate across unrelated clocks");
 }
 
 inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, bool retry_generated,

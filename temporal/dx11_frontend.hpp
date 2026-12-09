@@ -1745,27 +1745,22 @@ class Frontend final : public IDXGISwapChain4 {
         if ((flags & DXGI_PRESENT_RESTART) != 0) {
           input.discontinuity = true;
         }
-        const bool gui_drawn = host_gui_draw_attempt == pending_source.application_attempt;
         if (!input.enabled) {
           input.ui = nullptr;
-        } else if (input.media.identified) {
-          if (gui_drawn) {
-            // A captured base GUI layer does not establish a media midpoint.
-            input.media.base_due_qpc = 0;
-            input.media.interpolation_ui_known = false;
-            input.media.interpolation_ui = nullptr;
+        } else if (!input.media.identified) {
+          // Source-matched media timing and midpoint layers are independent of the host GUI on B.
+          if (full_source && host_gui_attempt == pending_source.application_attempt && input.ui == nullptr) {
+            input.final_color = host_gui_scene.image12.Get();
+            input.color_state = D3D12_RESOURCE_STATE_COMMON;
+            input.ui = host_gui_layer.image12.Get();
+            input.premultiplied_ui = true;
+            queued_gui_read = true;
+          } else if (host_gui_draw_attempt == pending_source.application_attempt) {
+            // The closed B still provides the final NR/FX color with GUI baked in.
+            input.final_color = input.complete_base;
+            input.color_state = D3D12_RESOURCE_STATE_COMMON;
+            input.ui = nullptr;
           }
-        } else if (full_source && host_gui_attempt == pending_source.application_attempt && input.ui == nullptr) {
-          input.final_color = host_gui_scene.image12.Get();
-          input.color_state = D3D12_RESOURCE_STATE_COMMON;
-          input.ui = host_gui_layer.image12.Get();
-          input.premultiplied_ui = true;
-          queued_gui_read = true;
-        } else if (gui_drawn) {
-          // The closed B still provides the final NR/FX color with GUI baked in.
-          input.final_color = input.complete_base;
-          input.color_state = D3D12_RESOURCE_STATE_COMMON;
-          input.ui = nullptr;
         }
         if (can_prepare_before_base) {
           // The metadata callback has no GPU reads. The VFG owner imports

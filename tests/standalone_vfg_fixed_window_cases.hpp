@@ -13,7 +13,7 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 struct WindowPacingFixture {
-  enum class Scenario { LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES };
+  enum class Scenario { LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY };
 
   using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
   inline static GetStatistics native_statistics = nullptr;
@@ -28,6 +28,7 @@ struct WindowPacingFixture {
   }
 
   static void CheckContinuousWake() {
+    using namespace std::chrono_literals;
     Window::PlannedSlot before{.generation = 1, .last = {.source = 8}, .candidate_count = 1, .slot_count = 1};
     before.candidates[0] = {.picture = {.source = 9}, .nominal = 28.};
     before.opportunities[0] = {.time = 20.5, .width = 8.333};
@@ -57,21 +58,33 @@ struct WindowPacingFixture {
     d3d12_test::Check(pacing::BuildWorlds(forecasts, slot, 0, true).worlds[0].ready[0] == live.ready
                          && before.Matches(live, 0),
                       "a confirmed B at the same planned opportunity selects its predicted observed branch");
+    before.candidates[0].picture.phase = 1;
+    before.phase_progress[0] = {3, ModelStage::SUBMITTING, Clock::time_point{10ms}};
+    live = before;
+    live.phase_progress[0] = {3, ModelStage::CUDA, Clock::time_point{15ms}};
+    d3d12_test::Check(!before.Matches(live, 0),
+                      "progress of an unready phase invalidates its old forecast");
+    live.ready = 1;
+    d3d12_test::Check(before.Matches(live, 0),
+                      "an actually readable phase can match a previously forecast observation");
   }
 
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
     Window window(nullptr);
     window.source_knots_.push_back({.time = 10.4, .source = 1});
-    window.RefineSourceToOutput(10400us, false);
-    window.RefineSourceToOutput(22400us, false);
+    window.RefineSourceToOutput(10400us, 1, false);
+    window.RefineSourceToOutput(22400us, 2, false);
     d3d12_test::Check(window.source_to_output_ == 13400us && std::abs(window.source_knots_[0].time - 13.4) < 1e-9
                          && window.source_knots_[0].exact_time == pacing::exact::Rational(134, 10),
                       "VFG Window updates an intake estimate from the B-only opportunity");
-    window.RefineSourceToOutput(24100us, true);
-    window.RefineSourceToOutput(18400us, false);
+    window.RefineSourceToOutput(24100us, 2, true);
+    window.RefineSourceToOutput(18400us, 2, false);
     d3d12_test::Check(window.source_to_output_ == 24100us && std::abs(window.source_knots_[0].time - 24.1) < 1e-9,
                       "VFG Window uses matched actual scan in preference to an estimated B opportunity");
+    window.RefineSourceToOutput(26500us, 3, false);
+    d3d12_test::Check(window.source_to_output_ == 24700us,
+                      "a missing scan for the next source does not permanently freeze the old presentation offset");
     constexpr int64_t ticks = 499999, frequency = 10000000;
     const auto point = TimeFromQpc(ticks, frequency);
     const auto exact = pacing::exact::FromQpc(ticks, 0, frequency);
@@ -93,8 +106,9 @@ struct WindowPacingFixture {
     constexpr uint8_t PHASE_BYTE = 0x58;
     const bool phase_reaches = scenario == Scenario::LATE_PHASE_REACHES;
     const bool phase_misses = scenario == Scenario::LATE_PHASE_MISSES;
+    const bool slow_copy = scenario == Scenario::PENDING_BASE_COPY;
     const bool use_phase = phase_reaches || phase_misses;
-    const UINT refresh_hz = (use_phase ? 10 : 120);
+    const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
     const auto source_interval = (use_phase ? 400ms : 33ms);
 
     Case test{.gpu = gpu, .mock_physical_present = true};
@@ -179,7 +193,7 @@ struct WindowPacingFixture {
     }
 
     // Reuse one matched scan from this chain without reporting future scans.
-    const auto since_anchor = (phase_reaches ? 60ms : phase_misses ? 90ms : 2ms);
+    const auto since_anchor = (phase_reaches ? 60ms : phase_misses ? 90ms : slow_copy ? 50ms : 2ms);
     LARGE_INTEGER qpc{}, frequency{};
     Check(QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&qpc), "VFG fixed pacing QPC");
     const auto anchor = Clock::now() - since_anchor;
@@ -203,7 +217,26 @@ struct WindowPacingFixture {
     window.last_output_submit_begin_ = anchor - 2ms;
     window.last_output_submitted_ = anchor - 2ms;
     window.source_to_output_ = anchor - window.history_->source_clock;
-    window.base_copy_gpu_cost_ = (phase_reaches ? 4ms : phase_misses ? 24ms : 10ms);
+    window.base_copy_gpu_cost_ = (phase_reaches ? 4ms : phase_misses ? 24ms : slow_copy ? 2ms : 10ms);
+
+    if (slow_copy) {
+      ComPtr<ID3D12Fence> gate;
+      Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))),
+            "VFG staged B can hold a real copy fence");
+      const auto signal = [](ID3D12Fence* fence) { fence->Signal(1); };
+      const std::unique_ptr<ID3D12Fence, decltype(signal)> unblock(gate.Get(), signal);
+      Check(gpu->queue->Wait(gate.Get(), 1) == S_OK && window.PrepareBaseCopy(*window.pending_, true) == S_OK,
+            "VFG stages B while the physical copy waits on the GPU");
+      window.timer_latency_ = 55ms;
+      std::this_thread::sleep_for(5ms);
+      bool base_attempted = false;
+      Check(window.Present(SYNC, FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+                && !base_attempted && !window.pending_->first_base_opportunity && test.present_count == 0,
+            "VFG does not book an earlier B opportunity when its staged copy outlasts the measured mean");
+      Check(SUCCEEDED(gate->Signal(1))
+                && SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(window.pending_->last_read, nullptr)),
+            "VFG staged B completes after its real copy signal");
+    }
 
     const auto publish = [&] {
       // Submit already completed the image. Set its fence at the chosen time.
