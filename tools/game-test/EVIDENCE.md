@@ -47,7 +47,9 @@
   --presentmon $presentMonPath --output tmp/vfg-timing.json
 ```
 
-每次解析在 `tmp/vfg-analysis/run-*/work/` 预先登记 XML 和 CSV。导出器退出后，成功、解析失败和 Ctrl+C 都收尾本次登记项，保留原始 ETL、像素、归约 JSON 和工作回执。`artifact-lifecycle.json` 在工作期间为 `Running`，成功或失败收尾后可核对 `disposables`、`cleanup` 和 `cleanupErrors`。`NR_NEXUS_TEST_KEEP_RAW=1` 时按项目规则保留导出。命令开始会打印该次工作目录。若分析进程被强制结束，确认其导出器已退出后，可把**该次 `work` 的绝对路径**传给现有登记回收，`limit=0` 关闭额外容量回收。
+每次解析在 `tmp/vfg-analysis/run-*/work/` 预先登记 XML、CSV 和独占的 `scratch/`。导出器的工作目录和临时目录均指向 `scratch/`，包括 `tracerpt` 留下的 `RPT*.tmp`。成功、解析失败和 Ctrl+C 均在导出器退出后释放登记的 XML、CSV 和 `scratch/` 内的直接普通文件。遇到未知目录或重解析点时保留并记录到 `cleanupErrors`。`work/` 中其他未登记文件、原始 ETL、像素、归约 JSON 和工作回执继续保留。`NR_NEXUS_TEST_KEEP_RAW=1` 时按项目规则保留导出。
+
+命令开始会打印该次工作目录。若分析进程被强制结束，确认其导出器已退出后，把**该次 `work` 的绝对路径**传给现有登记回收。它会把已退出的 `Running` 标记为 `Failed` 并回收本次登记项。`limit=0` 关闭额外容量回收。可从 `artifact-lifecycle.json` 的 `disposables`、`cleanup` 和 `cleanupErrors` 核对结果。
 
 ```powershell
 & $pythonPath -B -c 'import sys; from pathlib import Path; sys.path.insert(0, "tools/offline"); import output_lifecycle; output_lifecycle.maintain(Path(sys.argv[1]), limit=0)' $work

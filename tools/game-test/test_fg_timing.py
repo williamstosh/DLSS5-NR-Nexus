@@ -515,6 +515,7 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
         self.assertEqual(state["disposables"], [])
         self.assertFalse((marker.parent / "trace.xml").exists())
         self.assertFalse((marker.parent / "display.csv").exists())
+        self.assertFalse((marker.parent / "scratch").exists())
         self.assertEqual(self.etl.read_bytes(), b"original ETL")
         self.assertEqual(self.pixel.read_bytes(), b"retained pixels")
         return {entry["path"] for entry in state["cleanup"]}
@@ -527,10 +528,13 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
         def export(command, output, stderr, **kwargs):
             state = timing.read_json(self.work_marker())
             self.assertEqual(state["status"], "Running")
-            self.assertEqual({entry["path"] for entry in state["disposables"]}, {"trace.xml", "display.csv"})
+            self.assertEqual({entry["path"]: entry["kind"] for entry in state["disposables"]},
+                             {"trace.xml": "raw-readback", "display.csv": "raw-readback", "scratch": "private-scratch"})
             seen.append(command)
             stderr.write_text("exported", encoding="utf-8")
             output.write_text("exported", encoding="utf-8")
+            (kwargs["scratch"] / (output.name + ".tmp")).write_bytes(b"generated sidecar")
+            (output.parent / "unregistered.txt").write_bytes(b"keep unrelated file")
             return 0
 
         capture_receipt = dict(pid=12, qpc_frequency=1000, etl_sha256=hashlib.sha256(self.etl.read_bytes()).hexdigest())
@@ -543,39 +547,67 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
         self.assertEqual(seen[1][0], "presentmon.exe")
         self.assertEqual(result["trace"]["exporter"]["kind"], "filtered_etw")
         self.assertEqual(Path(result["analysis_work_receipt"]), self.work_marker())
-        self.assertEqual(self.assert_released("Passed"), {"trace.xml", "display.csv"})
+        self.assertEqual(self.assert_released("Passed"),
+                         {"trace.xml", "display.csv", "scratch/trace.xml.tmp", "scratch/display.csv.tmp"})
         self.assertTrue((self.work_marker().parent / "etl-export.log").exists())
+        self.assertEqual((self.work_marker().parent / "unregistered.txt").read_bytes(), b"keep unrelated file")
 
     def test_parse_error_releases_partial_export(self):
         def export(command, output, stderr, **kwargs):
             self.assertEqual(command[0], "tracerpt.exe")
             self.assertEqual(kwargs["size_limit"], timing.TRACERPT_XML_LIMIT)
             output.write_text("<partial>", encoding="utf-8")
+            (kwargs["scratch"] / "RPT7A65.tmp").touch()
             return 0
 
         with patch.object(timing, "run_vfg_export", side_effect=export), self.assertRaises(ParseError):
             timing.analyze_vfg_etl(self.etl, 12, None)
-        self.assertEqual(self.assert_released("Failed"), {"trace.xml"})
+        self.assertEqual(self.assert_released("Failed"), {"trace.xml", "scratch/RPT7A65.tmp"})
 
     def test_cancellation_releases_partial_export(self):
         def export(command, output, stderr, **kwargs):
             output.write_bytes(b"partial")
+            (kwargs["scratch"] / "RPT7A66.tmp").touch()
             raise KeyboardInterrupt
 
         with patch.object(timing, "run_vfg_export", side_effect=export), self.assertRaises(KeyboardInterrupt):
             timing.analyze_vfg_etl(self.etl, 12, None)
-        self.assertEqual(self.assert_released("Failed"), {"trace.xml"})
+        self.assertEqual(self.assert_released("Failed"), {"trace.xml", "scratch/RPT7A66.tmp"})
+
+    def test_private_scratch_preserves_unknown_directory_and_reports_it(self):
+        def export(command, output, stderr, **kwargs):
+            scratch = kwargs["scratch"]
+            (scratch / "sidecar.tmp").touch()
+            unknown = scratch / "unknown-directory"
+            unknown.mkdir()
+            (unknown / "retained.dat").write_bytes(b"unknown data")
+            return 1
+
+        with patch.object(timing, "run_vfg_export", side_effect=export), self.assertRaises(subprocess.CalledProcessError):
+            timing.analyze_vfg_etl(self.etl, 12, None)
+        marker = self.work_marker()
+        state = timing.read_json(marker)
+        self.assertEqual(state["status"], "Failed")
+        self.assertEqual([item["path"] for item in state["disposables"]], ["scratch"])
+        self.assertEqual([item["path"] for item in state["cleanup"]], ["scratch/sidecar.tmp"])
+        self.assertEqual([item["path"] for item in state["cleanupErrors"]], ["scratch/unknown-directory"])
+        self.assertEqual((marker.parent / "scratch/unknown-directory/retained.dat").read_bytes(), b"unknown data")
 
     def test_oversized_file_stops_owned_exporter(self):
         xml = self.root / "trace.xml"
+        scratch = self.root / "scratch"
+        scratch.mkdir()
         code = "from pathlib import Path; import sys, time; Path(sys.argv[1]).write_bytes(b'x' * 256); time.sleep(20)"
         with self.assertRaisesRegex(OSError, "exceeded its 64-byte limit"):
-            timing.run_vfg_export([sys.executable, "-B", "-c", code, str(xml)], xml, self.root / "export.log", size_limit=64)
+            timing.run_vfg_export([sys.executable, "-B", "-c", code, str(xml)], xml, self.root / "export.log",
+                                  scratch=scratch, size_limit=64)
         self.assertEqual(xml.stat().st_size, 256)
 
     @unittest.skipUnless(os.name == "nt", "Windows exporter lifetime")
     def test_existing_maintenance_reclaims_only_exited_analysis(self):
         self.etl.write_text("import os, sys, time\nfrom pathlib import Path\n"
+                            "(Path.cwd() / 'RPT7A65.tmp').touch()\n"
+                            "(Path(os.environ['TEMP']) / 'RPT7A66.tmp').touch()\n"
                             "Path(sys.argv[2]).write_text(str(os.getpid()))\ntime.sleep(20)\n", encoding="utf-8")
         code = ("from pathlib import Path; import sys; import fg_timing; "
                 "fg_timing.VFG_WORK_ROOT = Path(sys.argv[2]); "
@@ -591,6 +623,8 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
                 exporter_pid = int(xml.read_text())
                 timing.output_lifecycle.maintain(xml.parent, limit=0)
                 self.assertTrue(xml.exists())
+                self.assertTrue((xml.parent / "scratch/RPT7A65.tmp").exists())
+                self.assertTrue((xml.parent / "scratch/RPT7A66.tmp").exists())
             finally:
                 owner.kill()
                 owner.wait(timeout=5)
@@ -600,7 +634,11 @@ class VfgAnalysisCleanupTests(unittest.TestCase):
             time.sleep(0.01)
         timing.output_lifecycle.maintain(xml.parent, limit=0)
         self.assertFalse(xml.exists())
-        self.assertEqual(timing.read_json(self.work_marker())["status"], "Failed")
+        self.assertFalse((xml.parent / "scratch").exists())
+        state = timing.read_json(self.work_marker())
+        self.assertEqual(state["status"], "Failed")
+        self.assertEqual({item["path"] for item in state["cleanup"]},
+                         {"trace.xml", "scratch/RPT7A65.tmp", "scratch/RPT7A66.tmp"})
         self.assertIn(b"time.sleep(20)", self.etl.read_bytes())
         self.assertEqual(self.pixel.read_bytes(), b"retained pixels")
 

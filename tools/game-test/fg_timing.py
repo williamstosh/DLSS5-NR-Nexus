@@ -733,16 +733,15 @@ def reduce_vfg_timeline(trace, displays=None):
                 display_counts=dict(Counter(row["display_status"] for row in attempts)))
 
 
-def run_vfg_export(argv, output, stderr_path, *, size_limit=None):
-    directory = output.parent
-    limit = shutil.disk_usage(directory).free // 2
+def run_vfg_export(argv, output, stderr_path, *, scratch, size_limit=None):
+    limit = shutil.disk_usage(scratch).free // 2
     if size_limit is not None:
         limit = min(limit, size_limit)
-    env = dict(os.environ, TEMP=str(directory), TMP=str(directory), TMPDIR=str(directory))
+    env = dict(os.environ, TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
     job = _WindowsProcessJob() if os.name == "nt" else None
     try:
         with stderr_path.open("xb") as stderr, subprocess.Popen(
-                argv, cwd=directory, env=env, stdout=subprocess.DEVNULL, stderr=stderr,
+                argv, cwd=scratch, env=env, stdout=subprocess.DEVNULL, stderr=stderr,
                 creationflags=subprocess.CREATE_NO_WINDOW if job is not None else 0) as process:
             assigned = False
             try:
@@ -797,16 +796,18 @@ def analyze_vfg_etl(path, pid, presentmon, receipt=None, *, etl_reader=None):
     status = "Failed"
     try:
         output_lifecycle.register_disposable(work, [xml, csv_path])
+        scratch = output_lifecycle.register_private_scratch(work, "scratch")
         print(f"VFG analysis work: {work}", file=sys.stderr, flush=True)
         if etl_reader is None:
             command = ["tracerpt.exe", str(path), "-o", str(xml), "-of", "XML", "-rts", "-lr", "-y"]
             try:
-                result = run_vfg_export(command, xml, work / "etl-export.log", size_limit=TRACERPT_XML_LIMIT)
+                result = run_vfg_export(command, xml, work / "etl-export.log",
+                                        scratch=scratch, size_limit=TRACERPT_XML_LIMIT)
             except OSError as error:
                 raise OSError(f"{error}. Use --vfg-etl-reader for large ETLs.") from error
         else:
             command = [str(etl_reader), str(path), str(pid), str(xml)]
-            result = run_vfg_export(command, xml, work / "etl-export.log")
+            result = run_vfg_export(command, xml, work / "etl-export.log", scratch=scratch)
         if result != 0:
             raise subprocess.CalledProcessError(result, command)
         trace = read_vfg_trace(xml, pid)
@@ -820,7 +821,7 @@ def analyze_vfg_etl(path, pid, presentmon, receipt=None, *, etl_reader=None):
         if presentmon:
             result = run_vfg_export([str(presentmon), "--etl_file", str(path), "--process_id", str(pid),
                                      "--output_file", str(csv_path), "--qpc_time", "--v1_metrics", "--no_console_stats"],
-                                    csv_path, work / "presentmon-export.log")
+                                    csv_path, work / "presentmon-export.log", scratch=scratch)
             display_export = "failed" if result else "no_rows"
             if not result and csv_path.exists():
                 displays = read_vfg_display(csv_path, pid)
