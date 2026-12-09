@@ -37,7 +37,7 @@ bool IsVfgTask(std::wstring_view name) {
   return name == L"StandaloneVfgDx12Present" || name == L"StandaloneVfgDx12Work"
       || name == L"StandaloneVfgSdkRun" || name == L"StandaloneVfgPresentFenceSignal"
       || name == L"Dx11ApplicationPresent" || name == L"Dx12ApplicationPresent"
-      || name == L"StandaloneVfgIntake";
+      || name == L"StandaloneVfgIntake" || name == L"StandaloneVfgBorrowedCleanPack";
 }
 
 void AppendXml(std::string& xml, std::wstring_view value) {

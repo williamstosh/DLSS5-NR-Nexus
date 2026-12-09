@@ -55,6 +55,7 @@
 
 - `vfg_timeline.attempts` 按 PID、物理交换链、窗口代、源 epoch／序号及相位保留每次尝试。`phase=0` 为 B。`dxgi_acceptance` 取同 PID／TID／物理交换链且完全位于 Nexus 调用区间内的唯一 DXGI Start／Stop 对，并要求两侧 HRESULT 一致。省略 `--presentmon` 可只做接纳归约。返忙和随后成功保留为各自的记录。
   - 异步呈现以 `StandaloneVfgIntake` 的同链、同源和入站 QPC 关联游戏线程与呈现线程。`intake_qpc` 表示 Nexus 接收基础帧的时点，`dxgi_acceptance` 仍由物理调用核定。游戏调用耗时使用游戏线程的入口和返回时间。
+  - DX11 Bridge 的 `BorrowedClean` 表示入站取得 GUI 合成前场景图的读权。用过滤读取器导出 XML，按物理链、源 epoch、序号和颜色版本关联 `StandaloneVfgBorrowedCleanPack`，可确认哪张场景图实际提交了模型输入复制。事件保留源围栏、复制围栏及各自的值，复制完成时间和实显时间分别从 GPU 和显示记录取证。
   - `display_status` 取同 ETL 中 PID、交换链、Present Start QPC 精确相同的唯一 PresentMon 记录。只有显式丢弃才记 `dropped`。`displayed_qpc` 从该记录的显示延迟还原。`presentmon_render_complete_qpc` 仅在同一实显记录给出有效的渲染完成时间时填写，用于分开物理 Present 的 GPU 完成与后续翻转等待。VFG 图像就绪与 NR 输入围栏仍各用自身的时间字段。`display_phase` 还要求两个同代 B 与该 I 的显示时间唯一且顺序有效。光学扫描、画面内容、完整窗倍率和跟手感须有相应的独立证据。
   - `online_pixel_witness_available` 取物理呈现事件的显式声明。新路径记录 `false`，旧事件缺声明时为 `null`。GPU 可读、接纳、实显计数与该值独立。同图是否不同于两个端点、各相像素是否互异，仍须原有端点证据或独立采得且能归属到该图的像素。采集回执的 `pixels=captured` 仅表示取得带转镜前基准的采样，逐相内容或首响仍需核对相应画面。
   - `dx11_application_present` 和 `dx12_application_present` 归属到已接纳的真实 B。按 PID、游戏线程、源 epoch 和源号选唯一成功调用，DX12 还核对物理链。异步路径从同一 B 的 `StandaloneVfgIntake` 取游戏线程和接收时点，要求该时点落在所有者调用内。同步路径用物理调用区间。B-only 的源 epoch 和源号为 0 时，DX12 仍可凭同一物理链和所有者调用区间关联。`return_qpc - entry_qpc` 为前端 Present 占用，`owner_return_qpc - owner_enter_qpc` 为呈现所有者内耗时。缺事件或关联不唯一时省略此对象。
