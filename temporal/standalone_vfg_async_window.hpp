@@ -325,6 +325,11 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
   const auto copy_gui = frame.enabled ? frame.ui : nullptr;
   const auto copy_media = frame.enabled ? frame.media.interpolation_ui : nullptr;
   if (distinct_scene || copy_gui != nullptr || copy_media != nullptr) {
+    const auto publish_read = [&] {
+      receipt->first_read_fence = copied_.Get();
+      receipt->first_read_value = slot.copy_value;
+      receipt->first_color_read_submitted = true;
+    };
     auto result = slot.allocator->Reset();
     if (SUCCEEDED(result)) result = slot.commands->Reset(slot.allocator.Get(), nullptr);
     if (FAILED(result)) {
@@ -332,6 +337,23 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
       return receipt->result;
     }
     if (distinct_scene) result = Copy(slot.scene, frame.final_color, frame.color_state, slot);
+    if (SUCCEEDED(result) && distinct_scene && copy_gui != nullptr && frame.premultiplied_ui && !frame.media.identified) {
+      // Ordinary VFG reads only the scene. The next pair uses this GUI layer
+      // after B, whose producer signal still follows both snapshot copies.
+      result = Execute(slot);
+      if (FAILED(result)) {
+        slot.frame.enabled = false;
+        return receipt->result;
+      }
+      slot.early_scene_value = slot.copy_value;
+      // The scene was already submitted. Preserve its receipt if GUI staging fails.
+      publish_read();
+      result = slot.commands->Reset(slot.allocator.Get(), nullptr);
+      if (FAILED(result)) {
+        slot.frame.enabled = false;
+        return receipt->result;
+      }
+    }
     if (SUCCEEDED(result) && copy_gui != nullptr) result = Copy(slot.gui, copy_gui, D3D12_RESOURCE_STATE_COMMON, slot);
     if (SUCCEEDED(result) && copy_media != nullptr) result = Copy(slot.media, copy_media, D3D12_RESOURCE_STATE_COMMON, slot);
     if (SUCCEEDED(result)) result = Execute(slot);
@@ -340,10 +362,8 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
       slot.frame.enabled = false;
       return receipt->result;
     }
-    receipt->first_read_fence = copied_.Get();
-    receipt->first_read_value = slot.copy_value;
-    receipt->first_color_read_submitted = true;
-    if (distinct_scene) slot.early_scene_value = slot.copy_value;
+    publish_read();
+    if (distinct_scene && slot.early_scene_value == 0) slot.early_scene_value = slot.copy_value;
   }
   slot.frame.final_color = distinct_scene ? slot.scene.image.Get() : nullptr;
   slot.frame.ui = copy_gui != nullptr ? slot.gui.image.Get() : nullptr;

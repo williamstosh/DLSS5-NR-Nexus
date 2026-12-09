@@ -569,6 +569,9 @@ struct ModelInputGate {
   static inline detours::Record record;
   static inline ModelInputGate* active = nullptr;
   ID3D12Fence* fence;
+  ID3D12CommandQueue* snapshot_queue = nullptr;
+  ID3D12Fence* gui_gate = nullptr;
+  std::atomic_bool hold_next_snapshot{false};
   D3D12_COMMAND_LIST_TYPE queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
   std::binary_semaphore entered{0}, release{0};
 
@@ -579,7 +582,11 @@ struct ModelInputGate {
       gate->entered.release();
       gate->release.acquire();
     }
-    return native(queue, fence, value);
+    const auto result = native(queue, fence, value);
+    if (SUCCEEDED(result) && gate != nullptr && queue == gate->snapshot_queue && gate->hold_next_snapshot.exchange(false)) {
+      return queue->Wait(gate->gui_gate, 3);
+    }
+    return result;
   }
 };
 
@@ -662,7 +669,8 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   test.physical_entered = &present_entered;
   test.physical_release = &present_release;
   test.generated_entered = (delayed ? &generated_entered : nullptr);
-  ModelInputGate gate{.fence = script->images->input_ready.Get()};
+  ModelInputGate gate{.fence = script->images->input_ready.Get(), .snapshot_queue = delayed ? gpu->queue.Get() : nullptr,
+                      .gui_gate = producer_gate.Get()};
   ModelInputGate::active = &gate;
   ModelInputGate::native = reinterpret_cast<ModelInputGate::Signal>((*reinterpret_cast<void***>(output.Get()))[14]);
   const detours::Hook signal_hook{"test VFG model-input Signal gate", reinterpret_cast<void**>(&ModelInputGate::native),
@@ -752,8 +760,11 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   ++frame.color_version;
   if (delayed) {
     Check(gpu->queue->Wait(producer_gate.Get(), 2) == S_OK, "VFG next clean scene is still on the producer queue");
+    // Hold the producer after its first snapshot submission for this source.
+    gate.hold_next_snapshot = true;
   }
   window.Prepare(frame, &receipt);
+  const auto prepare_read_value = receipt.first_read_value;
   if (delayed) {
     Check(gpu->queue->Wait(producer_gate.Get(), 3) == S_OK, "VFG next complete B has an independent later producer point");
   }
@@ -813,8 +824,9 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     const auto pair = (published ? received_pair.get() : nullptr);
     const bool generated = (pair && generated_entered.try_acquire_for(2s));
     Check(generated && pair->reference_sequence == 1
+              && receipt.first_read_fence->GetCompletedValue() < prepare_read_value
               && receipt.first_read_fence->GetCompletedValue() < receipt.first_read_value,
-          "VFG submits I1 after the late clean source and before the independently held B");
+          "VFG submits I1 from the clean source while this source's GUI and full B are still pending");
     Check(producer_gate->Signal(3) == S_OK, "VFG completes the independent true B");
     const auto delivered = wait_for_bases(2);
     Check(delivered.base_callbacks == 2 && delivered.generated_callbacks == 1 && test.present_count == 3
