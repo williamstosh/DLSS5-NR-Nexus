@@ -2687,7 +2687,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const bool source_paced = (!fixed && cap != 0 && paired && !batch->media && source_budget_active());
     const bool vrr_cap = (driver_vrr_active && display_vrr_.in_vrr_mode && cap != 0 && refresh_rate_.Denominator != 0
                           && static_cast<uint64_t>(cap) * refresh_rate_.Denominator <= refresh_rate_.Numerator);
-    const bool group_borrow = source_paced && !vrr_cap;
+    const bool group_borrow = source_paced;
+    const bool paid_vrr = source_paced && vrr_cap;
     const double step = (source_paced ? min_display_step : std::max(min_display_step, cap_period));
     const double fixed_budget_wait_floor = (fixed && cap != 0 && last_output_submitted_ != Clock::time_point{}
                                                 ? Milliseconds(last_output_submitted_) + cap_period : now);
@@ -2719,7 +2720,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const double timer_tail = Milliseconds(timer_latency_);
     const auto rolling_due = physical_presents_.Earliest(cap);
     const auto rolling_floor = Milliseconds(rolling_due);
-    const bool compare_full_scan_budget = vrr_cap && full_scan_ms > 0. && !cancel_output;
+    const bool compare_full_scan_budget = vrr_cap && !group_borrow && full_scan_ms > 0. && !cancel_output;
     if (rolling_due > sampled && full_base_ready && !staged_copy_pending && !compare_full_scan_budget) {
       // A ready B held by this shared output budget must not teach the source
       // clock to aim later on subsequent pairs.
@@ -2738,13 +2739,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         next_submit = Milliseconds(last_output_submit_begin_) + (vrr_cap ? 0. : cap_period);
       }
       physical_budget = playout::SubmitBudget{next_submit, cap_period};
-      if (vrr_cap && last_output_submit_begin_ != Clock::time_point{}) {
+      if (vrr_cap && !group_borrow && last_output_submit_begin_ != Clock::time_point{}) {
         physical_budget = physical_budget->WithVrrSpacing(Milliseconds(last_output_submit_begin_ + previous_call_tail),
             last_vrr_scan_slot_, 1000. * refresh_rate_.Denominator / refresh_rate_.Numerator);
       }
     }
-    // Above the active VRR range a paid source keeps its playout contract.
-    // Within the range, reserve each real physical call for both I and B.
+    // A paid source reserves one group; B-only and unpaid sources reserve
+    // individual calls. Both spend the same one-second physical allowance.
     std::optional<playout::CappedOutput> capped_output;
     playout::PresentationWork capped_base_work;
     if (physical_budget && !fixed && !cancel_output && !group_borrow) {
@@ -3207,8 +3208,17 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto source_phase_allowance = (group_borrow && (generated || delivered_image) ? multiplier - 1 : 0u);
     if (source_phase_allowance != 0) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
-    const auto budget_target = (submit_budget != nullptr && !fixed
+    auto budget_target = (submit_budget != nullptr && !fixed
         ? std::max(rolling_due, TimeAt(submit_budget->Earliest(source_phase_allowance, call_tail(phase)))) : rolling_due);
+    if (paid_vrr && pending.playout && !cancelled() && (generated || delivered_image)) {
+      // A partial group does not delay B to make room for an image that will
+      // never be used. On a complete group the terminal slot belongs to B.
+      const auto last_image = last_picture_.source == pending.source.sequence ? last_picture_.phase : 0u;
+      if (generated || last_image + 1 == multiplier) {
+        budget_target = std::max(budget_target, TimeAt(pending.playout->PaidCallAt(
+            phase, cap_period, call_tail(phase), successor_due)));
+      }
+    }
 
     auto current = chain_->GetCurrentBackBufferIndex();
     if (generated) {
@@ -3227,6 +3237,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                              &copy.destination, &copy.read_done, deadline);
         if (result == S_OK) {
           MeasureDuration(Clock::now() - start, &copy_cost_);
+          if (pending.copied_to == copy.destination) pending.copied_to.reset();
           pending.generated_copy = copy;
         } else {
           if (result != DXGI_ERROR_WAS_STILL_DRAWING && result != S_FALSE) {

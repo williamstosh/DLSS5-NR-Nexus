@@ -61,6 +61,16 @@ struct Group {
     if (index == 1 && first_image_at) return *first_image_at;
     return base_at - static_cast<double>(multiplier - index) * step_ms;
   }
+
+  // One source admission has paid for these outputs. Place the whole group
+  // against its own reserved B instead of restarting a separate interval at
+  // each late I. The rolling output budget remains mandatory at every call.
+  double PaidCallAt(uint32_t phase, double output_period, double call_to_scan,
+                    std::optional<double> successor_bound = {}) const noexcept {
+    const auto terminal = std::min(base_at, successor_bound.value_or(base_at));
+    const auto remaining = phase == 0 ? 0u : multiplier - phase;
+    return terminal - remaining * output_period - call_to_scan;
+  }
 };
 
 struct Phase {

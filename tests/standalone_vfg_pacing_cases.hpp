@@ -574,6 +574,14 @@ inline void CheckRollingPhysicalLimit() {
   // A 3x source with a VRR ceiling: I1 was submitted at 0 and displayed at
   // 2.9993 ms. I2's 7.5927 ms call and .3058 ms tail gave a 4.8992 ms gap.
   const auto interval = 1000. / VRR_CAP;
+  const playout::Group reserved{.base_at = 37., .multiplier = 3};
+  const auto first_call = reserved.PaidCallAt(1, interval, 1.3);
+  const auto second_call = reserved.PaidCallAt(2, interval, .4);
+  const auto base_call = reserved.PaidCallAt(0, interval, 1.7);
+  Check(std::abs((second_call + .4) - (first_call + 1.3) - interval) < 1.e-9
+            && std::abs((base_call + 1.7) - (second_call + .4) - interval) < 1.e-9
+            && std::abs(reserved.PaidCallAt(2, interval, .4, 35.) - second_call + 2.) < 1.e-9,
+        "VFG one paid 3x source reserves I1/I2/B with separate display tails and the actual successor bound");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");
