@@ -447,6 +447,8 @@ inline constexpr DXGI_SWAP_CHAIN_DESC1 DESCRIPTION{.Width = WIDTH, .Height = HEI
     .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
 
+inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::vector<uint8_t>& pixels);
+
 inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
@@ -472,6 +474,10 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
   const auto unblock = [&](void*) { open(); };
   const std::unique_ptr<void, decltype(unblock)> physical_permit(&test, unblock);
   const auto base = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+  const auto closed_pixels = Pixels(WIDTH, Pixel{18, 177, 72, 255});
+  const auto replacement = Pixels(WIDTH, Pixel{7, 21, 211, 255});
+  Upload(gpu, base.Get(), closed_pixels);
+  gpu->Submit();
   backend::WindowFrameDx12 frame{.enabled = false, .complete_base = base.Get()};
   backend::WindowReceiptDx12 receipt;
   Check(window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
@@ -488,6 +494,8 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
   const auto held_copy = receipt.first_read_value;
   Check(receipt.first_read_fence->SetEventOnCompletion(held_copy, nullptr) == S_OK,
         "VFG can finish reading the next B without releasing physical Present");
+  Upload(gpu, base.Get(), replacement);
+  gpu->Submit();
   open();
   Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 3 && receipt.first_read_value == held_copy,
         "VFG admits the original closed source after room becomes available");
@@ -496,6 +504,15 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
   window.Query(&status);
   Check(test.present_count == 3 && status.accepted_app_presents == 3 && status.base_callbacks == 3,
         "VFG drains exactly one physical B for each accepted packet");
+  ComPtr<ID3D12Resource> displayed;
+  Check(test.physical->GetBuffer(test.physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&displayed)) == S_OK,
+        "VFG retains an observable physical B");
+  auto readback = gpu->CreateTextureTransfer(displayed.Get());
+  gpu->Transition(displayed.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu->RecordTextureReadback(displayed.Get(), readback);
+  gpu->Transition(displayed.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+  gpu->Submit();
+  Check(gpu->ReadTexture(readback) == closed_pixels, "VFG retry displays the closed B rather than the modified producer texture");
 }
 
 inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_SPACE_TYPE requested_space = SDR_SPACE) {
