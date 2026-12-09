@@ -368,7 +368,7 @@ inline void CheckContinuousCap() {
   }
   Check(std::abs(clock.Earliest(3) - after_idle - PERIOD) < 1.e-9,
         "VFG a second source group cannot spend the first group's allowance");
-  clock.mode = SubmitBudget::Mode::STRICT;
+  clock.mode = SubmitBudget::Mode::PER_FRAME;
   Check(clock.Earliest(3) == clock.next_at, "VFG B-only inherits the outstanding group debt without borrowing");
 
   // Uncapped Nexus native entry medians from the game's 26 FPS reference.

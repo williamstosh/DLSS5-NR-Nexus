@@ -78,10 +78,10 @@ struct Phase {
 };
 
 struct SubmitBudget {
-  enum class Mode { STRICT, SOURCE_GROUP };
+  enum class Mode { PER_FRAME, SOURCE_GROUP };
 
   double next_at = 0., interval_ms = 0.;
-  Mode mode = Mode::STRICT;
+  Mode mode = Mode::PER_FRAME;
 
   double Earliest(uint32_t source_phase_allowance) const noexcept {
     // The source budget pays for one group. Only its interpolated phases
