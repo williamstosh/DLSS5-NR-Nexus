@@ -85,7 +85,7 @@ struct WorldSet {
 [[nodiscard]] inline WorldSet BuildWorlds(
     std::span<const CandidateForecast> candidates,
     std::span<const Opportunity> opportunities,
-    ReadyMask root_ready) {
+    ReadyMask root_ready, bool forecast_first = false) {
   WorldSet result;
   if (opportunities.empty()) return result;
 
@@ -154,7 +154,7 @@ struct WorldSet {
 
     World world{};
     world.ready[0] = root_ready;
-    for (std::size_t j = 1; j < slot_count; ++j) {
+    for (std::size_t j = (forecast_first ? 0 : 1); j < slot_count; ++j) {
       world.ready[j] = root_ready;
       for (std::size_t c = 0; c < candidate_count; ++c) {
         const auto bit = ReadyMask{1} << c;
@@ -175,11 +175,14 @@ struct WorldSet {
       }
     }
     world.probability = static_cast<double>(hi - lo) / RANK_SCALE;
+    world.exact_probability.emplace(hi - lo, RANK_SCALE);
 
     // Higher workload ranks can only remove readiness at a given slot, so all
     // worlds with the same observable sequence are contiguous.
     if (result.count != 0 && result.worlds[result.count - 1].ready == world.ready) {
       result.worlds[result.count - 1].probability += world.probability;
+      auto& exact_mass = *result.worlds[result.count - 1].exact_probability;
+      exact_mass = exact_mass + *world.exact_probability;
     } else {
       result.worlds[result.count++] = world;
     }

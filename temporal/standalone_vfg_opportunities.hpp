@@ -8,6 +8,9 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <utility>
+
+#include "standalone_vfg_exact_cost.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg::pacing {
 
@@ -36,7 +39,8 @@ class FixedOpportunityClock {
   // enforces the output budget. Keep the clock across source pairs and misses.
   bool Reset(int64_t anchor_ordinal, double anchor_ms,
              uint32_t refresh_numerator, uint32_t refresh_denominator,
-             uint32_t cap_fps = 0, double phase = 0.) {
+             uint32_t cap_fps = 0, double phase = 0.,
+             std::optional<exact::Rational> exact_anchor = std::nullopt) {
     if (refresh_numerator == 0 || refresh_denominator == 0
         || !std::isfinite(anchor_ms) || !(phase >= 0. && phase < 1.)) {
       refresh_span_ms_ = 0.;
@@ -45,6 +49,7 @@ class FixedOpportunityClock {
 
     anchor_ordinal_ = anchor_ordinal;
     anchor_ms_ = anchor_ms;
+    exact_anchor_ms_ = std::move(exact_anchor);
     refresh_span_ms_ = 1000. * refresh_denominator;
     refresh_numerator_ = refresh_numerator;
 
@@ -87,6 +92,15 @@ class FixedOpportunityClock {
                                ? static_cast<double>(unsigned_ordinal - unsigned_anchor)
                                : -static_cast<double>(unsigned_anchor - unsigned_ordinal));
     return anchor_ms_ + ((offset * refresh_span_ms_) / refresh_numerator_);
+  }
+
+  exact::Rational ExactTimeOf(int64_t ordinal) const {
+    const auto anchor = (exact_anchor_ms_ ? *exact_anchor_ms_ : exact::Rational::FromLegacyMilliseconds(anchor_ms_));
+    const exact::Rational period(static_cast<uint64_t>(refresh_span_ms_), refresh_numerator_);
+    const auto slot = static_cast<uint64_t>(ordinal);
+    const auto anchor_slot = static_cast<uint64_t>(anchor_ordinal_);
+    return (ordinal >= anchor_ordinal_ ? anchor + period * (slot - anchor_slot)
+                                      : anchor - period * (anchor_slot - slot));
   }
 
   bool Allowed(int64_t ordinal) const {
@@ -164,6 +178,7 @@ class FixedOpportunityClock {
 
   int64_t anchor_ordinal_ = 0;
   double anchor_ms_ = 0.;
+  std::optional<exact::Rational> exact_anchor_ms_;
   double refresh_span_ms_ = 0.;
   uint32_t refresh_numerator_ = 1;
   uint32_t entitlement_numerator_ = 1;

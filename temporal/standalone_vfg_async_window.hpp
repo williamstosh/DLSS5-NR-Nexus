@@ -384,6 +384,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.model_cancelled.store(false, std::memory_order_relaxed);
   slot.queued_base = {.value = slot.copy_value, .epoch = slot.frame.source_epoch,
                       .sequence = slot.frame.source_sequence, .arrival = slot.arrival,
+                      .accepted = Clock::now(),
                       .model = &slot.model, .model_ready = &slot.model_prepared};
   slot.state = State::QUEUED;
   queued_ = std::exchange(staged_, nullptr);

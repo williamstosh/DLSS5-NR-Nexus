@@ -41,6 +41,19 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 using Microsoft::WRL::ComPtr;
 
+inline pacing::exact::Rational ExactMilliseconds(Clock::duration time) {
+  return pacing::exact::Rational(time.count(), Clock::period::den) * (Clock::period::num * 1000);
+}
+
+inline Clock::time_point TimeFromQpc(int64_t ticks, int64_t frequency) noexcept {
+  // MSVC steady_clock uses the QPC epoch. Convert the supplied sample instead
+  // of trying to align two successive clock reads.
+  static_assert(Clock::period::num == 1);
+  const auto whole = (ticks / frequency) * Clock::period::den;
+  const auto fraction = (ticks % frequency) * Clock::period::den / frequency;
+  return Clock::time_point{Clock::duration{whole + fraction}};
+}
+
 struct Settings {
   bool enabled = false;
   uint32_t model = 1;
@@ -102,6 +115,8 @@ struct MediaMidpoint {
   Clock::time_point target;
   Clock::time_point base_due;
   bool has_ui = false;
+  int64_t previous_qpc = 0, current_qpc = 0;
+  uint64_t frequency = 0;
 
   Clock::time_point PhaseDue(uint32_t phase, uint32_t multiplier) const noexcept {
     if (phase * 2 == multiplier) return target;
@@ -117,13 +132,11 @@ inline std::optional<MediaMidpoint> ResolveMediaMidpoint(int64_t previous, int64
   }
   const auto middle = std::midpoint(previous, current);
   if (current <= qpc.QuadPart) return std::nullopt;
-  const auto now = Clock::now();
-  const auto shift = [&](int64_t target) {
-    const auto offset = std::chrono::duration<double>(static_cast<double>(target - qpc.QuadPart) / frequency.QuadPart);
-    return now + std::chrono::duration_cast<Clock::duration>(offset);
-  };
-  return MediaMidpoint{.previous_due = shift(previous), .target = shift(middle), .base_due = shift(current),
-                       .has_ui = has_ui};
+  return MediaMidpoint{.previous_due = TimeFromQpc(previous, frequency.QuadPart),
+                       .target = TimeFromQpc(middle, frequency.QuadPart),
+                       .base_due = TimeFromQpc(current, frequency.QuadPart), .has_ui = has_ui,
+                       .previous_qpc = previous, .current_qpc = current,
+                       .frequency = static_cast<uint64_t>(frequency.QuadPart)};
 }
 
 struct SharedImage {
@@ -415,6 +428,7 @@ class Window {
     uint64_t value = 0;
     uint64_t epoch = 0, sequence = 0;
     Clock::time_point arrival;
+    Clock::time_point accepted;
     // The consumer has one queued successor. model_ready publishes its
     // immutable model packet until the consumer takes that successor.
     const PreparedModel* model = nullptr;
@@ -511,6 +525,11 @@ class Window {
     [[nodiscard]] bool Pending() const noexcept { return fence != nullptr && completed < value; }
   };
 
+  struct SlotTime {
+    double time;
+    pacing::exact::Rational exact;
+  };
+
   struct Pending {
     Source source;
     ComPtr<ID3D12Resource> base;
@@ -523,7 +542,7 @@ class Window {
     std::optional<GeneratedCopy> generated_copy;
     uint64_t last_read = 0;
     uint32_t next_phase = 0;
-    std::optional<double> first_base_opportunity;
+    std::optional<SlotTime> first_base_opportunity;
     uint32_t failed_phases = 0;
     bool async_intake = false;
     bool interpolation_closed = false;
@@ -555,30 +574,41 @@ class Window {
     std::array<pacing::Candidate, pacing::MAX_CANDIDATES> candidates{};
     std::array<pacing::Opportunity, pacing::MAX_SLOTS> opportunities{};
     size_t candidate_count = 0, slot_count = 0;
+    std::optional<uint64_t> next_base_was_pending;
+    bool last_can_be_kept = false;
     bool fixed_grid = false;
 
     bool Matches(const PlannedSlot& other, size_t step, const std::optional<OpportunityWake>& wake = {},
                  double sampled = 0.) const noexcept {
       if (generation != other.generation || last != other.last || step >= slot_count || fixed_grid != other.fixed_grid
-          || candidate_count != other.candidate_count) {
+          || candidate_count != other.candidate_count || next_base_was_pending != other.next_base_was_pending
+          || last_can_be_kept != other.last_can_be_kept) {
         return false;
       }
       const auto& planned = opportunities[step];
       const auto& live = other.opportunities[0];
-      if (planned.width != live.width || planned.capacity != live.capacity) return false;
+      if (planned.exact_width != live.exact_width || planned.capacity != live.capacity
+          || (!planned.exact_width && planned.width != live.width)) return false;
+      if (fixed_grid && planned.exact_time != live.exact_time) return false;
       if (planned.time != live.time && (fixed_grid || !wake || !pacing::SameContinuousOpportunity(
           planned.time, live.time, planned.width, wake->opportunity, sampled - wake->submit_at))) {
         return false;
       }
       for (size_t i = 0; i < candidate_count; ++i) {
         if (candidates[i].picture != other.candidates[i].picture
-            || candidates[i].nominal != other.candidates[i].nominal) return false;
+            || candidates[i].exact_nominal != other.candidates[i].exact_nominal
+            || (!candidates[i].exact_nominal && candidates[i].nominal != other.candidates[i].nominal)) return false;
+        const auto& predicted_base = candidates[i].exact_first_base_opportunity;
+        const auto& observed_base = other.candidates[i].exact_first_base_opportunity;
+        if (predicted_base && predicted_base != observed_base) return false;
+        if (!predicted_base && observed_base && planned.exact_time && *observed_base < *planned.exact_time) return false;
       }
       return true;
     }
 
     pacing::Input Input(uint32_t multiplier, std::span<const pacing::SourceKnot> reference) const noexcept {
-      return {multiplier, last, {candidates.data(), candidate_count}, reference, {opportunities.data(), slot_count}};
+      return {multiplier, last, {candidates.data(), candidate_count}, reference, {opportunities.data(), slot_count},
+              next_base_was_pending, last_can_be_kept};
     }
   };
 
@@ -599,6 +629,7 @@ class Window {
   struct PlanResult {
     PlannedSlot slot;
     pacing::Plan plan;
+    std::optional<pacing::Branch> ready_branch;
     size_t step = 0;
   };
 
@@ -643,7 +674,8 @@ class Window {
   std::vector<pacing::SourceKnot> source_knots_;
   std::optional<Clock::duration> source_to_output_;
   bool source_to_output_from_scan_ = false;
-  std::optional<std::pair<uint64_t, double>> successor_opportunity_;
+  std::optional<std::pair<uint64_t, SlotTime>> successor_opportunity_;
+  std::optional<uint64_t> next_base_was_pending_;
   std::optional<Pending> pending_;
   // At most two accepted B packets can be in flight in AsyncWindow.
   std::array<BaseReadiness, 2> accepted_base_readiness_;
@@ -653,6 +685,7 @@ class Window {
   Clock::time_point cap_idle_begin_, cap_idle_end_;
   bool last_output_was_base_ = false;
   bool last_base_used_optional_slot_ = false, output_queued_ = false;
+  bool last_output_displayed_ = false, last_output_on_fixed_grid_ = false;
   Clock::duration source_period_{};
   DXGI_RATIONAL refresh_rate_{};
   HMONITOR monitor_ = nullptr;
@@ -661,11 +694,12 @@ class Window {
   uint32_t refresh_raw_ = 0;
   int64_t refresh_ordinal_ = 0;
   Clock::time_point refresh_clock_at_;
+  std::optional<pacing::exact::Rational> refresh_exact_time_;
   pacing::FixedRefreshClassifier fixed_classifier_;
   pacing::FixedOpportunityClock fixed_clock_;
   pacing::VariableRefresh variable_refresh_;
   std::optional<int64_t> last_fixed_slot_;
-  std::optional<double> next_held_slot_;
+  std::optional<SlotTime> next_held_slot_;
   pacing::Picture last_picture_{};
   pacing::SampleHistory base_ready_samples_;
   Clock::duration base_copy_gpu_cost_{}, base_display_cost_{};
@@ -1449,6 +1483,7 @@ inline void Window::ResetHistory() noexcept {
   source_to_output_.reset();
   source_to_output_from_scan_ = false;
   successor_opportunity_.reset();
+  next_base_was_pending_.reset();
   requested_slot_.reset();
   held_plan_.reset();
   last_picture_ = {};
@@ -1473,8 +1508,6 @@ inline void Window::ApplySettings(Settings settings) noexcept {
     ResetHistory();
   }
   if (current_settings_.output_fps != settings.output_fps) {
-    fixed_clock_ = {};
-    last_fixed_slot_.reset();
     next_held_slot_.reset();
     requested_slot_.reset();
     held_plan_.reset();
@@ -1593,6 +1626,8 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
 
 inline void Window::ResetDisplayClock() noexcept {
   source_to_output_from_scan_ = false;
+  last_output_on_fixed_grid_ = false;
+  last_output_displayed_ = false;
   fixed_clock_ = {};
   last_fixed_slot_.reset();
   next_held_slot_.reset();
@@ -1601,6 +1636,7 @@ inline void Window::ResetDisplayClock() noexcept {
   refresh_raw_ = 0;
   refresh_ordinal_ = 0;
   refresh_clock_at_ = {};
+  refresh_exact_time_.reset();
   refresh_rate_ = {};
   cap_idle_begin_ = {};
   cap_idle_end_ = {};
@@ -1692,7 +1728,8 @@ inline void Window::RunPlanner(std::stop_token stop) noexcept {
       }
       const auto input = request.slot.Input(request.multiplier, request.reference);
       const auto worlds = pacing::BuildWorlds({request.forecasts.data(), request.slot.candidate_count},
-                                             input.opportunities, request.slot.ready);
+                                              input.opportunities, request.slot.ready,
+                                              request.slot.opportunities[0].time > request.now);
       plan = pacing::Solve(input, worlds.View());
     } catch (const std::bad_alloc&) {
       // The submitting thread continues to evaluate the current opportunity.
@@ -1769,7 +1806,9 @@ inline void Window::RefineSourceToOutput(Clock::duration sample, bool from_scan)
   source_to_output_ = next;
   source_to_output_from_scan_ = from_scan;
   for (auto& knot : source_knots_) {
+    if (!knot.exact_time) knot.exact_time.emplace(pacing::exact::Rational::FromLegacyMilliseconds(knot.time));
     knot.time += Milliseconds(next - prior);
+    knot.exact_time = *knot.exact_time + ExactMilliseconds(next - prior);
   }
 }
 
@@ -1785,23 +1824,26 @@ inline void Window::ObserveOutput() noexcept {
     fixed_clock_ = {};
     last_fixed_slot_.reset();
     refresh_clock_at_ = {};
+    refresh_exact_time_.reset();
     fixed_classifier_.Reset(refresh_rate_.Numerator, refresh_rate_.Denominator);
     output_queued_ = false;
+    last_output_on_fixed_grid_ = false;
+    last_output_displayed_ = false;
     ++pacing_epoch_;
   }
   if (!has_clock) return;
   LARGE_INTEGER frequency{}, qpc{};
   if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&qpc)
       || qpc.QuadPart < statistics.SyncQPCTime.QuadPart || frequency.QuadPart <= 0) return;
-  const auto observed_at = Clock::now();
-  const auto clock_sample = observed_at - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(
-      static_cast<double>(qpc.QuadPart - statistics.SyncQPCTime.QuadPart) / static_cast<double>(frequency.QuadPart)));
+  const auto observed_at = TimeFromQpc(qpc.QuadPart, frequency.QuadPart);
+  const auto clock_sample = TimeFromQpc(statistics.SyncQPCTime.QuadPart, frequency.QuadPart);
   const bool matched_scan = MatchesPresentRefresh(last_output_ordinal_, statistics.PresentCount,
                                                   statistics.PresentRefreshCount, statistics.SyncRefreshCount)
       && InPhysicalPresentInterval(clock_sample, last_output_submit_begin_, observed_at);
   const bool previously_queued = output_queued_;
-  output_queued_ = ReadPresentFeedback(last_output_ordinal_, statistics.PresentCount, statistics.PresentRefreshCount)
-      == PresentFeedback::QUEUED;
+  const auto feedback = ReadPresentFeedback(last_output_ordinal_, statistics.PresentCount, statistics.PresentRefreshCount);
+  output_queued_ = feedback == PresentFeedback::QUEUED;
+  last_output_displayed_ |= feedback == PresentFeedback::DISPLAYED;
   const auto refresh_delta = static_cast<int32_t>(statistics.SyncRefreshCount - refresh_raw_);
   const auto preceding_refresh = refresh_clock_at_;
   const bool new_clock = (clock_sample > preceding_refresh && (refresh_delta > 0 || preceding_refresh == Clock::time_point{}));
@@ -1813,17 +1855,20 @@ inline void Window::ObserveOutput() noexcept {
     }
     refresh_raw_ = statistics.SyncRefreshCount;
     refresh_clock_at_ = clock_sample;
+    refresh_exact_time_ = pacing::exact::FromQpc(statistics.SyncQPCTime.QuadPart, 0, frequency.QuadPart);
   }
   if (new_clock || (matched_scan && last_output_scan_ == Clock::time_point{} && refresh_delta == 0)) {
     const auto fixed = fixed_classifier_.Observe(refresh_ordinal_, Milliseconds(clock_sample), matched_scan);
     if (fixed != fixed_clock_.IsValid()) {
       if (fixed) {
         fixed_clock_.Reset(refresh_ordinal_, Milliseconds(clock_sample),
-                           refresh_rate_.Numerator, refresh_rate_.Denominator, output_limit_.target_fps);
+                            refresh_rate_.Numerator, refresh_rate_.Denominator, output_limit_.target_fps, 0.,
+                            refresh_exact_time_);
       } else {
         fixed_clock_ = {};
       }
       last_fixed_slot_.reset();
+      last_output_on_fixed_grid_ = false;
       next_held_slot_.reset();
       ++pacing_epoch_;
     }
@@ -2250,6 +2295,8 @@ inline HRESULT Window::PresentPhysical(
     last_output_scan_ = {};
     last_output_was_base_ = phase == 0;
     output_queued_ = false;
+    last_output_displayed_ = false;
+    last_output_on_fixed_grid_ = false;
     if (output_limit_.owner == PacingOwner::NEXUS && output_period_ > Clock::duration::zero()) {
       output_limit_.accepted_fps = static_cast<float>(1. / std::chrono::duration<double>(output_period_).count());
     }
@@ -2305,7 +2352,8 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt32(pending.optional_holds, "OptionalHoldCount"),
         TraceLoggingBool(pending.first_base_opportunity.has_value(), "HasBaseFirstOpportunity"),
         TraceLoggingInt64(pending.first_base_opportunity
-                              ? static_cast<int64_t>(1000. * (*pending.first_base_opportunity - Milliseconds(pending.source.arrival)))
+                              ? static_cast<int64_t>(1000. * (pending.first_base_opportunity->time
+                                                             - Milliseconds(pending.source.arrival)))
                               : 0, "BaseFirstOpportunityFromArrivalUs"),
         TraceLoggingInt64(pending.opportunity_us, "OpportunityFromArrivalUs"),
         TraceLoggingInt64(pending.opportunity_width_us, "OpportunityWidthUs"),
@@ -2382,10 +2430,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       output_limit_ = {.target_fps = cap, .owner = (cap != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
       last_output_budget_wait_ = {};
       if (fixed_clock_.IsValid()) {
+        const auto phase = fixed_clock_.PhaseAt(refresh_ordinal_);
         fixed_clock_.Reset(refresh_ordinal_, Milliseconds(refresh_clock_at_),
-                           refresh_rate_.Numerator, refresh_rate_.Denominator, cap);
+                            refresh_rate_.Numerator, refresh_rate_.Denominator, cap, phase,
+                            refresh_exact_time_);
       }
-      last_fixed_slot_.reset();
       next_held_slot_.reset();
       requested_slot_.reset();
       held_plan_.reset();
@@ -2399,6 +2448,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const bool full_base_ready = !pending.base_readiness.Pending() && pending.base_readiness.completed != UINT64_MAX;
     const bool active_pair = (pending.batch != nullptr && !pending.interpolation_closed && !cancelled()
                               && pending.next_phase < pending.batch->EndPhase());
+    const bool prior_picture = (last_picture_.source != 0
+        && (last_output_displayed_ || (last_output_on_fixed_grid_ && !output_queued_)));
+    const bool retained_picture = (prior_picture && counters_.enabled && !cancelled()
+        && (!last_picture_.IsBase() || next_base_was_pending_ == pending.source.sequence));
+    const bool planning = ((active_pair || retained_picture) && pending.source.sequence != 0);
+    const auto multiplier = active_pair ? pending.batch->multiplier : current_settings_.multiplier;
 
     const double cap_period = (cap != 0 ? 1000. / cap : 0.);
     const double refresh_period = variable_refresh_.PeriodMs();
@@ -2413,7 +2468,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     double submit_at = std::max(now, budget_floor);
     std::optional<int64_t> fixed_slot;
     bool fixed_budget_wait = false;
-    const bool use_fixed = (fixed_clock_.IsValid() && !cancelled() && (active_pair || cap != 0));
+    const bool use_fixed = (fixed_clock_.IsValid() && !cancelled() && (planning || cap != 0));
     const double lead = copy_submit + (use_fixed ? 0. : Milliseconds(display_cost_));
     const double base_tail = copy_submit + (use_fixed ? 0. : Milliseconds(base_display_cost_));
     const double continuous_lead = std::max(lead, base_tail);
@@ -2444,8 +2499,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       submit_at = std::max(budget_floor, physical_submit_at);
       first = submit_at + continuous_lead;
-      if (next_held_slot_ && first < *next_held_slot_) {
-        first = *next_held_slot_;
+      if (next_held_slot_ && first < next_held_slot_->time) {
+        first = next_held_slot_->time;
         submit_at = std::max(submit_at, first - continuous_lead);
       }
     }
@@ -2461,7 +2516,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (next != nullptr && (next->epoch != pending.source.epoch || next->sequence != pending.source.sequence + 1)) {
       next = nullptr;
     }
-    const bool planning = (active_pair && pending.source.sequence != 0);
     uint32_t phase = 0;
     bool hold = false;
     bool base_reachable = false;
@@ -2471,24 +2525,50 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       slot.fixed_grid = fixed_slot.has_value();
       slot.observed_revision = worker_->output_revision.load(std::memory_order_acquire);
       slot.last = last_picture_;
-      slot.slot_count = batch->multiplier + 1 + (next != nullptr ? 2 : 1);
+      slot.next_base_was_pending = next_base_was_pending_;
+      slot.last_can_be_kept = prior_picture;
+      slot.slot_count = multiplier + 1 + (next != nullptr ? 2 : 1);
       auto following = fixed_slot;
       double time = first;
+      const auto exact_now = ExactMilliseconds(sampled.time_since_epoch());
+      const auto exact_display_period = pacing::exact::Rational::FromLegacyMilliseconds(display_period);
+      const auto exact_cap_period = (cap != 0 ? pacing::exact::Rational(1000, cap) : pacing::exact::Rational{});
+      const auto exact_period = std::max(exact_display_period, exact_cap_period);
+      auto exact_first = exact_now + pacing::exact::Rational::FromLegacyMilliseconds(continuous_lead);
+      if (fixed_slot) {
+        exact_first = fixed_clock_.ExactTimeOf(*fixed_slot);
+      } else if (next_held_slot_ && first == next_held_slot_->time) {
+        exact_first = next_held_slot_->exact;
+      } else if (first > now + continuous_lead) {
+        auto floor = ExactMilliseconds(last_output_submitted_.time_since_epoch())
+            + (budget_floor >= physical_submit_at ? exact_cap_period : exact_display_period);
+        if (physical_submit_at > budget_floor && physical_submit_at == Milliseconds(last_output_scan_)) {
+          floor = ExactMilliseconds(last_output_scan_.time_since_epoch());
+        }
+        exact_first = floor + pacing::exact::Rational::FromLegacyMilliseconds(continuous_lead);
+      }
+      auto exact_time = exact_first;
       for (size_t j = 0; j < slot.slot_count; ++j) {
         double end = time + period;
+        auto exact_end = exact_time + exact_period;
         if (following) {
           following = fixed_clock_.NextAllowed(*following);
-          if (following) end = fixed_clock_.TimeOf(*following);
+          if (following) {
+            end = fixed_clock_.TimeOf(*following);
+            exact_end = fixed_clock_.ExactTimeOf(*following);
+          }
         }
-        slot.opportunities[j] = {.time = time, .width = fixed_slot ? end - time : period};
+        slot.opportunities[j] = {.time = time, .width = fixed_slot ? end - time : period,
+                                 .exact_time = exact_time, .exact_width = exact_end - exact_time};
         time = end;
+        exact_time = std::move(exact_end);
       }
 
       const auto current_source = pending.source.source_clock;
       const auto natural_delay = source_to_output_.value_or(Clock::duration{});
-      const auto media_due = (batch->media ? std::optional(Milliseconds(batch->media->base_due)) : std::nullopt);
-      const auto current_natural = Milliseconds(current_source + natural_delay);
-      const auto media_start = (batch->media ? std::optional(Milliseconds(batch->media->previous_due)) : std::nullopt);
+      const auto* current_media = (batch != nullptr && batch->media ? &*batch->media : nullptr);
+      const auto media_due = (current_media != nullptr ? std::optional(Milliseconds(current_media->base_due)) : std::nullopt);
+      const auto current_natural = current_source + natural_delay;
 
       auto next_clock = current_source;
       bool next_ready = false;
@@ -2510,16 +2590,19 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           ? std::max(Clock::duration{}, base_copy_gpu_cost_ - (sampled - base_copy.display_submitted))
           : Clock::duration{});
       const auto writable_at = (fixed_slot ? std::optional(first - fixed_clock_.PeriodMs()) : std::nullopt);
-      const auto append_pair = [&](uint64_t source, double nominal, uint32_t from, uint32_t failed,
+      const auto append_pair = [&](uint64_t source, Clock::time_point nominal, uint32_t from, uint32_t failed,
                                    const std::shared_ptr<Batch>& model, const std::shared_ptr<Images>& images,
-                                   bool base_readable, Clock::time_point arrived, std::optional<double> base_opportunity) {
-        const auto push = [&](uint32_t index, double prefer, std::optional<double> earliest,
+                                    bool base_readable, Clock::time_point arrived, std::optional<SlotTime> base_opportunity) {
+        const auto push = [&](uint32_t index, Clock::time_point prefer, const std::optional<SlotTime>& earliest,
                               pacing::CandidateForecast forecast) {
           const size_t i = slot.candidate_count++;
           if (pacing::CanReach(forecast, first)) {
             slot.ready |= pacing::ReadyMask{1} << i;
           }
-          slot.candidates[i] = {.picture = {source, index}, .nominal = prefer, .first_base_opportunity = earliest};
+          slot.candidates[i] = {.picture = {source, index}, .nominal = Milliseconds(prefer),
+                                .first_base_opportunity = (earliest ? std::optional(earliest->time) : std::nullopt),
+                                .exact_nominal = ExactMilliseconds(prefer.time_since_epoch()),
+                                .exact_first_base_opportunity = (earliest ? std::optional(earliest->exact) : std::nullopt)};
           forecasts[i] = std::move(forecast);
         };
         if (model != nullptr && !model->cancelled.load(std::memory_order_acquire)) {
@@ -2553,87 +2636,111 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             .elapsed = Milliseconds(sampled - arrived), .copy_tail = remaining,
             .ready_at = (base_readable ? std::optional(now) : std::nullopt),
             .writable_at = writable_at, .not_before = not_before};
-        if (submit_at <= now) {
+        if (submit_at <= now && !base_opportunity && pacing::CanReach(base, first)) {
           if (source == pending.source.sequence) {
-            pending.first_base_opportunity = pacing::ObserveBaseOpportunity(base_opportunity, {}, base, first);
-            base_opportunity = pending.first_base_opportunity;
-          } else if (pending.first_base_opportunity) {
-            base_opportunity = pacing::ObserveBaseOpportunity(base_opportunity, pending.first_base_opportunity, base, first);
-            if (base_opportunity) successor_opportunity_.emplace(source, *base_opportunity);
+            base_opportunity = pending.first_base_opportunity.emplace(SlotTime{first, exact_first});
+          } else if (pending.first_base_opportunity && pending.first_base_opportunity->exact < exact_first) {
+            base_opportunity = SlotTime{first, exact_first};
+            successor_opportunity_.emplace(source, *base_opportunity);
           }
         }
-        push(pacing::BASE_PHASE, not_before.value_or(nominal), base_opportunity, base);
+        push(pacing::BASE_PHASE, model != nullptr && model->media ? model->media->base_due : nominal, base_opportunity, base);
       };
       append_pair(pending.source.sequence, current_natural, pending.next_phase, pending.failed_phases,
                   batch, pending.images, full_base_ready, pending.source.arrival, pending.first_base_opportunity);
       base_reachable = (slot.ready & (pacing::ReadyMask{1} << (slot.candidate_count - 1))) != 0;
       if (next != nullptr) {
         const auto* prepared = (next->model_ready->load(std::memory_order_acquire) ? next->model : nullptr);
-        const auto next_batch = (prepared != nullptr && prepared->generation == batch->generation
+         const auto next_batch = (prepared != nullptr && (batch == nullptr || prepared->generation == batch->generation)
                                      && prepared->batch != nullptr
                                      && prepared->batch->reference_sequence == pending.source.sequence
                                     ? prepared->batch : nullptr);
-        const auto next_nominal = Milliseconds(next_clock + natural_delay);
+        const auto next_nominal = next_clock + natural_delay;
         append_pair(next->sequence, next_nominal, (next_batch == nullptr ? 1u : next_batch->FirstPhase()), 0,
                     next_batch, (next_batch == nullptr ? nullptr : prepared->images), next_ready, next->arrival,
                     (successor_opportunity_ ? std::optional(successor_opportunity_->second) : std::nullopt));
       }
 
-      const auto add_knot = [&](uint64_t source, double at) {
+      const auto add_knot = [&](uint64_t source, Clock::time_point at) {
         if (source_knots_.empty() || source_knots_.back().source < source) {
           try {
-            source_knots_.push_back({at, source});
+            source_knots_.push_back({Milliseconds(at), source, ExactMilliseconds(at.time_since_epoch())});
           } catch (const std::bad_alloc&) {
             // An accepted B still belongs to this output even without a forecast.
           }
         }
       };
       if (source_knots_.empty() && history_) {
-        add_knot(history_->sequence, Milliseconds(history_->source_clock + natural_delay));
+        add_knot(history_->sequence, history_->source_clock + natural_delay);
       }
       add_knot(pending.source.sequence, current_natural);
       if (next != nullptr) {
-        add_knot(next->sequence, Milliseconds(next_clock + natural_delay));
+        add_knot(next->sequence, next_clock + natural_delay);
       }
-      const auto future = std::upper_bound(source_knots_.begin(), source_knots_.end(), first,
-                                           [](double t, const auto& knot) { return t < knot.time; });
+        const auto future = std::upper_bound(source_knots_.begin(), source_knots_.end(), exact_first,
+                                             [](const auto& t, const auto& knot) { return t < *knot.exact_time; });
       if (future != source_knots_.begin()) {
         source_knots_.erase(source_knots_.begin(), future - 1);
       }
       std::array<pacing::SourceKnot, 2> media_reference{};
       std::span<const pacing::SourceKnot> reference = source_knots_;
-      if (media_start) {
-        media_reference = {{{*media_start, batch->reference_sequence},
-                            {*media_due, pending.source.sequence}}};
+      if (current_media != nullptr) {
+        media_reference = {{{Milliseconds(current_media->previous_due), batch->reference_sequence,
+                             pacing::exact::FromQpc(current_media->previous_qpc, 0, current_media->frequency)},
+                            {*media_due, pending.source.sequence,
+                             pacing::exact::FromQpc(current_media->current_qpc, 0, current_media->frequency)}}};
         reference = media_reference;
       }
 
-      uint8_t action = pacing::HOLD;
+      pacing::ReadyDecision decision;
       bool from_plan = false;
+      std::optional<PlanResult> proposal;
+      const auto use_plan = [&](PlanResult* result) {
+        if (!result->slot.Matches(slot, result->step, wake, now)) return false;
+        const auto step = result->step;
+        const pacing::Branch* projected = nullptr;
+        if (result->ready_branch) {
+          if (result->ready_branch->ready[step] != slot.ready) return false;
+          projected = &*result->ready_branch;
+        } else {
+          auto& branches = result->plan.branches;
+          std::erase_if(branches, [&](const auto& branch) { return branch.ready[step] != slot.ready; });
+          if (branches.empty()) return false;
+          projected = &branches.front();
+          for (const auto& branch : branches) {
+            if (branch.actions[step] != projected->actions[step] || branch.hold_kinds[step] != projected->hold_kinds[step]) {
+              return false;
+            }
+          }
+        }
+        if (nonblocking && projected->actions[step] == pacing::HOLD) return false;
+        for (size_t i = 0; i < slot.candidate_count; ++i) {
+          auto& candidate = result->slot.candidates[i];
+          if (!candidate.exact_first_base_opportunity && slot.candidates[i].exact_first_base_opportunity) {
+            candidate.first_base_opportunity = slot.candidates[i].first_base_opportunity;
+            candidate.exact_first_base_opportunity = slot.candidates[i].exact_first_base_opportunity;
+          }
+        }
+        decision = {.action = projected->actions[step], .hold_kind = projected->hold_kinds[step],
+                    .slot_count = result->slot.slot_count - step};
+        return true;
+      };
       if (!held_plan_ && submit_at <= now) {
         std::unique_lock lock(planner_mutex_, std::try_to_lock);
-        if (lock.owns_lock() && planner_result_ && planner_result_->slot.Matches(slot, 0, wake, now)
-            && planner_result_->slot.observed_revision == slot.observed_revision
-            && planner_result_->slot.ready == slot.ready) {
-          held_plan_ = std::exchange(planner_result_, std::nullopt);
+        if (lock.owns_lock() && planner_result_ && use_plan(&*planner_result_)) {
+          proposal = std::exchange(planner_result_, std::nullopt);
+          from_plan = true;
         }
       }
       if (held_plan_ && submit_at <= now) {
-        auto& result = *held_plan_;
-        if (result.slot.Matches(slot, result.step, wake, now)) {
-          auto& branches = result.plan.branches;
-          std::erase_if(branches, [&](const auto& branch) { return branch.ready[result.step] != slot.ready; });
-          if (!branches.empty()) {
-            action = branches.front().actions[result.step];
-            from_plan = std::ranges::all_of(branches, [&](const auto& branch) {
-              return branch.actions[result.step] == action;
-            });
-          }
+        if (use_plan(&*held_plan_)) {
+          proposal = std::exchange(held_plan_, std::nullopt);
+          from_plan = true;
+        } else {
+          held_plan_.reset();
         }
-        if (nonblocking && action == pacing::HOLD) from_plan = false;
-        if (!from_plan) held_plan_.reset();
       }
-      if (!held_plan_ && (submit_at > now || !full_base_ready)) {
+      if (!from_plan && !held_plan_ && (submit_at > now || !full_base_ready)) {
         const bool requested = (requested_slot_ && requested_slot_->Matches(slot, 0)
                                 && requested_slot_->ready == slot.ready
                                 && requested_slot_->observed_revision == slot.observed_revision);
@@ -2641,9 +2748,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           std::unique_lock lock(planner_mutex_, std::try_to_lock);
           if (lock.owns_lock()) {
             try {
-              planner_request_ = PlanRequest{.slot = slot, .multiplier = batch->multiplier, .now = now,
+              planner_request_ = PlanRequest{.slot = slot, .multiplier = multiplier, .now = now,
                   .reference = {reference.begin(), reference.end()},
-                  .forecasts = std::move(forecasts), .phases = std::move(phase_info)};
+                   .forecasts = forecasts, .phases = std::move(phase_info)};
               requested_slot_ = slot;
               planner_wake_.notify_one();
             } catch (const std::bad_alloc&) {
@@ -2653,11 +2760,29 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
       }
       if (!from_plan) {
-        auto immediate = slot.Input(batch->multiplier, reference);
-        immediate.opportunities = immediate.opportunities.first(1);
-        action = pacing::ChooseReady(immediate, slot.ready);
+        const auto immediate = slot.Input(multiplier, reference);
+        pacing::Branch ready_branch;
+        std::array<pacing::ReadyMask, 4> confirmed{};
+        std::span<const pacing::ReadyMask> confirmed_slots;
+        if (current_media != nullptr) {
+          const auto count = std::min(confirmed.size(), slot.slot_count);
+          confirmed[0] = slot.ready;
+          for (size_t i = 1; i < count; ++i) {
+            for (size_t c = 0; c < slot.candidate_count; ++c) {
+              const auto bit = pacing::ReadyMask{1} << c;
+              if ((slot.ready & bit) && pacing::CanReach(forecasts[c], slot.opportunities[i].time)) confirmed[i] |= bit;
+            }
+          }
+          confirmed_slots = {confirmed.data(), count};
+        }
+        decision = pacing::ChooseReadyDecision(immediate, slot.ready, &ready_branch, !nonblocking, confirmed_slots);
+        if (decision.hold_kind == pacing::HoldKind::WAIT_FOR_NEW_PHASE) {
+          proposal = PlanResult{.slot = slot, .ready_branch = ready_branch};
+          proposal->slot.slot_count = decision.slot_count;
+        }
       }
 
+      const auto action = decision.action;
       const bool legal = (action != pacing::HOLD && action < slot.candidate_count
                           && (slot.ready & (pacing::ReadyMask{1} << action)) != 0
                           && slot.candidates[action].picture.source == pending.source.sequence);
@@ -2674,24 +2799,35 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         pending.opportunity_us = static_cast<int64_t>(1000. * (first - Milliseconds(pending.source.arrival)));
         pending.opportunity_width_us = static_cast<int64_t>(1000. * slot.opportunities[0].width);
-        pending.natural_base_us = static_cast<int64_t>(1000. * (media_due.value_or(current_natural)
+        pending.natural_base_us = static_cast<int64_t>(1000. * (media_due.value_or(Milliseconds(current_natural))
                                                                - Milliseconds(pending.source.arrival)));
         pending.used_rolling_plan = from_plan;
       }
 #endif
       if (legal && !slot.candidates[action].picture.IsBase()) {
         phase = slot.candidates[action].picture.phase;
-      } else if (from_plan && action == pacing::HOLD && base_reachable) {
+      } else if (action == pacing::HOLD && base_reachable && decision.slot_count > 1
+                 && decision.hold_kind == pacing::HoldKind::WAIT_FOR_NEW_PHASE && proposal) {
+        hold = true;
+        held_plan_ = std::move(proposal);
+      } else if (action == pacing::HOLD && base_reachable && decision.hold_kind == pacing::HoldKind::KEEP_VISIBLE) {
         hold = true;
       }
-      if (!legal && !hold && !full_base_ready && pending.base_readiness.Pending()) {
+      if (!legal && !hold && !full_base_ready && pending.base_readiness.Pending() && submit_at <= now) {
         if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
         WaitForTarget(sampled + std::chrono::milliseconds(1), backpressure);
         continue;
       }
       if (!legal && !hold && media_due && first < *media_due) {
-        const auto phase_due = Milliseconds(batch->media->PhaseDue(pending.next_phase, batch->multiplier));
-        const auto next_media_time = (first < phase_due ? phase_due - lead : *media_due - base_tail);
+        auto next_media_time = *media_due - base_tail;
+        for (size_t c = 0; c < slot.candidate_count; ++c) {
+          const auto picture = slot.candidates[c].picture;
+          const auto& forecast = forecasts[c];
+          if (picture.source == pending.source.sequence && !picture.IsBase() && forecast.not_before
+              && *forecast.not_before > first) {
+            next_media_time = std::min(next_media_time, *forecast.not_before - forecast.copy_tail);
+          }
+        }
         submit_at = std::max(submit_at, next_media_time);
       }
       if (!legal && !hold && fixed_slot && full_base_ready && !media_due && !cancelled()) {
@@ -2761,19 +2897,20 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #endif
       continue;
     }
-    if (hold && held_plan_ && held_plan_->step + 1 < held_plan_->slot.slot_count) {
+    if (hold) {
       pending.used_optional_slot = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (xefg_stage_timing::Enabled()) ++pending.optional_holds;
 #endif
       if (fixed_slot) last_fixed_slot_ = fixed_slot;
-      next_held_slot_ = held_plan_->slot.opportunities[++held_plan_->step].time;
-      const auto resume_at = (fixed_slot ? pacing::FixedDecisionAt(*next_held_slot_, fixed_clock_.PeriodMs(),
+      const auto& next_slot = (held_plan_ ? held_plan_->slot.opportunities[++held_plan_->step] : slot.opportunities[1]);
+      next_held_slot_ = SlotTime{next_slot.time, *next_slot.exact_time};
+      const auto resume_at = (fixed_slot ? pacing::FixedDecisionAt(next_slot.time, fixed_clock_.PeriodMs(),
                                                                    continuous_lead, wake_latency)
-                                         : *next_held_slot_ - continuous_lead);
+                                          : next_slot.time - continuous_lead);
       const auto target = TimeAt(resume_at);
       WaitForTarget(target, backpressure);
-      if (!fixed_slot) waited_opportunity = OpportunityWake{*next_held_slot_, resume_at};
+      if (!fixed_slot) waited_opportunity = OpportunityWake{next_slot.time, resume_at};
       continue;
     }
 
@@ -2818,7 +2955,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           phase, copy.destination, copy.read_done);
       if (result == S_OK) {
         last_fixed_slot_ = fixed_slot;
+        last_output_on_fixed_grid_ = fixed_slot.has_value();
         last_picture_ = {pending.source.sequence, phase};
+        next_base_was_pending_.reset();
         pending.used_optional_slot |= base_reachable;
         pending.next_phase = phase + 1;
         pending.generated_copy.reset();
@@ -2854,15 +2993,22 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     counters_.last_present_result = result;
     if (result == S_OK) {
       last_fixed_slot_ = fixed_slot;
+      last_output_on_fixed_grid_ = fixed_slot.has_value();
       if (last_fixed_slot_ && sync > 1) *last_fixed_slot_ += sync - 1;
       last_picture_ = {pending.source.sequence, pacing::BASE_PHASE};
+      next_base_was_pending_.reset();
+      const auto* successor = (backpressure != nullptr ? backpressure->queued_base.load(std::memory_order_acquire) : nullptr);
+      if (successor != nullptr && successor->epoch == pending.source.epoch && successor->sequence == pending.source.sequence + 1
+          && successor->accepted <= last_output_submitted_) {
+        next_base_was_pending_ = successor->sequence;
+      }
       last_base_used_optional_slot_ = pending.used_optional_slot
-          || (pending.first_base_opportunity && first > *pending.first_base_opportunity);
+          || (pending.first_base_opportunity && first > pending.first_base_opportunity->time);
       if (pending.source.sequence != 0 && !last_base_used_optional_slot_) {
         if (pending.first_base_opportunity) {
           // Under missing scan feedback, a verified opportunity for B
           // reflects the producer's readiness better than the intake seed.
-          RefineSourceToOutput(TimeAt(*pending.first_base_opportunity) - pending.source.source_clock, false);
+          RefineSourceToOutput(TimeAt(pending.first_base_opportunity->time) - pending.source.source_clock, false);
         } else if (!source_to_output_) {
           RefineSourceToOutput(last_output_submitted_ - pending.source.source_clock, false);
         }
@@ -2880,7 +3026,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         history_.reset();
       }
     } else if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
-      if (!pending.used_optional_slot && pending.first_base_opportunity == first) {
+      if (!pending.used_optional_slot && pending.first_base_opportunity && pending.first_base_opportunity->time == first) {
         pending.first_base_opportunity.reset();
       }
     } else {

@@ -43,6 +43,20 @@ struct WindowPacingFixture {
     live = before;
     live.opportunities[0].time += live.opportunities[0].width;
     d3d12_test::Check(!before.Matches(live, 0, timer, 29.), "VFG Window does not carry a plan into the next scan");
+
+    // A forecast made before B's fence can include B's true readiness when
+    // the physical slot opens. Lack of samples leaves that readiness unknown.
+    live = before;
+    live.ready = 1;
+    ++live.observed_revision;
+    std::array<pacing::CandidateForecast, 1> forecasts{{{.sampled_at = 10.5, .copy_tail = 1.}}};
+    const std::span<const pacing::Opportunity> slot(before.opportunities.data(), 1);
+    d3d12_test::Check(pacing::BuildWorlds(forecasts, slot, 0, true).worlds[0].ready[0] == 0,
+                      "a pending B is not inferred without observation");
+    forecasts[0].stage_samples.Record(8.);
+    d3d12_test::Check(pacing::BuildWorlds(forecasts, slot, 0, true).worlds[0].ready[0] == live.ready
+                         && before.Matches(live, 0),
+                      "a confirmed B at the same planned opportunity selects its predicted observed branch");
   }
 
   static void CheckSourceAnchor() {
@@ -51,12 +65,22 @@ struct WindowPacingFixture {
     window.source_knots_.push_back({.time = 10.4, .source = 1});
     window.RefineSourceToOutput(10400us, false);
     window.RefineSourceToOutput(22400us, false);
-    d3d12_test::Check(window.source_to_output_ == 13400us && std::abs(window.source_knots_[0].time - 13.4) < 1e-9,
+    d3d12_test::Check(window.source_to_output_ == 13400us && std::abs(window.source_knots_[0].time - 13.4) < 1e-9
+                         && window.source_knots_[0].exact_time == pacing::exact::Rational(134, 10),
                       "VFG Window updates an intake estimate from the B-only opportunity");
     window.RefineSourceToOutput(24100us, true);
     window.RefineSourceToOutput(18400us, false);
     d3d12_test::Check(window.source_to_output_ == 24100us && std::abs(window.source_knots_[0].time - 24.1) < 1e-9,
                       "VFG Window uses matched actual scan in preference to an estimated B opportunity");
+    constexpr int64_t ticks = 499999, frequency = 10000000;
+    const auto point = TimeFromQpc(ticks, frequency);
+    const auto exact = pacing::exact::FromQpc(ticks, 0, frequency);
+    pacing::FixedOpportunityClock clock;
+    clock.Reset(3, Milliseconds(point), 60, 1, 40, 0., exact);
+    d3d12_test::Check(ExactMilliseconds(point.time_since_epoch()) == exact
+                         && clock.ExactTimeOf(3) == pacing::exact::Rational(499999, 10000)
+                         && clock.ExactTimeOf(4) == exact + pacing::exact::Rational(50, 3),
+                      "DXGI QPC and fixed opportunities keep their actual anchor on the source clock");
   }
 
   static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {
