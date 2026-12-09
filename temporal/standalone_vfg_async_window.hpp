@@ -37,13 +37,12 @@ class AsyncWindow {
     Clock::duration intake_wait{};
     uint64_t arrival_qpc = 0;
     Snapshot base, scene, gui, media;
-    EarlyModelColor early_color;
     std::shared_ptr<SourceTextures> textures;
     Window::PreparedModel model;
     Window::QueuedBase queued_base;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
-    uint64_t copy_value = 0, early_scene_value = 0, read_value = 0, closed_color_read = 0;
+    uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
     UINT sync = 0, flags = 0;
     bool base_closed = false, model_preparing = false;
     std::atomic_bool model_prepared{false};
@@ -70,14 +69,13 @@ class AsyncWindow {
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> producer_, physical_;
   IDXGISwapChain4* chain_ = nullptr;
-  ComPtr<ID3D12Fence> copied_, displayed_reads_, closed_color_reads_;
+  ComPtr<ID3D12Fence> copied_, displayed_reads_;
   std::array<Slot, 3> slots_;
   Slot* staged_ = nullptr;
   std::optional<UnstagedBase> unstaged_;
   Slot* queued_ = nullptr;
   Slot* presenting_ = nullptr;
   uint64_t copy_value_ = 0, read_value_ = 0, intake_count_ = 0;
-  uint64_t closed_color_read_ = 0, prepared_closed_color_read_ = 0;
   HRESULT transfer_error_ = S_OK;
   bool stop_ = false, reset_requested_ = false, model_reset_requested_ = false;
   std::atomic_bool draining_{false};
@@ -117,9 +115,6 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
                               (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get());
   if (FAILED(result)) return result;
-  if (output_.CanPackOnCopyQueue()) {
-    device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&closed_color_reads_));
-  }
   try {
     model_thread_ = std::thread([this] { PrepareQueuedModels(); });
     thread_ = std::thread([this] { Consume(); });
@@ -144,8 +139,6 @@ inline HRESULT AsyncWindow::WaitForFence(ID3D12Fence* fence, uint64_t value) noe
 inline HRESULT AsyncWindow::Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state,
                                  Slot& slot) noexcept {
   auto description = source->GetDesc();
-  const bool implicit_source = state == D3D12_RESOURCE_STATE_COMMON
-      && (description.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
   description.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
   description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   if (destination.image != nullptr) {
@@ -167,7 +160,7 @@ inline HRESULT AsyncWindow::Copy(Snapshot& destination, ID3D12Resource* source, 
                          Transition(destination.image.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
   const std::array after{Transition(destination.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
                         Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, state)};
-  if (state == D3D12_RESOURCE_STATE_COPY_SOURCE || implicit_source) {
+  if (state == D3D12_RESOURCE_STATE_COPY_SOURCE) {
     slot.commands->ResourceBarrier(1, &before[1]);
     slot.commands->CopyResource(destination.image.Get(), source);
     slot.commands->ResourceBarrier(1, &after[0]);
@@ -197,10 +190,8 @@ inline HRESULT AsyncWindow::Execute(Slot& slot) noexcept {
 inline void AsyncWindow::Reclaim() noexcept {
   const auto copied = copied_->GetCompletedValue();
   const auto read = displayed_reads_->GetCompletedValue();
-  const auto closed_read = (closed_color_reads_ != nullptr ? closed_color_reads_->GetCompletedValue() : 0);
   for (auto& slot : slots_) {
-    if (slot.state != State::RETIRING || slot.model_preparing || copied < slot.copy_value || read < slot.read_value
-        || closed_read < slot.closed_color_read) continue;
+    if (slot.state != State::RETIRING || slot.model_preparing || copied < slot.copy_value || read < slot.read_value) continue;
     slot.model = {};
     if (slot.textures.use_count() > 1) {
       // A source can still seed a new pair or supply its GUI. Keep that
@@ -214,11 +205,9 @@ inline void AsyncWindow::Reclaim() noexcept {
     slot.scene.source.Reset();
     slot.gui.source.Reset();
     slot.media.source.Reset();
-    slot.early_color = {};
     slot.copy_value = 0;
     slot.early_scene_value = 0;
     slot.read_value = 0;
-    slot.closed_color_read = 0;
     slot.state = State::FREE;
   }
 }
@@ -274,15 +263,6 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
   slot.frame.producer_fence = nullptr;
   slot.frame.producer_value = 0;
   slot.base.source = frame.complete_base;
-  if (closed_color_reads_ != nullptr && frame.enabled && frame.final_color == frame.complete_base && frame.ui == nullptr
-      && frame.color_state == D3D12_RESOURCE_STATE_COMMON && frame.producer_fence != nullptr && frame.producer_value != 0) {
-    uint32_t version = 0;
-    UINT bytes = sizeof(version);
-    if (SUCCEEDED(frame.complete_base->GetPrivateData(NVIDIA_VFG_CLOSED_COLOR_READS, &bytes, &version))
-        && bytes == sizeof(version) && version == NVIDIA_VFG_CLOSED_COLOR_READS_VERSION) {
-      slot.early_color = {.image = frame.complete_base, .producer = frame.producer_fence, .value = frame.producer_value};
-    }
-  }
   const auto distinct_scene = frame.enabled && frame.final_color != nullptr && frame.final_color != frame.complete_base;
   const auto copy_gui = frame.enabled ? frame.ui : nullptr;
   const auto copy_media = frame.enabled ? frame.media.interpolation_ui : nullptr;
@@ -402,11 +382,6 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.flags = flags;
   slot.model_prepared.store(false, std::memory_order_relaxed);
   slot.model_cancelled.store(false, std::memory_order_relaxed);
-  if (slot.early_color.image != nullptr) {
-    slot.closed_color_read = closed_color_read_ = slot.copy_value;
-    receipt->first_read_fence = closed_color_reads_.Get();
-    receipt->first_read_value = slot.closed_color_read;
-  }
   slot.queued_base = {.value = slot.copy_value, .epoch = slot.frame.source_epoch,
                       .sequence = slot.frame.source_sequence, .arrival = slot.arrival,
                       .accepted = Clock::now(),
@@ -438,13 +413,8 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
   SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG Model Input");
   std::unique_lock lock(mutex_);
   const auto next = [&]() -> Slot* {
-    Slot* first = (presenting_ != nullptr && !presenting_->model_prepared ? presenting_
-                  : queued_ != nullptr && !queued_->model_prepared ? queued_ : nullptr);
-    for (auto& slot : slots_) {
-      if (slot.state == State::RETIRING && slot.closed_color_read != 0 && !slot.model_prepared
-          && (first == nullptr || slot.copy_value < first->copy_value)) first = &slot;
-    }
-    return first;
+    if (presenting_ != nullptr && !presenting_->model_prepared) return presenting_;
+    return queued_ != nullptr && !queued_->model_prepared ? queued_ : nullptr;
   };
   for (;;) {
     wake_.wait(lock, [&] { return stop_ || model_reset_requested_ || next() != nullptr; });
@@ -475,22 +445,17 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
               .full_value = slot.copy_value, .clean_value = slot.frame.producer_value,
           });
         }
-        model = output_.PrepareModel(slot.frame, textures, &slot.model_cancelled,
-                                     slot.closed_color_read != 0 ? &slot.early_color : nullptr);
+        model = output_.PrepareModel(slot.frame, textures, &slot.model_cancelled);
       }
     } catch (...) {
       model.result = WindowResult::FAILED;
     }
-    const auto release = (slot.closed_color_read != 0
-        ? output_.SignalClosedColorRead(copied_.Get(), slot.closed_color_read, closed_color_reads_.Get()) : S_OK);
     lock.lock();
     if (slot.model_cancelled.load(std::memory_order_acquire)) output_.CloseModelOutput(model);
     slot.textures = std::move(textures);
     slot.model = std::move(model);
     slot.model_preparing = false;
     slot.model_prepared.store(true, std::memory_order_release);
-    if (slot.closed_color_read != 0) prepared_closed_color_read_ = slot.closed_color_read;
-    if (FAILED(release)) transfer_error_ = release;
     output_.NotifySourceAccepted();
     wake_.notify_all();
   }
@@ -579,10 +544,7 @@ inline HRESULT AsyncWindow::Drain() noexcept {
   draining_.store(true, std::memory_order_release);
   DiscardStaged();
   CancelModelPreparation();
-  wake_.wait(lock, [&] {
-    return presenting_ == nullptr && queued_ == nullptr && !model_reset_requested_
-        && prepared_closed_color_read_ >= closed_color_read_;
-  });
+  wake_.wait(lock, [&] { return presenting_ == nullptr && queued_ == nullptr && !model_reset_requested_; });
   if (FAILED(transfer_error_) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
     // A failed queue signal may have followed an executed command list.
     // Take a fresh tail on both queues before freeing any of their operands.
@@ -590,16 +552,9 @@ inline HRESULT AsyncWindow::Drain() noexcept {
     const auto new_read = physical_->Signal(displayed_reads_.Get(), read_value_);
     if (FAILED(new_copy)) return new_copy;
     if (FAILED(new_read)) return new_read;
-    if (closed_color_read_ != 0) {
-      const auto new_closed_read = output_.SignalClosedColorRead(copied_.Get(), closed_color_read_, closed_color_reads_.Get());
-      if (FAILED(new_closed_read)) return new_closed_read;
-    }
   }
   auto result = WaitForFence(copied_.Get(), copy_value_);
   if (SUCCEEDED(result)) result = WaitForFence(displayed_reads_.Get(), read_value_);
-  if (SUCCEEDED(result) && closed_color_read_ != 0) {
-    result = WaitForFence(closed_color_reads_.Get(), closed_color_read_);
-  }
   if (SUCCEEDED(result)) {
     Reclaim();
     transfer_error_ = S_OK;
@@ -646,8 +601,6 @@ inline AsyncWindow::~AsyncWindow() {
     for (auto& slot : slots_) {
       slot.allocator.Detach();
       slot.commands.Detach();
-      slot.early_color.image.Detach();
-      slot.early_color.producer.Detach();
       for (auto* texture : {&slot.base, &slot.scene, &slot.gui, &slot.media}) {
         texture->source.Detach();
         texture->image.Detach();

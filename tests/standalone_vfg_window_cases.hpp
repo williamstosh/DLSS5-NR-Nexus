@@ -534,13 +534,12 @@ struct ModelInputGate {
   }
 };
 
-enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE, EARLY_CLOSED_COLOR };
+enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE };
 
 inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED) {
   const bool disable = scenario == AsyncModelCase::DISABLED;
   const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER;
   const bool busy_base = scenario == AsyncModelCase::BUSY_BASE;
-  const bool early_color = scenario == AsyncModelCase::EARLY_CLOSED_COLOR;
   const auto script = std::make_shared<WorkerScript>();
   script->withhold_phases = !delayed && !busy_base;
   script->hold_publication = busy_base;
@@ -550,19 +549,6 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   auto base = gpu->Texture(WIDTH, HEIGHT, FORMAT);
   ComPtr<ID3D12Resource> clean, gui;
   ComPtr<ID3D12Fence> producer_gate;
-  if (early_color) {
-    auto shared = base->GetDesc();
-    shared.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    base.Reset();
-    Check(SUCCEEDED(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shared,
-              D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&base)))
-              && SUCCEEDED(base->SetPrivateData(backend::NVIDIA_VFG_CLOSED_COLOR_READS,
-                  sizeof(backend::NVIDIA_VFG_CLOSED_COLOR_READS_VERSION), &backend::NVIDIA_VFG_CLOSED_COLOR_READS_VERSION)),
-          "VFG early closed color has the frontend read lease");
-    Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer_gate))),
-          "VFG can hold the later complete B snapshot");
-  }
   Upload(gpu, base.Get(), Pixels(WIDTH, Pixel{20, 153, 52, 255}));
   if (delayed) {
     clean = gpu->Texture(WIDTH, HEIGHT, FORMAT);
@@ -683,8 +669,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     } while (vfg::Clock::now() < deadline);
     return status;
   };
-  backend::WindowFrameDx12 frame{.final_color = (early_color ? base.Get() : clean.Get()), .color_state = D3D12_RESOURCE_STATE_COMMON,
-       .producer_fence = (early_color ? gpu->fence.Get() : nullptr), .producer_value = (early_color ? gpu->serial : 0),
+  backend::WindowFrameDx12 frame{.final_color = clean.Get(), .color_state = D3D12_RESOURCE_STATE_COMMON,
       .source_epoch = 1, .source_sequence = 1, .color_version = 1,
       .frame_time_ms = (delayed || busy_base ? 80.f : 100.f), .color_space = SDR_SPACE,
       .ui = gui.Get(), .complete_base = base.Get()};
@@ -720,7 +705,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     Check(gpu->queue->Wait(producer_gate.Get(), 2) == S_OK, "VFG next clean scene is still on the producer queue");
   }
   window.Prepare(frame, &receipt);
-  if (delayed || early_color) {
+  if (delayed) {
     Check(gpu->queue->Wait(producer_gate.Get(), 3) == S_OK, "VFG next complete B has an independent later producer point");
   }
   auto accepted = std::async(std::launch::async, [&] { return window.Present(0, 0, &receipt); });
@@ -762,17 +747,6 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
           "VFG retires the cancelled model input on its actual D3D12 queue");
     Check(received_pair.wait_for(100ms) == std::future_status::timeout,
           "VFG cancelled model preparation cannot publish a pair before resize");
-  } else if (early_color) {
-    release_model();
-    Check(received_pair.wait_for(2s) == std::future_status::ready,
-          "VFG can prepare the pair before its private complete B snapshot");
-    const auto pair = received_pair.get();
-    Check(pair->early_color_input && script->images->input_ready->GetCompletedValue() >= pair->input_value
-              && receipt.first_read_fence->GetCompletedValue() < receipt.first_read_value,
-          "VFG input comes from already closed color and retains its frontend lease across the later B copy");
-    Check(SUCCEEDED(producer_gate->Signal(3))
-              && SUCCEEDED(receipt.first_read_fence->SetEventOnCompletion(receipt.first_read_value, nullptr)),
-          "VFG releases the frontend read lease after both copies retire");
   } else if (delayed) {
     release_model();
     // Cross the old 80 ms source budget with time left in the producer
@@ -876,7 +850,6 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
     RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::DISABLED);
     RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::DELAYED_PRODUCER);
     RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::BUSY_BASE);
-    RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::EARLY_CLOSED_COLOR);
   }
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;

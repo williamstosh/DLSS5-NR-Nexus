@@ -150,12 +150,6 @@ struct SourceTextures {
   uint64_t full_value = 0, clean_value = 0;
 };
 
-struct EarlyModelColor {
-  ComPtr<ID3D12Resource> image;
-  ComPtr<ID3D12Fence> producer;
-  uint64_t value = 0;
-};
-
 enum class ModelStage { QUEUED, INPUT_READY, SUBMITTING, CUDA, VERIFYING, COUNT };
 inline constexpr size_t MODEL_STAGE_COUNT = static_cast<size_t>(ModelStage::COUNT);
 static_assert(MODEL_STAGE_COUNT <= pacing::MAX_FORECAST_STAGES);
@@ -174,7 +168,6 @@ struct Batch {
   uint64_t input_value = 0;
   std::optional<MediaMidpoint> media;
   bool media_full_color = false;
-  bool early_color_input = false;
   std::shared_ptr<const SourceTextures> overlay;
   std::array<SharedImage, vfg::MAX_OUTPUT_SLOTS> outputs;
   std::atomic_bool cancelled{false};
@@ -483,15 +476,7 @@ class Window {
   ~Window();
 
   PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
-                              const std::atomic_bool* cancelled = nullptr, const EarlyModelColor* early_color = nullptr);
-  bool CanPackOnCopyQueue() const noexcept { return packed_input_queue_ != nullptr; }
-  HRESULT SignalClosedColorRead(ID3D12Fence* snapshot, uint64_t value, ID3D12Fence* released) noexcept {
-    std::scoped_lock lock(model_mutex_);
-    // The current model's input-ready signal was queued before this join.
-    // Retire the frontend slot after both reads, on the private copy queue.
-    const auto wait = packed_input_queue_->Wait(snapshot, value);
-    return FAILED(wait) ? wait : packed_input_queue_->Signal(released, value);
-  }
+                             const std::atomic_bool* cancelled = nullptr);
   void ReclaimModelCopies() noexcept {
     std::scoped_lock lock(model_mutex_);
     model_recordings_.RetireCompleted();
@@ -1174,7 +1159,6 @@ inline void RunGeneratorWorker(Worker& worker) {
         TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgDx12Work", TraceLoggingLevel(5),
             TraceLoggingUInt64(batch.generation, "WindowGeneration"), TraceLoggingUInt64(fence, "InputFence"),
             TraceLoggingBool(images->packed_on_copy_queue, "InputPackedOnCopyQueue"),
-            TraceLoggingUInt32(batch.early_color_input ? 1u : 0u, "InputReadFromClosedColor"),
             TraceLoggingUInt64(batch.input_value, "InputFenceValue"), TraceLoggingUInt32(phase, "Phase"),
             TraceLoggingUInt64(worker_begin, "WorkerBeginQpc"), TraceLoggingUInt64(bound_at, "BoundAtQpc"),
             TraceLoggingUInt64(work.submit_begin, "SubmitBeginQpc"), TraceLoggingUInt64(work.submit_end, "SubmitEndQpc"),
@@ -1975,7 +1959,7 @@ inline void Window::ObserveOutput() noexcept {
 
 inline Window::PreparedModel Window::PrepareModel(
     const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
-    const std::atomic_bool* cancelled, const EarlyModelColor* early_color) {
+    const std::atomic_bool* cancelled) {
   std::scoped_lock admission(model_mutex_);
   if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return {};
   const auto settings = settings_();
@@ -2090,12 +2074,9 @@ inline Window::PreparedModel Window::PrepareModel(
   auto& recordings = (images->packed_on_copy_queue ? *packed_model_recordings_ : model_recordings_);
   auto* input_queue = (images->packed_on_copy_queue ? packed_input_queue_.Get() : input_queue_.Get());
   const auto pack = [&](const ModelSource& model, uint32_t index) -> HRESULT {
-    const auto* borrowed = (&model == &current && !clean && images->packed_on_copy_queue ? early_color : nullptr);
-    auto* color = (borrowed != nullptr ? borrowed->image.Get()
-                                      : clean ? model.textures->clean.Get() : model.textures->complete_base.Get());
+    auto* color = (clean ? model.textures->clean.Get() : model.textures->complete_base.Get());
     const auto state = (clean ? model.scene_state : D3D12_RESOURCE_STATE_COMMON);
-    auto* producer = (borrowed != nullptr ? borrowed->producer.Get() : model.textures->producer.Get());
-    const auto value = (borrowed != nullptr ? borrowed->value : clean ? model.textures->clean_value : model.textures->full_value);
+    const auto value = (clean ? model.textures->clean_value : model.textures->full_value);
     HRESULT result = S_OK;
     auto* recording = recordings.Start(true, &result);
     if (recording == nullptr) return result;
@@ -2133,7 +2114,7 @@ inline Window::PreparedModel Window::PrepareModel(
         recording->commands->ResourceBarrier(1, &barrier);
       }
     }
-    result = input_queue->Wait(producer, value);
+    result = input_queue->Wait(model.textures->producer.Get(), value);
     if (FAILED(result)) {
       recording->commands->Close();
       recording->color_binding.DiscardRecording();
@@ -2179,7 +2160,6 @@ inline Window::PreparedModel Window::PrepareModel(
   batch->input_value = input_value;
   batch->media = media;
   batch->media_full_color = media_full_color;
-  batch->early_color_input = (early_color != nullptr && !clean && images->packed_on_copy_queue);
   const auto queued = Clock::now();
   for (auto phase = batch->FirstPhase(); phase < batch->EndPhase(); ++phase) {
     batch->phases[phase - 1].Enter(ModelStage::QUEUED, queued);

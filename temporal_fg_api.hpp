@@ -114,9 +114,6 @@ enum class PacingOwner : uint8_t { UNCONFIRMED, NVIDIA_DRIVER, INTEL_SDK, NEXUS 
 // select isolated application buffers without changing the window-function ABI.
 inline constexpr GUID NVIDIA_VFG_PHYSICAL_OUTPUT{0x82d29896, 0x1ed2, 0x4d75, {0x96, 0x63, 0x66, 0xaf, 0x2d, 0xc0, 0x3a, 0x25}};
 inline constexpr uint32_t NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION = 1;
-// Marks frontend-owned closed color whose reader fence can cover simultaneous model and B copies.
-inline constexpr GUID NVIDIA_VFG_CLOSED_COLOR_READS{0x8ae6d562, 0xd075, 0x4b09, {0xa2, 0x3f, 0xd1, 0x3a, 0xc9, 0xe0, 0x52, 0x4c}};
-inline constexpr uint32_t NVIDIA_VFG_CLOSED_COLOR_READS_VERSION = 1;
 inline constexpr GUID NVIDIA_VFG_RETRY_DXGI{0x96fe864f, 0xe21f, 0x451a, {0x89, 0x6f, 0x64, 0x26, 0x88, 0x9b, 0xee, 0x4c}};
 // Switching from an unsynchronized retry to a synchronized one requires dropping ALLOW_TEARING.
 inline constexpr UINT NVIDIA_VFG_RETRY_PACING_FLAGS = DXGI_PRESENT_DO_NOT_WAIT | DXGI_PRESENT_ALLOW_TEARING;
