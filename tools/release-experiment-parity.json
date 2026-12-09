@@ -396,7 +396,7 @@
       "sources": [
         ["dlssnr.hpp", "kSetXeFGInterpolations.Commit(static_cast<float>(count))"],
         ["temporal_window.hpp", ".read_output_fps = +[](void* window_context)"],
-        ["temporal/standalone_xefg_present_adapter.hpp", "finish_limit(submitted_frames)"],
+        ["temporal/standalone_xefg_present_adapter.hpp", "account_accepted(owner.receipt.generation_scheduled ? native.sdk_present.framesPresented : 1, entered)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options.paths, InitialCompatibilityCapacity("],
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options->paths, capacity)"],
         [

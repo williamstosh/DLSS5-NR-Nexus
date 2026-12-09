@@ -68,6 +68,7 @@ struct Mock {
   std::optional<uint32_t> format_max_interpolations;
   uint32_t sdk_interpolations = 0;
   uint32_t output_fps = 0;
+  backend::fg_limit::Clock::time_point proxy_entered;
   std::optional<uint32_t> reported_frames;
   std::optional<DXGI_FRAME_STATISTICS> display_statistics;
   IDXGIFactory2* initialization_factory = nullptr;
@@ -207,6 +208,7 @@ struct Mock {
         return S_OK;
       }
       ++m.present_calls;
+      m.proxy_entered = backend::fg_limit::Clock::now();
       m.status = {.framesPresented = (m.enabled && !m.wants_reset
                                          ? m.reported_frames.value_or(1u + m.sdk_interpolations) : 1u),
                   .frameGenResult = (m.enabled && m.wants_reset ? XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES
@@ -496,42 +498,52 @@ void RunOutputLimit(Check check) {
 
   check(prepare(1) && present() == S_OK && !receipt.generation_scheduled && owner.last_group_frames == 1,
         "the first history-seeding B consumes a single frame of output budget");
-  const auto due = owner.output_limit_clock.Deadline(mock.output_fps, 4);
-  check(prepare(2) && present() == S_OK && Clock::now() >= due && receipt.generation_scheduled
+  const auto after_one = owner.output_limit_clock.Deadline(mock.output_fps, 1);
+  check(prepare(2) && present() == S_OK && mock.proxy_entered >= after_one && receipt.generation_scheduled
             && owner.last_group_frames == 4 && mock.present_calls == 2,
-        "the blocking managed owner consumes the full confirmed 4x group budget at the app turn");
+        "B-only to 4x: the real blocking SDK call follows the previous B's one-frame budget");
+  mock.reported_frames = 1;
+  const auto after_four = owner.output_limit_clock.Deadline(mock.output_fps, 4);
+  check(prepare(3) && present() == S_OK && mock.proxy_entered >= after_four && !receipt.generation_scheduled
+            && owner.last_group_frames == 1 && mock.present_calls == 3,
+        "4x to B-only: the real blocking SDK call follows the previous group's four-frame budget");
   const auto limit = adapter::QueryDiagnostics(&owner).output_limit;
   check(limit.has_value() && limit->target_fps == 20 && limit->owner == backend::PacingOwner::NEXUS
             && limit->accepted_fps == 0.f && mock.sleep.minimumIntervalUs == 0,
         "the software cap is separate from XeLL; proxy success does not report physical FPS");
 
   constexpr auto nonblocking = DXGI_PRESENT_DO_NOT_WAIT;
-  check(prepare(3, true), "prepare the next B once for its nonblocking retries");
+  mock.reported_frames.reset();
+  owner.output_limit_clock.Accepted(mock.output_fps, 1, Clock::now() - std::chrono::milliseconds(100), false);
+  check(prepare(4, true) && present(nonblocking) == S_OK && receipt.generation_scheduled && owner.last_group_frames == 4,
+        "B-only to 4x: a nonblocking SDK call is allowed after the one-frame budget with four-frame time still left");
+  mock.reported_frames = 1;
+  check(prepare(5, true), "prepare the next B once for its nonblocking retries");
   const auto id = adapter::NextPresentId(&owner);
   const auto hold_until = Clock::now() + std::chrono::seconds(5);
   owner.output_limit_clock.Accepted(mock.output_fps, 4, hold_until, false);
   check(present(nonblocking) == DXGI_ERROR_WAS_STILL_DRAWING && present(nonblocking) == DXGI_ERROR_WAS_STILL_DRAWING
             && present(DXGI_PRESENT_TEST) == S_OK && adapter::NextPresentId(&owner) == id
-            && receipt.source_sequence == 3 && mock.present_calls == 2,
-        "a cap-induced busy and a TEST do not touch the prepared source or enter the SDK");
+            && receipt.source_sequence == 5 && mock.present_calls == 4,
+        "4x to B-only: nonblocking retries and a TEST preserve the source while the previous group still owns the budget");
 
   mock.output_fps = 0;
   mock.present = DXGI_ERROR_WAS_STILL_DRAWING;
-  check(present(nonblocking) == DXGI_ERROR_WAS_STILL_DRAWING && mock.present_calls == 3 && mock.bound_ids.back() == id
+  check(present(nonblocking) == DXGI_ERROR_WAS_STILL_DRAWING && mock.present_calls == 5 && mock.bound_ids.back() == id
             && !adapter::QueryDiagnostics(&owner).output_limit,
         "turning off the limit releases the original retry and exposes the real SDK busy");
   mock.present = S_OK;
-  check(present(nonblocking) == S_OK && mock.present_calls == 4 && mock.bound_ids.back() == id,
+  check(present(nonblocking) == S_OK && mock.present_calls == 6 && mock.bound_ids.back() == id,
         "the same source settles once after SDK backpressure");
 
   mock.output_fps = 104;
   mock.reported_frames = 1;
   const auto live_cap = [&] { return adapter::QueryDiagnostics(&owner).output_limit; };
-  check(prepare(4, true) && present(nonblocking) == S_OK && !receipt.generation_scheduled
+  check(prepare(6, true) && present(nonblocking) == S_OK && !receipt.generation_scheduled
             && owner.last_group_frames == 1 && live_cap().has_value() && live_cap()->target_fps == 104,
         "confirmed B-only output uses the full target as the base limit, regardless of selected multiplier");
   mock.reported_frames.reset();
-  uint64_t next_sequence = 5;
+  uint64_t next_sequence = 7;
   for (const uint32_t count : {2u, 1u}) {
     const auto selection = adapter::ApplySettings(&owner, {.interpolations = count, .output_fps = 104});
     const bool seeded = prepare(next_sequence++) && present() == S_OK && !receipt.generation_scheduled;

@@ -414,7 +414,6 @@ inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false, boo
   handoff.base_active = true;
   handoff.native_resize = false;
   handoff.replacement = std::move(owner.window);
-  owner.ResetOutputLimit();
   owner.diagnostics.settings = {.requested = owner.diagnostics.settings.requested};
   owner.diagnostics.submission = {};
   owner.status.enabled = false;
@@ -855,7 +854,6 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
           if (!replacement->TakeOutputFrom(base.Get(), accepted_bases)) return true;
         }
         owner.window = std::move(handoff.replacement);
-        owner.ResetOutputLimit();
         owner.diagnostics.settings = selection;
         owner.next_present_id = 1;
         handoff.base_active = false;
@@ -1004,30 +1002,16 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       owner.SetOutputFps(live_fps);
     }
     const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
-    const auto limit_busy = [&] {
-      return nonblocking && fg_limit::Clock::now() < owner.output_limit_clock.Deadline(owner.output_fps, owner.last_group_frames);
-    };
-    const auto report_limit_busy = [&] {
-      // The frontend keeps its closed B. Only a real attempted Present may
-      // create an SDK/relay retry ticket or advance the source identity.
-      owner.status.last_present_result = DXGI_ERROR_WAS_STILL_DRAWING;
-      if (receipt != nullptr) {
-        *receipt = owner.receipt;
-      }
-      return DXGI_ERROR_WAS_STILL_DRAWING;
-    };
-    const auto finish_limit = [&](uint32_t frames) {
-      const auto cap = owner.output_fps;
-      if (cap == 0) return;
-      const auto revision = owner.output_limit_revision;
-      const auto due = owner.output_limit_clock.Deadline(cap, frames);
-      bool waited = false;
-      while (!nonblocking && revision == owner.output_limit_revision) {
+    bool limit_waited = false;
+    const auto wait_for_turn = [&] {
+      for (;;) {
+        // The last accepted group's cost is known before entering this one.
+        const auto due = owner.output_limit_clock.Deadline(owner.output_fps, owner.last_group_frames);
         const auto now = fg_limit::Clock::now();
-        if (due <= now) break;
-        waited = true;
-        // Game production and the vendor Present have already consumed part
-        // of this budget. The physical writer can keep draining during this wait.
+        if (due <= now) return true;
+        if (nonblocking) return false;
+        limit_waited = true;
+        const auto revision = owner.output_limit_revision;
         const auto recheck = (read_output_fps == nullptr ? due : (std::min)(due, now + std::chrono::milliseconds(16)));
         owner.output_limit_changed.wait_until(lock, recheck);
         if (read_output_fps != nullptr && revision == owner.output_limit_revision) {
@@ -1038,9 +1022,25 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
             owner.SetOutputFps(fps);
           }
         }
+        if (revision != owner.output_limit_revision) {
+          limit_waited = false;
+        }
       }
-      if (revision != owner.output_limit_revision) return;
-      owner.output_limit_clock.Accepted(cap, frames, fg_limit::Clock::now(), waited);
+    };
+    const auto report_limit_busy = [&] {
+      // The frontend keeps its closed B. Only a real attempted Present may
+      // create an SDK/relay retry ticket or advance the source identity.
+      owner.status.last_present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      if (receipt != nullptr) {
+        *receipt = owner.receipt;
+      }
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    };
+    const auto account_accepted = [&](uint32_t frames, fg_limit::Clock::time_point entered) {
+      const auto cap = owner.output_fps;
+      if (cap == 0) return;
+      // Include time spent entering and returning from the real SDK call.
+      owner.output_limit_clock.Accepted(cap, frames, entered, limit_waited);
       owner.last_group_frames = frames;
       owner.diagnostics.output_limit = OutputLimitStatus{.target_fps = cap, .owner = PacingOwner::NEXUS,
           .software_waits = owner.output_limit_clock.Waits()};
@@ -1060,7 +1060,8 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       }
       HRESULT result;
       const bool accepted_retry = retrying && handoff.retry_base.PhysicallyAccepted();
-      if (!accepted_retry && limit_busy()) return report_limit_busy();
+      if (!accepted_retry && !wait_for_turn()) return report_limit_busy();
+      const auto entered = (owner.output_fps == 0 ? fg_limit::Clock::time_point{} : fg_limit::Clock::now());
       if (retrying) {
         // The SDK can return WAS_STILL_DRAWING after a synchronous relay
         // already got S_OK for this B. This retry only owes the app receipt.
@@ -1092,7 +1093,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         owner.receipt = {};
       }
       if (result == S_OK) {
-        finish_limit(1);
+        account_accepted(1, entered);
       }
       return result;
     };
@@ -1118,7 +1119,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       return (FAILED(cancel) ? cancel : DXGI_ERROR_INVALID_CALL);
     }
     if (owner.next_present_id == 0) return DXGI_ERROR_INVALID_CALL;
-    if (!owner.prepare_failure.has_value() && limit_busy()) return report_limit_busy();
+    if (!owner.prepare_failure.has_value() && !wait_for_turn()) return report_limit_busy();
     if (owner.deferred.has_value()) {
       PrepareResolved(&owner, owner.deferred->frame);
     } else if (!owner.pending && !owner.prepare_failure.has_value()) {
@@ -1133,14 +1134,13 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
           .present_id = owner.next_present_id, .enabled = false, .do_not_wait = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0});
     }
     HRESULT result = DXGI_ERROR_WAS_STILL_DRAWING;
-    uint32_t submitted_frames = 1;
-    const auto output_limit_revision = owner.output_limit_revision;
     if (owner.prepare_failure.has_value()) {
       result = *owner.prepare_failure;
       owner.prepare_failure.reset();
     } else if (owner.pending) {
       if (take_pending_base()) return present_host_base();
       sdk::Receipt native;
+      const auto entered = (owner.output_fps == 0 ? fg_limit::Clock::time_point{} : fg_limit::Clock::now());
       result = owner.window->Present(sync, flags, nullptr, &native);
       TranslateReceipt(&owner, native);
       if (native.recoverable_output_failure && take_pending_base()) return present_host_base();
@@ -1157,8 +1157,8 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         }
         if (owner.receipt.generation_scheduled) {
           owner.status.generated_dispatches += native.sdk_present.framesPresented - 1;
-          submitted_frames = native.sdk_present.framesPresented;
         }
+        account_accepted(owner.receipt.generation_scheduled ? native.sdk_present.framesPresented : 1, entered);
       }
     }
     owner.status.last_present_result = result;
@@ -1184,9 +1184,6 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       }
     }
     if (receipt != nullptr) *receipt = owner.receipt;
-    if (result == S_OK && output_limit_revision == owner.output_limit_revision) {
-      finish_limit(submitted_frames);
-    }
     return result;
   } catch (...) {
     return E_FAIL;
