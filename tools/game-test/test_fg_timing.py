@@ -355,12 +355,17 @@ class VfgTimingTests(unittest.TestCase):
     def test_worker_timing_can_arrive_after_base_and_requires_the_same_fence(self):
         trace, display = self.fixture()
         worker_fields = dict(WindowGeneration="7", InputFence="90", InputFenceValue="11",
-                             Phase="3", PhasePublishedQpc="156", SubmitBeginQpc="147")
+                             Phase="3", PhasePublishedQpc="156", SubmitBeginQpc="147",
+                             InputPackedOnCopyQueue="true")
         trace["work"] = [dict(pid=12, tid=99, qpc=169, fields=worker_fields),
                          dict(pid=12, tid=99, qpc=170, fields=dict(worker_fields, InputFence="89"))]
         after = timing.reduce_vfg_timeline(trace, display)["attempts"][-1]
         self.assertEqual((after["last_wait_phase"], after["last_phase_wait_wake_qpc"]), (3, 154))
         self.assertEqual([work["PhasePublishedQpc"] for work in after["worker_phases"]], [156])
+        self.assertIs(after["worker_phases"][0]["InputPackedOnCopyQueue"], True)
+        worker_fields["InputPackedOnCopyQueue"] = "false"
+        after = timing.reduce_vfg_timeline(trace, display)["attempts"][-1]
+        self.assertIs(after["worker_phases"][0]["InputPackedOnCopyQueue"], False)
         trace["valid"] = False
         self.assertNotIn("worker_phases", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
 
