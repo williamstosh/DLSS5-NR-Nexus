@@ -288,6 +288,21 @@ struct Worker {
     }
   }
 
+  // Called once after a successful EndPair with the worker lock held. If B
+  // overtook the only Run, its export can still inform the next pair. EndPair
+  // is an upper bound on readiness; a later Run would contaminate this sample.
+  void RecordOvertakenExport(const Batch& batch, uint64_t revision, uint64_t exported,
+                            uint64_t completed, Clock::time_point observed) noexcept {
+    if (stopping || revision != request.revision || batch.generation != timing_generation
+        || exported == 0 || completed == UINT64_MAX || completed < exported
+        || !batch.base_presented.load(std::memory_order_acquire) || batch.queued_at == Clock::time_point{}) return;
+    const auto index = batch.FirstPhase() - 1;
+    if ((batch.unavailable_phases.load(std::memory_order_acquire) & (1u << (index + 1))) != 0
+        || batch.phases[index].entered[static_cast<size_t>(ModelStage::PUBLISHING)].load(std::memory_order_acquire)
+               != Clock::time_point{}) return;
+    playout_service_times[index].Record(Milliseconds(observed - batch.queued_at));
+  }
+
   void NotifyOutput() noexcept {
     output_revision.fetch_add(1, std::memory_order_release);
     SetEvent(output_changed.get());
@@ -1034,6 +1049,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     bool can_retry_evaluation = false;
     bool completed_phase = false;
     bool inputs_retired = true;
+    uint64_t lone_first_export = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool tracing = xefg_stage_timing::Enabled();
     const auto* run_trace = (tracing ? &batch.run_trace : nullptr);
@@ -1093,6 +1109,7 @@ inline void RunGeneratorWorker(Worker& worker) {
           }
           const auto submitted = generator->SubmitPhase(phase, bank_offset + phase - 1, run_trace);
           if (submitted) {
+            lone_first_export = (phase == batch.FirstPhase() ? submitted.submitted_value : 0);
             batch.phases[phase - 1].Enter(ModelStage::CUDA);
             worker.RecordSubmittedPhase(batch, phase, revision);
             worker.NotifyOutput();
@@ -1129,7 +1146,11 @@ inline void RunGeneratorWorker(Worker& worker) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto retired_at = stamp();
 #endif
+    const auto observed = Clock::now();
     lock.lock();
+    if (error.Ok() && lone_first_export != 0 && batch.base_presented.load(std::memory_order_acquire)) {
+      worker.RecordOvertakenExport(batch, revision, lone_first_export, images->image_ready->GetCompletedValue(), observed);
+    }
     if (worker.timing_generation == batch.generation && worker.calibration_input == batch.input_value) {
       worker.calibration_input.reset();
     }
