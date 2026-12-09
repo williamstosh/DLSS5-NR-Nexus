@@ -48,7 +48,7 @@ This page describes the features in v1.0.0. See the guide for compatibility cond
 
 | Feature | What you can use it for |
 | --- | --- |
-| **Estimate missing motion and choose shared depth** | Turn on **Optical flow and depth estimation** to use NVIDIA Optical Flow or AMD Optical Flow when game motion is unavailable. Present NR, Nexus DLAA and independent FG share the depth estimator: Fixed plane, DA2 every frame, and Intermittent DA2 + reprojection (default). Estimation is off by default; valid game guides can still be used. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
+| **Estimate missing motion** | Turn on **Optical flow estimation** to use NVIDIA Optical Flow or AMD Optical Flow when game motion is unavailable. Present NR, Nexus DLAA and independent FG prefer valid game depth and use a fixed plane when depth is missing. Optical flow estimation is off by default. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
 | **Independent frame generation** | Turn on estimation, then enable independent FG for a compatible game without active FG. It can run with NR off. Compatible DX11 Bridge/DX12 windows default to Intel XeSS-FG; Vulkan uses AMD FSR. Nexus-estimated guides are the general route. Selected DirectX paths can instead use game guides that pass their checks; native motion and depth are not a general independent FG capability. Compatible DX11 and DX12 windows can use 3× or 4× XeSS-FG with selectable pacing. With estimated optical flow, independent FG worked in menus and pre-rendered cutscenes in Mafia: Definitive Edition. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
 | **Foveated NR and optical-flow accumulation** | Prioritize detail in an adjustable area, and use motion to stabilize NR edits across frames. Both work with the other quality controls on compatible paths. [Quality controls](docs/USER_GUIDE.md#en-quality) |
 | **Nexus optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. Use it on a compatible path with the game's and other add-ons' temporal upscaling and DLAA disabled. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
@@ -87,7 +87,7 @@ Choose the Windows x64 installation ZIP under **Assets** on the release page.
 3. Copy **`renodx-dlss5.addon64`** and the entire **`nexus-temporal/`** folder to the active ReShade Add-on directory. Follow `AddonPath` if configured.
 4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Put `nvngx_dlssnr.dll` beside the add-on or game EXE without renaming it. This community build targets GeForce RTX 20–50 series.
 5. **For Nexus optical-flow DLAA:** Put the bundled `nvngx_dlss.dll` beside the add-on only if there is no compatible SR DLL there. Keep the game's own SR files.
-6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow and depth estimation** if needed. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
+6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** if needed. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
 
 Use full Add-on ReShade only in single-player environments that permit modifications. Install a single NR add-on for the game and keep the bundled license files.
 
@@ -191,7 +191,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 ```
 
 On the development branch, use a D-drive checkout for the fixed temporal dependency preparation.
-[host/temporal-lock.json](host/temporal-lock.json) pins the frame-generation, estimation and depth assets.
+[host/temporal-lock.json](host/temporal-lock.json) pins the frame generation and optical flow inputs.
 The output is **`build/Release/renodx-dlss5.addon64`**, with the companion DLL and assets in **`build/Release/nexus-temporal/`**.
 For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP.
 
@@ -200,9 +200,7 @@ pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Sourc
 pwsh ./tools/package.ps1
 ```
 
-The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. Keep companion files in their package layout when testing. The package includes the FG provider and one shared depth model,
-`nexus-temporal/depth-anything-v2-small-nexus.onnx`. Setup renames an existing, hash-verified
-`depth-anything-v2-small-xefg.onnx` in the local dependency directory without regenerating it.
+The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. Keep companion files in their package layout when testing. The package includes the FG provider. DA2 is retained for source research only. `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` prepares its separately pinned test inputs.
 
 Run software regressions with `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`.
 Vulkan tests prepare pinned, SHA-256-checked public headers under `.local/`.
@@ -311,7 +309,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 | 能力 | 玩家用途 |
 | --- | --- |
-| **补足缺失的运动矢量，共用深度设置** | 开启**光流和深度估算**之后，缺少游戏运动矢量时可用 NVIDIA 光流或 AMD 光流。Present NR、Nexus DLAA 和独立补帧共用深度估算器：固定平面、每帧 DA2 或间歇 DA2＋重投影（默认）。估算默认关闭，游戏的有效引导仍可使用。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
+| **补足缺失的运动矢量** | 开启**光流估算**后，缺少游戏运动矢量时可用 NVIDIA 光流或 AMD 光流。Present NR、Nexus DLAA 和独立补帧优先使用有效的游戏深度，缺少深度时使用固定平面。光流估算默认关闭。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
 | **独立补帧** | 开启估算后，为未启用其他补帧的兼容游戏开启独立补帧，关闭 NR 时也可使用。兼容 DX11 Bridge／DX12 窗口默认用 Intel XeSS-FG；Vulkan 使用 AMD FSR。独立补帧通常使用 Nexus 估算引导；部分 DirectX 路径可采用通过检查的原生引导，不是所有后端都支持原生运动和深度。兼容的 DX11／DX12 窗口可采用 3×／4× XeSS-FG，并选择排帧方案。使用估算光流时，《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
 | **中心画质优先与光流累积** | 在可调区域优先保留细节，并利用运动信息稳定连续帧的 NR 编辑。兼容路径下可以与其他画质控件搭配。[画质设置](docs/USER_GUIDE.md#zh-quality) |
 | **Nexus 光流 DLAA** | 在游戏输出分辨率平滑边缘，无需放大画面。适用于兼容路径，使用前关闭游戏及其他插件的时域超分和 DLAA。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
@@ -350,7 +348,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 3. 将 **`renodx-dlss5.addon64`** 和整个 **`nexus-temporal/`** 放到 ReShade 实际加载的 Add-on 目录；已配置 `AddonPath` 时使用该路径。
 4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原文件名，放到插件旁或游戏 EXE 旁。这个社区版本面向 GeForce RTX 20–50 系列。
 5. **用于 Nexus 光流 DLAA：** 插件旁缺少兼容 SR DLL 时，放入包内的 `nvngx_dlss.dll`。保留游戏自带 SR 文件。
-6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 按需开启**光流和深度估算**。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
+6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 按需开启**光流估算**。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
 
 完整 Add-on ReShade 仅用于允许修改的单机环境。同一游戏只保留一套生效的 NR 插件，并保留随包许可文件。
 
@@ -458,8 +456,7 @@ pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Sourc
 pwsh ./tools/package.ps1
 ```
 
-准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。测试时保持包内伴随文件布局。包内含 FG 组件和一份共用深度模型
-`nexus-temporal/depth-anything-v2-small-nexus.onnx`。本地依赖目录已有 `depth-anything-v2-small-xefg.onnx` 时，准备脚本会在校验哈希后直接改名，省去重新生成。
+准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。测试时保持包内伴随文件布局。包内含 FG 组件。DA2 仅保留源码供研究，可用 `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` 准备独立锁定的测试输入。
 
 软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
 Vulkan 测试会在 `.local/` 准备固定且校验 SHA-256 的公开头文件；`SoftwareOnly`

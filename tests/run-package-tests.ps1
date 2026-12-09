@@ -152,9 +152,8 @@ try {
     Assert-Test ($taskReShadeHash -ceq $taskReShadeReceipt.dllSha256 -and
         $taskReShadeHash -ceq (Get-FileHash -LiteralPath (Join-Path $ReShadePackageDirectory 'dxgi.dll')).Hash -and
         $taskReShadeReceipt.fullAddonLevel -eq 2) 'Archived ReShade differs from the verified full add-on source build.'
-    $taskModels = @($taskNames | Where-Object { $_ -match '\.onnx$' })
-    Assert-Test ($taskModels.Count -eq 1 -and
-        $taskModels[0] -ceq 'nexus-temporal/depth-anything-v2-small-nexus.onnx') 'The ZIP must contain exactly the Nexus-optimized depth model.'
+    $taskDa2Files = @($taskNames | Where-Object { $_ -match '(?i)\.onnx$|(^|/)(DirectML|onnxruntime(?:_providers_shared)?)\.dll$' })
+    Assert-Test ($taskDa2Files.Count -eq 0) 'The ZIP contains a DA2 graph or runtime.'
     foreach ($taskPrivateDll in @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {
         Assert-Test ($taskNames -ccontains "nexus-temporal/$taskPrivateDll" -and $taskNames -notcontains $taskPrivateDll) "Temporal dependency must stay out of the game root: $taskPrivateDll"
     }
@@ -169,9 +168,8 @@ try {
     Assert-Test ($taskTemporalSummary.FidelityFX.Commit -ceq $taskTemporalLock.fidelityfx.commit -and
         $taskTemporalSummary.DlssSR.Commit -ceq $taskTemporalLock.dlss_sr.commit -and
         $taskTemporalSummary.DlssSR.Version -ceq $taskTemporalLock.dlss_sr.version -and
-        $taskTemporalSummary.Depth.GraphSHA256 -ieq $taskTemporalLock.depth.graph.sha256 -and
-        $taskTemporalSummary.Depth.PackedGraphSHA256 -ieq $taskTemporalLock.depth.packed_graph.sha256 -and
-        $taskTemporalSummary.Depth.MicrosoftOpset -eq $taskTemporalLock.depth.packed_graph.microsoft_opset -and
+        $taskTemporalSummary.Depth.Missing -ceq 'fixed-plane' -and
+        $taskTemporalSummary.Depth.ModelBundled -eq $false -and
         $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
     $taskVfgSummary = $taskTemporalSummary.NvidiaVfg
     if ($taskVfgLock) {
@@ -384,27 +382,6 @@ $taskWrongRuntime = Join-Path $taskTemporalFixture $taskFirstTemporalInput.packa
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskWrongRuntime))
 [IO.File]::WriteAllText($taskWrongRuntime, 'Not the pinned runtime.')
 Assert-PackageRejected $taskNegative 'Temporal candidate input differs'
-$taskNegative.BinaryPath = $taskBinary
-
-# The packed graph is required in distribution even though the runtime can fall back.
-$taskPackedInput = @($taskTemporalLock.redistributables | Where-Object {
-    $_.source -ceq $taskTemporalLock.depth.packed_graph.file
-})
-Assert-Test ($taskPackedInput.Count -eq 1) 'Missing or ambiguous packed graph lock entry.'
-$taskGraphFixture = Join-Path $taskOutput 'packed-graph-candidate'
-$taskCandidateRoot = Split-Path -Parent $taskBinary
-$taskPackedPath = Join-Path $taskGraphFixture $taskPackedInput[0].package
-foreach ($taskRelative in @('renodx-dlss5.addon64', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)) {
-    if ($taskRelative -ceq $taskPackedInput[0].package) { continue }
-    Add-TestReadOnlyInputLink -Directory $taskOutput -Source (Join-Path $taskCandidateRoot $taskRelative) `
-        -Destination (Join-Path $taskGraphFixture $taskRelative)
-}
-$taskNegative.BinaryPath = Join-Path $taskGraphFixture 'renodx-dlss5.addon64'
-$taskPackedName = [regex]::Escape($taskPackedInput[0].package)
-Assert-PackageRejected $taskNegative "Missing temporal candidate input: $taskPackedName"
-[IO.File]::WriteAllText($taskPackedPath, 'Invalid depth graph')
-Register-TestDisposable -Directory $taskOutput -Path $taskPackedPath
-Assert-PackageRejected $taskNegative "Temporal candidate input differs from its fixed source: $taskPackedName"
 $taskNegative.BinaryPath = $taskBinary
 
 # 复制最小源码夹具以验证文档门禁；不删除或改写生产指南。

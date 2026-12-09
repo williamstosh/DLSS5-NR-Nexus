@@ -2,6 +2,7 @@
 # Default: prepare fixed inputs and build the FidelityFX static libraries.
 # -SourceCache reuses verified downloads without changing the cache source.
 # -PrepareOnly skips SDK compilation; -VerifyOnly does not write or build.
+# -IncludeDa2ResearchInputs prepares the retained standalone DA2 research tests.
 [CmdletBinding()]
 param(
     [string]$DependencyRoot = (Join-Path $PSScriptRoot '../.local/temporal'),
@@ -11,7 +12,8 @@ param(
     [string]$CMakePath,
     [switch]$Offline,
     [switch]$PrepareOnly,
-    [switch]$VerifyOnly
+    [switch]$VerifyOnly,
+    [switch]$IncludeDa2ResearchInputs
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,6 +42,12 @@ if ($ngxHeaders.Count -ne 1 -or $ngxHeaders[0].commit -cne $lock.nvidia_ngx.comm
     throw 'The NVIDIA NGX link libraries and host SDK headers must use the same pinned source.'
 }
 $sdks = @($lock.fidelityfx, $lock.intel_xess, $lock.nvidia_ngx, $lock.dlss_sr)
+$runtimeInputs = @($lock.redistributables)
+$researchPackages = @()
+if ($IncludeDa2ResearchInputs) {
+    $runtimeInputs += @($lock.depth.runtime_files)
+    $researchPackages = @($lock.depth.packages)
+}
 
 function Test-InputHash {
     param([string]$Path, [string]$SHA256)
@@ -173,12 +181,12 @@ function Assert-PreparedInputs {
             }
         }
     }
-    foreach ($dependencyInput in $lock.redistributables) {
+    foreach ($dependencyInput in $runtimeInputs) {
         if (-not (Test-InputHash -Path (Join-Path $dependencies $dependencyInput.source) -SHA256 $dependencyInput.sha256)) {
             throw "Unprepared runtime/model: $($dependencyInput.source)"
         }
     }
-    foreach ($package in $lock.packages) {
+    foreach ($package in $researchPackages) {
         if (-not (Test-Path -LiteralPath (Join-Path $dependencies ($package.directory + '/' + $package.probe)) -PathType Leaf)) {
             throw "Unprepared SDK header: $($package.id)"
         }
@@ -237,10 +245,10 @@ try {
             Copy-Item -LiteralPath $source -Destination $target
         }
     }
-    foreach ($package in $lock.packages) {
+    foreach ($package in $researchPackages) {
         $destination = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies $package.directory)
         $probe = Join-Path $destination $package.probe
-        $runtime = @($lock.redistributables | Where-Object { $_.source.StartsWith($package.directory + '/') })[0]
+        $runtime = @($runtimeInputs | Where-Object { $_.source.StartsWith($package.directory + '/') })[0]
         if ((Test-Path -LiteralPath $probe -PathType Leaf) -and
             (Test-InputHash -Path (Join-Path $dependencies $runtime.source) -SHA256 $runtime.sha256)) { continue }
         $existing = @()
@@ -263,7 +271,7 @@ try {
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
         Copy-Item -LiteralPath $source[0] -Destination $target
     }
-    Initialize-PackedDepthGraph
+    if ($IncludeDa2ResearchInputs) { Initialize-PackedDepthGraph }
     $sdkBuildRun = $false
     if (-not $PrepareOnly) {
         if (-not $CMakePath) {

@@ -30,7 +30,7 @@ Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu)
 3. Copy `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder into the active ReShade Add-on directory. Follow `AddonPath` if set; otherwise use the actual EXE directory. Keep the bundled licenses.
 4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Keep the name `nvngx_dlssnr.dll` and put it beside the add-on or game EXE. The main ZIP does not include this community runtime for RTX 20–50 series.
 5. **For Nexus optical-flow DLAA:** Keep a compatible `nvngx_dlss.dll` beside the add-on, or put the bundled DLL there if absent. Keep the game's existing SR DLL. This is not `nvngx_dlssnr.dll`.
-6. Open **Home → Add-ons → NR Nexus**. To use Nexus estimates, independent AMD FSR or Intel XeSS-FG, or optical-flow DLAA, turn on **Optical flow and depth estimation**. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
+6. Open **Home → Add-ons → NR Nexus**. To use Nexus estimates, independent AMD FSR or Intel XeSS-FG, or optical-flow DLAA, turn on **Optical flow estimation**. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
 
 If RHI manages the installation, use its controls for backup or restore and check the actual EXE and `AddonPath`. Remove duplicate NR add-ons from the active directory. [RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
@@ -77,7 +77,7 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
 
-Turn on [Optical flow and depth estimation](#en-present) before using Nexus estimates, independent AMD FSR or Intel XeSS-FG, or Nexus DLAA (Estimated Motion). An existing configuration without this setting starts with it off.
+Turn on [Optical flow estimation](#en-present) before using Nexus estimates, independent AMD FSR or Intel XeSS-FG, or Nexus DLAA (Estimated Motion). An existing configuration without this setting starts with it off.
 
 - **Estimate inputs for NR.** In **NR Nexus → Quality → Processing & compatibility**, select **Present** as the NR processing location, and set **Depth and motion → Optional** (the default). This helps games without native upscaling use Present NR. On compatible DX11 Bridge, DX12 and Vulkan paths, Nexus prefers matching game data and can fill in missing motion and depth separately. See [Location and Present](#en-present) for the depth options. In **Diagnostics → Resources & compatibility → Depth and motion**, check how often the game data, neutral inputs and estimates were used.
 - **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG. Vulkan uses AMD FSR. Restart after enabling it for a window created without it or switching engines. Then check **Current owner**, **Current window** and **FG engine → This window**. The feature starts off and can run with NR off. Existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
@@ -107,7 +107,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Press **F11** to check whether frame generation is active in your scene.
 
-Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG** when no engine choice is saved. Vulkan uses **AMD FSR**. Independent frame generation starts off. With either of these engines selected, the button is disabled until [Optical flow and depth estimation](#en-present) is on. The button matches the NR toggle on the Quality tab. **F6** toggles NR.
+Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG** when no engine choice is saved. Vulkan uses **AMD FSR**. Independent frame generation starts off. With either of these engines selected, the button is disabled until [Optical flow estimation](#en-present) is on. The button matches the NR toggle on the Quality tab. **F6** toggles NR.
 
 AMD FSR inserts at most one frame between adjacent game frames. **FG output FPS limit** sets the target for base and generated frames combined. For example, 120 FPS at 4× allows about 30 base frames per second when every phase fits. Press Enter to save, or enter 0 to remove the add-on's limit. This control applies to independent NVIDIA VFG in builds that include it. AMD FSR keeps its existing pacing. An older nonzero XeLL limit stays specific to XeSS-FG until you save a value in the unified control. The status below the control shows the saved scope. The current window's measured output rate is shown separately when available.
 
@@ -138,7 +138,7 @@ With Nexus independent XeSS-FG active, **F11** and **Frame generation** also sho
 <a id="en-nvidia-vfg"></a>
 ##### NVIDIA VFG (unreleased)
 
-NVIDIA VFG uses two consecutive color frames to generate intermediate frames in the original game window. It works with optical flow and depth estimation turned off. On Windows x64, compatible DirectX 12 and DX11 Bridge windows use the same NVIDIA Ada or Blackwell GPU for rendering and presentation. Supported single-sample formats are 8-bit RGBA8 or BGRA8 for SDR, 10-bit RGB10A2 for SDR or HDR10, and FP16 scRGB for HDR.
+NVIDIA VFG uses two consecutive color frames to generate intermediate frames in the original game window. It works with optical flow estimation turned off. On Windows x64, compatible DirectX 12 and DX11 Bridge windows use the same NVIDIA Ada or Blackwell GPU for rendering and presentation. Supported single-sample formats are 8-bit RGBA8 or BGRA8 for SDR, 10-bit RGB10A2 for SDR or HDR10, and FP16 scRGB for HDR.
 
 1. Extract the full Nexus package with NVIDIA VFG into the folder containing the game executable. Keep the `nexus-temporal/nvidia-vfg/nvvfx/libs` folder structure. The package includes the runtime and model.
 2. In **NR Nexus → Frame generation**, select **NVIDIA VFG** as the engine (`NRIndependentFGBackend=2`), enable **Independent frame generation**, and restart the game.
@@ -326,7 +326,7 @@ Start with **Far scenery**. If nearby ground loses NR, move Fade start right. Mo
 
 Expand **Exact depth values** to see six decimal places, and **Ctrl-click a number** to enter normalized game depth. Near / Far depth edit the same two endpoints as Fade start / Fade end. All four changed rows have a reset button on the right that restores that endpoint. If the other endpoint prevents an individual reset, use Far scenery to restore the pair.
 
-In builds with estimated depth support, the same 0–100 endpoints apply to the visible scene’s relative near-to-far range when native depth is missing. The scale stays fixed while the same depth estimate continues, so a foreground object entering the frame does not shift the fade on the background. The exact values still edit the same settings; they are not the estimator’s raw values. Unavailable or nearly uniform estimated depth does not reduce NR.
+Without usable game depth, the depth fade leaves NR strength unchanged.
 
 New defaults initialize missing values and migrate the exact old `0.7 / 0.9` defaults. Startup, profile selection and imports use the same migration rule; other valid custom ranges are preserved. If a saved custom range fades NR too early, select Far scenery explicitly. Games have different depth distributions, so adjust the starting point to the picture. Rectangle test patterns have been removed from the player menu.
 
@@ -362,8 +362,6 @@ The add-on reports locations available through the actual input path. Standalone
 | Depth and motion | **Optional** / Required / Never | Optional prefers matching game depth and motion and can fill in missing inputs. Required needs valid game motion vectors for the current frame. If only depth is missing, Required follows the shared depth setting below. Never uses neutral depth and motion for Present NR. |
 | Independent FG engine | **Intel XeSS-FG** / AMD FSR / NVIDIA VFG (unreleased) | Select the independent backend and restart. DX11 Bridge and DX12 prefer Intel when compatible. Vulkan uses AMD FSR. Intel can run without OptiScaler. Game or external FG keeps control of its output. [NVIDIA VFG setup](#en-nvidia-vfg) |
 | Motion estimator | **NVIDIA Optical Flow** / AMD FidelityFX | Select the estimator if game motion is unavailable. AMD works across compatible GPUs. Settings are kept for both estimators. **Motion vectors** shows the confirmed source separately for NR and independent FG. |
-| Depth estimator | Fixed plane / DA2 every frame / **Intermittent DA2 + reprojection** | Present NR, independent AMD FSR and Intel XeSS-FG, and DLAA (Estimated Motion) share this setting. Valid game depth takes priority. Fixed plane gives the whole active area one depth. DA2 every frame estimates depth for each frame that needs it. Intermittent DA2 refreshes periodically and uses motion to carry depth forward. Configurations without this setting use Intermittent. |
-| DA2 input resolution | **518 × 294** / 720p / 1080p / 4K | Applies to both DA2 modes after restarting the game. The options show the actual model input, aligned to 14-pixel patches. Higher resolutions require more GPU time and memory. If the selected model cannot run, the existing fixed-plane fallback still covers missing depth. Valid game depth and the fixed-plane mode do not use the model. |
 | NVOF analysis size | **Compatible (960 pixels)** / Half source / Original source / Custom source scale / Fixed width | Nexus may scale both axes to fit device limits. Actual grid and size appear in Motion settings. Preset (**Quality** / Balanced / Performance), supported output grids (**4 × 4** by default), and temporal hints (**on**) are separate. |
 | AMD analysis detail | Standard / **Fine** | Selects the grid when analysis size is **Use preset**: 960 × 544 Standard or 1280 × 720 Fine for full 4K. Larger grids can cost more GPU time and do not improve every scene. Diagnostics shows the actual grid. |
 | AMD analysis size / width | Use preset / Half source / **Original source** / Custom source scale / Fixed width | Use preset follows the selected Standard or Fine grid. Half and Original analyze the active source area at half or original dimensions, aligned to 8 pixels. The custom percentage slider previews locally and applies once released or confirmed; each axis is at least 64 pixels. Fixed width accepts 64–16384 pixels, or 0 for the selected preset; the source is never deliberately enlarged. These are Nexus sampling policies, not AMD SDK quality modes. A failed custom allocation falls back to the compatible Standard grid. After AMD motion delivery, Motion settings shows the actual grid and Diagnostics also shows the source crop. Changing size rebuilds only the estimator when safe; output and NR resolution stay unchanged. |
@@ -374,14 +372,14 @@ The add-on reports locations available through the actual input path. Standalone
 | FG frame processing policy (Generated frames / Present Frames) | **Every frame (Every present, `NRPresentFrames=0`)** / Game frames (Game frames only, `NRPresentFrames=1`) | Every frame retains compatibility by enhancing each output that reaches ordinary Present. Game frames skips repeats when the captured input has not changed. Without identification evidence, permitted neutral depth/motion can still lead to per-present processing. Change game or third-party FG in its own settings, or see [Nexus independent FG](#en-estimated-guides-and-fg). |
 | Frame generation detection | **Auto** / Stable timing / Legacy timing | Auto uses the declared multiplier when available, otherwise stable cadence. Stable timing ignores declarations. Legacy timing is a compatibility fallback. |
 
-**Optical flow and depth estimation** defaults to off, including when a configuration has no saved value. It is saved separately from presets. Off stops Nexus estimation, hides estimator and **DLAA (Estimated Motion)** controls, and disables independent AMD FSR and Intel XeSS-FG. Turning it on restores saved choices where compatible. These engines usually use estimated guides. Selected DirectX paths can use game guides after their compatibility checks.
+**Optical flow estimation** defaults to off, including when a configuration has no saved value. It is saved separately from presets. Off stops Nexus estimation, hides estimator and **DLAA (Estimated Motion)** controls, and disables independent AMD FSR and Intel XeSS-FG. Turning it on restores saved choices where compatible. These engines usually use estimated guides. Selected DirectX paths can use game guides after their compatibility checks.
 
 With estimation off, Present NR still uses valid game guides where supported. **Optional** uses zero motion or fixed-plane depth for missing inputs. **Required** needs usable game motion; eligible paths can supply fixed-plane depth when only depth is missing.
 
 Motion settings list **NVIDIA Optical Flow** first. **NVOF** is the short label for its analysis size, source scale, input width, output grid, temporal hints and quality preset. Saved selections and device compatibility rules still apply.
 
 
-When depth is the only missing input, these features keep processing with a fixed plane over the whole active area until complete depth is available. This also applies if the model fails to load, inference fails, or an estimate has incomplete coverage. The fallback leaves your saved depth choice in place. Both DA2 modes use the same bundled `nexus-temporal/depth-anything-v2-small-nexus.onnx` model.
+Valid game depth takes priority. When depth is the only missing input, eligible frames use a fixed plane over the whole active area. Older saved depth-estimator settings have no effect.
 
 Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry exists, NR can enhance the game frame before the normal downstream handoff. Scenes served only at final presentation retain every-present compatibility. Game frames and x2 are separate choices; selecting Game frames does not enable edit reuse. Old INIs without `NRPresentFrames` still load `0`, and explicit `0/1` keep their meanings. Partial shared presets without this key keep the current choice; an explicit `0` in a Full preset restores Every frame. Older versions use the same key and values on rollback.
 
@@ -733,7 +731,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 3. 将 `renodx-dlss5.addon64` 和整个 `nexus-temporal/` 放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。
 4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
 5. **用于 Nexus 光流 DLAA：** 使用插件旁已有兼容的 `nvngx_dlss.dll`；没有时可放入包内文件，保留游戏自带 SR DLL。它不是 `nvngx_dlssnr.dll`。
-6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要 Nexus 估算、独立 AMD FSR 或 Intel XeSS-FG 补帧、光流 DLAA 时，开启**光流和深度估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
+6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要 Nexus 估算、独立 AMD FSR 或 Intel XeSS-FG 补帧、光流 DLAA 时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
 
 由 RHI 管理安装时，使用其备份或恢复功能，并核对实际游戏 EXE 与 `AddonPath`。将重复的 NR 插件移出生效目录。[RHI 指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
@@ -780,7 +778,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成
 
-使用 Nexus 估算、独立 AMD FSR 或 Intel XeSS-FG 补帧、Nexus DLAA（估算运动）前，先开启[光流和深度估算](#zh-present)。旧配置没有此项时，升级后该开关为关。
+使用 Nexus 估算、独立 AMD FSR 或 Intel XeSS-FG 补帧、Nexus DLAA（估算运动）前，先开启[光流估算](#zh-present)。旧配置没有此项时，升级后该开关为关。
 
 - **为 NR 估算缺失输入。** 在 **NR Nexus → 画质 → 处理与兼容性**将 NR 处理位置选为 **Present**，再将 **深度与运动**设为**可选**（默认）。这让没有原生超分技术的兼容游戏也能用上 Present NR。在兼容的 DX11 Bridge、DX12 和 Vulkan 路径上，Nexus 优先使用与当前帧匹配的游戏数据，也可分别补足缺失的运动和深度。深度档位见[处理位置与 Present](#zh-present)。到 **诊断 → 资源与兼容性 → 深度与运动**可查看游戏数据、中性输入和估算各用了多少帧。
 - **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立帧生成**。可选 AMD FSR，兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG，Vulkan 使用 AMD FSR。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏。随后查看**当前呈现者**、**当前窗口**和**补帧引擎 → 本局**。独立补帧默认关闭，关闭 NR 时也能使用。已有的游戏或外部补帧继续接管出画。[补帧控件](#zh-frame-generation)
@@ -810,7 +808,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 **菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可按 **F11** 查看当前场景的补帧状态。
 
-没有保存引擎选择时，兼容 DX11 Bridge 和 DX12 窗口默认使用 **Intel XeSS-FG**，Vulkan 使用 **AMD FSR**。独立补帧默认关闭。选择这两种引擎时，需开启[光流和深度估算](#zh-present)才可使用按钮。按钮样式和画质页 NR 开关一致。**F6** 用于切换 NR。
+没有保存引擎选择时，兼容 DX11 Bridge 和 DX12 窗口默认使用 **Intel XeSS-FG**，Vulkan 使用 **AMD FSR**。独立补帧默认关闭。选择这两种引擎时，需开启[光流估算](#zh-present)才可使用按钮。按钮样式和画质页 NR 开关一致。**F6** 用于切换 NR。
 
 AMD FSR 在每对相邻游戏帧之间最多插入一张。**补帧输出上限（FPS）**设置基础帧和生成帧的合计帧率。例如 4× 设为 120 FPS 时，每组播齐约对应每秒 30 张基础帧。按 Enter 保存，填 0 可清除插件施加的上限。此控件适用于包含独立 NVIDIA VFG 的构建，AMD FSR 沿用原有排帧。旧版非零 XeLL 上限仍仅用于 XeSS-FG，直到你在统一入口保存数值。控件下方显示保存值的作用域，本局输出帧率在有实测数据时另行显示。
 
@@ -841,7 +839,7 @@ Nexus 独立 XeSS-FG 生效时，**F11** 和**补帧**页还会显示**实显帧
 <a id="zh-nvidia-vfg"></a>
 ##### NVIDIA VFG（未发布）
 
-NVIDIA VFG 用相邻两张颜色帧生成中间画面，并在游戏原窗口呈现，关闭光流和深度估算也可运行。适用于 Windows x64 下兼容的 DirectX 12 和 DX11 Bridge 窗口，游戏渲染和呈现须使用同一块 NVIDIA Ada 或 Blackwell GPU。支持的单采样格式包括 8 位 RGBA8 或 BGRA8 SDR、10 位 RGB10A2 SDR 或 HDR10，以及 FP16 scRGB HDR。
+NVIDIA VFG 用相邻两张颜色帧生成中间画面，并在游戏原窗口呈现，关闭光流估算也可运行。适用于 Windows x64 下兼容的 DirectX 12 和 DX11 Bridge 窗口，游戏渲染和呈现须使用同一块 NVIDIA Ada 或 Blackwell GPU。支持的单采样格式包括 8 位 RGBA8 或 BGRA8 SDR、10 位 RGB10A2 SDR 或 HDR10，以及 FP16 scRGB HDR。
 
 1. 将包含 NVIDIA VFG 的完整 Nexus 包解压到游戏 EXE 所在目录。保留 `nexus-temporal/nvidia-vfg/nvvfx/libs` 目录结构。运行时和模型随包提供。
 2. 在 **NR Nexus → 补帧**选择 **NVIDIA VFG** 引擎（`NRIndependentFGBackend=2`），开启**独立帧生成**，然后重启游戏。
@@ -1029,7 +1027,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 展开**精确深度值**可查看六位小数，并按住 **Ctrl 单击数值**输入归一化游戏深度。“近景深度／远景深度”与“淡出起点／淡出终点”编辑的是同一对端点。四行数值修改后均可用右侧恢复按钮重置该项；若另一端限制了单项恢复，可点“远景起步”恢复整个范围。
 
-支持估算深度的版本中，如果没有原生深度，0–100 控件会按画面中的相对远近淡出。同一段连续估深沿用同一尺度，近物入画不会改变原背景的衰减。精确深度值仍编辑同一组端点，不是估算器的原始数值。估算深度不可用或几乎一致时，不会因此减弱 NR。
+缺少可用的游戏深度时，深度衰减不会改变 NR 强度。
 
 新默认值只用于初始化及迁移精确旧默认 `0.7／0.9`；启动、应用方案或导入时均采用同一迁移规则，其他有效自定义范围保留。若已保存的自定义值让 NR 过早淡出，请主动选择“远景起步”。不同游戏的深度分布不同，起步值仍需按画面调整。矩形测试图案已从玩家菜单移除。
 
@@ -1065,8 +1063,6 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选模式优先使用匹配的游戏深度和运动，也可补足缺项。必需模式要求当前帧有有效的游戏运动矢量。若只缺深度，就按下方的共用深度设置补足。从不模式为 Present NR 使用中性深度和运动。 |
 | 独立帧生成引擎 | **Intel XeSS-FG**／AMD FSR／NVIDIA VFG（未发布） | 选择后重启。兼容 DX11 Bridge 和 DX12 默认用 Intel，Vulkan 使用 AMD FSR。Intel 无需 OptiScaler。游戏或外部补帧仍负责各自的输出。[NVIDIA VFG 设置](#zh-nvidia-vfg) |
 | 运动估算器 | **NVIDIA光流**／AMD光流 | 游戏运动矢量不可用时选择估算器。AMD 适用于兼容显卡。菜单分别保存各估算器的设置；**运动矢量**分开显示 NR 和独立补帧已确认的来源。 |
-| 深度估算器 | 固定平面／每帧 DA2／**间歇 DA2＋重投影** | Present NR、独立 AMD FSR 与 Intel XeSS-FG 补帧、DLAA（估算运动）共用此设置。有效的游戏深度优先。固定平面为整个有效区提供同一深度。每帧 DA2 为每张需要估深的帧重新估算。间歇 DA2 定期刷新，其余帧用运动将深度传到当前画面。配置缺少此项时使用间歇档。 |
-| DA2 推理分辨率 | **518 × 294**／720p／1080p／4K | 重启游戏后对两种 DA2 模式生效。选项显示真实模型输入，按 14 像素对齐。较高分辨率会增加 GPU 耗时和显存占用。所选模型无法运行时，缺失深度仍按现有规则使用固定平面。有效的原生深度与固定平面档不使用模型。 |
 | NVIDIA光流分析尺寸 | **兼容（960 像素）**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | Nexus 按设备限制等比调整；实际尺寸和网格见运动设置。档位（**画质**／均衡／性能）、支持的输出网格（默认 **4×4**）和时序提示（默认**开**）可分别选择。 |
 | AMD 分析精细度 | 标准／**精细** | 分析尺寸设为**使用预设**时，此项决定网格，完整 4K 为标准 960 × 544、精细 1280 × 720。较大网格可能更耗 GPU，不一定改善每个场景；诊断页显示实际网格。 |
 | AMD 分析尺寸／宽度 | 使用预设／源画面一半／**源画面原尺寸**／自定义源比例／固定宽度 | 「使用预设」沿用所选的标准或精细网格。按源比例时，以有效源区域的宽高一半或原尺寸分析并对齐到 8 像素；自定义百分比滑块仅在松开或确认时应用，每轴至少 64 像素；固定宽度可输入 64–16384，0 沿用所选预设，不主动放大源图。这些是 Nexus 的取样策略，不是 AMD SDK 的质量开关。所选网格分配失败时回退兼容的标准网格。实际交付 AMD 运动后，可在运动设置查看实际网格，在诊断查看网格和源裁切。只在资源安全时重建估算器，不改变输出或 NR 分辨率。 |
@@ -1077,14 +1073,14 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | FG 帧处理策略（Generated frames／Present Frames） | **每帧（Every present，`NRPresentFrames=0`）**／游戏帧（Game frames only，`NRPresentFrames=1`） | 每帧保留逐呈现兼容，增强入口实际收到的每次输出。游戏帧在捕获输入未更新时跳过重复处理；缺少识别线索且允许中性深度／运动时，仍可能逐呈现。游戏或第三方补帧仍在原处设置；Nexus 独立补帧见[开启方法](#zh-estimated-guides-and-fg)。 |
 | 帧生成检测 | **Auto**；Stable timing／稳定时序；Legacy timing／旧版时序 | Auto 优先读取声明倍率，缺失则稳定时序估计；稳定时序忽略声明；旧版时序用于兼容。 |
 
-**光流和深度估算**默认关闭，缺少此项的旧配置也按关闭处理。此开关独立于预设保存。关闭时 Nexus 停止估算，隐藏估算器与 **DLAA（估算运动）**，禁用独立 AMD FSR 和 Intel XeSS-FG 补帧。重新开启后，已保存设置按兼容条件恢复。这两种引擎通常使用估算引导。部分 DirectX 路径可在通过兼容性检查后使用游戏引导。
+**光流估算**默认关闭，缺少此项的旧配置也按关闭处理。此开关独立于预设保存。关闭时 Nexus 停止估算，隐藏估算器与 **DLAA（估算运动）**，禁用独立 AMD FSR 和 Intel XeSS-FG 补帧。重新开启后，已保存设置按兼容条件恢复。这两种引擎通常使用估算引导。部分 DirectX 路径可在通过兼容性检查后使用游戏引导。
 
 关闭估算后，Present NR 在适用路径仍可使用当前帧的有效游戏引导。**可选**在缺运动时使用零运动、缺深度时使用固定平面。**必需**仍要求有效当前帧游戏运动，支持此情形的路径只缺深度时可用固定平面。
 
 运动设置将**NVIDIA光流**列在**AMD光流**之前；NVIDIA 光流的分析尺寸、源比例、宽度、输出网格、时序提示和档位均以「NVIDIA光流」开头。已保存设置和设备兼容规则仍然有效。
 
 
-只缺深度时，相应功能会用覆盖整个有效区的固定平面继续处理，直到能取得完整深度。模型加载失败、推理失败或估深覆盖不全也适用这一规则。临时兜底期间保留已保存的深度档位。两个 DA2 档共用随包的 `nexus-temporal/depth-anything-v2-small-nexus.onnx`。
+有效的游戏深度优先。只缺深度时，符合其余条件的帧使用覆盖整个有效区的固定平面。旧配置保存的估深选项不再生效。
 
 每帧仍是默认值。已有可用的 Render／Upscaled 或 Pre-FG 入口时，可先增强游戏帧，再由原有后续流程交付；只有最终呈现可用的场景继续保留每帧兼容。游戏帧选项与 x2 分别设置，不会自动开启隔帧复用。旧 INI 缺少 `NRPresentFrames` 时仍取 `0`，显式 `0/1` 按原义读取。部分共享预设不含此键时保留当前选择，Full 预设中的显式 `0` 可恢复每帧；退回旧版也沿用相同键和值。
 

@@ -115,11 +115,7 @@ foreach ($taskTemporalLicense in $taskTemporalLock.licenses) {
 $taskTemporalSummary = [ordered]@{
     FidelityFX = [ordered]@{Version = $taskTemporalLock.fidelityfx.version; Commit = $taskTemporalLock.fidelityfx.commit}
     DlssSR = [ordered]@{Version = $taskTemporalLock.dlss_sr.version; Commit = $taskTemporalLock.dlss_sr.commit}
-    RuntimePackages = @($taskTemporalLock.packages | Select-Object id, version)
-    Depth = [ordered]@{Model = $taskTemporalLock.depth.name; SourceCommit = $taskTemporalLock.depth.source_commit;
-        WeightsSHA256 = $taskTemporalLock.depth.weights.sha256; GraphSHA256 = $taskTemporalLock.depth.graph.sha256;
-        PackedGraphSHA256 = $taskTemporalLock.depth.packed_graph.sha256; MicrosoftOpset = $taskTemporalLock.depth.packed_graph.microsoft_opset;
-        Shape = $taskTemporalLock.depth.graph.shape; Opset = $taskTemporalLock.depth.graph.opset; License = $taskTemporalLock.depth.license}
+    Depth = [ordered]@{Missing = 'fixed-plane'; ModelBundled = $false}
     VisualCRuntime = $taskTemporalLock.msvc.version
     Inputs = @($taskTemporalLock.redistributables | Select-Object package, sha256)
 }
