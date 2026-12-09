@@ -383,6 +383,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.state = State::QUEUED;
   queued_ = std::exchange(staged_, nullptr);
   queued_snapshot_.store(slot.copy_value, std::memory_order_release);
+  output_.NotifySourceAccepted();
   receipt->backend_sequence = ++intake_count_;
   receipt->result = slot.frame.enabled ? WindowResult::WARMING : WindowResult::DISABLED;
   receipt->generation_scheduled = false;
@@ -426,7 +427,6 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
     // still reads the immutable packet. Reclaim waits for that borrow.
     slot.model_preparing = true;
     lock.unlock();
-    output_.NotifySourceAccepted();
     output_.ReclaimModelCopies();
     std::shared_ptr<SourceTextures> textures;
     Window::PreparedModel model;
@@ -463,7 +463,6 @@ inline void AsyncWindow::CancelModelPreparation() noexcept {
 
 inline void AsyncWindow::Consume() noexcept {
   SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG Present");
-  const Window::Backpressure backpressure{copied_.Get(), queued_snapshot_, draining_};
   std::unique_lock lock(mutex_);
   for (;;) {
     wake_.wait(lock, [&] { return queued_ != nullptr || reset_requested_ || stop_; });
@@ -474,6 +473,7 @@ inline void AsyncWindow::Consume() noexcept {
     }
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
+    const Window::Backpressure backpressure{copied_.Get(), queued_snapshot_, draining_, slot.model_cancelled};
     queued_snapshot_.store(0, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;

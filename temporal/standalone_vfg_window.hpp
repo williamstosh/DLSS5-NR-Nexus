@@ -191,6 +191,7 @@ struct Worker {
   std::condition_variable_any wake;
   std::unique_ptr<void, decltype(&CloseHandle)> input_arrived{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> input_cancelled{nullptr, &CloseHandle};
+  std::unique_ptr<void, decltype(&CloseHandle)> output_changed{nullptr, &CloseHandle};
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12Fence> d3d_done, display_tail, model_done;
   std::filesystem::path sdk_directory;
@@ -229,6 +230,7 @@ struct Worker {
     if (active_batch != nullptr) {
       Cancel(*active_batch);
     }
+    if (output_changed != nullptr) SetEvent(output_changed.get());
   }
 
   void CloseOutput(Batch& batch) noexcept {
@@ -371,6 +373,11 @@ class Window {
     ID3D12Fence* snapshots;
     const std::atomic_uint64_t& queued_snapshot;
     const std::atomic_bool& draining;
+    const std::atomic_bool& source_cancelled;
+
+    bool Cancelled() const noexcept {
+      return draining.load(std::memory_order_acquire) || source_cancelled.load(std::memory_order_acquire);
+    }
 
     bool NextBaseReady() const noexcept {
       const auto queued = queued_snapshot.load(std::memory_order_acquire);
@@ -423,9 +430,7 @@ class Window {
     worker_->wake.notify_all();
   }
   void NotifySourceAccepted() noexcept {
-    // Synchronize with the display wait before notifying it of new intake.
-    std::unique_lock lock(worker_->mutex);
-    worker_->wake.notify_all();
+    SetEvent(worker_->output_changed.get());
   }
   void Disable(bool reset_model = true) noexcept;
   void BeginResize() noexcept;
@@ -493,8 +498,9 @@ class Window {
   void ApplyModelSettings(Settings settings) noexcept;
   void PublishStatus() noexcept;
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
-  void WaitForTarget(Clock::time_point target) const noexcept;
-  bool WaitForOutput(Clock::time_point target, bool nonblocking, const Backpressure* backpressure) noexcept;
+  enum class OutputWait { DUE, BUSY, REPLAN };
+  void WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept;
+  OutputWait WaitForOutput(Clock::time_point target, bool nonblocking, const Backpressure* backpressure) noexcept;
   Clock::time_point PhysicalScanTime(uint32_t ordinal, Clock::time_point submit_begin) const noexcept;
   void ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept;
   std::optional<GamePacing::Accepted> ObserveOutput() noexcept;
@@ -515,6 +521,7 @@ class Window {
   std::mutex flip_mutex_;
   std::unique_ptr<void, decltype(&CloseHandle)> timer_{nullptr, &CloseHandle};
   std::shared_ptr<Worker> worker_;
+  uint64_t armed_snapshot_ = 0;
   Surface surface_;
   RecordingPool display_recordings_;
   std::mutex model_mutex_;
@@ -531,6 +538,7 @@ class Window {
   std::array<BaseReadiness, 2> accepted_base_readiness_;
   Clock::time_point last_output_submit_begin_, last_output_submitted_;
   Clock::time_point last_output_scan_, last_base_scan_, last_scanned_base_arrival_;
+  Clock::time_point last_output_budget_wait_;
   bool last_output_was_base_ = false;
   uint64_t last_scanned_base_sequence_ = 0;
   Clock::duration source_period_{};
@@ -661,6 +669,7 @@ class PhaseVerifier {
 #endif
     phases.fetch_or(1u << phase, std::memory_order_release);
     work.worker.wake.notify_all();
+    SetEvent(work.worker.output_changed.get());
     return {.certified_phase = true};
   }
 
@@ -898,6 +907,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     // later pair. Its mappings stay with the worker until real teardown.
     batch.Finish(inputs_retired);
     worker.wake.notify_all();
+    SetEvent(worker.output_changed.get());
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) {
       lock.unlock();
@@ -957,6 +967,8 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   if (worker->input_arrived == nullptr) return HRESULT_FROM_WIN32(GetLastError());
   worker->input_cancelled.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
   if (worker->input_cancelled == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+  worker->output_changed.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  if (worker->output_changed == nullptr) return HRESULT_FROM_WIN32(GetLastError());
   auto result = queue->GetDevice(IID_PPV_ARGS(&worker->device));
   if (FAILED(result)) return result;
   result = display_recordings_.Initialize(worker->device.Get(), queue, display_tail);
@@ -1337,30 +1349,42 @@ inline void Window::PublishStatus() noexcept {
   }
 }
 
-inline void Window::WaitForTarget(Clock::time_point target) const noexcept {
+inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept {
   const auto remaining = target - Clock::now();
   if (remaining <= Clock::duration::zero()) return;
+  const auto changed = worker_->output_changed.get();
+  if (backpressure != nullptr) {
+    const auto snapshot = backpressure->queued_snapshot.load(std::memory_order_acquire);
+    if (snapshot != 0 && snapshot != armed_snapshot_
+        && SUCCEEDED(backpressure->snapshots->SetEventOnCompletion(snapshot, changed))) {
+      armed_snapshot_ = snapshot;
+    }
+  }
   const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
   LARGE_INTEGER due{};
   due.QuadPart = -std::max(int64_t{1}, nanoseconds / 100);
-  if (timer_ && SetWaitableTimer(timer_.get(), &due, 0, nullptr, nullptr, FALSE)
-      && WaitForSingleObject(timer_.get(), INFINITE) == WAIT_OBJECT_0) return;
-  std::this_thread::sleep_until(target);
+  if (timer_ && SetWaitableTimer(timer_.get(), &due, 0, nullptr, nullptr, FALSE)) {
+    const HANDLE events[]{changed, timer_.get()};
+    if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_FAILED) return;
+  }
+  const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+  WaitForSingleObject(changed, static_cast<DWORD>(std::min<int64_t>(milliseconds, INFINITE - 1)));
 }
 
-inline bool Window::WaitForOutput(Clock::time_point target, bool nonblocking,
-                                  const Backpressure* backpressure) noexcept {
+inline Window::OutputWait Window::WaitForOutput(Clock::time_point target, bool nonblocking,
+                                                const Backpressure* backpressure) noexcept {
   const auto now = Clock::now();
-  const auto budget = (backpressure != nullptr && backpressure->draining.load(std::memory_order_acquire))
-      ? now : limiter_.Earliest(now);
+  if (backpressure != nullptr && backpressure->Cancelled()) return OutputWait::DUE;
+  const auto budget = limiter_.Earliest(now);
   const auto when = std::max(target, budget);
-  if (when <= now) return true;
-  if (nonblocking) return false;
-  if (budget > now && budget >= target) ++output_limit_.software_waits;
-  do {
-    WaitForTarget(when);
-  } while (Clock::now() < when);
-  return true;
+  if (when <= now) return OutputWait::DUE;
+  if (nonblocking) return OutputWait::BUSY;
+  if (budget > now && budget >= target && last_output_budget_wait_ != budget) {
+    last_output_budget_wait_ = budget;
+    ++output_limit_.software_waits;
+  }
+  WaitForTarget(when, backpressure);
+  return OutputWait::REPLAN;
 }
 
 inline Clock::time_point Window::PhysicalScanTime(
@@ -1895,7 +1919,7 @@ inline Clock::time_point Window::PaceInterpolation(
   auto& batch = *pending.batch;
   const auto closing = [&] {
     return batch.cancelled.load(std::memory_order_acquire)
-        || (backpressure != nullptr && backpressure->draining.load(std::memory_order_acquire));
+        || (backpressure != nullptr && backpressure->Cancelled());
   };
   if (closing()) {
     CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
@@ -1954,7 +1978,6 @@ inline Clock::time_point Window::PaceInterpolation(
     const auto sampled = Clock::now();
     previous = ObserveOutput();
     const auto base = DescribeBase(pending, sampled);
-    const auto queued_snapshot = (backpressure != nullptr ? backpressure->queued_snapshot.load(std::memory_order_acquire) : 0);
     const auto queued = next_base(sampled);
     const auto ready_mask = batch.ready_phases.load(std::memory_order_acquire);
     const bool ready = (ready_mask & bit) != 0;
@@ -1992,9 +2015,12 @@ inline Clock::time_point Window::PaceInterpolation(
     };
     if (!ready) {
       if (!resolved(phase) && !nonblocking && sampled < cutoff) {
-        std::unique_lock lock(worker_->mutex);
         const auto started = batch.started_at[phase - 1].load(std::memory_order_acquire);
-        const auto cost = worker_->phase_cost[phase - 1];
+        Clock::duration cost{};
+        {
+          std::shared_lock lock(worker_->mutex);
+          cost = worker_->phase_cost[phase - 1];
+        }
         const auto estimated_ready = (started != Clock::time_point{} && cost > Clock::duration{}
             ? std::max(sampled, started + cost) : sampled);
         if (next_without_phase) {
@@ -2003,15 +2029,10 @@ inline Clock::time_point Window::PaceInterpolation(
               ? std::min(cutoff, next_without_phase->readable_by - schedule.SlotInterval()) : sampled);
         }
         if (sampled < cutoff) {
-          // A queued successor's D3D fence can finish without a model event.
-          // Only recheck on a short timer while there is real intake in flight.
-          const auto recheck = (producer_pending || (queued_snapshot != 0 && !queued)
-              ? std::min(cutoff, sampled + std::chrono::milliseconds(1)) : cutoff);
-          worker_->wake.wait_until(lock, recheck, [&] {
-            return resolved(phase) || batch.ready_phases.load(std::memory_order_acquire) != ready_mask
-                || (backpressure != nullptr && (backpressure->queued_snapshot.load(std::memory_order_acquire) != queued_snapshot
-                    || (!queued && backpressure->NextBaseReady())));
-          });
+          // Observe current B's producer during the existing cutoff window.
+          // A successor's fence is armed by WaitForTarget itself.
+          const auto recheck = (producer_pending ? std::min(cutoff, sampled + std::chrono::milliseconds(1)) : cutoff);
+          WaitForTarget(recheck, backpressure);
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (tracing) {
             batch.wait_wake_qpc = xefg_stage_timing::Qpc();
@@ -2023,7 +2044,8 @@ inline Clock::time_point Window::PaceInterpolation(
             const auto input = batch.observed_input_ready.load(std::memory_order_acquire);
             if (input != Clock::time_point{}) pending.source.late_pacing_time += std::max(Clock::duration{}, cutoff - std::max(input, sampled));
           }
-          continue;
+          if (settings_() == current_settings_) continue;
+          break;
         }
       }
       if ((batch.ready_phases.load(std::memory_order_acquire) & bit) != 0) continue;
@@ -2039,7 +2061,8 @@ inline Clock::time_point Window::PaceInterpolation(
         continue;
       }
       if (nonblocking) break;
-      WaitForTarget(std::min(pending.generated_capacity, choice.phase->submit_at));
+      WaitForTarget(std::min(pending.generated_capacity, choice.phase->submit_at), backpressure);
+      if (settings_() != current_settings_) break;
       continue;
     }
     HRESULT result = S_OK;
@@ -2068,7 +2091,10 @@ inline Clock::time_point Window::PaceInterpolation(
         }
       }
     } else {
-      if (!WaitForOutput(choice.phase->submit_at, nonblocking, backpressure)) break;
+      const auto waited = WaitForOutput(choice.phase->submit_at, nonblocking, backpressure);
+      if (waited == OutputWait::BUSY) break;
+      if (settings_() != current_settings_) break;
+      if (waited == OutputWait::REPLAN) continue;
       if (closing()) break;
       const auto turn = Clock::now();
       const auto current = schedule.Plan(turn, DescribeBase(pending, turn), make_phase(phase, turn, true),
@@ -2132,13 +2158,17 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   ApplySettings(settings_());
   auto& pending = *pending_;
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
-  const bool draining = backpressure != nullptr && backpressure->draining.load(std::memory_order_acquire);
-  const auto target_fps = (current_settings_.enabled && counters_.enabled && !draining
-                          && surface_.SupportsInterpolation() ? current_settings_.output_fps : 0);
-  if (output_limit_.target_fps != target_fps) {
-    output_limit_ = {.target_fps = target_fps, .owner = (target_fps != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
-  }
-  limiter_.SetFps(target_fps);
+  const auto configure_limit = [&](const Settings& settings) {
+    const bool cancelled = backpressure != nullptr && backpressure->Cancelled();
+    const auto target_fps = (settings.enabled && counters_.enabled && !cancelled && surface_.SupportsInterpolation()
+                             ? settings.output_fps : 0);
+    if (output_limit_.target_fps != target_fps) {
+      output_limit_ = {.target_fps = target_fps, .owner = (target_fps != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
+      last_output_budget_wait_ = {};
+    }
+    limiter_.SetFps(target_fps);
+  };
+  configure_limit(current_settings_);
   DescribeBase(pending, Clock::now());
   auto base_target = PaceInterpolation(pending, sync, flags, backpressure);
   const auto current = chain_->GetCurrentBackBufferIndex();
@@ -2174,7 +2204,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     receipt->first_read_fence = worker_->d3d_done.Get();
     receipt->first_read_value = pending.last_read;
   }
-  if (backpressure != nullptr && backpressure->draining.load(std::memory_order_acquire)) base_target = {};
   if (base_target != Clock::time_point{} && pending.schedule && !pending.batch->media) {
     // The B copy can overlap the preceding scan. Reuse its real completion
     // of recording and refresh the predecessor instead of waiting twice.
@@ -2187,7 +2216,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (base) base_target = base->submit_at;
   }
   [[maybe_unused]] const auto wait_begin = Clock::now();
-  if (!WaitForOutput(base_target, nonblocking, backpressure)) return DXGI_ERROR_WAS_STILL_DRAWING;
+  for (;;) {
+    const auto now_settings = settings_();
+    if (now_settings != current_settings_ || (backpressure != nullptr && backpressure->Cancelled())) base_target = {};
+    configure_limit(now_settings);
+    const auto waited = WaitForOutput(base_target, nonblocking, backpressure);
+    if (waited == OutputWait::DUE) break;
+    if (waited == OutputWait::BUSY) return DXGI_ERROR_WAS_STILL_DRAWING;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (xefg_stage_timing::Enabled() && base_target != Clock::time_point{}) {
     pending.base_target_us = std::chrono::duration_cast<std::chrono::microseconds>(base_target - pending.source.arrival).count();
@@ -2228,6 +2264,7 @@ inline void Window::Disable(bool reset_model) noexcept {
   last_output_ordinal_ = 0;
   last_output_scan_ = {};
   last_output_was_base_ = false;
+  last_output_budget_wait_ = {};
   output_period_ = {};
   limiter_.SetFps(0);
   limiter_.Reset();
