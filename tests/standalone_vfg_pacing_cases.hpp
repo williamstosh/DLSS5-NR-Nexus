@@ -205,4 +205,36 @@ static_assert([] {
   constexpr auto decision = schedule.Plan(now, base, first);
   return decision.base && decision.base->display_at == now && !decision.phase;
 }(), "A predecessor's late scan does not authorize another optional delay of B.");
+
+static_assert([] {
+  using vfg::Clock;
+  using vfg::GamePacing;
+  constexpr Clock::time_point arrival{100ms};
+  // Replay Stray source 2859's relative input, Run and old close times.
+  // The test supplies independently known B and verification opportunities.
+  constexpr auto sdk_entry = arrival + 38811us;
+  constexpr auto old_close = arrival + 41075us;
+  constexpr auto sdk_return = arrival + 43665us;
+  constexpr auto verified = arrival + 46300us;
+  constexpr GamePacing::Accepted predecessor{.accepted_at = arrival + 19931us, .display_at = arrival + 22911us};
+  constexpr GamePacing::Schedule schedule({.source_period = 20713us, .multiplier = 4, .previous_base = predecessor,
+      .minimum_display_interval = 5178us, .optional_base_delay = 8333us}, arrival + 3ms);
+  constexpr GamePacing::Image base{.readable_at = old_close, .copy_cost = 350us, .submit_cost = 165us,
+      .display_cost = 2200us, .base_producer_at = old_close};
+  constexpr GamePacing::Phase pending{.index = 1, .image = {.readable_at = verified, .copy_cost = 250us,
+      .submit_cost = 170us, .display_cost = 900us}};
+  constexpr auto unreserved = schedule.Plan(old_close, base, pending, {}, predecessor);
+  constexpr auto cost = verified - sdk_entry;
+  constexpr auto reserved = schedule.ReserveLateBaseSlot(old_close, base, pending, cost, {}, predecessor);
+  constexpr auto before_publish = schedule.Plan(sdk_return, base, {}, {}, predecessor, reserved);
+  constexpr auto after_publish = schedule.Plan(verified, base, pending, {}, predecessor, reserved);
+  constexpr auto successor_needs_slot = schedule.ReserveLateBaseSlot(
+      old_close, base, pending, cost, arrival + 51ms, predecessor);
+  return sdk_entry < old_close && old_close < sdk_return && sdk_return < verified
+         && !unreserved.phase && reserved != Clock::time_point{} && !before_publish.phase
+         && before_publish.base && before_publish.base->submit_at == sdk_return + base.copy_cost
+         && after_publish.phase && after_publish.base_after_phase
+         && after_publish.phase->display_at < after_publish.base_after_phase->display_at
+         && after_publish.base_after_phase->display_at <= reserved && successor_needs_slot == Clock::time_point{};
+}(), "A measured in-flight phase can use a later real B slot; an occupied successor slot keeps B early.");
 }  // namespace standalone_vfg_pacing_cases

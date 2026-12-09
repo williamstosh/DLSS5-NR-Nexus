@@ -149,7 +149,8 @@ class GamePacing {
 
     [[nodiscard]] constexpr Clock::time_point BaseBoundary(
         const Image& base, Clock::time_point earliest_base,
-        std::optional<Clock::time_point> successor_due = {}) const noexcept {
+        std::optional<Clock::time_point> successor_due = {},
+        Clock::time_point reserved_base_slot = {}) const noexcept {
       auto limit = nominal_base_ + base_slack_;
       if (base.base_producer_at) {
         const auto produced = *base.base_producer_at + base.prepare_cost + base.copy_cost
@@ -158,7 +159,7 @@ class GamePacing {
         // Otherwise each group can compound delay introduced by the last.
         limit = std::max(nominal_base_, Align(produced) + base_slack_);
       }
-      const auto boundary = std::max(limit, earliest_base);
+      const auto boundary = std::max({limit, earliest_base, reserved_base_slot});
       // Leave a distinct slot for a successor whose source is ready. A
       // successor that can still scan on time leaves room for a useful I.
       return successor_due ? std::min(boundary, std::max(earliest_base, *successor_due - SlotInterval())) : boundary;
@@ -175,7 +176,8 @@ class GamePacing {
     [[nodiscard]] constexpr Decision Plan(Clock::time_point now, const Image& base,
                                           std::optional<Phase> phase = {},
                                           std::optional<Clock::time_point> successor_due = {},
-                                          std::optional<Accepted> previous = {}) const noexcept {
+                                          std::optional<Accepted> previous = {},
+                                          Clock::time_point reserved_base_slot = {}) const noexcept {
       if (!previous) {
         previous = settings_.previous_base;
       }
@@ -185,14 +187,29 @@ class GamePacing {
       const auto candidate = Place(now, phase->image, previous, phase->target.value_or(NominalPhaseTime(phase->index)));
       if (!candidate) return result;
       auto following_base = base;
+      following_base.capacity_at = std::max(base.capacity_at, candidate->accepted_at);
       following_base.budget_at = std::max(base.budget_at, candidate->accepted_at + settings_.output_interval);
       const auto after = Place(now, following_base,
                                Accepted{.accepted_at = candidate->accepted_at, .display_at = candidate->display_at}, now);
-      const auto boundary = BaseBoundary(base, result.base->display_at, successor_due);
+      const auto boundary = BaseBoundary(base, result.base->display_at, successor_due, reserved_base_slot);
       if (after->display_at > boundary || candidate->display_at >= after->display_at) return result;
       result.phase = candidate;
       result.base_after_phase = after;
       return result;
+    }
+
+    [[nodiscard]] constexpr Clock::time_point ReserveLateBaseSlot(
+        Clock::time_point now, const Image& base, const Phase& started_phase, Clock::duration phase_cost,
+        std::optional<Clock::time_point> successor_due, std::optional<Accepted> previous) const noexcept {
+      if (!base.base_producer_at || phase_cost <= Clock::duration{}) return {};
+      const auto independent_base = *base.base_producer_at + base.prepare_cost + base.copy_cost
+          + base.submit_cost + base.display_cost;
+      // Allow the demonstrated model work and one physical opportunity,
+      // subject to one source period and the successor's own display time.
+      // This is a single upper bound, never the requested B submit time.
+      const auto limit = Align(independent_base) + std::min(settings_.source_period, phase_cost + base_slack_);
+      const auto possible = Plan(now, base, started_phase, successor_due, previous, limit);
+      return (possible.phase ? limit : Clock::time_point{});
     }
 
    private:

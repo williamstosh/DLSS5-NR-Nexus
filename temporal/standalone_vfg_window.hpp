@@ -203,6 +203,7 @@ struct Worker {
   VfgAvailability availability = VfgAvailability::DISABLED;
   int32_t runtime_result = 0;
   std::array<Clock::duration, vfg::MAX_OUTPUT_SLOTS> phase_cost{};
+  Clock::duration first_submission_cost{};
   uint64_t output_allocation_failed_generation = 0;
   int32_t output_allocation_result = 0;
   bool retrying_evaluation = false;
@@ -483,6 +484,7 @@ class Window {
     uint32_t next_phase = 0;
     Clock::time_point pacing_start;
     Clock::time_point generated_capacity;
+    Clock::time_point reserved_base_slot;
     std::optional<GamePacing::Schedule> schedule;
     std::optional<GamePacing::Accepted> latest_generated;
     UINT schedule_sync = 0;
@@ -872,7 +874,9 @@ inline void RunGeneratorWorker(Worker& worker) {
           auto& work = phase_work[phase - 1];
           work.submit_begin = stamp();
 #endif
-          batch.started_at[phase - 1].store(Clock::now(), std::memory_order_release);
+          const auto started = Clock::now();
+          batch.started_at[phase - 1].store(started, std::memory_order_release);
+          if (phase == batch.FirstPhase()) SetEvent(worker.output_changed.get());
           const auto submitted = generator->SubmitPhase(phase, *bank * vfg::MAX_OUTPUT_SLOTS + phase - 1, run_trace);
 #if defined(NR_NEXUS_DEV_CONTROL)
           work.submit_end = stamp();
@@ -880,6 +884,13 @@ inline void RunGeneratorWorker(Worker& worker) {
             batch.submitted_phases.fetch_or(1u << phase, std::memory_order_release);
           }
 #endif
+          if (submitted && phase == batch.FirstPhase()) {
+            const auto elapsed = Clock::now() - started;
+            std::unique_lock cost_lock(worker.mutex);
+            // A cancelled turn can still measure the SDK submission. Only
+            // the verifier learns the full cost of a readable phase.
+            MeasureDuration(elapsed, &worker.first_submission_cost);
+          }
           error = submitted.error;
           if (!submitted) break;
           PhaseVerifier::Work check{
@@ -1316,6 +1327,7 @@ inline void Window::ApplyModelSettings(Settings settings) noexcept {
     worker_->availability = (admit ? VfgAvailability::WARMING : VfgAvailability::DISABLED);
     worker_->runtime_result = 0;
     worker_->phase_cost = {};
+    worker_->first_submission_cost = {};
     worker_->images.reset();
   }
   if (changed || worker_->availability == VfgAvailability::WARMING) {
@@ -2045,10 +2057,35 @@ inline Clock::time_point Window::PaceInterpolation(
     const bool copied = pending.generated_copy && pending.generated_copy->phase == phase
         && pending.generated_copy->destination == chain_->GetCurrentBackBufferIndex();
     const auto candidate = make_phase(phase, sampled, copied);
-    const auto choice = schedule.Plan(sampled, base, candidate, queued, previous);
-    auto cutoff = schedule.BaseBoundary(base, choice.base ? choice.base->display_at : Clock::time_point{}, queued);
-    cutoff -= schedule.SlotInterval() + candidate.image.copy_cost
-        + candidate.image.submit_cost + candidate.image.display_cost;
+    auto choice = schedule.Plan(sampled, base, candidate, queued, previous, pending.reserved_base_slot);
+    const auto latest_readable = [&] {
+      const auto boundary = schedule.BaseBoundary(base, choice.base ? choice.base->display_at : Clock::time_point{},
+                                                  queued, pending.reserved_base_slot);
+      return boundary - schedule.SlotInterval() - candidate.image.copy_cost
+          - candidate.image.submit_cost - candidate.image.display_cost;
+    };
+    auto cutoff = latest_readable();
+    if (pending.async_intake && !batch.media && !nonblocking && limiter_.Interval() == Clock::duration{}
+        && pending.reserved_base_slot == Clock::time_point{} && phase == batch.FirstPhase()) {
+      const auto started = batch.started_at[phase - 1].load(std::memory_order_acquire);
+      if (started != Clock::time_point{}) {
+        Clock::duration cost{};
+        {
+          std::shared_lock lock(worker_->mutex);
+          cost = std::max(worker_->phase_cost[phase - 1], worker_->first_submission_cost);
+        }
+        if (ready) cost = std::max(cost, sampled - started);
+        const auto predicted = (ready ? sampled : std::max(sampled, started + cost));
+        if (!choice.phase || predicted > cutoff) {
+          pending.reserved_base_slot = schedule.ReserveLateBaseSlot(
+              sampled, base, make_phase(phase, predicted, copied), cost, queued, previous);
+          if (pending.reserved_base_slot != Clock::time_point{}) {
+            choice = schedule.Plan(sampled, base, candidate, queued, previous, pending.reserved_base_slot);
+            cutoff = latest_readable();
+          }
+        }
+      }
+    }
     if (batch.media) cutoff = std::min(cutoff, batch.media->target);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) {
@@ -2074,10 +2111,12 @@ inline Clock::time_point Window::PaceInterpolation(
     const auto later = ready_mask >> (phase + 1);
     const auto later_ready = (later != 0 ? phase + 1 + std::countr_zero(later) : 0);
     const auto next_without_phase = later_ready != 0 && (!ready || sampled < pending.generated_capacity)
-        ? schedule.Plan(sampled, base, make_phase(later_ready, sampled), queued, previous).phase : std::nullopt;
+        ? schedule.Plan(sampled, base, make_phase(later_ready, sampled), queued, previous, pending.reserved_base_slot).phase
+        : std::nullopt;
     const auto fits_before_later = [&](const GamePacing::Opportunity& first) {
       return !next_without_phase || schedule.Plan(sampled, base, make_phase(later_ready, sampled), queued,
-          GamePacing::Accepted{.accepted_at = first.accepted_at, .display_at = first.display_at}).phase.has_value();
+          GamePacing::Accepted{.accepted_at = first.accepted_at, .display_at = first.display_at},
+          pending.reserved_base_slot).phase.has_value();
     };
     if (!ready) {
       if (!resolved(phase) && !nonblocking && (sampled < cutoff || can_wait_for_producer)) {
@@ -2090,7 +2129,8 @@ inline Clock::time_point Window::PaceInterpolation(
         const auto estimated_ready = (started != Clock::time_point{} && cost > Clock::duration{}
             ? std::max(sampled, started + cost) : sampled);
         if (next_without_phase) {
-          const auto first = schedule.Plan(sampled, base, make_phase(phase, estimated_ready), queued, previous).phase;
+          const auto first = schedule.Plan(sampled, base, make_phase(phase, estimated_ready), queued, previous,
+                                           pending.reserved_base_slot).phase;
           cutoff = (first && fits_before_later(*first)
               ? std::min(cutoff, next_without_phase->readable_by - schedule.SlotInterval()) : sampled);
         }
@@ -2167,7 +2207,7 @@ inline Clock::time_point Window::PaceInterpolation(
       const auto turn = Clock::now();
       const auto observed = observe_output();
       const auto current = schedule.Plan(turn, describe_base(turn), make_phase(phase, turn, true),
-                                         next_base(turn), observed);
+                                         next_base(turn), observed, pending.reserved_base_slot);
       if (!current.phase || media_slot_missed(current)) {
         missed = true;
         ++pending.next_phase;
