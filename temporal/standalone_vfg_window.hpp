@@ -1134,7 +1134,7 @@ inline void RunGeneratorWorker(Worker& worker) {
       inputs_retired = ended.Ok();
       if (!ended.Ok()) {
         error = ended;
-      } else if (!verification.error.Ok()) {
+      } else if (error.Ok() && !verification.error.Ok()) {
         error = verification.error;
         can_retry_evaluation = true;
       }
