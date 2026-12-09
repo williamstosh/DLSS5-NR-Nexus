@@ -1303,7 +1303,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       check(runtime::EffectiveIndependentFgEnabled() && !items.at(toggle_id(runtime::kSetIndependentFg)).disabled,
             "enabling the master restores the dormant independent FG request");
-      check(shows(engine_line("AMD FSR")) && !shows(restart_line), "the installed engine matches the initial saved engine");
+      check(shows(engine_line("AMD FSR")) && !shows(restart_line) && shows(ui::Tr("FG output FPS limit")),
+            "the installed AMD engine shows the shared output cap");
       toggle_fg(false);
       check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING))) && shows(cap_guidance),
             "the attached AMD window reports stopping and keeps the frame cap and VSync tip when FG is Off");
@@ -1338,7 +1339,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       choose_engine(fg_panel::Engine::AMD_FSR);
       check(!shows(restart_line), "returning to the current engine clears this restart warning");
       choose_engine(fg_panel::Engine::INTEL_XEFG);
-      check(shows(restart_line) && shows(ui::Tr("Unmeasured")), "pending engine keeps real output rate unmeasured");
+      check(shows(restart_line) && shows(ui::Tr("Unmeasured")) && shows(ui::Tr("FG output FPS limit")),
+            "the Intel selection keeps the shared output cap and the pending output rate unmeasured");
       fit_settings_page();
       const auto multiplier_combo = find(xefg_multiplier_combo);
       check(!multiplier_combo.disabled && shows(ui::Tr("FG output FPS limit")) && shows(ui::Tr("FG engine")),

@@ -124,7 +124,6 @@ inline constexpr Translation kBg[] = {
     {"Nexus software", "Софтуер на Nexus"},
     {"No software waits observed", "Няма отчетени софтуерни изчаквания"},
     {"Software waits", "Софтуерни изчаквания"},
-    {"Output limit unavailable for AMD FSR", "Лимитът е недостъпен за AMD FSR"},
     {"XeLL target, limiter unconfirmed", "Цел на XeLL, ограничението не е потвърдено"},
     {"Physically accepted FPS", "Физически приети кадри/сек."},
     {"Caps base and generated frames together. Zero adds no cap.", "Ограничава общата честота на основните и генерираните кадри. Нула означава без лимит."},

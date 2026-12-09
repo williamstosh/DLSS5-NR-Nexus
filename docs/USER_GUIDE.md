@@ -109,7 +109,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG** when no engine choice is saved. Vulkan uses **AMD FSR**. Independent frame generation starts off. With either of these engines selected, the button is disabled until [Optical flow estimation](#en-present) is on. The button matches the NR toggle on the Quality tab. **F6** toggles NR.
 
-AMD FSR inserts at most one frame between adjacent game frames. **FG output FPS limit** sets the target for base and generated frames combined. For example, 120 FPS at 4× allows about 30 base frames per second when every phase fits. Press Enter to save, or enter 0 to remove the add-on's limit. This control applies to independent NVIDIA VFG in builds that include it. AMD FSR keeps its existing pacing. An older nonzero XeLL limit stays specific to XeSS-FG until you save a value in the unified control. The status below the control shows the saved scope. The current window's measured output rate is shown separately when available.
+**FG output FPS limit** sets one ceiling for base and generated frames together on independent AMD FSR, Intel XeSS-FG and NVIDIA VFG. At 4×, delivering 104 FPS takes 26 game frames per second. You can leave the game's limiter off. AMD FSR inserts at most one frame per base frame. Slow rendering or late generated frames can lower the displayed rate. Press Enter to save. Saving **0** clears the Nexus limit. Until you save a value, an older XeLL limit applies only to XeSS-FG. **Current output limit** shows which limiter is active when confirmed. The window’s measured FPS is shown separately.
 
 **Frame pacing** controls who schedules Intel XeSS-FG output. At 2×, Nexus handles the frame queue. The separate experimental 2× timing switch keeps its saved value and applies after restarting the game.
 
@@ -810,7 +810,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 没有保存引擎选择时，兼容 DX11 Bridge 和 DX12 窗口默认使用 **Intel XeSS-FG**，Vulkan 使用 **AMD FSR**。独立补帧默认关闭。选择这两种引擎时，需开启[光流估算](#zh-present)才可使用按钮。按钮样式和画质页 NR 开关一致。**F6** 用于切换 NR。
 
-AMD FSR 在每对相邻游戏帧之间最多插入一张。**补帧输出上限（FPS）**设置基础帧和生成帧的合计帧率。例如 4× 设为 120 FPS 时，每组播齐约对应每秒 30 张基础帧。按 Enter 保存，填 0 可清除插件施加的上限。此控件适用于包含独立 NVIDIA VFG 的构建，AMD FSR 沿用原有排帧。旧版非零 XeLL 上限仍仅用于 XeSS-FG，直到你在统一入口保存数值。控件下方显示保存值的作用域，本局输出帧率在有实测数据时另行显示。
+**补帧输出上限（FPS）**设置基础帧和生成帧的合计上限，适用于独立 AMD FSR、Intel XeSS-FG 和 NVIDIA VFG。选 4× 并填 104 FPS，每秒 26 张游戏基础帧即可供满，游戏自带的限帧可以关闭。AMD FSR 每张基础帧最多补一张。渲染跟不上或插帧晚到时，实际出屏帧率会更低。按 Enter 保存，保存 **0** 可解除 Nexus 限帧。在这里保存数值前，旧 XeLL 上限仍只适用于 XeSS-FG。**本局输出上限**在确认后显示实际限帧方，窗口实测帧率另行显示。
 
 **帧队列方案**用于选择谁为 Intel XeSS-FG 排帧。2× 由 Nexus 排帧。独立的 2× 实验性择时开关保留原有设置，修改后重启游戏生效。
 

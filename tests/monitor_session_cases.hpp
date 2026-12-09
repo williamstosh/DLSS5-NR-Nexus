@@ -386,6 +386,21 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
       independent.temporal_vfg_status.reset();
       independent.temporal_vfg_source = {};
     }
+    independent.temporal_fg_ui.owner = panel::Owner::NEXUS_FSR;
+    independent.temporal_fg_ui.installed_engine = panel::Engine::AMD_FSR;
+    const backend::OutputLimitStatusDxgi fsr_limit{1, {.target_fps = 104, .owner = backend::PacingOwner::NEXUS,
+                                                       .software_waits = 3}};
+    r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0., -1, 0, nullptr, nullptr, nullptr, &fsr_limit);
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      const auto now = r::SteadyNowNs();
+      check(r::ReadIndependentOutputLimit(independent, output_a, now) == fsr_limit.limit
+                && !r::ReadIndependentOutputLimit(independent, output_b, now), "FSR limit feedback belongs to its own output");
+      independent.temporal_fg_ui.owner = panel::Owner::GAME;
+      check(!r::ReadIndependentOutputLimit(independent, output_a, now), "game-owned FG releases the FSR limit observation");
+      independent.temporal_fg_ui = saved_ui;
+      independent.temporal_fsr_output_limit.reset();
+    }
   }
   const auto first_display_ns = r::SteadyNowNs();
   constexpr int64_t retained_display_age_ns = 700'000'000;

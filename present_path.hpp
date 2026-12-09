@@ -670,7 +670,9 @@ struct PresentStream {
   std::optional<temporal_backend::VfgStatusDxgi> temporal_vfg_status;
   temporal_backend::StandaloneSourceFrame temporal_vfg_source;
   std::optional<temporal_backend::ffx_pacing::Receipt> temporal_ffx_pacing;
+  std::optional<temporal_backend::OutputLimitStatusDxgi> temporal_fsr_output_limit;
   uintptr_t temporal_registered_frontend = 0;
+  HWND temporal_registered_window = nullptr;
   bool temporal_fg_owner = false;
   bool temporal_provider_consumer = false;
   uintptr_t temporal_frontend = 0;

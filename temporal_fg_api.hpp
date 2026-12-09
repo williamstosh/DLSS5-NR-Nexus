@@ -137,6 +137,10 @@ inline constexpr GUID INDEPENDENT_FG_OUTPUT_LIMIT_STATUS_DXGI{0xdbc4d4f7, 0x60e2
 struct OutputLimitRequestDxgi {
   uint64_t buffer_generation = 0;
   uint32_t target_fps = 0;
+  // A retained DO_NOT_WAIT retry skips Prepare. The registered frontend can
+  // still release or change the limit on that same source.
+  uint32_t (*read_current)(uintptr_t frontend) noexcept = nullptr;
+  uintptr_t frontend = 0;
   bool operator==(const OutputLimitRequestDxgi&) const = default;
 };
 

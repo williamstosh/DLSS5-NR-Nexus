@@ -126,7 +126,6 @@ inline constexpr Translation kZhHant[] = {
     {"Nexus software", "Nexus 軟體"},
     {"No software waits observed", "尚未觀察到軟體等候"},
     {"Software waits", "軟體等候次數"},
-    {"Output limit unavailable for AMD FSR", "AMD FSR 不支援此輸出限幀"},
     {"XeLL target, limiter unconfirmed", "XeLL 目標，實際限幀待確認"},
     {"Physically accepted FPS", "實體接納 FPS"},
     {"Caps base and generated frames together. Zero adds no cap.", "合計限制基礎影格與生成影格，設為 0 則不限。"},

@@ -124,7 +124,6 @@ inline constexpr Translation kFr[] = {
     {"Nexus software", "Logiciel Nexus"},
     {"No software waits observed", "Aucune attente logicielle observée"},
     {"Software waits", "Attentes logicielles"},
-    {"Output limit unavailable for AMD FSR", "Limite de sortie indisponible pour AMD FSR"},
     {"XeLL target, limiter unconfirmed", "Cible XeLL, limiteur non confirmé"},
     {"Physically accepted FPS", "IPS acceptées par la sortie physique"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limite le total des images de base et générées. 0 ne fixe aucune limite."},

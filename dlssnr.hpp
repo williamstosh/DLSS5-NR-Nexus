@@ -35899,7 +35899,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   uint64_t xefg_generation = 0;
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> intel;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx;
-  std::optional<panel::VfgOutputLimitObservation> output_limit;
+  std::optional<temporal_backend::OutputLimitStatus> output_limit;
   const auto output = MatchRuntimeOutput(runtime);
   const bool vulkan_output = runtime != nullptr && runtime->get_device()->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_output && runtime->get_back_buffer_count() != 0) {
@@ -35917,6 +35917,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       else if (settings.enabled.requested == 0) actual.enabled = false;
       submitted_fps = observation.submitted_fps;
       ffx = observation.ffx_pacing;
+      if (observation.accepted_output_owner) output_limit = observation.output_limit;
     } else {
       switch (observation.fg_startup) {
         case Startup::NOT_REQUESTED:
@@ -35935,7 +35936,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       const auto entry = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
       if (entry != present_streams.end() && entry->second.application_output == output) {
         actual = entry->second.temporal_fg_ui;
-        output_limit = ReadIndependentVfgOutputLimit(entry->second, output, now);
+        output_limit = ReadIndependentOutputLimit(entry->second, output, now);
         const auto& cadence = entry->second.temporal_fg_cadence;
         submitted_fps = cadence.submitted.Read(now);
         displayed_fps = cadence.displayed.Read(now);
@@ -36038,8 +36039,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
   } else if (actual.enabled == false) {
     ImGui::TextUnformatted(ui::Tr("Off"));
-  } else if (actual.owner == panel::Owner::NEXUS_FSR) {
-    ImGui::TextWrapped("%s", ui::Tr("Output limit unavailable for AMD FSR"));
   } else if (actual.owner == panel::Owner::NEXUS_XEFG && intel && intel->settings.xell_mode_valid
              && intel->settings.xell_minimum_interval_us != 0) {
     ImGui::TextWrapped("%u FPS · %s", (std::max)(1u, 1'000'000u / intel->settings.xell_minimum_interval_us),

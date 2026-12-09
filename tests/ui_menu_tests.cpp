@@ -583,8 +583,9 @@ int main() {
               "compatibility-disabled import preserves absence");
         check(preset_ui::Apply(preset, true, true, &error)
                   && runtime::ConfiguredIndependentFgOutputFps() == 120
+                  && runtime::RequestedStandaloneXeFGSettings().output_fps == 120
                   && runtime::RequestedStandaloneXeFGSettings().xell_minimum_interval_us == 0,
-              "same numeric value selects unified VFG scope without assigning an XeLL interval");
+              "saving the same number selects the shared output cap and clears the legacy XeLL interval");
         check(preset_ui::Undo(&error) && !runtime::ReadPresentRestoreRaw(limit.key)
                   && !runtime::SavedIndependentFgOutputFps()
                   && runtime::RequestedStandaloneXeFGSettings().xell_minimum_interval_us == 8333u,
@@ -592,6 +593,7 @@ int main() {
         limit.Commit(0.f);
         runtime::LoadConfiguration();
         check(runtime::ReadPresentRestoreRaw(limit.key) == "0" && runtime::SavedIndependentFgOutputFps() == 0u
+                  && runtime::RequestedStandaloneXeFGSettings().output_fps == 0
                   && runtime::RequestedStandaloneXeFGSettings().xell_minimum_interval_us == 0
                   && preset_ui::Capture(presets::Scope::FULL, preset_ui::Json::object()).settings.at(limit.key) == 0u,
               "explicit zero persists, suppresses the old XeLL value and exports as a value");

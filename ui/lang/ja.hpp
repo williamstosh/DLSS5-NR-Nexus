@@ -124,7 +124,6 @@ inline constexpr Translation kJa[] = {
     {"Nexus software", "Nexus ソフトウェア"},
     {"No software waits observed", "ソフトウェア待機は未観測"},
     {"Software waits", "ソフトウェア待機回数"},
-    {"Output limit unavailable for AMD FSR", "AMD FSR では出力上限を利用できません"},
     {"XeLL target, limiter unconfirmed", "XeLL の目標値（制限の動作は未確認）"},
     {"Physically accepted FPS", "物理出力が受理した FPS"},
     {"Caps base and generated frames together. Zero adds no cap.", "元フレームと生成フレームの合計を制限します。0 は無制限です。"},

@@ -124,7 +124,6 @@ inline constexpr Translation kDe[] = {
     {"Nexus software", "Nexus-Software"},
     {"No software waits observed", "Keine Software-Wartevorgänge beobachtet"},
     {"Software waits", "Software-Wartevorgänge"},
-    {"Output limit unavailable for AMD FSR", "Ausgabelimit für AMD FSR nicht verfügbar"},
     {"XeLL target, limiter unconfirmed", "XeLL-Ziel, Limiter unbestätigt"},
     {"Physically accepted FPS", "Physisch akzeptierte FPS"},
     {"Caps base and generated frames together. Zero adds no cap.", "Begrenzt Basisframes und erzeugte Frames zusammen. 0 bedeutet kein Limit."},

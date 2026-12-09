@@ -619,7 +619,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_xefg_ui.reset();
       stream.temporal_vfg_status.reset();
       stream.temporal_ffx_pacing.reset();
+      stream.temporal_fsr_output_limit.reset();
       stream.temporal_registered_frontend = 0;
+      stream.temporal_registered_window = nullptr;
     }
     // The host excludes DXGI TEST and retries for an already prepared
     // DO_NOT_WAIT attempt. The downstream physical FG swaps never reenter it.
@@ -690,12 +692,15 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
     const auto registered_frontend = (own_window ? reinterpret_cast<uintptr_t>(frontend) : 0);
     if (registered_frontend != stream.temporal_registered_frontend || !requested || foreign) {
+      stream.temporal_fsr_output_limit.reset();
+      if (stream.temporal_xefg_ui) stream.temporal_xefg_ui->output_limit.reset();
       if (stream.temporal_xefg_ui && stream.temporal_xefg_ui->pacing_owner != temporal_backend::PacingOwner::UNCONFIRMED) {
         stream.temporal_xefg_ui->pacing_owner = temporal_backend::PacingOwner::UNCONFIRMED;
         ++stream.temporal_fg_pacing_reset;
       }
     }
     stream.temporal_registered_frontend = registered_frontend;
+    stream.temporal_registered_window = own_window ? static_cast<HWND>(swapchain->get_hwnd()) : nullptr;
     stream.temporal_fg_owner = requested && own_window && !foreign;
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
@@ -2172,6 +2177,27 @@ inline const char* IndependentFgStatusText(temporal_backend::WindowResult status
   return "FG activity unconfirmed";
 }
 
+inline uint32_t LiveStandaloneDxgiOutputFps(uintptr_t frontend) noexcept {
+  const auto fps = ConfiguredIndependentFgOutputFps();
+  if (fps == 0 || !temporal_callbacks_active.load(std::memory_order_acquire) || !EffectiveIndependentFgEnabled()) return 0;
+  const auto output = output_framerate::MatchNativeSwapchain(frontend);
+  return output && !OtherFgOwnsTemporalOutput(output)
+      && fg::xefg::ReadExternalOwner(output) == fg::xefg::ObservedOwner::NONE ? fps : 0u;
+}
+
+inline uint32_t StandaloneDxgiOutputFps(uintptr_t frontend, ui::independent_fg_panel::Owner backend,
+                                        HWND window = nullptr) noexcept {
+  const auto fps = LiveStandaloneDxgiOutputFps(frontend);
+  if (fps == 0) return 0;
+  RuntimeLock lock(runtime_mutex);
+  const auto match = std::ranges::find_if(present_streams, [&](const auto& entry) {
+    const auto& stream = entry.second;
+    return stream.temporal_registered_frontend == frontend && stream.temporal_fg_owner
+        && stream.temporal_fg_ui.owner == backend && (window == nullptr || window == stream.temporal_registered_window);
+  });
+  return match != present_streams.end() ? fps : 0u;
+}
+
 inline void UpdateDxgiFfxPacing(IDXGISwapChain4* chain, uint64_t generation) {
   namespace pacing = temporal_backend::ffx_pacing;
   uint32_t engine = UINT32_MAX;
@@ -2179,6 +2205,17 @@ inline void UpdateDxgiFfxPacing(IDXGISwapChain4* chain, uint64_t generation) {
   if (chain == nullptr || generation == 0
       || FAILED(chain->GetPrivateData(kIndependentFrontendEngine, &bytes, &engine))
       || bytes != sizeof(engine) || engine != 0) return;
+  const auto frontend = reinterpret_cast<uintptr_t>(chain);
+  const auto fps = StandaloneDxgiOutputFps(frontend, ui::independent_fg_panel::Owner::NEXUS_FSR);
+  const temporal_backend::OutputLimitRequestDxgi limit{.buffer_generation = generation, .target_fps = fps,
+      .read_current = (fps != 0 && fg::PinRuntimeCallback() ? &LiveStandaloneDxgiOutputFps : nullptr), .frontend = frontend};
+  temporal_backend::OutputLimitRequestDxgi previous_limit;
+  UINT limit_bytes = sizeof(previous_limit);
+  const bool has_limit = SUCCEEDED(chain->GetPrivateData(temporal_backend::INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI,
+                                                         &limit_bytes, &previous_limit)) && limit_bytes == sizeof(previous_limit);
+  if (has_limit ? previous_limit != limit : limit.target_fps != 0) {
+    chain->SetPrivateData(temporal_backend::INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI, sizeof(limit), &limit);
+  }
   std::shared_ptr<temporal_backend::client::Module> module;
   {
     std::shared_lock lock(temporal_backend::client::modules.mutex);
@@ -2223,11 +2260,33 @@ inline std::optional<ui::independent_fg_panel::VfgOutputLimitObservation> ReadIn
   return observed;
 }
 
+inline std::optional<temporal_backend::OutputLimitStatus> ReadIndependentOutputLimit(
+    const PresentStream& stream, const output_framerate::OutputIdentity& output, int64_t now) noexcept {
+  using ui::independent_fg_panel::Owner;
+  if (!output || output.view != 0 || stream.application_output != output || !stream.temporal_fg_owner) return {};
+  if (stream.temporal_fg_ui.owner == Owner::NEXUS_VFG) {
+    const auto vfg = ReadIndependentVfgOutputLimit(stream, output, now);
+    if (!vfg) return {};
+    return temporal_backend::OutputLimitStatus{vfg->target_fps, vfg->owner, vfg->software_waits, vfg->accepted_fps};
+  }
+  if (stream.temporal_registered_frontend == 0 || stream.temporal_fg_status_ns <= 0 || now < stream.temporal_fg_status_ns
+      || now - stream.temporal_fg_status_ns > output_framerate::PresenterCadence::STALE_NS) return {};
+  if (stream.temporal_fg_ui.owner == Owner::NEXUS_FSR && stream.temporal_fsr_output_limit
+      && stream.temporal_fsr_output_limit->buffer_generation == stream.temporal_fg_cadence.application_generation) {
+    return stream.temporal_fsr_output_limit->limit;
+  }
+  if (stream.temporal_fg_ui.owner == Owner::NEXUS_XEFG && stream.temporal_xefg_ui) {
+    return stream.temporal_xefg_ui->output_limit;
+  }
+  return {};
+}
+
 inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_generation,
     const temporal_backend::WindowReceiptDx12& receipt, HRESULT result,
     std::optional<uint64_t> submitted_id, double displayed_fps, int64_t display_age_ns, int64_t display_query_ns,
     bool* accepted_owner = nullptr, const temporal_backend::VfgStatusDxgi* vfg = nullptr,
-    const temporal_backend::VfgOutputLimitDxgi* vfg_output_limit = nullptr) noexcept {
+    const temporal_backend::VfgOutputLimitDxgi* vfg_output_limit = nullptr,
+    const temporal_backend::OutputLimitStatusDxgi* fsr_output_limit = nullptr) noexcept {
   if (frontend == 0) return;
   GuardHook([&] {
     RuntimeLock lock(runtime_mutex);
@@ -2240,6 +2299,13 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
     }
     auto& actual = entry->second.temporal_fg_ui;
     const auto now = SteadyNowNs();
+    if (fsr_output_limit != nullptr && buffer_generation != 0 && fsr_output_limit->buffer_generation == buffer_generation
+        && actual.owner == ui::independent_fg_panel::Owner::NEXUS_FSR && entry->second.temporal_fg_owner
+        && (result == S_OK || result == DXGI_ERROR_WAS_STILL_DRAWING)) {
+      entry->second.temporal_fsr_output_limit = *fsr_output_limit;
+    } else {
+      entry->second.temporal_fsr_output_limit.reset();
+    }
     const auto source_generation = entry->second.temporal_vfg_source.buffer_generation;
     if (source_generation == 0 || source_generation == buffer_generation) {
       if (vfg_output_limit != nullptr && vfg != nullptr && vfg->generation != 0 && buffer_generation != 0
@@ -2389,9 +2455,15 @@ inline void AfterIndependentWindowFrame(
       && SUCCEEDED(source->application->GetPrivateData(
           temporal_backend::NVIDIA_VFG_STATUS_DXGI, &verified_size, &verified_vfg))
       && verified_size == sizeof(verified_vfg) && verified_vfg.generation == vfg.generation;
+  temporal_backend::OutputLimitStatusDxgi fsr_limit;
+  UINT fsr_size = sizeof(fsr_limit);
+  const bool fsr_current = matched && engine == 0
+      && SUCCEEDED(source->application->GetPrivateData(temporal_backend::INDEPENDENT_FG_OUTPUT_LIMIT_STATUS_DXGI,
+                                                       &fsr_size, &fsr_limit)) && fsr_size == sizeof(fsr_limit)
+      && fsr_limit.buffer_generation == source->buffer_generation;
   PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(source->application), source->buffer_generation,
                                 *receipt, result, submitted_id, 0., -1, 0, &accepted_owner, (vfg_current ? &vfg : nullptr),
-                                (limit_current ? &vfg_output_limit : nullptr));
+                                (limit_current ? &vfg_output_limit : nullptr), (fsr_current ? &fsr_limit : nullptr));
   if (!matched) return;
   std::shared_ptr<temporal_backend::client::Module> module;
   {
@@ -2781,7 +2853,8 @@ inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettin
   return {.interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
               xefg_interpolations.load(std::memory_order_relaxed)),
           .xell_minimum_interval_us = (output_fps == 0 ? 0u : std::max(1u, 1'000'000u / output_fps)),
-          .pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed))};
+          .pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed)),
+          .output_fps = ConfiguredIndependentFgOutputFps()};
 }
 
 inline void RememberStandaloneXeFGSettings(void* context) noexcept {
@@ -2932,7 +3005,11 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
             return result;
           },
           .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11,
-          .external_receiver = dx11 ? &fg::xefg::HasExternalReceiver : nullptr};
+          .external_receiver = dx11 ? &fg::xefg::HasExternalReceiver : nullptr,
+          .read_output_fps = +[](void* window_context) noexcept {
+            return StandaloneDxgiOutputFps(standalone_xefg_frontend.load(std::memory_order_acquire),
+                ui::independent_fg_panel::Owner::NEXUS_XEFG, static_cast<HWND>(window_context));
+          }};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {

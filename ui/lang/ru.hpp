@@ -124,7 +124,6 @@ inline constexpr Translation kRu[] = {
     {"Nexus software", "Программный лимит Nexus"},
     {"No software waits observed", "Программных ожиданий не зафиксировано"},
     {"Software waits", "Программные ожидания"},
-    {"Output limit unavailable for AMD FSR", "Лимит вывода недоступен для AMD FSR"},
     {"XeLL target, limiter unconfirmed", "Цель XeLL, работа ограничителя не подтверждена"},
     {"Physically accepted FPS", "FPS принятых физических кадров"},
     {"Caps base and generated frames together. Zero adds no cap.", "Ограничивает суммарную частоту базовых и сгенерированных кадров. Ноль отключает лимит."},

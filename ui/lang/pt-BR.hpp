@@ -124,7 +124,6 @@ inline constexpr Translation kPtBr[] = {
     {"Nexus software", "Software Nexus"},
     {"No software waits observed", "Nenhuma espera de software observada"},
     {"Software waits", "Esperas de software"},
-    {"Output limit unavailable for AMD FSR", "Limite de saída indisponível para AMD FSR"},
     {"XeLL target, limiter unconfirmed", "Meta do XeLL, limitador não confirmado"},
     {"Physically accepted FPS", "FPS aceitos pela saída física"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limita a soma de quadros base e gerados. Zero não impõe limite."},

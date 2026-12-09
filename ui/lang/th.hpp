@@ -124,7 +124,6 @@ inline constexpr Translation kTh[] = {
     {"Nexus software", "ซอฟต์แวร์ Nexus"},
     {"No software waits observed", "ไม่พบการรอของซอฟต์แวร์"},
     {"Software waits", "จำนวนครั้งที่ซอฟต์แวร์รอ"},
-    {"Output limit unavailable for AMD FSR", "AMD FSR ไม่รองรับขีดจำกัดเอาต์พุต"},
     {"XeLL target, limiter unconfirmed", "เป้าหมาย XeLL แต่ยังไม่ยืนยันตัวจำกัด"},
     {"Physically accepted FPS", "FPS ที่เอาต์พุตจริงรับ"},
     {"Caps base and generated frames together. Zero adds no cap.", "จำกัดจำนวนเฟรมพื้นฐานและเฟรมที่สร้างรวมกัน ตั้งเป็น 0 เพื่อไม่จำกัด"},

@@ -124,7 +124,6 @@ inline constexpr Translation kIt[] = {
     {"Nexus software", "Software Nexus"},
     {"No software waits observed", "Nessuna attesa software osservata"},
     {"Software waits", "Attese software"},
-    {"Output limit unavailable for AMD FSR", "Limite di uscita non disponibile per AMD FSR"},
     {"XeLL target, limiter unconfirmed", "Obiettivo XeLL, limitatore non confermato"},
     {"Physically accepted FPS", "FPS accettati dall’uscita fisica"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limita insieme i fotogrammi di base e quelli generati. Zero non impone limiti."},

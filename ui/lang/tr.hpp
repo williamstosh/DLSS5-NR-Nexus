@@ -124,7 +124,6 @@ inline constexpr Translation kTr[] = {
     {"Nexus software", "Nexus yazılımı"},
     {"No software waits observed", "Yazılım beklemesi gözlenmedi"},
     {"Software waits", "Yazılım beklemeleri"},
-    {"Output limit unavailable for AMD FSR", "AMD FSR için çıktı sınırı kullanılamıyor"},
     {"XeLL target, limiter unconfirmed", "XeLL hedefi, sınırlayıcı doğrulanmadı"},
     {"Physically accepted FPS", "Fiziksel çıktının kabul ettiği FPS"},
     {"Caps base and generated frames together. Zero adds no cap.", "Temel ve üretilen karelerin toplamını sınırlar. Sıfır sınır koymaz."},

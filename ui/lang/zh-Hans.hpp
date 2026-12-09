@@ -126,7 +126,6 @@ inline constexpr Translation kZhHans[] = {
     {"Nexus software", "Nexus 软件"},
     {"No software waits observed", "尚未观测到软件等待"},
     {"Software waits", "软件等待次数"},
-    {"Output limit unavailable for AMD FSR", "AMD FSR 不支持此输出限帧"},
     {"XeLL target, limiter unconfirmed", "XeLL 目标，实际限帧待确认"},
     {"Physically accepted FPS", "物理接纳 FPS"},
     {"Caps base and generated frames together. Zero adds no cap.", "合计限制基础帧与生成帧。设为 0 则不限。"},

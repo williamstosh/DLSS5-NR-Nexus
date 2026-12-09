@@ -124,7 +124,6 @@ inline constexpr Translation kSl[] = {
     {"Nexus software", "Programska oprema Nexus"},
     {"No software waits observed", "Programsko čakanje ni bilo zaznano"},
     {"Software waits", "Programska čakanja"},
-    {"Output limit unavailable for AMD FSR", "Omejitev izhoda ni na voljo za AMD FSR"},
     {"XeLL target, limiter unconfirmed", "Cilj XeLL, omejevalnik ni potrjen"},
     {"Physically accepted FPS", "FPS, sprejete na fizičnem izhodu"},
     {"Caps base and generated frames together. Zero adds no cap.", "Omeji seštevek osnovnih in ustvarjenih sličic. Nič pomeni brez omejitve."},

@@ -124,7 +124,6 @@ inline constexpr Translation kKo[] = {
     {"Nexus software", "Nexus 소프트웨어"},
     {"No software waits observed", "관측된 소프트웨어 대기 없음"},
     {"Software waits", "소프트웨어 대기 횟수"},
-    {"Output limit unavailable for AMD FSR", "AMD FSR에서는 출력 제한을 사용할 수 없음"},
     {"XeLL target, limiter unconfirmed", "XeLL 목표값, 제한 동작 미확인"},
     {"Physically accepted FPS", "물리적 출력에서 수락한 FPS"},
     {"Caps base and generated frames together. Zero adds no cap.", "기본 프레임과 생성 프레임의 합을 제한합니다. 0은 제한 없음입니다."},

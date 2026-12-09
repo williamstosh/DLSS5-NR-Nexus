@@ -320,15 +320,19 @@
         "NRIndependentFfxHybridSleep",
         "NRIndependentFfxHybridSpin",
         "NRIndependentFfxSafetyMarginMs",
-        "NRIndependentFfxVariance"
+        "NRIndependentFfxVariance",
+        "NRIndependentFGOutputFps"
       ],
       "commands": [],
       "producer": "The main INI stores the estimation master independently of presets. The production settings preserve the estimated-motion DLAA and FSR pacing requests.",
-      "consumer": "DXGI and Vulkan use effective estimation requests. The selected FSR frontend receives its requested pacing fields independently of the settings UI.",
+      "consumer": "DXGI and Vulkan use effective estimation requests. The selected FSR frontend receives its requested pacing fields independently of the settings UI. A saved output FPS limit covers real and interpolated frames on the managed FSR output. DXGI budgets each source group; Vulkan charges each accepted physical presentation.",
       "success": "The paired software test observes the master switch, dormant and effective DLAA and independent FG requests, and all five FSR pacing values.",
       "refusal": "Turning DLAA off removes its request. An unavailable setter or non-FSR owner is not proof of pacing acceptance.",
       "fallback": "With estimation Off, qualified native guides and the existing neutral fallbacks remain available to NR. Game-owned rendering and frame generation retain their input ownership.",
       "sources": [
+        ["temporal_window.hpp", "StandaloneDxgiOutputFps(frontend, ui::independent_fg_panel::Owner::NEXUS_FSR)"],
+        ["temporal/fg_dx12.hpp", "output_limit_clock.Deadline("],
+        ["temporal/vk_sdk_native.hpp", "owner->output_limit.BeforePresent()"],
         [
           "dlssnr.hpp",
           "inline temporal_backend::ffx_pacing::Settings RequestedFfxPacing()"
@@ -380,16 +384,19 @@
       "intent": [
         "NRIndependentFGBackend",
         "NRIndependentXeFGFrames",
-        "NRIndependentXeLLOutputFps"
+        "NRIndependentXeLLOutputFps",
+        "NRIndependentFGOutputFps"
       ],
       "commands": [],
       "producer": "The XeSS-FG menu submits and saves 2x, 3x or 4x, with 2x as the default. The independent frontend maps legacy 5x and 6x preferences to 4x and disables both entries for new requests. The lower-level receiver tests retain their wider synthetic input range.",
-      "consumer": "The Intel frontend reads that preference and converts output FPS to its minimum interval in microseconds. Managed DX12 and DX11 Bridge 2x starts request the shared 3x/4x runtime profile while initializing the legacy receiver with one interpolation. The retained physical output keeps presenting base frames while the worker creates the selected context. The managed DX11 Bridge selects the current writer for each source and preserves the physical waitable handle and its accepted queue capacity.",
+      "consumer": "An inherited XeLL-only cap supplies the SDK minimum interval. An explicit FG output cap uses one clock at the owned XeFG source Present, accounting for the SDK's submitted picture count across the Intel, NVIDIA and Nexus pacing modes. Managed DX12 and DX11 Bridge 2x starts request the shared 3x/4x runtime profile while initializing the legacy receiver with one interpolation. The retained physical output keeps presenting base frames while the worker creates the selected context. The managed DX11 Bridge selects the current writer for each source and preserves the physical waitable handle and its accepted queue capacity.",
       "success": "The paired software tests observe engine, count, interval and signed jitter mapping. The staged DX12 frontend keeps base frames ordered through old producer waits, physical backpressure and uncertain SDK status. Managed DX11 validates the cold fallback, Bridge ingress, and retry of a base already accepted by the physical receiver. Native D3D11 startup and resize qualify its waitable handle separately.",
       "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
       "fallback": "The existing window uses the appropriate runtime result and does not substitute a requested setting for observed output.",
       "sources": [
         ["dlssnr.hpp", "kSetXeFGInterpolations.Commit(static_cast<float>(count))"],
+        ["temporal_window.hpp", ".read_output_fps = +[](void* window_context)"],
+        ["temporal/standalone_xefg_present_adapter.hpp", "finish_limit(submitted_frames)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options.paths, InitialCompatibilityCapacity("],
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options->paths, capacity)"],
         [
@@ -477,8 +484,8 @@
         ["temporal/dx11_frontend.hpp", "NexusTemporalCreateNvidiaVfgFrontendDx11("],
         ["temporal_window.hpp", "NexusTemporalCreateNvidiaVfgMetadataFrontendDx11"],
         ["temporal/dx11_frontend.hpp", "input.producer_value = host_gui_ready_value;"],
-        ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done)"],
-        ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, sync, flags, 0, current, pending.last_read)"],
+        ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done,"],
+        ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, sync, flags, 0, current, pending.last_read,"],
         ["temporal/standalone_vfg_window.hpp", "generator.BeginCompletedEndpointCheck(submitted)"],
         ["temporal/standalone_vfg_window.hpp", "generator.FinishEndpointCheck(submitted)"],
         ["temporal/vfg_generator_dx12.hpp", "resources.cuda.copy_device_to_device("],
