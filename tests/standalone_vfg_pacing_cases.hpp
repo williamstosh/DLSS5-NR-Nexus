@@ -208,6 +208,11 @@ inline void CheckContinuous() {
   auto healthy = tail;
   healthy.step_ms = 5.;
   Check(Choose(healthy, remaining).wake_at == 23.5, "VFG keeps an already feasible nominal handoff");
+  remaining.uncapped_base_start = 23.;
+  remaining.now = 24.;
+  Check(Choose(healthy, remaining).action != Action::IMAGE,
+        "VFG applies the actual B cutoff even when the source-clock preference fit the frozen one");
+  remaining.uncapped_base_start = 26.;
   remaining.now = 26.;
   writable = {.display_at = 30., .writable_at = 26.};
   Check(Choose(tail, remaining).action == Action::BASE, "VFG still starts B at its original deadline");

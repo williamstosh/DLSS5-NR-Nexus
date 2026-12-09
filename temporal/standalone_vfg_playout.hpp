@@ -435,9 +435,9 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
       if (!fixed && !current_image_only && capped == nullptr && input.uncapped_base_start && !phase.not_before
           && input.last_phase != 0 && phase.index == input.last_phase + 1 && phase.state == PhaseState::READABLE) {
         const auto base_start = std::min(latest_base_start, *input.uncapped_base_start);
-        const auto last_start = std::min(stop, base_start - submit_tail);
+        stop = std::min(stop, base_start - submit_tail);
         const auto preferred = nominal - phase.tail_ms;
-        if (start <= last_start && (preferred > last_start || (full_scan_gap == 0. && preferred >= image_cutoff))) {
+        if (start <= stop && (preferred > stop || (full_scan_gap == 0. && preferred >= image_cutoff))) {
           // Keep a feasible nominal phase. If it would miss the reserved B,
           // choose an earlier handoff within the remaining real opening.
           auto earlier = start;
@@ -446,7 +446,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
             const auto handoff = std::lerp(*input.last_phase_accepted_at, base_start,
                                            1. / (group.multiplier - input.last_phase));
             const auto spaced = handoff - submit_tail;
-            if (spaced < last_start) earlier = std::max(earlier, spaced);
+            if (spaced < stop) earlier = std::max(earlier, spaced);
           }
           nominal = std::min(nominal, earlier + phase.tail_ms);
         }
