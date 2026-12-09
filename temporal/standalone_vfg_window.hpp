@@ -2928,7 +2928,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                   .not_before = (batch->media
                                       ? std::optional(Milliseconds(batch->media->PhaseDue(i, batch->multiplier)))
                                       : std::nullopt),
-                                   .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = phase_call_tail};
+                                   .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = phase_call_tail,
+                                   .physical_submit_ms = work.submit_ms};
           if (vrr_cap && physical_budget) {
             auto budget = *physical_budget;
             if (group_borrow) budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;

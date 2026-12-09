@@ -663,6 +663,17 @@ inline void CheckRollingPhysicalLimit() {
   open_group.base_at = 7.;
   Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
         "VFG early copy does not claim the buffer when the physical I would displace B");
+  open_group.base_at = 20.;
+  open_group.base_tail_ms = 1.7;
+  open_group.first_image_at = 19.1;
+  playout::Phase near_b{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 16., .tail_ms = 1.85,
+                        .submit_tail_ms = .63, .call_to_scan_ms = .39, .physical_submit_ms = .13};
+  open_time.phases = {&near_b, 1};
+  open_time.now = 16.;
+  open_time.base_retry_tail_ms = 1.7;
+  const auto before_b = playout::Choose(open_group, open_time);
+  Check(before_b.action == playout::Action::IMAGE && before_b.call_at && *before_b.call_at + .13 <= 18.3 + 1.e-9,
+        "VFG a nominal 18.71 ms I call must finish before the 18.30 ms start of the frozen B");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");

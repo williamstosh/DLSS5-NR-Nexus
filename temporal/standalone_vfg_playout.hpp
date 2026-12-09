@@ -96,6 +96,7 @@ struct Phase {
   bool copy_enqueued = false, copy_retired = false;
   double call_to_scan_ms = 0.;
   double paid_call_floor = 0.;
+  double physical_submit_ms = 0.;
 };
 
 struct SourceBudgetLease {
@@ -606,6 +607,22 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
       } else if (start > stop || (!fixed && full_scan_gap == 0. && start >= image_cutoff)) {
         continue;
       }
+      std::optional<double> preparable_call;
+      if (can_prepare && start > input.now) {
+        // Staging early does not buy a later B. Check the actual I call and
+        // its acceptance, then leave time to restore B to the same buffer.
+        const auto base_start = std::min({latest_base_start, input.uncapped_base_start.value_or(latest_base_start),
+            output_bound - input.base_retry_tail_ms.value_or(after_image_base_tail)});
+        const auto first_call = std::max(input.now + std::max(0., submit_tail - phase.physical_submit_ms),
+                                         phase.paid_call_floor);
+        const auto last_call = base_start - phase.physical_submit_ms;
+        if (first_call > last_call) continue;
+        const auto actual_call = std::clamp(nominal - phase.call_to_scan_ms, first_call, last_call);
+        const auto visible = std::max(input.now + phase.tail_ms, actual_call + phase.call_to_scan_ms);
+        if (visible >= last_image_display) continue;
+        preparable_call = actual_call;
+        image_display = visible;
+      }
       if (current_image_only && start > input.now) continue;
       if (phase.state == PhaseState::READABLE && (start <= input.now || can_prepare)) {
         // A shared cap slot takes the next eligible phase in order. The
@@ -613,10 +630,10 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         if (ready == input.retry_phase && ready != 0) continue;
         if (phase.index == input.retry_phase || ready == 0 || (capped == nullptr ? phase.index > ready : phase.index < ready)) {
           ready = phase.index;
-          selected_call = (can_prepare && start > input.now
-              ? std::optional(nominal - phase.call_to_scan_ms) : std::nullopt);
+          selected_call = preparable_call;
           preferred_advance = nominal < original_nominal ? std::max(0., original_nominal - phase.tail_ms - input.now) : 0.;
-          if (!fixed) expected_display = (source_gap || capped != nullptr ? image_display : std::max(nominal, image_display));
+          if (!fixed) expected_display = (source_gap || capped != nullptr || preparable_call
+                                              ? image_display : std::max(nominal, image_display));
         }
       } else {
         const auto next = (start > input.now ? start : stop);
