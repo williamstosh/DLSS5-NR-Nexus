@@ -104,15 +104,6 @@ class GamePacing {
     return DeferredTail{.generated = generated, .base_probe = base_probe, .base_limit = base_limit};
   }
 
-  [[nodiscard]] constexpr std::optional<DeferredTail> QueueDeferredTail(
-      Clock::time_point now, Clock::time_point generated) const noexcept {
-    // Queue only inside B's existing delivery budget. If there is no useful
-    // separation, let the synchronous path observe the predecessor instead.
-    const auto base = std::min(source_limit_, BaseTarget(generated));
-    if (generated <= now || generated >= PhaseDeadline() || base - generated < minimum_spacing_) return std::nullopt;
-    return DeferredTail{.generated = generated, .base_limit = base};
-  }
-
   [[nodiscard]] constexpr Clock::duration UnusedLatePhaseWait(
       Clock::time_point begin, Clock::time_point end, Clock::time_point observed_input_ready) const noexcept {
     // Time overlapped by the GPU producing the final color is still part of

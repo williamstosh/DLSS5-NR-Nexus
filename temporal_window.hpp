@@ -2983,79 +2983,71 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunc
       return result;
     }};
 
-inline temporal_backend::WindowResult CreateStandaloneVfgWindow(
-    const temporal_backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output, bool isolate_output) noexcept {
-  using namespace temporal_backend;
-  if (info == nullptr || owner == nullptr || output == nullptr || info->queue == nullptr
-      || info->factory == nullptr || info->description == nullptr || info->window == nullptr
-      || info->queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT || info->description->Stereo
-      || info->description->SampleDesc.Count != 1
-      || (info->description->Flags & (DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED | DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT)) != 0) {
-    return WindowResult::INVALID_INPUT;
-  }
-  *owner = nullptr;
-  *output = nullptr;
-  try {
-    Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
-    Microsoft::WRL::ComPtr<IDXGISwapChain1> native;
-    Microsoft::WRL::ComPtr<IDXGISwapChain4> chain;
-    if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory))) || !fg::PinRuntimeCallback()) return WindowResult::FAILED;
-    temporal_dxgi::InternalCreationScope creation(temporal_dxgi::internal_restrict_output);
-    Microsoft::WRL::ComPtr<ID3D12CommandQueue> presentation_queue;
-    if (isolate_output && (info->fullscreen == nullptr || info->fullscreen->Windowed)) {
-      Microsoft::WRL::ComPtr<ID3D12Device> device;
-      if (SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device))) && device->GetNodeCount() == 1) {
-        auto desc = info->queue->GetDesc();
-        desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-        device->CreateCommandQueue(&desc, IID_PPV_ARGS(&presentation_queue));
-      }
-    }
-    auto* output_queue = presentation_queue != nullptr ? presentation_queue.Get() : info->queue;
-    if (FAILED(factory->CreateSwapChainForHwnd(output_queue, info->window, info->description, info->fullscreen,
-               temporal_dxgi::internal_restrict_output, &native)) || FAILED(native.As(&chain))) return WindowResult::FAILED;
-    if (FAILED(chain->SetPrivateData(NVIDIA_VFG_PHYSICAL_OUTPUT, sizeof(NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION),
-                                     &NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION))) return WindowResult::FAILED;
-    auto window = std::make_unique<standalone_vfg::Window>(+[]() noexcept {
-      return standalone_vfg::Settings{.enabled = temporal_callbacks_active.load(std::memory_order_acquire)
-              && IndependentFgEnabledForEngine(kNvidiaVfgEngine),
-          .model = independent_vfg_model.load(std::memory_order_relaxed),
-          .multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed)};
-    });
-    if (FAILED(window->Initialize(output_queue, chain.Get(), info->color_space, info->library_path,
-                                  nullptr, info->queue))) return WindowResult::FAILED;
-    *output = chain.Detach();
-    *owner = window.release();
-    return WindowResult::READY;
-  } catch (...) {
-    return WindowResult::FAILED;
-  }
-}
-
 inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunctions{
     .create = +[](const temporal_backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
-      return CreateStandaloneVfgWindow(info, owner, output, false);
+      using namespace temporal_backend;
+      if (info == nullptr || owner == nullptr || output == nullptr || info->queue == nullptr
+          || info->factory == nullptr || info->description == nullptr || info->window == nullptr
+          || info->queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT || info->description->Stereo
+          || info->description->SampleDesc.Count != 1
+          || (info->description->Flags & (DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED | DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT)) != 0) {
+        return WindowResult::INVALID_INPUT;
+      }
+      *owner = nullptr;
+      *output = nullptr;
+      try {
+        Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+        Microsoft::WRL::ComPtr<IDXGISwapChain1> native;
+        Microsoft::WRL::ComPtr<IDXGISwapChain4> chain;
+        if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory))) || !fg::PinRuntimeCallback()) return WindowResult::FAILED;
+        temporal_dxgi::InternalCreationScope creation(temporal_dxgi::internal_restrict_output);
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> presentation_queue;
+        if (SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device))) && device->GetNodeCount() == 1) {
+          auto desc = info->queue->GetDesc();
+          desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+          device->CreateCommandQueue(&desc, IID_PPV_ARGS(&presentation_queue));
+        }
+        auto* output_queue = presentation_queue != nullptr ? presentation_queue.Get() : info->queue;
+        if (FAILED(factory->CreateSwapChainForHwnd(output_queue, info->window, info->description, info->fullscreen,
+                   temporal_dxgi::internal_restrict_output, &native)) || FAILED(native.As(&chain))) return WindowResult::FAILED;
+        if (FAILED(chain->SetPrivateData(NVIDIA_VFG_PHYSICAL_OUTPUT, sizeof(NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION),
+                                         &NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION))) return WindowResult::FAILED;
+        auto window = std::make_unique<standalone_vfg::AsyncWindow>(+[]() noexcept {
+          return standalone_vfg::Settings{.enabled = temporal_callbacks_active.load(std::memory_order_acquire)
+                  && IndependentFgEnabledForEngine(kNvidiaVfgEngine),
+              .model = independent_vfg_model.load(std::memory_order_relaxed),
+              .multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed)};
+        });
+        if (FAILED(window->Initialize(info->queue, output_queue, chain.Get(), info->color_space, info->library_path))) return WindowResult::FAILED;
+        *output = chain.Detach();
+        *owner = window.release();
+        return WindowResult::READY;
+      } catch (...) {
+        return WindowResult::FAILED;
+      }
     },
     .prepare = +[](void* owner, const temporal_backend::WindowFrameDx12* frame,
                    temporal_backend::WindowReceiptDx12* receipt) noexcept {
       try {
-        return static_cast<temporal_backend::standalone_vfg::Window*>(owner)->Prepare(*frame, receipt);
+        return static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->Prepare(*frame, receipt);
       } catch (...) {
         receipt->result = temporal_backend::WindowResult::FAILED;
         return receipt->result;
       }
     },
-    .disable = +[](void* owner) noexcept { static_cast<temporal_backend::standalone_vfg::Window*>(owner)->Disable(); },
+    .disable = +[](void* owner) noexcept { static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->Disable(); },
     .observe_present = +[](void*, HRESULT) noexcept {},
-    .begin_resize = +[](void* owner) noexcept { static_cast<temporal_backend::standalone_vfg::Window*>(owner)->BeginResize(); },
+    .begin_resize = +[](void* owner) noexcept { static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->BeginResize(); },
     .end_resize = +[](void* owner, DXGI_COLOR_SPACE_TYPE space) noexcept {
-      return static_cast<temporal_backend::standalone_vfg::Window*>(owner)->EndResize(space);
+      return static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->EndResize(space);
     },
     .query = +[](void* owner, temporal_backend::WindowStatusDx12* status) noexcept {
-      static_cast<temporal_backend::standalone_vfg::Window*>(owner)->Query(status);
+      static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->Query(status);
     },
-    .destroy = +[](void* owner) noexcept { delete static_cast<temporal_backend::standalone_vfg::Window*>(owner); },
+    .destroy = +[](void* owner) noexcept { delete static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner); },
     .present = +[](void* owner, UINT sync, UINT flags, temporal_backend::WindowReceiptDx12* receipt) noexcept {
-      return static_cast<temporal_backend::standalone_vfg::Window*>(owner)->Present(sync, flags, receipt);
+      return static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->Present(sync, flags, receipt);
     }};
 
 inline HRESULT CreateIndependentDxgi(
@@ -3202,11 +3194,6 @@ inline HRESULT CreateIndependentDxgi(
       if (use_xefg && GetProcAddress(module->image, temporal_dxgi::SUPPORTS_XEFG_HANDOFF) != nullptr) {
         frontend_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
           return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX12);
-        };
-      }
-      if (use_vfg) {
-        frontend_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
-          return CreateStandaloneVfgWindow(window, configured, chain, true);
         };
       }
       const temporal_dxgi::CreateFrontendDx12 create{.window = window, .functions = frontend_functions,

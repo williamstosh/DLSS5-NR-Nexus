@@ -138,7 +138,7 @@
 #endif
 #include "host_gui_dx11.hpp"
 #include "host_gui_dx12.hpp"
-#include "temporal/standalone_vfg_window.hpp"
+#include "temporal/standalone_vfg_async_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
 #include "temporal/standalone_xefg_virtual_camera.hpp"
 #include "temporal/standalone_source_frame.hpp"

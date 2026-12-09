@@ -1,6 +1,8 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include "../temporal/standalone_vfg_async_window.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -124,11 +126,6 @@ inline void RunGamePacing() {
         "VFG offers the immediately available late phase when a share would cross the phase deadline");
   Check(!tail_four_x.BalanceDeferredTail(arrival + 37500us),
         "VFG keeps the immediate phase when the proposed share leaves too little retry time");
-  const auto queued = tail_four_x.QueueDeferredTail(arrival + 23ms, arrival + 31ms);
-  Check(queued && queued->generated == arrival + 31ms && queued->base_limit == arrival + 39ms
-            && !tail_four_x.QueueDeferredTail(arrival + 23ms, arrival + 33ms)
-            && !tail_four_x.QueueDeferredTail(arrival + 31ms, arrival + 31ms),
-        "VFG submits a queued tail only when I and B fit separately inside the source deadline");
   constexpr auto last_i = arrival + 38ms;
   Check(long_four_x.BaseFeedbackTime(last_i) == arrival + 38250us
             && long_four_x.BaseFeedbackTime(last_i) < long_four_x.BaseTarget(last_i),
@@ -358,7 +355,6 @@ struct Submission {
 struct Case {
   d3d12_test::Gpu* gpu = nullptr;
   ComPtr<IDXGISwapChain4> physical;
-  ComPtr<ID3D12CommandQueue> output_queue;
   vfg::Window* window_owner = nullptr;
   DXGI_FORMAT format = FORMAT;
   DXGI_COLOR_SPACE_TYPE window_color_space = SDR_SPACE;
@@ -372,6 +368,8 @@ struct Case {
   size_t busy_physical_calls = 0;
   bool physical_bound = false, busy_next_base = false, busy_next_generated = false, fake_worker = false;
   bool mock_physical_present = false;
+  std::binary_semaphore* physical_entered = nullptr;
+  std::binary_semaphore* physical_release = nullptr;
   std::future<std::shared_ptr<vfg::Batch>>* phase_before_present = nullptr;
   std::exception_ptr capture_error;
 };
@@ -385,6 +383,10 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
   if (active == nullptr || chain != active->physical.Get()) return native_present(chain, sync, flags);
   auto& test = *active;
   if (test.mock_physical_present) {
+    if (test.present_count == 0 && test.physical_entered != nullptr) {
+      test.physical_entered->release();
+      test.physical_release->acquire();
+    }
     ++test.present_count;
     return S_OK;
   }
@@ -438,6 +440,53 @@ inline constexpr DXGI_SWAP_CHAIN_DESC1 DESCRIPTION{.Width = WIDTH, .Height = HEI
     .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
 
+inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
+  const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  ComPtr<ID3D12CommandQueue> output;
+  ComPtr<IDXGISwapChain1> swapchain;
+  Case test{.gpu = gpu, .mock_physical_present = true};
+  Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
+            && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
+            && SUCCEEDED(swapchain.As(&test.physical)), "VFG async physical chain");
+  active = &test;
+  native_present = reinterpret_cast<NativePresent>((*reinterpret_cast<void***>(test.physical.Get()))[8]);
+  size_t failed = 0;
+  Check(detours::AttachAll(std::array{PresentHook()}, &failed) == 1, "VFG async physical hook");
+  const auto unhook = [](Case*) { detours::Detach(PresentHook()); active = nullptr; };
+  const std::unique_ptr<Case, decltype(unhook)> registration(&test, unhook);
+  std::binary_semaphore entered(0), release(0);
+  test.physical_entered = &entered;
+  test.physical_release = &release;
+  vfg::AsyncWindow window(+[]() noexcept { return vfg::Settings{.enabled = false}; });
+  Check(window.Initialize(gpu->queue.Get(), output.Get(), test.physical.Get(), SDR_SPACE, nullptr) == S_OK,
+        "VFG async window initialization");
+  bool released = false;
+  const auto open = [&] { if (!std::exchange(released, true)) release.release(); };
+  const auto unblock = [&](void*) { open(); };
+  const std::unique_ptr<void, decltype(unblock)> physical_permit(&test, unblock);
+  const auto base = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+  backend::WindowFrameDx12 frame{.enabled = false, .complete_base = base.Get()};
+  backend::WindowReceiptDx12 receipt;
+  Check(window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
+            && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == S_OK && receipt.backend_sequence == 1,
+        "VFG returns after accepting the complete source packet");
+  Check(entered.try_acquire_for(2s), "VFG worker reached the still-blocked physical Present");
+  Check(window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
+            && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == S_OK && receipt.backend_sequence == 2,
+        "VFG accepts another complete source while the first physical B is blocked");
+  Check(window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
+            && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == DXGI_ERROR_WAS_STILL_DRAWING
+            && receipt.backend_sequence == 0, "VFG keeps the pending source when bounded intake is full");
+  open();
+  Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 3,
+        "VFG retries the same source after room becomes available");
+  window.BeginResize();
+  backend::WindowStatusDx12 status;
+  window.Query(&status);
+  Check(test.present_count == 3 && status.accepted_app_presents == 3 && status.base_callbacks == 3,
+        "VFG drains exactly one physical B for each accepted packet");
+}
+
 inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_SPACE_TYPE requested_space = SDR_SPACE) {
   auto description = DESCRIPTION;
   description.Format = test->format;
@@ -450,9 +499,8 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
               ComPtr<IDXGIFactory2> factory;
               ComPtr<IDXGISwapChain1> native;
               auto& physical = active->physical;
-              auto* presentation_queue = active->output_queue != nullptr ? active->output_queue.Get() : info->queue;
               if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))
-                  || FAILED(factory->CreateSwapChainForHwnd(presentation_queue, info->window, info->description,
+                  || FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, info->description,
                         info->fullscreen, nullptr, &native))
                   || FAILED(native.As(&physical))
                   || FAILED(physical->SetPrivateData(backend::NVIDIA_VFG_PHYSICAL_OUTPUT,
@@ -465,7 +513,7 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
               if (detours::AttachAll(std::array{PresentHook()}, &failed) != 1) return backend::WindowResult::FAILED;
               active->physical_bound = true;
               const auto initialized = (active->fake_worker
-                  ? window_owner->Initialize(presentation_queue, physical.Get(), info->color_space, nullptr, &RunWorker, info->queue)
+                  ? window_owner->Initialize(info->queue, physical.Get(), info->color_space, nullptr, &RunWorker)
                   : window_owner->Initialize(info->queue, physical.Get(), info->color_space, info->library_path));
               if (FAILED(initialized)) {
                 return backend::WindowResult::FAILED;
@@ -559,8 +607,7 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
   gpu->Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 }
 
-enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE, GENERATED_RETRY, NONBLOCKING, DBL_BUSY,
-                         ORDERED_INPUT, ISOLATED_INPUT };
+enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE, GENERATED_RETRY, NONBLOCKING, DBL_BUSY, ORDERED_INPUT };
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color, UINT flags = 0, HRESULT expected = S_OK) {
   ComPtr<ID3D12Resource> app;
@@ -749,13 +796,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.compositor_ready, "VFG real GUI compositor");
 
   Case test{.gpu = gpu, .format = format, .fake_worker = true};
-  const bool isolated = scenario == FixtureCase::ISOLATED_INPUT;
-  if (isolated) {
-    const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
-    Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&test.output_queue)) == S_OK,
-          "VFG independent physical queue");
-  }
-  if (scenario == FixtureCase::ORDERED_INPUT || isolated) {
+  if (scenario == FixtureCase::ORDERED_INPUT) {
     test.settings.multiplier = 2;
     test.mock_physical_present = true;
   }
@@ -803,7 +844,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   }
   HWND physical_window = nullptr;
   Check(test.physical->GetHwnd(&physical_window) == S_OK && physical_window == window, "VFG uses original HWND");
-  if (scenario == FixtureCase::ORDERED_INPUT || isolated) {
+  if (scenario == FixtureCase::ORDERED_INPUT) {
     ComPtr<ID3D12Fence> read_gate;
     Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&read_gate)) == S_OK,
           "VFG ordered-input display read gate");
@@ -824,39 +865,21 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
           "VFG ordered-input previous pair produces I1");
     release();
     Check(exited.wait_for(1s) == std::future_status::ready, "VFG ordered-input previous worker retires");
-    auto* output = isolated ? test.output_queue.Get() : gpu->queue.Get();
-    Check(output->Wait(read_gate.Get(), 1) == S_OK && owner.Present(0, 0, &receipt) == S_OK && test.present_count == 3,
+    Check(gpu->queue->Wait(read_gate.Get(), 1) == S_OK && owner.Present(0, 0, &receipt) == S_OK && test.present_count == 3,
           "VFG queues one generated read and B behind the held graphics queue");
-    ComPtr<ID3D12Fence> previous_display = receipt.first_read_fence;
     const auto previous_base_read = receipt.first_read_value;
     Check(receipt.first_read_fence->GetCompletedValue() + 1 < previous_base_read,
           "VFG previous generated read is still outstanding");
     ++frame.source_sequence;
     ++frame.color_version;
-    Check(owner.Prepare(frame, &receipt) == backend::WindowResult::READY && receipt.generation_scheduled,
-          "VFG admits the next pair with the previous physical reads held");
+    Check(owner.Prepare(frame, &receipt) == backend::WindowResult::READY && receipt.generation_scheduled
+              && script->images->input_ready->GetCompletedValue() == 2,
+          "VFG admits the next pair without letting CUDA read before graphics retirement");
     const auto& next = script->worker->batch;
-    if (isolated) {
-      ComPtr<ID3D12Fence> application_progress;
-      Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&application_progress)) == S_OK
-                && gpu->queue->Signal(application_progress.Get(), 1) == S_OK,
-            "VFG app queue accepts more rendering while physical reads are pending");
-      const std::unique_ptr<void, decltype(&CloseHandle)> rendered(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
-      Check(rendered && application_progress->SetEventOnCompletion(1, rendered.get()) == S_OK
-                && WaitForSingleObject(rendered.get(), 1000) == WAIT_OBJECT_0
-                && script->images->input_ready->GetCompletedValue() == 3
-                && receipt.first_read_fence != previous_display.Get()
-                && previous_display->GetCompletedValue() < next->previous_output_read
-                && next->previous_output_read < previous_base_read,
-            "VFG app and next input retire independently, with CUDA overwrite still fenced by the generated read");
-    } else {
-      Check(script->images->input_ready->GetCompletedValue() == 2,
-            "VFG same-queue CUDA input stays behind the previous graphics reads");
-    }
     Check(next->input_value == 3 && read_gate->Signal(1) == S_OK
               && script->images->input_ready->SetEventOnCompletion(next->input_value, nullptr) == S_OK
-              && previous_display->SetEventOnCompletion(previous_base_read, nullptr) == S_OK,
-          "VFG retires the held output reads and base after release");
+              && receipt.first_read_fence->GetCompletedValue() >= previous_base_read,
+          "VFG publishes the next CUDA input only after the previous graphics reads");
     return;
   }
   const auto latency = frontend->GetFrameLatencyWaitableObject();

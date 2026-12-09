@@ -19,8 +19,9 @@ int main(int argc, char** argv) {
     const bool endpoints_only = mode == "--endpoints-only";
     const bool dx11_bridge_only = mode == "--dx11-bridge-only";
     const bool ordered_input_only = mode == "--ordered-input-only";
-    if (argc != 1 && !pacing_only && !endpoints_only && !dx11_bridge_only && !ordered_input_only) {
-      std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only | --dx11-bridge-only | --ordered-input-only]\n";
+    const bool async_intake_only = mode == "--async-intake-only";
+    if (argc != 1 && !pacing_only && !endpoints_only && !dx11_bridge_only && !ordered_input_only && !async_intake_only) {
+      std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only | --dx11-bridge-only | --ordered-input-only | --async-intake-only]\n";
       return 2;
     }
     if (!endpoints_only && !dx11_bridge_only && !ordered_input_only) {
@@ -32,18 +33,22 @@ int main(int argc, char** argv) {
       return 0;
     }
     d3d12_test::Gpu gpu;
-    if (ordered_input_only || argc == 1) {
+    if (ordered_input_only || async_intake_only || argc == 1) {
       const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> hidden(
           CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"NVIDIA VFG input ordering", WS_POPUP,
                           0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),
           &DestroyWindow);
       d3d12_test::Check(hidden != nullptr, "VFG ordered-input hidden HWND");
       using namespace standalone_vfg_window_cases;
-      RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::ORDERED_INPUT);
-      std::cout << "PASS standalone NVIDIA VFG input fence behind previous display reads evidence=WARP+MOCK\n";
-      RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::ISOLATED_INPUT);
-      std::cout << "PASS standalone NVIDIA VFG application queue stays independent of physical reads evidence=WARP+MOCK\n";
-      if (ordered_input_only) return 0;
+      if (!ordered_input_only) {
+        RunAsyncIntake(&gpu, hidden.get());
+        std::cout << "PASS standalone NVIDIA VFG async original-window intake evidence=WARP+MOCK\n";
+      }
+      if (!async_intake_only) {
+        RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::ORDERED_INPUT);
+        std::cout << "PASS standalone NVIDIA VFG input fence behind previous display reads evidence=WARP+MOCK\n";
+      }
+      if (ordered_input_only || async_intake_only) return 0;
     }
     if (!dx11_bridge_only) standalone_vfg_window_cases::RunCancellableInputWait(&gpu);
     if (endpoints_only) {

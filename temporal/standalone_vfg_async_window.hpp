@@ -1,0 +1,433 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <condition_variable>
+#include <mutex>
+
+#include "standalone_vfg_window.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
+
+// FE callbacks are serialized by the application's frontend. After intake,
+// one consumer owns the physical chain, its history and all generated phases.
+class AsyncWindow {
+ public:
+  explicit AsyncWindow(Window::ReadSettings settings) : output_(settings) {}
+  ~AsyncWindow();
+
+  HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
+                     DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory);
+  WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt);
+  HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
+  void Disable() noexcept;
+  void BeginResize() noexcept;
+  WindowResult EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept;
+  void Query(WindowStatusDx12* status) const noexcept;
+
+ private:
+  enum class State { FREE, STAGING, QUEUED, PRESENTING, RETIRING };
+  struct Snapshot {
+    ComPtr<ID3D12Resource> image;
+    ComPtr<ID3D12Resource> source;
+  };
+  struct Slot {
+    State state = State::FREE;
+    WindowFrameDx12 frame;
+    Clock::time_point arrival;
+    uint64_t arrival_qpc = 0;
+    Snapshot base, scene, gui, media;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> commands;
+    uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
+    UINT sync = 0, flags = 0;
+  };
+
+  static HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value) noexcept;
+  HRESULT Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state, Slot& slot) noexcept;
+  HRESULT Execute(Slot& slot) noexcept;
+  void Reclaim() noexcept;
+  void DiscardStaged() noexcept;
+  void Consume() noexcept;
+  HRESULT Drain() noexcept;
+
+  Window output_;
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12CommandQueue> producer_, physical_;
+  IDXGISwapChain4* chain_ = nullptr;
+  ComPtr<ID3D12Fence> copied_, displayed_reads_;
+  std::array<Slot, 3> slots_;
+  Slot* staged_ = nullptr;
+  Slot* queued_ = nullptr;
+  Slot* presenting_ = nullptr;
+  uint64_t copy_value_ = 0, read_value_ = 0, intake_count_ = 0;
+  HRESULT transfer_error_ = S_OK, deferred_result_ = S_OK;
+  bool stop_ = false, reset_requested_ = false;
+  std::atomic_bool draining_{false};
+  mutable std::mutex mutex_;
+  std::condition_variable wake_;
+  WindowStatusDx12 status_;
+  std::thread thread_;
+};
+
+inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
+                                       DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory) {
+  producer_ = producer;
+  physical_ = output;
+  chain_ = chain;
+  auto result = producer_->GetDevice(IID_PPV_ARGS(&device_));
+  if (FAILED(result)) return result;
+  result = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copied_));
+  if (FAILED(result)) return result;
+  result = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&displayed_reads_));
+  if (FAILED(result)) return result;
+  for (auto& slot : slots_) {
+    result = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator));
+    if (FAILED(result)) return result;
+    result = device_->CreateCommandList(producer_->GetDesc().NodeMask, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                        slot.allocator.Get(), nullptr, IID_PPV_ARGS(&slot.commands));
+    if (FAILED(result)) return result;
+    MarkCameraNeutralCommandsDx12(slot.commands.Get());
+    result = slot.commands->Close();
+    if (FAILED(result)) return result;
+  }
+  result = output_.Initialize(output, chain, space, sdk_directory);
+  if (FAILED(result)) return result;
+  thread_ = std::thread([this] { Consume(); });
+  return S_OK;
+}
+
+inline HRESULT AsyncWindow::WaitForFence(ID3D12Fence* fence, uint64_t value) noexcept {
+  const auto completed = fence->GetCompletedValue();
+  if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+  return completed >= value ? S_OK : fence->SetEventOnCompletion(value, nullptr);
+}
+
+inline HRESULT AsyncWindow::Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state,
+                                 Slot& slot) noexcept {
+  auto description = source->GetDesc();
+  description.Flags = D3D12_RESOURCE_FLAG_NONE;
+  description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  if (destination.image != nullptr) {
+    const auto current = destination.image->GetDesc();
+    if (current.Width != description.Width || current.Height != description.Height || current.Format != description.Format
+        || current.SampleDesc.Count != description.SampleDesc.Count || current.SampleDesc.Quality != description.SampleDesc.Quality
+        || current.Dimension != description.Dimension || current.MipLevels != description.MipLevels
+        || current.DepthOrArraySize != description.DepthOrArraySize) destination.image.Reset();
+  }
+  if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return E_INVALIDARG;
+  if (destination.image == nullptr) {
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+    const auto result = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&destination.image));
+    if (FAILED(result)) return result;
+  }
+  destination.source = source;
+  const std::array before{Transition(source, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                         Transition(destination.image.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+  const std::array after{Transition(destination.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+                        Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, state)};
+  if (state == D3D12_RESOURCE_STATE_COPY_SOURCE) {
+    slot.commands->ResourceBarrier(1, &before[1]);
+    slot.commands->CopyResource(destination.image.Get(), source);
+    slot.commands->ResourceBarrier(1, &after[0]);
+  } else {
+    slot.commands->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
+    slot.commands->CopyResource(destination.image.Get(), source);
+    slot.commands->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
+  }
+  return S_OK;
+}
+
+inline HRESULT AsyncWindow::Execute(Slot& slot) noexcept {
+  const auto closed = slot.commands->Close();
+  if (FAILED(closed)) return closed;
+  ID3D12CommandList* lists[]{slot.commands.Get()};
+  producer_->ExecuteCommandLists(1, lists);
+  const auto value = ++copy_value_;
+  slot.copy_value = value;
+  const auto result = producer_->Signal(copied_.Get(), value);
+  if (FAILED(result)) {
+    std::scoped_lock lock(mutex_);
+    transfer_error_ = result;
+  }
+  return result;
+}
+
+inline void AsyncWindow::Reclaim() noexcept {
+  const auto copied = copied_->GetCompletedValue();
+  const auto read = displayed_reads_->GetCompletedValue();
+  for (auto& slot : slots_) {
+    if (slot.state != State::RETIRING || copied < slot.copy_value || read < slot.read_value) continue;
+    slot.base.source.Reset();
+    slot.scene.source.Reset();
+    slot.gui.source.Reset();
+    slot.media.source.Reset();
+    slot.copy_value = 0;
+    slot.early_scene_value = 0;
+    slot.read_value = 0;
+    slot.state = State::FREE;
+  }
+}
+
+inline void AsyncWindow::DiscardStaged() noexcept {
+  if (staged_ == nullptr) return;
+  staged_->state = State::RETIRING;
+  staged_ = nullptr;
+}
+
+inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt) {
+  *receipt = {.result = WindowResult::FAILED, .source_epoch = frame.source_epoch,
+              .source_sequence = frame.source_sequence, .color_version = frame.color_version};
+  if (frame.complete_base == nullptr) return receipt->result;
+  {
+    std::scoped_lock lock(mutex_);
+    DiscardStaged();
+    Reclaim();
+    if (FAILED(transfer_error_) || FAILED(device_->GetDeviceRemovedReason())) return receipt->result;
+    const auto slot = std::ranges::find(slots_, State::FREE, &Slot::state);
+    if (slot == slots_.end()) return receipt->result;
+    staged_ = &*slot;
+    staged_->state = State::STAGING;
+  }
+  auto& slot = *staged_;
+  slot.arrival = Clock::now();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  slot.arrival_qpc = xefg_stage_timing::Enabled() ? xefg_stage_timing::Qpc() : 0;
+#endif
+  slot.frame = frame;
+  slot.frame.motion = nullptr;
+  slot.frame.depth = nullptr;
+  slot.frame.producer_fence = nullptr;
+  slot.frame.producer_value = 0;
+  slot.base.source = frame.complete_base;
+  const auto distinct_scene = frame.enabled && frame.final_color != nullptr && frame.final_color != frame.complete_base;
+  const auto copy_gui = frame.enabled ? frame.ui : nullptr;
+  const auto copy_media = frame.enabled ? frame.media.interpolation_ui : nullptr;
+  if (distinct_scene || copy_gui != nullptr || copy_media != nullptr) {
+    auto result = slot.allocator->Reset();
+    if (SUCCEEDED(result)) result = slot.commands->Reset(slot.allocator.Get(), nullptr);
+    if (FAILED(result)) {
+      slot.frame.enabled = false;
+      return receipt->result;
+    }
+    if (distinct_scene) result = Copy(slot.scene, frame.final_color, frame.color_state, slot);
+    if (SUCCEEDED(result) && copy_gui != nullptr) result = Copy(slot.gui, copy_gui, D3D12_RESOURCE_STATE_COMMON, slot);
+    if (SUCCEEDED(result) && copy_media != nullptr) result = Copy(slot.media, copy_media, D3D12_RESOURCE_STATE_COMMON, slot);
+    if (SUCCEEDED(result)) result = Execute(slot);
+    else slot.commands->Close();
+    if (FAILED(result)) {
+      slot.frame.enabled = false;
+      return receipt->result;
+    }
+    receipt->first_read_fence = copied_.Get();
+    receipt->first_read_value = slot.copy_value;
+    receipt->first_color_read_submitted = true;
+    if (distinct_scene) slot.early_scene_value = slot.copy_value;
+  }
+  slot.frame.final_color = distinct_scene ? slot.scene.image.Get() : nullptr;
+  slot.frame.ui = copy_gui != nullptr ? slot.gui.image.Get() : nullptr;
+  slot.frame.media.interpolation_ui = copy_media != nullptr ? slot.media.image.Get() : nullptr;
+  slot.frame.color_state = D3D12_RESOURCE_STATE_COMMON;
+  receipt->result = frame.enabled ? WindowResult::WARMING : WindowResult::DISABLED;
+  return receipt->result;
+}
+
+inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept {
+  if ((flags & DXGI_PRESENT_TEST) != 0) return output_.Test(sync, flags);
+  if (receipt == nullptr) return E_INVALIDARG;
+  std::unique_lock lock(mutex_);
+  if (FAILED(transfer_error_)) return transfer_error_;
+  if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+  if (staged_ == nullptr) return DXGI_ERROR_INVALID_CALL;
+  const auto previous = std::exchange(deferred_result_, S_OK);
+  if (previous != S_OK) {
+    DiscardStaged();
+    return previous;
+  }
+  const auto capacity = [&] {
+    Reclaim();
+    const auto outstanding = std::ranges::count_if(slots_, [](const Slot& slot) {
+      return slot.state == State::QUEUED || slot.state == State::PRESENTING || slot.state == State::RETIRING;
+    });
+    return queued_ == nullptr && outstanding < 2;
+  };
+  while (!capacity()) {
+    if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) return DXGI_ERROR_WAS_STILL_DRAWING;
+    if (FAILED(transfer_error_)) return transfer_error_;
+    if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+    wake_.wait_for(lock, std::chrono::milliseconds(1));
+  }
+  auto& slot = *staged_;
+  lock.unlock();
+  // The frontend enqueues the complete B's producer dependency before this
+  // call, including when Bridge Prepare had an earlier clean scene and GUI.
+  auto result = slot.copy_value == 0 ? slot.allocator->Reset() : S_OK;
+  if (SUCCEEDED(result)) result = slot.commands->Reset(slot.allocator.Get(), nullptr);
+  if (SUCCEEDED(result)) {
+    result = Copy(slot.base, slot.base.source.Get(), D3D12_RESOURCE_STATE_COMMON, slot);
+    if (SUCCEEDED(result)) result = Execute(slot);
+    else slot.commands->Close();
+  }
+  lock.lock();
+  if (FAILED(result)) {
+    DiscardStaged();
+    return result;
+  }
+  slot.frame.complete_base = slot.base.image.Get();
+  if (!slot.frame.enabled || slot.frame.final_color == nullptr) slot.frame.final_color = slot.frame.complete_base;
+  if (!slot.frame.enabled) {
+    slot.frame.ui = nullptr;
+    slot.frame.media.interpolation_ui = nullptr;
+  }
+  slot.frame.producer_fence = copied_.Get();
+  slot.frame.producer_value = slot.early_scene_value != 0 && slot.frame.enabled ? slot.early_scene_value : slot.copy_value;
+  slot.sync = sync;
+  slot.flags = flags;
+  slot.state = State::QUEUED;
+  queued_ = std::exchange(staged_, nullptr);
+  receipt->first_read_fence = copied_.Get();
+  receipt->first_read_value = slot.copy_value;
+  receipt->backend_sequence = ++intake_count_;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (slot.arrival_qpc != 0) {
+    TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgIntake", TraceLoggingLevel(5),
+                      TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_), "PhysicalSwapChain"),
+                      TraceLoggingUInt64(slot.arrival_qpc, "SourceArrivalQpc"),
+                      TraceLoggingUInt64(slot.frame.source_epoch, "SourceEpoch"),
+                      TraceLoggingUInt64(slot.frame.source_sequence, "SourceSequence"),
+                      TraceLoggingUInt64(slot.frame.color_version, "ColorVersion"),
+                      TraceLoggingUInt64(xefg_stage_timing::Qpc(), "IntakeQpc"),
+                      TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"));
+  }
+#endif
+  wake_.notify_all();
+  return S_OK;
+}
+
+inline void AsyncWindow::Consume() noexcept {
+  SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG Present");
+  std::unique_lock lock(mutex_);
+  for (;;) {
+    wake_.wait(lock, [&] { return queued_ != nullptr || reset_requested_ || stop_; });
+    if (queued_ == nullptr && stop_) return;
+    if (reset_requested_) {
+      reset_requested_ = false;
+      output_.Disable();
+    }
+    if (queued_ == nullptr) continue;
+    auto& slot = *std::exchange(queued_, nullptr);
+    presenting_ = &slot;
+    slot.state = State::PRESENTING;
+    lock.unlock();
+    HRESULT result = physical_->Wait(copied_.Get(), slot.frame.producer_value);
+    if (SUCCEEDED(result)) {
+      try {
+        WindowReceiptDx12 receipt;
+        auto* base_ready = slot.frame.producer_value != slot.copy_value ? copied_.Get() : nullptr;
+        output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, base_ready, slot.copy_value);
+        if (draining_.load(std::memory_order_acquire)) output_.CancelPreparedInterpolation();
+        // The game-side DO_NOT_WAIT was honored at intake. This thread is
+        // responsible for the physical B and may use its full pacing window.
+        result = output_.Present(slot.sync, slot.flags & ~DXGI_PRESENT_DO_NOT_WAIT, &receipt);
+        while (result == DXGI_ERROR_WAS_STILL_DRAWING && !draining_.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          result = output_.Present(slot.sync, slot.flags & ~DXGI_PRESENT_DO_NOT_WAIT, &receipt);
+        }
+      } catch (...) {
+        result = E_FAIL;
+      }
+    }
+    const auto value = ++read_value_;
+    const auto sealed = physical_->Signal(displayed_reads_.Get(), value);
+    lock.lock();
+    slot.read_value = value;
+    slot.state = State::RETIRING;
+    presenting_ = nullptr;
+    if (FAILED(sealed)) transfer_error_ = sealed;
+    if (result != S_OK && result != DXGI_ERROR_WAS_STILL_DRAWING && deferred_result_ == S_OK) deferred_result_ = result;
+    output_.Query(&status_);
+    wake_.notify_all();
+  }
+}
+
+inline void AsyncWindow::Disable() noexcept {
+  std::scoped_lock lock(mutex_);
+  DiscardStaged();
+  reset_requested_ = true;
+  if (queued_ != nullptr) queued_->frame.enabled = false;
+  output_.CancelPreparedInterpolation();
+  wake_.notify_all();
+}
+
+inline HRESULT AsyncWindow::Drain() noexcept {
+  std::unique_lock lock(mutex_);
+  draining_.store(true, std::memory_order_release);
+  DiscardStaged();
+  if (queued_ != nullptr) queued_->frame.enabled = false;
+  output_.CancelPreparedInterpolation();
+  wake_.wait(lock, [&] { return presenting_ == nullptr && queued_ == nullptr; });
+  if (FAILED(transfer_error_) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
+    // A failed queue signal may have followed an executed command list.
+    // Take a fresh tail on both queues before freeing any of their operands.
+    const auto new_copy = producer_->Signal(copied_.Get(), copy_value_);
+    const auto new_read = physical_->Signal(displayed_reads_.Get(), read_value_);
+    if (FAILED(new_copy)) return new_copy;
+    if (FAILED(new_read)) return new_read;
+  }
+  auto result = WaitForFence(copied_.Get(), copy_value_);
+  if (SUCCEEDED(result)) result = WaitForFence(displayed_reads_.Get(), read_value_);
+  if (SUCCEEDED(result)) {
+    Reclaim();
+    transfer_error_ = S_OK;
+    deferred_result_ = S_OK;
+  }
+  draining_.store(false, std::memory_order_release);
+  return result;
+}
+
+inline void AsyncWindow::BeginResize() noexcept {
+  const auto result = Drain();
+  std::scoped_lock lock(mutex_);
+  if (SUCCEEDED(result)) {
+    output_.BeginResize();
+    output_.Query(&status_);
+  } else {
+    status_.sdk_return_code = static_cast<uint32_t>(result);
+  }
+}
+
+inline WindowResult AsyncWindow::EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept {
+  std::scoped_lock lock(mutex_);
+  const auto result = output_.EndResize(space);
+  output_.Query(&status_);
+  return result;
+}
+
+inline void AsyncWindow::Query(WindowStatusDx12* status) const noexcept {
+  std::scoped_lock lock(mutex_);
+  *status = status_;
+  status->accepted_app_presents = intake_count_;
+}
+
+inline AsyncWindow::~AsyncWindow() {
+  if (!thread_.joinable()) return;
+  const auto result = Drain();
+  {
+    std::scoped_lock lock(mutex_);
+    stop_ = true;
+    wake_.notify_all();
+  }
+  thread_.join();
+  if (FAILED(result) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
+    for (auto& slot : slots_) {
+      slot.allocator.Detach();
+      slot.commands.Detach();
+      for (auto* texture : {&slot.base, &slot.scene, &slot.gui, &slot.media}) {
+        texture->source.Detach();
+        texture->image.Detach();
+      }
+    }
+  }
+}
+
+}  // namespace renodx::addons::dlss5::temporal_backend::standalone_vfg
