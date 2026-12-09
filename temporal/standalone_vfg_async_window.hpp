@@ -265,10 +265,12 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   receipt->first_read_value = slot.copy_value;
   const auto capacity = [&] {
     Reclaim();
-    const auto retiring = std::ranges::count(slots_, State::RETIRING, &Slot::state);
-    // One admitted base keeps the display work current. The producer can
-    // render and close the next base, and GPU read retirement may overlap it.
-    return queued_ == nullptr && presenting_ == nullptr && retiring < 2;
+    const auto outstanding = std::ranges::count_if(slots_, [](const Slot& slot) {
+      return slot.state == State::QUEUED || slot.state == State::PRESENTING || slot.state == State::RETIRING;
+    });
+    // Retain room for one producer turn while the preceding frame is
+    // handled by the physical owner, including its resource read retirement.
+    return queued_ == nullptr && outstanding < 2;
   };
   while (!capacity()) {
     if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) return DXGI_ERROR_WAS_STILL_DRAWING;

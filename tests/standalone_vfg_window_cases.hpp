@@ -479,19 +479,22 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
         "VFG returns after accepting the complete source packet");
   Check(entered.try_acquire_for(2s), "VFG worker reached the still-blocked physical Present");
   Check(window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
+            && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == S_OK && receipt.backend_sequence == 2,
+        "VFG can admit the next B while the first physical Present is pending");
+  Check(window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
             && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == DXGI_ERROR_WAS_STILL_DRAWING
             && receipt.backend_sequence == 0 && receipt.first_read_value != 0,
         "VFG closes the next B while the first is physically blocked and keeps it pending at full intake");
-  const auto second_copy = receipt.first_read_value;
-  Check(receipt.first_read_fence->SetEventOnCompletion(second_copy, nullptr) == S_OK,
+  const auto held_copy = receipt.first_read_value;
+  Check(receipt.first_read_fence->SetEventOnCompletion(held_copy, nullptr) == S_OK,
         "VFG can finish reading the next B without releasing physical Present");
   open();
-  Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 2 && receipt.first_read_value == second_copy,
+  Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 3 && receipt.first_read_value == held_copy,
         "VFG admits the original closed source after room becomes available");
   window.BeginResize();
   backend::WindowStatusDx12 status;
   window.Query(&status);
-  Check(test.present_count == 2 && status.accepted_app_presents == 2 && status.base_callbacks == 2,
+  Check(test.present_count == 3 && status.accepted_app_presents == 3 && status.base_callbacks == 3,
         "VFG drains exactly one physical B for each accepted packet");
 }
 
