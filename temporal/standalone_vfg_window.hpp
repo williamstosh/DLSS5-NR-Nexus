@@ -225,6 +225,12 @@ struct Worker {
   int32_t output_allocation_result = 0;
   bool retrying_evaluation = false;
 
+  void ResetPhaseTiming(uint64_t generation) noexcept {
+    phase_times = {};
+    timing_generation = generation;
+    first_phase_timed = false;
+  }
+
   bool CanTimeClosedPhase(const Batch& batch, uint64_t request_revision) const noexcept {
     return !stopping && request.revision == request_revision && timing_generation == batch.generation
         && !first_phase_timed && batch.base_presented.load(std::memory_order_acquire);
@@ -779,14 +785,18 @@ class PhaseVerifier {
     // completed result once so the next pair has a real measured duration.
     const bool measure_closed = work.time_after_base && work.worker.CanTimeClosedPhase(batch, work.request_revision);
     if (!live && !measure_closed) return {.certified_phase = true};
-    if (phase == batch.FirstPhase()) work.worker.first_phase_timed = true;
     if (!result.duplicate_endpoint) {
-      const auto published = Clock::now();
-      auto& samples = work.worker.phase_times[phase - 1];
-      for (size_t stage = 0; stage < samples.size(); ++stage) {
-        const auto entered = progress.entered[stage].load(std::memory_order_acquire);
-        if (entered != Clock::time_point{}) {
-          samples[stage].Record(std::chrono::duration<double, std::milli>(published - entered).count());
+      if (work.worker.timing_generation == batch.generation && work.worker.request.revision == work.request_revision) {
+        const auto published = Clock::now();
+        auto& samples = work.worker.phase_times[phase - 1];
+        for (size_t stage = 0; stage < samples.size(); ++stage) {
+          const auto entered = progress.entered[stage].load(std::memory_order_acquire);
+          if (entered != Clock::time_point{}) {
+            samples[stage].Record(Milliseconds(published - entered));
+          }
+        }
+        if (phase == batch.FirstPhase() && !samples[static_cast<size_t>(ModelStage::SUBMITTING)].Durations().empty()) {
+          work.worker.first_phase_timed = true;
         }
       }
       if (!live) return {.certified_phase = true};
@@ -1479,9 +1489,7 @@ inline void Window::ApplyModelSettings(Settings settings) noexcept {
     model_settings_ = settings;
   }
   if (changed || request_changed) {
-    worker_->phase_times = {};
-    worker_->timing_generation = model_generation_;
-    worker_->first_phase_timed = false;
+    worker_->ResetPhaseTiming(model_generation_);
   }
   if (request_changed) {
     worker_->CancelBatches();
@@ -1660,7 +1668,8 @@ inline void Window::RunPlanner(std::stop_token stop) noexcept {
         std::shared_lock samples_lock(worker_->mutex);
         for (size_t i = 0; i < request.slot.candidate_count; ++i) {
           const auto& phase = request.phases[i];
-          if (phase.batch == nullptr || (request.slot.ready & (pacing::ReadyMask{1} << i)) != 0) continue;
+          if (phase.batch == nullptr || phase.batch->generation != worker_->timing_generation
+              || (request.slot.ready & (pacing::ReadyMask{1} << i)) != 0) continue;
           auto& forecast = request.forecasts[i];
           const auto& progress = phase.batch->phases[phase.phase_index];
           for (size_t stage = MODEL_STAGE_COUNT; stage-- > 0;) {
@@ -1871,6 +1880,8 @@ inline Window::PreparedModel Window::PrepareModel(
     previous.reset();
     ++model_generation_;
     prepared.generation = model_generation_;
+    std::unique_lock timing_lock(worker_->mutex);
+    worker_->ResetPhaseTiming(model_generation_);
   }
   auto& current = model_history_.emplace(ModelSource{
       .source = {.epoch = frame.source_epoch, .sequence = frame.source_sequence, .color_version = frame.color_version,
