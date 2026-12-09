@@ -35993,6 +35993,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   uint64_t xefg_generation = 0;
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> intel;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx;
+  std::optional<panel::VfgOutputLimitObservation> output_limit;
   const auto output = MatchRuntimeOutput(runtime);
   const bool vulkan_output = runtime != nullptr && runtime->get_device()->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_output && runtime->get_back_buffer_count() != 0) {
@@ -36028,6 +36029,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       const auto entry = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
       if (entry != present_streams.end() && entry->second.application_output == output) {
         actual = entry->second.temporal_fg_ui;
+        output_limit = ReadIndependentVfgOutputLimit(entry->second, output, now);
         const auto& cadence = entry->second.temporal_fg_cadence;
         submitted_fps = cadence.submitted.Read(now);
         displayed_fps = cadence.displayed.Read(now);
@@ -36109,6 +36111,36 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%u FPS · %s", legacy_fps, ui::Tr("Legacy value, XeSS-FG only"));
   } else {
     ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+  }
+  ui::RowLabel("Current output limit");
+  if (external) {
+    ImGui::TextWrapped("%s", ui::Tr("External limit unconfirmed"));
+  } else if (output_limit) {
+    using temporal_backend::PacingOwner;
+    const auto& limit = *output_limit;
+    if (limit.target_fps == 0) {
+      ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+    } else if (limit.owner == PacingOwner::NEXUS) {
+      if (limit.software_waits == 0) {
+        ImGui::TextWrapped("%u FPS · %s · %s", limit.target_fps, ui::Tr("Nexus software"),
+                           ui::Tr("No software waits observed"));
+      } else {
+        ImGui::TextWrapped("%u FPS · %s · %s %llu", limit.target_fps, ui::Tr("Nexus software"), ui::Tr("Software waits"),
+                           static_cast<unsigned long long>(limit.software_waits));
+      }
+    } else {
+      ImGui::TextWrapped("%u FPS · %s", limit.target_fps, ui::Tr(ui::XeFGPacingOwnerLabel(limit.owner)));
+    }
+  } else if (actual.enabled == false) {
+    ImGui::TextUnformatted(ui::Tr("Off"));
+  } else if (actual.owner == panel::Owner::NEXUS_FSR) {
+    ImGui::TextWrapped("%s", ui::Tr("Output limit unavailable for AMD FSR"));
+  } else if (actual.owner == panel::Owner::NEXUS_XEFG && intel && intel->settings.xell_mode_valid
+             && intel->settings.xell_minimum_interval_us != 0) {
+    ImGui::TextWrapped("%u FPS · %s", (std::max)(1u, 1'000'000u / intel->settings.xell_minimum_interval_us),
+                       ui::Tr("XeLL target, limiter unconfirmed"));
+  } else {
+    ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
   }
   if (vfg_controls) {
     constexpr const char* kVfgMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
@@ -36334,6 +36366,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       || actual.owner == panel::Owner::NEXUS_VFG) {
     rate_detail(panel::RateBasis::SUBMITTED, submitted_fps);
   }
+  if (output_limit) rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, output_limit->accepted_fps);
   rate_detail(panel::RateBasis::DISPLAYED, displayed_fps);
   if (estimation && ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
     ui_menu_page = static_cast<int>(panel::Page::QUALITY);

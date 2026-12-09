@@ -343,6 +343,50 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     check(!r::ReadIndependentDxgiStatus(output_a, independent.temporal_fg_status_ns + timers::internal::kSampleAgeNs + 1),
           "an old independent FG result does not imply that it is still running");
   }
+  {
+    namespace panel = ui::independent_fg_panel;
+    const auto saved_ui = independent.temporal_fg_ui;
+    independent.temporal_fg_ui.owner = panel::Owner::NEXUS_VFG;
+    independent.temporal_fg_ui.installed_engine = panel::Engine::NVIDIA_VFG;
+    independent.temporal_vfg_source.buffer_generation = 1;
+    backend::VfgStatusDxgi vfg{.generation = 9};
+    const backend::VfgOutputLimitDxgi limit{.target_fps = 120, .owner = backend::PacingOwner::NEXUS,
+                                          .software_waits = 0, .accepted_fps = 108.f};
+    r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0., -1, 0, nullptr, &vfg, &limit);
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      const auto now = r::SteadyNowNs();
+      const auto current = r::ReadIndependentVfgOutputLimit(independent, output_a, now);
+      check(current && current->target_fps == 120 && current->owner == backend::PacingOwner::NEXUS
+            && current->software_waits == 0 && current->accepted_fps == 108.f
+            && independent.temporal_fg_cadence.displayed.Read(now) == 0.
+            && std::string_view(panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED)) == "Physically accepted FPS",
+            "the VFG cap owner, zero waits and physical acceptance are separate from display feedback");
+      check(!r::ReadIndependentVfgOutputLimit(independent, output_b, now)
+            && !r::ReadIndependentVfgOutputLimit(independent, output_a,
+                now + addon::output_framerate::PresenterCadence::STALE_NS + 1),
+            "another output and an expired receipt cannot report the VFG limit");
+      ++independent.temporal_registered_frontend;
+      check(!r::ReadIndependentVfgOutputLimit(independent, output_a, now), "replacement frontend hides the old limit receipt");
+      independent.temporal_registered_frontend = frontend;
+      independent.temporal_vfg_source.buffer_generation = 2;
+      check(!r::ReadIndependentVfgOutputLimit(independent, output_a, now), "resize hides the old limit receipt");
+      independent.temporal_vfg_source.buffer_generation = 1;
+      independent.temporal_fg_ui.owner = panel::Owner::EXTERNAL_XEFG;
+      check(!r::ReadIndependentVfgOutputLimit(independent, output_a, now), "external handoff hides the Nexus limit receipt");
+      independent.temporal_fg_ui.owner = panel::Owner::NEXUS_VFG;
+    }
+    ++vfg.generation;
+    r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0., -1, 0, nullptr, &vfg);
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      check(!r::ReadIndependentVfgOutputLimit(independent, output_a, r::SteadyNowNs()),
+            "a new VFG generation without a limit sample must not inherit the old sample");
+      independent.temporal_fg_ui = saved_ui;
+      independent.temporal_vfg_status.reset();
+      independent.temporal_vfg_source = {};
+    }
+  }
   const auto first_display_ns = r::SteadyNowNs();
   constexpr int64_t retained_display_age_ns = 700'000'000;
   constexpr int64_t display_age_limit_ns = addon::output_framerate::PresenterCadence::STALE_NS;

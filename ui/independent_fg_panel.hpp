@@ -12,6 +12,7 @@
 #include <string_view>
 
 #include "../brand.h"
+#include "../temporal_fg_api.hpp"
 #include "../temporal/vfg_configuration.hpp"
 
 namespace renodx::addons::dlss5::ui::independent_fg_panel {
@@ -88,7 +89,7 @@ constexpr bool IsExternalOwner(Owner owner) {
 enum class Availability : uint8_t { UNKNOWN, NOT_ATTACHED, ATTACHED, MISSING_COMPONENTS, UNSUPPORTED, FAILED };
 enum class VfgFailure : uint8_t { MISSING_RUNTIME, UNSUPPORTED_DEVICE, UNSUPPORTED_COLOR, MODEL_LOAD_FAILED, EVALUATION_FAILED };
 enum class Progress : uint8_t { UNKNOWN, OFF, STOPPING, RESTART, PREPARING, FIRST_READ, SCHEDULED, SUBMITTED, DISPLAYED, UNAVAILABLE, EXTERNAL_INPUT };
-enum class RateBasis : uint8_t { NONE, APPLICATION, SUBMITTED, SDK_ESTIMATE, DISPLAYED };
+enum class RateBasis : uint8_t { NONE, APPLICATION, SUBMITTED, SDK_ESTIMATE, DISPLAYED, PHYSICALLY_ACCEPTED };
 
 struct SettingState {
   uint32_t requested = 0;
@@ -125,6 +126,16 @@ struct Settings {
   SettingState vfg_model;
 };
 
+struct VfgOutputLimitObservation {
+  uint32_t target_fps = 0;
+  temporal_backend::PacingOwner owner = temporal_backend::PacingOwner::UNCONFIRMED;
+  uint64_t software_waits = 0;
+  float accepted_fps = 0.f;
+  uintptr_t frontend = 0;
+  uint64_t buffer_generation = 0, vfg_generation = 0;
+  int64_t observed_ns = 0;
+};
+
 struct Runtime {
   bool current_output = false;
   Owner owner = Owner::UNKNOWN;
@@ -142,6 +153,7 @@ struct Runtime {
   std::optional<uint32_t> vfg_loaded_model;
   std::optional<uint32_t> vfg_applied_multiplier;
   std::optional<VfgFailure> vfg_failure;
+  std::optional<VfgOutputLimitObservation> vfg_output_limit;
 };
 
 struct Rate {
@@ -246,6 +258,7 @@ constexpr const char* RateLabel(RateBasis basis) {
     case RateBasis::SUBMITTED: return "Submitted FPS";
     case RateBasis::SDK_ESTIMATE: return "Estimated output FPS";
     case RateBasis::DISPLAYED: return "Displayed output FPS";
+    case RateBasis::PHYSICALLY_ACCEPTED: return "Physically accepted FPS";
     default: return "Output FPS unmeasured";
   }
 }
