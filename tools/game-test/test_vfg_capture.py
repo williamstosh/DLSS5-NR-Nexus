@@ -8,6 +8,12 @@ import vfg_capture
 
 
 class VfgCapCaptureTests(unittest.TestCase):
+    def test_trace_space_is_independent_of_the_number_of_settings(self):
+        self.assertEqual(vfg_capture.trace_limit_mib({}, 6), 1536)
+        self.assertEqual(vfg_capture.trace_limit_mib({"trace_limit_mib": 640}, 6), 640)
+        with self.assertRaises(ValueError):
+            vfg_capture.trace_limit_mib({"trace_limit_mib": 0}, 6)
+
     def test_each_multiplier_has_its_own_natural_rate_and_distinct_cap_samples(self):
         self.assertEqual(vfg_capture.capture_arms({
             "multipliers": [2, 3], "cap_fps_by_multiplier": {"2": [116, 70], "3": [130, 110]}}),
@@ -60,7 +66,7 @@ class VfgCapCaptureTests(unittest.TestCase):
                   mock.patch.object(vfg_capture, "clock", side_effect=(100, 200, 300, 400)),
                   mock.patch.object(vfg_capture.time, "sleep")):
                 vfg_capture.capture(out)
-            trace.assert_called_once_with(out, owner, 2)
+            trace.assert_called_once_with(out, owner, 384)
             self.assertEqual([call.args[1].name for call in sample.call_args_list], ["vfg-4", "vfg-4-cap-90"])
             baseline, = vfg_capture.read(out / "vfg-stages.json")
             cap = vfg_capture.read(out / "vfg-cap-stage.json")

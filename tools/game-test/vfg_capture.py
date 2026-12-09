@@ -41,14 +41,18 @@ def clock(name="QueryPerformanceCounter"):
     return value.value
 
 
+def trace_limit_mib(options, stage_count):
+    default = max(384, 256 * stage_count) if stage_count > 2 else 384
+    return integer(options.get("trace_limit_mib", default), "trace_limit_mib", 1, 0xFFFFFFFF)
+
+
 @contextmanager
-def trace(out, owner, stage_count):
+def trace(out, owner, size_mib):
     logman = Path(os.environ["SystemRoot"]) / "System32/logman.exe"
     etl = out / "vfg-display.etl"
     providers = out / "vfg-providers.txt"
     providers.write_text(PROVIDERS, encoding="ascii")
     session = "NexusVfg-" + uuid.uuid4().hex
-    size_mib = max(384, 256 * stage_count) if stage_count > 2 else 384
     receipt = dict(session=session, **owner, qpc_frequency=clock("QueryPerformanceFrequency"),
                    providers_sha256=runner.sha(providers), etl=str(etl), size_limit_mib=size_mib)
     runner.dump(out / "vfg-trace-intent.json", receipt)
@@ -258,7 +262,7 @@ def capture(run):
     rows = []
     capped_rows = []
     mapped = False
-    with trace(out, owner, len(arms)) as receipt:
+    with trace(out, owner, trace_limit_mib(options, len(arms))) as receipt:
         for multiplier, output_fps in arms:
             changes, beginning = selected_phase(client, multiplier, check, output_fps)
             if multiplier and not mapped:
