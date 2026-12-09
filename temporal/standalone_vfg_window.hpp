@@ -458,6 +458,8 @@ class Window {
     uint64_t value = 0, completed = 0;
     Clock::time_point arrival, last_pending, observed_ready;
     bool pending_at_present = false;
+    uint64_t display_copy = 0;
+    Clock::time_point display_submitted, display_pending, display_ready;
 
     [[nodiscard]] bool Pending() const noexcept { return fence != nullptr && completed < value; }
   };
@@ -544,6 +546,7 @@ class Window {
   Clock::duration source_period_{};
   Clock::duration refresh_period_{};
   Clock::duration base_ready_delay_{};
+  Clock::duration base_copy_gpu_cost_{}, base_display_cost_{};
   Clock::duration copy_cost_{}, submit_cost_{}, display_cost_{}, output_period_{};
   uint32_t last_output_ordinal_ = 0;
   OutputLimiter limiter_;
@@ -1271,6 +1274,8 @@ inline void Window::ResetHistory() noexcept {
   source_period_ = {};
   accepted_base_readiness_ = {};
   base_ready_delay_ = {};
+  base_copy_gpu_cost_ = {};
+  base_display_cost_ = {};
   display_cost_ = {};
   generated_presents_ = 0;
   ++generation_;
@@ -1405,17 +1410,34 @@ inline Clock::time_point Window::PhysicalScanTime(
 }
 
 inline void Window::ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept {
-  if (!base->Pending()) return;
-  base->completed = base->fence->GetCompletedValue();
-  if (base->completed == UINT64_MAX) return;
   if (base->Pending()) {
-    base->last_pending = now;
-  } else {
-    base->observed_ready = now;
-    if (base->last_pending != Clock::time_point{}) {
-      const auto estimated_completion = base->last_pending + (now - base->last_pending) / 2;
-      MeasureDuration(estimated_completion - base->arrival, &base_ready_delay_);
+    base->completed = base->fence->GetCompletedValue();
+    if (base->completed == UINT64_MAX) return;
+    if (base->Pending()) {
+      base->last_pending = now;
+    } else {
+      base->observed_ready = now;
+      if (base->last_pending != Clock::time_point{}) {
+        const auto estimated_completion = base->last_pending + (now - base->last_pending) / 2;
+        MeasureDuration(estimated_completion - base->arrival, &base_ready_delay_);
+      }
     }
+  }
+  if (base->display_copy == 0 || base->display_ready != Clock::time_point{}) return;
+  const auto completed_copy = worker_->d3d_done->GetCompletedValue();
+  if (completed_copy == UINT64_MAX) return;
+  if (completed_copy < base->display_copy) {
+    base->display_pending = now;
+    return;
+  }
+  base->display_ready = now;
+  if (base->display_pending != Clock::time_point{}) {
+    const auto estimate = base->display_pending + (now - base->display_pending) / 2;
+    // Measure the output queue after the source is readable. Using its
+    // observed completion is conservative when the source and copy finished
+    // between the same two probes.
+    const auto copy_start = std::max(base->display_submitted, base->observed_ready);
+    MeasureDuration(estimate - copy_start, &base_copy_gpu_cost_);
   }
 }
 
@@ -1431,12 +1453,10 @@ inline std::optional<GamePacing::Accepted> Window::ObserveOutput() noexcept {
   if (last_output_scan_ == Clock::time_point{}) {
     last_output_scan_ = PhysicalScanTime(last_output_ordinal_, last_output_submit_begin_);
     if (last_output_scan_ != Clock::time_point{}) {
-      // A B accepted behind its producer did not spend that whole interval
-      // in DXGI. Do not apply its D3D wait to every already-readable I.
-      if (!producer_pending_at_present) {
+      if (!last_output_was_base_) {
         MeasureDuration(last_output_scan_ - last_output_submitted_, &display_cost_);
-      } else if (base->observed_ready != Clock::time_point{}) {
-        MeasureDuration(last_output_scan_ - base->observed_ready, &display_cost_);
+      } else if (base != nullptr && base->display_ready != Clock::time_point{}) {
+        MeasureDuration(last_output_scan_ - std::max(base->display_ready, last_output_submitted_), &base_display_cost_);
       }
       if (last_output_was_base_ && history_) {
         last_base_scan_ = last_output_scan_;
@@ -1445,21 +1465,26 @@ inline std::optional<GamePacing::Accepted> Window::ObserveOutput() noexcept {
       }
     }
   }
-  auto estimated_display = last_output_submitted_ + display_cost_;
+  auto estimated_display = last_output_submitted_ + (last_output_was_base_ ? base_display_cost_ : display_cost_);
   if (producer_pending_at_present) {
     const auto readable = (base->Pending() ? std::max(now, base->arrival + base_ready_delay_) : base->observed_ready);
-    estimated_display = std::max(estimated_display, readable + display_cost_);
+    estimated_display = std::max(estimated_display, readable + base_copy_gpu_cost_ + base_display_cost_);
+  } else if (base != nullptr && base->display_copy != 0) {
+    const auto copy_ready = (base->display_ready == Clock::time_point{}
+        ? std::max(now, base->display_submitted + base_copy_gpu_cost_) : base->display_ready);
+    estimated_display = std::max(estimated_display, copy_ready + base_display_cost_);
   }
   return GamePacing::Accepted{.accepted_at = last_output_submitted_,
       .display_at = (last_output_scan_ != Clock::time_point{} ? last_output_scan_ : estimated_display)};
 }
 
 inline GamePacing::Image Window::DescribeBase(Pending& pending, Clock::time_point now) noexcept {
-  GamePacing::Image image{.readable_at = now, .budget_at = limiter_.Earliest(now),
-      .copy_cost = (pending.copied_to ? Clock::duration{} : copy_cost_),
-      .submit_cost = submit_cost_, .display_cost = display_cost_};
   auto& base = pending.base_readiness;
   ObserveBaseReadiness(&base, now);
+  const auto gpu_copy_tail = (base.display_ready == Clock::time_point{} ? base_copy_gpu_cost_ : Clock::duration{});
+  GamePacing::Image image{.readable_at = now, .budget_at = limiter_.Earliest(now),
+      .copy_cost = (pending.copied_to ? Clock::duration{} : copy_cost_),
+      .submit_cost = submit_cost_, .display_cost = gpu_copy_tail + base_display_cost_};
   if (base.completed == UINT64_MAX) {
     image.readable_at.reset();
   } else if (base.Pending()) {
@@ -1928,6 +1953,17 @@ inline Clock::time_point Window::PaceInterpolation(
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
   const UINT generated_flags = DXGI_PRESENT_DO_NOT_WAIT | (flags & DXGI_PRESENT_ALLOW_TEARING);
   const auto now = Clock::now();
+  const auto observe_output = [&] {
+    const auto observed = ObserveOutput();
+    if (pending.schedule && last_base_scan_ != Clock::time_point{} && history_
+        && last_scanned_base_sequence_ <= history_->sequence) {
+      const auto projected = last_base_scan_ + (history_->arrival - last_scanned_base_arrival_);
+      if (projected >= last_base_submit_begin_ && projected <= Clock::now()) {
+        pending.schedule->ObserveBaseScan(projected, last_base_scan_);
+      }
+    }
+    return observed;
+  };
   auto previous = ObserveOutput();
   if (!pending.schedule || pending.schedule_sync != sync) {
     const auto period = std::max(source_period_, limiter_.Interval() * batch.multiplier);
@@ -1951,7 +1987,7 @@ inline Clock::time_point Window::PaceInterpolation(
   const auto next_base = [&](Clock::time_point sampled) -> std::optional<Clock::time_point> {
     if (batch.media) return batch.media->base_due;
     if (backpressure == nullptr || !backpressure->NextBaseReady()) return std::nullopt;
-    return std::max(sampled, schedule.NominalPhaseTime(batch.multiplier));
+    return sampled;
   };
   const auto resolved = [&](uint32_t phase) {
     return ((batch.ready_phases.load(std::memory_order_acquire)
@@ -1976,7 +2012,7 @@ inline Clock::time_point Window::PaceInterpolation(
     const auto phase = pending.next_phase;
     const auto bit = 1u << phase;
     const auto sampled = Clock::now();
-    previous = ObserveOutput();
+    previous = observe_output();
     const auto base = DescribeBase(pending, sampled);
     const auto queued = next_base(sampled);
     const auto ready_mask = batch.ready_phases.load(std::memory_order_acquire);
@@ -1996,11 +2032,16 @@ inline Clock::time_point Window::PaceInterpolation(
       if (choice.phase) pending.phase_target_us = since_arrival(choice.phase->submit_at);
     }
 #endif
-    const auto producer_pending = pending.base_readiness.Pending();
-    // A prediction can miss while B's submitted D3D producer is still in
-    // flight. Recheck within this source's budget before cancelling the pair.
-    if ((!choice.phase && (!producer_pending || ready || sampled >= cutoff))
-        || (choice.phase && batch.media && choice.phase->display_at >= batch.media->base_due)) {
+    const bool producer_pending = pending.base_readiness.Pending();
+    const bool can_wait_for_producer = producer_pending && !queued && !batch.media && !nonblocking;
+    if (!choice.phase && can_wait_for_producer && (ready || !resolved(phase))) {
+      // A forecast has no right to close a source whose own B cannot scan
+      // yet. Actual D3D completion, a successor, and cancellation all replan.
+      WaitForTarget(sampled + std::chrono::milliseconds(1), backpressure);
+      if (settings_() != current_settings_) break;
+      continue;
+    }
+    if (!choice.phase || (batch.media && choice.phase->display_at >= batch.media->base_due)) {
       missed = true;
       ++pending.next_phase;
       continue;
@@ -2014,7 +2055,7 @@ inline Clock::time_point Window::PaceInterpolation(
           GamePacing::Accepted{.accepted_at = first.accepted_at, .display_at = first.display_at}).phase.has_value();
     };
     if (!ready) {
-      if (!resolved(phase) && !nonblocking && sampled < cutoff) {
+      if (!resolved(phase) && !nonblocking && (sampled < cutoff || can_wait_for_producer)) {
         const auto started = batch.started_at[phase - 1].load(std::memory_order_acquire);
         Clock::duration cost{};
         {
@@ -2028,10 +2069,12 @@ inline Clock::time_point Window::PaceInterpolation(
           cutoff = (first && fits_before_later(*first)
               ? std::min(cutoff, next_without_phase->readable_by - schedule.SlotInterval()) : sampled);
         }
-        if (sampled < cutoff) {
+        if (sampled < cutoff || (can_wait_for_producer && !next_without_phase)) {
           // Observe current B's producer during the existing cutoff window.
           // A successor's fence is armed by WaitForTarget itself.
-          const auto recheck = (producer_pending ? std::min(cutoff, sampled + std::chrono::milliseconds(1)) : cutoff);
+          const auto poll = sampled + std::chrono::milliseconds(1);
+          const auto recheck = (can_wait_for_producer && sampled >= cutoff) ? poll
+              : (producer_pending ? std::min(cutoff, poll) : cutoff);
           WaitForTarget(recheck, backpressure);
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (tracing) {
@@ -2097,8 +2140,9 @@ inline Clock::time_point Window::PaceInterpolation(
       if (waited == OutputWait::REPLAN) continue;
       if (closing()) break;
       const auto turn = Clock::now();
+      const auto observed = observe_output();
       const auto current = schedule.Plan(turn, DescribeBase(pending, turn), make_phase(phase, turn, true),
-                                         next_base(turn), ObserveOutput());
+                                         next_base(turn), observed);
       if (!current.phase || (batch.media && current.phase->display_at >= batch.media->base_due)) {
         missed = true;
         ++pending.next_phase;
@@ -2141,7 +2185,8 @@ inline Clock::time_point Window::PaceInterpolation(
   }
   if (!pending.latest_generated || nonblocking) return {};
   const auto after = Clock::now();
-  const auto base = schedule.Plan(after, DescribeBase(pending, after), {}, {}, ObserveOutput()).base;
+  const auto observed = observe_output();
+  const auto base = schedule.Plan(after, DescribeBase(pending, after), {}, {}, observed).base;
   if (!base) return {};
   return (batch.media ? std::max(base->submit_at, batch.media->base_due - submit_cost_ - display_cost_)
                       : base->submit_at);
@@ -2196,6 +2241,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     pending.last_read = last_read;
     pending.copied_to = destination;
     pending.generated_copy.reset();
+    pending.base_readiness.display_copy = last_read;
+    pending.base_readiness.display_submitted = Clock::now();
+    pending.base_readiness.display_pending = {};
+    pending.base_readiness.display_ready = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) pending.base_prepared_qpc = xefg_stage_timing::Qpc();
 #endif

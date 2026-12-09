@@ -23,6 +23,16 @@ static_assert([] {
 }(), "Use a projected matching scan or physical B acceptance, preserving the model phase.");
 
 static_assert([] {
+  constexpr vfg::Clock::time_point arrival{100ms};
+  constexpr vfg::GamePacing::Accepted estimated{.accepted_at = arrival - 5ms, .display_at = arrival + 20ms};
+  vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3, .previous_base = estimated}, arrival);
+  const auto before = schedule.NominalPhaseTime(1);
+  schedule.ObserveBaseScan(arrival + 2ms, arrival + 2ms);
+  return before == arrival + 28ms && schedule.NominalPhaseTime(1) == arrival + 10ms
+         && schedule.NominalPhaseTime(2) == arrival + 18ms;
+}(), "An earlier matching scan moves the existing schedule's nominal phase times.");
+
+static_assert([] {
   constexpr vfg::Clock::time_point start{100ms};
   constexpr vfg::GamePacing::Image base{.readable_at = start};
   constexpr vfg::GamePacing::Schedule schedule({.source_period = 24ms, .multiplier = 3}, start);

@@ -122,7 +122,7 @@ class GamePacing {
   class Schedule {
    public:
     constexpr Schedule(Settings settings, Clock::time_point started) noexcept
-        : settings_(settings), anchor_(started) {
+        : settings_(settings), started_(started), anchor_(started) {
       if (settings_.scanned_base_at) {
         anchor_ = *settings_.scanned_base_at + settings_.scanned_base_to_previous;
       } else if (settings_.previous_base) {
@@ -138,6 +138,13 @@ class GamePacing {
 
     [[nodiscard]] constexpr Clock::time_point NominalPhaseTime(uint32_t phase) const noexcept {
       return anchor_ + settings_.source_period * phase / std::max(1u, settings_.multiplier);
+    }
+
+    constexpr void ObserveBaseScan(Clock::time_point projected_previous_base, Clock::time_point matched_scan) noexcept {
+      if (anchor_ == projected_previous_base && settings_.refresh_anchor == matched_scan) return;
+      anchor_ = projected_previous_base;
+      settings_.refresh_anchor = matched_scan;
+      nominal_base_ = Align(std::max(started_, anchor_ + settings_.source_period));
     }
 
     [[nodiscard]] constexpr Clock::time_point BaseBoundary(
@@ -232,6 +239,7 @@ class GamePacing {
     }
 
     Settings settings_;
+    Clock::time_point started_;
     Clock::time_point anchor_;
     Clock::time_point nominal_base_;
     Clock::duration base_slack_;
