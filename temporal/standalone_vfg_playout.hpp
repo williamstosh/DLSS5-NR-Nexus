@@ -195,6 +195,8 @@ struct Observation {
   // Same-source physical B acceptance plus its measured output tail. This
   // spacing hint is separate from a matched scan and never grants capacity.
   std::optional<double> previous_base_estimate_at;
+  // Successful physical handoff of last_phase for this pair, on the submit clock.
+  std::optional<double> last_phase_accepted_at;
 };
 
 struct Choice {
@@ -422,7 +424,30 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         // and this group's unchanged B. Keep forecasts on the source clock.
         nominal = std::min(nominal, group.PhaseAt(phase.index, input.previous_base_estimate_at));
       }
+      const auto submit_tail = phase.submit_tail_ms.value_or(phase.tail_ms);
+      if (!fixed && (!std::isfinite(submit_tail) || submit_tail < 0.)) continue;
+      const auto scan_tail = (fixed ? phase.tail_ms : std::max(phase.tail_ms, submit_tail));
+      const auto image_cutoff = (fixed ? opportunity.display_at : last_image_display) - scan_tail;
+      auto stop = std::min(image_cutoff, latest_base_start - (fixed ? phase.tail_ms : submit_tail));
       auto start = start_for(phase, opportunity);
+      const bool next_ready = !fixed && !current_image_only && capped == nullptr && !phase.not_before
+          && input.last_phase != 0 && phase.index == input.last_phase + 1 && phase.state == PhaseState::READABLE;
+      if (next_ready && start <= stop) {
+        if (!input.previous_base_output_at && input.last_phase_accepted_at
+            && *input.last_phase_accepted_at <= input.now && *input.last_phase_accepted_at < latest_base_start) {
+          // Distribute the remaining handoffs from the last real I to the
+          // time the physical writer must start B. Neither endpoint moves.
+          const auto handoff = std::lerp(*input.last_phase_accepted_at, latest_base_start,
+                                         1. / (group.multiplier - input.last_phase));
+          nominal = std::min(nominal, handoff - submit_tail + phase.tail_ms);
+        }
+        // A verified image can use the current opening when its preferred
+        // time would miss it. The scan and following B still have to fit.
+        const auto preferred = nominal - phase.tail_ms;
+        if (preferred > stop || (full_scan_gap == 0. && preferred >= image_cutoff)) {
+          nominal = std::min(nominal, start + phase.tail_ms);
+        }
+      }
       if (!fixed && !source_gap) {
         const auto preferred_start = nominal - phase.tail_ms;
         // With a real output budget the next call may already have a slot.
@@ -430,11 +455,6 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         const auto budget_start = (capped != nullptr ? capped->budget.next_at - capped->image.record_ms : preferred_start);
         start = std::max(start, std::min(preferred_start, budget_start));
       }
-      const auto submit_tail = phase.submit_tail_ms.value_or(phase.tail_ms);
-      if (!fixed && (!std::isfinite(submit_tail) || submit_tail < 0.)) continue;
-      const auto scan_tail = (fixed ? phase.tail_ms : std::max(phase.tail_ms, submit_tail));
-      const auto image_cutoff = (fixed ? opportunity.display_at : last_image_display) - scan_tail;
-      auto stop = std::min(image_cutoff, latest_base_start - (fixed ? phase.tail_ms : submit_tail));
       auto image_display = start + scan_tail;
       if (capped != nullptr) {
         const auto work = capped->image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
