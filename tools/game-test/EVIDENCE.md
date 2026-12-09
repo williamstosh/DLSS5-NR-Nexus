@@ -45,6 +45,7 @@
 ```
 
 - `vfg_timeline.attempts` 按 PID、物理交换链、窗口代、源 epoch／序号及相位保留每次尝试。`phase=0` 为 B。`dxgi_acceptance` 取同 PID／TID／物理交换链且完全位于 Nexus 调用区间内的唯一 DXGI Start／Stop 对，并要求两侧 HRESULT 一致。省略 `--presentmon` 可只做接纳归约。返忙和随后成功保留为各自的记录。
+  - 异步呈现以 `StandaloneVfgIntake` 的同链、同源和入站 QPC 关联游戏线程与呈现线程。`intake_qpc` 表示 Nexus 接收基础帧的时间，`dxgi_acceptance` 仍由物理调用核定。两者可用于分别测量游戏 Present 占用及真正基础帧送显延迟。
   - `display_status` 取同 ETL 中 PID、交换链、Present Start QPC 精确相同的唯一 PresentMon 记录。只有显式丢弃才记 `dropped`。`displayed_qpc` 从该记录的显示延迟还原。`presentmon_render_complete_qpc` 仅在同一实显记录给出有效的渲染完成时间时填写，用于分开物理 Present 的 GPU 完成与后续翻转等待。VFG 图像就绪与 NR 输入围栏仍各用自身的时间字段。`display_phase` 还要求两个同代 B 与该 I 的显示时间唯一且顺序有效。光学扫描、画面内容、完整窗倍率和跟手感须有相应的独立证据。
   - `dx11_application_present` 和 `dx12_application_present` 归属到已接纳的真实 B。要求前端调用成功且与该 B 同 PID／TID、源 epoch 和源号，物理调用完全落在唯一一条呈现所有者调用内。DX12 还核对物理交换链，B-only 的源 epoch 和源号均为 0 时仍可以凭同一物理链和独立所有者调用区间关联。`return_qpc - entry_qpc` 为前端 Present 占用，`owner_return_qpc - owner_enter_qpc` 为该调用在呈现所有者内的时间。原生 DXGI 调用及扫描各用自己的时点。缺事件或关联不唯一时省略此对象。
 - 源进入 QPC、派发结果、可读时点、结组原因和剩余相位、输入／图像／复制围栏和延迟按原件保留。`input_cpu_observed_at_close_qpc` 属 CPU 观察。围栏完成值可判断采样时是否已达目标或设备是否移除，GPU 精确完成时点需单独关联。缺字段、丢事件、非唯一关联及缺显示行保留为未知。

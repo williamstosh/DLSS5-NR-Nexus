@@ -322,6 +322,22 @@ class VfgTimingTests(unittest.TestCase):
         records = timing.reduce_vfg_timeline(trace, display)["attempts"]
         self.assertEqual([row["dx12_application_present"]["attempt"] for row in records], [21, 22])
 
+    def test_async_intake_links_game_and_physical_threads_before_the_physical_call(self):
+        trace, display = self.fixture()
+        trace["attempts"][-1]["fields"]["SourceArrivalQpc"] = "100"
+        trace["application"] = [dict(pid=12, tid=55, qpc=121, task="Dx12ApplicationPresent",
+            fields=dict(PhysicalSwapChain="80", Frontend="94", Generation="2", Attempt="11",
+                        SourceEpoch="6", SourceSequence="2", EntryQpc="98", OwnerEnterQpc="103",
+                        OwnerReturnQpc="118", ReturnQpc="120", Result="0"))]
+        intake = dict(pid=12, tid=55, qpc=117, fields=dict(PhysicalSwapChain="80", SourceEpoch="6",
+                      SourceSequence="2", SourceArrivalQpc="100", IntakeQpc="116"))
+        trace["intake"] = [intake]
+        attempts = timing.reduce_vfg_timeline(trace, display)["attempts"]
+        self.assertEqual(attempts[-1]["intake_qpc"], 116)
+        self.assertEqual(attempts[-1]["dx12_application_present"]["return_qpc"], 120)
+        trace["intake"].append(intake)
+        self.assertNotIn("intake_qpc", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
+
     def test_final_color_producer_sample_does_not_replace_the_private_input_fence(self):
         trace, display = self.fixture()
         trace["attempts"][-1]["fields"].update(FinalColorProducerFence="101", FinalColorProducerValue="16",

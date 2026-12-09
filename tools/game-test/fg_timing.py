@@ -355,7 +355,7 @@ def read_vfg_trace(path, pid):
     events = ET.iterparse(path, events=("start", "end"))
     _, root = next(events)
     tag = "{http://schemas.microsoft.com/win/2004/08/events/event}"
-    headers, attempts, work, pacing, application, dxgi = [], [], [], [], [], []
+    headers, attempts, work, pacing, application, intake, dxgi = [], [], [], [], [], [], []
     for action, element in events:
         if action != "end" or element.tag != tag + "Event":
             continue
@@ -370,8 +370,9 @@ def read_vfg_trace(path, pid):
         worker = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Work"
         release = provider == VFG_PROVIDER and task == "StandaloneVfgPresentFenceSignal"
         application_present = provider == VFG_PROVIDER and task in ("Dx11ApplicationPresent", "Dx12ApplicationPresent")
+        intake_event = provider == VFG_PROVIDER and task == "StandaloneVfgIntake"
         native = provider == DXGI_PROVIDER and (event_id in DXGI_START or event_id in DXGI_STOP)
-        if header or event_pid == pid and (vfg or worker or release or application_present or native):
+        if header or event_pid == pid and (vfg or worker or release or application_present or intake_event or native):
             fields = {item.get("Name"): item.text for item in element.findall(f"{tag}EventData/{tag}Data")}
             qpc = etw_int(system.find(tag + "TimeCreated").get("RawTime"))
             if qpc is None:
@@ -387,6 +388,8 @@ def read_vfg_trace(path, pid):
                 pacing.append(dict(row, fields=fields))
             elif application_present:
                 application.append(dict(row, task=task, fields=fields))
+            elif intake_event:
+                intake.append(dict(row, fields=fields))
             else:
                 dxgi.append(dict(row, swapchain=etw_int(fields.get("pIDXGISwapChain")),
                                  flags=etw_int(fields.get("Flags")), sync_interval=etw_int(fields.get("SyncInterval")),
@@ -404,7 +407,7 @@ def read_vfg_trace(path, pid):
     return dict(pid=pid, qpc_frequency=frequency, losses=losses, valid=valid,
                 session=header.get("SessionNameString"), start_filetime=start_time,
                 end_filetime=end_time, attempts=attempts, work=work, pacing=pacing,
-                application=application, dxgi=dxgi)
+                application=application, intake=intake, dxgi=dxgi)
 
 
 def index_dxgi_presents(rows):
@@ -434,7 +437,7 @@ def read_vfg_display(path, pid):
     return rows
 
 
-def index_application_presents(events):
+def index_application_presents(events, include_bridge_b_only=False):
     calls = defaultdict(list)
     for row in events:
         fields = row["fields"]
@@ -449,7 +452,7 @@ def index_application_presents(events):
         physical = etw_int(fields.get("PhysicalSwapChain"))
         # B-only may bypass temporal source assignment. In this case the DX12
         # owner interval and physical chain still identify the accepted flip.
-        valid_source = (bool(epoch and sequence) or (dx12 and (epoch, sequence) == (0, 0)))
+        valid_source = bool(epoch and sequence) or ((dx12 or include_bridge_b_only) and (epoch, sequence) == (0, 0))
         if (all(identity[:2]) and valid_source and (not dx12 or physical)
                 and all((frontend, generation, attempt, entry, owner_enter, owner_return, returned))
                 and entry <= owner_enter <= owner_return <= returned <= row["qpc"]):
@@ -463,7 +466,15 @@ def index_application_presents(events):
 
 def reduce_vfg_timeline(trace, displays=None):
     indexed_calls = index_dxgi_presents(trace["dxgi"])
-    application_calls = index_application_presents(trace.get("application", []))
+    intake_rows = trace.get("intake", [])
+    application_calls = index_application_presents(trace.get("application", []), include_bridge_b_only=bool(intake_rows))
+    intake_calls = defaultdict(list)
+    for row in intake_rows:
+        fields = row["fields"]
+        chain, epoch, sequence, arrival, accepted = (etw_int(fields.get(name)) for name in
+            ("PhysicalSwapChain", "SourceEpoch", "SourceSequence", "SourceArrivalQpc", "IntakeQpc"))
+        if chain and None not in (epoch, sequence) and arrival and accepted and arrival <= accepted <= row["qpc"]:
+            intake_calls[row["pid"], chain, epoch, sequence, arrival].append((row["tid"], accepted))
     native_counts = Counter((row["pid"], row["swapchain"], row["qpc"]) for row in trace["dxgi"]
                             if row["id"] in DXGI_START)
     attempts = []
@@ -600,14 +611,22 @@ def reduce_vfg_timeline(trace, displays=None):
         if attempt["dxgi_acceptance"] != "accepted":
             continue
         if attempt["phase"] == 0:
-            identity = attempt["pid"], attempt["tid"], attempt["source_epoch"], attempt["source_sequence"]
+            pid, chain, epoch, sequence, arrival = (attempt[name] for name in
+                ("pid", "physical_swapchain", "source_epoch", "source_sequence", "source_arrival_qpc"))
+            intake = intake_calls.get((pid, chain, epoch, sequence, arrival), ())
+            thread, accepted = intake[0] if len(intake) == 1 else (attempt["tid"], None)
+            identity = pid, thread, epoch, sequence
+            begin = accepted if accepted is not None else attempt["present_begin_qpc"]
+            end = accepted if accepted is not None else attempt["present_end_qpc"]
             app = [(name, candidate) for name, physical, candidate in application_calls.get(identity, ())
-                   if (physical is None or physical == attempt["physical_swapchain"])
-                   and candidate["owner_enter_qpc"] <= attempt["present_begin_qpc"]
-                   <= attempt["present_end_qpc"] <= candidate["owner_return_qpc"]]
+                   if (physical is None or physical == chain)
+                   and candidate["owner_enter_qpc"] <= begin <= end <= candidate["owner_return_qpc"]
+                   and (accepted is None or accepted <= attempt["present_begin_qpc"])] if len(intake) < 2 else []
             if len(app) == 1:
                 name, candidate = app[0]
                 attempt[name] = candidate
+                if accepted is not None:
+                    attempt["intake_qpc"] = accepted
         key = tuple(attempt[name] for name in ("pid", "physical_swapchain", "window_generation", "source_epoch",
                                               "source_sequence", "phase"))
         accepted_by_phase[key].append(attempt)
