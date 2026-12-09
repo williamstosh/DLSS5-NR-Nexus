@@ -119,15 +119,30 @@ inline void RunWorkerPairResults() {
     finished.Observe(old, queued + latency);
   }
   vfg::PhaseProgress actual;
-  Check(!finished.Project(actual, queued + 32ms), "VFG an unstarted phase does not borrow completed SDK service");
+  Check(!finished.Project(actual, queued + 32ms).measured, "VFG an unstarted phase does not borrow completed SDK service");
   actual.Enter(vfg::ModelStage::SUBMITTING, queued + 30ms);
-  Check(finished.Project(actual, queued + 33ms) == vfg::Milliseconds(queued + 35ms)
-            && finished.Project(actual, queued + 36ms) == vfg::Milliseconds(queued + 37ms),
+  Check(finished.Project(actual, queued + 33ms).at == vfg::Milliseconds(queued + 35ms)
+            && finished.Project(actual, queued + 36ms).at == vfg::Milliseconds(queued + 37ms),
         "VFG remaining service follows the current phase's actual Run and excludes already overtaken samples");
-  actual.Enter(vfg::ModelStage::CUDA, queued + 36ms);
-  Check(finished.Project(actual, queued + 36ms) == vfg::Milliseconds(queued + 37ms)
-            && !finished.Project(actual, queued + 39ms),
+  actual.Enter(vfg::ModelStage::CUDA, queued + 33ms);
+  const auto overrun = finished.Project(actual, queued + 35ms);
+  Check(finished.Project(actual, queued + 33ms).at == vfg::Milliseconds(queued + 34ms)
+            && overrun.measured && !overrun.at,
         "VFG actual CUDA submission replaces the queue estimate but does not predict a finished image without evidence");
+  namespace playout = vfg::pacing::playout;
+  const playout::Group source{.source = {1, 2, 3, 4}, .base_at = 1040., .base_tail_ms = 2.,
+                             .step_ms = 5., .multiplier = 3, .timing = playout::Timing::MEASURED};
+  const playout::Opportunity slot{.display_at = 1040., .writable_at = 1033.};
+  playout::Phase inflight{.index = 2, .state = playout::PhaseState::IN_FLIGHT,
+                         .readable_at = finished.Project(actual, queued + 33ms).at, .tail_ms = .8};
+  playout::Observation owner{.source = source.source, .now = 1033., .opportunities = {&slot, 1},
+                             .phases = {&inflight, 1}, .last_phase = 1, .base_ready = true};
+  Check(playout::Choose(source, owner).action == playout::Action::WAIT,
+        "VFG a measured in-flight I2 can buy a wait, not a physical image");
+  inflight.readable_at = overrun.at;
+  owner.now = 1035.;
+  Check(playout::Choose(source, owner).action == playout::Action::BASE,
+        "VFG an overrun phase with no credible opening leaves the frozen B available now");
   const auto& samples = worker.phase_times[0];
   const auto& submitted = samples[static_cast<size_t>(vfg::ModelStage::SUBMITTING)];
   measuring.cancelled.store(true);

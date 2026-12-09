@@ -205,18 +205,20 @@ struct PhasePublicationHistory {
     record(ModelStage::CUDA, from_submit);
   }
 
-  std::optional<double> Project(const PhaseProgress& phase, Clock::time_point now) const noexcept {
-    const auto at = [&](ModelStage stage, const pacing::SampleHistory& history) -> std::optional<double> {
+  struct Projection { bool measured = false; std::optional<double> at; };
+
+  Projection Project(const PhaseProgress& phase, Clock::time_point now) const noexcept {
+    const auto at = [&](ModelStage stage, const pacing::SampleHistory& history) -> Projection {
       const auto entered = phase.entered[static_cast<size_t>(stage)].load(std::memory_order_acquire);
-      if (entered == Clock::time_point{} || entered > now) return std::nullopt;
+      if (entered == Clock::time_point{} || entered > now || history.Durations().empty()) return {};
       std::array<double, pacing::MAX_FORECAST_SAMPLES> samples{};
       const auto count = history.ProjectUnfinished(Milliseconds(entered), Milliseconds(now - entered), samples);
-      if (count == 0) return std::nullopt;
+      if (count == 0) return {.measured = true};
       const auto mid = samples.begin() + count / 2;
       std::nth_element(samples.begin(), mid, samples.begin() + count);
-      return *mid;
+      return {.measured = true, .at = *mid};
     };
-    if (const auto latest = at(ModelStage::CUDA, from_submit)) return latest;
+    if (const auto latest = at(ModelStage::CUDA, from_submit); latest.measured) return latest;
     return at(ModelStage::SUBMITTING, from_run);
   }
 };
@@ -3070,9 +3072,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         if (prepare_continuous && phase.state == playout::PhaseState::IN_FLIGHT) {
           const auto index = phase.index - 1;
-          if (const auto actual_stage = phase_publication_cache_[index].Project(batch->phases[index], sampled)) {
-            phase.readable_at = *actual_stage;
-            calibrated |= 1u << phase.index;
+          const auto actual_stage = phase_publication_cache_[index].Project(batch->phases[index], sampled);
+          if (actual_stage.measured) {
+            // A job older than every observation has no measured ETA. A queue
+            // average cannot make this still-running phase immediately readable.
+            phase.readable_at = actual_stage.at;
+            if (actual_stage.at) calibrated |= 1u << phase.index;
+            else calibrated &= ~(1u << phase.index);
           }
         }
         // Busy I keeps its identity if the group still has physical room.
