@@ -425,8 +425,134 @@ inline void RunAsyncBaseAfterDisplaySealFailure(d3d12_test::Gpu* gpu, HWND hwnd)
   Check(gpu->ReadTexture(readback) == pixels, "VFG fault recovery copies the actual second B pixels");
 }
 
+struct ModelInputGate {
+  using Signal = DisplaySignalFault::Signal;
+  static inline Signal native = nullptr;
+  static inline detours::Record record;
+  static inline ModelInputGate* active = nullptr;
+  ID3D12Fence* fence;
+  std::binary_semaphore entered{0}, release{0};
+
+  static HRESULT STDMETHODCALLTYPE Invoke(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
+    auto* gate = active;
+    if (gate != nullptr && gate->fence == fence && value == 2) {
+      gate->entered.release();
+      gate->release.acquire();
+    }
+    return native(queue, fence, value);
+  }
+};
+
+inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disable = false) {
+  const auto script = std::make_shared<WorkerScript>();
+  script->withhold_phases = true;
+  auto ready = script->ready.get_future();
+  auto received_pair = script->phases_published.get_future();
+  auto worker_exited = script->exited.get_future();
+  auto base = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+  Upload(gpu, base.Get(), Pixels(WIDTH, Pixel{20, 153, 52, 255}));
+  gpu->Submit();
+  const auto texture = base->GetDesc();
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+  UINT64 size = 0;
+  gpu->device->GetCopyableFootprints(&texture, 0, 1, 0, &footprint, nullptr, nullptr, &size);
+  const D3D12_RESOURCE_DESC buffer{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size, .Height = 1,
+      .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+  const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+  for (auto& input : script->images->inputs) {
+    Check(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON,
+              nullptr, IID_PPV_ARGS(&input.buffer)) == S_OK, "VFG async model input buffer");
+    input.footprint = footprint;
+  }
+  Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&script->images->input_ready)) == S_OK
+            && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&script->images->image_ready)) == S_OK,
+        "VFG async model input fences");
+  const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  ComPtr<ID3D12CommandQueue> output;
+  ComPtr<IDXGISwapChain1> swapchain;
+  Case test{.gpu = gpu, .settings = {.enabled = true, .multiplier = 2}, .mock_physical_present = true};
+  Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
+            && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
+            && SUCCEEDED(swapchain.As(&test.physical)), "VFG async model physical chain");
+  std::binary_semaphore present_entered(0), present_release(0);
+  test.physical_entered = &present_entered;
+  test.physical_release = &present_release;
+  ModelInputGate gate{.fence = script->images->input_ready.Get()};
+  ModelInputGate::active = &gate;
+  ModelInputGate::native = reinterpret_cast<ModelInputGate::Signal>((*reinterpret_cast<void***>(output.Get()))[14]);
+  const detours::Hook signal_hook{"test VFG model-input Signal gate", reinterpret_cast<void**>(&ModelInputGate::native),
+      reinterpret_cast<void*>(&ModelInputGate::Invoke), &ModelInputGate::record};
+  active = &test;
+  worker_script.store(script);
+  native_present = reinterpret_cast<NativePresent>((*reinterpret_cast<void***>(test.physical.Get()))[8]);
+  const auto unhook = [&](Case*) {
+    worker_exited.wait_for(2s);
+    detours::Detach(signal_hook);
+    detours::Detach(PresentHook());
+    ModelInputGate::active = nullptr;
+    worker_script.store(nullptr);
+    active = nullptr;
+  };
+  const std::unique_ptr<Case, decltype(unhook)> registration(&test, unhook);
+  size_t failed = 0;
+  Check(detours::AttachAll(std::array{PresentHook(), signal_hook}, &failed) == 2, "VFG async model hooks");
+  vfg::AsyncWindow window(+[]() noexcept { return active->settings; });
+  bool models_released = false, physical_released = false;
+  const auto release_model = [&] { if (!std::exchange(models_released, true)) gate.release.release(); };
+  const auto unblock = [&](Case*) {
+    release_model();
+    if (!std::exchange(physical_released, true)) present_release.release();
+    script->release.release();
+  };
+  const std::unique_ptr<Case, decltype(unblock)> permits(&test, unblock);
+  Check(window.Initialize(gpu->queue.Get(), output.Get(), test.physical.Get(), SDR_SPACE, nullptr, RunWorker) == S_OK
+            && ready.wait_for(2s) == std::future_status::ready, "VFG async model worker ready");
+  backend::WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = 1, .color_version = 1,
+      .frame_time_ms = 100.f, .color_space = SDR_SPACE, .complete_base = base.Get()};
+  backend::WindowReceiptDx12 receipt;
+  window.Prepare(frame, &receipt);
+  Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 1
+            && present_entered.try_acquire_for(2s), "VFG seed B reached the held physical Present");
+  ++frame.source_sequence;
+  ++frame.color_version;
+  window.Prepare(frame, &receipt);
+  auto accepted = std::async(std::launch::async, [&] { return window.Present(0, 0, &receipt); });
+  const bool pack_entered = gate.entered.try_acquire_for(2s);
+  const bool app_returned = accepted.wait_for(500ms) == std::future_status::ready;
+  std::future<void> disabled;
+  bool disable_returned = false;
+  if (disable && app_returned && pack_entered) {
+    disabled = std::async(std::launch::async, [&] { window.Disable(); });
+    disable_returned = disabled.wait_for(500ms) == std::future_status::ready;
+  }
+  release_model();
+  Check(accepted.get() == S_OK && app_returned && pack_entered && receipt.backend_sequence == 2
+            && receipt.result == backend::WindowResult::WARMING && !receipt.generation_scheduled,
+        "VFG accepts the next B while its private model pack is held, without a generation receipt");
+  if (disable) {
+    if (disabled.valid()) disabled.get();
+    Check(disable_returned, "VFG disables a source while its private model pack is held");
+  } else {
+    Check(received_pair.wait_for(2s) == std::future_status::ready && received_pair.get()->reference_sequence == 1,
+          "VFG model worker receives the adjacent source pair before the preceding physical B returns");
+  }
+  physical_released = true;
+  present_release.release();
+  window.BeginResize();
+  backend::WindowStatusDx12 status;
+  window.Query(&status);
+  Check(status.base_callbacks == 2, "VFG async preparation still delivers both accepted bases at drain");
+  if (disable) {
+    Check(received_pair.wait_for(0s) != std::future_status::ready, "VFG cancelled model preparation cannot publish a pair");
+  }
+}
+
 inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt = false) {
-  if (!change_attempt) RunAsyncBaseAfterDisplaySealFailure(gpu, hwnd);
+  if (!change_attempt) {
+    RunAsyncBaseAfterDisplaySealFailure(gpu, hwnd);
+    RunAsyncModelPreparation(gpu, hwnd);
+    RunAsyncModelPreparation(gpu, hwnd, true);
+  }
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
   ComPtr<IDXGISwapChain1> swapchain;

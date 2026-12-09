@@ -387,7 +387,8 @@ class Window {
                      ID3D12CommandQueue* input_queue = nullptr, ID3D12Fence* display_tail = nullptr);
   ~Window();
 
-  PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures);
+  PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
+                             const std::atomic_bool* cancelled = nullptr);
   void ReclaimModelCopies() noexcept {
     std::scoped_lock lock(model_mutex_);
     model_recordings_.RetireCompleted();
@@ -412,9 +413,12 @@ class Window {
     std::scoped_lock lock(model_mutex_);
     ApplyModelSettings({});
   }
-  void CancelPreparedInterpolation() noexcept {
+  void CancelPreparedInterpolation(std::atomic_bool* presenting = nullptr, std::atomic_bool* queued = nullptr) noexcept {
     if (worker_ == nullptr) return;
     std::unique_lock lock(worker_->mutex);
+    for (auto* cancelled : {presenting, queued}) {
+      if (cancelled != nullptr) cancelled->store(true, std::memory_order_release);
+    }
     worker_->CancelBatches();
     worker_->wake.notify_all();
   }
@@ -1388,7 +1392,8 @@ inline GamePacing::Image Window::DescribeBase(const Pending& pending, Clock::tim
 }
 
 inline Window::PreparedModel Window::PrepareModel(
-    const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures) {
+    const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
+    const std::atomic_bool* cancelled) {
   std::scoped_lock admission(model_mutex_);
   const auto settings = settings_();
   ApplyModelSettings(settings);
@@ -1418,6 +1423,7 @@ inline Window::PreparedModel Window::PrepareModel(
     prepared.generation = model_generation_;
   }
   auto& current = model_history_.emplace(ModelSource{
+  if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return {};
       .source = {.epoch = frame.source_epoch, .sequence = frame.source_sequence, .color_version = frame.color_version,
                  .media_due_qpc = media_due, .media_clock = frame.media.clock},
       .textures = std::move(textures), .scene_state = frame.color_state, .nr_edited = frame.nr_edited,
@@ -1612,6 +1618,9 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   if (pending_ || frame.discontinuity || (history_ && (history_->epoch != frame.source_epoch
       || history_->sequence + 1 != frame.source_sequence || history_->color_version >= frame.color_version))) {
     ResetHistory();
+    // Cancellation takes the same worker lock to remove jobs already
+    // published. A delayed pack may retire, but must not register a new Run.
+    if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return prepared;
   }
   if (history_ && history_->arrival < now) {
     auto observed = now - history_->arrival;

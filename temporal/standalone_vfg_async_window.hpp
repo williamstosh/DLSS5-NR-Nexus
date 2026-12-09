@@ -43,7 +43,8 @@ class AsyncWindow {
     ComPtr<ID3D12GraphicsCommandList> commands;
     uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
     UINT sync = 0, flags = 0;
-    bool base_closed = false;
+    bool base_closed = false, model_prepared = false;
+    std::atomic_bool model_cancelled{false};
   };
   struct UnstagedBase {
     WindowFrameDx12 frame;
@@ -57,6 +58,8 @@ class AsyncWindow {
   HRESULT Execute(Slot& slot) noexcept;
   void Reclaim() noexcept;
   void DiscardStaged() noexcept;
+  void PrepareQueuedModels() noexcept;
+  void CancelModelPreparation() noexcept;
   void Consume() noexcept;
   HRESULT Drain() noexcept;
 
@@ -72,13 +75,13 @@ class AsyncWindow {
   Slot* presenting_ = nullptr;
   uint64_t copy_value_ = 0, read_value_ = 0, intake_count_ = 0;
   HRESULT transfer_error_ = S_OK;
-  bool stop_ = false, reset_requested_ = false;
+  bool stop_ = false, reset_requested_ = false, model_reset_requested_ = false;
   std::atomic_bool draining_{false};
   std::atomic_uint64_t queued_snapshot_{0};
   mutable std::mutex mutex_;
   std::condition_variable wake_;
   WindowStatusDx12 status_;
-  std::thread thread_;
+  std::thread model_thread_, thread_;
 };
 
 inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
@@ -110,7 +113,18 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
                               (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get());
   if (FAILED(result)) return result;
-  thread_ = std::thread([this] { Consume(); });
+  try {
+    model_thread_ = std::thread([this] { PrepareQueuedModels(); });
+    thread_ = std::thread([this] { Consume(); });
+  } catch (...) {
+    {
+      std::scoped_lock lock(mutex_);
+      stop_ = true;
+      wake_.notify_all();
+    }
+    if (model_thread_.joinable()) model_thread_.join();
+    return E_FAIL;
+  }
   return S_OK;
 }
 
@@ -172,7 +186,6 @@ inline HRESULT AsyncWindow::Execute(Slot& slot) noexcept {
 }
 
 inline void AsyncWindow::Reclaim() noexcept {
-  output_.ReclaimModelCopies();
   const auto copied = copied_->GetCompletedValue();
   const auto read = displayed_reads_->GetCompletedValue();
   for (auto& slot : slots_) {
@@ -365,28 +378,14 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.frame.producer_value = slot.early_scene_value != 0 && slot.frame.enabled ? slot.early_scene_value : slot.copy_value;
   slot.sync = sync;
   slot.flags = flags;
+  slot.model_prepared = false;
+  slot.model_cancelled.store(false, std::memory_order_relaxed);
   slot.state = State::QUEUED;
   queued_ = std::exchange(staged_, nullptr);
   queued_snapshot_.store(slot.copy_value, std::memory_order_release);
-  output_.NotifySourceAccepted();
   receipt->backend_sequence = ++intake_count_;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  const auto accepted_qpc = (slot.arrival_qpc != 0 ? xefg_stage_timing::Qpc() : 0);
-#endif
-  try {
-    if (slot.frame.enabled) {
-      slot.textures = std::make_shared<SourceTextures>(SourceTextures{
-          .complete_base = slot.base.image, .clean = slot.frame.final_color, .ui = slot.frame.ui,
-          .media_ui = slot.frame.media.interpolation_ui, .producer = copied_,
-          .full_value = slot.copy_value, .clean_value = slot.frame.producer_value,
-      });
-    }
-    slot.model = output_.PrepareModel(slot.frame, slot.textures);
-  } catch (...) {
-    slot.model.result = WindowResult::FAILED;
-  }
-  receipt->result = slot.model.result;
-  receipt->generation_scheduled = slot.model.batch != nullptr;
+  receipt->result = slot.frame.enabled ? WindowResult::WARMING : WindowResult::DISABLED;
+  receipt->generation_scheduled = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (slot.arrival_qpc != 0) {
     TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgIntake", TraceLoggingLevel(5),
@@ -395,12 +394,68 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(slot.frame.source_epoch, "SourceEpoch"),
                       TraceLoggingUInt64(slot.frame.source_sequence, "SourceSequence"),
                       TraceLoggingUInt64(slot.frame.color_version, "ColorVersion"),
-                      TraceLoggingUInt64(accepted_qpc, "IntakeQpc"),
+                      TraceLoggingUInt64(xefg_stage_timing::Qpc(), "IntakeQpc"),
                       TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"));
   }
 #endif
   wake_.notify_all();
   return S_OK;
+}
+
+inline void AsyncWindow::PrepareQueuedModels() noexcept {
+  SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG Model Input");
+  std::unique_lock lock(mutex_);
+  const auto next = [&]() -> Slot* {
+    if (presenting_ != nullptr && !presenting_->model_prepared) return presenting_;
+    return queued_ != nullptr && !queued_->model_prepared ? queued_ : nullptr;
+  };
+  for (;;) {
+    wake_.wait(lock, [&] { return stop_ || model_reset_requested_ || next() != nullptr; });
+    if (stop_) return;
+    if (model_reset_requested_) {
+      lock.unlock();
+      output_.DisableModel();
+      lock.lock();
+      model_reset_requested_ = false;
+      wake_.notify_all();
+      continue;
+    }
+
+    auto& slot = *next();
+    // Consume may take physical ownership now, but the slot and snapshots
+    // stay immutable until the prepared-model receipt has been published.
+    lock.unlock();
+    output_.NotifySourceAccepted();
+    output_.ReclaimModelCopies();
+    std::shared_ptr<SourceTextures> textures;
+    Window::PreparedModel model;
+    try {
+      if (!slot.model_cancelled.load(std::memory_order_acquire)) {
+        if (slot.frame.enabled) {
+          textures = std::make_shared<SourceTextures>(SourceTextures{
+              .complete_base = slot.base.image, .clean = slot.frame.final_color, .ui = slot.frame.ui,
+              .media_ui = slot.frame.media.interpolation_ui, .producer = copied_,
+              .full_value = slot.copy_value, .clean_value = slot.frame.producer_value,
+          });
+        }
+        model = output_.PrepareModel(slot.frame, textures, &slot.model_cancelled);
+      }
+    } catch (...) {
+      model.result = WindowResult::FAILED;
+    }
+    lock.lock();
+    slot.textures = std::move(textures);
+    slot.model = std::move(model);
+    slot.model_prepared = true;
+    wake_.notify_all();
+  }
+}
+
+inline void AsyncWindow::CancelModelPreparation() noexcept {
+  model_reset_requested_ = true;
+  output_.CancelPreparedInterpolation(presenting_ != nullptr ? &presenting_->model_cancelled : nullptr,
+                                      queued_ != nullptr ? &queued_->model_cancelled : nullptr);
+  wake_.notify_all();
 }
 
 inline void AsyncWindow::Consume() noexcept {
@@ -419,6 +474,10 @@ inline void AsyncWindow::Consume() noexcept {
     queued_snapshot_.store(0, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;
+    wake_.notify_all();
+    wake_.wait(lock, [&] { return slot.model_prepared; });
+    auto frame = slot.frame;
+    if (slot.model_cancelled.load(std::memory_order_acquire)) frame.enabled = false;
     lock.unlock();
     HRESULT result = S_OK;
     bool prepared = false;
@@ -430,7 +489,7 @@ inline void AsyncWindow::Consume() noexcept {
       }
       try {
         if (!prepared) {
-          output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, copied_.Get(), slot.copy_value,
+          output_.Prepare(frame, &receipt, slot.arrival, slot.arrival_qpc, copied_.Get(), slot.copy_value,
                           &slot.model, slot.intake_wait);
           prepared = true;
         }
@@ -466,18 +525,15 @@ inline void AsyncWindow::Disable() noexcept {
   std::scoped_lock lock(mutex_);
   DiscardStaged();
   reset_requested_ = true;
-  if (queued_ != nullptr) queued_->frame.enabled = false;
-  output_.DisableModel();
-  wake_.notify_all();
+  CancelModelPreparation();
 }
 
 inline HRESULT AsyncWindow::Drain() noexcept {
   std::unique_lock lock(mutex_);
   draining_.store(true, std::memory_order_release);
   DiscardStaged();
-  if (queued_ != nullptr) queued_->frame.enabled = false;
-  output_.DisableModel();
-  wake_.wait(lock, [&] { return presenting_ == nullptr && queued_ == nullptr; });
+  CancelModelPreparation();
+  wake_.wait(lock, [&] { return presenting_ == nullptr && queued_ == nullptr && !model_reset_requested_; });
   if (FAILED(transfer_error_) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
     // A failed queue signal may have followed an executed command list.
     // Take a fresh tail on both queues before freeing any of their operands.
@@ -529,6 +585,7 @@ inline AsyncWindow::~AsyncWindow() {
     wake_.notify_all();
   }
   thread_.join();
+  model_thread_.join();
   if (FAILED(result) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
     for (auto& slot : slots_) {
       slot.allocator.Detach();
