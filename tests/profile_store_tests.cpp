@@ -310,6 +310,35 @@ int wmain(int argc, wchar_t** argv) {
     Check(state.slots[4].snapshot == read.slots[4].snapshot, "Rename independent of snapshot and ID");
     Reject(path, read, "Stale revision rejected");
 
+    const auto legacy_path = root / L"retired-depth-slots.json";
+    const auto legacy_depth_settings = [](Json* settings) {
+      (*settings)["NRMissingDepthPolicy"] = 2u;
+      (*settings)["NRDepthModelInput"] = 3u;
+    };
+    auto legacy_manifest = profiles::internal::Encode(state);
+    legacy_depth_settings(&legacy_manifest["last_applied"]);
+    for (auto& slot : legacy_manifest["slots"]) {
+      legacy_depth_settings(&slot["overrides"]);
+      legacy_depth_settings(&slot["snapshot"]);
+    }
+    const auto legacy_text = legacy_manifest.dump(2);
+    Put(legacy_path, legacy_text);
+    profiles::State legacy;
+    const bool legacy_loaded = profiles::Read(legacy_path, Validate, &legacy, &error);
+    Check(legacy_loaded, error);
+    Check(profiles::internal::Encode(legacy) == profiles::internal::Encode(state),
+          "All six Slots and the last applied settings survive DA2 retirement");
+    Check(Bytes(legacy_path) == legacy_text, "Reading legacy Slots preserves the original file");
+    auto invalid_new_state = legacy;
+    legacy_depth_settings(&invalid_new_state.last_applied);
+    Reject(legacy_path, invalid_new_state, "New writes cannot contain retired DA2 settings");
+    Check(profiles::Write(legacy_path, &legacy, state.revision, Validate, &error), error);
+    Check(legacy.revision == state.revision + 1
+              && Json::parse(Bytes(legacy_path)) == profiles::internal::Encode(legacy),
+          "Normal save replaces legacy settings without losing any remaining fields");
+    legacy_manifest["slots"]["custom_slot_2"]["snapshot"]["NRUnknownSetting"] = 1u;
+    BadDocument(legacy_path, legacy_manifest.dump(), state);
+
     Json defaults{{"NRHookPoint", 0u}, {"NRPresentGuides", 2u}, {"NRPasses", 4u}, {"NRPreset", 0u}, {"NRPass2Preset", 0u},
                         {"NRFollowInputRes", false}, {"NRResolutionScale", 0.5}, {"NRIntensity", 0.9},
                         {"NRStyle", 0u}, {"NRAutoMask", false}, {"NRSkinStructure", 0.f},
