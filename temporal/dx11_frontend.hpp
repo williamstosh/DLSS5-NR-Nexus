@@ -1410,7 +1410,22 @@ class Frontend final : public IDXGISwapChain4 {
     };
     int frame_key = 0;
     const std::unique_ptr<int, decltype(settle_frame)> frame_scope(&frame_key, settle_frame);
-    if ((flags & DXGI_PRESENT_ALLOW_TEARING) != 0 && ((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0 || !current_windowed || sync != 0)) return DXGI_ERROR_INVALID_CALL;
+    if ((flags & DXGI_PRESENT_ALLOW_TEARING) != 0) {
+      if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0 || sync != 0) {
+        retain_source = retain_source || nvidia_vfg_output;
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      if (nvidia_vfg_output) {
+        BOOL exclusive = FALSE;
+        const auto result = physical->GetFullscreenState(&exclusive, nullptr);
+        if (FAILED(result) || exclusive) {
+          retain_source = true;
+          return (FAILED(result) ? result : DXGI_ERROR_INVALID_CALL);
+        }
+      } else if (!current_windowed) {
+        return DXGI_ERROR_INVALID_CALL;
+      }
+    }
     if (parameters != nullptr) {
       if (parameters->DirtyRectsCount != 0 && parameters->pDirtyRects == nullptr) return E_INVALIDARG;
       if ((parameters->pScrollRect == nullptr) != (parameters->pScrollOffset == nullptr)) return E_INVALIDARG;
@@ -1662,7 +1677,7 @@ class Frontend final : public IDXGISwapChain4 {
         return waited;
       };
       const bool can_prepare_before_base = vfg_prepare_metadata != nullptr && prepare_with_receipt == vfg_prepare_metadata
-                                           && current_windowed && full_source
+                                           && full_source
                                            && host_gui_attempt == application_attempt && host_gui_ready_value != 0;
       if (!can_prepare_before_base) {
         if (const auto result = wait_for_base_color(); FAILED(result)) return result;
@@ -1717,7 +1732,7 @@ class Frontend final : public IDXGISwapChain4 {
 #endif
       Dx11PrepareReceipt prepare_receipt;
       bool prepared = false;
-      if (current_windowed) {
+      if (current_windowed || nvidia_vfg_output) {
         if (prepare_with_receipt != nullptr) {
           prepared = prepare_with_receipt(&pending_source, &input, &prepare_receipt, callbacks_for_frame.context);
         } else if (callbacks_for_frame.prepare != nullptr) {

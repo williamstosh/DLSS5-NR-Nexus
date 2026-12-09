@@ -270,6 +270,9 @@ void RunNvidiaVfgFrontend() {
   Check(original->GetDesc().Format == desc.Format, "VFG app preserves true BGRA");
   fixture.Upload(original.Get(), first);
   const auto initial = fixture.Identity();
+  Check(app->Present(0, DXGI_PRESENT_ALLOW_TEARING) == DXGI_ERROR_INVALID_CALL && fixture.prepares == 0
+            && fixture.Identity() == initial && app->GetCurrentBackBufferIndex() == 0,
+        "VFG rejects tearing without swap-chain support before accepting B");
   Check(app->Present(0, DXGI_PRESENT_TEST) == S_OK && fixture.tests == 1 && fixture.prepares == 0
             && fixture.Identity() == initial && app->GetCurrentBackBufferIndex() == 0,
         "VFG TEST does not allocate a source or turn the app ring");

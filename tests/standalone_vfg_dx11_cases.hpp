@@ -174,6 +174,9 @@ inline void Run(d3d12_test::Gpu* gpu, bool metadata_prepare = false) {
   Check(NexusTemporalCapturePreEffectsFrontendDx11(frontend.Get()), "DX11 VFG distinct pre-effects capture");
   context->ClearRenderTargetView(view.Get(), final_color.data());
   constexpr UINT nonblocking_flags = DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_DO_NOT_WAIT;
+  Check(frontend->Present(1, nonblocking_flags) == DXGI_ERROR_INVALID_CALL && test.source_prepares == 0
+            && test.owner_prepares == 0 && test.presents == 0 && test.submissions == 0,
+        "DX11 VFG rejects tearing with synchronized Present without consuming the source");
   Check(frontend->Present(0, nonblocking_flags) == DXGI_ERROR_WAS_STILL_DRAWING
             && test.source_prepares == 1 && test.owner_prepares == 1 && test.presents == 1 && test.submissions == 1
             && test.present_sync == 0 && test.present_flags == nonblocking_flags

@@ -577,7 +577,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
 
   uint64_t ObserveHostGui(const backend::HostGuiDrawDx12& draw) noexcept {
     std::unique_lock lock(present_mutex);
-    if (draw.frontend != this || !initialized || exclusive || begin_resize_failed || end_resize_pending
+    if (draw.frontend != this || !initialized || (exclusive && !nvidia_vfg_output) || begin_resize_failed || end_resize_pending
         || draw.buffer_index != GetCurrentBackBufferIndex()) return 0;
     if (pending) {
       if (nvidia_vfg_output && draw.buffer_index == pending_buffer_index) {
@@ -615,7 +615,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   bool PublishHostGui(uint64_t ticket, const backend::HostGuiFrameDx12& frame) noexcept {
     std::unique_lock lock(present_mutex);
     const auto& observed = host_gui_observation;
-    if (frame.draw.frontend != this || !initialized || exclusive || pending || begin_resize_failed || end_resize_pending
+    if (frame.draw.frontend != this || !initialized || (exclusive && !nvidia_vfg_output)
+        || pending || begin_resize_failed || end_resize_pending
         || ticket == 0 || ticket != observed.ticket || host_gui_capture.reader != nullptr
         || observed.source.buffer_generation != generation.load(std::memory_order_relaxed)
         || observed.source.application_attempt != application_attempt
@@ -815,6 +816,16 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (!present_lock.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
     } else {
       present_lock.lock();
+    }
+    if (nvidia_vfg_output && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0) {
+      if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0 || sync != 0) {
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      BOOL fullscreen = FALSE;
+      if (const auto result = swapchain->GetFullscreenState(&fullscreen, nullptr); FAILED(result)) {
+        return result;
+      }
+      if (fullscreen) return DXGI_ERROR_INVALID_CALL;
     }
     if ((flags & DXGI_PRESENT_TEST) != 0) {
       if (functions.present != nullptr) return functions.present(window_owner, sync, flags, nullptr);
@@ -1052,7 +1063,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       bool ready = false;
       {
         auto lease = lease_callbacks(&pending_callback_generation);
-        if (!exclusive && lease.callbacks.prepare != nullptr) {
+        if ((!exclusive || nvidia_vfg_output) && lease.callbacks.prepare != nullptr) {
           ready = lease.callbacks.prepare(&pending_source, &frame, lease.callbacks.context);
         }
       }
@@ -1206,7 +1217,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (result == S_OK) {
         const auto range_start = (next_slot >= fg_slot_count ? fg_slot_count : 0);
         next_slot = range_start + (next_slot - range_start + 1u) % fg_slot_count;
-        if (nvidia_vfg_output || xefg_handoff.select_base != nullptr) {
+        if ((nvidia_vfg_output && (pending_flags & DXGI_PRESENT_DO_NOT_SEQUENCE) == 0)
+            || xefg_handoff.select_base != nullptr) {
           application_index_ = (application_index + 1u) % description.BufferCount;
         }
       }
