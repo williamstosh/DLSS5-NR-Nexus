@@ -42,6 +42,7 @@ struct Admission {
   // Discrete allowed slots for this output generation, in chronological order.
   // Include the same fractional-cap grid used by the physical owner.
   std::span<const double> fixed_base_slots;
+  double minimum_output_period_ms = 0.;
 };
 
 struct Group {
@@ -88,6 +89,7 @@ struct Phase {
   std::optional<double> not_before;
   bool copy_enqueued = false, copy_retired = false;
   double call_to_scan_ms = 0.;
+  double paid_call_floor = 0.;
 };
 
 struct SourceBudgetLease {
@@ -196,6 +198,13 @@ struct Opportunity {
   double display_at = 0., writable_at = 0.;
 };
 
+struct PaidGroupOutput {
+  double period_ms = 0., full_scan_ms = 0., first_scan = 0.;
+  double base_call_tail_ms = 0., following_base_call_floor = 0., source_next = 0.;
+  bool one_per_second = false;
+  PresentationWork image, base;
+};
+
 struct Observation {
   Source source;
   double now = 0.;
@@ -208,6 +217,7 @@ struct Observation {
   std::optional<double> successor_base_at;
   Output output = Output::CONTINUOUS;
   std::optional<CappedOutput> capped_output;
+  std::optional<PaidGroupOutput> paid_output;
   // A retry still needs verified pixels, current write ownership and enough
   // time before B. The owner can pass a smaller tail if the copy is intact.
   uint32_t retry_phase = 0;
@@ -269,7 +279,7 @@ inline Group Admit(const Admission& input) noexcept {
   if (!std::isfinite(input.source_at) || !std::isfinite(input.source_period_ms) || input.source_period_ms <= 0.
       || !std::isfinite(input.first_image_tail_ms) || input.first_image_tail_ms < 0.) return group;
 
-  group.step_ms = input.source_period_ms / multiplier;
+  group.step_ms = std::max(input.source_period_ms / multiplier, input.minimum_output_period_ms);
   if (input.sample_model_generation != input.source.model_generation) return group;
   // Match the existing short observed timing history. A single healthy sample
   // may seed the clock; record its quality rather than treating it as a bound.
@@ -303,12 +313,50 @@ inline Group Admit(const Admission& input) noexcept {
   return group;
 }
 
+// A paid source already has one ordered group, not a second per-image admission
+// budget. Compare I and the B that follows it on that group's actual call slots.
+inline Choice ChoosePaidGroup(const Group& group, const Observation& input, const PaidGroupOutput& output) noexcept {
+  const double due = std::min(group.base_at, input.successor_base_at.value_or(group.base_at));
+  double wake = std::numeric_limits<double>::infinity();
+  for (const auto& phase : input.phases) {
+    if (phase.index <= input.last_phase || phase.index >= group.multiplier || !phase.readable_at
+        || !std::isfinite(*phase.readable_at) || phase.state == PhaseState::UNAVAILABLE
+        || (input.retry_phase && input.retry_phase != phase.index)) continue;
+    const double start = std::max({input.now, *phase.readable_at, input.opportunities.front().writable_at});
+    const auto work = output.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
+    const auto call = std::max(phase.paid_call_floor, group.PaidCallAt(phase.index, output.period_ms,
+                                                                      phase.call_to_scan_ms, due));
+    const auto image = work.Project(start, call);
+    const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
+    const auto base_floor = output.one_per_second
+        ? std::max({output.following_base_call_floor, image.submit_at + 1000., display + 1000. - output.base_call_tail_ms})
+        : output.following_base_call_floor;
+    const auto paid_floor = std::max(output.source_next, image.submit_at) + (2. - group.multiplier) * output.period_ms;
+    const auto base = output.base.Project(image.accepted_at, std::max(base_floor, paid_floor));
+    const auto earliest_base = std::max({base.display_at, base.submit_at + output.base_call_tail_ms,
+                                         display + output.full_scan_ms});
+    if (display >= due || earliest_base > due) continue;
+    if (phase.state == PhaseState::READABLE && start <= input.now) {
+      return {.action = Action::IMAGE, .phase = phase.index, .display_at = display};
+    }
+    const auto latest = due - std::max(output.base.record_ms + output.base_call_tail_ms,
+                                       output.base.Project(0., 0.).display_at);
+    if (input.now < latest) wake = std::min(wake, (start > input.now ? std::min(start, latest) : latest));
+  }
+  if (std::isfinite(wake)) return {.wake_at = wake};
+  return {.action = Action::BASE, .display_at = due};
+}
+
 // The physical owner consumes only IMAGE/BASE/RETRY_BASE, and advances last_phase
 // only on acceptance. A WAIT expires against this same group and may wake earlier
 // on real input/image/capacity changes.
 inline Choice Choose(const Group& group, const Observation& input) noexcept {
   if (input.older_base_owed) return {.action = Action::OLDER_BASE};
   if (input.source != group.source || !std::isfinite(input.now)) return {};
+  if (input.paid_output && input.base_ready && !input.base_retry && !input.invalidated
+      && input.output == Output::CONTINUOUS && !input.opportunities.empty()) {
+    return ChoosePaidGroup(group, input, *input.paid_output);
+  }
 
   const bool fixed = input.output == Output::FIXED_GRID;
   const auto* capped = (!fixed && input.capped_output ? &*input.capped_output : nullptr);

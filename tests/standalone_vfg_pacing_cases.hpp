@@ -592,6 +592,22 @@ inline void CheckRollingPhysicalLimit() {
             && std::abs((base_call + 1.7) - (second_call + .4) - interval) < 1.e-9
             && std::abs(reserved.PaidCallAt(2, interval, .4, 35.) - second_call + 2.) < 1.e-9,
         "VFG one paid 3x source reserves I1/I2/B with separate display tails and the actual successor bound");
+  auto paid_group = reserved;
+  paid_group.base_tail_ms = 9.2;
+  playout::Phase ready_i2{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 28.,
+                          .copy_enqueued = true, .copy_retired = true, .call_to_scan_ms = .3};
+  const playout::Opportunity now_writable{.display_at = 37., .writable_at = 28.};
+  playout::Observation paying{.source = paid_group.source, .now = 28., .opportunities = {&now_writable, 1},
+      .phases = {&ready_i2, 1}, .last_phase = 1, .base_ready = true,
+      .paid_output = playout::PaidGroupOutput{.period_ms = interval, .full_scan_ms = 1000. / 120.,
+          .base_call_tail_ms = 1.7, .image = {.submit_ms = .1}, .base = {.record_ms = .2, .gpu_copy_ms = .5, .submit_ms = .1}}};
+  const auto room = playout::Choose(paid_group, paying);
+  Check(room.action == playout::Action::IMAGE && room.phase == 2 && room.display_at
+            && std::abs(*room.display_at - (37. - interval)) < 1.e-9,
+        "VFG admits staged I2 against the paid group and current B work after the original 9.2 ms forecast expired");
+  ready_i2.paid_call_floor = 31.;
+  Check(playout::Choose(paid_group, paying).action == playout::Action::BASE,
+        "VFG an unavailable rolling display slot cannot consume the buffer or delay the reserved B");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");

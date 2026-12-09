@@ -2742,7 +2742,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         ? last_output_scan_ - last_output_submit_begin_ : call_to_scan_[last_physical_phase_]);
     const auto call_tail = [&](uint32_t phase) {
       if (!vrr_cap) return 0.;
-      return Milliseconds(call_to_scan_[phase] > Clock::duration{} ? call_to_scan_[phase] : previous_call_tail);
+      if (call_to_scan_[phase] > Clock::duration{}) return Milliseconds(call_to_scan_[phase]);
+      if (paid_vrr) {
+        const auto residual = phase == 0 ? base_display_cost : display_cost_;
+        return Milliseconds(submit_cost_ + residual);
+      }
+      return Milliseconds(previous_call_tail);
     };
     if (cap != 0) {
       auto next_submit = next_budget_submission_.value_or(now);
@@ -2754,6 +2759,23 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         physical_budget = physical_budget->WithVrrSpacing(Milliseconds(last_output_submit_begin_ + previous_call_tail),
             last_vrr_scan_slot_, 1000. * refresh_rate_.Denominator / refresh_rate_.Numerator);
       }
+    }
+    std::optional<playout::PaidGroupOutput> paid_output;
+    if (paid_vrr && physical_budget && !cancel_output) {
+      auto image = image_work;
+      // A matched call-to-scan includes the work still outstanding at the
+      // call. Keep the separately queued copy, but do not add B's old tail to I.
+      image.display_ms = 0.;
+      auto base = image;
+      base.display_ms = call_to_scan_[0] > Clock::duration{} ? 0. : Milliseconds(base_display_cost);
+      const auto base_tail_ms = call_tail(0);
+      const auto following_floor = std::max(physical_presents_.Earliest(cap, sampled),
+          physical_presents_.DisplayCallFloor(cap, TimeAt(base_tail_ms).time_since_epoch(), sampled));
+      paid_output.emplace(playout::PaidGroupOutput{.period_ms = cap_period, .full_scan_ms = full_scan_ms,
+          .first_scan = earliest_distinct_scan, .base_call_tail_ms = base_tail_ms,
+          .following_base_call_floor = Milliseconds(following_floor), .source_next = physical_budget->next_at,
+          .one_per_second = cap == 1,
+          .image = image, .base = base});
     }
     // A paid source reserves one group; B-only and unpaid sources reserve
     // individual calls. Both spend the same one-second physical allowance.
@@ -2888,7 +2910,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                   .not_before = (batch->media
                                       ? std::optional(Milliseconds(batch->media->PhaseDue(i, batch->multiplier)))
                                       : std::nullopt),
-                                  .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = call_tail(i)};
+                                   .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = call_tail(i)};
+          if (paid_output) {
+            auto paid_budget = *physical_budget;
+            paid_budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
+            phases[phase_count - 1].paid_call_floor = std::max({rolling_floor, paid_budget.Earliest(multiplier - 1),
+                Milliseconds(physical_presents_.DisplayCallFloor(cap, TimeAt(call_tail(i)).time_since_epoch()))});
+          }
         }
       }
       const playout::Source identity{generation_, pending.source.epoch, pending.source.sequence, batch->generation};
@@ -2956,11 +2984,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         pending.playout = playout::Admit({
             .source = identity, .source_at = time_of_source, .source_period_ms = source_cycle,
-            .first_image_tail_ms = image_tail, .base_tail_ms = base_tail, .multiplier = multiplier,
+             .first_image_tail_ms = (paid_output ? std::max(paid_output->image.Project(0., 0.).display_at,
+                 paid_output->image.record_ms + call_tail(1)) : image_tail), .base_tail_ms = base_tail, .multiplier = multiplier,
             .sample_model_generation = playout_service_generation_, .first_phase_samples_ms = {i1_timing.data(), first_count},
             .first_phase_estimate_ms = first_estimate,
             .latest_base_at = latest_base, .natural_base_at = natural_b,
-            .fixed_base_slots = {fixed_base_slots.data(), fixed_base_count}});
+             .fixed_base_slots = {fixed_base_slots.data(), fixed_base_count},
+             .minimum_output_period_ms = (paid_output ? cap_period : 0.)});
         pending.playout_clock_epoch = pacing_epoch_;
         pending.playout_baseline_b = baseline_b;
         pending.playout_source_period = source_cycle;
@@ -3050,7 +3080,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       .base_ready = base_slot_ready, .base_retry = retry_base, .invalidated = invalid,
                                       .successor_base_at = successor_due,
                                       .output = (fixed ? playout::Output::FIXED_GRID : playout::Output::CONTINUOUS),
-                                      .capped_output = capped_output,
+                                       .capped_output = capped_output, .paid_output = paid_output,
                                       .retry_phase = pending.retry_phase.value_or(0),
                                       .previous_base_output_at = previous_base_output,
                                       .scan_mode = scan_mode,
@@ -3064,22 +3094,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           ? std::optional(Milliseconds(last_output_submitted_)) : std::nullopt),
                                       .uncapped_base_start = (!fixed && cap == 0 && base_slot_ready && !base_staged && !batch->media
                                           ? std::optional(base_start) : std::nullopt)});
-      if (cap != 0 && choice.action == playout::Action::IMAGE && base_slot_ready) {
+      if (cap != 0 && !paid_output && choice.action == playout::Action::IMAGE && base_slot_ready) {
         // Evaluate the next real B against the same history after taking this I.
         // Use the proposed I call, so this also covers caps of one frame/s.
         auto image_call = std::max(sampled, rolling_due);
         if (capped_output) {
           image_call = std::max(image_call, TimeAt(capped_output->budget.Earliest(0, call_tail(choice.phase))));
         }
-        if (paid_vrr) {
-          image_call = std::max(image_call, TimeAt(group.PaidCallAt(choice.phase, cap_period,
-                                                                    call_tail(choice.phase), successor_due)));
-        }
-        auto after_image = physical_presents_.Earliest(cap, image_call);
-        if (paid_vrr) {
-          after_image = std::max(after_image, physical_presents_.DisplayCallFloor(cap, call_to_scan_[0],
-                                     image_call + call_to_scan_[choice.phase]));
-        }
+        const auto after_image = physical_presents_.Earliest(cap, image_call);
         const auto base_after_window = Milliseconds(after_image) + Milliseconds(submit_cost_)
             + (fixed ? 0. : Milliseconds(base_display_cost));
         if (after_image > std::max(sampled, rolling_due) && base_after_window > image_limit) {
@@ -3090,11 +3112,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         choice.display_at = std::max(*choice.display_at, earliest_distinct_scan);
       }
       if (choice.action == playout::Action::WAIT) {
-        if (base_slot_ready && now >= base_start) {
+        if (!paid_output && base_slot_ready && now >= base_start) {
           // The reserved B opportunity wins if an estimate still asks for
           // time. An earlier BASE from Choose keeps its own natural slot.
           choice = {.action = (retry_base ? playout::Action::RETRY_BASE : playout::Action::BASE), .display_at = base_slot};
-        } else if (base_start > now) {
+        } else if (!paid_output && base_start > now) {
           choice.wake_at = std::min(choice.wake_at.value_or(base_start), base_start);
         }
       }
@@ -3239,7 +3261,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
     }
     if (vrr_cap && !cancelled()) {
-      budget_target = std::max(budget_target, physical_presents_.DisplayCallFloor(cap, call_to_scan_[phase]));
+      budget_target = std::max(budget_target, physical_presents_.DisplayCallFloor(cap, TimeAt(call_tail(phase)).time_since_epoch()));
     }
 
     auto current = chain_->GetCurrentBackBufferIndex();
