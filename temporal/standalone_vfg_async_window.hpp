@@ -1,8 +1,12 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
+#include <ratio>
 
 #include "standalone_vfg_window.hpp"
 
@@ -12,7 +16,7 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 // one consumer owns the physical chain, its history and all generated phases.
 class AsyncWindow {
  public:
-  explicit AsyncWindow(Window::ReadSettings settings) : output_(settings) {}
+  explicit AsyncWindow(Window::ReadSettings settings) : output_(settings), settings_(settings) {}
   ~AsyncWindow();
 
   HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
@@ -33,6 +37,7 @@ class AsyncWindow {
   struct Slot {
     State state = State::FREE;
     WindowFrameDx12 frame;
+    Settings source_settings;
     Clock::time_point arrival;
     Clock::duration intake_wait{};
     uint64_t arrival_qpc = 0;
@@ -54,18 +59,38 @@ class AsyncWindow {
     Clock::time_point arrival;
     uint64_t arrival_qpc = 0;
   };
+  struct SourceCadence {
+    Settings settings;
+    uint64_t epoch = 0, sequence = 0;
+    Clock::time_point returned;
+  };
+  struct SourceFeedback {
+    Settings settings;
+    uint64_t epoch = 0, sequence = 0;
+    uint32_t empty_pairs = 0, productive_pairs = 0;
+    bool suspended = false;
+  };
 
   static HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value) noexcept;
   HRESULT Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state, Slot& slot) noexcept;
   HRESULT Execute(Slot& slot) noexcept;
   void Reclaim() noexcept;
   void DiscardStaged() noexcept;
+  void UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexcept;
+  bool SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept;
+  void NotifySourceCadenceChange() noexcept {
+    if (source_waiting_) {
+      SetEvent(source_changed_.get());
+    }
+    wake_.notify_all();
+  }
   void PrepareQueuedModels() noexcept;
   void CancelModelPreparation() noexcept;
   void Consume() noexcept;
   HRESULT Drain() noexcept;
 
   Window output_;
+  Window::ReadSettings settings_;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> producer_, physical_;
   IDXGISwapChain4* chain_ = nullptr;
@@ -82,6 +107,13 @@ class AsyncWindow {
   std::atomic<const Window::QueuedBase*> queued_base_{nullptr};
   mutable std::mutex mutex_;
   std::condition_variable wake_;
+  SourceCadence source_cadence_;
+  SourceFeedback source_feedback_;
+  Surface source_surface_;
+  VfgStatusDxgi source_status_;
+  std::unique_ptr<void, decltype(&CloseHandle)> source_timer_{nullptr, &CloseHandle};
+  std::unique_ptr<void, decltype(&CloseHandle)> source_changed_{nullptr, &CloseHandle};
+  bool source_waiting_ = false;
   WindowStatusDx12 status_;
   std::thread model_thread_, thread_;
 };
@@ -115,6 +147,12 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
                               (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get());
   if (FAILED(result)) return result;
+  UpdateSourceSurface(space);
+  source_timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            TIMER_MODIFY_STATE | SYNCHRONIZE));
+  if (source_timer_ != nullptr) {
+    source_changed_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  }
   try {
     model_thread_ = std::thread([this] { PrepareQueuedModels(); });
     thread_ = std::thread([this] { Consume(); });
@@ -217,6 +255,25 @@ inline void AsyncWindow::DiscardStaged() noexcept {
   if (staged_ == nullptr) return;
   staged_->state = State::RETIRING;
   staged_ = nullptr;
+}
+
+inline void AsyncWindow::UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexcept {
+  DXGI_SWAP_CHAIN_DESC1 desc{};
+  source_surface_ = {};
+  if (SUCCEEDED(chain_->GetDesc1(&desc))) {
+    source_surface_ = {.width = desc.Width, .height = desc.Height, .format = desc.Format,
+                       .space = space, .alpha = desc.AlphaMode};
+  }
+}
+
+inline bool AsyncWindow::SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept {
+  if (stop_ || reset_requested_ || draining_.load(std::memory_order_relaxed) || FAILED(transfer_error_)) return false;
+  if (source_feedback_.suspended && source_feedback_.epoch == epoch && source_feedback_.settings == settings) return false;
+  if (source_status_.model != settings.model || source_status_.multiplier != settings.multiplier) return true;
+  // Warm-up is eligible. Only a reported unusable backend withdraws this budget.
+  return source_status_.availability == VfgAvailability::DISABLED
+      || source_status_.availability == VfgAvailability::WARMING
+      || source_status_.availability == VfgAvailability::READY;
 }
 
 inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt) {
@@ -370,6 +427,30 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     DiscardStaged();
     return transfer_error_;
   }
+  const auto settings = settings_();
+  const auto source = SourceCadence{.settings = settings, .epoch = slot.frame.source_epoch,
+                                    .sequence = slot.frame.source_sequence};
+  // Without a usable media due time the existing media path only outputs B.
+  const bool media_base_only = slot.frame.media.identified
+      && (slot.frame.media.observed_timing || slot.frame.media.base_due_qpc <= 0);
+  const bool budget_candidate = slot.frame.enabled && settings.enabled && settings.output_fps != 0
+      && settings.multiplier >= vfg::MIN_MULTIPLIER && settings.multiplier <= vfg::MAX_MULTIPLIER
+      && source.epoch != 0 && source.sequence != 0 && !media_base_only
+      && slot.frame.color_space == source_surface_.space && source_surface_.SupportsInterpolation();
+  const bool limit_source = budget_candidate && SourceBudgetAvailable(settings, source.epoch);
+  Clock::time_point deadline;
+  if (limit_source && !slot.frame.discontinuity && source_cadence_.returned != Clock::time_point{}
+      && source_cadence_.settings == settings && source_cadence_.epoch == source.epoch
+      && source_cadence_.sequence == source.sequence - 1) {
+    const auto period = std::chrono::ceil<Clock::duration>(
+        std::chrono::duration<double>(static_cast<double>(settings.multiplier) / settings.output_fps));
+    deadline = source_cadence_.returned + period;
+  }
+  const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+  if (nonblocking && Clock::now() < deadline) {
+    // Keep the copied B and its receipt for a retry. Only acceptance advances cadence.
+    return DXGI_ERROR_WAS_STILL_DRAWING;
+  }
   slot.frame.complete_base = slot.base.image.Get();
   if (!slot.frame.enabled || slot.frame.final_color == nullptr) slot.frame.final_color = slot.frame.complete_base;
   if (!slot.frame.enabled) {
@@ -378,6 +459,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   }
   slot.frame.producer_fence = copied_.Get();
   slot.frame.producer_value = slot.early_scene_value != 0 && slot.frame.enabled ? slot.early_scene_value : slot.copy_value;
+  slot.source_settings = (budget_candidate ? settings : Settings{});
   slot.sync = sync;
   slot.flags = flags;
   slot.model_prepared.store(false, std::memory_order_relaxed);
@@ -405,7 +487,38 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"));
   }
 #endif
+  source_cadence_ = (limit_source ? source : SourceCadence{});
   wake_.notify_all();
+  if (!nonblocking && deadline != Clock::time_point{}) {
+    // The B is already owned by the backend. Time since the previous return
+    // includes rendering and any intake backpressure, while physical playout
+    // can use the remainder of this period concurrently.
+    while (SourceBudgetAvailable(settings, source.epoch)
+           && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence
+           && settings_() == settings) {
+      const auto now = Clock::now();
+      if (now >= deadline) break;
+      // Settings are read from atomics and have no event of their own.
+      const auto recheck = std::min(deadline, now + std::chrono::milliseconds(16));
+      const auto ticks = std::chrono::ceil<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(recheck - now);
+      LARGE_INTEGER due{};
+      due.QuadPart = -ticks.count();
+      if (source_changed_ != nullptr && SetWaitableTimer(source_timer_.get(), &due, 0, nullptr, nullptr, FALSE)) {
+        const HANDLE events[]{source_changed_.get(), source_timer_.get()};
+        source_waiting_ = true;
+        lock.unlock();
+        const auto result = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+        lock.lock();
+        source_waiting_ = false;
+        if (result != WAIT_FAILED) continue;
+      }
+      wake_.wait_until(lock, recheck);
+    }
+  }
+  if (limit_source && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence) {
+    // Re-anchor to the actual return so a long frame cannot bank catch-up turns.
+    source_cadence_.returned = Clock::now();
+  }
   return S_OK;
 }
 
@@ -463,9 +576,12 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
 
 inline void AsyncWindow::CancelModelPreparation() noexcept {
   model_reset_requested_ = true;
+  source_cadence_ = {};
+  source_feedback_ = {};
+  source_status_ = {};
   output_.CancelPreparedInterpolation(presenting_ != nullptr ? &presenting_->model_cancelled : nullptr,
                                       queued_ != nullptr ? &queued_->model_cancelled : nullptr);
-  wake_.notify_all();
+  NotifySourceCadenceChange();
 }
 
 inline void AsyncWindow::Consume() noexcept {
@@ -489,6 +605,7 @@ inline void AsyncWindow::Consume() noexcept {
     auto frame = slot.frame;
     if (slot.model_cancelled.load(std::memory_order_acquire)) frame.enabled = false;
     const auto model = (slot.model_prepared ? slot.model : Window::PreparedModel{});
+    const auto generated_before = status_.generated_callbacks;
     lock.unlock();
     HRESULT result = S_OK;
     bool prepared = false;
@@ -528,7 +645,50 @@ inline void AsyncWindow::Consume() noexcept {
     if (FAILED(sealed)) transfer_error_ = sealed;
     output_.Query(&status_);
     status_.last_present_result = result;
-    wake_.notify_all();
+    const auto settings = settings_();
+    if (frame.enabled && settings.output_fps != 0 && !slot.model_cancelled.load(std::memory_order_acquire)) {
+      VfgStatusDxgi vfg_status{};
+      UINT status_size = sizeof(vfg_status);
+      if (SUCCEEDED(chain_->GetPrivateData(NVIDIA_VFG_STATUS_DXGI, &status_size, &vfg_status))
+          && status_size == sizeof(vfg_status)) {
+        source_status_ = vfg_status;
+      }
+    } else {
+      source_status_ = {};
+    }
+    if (result != S_OK || FAILED(sealed)) {
+      source_cadence_ = {};
+    }
+    // These counters belong to the physical consumer. Measure only the I
+    // accepted during this B's turn, even when the B had to retry.
+    if (result != S_OK || FAILED(sealed) || !frame.enabled || !slot.source_settings.enabled
+        || slot.model_cancelled.load(std::memory_order_acquire) || draining_.load(std::memory_order_relaxed)
+        || settings != slot.source_settings || status_.last_source_epoch != frame.source_epoch
+        || status_.last_source_sequence != frame.source_sequence || status_.generated_callbacks < generated_before) {
+      source_feedback_ = {};
+    } else if (source_feedback_.settings != settings || source_feedback_.epoch != frame.source_epoch
+               || source_feedback_.sequence != frame.source_sequence - 1) {
+      source_feedback_ = {.settings = settings, .epoch = frame.source_epoch, .sequence = frame.source_sequence};
+    } else {
+      constexpr uint32_t EMPTY_PAIRS_BEFORE_SUSPEND = 4;
+      constexpr uint32_t PRODUCTIVE_PAIRS_BEFORE_RESUME = 2;
+      auto& feedback = source_feedback_;
+      feedback.sequence = frame.source_sequence;
+      const auto generated = status_.generated_callbacks - generated_before;
+      if (feedback.suspended) {
+        feedback.productive_pairs = (generated != 0 ? feedback.productive_pairs + 1 : 0);
+        if (generated >= settings.multiplier - 1 || feedback.productive_pairs >= PRODUCTIVE_PAIRS_BEFORE_RESUME) {
+          feedback.suspended = false;
+          feedback.empty_pairs = 0;
+          feedback.productive_pairs = 0;
+        }
+      } else {
+        // Give model startup and a transient gap several physical turns.
+        feedback.empty_pairs = (generated == 0 ? feedback.empty_pairs + 1 : 0);
+        feedback.suspended = feedback.empty_pairs >= EMPTY_PAIRS_BEFORE_SUSPEND;
+      }
+    }
+    NotifySourceCadenceChange();
   }
 }
 
@@ -577,6 +737,14 @@ inline void AsyncWindow::BeginResize() noexcept {
 inline WindowResult AsyncWindow::EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept {
   std::scoped_lock lock(mutex_);
   const auto result = output_.EndResize(space);
+  source_cadence_ = {};
+  source_feedback_ = {};
+  source_status_ = {};
+  source_surface_ = {};
+  if (result == WindowResult::READY) {
+    UpdateSourceSurface(space);
+  }
+  NotifySourceCadenceChange();
   output_.Query(&status_);
   return result;
 }

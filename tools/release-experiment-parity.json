@@ -462,7 +462,7 @@
       "commands": [],
       "producer": "The saved NVIDIA VFG engine can request the original DX12 or DX11 Bridge window with guide estimation off. The frontend supplies consecutive complete SDR, HDR10 or scRGB colors from that window.",
       "consumer": "The window loads the bundled Maxine runtime or an explicit SDK override and reads the selected model and multiplier. One effect and CUDA stream submit the phases of a source pair in order. Each phase has its own output lifetime and can be verified and presented before the remaining phases finish. Its scRGB path uses 10-bit PQ through Maxine and restores scRGB before presentation. Both generated and base frames use the same physical swapchain.",
-      "success": "Ordinary and DEV share one physical owner, fractional fixed-refresh output budget and source-clock playout. Admission uses the same source and model generation. The physical owner chooses verified images or the real base from current readiness and output opportunities. Busy results retain the unaccepted frame and its copy ownership. Normal B acceptance can leave one cold input outstanding for timing with its output closed. A matched DX11 clean scene can prepare CUDA input before the complete base is readable. Physical Present retains the complete base's own producer fence. The paired UI case checks configuration round trips and validation of the engine, multiplier and model in presets.",
+      "success": "Ordinary and DEV share one physical owner, fractional fixed-refresh output budget and source-clock playout. An explicit VFG output limit also paces game frames at the selected multiplier, accounting for time already spent producing and accepting the source. Admission uses the same source and model generation. The physical owner chooses verified images or the real base from current readiness and output opportunities. Busy results retain the unaccepted frame and its copy ownership. Normal B acceptance can leave one cold input outstanding for timing with its output closed. A matched DX11 clean scene can prepare CUDA input before the complete base is readable. Physical Present retains the complete base's own producer fence. The paired UI case checks configuration round trips and validation of the engine, multiplier and model in presets.",
       "refusal": "A competing FG owner, an unsupported output format or a mismatched color source prevents generation. The physical owner excludes generated endpoint duplicates and uses the known media layer only in its authorized phase.",
       "fallback": "The original window continues with base frames when the SDK or a generated frame is unavailable.",
       "sources": [
@@ -493,6 +493,7 @@
         ["temporal/standalone_vfg_window.hpp", "if (!result.duplicate_endpoint)"],
         ["temporal/vfg_generator_dx12.hpp", "resources.cuda.wait(&resources.input_semaphore"],
         ["temporal/standalone_vfg_async_window.hpp", "output_.PrepareModel(slot.frame, textures, &slot.model_cancelled)"],
+        ["temporal/standalone_vfg_async_window.hpp", "source_cadence_.returned"],
         ["temporal/standalone_vfg_window.hpp", "frame.media.identified && previous->source.media_clock == frame.media.clock"],
         ["temporal/standalone_vfg_window.hpp", "media_clean = settings.multiplier % 2 == 0 && frame.media.interpolation_ui_known"]
       ],
