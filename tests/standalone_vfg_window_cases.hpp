@@ -26,6 +26,7 @@
 #include "../detour_guard.hpp"
 #include "../temporal/standalone_vfg_pacing.hpp"
 #include "../temporal/standalone_vfg_window.hpp"
+#include "../temporal/vfg_endpoint_dx12.hpp"
 #if defined(NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT)
 #include "../temporal_dxgi.hpp"
 #else
@@ -107,24 +108,24 @@ inline void RunWorkerPairResults() {
   worker.RecordSubmittedPhase(measuring, 1, 9);
   Check(submitted.Durations().size() == 1 && submitted.Durations().front() == 5.
             && samples[static_cast<size_t>(vfg::ModelStage::CUDA)].Durations().empty()
-            && samples[static_cast<size_t>(vfg::ModelStage::VERIFYING)].Durations().empty(),
-        "VFG learns actual SDK time after B without treating CUDA or validation as complete");
+            && samples[static_cast<size_t>(vfg::ModelStage::PUBLISHING)].Durations().empty(),
+        "VFG learns actual SDK time after B without treating CUDA or publication as complete");
   worker.RecordPairResult(generation, run_failed, true, false);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == -1 && worker.retrying_evaluation,
         "VFG keeps the worker ready for a fresh pair after a safely retired Run failure");
   worker.RecordPairResult(generation, {}, false, false);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == -1 && worker.retrying_evaluation,
-        "VFG preserves the retained Run error and retry state for an uncertified pair");
+        "VFG preserves the retained Run error and retry state for a pair without a completed export");
   worker.RecordPairResult(generation, {}, false, true);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == 0 && !worker.retrying_evaluation,
-        "VFG clears the retained error and restores one retry after a certified phase");
+        "VFG clears the retained error and restores one retry after a completed export");
   worker.RecordPairResult(generation, run_failed, true, false);
   Check(worker.availability == VfgAvailability::READY && worker.retrying_evaluation,
-        "VFG allows a fresh retry after a certified phase");
+        "VFG allows a fresh retry after a completed export");
   worker.RecordPairResult(generation, run_failed, true, false);
   Check(worker.availability == VfgAvailability::EVALUATION_FAILED && worker.runtime_result == -1
             && worker.output_allocation_failed_generation == 0 && worker.output_allocation_result == 0,
-        "VFG stops the worker after two consecutive failed pairs without a certified phase");
+        "VFG stops the worker after two consecutive failed pairs without a completed export");
 
   for (const auto& failure : std::array{run_failed, retire_failed}) {
     vfg::Worker unsafe_worker{.availability = VfgAvailability::READY};
@@ -824,7 +825,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     release_seed();
     Check(present_entered.try_acquire_for(2s) && test.presents[1].flags == 0
               && test.presents[1].result == DXGI_ERROR_WAS_STILL_DRAWING,
-          "VFG attempts the same B while the pair has no verified phase");
+          "VFG attempts the same B before a GPU-ready phase is published");
     // The new phase arrives after the failed submission and still has a
     // meaningful slot between the seed and B1's natural presentation time.
     std::this_thread::sleep_until(seed_accepted_at + 60ms);
@@ -832,12 +833,12 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
               && script->images->input_ready->GetCompletedValue() >= 2
               && script->images->image_ready->GetCompletedValue() == 0
               && receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value,
-          "VFG holds the busy B call with its source ready and I1 still unverified");
+          "VFG holds the busy B call with its source ready while I1 remains unpublished");
     release_publication();
     Check(received_pair.wait_for(2s) == std::future_status::ready, "VFG publishes I1 during the busy B call");
     const auto pair = received_pair.get();
     Check(pair->reference_sequence == 1 && (pair->ready_phases.load(std::memory_order_acquire) & (1u << 1)) != 0,
-          "VFG retains a verified I1 for the same source pair");
+          "VFG retains a GPU-ready I1 for the same source pair");
     release_physical();
     const auto delivered = wait_for_bases(2);
     const bool in_order = delivered.accepted_app_presents == 2 && delivered.base_callbacks == 2
@@ -1602,7 +1603,8 @@ inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, FixtureCase
   constexpr Pixel BASE_A{53, 69, 94, 255}, BASE_B{185, 29, 69, 255};
   const auto source_clock = vfg::Clock::now();
   if (projected_clock) test->source_time = source_clock - 400ms;
-  SubmitBase(test, frontend, BASE_A);
+  // The retry case puts the previous endpoint's exact pixels in I1's output.
+  SubmitBase(test, frontend, (retry_generated ? GENERATED_COLORS[0] : BASE_A));
   std::this_thread::sleep_for(80ms);
   if (projected_clock) test->source_time = source_clock;
   if (retry_generated) test->phase_before_present = publication;
@@ -1624,8 +1626,8 @@ inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, FixtureCase
       }
       std::cerr << '\n';
     }
-    CheckPresent(*test, 1, S_OK, pixels, "VFG directly sends B while the late phase is unverified");
-    Check(test->present_count == 2 && !published, "VFG does not wait for an unverified phase merely to fill a slot");
+    CheckPresent(*test, 1, S_OK, pixels, "VFG directly sends B before the late phase is GPU-ready");
+    Check(test->present_count == 2 && !published, "VFG sends B without awaiting an unpublished phase merely to fill a slot");
     std::cout << "PASS VFG cold B precedes unpublished I projected_clock=" << projected_clock
               << " B_entry_from_B1_app_ms=" << vfg::Milliseconds(test->presents[1].entered - test->application_present_begin)
               << " physical_B_interval_ms=" << vfg::Milliseconds(test->presents[1].entered - test->presents[0].entered) << '\n';
@@ -1646,6 +1648,9 @@ inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, FixtureCase
               && test->presents[1].flags == test->presents[2].flags
               && Status(frontend).generated_presents == 1,
           "VFG retries the same unflipped I1 buffer and records exactly one generated acceptance");
+    Check(test->presents[0].pixels == test->presents[accepted_phase].pixels
+              && test->presents[accepted_phase].pixels != test->presents[accepted_phase + 1].pixels,
+          "VFG submits a GPU-ready I1 matching the previous endpoint's pixels before the distinct B1");
     Check(test->submission_count == 2 && test->preparations == 2 && test->submissions[1].receipt.generation_scheduled
               && test->submissions[1].receipt.first_read_value == test->submissions[0].receipt.first_read_value + 2,
           "VFG retry uses one physical I1 copy and one B copy");
@@ -1875,7 +1880,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
                 && (old->ready_phases.load() & (1u << 1)) != 0 && first_image != 0
                 && script->images->image_ready->GetCompletedValue() >= first_image,
             "VFG ordered-input mock certifies I1 after its real input and output fences and before the paired B");
-      // The real verifier times I1 before publishing it. This mock keeps the
+      // The real publication worker times I1 after GPU export. This mock keeps the
       // pair active to exercise retirement, so provide that completed timing state.
       script->worker->first_phase_timed = true;
     }
@@ -2024,9 +2029,10 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   const auto batch = phases_published.get();
   const auto& first_b1 = test.submissions[1].receipt;
   const auto b0_last_read = test.submissions[0].receipt.first_read_value;
-  Check(images.image_ready->GetCompletedValue() == 2 && batch->ready_values[1] == 2
-            && (batch->ready_phases.load() & (1u << 2)) == 0 && !batch->finished.load(),
-        "VFG I2 fence advanced without success and I3 is outstanding");
+  const auto published = batch->ready_phases.load(std::memory_order_acquire);
+  Check(images.image_ready->GetCompletedValue() == 2 && batch->ready_values[1] == 2 && batch->ready_values[2] == 3
+            && (published & (1u << 2)) == 0 && (published & (1u << 3)) != 0 && !batch->finished.load(),
+        "VFG I2 fence advanced without publication and I3's published value remains GPU-pending");
   // The model input is on its own timeline. The display timeline has only I1 and B1.
   Check(first_b1.generation_scheduled && first_b1.first_read_fence == test.submissions[0].receipt.first_read_fence
             && first_b1.first_read_value == b0_last_read + 2
@@ -2368,7 +2374,7 @@ inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
   const auto interpolated = make_input(A ^ 0x00100000u, 0u, A ^ 0x00100000u);
   backend::vfg::EndpointComparison endpoints;
   Check(endpoints.Initialize(gpu->device.Get(), WIDTH, HEIGHT, ROW_PITCH, HDR10_FORMAT) == S_OK,
-        "VFG endpoint shader creates on WARP");
+        "VFG offline endpoint shader creates on WARP");
   bool duplicate = false;
   Check(endpoints.Begin(previous.Get(), current.Get(), copy.Get()) == S_OK, "VFG begins endpoint comparison");
   const auto repeated_begin = endpoints.Begin(previous.Get(), current.Get(), moved.Get());
@@ -2376,18 +2382,18 @@ inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
   Check(repeated_begin == E_UNEXPECTED && finished == S_OK && duplicate,
         "VFG rejects a repeated Begin and finishes the original endpoint comparison despite alpha and padding changes");
   Check(endpoints.Compare(previous.Get(), current.Get(), current.Get(), &duplicate) == S_OK && duplicate,
-        "VFG drops an exact copy of the next endpoint");
+        "VFG offline comparison identifies an exact copy of the next endpoint");
   Check(endpoints.Compare(previous.Get(), current.Get(), interpolated.Get(), &duplicate) == S_OK && !duplicate,
-        "VFG keeps an image proven distinct from both endpoints by the sparse dispatch");
+        "VFG offline comparison identifies an image distinct from both endpoints by the sparse dispatch");
   Check(endpoints.Compare(previous.Get(), moved.Get(), copy.Get(), &duplicate) == S_OK && duplicate,
         "VFG restores the full dispatch when only the last pixel distinguishes the endpoints");
   Check(endpoints.Begin(previous.Get(), current.Get(), copy.Get()) == S_OK && endpoints.Retire() == S_OK,
         "VFG retires a comparison without reading its result");
   Check(endpoints.Begin(previous.Get(), current.Get(), moved.Get()) == S_OK
             && endpoints.Finish(&duplicate) == S_OK && !duplicate,
-        "VFG reuses the retired comparison and keeps a 10-bit image change away from the sample grid");
+        "VFG reuses the retired comparison and detects a 10-bit image change away from the sample grid");
   Check(endpoints.Compare(previous.Get(), previous.Get(), copy.Get(), &duplicate) == S_OK && !duplicate,
-        "VFG permits the same static image when both endpoints are equal");
+        "VFG offline comparison distinguishes a static pair with equal endpoints");
 }
 
 inline void RunMedia(d3d12_test::Gpu* gpu, HWND window) {
@@ -2405,13 +2411,13 @@ inline void RunMedia(d3d12_test::Gpu* gpu, HWND window) {
                                 .phases = {&midpoint, 1}, .base_ready = true};
   Check(cold.timing == playout::Timing::UNMEASURED && cold.base_at == 40. && midpoint.not_before == 20.
             && playout::Choose(cold, observed).action == playout::Action::WAIT,
-        "VFG cold media does not expose a verified midpoint before its authorized phase time");
+        "VFG cold media does not expose a GPU-ready midpoint before its authorized phase time");
   constexpr playout::Opportunity due{.display_at = 20.5, .writable_at = 20.};
   observed.now = 20.;
   observed.opportunities = {&due, 1};
   const auto selected = playout::Choose(cold, observed);
   Check(selected.action == playout::Action::IMAGE && selected.phase == MIDPOINT,
-        "VFG cold media can present its verified I2 at the authorized 20 ms opportunity");
+        "VFG cold media can present its GPU-ready I2 at the authorized 20 ms opportunity");
 
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_CAPTION);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_EMPTY);

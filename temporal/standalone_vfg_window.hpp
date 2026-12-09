@@ -152,7 +152,7 @@ struct SourceTextures {
   uint64_t full_value = 0, clean_value = 0;
 };
 
-enum class ModelStage { QUEUED, INPUT_READY, SUBMITTING, CUDA, VERIFYING, COUNT };
+enum class ModelStage { QUEUED, INPUT_READY, SUBMITTING, CUDA, PUBLISHING, COUNT };
 inline constexpr size_t MODEL_STAGE_COUNT = static_cast<size_t>(ModelStage::COUNT);
 static_assert(MODEL_STAGE_COUNT <= pacing::MAX_FORECAST_STAGES);
 
@@ -181,22 +181,20 @@ struct Batch {
   std::atomic_bool first_phase_calibration{false};
   std::atomic_uint64_t last_display_read{0};
   std::array<PhaseProgress, vfg::MAX_OUTPUT_SLOTS> phases;
-  // A signal advanced during error cleanup does not set a ready bit.
+  // A ready bit publishes a GPU-readable slot. Cleanup signals and SDK Run
+  // receipts do not publish pixels or establish that the endpoints differ.
   std::atomic_uint32_t ready_phases{0};
-  std::atomic_uint32_t duplicate_phases{0};
-  std::atomic_uint32_t unverified_phases{0};
+  std::atomic_uint32_t unavailable_phases{0};
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_values{};
 #if defined(NR_NEXUS_DEV_CONTROL)
   vfg::RunTraceContext run_trace;
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_qpc{};
-  std::array<uint32_t, vfg::MAX_OUTPUT_SLOTS> endpoint_differences{};
-  std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> sample_witnesses{};
   std::atomic_uint64_t input_ready_qpc{0};
   std::atomic_uint32_t submitted_phases{0};
   uint64_t closed_qpc = 0, input_ready_at_close_qpc = 0, input_completed_at_close = 0;
   uint64_t wait_wake_qpc = 0;
   uint32_t wait_phase = 0;
-  uint32_t submitted_at_close = 0, ready_at_close = 0, duplicates_at_close = 0, accepted_phases = 0, busy_phases = 0;
+  uint32_t submitted_at_close = 0, ready_at_close = 0, accepted_phases = 0, busy_phases = 0;
   bool finished_at_close = false;
 #endif
   uint32_t FirstPhase() const noexcept { return media && !media_full_color ? multiplier / 2 : 1; }
@@ -368,10 +366,10 @@ struct Worker {
     return S_FALSE;
   }
 
-  void RecordPairResult(uint64_t generation, const vfg::Error& error, bool can_retry_evaluation, bool certified_phase) noexcept {
-    if (certified_phase) retrying_evaluation = false;
+  void RecordPairResult(uint64_t generation, const vfg::Error& error, bool can_retry_evaluation, bool completed_phase) noexcept {
+    if (completed_phase) retrying_evaluation = false;
     if (error.Ok()) {
-      if (certified_phase) runtime_result = 0;
+      if (completed_phase) runtime_result = 0;
       return;
     }
     if (error.status == vfg::Status::OUTPUT_ALLOCATION_FAILED) {
@@ -381,7 +379,7 @@ struct Worker {
     }
     runtime_result = static_cast<int32_t>(error.native_code);
     // A safely retired fault gets a fresh source pair. Stop this instance if
-    // that retry also fails without certifying any phase.
+    // that retry also fails without completing any phase.
     if (!can_retry_evaluation || retrying_evaluation) availability = VfgAvailability::EVALUATION_FAILED;
     retrying_evaluation = can_retry_evaluation;
   }
@@ -752,13 +750,13 @@ inline bool MatchesSurface(const D3D12_RESOURCE_DESC& description, const Surface
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 struct PhaseWorkTiming {
-  uint64_t submit_begin = 0, submit_end = 0, cuda_observed = 0, endpoint_enqueued = 0, endpoint_complete = 0, published = 0;
+  uint64_t submit_begin = 0, submit_end = 0, cuda_observed = 0, output_readable = 0, published = 0;
 };
 #endif
 
 // A pair owns at most one submission per generated phase. The SDK worker
-// can fill those slots while the verifier certifies and publishes them in order.
-class PhaseVerifier {
+// can fill those slots while the completion worker publishes them in order.
+class PhasePublisher {
  public:
   struct Work {
     Worker& worker;
@@ -774,18 +772,14 @@ class PhaseVerifier {
 
   struct Result {
     vfg::Error error;
-    bool certified_phase = false;
-
-    bool CanVerifyNext() const noexcept {
-      return error.Ok() || error.status == vfg::Status::ENDPOINT_READBACK_FAILED;
-    }
+    bool completed_phase = false;
   };
 
-  PhaseVerifier() : thread_([this](std::stop_token stop) { Run(stop); }) {}
+  PhasePublisher() : thread_([this](std::stop_token stop) { Run(stop); }) {}
 
   bool Enqueue(const Work& work) {
     std::unique_lock lock(mutex_);
-    if (!result_.CanVerifyNext() || submitted_ == work_.size()) return false;
+    if (!result_.error.Ok() || submitted_ == work_.size()) return false;
     if (work.batch.cancelled.load(std::memory_order_acquire)
         && (!work.time_after_base || !work.batch.base_presented.load(std::memory_order_acquire))) return false;
     work_[submitted_++].emplace(work);
@@ -801,11 +795,12 @@ class PhaseVerifier {
   }
 
  private:
-  static Result Verify(const Work& work) {
+  static Result Publish(const Work& work) {
     auto& batch = work.batch;
     auto& generator = work.generator;
     const auto& submitted = work.submitted;
-    const auto needs_image = [&] {
+    const auto phase = submitted.phase;
+    const auto needs_completion = [&] {
       if (!batch.output_closed.load(std::memory_order_acquire) && !batch.cancelled.load(std::memory_order_acquire)) {
         return true;
       }
@@ -813,103 +808,82 @@ class PhaseVerifier {
       std::shared_lock lock(work.worker.mutex);
       return work.worker.CanTimeClosedPhase(batch, work.request_revision);
     };
-    if (!needs_image()) return {};
+    if (!needs_completion()) return {};
     Clock::time_point cuda_complete;
     uint64_t* observed_qpc = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (work.timing != nullptr) observed_qpc = &work.timing->cuda_observed;
 #endif
     if (const auto error = generator.WaitForPhaseExport(submitted, &cuda_complete, observed_qpc); !error.Ok()) {
+      if (error.status == vfg::Status::OUTPUT_NOT_READY) {
+        batch.unavailable_phases.fetch_or(1u << phase, std::memory_order_release);
+        work.worker.NotifyOutput();
+        return {};
+      }
       return {.error = error};
     }
-    if (!needs_image()) return {};
-    const auto started = generator.BeginCompletedEndpointCheck(submitted);
+    const auto readable_at = Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (work.timing != nullptr) {
-      work.timing->endpoint_enqueued = xefg_stage_timing::Qpc();
+      work.timing->output_readable = xefg_stage_timing::Qpc();
     }
 #endif
-    if (!started.Ok()) return {.error = started};
-    const auto phase = submitted.phase;
+    if (!needs_completion()) return {};
     auto& progress = batch.phases[phase - 1];
-    progress.Enter(ModelStage::VERIFYING, cuda_complete);
-    work.worker.NotifyOutput();
-    const auto result = generator.FinishEndpointCheck(submitted);
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (work.timing != nullptr) {
-      work.timing->endpoint_complete = xefg_stage_timing::Qpc();
-    }
-#endif
-    if (!result) {
-      if (result.error.status == vfg::Status::ENDPOINT_READBACK_FAILED) {
-        // The GPU read retired, but this phase can no longer become a certified image.
-        batch.unverified_phases.fetch_or(1u << phase, std::memory_order_release);
-        work.worker.NotifyOutput();
-      }
-      return {.error = result.error};
-    }
+    progress.Enter(ModelStage::PUBLISHING, readable_at);
     std::unique_lock publish(work.worker.mutex);
     const bool live = !batch.cancelled.load(std::memory_order_acquire) && !batch.output_closed.load(std::memory_order_acquire);
     // A normal B acceptance can overtake the first Run. Learn from the
     // completed result once so the next pair has a real measured duration.
     const bool measure_closed = work.time_after_base && work.worker.CanTimeClosedPhase(batch, work.request_revision);
-    if (!live && !measure_closed) return {.certified_phase = true};
-    if (!result.duplicate_endpoint) {
-      if (work.worker.timing_generation == batch.generation && work.worker.request.revision == work.request_revision) {
-        const auto published = Clock::now();
-        auto& samples = work.worker.phase_times[phase - 1];
-        const auto cuda = static_cast<size_t>(ModelStage::CUDA);
-        const auto verifying = static_cast<size_t>(ModelStage::VERIFYING);
-        const auto submitted_at = progress.entered[cuda].load(std::memory_order_acquire);
-        if (submitted_at != Clock::time_point{}) {
-          samples[cuda].Record(Milliseconds(cuda_complete - submitted_at));
-        }
-        samples[verifying].Record(Milliseconds(published - cuda_complete));
-        if (batch.queued_at != Clock::time_point{}) {
-          work.worker.playout_service_times[phase - 1].Record(Milliseconds(published - batch.queued_at));
-        }
-        if (phase == batch.FirstPhase() && !samples[cuda].Durations().empty() && !samples[verifying].Durations().empty()) {
-          work.worker.first_phase_timed = true;
-        }
+    if (!live && !measure_closed) return {.completed_phase = true};
+    if (work.worker.timing_generation == batch.generation && work.worker.request.revision == work.request_revision) {
+      const auto published = Clock::now();
+      auto& samples = work.worker.phase_times[phase - 1];
+      const auto cuda = static_cast<size_t>(ModelStage::CUDA);
+      const auto publishing = static_cast<size_t>(ModelStage::PUBLISHING);
+      const auto submitted_at = progress.entered[cuda].load(std::memory_order_acquire);
+      if (submitted_at != Clock::time_point{}) {
+        samples[cuda].Record(Milliseconds(cuda_complete - submitted_at));
       }
-      if (!live) return {.certified_phase = true};
-      const auto output = generator.OutputSlot(result.output_slot);
-      batch.outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
-      batch.ready_values[phase - 1] = result.ready_value;
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (work.timing != nullptr) {
-        batch.ready_qpc[phase - 1] = xefg_stage_timing::Qpc();
+      samples[publishing].Record(Milliseconds(published - readable_at));
+      if (batch.queued_at != Clock::time_point{}) {
+        work.worker.playout_service_times[phase - 1].Record(Milliseconds(published - batch.queued_at));
       }
-      batch.endpoint_differences[phase - 1] = result.endpoint_differences;
-      batch.sample_witnesses[phase - 1] = result.sample_witness;
-#endif
+      if (phase == batch.FirstPhase() && !samples[cuda].Durations().empty()) {
+        work.worker.first_phase_timed = true;
+      }
     }
-    if (!live) return {.certified_phase = true};
-    auto& phases = (result.duplicate_endpoint ? batch.duplicate_phases : batch.ready_phases);
+    if (!live) return {.completed_phase = true};
+    const auto output = generator.OutputSlot(submitted.output_slot);
+    batch.outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
+    batch.ready_values[phase - 1] = submitted.submitted_value;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (work.timing != nullptr) {
-      work.timing->published = xefg_stage_timing::Qpc();
+      const auto published_qpc = xefg_stage_timing::Qpc();
+      batch.ready_qpc[phase - 1] = published_qpc;
+      work.timing->published = published_qpc;
     }
 #endif
-    phases.fetch_or(1u << phase, std::memory_order_release);
+    batch.ready_phases.fetch_or(1u << phase, std::memory_order_release);
     work.worker.wake.notify_all();
     work.worker.NotifyOutput();
-    return {.certified_phase = true};
+    return {.completed_phase = true};
   }
 
   void Run(std::stop_token stop) {
-    SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG verification");
+    SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG completion");
     std::unique_lock lock(mutex_);
     while (wake_.wait(lock, stop, [&] { return retired_ < submitted_; })) {
       auto& entry = work_[retired_];
-      if (result_.CanVerifyNext()) {
+      if (result_.error.Ok()) {
         lock.unlock();
-        const auto verified = Verify(*entry);
+        const auto published = Publish(*entry);
         lock.lock();
-        if (!verified.error.Ok()) {
-          result_.error = verified.error;
+        if (!published.error.Ok()) {
+          result_.error = published.error;
         }
-        result_.certified_phase |= verified.certified_phase;
+        result_.completed_phase |= published.completed_phase;
       }
       entry.reset();
       ++retired_;
@@ -934,7 +908,7 @@ inline void RunGeneratorWorker(Worker& worker) {
   std::shared_ptr<Images> images;
   std::unique_ptr<vfg::Generator> generator;
   uint64_t registered_input = 0;
-  PhaseVerifier verifier;
+  PhasePublisher publisher;
   const auto retire = [&] {
     if (generator == nullptr) return;
     {
@@ -1057,7 +1031,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     lock.unlock();
     vfg::Error error;
     bool can_retry_evaluation = false;
-    bool certified_phase = false;
+    bool completed_phase = false;
     bool inputs_retired = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool tracing = xefg_stage_timing::Enabled();
@@ -1130,24 +1104,24 @@ inline void RunGeneratorWorker(Worker& worker) {
 #endif
           error = submitted.error;
           if (!submitted) break;
-          PhaseVerifier::Work check{
+          PhasePublisher::Work export_work{
               .worker = worker, .batch = batch, .generator = *generator, .submitted = submitted,
               .request_revision = revision, .time_after_base = time_after_base,
           };
 #if defined(NR_NEXUS_DEV_CONTROL)
-          check.timing = (tracing ? &work : nullptr);
+          export_work.timing = (tracing ? &work : nullptr);
 #endif
-          if (!verifier.Enqueue(check)) break;
+          if (!publisher.Enqueue(export_work)) break;
         }
       }
-      const auto verification = verifier.Finish();
-      certified_phase = verification.certified_phase;
-      const auto ended = generator->EndPair(&can_retry_evaluation, verification.error);
+      const auto completion = publisher.Finish();
+      completed_phase = completion.completed_phase;
+      const auto ended = generator->EndPair(&can_retry_evaluation, completion.error);
       inputs_retired = ended.Ok();
       if (!ended.Ok()) {
         error = ended;
-      } else if (error.Ok() && !verification.error.Ok()) {
-        error = verification.error;
+      } else if (error.Ok() && !completion.error.Ok()) {
+        error = completion.error;
         can_retry_evaluation = true;
       }
     }
@@ -1158,7 +1132,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     if (worker.timing_generation == batch.generation && worker.calibration_input == batch.input_value) {
       worker.calibration_input.reset();
     }
-    if (revision == worker.request.revision) worker.RecordPairResult(batch.generation, error, can_retry_evaluation, certified_phase);
+    if (revision == worker.request.revision) worker.RecordPairResult(batch.generation, error, can_retry_evaluation, completed_phase);
     if (revision == worker.request.revision && (worker.availability != VfgAvailability::READY
         || batch.generation == worker.output_allocation_failed_generation)) {
       worker.CancelQueued();
@@ -1183,8 +1157,8 @@ inline void RunGeneratorWorker(Worker& worker) {
             TraceLoggingUInt64(worker_begin, "WorkerBeginQpc"), TraceLoggingUInt64(bound_at, "BoundAtQpc"),
             TraceLoggingUInt64(work.submit_begin, "SubmitBeginQpc"), TraceLoggingUInt64(work.submit_end, "SubmitEndQpc"),
             TraceLoggingUInt64(work.cuda_observed, "CudaObservedQpc"),
-            TraceLoggingUInt64(work.endpoint_enqueued, "EndpointEnqueuedQpc"),
-            TraceLoggingUInt64(work.endpoint_complete, "EndpointCompleteQpc"),
+            TraceLoggingUInt64(work.output_readable, "OutputReadableQpc"),
+            TraceLoggingBool(false, "OnlinePixelWitnessAvailable"),
             TraceLoggingUInt64(work.published, "PhasePublishedQpc"), TraceLoggingUInt64(retired_at, "RetiredAtQpc"));
       }
     }
@@ -2311,7 +2285,6 @@ inline void Window::CloseInterpolation(Pending& pending, [[maybe_unused]] Interp
     batch.input_ready_at_close_qpc = batch.input_ready_qpc.load(std::memory_order_acquire);
     batch.input_completed_at_close = pending.images->input_ready->GetCompletedValue();
     batch.ready_at_close = batch.ready_phases.load(std::memory_order_acquire);
-    batch.duplicates_at_close = batch.duplicate_phases.load(std::memory_order_acquire);
     batch.submitted_at_close = batch.submitted_phases.load(std::memory_order_acquire);
     batch.finished_at_close = batch.finished.load(std::memory_order_acquire);
   }
@@ -2410,8 +2383,7 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(begin, "PresentBeginQpc"),
         TraceLoggingUInt64(end, "PresentEndQpc"),
         TraceLoggingUInt64(generated ? batch->ready_qpc[phase - 1] : 0, "ImageReadyQpc"),
-        TraceLoggingUInt32(generated ? batch->endpoint_differences[phase - 1] : 0, "ProductPlayoutEndpointDifferences"),
-        TraceLoggingUInt64(generated ? batch->sample_witnesses[phase - 1] : 0, "ProductPlayoutSampleWitness"),
+        TraceLoggingBool(false, "OnlinePixelWitnessAvailable"),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(worker_->d3d_done.Get()), "CopyFence"),
         TraceLoggingUInt64(copy_value, "CopyFenceValue"),
         TraceLoggingUInt64(pending.arrival_qpc, "SourceArrivalQpc"),
@@ -2487,7 +2459,6 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(generated ? pending.images->image_ready->GetCompletedValue() : 0, "ImageFenceCompletedAtPresent"),
         TraceLoggingInt64(std::chrono::duration_cast<std::chrono::microseconds>(pending.source.late_pacing_time).count(), "LatePacingUs"),
         TraceLoggingUInt32(!generated && batch != nullptr ? batch->ready_at_close : 0, "ReadyPhaseMaskAtClose"),
-        TraceLoggingUInt32(!generated && batch != nullptr ? batch->duplicates_at_close : 0, "DuplicatePhaseMaskAtClose"),
         TraceLoggingUInt32(!generated && batch != nullptr ? batch->accepted_phases : 0, "AcceptedPhaseMask"),
         TraceLoggingUInt32(!generated && batch != nullptr ? batch->busy_phases : 0, "BusyPhaseMask"),
         TraceLoggingBool(!generated && batch != nullptr && batch->finished_at_close, "WorkerFinishedAtClose"));
@@ -2696,18 +2667,17 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (paired) {
       const auto ready = batch->ready_phases.load(std::memory_order_acquire);
       const auto completed = pending.images->image_ready->GetCompletedValue();
-      const auto failed = pending.failed_phases | batch->duplicate_phases.load(std::memory_order_acquire)
-          | batch->unverified_phases.load(std::memory_order_acquire);
+      const auto failed = pending.failed_phases | batch->unavailable_phases.load(std::memory_order_acquire);
       const bool finished = batch->finished.load(std::memory_order_acquire);
       const auto completed_copy = (capped_output && pending.generated_copy ? worker_->CompletedDisplayReads() : 0);
       if (completed != UINT64_MAX) {
         for (auto i = pending.next_phase; i < batch->EndPhase(); ++i) {
           const auto bit = 1u << i;
           if ((failed & bit) != 0) continue;
-          const bool verified = (ready & bit) != 0 && batch->ready_values[i - 1] != 0
+          const bool gpu_readable = (ready & bit) != 0 && batch->ready_values[i - 1] != 0
               && batch->ready_values[i - 1] <= completed;
-          if (!verified && finished) continue;
-          if (verified) {
+          if (!gpu_readable && finished) continue;
+          if (gpu_readable) {
             readable |= bit;
           }
           const bool staged = pending.generated_copy && pending.generated_copy->phase == i
@@ -2715,8 +2685,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           const bool copy_retired = staged && pending.generated_copy->read_done != 0
               && completed_copy >= pending.generated_copy->read_done && completed_copy != UINT64_MAX;
           phases[phase_count++] = {.index = i,
-                                  .state = (verified ? playout::PhaseState::READABLE : playout::PhaseState::IN_FLIGHT),
-                                  .readable_at = (verified ? std::optional(now) : std::nullopt),
+                                  .state = (gpu_readable ? playout::PhaseState::READABLE : playout::PhaseState::IN_FLIGHT),
+                                  .readable_at = (gpu_readable ? std::optional(now) : std::nullopt),
                                   .tail_ms = (staged ? std::max(0., image_tail - Milliseconds(copy_cost_)) : image_tail),
                                   .submit_tail_ms = Milliseconds(submit_cost_ + (staged ? Clock::duration{} : copy_cost_)),
                                   .not_before = (batch->media

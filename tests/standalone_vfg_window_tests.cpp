@@ -21,8 +21,17 @@ int main(int argc, char** argv) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (argc == 3) {
       const std::string_view option = argv[1];
-      if (option == "--native-same-pair-async" || option == "--native-same-pair-map-failure") {
-        standalone_vfg_same_pair_cases::Run(argv[2], option == "--native-same-pair-map-failure");
+      using standalone_vfg_same_pair_cases::Scenario;
+      if (option == "--native-same-pair-async") {
+        standalone_vfg_same_pair_cases::Run(argv[2], Scenario::NORMAL);
+        return 0;
+      }
+      if (option == "--native-same-pair-export-failure") {
+        standalone_vfg_same_pair_cases::Run(argv[2], Scenario::CUDA_EXPORT_FAILURE);
+        return 0;
+      }
+      if (option == "--native-same-pair-d3d-observation-failure") {
+        standalone_vfg_same_pair_cases::Run(argv[2], Scenario::D3D_OBSERVATION_FAILURE);
         return 0;
       }
     }
@@ -54,7 +63,8 @@ int main(int argc, char** argv) {
                    "--double-busy-only | --cold-clocks-only]\n";
 #if defined(NR_NEXUS_DEV_CONTROL)
       std::cerr << "       standalone_vfg_window_tests --native-same-pair-async <sdk-root>\n"
-                   "       standalone_vfg_window_tests --native-same-pair-map-failure <sdk-root>\n";
+                   "       standalone_vfg_window_tests --native-same-pair-export-failure <sdk-root>\n"
+                   "       standalone_vfg_window_tests --native-same-pair-d3d-observation-failure <sdk-root>\n";
 #endif
       return 2;
     }
@@ -106,7 +116,7 @@ int main(int argc, char** argv) {
       if (!dx11_bridge_only) standalone_vfg_window_cases::RunCancellableInputWait(&gpu);
       if (endpoints_only) {
         standalone_vfg_window_cases::RunEndpointComparison(&gpu);
-        std::cout << "PASS standalone NVIDIA VFG endpoint comparison evidence=WARP\n";
+        std::cout << "PASS standalone NVIDIA VFG offline endpoint comparison evidence=WARP\n";
         return 0;
       }
       standalone_vfg_dx11_cases::Run(&gpu);
@@ -142,7 +152,7 @@ int main(int argc, char** argv) {
 #endif
     std::cout << "PASS standalone NVIDIA VFG window evidence=WARP+MOCK dev=" << dev
               << " phase-admission base-retry generated-retry nonblocking gui-retirement resize"
-                 " endpoint-duplicates media-midpoint source-clock-playout\n";
+                 " gpu-ready-phases media-midpoint source-clock-playout\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';

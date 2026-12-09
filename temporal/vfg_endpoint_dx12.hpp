@@ -15,6 +15,7 @@
 
 namespace renodx::addons::dlss5::temporal_backend::vfg {
 
+// Offline image evidence for a captured phase and its two source frames.
 class EndpointComparison {
   // DEV traces fingerprint the same RGB sample positions across displayed phases.
 #if defined(NR_NEXUS_DEV_CONTROL)
