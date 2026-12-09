@@ -206,12 +206,13 @@ struct Batch {
 
 struct Images {
   std::array<SharedImage, vfg::INPUT_SLOT_COUNT> inputs;
-  ComPtr<ID3D12Fence> input_ready, image_ready;
+  ComPtr<ID3D12Fence> input_ready, image_ready, model_read_done;
   std::atomic_uint64_t last_d3d_use{0};
   std::atomic_uint64_t last_model_use{0};
   fg_ui_composition::Compositor compositor;
   std::optional<vfg::ScRgbCodec> sc_rgb;
   bool compositor_ready = false;
+  bool packed_on_copy_queue = false;
 };
 
 struct GeneratorRequest {
@@ -229,7 +230,7 @@ struct Worker {
   std::unique_ptr<void, decltype(&CloseHandle)> input_cancelled{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> output_changed{nullptr, &CloseHandle};
   ComPtr<ID3D12Device> device;
-  ComPtr<ID3D12Fence> d3d_done, display_tail, model_done;
+  ComPtr<ID3D12Fence> d3d_done, display_tail, model_done, packed_model_done;
   std::filesystem::path sdk_directory;
   GeneratorRequest request;
   bool stopping = false;
@@ -420,6 +421,7 @@ class Window {
     std::shared_ptr<Batch> batch;
     std::shared_ptr<Images> images;
     WindowResult result = WindowResult::DISABLED;
+    ID3D12Fence* read_fence = nullptr;
     uint64_t read_value = 0, generation = 0;
     bool layered = false;
   };
@@ -459,6 +461,7 @@ class Window {
   void ReclaimModelCopies() noexcept {
     std::scoped_lock lock(model_mutex_);
     model_recordings_.RetireCompleted();
+    if (packed_model_recordings_) packed_model_recordings_->RetireCompleted();
   }
   void CloseModelOutput(const PreparedModel& model) noexcept {
     if (model.batch != nullptr) {
@@ -665,6 +668,8 @@ class Window {
   std::mutex model_mutex_;
   RecordingPool model_recordings_;
   ComPtr<ID3D12CommandQueue> input_queue_;
+  std::optional<RecordingPool> packed_model_recordings_;
+  ComPtr<ID3D12CommandQueue> packed_input_queue_;
   std::optional<ModelSource> model_history_;
   Settings model_settings_;
   uint64_t input_value_ = 0, model_generation_ = 1, generation_ = 1;
@@ -919,7 +924,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     } else {
       wait_for_fence(worker.d3d_done.Get(), last_read);
     }
-    wait_for_fence(worker.model_done.Get(), images->last_model_use.load(std::memory_order_acquire));
+    wait_for_fence(images->model_read_done.Get(), images->last_model_use.load(std::memory_order_acquire));
     wait_for_fence(images->input_ready.Get(), registered_input);
     registered_input = 0;
     generator.reset();
@@ -990,6 +995,8 @@ inline void RunGeneratorWorker(Worker& worker) {
         }
         images->input_ready = generator->InputFence();
         images->image_ready = generator->OutputFence();
+        images->packed_on_copy_queue = (!images->sc_rgb && worker.packed_model_done != nullptr);
+        images->model_read_done = (images->packed_on_copy_queue ? worker.packed_model_done : worker.model_done);
         images->compositor_ready = images->compositor.Initialize(worker.device.Get(), request.surface.format).result
             == fg_ui_composition::Result::READY;
         availability = VfgAvailability::READY;
@@ -1125,6 +1132,7 @@ inline void RunGeneratorWorker(Worker& worker) {
         if (phase != batch.FirstPhase() && work.submit_begin == 0) break;
         TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgDx12Work", TraceLoggingLevel(5),
             TraceLoggingUInt64(batch.generation, "WindowGeneration"), TraceLoggingUInt64(fence, "InputFence"),
+            TraceLoggingBool(images->packed_on_copy_queue, "InputPackedOnCopyQueue"),
             TraceLoggingUInt64(batch.input_value, "InputFenceValue"), TraceLoggingUInt32(phase, "Phase"),
             TraceLoggingUInt64(worker_begin, "WorkerBeginQpc"), TraceLoggingUInt64(bound_at, "BoundAtQpc"),
             TraceLoggingUInt64(work.submit_begin, "SubmitBeginQpc"), TraceLoggingUInt64(work.submit_end, "SubmitEndQpc"),
@@ -1143,10 +1151,11 @@ inline HRESULT RecordingPool::Initialize(ID3D12Device* device, ID3D12CommandQueu
   display_tail_ = display_tail;
   auto result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
   if (FAILED(result)) return result;
+  const auto description = queue->GetDesc();
   const auto initialize = [&](Recording& recording) {
-    auto created = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&recording.allocator));
+    auto created = device->CreateCommandAllocator(description.Type, IID_PPV_ARGS(&recording.allocator));
     if (FAILED(created)) return created;
-    created = device->CreateCommandList(queue->GetDesc().NodeMask, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    created = device->CreateCommandList(description.NodeMask, description.Type,
                                         recording.allocator.Get(), nullptr, IID_PPV_ARGS(&recording.commands));
     if (FAILED(created)) return created;
     MarkCameraNeutralCommandsDx12(recording.commands.Get());
@@ -1188,6 +1197,21 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   result = model_recordings_.Initialize(worker->device.Get(), input_queue_.Get());
   if (FAILED(result)) return result;
   worker->model_done = model_recordings_.Fence();
+  if (display_tail != nullptr) {
+    // Async snapshots are immutable COMMON textures until our own read fence
+    // retires. Upload packed SDR/HDR10 inputs without contending for the
+    // graphics queue used for the complete B. scRGB needs the shader path.
+    const D3D12_COMMAND_QUEUE_DESC copy_queue{.Type = D3D12_COMMAND_LIST_TYPE_COPY,
+                                             .NodeMask = input_queue_->GetDesc().NodeMask};
+    if (SUCCEEDED(worker->device->CreateCommandQueue(&copy_queue, IID_PPV_ARGS(&packed_input_queue_)))) {
+      if (SUCCEEDED(packed_model_recordings_.emplace().Initialize(worker->device.Get(), packed_input_queue_.Get()))) {
+        worker->packed_model_done = packed_model_recordings_->Fence();
+      } else {
+        packed_model_recordings_.reset();
+        packed_input_queue_.Reset();
+      }
+    }
+  }
   if (sdk_directory != nullptr) worker->sdk_directory = sdk_directory;
   chain_ = chain;
   queue_ = queue;
@@ -1230,6 +1254,7 @@ inline Window::~Window() {
   if (FAILED(static_cast<HRESULT>(counters_.sdk_return_code)) && SUCCEEDED(worker_->device->GetDeviceRemovedReason())) {
     display_recordings_.AbandonInFlight();
     model_recordings_.AbandonInFlight();
+    if (packed_model_recordings_) packed_model_recordings_->AbandonInFlight();
   }
 }
 
@@ -2021,12 +2046,14 @@ inline Window::PreparedModel Window::PrepareModel(
     prepared.result = WindowResult::WARMING;
     return prepared;
   }
+  auto& recordings = (images->packed_on_copy_queue ? *packed_model_recordings_ : model_recordings_);
+  auto* input_queue = (images->packed_on_copy_queue ? packed_input_queue_.Get() : input_queue_.Get());
   const auto pack = [&](const ModelSource& model, uint32_t index) -> HRESULT {
     auto* color = (clean ? model.textures->clean.Get() : model.textures->complete_base.Get());
     const auto state = (clean ? model.scene_state : D3D12_RESOURCE_STATE_COMMON);
     const auto value = (clean ? model.textures->clean_value : model.textures->full_value);
     HRESULT result = S_OK;
-    auto* recording = model_recordings_.Start(true, &result);
+    auto* recording = recordings.Start(true, &result);
     if (recording == nullptr) return result;
     const auto& input = images->inputs[index];
     recording->images = images;
@@ -2062,14 +2089,15 @@ inline Window::PreparedModel Window::PrepareModel(
         recording->commands->ResourceBarrier(1, &barrier);
       }
     }
-    result = input_queue_->Wait(model.textures->producer.Get(), value);
+    result = input_queue->Wait(model.textures->producer.Get(), value);
     if (FAILED(result)) {
       recording->commands->Close();
       recording->color_binding.DiscardRecording();
       return result;
     }
-    result = model_recordings_.Submit(recording);
+    result = recordings.Submit(recording);
     if (SUCCEEDED(result)) {
+      prepared.read_fence = recordings.Fence();
       prepared.read_value = recording->value;
     }
     return result;
@@ -2089,7 +2117,7 @@ inline Window::PreparedModel Window::PrepareModel(
   current.source.input_slot = current_input;
   current.source.layered = clean;
   const auto input_value = ++input_value_;
-  if (FAILED(input_queue_->Signal(images->input_ready.Get(), input_value))) {
+  if (FAILED(input_queue->Signal(images->input_ready.Get(), input_value))) {
     prepared.result = WindowResult::FAILED;
     return prepared;
   }
@@ -2173,7 +2201,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
         .full_value = frame.producer_value, .clean_value = frame.producer_value,
     }));
     if (direct.read_value != 0) {
-      receipt->first_read_fence = model_recordings_.Fence();
+      receipt->first_read_fence = direct.read_fence;
       receipt->first_read_value = direct.read_value;
       receipt->first_color_read_submitted = true;
     }
@@ -3066,6 +3094,10 @@ inline void Window::BeginResize() noexcept {
   if (SUCCEEDED(result)) {
     std::scoped_lock lock(model_mutex_);
     result = model_recordings_.Drain();
+    if (packed_model_recordings_) {
+      const auto copy_drain = packed_model_recordings_->Drain();
+      if (SUCCEEDED(result)) result = copy_drain;
+    }
   }
   counters_.sdk_return_code = static_cast<uint32_t>(result);
   if (FAILED(result)) return;
