@@ -185,7 +185,7 @@
         ["temporal/depth_worker.hpp", "inline constexpr bool DA2_RESEARCH_BUILD = false;"],
         ["temporal_client.hpp", "const SourceVersion source{.generation = frame.source_generation"],
         ["temporal/backend.cpp", "NexusTemporalRecordResolvedGuidesDx12("],
-        ["temporal/dx12.hpp", "const bool fixed_depth = missing_depth && (!DA2_RESEARCH_BUILD"],
+        ["temporal/dx12.hpp", "if (missing_depth) depth_policy = DepthPolicy::FIXED_PLANE;"],
         ["shaders/temporal_guides.cs_6_2.hlsl", "const bool plane = Alignment.Load(20u) != 0u;"],
         ["temporal_client.hpp", "bool QueueSceneEdit("],
         ["temporal/vk_window.hpp", "std::optional{RequestedTemporalDepthPolicy()}"]

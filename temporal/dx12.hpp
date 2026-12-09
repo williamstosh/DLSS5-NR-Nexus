@@ -24,6 +24,7 @@
 #include "amd_flow_plan.hpp"
 #include "amd_flow_search.h"
 #include "amd_flow_status.hpp"
+#include "../brand.h"
 #include "depth_worker.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -817,7 +818,8 @@ struct Context {
 
   Result StageMedia(const StageMediaDx12& input, StagedMediaDx12* staged) {
     *staged = {};
-    if (!DA2_RESEARCH_BUILD || body_only || !estimate_depth || assets.empty()) return Result::UNSUPPORTED;
+    if constexpr (!DA2_RESEARCH_BUILD) return Result::UNSUPPORTED;
+    if (body_only || !estimate_depth || assets.empty()) return Result::UNSUPPORTED;
     const bool probe = input.color == nullptr && input.available == nullptr && input.available_value == 0;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
@@ -1371,10 +1373,12 @@ struct Context {
     auto* native_motion = (!input.motion_includes_jitter || jitter_known ? input.native_motion : nullptr);
     if (!allow_estimation && native_motion == nullptr && input.native_depth == nullptr) return Result::UNSUPPORTED;
     const bool missing_depth = allow_estimation && estimate_depth && input.want_estimated_depth && input.native_depth == nullptr;
-    const bool infer_depth = DA2_RESEARCH_BUILD && missing_depth
-                             && depth_policy.value_or(DepthPolicy::INTERMITTENT) == DepthPolicy::INTERMITTENT;
-    const bool fixed_depth = missing_depth && (!DA2_RESEARCH_BUILD || depth_policy == DepthPolicy::FIXED_PLANE);
-    const bool current_model_depth = DA2_RESEARCH_BUILD && missing_depth && depth_policy == DepthPolicy::EVERY_FRAME;
+    if constexpr (!DA2_RESEARCH_BUILD) {
+      if (missing_depth) depth_policy = DepthPolicy::FIXED_PLANE;
+    }
+    const bool infer_depth = missing_depth && depth_policy.value_or(DepthPolicy::INTERMITTENT) == DepthPolicy::INTERMITTENT;
+    const bool fixed_depth = missing_depth && depth_policy == DepthPolicy::FIXED_PLANE;
+    const bool current_model_depth = missing_depth && depth_policy == DepthPolicy::EVERY_FRAME;
     auto& output = outputs[input.slot];
     if (resolve_depth && infer_depth && output.resolved_depth.texture == nullptr
         && !output.resolved_depth.Create(device.Get(), depth_width, depth_height, DXGI_FORMAT_R16_FLOAT, true)) {
