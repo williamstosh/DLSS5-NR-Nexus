@@ -259,6 +259,7 @@ struct Observation {
   std::optional<double> last_phase_accepted_at;
   // A ready, unstaged B's current start on the continuous, uncapped route.
   std::optional<double> uncapped_base_start;
+  bool prepare_continuous = false;
 };
 
 struct Choice {
@@ -522,6 +523,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
     uint32_t ready = 0;
     double expected_display = opportunity.display_at;
     double preferred_advance = 0.;
+    std::optional<double> selected_call;
     for (const auto& phase : input.phases) {
       if (!valid_phase(phase)) continue;
       if (fixed && phase.state == PhaseState::READABLE) continue;
@@ -540,6 +542,9 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
       const auto image_cutoff = (fixed ? opportunity.display_at : last_image_display) - scan_tail;
       auto stop = std::min(image_cutoff, latest_base_start - (fixed ? phase.tail_ms : submit_tail));
       auto start = start_for(phase, opportunity);
+      const bool can_prepare = input.prepare_continuous && !fixed && !current_image_only && capped == nullptr
+          && !phase.not_before && !phase.copy_enqueued && phase.index == input.last_phase + 1
+          && phase.state == PhaseState::READABLE && start <= input.now;
       if (!fixed && !current_image_only && capped == nullptr && input.uncapped_base_start && !phase.not_before
           && input.last_phase != 0 && phase.index == input.last_phase + 1 && phase.state == PhaseState::READABLE) {
         const auto base_start = std::min(latest_base_start, *input.uncapped_base_start);
@@ -602,12 +607,14 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         continue;
       }
       if (current_image_only && start > input.now) continue;
-      if (phase.state == PhaseState::READABLE && start <= input.now) {
+      if (phase.state == PhaseState::READABLE && (start <= input.now || can_prepare)) {
         // A shared cap slot takes the next eligible phase in order. The
         // uncapped path can still salvage a later already-due phase.
         if (ready == input.retry_phase && ready != 0) continue;
         if (phase.index == input.retry_phase || ready == 0 || (capped == nullptr ? phase.index > ready : phase.index < ready)) {
           ready = phase.index;
+          selected_call = (can_prepare && start > input.now
+              ? std::optional(nominal - phase.call_to_scan_ms) : std::nullopt);
           preferred_advance = nominal < original_nominal ? std::max(0., original_nominal - phase.tail_ms - input.now) : 0.;
           if (!fixed) expected_display = (source_gap || capped != nullptr ? image_display : std::max(nominal, image_display));
         }
@@ -617,7 +624,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
       }
     }
     if (ready != 0) return {.action = Action::IMAGE, .phase = ready, .display_at = expected_display,
-                            .preferred_advance_ms = preferred_advance};
+                             .preferred_advance_ms = preferred_advance, .call_at = selected_call};
   }
   if (std::isfinite(wake)) return {.wake_at = wake};
   // A complete sequence keeps its last I-to-B interval. The capped route has

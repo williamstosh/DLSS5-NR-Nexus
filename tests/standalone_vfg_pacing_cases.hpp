@@ -647,6 +647,22 @@ inline void CheckRollingPhysicalLimit() {
   ready_i2.paid_call_floor = paying.now + 1.;
   Check(playout::Choose(paid_group, paying).action != playout::Action::IMAGE,
         "VFG a busy B cannot give its backbuffer to an I that is only allowed a future physical call");
+  playout::Group open_group{.base_at = 20., .base_tail_ms = .5, .step_ms = 10., .multiplier = 2,
+                            .timing = playout::Timing::MEASURED, .first_image_at = 10.};
+  const playout::Phase early{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 5.,
+                             .tail_ms = 2., .submit_tail_ms = .4, .call_to_scan_ms = 1.5};
+  const playout::Opportunity open_slot{.display_at = 20., .writable_at = 5.};
+  playout::Observation open_time{.source = open_group.source, .now = 5., .opportunities = {&open_slot, 1},
+                                 .phases = {&early, 1}, .base_ready = true};
+  Check(playout::Choose(open_group, open_time).action == playout::Action::WAIT,
+        "VFG legacy non-preparing path waits for the start of the I work");
+  open_time.prepare_continuous = true;
+  const auto staged = playout::Choose(open_group, open_time);
+  Check(staged.action == playout::Action::IMAGE && staged.call_at == 8.5 && staged.display_at == 10.,
+        "VFG uncapped output prepares a truly readable I now, calls for scan at 10 ms, and preserves the 20 ms B");
+  open_group.base_at = 7.;
+  Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
+        "VFG early copy does not claim the buffer when the physical I would displace B");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");

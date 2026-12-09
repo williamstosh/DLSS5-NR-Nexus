@@ -2475,10 +2475,11 @@ inline HRESULT Window::PresentPhysical(
     }
     last_output_submit_begin_ = called;
     last_output_submitted_ = returned;
-    if (output_limit_.target_fps != 0) {
-      physical_presents_.SetDisplayEpoch(pacing_epoch_);
-      physical_presents_.Record(called, ordinal, phase, call_to_scan_[phase]);
-    }
+    physical_presents_.SetDisplayEpoch(pacing_epoch_);
+    // Without a cap there is no rolling quota. Only keep recent physical
+    // ordinals to calibrate the actual phase, even when DXGI reports it late.
+    physical_presents_.Record(called, ordinal, phase, call_to_scan_[phase],
+                              output_limit_.target_fps == 0 ? vfg::MAX_OUTPUT_SLOTS + 1 : 0);
     if (budget != nullptr && budget->mode != pacing::playout::SubmitBudget::Mode::VRR_INTERVAL) {
       next_budget_submission_ = budget->After(Milliseconds(called)).next_at;
     } else {
@@ -2893,6 +2894,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
     }
     if (paired) {
+      const bool prepare_continuous = !fixed && !batch->media && !capped_output && !paid_output && !cancel_output;
       const auto ready = batch->ready_phases.load(std::memory_order_acquire);
       const auto completed = pending.images->image_ready->GetCompletedValue();
       const auto failed = pending.failed_phases | batch->unavailable_phases.load(std::memory_order_acquire);
@@ -2913,15 +2915,20 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           const bool copy_retired = staged && pending.generated_copy->read_done != 0
               && completed_copy >= pending.generated_copy->read_done && completed_copy != UINT64_MAX;
           const auto work = image_work.WithCopyProgress(staged, copy_retired);
+          const double phase_call_tail = (prepare_continuous
+              ? Milliseconds(call_to_scan_[i] > Clock::duration{} ? call_to_scan_[i] : submit_cost_ + display_cost_)
+              : call_tail(i));
           phases[phase_count++] = {.index = i,
                                   .state = (gpu_readable ? playout::PhaseState::READABLE : playout::PhaseState::IN_FLIGHT),
                                   .readable_at = (gpu_readable ? std::optional(now) : std::nullopt),
-                                  .tail_ms = work.record_ms + work.gpu_copy_ms + work.submit_ms + work.display_ms,
+                                   .tail_ms = (prepare_continuous ? std::max(work.Project(0., 0.).display_at,
+                                       work.record_ms + phase_call_tail)
+                                       : work.record_ms + work.gpu_copy_ms + work.submit_ms + work.display_ms),
                                   .submit_tail_ms = work.record_ms + work.submit_ms,
                                   .not_before = (batch->media
                                       ? std::optional(Milliseconds(batch->media->PhaseDue(i, batch->multiplier)))
                                       : std::nullopt),
-                                   .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = call_tail(i)};
+                                   .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = phase_call_tail};
           if (vrr_cap && physical_budget) {
             auto budget = *physical_budget;
             if (group_borrow) budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
@@ -3125,7 +3132,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       .last_phase_accepted_at = (last_phase != 0 && last_output_submitted_ != Clock::time_point{}
                                           ? std::optional(Milliseconds(last_output_submitted_)) : std::nullopt),
                                       .uncapped_base_start = (!fixed && cap == 0 && base_slot_ready && !base_staged && !batch->media
-                                          ? std::optional(base_start) : std::nullopt)});
+                                           ? std::optional(base_start) : std::nullopt),
+                                       .prepare_continuous = prepare_continuous});
       if (cap != 0 && !use_paid && choice.action == playout::Action::IMAGE && base_slot_ready) {
         // Evaluate the next real B against the same history after taking this I.
         // Use the proposed I call, so this also covers caps of one frame/s.
@@ -3324,7 +3332,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (cancelled() || settings_() != current_settings_ || (source_paced && !source_budget_active())) continue;
       if (Clock::now() < budget_target) {
         if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
-        wait_for_submit(budget_target, true);
+        wait_for_submit(budget_target, cap != 0);
         continue;
       }
       if (chosen_slot && Milliseconds(Clock::now()) + Milliseconds(submit_cost_) > target_display) {

@@ -108,11 +108,13 @@ class PhysicalPresentHistory {
     return &entry;
   }
 
-  void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {}) {
+  void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {},
+              size_t recent_only = 0) {
     while (!accepted_.empty() && std::max(accepted_.front().display, accepted_.front().reported_by)
                                     + std::chrono::seconds(1) <= called) {
       accepted_.pop_front();
     }
+    if (recent_only && accepted_.size() >= recent_only) accepted_.pop_front();
     accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_});
   }
 
