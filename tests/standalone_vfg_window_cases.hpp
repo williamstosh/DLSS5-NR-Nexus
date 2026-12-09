@@ -112,15 +112,15 @@ inline void RunWorkerPairResults() {
         "VFG learns actual SDK time after B without treating CUDA or publication as complete");
   measuring.queued_at = queued;
   const auto& service = worker.playout_service_times[0];
-  worker.RecordOvertakenExport(measuring, 9, 10, 9, queued + 26ms);
-  worker.RecordOvertakenExport(measuring, 9, 10, UINT64_MAX, queued + 26ms);
-  worker.RecordOvertakenExport(measuring, 8, 10, 10, queued + 26ms);
-  worker.RecordOvertakenExport(measuring, 9, 0, 11, queued + 40ms);
-  Check(service.Durations().empty(), "VFG excludes unfinished, stale and ambiguous exports from late service timing");
-  worker.RecordOvertakenExport(measuring, 9, 10, 10, queued + 26ms);
+  Check(!worker.RecordOvertakenExport(measuring, 9, 10, 9, queued + 26ms)
+            && !worker.RecordOvertakenExport(measuring, 9, 10, UINT64_MAX, queued + 26ms)
+            && !worker.RecordOvertakenExport(measuring, 8, 10, 10, queued + 26ms)
+            && !worker.RecordOvertakenExport(measuring, 9, 0, 11, queued + 40ms) && service.Durations().empty(),
+        "VFG excludes unfinished, stale and ambiguous exports from recovery and timing");
+  const bool late_export = worker.RecordOvertakenExport(measuring, 9, 10, 10, queued + 26ms);
   measuring.phases[0].Enter(vfg::ModelStage::PUBLISHING, queued + 12ms);
-  worker.RecordOvertakenExport(measuring, 9, 10, 10, queued + 30ms);
-  Check(service.Durations().size() == 1 && service.Durations().front() == 26. && measuring.ready_phases.load() == 0,
+  Check(late_export && worker.RecordOvertakenExport(measuring, 9, 10, 10, queued + 30ms)
+            && service.Durations().size() == 1 && service.Durations().front() == 26. && measuring.ready_phases.load() == 0,
         "VFG learns the late, fence-confirmed first export without publishing twice or extending the closed pair");
   worker.RecordPairResult(generation, run_failed, true, false);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == -1 && worker.retrying_evaluation,
@@ -128,7 +128,7 @@ inline void RunWorkerPairResults() {
   worker.RecordPairResult(generation, {}, false, false);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == -1 && worker.retrying_evaluation,
         "VFG preserves the retained Run error and retry state for a pair without a completed export");
-  worker.RecordPairResult(generation, {}, false, true);
+  worker.RecordPairResult(generation, {}, false, late_export);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == 0 && !worker.retrying_evaluation,
         "VFG clears the retained error and restores one retry after a completed export");
   worker.RecordPairResult(generation, run_failed, true, false);

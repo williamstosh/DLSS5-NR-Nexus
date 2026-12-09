@@ -291,16 +291,19 @@ struct Worker {
   // Called once after a successful EndPair with the worker lock held. If B
   // overtook the only Run, its export can still inform the next pair. EndPair
   // is an upper bound on readiness; a later Run would contaminate this sample.
-  void RecordOvertakenExport(const Batch& batch, uint64_t revision, uint64_t exported,
-                            uint64_t completed, Clock::time_point observed) noexcept {
+  [[nodiscard]] bool RecordOvertakenExport(const Batch& batch, uint64_t revision, uint64_t exported,
+                                         uint64_t completed, Clock::time_point observed) noexcept {
     if (stopping || revision != request.revision || batch.generation != timing_generation
         || exported == 0 || completed == UINT64_MAX || completed < exported
-        || !batch.base_presented.load(std::memory_order_acquire) || batch.queued_at == Clock::time_point{}) return;
+        || !batch.base_presented.load(std::memory_order_acquire)) return false;
     const auto index = batch.FirstPhase() - 1;
-    if ((batch.unavailable_phases.load(std::memory_order_acquire) & (1u << (index + 1))) != 0
-        || batch.phases[index].entered[static_cast<size_t>(ModelStage::PUBLISHING)].load(std::memory_order_acquire)
-               != Clock::time_point{}) return;
-    playout_service_times[index].Record(Milliseconds(observed - batch.queued_at));
+    if ((batch.unavailable_phases.load(std::memory_order_acquire) & (1u << (index + 1))) != 0) return false;
+    if (batch.queued_at != Clock::time_point{}
+        && batch.phases[index].entered[static_cast<size_t>(ModelStage::PUBLISHING)].load(std::memory_order_acquire)
+               == Clock::time_point{}) {
+      playout_service_times[index].Record(Milliseconds(observed - batch.queued_at));
+    }
+    return true;
   }
 
   void NotifyOutput() noexcept {
@@ -1149,7 +1152,8 @@ inline void RunGeneratorWorker(Worker& worker) {
     const auto observed = Clock::now();
     lock.lock();
     if (error.Ok() && lone_first_export != 0 && batch.base_presented.load(std::memory_order_acquire)) {
-      worker.RecordOvertakenExport(batch, revision, lone_first_export, images->image_ready->GetCompletedValue(), observed);
+      completed_phase |= worker.RecordOvertakenExport(batch, revision, lone_first_export,
+                                                      images->image_ready->GetCompletedValue(), observed);
     }
     if (worker.timing_generation == batch.generation && worker.calibration_input == batch.input_value) {
       worker.calibration_input.reset();
