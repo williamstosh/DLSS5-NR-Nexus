@@ -1320,6 +1320,8 @@
     "ini": { "count": 166, "sha256": "E976A04C0D674732F8B4C8333CBF251D33F2570786685E268CE4C904E9C48F85" }
   },
   "nonGameplaySettings": {
+    "NRMissingDepthPolicy": { "catalogs": ["presets"], "purpose": "Recognize a retired key in legacy presets without applying it." },
+    "NRDepthModelInput": { "catalogs": ["presets"], "purpose": "Recognize a retired DA2 input size in legacy presets without applying it." },
     "AutoCheck": { "catalogs": ["ini"], "purpose": "Startup release checks in the independent RenoDX.DLSS5.Update section." },
     "DownloadDirectory": { "catalogs": ["ini"], "purpose": "Player-selected release ZIP directory, independent of image presets." },
     "NextAutoCheckUtc": { "catalogs": ["ini"], "purpose": "Persisted startup check cooldown in complete UTC Unix seconds." },
