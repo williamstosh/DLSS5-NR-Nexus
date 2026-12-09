@@ -2634,8 +2634,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             playout_service_cache_ = worker_->playout_service_times;
           }
         }
-        const auto natural_b = (batch->media ? Milliseconds(batch->media->base_due)
-            : time_of_source + Milliseconds(source_to_output_.value_or(TimeAt(baseline_b) - pending.source.source_clock)));
         const auto source_cycle = (batch->media ? Milliseconds(batch->media->base_due - batch->media->previous_due)
                                    : exact_cycle > 0. ? exact_cycle : Milliseconds(source_period_));
         const auto* first_phase = playout_service_cache_[batch->FirstPhase() - 1].Durations().data();
@@ -2646,6 +2644,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           i1_timing[i] = std::max(0., queued_at - time_of_source) + first_phase[i];
         }
         const auto i1_ready = ((readable & (1u << batch->FirstPhase())) != 0);
+        double natural_b = baseline_b;
+        if (batch->media) {
+          natural_b = Milliseconds(batch->media->base_due);
+        } else if ((first_count != 0 || readable != 0) && source_to_output_) {
+          // A source-to-display sample predicts a useful playout interval only
+          // once this model has timed a phase or the current pair has an image.
+          natural_b = time_of_source + Milliseconds(*source_to_output_);
+        }
         const auto latest_base = (batch->media ? natural_b : natural_b + source_cycle);
         std::array<double, pacing::MAX_SLOTS> fixed_base_slots{};
         size_t fixed_base_count = 0;
@@ -2789,7 +2795,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         pending.observed_cadence = fixed || variable_refresh_.HasObservations();
         pending.opportunity_us = from_arrival(baseline_b);
         pending.opportunity_width_us = static_cast<int64_t>(step * 1000.);
-        pending.natural_base_us = from_arrival(time_of_source + Milliseconds(source_to_output_.value_or(Clock::duration{})));
+        pending.natural_base_us = from_arrival(natural_base);
       }
 #endif
     }
