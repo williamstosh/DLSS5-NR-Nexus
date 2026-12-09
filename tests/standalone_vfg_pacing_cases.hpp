@@ -600,6 +600,10 @@ inline void CheckRollingPhysicalLimit() {
             && std::abs((base_call + 1.7) - (second_call + .4) - interval) < 1.e-9
             && std::abs(reserved.PaidCallAt(2, interval, .4, 35.) - second_call + 2.) < 1.e-9,
         "VFG one paid 3x source reserves I1/I2/B with separate display tails and the actual successor bound");
+  Check(std::abs(reserved.PaidCallAt(1, interval, 1., {}, 22.) - 26.) < 1.e-9
+            && std::abs(reserved.PaidCallAt(2, interval, .5, {}, 28., 1) - 32.) < 1.e-9
+            && reserved.PaidCallAt(0, interval, 1.7, {}, 28., 1) == base_call,
+        "VFG a late previous B or I redistributes only the remaining I slots, never the current B deadline");
   auto paid_group = reserved;
   paid_group.base_tail_ms = 9.2;
   playout::Phase ready_i2{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 28.,

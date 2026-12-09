@@ -67,8 +67,14 @@ struct Group {
   // against its own reserved B instead of restarting a separate interval at
   // each late I. The rolling output budget remains mandatory at every call.
   double PaidCallAt(uint32_t phase, double output_period, double call_to_scan,
-                    std::optional<double> successor_bound = {}) const noexcept {
+                    std::optional<double> successor_bound = {}, std::optional<double> last_output = {},
+                    uint32_t last_phase = 0) const noexcept {
     const auto terminal = std::min(base_at, successor_bound.value_or(base_at));
+    if (phase > last_phase && last_phase < multiplier && last_output && std::isfinite(*last_output)) {
+      if (*last_output >= terminal) return *last_output - call_to_scan;
+      return std::lerp(*last_output, terminal, static_cast<double>(phase - last_phase) / (multiplier - last_phase))
+          - call_to_scan;
+    }
     const auto remaining = phase == 0 ? 0u : multiplier - phase;
     return terminal - remaining * output_period - call_to_scan;
   }
@@ -203,6 +209,7 @@ struct PaidGroupOutput {
   double base_call_tail_ms = 0., following_base_call_floor = 0., source_next = 0.;
   bool one_per_second = false;
   PresentationWork image, base;
+  std::optional<double> preceding_display;
 
   double Terminal(const Group& group, std::optional<double> successor) const noexcept {
     // The successor is an already ready, different B. If it has not generated
@@ -259,6 +266,7 @@ struct Choice {
   std::optional<double> wake_at;
   std::optional<double> display_at;
   double preferred_advance_ms = 0.;
+  std::optional<double> call_at;
 };
 
 // Called once at source admission. No displayed/accepted previous-B time enters
@@ -331,7 +339,7 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
     const double start = std::max({input.now, *phase.readable_at, input.opportunities.front().writable_at});
     const auto work = output.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
     const auto call = std::max(phase.paid_call_floor, group.PaidCallAt(phase.index, output.period_ms,
-                                                                      phase.call_to_scan_ms, due));
+                                    phase.call_to_scan_ms, due, output.preceding_display, input.last_phase));
     const auto image = work.Project(start, call);
     const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
     const auto base_floor = output.one_per_second
@@ -343,14 +351,16 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
                                          display + output.full_scan_ms});
     if (display >= due || earliest_base > due) continue;
     if (phase.state == PhaseState::READABLE && start <= input.now) {
-      return {.action = Action::IMAGE, .phase = phase.index, .display_at = display};
+      return {.action = Action::IMAGE, .phase = phase.index, .display_at = display, .call_at = call};
     }
     const auto latest = due - std::max(output.base.record_ms + output.base_call_tail_ms,
                                        output.base.Project(0., 0.).display_at);
     if (input.now < latest) wake = std::min(wake, (start > input.now ? std::min(start, latest) : latest));
   }
   if (std::isfinite(wake)) return {.wake_at = wake};
-  return {.action = Action::BASE, .display_at = due};
+  return {.action = Action::BASE, .display_at = due,
+          .call_at = (input.last_phase + 1 == group.multiplier
+                          ? std::optional(due - output.base_call_tail_ms) : std::nullopt)};
 }
 
 // The physical owner consumes only IMAGE/BASE/RETRY_BASE, and advances last_phase

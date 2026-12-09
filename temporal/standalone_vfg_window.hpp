@@ -2874,7 +2874,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     std::array<playout::Phase, vfg::MAX_OUTPUT_SLOTS> phases{};
     size_t phase_count = 0;
     std::optional<double> successor_due, capped_successor_natural;
-    std::optional<double> paid_terminal;
     const auto* next = (backpressure != nullptr ? backpressure->queued_base.load(std::memory_order_acquire) : nullptr);
     if (next != nullptr && next->epoch == pending.source.epoch && next->sequence == pending.source.sequence + 1) {
       const auto completed = backpressure->snapshots->GetCompletedValue();
@@ -3054,7 +3053,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       } else if (capped_successor_natural) {
         successor_due = std::max(*capped_successor_natural, baseline_b);
       }
-      if (use_paid) paid_terminal = paid_output->Terminal(group, successor_due);
       const bool exhausted_without_image = finished && readable == 0 && last_phase == 0;
       const auto due = std::max(natural_base, std::min(group.base_at, successor_due.value_or(group.base_at)));
       auto base_slot = due;
@@ -3082,6 +3080,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       };
       const auto previous_base_output = previous_time(previous_base_scan_);
       const bool last_is_reference_base = last_picture_.IsBase() && last_picture_.source == history_->sequence;
+      if (use_paid && (last_is_reference_base || last_phase != 0) && last_physical_epoch_ == pacing_epoch_
+          && last_output_submit_begin_ != Clock::time_point{}) {
+        // Only I slots use the predecessor; the B deadline remains on its
+        // own source clock. A returned call without a scan is an estimate.
+        paid_output->preceding_display = (last_output_scan_ != Clock::time_point{} ? Milliseconds(last_output_scan_)
+            : std::max(Milliseconds(last_output_submitted_), Milliseconds(last_output_submit_begin_) + call_tail(last_phase)));
+      }
       const auto previous_base_estimate = (!batch->media && last_is_reference_base && !output_queued_
                                                ? previous_time(previous_base_estimate_) : std::nullopt);
       const bool base_source_pending = base_copy.Pending() && !pending.base_dependency_queued && !base_staged;
@@ -3272,15 +3277,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
     auto budget_target = (submit_budget != nullptr && !fixed
         ? std::max(rolling_due, TimeAt(submit_budget->Earliest(source_phase_allowance, call_tail(phase)))) : rolling_due);
-    if (paid_terminal && !cancelled() && (generated || delivered_image)) {
-      // A partial group does not delay B to make room for an image that will
-      // never be used. On a complete group the terminal slot belongs to B.
-      const auto last_image = last_picture_.source == pending.source.sequence ? last_picture_.phase : 0u;
-      if (generated || last_image + 1 == multiplier) {
-        budget_target = std::max(budget_target, TimeAt(pending.playout->PaidCallAt(
-            phase, cap_period, call_tail(phase), paid_terminal)));
-      }
-    }
+    if (choice.call_at && !cancelled()) budget_target = std::max(budget_target, TimeAt(*choice.call_at));
     if (vrr_cap && !cancelled()) {
       budget_target = std::max(budget_target, physical_presents_.DisplayCallFloor(cap, TimeAt(call_tail(phase)).time_since_epoch()));
     }
