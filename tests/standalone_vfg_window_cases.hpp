@@ -18,6 +18,7 @@
 #include <optional>
 #include <semaphore>
 #include <shared_mutex>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -179,6 +180,8 @@ struct WorkerScript {
   std::binary_semaphore release{0};
   std::chrono::milliseconds first_phase_prepare_delay{}, first_phase_delay{};
   bool withhold_phases = false, hold_publication = false, forced_release = false;
+  bool continuous = false;
+  std::atomic_bool publish_continuous_phases{false};
   HRESULT retirement_result = E_PENDING;
 };
 
@@ -199,6 +202,39 @@ inline void RunWorker(vfg::Worker& worker) {
   worker.availability = backend::VfgAvailability::READY;
   script->worker = &worker;
   script->ready.set_value();
+  if (script->continuous) {
+    uint64_t registered_input = 0, ready_value = 0;
+    while (true) {
+      worker.wake.wait(lock, [&] { return worker.stopping || !worker.jobs.empty(); });
+      if (worker.stopping) break;
+      const auto batch = std::move(worker.jobs.front());
+      worker.jobs.pop_front();
+      worker.active_batch = batch;
+      lock.unlock();
+      const auto input = worker.WaitForInput(script->images->input_ready.Get(), *batch, &registered_input);
+      lock.lock();
+      if (input == S_OK && script->publish_continuous_phases.load(std::memory_order_acquire)
+          && !batch->cancelled.load(std::memory_order_acquire) && !batch->output_closed.load(std::memory_order_acquire)) {
+        uint32_t mask = 0;
+        for (auto phase = batch->FirstPhase(); phase < batch->EndPhase(); ++phase) {
+          batch->outputs[phase - 1] = script->outputs[phase - 1];
+          batch->ready_values[phase - 1] = ++ready_value;
+          mask |= 1u << phase;
+        }
+        if (SUCCEEDED(script->images->image_ready->Signal(ready_value))) {
+          batch->ready_phases.store(mask, std::memory_order_release);
+        }
+      }
+      // All packed D3D writes are ordered by the input fence. This worker
+      // borrows no input for inference and publishes only preloaded WARP images.
+      batch->Finish(true);
+      worker.active_batch.reset();
+      worker.wake.notify_all();
+      worker.NotifyOutput();
+    }
+    exit();
+    return;
+  }
   worker.wake.wait(lock, [&] { return worker.stopping || !worker.jobs.empty(); });
   if (worker.stopping) {
     exit();
@@ -291,13 +327,13 @@ struct Case {
   float frame_time_ms = 800.f;
   vfg::Clock::time_point application_present_begin;
   std::optional<vfg::Clock::time_point> source_time;
-  std::array<PhysicalPresent, 12> presents;
+  std::array<PhysicalPresent, 32> presents;
   std::array<Submission, 12> submissions;
   Submission last_accepted_submission;
   size_t present_count = 0, submission_count = 0, preparations = 0, physical_tests = 0;
   size_t busy_physical_calls = 0;
   bool physical_bound = false, busy_next_base = false, busy_next_generated = false, fake_worker = false;
-  bool mock_physical_present = false;
+  bool mock_physical_present = false, observe_native_present = false;
   size_t mock_held_index = 0;
   HRESULT mock_held_result = S_OK;
   std::binary_semaphore* physical_entered = nullptr;
@@ -318,6 +354,7 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
   if (active == nullptr || chain != active->physical.Get()) return native_present(chain, sync, flags);
   auto& test = *active;
   if (test.mock_physical_present) {
+    if (test.present_count == test.presents.size()) return E_UNEXPECTED;
     const auto index = test.present_count++;
     const bool held = index == test.mock_held_index;
     auto& observed = test.presents[index];
@@ -326,7 +363,7 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
     QueryPerformanceCounter(&qpc);
     observed.begin_qpc = static_cast<uint64_t>(qpc.QuadPart);
     observed.flags = flags;
-    observed.result = (held ? test.mock_held_result : S_OK);
+    observed.result = (test.observe_native_present ? native_present(chain, sync, flags) : (held ? test.mock_held_result : S_OK));
     if (index == 0 && test.seed_entered != nullptr) {
       test.seed_entered->release();
       test.seed_release->acquire();
@@ -973,7 +1010,8 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
     frame.enabled = true;
     Check(window.EndResize(SDR_SPACE) == backend::WindowResult::READY, "VFG cap fixture resumes the output");
     for (uint32_t source = 1; source <= 3; ++source) {
-      frame.source_epoch = 1;
+      // Anonymous B-only input exercises the physical cap alone.
+      frame.source_epoch = 0;
       frame.source_sequence = source;
       frame.color_version = source;
       window.Prepare(frame, &receipt);
@@ -1015,7 +1053,7 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
     test.present_count = 0;
     test.settings.output_fps = 1;
     Check(window.EndResize(SDR_SPACE) == backend::WindowResult::READY, "VFG resumes with a one-second output interval");
-    frame.source_epoch = 2;
+    frame.source_epoch = 0;
     frame.source_sequence = 1;
     frame.color_version = 1;
     window.Prepare(frame, &receipt);
@@ -1039,6 +1077,250 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
               && test.presents[1].entered >= drain_started
               && test.presents[1].entered - test.presents[0].entered < 1s,
           "VFG resize wakes the stale output timer and delivers the pending B exactly once");
+
+    const auto cadence = std::make_shared<WorkerScript>();
+    cadence->continuous = true;
+    const auto texture = frame.complete_base->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 bytes = 0;
+    gpu->device->GetCopyableFootprints(&texture, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+    for (auto& input : cadence->images->inputs) {
+      input = {.buffer = gpu->Buffer(bytes, D3D12_HEAP_TYPE_DEFAULT), .footprint = footprint};
+    }
+    for (size_t index = 0; index < GENERATED_COLORS.size(); ++index) {
+      const auto color = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+      Upload(gpu, color.Get(), Pixels(WIDTH, GENERATED_COLORS[index]));
+      auto& image = cadence->outputs[index];
+      image = {.buffer = gpu->Buffer(bytes, D3D12_HEAP_TYPE_DEFAULT), .footprint = footprint};
+      const D3D12_TEXTURE_COPY_LOCATION source{.pResource = color.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = image.buffer.Get(),
+          .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprint};
+      gpu->Transition(color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu->Transition(image.buffer.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      gpu->list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+      gpu->Transition(image.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    }
+    gpu->Submit();
+    Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cadence->images->input_ready)) == S_OK
+              && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cadence->images->image_ready)) == S_OK,
+          "VFG source cadence uses real packed-input and generated-image fences");
+    const auto unregister_worker = [](WorkerScript*) { worker_script.store(nullptr); };
+    const std::unique_ptr<WorkerScript, decltype(unregister_worker)> worker_registration(cadence.get(), unregister_worker);
+    worker_script.store(cadence);
+    auto ready = cadence->ready.get_future();
+    test.settings.output_fps = 104;
+    test.present_count = 0;
+    test.observe_native_present = true;
+    vfg::AsyncWindow cadence_window(+[]() noexcept { return active->settings; });
+    Check(cadence_window.Initialize(gpu->queue.Get(), output.Get(), test.physical.Get(), SDR_SPACE, nullptr, RunWorker) == S_OK
+              && ready.wait_for(2s) == std::future_status::ready, "VFG source cadence worker ready");
+
+    uint64_t accepted = 0;
+    const auto await_bases = [&](uint64_t expected) {
+      const auto deadline = vfg::Clock::now() + 2s;
+      do {
+        cadence_window.Query(&status);
+        if (status.base_callbacks >= expected) return status.base_callbacks == expected;
+        std::this_thread::sleep_for(1ms);
+      } while (vfg::Clock::now() < deadline);
+      return false;
+    };
+    const auto application_present = [&] {
+      ++frame.source_sequence;
+      ++frame.color_version;
+      cadence_window.Prepare(frame, &receipt);
+      Check(cadence_window.Present(0, 0, &receipt) == S_OK, "VFG accepts the next application source exactly once");
+      return vfg::Clock::now();
+    };
+    const auto wait_for_batch = [&](uint64_t count, bool expect_only_b = false) {
+      Check(await_bases(count) && status.accepted_app_presents == count && receipt.backend_sequence == count,
+            "VFG returns one receipt and sends one B for the application source");
+      const auto attempts = std::span(test.presents).first(test.present_count);
+      const auto accepted_b = std::ranges::count_if(attempts, [](const auto& present) {
+        return present.result == S_OK && (present.flags & DXGI_PRESENT_DO_NOT_WAIT) == 0;
+      });
+      const auto accepted_i = std::ranges::count_if(attempts, [](const auto& present) {
+        return present.result == S_OK && (present.flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+      });
+      Check(accepted_b == 1 && (!expect_only_b || accepted_i == 0), "VFG observes native physical B/I acceptance separately");
+      test.present_count = 0;
+      return accepted_i;
+    };
+    frame.source_epoch = 3;
+    frame.source_sequence = frame.color_version = 0;
+    const auto first_return = application_present();
+    wait_for_batch(++accepted, true);
+    auto waiting = std::async(std::launch::async, [&] { return application_present(); });
+    ++accepted;
+    Check(await_bases(accepted) && waiting.wait_for(0s) == std::future_status::timeout
+              && status.accepted_app_presents == accepted,
+          "VFG consumes the startup B while the application Present is source-paced");
+    const auto second_return = waiting.get();
+    wait_for_batch(accepted, true);
+    Check(second_return - first_return >= 35ms && second_return - first_return < 65ms,
+          "VFG begins 104/4 source pacing after the first B anchors the application clock");
+
+    auto last_return = second_return;
+    for (unsigned pair = 0; pair < 4; ++pair) {
+      last_return = application_present();
+      wait_for_batch(++accepted, true);
+    }
+    const auto base_only_return = application_present();
+    wait_for_batch(++accepted, true);
+    Check(base_only_return - last_return < 33ms && status.generated_callbacks == 0,
+          "VFG drops the divided source budget after continuous physical B-only delivery while 104/4 stays selected");
+
+    {
+      std::unique_lock lock(cadence->worker->mutex);
+      // Seed the deterministic mock's service estimate before publication so
+      // recovery does not depend on which worker wins the first admission race.
+      for (auto& samples : cadence->worker->playout_service_times) {
+        samples.Record(2.);
+      }
+      cadence->publish_continuous_phases.store(true, std::memory_order_release);
+    }
+    unsigned groups_with_i = 0;
+    for (unsigned attempt = 0; attempt < 6 && groups_with_i < 2; ++attempt) {
+      // Give the physical consumer room for recovered I before measuring the
+      // source budget again with back-to-back application calls.
+      std::this_thread::sleep_for(55ms);
+      application_present();
+      const auto delivered_i = wait_for_batch(++accepted);
+      if (delivered_i == 3) {
+        groups_with_i = 2;
+      } else {
+        groups_with_i = (delivered_i > 0 ? groups_with_i + 1 : 0);
+      }
+    }
+    Check(groups_with_i == 2, "VFG recovery is backed by physically accepted I, not by model publication alone");
+    const auto recovery_anchor = application_present();
+    ++accepted;
+    const auto recovered_return = application_present();
+    ++accepted;
+    Check(await_bases(accepted) && receipt.backend_sequence == accepted && recovered_return - recovery_anchor >= 35ms
+              && status.generated_callbacks != 0,
+          "VFG restores the divided 104/4 application cadence after actual B/I delivery recovers");
+    std::cout << "VFG source cadence startup_ms=" << vfg::Milliseconds(second_return - first_return)
+              << " only_b_ms=" << vfg::Milliseconds(base_only_return - last_return)
+              << " recovered_ms=" << vfg::Milliseconds(recovered_return - recovery_anchor)
+              << " native_accepted_i=" << status.generated_callbacks << '\n';
+    test.present_count = 0;
+
+    test.settings.output_fps = 16;
+    test.settings.multiplier = 2;
+    const auto first_hot_return = application_present();
+    wait_for_batch(++accepted);
+    const auto second_hot_return = application_present();
+    wait_for_batch(++accepted);
+    const auto hot_interval = second_hot_return - first_hot_return;
+    Check(hot_interval >= 105ms && hot_interval < 220ms,
+          "VFG hot 4x to 2x uses the new source interval without resize");
+
+    test.settings.output_fps = 0;
+    const auto uncapped_start = vfg::Clock::now();
+    Check(application_present() - uncapped_start < 85ms,
+          "VFG hot zero cap clears the application source wait");
+    wait_for_batch(++accepted);
+
+    test.settings.output_fps = 16;
+    application_present();
+    wait_for_batch(++accepted);
+    ++frame.source_sequence;
+    ++frame.color_version;
+    cadence_window.Prepare(frame, &receipt);
+    const auto nonblocking_start = vfg::Clock::now();
+    Check(cadence_window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == DXGI_ERROR_WAS_STILL_DRAWING
+              && vfg::Clock::now() - nonblocking_start < 85ms && receipt.backend_sequence == 0
+              && receipt.first_read_value != 0 && receipt.source_epoch == frame.source_epoch
+              && receipt.source_sequence == frame.source_sequence && receipt.color_version == frame.color_version,
+          "VFG immediately defers acquisition of the same closed B while the explicit source budget is owed");
+    const auto closed_snapshot = receipt.first_read_value;
+    cadence_window.Query(&status);
+    Check(status.accepted_app_presents == accepted && status.base_callbacks == accepted && status.last_source_epoch == frame.source_epoch
+              && status.last_source_sequence + 1 == frame.source_sequence,
+          "VFG budget busy advances neither application acceptance nor physical B");
+    const auto retry_deadline = vfg::Clock::now() + 2s;
+    HRESULT retry;
+    do {
+      retry = cadence_window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt);
+      if (retry != DXGI_ERROR_WAS_STILL_DRAWING) break;
+      std::this_thread::sleep_for(1ms);
+    } while (vfg::Clock::now() < retry_deadline);
+    ++accepted;
+    Check(retry == S_OK && receipt.backend_sequence == accepted && receipt.first_read_value == closed_snapshot
+              && receipt.source_epoch == frame.source_epoch && receipt.source_sequence == frame.source_sequence
+              && receipt.color_version == frame.color_version && await_bases(accepted)
+              && status.last_source_epoch == frame.source_epoch && status.last_source_sequence == frame.source_sequence,
+          "VFG accepts the original nonblocking B and snapshot once when the source budget opens");
+    cadence_window.BeginResize();
+    cadence_window.Query(&status);
+    Check(status.accepted_app_presents == accepted && status.base_callbacks == accepted,
+          "VFG source limit and hot changes preserve one physical B per accepted source");
+
+    cadence->publish_continuous_phases.store(false, std::memory_order_release);
+    test.settings.output_fps = 104;
+    test.settings.multiplier = 4;
+    ++frame.source_epoch;
+    frame.source_sequence = frame.color_version = 0;
+    test.present_count = 0;
+    const auto generated_before_warmup = status.generated_callbacks;
+    Check(cadence_window.EndResize(SDR_SPACE) == backend::WindowResult::READY, "VFG opens a fresh warm-up source");
+    {
+      std::shared_lock lock(cadence->worker->mutex);
+      Check(cadence->worker->request.enabled && cadence->worker->availability == backend::VfgAvailability::WARMING
+                && cadence->worker->images == nullptr,
+            "VFG starts warm-up with the model request live and no images published");
+    }
+    const auto model_status = [&] {
+      backend::VfgStatusDxgi published;
+      UINT size = sizeof(published);
+      Check(test.physical->GetPrivateData(backend::NVIDIA_VFG_STATUS_DXGI, &size, &published) == S_OK
+                && size == sizeof(published),
+            "VFG physical output publishes its actual model availability");
+      return published;
+    };
+    vfg::Clock::time_point previous_warming_return;
+    for (unsigned warm_b = 0; warm_b < 6; ++warm_b) {
+      const auto warmed_return = application_present();
+      wait_for_batch(++accepted, true);
+      if (warm_b == 5) {
+        Check(warmed_return - previous_warming_return < 33ms, "VFG long warm-up releases the divided source budget");
+      }
+      previous_warming_return = warmed_return;
+    }
+    const auto warming = model_status();
+    Check(warming.availability == backend::VfgAvailability::WARMING && warming.multiplier == 4,
+          "VFG stays warming across the physical B-only window");
+    {
+      std::unique_lock lock(cadence->worker->mutex);
+      cadence->worker->images = cadence->images;
+      cadence->worker->availability = backend::VfgAvailability::READY;
+      cadence->worker->NotifyOutput();
+    }
+    const auto ready_anchor = application_present();
+    wait_for_batch(++accepted, true);
+    const auto ready_status = model_status();
+    Check(ready_status.availability == backend::VfgAvailability::READY && ready_status.generation == warming.generation
+              && ready_status.model == warming.model && ready_status.multiplier == warming.multiplier
+              && status.last_source_epoch == frame.source_epoch && status.generated_callbacks == generated_before_warmup,
+          "VFG observes READY in the same output generation before any I is published");
+    const auto rearmed_return = application_present();
+    wait_for_batch(++accepted, true);
+    Check(rearmed_return - ready_anchor >= 35ms && rearmed_return - ready_anchor < 65ms,
+          "VFG reacquires the 104/4 source budget immediately after observing READY");
+
+    auto previous_ready_return = rearmed_return;
+    for (unsigned ready_b = 0; ready_b < 4; ++ready_b) {
+      const auto ready_return = application_present();
+      wait_for_batch(++accepted, true);
+      if (ready_b == 3) {
+        Check(ready_return - previous_ready_return < 33ms && status.generated_callbacks == generated_before_warmup,
+              "VFG READY rearms only once and sustained physical B-only delivery releases the budget again");
+      }
+      previous_ready_return = ready_return;
+    }
+    std::cout << "VFG warm-up READY rearm_ms=" << vfg::Milliseconds(rearmed_return - ready_anchor) << '\n';
+    cadence_window.BeginResize();
   }
 }
 
