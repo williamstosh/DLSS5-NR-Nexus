@@ -111,6 +111,23 @@ inline void RunWorkerPairResults() {
   measuring.phases[0].Enter(vfg::ModelStage::INPUT_READY, queued + 4ms);
   measuring.phases[0].Enter(vfg::ModelStage::SUBMITTING, queued + 5ms);
   measuring.phases[0].Enter(vfg::ModelStage::CUDA, queued + 10ms);
+  vfg::PhasePublicationHistory finished;
+  for (const auto latency : {4ms, 5ms, 7ms}) {
+    vfg::PhaseProgress old;
+    old.Enter(vfg::ModelStage::SUBMITTING, queued);
+    old.Enter(vfg::ModelStage::CUDA, queued + latency - 1ms);
+    finished.Observe(old, queued + latency);
+  }
+  vfg::PhaseProgress actual;
+  Check(!finished.Project(actual, queued + 32ms), "VFG an unstarted phase does not borrow completed SDK service");
+  actual.Enter(vfg::ModelStage::SUBMITTING, queued + 30ms);
+  Check(finished.Project(actual, queued + 33ms) == vfg::Milliseconds(queued + 35ms)
+            && finished.Project(actual, queued + 36ms) == vfg::Milliseconds(queued + 37ms),
+        "VFG remaining service follows the current phase's actual Run and excludes already overtaken samples");
+  actual.Enter(vfg::ModelStage::CUDA, queued + 36ms);
+  Check(finished.Project(actual, queued + 36ms) == vfg::Milliseconds(queued + 37ms)
+            && !finished.Project(actual, queued + 39ms),
+        "VFG actual CUDA submission replaces the queue estimate but does not predict a finished image without evidence");
   const auto& samples = worker.phase_times[0];
   const auto& submitted = samples[static_cast<size_t>(vfg::ModelStage::SUBMITTING)];
   measuring.cancelled.store(true);

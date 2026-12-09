@@ -191,6 +191,36 @@ struct PhaseProgress {
   }
 };
 
+// Correlate each observed SDK milestone with the actual readable publication
+// of that phase. Capturing the whole remaining service preserves CPU/GPU overlap.
+struct PhasePublicationHistory {
+  pacing::SampleHistory from_run, from_submit;
+
+  void Observe(const PhaseProgress& phase, Clock::time_point published) noexcept {
+    const auto record = [&](ModelStage stage, pacing::SampleHistory& samples) {
+      const auto entered = phase.entered[static_cast<size_t>(stage)].load(std::memory_order_acquire);
+      if (entered != Clock::time_point{} && entered < published) samples.Record(Milliseconds(published - entered));
+    };
+    record(ModelStage::SUBMITTING, from_run);
+    record(ModelStage::CUDA, from_submit);
+  }
+
+  std::optional<double> Project(const PhaseProgress& phase, Clock::time_point now) const noexcept {
+    const auto at = [&](ModelStage stage, const pacing::SampleHistory& history) -> std::optional<double> {
+      const auto entered = phase.entered[static_cast<size_t>(stage)].load(std::memory_order_acquire);
+      if (entered == Clock::time_point{} || entered > now) return std::nullopt;
+      std::array<double, pacing::MAX_FORECAST_SAMPLES> samples{};
+      const auto count = history.ProjectUnfinished(Milliseconds(entered), Milliseconds(now - entered), samples);
+      if (count == 0) return std::nullopt;
+      const auto mid = samples.begin() + count / 2;
+      std::nth_element(samples.begin(), mid, samples.begin() + count);
+      return *mid;
+    };
+    if (const auto latest = at(ModelStage::CUDA, from_submit)) return latest;
+    return at(ModelStage::SUBMITTING, from_run);
+  }
+};
+
 struct Batch {
   uint64_t generation = 0;
   uint32_t previous = 0, current = 0, multiplier = vfg::DEFAULT_MULTIPLIER, model = 1;
@@ -277,6 +307,7 @@ struct Worker {
   int32_t runtime_result = 0;
   std::array<std::array<pacing::SampleHistory, MODEL_STAGE_COUNT>, vfg::MAX_OUTPUT_SLOTS> phase_times;
   std::array<pacing::SampleHistory, vfg::MAX_OUTPUT_SLOTS> playout_service_times;
+  std::array<PhasePublicationHistory, vfg::MAX_OUTPUT_SLOTS> phase_publication;
   pacing::SampleHistory first_from_dispatch, first_from_busy_queue;
   uint64_t timing_generation = 0;
   bool first_phase_timed = false;
@@ -289,6 +320,7 @@ struct Worker {
   void ResetPhaseTiming(uint64_t generation) noexcept {
     phase_times = {};
     playout_service_times = {};
+    phase_publication = {};
     first_from_dispatch = {};
     first_from_busy_queue = {};
     timing_generation = generation;
@@ -801,6 +833,7 @@ class Window {
 #endif
   uint64_t generated_presents_ = 0;
   std::array<pacing::SampleHistory, vfg::MAX_OUTPUT_SLOTS> playout_service_cache_;
+  std::array<PhasePublicationHistory, vfg::MAX_OUTPUT_SLOTS> phase_publication_cache_;
   uint64_t playout_service_generation_ = 0;
 };
 
@@ -911,6 +944,7 @@ class PhasePublisher {
     if (!live && !measure_closed) return {.completed_phase = true};
     if (work.worker.timing_generation == batch.generation && work.worker.request.revision == work.request_revision) {
       const auto published = Clock::now();
+      work.worker.phase_publication[phase - 1].Observe(progress, published);
       auto& samples = work.worker.phase_times[phase - 1];
       const auto cuda = static_cast<size_t>(ModelStage::CUDA);
       const auto publishing = static_cast<size_t>(ModelStage::PUBLISHING);
@@ -2943,6 +2977,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (playout_service_generation_ != batch->generation) {
           playout_service_generation_ = batch->generation;
           playout_service_cache_ = {};
+          phase_publication_cache_ = {};
         }
         const auto queued_at = (batch->queued_at == Clock::time_point{} ? now : Milliseconds(batch->queued_at));
         const auto dispatched = batch->dispatch_at.load(std::memory_order_acquire);
@@ -2954,6 +2989,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           std::shared_lock lock(worker_->mutex, std::try_to_lock);
           if (lock.owns_lock() && worker_->timing_generation == batch->generation) {
             playout_service_cache_ = worker_->playout_service_times;
+            if (prepare_continuous) phase_publication_cache_ = worker_->phase_publication;
             if (!batch->media && (started || batch->queued_behind_model)) {
               const auto& history = (started ? worker_->first_from_dispatch : worker_->first_from_busy_queue);
               const auto stage_at = (started ? Milliseconds(dispatched) : queued_at);
@@ -3030,6 +3066,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             std::copy(durations.begin(), durations.end(), sorted.begin());
             std::sort(sorted.begin(), sorted.begin() + durations.size());
             phase.readable_at = std::max(now, queued_at + sorted[durations.size() / 2]);
+          }
+        }
+        if (prepare_continuous && phase.state == playout::PhaseState::IN_FLIGHT) {
+          const auto index = phase.index - 1;
+          if (const auto actual_stage = phase_publication_cache_[index].Project(batch->phases[index], sampled)) {
+            phase.readable_at = *actual_stage;
+            calibrated |= 1u << phase.index;
           }
         }
         // Busy I keeps its identity if the group still has physical room.
