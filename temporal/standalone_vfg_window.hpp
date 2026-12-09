@@ -1621,6 +1621,7 @@ inline void Window::ResetHistory() noexcept {
   base_copy_ready_samples_ = {};
   base_copy_gpu_cost_ = {};
   base_display_timing_ = {};
+  call_to_scan_ = {};
   display_cost_ = {};
   generated_presents_ = 0;
   ++generation_;
@@ -1953,6 +1954,10 @@ inline void Window::ObserveOutput() noexcept {
   }
   DXGI_FRAME_STATISTICS statistics{};
   const auto status = chain_->GetFrameStatistics(&statistics);
+  physical_presents_.SetDisplayEpoch(pacing_epoch_);
+  if (status == S_OK && statistics.PresentRefreshCount != 0) {
+    physical_presents_.ObserveDisplayed(statistics.PresentCount, Clock::now());
+  }
   const bool has_clock = (status == S_OK && statistics.SyncQPCTime.QuadPart > 0 && statistics.SyncRefreshCount != 0);
   if (status == DXGI_ERROR_FRAME_STATISTICS_DISJOINT || (!has_clock && fixed_clock_.IsValid())) {
     base_display_timing_ = {};
@@ -1973,8 +1978,6 @@ inline void Window::ObserveOutput() noexcept {
       || qpc.QuadPart < statistics.SyncQPCTime.QuadPart || frequency.QuadPart <= 0) return;
   const auto observed_at = TimeFromQpc(qpc.QuadPart, frequency.QuadPart);
   const auto clock_sample = TimeFromQpc(statistics.SyncQPCTime.QuadPart, frequency.QuadPart);
-  physical_presents_.SetDisplayEpoch(pacing_epoch_);
-  if (statistics.PresentRefreshCount != 0) physical_presents_.ObserveDisplayed(statistics.PresentCount, observed_at);
   const auto* recent = (MatchesPresentRefresh(statistics.PresentCount, statistics.PresentCount,
                                                statistics.PresentRefreshCount, statistics.SyncRefreshCount)
                             ? physical_presents_.Match(statistics.PresentCount, clock_sample, observed_at) : nullptr);
@@ -2682,6 +2685,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       ++pacing_epoch_;
     }
     ObserveOutput();
+    physical_presents_.SetDisplayEpoch(pacing_epoch_);
     const auto sampled = Clock::now();
     const auto now = Milliseconds(sampled);
     ObserveBaseReadiness(&pending.base_readiness, sampled);
@@ -2716,7 +2720,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto full_scan_ms = (scan_mode == playout::ScanMode::FULL_FRAME
         && refresh_rate_.Numerator != 0 && refresh_rate_.Denominator != 0
         ? 1000. * refresh_rate_.Denominator / refresh_rate_.Numerator : 0.);
-    const auto previous_output_lower_bound = (last_output_scan_ != Clock::time_point{} ? last_output_scan_ : last_output_submit_begin_);
+    const bool prior_scan_here = last_physical_epoch_ == pacing_epoch_ && last_output_scan_ != Clock::time_point{};
+    const auto previous_output_lower_bound = prior_scan_here ? last_output_scan_ : last_output_submit_begin_;
     const auto earliest_distinct_scan = (!fixed && full_scan_ms > 0. && previous_output_lower_bound != Clock::time_point{}
         ? Milliseconds(previous_output_lower_bound) + full_scan_ms : now);
     const auto current_buffer = chain_->GetCurrentBackBufferIndex();
@@ -2744,7 +2749,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       pending.base_blocked_by_output_limit = true;
     }
     std::optional<playout::SubmitBudget> physical_budget;
-    const auto previous_call_tail = (last_output_scan_ != Clock::time_point{}
+    const auto previous_call_tail = (prior_scan_here
         ? last_output_scan_ - last_output_submit_begin_ : call_to_scan_[last_physical_phase_]);
     const auto call_tail = [&](uint32_t phase) {
       if (!vrr_cap) return 0.;

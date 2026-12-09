@@ -631,6 +631,13 @@ inline void CheckRollingPhysicalLimit() {
   paying.successor_base_at.reset();
   paying.paid_output.reset();
   paying.base_retry = true;
+  paid_group.base_at = 36.;
+  paid_group.base_tail_ms = 1.7;
+  paying.previous_base_output_at = 0.;
+  ready_i2.tail_ms = .3;
+  ready_i2.paid_call_floor = paying.now;
+  Check(playout::Choose(paid_group, paying).action == playout::Action::IMAGE,
+        "VFG a busy B can yield the current backbuffer when the same ready I is allowed now");
   ready_i2.paid_call_floor = paying.now + 1.;
   Check(playout::Choose(paid_group, paying).action != playout::Action::IMAGE,
         "VFG a busy B cannot give its backbuffer to an I that is only allowed a future physical call");
