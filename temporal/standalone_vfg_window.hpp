@@ -98,9 +98,15 @@ struct Source {
 };
 
 struct MediaMidpoint {
+  Clock::time_point previous_due;
   Clock::time_point target;
   Clock::time_point base_due;
   bool has_ui = false;
+
+  Clock::time_point PhaseDue(uint32_t phase, uint32_t multiplier) const noexcept {
+    if (phase * 2 == multiplier) return target;
+    return previous_due + (base_due - previous_due) * phase / multiplier;
+  }
 };
 
 inline std::optional<MediaMidpoint> ResolveMediaMidpoint(int64_t previous, int64_t current, bool has_ui) noexcept {
@@ -110,13 +116,14 @@ inline std::optional<MediaMidpoint> ResolveMediaMidpoint(int64_t previous, int64
     return std::nullopt;
   }
   const auto middle = std::midpoint(previous, current);
-  if (middle <= qpc.QuadPart || current - qpc.QuadPart > current - previous) return std::nullopt;
+  if (current <= qpc.QuadPart) return std::nullopt;
   const auto now = Clock::now();
   const auto shift = [&](int64_t target) {
     const auto offset = std::chrono::duration<double>(static_cast<double>(target - qpc.QuadPart) / frequency.QuadPart);
     return now + std::chrono::duration_cast<Clock::duration>(offset);
   };
-  return MediaMidpoint{.target = shift(middle), .base_due = shift(current), .has_ui = has_ui};
+  return MediaMidpoint{.previous_due = shift(previous), .target = shift(middle), .base_due = shift(current),
+                       .has_ui = has_ui};
 }
 
 struct SharedImage {
@@ -146,6 +153,7 @@ struct Batch {
   uint64_t reference_sequence = 0;
   uint64_t input_value = 0;
   std::optional<MediaMidpoint> media;
+  bool media_full_color = false;
   std::shared_ptr<const SourceTextures> overlay;
   std::array<SharedImage, vfg::MAX_OUTPUT_SLOTS> outputs;
   std::atomic_bool cancelled{false};
@@ -170,8 +178,8 @@ struct Batch {
   uint32_t submitted_at_close = 0, ready_at_close = 0, duplicates_at_close = 0, accepted_phases = 0, busy_phases = 0;
   bool finished_at_close = false;
 #endif
-  uint32_t FirstPhase() const noexcept { return media ? multiplier / 2 : 1; }
-  uint32_t EndPhase() const noexcept { return media ? multiplier / 2 + 1 : multiplier; }
+  uint32_t FirstPhase() const noexcept { return media && !media_full_color ? multiplier / 2 : 1; }
+  uint32_t EndPhase() const noexcept { return media && !media_full_color ? multiplier / 2 + 1 : multiplier; }
 
   void Finish(bool retired) noexcept {
     inputs_retired.store(retired, std::memory_order_release);
@@ -1909,6 +1917,7 @@ inline Window::PreparedModel Window::PrepareModel(
 
   const auto has_scene = [&](const ModelSource& source) {
     return source.textures->clean != nullptr && source.textures->clean_value != 0
+        && source.textures->clean != source.textures->complete_base
         && MatchesSurface(source.textures->clean->GetDesc(), surface_);
   };
   const auto valid_layer = [&](ID3D12Resource* layer) {
@@ -1919,11 +1928,22 @@ inline Window::PreparedModel Window::PrepareModel(
         && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
   };
   std::optional<MediaMidpoint> media;
-  if (previous && frame.media.identified && settings.multiplier % 2 == 0 && !frame.do_not_wait
-      && frame.media.interpolation_ui_known && previous->source.media_clock == frame.media.clock
-      && has_scene(current) && has_scene(*previous)
-      && (current.textures->media_ui == nullptr || valid_layer(current.textures->media_ui.Get()))) {
-    media = ResolveMediaMidpoint(previous->source.media_due_qpc, media_due, current.textures->media_ui != nullptr);
+  bool media_full_color = false;
+  bool media_clean = false;
+  if (previous && frame.media.identified && previous->source.media_clock == frame.media.clock) {
+    const auto closed_color = [](const ModelSource& source) {
+      const auto& textures = *source.textures;
+      return (textures.clean == nullptr || textures.clean == textures.complete_base)
+          && textures.ui == nullptr && textures.media_ui == nullptr;
+    };
+    media_full_color = closed_color(current) && closed_color(*previous);
+    media_clean = settings.multiplier % 2 == 0 && frame.media.interpolation_ui_known
+        && has_scene(current) && has_scene(*previous)
+        && (current.textures->media_ui == nullptr || valid_layer(current.textures->media_ui.Get()));
+    if (media_full_color || media_clean) {
+      media = ResolveMediaMidpoint(previous->source.media_due_qpc, media_due,
+                                   media_clean && current.textures->media_ui != nullptr);
+    }
   }
   if (frame.media.identified && !media) {
     prepared.result = WindowResult::MEDIA_BASE_ONLY;
@@ -1932,7 +1952,7 @@ inline Window::PreparedModel Window::PrepareModel(
   const bool ordinary_layer = !frame.media.identified && current.premultiplied_ui && has_scene(current)
       && valid_layer(current.textures->ui.Get()) && (!previous || (previous->premultiplied_ui && has_scene(*previous)
           && valid_layer(previous->textures->ui.Get())));
-  const bool clean = ordinary_layer || media.has_value();
+  const bool clean = ordinary_layer || media_clean;
   prepared.layered = clean;
 
   std::optional<uint32_t> previous_input;
@@ -2041,6 +2061,7 @@ inline Window::PreparedModel Window::PrepareModel(
   batch->model = settings.model;
   batch->input_value = input_value;
   batch->media = media;
+  batch->media_full_color = media_full_color;
   const auto queued = Clock::now();
   for (auto phase = batch->FirstPhase(); phase < batch->EndPhase(); ++phase) {
     batch->phases[phase - 1].Enter(ModelStage::QUEUED, queued);
@@ -2467,7 +2488,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto natural_delay = source_to_output_.value_or(Clock::duration{});
       const auto media_due = (batch->media ? std::optional(Milliseconds(batch->media->base_due)) : std::nullopt);
       const auto current_natural = Milliseconds(current_source + natural_delay);
-      const auto media_mid = (batch->media ? std::optional(Milliseconds(batch->media->target)) : std::nullopt);
+      const auto media_start = (batch->media ? std::optional(Milliseconds(batch->media->previous_due)) : std::nullopt);
 
       auto next_clock = current_source;
       bool next_ready = false;
@@ -2510,7 +2531,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             const bool readable = ((ready & (1u << k)) != 0 && complete != UINT64_MAX
                                    && model->ready_values[k - 1] != 0 && model->ready_values[k - 1] <= complete);
             if (!readable && (model->finished.load(std::memory_order_acquire) || complete == UINT64_MAX)) continue;
-            const auto media_start = (model->media ? std::optional(Milliseconds(model->media->target)) : std::nullopt);
+            const auto phase_due = (model->media ? std::optional(Milliseconds(model->media->PhaseDue(k, model->multiplier)))
+                                                 : std::nullopt);
             const auto media_end = (model->media ? std::optional(Milliseconds(model->media->base_due)) : std::nullopt);
             phase_info[slot.candidate_count] = {model, k - 1};
             const bool prepared = (source == pending.source.sequence && pending.generated_copy
@@ -2519,7 +2541,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             const auto remaining = (prepared ? std::max(0., lead - Milliseconds(copy_cost_)) : lead);
             push(k, nominal, {}, {.sampled_at = now, .copy_tail = remaining,
                  .ready_at = (readable ? std::optional(now) : std::nullopt),
-                 .writable_at = writable_at, .not_before = media_start, .expires_before = media_end});
+                  .writable_at = writable_at, .not_before = phase_due, .expires_before = media_end});
           }
         }
         const auto not_before = (model != nullptr && model->media
@@ -2580,8 +2602,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       std::array<pacing::SourceKnot, 2> media_reference{};
       std::span<const pacing::SourceKnot> reference = source_knots_;
-      if (media_mid) {
-        media_reference = {{{2. * *media_mid - *media_due, batch->reference_sequence},
+      if (media_start) {
+        media_reference = {{{*media_start, batch->reference_sequence},
                             {*media_due, pending.source.sequence}}};
         reference = media_reference;
       }
@@ -2668,7 +2690,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         continue;
       }
       if (!legal && !hold && media_due && first < *media_due) {
-        const auto next_media_time = (first < *media_mid ? *media_mid - lead : *media_due - base_tail);
+        const auto phase_due = Milliseconds(batch->media->PhaseDue(pending.next_phase, batch->multiplier));
+        const auto next_media_time = (first < phase_due ? phase_due - lead : *media_due - base_tail);
         submit_at = std::max(submit_at, next_media_time);
       }
       if (!legal && !hold && fixed_slot && full_base_ready && !media_due && !cancelled()) {
