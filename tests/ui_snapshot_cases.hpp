@@ -510,7 +510,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
-    const std::array requested_fg_settings{1.f, (fg_vfg_snapshot ? 2.f : 0.f), (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
+    const float fixture_engine = (fg_monitor_snapshot ? static_cast<float>(fg_panel::Engine::INTEL_XEFG)
+        : fg_vfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_VFG) : static_cast<float>(fg_panel::Engine::AMD_FSR));
+    const std::array requested_fg_settings{1.f, fixture_engine, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
                                           (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
@@ -1870,15 +1872,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(inputs.output_rates.accepted_output_owner && !inputs.output_rates.accepted_output_fps.has_value()
                 && inputs.output_rates.displayed == 0. && inputs.output_rates.sdk_estimate == 0.,
             "the independent owner has no accepted, displayed or SDK rate sample");
-      check(std::string_view(summary.fps_label) == "Game FPS" && summary.fps.empty()
-                && std::string_view(summary.fps_tip) == "Submitted FPS"
+      check(std::string_view(summary.fps_label) == "Submitted FPS" && summary.fps.empty()
+                && std::string_view(summary.fps_tip) == "Physically accepted FPS"
                 && summary.fg == ui::Tr("Pending confirmation")
                 && summary.fg_tip.find(ui::Tr("Waiting for first valid frame")) != std::string::npos,
             "the actual F11 monitor leaves the independent accepted rate pending during warm-up");
-      for (const auto& expected : {ui::Tr("Game FPS"), "—", ui::Tr("Pending confirmation"), ui::Tr("Nexus pacing")}) {
+      for (const auto& expected : {ui::Tr("Submitted FPS"), "—", ui::Tr("Pending confirmation"), ui::Tr("Nexus pacing")}) {
         check(std::ranges::any_of(rendered_text, [&](const auto& text) {
           return text.window == monitor && text.text == expected;
-        }), "F11 renders the Game FPS label, unmeasured rate and warming status");
+        }), "F11 renders the submitted FPS label, unmeasured rate and warming status");
       }
       const auto pacing = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == monitor && text.text == ui::Tr("Nexus pacing");
@@ -1888,7 +1890,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }), "F11 renders the pacing owner below the FG status");
       check(std::ranges::none_of(rendered_text, [&](const auto& text) {
         return text.window == monitor && (text.text == "45" || text.text == "90" || text.text == ui::Tr("Displayed output FPS")
-            || text.text.starts_with(ui::Tr("Submitted FPS")) || text.text == ui::Tr("Motion vectors"));
+            || text.text == ui::Tr("Game FPS") || text.text == ui::Tr("Motion vectors"));
       }), "F11 keeps application cadence, unmeasured output and menu-only details out of the accepted rate readout");
       interaction = "production passive OnHudOverlay with synthetic 45 FPS application cadence and an Intel "
                     "window with a submitted pacing owner and no accepted or displayed rate sample";
@@ -2853,7 +2855,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(std::exchange(calls.accepted, 0u) > 0 && monitor.output_rates.accepted_output_fps.has_value()
                   && std::abs(*monitor.output_rates.accepted_output_fps - expected) < 0.001
                   && monitor.summary.fps == std::to_string(std::lround(expected))
-                  && std::string_view(monitor.summary.fps_tip) == "Submitted FPS",
+                  && std::string_view(monitor.summary.fps_label) == "Submitted FPS"
+                  && std::string_view(monitor.summary.fps_tip) == "Physically accepted FPS",
               "visible UI routes keep the independent accepted FPS on its existing submission source");
       };
       {
@@ -2995,6 +2998,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fixture_rate::DestroyPresentOutput(other_window);
       std::puts("PASS F11 independent output counts and application/SDK identity");
 
+      const auto vfg_output = runtime::MatchRuntimeOutput(&*fg_runtime);
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& stream = runtime::present_streams.at(owner_key);
+        stream.application_output = vfg_output;
+        stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_VFG;
+        stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
+      }
+      ++calls.generation;
+      calls.physical_rate = {};
+      publish_groups(1);
+      const backend::VfgStatusDxgi vfg{.availability = backend::VfgAvailability::READY, .multiplier = 3,
+                                      .generation = 1, .generated_presents = 7};
+      runtime::PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(calls.frontend), calls.generation,
+          {.result = backend::WindowResult::WARMING}, S_OK, {}, 0., -1, 0, nullptr, &vfg);
+      settle();
+      check_accepted(20.);
+      check(runtime::monitor_snapshot.monitor.summary.fg == "3x"
+                && runtime::monitor_snapshot.monitor.output_rates.accepted_multiplier == 0.,
+            "the F11 overlay keeps the applied 3x mode and the lower physical output rate separate");
+      const auto* vfg_monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
+      check(vfg_monitor != nullptr && std::ranges::any_of(rendered_text, [&](const auto& text) {
+        return text.window == vfg_monitor && text.text == ui::Tr("Applied to this window");
+      }), "passive F11 labels the VFG multiplier as applied without requiring a tooltip");
+
       runtime::monitor_requested = saved_monitor_requested;
       independent_hud_fixture = saved_hud_fixture;
       runtime::ui_runtime_monitor_state = saved_monitor_state;
@@ -3007,6 +3035,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui = saved_owner;
         stream.temporal_fg_cadence.application_generation = saved_generation;
         stream.temporal_xefg_ui = std::move(saved_diagnostics);
+        stream.temporal_vfg_status.reset();
         stream.temporal_fg_status = saved_fg_status;
         stream.temporal_fg_status_ns = saved_fg_status_ns;
       }

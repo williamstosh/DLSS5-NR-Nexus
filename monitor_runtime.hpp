@@ -77,6 +77,11 @@ struct MonitorCadence {
   uintptr_t independent_frontend = 0;
   bool independent_xefg = false;
   bool independent_vfg = false;
+  struct VfgSample {
+    uint64_t generation = 0;
+    int64_t observed_ns = 0;
+    uint32_t multiplier = 0;
+  } vfg;
   struct PacingSample {
     uintptr_t frontend = 0;
     uint64_t generation = 0;
@@ -97,6 +102,7 @@ struct MonitorCadence {
     independent_frontend = 0;
     independent_xefg = false;
     independent_vfg = false;
+    vfg = {};
     pacing = {};
   }
 
@@ -115,24 +121,28 @@ struct MonitorCadence {
   }
 
   void FormatRate(const output_framerate::Snapshot& output, const ui::frame_metrics::Sample& frame_sample,
-                  std::optional<double> displayed = {}, bool independent = false) {
+                  std::optional<double> rate = {}, bool independent = false) {
     text.clear();
+    fps_label = "Game FPS";
     fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
     const bool xefg_reported = output.available && output.output.view != 0 && !output.fg_off
         && output.source == output_framerate::Source::XEFG_STATUS
         && std::isfinite(output.fps) && output.fps >= 0.;
     double fps = 0.;
     if (independent) {
-      fps_tip = "Submitted FPS";
-      if (!displayed.has_value()) return;
-      fps = *displayed;
-    } else if (displayed && std::isfinite(*displayed) && *displayed > 0.) {
-      fps = *displayed;
+      fps_label = "Submitted FPS";
+      fps_tip = "Physically accepted FPS";
+      if (!rate.has_value()) return;
+      fps = *rate;
+    } else if (rate && std::isfinite(*rate) && *rate > 0.) {
+      fps = *rate;
+      fps_label = "Displayed output FPS";
       fps_tip = "Displayed output FPS";
     } else if (xefg_reported) {
       // The scoped proxy's successful SDK counts include base and generated
       // frames. This is neither a requested multiplier nor a scanout rate.
       fps = output.fps;
+      fps_label = "Submitted FPS";
       fps_tip = output_framerate::SourceText(output.source);
     } else if (HasGameBaseRate(output)) {
       fps = output.fps;
@@ -575,6 +585,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   uint64_t headline_generation = 0;
   const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
   const bool dlaa_requested = need_monitor && EffectiveNativeDlaaEnabled();
+  const auto vfg_confirmed = [&] {
+    const auto& vfg = cadence.vfg;
+    return vfg.multiplier > 1 && vfg.observed_ns > 0 && now >= vfg.observed_ns
+        && now - vfg.observed_ns <= output_framerate::PresenterCadence::STALE_NS;
+  };
   const auto independent_registration = (output.view == 0 ? output : cadence.output_registration);
   if (!output || !independent_registration || cadence.independent_registration != independent_registration
       || cadence.independent_rates.output != output) {
@@ -601,22 +616,29 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
           if (stream != present_streams.end() && stream->second.application_output == output && stream->second.temporal_fg_owner) {
             cadence.independent_rates = {.output = output, .cadence = stream->second.temporal_fg_cadence, .read_ns = now};
             cadence.independent_registration = independent_registration;
+            if (cadence.independent_frontend != stream->second.temporal_registered_frontend) {
+              cadence.headline_rate.reset();
+            }
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
             cadence.independent_xefg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
             cadence.independent_vfg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_VFG;
+            const auto& vfg = stream->second.temporal_vfg_status;
+            const auto vfg_generation = (cadence.independent_vfg && vfg ? vfg->generation : 0);
+            if (cadence.vfg.generation != vfg_generation) {
+              cadence.headline_rate.reset();
+            }
+            const auto multiplier = (vfg_generation != 0 && vfg->availability == temporal_backend::VfgAvailability::READY
+                && vfg->generated_presents != 0 ? vfg->multiplier : 0);
+            cadence.vfg = {vfg_generation, stream->second.temporal_fg_status_ns, multiplier};
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
               const auto& facts = stream->second.temporal_xefg_ui;
               cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
                   stream->second.temporal_fg_pacing_reset,
                   facts ? facts->pacing_owner : temporal_backend::PacingOwner::UNCONFIRMED, now);
             } else if (need_monitor && fg_requested && cadence.independent_vfg && cadence.independent_frontend != 0) {
-              const auto& facts = stream->second.temporal_vfg_status;
-              const auto confirmed = facts.has_value() && facts->availability == temporal_backend::VfgAvailability::READY
-                  && facts->generated_presents != 0 && now >= stream->second.temporal_fg_status_ns
-                  && now - stream->second.temporal_fg_status_ns <= output_framerate::PresenterCadence::STALE_NS;
               cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
                   stream->second.temporal_fg_pacing_reset,
-                  confirmed ? temporal_backend::PacingOwner::NEXUS : temporal_backend::PacingOwner::UNCONFIRMED, now);
+                  vfg_confirmed() ? temporal_backend::PacingOwner::NEXUS : temporal_backend::PacingOwner::UNCONFIRMED, now);
             }
           } else {
             cadence.ClearIndependentOutput();
@@ -625,9 +647,20 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       // A busy runtime is not a transfer of ownership. The frontend publication
       // independently expires its measurement; retain the selected identity only.
+      if (cadence.independent_vfg && !fg_requested) {
+        cadence.ClearIndependentOutput();
+      }
       if (cadence.independent_frontend != 0 && cadence.independent_rates.output == output) {
         const auto* native = &cadence.independent_rates.cadence;
         output_rates = ReadIndependentMonitorRates(*native, now);
+        if (cadence.independent_vfg) {
+          // Async intake and physical submission advance independently. The configured
+          // mode is confirmed by the presenter's first successful I in this generation.
+          output_rates.accepted_multiplier = 0.;
+          if (vfg_confirmed()) {
+            output_rates.vfg_applied_multiplier = cadence.vfg.multiplier;
+          }
+        }
         output_rates.accepted_output_owner = true;
         headline_output = output;
         headline_generation = native->application_generation;
@@ -674,6 +707,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const bool display_measurement_changed = previous_rates.accepted_output_fps.has_value() != output_rates.accepted_output_fps.has_value()
       || previous_rates.accepted_output_owner != output_rates.accepted_output_owner
       || previous_rates.independent_attached != output_rates.independent_attached
+      || previous_rates.vfg_applied_multiplier != output_rates.vfg_applied_multiplier
       || (previous_rates.accepted_multiplier > 0.) != (output_rates.accepted_multiplier > 0.);
   const auto refresh_cadence = [&] {
     cached.summary.fps = cached.monitor.summary.fps = monitor_cadence.text;
@@ -693,6 +727,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const double observed_multiplier = (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier);
     if (native_off || (independent && independent_fg == temporal_backend::WindowResult::DISABLED)) {
       summary->fg = ui::Tr("Not enabled");
+    } else if (output_rates.vfg_applied_multiplier) {
+      std::snprintf(multiplier, sizeof(multiplier), "%ux", *output_rates.vfg_applied_multiplier);
     } else if (observed_multiplier > 0.) {
       std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Observed ~%.1fx"), observed_multiplier);
       const double rounded = std::round(observed_multiplier);
@@ -712,6 +748,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     }
     if (multiplier[0] != 0) summary->fg = multiplier;
     summary->fg_tip = ui::Tr(independent ? "Submitted FPS" : output_framerate::SourceText(output_rate.source));
+    if (output_rates.vfg_applied_multiplier) {
+      summary->fg_tip = std::string(ui::Tr("FG multiplier")) + " · " + ui::Tr("Applied to this window")
+          + "\n" + ui::Tr("Physically accepted FPS") + ": "
+          + (cadence.text.empty() ? ui::Tr("Pending confirmation") : cadence.text);
+    }
     if (multiplier_detail[0] != 0) summary->fg_tip += std::string("\n") + multiplier_detail;
     if (independent && multiplier[0] == 0) {
       if (independent_fg != temporal_backend::WindowResult::DISABLED) {
@@ -765,8 +806,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
 #endif
   RuntimeTryLock lock(runtime_mutex);
   if (!lock.owns_lock()) {
-    if (!output_rates.independent_attached) {
-      // Scoped SDK status is available even while NR owns the runtime lock.
+    if (!output_rates.independent_attached || cadence.independent_vfg) {
+      // Scoped SDK status or the sampled VFG receipt is available without this lock.
       summarize_fg(&cached.summary, std::nullopt);
       cached.monitor.summary.fg = cached.summary.fg;
       cached.monitor.summary.fg_tip = cached.summary.fg_tip;

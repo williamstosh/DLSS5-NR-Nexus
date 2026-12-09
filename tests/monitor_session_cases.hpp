@@ -437,13 +437,14 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   check(cadence.text == "45" && r::MonitorSdkOutputEstimate(estimate) == 89.,
         "an unscoped SDK estimate does not replace actual game cadence");
   cadence.FormatRate({.available = true, .source = rate::Source::PRESENT, .fps = 45.}, {}, 92.);
-  check(cadence.text == "92" && std::string_view(cadence.fps_label) == "Game FPS"
+  check(cadence.text == "92" && std::string_view(cadence.fps_label) == "Displayed output FPS"
         && std::string_view(cadence.fps_tip) == "Displayed output FPS",
-        "a current physical display measurement uses the one shared Game FPS field");
+        "a current display measurement is labelled as displayed output");
   const rate::Snapshot game_base{.available = true, .source = rate::Source::PRESENT, .fps = 45.};
   cadence.FormatRate(game_base, {}, 90., true);
-  check(cadence.text == "90" && std::string_view(cadence.fps_tip) == "Submitted FPS",
-        "an independently owned window displays its accepted rate in Game FPS");
+  check(cadence.text == "90" && std::string_view(cadence.fps_label) == "Submitted FPS"
+        && std::string_view(cadence.fps_tip) == "Physically accepted FPS",
+        "the independent headline identifies accepted submissions even when base FPS is available");
   cadence.FormatRate(game_base, {}, 0., true);
   check(cadence.text == "0", "a readable independently owned output can report zero");
   cadence.FormatRate(game_base, {}, {}, true);
@@ -468,6 +469,15 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   check(cadence.text == "84", "a different output cannot reuse the previous number");
   cadence.FormatHeadlineRate(game_base, {}, {}, false, {}, 0, t + 255'000'000);
   check(cadence.text == "45", "giving up independent ownership restores the unchanged base path");
+  rate::AcceptedOutputRate short_window;
+  for (int64_t sample = 0; sample <= 5; ++sample) {
+    const auto elapsed = sample * 40'000'000;
+    const auto presents = (elapsed + 7'000'000) * 116 / 1'000'000'000;
+    short_window.Observe(100 + presents, t + elapsed);
+  }
+  cadence.FormatRate(game_base, {}, short_window.Read(t + 200'000'000), true);
+  check(cadence.text == "120" && std::string_view(cadence.fps_label) == "Submitted FPS",
+        "a 200 ms counter window can include 24 evenly spaced submissions at 116 Hz");
   using PacingOwner = backend::PacingOwner;
   cadence.SamplePacingOwner(10, 1, 0, PacingOwner::NVIDIA_DRIVER, t);
   cadence.SamplePacingOwner(10, 1, 0, PacingOwner::INTEL_SDK, t + 249'999'999);
@@ -1299,6 +1309,91 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
           && restored_owner == backend::PacingOwner::NVIDIA_DRIVER && !external_owner && !stopped_owner,
           "live F11 drops attribution on another output, external FG ownership and FG shutdown");
     std::puts("PASS F11 pacing attribution 250ms generation-reset fg-off output-scope paced-vs-passthrough");
+  }
+
+  {
+    namespace backend = addon::temporal_backend;
+    namespace panel = ui::independent_fg_panel;
+    const auto saved_cadence = r::monitor_cadence;
+    const auto saved_snapshot = r::monitor_snapshot;
+    const auto saved_fg = r::independent_fg_enabled.exchange(1);
+    const auto key = reinterpret_cast<const void*>(output_a.swapchain);
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      auto& stream = r::present_streams[key];
+      stream.application_output = output_a;
+      stream.temporal_fg_owner = true;
+      stream.temporal_registered_frontend = output_a.swapchain;
+      stream.temporal_fg_ui.owner = panel::Owner::NEXUS_VFG;
+      stream.temporal_fg_ui.installed_engine = panel::Engine::NVIDIA_VFG;
+    }
+    r::monitor_cadence.output = output_a;
+    // No accepted-rate sample and an application receipt that proves only B.
+    backend::WindowReceiptDx12 base{.result = backend::WindowResult::READY};
+    backend::VfgStatusDxgi status{.availability = backend::VfgAvailability::READY, .multiplier = 2, .generation = 1};
+    const auto publish = [&] {
+      r::PublishIndependentWindowFrame(output_a.swapchain, 1, base, S_OK, {}, 0., -1, 0, nullptr, &status);
+    };
+    publish();
+    check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Pending confirmation"),
+          "F11 does not show VFG mode before the presenter has submitted an I");
+    status.generated_presents = 1;
+    publish();
+    {
+      // App intake and physical submissions have different timelines. Even
+      // a measured ratio of those counters does not identify a VFG mode.
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      auto& accepted = r::present_streams.at(key).temporal_fg_cadence.accepted;
+      accepted.multiplier = 1.5;
+      accepted.measured_ns = r::SteadyNowNs();
+    }
+    const auto& confirmed = r::RefreshMonitorSnapshot(true);
+    check(confirmed.summary.fg == "2x"
+          && confirmed.summary.fg_tip.find(ui::Tr("Applied to this window")) != std::string::npos
+          && confirmed.summary.fg_tip.find(std::string(ui::Tr("Physically accepted FPS")) + ": "
+              + ui::Tr("Pending confirmation")) != std::string::npos
+          && confirmed.monitor.output_rates.accepted_multiplier == 0.
+          && !confirmed.monitor.output_rates.accepted_output_fps,
+          "a VFG submission confirms the mode; async intake ratio is ignored and physical FPS is separately pending");
+    status = {.availability = backend::VfgAvailability::READY, .multiplier = 3, .generation = 2};
+    publish();
+    check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Pending confirmation"),
+          "the new VFG generation cannot reuse its prior confirmed mode");
+    status.generated_presents = 1;
+    publish();
+    check(r::RefreshMonitorSnapshot(true).summary.fg == "3x", "F11 reports the newly confirmed VFG mode");
+    r::monitor_cadence.output = output_b;
+    check(!r::RefreshMonitorSnapshot(true).monitor.output_rates.vfg_applied_multiplier,
+          "the selected output cannot borrow another window's VFG mode");
+    r::monitor_cadence.output = output_a;
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      r::present_streams.at(key).temporal_fg_status_ns -= addon::output_framerate::PresenterCadence::STALE_NS + 1;
+    }
+    check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Pending confirmation"),
+          "a stale VFG receipt cannot confirm the current mode");
+    publish();
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      r::present_streams.at(key).temporal_fg_ui.owner = panel::Owner::NEXUS_XEFG;
+    }
+    check(!r::RefreshMonitorSnapshot(true).monitor.output_rates.vfg_applied_multiplier,
+          "changing backend on the same output cannot reuse a VFG mode");
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      r::present_streams.at(key).temporal_fg_ui.owner = panel::Owner::NEXUS_VFG;
+    }
+    check(r::RefreshMonitorSnapshot(true).summary.fg == "3x", "the VFG receipt belongs to the VFG owner");
+    r::independent_fg_enabled.store(0);
+    check(!r::RefreshMonitorSnapshot(true).monitor.output_rates.vfg_applied_multiplier,
+          "turning off FG hides the mode even before a new presenter receipt");
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      r::present_streams.erase(key);
+    }
+    r::independent_fg_enabled.store(saved_fg);
+    r::monitor_cadence = saved_cadence;
+    r::monitor_snapshot = saved_snapshot;
   }
 
   {
