@@ -146,7 +146,7 @@ NVIDIA VFG uses two consecutive color frames to generate intermediate frames in 
 
 VFG interpolates HDR frames in 10-bit PQ. For scRGB, Nexus converts the inputs to PQ and converts the generated frames back to FP16 scRGB for presentation. The game's base frames retain their original HDR signal and continue to display if VFG components are missing or a frame cannot be generated. HDR10 interpolation has been observed in games on both DirectX 12 and DX11 Bridge. scRGB has been verified in a DirectX 12 test window.
 
-With two NR passes at 4K, higher multipliers can show more frames while lowering the game's base frame rate. In DX11 Bridge testing, 4× also produced uneven spacing between generated frames.
+At 4K with multiple NR passes, VFG can display more frames while reducing the game's base frame rate and making base frames reach the screen later. If motion looks uneven or controls feel slower, try a lower multiplier and compare it with independent frame generation off in the same scene.
 
 **Advanced SDK override.** To use a separate SDK installation, set an absolute path to the SDK root or the directory containing `nvvfx`. Nexus checks the `NR_NEXUS_VFG_SDK_DIR` launch environment variable first, then `NRIndependentVFGSdkDirectory` under `[RenoDX.DLSS5]` in the game's `ReShade.ini`. With neither override set, it uses the bundled runtime.
 
@@ -849,7 +849,7 @@ NVIDIA VFG 用相邻两张颜色帧生成中间画面，并在游戏原窗口呈
 
 VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输入转换为 PQ，再将生成帧转换回 FP16 scRGB 呈现。游戏基础帧保留原始 HDR 信号，缺少 VFG 组件或某一帧无法生成时仍继续显示。HDR10 插帧已在 DirectX 12 和 DX11 Bridge 游戏中观察到实际出屏。scRGB 已在 DirectX 12 测试窗口验证。
 
-在 4K 双 Pass NR 下，提高倍数可能增加总出屏帧数，同时降低游戏基础帧率。DX11 Bridge 实测的 4× 也出现了插帧间距不均。
+在 4K 多 Pass NR 下，VFG 可能让屏幕显示更多帧，同时降低游戏基础帧率并推迟游戏帧出屏。若画面不够连贯或操作变迟缓，可尝试降低倍率，并在同一场景与关闭独立帧生成时对照。
 
 **高级 SDK 路径覆盖。** 使用另行安装的 SDK 时，填写 SDK 根目录或 `nvvfx` 所在父目录的绝对路径。Nexus 优先使用游戏启动环境变量 `NR_NEXUS_VFG_SDK_DIR`，其次是游戏的 `ReShade.ini` 中 `[RenoDX.DLSS5]` 下的 `NRIndependentVFGSdkDirectory`，两项均未设置时使用包内运行时。
 
