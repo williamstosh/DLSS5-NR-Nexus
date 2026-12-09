@@ -859,7 +859,10 @@ inline void RunGeneratorWorker(Worker& worker) {
       error = {input_status == DXGI_ERROR_DEVICE_REMOVED ? vfg::Status::DEVICE_REMOVED : vfg::Status::D3D12_FAILED,
                "Wait for VFG input", input_status};
     }
-    if (input_status == S_OK) batch.observed_input_ready.store(Clock::now(), std::memory_order_release);
+    if (input_status == S_OK) {
+      batch.observed_input_ready.store(Clock::now(), std::memory_order_release);
+      SetEvent(worker.output_changed.get());
+    }
     if (input_status == S_OK && !batch.cancelled.load(std::memory_order_acquire)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       observe_input();
@@ -877,7 +880,7 @@ inline void RunGeneratorWorker(Worker& worker) {
 #endif
           const auto started = Clock::now();
           batch.started_at[phase - 1].store(started, std::memory_order_release);
-          if (phase == batch.FirstPhase()) SetEvent(worker.output_changed.get());
+          SetEvent(worker.output_changed.get());
           const auto submitted = generator->SubmitPhase(phase, *bank * vfg::MAX_OUTPUT_SLOTS + phase - 1, run_trace);
 #if defined(NR_NEXUS_DEV_CONTROL)
           work.submit_end = stamp();
@@ -2092,21 +2095,31 @@ inline Clock::time_point Window::PaceInterpolation(
         continue;
       }
       Clock::duration cost;
+      bool preparing_input;
       {
         std::shared_lock lock(worker_->mutex);
         cost = worker_->phase_cost[preparing - 1];
+        preparing_input = (preparing == batch.FirstPhase() && worker_->active_batch.get() == &batch);
         if (preparing == batch.FirstPhase()) {
           cost = std::max(cost, worker_->first_submission_cost);
         }
       }
       const auto started = batch.started_at[preparing - 1].load(std::memory_order_acquire);
-      const auto expected = started + cost;
-      if (started != Clock::time_point{} && expected > sampled) {
-        const auto forecast = plan_phase(sampled, base, preparing, expected, false);
+      const auto input_ready = batch.observed_input_ready.load(std::memory_order_acquire);
+      const auto waiting_for_pack = (preparing_input && pending.images->input_ready->GetCompletedValue() < batch.input_value);
+      if (started != Clock::time_point{} || waiting_for_pack || (preparing_input && input_ready != Clock::time_point{})) {
+        // A submitted D3D pack can reach the model just after B becomes readable.
+        // Wake on input/Run/phase progress, and price any time past B's own slot.
+        const auto recheck = sampled + std::chrono::milliseconds(1);
+        auto work_begin = (started == Clock::time_point{} ? input_ready : started);
+        if (work_begin == Clock::time_point{}) work_begin = sampled;
+        const auto expected = std::max(sampled, work_begin + cost);
+        const auto review_at = (started == Clock::time_point{} || expected == sampled ? recheck : expected);
+        const auto forecast = plan_phase(sampled, base, preparing, std::max(review_at, expected), false);
         if (forecast.phase && (phase == 0 || plan_phase(sampled, base, phase, sampled, false,
                 GamePacing::Accepted{.accepted_at = forecast.phase->accepted_at, .display_at = forecast.phase->display_at},
                 forecast.extra_base_age).phase)) {
-          wait_for_change(expected, base_only->submit_at, preparing);
+          wait_for_change(review_at, base_only->submit_at, preparing);
           continue;
         }
       }
