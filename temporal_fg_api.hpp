@@ -120,13 +120,32 @@ inline constexpr UINT NVIDIA_VFG_RETRY_PACING_FLAGS = DXGI_PRESENT_DO_NOT_WAIT |
 inline constexpr GUID NVIDIA_VFG_STATUS_DXGI{0x0006afac, 0x4c8d, 0x4ee7, {0xaa, 0x2f, 0xb3, 0x8d, 0xbd, 0xa5, 0xdd, 0xb5}};
 inline constexpr GUID NVIDIA_VFG_OUTPUT_LIMIT_DXGI{0x3cf5e8af, 0x4efb, 0x46c5, {0x8a, 0xb6, 0x1a, 0xfa, 0xf8, 0x60, 0x9f, 0x81}};
 
-struct VfgOutputLimitDxgi {
+struct OutputLimitStatus {
   uint32_t target_fps = 0;
   PacingOwner owner = PacingOwner::UNCONFIRMED;
   uint64_t software_waits = 0;
   float accepted_fps = 0.f;
-  bool operator==(const VfgOutputLimitDxgi&) const = default;
+  bool operator==(const OutputLimitStatus&) const = default;
 };
+using VfgOutputLimitDxgi = OutputLimitStatus;
+
+// The FSR frontend and its companion exchange only this window's request
+// and the owner's actual result. Older companions ignore these private keys.
+inline constexpr GUID INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI{0xc3adf90a, 0x957a, 0x4d42, {0xb6, 0x45, 0x32, 0xef, 0x71, 0xd9, 0x24, 0xe6}};
+inline constexpr GUID INDEPENDENT_FG_OUTPUT_LIMIT_STATUS_DXGI{0xdbc4d4f7, 0x60e2, 0x48b2, {0xb3, 0x12, 0x98, 0x25, 0x93, 0xda, 0x21, 0x77}};
+
+struct OutputLimitRequestDxgi {
+  uint64_t buffer_generation = 0;
+  uint32_t target_fps = 0;
+  bool operator==(const OutputLimitRequestDxgi&) const = default;
+};
+
+struct OutputLimitStatusDxgi {
+  uint64_t buffer_generation = 0;
+  OutputLimitStatus limit;
+  bool operator==(const OutputLimitStatusDxgi&) const = default;
+};
+
 enum class VfgAvailability : uint32_t {
   DISABLED,
   WARMING,
