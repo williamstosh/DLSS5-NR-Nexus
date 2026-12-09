@@ -487,7 +487,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"));
   }
 #endif
-  source_cadence_ = (limit_source ? source : SourceCadence{});
+  source_cadence_ = (budget_candidate ? source : SourceCadence{});
   wake_.notify_all();
   if (!nonblocking && deadline != Clock::time_point{}) {
     // The B is already owned by the backend. Time since the previous return
@@ -515,7 +515,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       wake_.wait_until(lock, recheck);
     }
   }
-  if (limit_source && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence) {
+  if (budget_candidate && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence) {
     // Re-anchor to the actual return so a long frame cannot bank catch-up turns.
     source_cadence_.returned = Clock::now();
   }
@@ -646,11 +646,17 @@ inline void AsyncWindow::Consume() noexcept {
     output_.Query(&status_);
     status_.last_present_result = result;
     const auto settings = settings_();
+    bool backend_became_ready = false;
     if (frame.enabled && settings.output_fps != 0 && !slot.model_cancelled.load(std::memory_order_acquire)) {
       VfgStatusDxgi vfg_status{};
       UINT status_size = sizeof(vfg_status);
       if (SUCCEEDED(chain_->GetPrivateData(NVIDIA_VFG_STATUS_DXGI, &status_size, &vfg_status))
           && status_size == sizeof(vfg_status)) {
+        backend_became_ready = vfg_status.availability == VfgAvailability::READY
+            && vfg_status.model == settings.model && vfg_status.multiplier == settings.multiplier
+            && source_status_.model == vfg_status.model && source_status_.multiplier == vfg_status.multiplier
+            && source_status_.availability != VfgAvailability::DISABLED
+            && source_status_.availability != VfgAvailability::READY;
         source_status_ = vfg_status;
       }
     } else {
@@ -666,8 +672,9 @@ inline void AsyncWindow::Consume() noexcept {
         || settings != slot.source_settings || status_.last_source_epoch != frame.source_epoch
         || status_.last_source_sequence != frame.source_sequence || status_.generated_callbacks < generated_before) {
       source_feedback_ = {};
-    } else if (source_feedback_.settings != settings || source_feedback_.epoch != frame.source_epoch
+    } else if (backend_became_ready || source_feedback_.settings != settings || source_feedback_.epoch != frame.source_epoch
                || source_feedback_.sequence != frame.source_sequence - 1) {
+      // A loaded or recovered backend gets one new chance at the full source cadence.
       source_feedback_ = {.settings = settings, .epoch = frame.source_epoch, .sequence = frame.source_sequence};
     } else {
       constexpr uint32_t EMPTY_PAIRS_BEFORE_SUSPEND = 4;
