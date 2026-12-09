@@ -87,6 +87,36 @@ struct SharedScene {
     return S_OK;
   }
 };
+class CleanSceneLease final : public IUnknown {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) noexcept override {
+    if (result == nullptr) return E_POINTER;
+    *result = nullptr;
+    if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+    *result = static_cast<IUnknown*>(this);
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+    return refs_.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  ULONG STDMETHODCALLTYPE Release() noexcept override {
+    const auto refs = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (refs == 0) delete this;
+    return refs;
+  }
+  bool Idle() const noexcept {
+    // Only the frontend and the texture's private data own this token.
+    return refs_.load(std::memory_order_acquire) == 2;
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+};
+struct BorrowableCleanScene {
+  SharedScene scene;
+  ComPtr<CleanSceneLease> lease;
+};
 struct BufferAllocation {
   ComPtr<IDXGISwapChain1> sdr_storage;
   std::vector<ApplicationBuffer> application_buffers;
@@ -461,6 +491,10 @@ class Frontend final : public IDXGISwapChain4 {
   std::array<SharedScene, 2> scenes;
   SharedScene pre_effects;
   SharedScene host_gui_scene, host_gui_layer;
+  std::array<BorrowableCleanScene, 3> host_clean_pool;
+  SharedScene* host_clean_capture = nullptr;
+  SharedScene* unfenced_host_clean = nullptr;
+  bool vfg_clean_borrow = false, host_clean_allocation_failed = false;
   ComPtr<ID3D11Texture2D> host_gui_input;
   ComPtr<ID3D11ShaderResourceView> host_gui_input_view;
   bool host_gui_needs_clean_scene = true;
@@ -651,6 +685,10 @@ class Frontend final : public IDXGISwapChain4 {
         return;
       }
       nvidia_vfg_output = true;
+      size = sizeof(version);
+      vfg_clean_borrow = metadata_prepare
+          && SUCCEEDED(physical->GetPrivateData(NVIDIA_VFG_DX11_CLEAN_BORROW, &size, &version))
+          && size == sizeof(version) && version == NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION;
       BOOL exclusive = FALSE;
       if (physical->GetFullscreenState(&exclusive, nullptr) == S_OK) {
         fullscreen.Windowed = !exclusive;
@@ -772,7 +810,12 @@ class Frontend final : public IDXGISwapChain4 {
       unfenced_vfg_scene = nullptr;
     }
     if (unfenced_gui) {
-      if (host_gui_needs_clean_scene) host_gui_scene.read_completed = next;
+      if (unfenced_host_clean != nullptr) {
+        unfenced_host_clean->read_completed = next;
+        unfenced_host_clean = nullptr;
+      } else if (host_gui_needs_clean_scene) {
+        host_gui_scene.read_completed = next;
+      }
       host_gui_layer.read_completed = next;
       unfenced_gui = false;
     }
@@ -823,6 +866,8 @@ class Frontend final : public IDXGISwapChain4 {
       pre_effects = {};
       host_gui_scene = {};
       host_gui_layer = {};
+      host_clean_pool = {};
+      host_clean_allocation_failed = false;
       host_gui_input_view.Reset();
       host_gui_input.Reset();
     }
@@ -838,6 +883,7 @@ class Frontend final : public IDXGISwapChain4 {
     host_gui_draw_attempt = 0;
     host_gui_attempt = 0;
     host_gui_ready_value = 0;
+    host_clean_capture = nullptr;
     pre_effects_attempt = 0;
     pre_effects_value = 0;
     pending_source = {};
@@ -1101,6 +1147,10 @@ class Frontend final : public IDXGISwapChain4 {
         scene->image11.Detach();
         scene->image12.Detach();
       }
+      for (auto& slot : host_clean_pool) {
+        slot.scene.image11.Detach();
+        slot.scene.image12.Detach();
+      }
       for (auto& copy : copy_slots) {
         copy.allocator.Detach();
         copy.commands.Detach();
@@ -1272,6 +1322,7 @@ class Frontend final : public IDXGISwapChain4 {
                  && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) return false;
     host_gui_attempt = 0;
     host_gui_ready_value = 0;
+    host_clean_capture = nullptr;
     D3D11_TEXTURE2D_DESC info{};
     layer->GetDesc(&info);
     if (info.Width != description.Width || info.Height != description.Height
@@ -1298,12 +1349,38 @@ class Frontend final : public IDXGISwapChain4 {
       host_gui_input = layer;
       host_gui_input_view = std::move(input_view);
     }
-    if ((host_gui_needs_clean_scene && host_gui_scene.image12 == nullptr
-         && FAILED(InitializeSharedScene(physical_description, &host_gui_scene)))
+    auto* capture = &host_gui_scene;
+    if (vfg_clean_borrow && physical_description.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+      const auto free = std::ranges::find_if(host_clean_pool, [](const BorrowableCleanScene& slot) {
+        return slot.lease != nullptr && slot.lease->Idle();
+      });
+      if (free != host_clean_pool.end()) {
+        capture = &free->scene;
+      } else if (!host_clean_allocation_failed) {
+        // Intake bounds the overlap to one staging and two accepted sources.
+        // A retained older model input can still use up the pool; keep fallback.
+        const auto empty = std::ranges::find_if(host_clean_pool, [](const BorrowableCleanScene& slot) {
+          return slot.lease == nullptr;
+        });
+        if (empty != host_clean_pool.end()) {
+          BorrowableCleanScene clean;
+          clean.lease.Attach(new (std::nothrow) CleanSceneLease);
+          if (clean.lease == nullptr || FAILED(InitializeSharedScene(physical_description, &clean.scene))
+              || FAILED(clean.scene.image12->SetPrivateDataInterface(NVIDIA_VFG_DX11_CLEAN_BORROW, clean.lease.Get()))) {
+            host_clean_allocation_failed = true;
+          } else {
+            *empty = std::move(clean);
+            capture = &empty->scene;
+          }
+        }
+      }
+    }
+    if ((host_gui_needs_clean_scene && capture->image12 == nullptr
+         && FAILED(InitializeSharedScene(physical_description, capture)))
         || (host_gui_layer.image12 == nullptr && FAILED(InitializeSharedScene(layer_description, &host_gui_layer)))) return false;
-    if (FAILED(SealReads()) || FAILED(host_gui_scene.RetireReader(true))
+    if (FAILED(SealReads()) || FAILED(capture->RetireReader(true))
         || FAILED(host_gui_layer.RetireReader(true))) return false;
-    const auto prior_reader = std::max(host_gui_scene.read_completed, host_gui_layer.read_completed);
+    const auto prior_reader = std::max(capture->read_completed, host_gui_layer.read_completed);
     if (prior_reader != 0 && FAILED(context11->Wait(completed11.Get(), prior_reader))) return false;
     // Only the SDK layer is packed. ReShade still composites its original
     // FP16 layer into the application buffer before the final B copy.
@@ -1311,9 +1388,9 @@ class Frontend final : public IDXGISwapChain4 {
       if (expand_bgra) {
         // Use the same UNORM channel conversion as B, before the host's blend.
         CopyUnpredicated(raw_color.Get(), scene);
-        DrawColor(host_gui_scene, raw_view.Get(), 0, nullptr);
+        DrawColor(*capture, raw_view.Get(), 0, nullptr);
       } else {
-        CopyUnpredicated(host_gui_scene.image11.Get(), scene);
+        CopyUnpredicated(capture->image11.Get(), scene);
       }
     }
     if (use_fp16_layer) {
@@ -1337,6 +1414,7 @@ class Frontend final : public IDXGISwapChain4 {
         ready_value = next;
       }
     }
+    host_clean_capture = capture;
     host_gui_attempt = application_attempt;
     return true;
   }
@@ -1750,7 +1828,7 @@ class Frontend final : public IDXGISwapChain4 {
         } else if (!input.media.identified) {
           // Source-matched media timing and midpoint layers are independent of the host GUI on B.
           if (full_source && host_gui_attempt == pending_source.application_attempt && input.ui == nullptr) {
-            input.final_color = host_gui_scene.image12.Get();
+            input.final_color = host_clean_capture->image12.Get();
             input.color_state = D3D12_RESOURCE_STATE_COMMON;
             input.ui = host_gui_layer.image12.Get();
             input.premultiplied_ui = true;
@@ -1850,6 +1928,9 @@ class Frontend final : public IDXGISwapChain4 {
         RememberManagedReader();
       } else {
         unfenced_gui = queued_gui_read;
+        // Keep the normal DIRECT tail as well, including the fallback in
+        // which Prepare snapshots this texture instead of holding a lease.
+        unfenced_host_clean = (queued_gui_read ? host_clean_capture : nullptr);
       }
       unfenced_pre_effects = pending_source.pre_effects_color != nullptr
                             && (!prepared || !prepare_receipt.pre_effects_not_read);

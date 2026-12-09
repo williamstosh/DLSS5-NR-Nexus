@@ -43,6 +43,9 @@ class AsyncWindow {
     Clock::duration intake_wait{};
     uint64_t arrival_qpc = 0;
     Snapshot base, scene, gui, media;
+    ComPtr<IUnknown> clean_borrow;
+    ComPtr<ID3D12Fence> clean_producer;
+    uint64_t clean_producer_value = 0;
     std::shared_ptr<SourceTextures> textures;
     Window::PreparedModel model;
     Window::QueuedBase queued_base;
@@ -167,6 +170,11 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
     if (model_thread_.joinable()) model_thread_.join();
     return E_FAIL;
   }
+  if (output_.HasCopyPackQueue()) {
+    // Missing optional private data leaves the frontend on its snapshot path.
+    chain_->SetPrivateData(NVIDIA_VFG_DX11_CLEAN_BORROW, sizeof(NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION),
+                           &NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION);
+  }
   return S_OK;
 }
 
@@ -236,13 +244,17 @@ inline void AsyncWindow::Reclaim() noexcept {
     if (slot.textures.use_count() > 1) {
       // A source can still seed a new pair or supply its GUI. Keep that
       // immutable content even though its intake slot can accept another B.
-      for (auto* snapshot : {&slot.base, &slot.scene, &slot.gui, &slot.media}) {
+      for (auto* snapshot : {&slot.base, &slot.gui, &slot.media}) {
         snapshot->image.Reset();
       }
+      if (slot.clean_producer == nullptr) slot.scene.image.Reset();
     }
     slot.textures.reset();
     slot.base.source.Reset();
     slot.scene.source.Reset();
+    slot.clean_borrow.Reset();
+    slot.clean_producer.Reset();
+    slot.clean_producer_value = 0;
     slot.gui.source.Reset();
     slot.media.source.Reset();
     slot.copy_value = 0;
@@ -329,7 +341,20 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
   const auto distinct_scene = frame.enabled && frame.final_color != nullptr && frame.final_color != frame.complete_base;
   const auto copy_gui = frame.enabled ? frame.ui : nullptr;
   const auto copy_media = frame.enabled ? frame.media.interpolation_ui : nullptr;
-  if (distinct_scene || copy_gui != nullptr || copy_media != nullptr) {
+  if (distinct_scene && copy_gui != nullptr && frame.premultiplied_ui && !frame.media.identified
+      && frame.color_state == D3D12_RESOURCE_STATE_COMMON && frame.producer_fence != nullptr && frame.producer_value != 0) {
+    UINT size = sizeof(IUnknown*);
+    ComPtr<IUnknown> lease;
+    if (SUCCEEDED(frame.final_color->GetPrivateData(NVIDIA_VFG_DX11_CLEAN_BORROW, &size, lease.GetAddressOf()))
+        && size == sizeof(IUnknown*) && lease != nullptr) {
+      slot.scene.source = frame.final_color;
+      slot.clean_borrow = std::move(lease);
+      slot.clean_producer = frame.producer_fence;
+      slot.clean_producer_value = frame.producer_value;
+    }
+  }
+  const bool snapshot_scene = distinct_scene && slot.clean_borrow == nullptr;
+  if (snapshot_scene || copy_gui != nullptr || copy_media != nullptr) {
     const auto publish_read = [&] {
       receipt->first_read_fence = copied_.Get();
       receipt->first_read_value = slot.copy_value;
@@ -341,8 +366,8 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
       slot.frame.enabled = false;
       return receipt->result;
     }
-    if (distinct_scene) result = Copy(slot.scene, frame.final_color, frame.color_state, slot);
-    if (SUCCEEDED(result) && distinct_scene && copy_gui != nullptr && frame.premultiplied_ui && !frame.media.identified) {
+    if (snapshot_scene) result = Copy(slot.scene, frame.final_color, frame.color_state, slot);
+    if (SUCCEEDED(result) && snapshot_scene && copy_gui != nullptr && frame.premultiplied_ui && !frame.media.identified) {
       // Ordinary VFG reads only the scene. The next pair uses this GUI layer
       // after B, whose producer signal still follows both snapshot copies.
       result = Execute(slot);
@@ -368,9 +393,10 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
       return receipt->result;
     }
     publish_read();
-    if (distinct_scene && slot.early_scene_value == 0) slot.early_scene_value = slot.copy_value;
+    if (snapshot_scene && slot.early_scene_value == 0) slot.early_scene_value = slot.copy_value;
   }
-  slot.frame.final_color = distinct_scene ? slot.scene.image.Get() : nullptr;
+  slot.frame.final_color = (slot.clean_borrow != nullptr ? slot.scene.source.Get()
+                                                        : distinct_scene ? slot.scene.image.Get() : nullptr);
   slot.frame.ui = copy_gui != nullptr ? slot.gui.image.Get() : nullptr;
   slot.frame.media.interpolation_ui = copy_media != nullptr ? slot.media.image.Get() : nullptr;
   slot.frame.color_state = D3D12_RESOURCE_STATE_COMMON;
@@ -487,6 +513,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   }
   slot.frame.producer_fence = copied_.Get();
   slot.frame.producer_value = slot.early_scene_value != 0 && slot.frame.enabled ? slot.early_scene_value : slot.copy_value;
+  if (slot.frame.enabled && slot.clean_borrow != nullptr) {
+    slot.frame.producer_fence = slot.clean_producer.Get();
+    slot.frame.producer_value = slot.clean_producer_value;
+  }
   slot.source_settings = (budget_candidate ? settings : Settings{});
   const auto admission = ++intake_count_;
   slot.source_budget_due = deadline;
@@ -514,6 +544,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   receipt->generation_scheduled = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (slot.arrival_qpc != 0) {
+    const bool borrowed_clean = slot.frame.enabled && slot.clean_borrow != nullptr;
     TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgIntake", TraceLoggingLevel(5),
                       TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_), "PhysicalSwapChain"),
                       TraceLoggingUInt64(slot.arrival_qpc, "SourceArrivalQpc"),
@@ -522,6 +553,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(slot.frame.color_version, "ColorVersion"),
                       TraceLoggingUInt64(xefg_stage_timing::Qpc(), "IntakeQpc"),
                       TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"),
+                      TraceLoggingBool(borrowed_clean, "BorrowedClean"),
+                      TraceLoggingUInt64(borrowed_clean ? reinterpret_cast<uintptr_t>(slot.clean_producer.Get()) : 0,
+                                         "BorrowedCleanProducerFence"),
+                      TraceLoggingUInt64(borrowed_clean ? slot.clean_producer_value : 0, "BorrowedCleanProducerValue"),
                       TraceLoggingUInt32(source_budgeted ? settings.output_fps : 0u, "SourceBudgetOutputFps"),
                       TraceLoggingUInt32(source_budgeted ? settings.multiplier : 0u, "SourceBudgetMultiplier"));
   }
@@ -589,6 +624,7 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
     // Consume can deliver a cancelled source as B-only while this thread
     // still reads the immutable packet. Reclaim waits for that borrow.
     slot.model_preparing = true;
+    auto clean_borrow = std::move(slot.clean_borrow);
     lock.unlock();
     output_.ReclaimModelCopies();
     std::shared_ptr<SourceTextures> textures;
@@ -600,9 +636,10 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
               .complete_base = slot.base.image, .clean = slot.frame.final_color, .ui = slot.frame.ui,
               .media_ui = slot.frame.media.interpolation_ui, .producer = copied_,
               .full_value = slot.copy_value, .clean_value = slot.frame.producer_value,
+              .clean_producer = slot.clean_producer,
           });
         }
-        model = output_.PrepareModel(slot.frame, textures, &slot.model_cancelled);
+        model = output_.PrepareModel(slot.frame, textures, &slot.model_cancelled, std::move(clean_borrow));
       }
     } catch (...) {
       model.result = WindowResult::FAILED;

@@ -150,6 +150,7 @@ struct SourceTextures {
   ComPtr<ID3D12Resource> complete_base, clean, ui, media_ui;
   ComPtr<ID3D12Fence> producer;
   uint64_t full_value = 0, clean_value = 0;
+  ComPtr<ID3D12Fence> clean_producer;
 };
 
 enum class ModelStage { QUEUED, INPUT_READY, SUBMITTING, CUDA, PUBLISHING, COUNT };
@@ -428,6 +429,7 @@ struct Recording {
   vfg::ScRgbCodec::Binding color_binding;
   uint64_t value = 0;
   ID3D12Fence* completion = nullptr;
+  ComPtr<IUnknown> bridge_clean_read;
   std::atomic_uint64_t* last_use = nullptr;
   std::atomic_uint64_t* last_image_read = nullptr;
   bool submitted = false, recovery = false;
@@ -450,6 +452,7 @@ struct Recording {
     batch.reset();
     textures.reset();
     source.Reset();
+    bridge_clean_read.Reset();
     destination.Reset();
     gui_source.Reset();
     gui_destination.Reset();
@@ -540,7 +543,8 @@ class Window {
   ~Window();
 
   PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
-                             const std::atomic_bool* cancelled = nullptr);
+                             const std::atomic_bool* cancelled = nullptr, ComPtr<IUnknown> clean_borrow = {});
+  bool HasCopyPackQueue() const noexcept { return packed_model_recordings_.has_value(); }
   void ReclaimModelCopies() noexcept {
     std::scoped_lock lock(model_mutex_);
     model_recordings_.RetireCompleted();
@@ -589,6 +593,9 @@ class Window {
   struct ModelSource {
     Source source;
     std::shared_ptr<const SourceTextures> textures;
+    // Only model history may repack this scene. The GUI overlay keeps its
+    // own immutable texture and must not retain the Bridge write lease.
+    ComPtr<IUnknown> clean_borrow;
     std::shared_ptr<Images> images;
     D3D12_RESOURCE_STATES scene_state = D3D12_RESOURCE_STATE_COMMON;
     bool nr_edited = false;
@@ -1322,6 +1329,10 @@ inline void RecordingPool::AbandonInFlight() noexcept {
     recording.allocator.Detach();
     recording.commands.Detach();
     recording.source.Detach();
+    if (recording.submitted) {
+      // An unprovable read must also keep the Bridge writer's lease busy.
+      recording.bridge_clean_read.Detach();
+    }
     recording.destination.Detach();
     recording.gui_source.Detach();
     recording.gui_destination.Detach();
@@ -1463,6 +1474,7 @@ inline HRESULT RecordingPool::Drain() noexcept {
 inline void RecordingPool::RetireCompleted() noexcept {
   if (fence_ == nullptr) return;
   const auto completed = fence_->GetCompletedValue();
+  if (completed == UINT64_MAX) return;
   for (auto& recording : recordings_) {
     if (&recording != unsealed_ && recording.value <= completed) {
       recording.RetireViews();
@@ -1992,7 +2004,7 @@ inline void Window::ObserveOutput() noexcept {
 
 inline Window::PreparedModel Window::PrepareModel(
     const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
-    const std::atomic_bool* cancelled) {
+    const std::atomic_bool* cancelled, ComPtr<IUnknown> clean_borrow) {
   std::scoped_lock admission(model_mutex_);
   if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return {};
   const auto settings = settings_();
@@ -2027,7 +2039,8 @@ inline Window::PreparedModel Window::PrepareModel(
   auto& current = model_history_.emplace(ModelSource{
       .source = {.epoch = frame.source_epoch, .sequence = frame.source_sequence, .color_version = frame.color_version,
                  .media_due_qpc = media_due, .media_clock = frame.media.clock},
-      .textures = std::move(textures), .scene_state = frame.color_state, .nr_edited = frame.nr_edited,
+      .textures = std::move(textures), .clean_borrow = std::move(clean_borrow),
+      .scene_state = frame.color_state, .nr_edited = frame.nr_edited,
       .identified_media = frame.media.identified, .premultiplied_ui = frame.premultiplied_ui,
   });
   std::shared_ptr<Images> images;
@@ -2049,6 +2062,11 @@ inline Window::PreparedModel Window::PrepareModel(
   }
 
   const auto has_scene = [&](const ModelSource& source) {
+    if (source.textures->clean_producer != nullptr && source.clean_borrow == nullptr) {
+      // The Bridge can already reuse the texture. Only its packed copy
+      // remains usable, and only by the model image set that owns it.
+      return source.images == images && source.source.layered && source.source.input_slot.has_value();
+    }
     return source.textures->clean != nullptr && source.textures->clean_value != 0
         && source.textures->clean != source.textures->complete_base
         && MatchesSurface(source.textures->clean->GetDesc(), surface_);
@@ -2119,6 +2137,7 @@ inline Window::PreparedModel Window::PrepareModel(
     recording->last_use = &images->last_model_use;
     recording->source = color;
     recording->destination = input.buffer;
+    if (clean) recording->bridge_clean_read = model.clean_borrow;
     const bool shared_read = state == D3D12_RESOURCE_STATE_COMMON
         && (color->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
     if (images->sc_rgb) {
@@ -2147,13 +2166,30 @@ inline Window::PreparedModel Window::PrepareModel(
         recording->commands->ResourceBarrier(1, &barrier);
       }
     }
-    result = input_queue->Wait(model.textures->producer.Get(), value);
+    auto* producer = (clean && model.textures->clean_producer != nullptr
+                          ? model.textures->clean_producer.Get() : model.textures->producer.Get());
+    result = input_queue->Wait(producer, value);
     if (FAILED(result)) {
       recording->commands->Close();
       recording->color_binding.DiscardRecording();
       return result;
     }
     result = recordings.Submit(recording);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (recording->submitted && recording->bridge_clean_read != nullptr) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgBorrowedCleanPack", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+          TraceLoggingUInt64(model_generation_, "ModelGeneration"),
+          TraceLoggingUInt64(model.source.epoch, "SourceEpoch"),
+          TraceLoggingUInt64(model.source.sequence, "SourceSequence"),
+          TraceLoggingUInt64(model.source.color_version, "ColorVersion"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(producer), "ProducerFence"),
+          TraceLoggingUInt64(value, "ProducerValue"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(recordings.Fence()), "PackFence"),
+          TraceLoggingUInt64(recording->value, "PackValue"),
+          TraceLoggingBool(images->packed_on_copy_queue, "InputPackedOnCopyQueue"));
+    }
+#endif
     if (SUCCEEDED(result)) {
       prepared.read_fence = recordings.Fence();
       prepared.read_value = recording->value;
@@ -2174,6 +2210,7 @@ inline Window::PreparedModel Window::PrepareModel(
   current.images = images;
   current.source.input_slot = current_input;
   current.source.layered = clean;
+  if (clean) current.clean_borrow.Reset();
   const auto input_value = ++input_value_;
   if (FAILED(input_queue->Signal(images->input_ready.Get(), input_value))) {
     prepared.result = WindowResult::FAILED;
