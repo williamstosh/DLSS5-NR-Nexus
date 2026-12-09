@@ -3227,12 +3227,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       .uncapped_base_start = (!fixed && cap == 0 && base_slot_ready && !base_staged && !batch->media
                                            ? std::optional(base_start) : std::nullopt),
                                        .prepare_continuous = prepare_continuous, .source_credit = source_credit});
-      if (cap != 0 && !use_paid && choice.action == playout::Action::IMAGE && base_slot_ready) {
+      // Both source-group planners have already priced the following B
+      // against the physical rolling write and the group's own meter.
+      if (cap != 0 && !use_paid && !source_credit && choice.action == playout::Action::IMAGE && base_slot_ready) {
         // Evaluate the next real B against the same history after taking this I.
         // Use the proposed I call, so this also covers caps of one frame/s.
         auto image_call = std::max(sampled, rolling_due);
         if (choice.call_at) image_call = std::max(image_call, TimeAt(*choice.call_at));
-        if (source_credit) image_call = std::max(image_call, TimeAt(source_credit->budget.Earliest(multiplier - 1)));
         if (capped_output) {
           image_call = std::max(image_call, TimeAt(capped_output->budget.Earliest(0, call_tail(choice.phase))));
         }

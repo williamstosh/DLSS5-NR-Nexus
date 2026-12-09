@@ -720,9 +720,9 @@ inline void CheckRollingPhysicalLimit() {
   near_b.index = 1;
   open_time.last_phase = 0;
   open_time.source_credit->budget.next_at = 17.9 + 2. * high_period;
-  open_time.source_credit->following_writable = 0.;
+  open_time.source_credit->following_writable = 23.6;
   Check(playout::Choose(open_group, open_time).action == playout::Action::IMAGE,
-        "VFG may hand off an already readable first I when its B is earlier than the earliest legal B-only call");
+        "VFG I now and the real B copy after 23.6 beat B-only at 33.28 despite the frozen target 20");
   near_b.state = playout::PhaseState::IN_FLIGHT;
   Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
         "VFG does not wait for an unready first I to turn overdue B-only credit into a group");
