@@ -499,9 +499,10 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disab
   vfg::AsyncWindow window(+[]() noexcept { return active->settings; });
   bool models_released = false, physical_released = false;
   const auto release_model = [&] { if (!std::exchange(models_released, true)) gate.release.release(); };
+  const auto release_physical = [&] { if (!std::exchange(physical_released, true)) present_release.release(); };
   const auto unblock = [&](Case*) {
     release_model();
-    if (!std::exchange(physical_released, true)) present_release.release();
+    release_physical();
     script->release.release();
   };
   const std::unique_ptr<Case, decltype(unblock)> permits(&test, unblock);
@@ -525,19 +526,45 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disab
     disabled = std::async(std::launch::async, [&] { window.Disable(); });
     disable_returned = disabled.wait_for(500ms) == std::future_status::ready;
   }
-  release_model();
+  // A failed wait can still leave either async call inside the fixture's gates.
+  if (!app_returned || !pack_entered || (disable && !disable_returned)) {
+    release_physical();
+    release_model();
+  }
   Check(accepted.get() == S_OK && app_returned && pack_entered && receipt.backend_sequence == 2
             && receipt.result == backend::WindowResult::WARMING && !receipt.generation_scheduled,
         "VFG accepts the next B while its private model pack is held, without a generation receipt");
   if (disable) {
     if (disabled.valid()) disabled.get();
     Check(disable_returned, "VFG disables a source while its private model pack is held");
+
+    release_physical();
+    backend::WindowStatusDx12 before_model_release;
+    const auto deadline = vfg::Clock::now() + 2s;
+    do {
+      window.Query(&before_model_release);
+      if (before_model_release.base_callbacks >= 2) break;
+      std::this_thread::sleep_for(1ms);
+    } while (vfg::Clock::now() < deadline);
+    Check(before_model_release.accepted_app_presents == 2 && before_model_release.base_callbacks == 2
+              && before_model_release.last_present_result == S_OK && test.present_count == 2
+              && script->images->input_ready->GetCompletedValue() < 2,
+          "VFG finishes both physical base calls while the cancelled model input Signal is still held");
+
+    const std::unique_ptr<void, decltype(&CloseHandle)> model_retired(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+    Check(model_retired != nullptr && script->images->input_ready->SetEventOnCompletion(2, model_retired.get()) == S_OK,
+          "VFG observes the delayed input fence retirement");
+    release_model();
+    Check(WaitForSingleObject(model_retired.get(), 2000) == WAIT_OBJECT_0,
+          "VFG retires the cancelled model input on its actual D3D12 queue");
+    Check(received_pair.wait_for(100ms) == std::future_status::timeout,
+          "VFG cancelled model preparation cannot publish a pair before resize");
   } else {
+    release_model();
     Check(received_pair.wait_for(2s) == std::future_status::ready && received_pair.get()->reference_sequence == 1,
           "VFG model worker receives the adjacent source pair before the preceding physical B returns");
   }
-  physical_released = true;
-  present_release.release();
+  release_physical();
   window.BeginResize();
   backend::WindowStatusDx12 status;
   window.Query(&status);

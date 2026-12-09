@@ -43,7 +43,7 @@ class AsyncWindow {
     ComPtr<ID3D12GraphicsCommandList> commands;
     uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
     UINT sync = 0, flags = 0;
-    bool base_closed = false, model_prepared = false;
+    bool base_closed = false, model_preparing = false, model_prepared = false;
     std::atomic_bool model_cancelled{false};
   };
   struct UnstagedBase {
@@ -189,7 +189,7 @@ inline void AsyncWindow::Reclaim() noexcept {
   const auto copied = copied_->GetCompletedValue();
   const auto read = displayed_reads_->GetCompletedValue();
   for (auto& slot : slots_) {
-    if (slot.state != State::RETIRING || copied < slot.copy_value || read < slot.read_value) continue;
+    if (slot.state != State::RETIRING || slot.model_preparing || copied < slot.copy_value || read < slot.read_value) continue;
     slot.model = {};
     if (slot.textures.use_count() > 1) {
       // A source can still seed a new pair or supply its GUI. Keep that
@@ -422,8 +422,9 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
     }
 
     auto& slot = *next();
-    // Consume may take physical ownership now, but the slot and snapshots
-    // stay immutable until the prepared-model receipt has been published.
+    // Consume can deliver a cancelled source as B-only while this thread
+    // still reads the immutable packet. Reclaim waits for that borrow.
+    slot.model_preparing = true;
     lock.unlock();
     output_.NotifySourceAccepted();
     output_.ReclaimModelCopies();
@@ -444,8 +445,10 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
       model.result = WindowResult::FAILED;
     }
     lock.lock();
+    if (slot.model_cancelled.load(std::memory_order_acquire)) output_.CloseModelOutput(model);
     slot.textures = std::move(textures);
     slot.model = std::move(model);
+    slot.model_preparing = false;
     slot.model_prepared = true;
     wake_.notify_all();
   }
@@ -475,9 +478,10 @@ inline void AsyncWindow::Consume() noexcept {
     presenting_ = &slot;
     slot.state = State::PRESENTING;
     wake_.notify_all();
-    wake_.wait(lock, [&] { return slot.model_prepared; });
+    wake_.wait(lock, [&] { return slot.model_prepared || slot.model_cancelled.load(std::memory_order_acquire); });
     auto frame = slot.frame;
     if (slot.model_cancelled.load(std::memory_order_acquire)) frame.enabled = false;
+    const auto model = (slot.model_prepared ? slot.model : Window::PreparedModel{});
     lock.unlock();
     HRESULT result = S_OK;
     bool prepared = false;
@@ -490,7 +494,7 @@ inline void AsyncWindow::Consume() noexcept {
       try {
         if (!prepared) {
           output_.Prepare(frame, &receipt, slot.arrival, slot.arrival_qpc, copied_.Get(), slot.copy_value,
-                          &slot.model, slot.intake_wait);
+                          &model, slot.intake_wait);
           prepared = true;
         }
         if (prepared) {
@@ -506,7 +510,7 @@ inline void AsyncWindow::Consume() noexcept {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    output_.CloseModelOutput(slot.model);
+    output_.CloseModelOutput(model);
     uint64_t value = 0;
     const auto sealed = output_.SignalDisplayTail(&value);
     lock.lock();
