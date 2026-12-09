@@ -38,6 +38,7 @@ class AsyncWindow {
     State state = State::FREE;
     WindowFrameDx12 frame;
     Settings source_settings;
+    bool source_budgeted = false;
     Clock::time_point arrival;
     Clock::duration intake_wait{};
     uint64_t arrival_qpc = 0;
@@ -460,6 +461,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.frame.producer_fence = copied_.Get();
   slot.frame.producer_value = slot.early_scene_value != 0 && slot.frame.enabled ? slot.early_scene_value : slot.copy_value;
   slot.source_settings = (budget_candidate ? settings : Settings{});
+  slot.source_budgeted = deadline != Clock::time_point{} && !slot.frame.media.identified;
   slot.sync = sync;
   slot.flags = flags;
   slot.model_prepared.store(false, std::memory_order_relaxed);
@@ -484,7 +486,9 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(slot.frame.source_sequence, "SourceSequence"),
                       TraceLoggingUInt64(slot.frame.color_version, "ColorVersion"),
                       TraceLoggingUInt64(xefg_stage_timing::Qpc(), "IntakeQpc"),
-                      TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"));
+                      TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"),
+                      TraceLoggingUInt32(slot.source_budgeted ? settings.output_fps : 0u, "SourceBudgetOutputFps"),
+                      TraceLoggingUInt32(slot.source_budgeted ? settings.multiplier : 0u, "SourceBudgetMultiplier"));
   }
 #endif
   source_cadence_ = (budget_candidate ? source : SourceCadence{});
@@ -596,7 +600,8 @@ inline void AsyncWindow::Consume() noexcept {
     }
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
-    const Window::Backpressure backpressure{copied_.Get(), queued_base_, draining_, slot.model_cancelled};
+    const Window::Backpressure backpressure{copied_.Get(), queued_base_, draining_, slot.model_cancelled,
+                                           slot.source_budgeted ? std::optional(slot.source_settings) : std::nullopt};
     queued_base_.store(nullptr, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;

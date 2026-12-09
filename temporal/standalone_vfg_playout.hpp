@@ -78,13 +78,23 @@ struct Phase {
 };
 
 struct SubmitBudget {
+  enum class Mode { STRICT, SOURCE_GROUP };
+
   double next_at = 0., interval_ms = 0.;
+  Mode mode = Mode::STRICT;
+
+  double Earliest(uint32_t source_phase_allowance) const noexcept {
+    // The source budget pays for one group. Only its interpolated phases
+    // can borrow; all groups still repay on the same output ledger.
+    return next_at - (mode == Mode::SOURCE_GROUP ? source_phase_allowance * interval_ms : 0.);
+  }
 
   SubmitBudget After(double submitted_at) const noexcept {
+    if (mode == Mode::SOURCE_GROUP) return {std::max(next_at, submitted_at) + interval_ms, interval_ms, mode};
+    // The existing per-frame route preserves its phase through a late wake.
+    // After missing a whole interval, idle time no longer funds a correction.
     const auto next = next_at + interval_ms;
-    // Preserve cadence through a late wake. After a missed whole interval,
-    // start again at the real submit so idle time cannot fund a burst.
-    return {submitted_at < next ? next : submitted_at + interval_ms, interval_ms};
+    return {submitted_at < next ? next : submitted_at + interval_ms, interval_ms, mode};
   }
 };
 

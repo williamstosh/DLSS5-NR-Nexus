@@ -354,12 +354,34 @@ inline void CheckContinuousCap() {
   for (size_t i = 0; i < 1040; ++i) {
     clock = clock.After(clock.next_at + (i % 2 == 0 ? .6 : 0.));
   }
-  Check(std::abs(clock.next_at - 10000.) < 1.e-7, "VFG 104 budget retains exactly 1040 opportunities over 10 seconds");
+  Check(std::abs(clock.next_at - 10000.) < 1.e-7, "VFG 104 strict budget retains its original late-wake correction");
   const auto missed_slot = clock.next_at + PERIOD;
   Check(clock.After(missed_slot).next_at == missed_slot + PERIOD, "VFG misses one full slot without banking a second call");
   const auto after_idle = clock.next_at + 50. * PERIOD;
   clock = clock.After(after_idle);
   Check(clock.next_at == after_idle + PERIOD, "VFG 104 budget accrues no slots while idle");
+  Check(clock.Earliest(3) == after_idle + PERIOD, "VFG the strict route cannot spend a source group allowance");
+  clock.mode = SubmitBudget::Mode::SOURCE_GROUP;
+  for (uint32_t phase = 1; phase < 4; ++phase) {
+    Check(clock.Earliest(3) <= after_idle + 1.e-9, "VFG paid 4x source can deliver one ready group");
+    clock = clock.After(after_idle);
+  }
+  Check(std::abs(clock.Earliest(3) - after_idle - PERIOD) < 1.e-9,
+        "VFG a second source group cannot spend the first group's allowance");
+  clock.mode = SubmitBudget::Mode::STRICT;
+  Check(clock.Earliest(3) == clock.next_at, "VFG B-only inherits the outstanding group debt without borrowing");
+
+  // Uncapped Nexus native entry medians from the game's 26 FPS reference.
+  constexpr std::array GROUP_PICTURES{21.36, 31.05, 42.10, 50.89};
+  clock = {GROUP_PICTURES.front(), PERIOD, SubmitBudget::Mode::SOURCE_GROUP};
+  for (size_t group_index = 0; group_index < 12; ++group_index) {
+    const auto source = group_index * GROUP_PICTURES.size() * PERIOD;
+    for (const auto picture : GROUP_PICTURES) {
+      const auto sent = source + picture;
+      Check(sent >= clock.Earliest(3), "VFG source-paced output keeps the game-cap reference's unclamped phase slots");
+      clock = clock.After(sent);
+    }
+  }
 }
 
 inline void Run() {

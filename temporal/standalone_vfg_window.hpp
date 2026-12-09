@@ -488,6 +488,7 @@ class Window {
     const std::atomic<const QueuedBase*>& queued_base;
     const std::atomic_bool& draining;
     const std::atomic_bool& source_cancelled;
+    std::optional<Settings> source_budget;
 
     bool Cancelled() const noexcept {
       return draining.load(std::memory_order_acquire) || source_cancelled.load(std::memory_order_acquire);
@@ -2543,10 +2544,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const double min_display_step = (observed_display_period > 0. ? observed_display_period
                                      : source_step > 0. ? source_step : 1.);
     const double cap_period = (cap != 0 ? 1000. / cap : 0.);
-    const double step = std::max(min_display_step, cap_period);
     const bool driver_vrr_active = display_vrr_.status == DisplayVrrStatus::OK && display_vrr_.enabled;
     const bool fixed = (!allow_tearing && !driver_vrr_active && fixed_clock_.IsValid() && !cancel_output
                         && (paired || pending.playout || cap != 0));
+    const bool source_paced = (!fixed && cap != 0 && paired && !batch->media && backpressure != nullptr
+                               && backpressure->source_budget == current_settings_);
+    const double step = (source_paced ? min_display_step : std::max(min_display_step, cap_period));
     const double fixed_budget_wait_floor = (fixed && cap != 0 && last_output_submitted_ != Clock::time_point{}
                                                 ? Milliseconds(last_output_submitted_) + cap_period : now);
     // The flag permits tearing but gives no evidence that any submitted image
@@ -2572,19 +2575,25 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const double base_tail = (base_staged && !staged_copy_pending ? Milliseconds(submit_cost_) : copy_submit)
         + (fixed ? 0. : Milliseconds(base_display_cost_));
     const double timer_tail = Milliseconds(timer_latency_);
-    std::optional<playout::CappedOutput> capped_output;
-    playout::PresentationWork capped_base_work;
+    std::optional<playout::SubmitBudget> physical_budget;
     if (!fixed && cap != 0 && !cancel_output) {
       auto next_submit = next_budget_submission_.value_or(now);
       if (!next_budget_submission_ && last_output_submit_begin_ != Clock::time_point{}) {
         next_submit = Milliseconds(last_output_submit_begin_) + cap_period;
       }
+      physical_budget = playout::SubmitBudget{next_submit, cap_period};
+    }
+    // On the source-paced route this is an egress bound only. The original
+    // playout still owns phase timing and uses the same B protection as cap=0.
+    std::optional<playout::CappedOutput> capped_output;
+    playout::PresentationWork capped_base_work;
+    if (physical_budget && !source_paced) {
       const playout::PresentationWork base_work{.record_ms = Milliseconds(copy_cost_),
           .gpu_copy_ms = Milliseconds(base_copy_gpu_cost_), .submit_ms = Milliseconds(submit_cost_),
           .display_ms = Milliseconds(base_display_cost_)};
       auto image_work = base_work;
       image_work.after_receipt_ms = Milliseconds(display_cost_);
-      capped_output = playout::CappedOutput{.budget = {next_submit, cap_period}, .image = image_work,
+      capped_output = playout::CappedOutput{.budget = *physical_budget, .image = image_work,
                                             .following_base = base_work,
                                             .first_scan_at = (full_scan_ms > 0. ? std::optional(earliest_distinct_scan) : std::nullopt)};
       capped_base_work = base_work;
@@ -2651,7 +2660,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (capped_output) {
           capped_successor_natural = natural_next;
         } else {
-          successor_due = std::max(natural_next, baseline_b + (fixed ? step : cap_period));
+          successor_due = std::max(natural_next, baseline_b + (fixed ? step : 0.));
         }
       }
     }
@@ -2946,8 +2955,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     // A legal copy into the owner's current buffer may run during this
     // interval. Consume the output budget only at physical Present.
-    const auto* submit_budget = (capped_output ? &capped_output->budget : nullptr);
-    const auto budget_target = (submit_budget != nullptr ? TimeAt(submit_budget->next_at) : Clock::time_point{});
+    const bool delivered_image = (last_picture_.source == pending.source.sequence && !last_picture_.IsBase());
+    const auto source_phase_allowance = (source_paced && (generated || delivered_image) ? multiplier - 1 : 0u);
+    if (source_phase_allowance != 0) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
+    const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
+    const auto budget_target = (submit_budget != nullptr
+        ? TimeAt(submit_budget->Earliest(source_phase_allowance)) : Clock::time_point{});
 
     auto current = chain_->GetCurrentBackBufferIndex();
     if (generated) {
