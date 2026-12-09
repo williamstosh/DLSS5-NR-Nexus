@@ -221,6 +221,9 @@ inline void Run() {
   constexpr std::array<int64_t, 8> refresh_ordinals{3, 5, 6, 8, 9, 11, 12, 14};
   std::array<Opportunity, refresh_ordinals.size() - 1> clock_slots{};
   auto ordinal = fixed_clock.FirstAllowedAtOrAfter(25);
+  check(fixed_clock.FirstAtOrAfter(26.) == 4 && fixed_clock.FirstAllowedAtOrAfter(26.) == 5
+            && fixed_clock.FirstAtOrAfter(42.) == fixed_clock.FirstAllowedAtOrAfter(42.),
+        "VFG cap delay is the difference between available physical and entitled slots");
   for (std::size_t slot = 0; slot < clock_slots.size(); ++slot) {
     check(ordinal == refresh_ordinals[slot], "VFG 120 Hz / 80 FPS uses fractional refresh entitlement");
     const auto next = fixed_clock.NextAllowed(*ordinal);
@@ -250,6 +253,19 @@ inline void Run() {
         "VFG consistent ordinal and QPC observations confirm the 120 Hz fixed grid");
   check(!classifier.Observe(103, QPC_ORIGIN + 2 * REFRESH + 10., true) && !classifier.IsFixed(),
         "VFG real cadence shift invalidates the previously confirmed fixed grid");
+  classifier.Reset(120, 1);
+  for (int64_t refresh = 0; refresh < 3; ++refresh) {
+    const auto time = QPC_ORIGIN + REFRESH * refresh;
+    check(!classifier.Observe(100 + refresh, time, false),
+          "VFG a nominal clock or unmatched feedback alone cannot prove fixed output");
+    const auto matched = classifier.Observe(100 + refresh, time, true);
+    check(matched == (refresh == 2),
+          "VFG trusts matched fixed cadence without a SyncInterval request");
+    check(classifier.Observe(100 + refresh, time, true) == matched,
+          "VFG does not count a repeated read of the same refresh as evidence");
+  }
+  check(!classifier.Observe(103, QPC_ORIGIN + 2 * REFRESH + 10., false),
+        "VFG a contrary physical clock sample invalidates an earlier fixed grid");
 
   VariableRefresh capped_vrr(4, REFRESH);
   constexpr double CAP_PERIOD = 1000. / OUTPUT_CAP;
@@ -257,12 +273,13 @@ inline void Run() {
     return CanObserveVariableRefresh(queue_backed, cap_gap) && capped_vrr.Observe(interval);
   };
   check(!observe_capped_interval(2 * CAP_PERIOD, true, true) && !observe_capped_interval(20., false, false)
-            && capped_vrr.PeriodMs() == REFRESH,
+            && capped_vrr.PeriodMs() == REFRESH && !capped_vrr.HasObservations(),
         "VFG cap idle and intervals without queue-backed evidence do not change the VRR seed");
   for (int refresh = 0; refresh < 5; ++refresh) {
     check(observe_capped_interval(20., true, false), "VFG an active cap admits real queue-backed refresh intervals");
   }
-  check(capped_vrr.PeriodMs() == 20. && std::max(capped_vrr.PeriodMs(), CAP_PERIOD) == 20.,
+  check(capped_vrr.HasObservations() && capped_vrr.PeriodMs() == 20.
+            && std::max(capped_vrr.PeriodMs(), CAP_PERIOD) == 20.,
         "VFG adjacent measured 50 Hz opportunities control pacing under an 80 FPS cap");
 
   VariableRefresh vrr(4, REFRESH);

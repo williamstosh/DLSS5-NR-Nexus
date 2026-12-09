@@ -103,13 +103,13 @@ class FixedOpportunityClock {
   }
 
   std::optional<int64_t> FirstAllowedAtOrAfter(double time_ms) const {
+    const auto ordinal = FirstAtOrAfter(time_ms);
+    if (!ordinal || Allowed(*ordinal)) return ordinal;
+    return NextAllowed(*ordinal);
+  }
+
+  std::optional<int64_t> FirstAtOrAfter(double time_ms) const {
     if (!IsValid() || !std::isfinite(time_ms)) return std::nullopt;
-
-    const auto allowed_at_or_after = [this](int64_t ordinal) -> std::optional<int64_t> {
-      if (Allowed(ordinal)) return ordinal;
-      return NextAllowed(ordinal);
-    };
-
     constexpr auto MIN_ORDINAL = (std::numeric_limits<int64_t>::min)();
     constexpr auto MAX_ORDINAL = (std::numeric_limits<int64_t>::max)();
     constexpr double SIGNED_ORDINAL_LIMIT = 0x1p63;
@@ -123,7 +123,7 @@ class FixedOpportunityClock {
         ++ordinal;
       }
       if ((ordinal == MIN_ORDINAL || TimeOf(ordinal - 1) < time_ms) && TimeOf(ordinal) >= time_ms) {
-        return allowed_at_or_after(ordinal);
+        return ordinal;
       }
     }
 
@@ -140,7 +140,7 @@ class FixedOpportunityClock {
         high = middle;
       }
     }
-    return allowed_at_or_after(low);
+    return low;
   }
 
  private:
@@ -172,35 +172,35 @@ class FixedRefreshClassifier {
     refresh_denominator_ = refresh_denominator;
     candidate_clock_ = {};
     aligned_intervals_ = 0;
+    last_matched_.reset();
   }
 
-  // Observations must belong to one output chain and carry its unwrapped
-  // physical refresh ordinal. Reset on a real clock or output change.
-  bool Observe(int64_t ordinal, double qpc_ms, bool fixed_sync_eligible) {
-    if (!fixed_sync_eligible) {
-      Reset(refresh_numerator_, refresh_denominator_);
-      return false;
-    }
+  // Clock-only samples may contradict the grid. Confirm it with new scans
+  // matched to this chain's own presents, regardless of the requested sync.
+  bool Observe(int64_t ordinal, double qpc_ms, bool matches_present) {
     if (!std::isfinite(qpc_ms)) return IsFixed();
     if (candidate_clock_.IsValid()) {
-      if (ordinal <= last_ordinal_ || qpc_ms <= last_qpc_ms_) return IsFixed();
+      if (ordinal < last_ordinal_ || (ordinal > last_ordinal_ && qpc_ms <= last_qpc_ms_)) return IsFixed();
+      if (ordinal == last_ordinal_ && (!matches_present || last_matched_ == ordinal)) return IsFixed();
 
       // Compare against the same measured anchor, even across missed polls.
       // A narrow phase band allows timestamp jitter without matching a
       // different cadence by rounding each isolated interval to a grid cell.
       const double phase_error_ms = std::abs(qpc_ms - candidate_clock_.TimeOf(ordinal));
       if (phase_error_ms <= candidate_clock_.PeriodMs() / 8.) {
-        if (aligned_intervals_ < REQUIRED_INTERVALS) {
+        if (matches_present && aligned_intervals_ < REQUIRED_INTERVALS) {
           ++aligned_intervals_;
         }
       } else {
         candidate_clock_ = {};
+        aligned_intervals_ = 0;
       }
     }
-    if (!candidate_clock_.IsValid()) {
+    if (!candidate_clock_.IsValid() && matches_present) {
       candidate_clock_.Reset(ordinal, qpc_ms, refresh_numerator_, refresh_denominator_);
       aligned_intervals_ = 0;
     }
+    if (matches_present) last_matched_ = ordinal;
     last_ordinal_ = ordinal;
     last_qpc_ms_ = qpc_ms;
     return IsFixed();
@@ -216,6 +216,7 @@ class FixedRefreshClassifier {
   int64_t last_ordinal_ = 0;
   double last_qpc_ms_ = 0.;
   unsigned int aligned_intervals_ = 0;
+  std::optional<int64_t> last_matched_;
 };
 
 // Only feed adjacent, actual same-chain intervals. A configured cap can
@@ -284,6 +285,7 @@ class VariableRefresh {
 
   // Zero means there is no estimate yet.
   double PeriodMs() const { return period_ms_; }
+  bool HasObservations() const { return sample_count_ != 0; }
 
  private:
   // Even at 8x (half-life 4.5 opportunities), the omitted mass is below 1e-12.

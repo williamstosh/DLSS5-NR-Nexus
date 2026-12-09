@@ -602,6 +602,7 @@ def reduce_vfg_timeline(trace, displays=None):
                       reachable_base=fields.get("ReachableBase") in ("true", "1") if "ReachableBase" in fields else None,
                       rolling_plan=fields.get("UsedRollingPlan") in ("true", "1") if "UsedRollingPlan" in fields else None,
                       fixed_opportunity=fields.get("FixedOpportunity") in ("true", "1") if "FixedOpportunity" in fields else None,
+                      observed_cadence=fields.get("ObservedCadence") in ("true", "1") if "ObservedCadence" in fields else None,
                       opportunity_from_arrival_us=get("OpportunityFromArrivalUs") if get("OpportunityWidthUs") else None,
                       opportunity_width_us=get("OpportunityWidthUs") or None,
                       natural_base_from_arrival_us=get("NaturalBaseFromArrivalUs") if get("OpportunityWidthUs") else None,

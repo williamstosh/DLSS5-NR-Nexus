@@ -515,7 +515,7 @@ class Window {
     uint32_t considered_phases = 0, remaining_at_close = 0;
     uint32_t reachable_phases = 0, optional_holds = 0;
     int64_t opportunity_us = 0, opportunity_width_us = 0, natural_base_us = 0;
-    bool reachable_base = false, used_rolling_plan = false, fixed_opportunity = false;
+    bool reachable_base = false, used_rolling_plan = false, fixed_opportunity = false, observed_cadence = false;
     InterpolationEnd end_reason = InterpolationEnd::NONE;
 #endif
   };
@@ -1701,7 +1701,8 @@ inline void Window::ObserveOutput() noexcept {
   }
   DXGI_FRAME_STATISTICS statistics{};
   const auto status = chain_->GetFrameStatistics(&statistics);
-  if (status == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
+  const bool has_clock = (status == S_OK && statistics.SyncQPCTime.QuadPart > 0 && statistics.SyncRefreshCount != 0);
+  if (status == DXGI_ERROR_FRAME_STATISTICS_DISJOINT || (!has_clock && fixed_clock_.IsValid())) {
     fixed_clock_ = {};
     last_fixed_slot_.reset();
     refresh_clock_at_ = {};
@@ -1709,25 +1710,33 @@ inline void Window::ObserveOutput() noexcept {
     output_queued_ = false;
     ++pacing_epoch_;
   }
-  if (status != S_OK || statistics.SyncQPCTime.QuadPart <= 0 || statistics.SyncRefreshCount == 0) return;
+  if (!has_clock) return;
   LARGE_INTEGER frequency{}, qpc{};
   if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&qpc)
       || qpc.QuadPart < statistics.SyncQPCTime.QuadPart || frequency.QuadPart <= 0) return;
   const auto observed_at = Clock::now();
   const auto clock_sample = observed_at - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(
       static_cast<double>(qpc.QuadPart - statistics.SyncQPCTime.QuadPart) / static_cast<double>(frequency.QuadPart)));
+  const bool matched_scan = MatchesPresentRefresh(last_output_ordinal_, statistics.PresentCount,
+                                                  statistics.PresentRefreshCount, statistics.SyncRefreshCount)
+      && InPhysicalPresentInterval(clock_sample, last_output_submit_begin_, observed_at);
   const bool previously_queued = output_queued_;
   output_queued_ = ReadPresentFeedback(last_output_ordinal_, statistics.PresentCount, statistics.PresentRefreshCount)
       == PresentFeedback::QUEUED;
   const auto refresh_delta = static_cast<int32_t>(statistics.SyncRefreshCount - refresh_raw_);
-  if (clock_sample > refresh_clock_at_ && (refresh_delta > 0 || refresh_clock_at_ == Clock::time_point{})) {
-    const auto preceding_refresh = refresh_clock_at_;
+  const auto preceding_refresh = refresh_clock_at_;
+  const bool new_clock = (clock_sample > preceding_refresh && (refresh_delta > 0 || preceding_refresh == Clock::time_point{}));
+  if (new_clock) {
     if (refresh_clock_at_ == Clock::time_point{}) {
       refresh_ordinal_ = statistics.SyncRefreshCount;
     } else {
       refresh_ordinal_ += refresh_delta;
     }
-    const bool fixed = fixed_classifier_.Observe(refresh_ordinal_, Milliseconds(clock_sample), pacing_sync_ > 0);
+    refresh_raw_ = statistics.SyncRefreshCount;
+    refresh_clock_at_ = clock_sample;
+  }
+  if (new_clock || (matched_scan && last_output_scan_ == Clock::time_point{} && refresh_delta == 0)) {
+    const auto fixed = fixed_classifier_.Observe(refresh_ordinal_, Milliseconds(clock_sample), matched_scan);
     if (fixed != fixed_clock_.IsValid()) {
       if (fixed) {
         fixed_clock_.Reset(refresh_ordinal_, Milliseconds(clock_sample),
@@ -1741,18 +1750,13 @@ inline void Window::ObserveOutput() noexcept {
     }
     const bool queue_backed = (refresh_delta == 1 && previously_queued && last_output_submitted_ <= preceding_refresh);
     const bool cap_gap = (cap_idle_end_ > preceding_refresh && cap_idle_begin_ < clock_sample);
-    if (preceding_refresh != Clock::time_point{} && !fixed
+    if (new_clock && preceding_refresh != Clock::time_point{} && !fixed
         && pacing::CanObserveVariableRefresh(queue_backed, cap_gap)) {
       variable_refresh_.Observe(Milliseconds(clock_sample - preceding_refresh));
     }
-    refresh_raw_ = statistics.SyncRefreshCount;
-    refresh_clock_at_ = clock_sample;
   }
 
-  if (last_output_scan_ != Clock::time_point{}
-      || !MatchesPresentRefresh(last_output_ordinal_, statistics.PresentCount,
-                                statistics.PresentRefreshCount, statistics.SyncRefreshCount)
-      || !InPhysicalPresentInterval(clock_sample, last_output_submit_begin_, observed_at)) return;
+  if (last_output_scan_ != Clock::time_point{} || !matched_scan) return;
   last_output_scan_ = clock_sample;
   if (fixed_clock_.IsValid()) {
     const auto retired_slot = refresh_ordinal_ + (last_output_was_base_ && pacing_sync_ > 1 ? pacing_sync_ - 1 : 0);
@@ -2210,6 +2214,7 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingBool(pending.reachable_base, "ReachableBase"),
         TraceLoggingBool(pending.used_rolling_plan, "UsedRollingPlan"),
         TraceLoggingBool(pending.fixed_opportunity, "FixedOpportunity"),
+        TraceLoggingBool(pending.observed_cadence, "ObservedCadence"),
         TraceLoggingUInt32(pending.optional_holds, "OptionalHoldCount"),
         TraceLoggingBool(pending.first_base_opportunity.has_value(), "HasBaseFirstOpportunity"),
         TraceLoggingInt64(pending.first_base_opportunity
@@ -2315,8 +2320,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const double period = std::max(display_period, cap_period);
     const auto budget_floor = (cap != 0 && last_output_submitted_ != Clock::time_point{}
                                    ? Milliseconds(last_output_submitted_) + cap_period : now);
+    double physical_submit_at = now;
     double submit_at = std::max(now, budget_floor);
     std::optional<int64_t> fixed_slot;
+    bool fixed_budget_wait = false;
     const bool use_fixed = (fixed_clock_.IsValid() && !cancelled() && (active_pair || cap != 0));
     const double lead = copy_submit + (use_fixed ? 0. : Milliseconds(display_cost_));
     const double base_tail = copy_submit + (use_fixed ? 0. : Milliseconds(base_display_cost_));
@@ -2324,11 +2331,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const double wake_latency = Milliseconds(timer_latency_);
     double first = submit_at + continuous_lead;
     if (use_fixed) {
-      fixed_slot = fixed_clock_.FirstAllowedAtOrAfter(now);
-      if (fixed_slot && last_fixed_slot_ && *fixed_slot <= *last_fixed_slot_) {
-        fixed_slot = fixed_clock_.NextAllowed(*last_fixed_slot_);
+      auto physical_slot = fixed_clock_.FirstAtOrAfter(now);
+      if (physical_slot && last_fixed_slot_ && *physical_slot <= *last_fixed_slot_) {
+        physical_slot = *last_fixed_slot_ + 1;
       }
-      if (fixed_slot) {
+      if (physical_slot) {
+        fixed_slot = (fixed_clock_.Allowed(*physical_slot) ? physical_slot : fixed_clock_.NextAllowed(*physical_slot));
+      }
+      if (fixed_slot && physical_slot) {
+        fixed_budget_wait = (*fixed_slot > *physical_slot);
         first = fixed_clock_.TimeOf(*fixed_slot);
         submit_at = pacing::FixedDecisionAt(first, fixed_clock_.PeriodMs(), continuous_lead, wake_latency);
       }
@@ -2337,11 +2348,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         // A later acceptance can replace a queued predecessor on the same scan.
         // Use same-chain feedback when present, otherwise the causal period estimate.
         const auto distinct_from = Milliseconds(last_output_submitted_) + display_period;
-        submit_at = std::max(submit_at, distinct_from);
+        physical_submit_at = std::max(physical_submit_at, distinct_from);
         if (last_output_scan_ != Clock::time_point{}) {
-          submit_at = std::max(submit_at, Milliseconds(last_output_scan_));
+          physical_submit_at = std::max(physical_submit_at, Milliseconds(last_output_scan_));
         }
       }
+      submit_at = std::max(budget_floor, physical_submit_at);
       first = submit_at + continuous_lead;
       if (next_held_slot_) {
         if (first < *next_held_slot_ + period) {
@@ -2357,7 +2369,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
     }
 
-    const bool output_budget_wait = (cap != 0 && (fixed_slot ? submit_at > now : budget_floor > now));
+    const bool output_budget_wait = (cap != 0 && (fixed_slot ? fixed_budget_wait : budget_floor > physical_submit_at));
+#if defined(NR_NEXUS_DEV_CONTROL)
+    pending.fixed_opportunity = fixed_slot.has_value();
+    pending.observed_cadence = fixed_slot.has_value() || variable_refresh_.HasObservations();
+#endif
     auto& batch = pending.batch;
     const auto* next = (backpressure != nullptr ? backpressure->queued_base.load(std::memory_order_acquire) : nullptr);
     if (next != nullptr && (next->epoch != pending.source.epoch || next->sequence != pending.source.sequence + 1)) {
@@ -2576,7 +2592,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         pending.natural_base_us = static_cast<int64_t>(1000. * (media_due.value_or(current_natural)
                                                                - Milliseconds(pending.source.arrival)));
         pending.used_rolling_plan = from_plan;
-        pending.fixed_opportunity = fixed_slot.has_value();
       }
 #endif
       if (legal && !slot.candidates[action].picture.IsBase()) {
