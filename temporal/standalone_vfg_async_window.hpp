@@ -35,7 +35,7 @@ class AsyncWindow {
     ComPtr<ID3D12Resource> image;
     ComPtr<ID3D12Resource> source;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    bool reused = false;
+    bool reused = false, from_retained = false;
 #endif
   };
   struct RetainedSourceStorage {
@@ -257,6 +257,9 @@ inline void AsyncWindow::Reclaim() noexcept {
   for (auto& slot : slots_) {
     if (slot.state != State::RETIRING || slot.model_preparing || copied < slot.copy_value || read < slot.read_value) continue;
     slot.model = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    slot.base.from_retained = slot.gui.from_retained = false;
+#endif
     if (slot.textures.use_count() > 1) {
       // A source can still seed a new pair or supply its GUI. Keep that
       // immutable content even though its intake slot can accept another B.
@@ -274,6 +277,10 @@ inline void AsyncWindow::Reclaim() noexcept {
         available->readers = slot.textures;
         available->base.Swap(slot.base.image);
         available->gui.Swap(slot.gui.image);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        slot.base.from_retained = slot.base.image != nullptr;
+        slot.gui.from_retained = slot.gui.image != nullptr;
+#endif
       } else {
         slot.base.image.Reset();
         slot.gui.image.Reset();
@@ -590,6 +597,9 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"),
                       TraceLoggingBool(slot.base.reused, "ReusedBaseStorage"),
                       TraceLoggingBool(slot.frame.ui != nullptr && slot.gui.reused, "ReusedGuiStorage"),
+                      TraceLoggingUInt32((slot.base.reused && slot.base.from_retained ? 1u : 0u)
+                                         | (slot.frame.ui != nullptr && slot.gui.reused && slot.gui.from_retained ? 2u : 0u),
+                                         "UsedRetainedStorageMask"),
                       TraceLoggingBool(borrowed_clean, "BorrowedClean"),
                       TraceLoggingUInt64(borrowed_clean ? reinterpret_cast<uintptr_t>(slot.clean_producer.Get()) : 0,
                                          "BorrowedCleanProducerFence"),

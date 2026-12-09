@@ -75,10 +75,37 @@ struct WindowPacingFixture {
     window.Reclaim();
     Check(slot.base.image.Get() == original_b && slot.gui.image.Get() == original_gui,
           "VFG reuses exactly the retired B and GUI backing textures");
-    // Neither an arbitrary old source nor the currently retained second source is writable.
-    Upload(gpu, slot.base.image.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x35));
-    Upload(gpu, slot.gui.image.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x63));
+    // Exercise the real early GUI copy and closed B copy, with the physical owner
+    // already busy. The intake retry must keep the same images and copy receipt.
+    window.device_ = gpu->device;
+    window.producer_ = gpu->queue;
+    window.copy_value_ = 7;
+    Check(SUCCEEDED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
+              && SUCCEEDED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
+                                                          nullptr, IID_PPV_ARGS(&slot.commands)))
+              && SUCCEEDED(slot.commands->Close()), "VFG recovered snapshot recording slot");
+    auto new_base = gpu->Texture();
+    auto new_gui = gpu->Texture();
+    Upload(gpu, new_base.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x35));
+    Upload(gpu, new_gui.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x63));
     gpu->Submit();
+    WindowFrameDx12 frame{.enabled = true, .complete_base = new_base.Get(), .ui = new_gui.Get()};
+    WindowReceiptDx12 receipt;
+    Check(window.Prepare(frame, &receipt) == WindowResult::WARMING && receipt.first_color_read_submitted,
+          "VFG real Prepare stages GUI in the returned storage");
+    window.queued_ = &window.slots_[1];
+    Check(window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == DXGI_ERROR_WAS_STILL_DRAWING
+              && slot.base_closed && slot.base.image.Get() == original_b && slot.gui.image.Get() == original_gui,
+          "VFG real Present stages the new B without overwriting live sources or consuming a busy output");
+    const auto copied = slot.copy_value;
+    Check(copied > 7 && SUCCEEDED(window.copied_->SetEventOnCompletion(copied, nullptr))
+              && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == DXGI_ERROR_WAS_STILL_DRAWING
+              && slot.copy_value == copied, "VFG intake retry uses the already copied B");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(slot.base.from_retained && slot.base.reused && slot.gui.from_retained && slot.gui.reused,
+          "VFG both actual matching copies consumed retired storage");
+#endif
+    window.queued_ = window.staged_ = nullptr;
     gpu->ExpectPixels(slot.base.image.Get(), 0x35);
     gpu->ExpectPixels(slot.gui.image.Get(), 0x63);
     Check(slot.base.image.Get() != second->complete_base.Get() && slot.gui.image.Get() != third->ui.Get(),
