@@ -279,9 +279,75 @@ inline void CheckDisplayOpportunities() {
         "VFG sends B when slower continuous output cannot scan I separately before it");
 }
 
+inline void CheckContinuousCap() {
+  using namespace playout;
+  constexpr double PERIOD = 1000. / 104.;
+  // Stray PID 46668 / source 1834, in milliseconds from source intake.
+  constexpr double I1_CALL = 20.4688, I2_RETURN = 30.5994, I3_READY = 22.8696;
+  constexpr double OLD_B_CALL = 40.8330, OLD_B_SCAN = 42.2582, B_DEADLINE = 51.139;
+  const Group group{.source = {1, 2, 1834, 7}, .base_at = B_DEADLINE, .base_tail_ms = 1.88,
+                    .step_ms = PERIOD, .multiplier = 4, .timing = Timing::MEASURED, .natural_base_at = 18.016};
+  const PresentationWork base{.record_ms = .12, .gpu_copy_ms = .33, .submit_ms = .16,
+                              .display_ms = OLD_B_SCAN - OLD_B_CALL - .16};
+  const PresentationWork image{.record_ms = .12, .gpu_copy_ms = .33, .submit_ms = .16, .display_ms = .9};
+  const SubmitBudget budget{.next_at = I1_CALL + 2. * PERIOD, .interval_ms = PERIOD};
+  const auto ready_at = budget.next_at - image.record_ms;
+  const auto i3 = image.Project(ready_at, budget.next_at);
+  const auto with_i3 = base.Project(i3.accepted_at, budget.After(i3.submit_at));
+  const auto without_i3 = base.Project(I2_RETURN, budget.next_at);
+  Check(I2_RETURN + 2. * PERIOD + OLD_B_SCAN - OLD_B_CALL > B_DEADLINE
+            && with_i3.display_at < B_DEADLINE && i3.submit_at == budget.next_at,
+        "VFG 104 cap can fit I3 and B within the original deadline on a common submit clock");
+  Check(std::abs(with_i3.display_at - without_i3.display_at - PERIOD) < 1.e-9
+            && std::abs(with_i3.display_at - OLD_B_SCAN - 8.481953846) < 1.e-7,
+        "VFG 104 cap regression charges the extra B age of one occupied submit opportunity");
+
+  Opportunity opportunity{.display_at = without_i3.display_at + 1., .writable_at = ready_at};
+  Phase phase{.index = 3, .state = PhaseState::READABLE, .readable_at = I3_READY, .tail_ms = 1.51};
+  Observation observed{.source = group.source, .now = ready_at, .opportunities = {&opportunity, 1},
+                       .phases = {&phase, 1}, .last_phase = 2, .base_ready = true,
+                       .capped_output = CappedOutput{budget, image, base}};
+  const auto selected = Choose(group, observed);
+  Check(selected.action == Action::IMAGE && selected.phase == 3 && selected.display_at == i3.display_at,
+        "VFG readied I3 may be prepared before its cap slot with B still reserved");
+  phase.copy_enqueued = phase.copy_retired = true;
+  observed.now = budget.next_at;
+  Check(Choose(group, observed).action == Action::IMAGE, "VFG does not reapply the copy lead to an already staged I3");
+  const auto next = base.Project(without_i3.accepted_at, budget.After(without_i3.submit_at));
+  observed.successor_base_at = next.display_at;
+  Check(Choose(group, observed).action == Action::IMAGE,
+        "VFG composes a ready successor's cap slot using the same cost as the pending B");
+  observed.successor_base_at = next.display_at - .1;
+  Check(Choose(group, observed).action == Action::BASE, "VFG protects an earlier real successor B opportunity");
+  observed.successor_base_at.reset();
+  observed.capped_output->budget.next_at += .5;
+  Check(Choose(group, observed).action == Action::BASE, "VFG falls back to B when cap pressure really displaces I3");
+  observed.capped_output->budget.next_at = budget.After(i3.submit_at);
+  observed.now = i3.accepted_at;
+  observed.last_phase = 3;
+  opportunity = {.display_at = with_i3.display_at + 1., .writable_at = observed.now};
+  Check(Choose(group, observed).action == Action::BASE,
+        "VFG prepares B for its next capped call after I3 without a second deadline wait");
+  observed.last_phase = 2;
+  phase.state = PhaseState::UNAVAILABLE;
+  Check(Choose(group, observed).action == Action::BASE, "VFG does not spend the B slot on an unavailable I3");
+
+  SubmitBudget clock{0., PERIOD};
+  for (size_t i = 0; i < 1040; ++i) {
+    clock.next_at = clock.After(clock.next_at + (i % 2 == 0 ? .6 : 0.));
+  }
+  Check(std::abs(clock.next_at - 10000.) < 1.e-7, "VFG 104 budget retains exactly 1040 opportunities over 10 seconds");
+  const auto missed_slot = clock.next_at + PERIOD;
+  Check(clock.After(missed_slot) == missed_slot + PERIOD, "VFG misses one full slot without banking a second call");
+  const auto after_idle = clock.next_at + 50. * PERIOD;
+  clock.next_at = clock.After(after_idle);
+  Check(clock.next_at == after_idle + PERIOD, "VFG 104 budget accrues no slots while idle");
+}
+
 inline void Run() {
   CheckContinuous();
   CheckDisplayOpportunities();
+  CheckContinuousCap();
 }
 
 }  // namespace standalone_vfg_pacing_cases

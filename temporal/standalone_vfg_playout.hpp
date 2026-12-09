@@ -74,6 +74,43 @@ struct Phase {
   // Earliest legal media output time, on the same absolute clock. Ordinary
   // sources leave this empty. A continuous scan estimate cannot clear it.
   std::optional<double> not_before;
+  bool copy_enqueued = false, copy_retired = false;
+};
+
+struct SubmitBudget {
+  double next_at = 0., interval_ms = 0.;
+
+  double After(double submitted_at) const noexcept {
+    const auto next = next_at + interval_ms;
+    // Preserve cadence through a late wake. After a missed whole interval,
+    // start again at the real submit so idle time cannot fund a burst.
+    return (submitted_at < next ? next : submitted_at + interval_ms);
+  }
+};
+
+struct PresentationWork {
+  double record_ms = 0., gpu_copy_ms = 0., submit_ms = 0., display_ms = 0.;
+  double after_receipt_ms = 0.;
+
+  struct Projection {
+    double submit_at, accepted_at, display_at;
+  };
+
+  Projection Project(double start, double submit_permitted_at) const noexcept {
+    const auto recorded_at = start + record_ms;
+    const auto submit_at = std::max(recorded_at, submit_permitted_at);
+    const auto accepted_at = submit_at + submit_ms;
+    // A backbuffer copy already queued on the physical owner's queue can
+    // retire while the cap is waiting for the next Present call.
+    const auto display_at = std::max(std::max(recorded_at + gpu_copy_ms, accepted_at) + display_ms,
+                                     accepted_at + after_receipt_ms);
+    return {submit_at, accepted_at, display_at};
+  }
+};
+
+struct CappedOutput {
+  SubmitBudget budget;
+  PresentationWork image, following_base;
 };
 
 struct Opportunity {
@@ -93,18 +130,13 @@ struct Observation {
   // Set only for an accepted successor with a real, competing B opportunity.
   std::optional<double> successor_base_at;
   Output output = Output::CONTINUOUS;
-  // Advisory interval accepted from existing callers. It does not authorize
-  // capacity or define the end of a continuous image window.
-  std::optional<double> continuous_interval_ms;
+  std::optional<CappedOutput> capped_output;
   // A retry still needs verified pixels, current write ownership and enough
   // time before B. The owner can pass a smaller tail if the copy is intact.
   uint32_t retry_phase = 0;
   // Previous B's actual or otherwise confirmed output time. A Present receipt
   // by itself is not such a time. This may arrive after Group admission.
   std::optional<double> previous_base_output_at;
-  // If known, the earliest true B write after an I. A source/display-period
-  // prediction is not a write dependency. A confirmed cap still applies with tearing.
-  std::optional<double> following_base_writable_at;
   ScanMode scan_mode = ScanMode::UNCONFIRMED;
   // Minimum separation between whole-frame scan starts in the proven active
   // no-tear mode. Use a physical bound, not the measured B→B/source cadence.
@@ -197,6 +229,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
   if (input.source != group.source || !std::isfinite(input.now)) return {};
 
   const bool fixed = input.output == Output::FIXED_GRID;
+  const auto* capped = (!fixed && input.capped_output ? &*input.capped_output : nullptr);
   const auto baseline = group.natural_base_at.value_or(-std::numeric_limits<double>::infinity());
   const auto due = std::min(group.base_at, input.successor_base_at.value_or(group.base_at));
   const auto retry_limit = (input.base_retry && input.base_retry_recovery_until
@@ -247,9 +280,6 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
                                         : fixed ? reserved_base->display_at : image_due);
   const auto last_image_display = output_bound - full_scan_gap;
   const auto latest_base_start = output_bound - after_image_base_tail;
-  if (!fixed && input.following_base_writable_at && *input.following_base_writable_at > latest_base_start) {
-    return base(base_action, next_base);
-  }
   const auto valid_phase = [&](const Phase& phase) {
     return phase.index > input.last_phase && phase.index < group.multiplier && phase.index < 8
            && phase.state != PhaseState::UNAVAILABLE && phase.readable_at && std::isfinite(*phase.readable_at)
@@ -351,21 +381,43 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         nominal = std::min(nominal, group.PhaseAt(phase.index, input.previous_base_estimate_at));
       }
       auto start = start_for(phase, opportunity);
-      if (!fixed && !source_gap) start = std::max(start, nominal - phase.tail_ms);
+      if (!fixed && !source_gap) {
+        const auto preferred_start = nominal - phase.tail_ms;
+        // With a real output budget the next call may already have a slot.
+        // Prepare the next image for that slot if the pair still fits.
+        const auto budget_start = (capped != nullptr ? capped->budget.next_at - capped->image.record_ms : preferred_start);
+        start = std::max(start, std::min(preferred_start, budget_start));
+      }
       const auto submit_tail = phase.submit_tail_ms.value_or(phase.tail_ms);
       if (!fixed && (!std::isfinite(submit_tail) || submit_tail < 0.)) continue;
       const auto scan_tail = (fixed ? phase.tail_ms : std::max(phase.tail_ms, submit_tail));
       const auto image_cutoff = (fixed ? opportunity.display_at : last_image_display) - scan_tail;
-      const auto stop = std::min(image_cutoff, latest_base_start - (fixed ? phase.tail_ms : submit_tail));
-      if (start > stop || (!fixed && full_scan_gap == 0. && start >= image_cutoff)
-          || (current_image_only && start > input.now)) continue;
+      auto stop = std::min(image_cutoff, latest_base_start - (fixed ? phase.tail_ms : submit_tail));
+      auto image_display = start + scan_tail;
+      if (capped != nullptr) {
+        auto work = capped->image;
+        if (phase.copy_enqueued) work.record_ms = 0.;
+        if (phase.copy_retired) work.gpu_copy_ms = 0.;
+        const auto image = work.Project(start, capped->budget.next_at);
+        const auto next_submit = capped->budget.After(image.submit_at);
+        const auto following_base = capped->following_base.Project(image.accepted_at, next_submit);
+        // B can start its copy after I's receipt, during the next budget
+        // interval. Reserve its real work against the original B deadline.
+        image_display = image.display_at;
+        if (following_base.display_at > output_bound || image_display >= last_image_display) continue;
+        stop = std::min(last_image_display, output_bound) - work.display_ms;
+      } else if (start > stop || (!fixed && full_scan_gap == 0. && start >= image_cutoff)) {
+        continue;
+      }
+      if (current_image_only && start > input.now) continue;
       if (phase.state == PhaseState::READABLE && start <= input.now) {
-        // A later useful phase that is already due may salvage the same slot.
+        // A shared cap slot takes the next eligible phase in order. The
+        // uncapped path can still salvage a later already-due phase.
         if (ready == input.retry_phase && ready != 0) continue;
-        if (phase.index == input.retry_phase || phase.index > ready) {
+        if (phase.index == input.retry_phase || ready == 0 || (capped == nullptr ? phase.index > ready : phase.index < ready)) {
           ready = phase.index;
           preferred_advance = nominal < original_nominal ? std::max(0., original_nominal - phase.tail_ms - input.now) : 0.;
-          if (!fixed) expected_display = (source_gap ? start + scan_tail : std::max(nominal, start + scan_tail));
+          if (!fixed) expected_display = (source_gap || capped != nullptr ? image_display : std::max(nominal, image_display));
         }
       } else {
         const auto next = (start > input.now ? start : stop);
@@ -376,9 +428,10 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
                             .preferred_advance_ms = preferred_advance};
   }
   if (std::isfinite(wake)) return {.wake_at = wake};
-  // A complete sequence keeps its last I-to-B interval. If a later phase
-  // could not fit, the physical owner can return the unused time to B.
-  if (!fixed && !current_image_only && complete && latest_base_start > input.now) {
+  // A complete sequence keeps its last I-to-B interval. The capped route has
+  // already reserved that interval if its period also covers a full scan.
+  if (!fixed && !current_image_only && complete && (capped == nullptr || capped->budget.interval_ms < full_scan_gap)
+      && latest_base_start > input.now) {
     return {.wake_at = latest_base_start};
   }
   return base(base_action, next_base);

@@ -302,6 +302,37 @@ struct WindowPacingFixture {
     }
     expect_pixels(base_pixels, "VFG fixed-grid B copy pixels");
     Check(receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value, "VFG fixed-grid B copy retired on WARP");
+
+    if (scenario != Scenario::LONG_BASE_COPY) return;
+    // Give the WARP copy a deterministic amount of time between physical
+    // calls. The exact 104 FPS schedule and I3 admission are covered on CPU.
+    constexpr UINT CAPPED_FLAGS = FLAGS | DXGI_PRESENT_ALLOW_TEARING;
+    test.settings.output_fps = 5;
+    const auto budget_due = window.last_output_submit_begin_ + 200ms;
+    const auto calls_before_cap = test.present_count;
+    const Window::PreparedModel base_only{.result = WindowResult::WARMING};
+    const WindowFrameDx12 next_frame{.source_epoch = 1, .source_sequence = 3, .color_version = 3, .complete_base = base.Get()};
+    Check(window.Prepare(next_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING,
+          "VFG continuous cap prepares a real B on the owner queue");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+              && !base_attempted && test.present_count == calls_before_cap && window.pending_ && window.pending_->last_read != 0,
+          "VFG continuous cap enqueues B's physical copy before the next physical call is due");
+    const auto staged_read = window.pending_->last_read;
+    Check(SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(staged_read, nullptr)),
+          "VFG staged B copy retires while capped");
+    test.mock_held_index = calls_before_cap;
+    test.mock_held_result = DXGI_ERROR_WAS_STILL_DRAWING;
+    std::this_thread::sleep_until(budget_due);
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+              && base_attempted && test.present_count == calls_before_cap + 1 && !window.next_budget_submission_,
+          "VFG physical busy does not consume the capped opportunity");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK
+              && base_attempted && test.present_count == calls_before_cap + 2 && receipt.first_read_value == staged_read
+              && test.presents[calls_before_cap].entered >= budget_due && window.next_budget_submission_,
+          "VFG retries the same staged B without another cap wait and consumes one opportunity on success");
+    window.BeginResize();
+    Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
+          "VFG output rebuild discards the prior output's budget and submit anchor");
   }
 };
 

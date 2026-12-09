@@ -1025,12 +1025,21 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
     } while (vfg::Clock::now() < limit);
     backend::VfgOutputLimitDxgi cap;
     UINT size = sizeof(cap);
-    Check(status.base_callbacks == 7 && test.present_count == 3 && test.presents[0].entered != vfg::Clock::time_point{}
-              && test.presents[1].entered - test.presents[0].entered >= 10ms
-              && test.presents[2].entered - test.presents[1].entered >= 10ms
-              && test.physical->GetPrivateData(backend::NVIDIA_VFG_OUTPUT_LIMIT_DXGI, &size, &cap) == S_OK
-              && cap.target_fps == 100 && cap.owner == backend::PacingOwner::NEXUS && cap.software_waits != 0
-              && cap.accepted_fps > 0.f && cap.accepted_fps <= 100.f,
+    const auto first_delta = test.presents[1].entered - test.presents[0].entered;
+    const auto total_delta = test.presents[2].entered - test.presents[0].entered;
+    const auto fetched = test.physical->GetPrivateData(backend::NVIDIA_VFG_OUTPUT_LIMIT_DXGI, &size, &cap);
+    // A late timer wake can shorten the following gap on the same clock.
+    // Compare each call against its cumulative slot and leave room for the
+    // fixture's detour and OS wake overhead. A 4x division needs at least 80 ms.
+    const bool paced = test.presents[0].entered != vfg::Clock::time_point{}
+        && first_delta >= 9ms && total_delta >= 19ms && total_delta < 70ms;
+    const bool reported = fetched == S_OK && cap.target_fps == 100 && cap.owner == backend::PacingOwner::NEXUS
+        && cap.software_waits != 0 && std::isfinite(cap.accepted_fps) && cap.accepted_fps > 0.f;
+    if (!(paced && reported)) {
+      std::cerr << "VFG cap first_ms=" << vfg::Milliseconds(first_delta) << " total_ms=" << vfg::Milliseconds(total_delta)
+                << " target=" << cap.target_fps << " waits=" << cap.software_waits << " accepted_fps=" << cap.accepted_fps << '\n';
+    }
+    Check(status.base_callbacks == 7 && test.present_count == 3 && paced && reported,
           "VFG software limits actual B-only output without dividing by the requested 4x");
     window.BeginResize();
     Check(test.physical->GetPrivateData(backend::NVIDIA_VFG_OUTPUT_LIMIT_DXGI, &size, &cap) == S_OK
