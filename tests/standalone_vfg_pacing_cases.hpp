@@ -110,6 +110,32 @@ inline void CheckContinuous() {
         "VFG immediately sends a ready B when a real verified I cannot pay its submission tail");
   observed.base_ready = false;
   Check(Choose(ample, observed).action == Action::WAIT, "VFG does not infer complete B color from its nominal clock");
+
+  const Group handoff{.source = group.source, .base_at = 81.5, .base_tail_ms = .5,
+                      .step_ms = 12.5, .multiplier = 4, .timing = Timing::MEASURED};
+  constexpr Opportunity open{.display_at = 27., .writable_at = 26.};
+  Phase early{.index = 1, .state = PhaseState::READABLE, .readable_at = 26., .tail_ms = 1.};
+  Observation current{.source = handoff.source, .now = 26., .opportunities = {&open, 1},
+                      .phases = {&early, 1}, .base_ready = true};
+  Check(handoff.PhaseAt(1) == 44. && Choose(handoff, current).action == Action::WAIT,
+        "VFG uses its source clock without a preceding physical receipt");
+  current.previous_base_estimate_at = -2.;
+  const auto early_image = Choose(handoff, current);
+  Check(early_image.action == Action::IMAGE && early_image.phase == 1 && early_image.preferred_advance_ms == 17.,
+        "VFG can submit an already verified I1 into the unused interval after its reference B");
+  early.state = PhaseState::IN_FLIGHT;
+  Check(Choose(handoff, current).action == Action::WAIT, "VFG cannot advance a predicted image");
+  early.state = PhaseState::READABLE;
+  early.not_before = 35.;
+  Check(Choose(handoff, current).action == Action::WAIT, "VFG preserves the earliest authorized media time");
+  early.not_before.reset();
+  current.previous_base_output_at = 31.5;
+  Check(Choose(handoff, current).action == Action::WAIT, "VFG prefers the confirmed same-image scan to its estimate");
+  current.previous_base_output_at.reset();
+  constexpr Opportunity base_slot{.display_at = 81.5, .writable_at = 81.};
+  current.now = 81.;
+  current.opportunities = {&base_slot, 1};
+  Check(Choose(handoff, current).action == Action::BASE, "VFG retains the due complete B");
 }
 
 inline void CheckDisplayOpportunities() {

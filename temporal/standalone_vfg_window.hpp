@@ -2725,10 +2725,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         return std::nullopt;
       };
       const auto previous_base_output = previous_time(previous_base_scan_);
-      auto previous_base_estimate = batch->media ? std::nullopt : previous_time(previous_base_estimate_);
-      if (previous_base_estimate && output_queued_ && last_picture_.IsBase() && last_picture_.source == history_->sequence) {
-        previous_base_estimate = std::max(*previous_base_estimate, now);
-      }
+      const bool last_is_reference_base = last_picture_.IsBase() && last_picture_.source == history_->sequence;
+      const auto previous_base_estimate = (!batch->media && last_is_reference_base && !output_queued_
+                                               ? previous_time(previous_base_estimate_) : std::nullopt);
       const bool base_source_pending = base_copy.Pending() && !pending.base_dependency_queued && !base_staged;
       const auto image_limit = (retry_base && pending.base_retry_recovery_until
           ? std::min(std::max(group.base_at, *pending.base_retry_recovery_until),
