@@ -14,7 +14,7 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 struct WindowPacingFixture {
-  enum class Scenario { LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY };
+  enum class Scenario { LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY, PUBLISHED_DURING_BASE_COPY, PUBLISHED_AFTER_DEADLINE };
 
   using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
   inline static GetStatistics native_statistics = nullptr;
@@ -66,13 +66,15 @@ struct WindowPacingFixture {
     const bool phase_misses = scenario == Scenario::LATE_PHASE_MISSES;
     const UINT sync = (phase_reaches ? 0u : 1u);
     const bool slow_copy = scenario == Scenario::PENDING_BASE_COPY;
-    const bool use_phase = phase_reaches || phase_misses;
+    const bool during_copy = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || scenario == Scenario::PUBLISHED_AFTER_DEADLINE;
+    const bool use_phase = phase_reaches || phase_misses || during_copy;
     const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
     // Keep the synthetic source dates away from a refresh boundary so QPC
     // conversion differences do not move the reserved B into a different slot.
     const auto source_interval = (phase_reaches ? 110ms : phase_misses ? 95ms : 33ms);
 
     Case test{.gpu = gpu, .mock_physical_present = true};
+    if (during_copy) test.settings.multiplier = 2;
     ComPtr<IDXGISwapChain1> chain;
     Check(active == nullptr
               && gpu->factory->CreateSwapChainForHwnd(gpu->queue.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &chain) == S_OK
@@ -148,6 +150,40 @@ struct WindowPacingFixture {
     Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared) == WindowResult::READY
               && receipt.generation_scheduled && gpu->fence->GetCompletedValue() >= gpu->serial,
           "VFG fixed pacing has a readable B and an active pair");
+    if (during_copy) {
+      // Publish on the real WARP fence at the first settings observation after
+      // staging B. Both decisions began with the same unpublished image.
+      test.window_owner = &window;
+      window.settings_ = +[]() noexcept {
+        auto& owner = *active->window_owner;
+        if (owner.pending_ && owner.pending_->copied_to && owner.pending_->batch
+            && owner.pending_->batch->ready_phases.load() == 0
+            && SUCCEEDED(owner.pending_->images->image_ready->Signal(1))) {
+          owner.pending_->batch->ready_phases.store(1u << 1, std::memory_order_release);
+          owner.worker_->NotifyOutput();
+        }
+        return active->settings;
+      };
+      window.pacing_sync_ = 0;
+      window.pacing_tearing_ = true;
+      const auto start = Milliseconds(Clock::now());
+      const bool room = scenario == Scenario::PUBLISHED_DURING_BASE_COPY;
+      auto& pending = *window.pending_;
+      pending.playout = pacing::playout::Group{
+          .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
+          .base_at = start + (room ? 35. : -2.), .step_ms = 15., .multiplier = 2,
+          .timing = pacing::playout::Timing::MEASURED, .first_image_at = start, .natural_base_at = start - 5.};
+      pending.playout_clock_epoch = window.pacing_epoch_;
+      bool attempted = false;
+      const auto result = window.Present(0, DXGI_PRESENT_ALLOW_TEARING, &receipt, &attempted);
+      Check(result == S_OK && attempted && batch->ready_phases.load() == (1u << 1)
+                && test.present_count == (room ? 2u : 1u)
+                && (!room || (test.presents[0].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0)
+                && (test.presents[test.present_count - 1].flags & DXGI_PRESENT_DO_NOT_WAIT) == 0,
+            "VFG reconsiders a publication during the B copy only if the original group still has a usable slot");
+      expect_pixels(base_pixels, "VFG restores the original B after a last-minute publication");
+      return;
+    }
     if (phase_misses) {
       Check(window.PrepareBaseCopy(*window.pending_, true) == S_OK && window.pending_->last_read != 0
                 && SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(window.pending_->last_read, nullptr)),

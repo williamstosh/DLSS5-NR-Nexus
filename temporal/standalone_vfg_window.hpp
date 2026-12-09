@@ -3011,7 +3011,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
 
     playout::Choice choice{.action = playout::Action::BASE, .display_at = baseline_b};
-    uint32_t readable = 0;
+    uint32_t published = 0, readable = 0;
     std::array<playout::Phase, vfg::MAX_OUTPUT_SLOTS> phases{};
     size_t phase_count = 0;
     std::optional<double> successor_due, capped_successor_natural;
@@ -3030,7 +3030,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     if (paired) {
       const bool prepare_continuous = !fixed && !batch->media && !capped_output && !paid_output && !cancel_output;
-      const auto ready = batch->ready_phases.load(std::memory_order_acquire);
+      published = batch->ready_phases.load(std::memory_order_acquire);
       const auto completed = pending.images->image_ready->GetCompletedValue();
       const auto failed = pending.failed_phases | batch->unavailable_phases.load(std::memory_order_acquire);
       const bool finished = batch->finished.load(std::memory_order_acquire);
@@ -3039,7 +3039,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         for (auto i = pending.next_phase; i < batch->EndPhase(); ++i) {
           const auto bit = 1u << i;
           if ((failed & bit) != 0) continue;
-          const bool gpu_readable = (ready & bit) != 0 && batch->ready_values[i - 1] != 0
+          const bool gpu_readable = (published & bit) != 0 && batch->ready_values[i - 1] != 0
               && batch->ready_values[i - 1] <= completed;
           if (!gpu_readable && finished) continue;
           if (gpu_readable) {
@@ -3545,6 +3545,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       wait_for_submit(budget_target, true);
       continue;
     }
+    // While B was being staged, a previously unavailable phase may have
+    // become usable. Reprice it and the required B restore against the same
+    // frozen group. A busy B keeps priority; never wait for a publication.
+    if (paired && !cancel_base && !pending.retry_phase
+        && (batch->ready_phases.load(std::memory_order_acquire) & ~published) != 0) continue;
     if (pending.last_read != 0) {
       receipt->first_read_fence = worker_->d3d_done.Get();
       receipt->first_read_value = pending.last_read;
