@@ -324,7 +324,7 @@ inline void AsyncWindow::Consume() noexcept {
       try {
         WindowReceiptDx12 receipt;
         auto* base_ready = slot.frame.producer_value != slot.copy_value ? copied_.Get() : nullptr;
-        output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, base_ready, slot.copy_value);
+        output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, base_ready, slot.copy_value, true);
         if (draining_.load(std::memory_order_acquire)) output_.CancelPreparedInterpolation();
         // The game-side DO_NOT_WAIT was honored at intake. This thread is
         // responsible for the physical B and may use its full pacing window.

@@ -114,6 +114,12 @@ inline void RunGamePacing() {
   Check(unsynced_base == unsynced_second + refresh_120hz
             && unsynced_base > unsynced_limit && unsynced_base <= unsynced_limit + refresh_120hz,
         "VFG sync-zero gives B the next slot within one refresh beyond the source period");
+  constexpr auto physical_turn = arrival + 19ms;
+  constexpr vfg::GamePacing async_output(physical_turn, physical_turn - 1ms, 20ms, refresh_120hz, 2, false, true);
+  Check(async_output.Valid() && async_output.Earliest(0, {}) == physical_turn + 9ms
+            && async_output.PhaseDeadline() == physical_turn + 20ms
+            && async_output.BaseTarget(physical_turn + 17ms) == async_output.PhaseDeadline(),
+        "VFG gives asynchronously accepted phases an output turn and keeps B inside that turn's source period");
   constexpr vfg::GamePacing long_four_x(arrival, arrival - 51ms, 51ms, refresh_120hz, 4, false);
   constexpr vfg::GamePacing tail_four_x(arrival, arrival - 40ms, 40ms, 8ms, 4, false);
   constexpr auto predecessor_observed = arrival + 35ms;

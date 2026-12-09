@@ -251,7 +251,8 @@ class Window {
 
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,
                        Clock::time_point arrival = Clock::now(), uint64_t arrival_qpc = 0,
-                       ID3D12Fence* base_ready = nullptr, uint64_t base_ready_value = 0);
+                       ID3D12Fence* base_ready = nullptr, uint64_t base_ready_value = 0,
+                       bool async_intake = false);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
   HRESULT Test(UINT sync, UINT flags) noexcept {
     std::scoped_lock lock(flip_mutex_);
@@ -287,6 +288,8 @@ class Window {
     uint64_t last_read = 0;
     uint32_t next_phase = 0;
     Clock::time_point last_generated;
+    Clock::time_point pacing_start;
+    bool async_intake = false;
     bool interpolation_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_reported_qpc = 0;
@@ -925,7 +928,7 @@ inline PresentFeedback Window::ObservePredecessor(Clock::time_point from, Clock:
 
 inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,
                                     Clock::time_point now, [[maybe_unused]] uint64_t arrival_qpc,
-                                    ID3D12Fence* base_ready, uint64_t base_ready_value) {
+                                    ID3D12Fence* base_ready, uint64_t base_ready_value, bool async_intake) {
   *receipt = {.result = WindowResult::DISABLED, .source_epoch = frame.source_epoch,
               .source_sequence = frame.source_sequence, .color_version = frame.color_version};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -947,6 +950,10 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   pending.base = frame.complete_base;
   pending.base_ready = base_ready;
   pending.base_ready_value = base_ready_value;
+  pending.async_intake = async_intake;
+  // Source cadence comes from the game. The physical opportunity begins
+  // once this owner can work on the packet after the preceding real B.
+  pending.pacing_start = async_intake ? Clock::now() : now;
   pending.base_state = D3D12_RESOURCE_STATE_COMMON;
 #if defined(NR_NEXUS_DEV_CONTROL)
   pending.arrival_qpc = arrival_qpc;
@@ -987,7 +994,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
       }
       // Do not feed the previous empty late wait or its extra base hold
       // back into the next source period estimate.
-      if (!frame.media.identified && observed > history_->late_pacing_time) observed -= history_->late_pacing_time;
+      if (!async_intake && !frame.media.identified && observed > history_->late_pacing_time) observed -= history_->late_pacing_time;
       source_period_ = (source_period_.count() > 0 ? (source_period_ * 3 + observed) / 4 : observed);
     }
     std::shared_ptr<Images> images;
@@ -1296,7 +1303,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     auto anchor = last_base_submitted_;
     const auto scanned = PhysicalScanTime(last_base_ordinal_, last_base_submit_begin_);
     if (scanned != Clock::time_point{}) anchor = scanned;
-    const auto& pacing = game_pacing.emplace(pending.source.arrival, anchor, source_period_, refresh_period_, multiplier, sync > 0);
+    const auto& pacing = game_pacing.emplace(pending.pacing_start, anchor, source_period_, refresh_period_, multiplier,
+                                             sync > 0, pending.async_intake);
     const auto deadline = (batch.media ? batch.media->base_due : pacing.PhaseDeadline());
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool tracing = xefg_stage_timing::Enabled();
@@ -1349,7 +1357,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           batch.wait_phase = phase;
         }
 #endif
-        if (!batch.media && (!ready() || wake >= ready_deadline)) {
+        if (!pending.async_intake && !batch.media && (!ready() || wake >= ready_deadline)) {
           pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(
               wait_begin, wake, batch.observed_input_ready.load(std::memory_order_acquire));
         }
@@ -1416,8 +1424,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                               retry_pacing, last_generated);
       if (presented != S_OK) {
         if ((presented == S_FALSE || presented == DXGI_ERROR_WAS_STILL_DRAWING) && !batch.media && !nonblocking) {
-          pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(
-              submission_begin, Clock::now(), batch.observed_input_ready.load(std::memory_order_acquire));
+          if (!pending.async_intake) {
+            pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(
+                submission_begin, Clock::now(), batch.observed_input_ready.load(std::memory_order_acquire));
+          }
           continue;
         }
         if (presented != DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -1497,7 +1507,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     WaitForTarget(base_target);
     const auto waited_until = Clock::now();
-    if (!pending.batch->media) pending.source.late_pacing_time += game_pacing->LateBaseWait(wait_begin, waited_until);
+    if (!pending.async_intake && !pending.batch->media) pending.source.late_pacing_time += game_pacing->LateBaseWait(wait_begin, waited_until);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
       pending.base_target_us = std::chrono::duration_cast<std::chrono::microseconds>(base_target - pending.source.arrival).count();
