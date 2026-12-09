@@ -12,6 +12,7 @@
 #include <cstring>
 #include <exception>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <semaphore>
@@ -193,6 +194,7 @@ inline void RunWorker(vfg::Worker& worker) {
   }
   script->phases_published.set_value(batch);
   worker.wake.notify_all();
+  SetEvent(worker.output_changed.get());
   lock.unlock();
   // Let a regressed future queue wait unwind so its failure stays observable.
   script->forced_release = !script->release.try_acquire_for(8s);
@@ -200,6 +202,7 @@ inline void RunWorker(vfg::Worker& worker) {
   lock.lock();
   batch->Finish(true);
   worker.wake.notify_all();
+  SetEvent(worker.output_changed.get());
   lock.unlock();
   exit();
 }
@@ -239,6 +242,7 @@ struct Case {
   HRESULT mock_first_result = S_OK;
   std::binary_semaphore* physical_entered = nullptr;
   std::binary_semaphore* physical_release = nullptr;
+  std::binary_semaphore* generated_entered = nullptr;
   std::future<std::shared_ptr<vfg::Batch>>* phase_before_present = nullptr;
   std::exception_ptr capture_error;
 };
@@ -255,6 +259,10 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
     const auto index = test.present_count++;
     const bool first = index == 0;
     test.presents[index].entered = vfg::Clock::now();
+    test.presents[index].flags = flags;
+    if (index == 1 && test.generated_entered != nullptr && (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
+      test.generated_entered->release();
+    }
     if (first && test.physical_entered != nullptr) {
       test.physical_entered->release();
       test.physical_release->acquire();
@@ -338,6 +346,25 @@ struct DisplaySignalFault {
       }
     }
     return native(queue, fence, value);
+  }
+};
+
+struct OutputTimerObservation {
+  static inline decltype(&SetWaitableTimer) native = &SetWaitableTimer;
+  static inline detours::Record record;
+  static inline std::atomic<OutputTimerObservation*> active = nullptr;
+  std::binary_semaphore armed{0};
+
+  static BOOL WINAPI Invoke(HANDLE timer, const LARGE_INTEGER* due, LONG period,
+                            PTIMERAPCROUTINE callback, void* context, BOOL resume) {
+    const auto result = native(timer, due, period, callback, context, resume);
+    // Require substantial remaining time on the 1 FPS wait before cancelling it.
+    if (result != FALSE && due->QuadPart <= -6'500'000) {
+      if (auto* observation = active.exchange(nullptr); observation != nullptr) {
+        observation->armed.release();
+      }
+    }
+    return result;
   }
 };
 
@@ -443,14 +470,28 @@ struct ModelInputGate {
   }
 };
 
-inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disable = false) {
+enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER };
+
+inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED) {
+  const bool disable = scenario == AsyncModelCase::DISABLED;
+  const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER;
   const auto script = std::make_shared<WorkerScript>();
-  script->withhold_phases = true;
+  script->withhold_phases = !delayed;
   auto ready = script->ready.get_future();
   auto received_pair = script->phases_published.get_future();
   auto worker_exited = script->exited.get_future();
   auto base = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+  ComPtr<ID3D12Resource> clean, gui;
+  ComPtr<ID3D12Fence> producer_gate;
   Upload(gpu, base.Get(), Pixels(WIDTH, Pixel{20, 153, 52, 255}));
+  if (delayed) {
+    clean = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+    gui = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+    Upload(gpu, clean.Get(), Pixels(WIDTH, Pixel{57, 122, 67, 255}));
+    Upload(gpu, gui.Get(), Pixels(WIDTH, CLEAR_PIXEL));
+    Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer_gate)) == S_OK,
+          "VFG delayed clean and complete producer gate");
+  }
   gpu->Submit();
   const auto texture = base->GetDesc();
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -464,6 +505,16 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disab
               nullptr, IID_PPV_ARGS(&input.buffer)) == S_OK, "VFG async model input buffer");
     input.footprint = footprint;
   }
+  if (delayed) {
+    auto& phase = script->outputs[0];
+    phase.footprint = footprint;
+    Check(gpu->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON,
+              nullptr, IID_PPV_ARGS(&phase.buffer)) == S_OK
+              && script->images->compositor.Initialize(gpu->device.Get(), FORMAT).result
+                     == backend::fg_ui_composition::Result::READY,
+          "VFG delayed producer has a private phase output and GUI compositor");
+    script->images->compositor_ready = true;
+  }
   Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&script->images->input_ready)) == S_OK
             && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&script->images->image_ready)) == S_OK,
         "VFG async model input fences");
@@ -474,9 +525,10 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disab
   Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
             && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
             && SUCCEEDED(swapchain.As(&test.physical)), "VFG async model physical chain");
-  std::binary_semaphore present_entered(0), present_release(0);
+  std::binary_semaphore present_entered(0), present_release(0), generated_entered(0);
   test.physical_entered = &present_entered;
   test.physical_release = &present_release;
+  test.generated_entered = (delayed ? &generated_entered : nullptr);
   ModelInputGate gate{.fence = script->images->input_ready.Get()};
   ModelInputGate::active = &gate;
   ModelInputGate::native = reinterpret_cast<ModelInputGate::Signal>((*reinterpret_cast<void***>(output.Get()))[14]);
@@ -501,6 +553,9 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disab
   const auto release_model = [&] { if (!std::exchange(models_released, true)) gate.release.release(); };
   const auto release_physical = [&] { if (!std::exchange(physical_released, true)) present_release.release(); };
   const auto unblock = [&](Case*) {
+    if (producer_gate != nullptr) {
+      producer_gate->Signal(3);
+    }
     release_model();
     release_physical();
     script->release.release();
@@ -508,15 +563,46 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disab
   const std::unique_ptr<Case, decltype(unblock)> permits(&test, unblock);
   Check(window.Initialize(gpu->queue.Get(), output.Get(), test.physical.Get(), SDR_SPACE, nullptr, RunWorker) == S_OK
             && ready.wait_for(2s) == std::future_status::ready, "VFG async model worker ready");
-  backend::WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = 1, .color_version = 1,
-      .frame_time_ms = 100.f, .color_space = SDR_SPACE, .complete_base = base.Get()};
+  const auto wait_for_bases = [&](uint64_t count) {
+    backend::WindowStatusDx12 status;
+    const auto deadline = vfg::Clock::now() + 2s;
+    do {
+      window.Query(&status);
+      if (status.base_callbacks >= count) break;
+      std::this_thread::sleep_for(1ms);
+    } while (vfg::Clock::now() < deadline);
+    return status;
+  };
+  backend::WindowFrameDx12 frame{.final_color = clean.Get(), .color_state = D3D12_RESOURCE_STATE_COMMON,
+      .source_epoch = 1, .source_sequence = 1, .color_version = 1,
+      .frame_time_ms = (delayed ? 80.f : 100.f), .color_space = SDR_SPACE,
+      .ui = gui.Get(), .complete_base = base.Get()};
   backend::WindowReceiptDx12 receipt;
   window.Prepare(frame, &receipt);
+  if (delayed) {
+    Check(gpu->queue->Wait(producer_gate.Get(), 1) == S_OK, "VFG warm-up B has outstanding producer work");
+  }
   Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 1
             && present_entered.try_acquire_for(2s), "VFG seed B reached the held physical Present");
+  if (delayed) {
+    release_physical();
+    Check(wait_for_bases(1).base_callbacks == 1 && receipt.first_read_fence != nullptr
+              && receipt.first_read_fence->GetCompletedValue() < receipt.first_read_value,
+          "VFG records seed B acceptance while its producer is still pending");
+    // The next turn can learn from this accepted B's pending-to-ready interval.
+    std::this_thread::sleep_for(450ms);
+    Check(producer_gate->Signal(1) == S_OK, "VFG completes the warm-up B producer");
+    gpu->Submit();
+  }
   ++frame.source_sequence;
   ++frame.color_version;
+  if (delayed) {
+    Check(gpu->queue->Wait(producer_gate.Get(), 2) == S_OK, "VFG next clean scene is still on the producer queue");
+  }
   window.Prepare(frame, &receipt);
+  if (delayed) {
+    Check(gpu->queue->Wait(producer_gate.Get(), 3) == S_OK, "VFG next complete B has an independent later producer point");
+  }
   auto accepted = std::async(std::launch::async, [&] { return window.Present(0, 0, &receipt); });
   const bool pack_entered = gate.entered.try_acquire_for(2s);
   const bool app_returned = accepted.wait_for(500ms) == std::future_status::ready;
@@ -532,20 +618,15 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disab
     release_model();
   }
   Check(accepted.get() == S_OK && app_returned && pack_entered && receipt.backend_sequence == 2
-            && receipt.result == backend::WindowResult::WARMING && !receipt.generation_scheduled,
+            && receipt.result == backend::WindowResult::WARMING && !receipt.generation_scheduled
+            && receipt.first_read_fence != nullptr && receipt.first_read_value != 0,
         "VFG accepts the next B while its private model pack is held, without a generation receipt");
   if (disable) {
     if (disabled.valid()) disabled.get();
     Check(disable_returned, "VFG disables a source while its private model pack is held");
 
     release_physical();
-    backend::WindowStatusDx12 before_model_release;
-    const auto deadline = vfg::Clock::now() + 2s;
-    do {
-      window.Query(&before_model_release);
-      if (before_model_release.base_callbacks >= 2) break;
-      std::this_thread::sleep_for(1ms);
-    } while (vfg::Clock::now() < deadline);
+    const auto before_model_release = wait_for_bases(2);
     Check(before_model_release.accepted_app_presents == 2 && before_model_release.base_callbacks == 2
               && before_model_release.last_present_result == S_OK && test.present_count == 2
               && script->images->input_ready->GetCompletedValue() < 2,
@@ -559,6 +640,30 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, bool disab
           "VFG retires the cancelled model input on its actual D3D12 queue");
     Check(received_pair.wait_for(100ms) == std::future_status::timeout,
           "VFG cancelled model preparation cannot publish a pair before resize");
+  } else if (delayed) {
+    release_model();
+    // Cross the old 80 ms source budget with time left in the producer
+    // interval estimated from the warm-up B.
+    const bool waiting_for_input = received_pair.wait_for(150ms) == std::future_status::timeout;
+    backend::WindowStatusDx12 before_release;
+    window.Query(&before_release);
+    const auto input_before_release = script->images->input_ready->GetCompletedValue();
+    const auto image_before_release = script->images->image_ready->GetCompletedValue();
+    Check(producer_gate->Signal(2) == S_OK, "VFG completes the late clean scene");
+    Check(waiting_for_input && input_before_release < 2 && image_before_release == 0
+              && before_release.base_callbacks == 1 && before_release.generated_callbacks == 0,
+          "VFG keeps the viable pair while neither the next model input nor its full B is readable");
+    const bool published = received_pair.wait_for(2s) == std::future_status::ready;
+    const auto pair = (published ? received_pair.get() : nullptr);
+    const bool generated = (pair && generated_entered.try_acquire_for(2s));
+    Check(generated && pair->reference_sequence == 1
+              && receipt.first_read_fence->GetCompletedValue() < receipt.first_read_value,
+          "VFG submits I1 after the late clean source and before the independently held B");
+    Check(producer_gate->Signal(3) == S_OK, "VFG completes the independent true B");
+    const auto delivered = wait_for_bases(2);
+    Check(delivered.base_callbacks == 2 && delivered.generated_callbacks == 1 && test.present_count == 3
+              && test.presents[0].flags == 0 && test.presents[1].flags == DXGI_PRESENT_DO_NOT_WAIT && test.presents[2].flags == 0,
+          "VFG delivers B0, I1 and B1 exactly once in physical order");
   } else {
     release_model();
     Check(received_pair.wait_for(2s) == std::future_status::ready && received_pair.get()->reference_sequence == 1,
@@ -578,7 +683,8 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
   if (!change_attempt) {
     RunAsyncBaseAfterDisplaySealFailure(gpu, hwnd);
     RunAsyncModelPreparation(gpu, hwnd);
-    RunAsyncModelPreparation(gpu, hwnd, true);
+    RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::DISABLED);
+    RunAsyncModelPreparation(gpu, hwnd, AsyncModelCase::DELAYED_PRODUCER);
   }
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
@@ -712,6 +818,47 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
     Check(test.physical->GetPrivateData(backend::NVIDIA_VFG_OUTPUT_LIMIT_DXGI, &size, &cap) == S_OK
               && cap.target_fps == 0 && cap.owner == backend::PacingOwner::UNCONFIRMED,
           "VFG resize releases the software cap and its ownership");
+
+    OutputTimerObservation observation;
+    OutputTimerObservation::active.store(&observation);
+    const detours::Hook timer_hook{"test VFG obsolete output timer",
+        reinterpret_cast<void**>(&OutputTimerObservation::native),
+        reinterpret_cast<void*>(&OutputTimerObservation::Invoke), &OutputTimerObservation::record};
+    const auto remove_timer_hook = [&](OutputTimerObservation*) {
+      OutputTimerObservation::active.store(nullptr);
+      detours::Detach(timer_hook);
+    };
+    const std::unique_ptr<OutputTimerObservation, decltype(remove_timer_hook)> timer_registration(
+        &observation, remove_timer_hook);
+    Check(detours::AttachAll(std::array{timer_hook}, &failed) == 1, "VFG observes the armed output timer");
+
+    test.present_count = 0;
+    test.settings.output_fps = 1;
+    Check(window.EndResize(SDR_SPACE) == backend::WindowResult::READY, "VFG resumes with a one-second output interval");
+    frame.source_epoch = 2;
+    frame.source_sequence = 1;
+    frame.color_version = 1;
+    window.Prepare(frame, &receipt);
+    Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 8, "VFG accepts the 1 FPS seed B");
+    ++frame.source_sequence;
+    ++frame.color_version;
+    window.Prepare(frame, &receipt);
+    Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 9
+              && observation.armed.try_acquire_for(2s),
+          "VFG accepts B while a real 1 FPS timer delays its physical submission");
+    window.Query(&status);
+    Check(status.accepted_app_presents == 9 && status.base_callbacks == 8,
+          "VFG owes one real B before resize cancels the armed output wait");
+    const auto drain_started = vfg::Clock::now();
+    window.BeginResize();
+    const auto drain_elapsed = vfg::Clock::now() - drain_started;
+    window.Query(&status);
+    std::cout << "VFG stale output timer resize_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(drain_elapsed).count() << '\n';
+    Check(drain_elapsed < 400ms && status.base_callbacks == 9 && test.present_count == 2
+              && test.presents[1].entered >= drain_started
+              && test.presents[1].entered - test.presents[0].entered < 1s,
+          "VFG resize wakes the stale output timer and delivers the pending B exactly once");
   }
 }
 
