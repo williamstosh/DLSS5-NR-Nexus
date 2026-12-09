@@ -18,8 +18,8 @@ $previousCl = $env:CL
 $outcome = 'Failed'
 $policySuites = @('edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution')
 $suites = @('native','sdr-policy','hdr-policy','scope','config','constants','stage-plan') +
-    $policySuites + @('copy-slots','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','lifecycle','fg-native','look-motion-ring','update','update-lifecycle')
-$explicitOffSuites = @('fg-native','look-motion-ring','adaptive-resolution','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx')
+    $policySuites + @('copy-slots','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','lifecycle','fg-native','look-motion-ring','update','update-lifecycle')
+$explicitOffSuites = @('fg-native','look-motion-ring','adaptive-resolution','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
 $independentCases = [ordered]@{
     'native-prefg-resolution'='^PASS native-prefg-resolution hardware=0 steady_pairs_observed='
     'present-chain'='^PASS B1 WARP format=DXGI_FORMAT_R8G8B8A8_UNORM source_input='
