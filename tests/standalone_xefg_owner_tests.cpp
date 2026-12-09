@@ -37,6 +37,7 @@ int main() {
     std::cout << "PASS standalone XeFG locked image fingerprints evidence=CPU\n";
   }
   standalone_xefg_owner_cases::Run(check);
+  standalone_xefg_owner_cases::RunOutputLimit(check);
   standalone_xefg_relay_lifetime_cases::Run(check);
   const auto pacing_begin = failures;
   standalone_xefg_pacing_cases::Run(check);

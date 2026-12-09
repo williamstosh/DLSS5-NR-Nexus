@@ -243,6 +243,7 @@ struct Settings {
   uint32_t interpolations = 1;
   uint32_t xell_minimum_interval_us = 0;
   PacingMode pacing_mode = PacingMode::DRIVER_PREFERRED;
+  uint32_t output_fps = 0;
 };
 
 enum class SettingState : uint8_t {
@@ -2585,6 +2586,7 @@ class Window {
   }
 
   void ApplySettingsLocked(const Settings& requested) {
+    settings_.status.requested.output_fps = requested.output_fps;
     if (ResolvePacingAdmission(requested.pacing_mode, requested.interpolations) == PacingAdmission::UNSUPPORTED) {
       settings_.status.requested = requested;
       settings_.status.interpolation_state = SettingState::UNSUPPORTED;
@@ -2616,7 +2618,8 @@ class Window {
         direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       }
     }
-    settings_.ApplyXeLL(*runtime_, latency_, requested.xell_minimum_interval_us, between_frames,
+    const auto legacy_interval = (requested.output_fps == 0 ? requested.xell_minimum_interval_us : 0u);
+    settings_.ApplyXeLL(*runtime_, latency_, legacy_interval, between_frames,
                         quiesce_xell_gpu_, xell_context_);
     if (settings_.status.applied_interpolations != applied) {
       reset_history_ = true;

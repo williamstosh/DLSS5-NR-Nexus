@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <span>
 #include <thread>
 
+#include "fg_source_limit.hpp"
 #include "standalone_xefg_dx12.hpp"
 #include "../temporal_backend_api.hpp"
 #include "../temporal_depth_policy.hpp"
@@ -84,6 +86,9 @@ struct Options {
   // The DX11 frontend consumes the retained output, writer selection and read receipts.
   bool managed_dx11_bridge = false;
   standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
+  // The frontend's arbiter supplies the current cap, including zero upon
+  // losing ownership. Sample outside the owner lock, even on a Present retry.
+  uint32_t (*read_output_fps)(void*) noexcept = nullptr;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -99,6 +104,7 @@ struct Diagnostics {
   CameraReadStatusDx12 camera_read;
   xefg_swapchain_result_t resize_begin_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t resize_end_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  std::optional<OutputLimitStatus> output_limit;
 };
 
 struct DeferredFrame {
@@ -173,6 +179,25 @@ struct Owner {
   std::optional<UINT> retry_flags;
   UINT retry_interval = 0;
   WindowReceiptDx12 receipt;
+  fg_limit::SourceClock output_limit_clock;
+  std::condition_variable_any output_limit_changed;
+  uint32_t output_fps = 0;
+  uint32_t last_group_frames = 1;
+  uint64_t output_limit_revision = 0;
+
+  void ResetOutputLimit() noexcept {
+    output_limit_clock.Reset();
+    last_group_frames = 1;
+    ++output_limit_revision;
+    diagnostics.output_limit.reset();
+    output_limit_changed.notify_all();
+  }
+
+  void SetOutputFps(uint32_t fps) noexcept {
+    if (fps == output_fps) return;
+    output_fps = fps;
+    ResetOutputLimit();
+  }
 };
 
 inline IDXGISwapChain4* OutputControl(void* context) noexcept {
@@ -389,6 +414,7 @@ inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false, boo
   handoff.base_active = true;
   handoff.native_resize = false;
   handoff.replacement = std::move(owner.window);
+  owner.ResetOutputLimit();
   owner.diagnostics.settings = {.requested = owner.diagnostics.settings.requested};
   owner.diagnostics.submission = {};
   owner.status.enabled = false;
@@ -435,6 +461,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
   try {
     owner = std::make_unique<Owner>();
     owner->options = options;
+    owner->SetOutputFps(options.settings.output_fps);
     owner->observer = info->observer;
     owner->observer_context = info->observer_context;
     ComPtr<IDXGIFactory2> factory;
@@ -712,6 +739,9 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
 inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags = DXGI_PRESENT_DO_NOT_WAIT) noexcept {
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
+  if (owner.options.read_output_fps == nullptr) {
+    owner.SetOutputFps(settings.output_fps);
+  }
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
   if (handoff.waiting_for_resize) return handoff.base_active;
@@ -825,6 +855,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
           if (!replacement->TakeOutputFrom(base.Get(), accepted_bases)) return true;
         }
         owner.window = std::move(handoff.replacement);
+        owner.ResetOutputLimit();
         owner.diagnostics.settings = selection;
         owner.next_present_id = 1;
         handoff.base_active = false;
@@ -964,11 +995,59 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
 inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept {
   if (context == nullptr) return E_INVALIDARG;
   auto& owner = *static_cast<Owner*>(context);
+  const auto read_output_fps = owner.options.read_output_fps;
+  const bool test = (flags & DXGI_PRESENT_TEST) != 0;
+  const auto live_fps = (!test && read_output_fps != nullptr ? read_output_fps(owner.options.context) : 0u);
   std::unique_lock lock(owner.mutex);
   try {
+    if (!test && read_output_fps != nullptr) {
+      owner.SetOutputFps(live_fps);
+    }
+    const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+    const auto limit_busy = [&] {
+      return nonblocking && fg_limit::Clock::now() < owner.output_limit_clock.Deadline(owner.output_fps, owner.last_group_frames);
+    };
+    const auto report_limit_busy = [&] {
+      // The frontend keeps its closed B. Only a real attempted Present may
+      // create an SDK/relay retry ticket or advance the source identity.
+      owner.status.last_present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      if (receipt != nullptr) {
+        *receipt = owner.receipt;
+      }
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    };
+    const auto finish_limit = [&](uint32_t frames) {
+      const auto cap = owner.output_fps;
+      if (cap == 0) return;
+      const auto revision = owner.output_limit_revision;
+      const auto due = owner.output_limit_clock.Deadline(cap, frames);
+      bool waited = false;
+      while (!nonblocking && revision == owner.output_limit_revision) {
+        const auto now = fg_limit::Clock::now();
+        if (due <= now) break;
+        waited = true;
+        // Game production and the vendor Present have already consumed part
+        // of this budget. The physical writer can keep draining during this wait.
+        const auto recheck = (read_output_fps == nullptr ? due : (std::min)(due, now + std::chrono::milliseconds(16)));
+        owner.output_limit_changed.wait_until(lock, recheck);
+        if (read_output_fps != nullptr && revision == owner.output_limit_revision) {
+          lock.unlock();
+          const auto fps = read_output_fps(owner.options.context);
+          lock.lock();
+          if (revision == owner.output_limit_revision) {
+            owner.SetOutputFps(fps);
+          }
+        }
+      }
+      if (revision != owner.output_limit_revision) return;
+      owner.output_limit_clock.Accepted(cap, frames, fg_limit::Clock::now(), waited);
+      owner.last_group_frames = frames;
+      owner.diagnostics.output_limit = OutputLimitStatus{.target_fps = cap, .owner = PacingOwner::NEXUS,
+          .software_waits = owner.output_limit_clock.Waits()};
+    };
     const auto present_host_base = [&] {
       auto& handoff = *owner.handoff;
-      if ((flags & DXGI_PRESENT_TEST) != 0) return handoff.base->Present(sync, flags);
+      if (test) return handoff.base->Present(sync, flags);
       const bool retrying = handoff.HasBaseRetry();
       const bool different_retry = (retrying
           ? sync != handoff.retry_base.interval || flags != handoff.retry_base.flags
@@ -981,6 +1060,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       }
       HRESULT result;
       const bool accepted_retry = retrying && handoff.retry_base.PhysicallyAccepted();
+      if (!accepted_retry && limit_busy()) return report_limit_busy();
       if (retrying) {
         // The SDK can return WAS_STILL_DRAWING after a synchronous relay
         // already got S_OK for this B. This retry only owes the app receipt.
@@ -1011,6 +1091,9 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         }
         owner.receipt = {};
       }
+      if (result == S_OK) {
+        finish_limit(1);
+      }
       return result;
     };
     if (owner.handoff != nullptr && owner.handoff->base_active) {
@@ -1028,13 +1111,14 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       StartReplacementLocked(owner, handoff.replacement->ReadSettings().requested);
       return true;
     };
-    if ((flags & DXGI_PRESENT_TEST) != 0) return owner.window->Present(sync, flags, nullptr, nullptr);
+    if (test) return owner.window->Present(sync, flags, nullptr, nullptr);
     if (owner.retry_flags.has_value() && (sync != owner.retry_interval || flags != *owner.retry_flags)) {
       const auto cancel = CancelPendingLocked(&owner);
       if (receipt != nullptr) *receipt = {};
       return (FAILED(cancel) ? cancel : DXGI_ERROR_INVALID_CALL);
     }
     if (owner.next_present_id == 0) return DXGI_ERROR_INVALID_CALL;
+    if (!owner.prepare_failure.has_value() && limit_busy()) return report_limit_busy();
     if (owner.deferred.has_value()) {
       PrepareResolved(&owner, owner.deferred->frame);
     } else if (!owner.pending && !owner.prepare_failure.has_value()) {
@@ -1049,6 +1133,8 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
           .present_id = owner.next_present_id, .enabled = false, .do_not_wait = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0});
     }
     HRESULT result = DXGI_ERROR_WAS_STILL_DRAWING;
+    uint32_t submitted_frames = 1;
+    const auto output_limit_revision = owner.output_limit_revision;
     if (owner.prepare_failure.has_value()) {
       result = *owner.prepare_failure;
       owner.prepare_failure.reset();
@@ -1071,6 +1157,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         }
         if (owner.receipt.generation_scheduled) {
           owner.status.generated_dispatches += native.sdk_present.framesPresented - 1;
+          submitted_frames = native.sdk_present.framesPresented;
         }
       }
     }
@@ -1097,6 +1184,9 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       }
     }
     if (receipt != nullptr) *receipt = owner.receipt;
+    if (result == S_OK && output_limit_revision == owner.output_limit_revision) {
+      finish_limit(submitted_frames);
+    }
     return result;
   } catch (...) {
     return E_FAIL;
@@ -1106,7 +1196,10 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
 inline void Disable(void* context) noexcept {
   if (context == nullptr) return;
   auto& owner = *static_cast<Owner*>(context);
+  const auto read_output_fps = owner.options.read_output_fps;
+  const auto live_fps = (read_output_fps != nullptr ? read_output_fps(owner.options.context) : 0u);
   std::unique_lock lock(owner.mutex);
+  owner.SetOutputFps(live_fps);
   if (FAILED(CancelPendingLocked(&owner))) return;
   if (owner.window == nullptr) {
     owner.receipt = {};
@@ -1252,6 +1345,9 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
     result = owner.window->BeginResize(&failure);
   }
   owner.diagnostics.resize_begin_result = result;
+  if (result >= 0 && SUCCEEDED(failure)) {
+    owner.ResetOutputLimit();
+  }
   owner.status.sdk_return_code = static_cast<uint32_t>(result);
   owner.status.enabled = false;
   if (!preserve_retry) {
@@ -1343,6 +1439,9 @@ inline sdk::SettingsStatus ApplySettings(void* context, const sdk::Settings& set
   if (context == nullptr) return {};
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
+  if (owner.options.read_output_fps == nullptr) {
+    owner.SetOutputFps(settings.output_fps);
+  }
   if (owner.handoff != nullptr) return owner.diagnostics.settings;
   return owner.window->ApplySettings(settings);
 }
