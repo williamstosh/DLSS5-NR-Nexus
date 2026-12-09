@@ -843,7 +843,8 @@ class Generator {
   // Observe this export before admitting any D3D read. The display may
   // have closed the pair while the verifier was waiting for its CUDA event.
   [[nodiscard]] Error WaitForPhaseExport(const PhaseSubmission& submission,
-                                       std::chrono::steady_clock::time_point* cuda_complete = nullptr) noexcept {
+                                       std::chrono::steady_clock::time_point* cuda_complete = nullptr,
+                                       [[maybe_unused]] uint64_t* observed_qpc = nullptr) noexcept {
     using namespace internal;
     if (!resources_ || pending_endpoint_phase_ || !submission || submission.output_slot >= OUTPUT_SLOT_COUNT) {
       return {Status::INVALID_STATE, "WaitForPhaseExport"};
@@ -862,6 +863,9 @@ class Generator {
       if (cuda_complete != nullptr) {
         *cuda_complete = std::chrono::steady_clock::now();
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (observed_qpc != nullptr) *observed_qpc = xefg_stage_timing::Qpc();
+#endif
       if (const int result = context.Pop(); result != 0) {
         return {Status::CUDA_FAILED, "cuCtxPopCurrent_v2", result};
       }

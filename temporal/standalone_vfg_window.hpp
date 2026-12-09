@@ -740,7 +740,7 @@ inline bool MatchesSurface(const D3D12_RESOURCE_DESC& description, const Surface
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 struct PhaseWorkTiming {
-  uint64_t submit_begin = 0, submit_end = 0, endpoint_enqueued = 0, endpoint_complete = 0, published = 0;
+  uint64_t submit_begin = 0, submit_end = 0, cuda_observed = 0, endpoint_enqueued = 0, endpoint_complete = 0, published = 0;
 };
 #endif
 
@@ -803,7 +803,13 @@ class PhaseVerifier {
     };
     if (!needs_image()) return {};
     Clock::time_point cuda_complete;
-    if (const auto error = generator.WaitForPhaseExport(submitted, &cuda_complete); !error.Ok()) return {.error = error};
+    uint64_t* observed_qpc = nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (work.timing != nullptr) observed_qpc = &work.timing->cuda_observed;
+#endif
+    if (const auto error = generator.WaitForPhaseExport(submitted, &cuda_complete, observed_qpc); !error.Ok()) {
+      return {.error = error};
+    }
     if (!needs_image()) return {};
     const auto started = generator.BeginCompletedEndpointCheck(submitted);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1164,6 +1170,7 @@ inline void RunGeneratorWorker(Worker& worker) {
             TraceLoggingUInt64(batch.input_value, "InputFenceValue"), TraceLoggingUInt32(phase, "Phase"),
             TraceLoggingUInt64(worker_begin, "WorkerBeginQpc"), TraceLoggingUInt64(bound_at, "BoundAtQpc"),
             TraceLoggingUInt64(work.submit_begin, "SubmitBeginQpc"), TraceLoggingUInt64(work.submit_end, "SubmitEndQpc"),
+            TraceLoggingUInt64(work.cuda_observed, "CudaObservedQpc"),
             TraceLoggingUInt64(work.endpoint_enqueued, "EndpointEnqueuedQpc"),
             TraceLoggingUInt64(work.endpoint_complete, "EndpointCompleteQpc"),
             TraceLoggingUInt64(work.published, "PhasePublishedQpc"), TraceLoggingUInt64(retired_at, "RetiredAtQpc"));
