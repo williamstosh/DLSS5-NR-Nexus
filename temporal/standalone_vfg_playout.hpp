@@ -33,8 +33,8 @@ struct GameCadence {
   size_t count = 0, next = 0;
   bool previous_uncapped = false;
 
-  void Advance(bool uncapped_source, double period) noexcept {
-    if (!uncapped_source) {
+  void Advance(bool received_uncapped, bool presenting_uncapped, double period) noexcept {
+    if (!received_uncapped || !presenting_uncapped) {
       *this = {};
       return;
     }

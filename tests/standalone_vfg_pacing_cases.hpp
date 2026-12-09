@@ -27,7 +27,7 @@ inline void CheckContinuous() {
   {
     GameCadence source;
     const auto freeze = [&](double measured) {
-      source.Advance(true, measured);
+      source.Advance(true, true, measured);
       const double period = source.Period();
       return Admit({.source = {1, 2, 9, 3}, .source_at = 0., .source_period_ms = period,
                     .first_image_tail_ms = 1., .multiplier = 3, .sample_model_generation = 3,
@@ -41,9 +41,10 @@ inline void CheckContinuous() {
           "VFG follows a sustained faster source within two completed intervals");
     source = {};
     Check(freeze(0.).base_at == 40. && freeze(18.).base_at == 57., "VFG never carries pacing history across a source discontinuity");
-    source.Advance(false, 50.);
-    source.Advance(false, 50.);
-    Check(freeze(50.).base_at == 40. && source.Period() == 0. && freeze(24.).base_at == 61.,
+    source.Advance(false, false, 50.);
+    // This owned B already paid at intake, before zero was selected at display.
+    source.Advance(false, true, 50.);
+    Check(freeze(39.).base_at == 40. && source.Period() == 0. && freeze(24.).base_at == 61.,
           "VFG does not carry a paid 60 FPS group or its boundary interval into uncapped 3x");
   }
   {

@@ -38,6 +38,7 @@ class AsyncWindow {
     State state = State::FREE;
     WindowFrameDx12 frame;
     Settings source_settings;
+    bool received_uncapped = false;
     pacing::playout::SourceBudgetLease source_budget;
     Clock::time_point source_budget_due, arrival;
     Clock::duration intake_wait{};
@@ -517,6 +518,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     slot.frame.producer_fence = slot.clean_producer.Get();
     slot.frame.producer_value = slot.clean_producer_value;
   }
+  slot.received_uncapped = settings.output_fps == 0;
   slot.source_settings = (budget_candidate ? settings : Settings{});
   const auto admission = ++intake_count_;
   slot.source_budget_due = deadline;
@@ -704,7 +706,7 @@ inline void AsyncWindow::Consume() noexcept {
       try {
         if (!prepared) {
           output_.Prepare(frame, &receipt, slot.arrival, slot.arrival_qpc, copied_.Get(), slot.copy_value,
-                          &model, slot.intake_wait);
+                          &model, slot.intake_wait, slot.received_uncapped);
           prepared = true;
         }
         if (prepared) {

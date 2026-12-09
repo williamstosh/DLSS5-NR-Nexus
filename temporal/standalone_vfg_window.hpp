@@ -656,7 +656,7 @@ class Window {
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,
                        Clock::time_point arrival = Clock::now(), uint64_t arrival_qpc = 0,
                        ID3D12Fence* base_ready = nullptr, uint64_t base_ready_value = 0,
-                       const PreparedModel* prepared_model = nullptr, Clock::duration intake_wait = {});
+                       const PreparedModel* prepared_model = nullptr, Clock::duration intake_wait = {}, bool received_uncapped = false);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted = nullptr,
                   const Backpressure* backpressure = nullptr) noexcept;
   HRESULT Test(UINT sync, UINT flags) noexcept {
@@ -2422,7 +2422,7 @@ inline Window::PreparedModel Window::PrepareModel(
 inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,
                                     Clock::time_point now, [[maybe_unused]] uint64_t arrival_qpc,
                                     ID3D12Fence* base_ready, uint64_t base_ready_value,
-                                    const PreparedModel* prepared_model, Clock::duration intake_wait) {
+                                    const PreparedModel* prepared_model, Clock::duration intake_wait, bool received_uncapped) {
   *receipt = {.result = WindowResult::DISABLED, .source_epoch = frame.source_epoch,
               .source_sequence = frame.source_sequence, .color_version = frame.color_version};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -2442,7 +2442,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
     }
     MeasureDuration(observed, &source_period_);
   }
-  game_cadence_.Advance(settings.output_fps == 0 && prepared_model != nullptr && !frame.media.identified, Milliseconds(observed));
+  game_cadence_.Advance(received_uncapped, settings.output_fps == 0 && !frame.media.identified, Milliseconds(observed));
 
   PreparedModel direct;
   if (prepared_model == nullptr) {
