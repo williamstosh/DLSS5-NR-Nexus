@@ -77,6 +77,7 @@ struct Phase {
   // sources leave this empty. A continuous scan estimate cannot clear it.
   std::optional<double> not_before;
   bool copy_enqueued = false, copy_retired = false;
+  double call_to_scan_ms = 0.;
 };
 
 struct SourceBudgetLease {
@@ -96,22 +97,24 @@ struct SubmitBudget {
 
   double next_at = 0., interval_ms = 0.;
   Mode mode = Mode::PER_FRAME;
+  double next_scan_at = 0.;
 
-  double Earliest(uint32_t source_phase_allowance) const noexcept {
+  double Earliest(uint32_t source_phase_allowance, double call_to_scan_ms = 0.) const noexcept {
+    if (mode == Mode::VRR_INTERVAL) return std::max(next_at, next_scan_at - call_to_scan_ms);
     // The source budget pays for one group. Only its interpolated phases
     // can borrow; all groups still repay on the same output ledger.
     return next_at - (mode == Mode::SOURCE_GROUP ? source_phase_allowance * interval_ms : 0.);
   }
 
-  SubmitBudget WithVrrSpacing(double previous_call, std::optional<double> previous_scan) const noexcept {
-    // A source interval may have paid for this group, but it cannot make the
-    // panel's next refresh occur before the preceding physical picture.
-    const auto previous = std::max(previous_call, previous_scan.value_or(previous_call));
-    return {std::max(next_at, previous + interval_ms), interval_ms, Mode::VRR_INTERVAL};
+  SubmitBudget WithVrrSpacing(double previous_display) const noexcept {
+    return {next_at, interval_ms, Mode::VRR_INTERVAL, previous_display + interval_ms};
   }
 
-  SubmitBudget After(double submitted_at) const noexcept {
-    if (mode != Mode::PER_FRAME) return AfterUnpaced(submitted_at);
+  SubmitBudget After(double submitted_at, double call_to_scan_ms = 0.) const noexcept {
+    if (mode == Mode::VRR_INTERVAL) {
+      return {submitted_at, interval_ms, mode, std::max(next_scan_at, submitted_at + call_to_scan_ms) + interval_ms};
+    }
+    if (mode == Mode::SOURCE_GROUP) return AfterUnpaced(submitted_at);
     // The existing per-frame route preserves its phase through a late wake.
     // After missing a whole interval, idle time no longer funds a correction.
     const auto next = next_at + interval_ms;
@@ -158,6 +161,7 @@ struct CappedOutput {
   SubmitBudget budget;
   PresentationWork image, following_base;
   std::optional<double> first_scan_at;
+  double base_call_to_scan_ms = 0.;
 };
 
 struct Opportunity {
@@ -462,24 +466,32 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         const auto preferred_start = nominal - phase.tail_ms;
         // With a real output budget the next call may already have a slot.
         // Prepare the next image for that slot if the pair still fits.
-        const auto budget_start = (capped != nullptr ? capped->budget.next_at - capped->image.record_ms : preferred_start);
+        const auto budget_start = (capped != nullptr ? capped->budget.Earliest(0, phase.call_to_scan_ms)
+                                                          - capped->image.record_ms : preferred_start);
         start = std::max(start, std::min(preferred_start, budget_start));
       }
       auto image_display = start + scan_tail;
       if (capped != nullptr) {
         const auto work = capped->image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
-        const auto image = work.Project(start, capped->budget.next_at);
-        const auto base_budget = capped->budget.After(image.submit_at);
-        const auto following_base = capped->following_base.Project(image.accepted_at, base_budget.next_at);
+        const auto image = work.Project(start, capped->budget.Earliest(0, phase.call_to_scan_ms));
+        const auto base_budget = capped->budget.After(image.submit_at, phase.call_to_scan_ms);
+        const auto following_base = capped->following_base.Project(image.accepted_at,
+            base_budget.Earliest(0, capped->base_call_to_scan_ms));
         // Copies can start after the preceding receipt. A short corrected
         // submit interval cannot shorten a known whole-frame scan interval.
         image_display = std::max(image.display_at, capped->first_scan_at.value_or(image.display_at));
-        const auto base_display = std::max(following_base.display_at, image_display + full_scan_gap);
+        if (capped->budget.mode == SubmitBudget::Mode::VRR_INTERVAL) {
+          image_display = std::max(image_display, image.submit_at + phase.call_to_scan_ms);
+        }
+        const auto base_display = std::max({following_base.display_at, image_display + full_scan_gap,
+                                            following_base.submit_at + capped->base_call_to_scan_ms});
         if (base_display > output_bound || image_display >= last_image_display) continue;
         if (input.successor_base_at) {
-          const auto successor_budget = base_budget.After(following_base.submit_at);
-          const auto successor = capped->following_base.Project(following_base.accepted_at, successor_budget.next_at);
-          const auto successor_display = std::max(successor.display_at, base_display + full_scan_gap);
+          const auto successor_budget = base_budget.After(following_base.submit_at, capped->base_call_to_scan_ms);
+          const auto successor = capped->following_base.Project(following_base.accepted_at,
+              successor_budget.Earliest(0, capped->base_call_to_scan_ms));
+          const auto successor_display = std::max({successor.display_at, base_display + full_scan_gap,
+                                                   successor.submit_at + capped->base_call_to_scan_ms});
           if (successor_display > *input.successor_base_at) continue;
         }
         stop = std::min(last_image_display, output_bound) - work.display_ms;

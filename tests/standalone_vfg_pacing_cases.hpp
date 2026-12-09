@@ -562,14 +562,24 @@ inline void CheckRollingPhysicalLimit() {
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");
-  const auto pending_scan = source.WithVrrSpacing(0., std::nullopt);
-  const auto observed_scan = source.WithVrrSpacing(0., 2.9993);
-  Check(pending_scan.Earliest(2) == interval && observed_scan.Earliest(2) == 2.9993 + interval,
-        "a paid source cannot borrow the next VRR call, and a matched late scan advances its floor");
-  const auto late = observed_scan.next_at + .6;
-  Check(observed_scan.After(late).Earliest(2) == late + interval
-            && source.WithVrrSpacing(-2. * interval, std::nullopt).next_at == source.next_at,
-        "the next VRR picture does not catch up a late call or forgive outstanding physical debt");
+  const auto open = playout::SubmitBudget{.next_at = 0., .interval_ms = interval};
+  const auto measured = open.WithVrrSpacing(2.9993);
+  const auto i2_call = measured.Earliest(2, .3058);
+  Check(std::abs((i2_call + .3058) - (2.9993 + interval)) < 1.e-9,
+        "a paid source's I2 keeps the requested display gap after a late I1 without paying I2's tail twice");
+  const auto b_clock = measured.After(i2_call, .3058);
+  Check(std::abs(b_clock.Earliest(0, 1.4) + 1.4 - (2.9993 + 2. * interval)) < 1.e-9,
+        "a longer B tail can start earlier than the scan slot without consuming the following scan");
+  const auto late = i2_call + .6;
+  Check(std::abs(measured.After(late, .3058).Earliest(2, .3058) - late - interval) < 1.e-9
+            && source.WithVrrSpacing(-2. * interval).Earliest(0, 1.) == source.next_at,
+        "a missed VRR display does not fund a catch-up burst or forgive inherited physical debt");
+  auto equal_tail = open.WithVrrSpacing(1.);
+  for (uint32_t i = 1; i <= VRR_CAP; ++i) {
+    const auto next_call = equal_tail.Earliest(2, 1.);
+    Check(std::abs(next_call - i * interval) < 1.e-8, "an equal one-ms tail still delivers 116 pictures/second");
+    equal_tail = equal_tail.After(next_call, 1.);
+  }
 }
 
 inline void CheckNaturallyPaidSourceBudget() {
