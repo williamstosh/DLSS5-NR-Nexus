@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
       return 2;
     }
     if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only) {
+      standalone_vfg_pacing_cases::Run();
       standalone_vfg_window_cases::RunGamePacing();
       standalone_vfg_window_cases::RunWorkerPairResults();
     }
@@ -102,7 +103,7 @@ int main(int argc, char** argv) {
 #endif
     std::cout << "PASS standalone NVIDIA VFG window evidence=WARP+MOCK dev=" << dev
               << " phase-admission base-retry generated-retry nonblocking gui-retirement resize"
-                 " endpoint-duplicates media-midpoint late-phase-budget\n";
+                 " endpoint-duplicates media-midpoint rolling-opportunities\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';

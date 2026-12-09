@@ -23,14 +23,18 @@
 #include <numeric>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "../brand.h"
 #include "../temporal_fg_api.hpp"
 #include "dev_xefg_stage_timing.hpp"
 #include "fg_ui_composition_dx12.hpp"
 #include "standalone_vfg_pacing.hpp"
+#include "standalone_vfg_forecast.hpp"
+#include "standalone_vfg_opportunities.hpp"
 #include "vfg_generator_dx12.hpp"
 #include "vfg_scrgb_codec_dx12.hpp"
 
@@ -90,6 +94,7 @@ struct Source {
   uintptr_t media_clock = 0;
   Clock::time_point arrival;
   Clock::duration late_pacing_time{};
+  Clock::time_point source_clock;
 };
 
 struct MediaMidpoint {
@@ -125,6 +130,16 @@ struct SourceTextures {
   uint64_t full_value = 0, clean_value = 0;
 };
 
+enum class ModelStage { QUEUED, INPUT_READY, SUBMITTING, CUDA, VERIFYING, COUNT };
+inline constexpr size_t MODEL_STAGE_COUNT = static_cast<size_t>(ModelStage::COUNT);
+
+struct PhaseProgress {
+  std::array<std::atomic<Clock::time_point>, MODEL_STAGE_COUNT> entered{};
+  void Enter(ModelStage stage, Clock::time_point time = Clock::now()) noexcept {
+    entered[static_cast<size_t>(stage)].store(time, std::memory_order_release);
+  }
+};
+
 struct Batch {
   uint64_t generation = 0;
   uint32_t previous = 0, current = 0, multiplier = vfg::DEFAULT_MULTIPLIER, model = 1;
@@ -138,11 +153,10 @@ struct Batch {
   std::atomic_bool inputs_retired{false};
   std::atomic_bool output_closed{false};
   std::atomic_uint64_t last_display_read{0};
-  std::atomic<Clock::time_point> observed_input_ready{};
+  std::array<PhaseProgress, vfg::MAX_OUTPUT_SLOTS> phases;
   // A signal advanced during error cleanup does not set a ready bit.
   std::atomic_uint32_t ready_phases{0};
   std::atomic_uint32_t duplicate_phases{0};
-  std::array<std::atomic<Clock::time_point>, vfg::MAX_OUTPUT_SLOTS> started_at{};
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_values{};
 #if defined(NR_NEXUS_DEV_CONTROL)
   vfg::RunTraceContext run_trace;
@@ -202,11 +216,16 @@ struct Worker {
   std::shared_ptr<Batch> active_batch;
   VfgAvailability availability = VfgAvailability::DISABLED;
   int32_t runtime_result = 0;
-  std::array<Clock::duration, vfg::MAX_OUTPUT_SLOTS> phase_cost{};
-  Clock::duration first_submission_cost{};
+  std::array<std::array<pacing::SampleHistory, MODEL_STAGE_COUNT>, vfg::MAX_OUTPUT_SLOTS> phase_times;
+  std::atomic_uint64_t output_revision{0};
   uint64_t output_allocation_failed_generation = 0;
   int32_t output_allocation_result = 0;
   bool retrying_evaluation = false;
+
+  void NotifyOutput() noexcept {
+    output_revision.fetch_add(1, std::memory_order_release);
+    SetEvent(output_changed.get());
+  }
 
   uint64_t CompletedDisplayReads() const noexcept {
     const auto completed = d3d_done->GetCompletedValue();
@@ -231,7 +250,7 @@ struct Worker {
     if (active_batch != nullptr) {
       Cancel(*active_batch);
     }
-    if (output_changed != nullptr) SetEvent(output_changed.get());
+    if (output_changed != nullptr) NotifyOutput();
   }
 
   void CloseOutput(Batch& batch) noexcept {
@@ -372,7 +391,12 @@ class Window {
 
   struct QueuedBase {
     uint64_t value = 0;
+    uint64_t epoch = 0, sequence = 0;
     Clock::time_point arrival;
+    // The consumer has one queued successor. model_ready publishes its
+    // immutable model packet until the consumer takes that successor.
+    const PreparedModel* model = nullptr;
+    const std::atomic_bool* model_ready = nullptr;
   };
 
   struct Backpressure {
@@ -385,12 +409,6 @@ class Window {
       return draining.load(std::memory_order_acquire) || source_cancelled.load(std::memory_order_acquire);
     }
 
-    const QueuedBase* NextReadyBase() const noexcept {
-      const auto* queued = queued_base.load(std::memory_order_acquire);
-      if (queued == nullptr) return nullptr;
-      const auto completed = snapshots->GetCompletedValue();
-      return completed != UINT64_MAX && completed >= queued->value ? queued : nullptr;
-    }
   };
 
   explicit Window(ReadSettings read_settings) : settings_(read_settings) {}
@@ -436,7 +454,7 @@ class Window {
     worker_->wake.notify_all();
   }
   void NotifySourceAccepted() noexcept {
-    SetEvent(worker_->output_changed.get());
+    worker_->NotifyOutput();
   }
   void Disable(bool reset_model = true) noexcept;
   void BeginResize() noexcept;
@@ -482,15 +500,11 @@ class Window {
     std::optional<GeneratedCopy> generated_copy;
     uint64_t last_read = 0;
     uint32_t next_phase = 0;
-    Clock::time_point pacing_start;
-    Clock::time_point generated_capacity;
-    Clock::duration added_base_age{};
+    std::optional<double> first_base_opportunity;
     uint32_t failed_phases = 0;
-    std::optional<GamePacing::Schedule> schedule;
-    std::optional<GamePacing::Accepted> latest_generated;
-    UINT schedule_sync = 0;
     bool async_intake = false;
     bool interpolation_closed = false;
+    bool used_optional_slot = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_reported_qpc = 0;
     uint64_t final_color_producer_fence = 0, final_color_producer_value = 0, producer_completed_at_arrival = 0;
@@ -499,8 +513,57 @@ class Window {
     int64_t phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
     int64_t balanced_tail_base_probe_us = 0;
     uint32_t considered_phases = 0, remaining_at_close = 0;
+    uint32_t reachable_phases = 0, optional_holds = 0;
+    int64_t opportunity_us = 0, opportunity_width_us = 0, natural_base_us = 0;
+    bool reachable_base = false, used_rolling_plan = false, fixed_opportunity = false;
     InterpolationEnd end_reason = InterpolationEnd::NONE;
 #endif
+  };
+
+  struct PlannedSlot {
+    uint64_t generation = 0, observed_revision = 0;
+    pacing::Picture last{};
+    pacing::ReadyMask ready = 0;
+    std::array<pacing::Candidate, pacing::MAX_CANDIDATES> candidates{};
+    std::array<pacing::Opportunity, pacing::MAX_SLOTS> opportunities{};
+    size_t candidate_count = 0, slot_count = 0;
+
+    bool Matches(const PlannedSlot& other, size_t step) const noexcept {
+      if (generation != other.generation || last != other.last || step >= slot_count
+          || opportunities[step].time != other.opportunities[0].time
+          || opportunities[step].width != other.opportunities[0].width || candidate_count != other.candidate_count) {
+        return false;
+      }
+      for (size_t i = 0; i < candidate_count; ++i) {
+        if (candidates[i].picture != other.candidates[i].picture
+            || candidates[i].nominal != other.candidates[i].nominal) return false;
+      }
+      return true;
+    }
+
+    pacing::Input Input(uint32_t multiplier, std::span<const pacing::SourceKnot> reference) const noexcept {
+      return {multiplier, last, {candidates.data(), candidate_count}, reference, {opportunities.data(), slot_count}};
+    }
+  };
+
+  struct ForecastPhase {
+    std::shared_ptr<Batch> batch;
+    size_t phase_index = 0;
+  };
+
+  struct PlanRequest {
+    PlannedSlot slot;
+    uint32_t multiplier = 0;
+    double now = 0.;
+    std::vector<pacing::SourceKnot> reference;
+    std::array<pacing::CandidateForecast, pacing::MAX_CANDIDATES> forecasts{};
+    std::array<ForecastPhase, pacing::MAX_CANDIDATES> phases{};
+  };
+
+  struct PlanResult {
+    PlannedSlot slot;
+    pacing::Plan plan;
+    size_t step = 0;
   };
 
   void ResetHistory() noexcept;
@@ -508,15 +571,11 @@ class Window {
   void ApplyModelSettings(Settings settings) noexcept;
   void PublishStatus() noexcept;
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
-  enum class OutputWait { DUE, BUSY, REPLAN };
   void WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept;
-  OutputWait WaitForOutput(Clock::time_point target, bool nonblocking, const Backpressure* backpressure) noexcept;
-  Clock::time_point PhysicalScanTime(uint32_t ordinal, Clock::time_point submit_begin) const noexcept;
   void ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept;
-  std::optional<GamePacing::Accepted> ObserveOutput() noexcept;
-  GamePacing::Image DescribeBase(Pending& pending, Clock::time_point now) noexcept;
-  Clock::time_point PaceInterpolation(Pending& pending, UINT sync, UINT flags,
-                                      const Backpressure* backpressure) noexcept;
+  void ObserveOutput() noexcept;
+  void ResetDisplayClock() noexcept;
+  void RunPlanner(std::stop_token stop) noexcept;
   HRESULT CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
                            const SharedImage* image, ID3D12Resource* ui, bool nonblocking,
                            uint32_t* destination_index, uint64_t* last_read,
@@ -531,7 +590,7 @@ class Window {
   std::mutex flip_mutex_;
   std::unique_ptr<void, decltype(&CloseHandle)> timer_{nullptr, &CloseHandle};
   std::shared_ptr<Worker> worker_;
-  uint64_t armed_snapshot_ = 0;
+  uint64_t armed_snapshot_ = 0, armed_base_ = 0;
   Surface surface_;
   RecordingPool display_recordings_;
   std::mutex model_mutex_;
@@ -540,24 +599,39 @@ class Window {
   std::optional<ModelSource> model_history_;
   Settings model_settings_;
   uint64_t input_value_ = 0, model_generation_ = 1, generation_ = 1;
+  uint64_t pacing_epoch_ = 0;
   uint64_t presented_model_generation_ = 0;
   std::optional<Source> history_;
+  std::vector<pacing::SourceKnot> source_knots_;
+  std::optional<Clock::duration> source_to_output_;
+  std::optional<std::pair<uint64_t, double>> successor_opportunity_;
   std::optional<Pending> pending_;
-  Clock::time_point last_base_submit_begin_;
   // At most two accepted B packets can be in flight in AsyncWindow.
   std::array<BaseReadiness, 2> accepted_base_readiness_;
   Clock::time_point last_output_submit_begin_, last_output_submitted_;
-  Clock::time_point last_output_scan_, last_base_scan_, last_scanned_base_arrival_;
+  Clock::time_point last_output_scan_;
   Clock::time_point last_output_budget_wait_;
+  Clock::time_point cap_idle_begin_, cap_idle_end_;
   bool last_output_was_base_ = false;
-  uint64_t last_scanned_base_sequence_ = 0;
+  bool last_base_used_optional_slot_ = false, output_queued_ = false;
   Clock::duration source_period_{};
-  Clock::duration refresh_period_{};
-  Clock::duration base_ready_delay_{};
+  DXGI_RATIONAL refresh_rate_{};
+  HMONITOR monitor_ = nullptr;
+  HWND hwnd_ = nullptr;
+  UINT pacing_sync_ = 0;
+  uint32_t refresh_raw_ = 0;
+  int64_t refresh_ordinal_ = 0;
+  Clock::time_point refresh_clock_at_;
+  pacing::FixedRefreshClassifier fixed_classifier_;
+  pacing::FixedOpportunityClock fixed_clock_;
+  pacing::VariableRefresh variable_refresh_;
+  std::optional<int64_t> last_fixed_slot_;
+  std::optional<double> next_held_slot_;
+  pacing::Picture last_picture_{};
+  pacing::SampleHistory base_ready_samples_;
   Clock::duration base_copy_gpu_cost_{}, base_display_cost_{};
   Clock::duration copy_cost_{}, submit_cost_{}, display_cost_{}, output_period_{};
   uint32_t last_output_ordinal_ = 0;
-  OutputLimiter limiter_;
   WindowStatusDx12 counters_;
   VfgStatusDxgi status_;
   VfgOutputLimitDxgi output_limit_, published_output_limit_;
@@ -566,6 +640,12 @@ class Window {
   uint32_t present_flags_ = 0;
 #endif
   uint64_t generated_presents_ = 0;
+  std::mutex planner_mutex_;
+  std::condition_variable_any planner_wake_;
+  std::optional<PlanRequest> planner_request_;
+  std::optional<PlanResult> planner_result_, held_plan_;
+  std::optional<PlannedSlot> requested_slot_;
+  std::jthread planner_thread_;
 };
 
 inline D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES from,
@@ -636,13 +716,18 @@ class PhaseVerifier {
     auto& generator = work.generator;
     const auto& submitted = work.submitted;
     if (batch.cancelled.load(std::memory_order_acquire)) return {};
-    const auto started = generator.BeginEndpointCheck(submitted);
+    Clock::time_point cuda_complete;
+    const auto started = generator.BeginEndpointCheck(submitted, &cuda_complete);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (work.timing != nullptr) {
       work.timing->endpoint_enqueued = xefg_stage_timing::Qpc();
     }
 #endif
     if (!started.Ok()) return {.error = started};
+    const auto phase = submitted.phase;
+    auto& progress = batch.phases[phase - 1];
+    progress.Enter(ModelStage::VERIFYING, cuda_complete);
+    work.worker.NotifyOutput();
     {
       std::unique_lock lock(mutex_);
       comparison_started_ = true;
@@ -657,12 +742,15 @@ class PhaseVerifier {
     if (!result) return {.error = result.error};
     std::unique_lock publish(work.worker.mutex);
     if (batch.cancelled.load(std::memory_order_acquire)) return {.certified_phase = true};
-    const auto phase = submitted.phase;
-    const auto phase_started = batch.started_at[phase - 1].load(std::memory_order_acquire);
-    if (phase_started != Clock::time_point{}) {
-      MeasureDuration(Clock::now() - phase_started, &work.worker.phase_cost[phase - 1]);
-    }
     if (!result.duplicate_endpoint) {
+      const auto published = Clock::now();
+      auto& samples = work.worker.phase_times[phase - 1];
+      for (size_t stage = 0; stage < samples.size(); ++stage) {
+        const auto entered = progress.entered[stage].load(std::memory_order_acquire);
+        if (entered != Clock::time_point{}) {
+          samples[stage].Record(std::chrono::duration<double, std::milli>(published - entered).count());
+        }
+      }
       const auto output = generator.OutputSlot(result.output_slot);
       batch.outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
       batch.ready_values[phase - 1] = result.ready_value;
@@ -680,7 +768,7 @@ class PhaseVerifier {
 #endif
     phases.fetch_or(1u << phase, std::memory_order_release);
     work.worker.wake.notify_all();
-    SetEvent(work.worker.output_changed.get());
+    work.worker.NotifyOutput();
     return {.certified_phase = true};
   }
 
@@ -860,8 +948,11 @@ inline void RunGeneratorWorker(Worker& worker) {
                "Wait for VFG input", input_status};
     }
     if (input_status == S_OK) {
-      batch.observed_input_ready.store(Clock::now(), std::memory_order_release);
-      SetEvent(worker.output_changed.get());
+      const auto ready_at = Clock::now();
+      for (auto phase = batch.FirstPhase(); phase < batch.EndPhase(); ++phase) {
+        batch.phases[phase - 1].Enter(ModelStage::INPUT_READY, ready_at);
+      }
+      worker.NotifyOutput();
     }
     if (input_status == S_OK && !batch.cancelled.load(std::memory_order_acquire)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -878,23 +969,19 @@ inline void RunGeneratorWorker(Worker& worker) {
           auto& work = phase_work[phase - 1];
           work.submit_begin = stamp();
 #endif
-          const auto started = Clock::now();
-          batch.started_at[phase - 1].store(started, std::memory_order_release);
-          SetEvent(worker.output_changed.get());
+          batch.phases[phase - 1].Enter(ModelStage::SUBMITTING);
+          worker.NotifyOutput();
           const auto submitted = generator->SubmitPhase(phase, *bank * vfg::MAX_OUTPUT_SLOTS + phase - 1, run_trace);
+          if (submitted) {
+            batch.phases[phase - 1].Enter(ModelStage::CUDA);
+            worker.NotifyOutput();
+          }
 #if defined(NR_NEXUS_DEV_CONTROL)
           work.submit_end = stamp();
           if (submitted && tracing) {
             batch.submitted_phases.fetch_or(1u << phase, std::memory_order_release);
           }
 #endif
-          if (submitted && phase == batch.FirstPhase()) {
-            const auto elapsed = Clock::now() - started;
-            std::unique_lock cost_lock(worker.mutex);
-            // A cancelled turn can still measure the SDK submission. Only
-            // the verifier learns the full cost of a readable phase.
-            MeasureDuration(elapsed, &worker.first_submission_cost);
-          }
           error = submitted.error;
           if (!submitted) break;
           PhaseVerifier::Work check{
@@ -930,7 +1017,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     // later pair. Its mappings stay with the worker until real teardown.
     batch.Finish(inputs_retired);
     worker.wake.notify_all();
-    SetEvent(worker.output_changed.get());
+    worker.NotifyOutput();
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) {
       lock.unlock();
@@ -1009,7 +1096,10 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                       TIMER_MODIFY_STATE | SYNCHRONIZE));
   worker_ = worker;
+  chain_->GetHwnd(&hwnd_);
   if (EndResize(space) != WindowResult::READY) return E_FAIL;
+  source_knots_.reserve(pacing::MAX_SLOTS + 1);
+  planner_thread_ = std::jthread([this](std::stop_token stop) { RunPlanner(stop); });
   // The caller pins this module before publication. A stalled CUDA stream
   // can retain its private operands after the game has released the HWND.
   std::thread([worker = std::move(worker), run_worker] {
@@ -1031,6 +1121,10 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
 
 inline Window::~Window() {
   if (worker_ == nullptr) return;
+  if (planner_thread_.joinable()) {
+    planner_thread_.request_stop();
+    planner_thread_.join();
+  }
   // Invalidate generation even if the subsequent D3D tail signal fails.
   // SubmitRecording reserves its read lease before executing the work.
   worker_->Stop();
@@ -1287,13 +1381,18 @@ inline void Window::ResetHistory() noexcept {
     CloseInterpolation(*pending_, InterpolationEnd::NO_SLOT);
   }
   history_.reset();
-  last_base_submit_begin_ = {};
-  last_base_scan_ = {};
-  last_scanned_base_arrival_ = {};
-  last_scanned_base_sequence_ = 0;
+  source_knots_.clear();
+  source_to_output_.reset();
+  successor_opportunity_.reset();
+  requested_slot_.reset();
+  held_plan_.reset();
+  last_picture_ = {};
+  next_held_slot_.reset();
+  armed_base_ = 0;
+  ++pacing_epoch_;
   source_period_ = {};
   accepted_base_readiness_ = {};
-  base_ready_delay_ = {};
+  base_ready_samples_ = {};
   base_copy_gpu_cost_ = {};
   base_display_cost_ = {};
   display_cost_ = {};
@@ -1307,7 +1406,14 @@ inline void Window::ApplySettings(Settings settings) noexcept {
       || current_settings_.multiplier != settings.multiplier) {
     ResetHistory();
   }
-  if (pending_ && current_settings_.output_fps != settings.output_fps) pending_->schedule.reset();
+  if (current_settings_.output_fps != settings.output_fps) {
+    fixed_clock_ = {};
+    last_fixed_slot_.reset();
+    next_held_slot_.reset();
+    requested_slot_.reset();
+    held_plan_.reset();
+    ++pacing_epoch_;
+  }
   current_settings_ = settings;
 }
 
@@ -1321,6 +1427,7 @@ inline void Window::ApplyModelSettings(Settings settings) noexcept {
     model_history_.reset();
     ++model_generation_;
     model_settings_ = settings;
+    worker_->phase_times = {};
   }
   if (worker_->request.enabled != admit || (admit && (worker_->request.surface != surface_
       || worker_->request.model != settings.model))) {
@@ -1330,8 +1437,6 @@ inline void Window::ApplyModelSettings(Settings settings) noexcept {
                         .model = settings.model, .enabled = admit};
     worker_->availability = (admit ? VfgAvailability::WARMING : VfgAvailability::DISABLED);
     worker_->runtime_result = 0;
-    worker_->phase_cost = {};
-    worker_->first_submission_cost = {};
     worker_->images.reset();
   }
   if (changed || worker_->availability == VfgAvailability::WARMING) {
@@ -1379,6 +1484,13 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
   const auto remaining = target - Clock::now();
   if (remaining <= Clock::duration::zero()) return;
   const auto changed = worker_->output_changed.get();
+  if (pending_ && pending_->base_readiness.Pending()
+      && pending_->base_readiness.value != armed_base_) {
+    auto& base = pending_->base_readiness;
+    if (SUCCEEDED(base.fence->SetEventOnCompletion(base.value, changed))) {
+      armed_base_ = base.value;
+    }
+  }
   if (backpressure != nullptr) {
     const auto* next = backpressure->queued_base.load(std::memory_order_acquire);
     if (next != nullptr && next->value != armed_snapshot_
@@ -1397,37 +1509,116 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
   WaitForSingleObject(changed, static_cast<DWORD>(std::min<int64_t>(milliseconds, INFINITE - 1)));
 }
 
-inline Window::OutputWait Window::WaitForOutput(Clock::time_point target, bool nonblocking,
-                                                const Backpressure* backpressure) noexcept {
-  const auto now = Clock::now();
-  if (backpressure != nullptr && backpressure->Cancelled()) return OutputWait::DUE;
-  const auto budget = limiter_.Earliest(now);
-  const auto when = std::max(target, budget);
-  if (when <= now) return OutputWait::DUE;
-  if (nonblocking) return OutputWait::BUSY;
-  if (budget > now && budget >= target && last_output_budget_wait_ != budget) {
-    last_output_budget_wait_ = budget;
-    ++output_limit_.software_waits;
+inline void Window::ResetDisplayClock() noexcept {
+  fixed_clock_ = {};
+  last_fixed_slot_.reset();
+  next_held_slot_.reset();
+  requested_slot_.reset();
+  held_plan_.reset();
+  refresh_raw_ = 0;
+  refresh_ordinal_ = 0;
+  refresh_clock_at_ = {};
+  refresh_rate_ = {};
+  cap_idle_begin_ = {};
+  cap_idle_end_ = {};
+  ++pacing_epoch_;
+  monitor_ = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+  double seed_ms = 0.;
+  ComPtr<IDXGIOutput> output;
+  DXGI_OUTPUT_DESC monitor{};
+  const bool described = SUCCEEDED(chain_->GetContainingOutput(&output)) && SUCCEEDED(output->GetDesc(&monitor));
+  if (!described && monitor_ != nullptr) {
+    MONITORINFOEXW fallback{};
+    fallback.cbSize = sizeof(fallback);
+    if (GetMonitorInfoW(monitor_, reinterpret_cast<MONITORINFO*>(&fallback))) {
+      std::ranges::copy(fallback.szDevice, monitor.DeviceName);
+    }
   }
-  WaitForTarget(when, backpressure);
-  return OutputWait::REPLAN;
+  if (monitor.DeviceName[0] != L'\0') {
+    DEVMODEW mode{.dmSize = sizeof(mode)};
+    if (EnumDisplaySettingsW(monitor.DeviceName, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) {
+      seed_ms = 1000. / mode.dmDisplayFrequency;
+    }
+    try {
+      UINT32 path_count = 0, mode_count = 0;
+      if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) == ERROR_SUCCESS) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr)
+            == ERROR_SUCCESS) {
+          for (UINT32 i = 0; i < path_count; ++i) {
+            const auto& path = paths[i];
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+            name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            name.header.size = sizeof(name);
+            name.header.adapterId = path.sourceInfo.adapterId;
+            name.header.id = path.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS
+                || CompareStringOrdinal(name.viewGdiDeviceName, -1, monitor.DeviceName, -1, TRUE) != CSTR_EQUAL) {
+              continue;
+            }
+            const auto rate = path.targetInfo.refreshRate;
+            if (rate.Numerator == 0 || rate.Denominator == 0) continue;
+            if (refresh_rate_.Numerator != 0
+                && static_cast<uint64_t>(refresh_rate_.Numerator) * rate.Denominator
+                    != static_cast<uint64_t>(rate.Numerator) * refresh_rate_.Denominator) {
+              refresh_rate_ = {};
+              break;
+            }
+            refresh_rate_ = {rate.Numerator, rate.Denominator};
+          }
+        }
+      }
+    } catch (const std::bad_alloc&) {
+      refresh_rate_ = {};
+    }
+    if (refresh_rate_.Numerator != 0) {
+      seed_ms = 1000. * refresh_rate_.Denominator / refresh_rate_.Numerator;
+    }
+  }
+  fixed_classifier_.Reset(refresh_rate_.Numerator, refresh_rate_.Denominator);
+  variable_refresh_.Reset(current_settings_.multiplier, seed_ms);
 }
 
-inline Clock::time_point Window::PhysicalScanTime(
-    uint32_t ordinal, Clock::time_point submit_begin) const noexcept {
-  DXGI_FRAME_STATISTICS stats{};
-  if (ordinal == 0 || chain_->GetFrameStatistics(&stats) != S_OK
-      || !MatchesPresentRefresh(ordinal, stats.PresentCount, stats.PresentRefreshCount, stats.SyncRefreshCount)
-      || stats.SyncQPCTime.QuadPart <= 0) return {};
-  LARGE_INTEGER qpc{}, frequency{};
-  if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 || !QueryPerformanceCounter(&qpc)
-      || qpc.QuadPart < stats.SyncQPCTime.QuadPart) return {};
-  const auto sampled = Clock::now();
-  const auto elapsed = std::chrono::duration<double>(
-      static_cast<double>(qpc.QuadPart - stats.SyncQPCTime.QuadPart) / static_cast<double>(frequency.QuadPart));
-  const auto scanned = sampled - std::chrono::duration_cast<Clock::duration>(elapsed);
-  if (!InPhysicalPresentInterval(scanned, submit_begin, sampled)) return {};
-  return scanned;
+inline void Window::RunPlanner(std::stop_token stop) noexcept {
+  SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG Schedule");
+  std::unique_lock lock(planner_mutex_);
+  while (planner_wake_.wait(lock, stop, [&] { return planner_request_.has_value(); })) {
+    auto request = std::move(*planner_request_);
+    planner_request_.reset();
+    lock.unlock();
+    pacing::Plan plan;
+    try {
+      {
+        std::shared_lock samples_lock(worker_->mutex);
+        for (size_t i = 0; i < request.slot.candidate_count; ++i) {
+          const auto& phase = request.phases[i];
+          if (phase.batch == nullptr || (request.slot.ready & (pacing::ReadyMask{1} << i)) != 0) continue;
+          auto& forecast = request.forecasts[i];
+          const auto& progress = phase.batch->phases[phase.phase_index];
+          for (size_t stage = MODEL_STAGE_COUNT; stage-- > 0;) {
+            const auto entered = progress.entered[stage].load(std::memory_order_acquire);
+            if (entered == Clock::time_point{} || Milliseconds(entered) > request.now) continue;
+            forecast.elapsed = request.now - Milliseconds(entered);
+            forecast.sampled_at = request.now;
+            forecast.stage_samples = worker_->phase_times[phase.phase_index][stage];
+            break;
+          }
+        }
+      }
+      const auto input = request.slot.Input(request.multiplier, request.reference);
+      const auto worlds = pacing::BuildWorlds({request.forecasts.data(), request.slot.candidate_count},
+                                             input.opportunities, request.slot.ready);
+      plan = pacing::Solve(input, worlds.View());
+    } catch (const std::bad_alloc&) {
+      // The submitting thread continues to evaluate the current opportunity.
+    }
+    lock.lock();
+    if (!stop.stop_requested() && !plan.branches.empty()) {
+      planner_result_ = PlanResult{.slot = request.slot, .plan = std::move(plan)};
+      SetEvent(worker_->output_changed.get());
+    }
+  }
 }
 
 inline void Window::ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept {
@@ -1440,7 +1631,7 @@ inline void Window::ObserveBaseReadiness(BaseReadiness* base, Clock::time_point 
       base->observed_ready = now;
       if (base->last_pending != Clock::time_point{}) {
         const auto estimated_completion = base->last_pending + (now - base->last_pending) / 2;
-        MeasureDuration(estimated_completion - base->arrival, &base_ready_delay_);
+        base_ready_samples_.Record(Milliseconds(estimated_completion - base->arrival));
       }
     }
   }
@@ -1453,66 +1644,99 @@ inline void Window::ObserveBaseReadiness(BaseReadiness* base, Clock::time_point 
   }
   base->display_ready = now;
   if (base->display_pending != Clock::time_point{}) {
-    const auto estimate = base->display_pending + (now - base->display_pending) / 2;
-    // Measure the output queue after the source is readable. Using its
-    // observed completion is conservative when the source and copy finished
-    // between the same two probes.
+    // A blocked CPU Present can span most of this bracket after the copy
+    // already completed. Only charge time the actual fence was still pending.
     const auto copy_start = std::max(base->display_submitted, base->observed_ready);
-    MeasureDuration(estimate - copy_start, &base_copy_gpu_cost_);
+    MeasureDuration(base->display_pending - copy_start, &base_copy_gpu_cost_);
   }
 }
 
-inline std::optional<GamePacing::Accepted> Window::ObserveOutput() noexcept {
-  if (last_output_submitted_ == Clock::time_point{}) return std::nullopt;
+inline void Window::ObserveOutput() noexcept {
   const auto now = Clock::now();
   for (auto& base : accepted_base_readiness_) {
     ObserveBaseReadiness(&base, now);
   }
-  const auto* base = (last_output_was_base_ && history_
-      ? &accepted_base_readiness_[history_->sequence % accepted_base_readiness_.size()] : nullptr);
-  const auto producer_pending_at_present = (base != nullptr && base->pending_at_present);
-  if (last_output_scan_ == Clock::time_point{}) {
-    last_output_scan_ = PhysicalScanTime(last_output_ordinal_, last_output_submit_begin_);
-    if (last_output_scan_ != Clock::time_point{}) {
-      if (!last_output_was_base_) {
-        MeasureDuration(last_output_scan_ - last_output_submitted_, &display_cost_);
-      } else if (base != nullptr && base->display_ready != Clock::time_point{}) {
-        MeasureDuration(last_output_scan_ - std::max(base->display_ready, last_output_submitted_), &base_display_cost_);
+  DXGI_FRAME_STATISTICS statistics{};
+  const auto status = chain_->GetFrameStatistics(&statistics);
+  if (status == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
+    fixed_clock_ = {};
+    last_fixed_slot_.reset();
+    refresh_clock_at_ = {};
+    fixed_classifier_.Reset(refresh_rate_.Numerator, refresh_rate_.Denominator);
+    output_queued_ = false;
+    ++pacing_epoch_;
+  }
+  if (status != S_OK || statistics.SyncQPCTime.QuadPart <= 0 || statistics.SyncRefreshCount == 0) return;
+  LARGE_INTEGER frequency{}, qpc{};
+  if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&qpc)
+      || qpc.QuadPart < statistics.SyncQPCTime.QuadPart || frequency.QuadPart <= 0) return;
+  const auto observed_at = Clock::now();
+  const auto clock_sample = observed_at - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(
+      static_cast<double>(qpc.QuadPart - statistics.SyncQPCTime.QuadPart) / static_cast<double>(frequency.QuadPart)));
+  const bool previously_queued = output_queued_;
+  output_queued_ = ReadPresentFeedback(last_output_ordinal_, statistics.PresentCount, statistics.PresentRefreshCount)
+      == PresentFeedback::QUEUED;
+  const auto refresh_delta = static_cast<int32_t>(statistics.SyncRefreshCount - refresh_raw_);
+  if (clock_sample > refresh_clock_at_ && (refresh_delta > 0 || refresh_clock_at_ == Clock::time_point{})) {
+    const auto preceding_refresh = refresh_clock_at_;
+    if (refresh_clock_at_ == Clock::time_point{}) {
+      refresh_ordinal_ = statistics.SyncRefreshCount;
+    } else {
+      refresh_ordinal_ += refresh_delta;
+    }
+    const bool fixed = fixed_classifier_.Observe(refresh_ordinal_, Milliseconds(clock_sample), pacing_sync_ > 0);
+    if (fixed != fixed_clock_.IsValid()) {
+      if (fixed) {
+        fixed_clock_.Reset(refresh_ordinal_, Milliseconds(clock_sample),
+                           refresh_rate_.Numerator, refresh_rate_.Denominator, output_limit_.target_fps);
+      } else {
+        fixed_clock_ = {};
       }
-      if (last_output_was_base_ && history_) {
-        last_base_scan_ = last_output_scan_;
-        last_scanned_base_arrival_ = history_->arrival;
-        last_scanned_base_sequence_ = history_->sequence;
+      last_fixed_slot_.reset();
+      next_held_slot_.reset();
+      ++pacing_epoch_;
+    }
+    const bool queue_backed = (refresh_delta == 1 && previously_queued && last_output_submitted_ <= preceding_refresh);
+    const bool cap_gap = (cap_idle_end_ > preceding_refresh && cap_idle_begin_ < clock_sample);
+    if (preceding_refresh != Clock::time_point{} && !fixed
+        && pacing::CanObserveVariableRefresh(queue_backed, cap_gap)) {
+      variable_refresh_.Observe(Milliseconds(clock_sample - preceding_refresh));
+    }
+    refresh_raw_ = statistics.SyncRefreshCount;
+    refresh_clock_at_ = clock_sample;
+  }
+
+  if (last_output_scan_ != Clock::time_point{}
+      || !MatchesPresentRefresh(last_output_ordinal_, statistics.PresentCount,
+                                statistics.PresentRefreshCount, statistics.SyncRefreshCount)
+      || !InPhysicalPresentInterval(clock_sample, last_output_submit_begin_, observed_at)) return;
+  last_output_scan_ = clock_sample;
+  if (fixed_clock_.IsValid()) {
+    const auto retired_slot = refresh_ordinal_ + (last_output_was_base_ && pacing_sync_ > 1 ? pacing_sync_ - 1 : 0);
+    if (!last_fixed_slot_ || *last_fixed_slot_ < retired_slot) {
+      last_fixed_slot_ = retired_slot;
+    }
+  }
+  if (!last_output_was_base_) {
+    MeasureDuration(last_output_scan_ - last_output_submitted_, &display_cost_);
+    return;
+  }
+  if (!history_) return;
+  const auto& base = accepted_base_readiness_[history_->sequence % accepted_base_readiness_.size()];
+  if (base.display_ready != Clock::time_point{}) {
+    MeasureDuration(last_output_scan_ - std::max(base.display_ready, last_output_submitted_), &base_display_cost_);
+  }
+  if (!last_base_used_optional_slot_ && history_->source_clock != Clock::time_point{}) {
+    const auto sample = last_output_scan_ - history_->source_clock;
+    if (sample >= Clock::duration{}) {
+      const auto prior = source_to_output_.value_or(sample);
+      const auto next = (prior * 3 + sample) / 4;
+      source_to_output_ = next;
+      for (auto& knot : source_knots_) {
+        knot.time += Milliseconds(next - prior);
       }
     }
   }
-  auto estimated_display = last_output_submitted_ + (last_output_was_base_ ? base_display_cost_ : display_cost_);
-  if (producer_pending_at_present) {
-    const auto readable = (base->Pending() ? std::max(now, base->arrival + base_ready_delay_) : base->observed_ready);
-    estimated_display = std::max(estimated_display, readable + base_copy_gpu_cost_ + base_display_cost_);
-  } else if (base != nullptr && base->display_copy != 0) {
-    const auto copy_ready = (base->display_ready == Clock::time_point{}
-        ? std::max(now, base->display_submitted + base_copy_gpu_cost_) : base->display_ready);
-    estimated_display = std::max(estimated_display, copy_ready + base_display_cost_);
-  }
-  return GamePacing::Accepted{.accepted_at = last_output_submitted_,
-      .display_at = (last_output_scan_ != Clock::time_point{} ? last_output_scan_ : estimated_display)};
-}
-
-inline GamePacing::Image Window::DescribeBase(Pending& pending, Clock::time_point now) noexcept {
-  auto& base = pending.base_readiness;
-  ObserveBaseReadiness(&base, now);
-  const auto gpu_copy_tail = (base.display_ready == Clock::time_point{} ? base_copy_gpu_cost_ : Clock::duration{});
-  GamePacing::Image image{.readable_at = now, .budget_at = limiter_.Earliest(now),
-      .copy_cost = (pending.copied_to ? Clock::duration{} : copy_cost_),
-      .submit_cost = submit_cost_, .display_cost = gpu_copy_tail + base_display_cost_};
-  if (base.completed == UINT64_MAX) {
-    image.readable_at.reset();
-  } else if (base.Pending()) {
-    const auto delay = (base_ready_delay_ > Clock::duration{} ? base_ready_delay_ : std::max(source_period_, refresh_period_));
-    image.readable_at = std::max(now, base.arrival + delay);
-  }
-  return image;
 }
 
 inline Window::PreparedModel Window::PrepareModel(
@@ -1705,6 +1929,10 @@ inline Window::PreparedModel Window::PrepareModel(
   batch->model = settings.model;
   batch->input_value = input_value;
   batch->media = media;
+  const auto queued = Clock::now();
+  for (auto phase = batch->FirstPhase(); phase < batch->EndPhase(); ++phase) {
+    batch->phases[phase - 1].Enter(ModelStage::QUEUED, queued);
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   batch->run_trace = {.physical_swapchain = reinterpret_cast<uintptr_t>(chain_.Get()),
       .model_generation = batch->generation, .source_epoch = frame.source_epoch,
@@ -1728,6 +1956,7 @@ inline Window::PreparedModel Window::PrepareModel(
     }
     worker_->jobs.push_back(batch);
     worker_->wake.notify_all();
+    worker_->NotifyOutput();
   }
   prepared.batch = std::move(batch);
   prepared.images = std::move(images);
@@ -1752,9 +1981,6 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   }
   if (history_ && history_->arrival < now) {
     auto observed = now - history_->arrival;
-    if (frame.frame_time_ms > 0.f && std::isfinite(frame.frame_time_ms)) {
-      observed = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(frame.frame_time_ms));
-    }
     if (observed > history_->late_pacing_time) {
       observed -= history_->late_pacing_time;
     }
@@ -1780,10 +2006,18 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   pending.base = frame.complete_base;
   pending.base_readiness = {.fence = base_ready, .value = base_ready_value, .arrival = now};
   pending.async_intake = prepared_model != nullptr;
-  pending.pacing_start = (pending.async_intake ? Clock::now() : now);
+  auto source_clock = now;
+  if (history_ && history_->source_clock != Clock::time_point{} && now > history_->arrival) {
+    const auto interval = now - history_->arrival;
+    source_clock = history_->source_clock + std::max(Clock::duration{1}, interval - history_->late_pacing_time);
+  }
   pending.source = {.epoch = frame.source_epoch, .sequence = frame.source_sequence,
                     .color_version = frame.color_version, .layered = model.layered, .arrival = now,
-                    .late_pacing_time = intake_wait};
+                    .late_pacing_time = intake_wait, .source_clock = source_clock};
+  if (successor_opportunity_ && successor_opportunity_->first == frame.source_sequence) {
+    pending.first_base_opportunity = successor_opportunity_->second;
+    successor_opportunity_.reset();
+  }
   pending.images = model.images;
   pending.batch = model.batch;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1871,13 +2105,17 @@ inline HRESULT Window::PresentPhysical(
     if (last_output_submitted_ != Clock::time_point{}) {
       MeasureDuration(returned - last_output_submitted_, &output_period_);
     }
-    MeasureDuration(returned - called, &submit_cost_);
+    if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
+      // A blocking Present can return after the opportunity it consumed.
+      // Its wall time is not all pre-scan work for the following picture.
+      MeasureDuration(returned - called, &submit_cost_);
+    }
     last_output_submit_begin_ = called;
     last_output_submitted_ = returned;
     last_output_ordinal_ = ordinal;
     last_output_scan_ = {};
     last_output_was_base_ = phase == 0;
-    limiter_.RecordSuccess(returned);
+    output_queued_ = false;
     if (output_limit_.owner == PacingOwner::NEXUS && output_period_ > Clock::duration::zero()) {
       output_limit_.accepted_fps = static_cast<float>(1. / std::chrono::duration<double>(output_period_).count());
     }
@@ -1925,6 +2163,18 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt32(!generated && batch != nullptr ? batch->wait_phase : 0, "LastWaitPhase"),
         TraceLoggingUInt32(static_cast<uint32_t>(pending.end_reason), "PhaseCloseReason"),
         TraceLoggingUInt32(pending.considered_phases, "ConsideredPhaseMask"),
+        TraceLoggingUInt32(pending.reachable_phases, "ReachablePhaseMask"),
+        TraceLoggingBool(pending.reachable_base, "ReachableBase"),
+        TraceLoggingBool(pending.used_rolling_plan, "UsedRollingPlan"),
+        TraceLoggingBool(pending.fixed_opportunity, "FixedOpportunity"),
+        TraceLoggingUInt32(pending.optional_holds, "OptionalHoldCount"),
+        TraceLoggingBool(pending.first_base_opportunity.has_value(), "HasBaseFirstOpportunity"),
+        TraceLoggingInt64(pending.first_base_opportunity
+                              ? static_cast<int64_t>(1000. * (*pending.first_base_opportunity - Milliseconds(pending.source.arrival)))
+                              : 0, "BaseFirstOpportunityFromArrivalUs"),
+        TraceLoggingInt64(pending.opportunity_us, "OpportunityFromArrivalUs"),
+        TraceLoggingInt64(pending.opportunity_width_us, "OpportunityWidthUs"),
+        TraceLoggingInt64(pending.natural_base_us, "NaturalBaseFromArrivalUs"),
         TraceLoggingUInt32(pending.remaining_at_close, "RemainingPhaseMaskAtClose"),
         TraceLoggingInt64(pending.phase_target_us, "PhaseTargetFromArrivalUs"),
         TraceLoggingUInt64(!generated ? pending.base_prepared_qpc : 0, "BasePreparedQpc"),
@@ -1959,246 +2209,6 @@ inline HRESULT Window::PresentPhysical(
   return result;
 }
 
-inline Clock::time_point Window::PaceInterpolation(
-    Pending& pending, UINT sync, UINT flags, const Backpressure* backpressure) noexcept {
-  if (pending.batch == nullptr || pending.interpolation_closed) return {};
-  auto& batch = *pending.batch;
-  const auto cancelled = [&] {
-    return batch.cancelled.load(std::memory_order_acquire)
-        || (backpressure != nullptr && backpressure->Cancelled());
-  };
-  const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
-  const UINT generated_flags = DXGI_PRESENT_DO_NOT_WAIT | (flags & DXGI_PRESENT_ALLOW_TEARING);
-  auto previous = ObserveOutput();
-  if (!pending.schedule || pending.schedule_sync != sync) {
-    const auto spacing = source_period_ / batch.multiplier;
-    const auto gap = (refresh_period_ > Clock::duration{} ? std::min(refresh_period_, spacing) : spacing);
-    const GamePacing::Settings pacing{
-        .source_period = source_period_,
-        .multiplier = batch.multiplier,
-        .previous_base = (last_output_was_base_ ? previous : std::nullopt),
-        .refresh_period = (sync > 0 ? refresh_period_ : Clock::duration{}),
-        .minimum_display_interval = gap,
-        .output_interval = limiter_.Interval(),
-        .display_interval = refresh_period_,
-    };
-    pending.schedule.emplace(pacing, pending.pacing_start);
-    pending.schedule_sync = sync;
-  }
-  auto& schedule = *pending.schedule;
-  const auto sample_predecessor = [&] {
-    previous = ObserveOutput();
-    if (last_base_scan_ == Clock::time_point{} || !history_ || last_scanned_base_sequence_ > history_->sequence) return;
-    const auto projected = last_base_scan_ + (history_->arrival - last_scanned_base_arrival_);
-    if (projected >= last_base_submit_begin_ && projected <= Clock::now()) {
-      schedule.ObserveBaseScan(projected, last_base_scan_);
-    }
-  };
-  const auto describe_base = [&](Clock::time_point at) {
-    auto base = DescribeBase(pending, at);
-    if (batch.media) {
-      base.budget_at = std::max(base.budget_at, batch.media->base_due - base.submit_cost - base.display_cost);
-    }
-    return base;
-  };
-  const auto plan_phase = [&](Clock::time_point at, const GamePacing::Image& base, uint32_t index,
-                              Clock::time_point readable, bool copied,
-                              std::optional<GamePacing::Accepted> after_phase = {}, Clock::duration phase_age = {}) {
-    std::optional<Clock::time_point> successor_due;
-    if (!batch.media && backpressure != nullptr) {
-      if (const auto* next = backpressure->NextReadyBase()) {
-        successor_due = (base_ready_delay_ > Clock::duration{}
-            ? next->arrival + base_ready_delay_ + copy_cost_ + base_copy_gpu_cost_ + submit_cost_ + base_display_cost_
-            : next->arrival + source_period_);
-      }
-    }
-    const GamePacing::Phase phase{
-        .index = index,
-        .image = {.readable_at = readable, .capacity_at = pending.generated_capacity,
-                  .budget_at = limiter_.Earliest(at), .copy_cost = (copied ? Clock::duration{} : copy_cost_),
-                  .submit_cost = submit_cost_, .display_cost = display_cost_},
-        .target = (batch.media ? std::optional(batch.media->target) : std::nullopt),
-    };
-    auto decision = schedule.Plan(at, base, phase, successor_due, (after_phase ? after_phase : previous),
-                                  pending.added_base_age + phase_age);
-    if (decision.phase && batch.media && (decision.phase->display_at >= batch.media->base_due
-        || decision.base_after_phase->display_at > decision.base->display_at)) {
-      decision.phase.reset();
-    }
-    return decision;
-  };
-  const auto wait_for_change = [&](Clock::time_point wake_at, Clock::time_point base_submit, [[maybe_unused]] uint32_t phase) {
-    const auto before_wait = Clock::now();
-    WaitForTarget(wake_at, backpressure);
-    const auto requested_end = std::min(Clock::now(), wake_at);
-    pending.added_base_age += std::max(Clock::duration{}, requested_end - std::max(before_wait, base_submit));
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (xefg_stage_timing::Enabled()) {
-      batch.wait_wake_qpc = xefg_stage_timing::Qpc();
-      batch.wait_phase = phase;
-    }
-#endif
-  };
-
-  while (pending.next_phase < batch.EndPhase() && !cancelled() && settings_() == current_settings_) {
-    sample_predecessor();
-    const auto sampled = Clock::now();
-    const auto base = describe_base(sampled);
-    const auto base_only = schedule.Plan(sampled, base, {}, {}, previous).base;
-    if (!base_only) break;
-
-    const auto ready = batch.ready_phases.load(std::memory_order_acquire);
-    const auto duplicates = batch.duplicate_phases.load(std::memory_order_acquire);
-    const bool finished = batch.finished.load(std::memory_order_acquire);
-    auto* image_fence = pending.images->image_ready.Get();
-    const auto completed = image_fence->GetCompletedValue();
-    if (completed == UINT64_MAX) break;
-    const auto current_buffer = chain_->GetCurrentBackBufferIndex();
-    uint32_t phase = 0;
-    uint32_t preparing = 0;
-    bool copied = false;
-    GamePacing::Decision choice;
-    for (auto index = pending.next_phase; index < batch.EndPhase(); ++index) {
-      const uint32_t bit = 1u << index;
-      if (((duplicates | pending.failed_phases) & bit) != 0) continue;
-      if ((ready & bit) == 0) {
-        if (!finished && preparing == 0) {
-          preparing = index;
-        }
-        continue;
-      }
-      if (batch.ready_values[index - 1] == 0 || completed < batch.ready_values[index - 1]) continue;
-      const bool has_copy = (pending.generated_copy && pending.generated_copy->phase == index
-          && pending.generated_copy->destination == current_buffer);
-      choice = plan_phase(sampled, base, index, sampled, has_copy);
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (xefg_stage_timing::Enabled()) {
-        pending.considered_phases |= bit;
-      }
-#endif
-      if (choice.phase) {
-        phase = index;
-        copied = has_copy;
-        break;
-      }
-    }
-
-    if (!nonblocking && preparing != 0) {
-      if (phase == 0 && pending.base_readiness.Pending() && !batch.media) {
-        // The usable B still depends on its submitted D3D producer.
-        const auto recheck = sampled + std::chrono::milliseconds(1);
-        wait_for_change(recheck, recheck, preparing);
-        continue;
-      }
-      if (phase == 0 && batch.media && sampled < batch.media->target) {
-        wait_for_change(batch.media->target, base_only->submit_at, preparing);
-        continue;
-      }
-      Clock::duration cost;
-      bool preparing_input;
-      {
-        std::shared_lock lock(worker_->mutex);
-        cost = worker_->phase_cost[preparing - 1];
-        preparing_input = (preparing == batch.FirstPhase() && worker_->active_batch.get() == &batch);
-        if (preparing == batch.FirstPhase()) {
-          cost = std::max(cost, worker_->first_submission_cost);
-        }
-      }
-      const auto started = batch.started_at[preparing - 1].load(std::memory_order_acquire);
-      const auto input_ready = batch.observed_input_ready.load(std::memory_order_acquire);
-      const auto waiting_for_pack = (preparing_input && pending.images->input_ready->GetCompletedValue() < batch.input_value);
-      if (started != Clock::time_point{} || waiting_for_pack || (preparing_input && input_ready != Clock::time_point{})) {
-        // A submitted D3D pack can reach the model just after B becomes readable.
-        // Wake on input/Run/phase progress, and price any time past B's own slot.
-        const auto recheck = sampled + std::chrono::milliseconds(1);
-        auto work_begin = (started == Clock::time_point{} ? input_ready : started);
-        if (work_begin == Clock::time_point{}) work_begin = sampled;
-        const auto expected = std::max(sampled, work_begin + cost);
-        const auto review_at = (started == Clock::time_point{} || expected == sampled ? recheck : expected);
-        const auto forecast = plan_phase(sampled, base, preparing, std::max(review_at, expected), false);
-        if (forecast.phase && (phase == 0 || plan_phase(sampled, base, phase, sampled, false,
-                GamePacing::Accepted{.accepted_at = forecast.phase->accepted_at, .display_at = forecast.phase->display_at},
-                forecast.extra_base_age).phase)) {
-          wait_for_change(review_at, base_only->submit_at, preparing);
-          continue;
-        }
-      }
-    }
-    if (phase == 0) break;
-
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (xefg_stage_timing::Enabled()) {
-      pending.phase_target_us = std::chrono::duration_cast<std::chrono::microseconds>(
-          choice.phase->submit_at - pending.source.arrival).count();
-    }
-#endif
-    if (!copied) {
-      if (pending.generated_capacity > sampled) {
-        if (nonblocking) break;
-        wait_for_change(pending.generated_capacity, base_only->submit_at, phase);
-        continue;
-      }
-      auto* gui = (batch.overlay == nullptr ? nullptr
-          : (batch.media ? batch.overlay->media_ui.Get() : batch.overlay->ui.Get()));
-      GeneratedCopy copy{.phase = phase};
-      auto result = queue_->Wait(image_fence, batch.ready_values[phase - 1]);
-      if (SUCCEEDED(result)) {
-        const auto begin = Clock::now();
-        result = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &batch.outputs[phase - 1],
-                                  gui, true, &copy.destination, &copy.read_done);
-        if (result == S_OK) {
-          MeasureDuration(Clock::now() - begin, &copy_cost_);
-          pending.generated_copy = copy;
-          continue;
-        }
-      }
-      if (result == DXGI_ERROR_WAS_STILL_DRAWING || result == S_FALSE) {
-        pending.generated_capacity = Clock::now() + std::chrono::milliseconds(1);
-        if (nonblocking) break;
-      } else {
-        pending.failed_phases |= 1u << phase;
-      }
-      continue;
-    }
-
-    if (choice.phase->submit_at > Clock::now()) {
-      if (nonblocking) break;
-      wait_for_change(choice.phase->submit_at, base_only->submit_at, phase);
-      continue;
-    }
-    if (cancelled()) break;
-    const auto copy = *pending.generated_copy;
-    const auto result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done);
-    if (result == S_OK) {
-      pending.generated_copy.reset();
-      pending.generated_capacity = {};
-      pending.latest_generated = ObserveOutput();
-      pending.added_base_age += choice.extra_base_age;
-      pending.next_phase = phase + 1;
-      ++generated_presents_;
-      ++counters_.generated_callbacks;
-#if defined(NR_NEXUS_DEV_CONTROL)
-      batch.accepted_phases |= 1u << phase;
-#endif
-    } else if (result == DXGI_ERROR_WAS_STILL_DRAWING || result == S_FALSE) {
-      pending.generated_capacity = Clock::now() + std::chrono::milliseconds(1);
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
-        batch.busy_phases |= 1u << phase;
-      }
-#endif
-      if (nonblocking) break;
-    } else {
-      pending.failed_phases |= 1u << phase;
-    }
-  }
-  if (!pending.latest_generated || nonblocking || cancelled() || settings_() != current_settings_) return {};
-  sample_predecessor();
-  const auto after = Clock::now();
-  const auto base = schedule.Plan(after, describe_base(after), {}, {}, previous).base;
-  return (base ? base->submit_at : Clock::time_point{});
-}
-
 inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted,
                                const Backpressure* backpressure) noexcept {
   if (base_attempted != nullptr) *base_attempted = false;
@@ -2207,25 +2217,444 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #if defined(NR_NEXUS_DEV_CONTROL)
   present_flags_ = flags;
 #endif
-  ApplySettings(settings_());
   auto& pending = *pending_;
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
-  const auto configure_limit = [&](const Settings& settings) {
-    const bool cancelled = backpressure != nullptr && backpressure->Cancelled();
-    const auto target_fps = (settings.enabled && counters_.enabled && !cancelled && surface_.SupportsInterpolation()
-                             ? settings.output_fps : 0);
-    if (output_limit_.target_fps != target_fps) {
-      output_limit_ = {.target_fps = target_fps, .owner = (target_fps != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
-      last_output_budget_wait_ = {};
-    }
-    limiter_.SetFps(target_fps);
+  const UINT generated_flags = DXGI_PRESENT_DO_NOT_WAIT | (flags & DXGI_PRESENT_ALLOW_TEARING);
+  const auto cancelled = [&] {
+    return (backpressure != nullptr && backpressure->Cancelled())
+        || (pending.batch != nullptr && pending.batch->cancelled.load(std::memory_order_acquire));
   };
-  UINT current = 0;
+  if (pacing_sync_ != sync || (hwnd_ != nullptr && MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) != monitor_)) {
+    pacing_sync_ = sync;
+    ResetDisplayClock();
+  }
+
   for (;;) {
     ApplySettings(settings_());
-    configure_limit(current_settings_);
-    auto base_target = PaceInterpolation(pending, sync, flags, backpressure);
-    current = chain_->GetCurrentBackBufferIndex();
+    const auto cap = (current_settings_.enabled && counters_.enabled && surface_.SupportsInterpolation() && !cancelled()
+                          ? current_settings_.output_fps : 0u);
+    if (cap != output_limit_.target_fps) {
+      output_limit_ = {.target_fps = cap, .owner = (cap != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
+      last_output_budget_wait_ = {};
+      if (fixed_clock_.IsValid()) {
+        fixed_clock_.Reset(refresh_ordinal_, Milliseconds(refresh_clock_at_),
+                           refresh_rate_.Numerator, refresh_rate_.Denominator, cap);
+      }
+      last_fixed_slot_.reset();
+      next_held_slot_.reset();
+      requested_slot_.reset();
+      held_plan_.reset();
+      ++pacing_epoch_;
+    }
+    ObserveOutput();
+    const auto sampled = Clock::now();
+    const auto now = Milliseconds(sampled);
+    ObserveBaseReadiness(&pending.base_readiness, sampled);
+    const bool full_base_ready = !pending.base_readiness.Pending() && pending.base_readiness.completed != UINT64_MAX;
+    const bool active_pair = (pending.batch != nullptr && !pending.interpolation_closed && !cancelled()
+                              && pending.next_phase < pending.batch->EndPhase());
+
+    const double cap_period = (cap != 0 ? 1000. / cap : 0.);
+    const double refresh_period = variable_refresh_.PeriodMs();
+    const double source_step = Milliseconds(source_period_) / std::max(current_settings_.multiplier, 1u);
+    const double display_period = (refresh_period > 0. ? refresh_period
+                                    : source_step > 0. ? source_step : 1.);
+    const double copy_submit = Milliseconds(copy_cost_ + submit_cost_ + base_copy_gpu_cost_);
+    const double period = std::max(display_period, cap_period);
+    const auto budget_floor = (cap != 0 && last_output_submitted_ != Clock::time_point{}
+                                   ? Milliseconds(last_output_submitted_) + cap_period : now);
+    double submit_at = std::max(now, budget_floor);
+    std::optional<int64_t> fixed_slot;
+    const bool use_fixed = (fixed_clock_.IsValid() && !cancelled() && (active_pair || cap != 0));
+    const double lead = copy_submit + (use_fixed ? 0. : Milliseconds(display_cost_));
+    const double base_tail = copy_submit + (use_fixed ? 0. : Milliseconds(base_display_cost_));
+    const double continuous_lead = std::max(lead, base_tail);
+    double first = submit_at + continuous_lead;
+    if (use_fixed) {
+      fixed_slot = fixed_clock_.FirstAllowedAtOrAfter(now);
+      if (fixed_slot && last_fixed_slot_ && *fixed_slot <= *last_fixed_slot_) {
+        fixed_slot = fixed_clock_.NextAllowed(*last_fixed_slot_);
+      }
+      if (fixed_slot) {
+        first = fixed_clock_.TimeOf(*fixed_slot);
+        submit_at = first - fixed_clock_.PeriodMs();
+      }
+    } else {
+      if (last_output_submitted_ != Clock::time_point{} && (!last_output_was_base_ || output_queued_)) {
+        // A later acceptance can replace a queued predecessor on the same scan.
+        // Use same-chain feedback when present, otherwise the causal period estimate.
+        const auto distinct_from = Milliseconds(last_output_submitted_) + display_period;
+        submit_at = std::max(submit_at, distinct_from);
+        if (last_output_scan_ != Clock::time_point{}) {
+          submit_at = std::max(submit_at, Milliseconds(last_output_scan_));
+        }
+      }
+      first = submit_at + continuous_lead;
+      if (next_held_slot_) {
+        if (first < *next_held_slot_ + period) {
+          first = *next_held_slot_;
+          submit_at = std::max(submit_at, first - continuous_lead);
+        }
+      } else if (requested_slot_ && requested_slot_->generation == pacing_epoch_
+                 && requested_slot_->opportunities[0].time >= first - period
+                 && requested_slot_->opportunities[0].time < first
+                 && submit_at == now) {
+        // Keep one current opportunity while preparations are updated.
+        first = requested_slot_->opportunities[0].time;
+      }
+    }
+
+    const bool output_budget_wait = (cap != 0 && (fixed_slot ? submit_at > now : budget_floor > now));
+    auto& batch = pending.batch;
+    const auto* next = (backpressure != nullptr ? backpressure->queued_base.load(std::memory_order_acquire) : nullptr);
+    if (next != nullptr && (next->epoch != pending.source.epoch || next->sequence != pending.source.sequence + 1)) {
+      next = nullptr;
+    }
+    const bool planning = (active_pair && pending.source.sequence != 0);
+    uint32_t phase = 0;
+    bool hold = false;
+    PlannedSlot slot{};
+    if (planning) {
+      slot.generation = pacing_epoch_;
+      slot.observed_revision = worker_->output_revision.load(std::memory_order_acquire);
+      slot.last = last_picture_;
+      slot.slot_count = batch->multiplier + 1 + (next != nullptr ? 2 : 1);
+      auto following = fixed_slot;
+      double time = first;
+      for (size_t j = 0; j < slot.slot_count; ++j) {
+        double end = time + period;
+        if (following) {
+          following = fixed_clock_.NextAllowed(*following);
+          if (following) end = fixed_clock_.TimeOf(*following);
+        }
+        slot.opportunities[j] = {.time = time, .width = end - time};
+        time = end;
+      }
+
+      const auto current_source = pending.source.source_clock;
+      const auto natural_delay = source_to_output_.value_or(Clock::duration{});
+      const auto media_due = (batch->media ? std::optional(Milliseconds(batch->media->base_due)) : std::nullopt);
+      const auto current_natural = Milliseconds(current_source + natural_delay);
+      const auto media_mid = (batch->media ? std::optional(Milliseconds(batch->media->target)) : std::nullopt);
+
+      auto next_clock = current_source;
+      bool next_ready = false;
+      if (next != nullptr) {
+        const auto interval = std::max(Clock::duration{1}, next->arrival - pending.source.arrival);
+        next_clock += std::max(Clock::duration{1}, interval - pending.source.late_pacing_time);
+        const auto completed = backpressure->snapshots->GetCompletedValue();
+        next_ready = (completed != UINT64_MAX && completed >= next->value);
+      }
+
+      std::array<ForecastPhase, pacing::MAX_CANDIDATES> phase_info{};
+      std::array<pacing::CandidateForecast, pacing::MAX_CANDIDATES> forecasts{};
+      const auto writable_buffer = chain_->GetCurrentBackBufferIndex();
+      const auto append_pair = [&](uint64_t source, double nominal, uint32_t from, uint32_t failed,
+                                   const std::shared_ptr<Batch>& model, const std::shared_ptr<Images>& images,
+                                   bool base_readable, Clock::time_point arrived, std::optional<double> base_opportunity) {
+        const auto push = [&](uint32_t index, double prefer, std::optional<double> earliest,
+                              pacing::CandidateForecast forecast) {
+          const size_t i = slot.candidate_count++;
+          if (pacing::CanReach(forecast, first)) {
+            slot.ready |= pacing::ReadyMask{1} << i;
+          }
+          slot.candidates[i] = {.picture = {source, index}, .nominal = prefer, .first_base_opportunity = earliest};
+          forecasts[i] = std::move(forecast);
+        };
+        if (model != nullptr && !model->cancelled.load(std::memory_order_acquire)) {
+          const auto complete = images->image_ready->GetCompletedValue();
+          const auto ready = model->ready_phases.load(std::memory_order_acquire);
+          const auto unusable = failed | model->duplicate_phases.load(std::memory_order_acquire);
+          for (auto k = from; k < model->EndPhase(); ++k) {
+            if ((unusable & (1u << k)) != 0) continue;
+            const bool readable = ((ready & (1u << k)) != 0 && complete != UINT64_MAX
+                                   && model->ready_values[k - 1] != 0 && model->ready_values[k - 1] <= complete);
+            if (!readable && (model->finished.load(std::memory_order_acquire) || complete == UINT64_MAX)) continue;
+            const auto media_start = (model->media ? std::optional(Milliseconds(model->media->target)) : std::nullopt);
+            const auto media_end = (model->media ? std::optional(Milliseconds(model->media->base_due)) : std::nullopt);
+            phase_info[slot.candidate_count] = {model, k - 1};
+            const bool prepared = (source == pending.source.sequence && pending.generated_copy
+                                   && pending.generated_copy->phase == k
+                                   && pending.generated_copy->destination == writable_buffer);
+            const auto remaining = (prepared ? std::max(0., lead - Milliseconds(copy_cost_)) : lead);
+            push(k, nominal, {}, {.sampled_at = now, .copy_tail = remaining,
+                 .ready_at = (readable ? std::optional(now) : std::nullopt),
+                 .not_before = media_start, .expires_before = media_end});
+          }
+        }
+        const auto not_before = (model != nullptr && model->media
+                                     ? std::optional(Milliseconds(model->media->base_due)) : std::nullopt);
+        const auto remaining = (source == pending.source.sequence && pending.copied_to == writable_buffer
+                                    ? std::max(0., base_tail - Milliseconds(copy_cost_)) : base_tail);
+        const pacing::CandidateForecast base{.stage_samples = base_ready_samples_, .sampled_at = now,
+            .elapsed = Milliseconds(sampled - arrived), .copy_tail = remaining,
+            .ready_at = (base_readable ? std::optional(now) : std::nullopt), .not_before = not_before};
+        if (submit_at <= now) {
+          if (source == pending.source.sequence) {
+            pending.first_base_opportunity = pacing::ObserveBaseOpportunity(base_opportunity, {}, base, first);
+            base_opportunity = pending.first_base_opportunity;
+          } else if (pending.first_base_opportunity) {
+            base_opportunity = pacing::ObserveBaseOpportunity(base_opportunity, pending.first_base_opportunity, base, first);
+            if (base_opportunity) successor_opportunity_.emplace(source, *base_opportunity);
+          }
+        }
+        push(pacing::BASE_PHASE, not_before.value_or(nominal), base_opportunity, base);
+      };
+      append_pair(pending.source.sequence, current_natural, pending.next_phase, pending.failed_phases,
+                  batch, pending.images, full_base_ready, pending.source.arrival, pending.first_base_opportunity);
+      if (next != nullptr) {
+        const auto* prepared = (next->model_ready->load(std::memory_order_acquire) ? next->model : nullptr);
+        const auto next_batch = (prepared != nullptr && prepared->generation == batch->generation
+                                     && prepared->batch != nullptr
+                                     && prepared->batch->reference_sequence == pending.source.sequence
+                                    ? prepared->batch : nullptr);
+        const auto next_nominal = Milliseconds(next_clock + natural_delay);
+        append_pair(next->sequence, next_nominal, (next_batch == nullptr ? 1u : next_batch->FirstPhase()), 0,
+                    next_batch, (next_batch == nullptr ? nullptr : prepared->images), next_ready, next->arrival,
+                    (successor_opportunity_ ? std::optional(successor_opportunity_->second) : std::nullopt));
+      }
+
+      const auto add_knot = [&](uint64_t source, double at) {
+        if (source_knots_.empty() || source_knots_.back().source < source) {
+          try {
+            source_knots_.push_back({at, source});
+          } catch (const std::bad_alloc&) {
+            // An accepted B still belongs to this output even without a forecast.
+          }
+        }
+      };
+      if (source_knots_.empty() && history_) {
+        add_knot(history_->sequence, Milliseconds(history_->source_clock + natural_delay));
+      }
+      add_knot(pending.source.sequence, current_natural);
+      if (next != nullptr) {
+        add_knot(next->sequence, Milliseconds(next_clock + natural_delay));
+      }
+      const auto future = std::upper_bound(source_knots_.begin(), source_knots_.end(), first,
+                                           [](double t, const auto& knot) { return t < knot.time; });
+      if (future != source_knots_.begin()) {
+        source_knots_.erase(source_knots_.begin(), future - 1);
+      }
+      std::array<pacing::SourceKnot, 2> media_reference{};
+      std::span<const pacing::SourceKnot> reference = source_knots_;
+      if (media_mid) {
+        media_reference = {{{2. * *media_mid - *media_due, batch->reference_sequence},
+                            {*media_due, pending.source.sequence}}};
+        reference = media_reference;
+      }
+
+      uint8_t action = pacing::HOLD;
+      bool from_plan = false;
+      if (!held_plan_ && submit_at <= now) {
+        std::unique_lock lock(planner_mutex_, std::try_to_lock);
+        if (lock.owns_lock() && planner_result_ && planner_result_->slot.Matches(slot, 0)
+            && planner_result_->slot.observed_revision == slot.observed_revision
+            && planner_result_->slot.ready == slot.ready) {
+          held_plan_ = std::exchange(planner_result_, std::nullopt);
+        }
+      }
+      if (held_plan_ && submit_at <= now) {
+        auto& result = *held_plan_;
+        if (result.slot.Matches(slot, result.step)) {
+          auto& branches = result.plan.branches;
+          std::erase_if(branches, [&](const auto& branch) { return branch.ready[result.step] != slot.ready; });
+          if (!branches.empty()) {
+            action = branches.front().actions[result.step];
+            from_plan = std::ranges::all_of(branches, [&](const auto& branch) {
+              return branch.actions[result.step] == action;
+            });
+          }
+        }
+        if (!from_plan) held_plan_.reset();
+      }
+      if (!held_plan_ && (submit_at > now || !full_base_ready)) {
+        const bool requested = (requested_slot_ && requested_slot_->Matches(slot, 0)
+                                && requested_slot_->ready == slot.ready
+                                && requested_slot_->observed_revision == slot.observed_revision);
+        if (!requested) {
+          std::unique_lock lock(planner_mutex_, std::try_to_lock);
+          if (lock.owns_lock()) {
+            try {
+              planner_request_ = PlanRequest{.slot = slot, .multiplier = batch->multiplier, .now = now,
+                  .reference = {reference.begin(), reference.end()},
+                  .forecasts = std::move(forecasts), .phases = std::move(phase_info)};
+              requested_slot_ = slot;
+              planner_wake_.notify_one();
+            } catch (const std::bad_alloc&) {
+              // The immediate choice below does not depend on planner storage.
+            }
+          }
+        }
+      }
+      if (!from_plan) {
+        auto immediate = slot.Input(batch->multiplier, reference);
+        immediate.opportunities = immediate.opportunities.first(1);
+        action = pacing::ChooseReady(immediate, slot.ready);
+      }
+
+      const bool legal = (action != pacing::HOLD && action < slot.candidate_count
+                          && (slot.ready & (pacing::ReadyMask{1} << action)) != 0
+                          && slot.candidates[action].picture.source == pending.source.sequence);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) {
+        pending.reachable_phases = 0;
+        pending.reachable_base = false;
+        for (size_t i = 0; i < slot.candidate_count; ++i) {
+          const auto picture = slot.candidates[i].picture;
+          if (picture.source != pending.source.sequence || (slot.ready & (pacing::ReadyMask{1} << i)) == 0) continue;
+          if (picture.IsBase()) {
+            pending.reachable_base = true;
+          } else {
+            pending.reachable_phases |= 1u << picture.phase;
+          }
+        }
+        pending.opportunity_us = static_cast<int64_t>(1000. * (first - Milliseconds(pending.source.arrival)));
+        pending.opportunity_width_us = static_cast<int64_t>(1000. * slot.opportunities[0].width);
+        pending.natural_base_us = static_cast<int64_t>(1000. * (media_due.value_or(current_natural)
+                                                               - Milliseconds(pending.source.arrival)));
+        pending.used_rolling_plan = from_plan;
+        pending.fixed_opportunity = fixed_slot.has_value();
+      }
+#endif
+      if (legal && !slot.candidates[action].picture.IsBase()) {
+        phase = slot.candidates[action].picture.phase;
+      } else if (from_plan && action == pacing::HOLD && full_base_ready && (!media_due || first >= *media_due)) {
+        hold = true;
+      }
+      if (!legal && !hold && !full_base_ready && pending.base_readiness.Pending()) {
+        if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
+        WaitForTarget(sampled + std::chrono::milliseconds(1), backpressure);
+        continue;
+      }
+      if (!legal && !hold && media_due && first < *media_due) {
+        const auto next_media_time = (first < *media_mid ? *media_mid - lead : *media_due - base_tail);
+        submit_at = std::max(submit_at, next_media_time);
+      }
+      if (!legal && !hold && fixed_slot && full_base_ready && !media_due) {
+        submit_at = std::max(submit_at, slot.opportunities[1].time - fixed_clock_.PeriodMs());
+      }
+      if (action != pacing::HOLD && !legal) {
+        held_plan_.reset();
+      }
+    }
+
+    if (cancelled() || settings_() != current_settings_) {
+      if (settings_() != current_settings_) continue;
+      phase = 0;
+      hold = false;
+      // Drain may still need the application's real DXGI interval.
+      submit_at = now;
+      fixed_slot.reset();
+      held_plan_.reset();
+    }
+    if (submit_at > now) {
+      if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
+      const auto target = TimeAt(submit_at);
+      if (output_budget_wait && last_output_budget_wait_ != target) {
+        last_output_budget_wait_ = target;
+        ++output_limit_.software_waits;
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) {
+        const auto delta = std::chrono::duration_cast<std::chrono::microseconds>(target - pending.source.arrival).count();
+        if (phase == 0) {
+          pending.base_target_us = delta;
+        } else {
+          pending.phase_target_us = delta;
+        }
+      }
+#endif
+      WaitForTarget(target, backpressure);
+      if (output_budget_wait && !output_queued_) {
+        cap_idle_begin_ = sampled;
+        cap_idle_end_ = std::min(Clock::now(), target);
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) {
+        if (phase == 0) pending.base_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now() - sampled).count();
+        if (batch != nullptr) {
+          batch->wait_wake_qpc = xefg_stage_timing::Qpc();
+          batch->wait_phase = phase;
+        }
+      }
+#endif
+      continue;
+    }
+    if (hold && held_plan_ && !nonblocking && held_plan_->step + 1 < held_plan_->slot.slot_count) {
+      pending.used_optional_slot = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) ++pending.optional_holds;
+#endif
+      if (fixed_slot) last_fixed_slot_ = fixed_slot;
+      next_held_slot_ = held_plan_->slot.opportunities[++held_plan_->step].time;
+      const double opening_lead = (fixed_slot ? fixed_clock_.PeriodMs() : continuous_lead);
+      WaitForTarget(TimeAt(*next_held_slot_ - opening_lead), backpressure);
+      continue;
+    }
+
+    // The plan only proposes one action. Acquire the real backbuffer and
+    // retain an already issued copy if DXGI could not accept it yet.
+    auto current = chain_->GetCurrentBackBufferIndex();
+    requested_slot_.reset();
+    held_plan_.reset();
+    next_held_slot_.reset();
+    if (phase != 0) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      pending.considered_phases |= 1u << phase;
+#endif
+      if (!pending.generated_copy || pending.generated_copy->phase != phase
+          || pending.generated_copy->destination != current) {
+        auto* gui = (batch->overlay == nullptr ? nullptr
+                     : batch->media ? batch->overlay->media_ui.Get() : batch->overlay->ui.Get());
+        GeneratedCopy copy{.phase = phase};
+        const auto start = Clock::now();
+        const auto result = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &batch->outputs[phase - 1], gui, true,
+                                             &copy.destination, &copy.read_done);
+        if (result == S_OK) {
+          MeasureDuration(Clock::now() - start, &copy_cost_);
+          pending.generated_copy = copy;
+        } else {
+          if (result != DXGI_ERROR_WAS_STILL_DRAWING && result != S_FALSE) {
+            pending.failed_phases |= 1u << phase;
+            continue;
+          }
+          if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
+          WaitForTarget(Clock::now() + std::chrono::milliseconds(1), backpressure);
+          continue;
+        }
+      }
+      if (cancelled() || settings_() != current_settings_) continue;
+      if (fixed_slot && Milliseconds(Clock::now()) + Milliseconds(submit_cost_) > first) {
+        last_fixed_slot_ = fixed_slot;
+        continue;
+      }
+      const auto copy = *pending.generated_copy;
+      const auto result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags,
+                                          phase, copy.destination, copy.read_done);
+      if (result == S_OK) {
+        last_fixed_slot_ = fixed_slot;
+        last_picture_ = {pending.source.sequence, phase};
+        pending.used_optional_slot |= full_base_ready;
+        pending.next_phase = phase + 1;
+        pending.generated_copy.reset();
+        ++generated_presents_;
+        ++counters_.generated_callbacks;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        batch->accepted_phases |= 1u << phase;
+#endif
+      } else if (result == DXGI_ERROR_WAS_STILL_DRAWING || result == S_FALSE) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        batch->busy_phases |= 1u << phase;
+#endif
+        if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
+        WaitForTarget(Clock::now() + std::chrono::milliseconds(1), backpressure);
+      } else {
+        pending.failed_phases |= 1u << phase;
+      }
+      continue;
+    }
+
     if (pending.copied_to != current) {
       if (pending.base_readiness.fence != nullptr && !pending.base_dependency_queued) {
         const auto ready = queue_->Wait(pending.base_readiness.fence.Get(), pending.base_readiness.value);
@@ -2254,6 +2683,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       pending.base_readiness.display_submitted = Clock::now();
       pending.base_readiness.display_pending = {};
       pending.base_readiness.display_ready = {};
+      current = destination;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (xefg_stage_timing::Enabled()) pending.base_prepared_qpc = xefg_stage_timing::Qpc();
 #endif
@@ -2262,59 +2692,42 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       receipt->first_read_fence = worker_->d3d_done.Get();
       receipt->first_read_value = pending.last_read;
     }
-    if (base_target != Clock::time_point{} && pending.schedule && !pending.batch->media) {
-      // The B copy can overlap the preceding scan. Reuse its real completion
-      // of recording and refresh the predecessor instead of waiting twice.
-      const auto now = Clock::now();
-      auto queued_base = DescribeBase(pending, now);
-      // This B has a physical copy in the queue behind its submitted D3D
-      // dependency. Only order and output pacing can limit CPU submission now.
-      queued_base.readable_at = now;
-      const auto base = pending.schedule->Plan(now, queued_base, {}, {}, ObserveOutput()).base;
-      if (base) base_target = base->submit_at;
-    }
-    [[maybe_unused]] const auto wait_begin = Clock::now();
-    const auto now_settings = settings_();
-    if (now_settings != current_settings_ || (backpressure != nullptr && backpressure->Cancelled())) {
-      base_target = {};
-    }
-    configure_limit(now_settings);
-    const auto waited = WaitForOutput(base_target, nonblocking, backpressure);
-    if (waited == OutputWait::BUSY) return DXGI_ERROR_WAS_STILL_DRAWING;
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (xefg_stage_timing::Enabled() && base_target != Clock::time_point{}) {
-      pending.base_target_us = std::chrono::duration_cast<std::chrono::microseconds>(base_target - pending.source.arrival).count();
-      pending.base_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - wait_begin).count();
-    }
-#endif
-    if (waited == OutputWait::DUE) break;
-    // An I or a successor may have changed the next physical turn. Keep
-    // the closed B and recheck before committing it to DXGI.
-  }
-  if (base_attempted != nullptr) *base_attempted = true;
-  const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read);
-  ObserveBaseReadiness(&pending.base_readiness, Clock::now());
-  counters_.last_present_result = result;
-  if (result == S_OK) {
-    ++counters_.accepted_app_presents;
-    ++counters_.base_callbacks;
-    ++counters_.backend_sequence;
-    receipt->backend_sequence = counters_.backend_sequence;
-    counters_.last_source_epoch = pending.source.epoch;
-    counters_.last_source_sequence = pending.source.sequence;
-    last_base_submit_begin_ = last_output_submit_begin_;
-    if (pending.source.epoch != 0) {
-      accepted_base_readiness_[pending.source.sequence % accepted_base_readiness_.size()] = std::move(pending.base_readiness);
-      history_ = pending.source;
+    if (base_attempted != nullptr) *base_attempted = true;
+    const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read);
+    ObserveBaseReadiness(&pending.base_readiness, Clock::now());
+    counters_.last_present_result = result;
+    if (result == S_OK) {
+      last_fixed_slot_ = fixed_slot;
+      if (last_fixed_slot_ && sync > 1) *last_fixed_slot_ += sync - 1;
+      last_picture_ = {pending.source.sequence, pacing::BASE_PHASE};
+      last_base_used_optional_slot_ = pending.used_optional_slot
+          || (pending.first_base_opportunity && first > *pending.first_base_opportunity);
+      if (!source_to_output_ && pending.source.sequence != 0) {
+        source_to_output_ = last_output_submitted_ - pending.source.source_clock;
+      }
+      ++counters_.accepted_app_presents;
+      ++counters_.base_callbacks;
+      ++counters_.backend_sequence;
+      receipt->backend_sequence = counters_.backend_sequence;
+      counters_.last_source_epoch = pending.source.epoch;
+      counters_.last_source_sequence = pending.source.sequence;
+      if (pending.source.epoch != 0) {
+        accepted_base_readiness_[pending.source.sequence % accepted_base_readiness_.size()] = std::move(pending.base_readiness);
+        history_ = pending.source;
+      } else {
+        history_.reset();
+      }
+    } else if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+      if (!pending.used_optional_slot && pending.first_base_opportunity == first) {
+        pending.first_base_opportunity.reset();
+      }
     } else {
-      history_.reset();
+      ResetHistory();
     }
-  } else if (result != DXGI_ERROR_WAS_STILL_DRAWING) {
-    ResetHistory();
+    if (result != DXGI_ERROR_WAS_STILL_DRAWING) pending_.reset();
+    PublishStatus();
+    return result;
   }
-  if (result != DXGI_ERROR_WAS_STILL_DRAWING) pending_.reset();
-  PublishStatus();
-  return result;
 }
 
 inline void Window::Disable(bool reset_model) noexcept {
@@ -2327,8 +2740,8 @@ inline void Window::Disable(bool reset_model) noexcept {
   last_output_was_base_ = false;
   last_output_budget_wait_ = {};
   output_period_ = {};
-  limiter_.SetFps(0);
-  limiter_.Reset();
+  fixed_clock_ = {};
+  last_fixed_slot_.reset();
   output_limit_ = {};
   if (reset_model) {
     DisableModel();
@@ -2358,17 +2771,8 @@ inline WindowResult Window::EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept {
   counters_.sdk_return_code = static_cast<uint32_t>(result);
   if (FAILED(result)) return WindowResult::FAILED;
   surface_ = {.width = desc.Width, .height = desc.Height, .format = desc.Format, .space = space, .alpha = desc.AlphaMode};
-  refresh_period_ = {};
-  ComPtr<IDXGIOutput> output;
-  DXGI_OUTPUT_DESC monitor{};
-  DEVMODEW mode{.dmSize = sizeof(DEVMODEW)};
-  if (SUCCEEDED(chain_->GetContainingOutput(&output)) && SUCCEEDED(output->GetDesc(&monitor))
-      && EnumDisplaySettingsW(monitor.DeviceName, ENUM_CURRENT_SETTINGS, &mode)
-      && mode.dmDisplayFrequency > 1) {
-    refresh_period_ = std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double>(1. / static_cast<double>(mode.dmDisplayFrequency)));
-  }
   ApplySettings(settings_());
+  ResetDisplayClock();
   {
     std::scoped_lock lock(model_mutex_);
     ApplyModelSettings(current_settings_);

@@ -9,6 +9,7 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -790,7 +791,8 @@ class Generator {
 
   // A successful per-phase CUDA event and the exported fence certify the
   // picture. The private comparator owns its reads until Finish returns.
-  [[nodiscard]] Error BeginEndpointCheck(const PhaseSubmission& submission) noexcept {
+  [[nodiscard]] Error BeginEndpointCheck(const PhaseSubmission& submission,
+                                        std::chrono::steady_clock::time_point* cuda_complete = nullptr) noexcept {
     using namespace internal;
     if (!resources_ || pending_endpoint_phase_ || !submission || submission.output_slot >= OUTPUT_SLOT_COUNT) {
       return {Status::INVALID_STATE, "BeginEndpointCheck"};
@@ -804,6 +806,9 @@ class Generator {
       if (const int result = resources.cuda.synchronize_event(resources.outputs[submission.output_slot].completion);
           result != 0) {
         return {Status::CUDA_FAILED, "cuEventSynchronize", result};
+      }
+      if (cuda_complete != nullptr) {
+        *cuda_complete = std::chrono::steady_clock::now();
       }
       if (const int result = context.Pop(); result != 0) {
         return {Status::CUDA_FAILED, "cuCtxPopCurrent_v2", result};

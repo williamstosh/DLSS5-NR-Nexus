@@ -15,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <semaphore>
 #include <shared_mutex>
 #include <thread>
@@ -236,6 +237,7 @@ struct Case {
   backend::WindowMediaTimingDx12 media;
   float frame_time_ms = 800.f;
   vfg::Clock::time_point application_present_begin;
+  std::optional<vfg::Clock::time_point> source_time;
   std::array<PhysicalPresent, 12> presents;
   std::array<Submission, 12> submissions;
   size_t present_count = 0, submission_count = 0, preparations = 0, physical_tests = 0;
@@ -246,6 +248,8 @@ struct Case {
   HRESULT mock_held_result = S_OK;
   std::binary_semaphore* physical_entered = nullptr;
   std::binary_semaphore* physical_release = nullptr;
+  std::binary_semaphore* seed_entered = nullptr;
+  std::binary_semaphore* seed_release = nullptr;
   std::binary_semaphore* generated_entered = nullptr;
   std::future<std::shared_ptr<vfg::Batch>>* phase_before_present = nullptr;
   std::exception_ptr capture_error;
@@ -266,6 +270,10 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
     observed.entered = vfg::Clock::now();
     observed.flags = flags;
     observed.result = (held ? test.mock_held_result : S_OK);
+    if (index == 0 && test.seed_entered != nullptr) {
+      test.seed_entered->release();
+      test.seed_release->acquire();
+    }
     if (index == 1 && test.generated_entered != nullptr && (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
       test.generated_entered->release();
     }
@@ -545,10 +553,12 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
             && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
             && SUCCEEDED(swapchain.As(&test.physical)), "VFG async model physical chain");
-  std::binary_semaphore present_entered(0), present_release(0), generated_entered(0);
+  std::binary_semaphore present_entered(0), present_release(0), generated_entered(0), seed_entered(0), seed_release(0);
   if (busy_base) {
     test.mock_held_index = 1;
     test.mock_held_result = DXGI_ERROR_WAS_STILL_DRAWING;
+    test.seed_entered = &seed_entered;
+    test.seed_release = &seed_release;
   }
   test.physical_entered = &present_entered;
   test.physical_release = &present_release;
@@ -573,9 +583,16 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   size_t failed = 0;
   Check(detours::AttachAll(std::array{PresentHook(), signal_hook}, &failed) == 2, "VFG async model hooks");
   vfg::AsyncWindow window(+[]() noexcept { return active->settings; });
-  bool models_released = false, physical_released = false, publication_released = false;
+  bool models_released = false, physical_released = false, publication_released = false, seed_released = false;
+  auto seed_accepted_at = vfg::Clock::time_point{};
   const auto release_model = [&] { if (!std::exchange(models_released, true)) gate.release.release(); };
   const auto release_physical = [&] { if (!std::exchange(physical_released, true)) present_release.release(); };
+  const auto release_seed = [&] {
+    if (busy_base && !std::exchange(seed_released, true)) {
+      seed_accepted_at = vfg::Clock::now();
+      seed_release.release();
+    }
+  };
   const auto release_publication = [&] {
     if (busy_base && !std::exchange(publication_released, true)) script->publish_permit.release();
   };
@@ -585,6 +602,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     }
     release_model();
     release_physical();
+    release_seed();
     release_publication();
     script->release.release();
   };
@@ -614,7 +632,10 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
             && (busy_base || present_entered.try_acquire_for(2s)), "VFG seed B reaches physical Present");
   constexpr Pixel RETRY_BASE{74, 39, 164, 255};
   if (busy_base) {
-    Check(wait_for_bases(1).base_callbacks == 1, "VFG accepts the seed B before the retry source");
+    Check(seed_entered.try_acquire_for(2s), "VFG reaches the held seed B physical call");
+    // Give B1 a later natural position on the source clock, even though the
+    // preceding physical B remains in flight when the application queues it.
+    std::this_thread::sleep_for(100ms);
     Upload(gpu, base.Get(), Pixels(WIDTH, RETRY_BASE));
     gpu->Submit();
   }
@@ -649,6 +670,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   // A failed wait can still leave either async call inside the fixture's gates.
   if (!app_returned || !pack_entered || (disable && !disable_returned)) {
     release_physical();
+    release_seed();
     release_model();
   }
   Check(accepted.get() == S_OK && app_returned && pack_entered && receipt.backend_sequence == 2
@@ -700,11 +722,14 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
           "VFG delivers B0, I1 and B1 exactly once in physical order");
   } else if (busy_base) {
     release_model();
+    release_seed();
     Check(present_entered.try_acquire_for(2s) && test.presents[1].flags == 0
               && test.presents[1].result == DXGI_ERROR_WAS_STILL_DRAWING,
           "VFG attempts the same B while the pair has no verified phase");
-    // Let the 80 ms nominal source budget elapse while this call cannot accept B.
-    Check(received_pair.wait_for(150ms) == std::future_status::timeout
+    // The new phase arrives after the failed submission and still has a
+    // meaningful slot between the seed and B1's natural presentation time.
+    std::this_thread::sleep_until(seed_accepted_at + 60ms);
+    Check(received_pair.wait_for(0ms) == std::future_status::timeout
               && script->images->input_ready->GetCompletedValue() >= 2
               && script->images->image_ready->GetCompletedValue() == 0
               && receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value,
@@ -993,7 +1018,8 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
           },
           .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
             try {
-              return static_cast<vfg::Window*>(owner)->Prepare(*frame, receipt);
+              const auto input_time = std::exchange(active->source_time, std::nullopt);
+              return static_cast<vfg::Window*>(owner)->Prepare(*frame, receipt, input_time.value_or(vfg::Clock::now()));
             } catch (...) {
               return receipt->result = backend::WindowResult::FAILED;
             }
@@ -1135,12 +1161,22 @@ inline void RunMediaMidpoint(Case* test, IDXGISwapChain4* frontend, FixtureCase 
         "unknown layer never reuses the preceding midpoint or becomes known empty");
 }
 
-inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, bool retry_generated) {
+inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, bool retry_generated,
+                              std::future<std::shared_ptr<vfg::Batch>>* publication) {
   constexpr Pixel BASE_A{53, 69, 94, 255}, BASE_B{185, 29, 69, 255};
+  const auto source_clock = vfg::Clock::now();
+  test->source_time = source_clock - 400ms;
   SubmitBase(test, frontend, BASE_A);
   std::this_thread::sleep_for(80ms);
+  test->source_time = source_clock;
+  if (retry_generated) test->phase_before_present = publication;
   test->busy_next_generated = retry_generated;
   SubmitBase(test, frontend, BASE_B);
+  if (!retry_generated) {
+    CheckPresent(*test, 1, S_OK, Pixels(WIDTH, BASE_B), "VFG directly sends B while the late phase is unverified");
+    Check(test->present_count == 2, "VFG does not wait for an unverified phase merely to fill a slot");
+    return;
+  }
   const auto generated_pixels = Pixels(WIDTH, GENERATED_COLORS[0]);
   const size_t accepted_phase = (retry_generated ? 2 : 1);
   if (retry_generated) {
@@ -1157,8 +1193,8 @@ inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, bool retry_
               && Status(frontend).generated_presents == 1,
           "VFG retries the same unflipped I1 buffer and records exactly one generated acceptance");
     Check(test->submission_count == 2 && test->preparations == 2 && test->submissions[1].receipt.generation_scheduled
-              && test->submissions[1].receipt.first_read_value == test->submissions[0].receipt.first_read_value + 3,
-          "VFG retry uses one private input copy, one I1 copy, and one B copy");
+              && test->submissions[1].receipt.first_read_value == test->submissions[0].receipt.first_read_value + 2,
+          "VFG retry uses one physical I1 copy and one B copy");
   }
 }
 
@@ -1181,10 +1217,12 @@ inline void RunDoubleBusy(Case* test, IDXGISwapChain4* frontend, HANDLE frame_ca
                           std::future<std::shared_ptr<vfg::Batch>>* phases_published) {
   constexpr Pixel BASE_A{53, 69, 94, 255}, BASE_B{185, 29, 69, 255};
   constexpr UINT FLAGS = DXGI_PRESENT_DO_NOT_WAIT;
+  const auto source_clock = vfg::Clock::now();
+  test->source_time = source_clock - 800ms;
   SubmitBase(test, frontend, BASE_A);
   Check(WaitForSingleObject(frame_capacity, 5000) == WAIT_OBJECT_0, "VFG physical capacity before double-busy fixture");
-  // The default 800 ms source period at 4x places I1 200 ms after the prior B.
-  std::this_thread::sleep_for(300ms);
+  std::this_thread::sleep_until(test->presents[0].entered + 240ms);
+  test->source_time = source_clock;
   test->phase_before_present = phases_published;
   test->busy_physical_calls = 2;
   const auto app_index = frontend->GetCurrentBackBufferIndex();
@@ -1192,18 +1230,32 @@ inline void RunDoubleBusy(Case* test, IDXGISwapChain4* frontend, HANDLE frame_ca
   const auto i1 = Pixels(WIDTH, GENERATED_COLORS[0]);
   const auto base = Pixels(WIDTH, BASE_B);
   CheckPresent(*test, 1, DXGI_ERROR_WAS_STILL_DRAWING, i1, "VFG scripted nonblocking I1 busy");
-  CheckPresent(*test, 2, DXGI_ERROR_WAS_STILL_DRAWING, base, "VFG scripted nonblocking B busy after overwriting I1");
-  Check(test->busy_physical_calls == 0 && test->present_count == 3 && test->submission_count == 2
+  Check(frontend->Present(0, FLAGS) == DXGI_ERROR_WAS_STILL_DRAWING, "VFG reports a second physical busy result");
+  CheckPresent(*test, 2, DXGI_ERROR_WAS_STILL_DRAWING, i1, "VFG keeps the same nonblocking I1 on the second busy retry");
+  Check(test->busy_physical_calls == 0 && test->present_count == 3 && test->submission_count == 3
             && test->submissions[1].receipt.generation_scheduled && frontend->GetCurrentBackBufferIndex() == app_index,
         "VFG retains the application frame when both physical submissions are busy");
 
-  Check(frontend->Present(0, FLAGS) == S_OK, "VFG nonblocking retry accepts the pending frame");
-  CheckPresent(*test, 3, S_OK, i1, "VFG retries the same phase and recopies I1 after B overwrote the physical buffer");
+  const auto third = frontend->Present(0, FLAGS);
+  Check(third == S_OK || third == DXGI_ERROR_WAS_STILL_DRAWING, "VFG nonblocking retry can still owe B after I1");
+  CheckPresent(*test, 3, S_OK, i1, "VFG accepts the same I1 exactly once");
+  if (third == DXGI_ERROR_WAS_STILL_DRAWING) {
+    const auto limit = vfg::Clock::now() + 1s;
+    HRESULT next = DXGI_ERROR_WAS_STILL_DRAWING;
+    while (next == DXGI_ERROR_WAS_STILL_DRAWING && vfg::Clock::now() < limit) {
+      std::this_thread::sleep_for(1ms);
+      next = frontend->Present(0, FLAGS);
+    }
+    Check(next == S_OK, "VFG eventually accepts the original B on a later nonblocking opportunity");
+  }
   CheckPresent(*test, 4, S_OK, base, "VFG accepts the original B after I1");
-  Check(test->present_count == 5 && test->submission_count == 3 && test->preparations == 2
+  Check(test->present_count == 5 && test->submission_count >= 4 && test->preparations == 2
             && test->submissions[1].attempt == test->submissions[2].attempt
             && test->presents[1].before == test->presents[2].before && test->presents[2].before == test->presents[3].before
-            && test->submissions[2].receipt.first_read_value == test->submissions[1].receipt.first_read_value + 2
+            && test->submissions[test->submission_count - 1].receipt.first_read_fence
+                == test->submissions[0].receipt.first_read_fence
+            && test->submissions[test->submission_count - 1].receipt.first_read_value
+                == test->submissions[0].receipt.first_read_value + 2
             && frontend->GetCurrentBackBufferIndex() == (app_index + 1) % BUFFERS && Status(frontend).generated_presents == 1,
         "VFG retries one application attempt with one I1 recopy and one B copy");
 }
@@ -1337,11 +1389,13 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
         .source_epoch = 1, .source_sequence = 1, .color_version = 1, .frame_time_ms = 80.f,
         .complete_base = image_template.Get()};
     backend::WindowReceiptDx12 receipt;
-    Check(owner.Prepare(frame, &receipt) == backend::WindowResult::WARMING && owner.Present(0, 0, &receipt) == S_OK,
+    const auto source_clock = vfg::Clock::now();
+    Check(owner.Prepare(frame, &receipt, source_clock - 100ms) == backend::WindowResult::WARMING
+              && owner.Present(0, 0, &receipt) == S_OK,
           "VFG ordered-input seed B");
     ++frame.source_sequence;
     ++frame.color_version;
-    Check(owner.Prepare(frame, &receipt) == backend::WindowResult::READY
+    Check(owner.Prepare(frame, &receipt, source_clock) == backend::WindowResult::READY
               && phases_published.wait_for(1s) == std::future_status::ready,
           "VFG ordered-input previous pair produces I1");
     const auto old = phases_published.get();
@@ -1349,6 +1403,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
       release();
       Check(exited.wait_for(1s) == std::future_status::ready, "VFG ordered-input previous worker retires");
     }
+    std::this_thread::sleep_until(test.presents[0].entered + 60ms);
     Check(gpu->queue->Wait(read_gate.Get(), 1) == S_OK && owner.Present(0, 0, &receipt) == S_OK && test.present_count == 3,
           "VFG queues one generated read and B behind the held graphics queue");
     const auto previous_base_read = receipt.first_read_value;
@@ -1386,7 +1441,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(latency != nullptr && frontend->SetMaximumFrameLatency(BUFFERS) == S_OK, "VFG real frame capacity");
   const std::unique_ptr<void, decltype(&CloseHandle)> latency_handle(latency, &CloseHandle);
   if (scenario == FixtureCase::LATE_FIRST_PHASE || scenario == FixtureCase::GENERATED_RETRY) {
-    RunLateFirstPhase(&test, frontend.Get(), scenario == FixtureCase::GENERATED_RETRY);
+    RunLateFirstPhase(&test, frontend.Get(), scenario == FixtureCase::GENERATED_RETRY, &phases_published);
     return;
   }
   if (scenario == FixtureCase::NONBLOCKING) {
@@ -1447,6 +1502,8 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
 
   constexpr Pixel BASE_0{17, 51, 129, 255}, BASE_1{193, 31, 61, 255}, BASE_2{47, 103, 177, 255};
   constexpr Pixel GUI_0{30, 220, 73, 255}, GUI_1{209, 46, 64, 255}, GUI_2{172, 98, 24, 255};
+  const auto source_clock = vfg::Clock::now();
+  test.source_time = source_clock - 800ms;
   draw_gui(BASE_0, GUI_0);
   Check(frontend->Present(0, 0) == S_OK, "VFG B0 accepted");
   CheckPresent(test, 0, S_OK, frame_pixels(WIDTH, BASE_0, &GUI_0), "VFG B0 pixels and physical flip");
@@ -1461,8 +1518,9 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
           "VFG HDR10 metadata leaves the accepted B0 application lineage intact");
   }
   Check(WaitForSingleObject(latency, 5000) == WAIT_OBJECT_0, "VFG capacity for generated Present");
-  // Place I1's target at the B1 arrival, with later targets inside its deadline.
-  std::this_thread::sleep_for(220ms);
+  std::this_thread::sleep_until(test.presents[0].entered + 220ms);
+  test.source_time = source_clock;
+  test.phase_before_present = &phases_published;
 
   auto [app_1, reader_1] = draw_gui(BASE_1, GUI_1);
   const auto busy_index = frontend->GetCurrentBackBufferIndex();
@@ -1489,9 +1547,10 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.image_ready->GetCompletedValue() == 2 && batch->ready_values[1] == 2
             && (batch->ready_phases.load() & (1u << 2)) == 0 && !batch->finished.load(),
         "VFG I2 fence advanced without success and I3 is outstanding");
-  // One private input/GUI copy, the I1 copy, and the first B1 copy.
-  Check(first_b1.generation_scheduled && first_b1.first_read_value == b0_last_read + 3
-            && images.last_d3d_use.load(std::memory_order_acquire) == b0_last_read + 2,
+  // The model input is on its own timeline. The display timeline has only I1 and B1.
+  Check(first_b1.generation_scheduled && first_b1.first_read_fence == test.submissions[0].receipt.first_read_fence
+            && first_b1.first_read_value == b0_last_read + 2
+            && images.last_d3d_use.load(std::memory_order_acquire) == b0_last_read + 1,
         "VFG I2 and I3 never copy to a physical buffer");
   Check(first_b1.first_read_fence != nullptr && first_b1.first_read_fence->GetCompletedValue() >= first_b1.first_read_value
             && reader_1->GetCompletedValue() >= busy_gui_fence_value,
@@ -1543,9 +1602,15 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   draw_gui(BASE_2, GUI_2);
   Check(frontend->Present(0, 0) == S_OK, "VFG next B succeeds while the old pair still owns two inputs");
   CheckPresent(test, 4, S_OK, frame_pixels(WIDTH, BASE_2, &GUI_2), "VFG B2 flips in source order");
-  Check(test.present_count == 5 && !test.submissions[3].receipt.generation_scheduled && !batch->finished.load()
-            && images.input_ready->GetCompletedValue() >= batch->input_value && batch->previous != batch->current,
-        "VFG next B cannot rebind the unfinished pair");
+  {
+    std::shared_lock lock(script->worker->mutex);
+    const auto& queued = script->worker->jobs;
+    Check(test.present_count == 5 && !batch->finished.load() && script->worker->active_batch == batch
+              && test.submissions[3].receipt.generation_scheduled && queued.size() == 1
+              && queued.back()->previous == batch->current && queued.back()->current != batch->previous
+              && queued.back()->current != batch->current && images.input_ready->GetCompletedValue() >= batch->input_value,
+          "VFG stages the new B on a free input without rebinding the unfinished pair");
+  }
   const auto read_input = [&](uint32_t slot, const Pixel& expected) {
     Check(slot < images.inputs.size(), "VFG private input slot");
     const auto readback = gpu->Buffer(bytes, D3D12_HEAP_TYPE_READBACK);

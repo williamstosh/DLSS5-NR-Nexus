@@ -44,7 +44,8 @@ class AsyncWindow {
     ComPtr<ID3D12GraphicsCommandList> commands;
     uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
     UINT sync = 0, flags = 0;
-    bool base_closed = false, model_preparing = false, model_prepared = false;
+    bool base_closed = false, model_preparing = false;
+    std::atomic_bool model_prepared{false};
     std::atomic_bool model_cancelled{false};
   };
   struct UnstagedBase {
@@ -379,9 +380,11 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.frame.producer_value = slot.early_scene_value != 0 && slot.frame.enabled ? slot.early_scene_value : slot.copy_value;
   slot.sync = sync;
   slot.flags = flags;
-  slot.model_prepared = false;
+  slot.model_prepared.store(false, std::memory_order_relaxed);
   slot.model_cancelled.store(false, std::memory_order_relaxed);
-  slot.queued_base = {.value = slot.copy_value, .arrival = slot.arrival};
+  slot.queued_base = {.value = slot.copy_value, .epoch = slot.frame.source_epoch,
+                      .sequence = slot.frame.source_sequence, .arrival = slot.arrival,
+                      .model = &slot.model, .model_ready = &slot.model_prepared};
   slot.state = State::QUEUED;
   queued_ = std::exchange(staged_, nullptr);
   queued_base_.store(&slot.queued_base, std::memory_order_release);
@@ -451,7 +454,8 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
     slot.textures = std::move(textures);
     slot.model = std::move(model);
     slot.model_preparing = false;
-    slot.model_prepared = true;
+    slot.model_prepared.store(true, std::memory_order_release);
+    output_.NotifySourceAccepted();
     wake_.notify_all();
   }
 }
