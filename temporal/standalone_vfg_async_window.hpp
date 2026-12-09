@@ -368,6 +368,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.state = State::QUEUED;
   queued_ = std::exchange(staged_, nullptr);
   queued_snapshot_.store(slot.copy_value, std::memory_order_release);
+  output_.NotifySourceAccepted();
   receipt->backend_sequence = ++intake_count_;
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto accepted_qpc = (slot.arrival_qpc != 0 ? xefg_stage_timing::Qpc() : 0);

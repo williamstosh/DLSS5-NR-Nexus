@@ -393,6 +393,11 @@ class Window {
     worker_->CancelBatches();
     worker_->wake.notify_all();
   }
+  void NotifySourceAccepted() noexcept {
+    // Synchronize with the display wait before notifying it of new intake.
+    std::unique_lock lock(worker_->mutex);
+    worker_->wake.notify_all();
+  }
   void Disable(bool reset_model = true) noexcept;
   void BeginResize() noexcept;
   WindowResult EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept;
@@ -1782,6 +1787,7 @@ inline Clock::time_point Window::PaceInterpolation(
     const auto sampled = Clock::now();
     previous = ObserveOutput();
     const auto base = DescribeBase(pending, sampled);
+    const auto queued_snapshot = (backpressure != nullptr ? backpressure->queued_snapshot.load(std::memory_order_acquire) : 0);
     const auto queued = next_base(sampled);
     const auto ready_mask = batch.ready_phases.load(std::memory_order_acquire);
     const bool ready = (ready_mask & bit) != 0;
@@ -1827,9 +1833,14 @@ inline Clock::time_point Window::PaceInterpolation(
               ? std::min(cutoff, next_without_phase->readable_by - schedule.SlotInterval()) : sampled);
         }
         if (sampled < cutoff) {
-          worker_->wake.wait_until(lock, cutoff, [&] {
+          // A queued successor's D3D fence can finish without a model event.
+          // Only recheck on a short timer while there is real intake in flight.
+          const auto recheck = (queued_snapshot != 0 && !queued
+              ? std::min(cutoff, sampled + std::chrono::milliseconds(1)) : cutoff);
+          worker_->wake.wait_until(lock, recheck, [&] {
             return resolved(phase) || batch.ready_phases.load(std::memory_order_acquire) != ready_mask
-                || (backpressure != nullptr && !queued && backpressure->NextBaseReady());
+                || (backpressure != nullptr && (backpressure->queued_snapshot.load(std::memory_order_acquire) != queued_snapshot
+                    || (!queued && backpressure->NextBaseReady())));
           });
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (tracing) {
