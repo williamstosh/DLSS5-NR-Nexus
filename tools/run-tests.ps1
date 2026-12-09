@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -82,10 +82,11 @@ $sources = [ordered]@{
     'temporal-submission'='temporal_guide_submission_tests'
     'temporal-media'='temporal_media_tests'
     'temporal-opti-ffx'='temporal_opti_ffx_contract_tests'
+    'temporal-ffx-vulkan'='temporal_ffx_vulkan_limit_tests'
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -ne 'vulkan-look-accumulation' -or $Suite -contains $_ })
 }
@@ -185,7 +186,7 @@ if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
     if (-not $productionNgx) { throw 'Use the current Release build project containing the production NGX link input.' }
 }
 $vulkanGpuSuites = @('vulkan-control-mask','vulkan-look-accumulation')
-if (@($Suite | Where-Object { $_ -in $productionHeaderSuites -or $_ -in $vulkanGpuSuites }).Count -gt 0) {
+if (@($Suite | Where-Object { $_ -in $productionHeaderSuites -or $_ -in $vulkanGpuSuites -or $_ -eq 'temporal-ffx-vulkan' }).Count -gt 0) {
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
     }
@@ -269,6 +270,7 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
+    if ($item -eq 'temporal-ffx-vulkan') { $link = @() }
     if ($item -eq 'foveated-nr') { $link = @('d3d12.lib','dxgi.lib','d3dcompiler.lib') }
     if ($item -eq 'vulkan-look-accumulation') {
         $arguments += "/I$ShaderIncludeDirectory"
@@ -414,7 +416,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) {
         $inputPaths += @((Join-Path $repositoryRoot 'host/lock.json'), (Join-Path $repositoryRoot 'host/tools.lock.json'),
             (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'), (Join-Path $testRoot 'test-support.ps1'))
-        if ($item -notin @('adaptive-resolution','temporal-guides')) { $inputPaths += $DetoursLibrary }
+        if ($item -notin @('adaptive-resolution','temporal-guides','temporal-ffx-vulkan')) { $inputPaths += $DetoursLibrary }
     }
     if ($item -in $dependencyCheckedSuites) {
         $policyChecker = Join-Path $PSScriptRoot 'check-execution-policy-dependencies.ps1'
@@ -778,6 +780,12 @@ foreach ($item in $Suite) {
         $result['providerFixture'] = @{ name = [IO.Path]::GetFileName($providerFixture); sha256 = $providerFixtureHash }
     }
     if ($skipVulkanRun) { $result.skip_reason = 'software_only_native_gpu_required' }
+    if ($item -eq 'temporal-ffx-vulkan' -and $result.run -eq 'passed') {
+        $receipt = @(Get-Content -LiteralPath (Join-Path $directory 'test.stdout.log') |
+            Where-Object { $_ -cmatch '^PASS ffx Vulkan output limit evidence=MOCK calls=[1-9][0-9]* owned_i=[1-9][0-9]*$' })
+        if ($receipt.Count -ne 1) { throw "Missing or ambiguous mocked Vulkan output limit receipt: $directory/test.stdout.log" }
+        $result.evidence = 'MOCK'
+    }
     if ($item -eq 'vulkan-look-accumulation' -and $result.run -eq 'passed') {
         $receipt = @(Get-Content -LiteralPath (Join-Path $directory 'test.stdout.log') |
             Where-Object { $_ -cmatch '^PASS vulkan look accumulation evidence=NATIVE_GPU: [1-9][0-9]* fence-proved Vulkan submissions;' })

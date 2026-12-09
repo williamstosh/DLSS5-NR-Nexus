@@ -14,11 +14,13 @@
 #include <mutex>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <shared_mutex>
 #include <utility>
 #include <vector>
 
 #include "../temporal_fg_api.hpp"
+#include "ffx_output_limit.hpp"
 #include "ffx_pacing_settings.hpp"
 #include "fg_ui_composition_dx12.hpp"
 #include "fsr_prepare_depth_dx12.hpp"
@@ -113,6 +115,14 @@ struct Window {
   bool history_valid = false, inverted_depth = true, primary_owned = true, prior_nr_edited = false;
   bool provider_configured = false, media_ui_registered = false;
   ffx_pacing::Application pacing;
+  fg_limit::SourceClock output_limit_clock;
+  ffx_pacing::OutputLimitWake output_limit_wake;
+  ffx_pacing::SourceGroupFeedback output_limit_feedback;
+  OutputLimitRequestDxgi output_limit_request;
+  OutputLimitStatusDxgi output_limit_published;
+  uint64_t output_limit_revision = 0;
+  uint64_t sdk_submitted_interpolation = 0;  // Protected by observation_mutex.
+  bool output_limit_source_active = false;
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   WindowObserverDx12 observer = nullptr;
   void* observer_context = nullptr;
@@ -122,6 +132,41 @@ struct Window {
   int64_t media_qpc_frequency = 0;
   bool prior_media = false;
   uintptr_t prior_media_clock = 0;
+
+  void PublishOutputLimit(bool accepted) noexcept {
+    const OutputLimitStatusDxgi next{.buffer_generation = output_limit_request.buffer_generation,
+        .limit = {.target_fps = output_limit_request.target_fps,
+                  .owner = (accepted && output_limit_request.target_fps != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED),
+                  .software_waits = output_limit_clock.Waits()}};
+    if (next != output_limit_published
+        && SUCCEEDED(swapchain->SetPrivateData(INDEPENDENT_FG_OUTPUT_LIMIT_STATUS_DXGI, sizeof(next), &next))) {
+      output_limit_published = next;
+    }
+  }
+
+  void SetOutputLimitRequest(OutputLimitRequestDxgi request) noexcept {
+    if (request == output_limit_request) return;
+    output_limit_request = request;
+    ++output_limit_revision;
+    output_limit_clock.Reset();
+    output_limit_feedback = {};
+    output_limit_wake.Notify();
+    PublishOutputLimit(false);
+  }
+
+  void RefreshOutputLimitRequest() noexcept {
+    if (!output_limit_source_active) {
+      SetOutputLimitRequest({.buffer_generation = output_limit_request.buffer_generation});
+      return;
+    }
+    OutputLimitRequestDxgi request{};
+    UINT bytes = sizeof(request);
+    if (FAILED(swapchain->GetPrivateData(INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI, &bytes, &request))
+        || bytes != sizeof(request) || request.buffer_generation == 0) {
+      request = {};
+    }
+    SetOutputLimitRequest(request);
+  }
 
   bool WaitForMediaDeadline(int64_t deadline) {
     if (deadline <= 0 || media_qpc_frequency <= 0) return false;
@@ -344,6 +389,9 @@ static ffxReturnCode_t Generate(ffxDispatchDescFrameGeneration* parameters, void
   if (result == FFX_API_RETURN_OK) {
     std::unique_lock lock(window->observation_mutex);
     ++window->status.generated_dispatches;
+    if (parameters->numGeneratedFrames != 0) {
+      window->sdk_submitted_interpolation = parameters->frameID;
+    }
   }
   return result;
 }
@@ -475,6 +523,10 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
   try {
     auto* window = static_cast<fg_dx12::Window*>(context);
     std::unique_lock control_lock(window->control_mutex);
+    window->output_limit_source_active = frame->enabled;
+    if (!window->output_limit_source_active) {
+      window->SetOutputLimitRequest({.buffer_generation = window->output_limit_request.buffer_generation});
+    }
     window->media_present = {};
     window->pending_gui.reset();
     bool completed = false;
@@ -825,10 +877,61 @@ extern "C" __declspec(dllexport) HRESULT NexusTemporalPresentWindowDx12(
   if (context == nullptr) return E_INVALIDARG;
   auto* window = static_cast<fg_dx12::Window*>(context);
   std::unique_lock lock(window->control_mutex);
+  if (receipt == nullptr || (flags & DXGI_PRESENT_TEST) != 0) return window->swapchain->Present(sync, flags);
+  window->RefreshOutputLimitRequest();
+  const auto cap = window->output_limit_request.target_fps;
+  const auto revision = window->output_limit_revision;
+  const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
   auto& pending = window->media_present;
-  if (receipt == nullptr || !pending.source.timing.identified || (flags & DXGI_PRESENT_TEST) != 0
-      || pending.source.epoch != receipt->source_epoch || pending.source.sequence != receipt->source_sequence) {
-    return window->swapchain->Present(sync, flags);
+  const bool media = pending.source.timing.identified
+      && pending.source.epoch == receipt->source_epoch && pending.source.sequence == receipt->source_sequence;
+  const bool requests_interpolation = !media && receipt->generation_scheduled;
+  if (nonblocking && cap != 0 && fg_limit::Clock::now() < window->output_limit_clock.Deadline(
+          cap, window->output_limit_feedback.Expected(requests_interpolation))) {
+    return DXGI_ERROR_WAS_STILL_DRAWING;
+  }
+  const auto finish_base = [&](HRESULT result) {
+    if (result != S_OK || cap == 0) return result;
+    uint32_t frames = 1;
+    if (media) {
+      // The manual route has already checked its real I Present count.
+      frames = (receipt->generation_scheduled ? 2u : 1u);
+    } else {
+      bool sdk_submitted = false;
+      uint64_t composed = 0;
+      {
+        std::shared_lock evidence_lock(window->observation_mutex);
+        sdk_submitted = requests_interpolation && receipt->backend_sequence != 0
+            && window->sdk_submitted_interpolation == receipt->backend_sequence;
+        composed = window->status.generated_callbacks;
+      }
+      UINT native_count = 0;
+      const auto count = (SUCCEEDED(window->swapchain->GetLastPresentCount(&native_count))
+          ? std::optional<uint32_t>{native_count} : std::nullopt);
+      frames = window->output_limit_feedback.Observe(requests_interpolation, sdk_submitted, count, composed);
+    }
+    const auto due = window->output_limit_clock.Deadline(cap, frames);
+    bool waited = false;
+    // The proxy owns synthesis and presentation. Leave its render and queue
+    // work in the budget, then hold only the application's remaining turn.
+    while (!nonblocking && window->output_limit_revision == revision) {
+      const auto now = fg_limit::Clock::now();
+      if (due <= now) break;
+      const auto recheck = (std::min)(due, now + std::chrono::milliseconds(16));
+      waited = true;
+      window->output_limit_wake.Until(lock, recheck);
+      if (window->output_limit_revision == revision) {
+        window->RefreshOutputLimitRequest();
+      }
+    }
+    if (window->output_limit_revision == revision) {
+      window->output_limit_clock.Accepted(cap, frames, fg_limit::Clock::now(), waited);
+      window->PublishOutputLimit(true);
+    }
+    return result;
+  };
+  if (!media) {
+    return finish_base(window->swapchain->Present(sync, flags));
   }
   // Restart, nonblocking retries, and multi-refresh holds preserve their
   // usual application transaction. They must never become a two-Present call.
@@ -863,7 +966,7 @@ extern "C" __declspec(dllexport) HRESULT NexusTemporalPresentWindowDx12(
     }
     const auto registered = register_ui(pending.base_ui.Get());
     if (FAILED(registered)) return registered;
-    return window->swapchain->Present(sync, flags);
+    return finish_base(window->swapchain->Present(sync, flags));
   };
   if (!pending.interpolation_ready) return deliver_base();
 
@@ -939,6 +1042,8 @@ extern "C" __declspec(dllexport) void NexusTemporalDisableWindowDx12(void* conte
   if (context == nullptr) return;
   auto* window = static_cast<renodx::addons::dlss5::temporal_backend::fg_dx12::Window*>(context);
   std::unique_lock lock(window->control_mutex);
+  window->output_limit_source_active = false;
+  window->SetOutputLimitRequest({.buffer_generation = window->output_limit_request.buffer_generation});
   window->Disable();
   window->accepted_media = {};
   window->media_present = {};
@@ -974,6 +1079,8 @@ extern "C" __declspec(dllexport) void NexusTemporalBeginWindowResizeDx12(void* c
   if (context == nullptr) return;
   auto* window = static_cast<renodx::addons::dlss5::temporal_backend::fg_dx12::Window*>(context);
   std::unique_lock lock(window->control_mutex);
+  window->output_limit_source_active = false;
+  window->SetOutputLimitRequest({});
   window->Disable();
   window->accepted_media = {};
   window->media_present = {};

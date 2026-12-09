@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <utility>
 #include "../temporal_vulkan_api.hpp"
+#include "ffx_output_limit.hpp"
 #include "vk_completion.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::vulkan::sdk {
@@ -26,6 +27,7 @@ struct QueueBinding {
 struct WindowWork {
   QueueReceipts receipts;
   PhysicalBinaryWait present_wait;
+  ffx_pacing::PhysicalOutputLimit output_limit;
 
   explicit WindowWork(const Device& device)
       : receipts{.device = device.device, .proc = device.device_proc},
@@ -209,7 +211,20 @@ inline VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     native_info.pWaitSemaphores = nullptr;
   }
   if (result == VK_SUCCESS) {
-    result = sdk::WithPrivateQueue(queue, [&] { return present(queue, &native_info); });
+    using Limit = renodx::addons::dlss5::temporal_backend::ffx_pacing::PhysicalOutputLimit;
+    // The SDK's pacing and binary handling have already spent part of the
+    // interval. Wait outside its shared native queue lock.
+    const auto turn = (owner != nullptr ? owner->output_limit.BeforePresent() : Limit::Turn{});
+    Limit::Clock::time_point called_at;
+    result = sdk::WithPrivateQueue(queue, [&] {
+      if (turn.writer.owns_lock()) {
+        called_at = Limit::Clock::now();
+      }
+      return present(queue, &native_info);
+    });
+    if (owner != nullptr && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
+      owner->output_limit.Accepted(turn, called_at);
+    }
   }
   if (matched) {
     armed.completed(armed.context, armed.generated, result);

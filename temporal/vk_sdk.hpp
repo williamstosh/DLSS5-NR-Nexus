@@ -52,6 +52,7 @@ struct Swapchain {
 
   ~Swapchain() {
     if (initialized) {
+      work->output_limit.Configure(0);
       const WindowWorkScope scoped(work.get());
       sdk.destroySwapchain(device.device, custom_allocator ? &allocator : nullptr);
       UnregisterWindow(native);
@@ -326,6 +327,7 @@ inline const SdkApi API{
       owner->sdk.setHdrMetadata(owner->device.device, metadata); },
     .wait = [](void* context) noexcept {
       auto* owner = static_cast<Swapchain*>(context);
+      owner->work->output_limit.Configure(0);
       const WindowWorkScope scoped(owner->work.get());
       return owner->sdk.waitForPresents(); },
     .counts = [](void* context, SdkPresentCounts* output) noexcept {

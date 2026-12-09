@@ -443,6 +443,130 @@ int wmain(int count, wchar_t** arguments) {
   ComPtr<IDXGISwapChain4> swapchain;
   Observations observations, dx11_observations;
   try {
+    if (std::wstring_view(arguments[1]) == L"--output-limit-contract") {
+      struct LimitSwapchain final : DriverSwapchain {
+        LimitSwapchain() : DriverSwapchain(nullptr, nullptr) {}
+
+        backend::OutputLimitRequestDxgi request{.buffer_generation = 1, .target_fps = 20};
+        backend::OutputLimitStatusDxgi status;
+        backend::fg_dx12::Window* owner = nullptr;
+        uint64_t ready_i = 0;
+        UINT native_presents = 0, base_calls = 0, tests = 0;
+        HRESULT next_result = S_OK;
+
+        HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+          if (name != backend::INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI) return DXGI_ERROR_NOT_FOUND;
+          if (*size < sizeof(request)) return DXGI_ERROR_MORE_DATA;
+          *size = sizeof(request);
+          *static_cast<backend::OutputLimitRequestDxgi*>(data) = request;
+          return S_OK;
+        }
+
+        HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override {
+          if (name != backend::INDEPENDENT_FG_OUTPUT_LIMIT_STATUS_DXGI || size != sizeof(status)) return E_INVALIDARG;
+          status = *static_cast<const backend::OutputLimitStatusDxgi*>(data);
+          return S_OK;
+        }
+
+        HRESULT STDMETHODCALLTYPE Present(UINT, UINT flags) override {
+          if ((flags & DXGI_PRESENT_TEST) != 0) {
+            ++tests;
+            return S_OK;
+          }
+          ++base_calls;
+          const auto result = std::exchange(next_result, S_OK);
+          if (result == S_OK) {
+            ++native_presents;
+            if (ready_i != 0) {
+              owner->sdk_submitted_interpolation = std::exchange(ready_i, 0);
+              ++native_presents;
+            }
+          }
+          return result;
+        }
+
+        HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* count) override {
+          *count = native_presents;
+          return S_OK;
+        }
+      } chain;
+
+      using namespace std::chrono_literals;
+      backend::fg_dx12::Window owner;
+      owner.swapchain = &chain;
+      owner.primary_owned = false;
+      owner.output_limit_source_active = true;
+      chain.owner = &owner;
+      backend::WindowReceiptDx12 receipt{.backend_sequence = 1, .generation_scheduled = true};
+      const auto present = [&](UINT flags = 0) { return NexusTemporalPresentWindowDx12(&owner, 0, flags, &receipt); };
+      require(present(DXGI_PRESENT_TEST) == S_OK && chain.tests == 1 && chain.base_calls == 0
+                  && chain.status.limit.owner == backend::PacingOwner::UNCONFIRMED,
+              "DXGI TEST leaves an unbound FFX cap untouched");
+      chain.ready_i = 1;
+      require(present() == S_OK && chain.native_presents == 2 && chain.status.limit.target_fps == 20
+                  && chain.status.limit.owner == backend::PacingOwner::NEXUS,
+              "FFX source budget binds on accepted B and real SDK interpolation evidence");
+      receipt.backend_sequence = 2;
+      chain.ready_i = 2;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING && chain.base_calls == 1
+                  && receipt.backend_sequence == 2 && chain.status.limit.software_waits == 0,
+              "busy source budget leaves the same IP input and SDK untouched");
+      const auto paced_start = backend::fg_limit::Clock::now();
+      require(present() == S_OK && chain.native_presents == 4 && chain.status.limit.software_waits == 1
+                  && backend::fg_limit::Clock::now() - paced_start >= 75ms,
+              "two submitted pictures share one 100ms source turn");
+      receipt.backend_sequence = 3;
+      require(present() == S_OK && chain.native_presents == 5 && chain.status.limit.software_waits == 2
+                  && owner.output_limit_feedback.Expected(true) == 1,
+              "a scheduled pair without an SDK I receipt charges the one real B");
+      const auto before_busy = owner.output_limit_clock.Deadline(20, 1);
+      std::this_thread::sleep_until(before_busy);
+      chain.next_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+                  && owner.output_limit_clock.Deadline(20, 1) == before_busy,
+              "SDK busy does not advance the source clock");
+      chain.request = {.buffer_generation = 2, .target_fps = 20};
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.buffer_generation == 2
+                  && chain.status.limit.software_waits == 0,
+              "new physical generation starts with zero old budget debt");
+      NexusTemporalDisableWindowDx12(&owner);
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.target_fps == 0
+                  && chain.status.limit.owner == backend::PacingOwner::UNCONFIRMED,
+              "revoked ownership ignores a stale nonzero request");
+      owner.output_limit_source_active = true;
+      chain.request.target_fps = 0;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.software_waits == 0,
+              "zero cap passes the original call");
+
+      backend::ffx_pacing::SourceGroupFeedback feedback;
+      for (uint32_t count = 100; count < 109; ++count) {
+        feedback.Observe(true, true, count, 12);
+      }
+      require(feedback.Expected(true) == 1, "sustained real DXGI baseline without extra I cancels two-picture budgeting");
+      require(feedback.Observe(true, true, 110, 12) == 2, "actual extra DXGI picture restores two-picture budgeting");
+
+      backend::ffx_pacing::PhysicalOutputLimit physical;
+      physical.Configure(20);
+      require(!physical.Read().executing, "request alone does not identify the Vulkan physical executor");
+      {
+        const auto turn = physical.BeforePresent();
+        require(!physical.Read().executing && !turn.waited, "first physical attempt has no prior debt or acceptance");
+        physical.Accepted(turn, backend::fg_limit::Clock::now());
+        require(physical.Read().executing, "first accepted physical picture starts tracking the active cap");
+      }
+      {
+        const auto turn = physical.BeforePresent();
+        require(turn.waited, "second actual picture on this output waits for the shared physical cap");
+        physical.Accepted(turn, backend::fg_limit::Clock::now());
+      }
+      require(physical.Read().software_waits == 1, "physical gate counts only an accepted wait");
+      physical.Configure(0);
+      const auto bypass = physical.BeforePresent();
+      require(!bypass.writer.owns_lock() && !physical.Read().executing && physical.Read().software_waits == 0,
+              "zero physical cap withdraws the owner and wait state");
+      std::cout << "FFX_OUTPUT_LIMIT_CONTRACT DXGI=source Vulkan=physical 2x=2 B-only=1\n";
+      return 0;
+    }
     if (std::wstring_view(arguments[1]) == L"--media-scheduling-contract") {
       struct TestSwapchain final : DriverSwapchain {
         TestSwapchain() : DriverSwapchain(nullptr, nullptr) {}
@@ -457,6 +581,7 @@ int wmain(int count, wchar_t** arguments) {
           return result;
         }
 
+        HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return DXGI_ERROR_NOT_FOUND; }
         UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return 0; }
       } chain;
 
