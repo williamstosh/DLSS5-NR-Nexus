@@ -139,6 +139,19 @@ std::vector<uint8_t> Pixels(UINT width, const PixelType& scene, const PixelType*
   return pixels;
 }
 
+inline std::vector<uint8_t> MediaTile(uint32_t phase) {
+  constexpr Pixel BACKGROUND{41, 75, 112, 255}, TILE{211, 191, 168, 255};
+  constexpr UINT TILE_WIDTH = WIDTH / 8;
+  const UINT left = (phase + 1) * TILE_WIDTH;
+  auto pixels = Pixels(WIDTH, BACKGROUND);
+  for (UINT y = HEIGHT / 4; y < 3 * HEIGHT / 4; ++y) {
+    for (UINT x = left; x < left + TILE_WIDTH; ++x) {
+      std::memcpy(pixels.data() + (y * WIDTH + x) * sizeof(Pixel), TILE.data(), sizeof(Pixel));
+    }
+  }
+  return pixels;
+}
+
 struct WorkerScript {
   std::shared_ptr<vfg::Images> images = std::make_shared<vfg::Images>();
   std::array<vfg::SharedImage, renodx::addons::dlss5::temporal_backend::vfg::MAX_OUTPUT_SLOTS> outputs;
@@ -163,6 +176,8 @@ inline void RunWorker(vfg::Worker& worker) {
     exit();
     return;
   }
+  script->images->packed_on_copy_queue = (!script->images->sc_rgb && worker.packed_model_done != nullptr);
+  script->images->model_read_done = (script->images->packed_on_copy_queue ? worker.packed_model_done : worker.model_done);
   worker.images = script->images;
   worker.availability = backend::VfgAvailability::READY;
   script->worker = &worker;
@@ -198,8 +213,13 @@ inline void RunWorker(vfg::Worker& worker) {
     if (SUCCEEDED(script->images->image_ready->Signal(1))) {
       batch->ready_phases.store(1u << 1, std::memory_order_release);
     }
-  } else if (produce_phases && batch->media && SUCCEEDED(script->images->image_ready->Signal(3))) {
-    batch->ready_phases.store((1u << 1) | (1u << 2) | (1u << 3), std::memory_order_release);
+  } else if (produce_phases && (batch->media_full_color || batch->media)
+             && SUCCEEDED(script->images->image_ready->Signal(3))) {
+    uint32_t ready = 0;
+    for (auto phase = batch->FirstPhase(); phase < batch->EndPhase(); ++phase) {
+      ready |= 1u << phase;
+    }
+    batch->ready_phases.store(ready, std::memory_order_release);
   } else if (produce_phases && SUCCEEDED(script->images->image_ready->Signal(1))
       && SUCCEEDED(script->images->image_ready->Signal(2))) {
     // Phase 2 advanced the real timeline during cleanup without a success
@@ -245,6 +265,8 @@ struct Case {
   DXGI_COLOR_SPACE_TYPE window_color_space = SDR_SPACE;
   vfg::Settings settings{.enabled = true, .model = 1, .multiplier = 4};
   backend::WindowMediaTimingDx12 media;
+  ID3D12Resource* media_clean_scene = nullptr;
+  bool omit_media_scene = false;
   float frame_time_ms = 800.f;
   vfg::Clock::time_point application_present_begin;
   std::optional<vfg::Clock::time_point> source_time;
@@ -482,11 +504,13 @@ struct ModelInputGate {
   static inline detours::Record record;
   static inline ModelInputGate* active = nullptr;
   ID3D12Fence* fence;
+  D3D12_COMMAND_LIST_TYPE queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
   std::binary_semaphore entered{0}, release{0};
 
   static HRESULT STDMETHODCALLTYPE Invoke(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
     auto* gate = active;
     if (gate != nullptr && gate->fence == fence && value == 2) {
+      gate->queue_type = queue->GetDesc().Type;
       gate->entered.release();
       gate->release.acquire();
     }
@@ -687,6 +711,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
             && receipt.result == backend::WindowResult::WARMING && !receipt.generation_scheduled
             && receipt.first_read_fence != nullptr && receipt.first_read_value != 0,
         "VFG accepts the next B while its private model pack is held, without a generation receipt");
+  Check(gate.queue_type == D3D12_COMMAND_LIST_TYPE_COPY, "VFG packed input completes on the original window's copy queue");
   if (disable) {
     if (disabled.valid()) disabled.get();
     Check(disable_returned, "VFG disables a source while its private model pack is held");
@@ -1029,7 +1054,17 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
           .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
             try {
               const auto input_time = std::exchange(active->source_time, std::nullopt);
-              return static_cast<vfg::Window*>(owner)->Prepare(*frame, receipt, input_time.value_or(vfg::Clock::now()));
+              const auto now = input_time.value_or(vfg::Clock::now());
+              auto* window = static_cast<vfg::Window*>(owner);
+              if (active->omit_media_scene || active->media_clean_scene != nullptr) {
+                Check(frame->complete_base != nullptr && frame->final_color == frame->complete_base && frame->ui == nullptr,
+                      "VFG frontend supplies the closed media base");
+                auto media_frame = *frame;
+                // AsyncWindow omits the scene texture when both color roles alias the closed base.
+                media_frame.final_color = active->media_clean_scene;
+                return window->Prepare(media_frame, receipt, now);
+              }
+              return window->Prepare(*frame, receipt, now);
             } catch (...) {
               return receipt->result = backend::WindowResult::FAILED;
             }
@@ -1107,26 +1142,39 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
   gpu->Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 }
 
-enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE, GENERATED_RETRY, NONBLOCKING, DBL_BUSY,
-                         ORDERED_INPUT, QUEUED_INPUT, FINISHED_INPUT_PENDING };
+enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, MEDIA_FULL_COLOR, LATE_FIRST_PHASE, GENERATED_RETRY,
+                         NONBLOCKING, DBL_BUSY, ORDERED_INPUT, QUEUED_INPUT, FINISHED_INPUT_PENDING };
 
-inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color, UINT flags = 0, HRESULT expected = S_OK) {
+inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const std::vector<uint8_t>& pixels, UINT flags = 0,
+                       HRESULT expected = S_OK) {
   ComPtr<ID3D12Resource> app;
   Check(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&app)) == S_OK, "fixture B buffer");
-  Upload(test->gpu, app.Get(), Pixels(WIDTH, color));
+  Upload(test->gpu, app.Get(), pixels);
   test->gpu->Submit();
   test->application_present_begin = vfg::Clock::now();
   Check(frontend->Present(0, flags) == expected, "fixture B result");
 }
 
-inline void RunMediaMidpoint(Case* test, IDXGISwapChain4* frontend, FixtureCase scenario) {
-  constexpr Pixel BASE_A{41, 75, 112, 255}, BASE_B{92, 26, 37, 255}, BASE_C{22, 106, 24, 255};
+inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color, UINT flags = 0, HRESULT expected = S_OK) {
+  SubmitBase(test, frontend, Pixels(WIDTH, color), flags, expected);
+}
+
+inline void RunMediaPhases(Case* test, IDXGISwapChain4* frontend, FixtureCase scenario) {
+  const bool full_color = scenario == FixtureCase::MEDIA_FULL_COLOR;
+  constexpr std::array<Pixel, 3> SCENES{{{41, 75, 112, 255}, {92, 26, 37, 255}, {22, 106, 24, 255}}};
   constexpr Pixel CAPTION{211, 191, 168, 255};
   auto* gpu = test->gpu;
+  std::array<ComPtr<ID3D12Resource>, SCENES.size()> clean;
   ComPtr<ID3D12Resource> layer;
-  if (scenario == FixtureCase::MEDIA_CAPTION) {
-    layer = gpu->Texture(WIDTH, HEIGHT, FORMAT);
-    Upload(gpu, layer.Get(), Pixels(WIDTH, CLEAR_PIXEL, &CAPTION));
+  if (!full_color) {
+    for (size_t i = 0; i < clean.size(); ++i) {
+      clean[i] = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+      Upload(gpu, clean[i].Get(), Pixels(WIDTH, SCENES[i]));
+    }
+    if (scenario == FixtureCase::MEDIA_CAPTION) {
+      layer = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+      Upload(gpu, layer.Get(), Pixels(WIDTH, CLEAR_PIXEL, &CAPTION));
+    }
     gpu->Submit();
   }
   LARGE_INTEGER frequency{}, qpc{};
@@ -1134,15 +1182,51 @@ inline void RunMediaMidpoint(Case* test, IDXGISwapChain4* frontend, FixtureCase 
   const auto interval = frequency.QuadPart * 4 / 5;
   const auto first_due = qpc.QuadPart - interval / 8;
   test->media = {.identified = true, .base_due_qpc = first_due, .clock = 1};
-  SubmitBase(test, frontend, BASE_A);
-  CheckPresent(*test, 0, S_OK, Pixels(WIDTH, BASE_A), "first media B keeps the full scene");
+  test->omit_media_scene = full_color;
+  test->media_clean_scene = clean[0].Get();
+  const auto seed = (full_color ? MediaTile(0) : Pixels(WIDTH, SCENES[0]));
+  SubmitBase(test, frontend, seed);
+  CheckPresent(*test, 0, S_OK, seed, "first media B keeps the full scene");
   Check(test->present_count == 1 && !test->submissions[0].receipt.generation_scheduled,
         "first media B seeds timing without scheduling a generated frame");
 
   test->media.base_due_qpc += interval;
+  if (full_color) {
+    // The first endpoint had no separate scene. This endpoint aliases the complete base.
+    test->omit_media_scene = false;
+    const auto multiplier = test->settings.multiplier;
+    const auto base = MediaTile(multiplier);
+    SubmitBase(test, frontend, base);
+    Check(test->submissions[1].receipt.generation_scheduled && test->present_count == multiplier + 1,
+          "same-stage full color presents all generated phases with unknown midpoint UI");
+    for (uint32_t phase = 1; phase < multiplier; ++phase) {
+      Check((test->presents[phase].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0,
+            "full-color media phase reaches physical DXGI Present as generated");
+      CheckPresent(*test, phase, S_OK, MediaTile(phase), "full-color media presents the exact temporal tile in order");
+    }
+    CheckPresent(*test, multiplier, S_OK, base, "full-color media preserves the following base tile");
+
+    test->media.interpolation_ui_known = true;
+    const auto repeated = MediaTile(multiplier + 1);
+    SubmitBase(test, frontend, repeated);
+    CheckPresent(*test, multiplier + 1, S_OK, repeated, "non-advancing media timestamp retains full B");
+    Check(test->present_count == multiplier + 2 && !test->submissions[2].receipt.generation_scheduled,
+          "same-stage full color requires an advancing timestamp");
+
+    test->media.base_due_qpc = 0;
+    const auto missing = MediaTile(multiplier + 2);
+    SubmitBase(test, frontend, missing);
+    CheckPresent(*test, multiplier + 2, S_OK, missing, "missing media timestamp retains full B");
+    Check(test->present_count == multiplier + 3 && !test->submissions[3].receipt.generation_scheduled,
+          "same-stage full color requires a trusted timestamp");
+    return;
+  }
+
+  test->media_clean_scene = clean[1].Get();
   test->media.interpolation_ui_known = true;
   test->media.interpolation_ui = layer.Get();
-  SubmitBase(test, frontend, BASE_B);
+  const auto base = Pixels(WIDTH, SCENES[1], layer != nullptr ? &CAPTION : nullptr);
+  SubmitBase(test, frontend, base);
   const bool scheduled = test->submissions[1].receipt.generation_scheduled;
   if (!scheduled || test->present_count != 3) {
     std::cerr << "VFG media scheduled=" << scheduled << " physical_calls=" << test->present_count;
@@ -1154,21 +1238,20 @@ inline void RunMediaMidpoint(Case* test, IDXGISwapChain4* frontend, FixtureCase 
   }
   Check(scheduled, "media 4x schedules its trusted midpoint");
   Check(test->present_count == 3, "media 4x presents one midpoint and one B before the next source");
-  const auto& midpoint = test->presents[1];
-  Check((midpoint.flags & DXGI_PRESENT_DO_NOT_WAIT) != 0, "media 4x physically attempts its generated midpoint");
-  Check(midpoint.result == S_OK, "media 4x midpoint succeeds in physical DXGI Present");
-  Check(midpoint.format == test->format, "media 4x midpoint preserves the physical format");
-  CheckPresent(*test, 1, S_OK, Pixels(WIDTH, GENERATED_COLORS[1], layer ? &CAPTION : nullptr),
-               "4x identified media presents only the trusted midpoint with its exact layer");
-  CheckPresent(*test, 2, S_OK, Pixels(WIDTH, BASE_B), "media midpoint leaves the source B untouched");
+  Check((test->presents[1].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0, "media 4x physically attempts its generated midpoint");
+  CheckPresent(*test, 1, S_OK, Pixels(WIDTH, GENERATED_COLORS[1], layer != nullptr ? &CAPTION : nullptr),
+               "4x separated media presents only the trusted midpoint with its exact layer");
+  CheckPresent(*test, 2, S_OK, base, "media midpoint leaves the source B untouched");
 
+  test->media_clean_scene = clean[2].Get();
   test->media.base_due_qpc += interval;
   test->media.interpolation_ui_known = false;
   test->media.interpolation_ui = nullptr;
-  SubmitBase(test, frontend, BASE_C);
-  CheckPresent(*test, 3, S_OK, Pixels(WIDTH, BASE_C), "media with unknown layer retains full B");
+  const auto unknown = Pixels(WIDTH, SCENES[2], &CAPTION);
+  SubmitBase(test, frontend, unknown);
+  CheckPresent(*test, 3, S_OK, unknown, "separated media with unknown midpoint layer retains full B");
   Check(test->present_count == 4 && !test->submissions[2].receipt.generation_scheduled,
-        "unknown layer never reuses the preceding midpoint or becomes known empty");
+        "unknown separated layer never reuses the preceding midpoint or becomes known empty");
 }
 
 inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, bool retry_generated,
@@ -1313,7 +1396,8 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     auto& output = script->outputs[phase];
     output = allocate();
     const auto upload = gpu->Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
-    const auto pixels = frame_pixels(WIDTH, GENERATED_COLORS[phase]);
+    const auto pixels = (scenario == FixtureCase::MEDIA_FULL_COLOR ? MediaTile(static_cast<uint32_t>(phase + 1))
+                                                                   : frame_pixels(WIDTH, GENERATED_COLORS[phase]));
     const D3D12_RANGE no_reads{};
     uint8_t* mapped = nullptr;
     Check(SUCCEEDED(upload->Map(0, &no_reads, reinterpret_cast<void**>(&mapped))), "VFG fake image upload");
@@ -1463,7 +1547,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     return;
   }
   if (scenario != FixtureCase::ORDINARY) {
-    RunMediaMidpoint(&test, frontend.Get(), scenario);
+    RunMediaPhases(&test, frontend.Get(), scenario);
     return;
   }
 
@@ -1871,6 +1955,7 @@ inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
 inline void RunMedia(d3d12_test::Gpu* gpu, HWND window) {
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_CAPTION);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_EMPTY);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_FULL_COLOR);
 }
 
 inline void Run(d3d12_test::Gpu* gpu, HWND window) {
