@@ -24,6 +24,22 @@ inline void Check(bool condition, const char* message) {
 inline void CheckContinuous() {
   using namespace playout;
   constexpr std::array samples{5., 5., 5.};
+  // The physical buffer is still current after a busy I. Its real copy fence
+  // determines whether that work must still fit before B's existing slot.
+  const PresentationWork full_copy{.record_ms = .75, .gpu_copy_ms = 3., .submit_ms = .5, .display_ms = 1.};
+  for (const bool copy_retired : {false, true}) {
+    const auto remaining = full_copy.WithCopyProgress(true, copy_retired);
+    const Group group{.source = {1, 2, 3, 4}, .base_at = 30., .base_tail_ms = 2., .step_ms = 5.,
+                      .multiplier = 3, .timing = Timing::MEASURED, .natural_base_at = 30.};
+    const Opportunity slot{.display_at = 28.5, .writable_at = 26.5};
+    const Phase phase{.index = 2, .state = PhaseState::READABLE, .readable_at = 20.,
+                      .tail_ms = remaining.gpu_copy_ms + remaining.submit_ms + remaining.display_ms,
+                      .submit_tail_ms = remaining.submit_ms, .copy_enqueued = true, .copy_retired = copy_retired};
+    const auto choice = Choose(group, {.source = group.source, .now = 26.5, .opportunities = {&slot, 1},
+                                       .phases = {&phase, 1}, .last_phase = 1, .base_ready = true, .retry_phase = 2});
+    Check((choice.action == Action::IMAGE) == copy_retired,
+          "VFG retries a current image before B once its backbuffer copy has retired");
+  }
   for (const auto multiplier : {2u, 3u, 4u}) {
     for (uint64_t sequence = 1; sequence <= 2; ++sequence) {
       const auto group = Admit({.source = {1, 2, sequence, 3}, .source_at = 100. + (sequence - 1) * 23.,

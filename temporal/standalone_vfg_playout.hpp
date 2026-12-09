@@ -127,6 +127,13 @@ struct PresentationWork {
     double submit_at, accepted_at, display_at;
   };
 
+  PresentationWork WithCopyProgress(bool enqueued, bool retired) const noexcept {
+    auto work = *this;
+    if (enqueued) work.record_ms = 0.;
+    if (retired) work.gpu_copy_ms = 0.;
+    return work;
+  }
+
   Projection Project(double start, double submit_permitted_at) const noexcept {
     const auto recorded_at = start + record_ms;
     const auto submit_at = std::max(recorded_at, submit_permitted_at);
@@ -428,9 +435,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
       auto stop = std::min(image_cutoff, latest_base_start - (fixed ? phase.tail_ms : submit_tail));
       auto image_display = start + scan_tail;
       if (capped != nullptr) {
-        auto work = capped->image;
-        if (phase.copy_enqueued) work.record_ms = 0.;
-        if (phase.copy_retired) work.gpu_copy_ms = 0.;
+        const auto work = capped->image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
         const auto image = work.Project(start, capped->budget.next_at);
         const auto base_budget = capped->budget.After(image.submit_at);
         const auto following_base = capped->following_base.Project(image.accepted_at, base_budget.next_at);

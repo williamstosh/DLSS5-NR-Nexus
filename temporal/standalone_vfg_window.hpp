@@ -2576,9 +2576,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // The source can be ready while the copy into this particular backbuffer
     // is still queued. Only a retired copy can certify its fixed scan slot.
     const bool base_slot_ready = full_base_ready && (!fixed || !staged_copy_pending);
+    const playout::PresentationWork image_work{.record_ms = Milliseconds(copy_cost_),
+        .gpu_copy_ms = Milliseconds(base_copy_gpu_cost_), .submit_ms = Milliseconds(submit_cost_),
+        .display_ms = (fixed ? 0. : Milliseconds(display_cost_ > Clock::duration{} ? display_cost_ : base_display_cost_))};
     const double copy_submit = Milliseconds(copy_cost_ + submit_cost_ + base_copy_gpu_cost_);
-    const double image_tail = copy_submit + (fixed ? 0. : Milliseconds(display_cost_ > Clock::duration{}
-                                                                            ? display_cost_ : base_display_cost_));
+    const double image_tail = copy_submit + image_work.display_ms;
     const double base_tail = (base_staged && !staged_copy_pending ? Milliseconds(submit_cost_) : copy_submit)
         + (fixed ? 0. : Milliseconds(base_display_cost_));
     const double timer_tail = Milliseconds(timer_latency_);
@@ -2690,7 +2692,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto completed = pending.images->image_ready->GetCompletedValue();
       const auto failed = pending.failed_phases | batch->unavailable_phases.load(std::memory_order_acquire);
       const bool finished = batch->finished.load(std::memory_order_acquire);
-      const auto completed_copy = (capped_output && pending.generated_copy ? worker_->CompletedDisplayReads() : 0);
+      const auto completed_copy = (pending.generated_copy ? worker_->d3d_done->GetCompletedValue() : 0);
       if (completed != UINT64_MAX) {
         for (auto i = pending.next_phase; i < batch->EndPhase(); ++i) {
           const auto bit = 1u << i;
@@ -2705,11 +2707,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
               && pending.generated_copy->destination == current_buffer;
           const bool copy_retired = staged && pending.generated_copy->read_done != 0
               && completed_copy >= pending.generated_copy->read_done && completed_copy != UINT64_MAX;
+          const auto work = image_work.WithCopyProgress(staged, copy_retired);
           phases[phase_count++] = {.index = i,
                                   .state = (gpu_readable ? playout::PhaseState::READABLE : playout::PhaseState::IN_FLIGHT),
                                   .readable_at = (gpu_readable ? std::optional(now) : std::nullopt),
-                                  .tail_ms = (staged ? std::max(0., image_tail - Milliseconds(copy_cost_)) : image_tail),
-                                  .submit_tail_ms = Milliseconds(submit_cost_ + (staged ? Clock::duration{} : copy_cost_)),
+                                  .tail_ms = work.record_ms + work.gpu_copy_ms + work.submit_ms + work.display_ms,
+                                  .submit_tail_ms = work.record_ms + work.submit_ms,
                                   .not_before = (batch->media
                                       ? std::optional(Milliseconds(batch->media->PhaseDue(i, batch->multiplier)))
                                       : std::nullopt),
