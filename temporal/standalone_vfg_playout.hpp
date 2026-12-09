@@ -544,7 +544,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
       auto stop = std::min(image_cutoff, latest_base_start - (fixed ? phase.tail_ms : submit_tail));
       auto start = start_for(phase, opportunity);
       const bool can_prepare = input.prepare_continuous && !fixed && !current_image_only && capped == nullptr
-          && !phase.not_before && !phase.copy_enqueued && phase.index == input.last_phase + 1
+          && !phase.not_before && phase.index == input.last_phase + 1
           && phase.state == PhaseState::READABLE && start <= input.now;
       if (!fixed && !current_image_only && capped == nullptr && input.uncapped_base_start && !phase.not_before
           && input.last_phase != 0 && phase.index == input.last_phase + 1 && phase.state == PhaseState::READABLE) {
@@ -604,11 +604,12 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
           if (successor_display > *input.successor_base_at) continue;
         }
         stop = std::min(last_image_display, output_bound) - work.display_ms;
-      } else if (start > stop || (!fixed && full_scan_gap == 0. && start >= image_cutoff)) {
+      } else if (!(can_prepare && phase.copy_enqueued)
+                 && (start > stop || (!fixed && full_scan_gap == 0. && start >= image_cutoff))) {
         continue;
       }
       std::optional<double> preparable_call;
-      if (can_prepare && start > input.now) {
+      if (can_prepare) {
         // Staging early does not buy a later B. Check the actual I call and
         // its acceptance, then leave time to restore B to the same buffer.
         const auto base_start = std::min({latest_base_start, input.uncapped_base_start.value_or(latest_base_start),

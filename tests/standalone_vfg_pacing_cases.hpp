@@ -674,6 +674,16 @@ inline void CheckRollingPhysicalLimit() {
   const auto before_b = playout::Choose(open_group, open_time);
   Check(before_b.action == playout::Action::IMAGE && before_b.call_at && *before_b.call_at + .13 <= 18.3 + 1.e-9,
         "VFG a nominal 18.71 ms I call must finish before the 18.30 ms start of the frozen B");
+  near_b.copy_enqueued = near_b.copy_retired = true;
+  near_b.tail_ms = .39;
+  near_b.submit_tail_ms = .13;
+  open_time.now = *before_b.call_at;
+  const auto at_call = playout::Choose(open_group, open_time);
+  Check(at_call.action == playout::Action::IMAGE && at_call.call_at == before_b.call_at,
+        "VFG reselects the same feasible staged I at the bounded call after its copy retires");
+  open_time.successor_base_at = 19.;
+  Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
+        "VFG rechecks the staged I when a newly arrived successor tightens the available slot");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");
