@@ -34,11 +34,14 @@ int main(int argc, char** argv) {
     const bool dx11_bridge_only = mode == "--dx11-bridge-only";
     const bool ordered_input_only = mode == "--ordered-input-only";
     const bool async_intake_only = mode == "--async-intake-only";
-    if (argc != 1 && !pacing_only && !endpoints_only && !dx11_bridge_only && !ordered_input_only && !async_intake_only) {
-      std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only | --dx11-bridge-only | --ordered-input-only | --async-intake-only]\n";
+    const bool media_only = mode == "--media-only";
+    if (argc != 1 && !pacing_only && !endpoints_only && !dx11_bridge_only
+        && !ordered_input_only && !async_intake_only && !media_only) {
+      std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only | --dx11-bridge-only | "
+                   "--ordered-input-only | --async-intake-only | --media-only]\n";
       return 2;
     }
-    if (!endpoints_only && !dx11_bridge_only && !ordered_input_only) {
+    if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only) {
       standalone_vfg_window_cases::RunGamePacing();
       standalone_vfg_window_cases::RunWorkerPairResults();
     }
@@ -68,22 +71,29 @@ int main(int argc, char** argv) {
       }
       if (ordered_input_only || async_intake_only) return 0;
     }
-    if (!dx11_bridge_only) standalone_vfg_window_cases::RunCancellableInputWait(&gpu);
-    if (endpoints_only) {
-      standalone_vfg_window_cases::RunEndpointComparison(&gpu);
-      std::cout << "PASS standalone NVIDIA VFG endpoint comparison evidence=WARP\n";
-      return 0;
+    if (!media_only) {
+      if (!dx11_bridge_only) standalone_vfg_window_cases::RunCancellableInputWait(&gpu);
+      if (endpoints_only) {
+        standalone_vfg_window_cases::RunEndpointComparison(&gpu);
+        std::cout << "PASS standalone NVIDIA VFG endpoint comparison evidence=WARP\n";
+        return 0;
+      }
+      standalone_vfg_dx11_cases::Run(&gpu);
+      standalone_vfg_dx11_cases::Run(&gpu, true);
+      std::cout << "PASS standalone NVIDIA VFG DX11 Bridge source contract evidence=WARP+MOCK\n";
+      if (dx11_bridge_only) return 0;
     }
-    standalone_vfg_dx11_cases::Run(&gpu);
-    standalone_vfg_dx11_cases::Run(&gpu, true);
-    std::cout << "PASS standalone NVIDIA VFG DX11 Bridge source contract evidence=WARP+MOCK\n";
-    if (dx11_bridge_only) return 0;
     const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(
         CreateWindowExW(0, L"STATIC", L"NVIDIA VFG fixture", WS_OVERLAPPEDWINDOW,
                         CW_USEDEFAULT, CW_USEDEFAULT, 160, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),
         &DestroyWindow);
     d3d12_test::Check(window != nullptr, "VFG fixture HWND");
     ShowWindow(window.get(), SW_SHOWNOACTIVATE);
+    if (media_only) {
+      standalone_vfg_window_cases::RunMedia(&gpu, window.get());
+      std::cout << "PASS standalone NVIDIA VFG media midpoint evidence=WARP+MOCK\n";
+      return 0;
+    }
     standalone_vfg_window_cases::Run(&gpu, window.get());
 #if defined(NR_NEXUS_DEV_CONTROL)
     constexpr int dev = 1;

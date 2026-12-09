@@ -1011,17 +1011,31 @@ inline void RunMediaMidpoint(Case* test, IDXGISwapChain4* frontend, FixtureCase 
   test->media = {.identified = true, .base_due_qpc = first_due, .clock = 1};
   SubmitBase(test, frontend, BASE_A);
   CheckPresent(*test, 0, S_OK, Pixels(WIDTH, BASE_A), "first media B keeps the full scene");
-  Check(test->submissions[0].receipt.result == backend::WindowResult::MEDIA_BASE_ONLY, "first media B seeds timing");
+  Check(test->present_count == 1 && !test->submissions[0].receipt.generation_scheduled,
+        "first media B seeds timing without scheduling a generated frame");
 
   test->media.base_due_qpc += interval;
   test->media.interpolation_ui_known = true;
   test->media.interpolation_ui = layer.Get();
   SubmitBase(test, frontend, BASE_B);
+  const bool scheduled = test->submissions[1].receipt.generation_scheduled;
+  if (!scheduled || test->present_count != 3) {
+    std::cerr << "VFG media scheduled=" << scheduled << " physical_calls=" << test->present_count;
+    for (size_t index = 0; index < test->present_count; ++index) {
+      const auto& physical = test->presents[index];
+      std::cerr << " [flags=" << physical.flags << " result=" << physical.result << " format=" << physical.format << ']';
+    }
+    std::cerr << '\n';
+  }
+  Check(scheduled, "media 4x schedules its trusted midpoint");
+  Check(test->present_count == 3, "media 4x presents one midpoint and one B before the next source");
+  const auto& midpoint = test->presents[1];
+  Check((midpoint.flags & DXGI_PRESENT_DO_NOT_WAIT) != 0, "media 4x physically attempts its generated midpoint");
+  Check(midpoint.result == S_OK, "media 4x midpoint succeeds in physical DXGI Present");
+  Check(midpoint.format == test->format, "media 4x midpoint preserves the physical format");
   CheckPresent(*test, 1, S_OK, Pixels(WIDTH, GENERATED_COLORS[1], layer ? &CAPTION : nullptr),
                "4x identified media presents only the trusted midpoint with its exact layer");
   CheckPresent(*test, 2, S_OK, Pixels(WIDTH, BASE_B), "media midpoint leaves the source B untouched");
-  Check(test->present_count == 3 && test->submissions[1].receipt.generation_scheduled,
-        "media 4x omits both unproven quarter phases");
 
   test->media.base_due_qpc += interval;
   test->media.interpolation_ui_known = false;
@@ -1690,13 +1704,17 @@ inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
         "VFG permits the same static image when both endpoints are equal");
 }
 
+inline void RunMedia(d3d12_test::Gpu* gpu, HWND window) {
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_CAPTION);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_EMPTY);
+}
+
 inline void Run(d3d12_test::Gpu* gpu, HWND window) {
   RunEndpointComparison(gpu);
   RunMissingSdk(gpu, window, FORMAT, SDR_SPACE);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE);
   RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE);
-  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_CAPTION);
-  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_EMPTY);
+  RunMedia(gpu, window);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::LATE_FIRST_PHASE);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::GENERATED_RETRY);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::NONBLOCKING);
