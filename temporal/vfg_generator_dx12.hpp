@@ -847,7 +847,7 @@ class Generator {
     }
     pending_endpoint_phase_ = {};
     if (failure_.status == Status::DEVICE_REMOVED) return failure_;
-    if (!verification_error.Ok()) {
+    if (!failure_.Ok() || !verification_error.Ok()) {
       const auto removed = resources.device->GetDeviceRemovedReason();
       if (FAILED(removed)) {
         failure_ = {Status::DEVICE_REMOVED, "GetDeviceRemovedReason", removed};
