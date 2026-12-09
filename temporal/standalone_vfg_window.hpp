@@ -573,6 +573,7 @@ class Window {
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
   void WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept;
   void ObserveBaseReadiness(BaseReadiness* base, Clock::time_point now) noexcept;
+  HRESULT PrepareBaseCopy(Pending& pending, bool nonblocking) noexcept;
   void ObserveOutput() noexcept;
   void ResetDisplayClock() noexcept;
   void RunPlanner(std::stop_token stop) noexcept;
@@ -590,7 +591,7 @@ class Window {
   std::mutex flip_mutex_;
   std::unique_ptr<void, decltype(&CloseHandle)> timer_{nullptr, &CloseHandle};
   std::shared_ptr<Worker> worker_;
-  uint64_t armed_snapshot_ = 0, armed_base_ = 0;
+  uint64_t armed_snapshot_ = 0, armed_base_ = 0, armed_display_copy_ = 0;
   Surface surface_;
   RecordingPool display_recordings_;
   std::mutex model_mutex_;
@@ -631,6 +632,7 @@ class Window {
   pacing::SampleHistory base_ready_samples_;
   Clock::duration base_copy_gpu_cost_{}, base_display_cost_{};
   Clock::duration copy_cost_{}, submit_cost_{}, display_cost_{}, output_period_{};
+  Clock::duration timer_latency_{};
   uint32_t last_output_ordinal_ = 0;
   WindowStatusDx12 counters_;
   VfgStatusDxgi status_;
@@ -1389,6 +1391,7 @@ inline void Window::ResetHistory() noexcept {
   last_picture_ = {};
   next_held_slot_.reset();
   armed_base_ = 0;
+  armed_display_copy_ = 0;
   ++pacing_epoch_;
   source_period_ = {};
   accepted_base_readiness_ = {};
@@ -1491,6 +1494,13 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
       armed_base_ = base.value;
     }
   }
+  if (pending_ && pending_->copied_to && pending_->base_readiness.display_ready == Clock::time_point{}) {
+    const auto copy = pending_->base_readiness.display_copy;
+    if (copy != 0 && copy != armed_display_copy_
+        && SUCCEEDED(worker_->d3d_done->SetEventOnCompletion(copy, changed))) {
+      armed_display_copy_ = copy;
+    }
+  }
   if (backpressure != nullptr) {
     const auto* next = backpressure->queued_base.load(std::memory_order_acquire);
     if (next != nullptr && next->value != armed_snapshot_
@@ -1503,10 +1513,16 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
   due.QuadPart = -std::max(int64_t{1}, nanoseconds / 100);
   if (timer_ && SetWaitableTimer(timer_.get(), &due, 0, nullptr, nullptr, FALSE)) {
     const HANDLE events[]{changed, timer_.get()};
-    if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_FAILED) return;
+    const auto result = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+    if (result == WAIT_OBJECT_0 + 1) {
+      MeasureDuration(Clock::now() - target, &timer_latency_);
+    }
+    if (result != WAIT_FAILED) return;
   }
   const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
-  WaitForSingleObject(changed, static_cast<DWORD>(std::min<int64_t>(milliseconds, INFINITE - 1)));
+  if (WaitForSingleObject(changed, static_cast<DWORD>(std::min<int64_t>(milliseconds, INFINITE - 1))) == WAIT_TIMEOUT) {
+    MeasureDuration(Clock::now() - target, &timer_latency_);
+  }
 }
 
 inline void Window::ResetDisplayClock() noexcept {
@@ -1649,6 +1665,33 @@ inline void Window::ObserveBaseReadiness(BaseReadiness* base, Clock::time_point 
     const auto copy_start = std::max(base->display_submitted, base->observed_ready);
     MeasureDuration(base->display_pending - copy_start, &base_copy_gpu_cost_);
   }
+}
+
+inline HRESULT Window::PrepareBaseCopy(Pending& pending, bool nonblocking) noexcept {
+  auto& base = pending.base_readiness;
+  if (base.fence != nullptr && !pending.base_dependency_queued) {
+    const auto ready = queue_->Wait(base.fence.Get(), base.value);
+    if (FAILED(ready)) return ready;
+    pending.base_dependency_queued = true;
+  }
+  uint32_t destination = 0;
+  uint64_t last_read = 0;
+  const auto begin = Clock::now();
+  const auto result = CopyToBackbuffer(pending.base.Get(), pending.base_state, nullptr, nullptr, nonblocking,
+                                       &destination, &last_read);
+  if (result != S_OK) return result;
+  MeasureDuration(Clock::now() - begin, &copy_cost_);
+  pending.last_read = last_read;
+  pending.copied_to = destination;
+  pending.generated_copy.reset();
+  base.display_copy = last_read;
+  base.display_submitted = Clock::now();
+  base.display_pending = {};
+  base.display_ready = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (xefg_stage_timing::Enabled()) pending.base_prepared_qpc = xefg_stage_timing::Qpc();
+#endif
+  return S_OK;
 }
 
 inline void Window::ObserveOutput() noexcept {
@@ -2224,6 +2267,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     return (backpressure != nullptr && backpressure->Cancelled())
         || (pending.batch != nullptr && pending.batch->cancelled.load(std::memory_order_acquire));
   };
+  const auto base_copy_failed = [&](HRESULT result) {
+    if (!pending.async_intake && result != DXGI_ERROR_WAS_STILL_DRAWING) {
+      CloseInterpolation(pending, InterpolationEnd::BASE_FAILED);
+      pending_.reset();
+      ResetHistory();
+    }
+    PublishStatus();
+    return result;
+  };
   if (pacing_sync_ != sync || (hwnd_ != nullptr && MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) != monitor_)) {
     pacing_sync_ = sync;
     ResetDisplayClock();
@@ -2269,6 +2321,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const double lead = copy_submit + (use_fixed ? 0. : Milliseconds(display_cost_));
     const double base_tail = copy_submit + (use_fixed ? 0. : Milliseconds(base_display_cost_));
     const double continuous_lead = std::max(lead, base_tail);
+    const double wake_latency = Milliseconds(timer_latency_);
     double first = submit_at + continuous_lead;
     if (use_fixed) {
       fixed_slot = fixed_clock_.FirstAllowedAtOrAfter(now);
@@ -2277,7 +2330,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       if (fixed_slot) {
         first = fixed_clock_.TimeOf(*fixed_slot);
-        submit_at = first - fixed_clock_.PeriodMs();
+        submit_at = pacing::FixedDecisionAt(first, fixed_clock_.PeriodMs(), continuous_lead, wake_latency);
       }
     } else {
       if (last_output_submitted_ != Clock::time_point{} && (!last_output_was_base_ || output_queued_)) {
@@ -2349,6 +2402,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       std::array<ForecastPhase, pacing::MAX_CANDIDATES> phase_info{};
       std::array<pacing::CandidateForecast, pacing::MAX_CANDIDATES> forecasts{};
       const auto writable_buffer = chain_->GetCurrentBackBufferIndex();
+      const bool base_staged = (pending.copied_to == writable_buffer);
+      const auto& base_copy = pending.base_readiness;
+      const bool base_copy_pending = (base_staged && base_copy.display_copy != 0
+                                      && base_copy.display_ready == Clock::time_point{});
+      const auto remaining_base_gpu = (base_copy_pending
+          ? std::max(Clock::duration{}, base_copy_gpu_cost_ - (sampled - base_copy.display_submitted))
+          : Clock::duration{});
+      const auto writable_at = (fixed_slot ? std::optional(first - fixed_clock_.PeriodMs()) : std::nullopt);
       const auto append_pair = [&](uint64_t source, double nominal, uint32_t from, uint32_t failed,
                                    const std::shared_ptr<Batch>& model, const std::shared_ptr<Images>& images,
                                    bool base_readable, Clock::time_point arrived, std::optional<double> base_opportunity) {
@@ -2379,16 +2440,18 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             const auto remaining = (prepared ? std::max(0., lead - Milliseconds(copy_cost_)) : lead);
             push(k, nominal, {}, {.sampled_at = now, .copy_tail = remaining,
                  .ready_at = (readable ? std::optional(now) : std::nullopt),
-                 .not_before = media_start, .expires_before = media_end});
+                 .writable_at = writable_at, .not_before = media_start, .expires_before = media_end});
           }
         }
         const auto not_before = (model != nullptr && model->media
                                      ? std::optional(Milliseconds(model->media->base_due)) : std::nullopt);
-        const auto remaining = (source == pending.source.sequence && pending.copied_to == writable_buffer
-                                    ? std::max(0., base_tail - Milliseconds(copy_cost_)) : base_tail);
+        const auto remaining = (source == pending.source.sequence && base_staged
+            ? Milliseconds(remaining_base_gpu + submit_cost_ + (fixed_slot ? Clock::duration{} : base_display_cost_))
+            : base_tail);
         const pacing::CandidateForecast base{.stage_samples = base_ready_samples_, .sampled_at = now,
             .elapsed = Milliseconds(sampled - arrived), .copy_tail = remaining,
-            .ready_at = (base_readable ? std::optional(now) : std::nullopt), .not_before = not_before};
+            .ready_at = (base_readable ? std::optional(now) : std::nullopt),
+            .writable_at = writable_at, .not_before = not_before};
         if (submit_at <= now) {
           if (source == pending.source.sequence) {
             pending.first_base_opportunity = pacing::ObserveBaseOpportunity(base_opportunity, {}, base, first);
@@ -2530,8 +2593,21 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto next_media_time = (first < *media_mid ? *media_mid - lead : *media_due - base_tail);
         submit_at = std::max(submit_at, next_media_time);
       }
-      if (!legal && !hold && fixed_slot && full_base_ready && !media_due) {
-        submit_at = std::max(submit_at, slot.opportunities[1].time - fixed_clock_.PeriodMs());
+      if (!legal && !hold && fixed_slot && full_base_ready && !media_due && !cancelled()) {
+        if (!base_staged && submit_at <= now) {
+          // Start the owed B's copy on the real writable buffer when its
+          // remaining work spans a refresh. This does not spend a slot.
+          const auto result = PrepareBaseCopy(pending, true);
+          if (result == S_OK) continue;
+          if (result != DXGI_ERROR_WAS_STILL_DRAWING && result != S_FALSE) return base_copy_failed(result);
+        }
+        if (!base_staged || base_copy_pending) {
+          if (base_copy_pending && worker_->d3d_done->GetCompletedValue() == UINT64_MAX) {
+            return base_copy_failed(DXGI_ERROR_DEVICE_REMOVED);
+          }
+          submit_at = std::max(submit_at, pacing::FixedDecisionAt(slot.opportunities[1].time, fixed_clock_.PeriodMs(),
+                                                                 continuous_lead, wake_latency));
+        }
       }
       if (action != pacing::HOLD && !legal) {
         held_plan_.reset();
@@ -2588,8 +2664,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #endif
       if (fixed_slot) last_fixed_slot_ = fixed_slot;
       next_held_slot_ = held_plan_->slot.opportunities[++held_plan_->step].time;
-      const double opening_lead = (fixed_slot ? fixed_clock_.PeriodMs() : continuous_lead);
-      WaitForTarget(TimeAt(*next_held_slot_ - opening_lead), backpressure);
+      const auto resume_at = (fixed_slot ? pacing::FixedDecisionAt(*next_held_slot_, fixed_clock_.PeriodMs(),
+                                                                   continuous_lead, wake_latency)
+                                         : *next_held_slot_ - continuous_lead);
+      WaitForTarget(TimeAt(resume_at), backpressure);
       continue;
     }
 
@@ -2656,37 +2734,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
 
     if (pending.copied_to != current) {
-      if (pending.base_readiness.fence != nullptr && !pending.base_dependency_queued) {
-        const auto ready = queue_->Wait(pending.base_readiness.fence.Get(), pending.base_readiness.value);
-        if (FAILED(ready)) return ready;
-        pending.base_dependency_queued = true;
-      }
-      uint32_t destination = 0;
-      uint64_t last_read = 0;
-      const auto begin = Clock::now();
-      const auto copy = CopyToBackbuffer(pending.base.Get(), pending.base_state, nullptr, nullptr, nonblocking,
-                                         &destination, &last_read);
-      if (FAILED(copy)) {
-        if (!pending.async_intake && copy != DXGI_ERROR_WAS_STILL_DRAWING) {
-          CloseInterpolation(pending, InterpolationEnd::BASE_FAILED);
-          pending_.reset();
-          ResetHistory();
-        }
-        PublishStatus();
-        return copy;
-      }
-      MeasureDuration(Clock::now() - begin, &copy_cost_);
-      pending.last_read = last_read;
-      pending.copied_to = destination;
-      pending.generated_copy.reset();
-      pending.base_readiness.display_copy = last_read;
-      pending.base_readiness.display_submitted = Clock::now();
-      pending.base_readiness.display_pending = {};
-      pending.base_readiness.display_ready = {};
-      current = destination;
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (xefg_stage_timing::Enabled()) pending.base_prepared_qpc = xefg_stage_timing::Qpc();
-#endif
+      const auto copy = PrepareBaseCopy(pending, nonblocking);
+      if (copy != S_OK) return base_copy_failed(copy);
+      current = *pending.copied_to;
     }
     if (pending.last_read != 0) {
       receipt->first_read_fence = worker_->d3d_done.Get();

@@ -11,6 +11,11 @@
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg::pacing {
 
+[[nodiscard]] constexpr double FixedDecisionAt(double scan, double refresh_period, double remaining_work,
+                                                double timer_latency) noexcept {
+  return (std::max)(scan - refresh_period, scan - remaining_work - timer_latency);
+}
+
 class FixedOpportunityClock {
  public:
   FixedOpportunityClock() = default;

@@ -46,18 +46,24 @@ struct CandidateForecast {
   // Only costs after publication belong here.
   double copy_tail = 0.;
   std::optional<double> ready_at;
+  // Private generation can finish before this physical copy window opens.
+  std::optional<double> writable_at;
   // Absolute lower bound for a display opportunity, such as a proven media time.
   std::optional<double> not_before;
   // Exclusive upper bound. A currently ready phase can lose future eligibility.
   std::optional<double> expires_before;
 };
 
+[[nodiscard]] inline double EarliestCompletion(const CandidateForecast& candidate, double publication) noexcept {
+  return std::max({candidate.sampled_at, publication, candidate.writable_at.value_or(candidate.sampled_at)})
+      + candidate.copy_tail;
+}
+
 [[nodiscard]] inline bool CanReach(const CandidateForecast& candidate, double opportunity) noexcept {
   if (!candidate.ready_at || !std::isfinite(candidate.copy_tail) || candidate.copy_tail < 0.) return false;
   if (candidate.not_before && opportunity < *candidate.not_before) return false;
   if (candidate.expires_before && opportunity >= *candidate.expires_before) return false;
-  const auto earliest = std::max(candidate.sampled_at, *candidate.ready_at) + candidate.copy_tail;
-  return earliest <= opportunity;
+  return EarliestCompletion(candidate, *candidate.ready_at) <= opportunity;
 }
 
 [[nodiscard]] inline std::optional<double> ObserveBaseOpportunity(std::optional<double> observed,
@@ -109,14 +115,13 @@ struct WorldSet {
     auto& ready = times[i];
     if (candidate.ready_at) {
       if (std::isfinite(*candidate.ready_at)) {
-        ready.sorted[ready.count++] = std::max(not_before,
-            std::max(candidate.sampled_at, *candidate.ready_at) + candidate.copy_tail);
+        ready.sorted[ready.count++] = std::max(not_before, EarliestCompletion(candidate, *candidate.ready_at));
       }
     } else if (std::isfinite(candidate.sampled_at) && std::isfinite(candidate.elapsed) && candidate.elapsed >= 0.) {
       for (const auto duration : candidate.stage_samples.Durations()) {
         if (duration <= candidate.elapsed) continue;
         const auto publication = candidate.sampled_at + (duration - candidate.elapsed);
-        ready.sorted[ready.count++] = std::max(not_before, publication + candidate.copy_tail);
+        ready.sorted[ready.count++] = std::max(not_before, EarliestCompletion(candidate, publication));
       }
     }
     std::sort(ready.sorted.begin(), ready.sorted.begin() + ready.count);

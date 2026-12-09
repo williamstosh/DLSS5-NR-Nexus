@@ -64,6 +64,31 @@ inline void Run() {
     immediate.last = candidates[action].picture;
   }
 
+  {
+    const FixedOpportunityClock clock(0, 0., 120, 1);
+    const auto refresh = clock.FirstAllowedAtOrAfter(5.);
+    check(refresh == 1, "VFG 120 Hz schedules the first opportunity at 8.333 ms");
+    const double scan = clock.TimeOf(*refresh);
+    const double decision = FixedDecisionAt(scan, clock.PeriodMs(), .5, 0.);
+    check(decision > 7.4 && std::abs(decision - (scan - .5)) < 1.e-9,
+          "VFG does not lock the first refresh while only B is ready at 5 ms");
+    const CandidateForecast published{.sampled_at = decision, .copy_tail = .5, .ready_at = 7.4};
+    const auto ready = (CanReach(published, scan) ? THROUGH_I1 : BASE);
+    immediate = input;
+    immediate.opportunities = immediate.opportunities.first(1);
+    check(ChooseReady(immediate, ready) == I1,
+          "VFG I1 published at 7.4 ms still owns a reachable 8.333 ms opportunity");
+
+    std::array<CandidateForecast, candidates.size()> forecasts{};
+    forecasts[I1] = {.sampled_at = -3., .copy_tail = 2., .writable_at = 4.};
+    forecasts[I1].stage_samples.Record(7.);
+    const auto worlds = BuildWorlds(forecasts, input.opportunities, 0);
+    check(worlds.View().size() == 1 && worlds.View()[0].ready[1] == (ReadyMask{1} << I1)
+              && worlds.View()[0].ready[0] == 0,
+          "VFG never substitutes a predicted I for a published one at the live opportunity");
+    check(EarliestCompletion(forecasts[I1], 4.) == 6.,
+          "VFG GPU preparation can overlap the wait for physical write ownership");
+  }
 
   {
     auto tail_slots = input.opportunities.subspan(2);
