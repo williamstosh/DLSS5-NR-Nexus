@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 import steam_game
 import stray_scene
@@ -184,6 +184,41 @@ class StraySceneTests(unittest.TestCase):
                                       lambda stage, *_: actions.append(stage), 8., tick=lambda: now[0],
                                       sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
         self.assertEqual(actions, ["start-game", "A", "left-focus", "RIGHT", "middle-focus", "A", "continue", "A", "gameplay"])
+
+    def test_slot2_focus_and_continue_use_relative_exposure(self):
+        def menu(borders, continued=False):
+            frame = Image.new("L", (1280, 720), 12)
+            draw = ImageDraw.Draw(frame)
+            draw.rectangle((582, 120, 698, 126), fill=242)
+            draw.rectangle((474, 203, 510, 209), fill=242)
+            draw.rectangle((474, 440, 507, 450), fill=242)
+            for (start, end), level in zip(((110, 439), (475, 805), (841, 1169)), borders, strict=True):
+                draw.line((start, 242, end, 242), fill=level)
+                draw.line((start, 427, end, 427), fill=level)
+            if continued:
+                draw.rectangle((613, 491, 667, 515), fill=238)
+                draw.rectangle((633, 501, 646, 506), fill=22)
+            return frame
+
+        with menu((202, 50, 49)) as left, menu((47, 204, 49)) as middle, menu((47, 204, 49), True) as proceed:
+            cases = {"left-focus": left, "middle-focus": middle, "continue": proceed}
+            refs = {stage: [stray_scene.vector(frame, roi) for roi, _ in stray_scene.SLOT2_REGIONS[stage]]
+                    for stage, frame in cases.items()}
+            for stage, frame in cases.items():
+                with self.subTest(stage=stage), frame.point(lambda value: int(value * .55 + 13)) as dimmed:
+                    self.assertTrue(stray_scene.matches_slot2(stage, frame, refs)[0])
+                    self.assertTrue(stray_scene.matches_slot2(stage, dimmed, refs)[0])
+            self.assertFalse(stray_scene.matches_slot2("middle-focus", left, refs)[0])
+            self.assertFalse(stray_scene.matches_slot2("continue", middle, refs)[0])
+            with menu((204, 204, 49)) as tied:
+                self.assertFalse(stray_scene.matches_slot2("middle-focus", tied, refs)[0])
+
+            button_roi, threshold = stray_scene.SLOT2_REGIONS["continue"][0]
+            with proceed.copy() as inactive, proceed.crop(button_roi).point(lambda value: int(value * .2 + 9)) as button:
+                inactive.paste(button, button_roi[:2])
+                self.assertGreater(stray_scene.scores("continue", inactive, refs["continue"],
+                                                       regions=stray_scene.SLOT2_REGIONS)[0], threshold)
+                self.assertFalse(stray_scene.matches_slot2("continue", inactive, refs)[0])
 
     def test_slot2_keeps_the_controller_bound_through_capture_and_records_the_save_identity(self):
         with project_temporary_directory() as temporary:

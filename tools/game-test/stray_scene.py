@@ -103,13 +103,18 @@ def matches_slot2(stage, frame, references):
                            for y in range(top, bottom)) for top, bottom in ((239, 245), (425, 432)))
                    for x0, x1 in _CARD_COLUMNS]
         card = 0 if stage == "left-focus" else 1
-        focused = borders[card]
-        qualified = qualified and focused >= 185 and all(
-            focused - border >= 55 for index, border in enumerate(borders) if index != card)
+        heading_dark, heading_light = frame.crop(_SAVE_HEADING[0]).getextrema()
+        heading_contrast = heading_light - heading_dark
+        focus_gap = borders[card] - max(border for index, border in enumerate(borders) if index != card)
+        # Measure separation between all three borders on this frame's scale.
+        qualified = qualified and focus_gap > .22 * heading_contrast
         result.extend(borders)
         if stage == "continue":
-            # Confirm the white Continue button itself, not another submenu item.
-            qualified = qualified and frame.crop((596, 491, 687, 514)).getextrema()[1] >= 185
+            # The matching Continue must have a filled highlight, not just bright text.
+            fill = median(frame.crop((616, 493, 664, 514)).tobytes())
+            surround = max(median(frame.crop(roi).tobytes())
+                           for roi in ((598, 493, 610, 514), (672, 493, 683, 514)))
+            qualified = qualified and fill - surround > .50 * heading_contrast
         else:
             button_roi, threshold = SLOT2_REGIONS["continue"][0]
             if card == 0:
