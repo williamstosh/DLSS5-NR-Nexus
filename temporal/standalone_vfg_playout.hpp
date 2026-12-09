@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -77,6 +78,18 @@ struct Phase {
   bool copy_enqueued = false, copy_retired = false;
 };
 
+struct SourceBudgetLease {
+  std::atomic<uint64_t> admission{0};
+
+  void Publish(uint64_t id) noexcept { admission.store(id, std::memory_order_release); }
+  uint64_t Current() const noexcept { return admission.load(std::memory_order_acquire); }
+  bool Active(uint64_t id) const noexcept { return id != 0 && Current() == id; }
+
+  bool Revoke(uint64_t id) noexcept {
+    return admission.compare_exchange_strong(id, 0, std::memory_order_acq_rel);
+  }
+};
+
 struct SubmitBudget {
   enum class Mode { PER_FRAME, SOURCE_GROUP };
 
@@ -90,11 +103,19 @@ struct SubmitBudget {
   }
 
   SubmitBudget After(double submitted_at) const noexcept {
-    if (mode == Mode::SOURCE_GROUP) return {std::max(next_at, submitted_at) + interval_ms, interval_ms, mode};
+    if (mode == Mode::SOURCE_GROUP) return AfterUnpaced(submitted_at);
     // The existing per-frame route preserves its phase through a late wake.
     // After missing a whole interval, idle time no longer funds a correction.
     const auto next = next_at + interval_ms;
     return {submitted_at < next ? next : submitted_at + interval_ms, interval_ms, mode};
+  }
+
+  SubmitBudget AfterUnpaced(double submitted_at) const noexcept {
+    return {std::max(next_at, submitted_at) + interval_ms, interval_ms, mode};
+  }
+
+  double FixedCarryFloor(double now, double last_submit) const noexcept {
+    return next_at > last_submit + interval_ms ? std::max(now, next_at) : now;
   }
 };
 

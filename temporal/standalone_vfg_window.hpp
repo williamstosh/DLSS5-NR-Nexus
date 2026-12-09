@@ -488,7 +488,13 @@ class Window {
     const std::atomic<const QueuedBase*>& queued_base;
     const std::atomic_bool& draining;
     const std::atomic_bool& source_cancelled;
-    std::optional<Settings> source_budget;
+    Settings source_settings;
+    const pacing::playout::SourceBudgetLease& source_budget;
+    uint64_t source_admission;
+
+    bool SourceBudgetMatches(const Settings& settings) const noexcept {
+      return source_settings == settings && source_budget.Active(source_admission);
+    }
 
     bool Cancelled() const noexcept {
       return draining.load(std::memory_order_acquire) || source_cancelled.load(std::memory_order_acquire);
@@ -651,7 +657,8 @@ class Window {
                            Clock::time_point deadline = {}) noexcept;
   HRESULT PresentPhysical(Pending& pending, UINT sync, UINT flags, uint32_t phase,
                           uint32_t buffer_index, uint64_t copy_value,
-                          const pacing::playout::SubmitBudget* budget) noexcept;
+                          const pacing::playout::SubmitBudget* budget, bool bypass_budget_wait,
+                          const Backpressure* source_grant, bool* source_deferred) noexcept;
 
   ReadSettings settings_ = nullptr;
   Settings current_settings_;
@@ -2313,7 +2320,8 @@ inline void Window::CloseInterpolation(Pending& pending, [[maybe_unused]] Interp
 inline HRESULT Window::PresentPhysical(
     Pending& pending, UINT sync, UINT flags, uint32_t phase,
     [[maybe_unused]] uint32_t buffer_index, [[maybe_unused]] uint64_t copy_value,
-    const pacing::playout::SubmitBudget* budget) noexcept {
+    const pacing::playout::SubmitBudget* budget, bool bypass_budget_wait,
+    const Backpressure* source_grant, bool* source_deferred) noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = xefg_stage_timing;
   const bool tracing = trace::Enabled();
@@ -2327,6 +2335,10 @@ inline HRESULT Window::PresentPhysical(
     if (phase == 0) {
       ObserveBaseReadiness(&pending.base_readiness, Clock::now());
       pending.base_readiness.pending_at_present = pending.base_readiness.Pending();
+    }
+    if (source_grant != nullptr && (source_grant->Cancelled() || !source_grant->SourceBudgetMatches(current_settings_))) {
+      *source_deferred = true;
+      return S_FALSE;
     }
     called = Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -2351,7 +2363,12 @@ inline HRESULT Window::PresentPhysical(
     }
     last_output_submit_begin_ = called;
     last_output_submitted_ = returned;
-    next_budget_submission_ = (budget != nullptr ? std::optional(budget->After(Milliseconds(called)).next_at) : std::nullopt);
+    if (budget != nullptr) {
+      const auto submitted_at = Milliseconds(called);
+      next_budget_submission_ = (bypass_budget_wait ? budget->AfterUnpaced(submitted_at) : budget->After(submitted_at)).next_at;
+    } else {
+      next_budget_submission_.reset();
+    }
     last_output_ordinal_ = ordinal;
     last_output_scan_ = {};
     last_output_was_base_ = phase == 0;
@@ -2494,6 +2511,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     return (backpressure != nullptr && backpressure->Cancelled())
         || (pending.batch != nullptr && pending.batch->cancelled.load(std::memory_order_acquire));
   };
+  const auto source_budget_active = [&] {
+    return backpressure != nullptr && backpressure->SourceBudgetMatches(current_settings_);
+  };
   const auto base_copy_failed = [&](HRESULT result) {
     if (!pending.async_intake && result != DXGI_ERROR_WAS_STILL_DRAWING) {
       CloseInterpolation(pending, InterpolationEnd::BASE_FAILED);
@@ -2513,8 +2533,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 
   for (;;) {
     ApplySettings(settings_());
-    const auto cap = (current_settings_.enabled && counters_.enabled && surface_.SupportsInterpolation() && !cancelled()
-                          ? current_settings_.output_fps : 0u);
+    const bool cancel_output = cancelled();
+    // A cancelled generation still owes its accepted B while this window
+    // owns the same active output budget. Disable/Resize clears ownership.
+    const bool retaining_cap = cancel_output && output_limit_.owner == PacingOwner::NEXUS
+        && output_limit_.target_fps == current_settings_.output_fps;
+    const auto cap = (current_settings_.enabled && (cancel_output ? retaining_cap : counters_.enabled)
+                          && surface_.SupportsInterpolation() ? current_settings_.output_fps : 0u);
     if (cap != output_limit_.target_fps) {
       output_limit_ = {.target_fps = cap, .owner = (cap != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
       last_output_budget_wait_ = {};
@@ -2532,7 +2557,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     ObserveBaseReadiness(&pending.base_readiness, sampled);
     const bool full_base_ready = !pending.base_readiness.Pending() && pending.base_readiness.completed != UINT64_MAX;
     auto* batch = pending.batch.get();
-    const bool cancel_output = cancelled();
     const bool paired = (batch != nullptr && pending.images != nullptr && !pending.interpolation_closed && !cancel_output
                          && history_ && pending.source.epoch == history_->epoch
                          && pending.source.sequence == history_->sequence + 1 && batch->reference_sequence == history_->sequence);
@@ -2547,8 +2571,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const bool driver_vrr_active = display_vrr_.status == DisplayVrrStatus::OK && display_vrr_.enabled;
     const bool fixed = (!allow_tearing && !driver_vrr_active && fixed_clock_.IsValid() && !cancel_output
                         && (paired || pending.playout || cap != 0));
-    const bool source_paced = (!fixed && cap != 0 && paired && !batch->media && backpressure != nullptr
-                               && backpressure->source_budget == current_settings_);
+    const bool source_paced = (!fixed && cap != 0 && paired && !batch->media && source_budget_active());
     const double step = (source_paced ? min_display_step : std::max(min_display_step, cap_period));
     const double fixed_budget_wait_floor = (fixed && cap != 0 && last_output_submitted_ != Clock::time_point{}
                                                 ? Milliseconds(last_output_submitted_) + cap_period : now);
@@ -2576,7 +2599,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         + (fixed ? 0. : Milliseconds(base_display_cost_));
     const double timer_tail = Milliseconds(timer_latency_);
     std::optional<playout::SubmitBudget> physical_budget;
-    if (!fixed && cap != 0 && !cancel_output) {
+    if (cap != 0) {
       auto next_submit = next_budget_submission_.value_or(now);
       if (!next_budget_submission_ && last_output_submit_begin_ != Clock::time_point{}) {
         next_submit = Milliseconds(last_output_submit_begin_) + cap_period;
@@ -2587,7 +2610,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // playout still owns phase timing and uses the same B protection as cap=0.
     std::optional<playout::CappedOutput> capped_output;
     playout::PresentationWork capped_base_work;
-    if (physical_budget && !source_paced) {
+    if (physical_budget && !fixed && !cancel_output && !source_paced) {
       const playout::PresentationWork base_work{.record_ms = Milliseconds(copy_cost_),
           .gpu_copy_ms = Milliseconds(base_copy_gpu_cost_), .submit_ms = Milliseconds(submit_cost_),
           .display_ms = Milliseconds(base_display_cost_)};
@@ -2602,13 +2625,16 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (!staged_copy_pending) capped_base_work.gpu_copy_ms = 0.;
       }
     }
-    const double writable = std::max(now, fixed_budget_wait_floor);
+    const double fixed_carry_floor = (fixed && physical_budget && next_budget_submission_
+        && last_output_submit_begin_ != Clock::time_point{}
+        ? physical_budget->FixedCarryFloor(now, Milliseconds(last_output_submit_begin_)) : now);
+    const double writable = std::max({now, fixed_budget_wait_floor, fixed_carry_floor});
 
     std::array<playout::Opportunity, pacing::MAX_SLOTS> opportunities{};
     std::array<int64_t, pacing::MAX_SLOTS> ordinals{};
     size_t opportunity_count = 0;
     if (fixed) {
-      auto ordinal = fixed_clock_.FirstAtOrAfter(now);
+      auto ordinal = fixed_clock_.FirstAtOrAfter(fixed_carry_floor);
       if (ordinal && last_fixed_slot_ && *ordinal <= *last_fixed_slot_) {
         ordinal = *last_fixed_slot_ + 1;
       }
@@ -2617,7 +2643,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       while (ordinal && opportunity_count < opportunities.size()) {
         const auto display = fixed_clock_.TimeOf(*ordinal);
-        const auto writable_at = std::max(now, display - fixed_clock_.PeriodMs());
+        const auto writable_at = std::max(fixed_carry_floor, display - fixed_clock_.PeriodMs());
         opportunities[opportunity_count] = {.display_at = display, .writable_at = writable_at};
         ordinals[opportunity_count++] = *ordinal;
         ordinal = fixed_clock_.NextAllowed(*ordinal);
@@ -2800,7 +2826,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           base_slot = baseline_b;
         }
       }
-      const auto base_start = (fixed ? pacing::FixedDecisionAt(base_slot, fixed_clock_.PeriodMs(), base_tail, timer_tail)
+      const auto base_start = (fixed ? std::max(fixed_carry_floor,
+                                               pacing::FixedDecisionAt(base_slot, fixed_clock_.PeriodMs(), base_tail, timer_tail))
                                      : std::max(writable, base_slot - base_tail));
       const auto previous_time = [&](const std::optional<BaseTime>& sample) -> std::optional<double> {
         if (sample && sample->epoch == pending.source.epoch && sample->sequence == history_->sequence
@@ -2935,7 +2962,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // A selected fixed slot opens after the preceding refresh. Its latest
     // safe starting time is a deadline, not a wake time for nonblocking calls.
     const auto submit_at = (cancelled() ? now
-        : chosen_slot ? target_display - fixed_clock_.PeriodMs() : writable);
+        : chosen_slot ? std::max(fixed_carry_floor, target_display - fixed_clock_.PeriodMs()) : writable);
     const auto wait_for_submit = [&](Clock::time_point target, bool budget_wait) {
       if (budget_wait && last_output_budget_wait_ != target) {
         last_output_budget_wait_ = target;
@@ -2950,7 +2977,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     };
     if (submit_at > now) {
       if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
-      wait_for_submit(TimeAt(submit_at), cap != 0 && (fixed_budget_wait_floor > now || (fixed && step > min_display_step)));
+      wait_for_submit(TimeAt(submit_at), cap != 0 && (fixed_carry_floor > now || fixed_budget_wait_floor > now
+                                                    || (fixed && step > min_display_step)));
       continue;
     }
     // A legal copy into the owner's current buffer may run during this
@@ -2959,7 +2987,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto source_phase_allowance = (source_paced && (generated || delivered_image) ? multiplier - 1 : 0u);
     if (source_phase_allowance != 0) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
-    const auto budget_target = (submit_budget != nullptr
+    const auto budget_target = (submit_budget != nullptr && !fixed
         ? TimeAt(submit_budget->Earliest(source_phase_allowance)) : Clock::time_point{});
 
     auto current = chain_->GetCurrentBackBufferIndex();
@@ -2995,8 +3023,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           continue;
         }
       }
-      if (cancelled() || settings_() != current_settings_) continue;
-      if (submit_budget != nullptr && Clock::now() < budget_target) {
+      if (cancelled() || settings_() != current_settings_ || (source_paced && !source_budget_active())) continue;
+      if (submit_budget != nullptr && !fixed && Clock::now() < budget_target) {
         if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
         wait_for_submit(budget_target, true);
         continue;
@@ -3006,8 +3034,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         continue;
       }
       const auto copy = *pending.generated_copy;
+      bool source_deferred = false;
       const auto result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done,
-                                          submit_budget);
+                                          fixed ? nullptr : submit_budget, false,
+                                          source_phase_allowance != 0 ? backpressure : nullptr, &source_deferred);
+      if (source_deferred) continue;
       if (result == S_OK) {
         last_fixed_slot_ = chosen_slot;
         last_picture_ = {pending.source.sequence, phase};
@@ -3039,7 +3070,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (copy != S_OK) return base_copy_failed(copy);
       current = *pending.copied_to;
     }
-    if (submit_budget != nullptr && !cancelled() && Clock::now() < budget_target) {
+    const bool cancel_base = cancelled();
+    if (!cancel_base && source_paced && !source_budget_active()) continue;
+    if (submit_budget != nullptr && !fixed && !cancel_base && Clock::now() < budget_target) {
       if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
       wait_for_submit(budget_target, true);
       continue;
@@ -3048,9 +3081,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       receipt->first_read_fence = worker_->d3d_done.Get();
       receipt->first_read_value = pending.last_read;
     }
-    if (base_attempted != nullptr) *base_attempted = true;
+    if (cancel_base) chosen_slot.reset();
+    bool source_deferred = false;
     const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read,
-                                        cancelled() ? nullptr : submit_budget);
+                                        fixed && !cancel_base ? nullptr : submit_budget, cancel_base,
+                                        !cancel_base && source_phase_allowance != 0 ? backpressure : nullptr, &source_deferred);
+    if (source_deferred) continue;
+    if (base_attempted != nullptr) *base_attempted = true;
     ObserveBaseReadiness(&pending.base_readiness, Clock::now());
     counters_.last_present_result = result;
     if (result == S_OK) {

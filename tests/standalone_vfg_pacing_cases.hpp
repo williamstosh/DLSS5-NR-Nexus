@@ -402,10 +402,51 @@ inline void CheckContinuousCap() {
   }
 }
 
+inline void CheckBudgetTransitions() {
+  using namespace playout;
+  constexpr double PERIOD = 1000. / 104.;
+  SourceBudgetLease lease;
+  lease.Publish(11);
+  const auto queued = lease.Current();
+  Check(lease.Active(queued), "VFG consumer can see a queued source budget while the producer sleeps");
+  Check(lease.Revoke(11) && !lease.Active(queued), "VFG early source return revokes the pending grant");
+  lease.Publish(12);
+  Check(!lease.Revoke(11) && lease.Active(12), "a late VFG revocation cannot affect a reused intake slot");
+  lease.Publish(0);
+  Check(!lease.Active(12), "VFG generation invalidation clears the current grant");
+
+  SubmitBudget budget{0., PERIOD, SubmitBudget::Mode::SOURCE_GROUP};
+  for (const double submitted_at : {0., 1., 2., 3.}) {
+    Check(budget.Earliest(3) <= submitted_at, "VFG one paid 4x group may complete during a short burst");
+    budget = budget.After(submitted_at);
+  }
+  budget.mode = SubmitBudget::Mode::PER_FRAME;
+  const pacing::FixedOpportunityClock grid(0, 0., 120, 1, 104);
+  const auto fixed_floor = budget.FixedCarryFloor(7., 3.);
+  const auto without_carry = grid.FirstAllowedAtOrAfter(7.);
+  const auto with_carry = grid.FirstAllowedAtOrAfter(fixed_floor);
+  Check(fixed_floor == budget.next_at && without_carry && with_carry && *with_carry > *without_carry
+            && grid.Allowed(*with_carry) && grid.TimeOf(*with_carry) >= fixed_floor,
+        "VFG carries accepted debt into the existing fractional fixed grid");
+  Check(SubmitBudget{3. + PERIOD, PERIOD}.FixedCarryFloor(7., 3.) == 7.,
+        "VFG fixed transition after an ordinary call incurs no additional floor");
+  Check(budget.FixedCarryFloor(50., 3.) == 50., "VFG expired debt adds no fixed slot restriction");
+
+  // A forced B at 7 ms bypasses the current wait, but its successful call
+  // still charges that same ledger. A busy receipt leaves the old value.
+  const auto after_cancelled_base = budget.AfterUnpaced(7.);
+  Check(after_cancelled_base.next_at == budget.next_at + PERIOD && after_cancelled_base.mode == SubmitBudget::Mode::PER_FRAME,
+        "VFG cancellation can deliver B without refunding the accepted source group's debt");
+  Check(after_cancelled_base.FixedCarryFloor(9., 7.) == after_cancelled_base.next_at
+            && budget.FixedCarryFloor(9., 3.) == budget.next_at,
+        "VFG only an accepted forced B increases the inherited debt");
+}
+
 inline void Run() {
   CheckContinuous();
   CheckDisplayOpportunities();
   CheckContinuousCap();
+  CheckBudgetTransitions();
 }
 
 }  // namespace standalone_vfg_pacing_cases

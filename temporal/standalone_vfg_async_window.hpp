@@ -38,7 +38,7 @@ class AsyncWindow {
     State state = State::FREE;
     WindowFrameDx12 frame;
     Settings source_settings;
-    bool source_budgeted = false;
+    pacing::playout::SourceBudgetLease source_budget;
     Clock::time_point arrival;
     Clock::duration intake_wait{};
     uint64_t arrival_qpc = 0;
@@ -462,7 +462,9 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.frame.producer_fence = copied_.Get();
   slot.frame.producer_value = slot.early_scene_value != 0 && slot.frame.enabled ? slot.early_scene_value : slot.copy_value;
   slot.source_settings = (budget_candidate ? settings : Settings{});
-  slot.source_budgeted = deadline != Clock::time_point{} && !slot.frame.media.identified;
+  const auto admission = ++intake_count_;
+  const bool source_budgeted = deadline != Clock::time_point{} && !slot.frame.media.identified;
+  slot.source_budget.Publish(source_budgeted ? admission : 0);
   slot.sync = sync;
   slot.flags = flags;
   slot.model_prepared.store(false, std::memory_order_relaxed);
@@ -473,9 +475,12 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       .model = &slot.model, .model_ready = &slot.model_prepared};
   slot.state = State::QUEUED;
   queued_ = std::exchange(staged_, nullptr);
+  if (presenting_ != nullptr && (slot.frame.discontinuity || presenting_->frame.source_epoch != source.epoch)) {
+    presenting_->source_budget.Publish(0);
+  }
   queued_base_.store(&slot.queued_base, std::memory_order_release);
   output_.NotifySourceAccepted();
-  receipt->backend_sequence = ++intake_count_;
+  receipt->backend_sequence = admission;
   receipt->result = slot.frame.enabled ? WindowResult::WARMING : WindowResult::DISABLED;
   receipt->generation_scheduled = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -488,8 +493,8 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(slot.frame.color_version, "ColorVersion"),
                       TraceLoggingUInt64(xefg_stage_timing::Qpc(), "IntakeQpc"),
                       TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"),
-                      TraceLoggingUInt32(slot.source_budgeted ? settings.output_fps : 0u, "SourceBudgetOutputFps"),
-                      TraceLoggingUInt32(slot.source_budgeted ? settings.multiplier : 0u, "SourceBudgetMultiplier"));
+                      TraceLoggingUInt32(source_budgeted ? settings.output_fps : 0u, "SourceBudgetOutputFps"),
+                      TraceLoggingUInt32(source_budgeted ? settings.multiplier : 0u, "SourceBudgetMultiplier"));
   }
 #endif
   source_cadence_ = (budget_candidate ? source : SourceCadence{});
@@ -521,6 +526,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       }
       wake_.wait_until(lock, recheck);
     }
+  }
+  if (source_budgeted && (Clock::now() < deadline || !SourceBudgetAvailable(settings, source.epoch)
+      || source_cadence_.epoch != source.epoch || source_cadence_.sequence != source.sequence || settings_() != settings)) {
+    if (slot.source_budget.Revoke(admission)) output_.NotifySourceAccepted();
   }
   if (budget_candidate && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence) {
     source_cadence_.anchor = SourcePeriodAnchor(deadline, Clock::now(), period, waited_for_source);
@@ -585,6 +594,8 @@ inline void AsyncWindow::CancelModelPreparation() noexcept {
   source_cadence_ = {};
   source_feedback_ = {};
   source_status_ = {};
+  if (presenting_ != nullptr) presenting_->source_budget.Publish(0);
+  if (queued_ != nullptr) queued_->source_budget.Publish(0);
   output_.CancelPreparedInterpolation(presenting_ != nullptr ? &presenting_->model_cancelled : nullptr,
                                       queued_ != nullptr ? &queued_->model_cancelled : nullptr);
   NotifySourceCadenceChange();
@@ -603,7 +614,7 @@ inline void AsyncWindow::Consume() noexcept {
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
     const Window::Backpressure backpressure{copied_.Get(), queued_base_, draining_, slot.model_cancelled,
-                                           slot.source_budgeted ? std::optional(slot.source_settings) : std::nullopt};
+                                           slot.source_settings, slot.source_budget, slot.source_budget.Current()};
     queued_base_.store(nullptr, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;
@@ -701,6 +712,12 @@ inline void AsyncWindow::Consume() noexcept {
         feedback.empty_pairs = (generated == 0 ? feedback.empty_pairs + 1 : 0);
         feedback.suspended = feedback.empty_pairs >= EMPTY_PAIRS_BEFORE_SUSPEND;
       }
+    }
+    // The preceding result can withdraw the offer while this B is already
+    // queued and its application's source wait has not returned yet.
+    if (queued_ != nullptr && (!SourceBudgetAvailable(queued_->source_settings, queued_->frame.source_epoch)
+        || source_cadence_.epoch != queued_->frame.source_epoch || source_cadence_.sequence != queued_->frame.source_sequence)) {
+      queued_->source_budget.Publish(0);
     }
     NotifySourceCadenceChange();
   }
