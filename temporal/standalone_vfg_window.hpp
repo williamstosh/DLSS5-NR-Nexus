@@ -1209,12 +1209,12 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
     const bool shared_read = source_state == D3D12_RESOURCE_STATE_COMMON
         && (recording->source->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
     const std::array before{
-        Transition(recording->source.Get(), source_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        Transition(recording->destination.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)};
+        Transition(recording->destination.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+        Transition(recording->source.Get(), source_state, D3D12_RESOURCE_STATE_COPY_SOURCE)};
     // Immutable intake snapshots can be read on both queues. The COPY_SOURCE
     // access promotes from COMMON without an exclusive state transition.
-    recording->commands->ResourceBarrier(shared_read ? 1u : static_cast<UINT>(before.size()),
-                                          shared_read ? &before[1] : before.data());
+    const auto barriers = (shared_read ? 1u : static_cast<UINT>(before.size()));
+    recording->commands->ResourceBarrier(barriers, before.data());
     if (image != nullptr) {
       const D3D12_TEXTURE_COPY_LOCATION source{
           .pResource = image->buffer.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -1226,9 +1226,9 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
       recording->commands->CopyResource(recording->destination.Get(), recording->source.Get());
     }
     const std::array after{
-        Transition(recording->source.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, source_state),
-        Transition(recording->destination.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)};
-    recording->commands->ResourceBarrier(shared_read ? 1u : static_cast<UINT>(after.size()), after.data());
+        Transition(recording->destination.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+        Transition(recording->source.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, source_state)};
+    recording->commands->ResourceBarrier(barriers, after.data());
   }
   if (ui != nullptr) {
     auto& compositor = pending_->images->compositor;
