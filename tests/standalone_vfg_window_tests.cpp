@@ -41,6 +41,8 @@ int main(int argc, char** argv) {
       using namespace standalone_vfg_window_cases;
       RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::ORDERED_INPUT);
       std::cout << "PASS standalone NVIDIA VFG input fence behind previous display reads evidence=WARP+MOCK\n";
+      RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::ISOLATED_INPUT);
+      std::cout << "PASS standalone NVIDIA VFG application queue stays independent of physical reads evidence=WARP+MOCK\n";
       if (ordered_input_only) return 0;
     }
     if (!dx11_bridge_only) standalone_vfg_window_cases::RunCancellableInputWait(&gpu);
