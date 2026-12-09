@@ -89,7 +89,7 @@ struct WindowPacingFixture {
     Upload(gpu, new_base.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x35));
     Upload(gpu, new_gui.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x63));
     gpu->Submit();
-    WindowFrameDx12 frame{.enabled = true, .complete_base = new_base.Get(), .ui = new_gui.Get()};
+    WindowFrameDx12 frame{.enabled = true, .ui = new_gui.Get(), .complete_base = new_base.Get()};
     WindowReceiptDx12 receipt;
     Check(window.Prepare(frame, &receipt) == WindowResult::WARMING && receipt.first_color_read_submitted,
           "VFG real Prepare stages GUI in the returned storage");
