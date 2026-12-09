@@ -405,7 +405,8 @@
       "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
       "fallback": "The existing window uses the appropriate runtime result and does not substitute a requested setting for observed output.",
       "sources": [
-        ["dlssnr.hpp", "kSetXeFGInterpolations.Commit(static_cast<float>(count))"],
+        ["dlssnr.hpp", "ChoiceSetting(text, kSetXeFGInterpolations, kMultiplierLabel,"],
+        ["dlssnr.hpp", "else setting.Commit(choice);"],
         ["temporal_window.hpp", ".read_output_fps = +[](void* window_context)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "account_accepted(owner.receipt.generation_scheduled ? native.sdk_present.framesPresented : 1, entered)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options.paths, InitialCompatibilityCapacity("],
