@@ -8,8 +8,8 @@
   支持精确存档、脚本桥进场、指定时段自动采集和受保护退出。
 - **Stray Steam／DX11**：使用 [run-steam-game.ps1](run-steam-game.ps1)。它将原先成功的
   Steam 直发启动参数和死城视觉导航迁入同一套保护／采集流程。`window` 验证本次实际启动、
-  前台窗口和模块绑定，不操作菜单；`dead-city` 用本地参考图确认主界面、存档卡、继续、
-  实际游戏画面，再放行采集。任何一次只操作确认属于本轮的游戏。
+  前台窗口和模块绑定，不操作菜单。`dead-city` 进入死城一档，`inside-wall-slot-2` 进入墙内二档。
+  两个场景都确认主界面、存档卡、继续和实际游戏画面后放行采集。任何一次只操作确认属于本轮的游戏。
 - **女鬼桥 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game bridge-curse-dx12 -Scene window`。
   要求 Steam 已运行。runner 从已核对的 Steam 安装直接创建游戏进程，传入 `-dx12`，按子进程身份保护启动、窗口和退出。
   `-Preflight` 可先检查安装和候选；`-Scene continue -ReferenceDirectory <本地 D 盘参考图目录>`
@@ -68,6 +68,13 @@
   输入尚未配置时选已验证的键盘路线，结果会记录实际导航方式。已尝试连接但读回失败
   时当轮停止，不继续盲发按键。11 月 24 日 4807 已用 A 三次进死城并采集和退出；
   该局自动制图失败。原始导航／采集、后续离线图、迁入代码的软件回归分别记录。
+
+墙内二档使用 `-Scene inside-wall-slot-2 -ReferenceDirectory <本地 D 盘参考图目录>`。目录提供同一场景与菜单布局实拍的
+`slot2-title.png`、`slot2-left-focus.png`、`slot2-middle-focus.png`、`slot2-continue.png`、`slot2-actual-unpaused.png`。
+预检核对唯一的 `Slot_2/Data.sav`、墙内 `ZoneName` 和原档 SHA-256。已核虚拟手柄在原游戏菜单中从左卡移到中卡，确认中卡的「继续」后加载。
+同一前台窗口连续两次匹配墙内世界地标且无菜单提示后才放行，手柄保持连接至采集结束。
+`scene.json` 记录档位、存档散列和窗口身份，`capture-review/` 保留导航实拍，可沿用 `camera_sweep.py`。
+私有原流程有实机凭据，公共入口的迁入组合待实机复验。
 
 ## 通用大转镜采集
 

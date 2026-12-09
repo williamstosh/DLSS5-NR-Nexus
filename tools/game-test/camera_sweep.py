@@ -6,6 +6,7 @@ import time
 import desktop
 import runner
 from static_capture import context, read
+from stray_scene import SLOT2_SCENE
 
 
 def verify_scene(out, owner):
@@ -16,7 +17,7 @@ def verify_scene(out, owner):
         if target.get("game") == "witcher3" and target.get("scenario") == "smoke":
             return
         raise ValueError("Camera capture requires an already verified gameplay scene")
-    if steam_scene not in ("continue", "dead-city", "hammerhead-05", "continue-103", "day-00", "continue-save"):
+    if steam_scene not in ("continue", "dead-city", SLOT2_SCENE, "hammerhead-05", "continue-103", "day-00", "continue-save"):
         raise ValueError("Camera capture needs a confirmed gameplay scene, not a window or title probe")
     scene = read(out / "scene.json")
     identity = scene["identity"]
@@ -24,6 +25,10 @@ def verify_scene(out, owner):
         raise RuntimeError("Camera scene does not belong to this capture window")
     if steam_scene == "continue":
         if target.get("game") == "bridge-curse-dx12" and scene.get("evidence") == "known_checkpoint":
+            return
+    elif steam_scene == SLOT2_SCENE:
+        if (target.get("game") == "stray" and scene.get("scene") == SLOT2_SCENE and scene.get("slot") == 2
+                and target.get("save_sha256") and scene.get("saved_file_sha256") == target["save_sha256"]):
             return
     elif scene.get("scene") == steam_scene:
         return

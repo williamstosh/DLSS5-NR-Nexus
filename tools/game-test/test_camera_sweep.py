@@ -25,6 +25,16 @@ class CameraSweepTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a window"):
                 sweep.verify_scene(Path("."), self.identity)
 
+    def test_stray_slot2_requires_the_selected_save_identity(self):
+        target = {"game": "stray", "steam_scene": sweep.SLOT2_SCENE, "save_sha256": "slot2-proof"}
+        scene = {"scene": sweep.SLOT2_SCENE, "identity": self.identity, "slot": 2, "saved_file_sha256": "slot2-proof"}
+        with patch.object(sweep, "read", side_effect=[target, scene]):
+            sweep.verify_scene(Path("."), self.identity)
+        for other in (scene | {"slot": 1}, scene | {"saved_file_sha256": "other-slot"}):
+            with patch.object(sweep, "read", side_effect=[target, other]):
+                with self.assertRaisesRegex(RuntimeError, "no matching confirmed saved scene"):
+                    sweep.verify_scene(Path("."), self.identity)
+
     def test_reuses_the_measured_three_pulses_in_each_direction_and_reports_only_its_pid(self):
         with project_temporary_directory() as temporary:
             run = Path(temporary)

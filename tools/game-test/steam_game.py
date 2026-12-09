@@ -1,5 +1,6 @@
 """Reuse the protected runner for Steam games with an evidenced launch path."""
 import argparse
+from contextlib import ExitStack
 import ctypes
 from pathlib import Path
 import json
@@ -64,7 +65,7 @@ PROFILES = {
         "app_id": "1332010", "install_dir": "Stray",
         "exe": "Hk_project/Binaries/Win64/Stray-Win64-Shipping.exe",
         "save_dir": "Hk_project/Saved/SaveGames",
-        "scenes": ("window", "dead-city"),
+        "scenes": ("window", "dead-city", stray_scene.SLOT2_SCENE),
     },
 }
 MODULES = (
@@ -574,47 +575,67 @@ class SteamSession(runner.Session):
             self.pal7_continue()
         if self.cfg["steam_scene"] == "hammerhead-05":
             self.ffxv_05()
-        if self.cfg["steam_scene"] == "dead-city":
-            if runner.sha(Path(self.cfg["save_path"])) != self.cfg["save_sha256"]:
-                raise RuntimeError("Stray Slot 1 changed after preflight")
-            references = stray_scene.load_references(self.cfg["reference_dir"])
-            scratch = self.out / "latest.png"
-
-            def observe():
-                desktop.require_foreground(self.window, "Stray menu observation")
-                desktop.capture(self.window, scratch, activate=False)
-                return stray_scene.image(scratch)
-
-            def confirm():
-                desktop.key(self.window, "ENTER", seconds=.12, activate=False)
-
-            def record(stage, frame, result):
-                frame.save(self.out / ("navigation-" + stage + ".png"))
-                self.event("stray_navigation", state=stage, scores=result)
-
-            controller = None
-            try:
-                if self.cfg["navigation_input"] == "controller":
-                    path = Path(self.cfg["controller_path"])
-                    if runner.sha(path) != virtual_controller.VERIFIED_SHA256:
-                        raise RuntimeError("Qualified controller helper changed after preflight")
-                    controller = virtual_controller.BoundController(self.window, path, self.out)
-                    controller.attach()
-                self.event("stray_navigation_input", backend=self.cfg["navigation_input"])
-                action = (lambda: controller.press("A")) if controller else confirm
-                stray_scene.navigate(references, observe, action, record, self.cfg["load_timeout"])
-            finally:
-                if controller:
-                    controller.close()
-            self.status["save_load"] = "stray_dead_city_slot_1_visual_match"
-            runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="dead-city",
-                slot=1, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
-        self.verify_module()
-        if self.cfg["steam_scene"] == "title-probe":
-            self.mhr_title_probe()
-        self.capture_hold()
+        if self.cfg["steam_scene"] in ("dead-city", stray_scene.SLOT2_SCENE):
+            self.stray_save_scene()
+        else:
+            self.verify_module()
+            if self.cfg["steam_scene"] == "title-probe":
+                self.mhr_title_probe()
+            self.capture_hold()
         if self.cfg["steam_scene"] != "title-probe":
             self.status["functionality"] = "game_entry_only_or_caller_capture"
+
+    def stray_save_scene(self):
+        scene = self.cfg["steam_scene"]
+        slot2 = scene == stray_scene.SLOT2_SCENE
+        slot = 2 if slot2 else 1
+        if runner.sha(Path(self.cfg["save_path"])) != self.cfg["save_sha256"]:
+            raise RuntimeError(f"Stray Slot {slot} changed after preflight")
+        load_references = stray_scene.load_slot2_references if slot2 else stray_scene.load_references
+        references = load_references(self.cfg["reference_dir"])
+        scratch = self.out / "latest.png"
+        images = self.out
+        if slot2:
+            images = self.out / runner.output_lifecycle.CAPTURE_REVIEW
+            images.mkdir(exist_ok=True)
+
+        def observe():
+            desktop.require_foreground(self.window, "Stray menu observation")
+            desktop.capture(self.window, scratch, activate=False)
+            return stray_scene.image(scratch)
+
+        def confirm():
+            desktop.key(self.window, "ENTER", seconds=.12, activate=False)
+
+        def record(stage, frame, result):
+            frame.save(images / ("navigation-" + stage + ".png"))
+            self.event("stray_navigation", state=stage, scores=result)
+
+        with ExitStack() as input_lifetime:
+            controller = None
+            if self.cfg["navigation_input"] == "controller":
+                path = Path(self.cfg["controller_path"])
+                if runner.sha(path) != virtual_controller.VERIFIED_SHA256:
+                    raise RuntimeError("Qualified controller helper changed after preflight")
+                controller = virtual_controller.BoundController(self.window, path, self.out)
+                input_lifetime.callback(controller.close)
+                controller.attach()
+            self.event("stray_navigation_input", backend=self.cfg["navigation_input"])
+            if slot2:
+                stray_scene.navigate_slot2(references, observe, controller.press, record, self.cfg["load_timeout"])
+                self.status["save_load"] = "stray_inside_wall_slot_2_visual_match"
+            else:
+                action = (lambda: controller.press("A")) if controller else confirm
+                stray_scene.navigate(references, observe, action, record, self.cfg["load_timeout"])
+                input_lifetime.close()
+                self.status["save_load"] = "stray_dead_city_slot_1_visual_match"
+
+            runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene=scene,
+                slot=slot, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
+            self.verify_module()
+            # Keep Slot 2's controller attached through capture, as in the
+            # confirmed run. Detaching can pause Stray after the world check.
+            self.capture_hold()
 
     def shutdown(self):
         if not self.window:
@@ -737,17 +758,24 @@ def resolve_target(args):
         references = args.reference_dir or runner.ROOT / ".local/game-test/bridge-curse-reference"
         bridge_curse_scene.load_references(references)
         cfg["reference_dir"] = str(references.resolve())
-    if args.scene == "dead-city":
+    if args.scene in ("dead-city", stray_scene.SLOT2_SCENE):
+        slot2 = args.scene == stray_scene.SLOT2_SCENE
+        if slot2 and args.reference_dir is None:
+            raise ValueError("Stray Slot 2 requires --reference-dir with the matching slot2-*.png images")
         cfg.update(input_profile(args))
+        if slot2 and (cfg["navigation_input"] != "controller" or Path(cfg["reference_dir"]).drive.upper() != "D:"):
+            raise ValueError("Stray Slot 2 requires the qualified controller and matching local D: references")
         if cfg.get("controller_path"):
             cfg["lock_files"].append(cfg["controller_path"])
-        stray_scene.load_references(cfg["reference_dir"])
-        first_slots = [path for path in saves if path.parent.name == "Slot_1"]
-        if len(first_slots) != 1:
-            raise ValueError("Dead City requires a unique installed Steam Slot 1 save")
-        save = first_slots[0]
-        if stray_scene.saved_zone(save) != stray_scene.DEAD_CITY:
-            raise ValueError("Stray Slot 1 does not point to the supported Dead City scene")
+        load_references = stray_scene.load_slot2_references if slot2 else stray_scene.load_references
+        load_references(cfg["reference_dir"])
+        slot, zone = (2, stray_scene.INSIDE_WALL) if slot2 else (1, stray_scene.DEAD_CITY)
+        matching_saves = [path for path in saves if path.parent.name == f"Slot_{slot}"]
+        if len(matching_saves) != 1:
+            raise ValueError(f"Stray requires a unique installed Steam Slot {slot} save")
+        save = matching_saves[0]
+        if stray_scene.saved_zone(save) != zone:
+            raise ValueError(f"Stray Slot {slot} does not point to the selected scene")
         cfg.update(save_path=str(save), save_sha256=runner.sha(save))
     if profile.get("direct_steam_environment"):
         cfg.update(direct_steam_environment=True, direct_window_prefix=profile.get("direct_window_prefix", ""),
@@ -895,7 +923,7 @@ def main():
     if bool(args.capture_script) != bool(args.capture_seconds) or not (
             args.capture_seconds == 0 or 10 <= args.capture_seconds <= 360):
         parser.error("Provide --capture-script and --capture-seconds (10-360) together")
-    if args.scene not in ("dead-city", "hammerhead-05", "title-probe") and (args.input_mode != "auto" or args.controller_path):
+    if args.scene not in ("dead-city", stray_scene.SLOT2_SCENE, "hammerhead-05", "title-probe") and (args.input_mode != "auto" or args.controller_path):
         parser.error("Controller options require a matching game navigation or title-probe scene")
     if args.controller_path and args.input_mode == "keyboard":
         parser.error("--controller-path requires controller or auto input")

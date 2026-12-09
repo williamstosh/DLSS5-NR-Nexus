@@ -1,6 +1,7 @@
 from pathlib import Path
 import struct
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -168,6 +169,48 @@ class StraySceneTests(unittest.TestCase):
                                  tick=lambda: now[0],
                                  sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
         self.assertEqual(received, ["start-game", "press", "slot", "press", "continue", "press", "gameplay"])
+
+    def test_slot2_selects_only_the_confirmed_middle_card_and_waits_for_gameplay(self):
+        now = [0.]
+        actions = []
+        states = iter([1, 1, 2, 2, 2, 3, 3, 4, 4, 0, 5, 5])
+        stages = {"start-game": 1, "left-focus": 2, "middle-focus": 3, "continue": 4, "gameplay": 5}
+
+        def recognize(stage, frame, _refs):
+            return frame.getpixel((0, 0)) == stages[stage], []
+
+        with patch.object(stray_scene, "matches_slot2", side_effect=recognize):
+            stray_scene.navigate_slot2({}, lambda: Image.new("L", (1, 1), next(states)), actions.append,
+                                      lambda stage, *_: actions.append(stage), 8., tick=lambda: now[0],
+                                      sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        self.assertEqual(actions, ["start-game", "A", "left-focus", "RIGHT", "middle-focus", "A", "continue", "A", "gameplay"])
+
+    def test_slot2_keeps_the_controller_bound_through_capture_and_records_the_save_identity(self):
+        with project_temporary_directory() as temporary:
+            out = Path(temporary)
+            session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            session.cfg = {"steam_scene": stray_scene.SLOT2_SCENE, "save_path": str(out / "Slot_2/Data.sav"),
+                           "save_sha256": "proof", "reference_dir": str(out), "navigation_input": "controller",
+                           "controller_path": str(out / "pad.exe"), "load_timeout": 20}
+            session.out, session.window, session.status = out, {"pid": 123, "hwnd": 456, "created": 789}, {}
+            order = []
+            session.event = lambda *_args, **_kwargs: None
+            session.verify_module = lambda: order.append("module")
+            session.capture_hold = lambda: order.append("capture")
+            controller = SimpleNamespace(attach=lambda: order.append("attach"), press=lambda _: None,
+                                         close=lambda: order.append("close"))
+            with (
+                patch.object(steam_game.runner, "sha", side_effect=["proof", steam_game.virtual_controller.VERIFIED_SHA256]),
+                patch.object(steam_game.virtual_controller, "BoundController", return_value=controller),
+                patch.object(stray_scene, "load_slot2_references", return_value={}),
+                patch.object(stray_scene, "navigate_slot2", side_effect=lambda *_: order.append("navigate")),
+                patch.object(steam_game.runner, "dump") as receipt,
+            ):
+                session.stray_save_scene()
+            self.assertEqual(order, ["attach", "navigate", "module", "capture", "close"])
+            self.assertEqual(receipt.call_args.args[0], out / "scene.json")
+            info = receipt.call_args.args[1]
+            self.assertEqual((info["slot"], info["saved_file_sha256"], info["identity"]), (2, "proof", session.window))
 
 
 if __name__ == "__main__":

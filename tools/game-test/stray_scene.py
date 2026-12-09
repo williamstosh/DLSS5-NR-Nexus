@@ -1,6 +1,7 @@
 """State-gated Stray navigation ported from the successful Dead City runs."""
 import math
 from pathlib import Path
+from statistics import median
 import struct
 import time
 
@@ -18,6 +19,28 @@ REGIONS = {
 
 
 DEAD_CITY = "/Game/Map/_MainGame/02_DeadCity/DeadCity_ZONE"
+INSIDE_WALL = "/Game/Map/_MainGame/01_InsideTheWall/InsideTheWall_ZONE"
+SLOT2_SCENE = "inside-wall-slot-2"
+SLOT2_IMAGES = {
+    "start-game": "slot2-title.png",
+    "left-focus": "slot2-left-focus.png",
+    "middle-focus": "slot2-middle-focus.png",
+    "continue": "slot2-continue.png",
+    "gameplay": "slot2-actual-unpaused.png",
+    "menu-prompts": "slot2-continue.png",
+}
+_SAVE_HEADING = REGIONS["slot"][0]
+SLOT2_REGIONS = {
+    "start-game": REGIONS["start-game"],
+    "left-focus": (_SAVE_HEADING,),
+    "middle-focus": (_SAVE_HEADING, ((470, 197, 548, 231), .80), ((471, 437, 523, 460), .80)),
+    "continue": (((596, 481, 687, 581), .78), _SAVE_HEADING),
+    # Side landmarks avoid the moving cats. The common A/B menu prompts in the
+    # Continue reference also identify the overlay on the real paused negative.
+    "gameplay": (((195, 144, 524, 337), .80), ((724, 160, 1043, 393), .80)),
+    "menu-prompts": (((1059, 665, 1148, 700), .80), ((1163, 665, 1257, 700), .80)),
+}
+_CARD_COLUMNS = ((110, 439), (475, 805), (841, 1169))
 
 
 def saved_zone(path):
@@ -47,25 +70,79 @@ def vector(frame, roi):
     return [value / norm for value in centered] if norm > 1e-6 else centered
 
 
-def scores(stage, frame, reference):
+def scores(stage, frame, reference, *, regions=REGIONS):
     return [sum(left * right for left, right in zip(vector(frame, roi), expected))
-            for (roi, _), expected in zip(REGIONS[stage], reference, strict=True)]
+            for (roi, _), expected in zip(regions[stage], reference, strict=True)]
 
 
-def load_references(directory):
+def load_references(directory, *, regions=REGIONS, images=None):
     states = {}
-    for stage, regions in REGIONS.items():
-        with image(Path(directory) / (stage + ".png")) as reference:
-            states[stage] = [vector(reference, roi) for roi, _ in regions]
+    for stage, masks in regions.items():
+        name = images[stage] if images is not None else stage + ".png"
+        with image(Path(directory) / name) as reference:
+            states[stage] = [vector(reference, roi) for roi, _ in masks]
         if not all(any(channel) for channel in states[stage]):
             raise ValueError("Missing structure in Stray reference: " + stage)
     return states
 
 
-def matches(stage, frame, references, minimum=0):
-    result = scores(stage, frame, references[stage])
+def matches(stage, frame, references, minimum=0, *, regions=REGIONS):
+    result = scores(stage, frame, references[stage], regions=regions)
     return all(score >= max(minimum, threshold)
-               for score, (_, threshold) in zip(result, REGIONS[stage], strict=True)), result
+               for score, (_, threshold) in zip(result, regions[stage], strict=True)), result
+
+
+def load_slot2_references(directory):
+    return load_references(directory, regions=SLOT2_REGIONS, images=SLOT2_IMAGES)
+
+
+def matches_slot2(stage, frame, references):
+    qualified, result = matches(stage, frame, references, regions=SLOT2_REGIONS)
+    if stage in ("left-focus", "middle-focus", "continue"):
+        borders = [min(max(median(frame.crop((x0 + 20, y, x1 - 20, y + 1)).tobytes())
+                           for y in range(top, bottom)) for top, bottom in ((239, 245), (425, 432)))
+                   for x0, x1 in _CARD_COLUMNS]
+        card = 0 if stage == "left-focus" else 1
+        focused = borders[card]
+        qualified = qualified and focused >= 185 and all(
+            focused - border >= 55 for index, border in enumerate(borders) if index != card)
+        result.extend(borders)
+        if stage == "continue":
+            # Confirm the white Continue button itself, not another submenu item.
+            qualified = qualified and frame.crop((596, 491, 687, 514)).getextrema()[1] >= 185
+        else:
+            button_roi, threshold = SLOT2_REGIONS["continue"][0]
+            if card == 0:
+                button_roi = REGIONS["continue"][0][0]
+            button_score = sum(a * b for a, b in zip(vector(frame, button_roi), references["continue"][0], strict=True))
+            qualified = qualified and button_score < threshold
+            result.append(button_score)
+    elif stage == "gameplay":
+        prompts = scores("menu-prompts", frame, references["menu-prompts"], regions=SLOT2_REGIONS)
+        qualified = qualified and all(score < threshold for score, (_, threshold)
+                                      in zip(prompts, SLOT2_REGIONS["menu-prompts"], strict=True))
+        result.extend(prompts)
+    return qualified, result
+
+
+def navigate_slot2(references, observe, press, record, seconds, *, tick=time.monotonic, sleep=time.sleep):
+    """Prove each Stray menu step and the unpaused Slot 2 view before capture."""
+    deadline = tick() + seconds
+    for stage, button in (("start-game", "A"), ("left-focus", "RIGHT"), ("middle-focus", "A"),
+                          ("continue", "A"), ("gameplay", None)):
+        stable = 0
+        while tick() < deadline:
+            with observe() as frame:
+                qualified, result = matches_slot2(stage, frame, references)
+                stable = stable + 1 if qualified else 0
+                if stable >= 2:
+                    record(stage, frame, result)
+                    break
+            sleep(.35)
+        else:
+            raise TimeoutError("Stray Slot 2 scene never confirmed: " + stage)
+        if button is not None:
+            press(button)
 
 
 def navigate(references, observe, confirm, record, seconds, *, tick=time.monotonic, sleep=time.sleep):
