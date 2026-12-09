@@ -835,7 +835,7 @@ class Generator {
   // A successful return retires the GPU reads for this pair. The window
   // owns any outstanding display reads. The optional flag reports when a
   // failed Run has been cleared and the caller may attempt a fresh BindPair.
-  [[nodiscard]] Error EndPair(bool* can_retry_evaluation = nullptr) noexcept {
+  [[nodiscard]] Error EndPair(bool* can_retry_evaluation = nullptr, Error verification_error = {}) noexcept {
     if (can_retry_evaluation != nullptr) {
       *can_retry_evaluation = false;
     }
@@ -847,6 +847,13 @@ class Generator {
     }
     pending_endpoint_phase_ = {};
     if (failure_.status == Status::DEVICE_REMOVED) return failure_;
+    if (!verification_error.Ok()) {
+      const auto removed = resources.device->GetDeviceRemovedReason();
+      if (FAILED(removed)) {
+        failure_ = {Status::DEVICE_REMOVED, "GetDeviceRemovedReason", removed};
+        return failure_;
+      }
+    }
     Error cuda_retired;
     if (resources.stream_pending) {
       internal::CurrentContext context(resources.cuda, resources.context);

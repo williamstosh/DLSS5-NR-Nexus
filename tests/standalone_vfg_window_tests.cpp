@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
         RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::ORDERED_INPUT);
         std::cout << "PASS standalone NVIDIA VFG input fence behind previous display reads evidence=WARP+MOCK\n";
         RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::QUEUED_INPUT);
+        RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::FINISHED_INPUT_PENDING);
         std::cout << "PASS standalone NVIDIA VFG queues the next pair behind CUDA retirement evidence=WARP+MOCK\n";
       }
       if (ordered_input_only || async_intake_only) return 0;

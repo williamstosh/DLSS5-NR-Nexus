@@ -337,7 +337,7 @@ inline void RunWorker(vfg::Worker& worker) {
   script->forced_release = !script->release.try_acquire_for(8s);
   script->retirement_result = script->images->image_ready->Signal(3);
   lock.lock();
-  batch->finished.store(true, std::memory_order_release);
+  batch->Finish(true);
   worker.wake.notify_all();
   lock.unlock();
   exit();
@@ -636,7 +636,7 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
 }
 
 enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE, GENERATED_RETRY, NONBLOCKING, DBL_BUSY,
-                         ORDERED_INPUT, QUEUED_INPUT };
+                         ORDERED_INPUT, QUEUED_INPUT, FINISHED_INPUT_PENDING };
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color, UINT flags = 0, HRESULT expected = S_OK) {
   ComPtr<ID3D12Resource> app;
@@ -825,7 +825,8 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.compositor_ready, "VFG real GUI compositor");
 
   Case test{.gpu = gpu, .format = format, .fake_worker = true};
-  const bool queued_input = scenario == FixtureCase::QUEUED_INPUT;
+  const bool finished_input_pending = scenario == FixtureCase::FINISHED_INPUT_PENDING;
+  const bool queued_input = scenario == FixtureCase::QUEUED_INPUT || finished_input_pending;
   if (scenario == FixtureCase::ORDERED_INPUT || queued_input) {
     test.settings.multiplier = 2;
     test.mock_physical_present = true;
@@ -903,6 +904,11 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     const auto previous_base_read = receipt.first_read_value;
     Check(receipt.first_read_fence->GetCompletedValue() + 1 < previous_base_read,
           "VFG previous generated read is still outstanding");
+    if (finished_input_pending) {
+      // The frontend observed READY before the worker closed dispatch.
+      // That transition cannot release CUDA's old input slots.
+      old->Finish(false);
+    }
     ++frame.source_sequence;
     ++frame.color_version;
     Check(owner.Prepare(frame, &receipt, vfg::Clock::now(), 0, nullptr, 0, queued_input) == backend::WindowResult::READY
@@ -911,7 +917,9 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
           "VFG admits the next pair without letting CUDA read before graphics retirement");
     const auto& next = script->worker->batch;
     if (queued_input) {
-      Check(old->cancelled.load(std::memory_order_acquire) && !old->finished.load(std::memory_order_acquire)
+      Check(old->cancelled.load(std::memory_order_acquire)
+                && old->finished.load(std::memory_order_acquire) == finished_input_pending
+                && old->HoldsInput(old->previous)
                 && script->worker->active_batch == old && next->previous == old->current
                 && next->current != old->previous && next->current != old->current,
             "VFG queues a new input without replacing either image still borrowed by the retiring pair");

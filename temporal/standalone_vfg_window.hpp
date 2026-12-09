@@ -114,6 +114,7 @@ struct Batch {
   std::optional<MediaMidpoint> media;
   std::atomic_bool cancelled{false};
   std::atomic_bool finished{false};
+  std::atomic_bool inputs_retired{false};
   std::atomic<Clock::time_point> observed_input_ready{};
   // A signal advanced during error cleanup does not set a ready bit.
   std::atomic_uint32_t ready_phases{0};
@@ -131,6 +132,15 @@ struct Batch {
 #endif
   uint32_t FirstPhase() const noexcept { return media ? multiplier / 2 : 1; }
   uint32_t EndPhase() const noexcept { return media ? multiplier / 2 + 1 : multiplier; }
+
+  void Finish(bool retired) noexcept {
+    inputs_retired.store(retired, std::memory_order_release);
+    finished.store(true, std::memory_order_release);
+  }
+
+  bool HoldsInput(uint32_t slot) const noexcept {
+    return (previous == slot || current == slot) && !inputs_retired.load(std::memory_order_acquire);
+  }
 };
 
 struct SharedImage {
@@ -585,6 +595,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     vfg::Error error;
     bool can_retry_evaluation = false;
     bool certified_phase = false;
+    bool inputs_retired = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool tracing = xefg_stage_timing::Enabled();
     const auto stamp = [&] { return (tracing ? xefg_stage_timing::Qpc() : 0); };
@@ -640,7 +651,8 @@ inline void RunGeneratorWorker(Worker& worker) {
       }
       const auto verification = verifier.Finish();
       certified_phase = verification.certified_phase;
-      const auto ended = generator->EndPair(&can_retry_evaluation);
+      const auto ended = generator->EndPair(&can_retry_evaluation, verification.error);
+      inputs_retired = ended.Ok();
       if (!ended.Ok()) {
         error = ended;
       } else if (!verification.error.Ok()) {
@@ -659,11 +671,11 @@ inline void RunGeneratorWorker(Worker& worker) {
       // A queued successor may predate an unrecoverable result from this
       // pair. It has no SDK readers and must not bind to the failed instance.
       worker.Cancel(*worker.batch);
-      worker.batch->finished.store(true, std::memory_order_release);
+      worker.batch->Finish(true);
     }
     // An uncertain CUDA retirement makes this instance ineligible for any
     // later pair. Its mappings stay with the worker until real teardown.
-    batch.finished.store(true, std::memory_order_release);
+    batch.Finish(inputs_retired);
     worker.wake.notify_all();
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) {
@@ -1119,18 +1131,14 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
       active = worker_->active_batch;
     }
     if (images == nullptr) return WindowResult::WARMING;
-    const auto pending_reads = [](const auto& batch) {
-      return batch != nullptr && !batch->finished.load(std::memory_order_acquire);
-    };
-    const bool requested_busy = pending_reads(requested);
-    const bool active_busy = pending_reads(active);
+    const bool requested_busy = requested != nullptr && !requested->finished.load(std::memory_order_acquire);
     std::optional<uint32_t> index;
     for (uint32_t candidate = 0; candidate < images->inputs.size(); ++candidate) {
       // The requested pair can become active while this source is recording.
       // An earlier cancelled pair can also still own its actual CUDA reads.
       if ((history_.has_value() && history_->input_slot == candidate)
-          || (requested_busy && (requested->previous == candidate || requested->current == candidate))
-          || (active_busy && (active->previous == candidate || active->current == candidate))) continue;
+          || (requested != nullptr && requested->HoldsInput(candidate))
+          || (active != nullptr && active != requested && active->HoldsInput(candidate))) continue;
       index = candidate;
       break;
     }
