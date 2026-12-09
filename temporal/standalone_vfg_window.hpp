@@ -2355,17 +2355,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       submit_at = std::max(budget_floor, physical_submit_at);
       first = submit_at + continuous_lead;
-      if (next_held_slot_) {
-        if (first < *next_held_slot_ + period) {
-          first = *next_held_slot_;
-          submit_at = std::max(submit_at, first - continuous_lead);
-        }
-      } else if (requested_slot_ && requested_slot_->generation == pacing_epoch_
-                 && requested_slot_->opportunities[0].time >= first - period
-                 && requested_slot_->opportunities[0].time < first
-                 && submit_at == now) {
-        // Keep one current opportunity while preparations are updated.
-        first = requested_slot_->opportunities[0].time;
+      if (next_held_slot_ && first < *next_held_slot_) {
+        first = *next_held_slot_;
+        submit_at = std::max(submit_at, first - continuous_lead);
       }
     }
 
@@ -2382,6 +2374,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const bool planning = (active_pair && pending.source.sequence != 0);
     uint32_t phase = 0;
     bool hold = false;
+    bool base_reachable = false;
     PlannedSlot slot{};
     if (planning) {
       slot.generation = pacing_epoch_;
@@ -2481,6 +2474,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       };
       append_pair(pending.source.sequence, current_natural, pending.next_phase, pending.failed_phases,
                   batch, pending.images, full_base_ready, pending.source.arrival, pending.first_base_opportunity);
+      base_reachable = (slot.ready & (pacing::ReadyMask{1} << (slot.candidate_count - 1))) != 0;
       if (next != nullptr) {
         const auto* prepared = (next->model_ready->load(std::memory_order_acquire) ? next->model : nullptr);
         const auto next_batch = (prepared != nullptr && prepared->generation == batch->generation
@@ -2577,13 +2571,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (xefg_stage_timing::Enabled()) {
         pending.reachable_phases = 0;
-        pending.reachable_base = false;
+        pending.reachable_base = base_reachable;
         for (size_t i = 0; i < slot.candidate_count; ++i) {
           const auto picture = slot.candidates[i].picture;
           if (picture.source != pending.source.sequence || (slot.ready & (pacing::ReadyMask{1} << i)) == 0) continue;
-          if (picture.IsBase()) {
-            pending.reachable_base = true;
-          } else {
+          if (!picture.IsBase()) {
             pending.reachable_phases |= 1u << picture.phase;
           }
         }
@@ -2596,7 +2588,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #endif
       if (legal && !slot.candidates[action].picture.IsBase()) {
         phase = slot.candidates[action].picture.phase;
-      } else if (from_plan && action == pacing::HOLD && full_base_ready && (!media_due || first >= *media_due)) {
+      } else if (from_plan && action == pacing::HOLD && base_reachable) {
         hold = true;
       }
       if (!legal && !hold && !full_base_ready && pending.base_readiness.Pending()) {
@@ -2728,7 +2720,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (result == S_OK) {
         last_fixed_slot_ = fixed_slot;
         last_picture_ = {pending.source.sequence, phase};
-        pending.used_optional_slot |= full_base_ready;
+        pending.used_optional_slot |= base_reachable;
         pending.next_phase = phase + 1;
         pending.generated_copy.reset();
         ++generated_presents_;
