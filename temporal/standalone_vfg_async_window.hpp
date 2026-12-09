@@ -16,7 +16,7 @@ class AsyncWindow {
   ~AsyncWindow();
 
   HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
-                     DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory);
+                     DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr);
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
   void Disable() noexcept;
@@ -36,6 +36,8 @@ class AsyncWindow {
     Clock::time_point arrival;
     uint64_t arrival_qpc = 0;
     Snapshot base, scene, gui, media;
+    std::shared_ptr<SourceTextures> textures;
+    Window::PreparedModel model;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
     uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
@@ -78,7 +80,8 @@ class AsyncWindow {
 };
 
 inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
-                                       DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory) {
+                                       DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory,
+                                       void (*run_worker)(Worker&)) {
   producer_ = producer;
   physical_ = output;
   chain_ = chain;
@@ -98,7 +101,12 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
     result = slot.commands->Close();
     if (FAILED(result)) return result;
   }
-  result = output_.Initialize(output, chain, space, sdk_directory);
+  ComPtr<ID3D12CommandQueue> model_queue;
+  auto model_desc = producer->GetDesc();
+  model_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+  device_->CreateCommandQueue(&model_desc, IID_PPV_ARGS(&model_queue));
+  result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
+                              (model_queue != nullptr ? model_queue.Get() : producer));
   if (FAILED(result)) return result;
   thread_ = std::thread([this] { Consume(); });
   return S_OK;
@@ -113,7 +121,7 @@ inline HRESULT AsyncWindow::WaitForFence(ID3D12Fence* fence, uint64_t value) noe
 inline HRESULT AsyncWindow::Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state,
                                  Slot& slot) noexcept {
   auto description = source->GetDesc();
-  description.Flags = D3D12_RESOURCE_FLAG_NONE;
+  description.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
   description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   if (destination.image != nullptr) {
     const auto current = destination.image->GetDesc();
@@ -162,10 +170,20 @@ inline HRESULT AsyncWindow::Execute(Slot& slot) noexcept {
 }
 
 inline void AsyncWindow::Reclaim() noexcept {
+  output_.ReclaimModelCopies();
   const auto copied = copied_->GetCompletedValue();
   const auto read = displayed_reads_->GetCompletedValue();
   for (auto& slot : slots_) {
     if (slot.state != State::RETIRING || copied < slot.copy_value || read < slot.read_value) continue;
+    slot.model = {};
+    if (slot.textures.use_count() > 1) {
+      // A source can still seed a new pair or supply its GUI. Keep that
+      // immutable content even though its intake slot can accept another B.
+      for (auto* snapshot : {&slot.base, &slot.scene, &slot.gui, &slot.media}) {
+        snapshot->image.Reset();
+      }
+    }
+    slot.textures.reset();
     slot.base.source.Reset();
     slot.scene.source.Reset();
     slot.gui.source.Reset();
@@ -342,6 +360,23 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   queued_ = std::exchange(staged_, nullptr);
   receipt->backend_sequence = ++intake_count_;
 #if defined(NR_NEXUS_DEV_CONTROL)
+  const auto accepted_qpc = (slot.arrival_qpc != 0 ? xefg_stage_timing::Qpc() : 0);
+#endif
+  try {
+    if (slot.frame.enabled) {
+      slot.textures = std::make_shared<SourceTextures>(SourceTextures{
+          .complete_base = slot.base.image, .clean = slot.frame.final_color, .ui = slot.frame.ui,
+          .media_ui = slot.frame.media.interpolation_ui, .producer = copied_,
+          .full_value = slot.copy_value, .clean_value = slot.frame.producer_value,
+      });
+    }
+    slot.model = output_.PrepareModel(slot.frame, slot.textures);
+  } catch (...) {
+    slot.model.result = WindowResult::FAILED;
+  }
+  receipt->result = slot.model.result;
+  receipt->generation_scheduled = slot.model.batch != nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
   if (slot.arrival_qpc != 0) {
     TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgIntake", TraceLoggingLevel(5),
                       TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_), "PhysicalSwapChain"),
@@ -349,7 +384,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(slot.frame.source_epoch, "SourceEpoch"),
                       TraceLoggingUInt64(slot.frame.source_sequence, "SourceSequence"),
                       TraceLoggingUInt64(slot.frame.color_version, "ColorVersion"),
-                      TraceLoggingUInt64(xefg_stage_timing::Qpc(), "IntakeQpc"),
+                      TraceLoggingUInt64(accepted_qpc, "IntakeQpc"),
                       TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"));
   }
 #endif
@@ -365,15 +400,13 @@ inline void AsyncWindow::Consume() noexcept {
     if (queued_ == nullptr && stop_) return;
     if (reset_requested_) {
       reset_requested_ = false;
-      output_.Disable();
+      output_.Disable(false);
     }
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
     presenting_ = &slot;
     slot.state = State::PRESENTING;
     lock.unlock();
-    // The available physical turn starts when the certified scene is
-    // readable. The gameplay thread can already render the next source.
     HRESULT result = S_OK;
     bool prepared = false;
     WindowReceiptDx12 receipt;
@@ -384,13 +417,8 @@ inline void AsyncWindow::Consume() noexcept {
       }
       try {
         if (!prepared) {
-          result = slot.frame.enabled ? WaitForFence(copied_.Get(), slot.frame.producer_value) : S_OK;
-          if (SUCCEEDED(result)) result = physical_->Wait(copied_.Get(), slot.frame.producer_value);
-          if (SUCCEEDED(result)) {
-            auto* base_ready = slot.frame.producer_value != slot.copy_value ? copied_.Get() : nullptr;
-            output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, base_ready, slot.copy_value, true);
-            prepared = true;
-          }
+          output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, copied_.Get(), slot.copy_value, &slot.model);
+          prepared = true;
         }
         if (prepared) {
           if (draining_.load(std::memory_order_acquire)) output_.CancelPreparedInterpolation();
@@ -405,6 +433,7 @@ inline void AsyncWindow::Consume() noexcept {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    output_.CloseModelOutput(slot.model);
     const auto value = ++read_value_;
     const auto sealed = physical_->Signal(displayed_reads_.Get(), value);
     lock.lock();
@@ -423,7 +452,7 @@ inline void AsyncWindow::Disable() noexcept {
   DiscardStaged();
   reset_requested_ = true;
   if (queued_ != nullptr) queued_->frame.enabled = false;
-  output_.CancelPreparedInterpolation();
+  output_.DisableModel();
   wake_.notify_all();
 }
 
@@ -432,7 +461,7 @@ inline HRESULT AsyncWindow::Drain() noexcept {
   draining_.store(true, std::memory_order_release);
   DiscardStaged();
   if (queued_ != nullptr) queued_->frame.enabled = false;
-  output_.CancelPreparedInterpolation();
+  output_.DisableModel();
   wake_.wait(lock, [&] { return presenting_ == nullptr && queued_ == nullptr; });
   if (FAILED(transfer_error_) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
     // A failed queue signal may have followed an executed command list.

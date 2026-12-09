@@ -15,6 +15,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -107,14 +108,30 @@ inline std::optional<MediaMidpoint> ResolveMediaMidpoint(int64_t previous, int64
   return MediaMidpoint{.target = shift(middle), .base_due = shift(current), .has_ui = has_ui};
 }
 
+struct SharedImage {
+  ComPtr<ID3D12Resource> buffer;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+};
+
+struct SourceTextures {
+  ComPtr<ID3D12Resource> complete_base, clean, ui, media_ui;
+  ComPtr<ID3D12Fence> producer;
+  uint64_t full_value = 0, clean_value = 0;
+};
+
 struct Batch {
   uint64_t generation = 0;
-  uint32_t previous = 0, current = 0, multiplier = vfg::DEFAULT_MULTIPLIER;
+  uint32_t previous = 0, current = 0, multiplier = vfg::DEFAULT_MULTIPLIER, model = 1;
+  uint64_t reference_sequence = 0;
   uint64_t input_value = 0;
   std::optional<MediaMidpoint> media;
+  std::shared_ptr<const SourceTextures> overlay;
+  std::array<SharedImage, vfg::MAX_OUTPUT_SLOTS> outputs;
   std::atomic_bool cancelled{false};
   std::atomic_bool finished{false};
   std::atomic_bool inputs_retired{false};
+  std::atomic_bool output_closed{false};
+  std::atomic_uint64_t last_display_read{0};
   std::atomic<Clock::time_point> observed_input_ready{};
   // A signal advanced during error cleanup does not set a ready bit.
   std::atomic_uint32_t ready_phases{0};
@@ -143,17 +160,11 @@ struct Batch {
   }
 };
 
-struct SharedImage {
-  ComPtr<ID3D12Resource> buffer;
-  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-};
-
 struct Images {
   std::array<SharedImage, vfg::INPUT_SLOT_COUNT> inputs;
-  std::array<SharedImage, vfg::MAX_OUTPUT_SLOTS> outputs;
-  std::array<ComPtr<ID3D12Resource>, vfg::INPUT_SLOT_COUNT> gui;
   ComPtr<ID3D12Fence> input_ready, image_ready;
   std::atomic_uint64_t last_d3d_use{0};
+  std::atomic_uint64_t last_model_use{0};
   fg_ui_composition::Compositor compositor;
   std::optional<vfg::ScRgbCodec> sc_rgb;
   bool compositor_ready = false;
@@ -173,12 +184,12 @@ struct Worker {
   std::unique_ptr<void, decltype(&CloseHandle)> input_arrived{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> input_cancelled{nullptr, &CloseHandle};
   ComPtr<ID3D12Device> device;
-  ComPtr<ID3D12Fence> d3d_done;
+  ComPtr<ID3D12Fence> d3d_done, model_done;
   std::filesystem::path sdk_directory;
   GeneratorRequest request;
   bool stopping = false;
   std::shared_ptr<Images> images;
-  std::shared_ptr<Batch> batch;
+  std::deque<std::shared_ptr<Batch>> jobs;
   std::shared_ptr<Batch> active_batch;
   VfgAvailability availability = VfgAvailability::DISABLED;
   int32_t runtime_result = 0;
@@ -191,9 +202,26 @@ struct Worker {
         && !batch.finished.load(std::memory_order_acquire)) SetEvent(input_cancelled.get());
   }
 
-  void CancelBatches() const noexcept {
-    if (batch != nullptr) Cancel(*batch);
-    if (active_batch != nullptr && active_batch != batch) Cancel(*active_batch);
+  void CancelQueued() noexcept {
+    for (const auto& job : jobs) {
+      Cancel(*job);
+      job->Finish(true);
+    }
+    jobs.clear();
+  }
+
+  void CancelBatches() noexcept {
+    CancelQueued();
+    if (active_batch != nullptr) {
+      Cancel(*active_batch);
+    }
+  }
+
+  void CloseOutput(Batch& batch) noexcept {
+    std::unique_lock lock(mutex);
+    Cancel(batch);
+    batch.output_closed.store(true, std::memory_order_release);
+    wake.notify_all();
   }
 
   void Stop() noexcept {
@@ -245,10 +273,49 @@ struct Recording {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
   std::shared_ptr<Images> images;
+  std::shared_ptr<Batch> batch;
+  std::shared_ptr<const SourceTextures> textures;
   ComPtr<ID3D12Resource> source, destination, gui_source, gui_destination;
   fg_ui_composition::Binding gui_binding;
   vfg::ScRgbCodec::Binding color_binding;
   uint64_t value = 0;
+  std::atomic_uint64_t* last_use = nullptr;
+  std::atomic_uint64_t* last_image_read = nullptr;
+  bool submitted = false;
+
+  void RetireViews() noexcept {
+    gui_binding.RetireCompleted();
+    color_binding.RetireCompleted();
+    images.reset();
+    batch.reset();
+    textures.reset();
+    source.Reset();
+    destination.Reset();
+    gui_source.Reset();
+    gui_destination.Reset();
+    last_use = nullptr;
+    last_image_read = nullptr;
+    submitted = false;
+  }
+};
+
+class RecordingPool {
+ public:
+  HRESULT Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) noexcept;
+  Recording* Start(bool nonblocking, HRESULT* result) noexcept;
+  HRESULT Submit(Recording* recording, Clock::time_point deadline = {}) noexcept;
+  HRESULT Drain() noexcept;
+  void RetireCompleted() noexcept;
+  void AbandonInFlight() noexcept;
+  ID3D12Fence* Fence() const noexcept { return fence_.Get(); }
+
+ private:
+  HRESULT Seal() noexcept;
+  ComPtr<ID3D12CommandQueue> queue_;
+  ComPtr<ID3D12Fence> fence_;
+  std::array<Recording, 8> recordings_;
+  Recording* unsealed_ = nullptr;
+  uint64_t value_ = 0;
 };
 
 enum class InterpolationEnd : uint32_t { NONE, BASE_PRESENTED, BASE_FAILED, PHASES_RESOLVED, DEADLINE, NO_SLOT, OUTPUT_FAILED };
@@ -259,20 +326,43 @@ class Window {
  public:
   using ReadSettings = Settings (*)() noexcept;
 
+  struct PreparedModel {
+    std::shared_ptr<Batch> batch;
+    std::shared_ptr<Images> images;
+    WindowResult result = WindowResult::DISABLED;
+    uint64_t read_value = 0, generation = 0;
+    bool layered = false;
+  };
+
   explicit Window(ReadSettings read_settings) : settings_(read_settings) {}
 
   HRESULT Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
-                     const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr);
+                     const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
+                     ID3D12CommandQueue* input_queue = nullptr);
   ~Window();
 
+  PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures);
+  void ReclaimModelCopies() noexcept {
+    std::scoped_lock lock(model_mutex_);
+    model_recordings_.RetireCompleted();
+  }
+  void CloseModelOutput(const PreparedModel& model) noexcept {
+    if (model.batch != nullptr) {
+      worker_->CloseOutput(*model.batch);
+    }
+  }
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,
                        Clock::time_point arrival = Clock::now(), uint64_t arrival_qpc = 0,
                        ID3D12Fence* base_ready = nullptr, uint64_t base_ready_value = 0,
-                       bool async_intake = false);
+                       const PreparedModel* prepared_model = nullptr);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted = nullptr) noexcept;
   HRESULT Test(UINT sync, UINT flags) noexcept {
     std::scoped_lock lock(flip_mutex_);
     return chain_->Present(sync, flags);
+  }
+  void DisableModel() noexcept {
+    std::scoped_lock lock(model_mutex_);
+    ApplyModelSettings({});
   }
   void CancelPreparedInterpolation() noexcept {
     if (worker_ == nullptr) return;
@@ -280,12 +370,22 @@ class Window {
     worker_->CancelBatches();
     worker_->wake.notify_all();
   }
-  void Disable() noexcept;
+  void Disable(bool reset_model = true) noexcept;
   void BeginResize() noexcept;
   WindowResult EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept;
   void Query(WindowStatusDx12* status) const noexcept { *status = counters_; }
 
  private:
+  struct ModelSource {
+    Source source;
+    std::shared_ptr<const SourceTextures> textures;
+    std::shared_ptr<Images> images;
+    D3D12_RESOURCE_STATES scene_state = D3D12_RESOURCE_STATE_COMMON;
+    bool nr_edited = false;
+    bool identified_media = false;
+    bool premultiplied_ui = true;
+  };
+
   struct GeneratedCopy {
     uint32_t phase = 0, destination = 0;
     uint64_t read_done = 0;
@@ -321,6 +421,7 @@ class Window {
 
   void ResetHistory() noexcept;
   void ApplySettings(Settings settings) noexcept;
+  void ApplyModelSettings(Settings settings) noexcept;
   void PublishStatus() noexcept;
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
   void WaitForTarget(Clock::time_point target) const noexcept;
@@ -328,9 +429,6 @@ class Window {
   PresentFeedback ObservePredecessor(Clock::time_point from, Clock::time_point until,
                                      uint32_t* observed_ordinal = nullptr, uint32_t* probes = nullptr,
                                      bool follow_queued = false) const noexcept;
-  Recording* StartRecording(bool nonblocking, HRESULT* result) noexcept;
-  HRESULT SubmitRecording(Recording* recording, Clock::time_point deadline = {}) noexcept;
-  HRESULT SealRecording() noexcept;
   HRESULT CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
                            const SharedImage* image, ID3D12Resource* ui, bool nonblocking,
                            uint32_t* destination_index, uint64_t* last_read,
@@ -349,9 +447,14 @@ class Window {
   std::unique_ptr<void, decltype(&CloseHandle)> timer_{nullptr, &CloseHandle};
   std::shared_ptr<Worker> worker_;
   Surface surface_;
-  std::array<Recording, 8> recordings_;
-  Recording* unsealed_ = nullptr;
-  uint64_t d3d_value_ = 0, input_value_ = 0, generation_ = 1;
+  RecordingPool display_recordings_;
+  std::mutex model_mutex_;
+  RecordingPool model_recordings_;
+  ComPtr<ID3D12CommandQueue> input_queue_;
+  std::optional<ModelSource> model_history_;
+  Settings model_settings_;
+  uint64_t input_value_ = 0, model_generation_ = 1, generation_ = 1;
+  uint64_t presented_model_generation_ = 0;
   std::optional<Source> history_;
   std::optional<Pending> pending_;
   Clock::time_point last_base_submit_begin_;
@@ -397,7 +500,6 @@ class PhaseVerifier {
   struct Work {
     Worker& worker;
     Batch& batch;
-    Images& images;
     vfg::Generator& generator;
     vfg::PhaseSubmission submitted;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -461,7 +563,7 @@ class PhaseVerifier {
     const auto phase = submitted.phase;
     if (!result.duplicate_endpoint) {
       const auto output = generator.OutputSlot(result.output_slot);
-      work.images.outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
+      batch.outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
       batch.ready_values[phase - 1] = result.ready_value;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (work.timing != nullptr) {
@@ -506,13 +608,21 @@ class PhaseVerifier {
 inline void RunGeneratorWorker(Worker& worker) {
   SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG");
   uint64_t revision = 0;
-  std::shared_ptr<Batch> handled_batch;
+  std::array<std::shared_ptr<Batch>, vfg::OUTPUT_BANK_COUNT> banks;
   std::shared_ptr<Images> images;
   std::unique_ptr<vfg::Generator> generator;
   uint64_t registered_input = 0;
   PhaseVerifier verifier;
   const auto retire = [&] {
     if (generator == nullptr) return;
+    {
+      std::unique_lock lock(worker.mutex);
+      worker.wake.wait(lock, [&] {
+        return std::ranges::all_of(banks, [](const auto& batch) {
+          return batch == nullptr || batch->output_closed.load(std::memory_order_acquire);
+        });
+      });
+    }
     const auto wait_for_fence = [&](ID3D12Fence* fence, uint64_t value) {
       while (fence->GetCompletedValue() < value) {
         if (SUCCEEDED(fence->SetEventOnCompletion(value, nullptr)) || FAILED(worker.device->GetDeviceRemovedReason())) break;
@@ -521,19 +631,41 @@ inline void RunGeneratorWorker(Worker& worker) {
     };
     const auto last_read = images->last_d3d_use.load(std::memory_order_acquire);
     wait_for_fence(worker.d3d_done.Get(), last_read);
+    wait_for_fence(worker.model_done.Get(), images->last_model_use.load(std::memory_order_acquire));
     wait_for_fence(images->input_ready.Get(), registered_input);
     registered_input = 0;
     generator.reset();
     images.reset();
+    banks = {};
+  };
+  const auto available_bank = [&]() -> std::optional<uint32_t> {
+    for (uint32_t index = 0; index < banks.size(); ++index) {
+      const auto& previous = banks[index];
+      if (previous == nullptr || (previous->inputs_retired.load(std::memory_order_acquire)
+          && previous->output_closed.load(std::memory_order_acquire)
+          && worker.d3d_done->GetCompletedValue() >= previous->last_display_read.load(std::memory_order_acquire))) {
+        return index;
+      }
+    }
+    return std::nullopt;
   };
   for (;;) {
     std::unique_lock lock(worker.mutex);
-    worker.wake.wait(lock, [&] {
-      return worker.stopping || worker.request.revision != revision
-          || (generator != nullptr && worker.availability == VfgAvailability::READY
-              && worker.batch != nullptr && worker.batch != handled_batch
-              && worker.batch->generation != worker.output_allocation_failed_generation);
-    });
+    std::optional<uint32_t> bank;
+    while (!worker.stopping && worker.request.revision == revision) {
+      while (!worker.jobs.empty() && worker.jobs.front()->cancelled.load(std::memory_order_acquire)) {
+        worker.jobs.front()->Finish(true);
+        worker.jobs.pop_front();
+      }
+      if (generator == nullptr || worker.availability != VfgAvailability::READY || worker.jobs.empty()) {
+        worker.wake.wait(lock);
+      } else if ((bank = available_bank()).has_value()) {
+        break;
+      } else {
+        // A physical read fence can retire between display notifications.
+        worker.wake.wait_for(lock, std::chrono::milliseconds(1));
+      }
+    }
     if (worker.stopping) {
       lock.unlock();
       retire();
@@ -543,7 +675,6 @@ inline void RunGeneratorWorker(Worker& worker) {
       const auto request = worker.request;
       revision = request.revision;
       worker.retrying_evaluation = false;
-      handled_batch.reset();
       worker.active_batch.reset();
       lock.unlock();
       retire();
@@ -588,8 +719,10 @@ inline void RunGeneratorWorker(Worker& worker) {
       }
       continue;
     }
-    handled_batch = worker.batch;
+    auto handled_batch = std::move(worker.jobs.front());
+    worker.jobs.pop_front();
     worker.active_batch = handled_batch;
+    banks[*bank] = handled_batch;
     auto& batch = *handled_batch;
     lock.unlock();
     vfg::Error error;
@@ -631,7 +764,7 @@ inline void RunGeneratorWorker(Worker& worker) {
           auto& work = phase_work[phase - 1];
           work.submit_begin = stamp();
 #endif
-          const auto submitted = generator->SubmitPhase(phase);
+          const auto submitted = generator->SubmitPhase(phase, *bank * vfg::MAX_OUTPUT_SLOTS + phase - 1);
 #if defined(NR_NEXUS_DEV_CONTROL)
           work.submit_end = stamp();
           if (submitted && tracing) {
@@ -641,7 +774,7 @@ inline void RunGeneratorWorker(Worker& worker) {
           error = submitted.error;
           if (!submitted) break;
           PhaseVerifier::Work check{
-              .worker = worker, .batch = batch, .images = *images, .generator = *generator, .submitted = submitted,
+              .worker = worker, .batch = batch, .generator = *generator, .submitted = submitted,
           };
 #if defined(NR_NEXUS_DEV_CONTROL)
           check.timing = (tracing ? &work : nullptr);
@@ -657,7 +790,7 @@ inline void RunGeneratorWorker(Worker& worker) {
         error = ended;
       } else if (!verification.error.Ok()) {
         error = verification.error;
-        can_retry_evaluation = false;
+        can_retry_evaluation = true;
       }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -665,13 +798,9 @@ inline void RunGeneratorWorker(Worker& worker) {
 #endif
     lock.lock();
     if (revision == worker.request.revision) worker.RecordPairResult(batch.generation, error, can_retry_evaluation, certified_phase);
-    if (worker.batch != nullptr && worker.batch != handled_batch
-        && (worker.availability != VfgAvailability::READY
-            || worker.batch->generation == worker.output_allocation_failed_generation)) {
-      // A queued successor may predate an unrecoverable result from this
-      // pair. It has no SDK readers and must not bind to the failed instance.
-      worker.Cancel(*worker.batch);
-      worker.batch->Finish(true);
+    if (revision == worker.request.revision && (worker.availability != VfgAvailability::READY
+        || batch.generation == worker.output_allocation_failed_generation)) {
+      worker.CancelQueued();
     }
     // An uncertain CUDA retirement makes this instance ineligible for any
     // later pair. Its mappings stay with the worker until real teardown.
@@ -698,8 +827,26 @@ inline void RunGeneratorWorker(Worker& worker) {
   }
 }
 
+inline HRESULT RecordingPool::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) noexcept {
+  queue_ = queue;
+  auto result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
+  if (FAILED(result)) return result;
+  for (auto& recording : recordings_) {
+    result = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&recording.allocator));
+    if (FAILED(result)) return result;
+    result = device->CreateCommandList(queue->GetDesc().NodeMask, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                              recording.allocator.Get(), nullptr, IID_PPV_ARGS(&recording.commands));
+    if (FAILED(result)) return result;
+    MarkCameraNeutralCommandsDx12(recording.commands.Get());
+    result = recording.commands->Close();
+    if (FAILED(result)) return result;
+  }
+  return S_OK;
+}
+
 inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
-                                  const wchar_t* sdk_directory, void (*run_worker)(Worker&)) {
+                                  const wchar_t* sdk_directory, void (*run_worker)(Worker&),
+                                  ID3D12CommandQueue* input_queue) {
   if (queue == nullptr || chain == nullptr || settings_ == nullptr) return E_INVALIDARG;
   auto worker = std::make_shared<Worker>();
   worker->input_arrived.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -708,18 +855,13 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   if (worker->input_cancelled == nullptr) return HRESULT_FROM_WIN32(GetLastError());
   auto result = queue->GetDevice(IID_PPV_ARGS(&worker->device));
   if (FAILED(result)) return result;
-  result = worker->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&worker->d3d_done));
+  result = display_recordings_.Initialize(worker->device.Get(), queue);
   if (FAILED(result)) return result;
-  for (auto& recording : recordings_) {
-    result = worker->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&recording.allocator));
-    if (FAILED(result)) return result;
-    result = worker->device->CreateCommandList(queue->GetDesc().NodeMask, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                              recording.allocator.Get(), nullptr, IID_PPV_ARGS(&recording.commands));
-    if (FAILED(result)) return result;
-    MarkCameraNeutralCommandsDx12(recording.commands.Get());
-    result = recording.commands->Close();
-    if (FAILED(result)) return result;
-  }
+  worker->d3d_done = display_recordings_.Fence();
+  input_queue_ = (input_queue != nullptr ? input_queue : queue);
+  result = model_recordings_.Initialize(worker->device.Get(), input_queue_.Get());
+  if (FAILED(result)) return result;
+  worker->model_done = model_recordings_.Fence();
   if (sdk_directory != nullptr) worker->sdk_directory = sdk_directory;
   chain_ = chain;
   queue_ = queue;
@@ -753,30 +895,36 @@ inline Window::~Window() {
   worker_->Stop();
   BeginResize();
   if (FAILED(static_cast<HRESULT>(counters_.sdk_return_code)) && SUCCEEDED(worker_->device->GetDeviceRemovedReason())) {
-    // Match the frontend's exceptional teardown contract: even a failed
-    // queue tail cannot make an outstanding D3D command list safe to destroy.
-    for (auto& recording : recordings_) {
-      recording.allocator.Detach();
-      recording.commands.Detach();
-      recording.source.Detach();
-      recording.destination.Detach();
-      recording.gui_source.Detach();
-      recording.gui_destination.Detach();
-      recording.gui_binding.layer.Detach();
-      recording.gui_binding.shader_views.Detach();
-      recording.gui_binding.render_targets.Detach();
-      recording.gui_binding.destination.Detach();
-      recording.gui_binding.pipeline.Detach();
-      recording.gui_binding.root.Detach();
-      if (recording.color_binding.recorded) recording.color_binding.AbandonInFlight();
+    display_recordings_.AbandonInFlight();
+    model_recordings_.AbandonInFlight();
+  }
+}
+
+inline void RecordingPool::AbandonInFlight() noexcept {
+  // A failed queue tail cannot make a submitted D3D list safe to destroy.
+  for (auto& recording : recordings_) {
+    recording.allocator.Detach();
+    recording.commands.Detach();
+    recording.source.Detach();
+    recording.destination.Detach();
+    recording.gui_source.Detach();
+    recording.gui_destination.Detach();
+    recording.gui_binding.layer.Detach();
+    recording.gui_binding.shader_views.Detach();
+    recording.gui_binding.render_targets.Detach();
+    recording.gui_binding.destination.Detach();
+    recording.gui_binding.pipeline.Detach();
+    recording.gui_binding.root.Detach();
+    if (recording.color_binding.recorded) {
+      recording.color_binding.AbandonInFlight();
     }
   }
 }
 
-inline Recording* Window::StartRecording(bool nonblocking, HRESULT* result) noexcept {
-  *result = SealRecording();
+inline Recording* RecordingPool::Start(bool nonblocking, HRESULT* result) noexcept {
+  *result = Seal();
   if (FAILED(*result)) return nullptr;
-  auto completed = worker_->d3d_done->GetCompletedValue();
+  auto completed = fence_->GetCompletedValue();
   if (completed == UINT64_MAX) {
     *result = DXGI_ERROR_DEVICE_REMOVED;
     return nullptr;
@@ -787,48 +935,39 @@ inline Recording* Window::StartRecording(bool nonblocking, HRESULT* result) noex
       *result = DXGI_ERROR_WAS_STILL_DRAWING;
       return nullptr;
     }
-    *result = worker_->d3d_done->SetEventOnCompletion(slot->value, nullptr);
+    *result = fence_->SetEventOnCompletion(slot->value, nullptr);
     if (FAILED(*result)) return nullptr;
-    completed = worker_->d3d_done->GetCompletedValue();
+    completed = fence_->GetCompletedValue();
     if (completed == UINT64_MAX) {
       *result = DXGI_ERROR_DEVICE_REMOVED;
       return nullptr;
     }
   }
-  slot->gui_binding.RetireCompleted();
-  slot->color_binding.RetireCompleted();
-  slot->images.reset();
-  slot->source.Reset();
-  slot->destination.Reset();
-  slot->gui_source.Reset();
-  slot->gui_destination.Reset();
+  slot->RetireViews();
   *result = slot->allocator->Reset();
   if (FAILED(*result)) return nullptr;
   *result = slot->commands->Reset(slot->allocator.Get(), nullptr);
   return (SUCCEEDED(*result) ? std::addressof(*slot) : nullptr);
 }
 
-inline HRESULT Window::SealRecording() noexcept {
+inline HRESULT RecordingPool::Seal() noexcept {
   if (unsealed_ == nullptr) return S_OK;
-  const auto value = d3d_value_ + 1;
-  const auto result = queue_->Signal(worker_->d3d_done.Get(), value);
+  const auto value = value_ + 1;
+  const auto result = queue_->Signal(fence_.Get(), value);
   if (FAILED(result)) return result;
-  d3d_value_ = value;
+  value_ = value;
   unsealed_->value = value;
-  if (unsealed_->images != nullptr) {
-    unsealed_->images->last_d3d_use.store(value, std::memory_order_release);
-  }
   if (unsealed_->gui_binding.recorded) {
-    unsealed_->gui_binding.CommitSubmitted(worker_->d3d_done.Get(), value);
+    unsealed_->gui_binding.CommitSubmitted(fence_.Get(), value);
   }
   if (unsealed_->color_binding.recorded) {
-    unsealed_->color_binding.CommitSubmitted(worker_->d3d_done.Get(), value);
+    unsealed_->color_binding.CommitSubmitted(fence_.Get(), value);
   }
   unsealed_ = nullptr;
   return S_OK;
 }
 
-inline HRESULT Window::SubmitRecording(Recording* recording, Clock::time_point deadline) noexcept {
+inline HRESULT RecordingPool::Submit(Recording* recording, Clock::time_point deadline) noexcept {
   const auto close = recording->commands->Close();
   const bool expired = deadline != Clock::time_point{} && Clock::now() >= deadline;
   if (FAILED(close) || expired) {
@@ -836,14 +975,39 @@ inline HRESULT Window::SubmitRecording(Recording* recording, Clock::time_point d
     recording->color_binding.DiscardRecording();
     return (FAILED(close) ? close : S_FALSE);
   }
-  if (recording->images != nullptr) {
-    // A failed queue Signal is retried with this same reserved value.
-    recording->images->last_d3d_use.store(d3d_value_ + 1, std::memory_order_release);
+  // A failed queue Signal is retried with these same reserved values.
+  for (auto* lease : {recording->last_use, recording->last_image_read}) {
+    if (lease != nullptr) {
+      lease->store(value_ + 1, std::memory_order_release);
+    }
   }
   ID3D12CommandList* commands = recording->commands.Get();
   queue_->ExecuteCommandLists(1, &commands);
+  recording->submitted = true;
   unsealed_ = recording;
-  return SealRecording();
+  return Seal();
+}
+
+inline HRESULT RecordingPool::Drain() noexcept {
+  auto result = Seal();
+  if (SUCCEEDED(result) && fence_->GetCompletedValue() < value_) {
+    result = fence_->SetEventOnCompletion(value_, nullptr);
+  }
+  if (FAILED(result)) return result;
+  for (auto& recording : recordings_) {
+    recording.RetireViews();
+  }
+  return S_OK;
+}
+
+inline void RecordingPool::RetireCompleted() noexcept {
+  if (fence_ == nullptr) return;
+  const auto completed = fence_->GetCompletedValue();
+  for (auto& recording : recordings_) {
+    if (&recording != unsealed_ && recording.value <= completed) {
+      recording.RetireViews();
+    }
+  }
 }
 
 inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
@@ -855,11 +1019,14 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
   auto result = chain_->GetBuffer(*destination_index, IID_PPV_ARGS(&backbuffer));
   if (FAILED(result)) return result;
   if (texture != nullptr && !MatchesSurface(texture->GetDesc(), surface_)) return E_INVALIDARG;
-  auto* recording = StartRecording(nonblocking, &result);
+  auto* recording = display_recordings_.Start(nonblocking, &result);
   if (recording == nullptr) return result;
   recording->destination = std::move(backbuffer);
   if (image != nullptr) {
     recording->images = pending_->images;
+    recording->batch = pending_->batch;
+    recording->last_use = &recording->images->last_d3d_use;
+    recording->last_image_read = &recording->batch->last_display_read;
     recording->source = image->buffer;
   } else {
     recording->source = texture;
@@ -873,10 +1040,15 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
     }
   } else {
     const auto source_state = (image != nullptr ? D3D12_RESOURCE_STATE_COMMON : state);
+    const bool shared_read = source_state == D3D12_RESOURCE_STATE_COMMON
+        && (recording->source->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
     const std::array before{
         Transition(recording->source.Get(), source_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
         Transition(recording->destination.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)};
-    recording->commands->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
+    // Immutable intake snapshots can be read on both queues. The COPY_SOURCE
+    // access promotes from COMMON without an exclusive state transition.
+    recording->commands->ResourceBarrier(shared_read ? 1u : static_cast<UINT>(before.size()),
+                                          shared_read ? &before[1] : before.data());
     if (image != nullptr) {
       const D3D12_TEXTURE_COPY_LOCATION source{
           .pResource = image->buffer.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -890,7 +1062,7 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
     const std::array after{
         Transition(recording->source.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, source_state),
         Transition(recording->destination.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)};
-    recording->commands->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
+    recording->commands->ResourceBarrier(shared_read ? 1u : static_cast<UINT>(after.size()), after.data());
   }
   if (ui != nullptr) {
     auto& compositor = pending_->images->compositor;
@@ -908,10 +1080,10 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
       return E_FAIL;
     }
   }
-  result = SubmitRecording(recording, deadline);
+  result = display_recordings_.Submit(recording, deadline);
   // ExecuteCommandLists can succeed before its fence signal fails. Retain
   // that read and invalidate any previous copy of the physical buffer then too.
-  if (result == S_OK || unsealed_ == recording) {
+  if (recording->submitted) {
     pending_->copied_to.reset();
     pending_->generated_copy.reset();
   }
@@ -920,11 +1092,8 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
 }
 
 inline void Window::ResetHistory() noexcept {
-  std::unique_lock lock(worker_->mutex);
-  worker_->CancelBatches();
   if (pending_.has_value()) {
-    pending_->interpolation_closed = true;
-    pending_->source.input_slot.reset();
+    CloseInterpolation(*pending_, InterpolationEnd::NO_SLOT);
   }
   history_.reset();
   last_base_submit_begin_ = {};
@@ -934,7 +1103,6 @@ inline void Window::ResetHistory() noexcept {
   generated_presents_ = 0;
   ++generation_;
   ++counters_.reset_dispatches;
-  worker_->wake.notify_all();
 }
 
 inline void Window::ApplySettings(Settings settings) noexcept {
@@ -942,16 +1110,29 @@ inline void Window::ApplySettings(Settings settings) noexcept {
     ResetHistory();
     current_settings_ = settings;
   }
+}
+
+inline void Window::ApplyModelSettings(Settings settings) noexcept {
+  const bool changed = model_settings_ != settings;
   const bool admit = settings.enabled && surface_.SupportsInterpolation();
   std::unique_lock lock(worker_->mutex);
+  if (changed) {
+    worker_->CancelBatches();
+    model_history_.reset();
+    ++model_generation_;
+    model_settings_ = settings;
+  }
   if (worker_->request.enabled != admit || (admit && (worker_->request.surface != surface_
       || worker_->request.model != settings.model))) {
+    worker_->CancelBatches();
+    model_history_.reset();
     worker_->request = {.revision = worker_->request.revision + 1, .surface = surface_,
                         .model = settings.model, .enabled = admit};
     worker_->availability = (admit ? VfgAvailability::WARMING : VfgAvailability::DISABLED);
     worker_->runtime_result = 0;
     worker_->images.reset();
-    worker_->batch.reset();
+  }
+  if (changed || worker_->availability == VfgAvailability::WARMING) {
     worker_->wake.notify_all();
   }
 }
@@ -972,7 +1153,8 @@ inline void Window::PublishStatus() noexcept {
     std::shared_lock lock(worker_->mutex);
     status.availability = worker_->availability;
     status.runtime_result = worker_->runtime_result;
-    if (status.availability == VfgAvailability::READY && worker_->output_allocation_failed_generation == generation_) {
+    if (status.availability == VfgAvailability::READY && presented_model_generation_ != 0
+        && worker_->output_allocation_failed_generation == presented_model_generation_) {
       status.availability = VfgAvailability::EVALUATION_FAILED;
       status.runtime_result = worker_->output_allocation_result;
     }
@@ -1047,9 +1229,214 @@ inline PresentFeedback Window::ObservePredecessor(Clock::time_point from, Clock:
   return feedback;
 }
 
+inline Window::PreparedModel Window::PrepareModel(
+    const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures) {
+  std::scoped_lock admission(model_mutex_);
+  const auto settings = settings_();
+  ApplyModelSettings(settings);
+  PreparedModel prepared{.generation = model_generation_};
+  if (!settings.enabled || !frame.enabled) {
+    model_history_.reset();
+    return prepared;
+  }
+  if (!surface_.SupportsInterpolation() || settings.multiplier < vfg::MIN_MULTIPLIER
+      || settings.multiplier > vfg::MAX_MULTIPLIER || textures == nullptr || textures->complete_base == nullptr
+      || frame.source_epoch == 0 || frame.source_sequence == 0 || frame.color_version == 0
+      || frame.color_space != surface_.space
+      || textures->producer == nullptr || textures->full_value == 0
+      || !MatchesSurface(textures->complete_base->GetDesc(), surface_)) {
+    model_history_.reset();
+    prepared.result = WindowResult::INVALID_INPUT;
+    return prepared;
+  }
+
+  const auto media_due = (frame.media.identified && !frame.media.observed_timing ? frame.media.base_due_qpc : 0);
+  auto previous = std::move(model_history_);
+  if (frame.discontinuity || (previous && (previous->source.epoch != frame.source_epoch
+      || previous->source.sequence + 1 != frame.source_sequence || previous->source.color_version >= frame.color_version
+      || previous->nr_edited != frame.nr_edited || previous->identified_media != frame.media.identified))) {
+    previous.reset();
+    ++model_generation_;
+    prepared.generation = model_generation_;
+  }
+  auto& current = model_history_.emplace(ModelSource{
+      .source = {.epoch = frame.source_epoch, .sequence = frame.source_sequence, .color_version = frame.color_version,
+                 .media_due_qpc = media_due, .media_clock = frame.media.clock},
+      .textures = std::move(textures), .scene_state = frame.color_state, .nr_edited = frame.nr_edited,
+      .identified_media = frame.media.identified, .premultiplied_ui = frame.premultiplied_ui,
+  });
+  std::shared_ptr<Images> images;
+  uint32_t borrowed_inputs = 0;
+  {
+    std::shared_lock lock(worker_->mutex);
+    if (worker_->availability != VfgAvailability::READY || worker_->images == nullptr
+        || worker_->output_allocation_failed_generation == model_generation_) {
+      prepared.result = (worker_->availability == VfgAvailability::WARMING ? WindowResult::WARMING : WindowResult::FAILED);
+      return prepared;
+    }
+    images = worker_->images;
+    for (uint32_t index = 0; index < images->inputs.size(); ++index) {
+      if ((worker_->active_batch != nullptr && worker_->active_batch->HoldsInput(index))
+          || std::ranges::any_of(worker_->jobs, [index](const auto& job) { return job->HoldsInput(index); })) {
+        borrowed_inputs |= 1u << index;
+      }
+    }
+  }
+
+  const auto has_scene = [&](const ModelSource& source) {
+    return source.textures->clean != nullptr && source.textures->clean_value != 0
+        && MatchesSurface(source.textures->clean->GetDesc(), surface_);
+  };
+  const auto valid_layer = [&](ID3D12Resource* layer) {
+    if (layer == nullptr || !images->compositor_ready) return false;
+    const auto desc = layer->GetDesc();
+    return desc.Width == surface_.width && desc.Height == surface_.height
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.MipLevels == 1
+        && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
+  };
+  std::optional<MediaMidpoint> media;
+  if (previous && frame.media.identified && settings.multiplier == 2 && !frame.do_not_wait
+      && frame.media.interpolation_ui_known && previous->source.media_clock == frame.media.clock
+      && has_scene(current) && has_scene(*previous)
+      && (current.textures->media_ui == nullptr || valid_layer(current.textures->media_ui.Get()))) {
+    media = ResolveMediaMidpoint(previous->source.media_due_qpc, media_due, current.textures->media_ui != nullptr);
+  }
+  const bool ordinary_layer = !frame.media.identified && current.premultiplied_ui && has_scene(current)
+      && valid_layer(current.textures->ui.Get()) && (!previous || (previous->premultiplied_ui && has_scene(*previous)
+          && valid_layer(previous->textures->ui.Get())));
+  const bool clean = ordinary_layer || media.has_value();
+  prepared.layered = clean;
+
+  std::optional<uint32_t> previous_input;
+  if (previous && previous->images == images && previous->source.layered == clean) {
+    previous_input = previous->source.input_slot;
+    if (previous_input) {
+      borrowed_inputs |= 1u << *previous_input;
+    }
+  }
+  const auto claim_input = [&]() -> std::optional<uint32_t> {
+    for (uint32_t index = 0; index < images->inputs.size(); ++index) {
+      if ((borrowed_inputs & (1u << index)) == 0) {
+        borrowed_inputs |= 1u << index;
+        return index;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto current_input = claim_input();
+  if (!current_input) {
+    prepared.result = WindowResult::WARMING;
+    return prepared;
+  }
+  const auto pack = [&](const ModelSource& model, uint32_t index) -> HRESULT {
+    auto* color = (clean ? model.textures->clean.Get() : model.textures->complete_base.Get());
+    const auto state = (clean ? model.scene_state : D3D12_RESOURCE_STATE_COMMON);
+    const auto value = (clean ? model.textures->clean_value : model.textures->full_value);
+    HRESULT result = S_OK;
+    auto* recording = model_recordings_.Start(true, &result);
+    if (recording == nullptr) return result;
+    const auto& input = images->inputs[index];
+    recording->images = images;
+    recording->textures = model.textures;
+    recording->last_use = &images->last_model_use;
+    recording->source = color;
+    recording->destination = input.buffer;
+    const bool shared_read = state == D3D12_RESOURCE_STATE_COMMON
+        && (color->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
+    if (images->sc_rgb) {
+      const auto packed = images->sc_rgb->RecordPack(recording->commands.Get(), color, state,
+          input.buffer.Get(), input.footprint, &recording->color_binding, shared_read);
+      if (FAILED(packed)) {
+        recording->commands->Close();
+        return packed;
+      }
+    } else {
+      if (!shared_read) {
+        const auto barrier = Transition(color, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        recording->commands->ResourceBarrier(1, &barrier);
+      }
+      const auto begin = Transition(input.buffer.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      recording->commands->ResourceBarrier(1, &begin);
+      const D3D12_TEXTURE_COPY_LOCATION from{.pResource = color, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                            .SubresourceIndex = 0};
+      const D3D12_TEXTURE_COPY_LOCATION to{.pResource = input.buffer.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                          .PlacedFootprint = input.footprint};
+      recording->commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+      const auto end = Transition(input.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      recording->commands->ResourceBarrier(1, &end);
+      if (!shared_read) {
+        const auto barrier = Transition(color, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+        recording->commands->ResourceBarrier(1, &barrier);
+      }
+    }
+    result = input_queue_->Wait(model.textures->producer.Get(), value);
+    if (FAILED(result)) {
+      recording->commands->Close();
+      recording->color_binding.DiscardRecording();
+      return result;
+    }
+    result = model_recordings_.Submit(recording);
+    if (SUCCEEDED(result)) {
+      prepared.read_value = recording->value;
+    }
+    return result;
+  };
+
+  if (previous && !previous_input) {
+    if (const auto slot = claim_input(); slot && pack(*previous, *slot) == S_OK) {
+      previous_input = slot;
+    }
+  }
+  const auto packed = pack(current, *current_input);
+  if (packed != S_OK) {
+    prepared.result = (packed == DXGI_ERROR_WAS_STILL_DRAWING ? WindowResult::WARMING : WindowResult::FAILED);
+    return prepared;
+  }
+  current.images = images;
+  current.source.input_slot = current_input;
+  current.source.layered = clean;
+  const auto input_value = ++input_value_;
+  if (FAILED(input_queue_->Signal(images->input_ready.Get(), input_value))) {
+    prepared.result = WindowResult::FAILED;
+    return prepared;
+  }
+  if (!previous_input || !previous) {
+    prepared.result = WindowResult::WARMING;
+    return prepared;
+  }
+  auto batch = std::make_shared<Batch>();
+  batch->generation = model_generation_;
+  batch->previous = *previous_input;
+  batch->current = *current_input;
+  batch->reference_sequence = previous->source.sequence;
+  batch->multiplier = settings.multiplier;
+  batch->model = settings.model;
+  batch->input_value = input_value;
+  batch->media = media;
+  if (ordinary_layer) {
+    batch->overlay = previous->textures;
+  } else if (media && media->has_ui) {
+    batch->overlay = current.textures;
+  }
+  {
+    std::unique_lock lock(worker_->mutex);
+    if (worker_->images != images || worker_->availability != VfgAvailability::READY
+        || worker_->output_allocation_failed_generation == model_generation_) {
+      prepared.result = WindowResult::FAILED;
+      return prepared;
+    }
+    worker_->jobs.push_back(batch);
+    worker_->wake.notify_all();
+  }
+  prepared.batch = std::move(batch);
+  prepared.images = std::move(images);
+  prepared.result = WindowResult::READY;
+  return prepared;
+}
+
 inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,
                                     Clock::time_point now, [[maybe_unused]] uint64_t arrival_qpc,
-                                    ID3D12Fence* base_ready, uint64_t base_ready_value, bool async_intake) {
+                                    ID3D12Fence* base_ready, uint64_t base_ready_value, const PreparedModel* prepared_model) {
   *receipt = {.result = WindowResult::DISABLED, .source_epoch = frame.source_epoch,
               .source_sequence = frame.source_sequence, .color_version = frame.color_version};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1057,196 +1444,76 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
 #endif
   const auto settings = settings_();
   ApplySettings(settings);
-  const auto media_due = (frame.media.identified && !frame.media.observed_timing ? frame.media.base_due_qpc : 0);
-  if (pending_.has_value() || frame.discontinuity
-      || (history_.has_value() && (history_->epoch != frame.source_epoch
-          || history_->sequence + 1 != frame.source_sequence || history_->color_version >= frame.color_version
-          || history_->layered != (frame.ui != nullptr)
-          || (history_->media_due_qpc > 0) != (media_due > 0)
-          || (media_due > 0 && (history_->media_clock != frame.media.clock || history_->media_due_qpc >= media_due))))) {
+  if (pending_ || frame.discontinuity || (history_ && (history_->epoch != frame.source_epoch
+      || history_->sequence + 1 != frame.source_sequence || history_->color_version >= frame.color_version))) {
     ResetHistory();
   }
-  pending_.emplace();
-  auto& pending = *pending_;
+  if (history_ && history_->arrival < now) {
+    auto observed = now - history_->arrival;
+    if (frame.frame_time_ms > 0.f && std::isfinite(frame.frame_time_ms)) {
+      observed = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(frame.frame_time_ms));
+    }
+    if (prepared_model == nullptr && observed > history_->late_pacing_time) {
+      observed -= history_->late_pacing_time;
+    }
+    source_period_ = (source_period_ > Clock::duration::zero() ? (source_period_ * 3 + observed) / 4 : observed);
+  }
+
+  PreparedModel direct;
+  if (prepared_model == nullptr) {
+    direct = PrepareModel(frame, std::make_shared<SourceTextures>(SourceTextures{
+        .complete_base = frame.complete_base, .clean = frame.final_color, .ui = frame.ui,
+        .media_ui = frame.media.interpolation_ui, .producer = frame.producer_fence,
+        .full_value = frame.producer_value, .clean_value = frame.producer_value,
+    }));
+    if (direct.read_value != 0) {
+      receipt->first_read_fence = model_recordings_.Fence();
+      receipt->first_read_value = direct.read_value;
+      receipt->first_color_read_submitted = true;
+    }
+  }
+  const auto& model = (prepared_model != nullptr ? *prepared_model : direct);
+  presented_model_generation_ = model.generation;
+  auto& pending = pending_.emplace();
   pending.base = frame.complete_base;
   pending.base_ready = base_ready;
   pending.base_ready_value = base_ready_value;
-  pending.async_intake = async_intake;
-  // Source cadence comes from the game. The physical opportunity begins
-  // once this owner can work on the packet after the preceding real B.
-  pending.pacing_start = async_intake ? Clock::now() : now;
-  pending.base_state = D3D12_RESOURCE_STATE_COMMON;
+  pending.async_intake = prepared_model != nullptr;
+  pending.pacing_start = (pending.async_intake ? Clock::now() : now);
+  pending.source = {.epoch = frame.source_epoch, .sequence = frame.source_sequence,
+                    .color_version = frame.color_version, .layered = model.layered, .arrival = now};
+  pending.images = model.images;
+  pending.batch = model.batch;
 #if defined(NR_NEXUS_DEV_CONTROL)
   pending.arrival_qpc = arrival_qpc;
-  if (arrival_qpc != 0 && settings.enabled && frame.enabled && frame.producer_fence != nullptr
-      && frame.producer_value != 0 && frame.final_color != nullptr) {
+  if (arrival_qpc != 0 && settings.enabled && frame.enabled && frame.producer_fence != nullptr && frame.producer_value != 0) {
     pending.final_color_producer_fence = reinterpret_cast<uintptr_t>(frame.producer_fence);
     pending.final_color_producer_value = frame.producer_value;
     pending.producer_completed_at_arrival = frame.producer_fence->GetCompletedValue();
   }
 #endif
-  pending.source = {.epoch = frame.source_epoch, .sequence = frame.source_sequence,
-                    .color_version = frame.color_version, .layered = frame.ui != nullptr,
-                    .media_due_qpc = media_due, .media_clock = frame.media.clock, .arrival = now};
-  auto result = WindowResult::DISABLED;
-  const auto prepare = [&]() -> WindowResult {
-    if (pending.base == nullptr) return WindowResult::INVALID_INPUT;
-    if (!settings.enabled || !frame.enabled) {
-      if (history_.has_value() || generated_presents_ != 0) ResetHistory();
-      return WindowResult::DISABLED;
-    }
-    // The shared media contract can identify the layer only at the midpoint.
-    if (frame.media.identified && (media_due <= 0 || settings.multiplier % 2 != 0)) {
-      if (history_.has_value()) ResetHistory();
-      return WindowResult::MEDIA_BASE_ONLY;
-    }
-    if (!surface_.SupportsInterpolation() || settings.multiplier < vfg::MIN_MULTIPLIER
-        || settings.multiplier > vfg::MAX_MULTIPLIER || frame.final_color == nullptr || frame.source_epoch == 0
-        || frame.source_sequence == 0 || frame.color_version == 0 || frame.producer_fence == nullptr
-        || frame.producer_value == 0 || !MatchesSurface(frame.final_color->GetDesc(), surface_)) return WindowResult::INVALID_INPUT;
-    std::optional<MediaMidpoint> media;
-    if (media_due > 0 && !frame.do_not_wait && frame.media.interpolation_ui_known && history_.has_value()) {
-      media = ResolveMediaMidpoint(history_->media_due_qpc, media_due, frame.media.interpolation_ui != nullptr);
-    }
-    if (history_.has_value() && history_->arrival < now) {
-      auto observed = now - history_->arrival;
-      if (frame.frame_time_ms > 0.f && std::isfinite(frame.frame_time_ms)) {
-        observed = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(frame.frame_time_ms));
-      }
-      // Do not feed the previous empty late wait or its extra base hold
-      // back into the next source period estimate.
-      if (!async_intake && !frame.media.identified && observed > history_->late_pacing_time) observed -= history_->late_pacing_time;
-      source_period_ = (source_period_.count() > 0 ? (source_period_ * 3 + observed) / 4 : observed);
-    }
-    std::shared_ptr<Images> images;
-    std::shared_ptr<Batch> requested, active;
-    {
-      std::shared_lock lock(worker_->mutex);
-      if (worker_->availability != VfgAvailability::READY) {
-        return (worker_->availability == VfgAvailability::WARMING ? WindowResult::WARMING : WindowResult::FAILED);
-      }
-      if (worker_->output_allocation_failed_generation == generation_) return WindowResult::FAILED;
-      images = worker_->images;
-      requested = worker_->batch;
-      active = worker_->active_batch;
-    }
-    if (images == nullptr) return WindowResult::WARMING;
-    const bool requested_busy = requested != nullptr && !requested->finished.load(std::memory_order_acquire);
-    std::optional<uint32_t> index;
-    for (uint32_t candidate = 0; candidate < images->inputs.size(); ++candidate) {
-      // The requested pair can become active while this source is recording.
-      // An earlier cancelled pair can also still own its actual CUDA reads.
-      if ((history_.has_value() && history_->input_slot == candidate)
-          || (requested != nullptr && requested->HoldsInput(candidate))
-          || (active != nullptr && active != requested && active->HoldsInput(candidate))) continue;
-      index = candidate;
-      break;
-    }
-    if (!index.has_value()) return WindowResult::WARMING;
-    auto& gui_slot = images->gui[*index];
-    auto* gui_source = !frame.media.identified ? frame.ui : (media ? frame.media.interpolation_ui : nullptr);
-    if (gui_source != nullptr) {
-      if (!images->compositor_ready || !frame.premultiplied_ui) return WindowResult::HOST_GUI_FAILED;
-      auto description = gui_source->GetDesc();
-      if (description.Width != surface_.width || description.Height != surface_.height
-          || description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || description.MipLevels != 1
-          || description.DepthOrArraySize != 1 || description.SampleDesc.Count != 1) return WindowResult::HOST_GUI_FAILED;
-      if (gui_slot == nullptr || gui_slot->GetDesc().Format != description.Format) {
-        // A previously submitted recording owns its earlier GUI texture.
-        description.Flags = D3D12_RESOURCE_FLAG_NONE;
-        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
-        if (FAILED(worker_->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-              D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(gui_slot.ReleaseAndGetAddressOf())))) {
-          return WindowResult::HOST_GUI_FAILED;
-        }
-      }
-    }
-    HRESULT hr = S_OK;
-    auto* recording = StartRecording(true, &hr);
-    if (recording == nullptr) return (hr == DXGI_ERROR_WAS_STILL_DRAWING ? WindowResult::WARMING : WindowResult::FAILED);
-    const auto& input = images->inputs[*index];
-    recording->images = images;
-    recording->source = frame.final_color;
-    recording->destination = input.buffer;
-    const auto copy = [&](ID3D12Resource* source, D3D12_RESOURCE_STATES source_state, ID3D12Resource* dest,
-                          const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* footprint) {
-      const std::array before{
-          Transition(source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
-          Transition(dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
-      recording->commands->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
-      if (footprint != nullptr) {
-        const D3D12_TEXTURE_COPY_LOCATION from{
-            .pResource = source, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
-        const D3D12_TEXTURE_COPY_LOCATION to{
-            .pResource = dest, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = *footprint};
-        recording->commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-      } else {
-        recording->commands->CopyResource(dest, source);
-      }
-      const std::array after{
-          Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state),
-          Transition(dest, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
-      recording->commands->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
-    };
-    // The frontend already enqueued the producer wait on this same queue.
-    if (images->sc_rgb.has_value()) {
-      const auto packed = images->sc_rgb->RecordPack(recording->commands.Get(), frame.final_color, frame.color_state,
-                                                     input.buffer.Get(), input.footprint, &recording->color_binding);
-      if (FAILED(packed)) {
-        recording->commands->Close();
-        return WindowResult::FAILED;
-      }
-    } else {
-      copy(frame.final_color, frame.color_state, input.buffer.Get(), &input.footprint);
-    }
-    if (gui_source != nullptr) {
-      recording->gui_source = gui_source;
-      recording->gui_destination = gui_slot;
-      copy(gui_source, D3D12_RESOURCE_STATE_COMMON, gui_slot.Get(), nullptr);
-    }
-    if (FAILED(SubmitRecording(recording))) return WindowResult::FAILED;
-    pending.last_read = recording->value;
-    receipt->first_read_fence = worker_->d3d_done.Get();
-    receipt->first_read_value = pending.last_read;
-    receipt->first_color_read_submitted = true;
+  if (model.read_value != 0) {
     ++counters_.prepared_sources;
-    // This signal follows the preceding batch's display reads on the same
-    // queue. The next CUDA pair cannot overwrite an output before those reads
-    // finish. Recordings retain the GPU resources independently of admission.
-    if (FAILED(queue_->Signal(images->input_ready.Get(), input_value_ + 1))) return WindowResult::FAILED;
-    ++input_value_;
-    pending.source.input_slot = index;
-    if (frame.media.identified && !media) return WindowResult::MEDIA_BASE_ONLY;
-    const bool can_queue = !requested_busy || (async_intake && requested->cancelled.load(std::memory_order_acquire));
-    if (frame.discontinuity || !can_queue || !history_.has_value() || !history_->input_slot.has_value()) return WindowResult::WARMING;
-    auto batch = std::make_shared<Batch>();
-    batch->generation = generation_;
-    batch->previous = *history_->input_slot;
-    batch->current = *index;
-    batch->multiplier = settings.multiplier;
-    batch->input_value = input_value_;
-    batch->media = media;
-    {
-      std::unique_lock lock(worker_->mutex);
-      if (worker_->images != images || worker_->availability != VfgAvailability::READY) return WindowResult::FAILED;
-      worker_->batch = batch;
-      worker_->wake.notify_all();
+  }
+  receipt->result = model.result;
+  if (pending.batch != nullptr) {
+    pending.next_phase = pending.batch->FirstPhase();
+    if (history_ && history_->sequence == pending.batch->reference_sequence && frame.enabled
+        && settings.enabled && settings.multiplier == pending.batch->multiplier && settings.model == pending.batch->model
+        && !pending.batch->cancelled.load(std::memory_order_acquire)) {
+      ++counters_.generated_dispatches;
+      receipt->generation_scheduled = true;
+    } else {
+      CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
+      receipt->result = WindowResult::WARMING;
     }
-    pending.next_phase = batch->FirstPhase();
-    pending.batch = std::move(batch);
-    pending.images = std::move(images);
-    receipt->generation_scheduled = true;
-    ++counters_.generated_dispatches;
-    return WindowResult::READY;
-  };
-  result = prepare();
-  receipt->result = result;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  preparation_ = result;
-#endif
+  }
   counters_.enabled = frame.enabled && settings.enabled;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  preparation_ = receipt->result;
+#endif
   PublishStatus();
-  return result;
+  return receipt->result;
 }
 
 inline void Window::CloseInterpolation(Pending& pending, [[maybe_unused]] InterpolationEnd reason) noexcept {
@@ -1267,7 +1534,7 @@ inline void Window::CloseInterpolation(Pending& pending, [[maybe_unused]] Interp
     batch.finished_at_close = batch.finished.load(std::memory_order_acquire);
   }
 #endif
-  worker_->Cancel(batch);
+  worker_->CloseOutput(batch);
 }
 
 inline HRESULT Window::PresentPhysical(
@@ -1298,7 +1565,7 @@ inline HRESULT Window::PresentPhysical(
     TraceLoggingWrite(
         trace::Provider(), "StandaloneVfgDx12Present", TraceLoggingLevel(5),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
-        TraceLoggingUInt64(generation_, "WindowGeneration"),
+        TraceLoggingUInt64(batch != nullptr ? batch->generation : generation_, "WindowGeneration"),
         TraceLoggingUInt64(pending.source.epoch, "SourceEpoch"),
         TraceLoggingUInt64(pending.source.sequence, "SourceSequence"),
         TraceLoggingUInt64(pending.source.color_version, "ColorVersion"),
@@ -1368,7 +1635,7 @@ inline HRESULT Window::PresentGenerated(Pending& pending, ID3D12Resource* gui,
     HRESULT result = S_OK;
     if (!prepared || prepared->phase != phase) {
       GeneratedCopy image{.phase = phase};
-      result = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &pending.images->outputs[phase - 1],
+      result = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &batch.outputs[phase - 1],
                                 gui, true, &image.destination, &image.read_done, deadline);
       if (result == S_OK) {
         prepared = image;
@@ -1544,8 +1811,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         CloseInterpolation(pending, InterpolationEnd::OUTPUT_FAILED);
         break;
       }
-      auto* gui = batch.media ? (batch.media->has_ui ? pending.images->gui[batch.current].Get() : nullptr)
-                              : (history_->layered ? pending.images->gui[batch.previous].Get() : nullptr);
+      auto* gui = (batch.overlay == nullptr ? nullptr
+          : (batch.media ? batch.overlay->media_ui.Get() : batch.overlay->ui.Get()));
       const auto submission_begin = Clock::now();
       const auto* retry_pacing = (!batch.media && !nonblocking ? &pacing : nullptr);
       const auto presented = PresentGenerated(pending, gui, sync > 0 ? 1u : 0u, generated_flags,
@@ -1660,7 +1927,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     last_base_submit_begin_ = submit_begin;
     last_base_submitted_ = Clock::now();
     if (FAILED(chain_->GetLastPresentCount(&last_base_ordinal_))) last_base_ordinal_ = 0;
-    if (current_settings_.enabled && pending.source.input_slot.has_value() && pending.source.epoch != 0) {
+    if (pending.source.epoch != 0) {
       history_ = pending.source;
     } else {
       history_.reset();
@@ -1673,9 +1940,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   return result;
 }
 
-inline void Window::Disable() noexcept {
-  pending_.reset();
+inline void Window::Disable(bool reset_model) noexcept {
   ResetHistory();
+  pending_.reset();
+  if (reset_model) {
+    DisableModel();
+  }
   ApplySettings(settings_());
   counters_.enabled = false;
   PublishStatus();
@@ -1683,24 +1953,17 @@ inline void Window::Disable() noexcept {
 
 inline void Window::BeginResize() noexcept {
   if (worker_ == nullptr) return;
-  auto result = SealRecording();
-  if (SUCCEEDED(result) && worker_->d3d_done->GetCompletedValue() < d3d_value_) {
-    result = worker_->d3d_done->SetEventOnCompletion(d3d_value_, nullptr);
+  ResetHistory();
+  pending_.reset();
+  DisableModel();
+  auto result = display_recordings_.Drain();
+  if (SUCCEEDED(result)) {
+    std::scoped_lock lock(model_mutex_);
+    result = model_recordings_.Drain();
   }
   counters_.sdk_return_code = static_cast<uint32_t>(result);
   if (FAILED(result)) return;
-  pending_.reset();
-  ResetHistory();
   ApplySettings({});
-  for (auto& recording : recordings_) {
-    recording.gui_binding.RetireCompleted();
-    recording.color_binding.RetireCompleted();
-    recording.images.reset();
-    recording.source.Reset();
-    recording.destination.Reset();
-    recording.gui_source.Reset();
-    recording.gui_destination.Reset();
-  }
   PublishStatus();
 }
 
@@ -1721,6 +1984,10 @@ inline WindowResult Window::EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept {
         std::chrono::duration<double>(1. / static_cast<double>(mode.dmDisplayFrequency)));
   }
   ApplySettings(settings_());
+  {
+    std::scoped_lock lock(model_mutex_);
+    ApplyModelSettings(current_settings_);
+  }
   PublishStatus();
   return WindowResult::READY;
 }

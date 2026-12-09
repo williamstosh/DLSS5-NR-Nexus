@@ -6,6 +6,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <climits>
 #include <cstdint>
 #include <initializer_list>
@@ -210,10 +211,12 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
         .Format = PACKED_FORMAT,
         .SampleDesc = {1, 0},
         .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-    ComPtr<ID3D12Resource> scratch;
-    hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &scratch_desc,
-                                         D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&scratch));
-    if (FAILED(hr)) return hr;
+    std::array<ComPtr<ID3D12Resource>, 2> scratch;
+    for (auto& texture : scratch) {
+      hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &scratch_desc,
+                                           D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture));
+      if (FAILED(hr)) return hr;
+    }
 
     device_ = device;
     device_identity_ = std::move(device_identity);
@@ -227,13 +230,12 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
   }
 
   // Record on a private direct list outside a render pass with predication
-  // disabled. Rebind graphics state for subsequent draws. Uses of this codec
-  // share one scratch texture and execute serially on the same physical queue.
-  // The owner synchronizes external access to the buffer, supplied in COMMON.
+  // disabled. The model producer and physical presenter own distinct scratch
+  // textures and each serializes its own direction. The owner fences buffer access.
   HRESULT RecordPack(ID3D12GraphicsCommandList* commands, ID3D12Resource* scene, D3D12_RESOURCE_STATES scene_state,
                      ID3D12Resource* shared_buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
-                     Binding* binding) const noexcept {
-    return Record(true, commands, scene, scene_state, shared_buffer, footprint, binding);
+                     Binding* binding, bool shared_read = false) const noexcept {
+    return Record(true, commands, scene, scene_state, shared_buffer, footprint, binding, shared_read);
   }
 
   HRESULT RecordUnpack(ID3D12GraphicsCommandList* commands, ID3D12Resource* physical,
@@ -248,7 +250,8 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
 
   HRESULT Record(bool pack, ID3D12GraphicsCommandList* commands, ID3D12Resource* texture,
                  D3D12_RESOURCE_STATES texture_state, ID3D12Resource* buffer,
-                 const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, Binding* binding) const noexcept {
+                 const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, Binding* binding,
+                 bool shared_read = false) const noexcept {
     if (device_ == nullptr) return E_UNEXPECTED;
     if (commands == nullptr || texture == nullptr || buffer == nullptr || binding == nullptr
         || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return E_INVALIDARG;
@@ -294,7 +297,7 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
       binding->descriptor_device_ = device_;
     }
 
-    auto* scratch = scratch_.Get();
+    auto* scratch = scratch_[pack ? 0 : 1].Get();
     auto* source = (pack ? texture : scratch);
     auto* target = (pack ? scratch : texture);
     auto* pipeline = (pack ? pack_.Get() : unpack_.Get());
@@ -312,7 +315,7 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
 
     binding->texture_ = texture;
     binding->buffer_ = buffer;
-    binding->scratch_ = scratch_;
+    binding->scratch_ = scratch;
     binding->pipeline_ = pipeline;
     binding->root_ = root_;
 
@@ -330,7 +333,9 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
     // Scratch begins and ends in COMMON even across multiple uses of one list.
     // A discarded recording therefore needs no rollback of codec state.
     if (pack) {
-      transition(texture, texture_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      if (!shared_read) {
+        transition(texture, texture_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      }
       transition(scratch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
     } else {
       transition(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -355,7 +360,9 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
     commands->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
 
     if (pack) {
-      transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, texture_state);
+      if (!shared_read) {
+        transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, texture_state);
+      }
       transition(scratch, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
       transition(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
       commands->CopyTextureRegion(&linear, 0, 0, 0, &packed, nullptr);
@@ -373,7 +380,7 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
   ComPtr<IUnknown> device_identity_;
   ComPtr<ID3D12RootSignature> root_;
   ComPtr<ID3D12PipelineState> pack_, unpack_;
-  ComPtr<ID3D12Resource> scratch_;
+  std::array<ComPtr<ID3D12Resource>, 2> scratch_;
   UINT width_ = 0, height_ = 0;
 };
 }  // namespace renodx::addons::dlss5::temporal_backend::vfg

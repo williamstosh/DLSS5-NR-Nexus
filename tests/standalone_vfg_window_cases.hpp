@@ -271,6 +271,7 @@ std::vector<uint8_t> Pixels(UINT width, const PixelType& scene, const PixelType*
 
 struct WorkerScript {
   std::shared_ptr<vfg::Images> images = std::make_shared<vfg::Images>();
+  std::array<vfg::SharedImage, renodx::addons::dlss5::temporal_backend::vfg::MAX_OUTPUT_SLOTS> outputs;
   vfg::Worker* worker = nullptr;
   std::promise<void> ready, exited;
   std::promise<std::shared_ptr<vfg::Batch>> phases_published;
@@ -295,12 +296,13 @@ inline void RunWorker(vfg::Worker& worker) {
   worker.availability = backend::VfgAvailability::READY;
   script->worker = &worker;
   script->ready.set_value();
-  worker.wake.wait(lock, [&] { return worker.stopping || worker.batch != nullptr; });
+  worker.wake.wait(lock, [&] { return worker.stopping || !worker.jobs.empty(); });
   if (worker.stopping) {
     exit();
     return;
   }
-  const auto batch = worker.batch;
+  const auto batch = worker.jobs.front();
+  worker.jobs.pop_front();
   worker.active_batch = batch;
   lock.unlock();
   const std::unique_ptr<void, decltype(&CloseHandle)> input_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
@@ -317,6 +319,7 @@ inline void RunWorker(vfg::Worker& worker) {
     std::this_thread::sleep_for(script->first_phase_delay);
   }
   lock.lock();
+  batch->outputs = script->outputs;
   batch->ready_values = {1, 2, 3};
   if (produce_phases && delayed_first) {
     if (SUCCEEDED(script->images->image_ready->Signal(1))) {
@@ -836,7 +839,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   };
   for (auto& input : images.inputs) input = allocate();
   for (size_t phase = 0; phase < GENERATED_COLORS.size(); ++phase) {
-    auto& output = images.outputs[phase];
+    auto& output = script->outputs[phase];
     output = allocate();
     const auto upload = gpu->Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
     const auto pixels = frame_pixels(WIDTH, GENERATED_COLORS[phase]);
@@ -949,11 +952,11 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     }
     ++frame.source_sequence;
     ++frame.color_version;
-    Check(owner.Prepare(frame, &receipt, vfg::Clock::now(), 0, nullptr, 0, queued_input) == backend::WindowResult::READY
+    Check(owner.Prepare(frame, &receipt) == backend::WindowResult::READY
               && receipt.generation_scheduled
               && script->images->input_ready->GetCompletedValue() == 2,
           "VFG admits the next pair without letting CUDA read before graphics retirement");
-    const auto& next = script->worker->batch;
+    const auto& next = script->worker->jobs.back();
     if (queued_input) {
       Check(old->cancelled.load(std::memory_order_acquire)
                 && old->finished.load(std::memory_order_acquire) == finished_input_pending
@@ -1158,10 +1161,9 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   };
   read_input(batch->previous, BASE_0);
   read_input(batch->current, BASE_1);
-  Check(images.gui[batch->previous] != nullptr && images.gui[batch->current] != nullptr
-            && read_texture(images.gui[batch->previous].Get()) == frame_pixels(WIDTH, CLEAR_PIXEL, &GUI_0)
-            && read_texture(images.gui[batch->current].Get()) == frame_pixels(WIDTH, CLEAR_PIXEL, &GUI_1),
-        "VFG held pair retains its original private GUI layers");
+  Check(batch->overlay != nullptr && batch->overlay->ui != nullptr
+            && read_texture(batch->overlay->ui.Get()) == frame_pixels(WIDTH, CLEAR_PIXEL, &GUI_0),
+        "VFG held pair retains the previous real source's GUI");
 
   const auto original_status = Status(frontend.Get());
   {
@@ -1317,10 +1319,11 @@ inline void RunCancellableInputWait(d3d12_test::Gpu* gpu) {
 
   // The queue tail may fail to seal during teardown. Stopping generation
   // cannot require the pending input or a successful queue drain.
-  worker.batch = std::make_shared<vfg::Batch>();
-  worker.batch->input_value = 3;
+  const auto pending = std::make_shared<vfg::Batch>();
+  pending->input_value = 3;
+  worker.active_batch = pending;
   auto stopped = std::async(std::launch::async, [&] {
-    return worker.WaitForInput(fence.Get(), *worker.batch, &registered);
+    return worker.WaitForInput(fence.Get(), *pending, &registered);
   });
   const bool still_pending = stopped.wait_for(10ms) == std::future_status::timeout;
   worker.Stop();

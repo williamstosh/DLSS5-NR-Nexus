@@ -25,7 +25,11 @@
 
 namespace renodx::addons::dlss5::temporal_backend::vfg {
 
-inline constexpr uint32_t INPUT_SLOT_COUNT = 3;
+// Two neighbouring pairs normally share B. A transition between clean and
+// complete color can require both encodings of that shared source.
+inline constexpr uint32_t INPUT_SLOT_COUNT = 4;
+inline constexpr uint32_t OUTPUT_BANK_COUNT = 2;
+inline constexpr uint32_t OUTPUT_SLOT_COUNT = OUTPUT_BANK_COUNT * MAX_OUTPUT_SLOTS;
 
 enum class Status : uint8_t {
   OK,
@@ -193,7 +197,7 @@ struct Resources {
   int component_type = 0;
   unsigned char image_layout = 0;
   std::array<Slot, INPUT_SLOT_COUNT> inputs{};
-  std::array<Slot, MAX_OUTPUT_SLOTS> outputs{};
+  std::array<Slot, OUTPUT_SLOT_COUNT> outputs{};
   EndpointComparison endpoints;
   CudaContext context = nullptr;
   CudaStream stream = nullptr;
@@ -603,7 +607,7 @@ class Generator {
   }
 
   [[nodiscard]] SlotView OutputSlot(uint32_t slot) const noexcept {
-    if (!resources_ || slot >= MAX_OUTPUT_SLOTS || resources_->outputs[slot].pixels == 0) return {};
+    if (!resources_ || slot >= OUTPUT_SLOT_COUNT || resources_->outputs[slot].pixels == 0) return {};
     return {resources_->outputs[slot].buffer.Get(), resources_->footprint};
   }
 
@@ -684,7 +688,7 @@ class Generator {
       return {.error = {Status::INVALID_STATE, "SubmitPhase"}};
     }
     if (!failure_.Ok()) return {.error = failure_};
-    if (phase <= last_phase_ || phase >= multiplier_ || output_slot >= MAX_OUTPUT_SLOTS
+    if (phase <= last_phase_ || phase >= multiplier_ || output_slot >= OUTPUT_SLOT_COUNT
         || (used_outputs_ & (1u << output_slot)) != 0) {
       return {.error = {Status::INVALID_ARGUMENT, "SubmitPhase"}};
     }
@@ -757,7 +761,7 @@ class Generator {
   // picture. The private comparator owns its reads until Finish returns.
   [[nodiscard]] Error BeginEndpointCheck(const PhaseSubmission& submission) noexcept {
     using namespace internal;
-    if (!resources_ || pending_endpoint_phase_ || !submission || submission.output_slot >= MAX_OUTPUT_SLOTS) {
+    if (!resources_ || pending_endpoint_phase_ || !submission || submission.output_slot >= OUTPUT_SLOT_COUNT) {
       return {Status::INVALID_STATE, "BeginEndpointCheck"};
     }
     auto& resources = *resources_;
