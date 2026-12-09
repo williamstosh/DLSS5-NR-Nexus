@@ -12,17 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kSl[] = {
-    {"Optical flow and depth estimation", "Optični tok in ocenjevanje globine"},
-    {"Enable optical flow and depth estimation to use independent frame generation.", "Za neodvisno ustvarjanje sličic vklopite optični tok in ocenjevanje globine."},
-    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Vklopi optični tok in ocenjevanje globine v Nexusu za sličice brez uporabnih podatkov o gibanju ali globini iz igre."},
-    {"Depth estimator", "Ocenjevalnik globine"},
-    {"DA2 input resolution", "Vhodna ločljivost DA2"},
-    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Za uveljavitev znova zaženite igro. Višje ločljivosti zahtevajo več časa in pomnilnika grafičnega procesorja."},
-    {"Game depth", "Globina iz igre"},
-    {"Fixed plane", "Fiksna ravnina"},
-    {"DA2 every frame", "DA2 za vsako sličico"},
-    {"Intermittent DA2 + reprojection", "Občasni DA2 + reprojekcija"},
-    {"Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "Izberite, kako Neural Rendering, DLAA (ocenjeno gibanje) in neodvisno ustvarjanje sličic nadomestijo manjkajočo globino iz igre. DA2 pomeni Depth Anything V2."},
+    {"Optical flow estimation", "Ocena optičnega toka"},
+    {"Enable optical flow estimation to use independent frame generation.", "Za neodvisno ustvarjanje sličic vklopite oceno optičnega toka."},
+    {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Oceni gibanje z optičnim tokom Nexus, kadar vektorji gibanja igre niso na voljo."},
     {"DLAA (Estimated Motion)", "DLAA (ocenjeno gibanje)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "Uporabi NVIDIA DLAA pri trenutni izhodni velikosti z ocenjenim gibanjem. Zahteva uradno izvajalno okolje DLSS Super Resolution. Ne uporabljajte skupaj s časovnim povečevanjem ločljivosti ali DLAA, saj lahko to zmanjša hitrost sličic."},
     {"Motion estimator", "Ocenjevanje gibanja"},

@@ -12,17 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kRu[] = {
-    {"Optical flow and depth estimation", "Оптический поток и оценка глубины"},
-    {"Enable optical flow and depth estimation to use independent frame generation.", "Включите оптический поток и оценку глубины, чтобы использовать независимую генерацию кадров."},
-    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Включает оптический поток и оценку глубины Nexus для кадров без пригодных данных о движении или глубине из игры."},
-    {"Depth estimator", "Оценка глубины"},
-    {"DA2 input resolution", "Входное разрешение DA2"},
-    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Перезапустите игру, чтобы применить изменение. Более высокое разрешение требует больше времени и памяти графического процессора."},
-    {"Game depth", "Глубина из игры"},
-    {"Fixed plane", "Фиксированная плоскость"},
-    {"DA2 every frame", "DA2 каждый кадр"},
-    {"Intermittent DA2 + reprojection", "Периодический DA2 + репроекция"},
-    {"Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "Выберите, как Neural Rendering, DLAA (оценённое движение) и независимая генерация кадров восполняют отсутствующую глубину игры. DA2 — это Depth Anything V2."},
+    {"Optical flow estimation", "Оценка оптического потока"},
+    {"Enable optical flow estimation to use independent frame generation.", "Включите оценку оптического потока, чтобы использовать независимую генерацию кадров."},
+    {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Оценивает движение по оптическому потоку Nexus при отсутствии векторов движения игры."},
     {"DLAA (Estimated Motion)", "DLAA (оценённое движение)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "Использует NVIDIA DLAA в текущем разрешении вывода с оценённым движением. Требуется официальная среда выполнения DLSS Super Resolution. Не сочетайте с временным масштабированием или DLAA: это может снизить частоту кадров."},
     {"Motion estimator", "Оценка движения"},

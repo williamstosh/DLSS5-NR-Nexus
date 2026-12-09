@@ -20,6 +20,7 @@ static std::atomic_bool dx11_present_color_registered{false};
 // Both callbacks run inside the same application Present event.
 static thread_local std::vector<Dx11PresentColorTurn> dx11_present_color_turns;
 
+#if defined(NR_NEXUS_DA2_RESEARCH)
 static std::shared_mutex temporal_resource_device_install;
 static detour_guard::Record temporal_resource_device_record;
 static void* real_temporal_resource_device = nullptr;
@@ -52,6 +53,7 @@ static HRESULT STDMETHODCALLTYPE GetTemporalResourceDevice(
   renodx::utils::directx::NativeFromReShadeProxy(&native);
   return native->QueryInterface(iid, output);
 }
+#endif
 
 inline constexpr GUID kIndependentFrontendEngine{0x475616d1, 0xdddc, 0x491a, {0x85, 0xad, 0x19, 0x21, 0x55, 0x36, 0x8d, 0x13}};
 
@@ -498,6 +500,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       || installed_size != sizeof(installed_engine) || installed_engine > kNvidiaVfgEngine)) installed_engine = UINT32_MAX;
   const bool vfg_window = installed_engine == kNvidiaVfgEngine;
   const bool requested = (own_window ? IndependentFgEnabledForEngine(installed_engine) : RequestedIndependentFgEnabled());
+#if defined(NR_NEXUS_DA2_RESEARCH)
   if (module != nullptr && api == reshade::api::device_api::d3d12
       && TemporalGuideEstimationEnabled()
       && !temporal_resource_device_installed.load(std::memory_order_acquire)
@@ -528,6 +531,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       }
     }
   }
+#endif
   temporal_dxgi::StartupReceipt startup;
   UINT startup_size = sizeof(startup);
   if (!own_window && (frontend == nullptr

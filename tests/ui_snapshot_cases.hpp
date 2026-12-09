@@ -505,13 +505,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     constexpr std::array fg_settings{&runtime::kSetIndependentFg, &runtime::kSetIndependentDxgiBackend,
                                      &runtime::kSetMotionEstimator, &runtime::kSetNvofInputWidth,
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
-                                     &runtime::kSetMissingDepthPolicy, &runtime::kSetTemporalGuideEstimation,
+                                     &runtime::kSetTemporalGuideEstimation,
                                      &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel,
                                      &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
     const std::array requested_fg_settings{1.f, (fg_vfg_snapshot ? 2.f : 0.f), (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
-                                          runtime::kSetMissingDepthPolicy.fallback, (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
+                                          (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
@@ -1281,10 +1281,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         return ImHashStr("##value", 0, ImHashStr(setting.key, 0, fg_window->ID));
       };
       check(items.at(toggle_id(runtime::kSetIndependentFg)).disabled
-                && shows(ui::Tr("Optical flow and depth estimation"))
+                && shows(ui::Tr("Optical flow estimation"))
                 && !shows(ui::Tr("Depth estimator"))
                 && shows(cap_guidance)
-                && shows(ui::Tr("Enable optical flow and depth estimation to use independent frame generation.")),
+                && shows(ui::Tr("Enable optical flow estimation to use independent frame generation.")),
             "master Off shows the persistent dependency notice and disables the FG switch");
       {
         choose_engine(fg_panel::Engine::NVIDIA_VFG);
@@ -1319,42 +1319,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && shows(ui::Tr("Allow hybrid sleep")) && shows(ui::Tr("Use fence event waits")),
               "the AMD-owned DXGI window exposes its actual advanced pacing controls");
       }
-      check(shows(scenario.language == 14 ? "深度估算器" : "Depth estimator"),
-            "the generation page draws the full localized depth estimator label");
-      choose_setting(find("open_fg_diagnostics").window, runtime::kSetMissingDepthPolicy, "Fixed plane");
-      check(runtime::kSetMissingDepthPolicy.Get() == 0.f
-                && runtime::ReadPresentRestoreRaw(runtime::kSetMissingDepthPolicy.key) == "0",
-            "the generation page changes the shared request and INI");
-      check(shows(ui::Tr("DA2 input resolution")), "the generation page draws the localized DA2 input selector");
-      choose_setting(find("open_fg_diagnostics").window, runtime::kSetDepthModelInput, "720p (1274 x 714)");
-      check(runtime::kSetDepthModelInput.Get() == 1.f
-                && runtime::ReadPresentRestoreRaw(runtime::kSetDepthModelInput.key) == "1",
-            "the generation page saves a shared DA2 input resolution");
+      check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
+            "the generation page omits the retired depth estimator controls");
       choose_engine(fg_panel::Engine::INTEL_XEFG, "AMD FSR");
-      {
-        std::shared_lock lock(runtime::independent_fg_saved.mutex);
-        const auto index = *runtime::IndependentTemporalParameterIndex(runtime::kSetMissingDepthPolicy.key);
-        const auto& saved = runtime::independent_fg_saved.parameters[index];
-        check(saved.confirmed == 0. && !saved.awaiting_disk && !saved.save_failed,
-              "the disk observer confirms the missing-depth policy independently of the current engine");
-      }
       check(shows(restart_line), "choosing a different saved engine draws the visible restart warning");
       click(find("open_motion_settings"));
       settle();
       check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::QUALITY),
             "Frame generation links back to the common motion settings");
-      const auto depth_row = std::ranges::find_if(rendered_text, [&](const auto& row) {
-        return row.text == (scenario.language == 14 ? "深度估算器" : "Depth estimator");
-      });
-      check(depth_row != rendered_text.end() && runtime::kSetMissingDepthPolicy.Get() == 0.f,
-            "the Neural Rendering page opens with the generation page's request");
-      check(shows(ui::Tr("DA2 input resolution")) && runtime::kSetDepthModelInput.Get() == 1.f,
-            "the Neural Rendering page shows the saved shared DA2 input resolution");
-      choose_setting(depth_row->window, runtime::kSetDepthModelInput, "518 x 294");
-      choose_setting(depth_row->window, runtime::kSetMissingDepthPolicy, "DA2 every frame");
-      check(runtime::kSetMissingDepthPolicy.Get() == 1.f
-                && runtime::ReadPresentRestoreRaw(runtime::kSetMissingDepthPolicy.key) == "1",
-            "the Neural Rendering page changes the same request and INI key");
+      check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
+            "the quality page also omits the retired controls");
       check(shows(ui::Tr("Motion vectors"))
                 && shows(std::string(ui::Tr("Independent frame generation")) + ": " + ui::Tr("Unconfirmed")),
             "the motion settings show their consumer separately without counting the selected estimator as use");
@@ -1700,8 +1674,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check_motion_label("NVOF source scale", "NVIDIA光流源画面比例");
       }
       const auto& estimator_label = check_motion_label("Motion estimator", "运动估算器");
-      check_motion_label("Depth estimator", "深度估算器");
-      check_motion_label("DA2 input resolution", "DA2 推理分辨率");
+      check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
+            "the quality page omits the retired depth estimator controls");
       check_motion_label("NVOF preset", "NVIDIA光流档位");
       check_motion_label("NVOF analysis size", "NVIDIA光流分析尺寸");
       check_motion_label("NVOF output grid", "NVIDIA光流输出网格");

@@ -12,17 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kZhHant[] = {
-    {"Optical flow and depth estimation", "光流與深度估算"},
-    {"Enable optical flow and depth estimation to use independent frame generation.", "需開啟光流與深度估算開關"},
-    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "遊戲未提供可用的動作或深度資料時，啟用 Nexus 光流與深度估算。"},
-    {"Depth estimator", "深度估算器"},
-    {"DA2 input resolution", "DA2 推論解析度"},
-    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "重新啟動遊戲後生效。較高解析度會增加 GPU 處理時間和顯示記憶體用量。"},
-    {"Game depth", "遊戲深度"},
-    {"Fixed plane", "固定平面"},
-    {"DA2 every frame", "每幀 DA2"},
-    {"Intermittent DA2 + reprojection", "間歇 DA2＋重新投影"},
-    {"Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "選擇 Neural Rendering、DLAA（估算運動）和獨立補幀如何補足遊戲缺少的深度。DA2 指 Depth Anything V2。"},
+    {"Optical flow estimation", "光流估算"},
+    {"Enable optical flow estimation to use independent frame generation.", "需開啟光流估算開關"},
+    {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "遊戲未提供可用的動作向量時，使用 Nexus 光流估算動作。"},
     {"DLAA (Estimated Motion)", "DLAA（估算運動）"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "使用估算運動，在目前輸出尺寸執行 NVIDIA DLAA。需要官方 DLSS Super Resolution 執行環境。 已啟用時域超解析度或 DLAA 時，不建議疊加，可能降低畫面更新率。"},
     {"Motion estimator", "動作估算器"},

@@ -12,17 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kJa[] = {
-    {"Optical flow and depth estimation", "オプティカルフローと深度推定"},
-    {"Enable optical flow and depth estimation to use independent frame generation.", "独立フレーム生成を使うには、オプティカルフローと深度推定を有効にしてください。"},
-    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "ゲームから利用可能なモーションや深度データが得られないフレームに、Nexus のオプティカルフローと深度推定を使用します。"},
-    {"Depth estimator", "深度推定器"},
-    {"DA2 input resolution", "DA2 の入力解像度"},
-    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "適用するにはゲームを再起動してください。解像度が高いほど GPU の処理時間とメモリ使用量が増えます。"},
-    {"Game depth", "ゲームの深度"},
-    {"Fixed plane", "固定平面"},
-    {"DA2 every frame", "毎フレーム DA2"},
-    {"Intermittent DA2 + reprojection", "間欠 DA2＋再投影"},
-    {"Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "ゲームの深度がないときに、Neural Rendering、DLAA (推定モーション)、独立フレーム生成が深度を補う方法を選びます。DA2 は Depth Anything V2 です。"},
+    {"Optical flow estimation", "オプティカルフロー推定"},
+    {"Enable optical flow estimation to use independent frame generation.", "独立フレーム生成を使うには、オプティカルフロー推定を有効にしてください。"},
+    {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "ゲームからモーションベクトルが得られない場合に Nexus のオプティカルフローで動きを推定します。"},
     {"DLAA (Estimated Motion)", "DLAA (推定モーション)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "現在の出力サイズで、推定モーションを使って NVIDIA DLAA を適用します。公式の DLSS Super Resolution ランタイムが必要です。 時間方向のアップスケーリングや DLAA との併用は避けてください。フレームレートが下がることがあります。"},
     {"Motion estimator", "動き推定"},

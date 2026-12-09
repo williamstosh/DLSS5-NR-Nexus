@@ -12,17 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTh[] = {
-    {"Optical flow and depth estimation", "โฟลว์เชิงแสงและการประมาณความลึก"},
-    {"Enable optical flow and depth estimation to use independent frame generation.", "เปิดโฟลว์เชิงแสงและการประมาณความลึกเพื่อใช้การสร้างเฟรมแบบอิสระ"},
-    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "เปิดใช้โฟลว์เชิงแสงและการประมาณความลึกของ Nexus สำหรับเฟรมที่ไม่มีข้อมูลการเคลื่อนไหวหรือความลึกจากเกมที่ใช้งานได้"},
-    {"Depth estimator", "ตัวประมาณความลึก"},
-    {"DA2 input resolution", "ความละเอียดอินพุต DA2"},
-    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "เริ่มเกมใหม่เพื่อใช้การตั้งค่า ความละเอียดสูงขึ้นใช้เวลาและหน่วยความจำ GPU มากขึ้น"},
-    {"Game depth", "ความลึกจากเกม"},
-    {"Fixed plane", "ระนาบคงที่"},
-    {"DA2 every frame", "DA2 ทุกเฟรม"},
-    {"Intermittent DA2 + reprojection", "DA2 เป็นระยะ + ฉายภาพซ้ำ"},
-    {"Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "เลือกวิธีที่ Neural Rendering, DLAA (การเคลื่อนไหวที่ประมาณ) และการสร้างเฟรมแบบอิสระใช้เติมข้อมูลความลึกที่เกมไม่ได้ให้มา DA2 คือ Depth Anything V2"},
+    {"Optical flow estimation", "การประมาณโฟลว์เชิงแสง"},
+    {"Enable optical flow estimation to use independent frame generation.", "เปิดการประมาณโฟลว์เชิงแสงเพื่อใช้การสร้างเฟรมแบบอิสระ"},
+    {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "ใช้โฟลว์เชิงแสงของ Nexus ประมาณการเคลื่อนไหวเมื่อเกมไม่มีเวกเตอร์การเคลื่อนไหว"},
     {"DLAA (Estimated Motion)", "DLAA (การเคลื่อนไหวที่ประมาณ)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "ใช้ NVIDIA DLAA ที่ขนาดเอาต์พุตปัจจุบันด้วยการเคลื่อนไหวที่ประมาณ ต้องใช้รันไทม์ DLSS Super Resolution อย่างเป็นทางการ หลีกเลี่ยงการใช้ร่วมกับการอัปสเกลแบบอาศัยข้อมูลข้ามเฟรมหรือ DLAA เพราะอาจลดอัตราเฟรม"},
     {"Motion estimator", "การประมาณการเคลื่อนไหว"},

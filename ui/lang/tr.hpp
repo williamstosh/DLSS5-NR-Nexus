@@ -12,17 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTr[] = {
-    {"Optical flow and depth estimation", "Optik akış ve derinlik tahmini"},
-    {"Enable optical flow and depth estimation to use independent frame generation.", "Bağımsız kare üretimini kullanmak için optik akışı ve derinlik tahminini etkinleştirin."},
-    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Oyundan alınan hareket veya derinlik verileri kullanılamayan kareler için Nexus optik akışını ve derinlik tahminini etkinleştirir."},
-    {"Depth estimator", "Derinlik tahmincisi"},
-    {"DA2 input resolution", "DA2 giriş çözünürlüğü"},
-    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Uygulamak için oyunu yeniden başlatın. Yüksek çözünürlükler daha fazla GPU süresi ve belleği gerektirir."},
-    {"Game depth", "Oyun derinliği"},
-    {"Fixed plane", "Sabit düzlem"},
-    {"DA2 every frame", "Her karede DA2"},
-    {"Intermittent DA2 + reprojection", "Aralıklı DA2 + yeniden izdüşüm"},
-    {"Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "Neural Rendering, DLAA (tahmini hareket) ve bağımsız kare üretiminin eksik oyun derinliğini nasıl tamamlayacağını seçin. DA2, Depth Anything V2 anlamına gelir."},
+    {"Optical flow estimation", "Optik akış tahmini"},
+    {"Enable optical flow estimation to use independent frame generation.", "Bağımsız kare üretimi için optik akış tahminini etkinleştirin."},
+    {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Oyun hareket vektörleri yoksa Nexus optik akışıyla hareketi tahmin eder."},
     {"DLAA (Estimated Motion)", "DLAA (tahmini hareket)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "Tahmini hareketle geçerli çıkış boyutunda NVIDIA DLAA kullanır. Resmî DLSS Super Resolution çalışma zamanı gerekir. Zamansal ölçekleme veya DLAA ile birlikte kullanmaktan kaçının; kare hızı düşebilir."},
     {"Motion estimator", "Hareket kestirimi"},

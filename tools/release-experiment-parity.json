@@ -173,23 +173,22 @@
     {
       "id": "shared-depth-policy",
       "state": "ready",
-      "intent": ["NRMissingDepthPolicy", "NRDepthModelInput"],
+      "intent": [],
       "commands": [],
-      "producer": "The source owner freezes the selected depth policy before recording the guide for the current scene version. Both depth workers use the same launch-time DA2 tensor profile.",
+      "producer": "The source owner preserves native depth and provides a fixed plane for missing depth. The DA2 implementation is kept in source only.",
       "consumer": "Ordinary Present NR, optical-flow DLAA and independent FG bind ordered depth for their current source and view.",
-      "success": "The two builds produce one depth candidate per source version. The GPU chooses complete modeled depth or a full plane before SDK reads. DLAA still binds estimated motion when the other readers have native motion.",
-      "refusal": "Native depth keeps priority. A repeated source does not run inference again after a failed submission.",
-      "fallback": "When only depth is missing, readers retain the valid motion and bind a whole-domain plane. The saved policy and consumer history survive this fallback and depth recovery.",
+      "success": "Ordinary and DEV builds bind complete depth or a full plane before SDK reads. DLAA still binds estimated motion when the other readers have native motion.",
+      "refusal": "A saved learned-depth setting is ignored in the player build. Native depth keeps priority.",
+      "fallback": "When only depth is missing, readers retain the valid motion and bind a whole-domain plane. Consumer history survives this fallback and depth recovery.",
       "sources": [
-        ["dlssnr.hpp", "inline temporal_backend::DepthPolicy RequestedTemporalDepthPolicy()"],
-        ["temporal/backend.cpp", "NexusTemporalSetDepthModelInput("],
-        ["temporal/depth.hpp", "depth_graph_shape::SpecializeVerifiedGraph("],
+        ["dlssnr.hpp", "inline constexpr temporal_backend::DepthPolicy RequestedTemporalDepthPolicy()"],
+        ["temporal/depth_worker.hpp", "inline constexpr bool DA2_RESEARCH_BUILD = false;"],
         ["temporal_client.hpp", "const SourceVersion source{.generation = frame.source_generation"],
         ["temporal/backend.cpp", "NexusTemporalRecordResolvedGuidesDx12("],
-        ["temporal/dx12.hpp", "const bool current_model_depth = missing_depth"],
+        ["temporal/dx12.hpp", "const bool fixed_depth = missing_depth && (!DA2_RESEARCH_BUILD"],
         ["shaders/temporal_guides.cs_6_2.hlsl", "const bool plane = Alignment.Load(20u) != 0u;"],
         ["temporal_client.hpp", "bool QueueSceneEdit("],
-        ["temporal/vk_estimator.hpp", "api.enqueue_standalone_estimate(context, &input, &current)"]
+        ["temporal/vk_window.hpp", "std::optional{RequestedTemporalDepthPolicy()}"]
       ],
       "cases": [
         {

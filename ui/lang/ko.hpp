@@ -12,17 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kKo[] = {
-    {"Optical flow and depth estimation", "광학 흐름 및 깊이 추정"},
-    {"Enable optical flow and depth estimation to use independent frame generation.", "독립 프레임 생성을 사용하려면 광학 흐름 및 깊이 추정을 켜세요."},
-    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "게임에서 사용할 수 있는 모션 또는 깊이 데이터가 없는 프레임에 Nexus 광학 흐름 및 깊이 추정을 사용합니다."},
-    {"Depth estimator", "깊이 추정기"},
-    {"DA2 input resolution", "DA2 입력 해상도"},
-    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "적용하려면 게임을 다시 시작하세요. 해상도가 높을수록 GPU 처리 시간과 메모리 사용량이 늘어납니다."},
-    {"Game depth", "게임 깊이"},
-    {"Fixed plane", "고정 평면"},
-    {"DA2 every frame", "프레임마다 DA2"},
-    {"Intermittent DA2 + reprojection", "간헐적 DA2 + 재투영"},
-    {"Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "게임의 깊이 정보가 없을 때 Neural Rendering, DLAA (추정 모션), 독립 프레임 생성이 이를 보완하는 방식을 선택합니다. DA2는 Depth Anything V2입니다."},
+    {"Optical flow estimation", "광학 흐름 추정"},
+    {"Enable optical flow estimation to use independent frame generation.", "독립 프레임 생성을 사용하려면 광학 흐름 추정을 켜세요."},
+    {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "게임 모션 벡터가 없을 때 Nexus 광학 흐름으로 모션을 추정합니다."},
     {"DLAA (Estimated Motion)", "DLAA (추정 모션)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "추정 모션으로 현재 출력 크기에서 NVIDIA DLAA를 사용합니다. 공식 DLSS Super Resolution 런타임이 필요합니다. 시간적 업스케일링이나 DLAA와 함께 사용하면 프레임 속도가 떨어질 수 있으므로 피하세요."},
     {"Motion estimator", "모션 추정"},

@@ -12,17 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kIt[] = {
-    {"Optical flow and depth estimation", "Flusso ottico e stima della profondità"},
-    {"Enable optical flow and depth estimation to use independent frame generation.", "Attiva il flusso ottico e la stima della profondità per usare la generazione indipendente dei fotogrammi."},
-    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Attiva il flusso ottico e la stima della profondità di Nexus per i fotogrammi in cui mancano dati di movimento o profondità utilizzabili forniti dal gioco."},
-    {"Depth estimator", "Stimatore di profondità"},
-    {"DA2 input resolution", "Risoluzione di ingresso DA2"},
-    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Riavvia il gioco per applicare la modifica. Risoluzioni più alte richiedono più tempo e memoria della GPU."},
-    {"Game depth", "Profondità del gioco"},
-    {"Fixed plane", "Piano fisso"},
-    {"DA2 every frame", "DA2 a ogni fotogramma"},
-    {"Intermittent DA2 + reprojection", "DA2 intermittente + riproiezione"},
-    {"Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "Scegli come Neural Rendering, DLAA (movimento stimato) e la generazione indipendente dei fotogrammi suppliscono alla profondità mancante del gioco. DA2 è Depth Anything V2."},
+    {"Optical flow estimation", "Stima del flusso ottico"},
+    {"Enable optical flow estimation to use independent frame generation.", "Attiva la stima del flusso ottico per usare la generazione indipendente dei fotogrammi."},
+    {"Estimate motion with Nexus optical flow when game motion vectors are unavailable.", "Stima il movimento con il flusso ottico di Nexus quando mancano i vettori di movimento del gioco."},
     {"DLAA (Estimated Motion)", "DLAA (movimento stimato)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "Usa NVIDIA DLAA alla risoluzione di uscita corrente con movimento stimato. Richiede il runtime ufficiale di DLSS Super Resolution. Evita di combinarlo con l’upscaling temporale o DLAA: potrebbe ridurre la frequenza dei fotogrammi."},
     {"Motion estimator", "Stima del movimento"},

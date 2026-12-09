@@ -2268,7 +2268,6 @@ inline constexpr uint32_t kHookPoint = 0;
 // a capture matches the present, neutral ones otherwise), 1 = Required (no
 // capture, no NR), 2 = Never (neutral guides always).
 inline constexpr uint32_t kPresentGuides = 0;
-inline constexpr uint32_t kMissingDepthPolicy = static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT);
 inline constexpr uint32_t kIndependentDxgiBackend = static_cast<uint32_t>(ui::independent_fg_panel::Engine::INTEL_XEFG);
 inline constexpr uint32_t kMotionEstimator = 1u;  // NVIDIA Optical Flow
 inline constexpr uint32_t kAmdAnalysisDetail = static_cast<uint32_t>(temporal_backend::AmdAnalysisQuality::FINE);
@@ -2618,10 +2617,7 @@ inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFG
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr char kMissingDepthPolicyKey[] = "NRMissingDepthPolicy";
-inline constexpr char kDepthModelInputKey[] = "NRDepthModelInput";
-inline constexpr std::array<std::string_view, 30> independent_temporal_parameters{
-    kMissingDepthPolicyKey, kDepthModelInputKey,
+inline constexpr std::array<std::string_view, 28> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
@@ -2632,7 +2628,6 @@ inline constexpr std::array<std::string_view, 30> independent_temporal_parameter
     presets::XEFG_HIGH_MULTIPLIER_PACING_KEY,
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
     "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent"};
-inline constexpr size_t kDepthPersistenceCount = 2;
 inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
@@ -2661,8 +2656,6 @@ inline const temporal_backend::Shader kStandaloneCameraShader{
 inline const temporal_backend::Shader kStandaloneSdkDepthShader{
     .data = __standalone_xefg_sdk_depth.data(), .size = __standalone_xefg_sdk_depth.size()};
 inline std::atomic_uint32_t motion_estimator{defaults::kMotionEstimator};
-inline std::atomic_uint32_t missing_depth_policy{defaults::kMissingDepthPolicy};
-inline std::atomic_uint32_t depth_model_input{0u};
 inline std::atomic_uint32_t amd_analysis_detail{defaults::kAmdAnalysisDetail};
 inline std::atomic_uint32_t amd_analysis_size{defaults::kAmdAnalysisSize};
 inline std::atomic_uint32_t amd_analysis_width{0};
@@ -2710,8 +2703,8 @@ inline temporal_backend::ffx_pacing::Settings RequestedFfxPacing() {
 }
 inline std::atomic_bool nvof_temporal_hints{true};
 
-inline temporal_backend::DepthPolicy RequestedTemporalDepthPolicy() {
-  return static_cast<temporal_backend::DepthPolicy>(missing_depth_policy.load(std::memory_order_relaxed));
+inline constexpr temporal_backend::DepthPolicy RequestedTemporalDepthPolicy() {
+  return temporal_backend::DepthPolicy::FIXED_PLANE;
 }
 
 inline temporal_backend::AmdAnalysisSettings RequestedAmdAnalysisSettings() {
@@ -28847,6 +28840,7 @@ inline void OnInitDevice(reshade::api::device* device) {
       auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
       renodx::utils::directx::NativeFromReShadeProxy(&native);
       temporal_media::mf::ObserveDevice(native);
+#if defined(NR_NEXUS_DA2_RESEARCH)
       std::shared_ptr<temporal_backend::client::Module> module;
       {
         std::shared_lock lock(temporal_backend::client::modules.mutex);
@@ -28863,6 +28857,7 @@ inline void OnInitDevice(reshade::api::device* device) {
                          && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional));
         }, temporal_media::early_dx11::Stage, temporal_media::early_dx11::Confirm);
       }
+#endif
     }
   }
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);
@@ -32996,8 +32991,6 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if ((key == "NRAmdAnalysisWidth" || key == "NRNvofAnalysisWidth")
       && !temporal_backend::ValidFixedAnalysisWidth(number, key == "NRAmdAnalysisWidth")) return {};
   if (key == "NRAmdFlowRefinement" && number > static_cast<uint32_t>(temporal_backend::AmdFlowRefinement::HIGH)) return {};
-  if (key == kMissingDepthPolicyKey && number > static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT)) return {};
-  if (key == kDepthModelInputKey && !temporal_backend::ValidDepthModelInput(number)) return {};
   if (key == "NRNvofOutputGrid" && !temporal_backend::ValidNvofOutputGrid(number)) return {};
   // Disk observation also reads historical preferences, before the loader
   // maps them to the currently available independent XeFG range.
@@ -33312,7 +33305,7 @@ struct Setting {
   }
   // A player's change: the value, its config write and its restart.
   void Commit(float value) const {
-    if (!CanWrite() || !AcceptsValue(value)) return;
+    if (!AcceptsValue(value)) return;
     if (u == &present_sdr_restore_policy
         && !present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
     const bool model_selection = IsModelSelection();
@@ -33371,12 +33364,6 @@ struct Setting {
       return rule != nullptr && value >= rule->minimum && value <= rule->maximum && std::floor(value) == value;
     }
     return u != &xefg_interpolations || ui::independent_fg_panel::IsSelectableXeFGInterpolationCount(value);
-  }
-
-  bool CanWrite() const {
-    if (u != &missing_depth_policy && u != &depth_model_input) return true;
-    std::shared_lock lock(present_restore_configuration.mutex);
-    return present_restore_configuration.global_writable;
   }
 
   const char* key;
@@ -33452,10 +33439,6 @@ inline constexpr Setting kSetTemporalGuideEstimation{
 inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetMotionEstimator{
     "NRMotionEstimator", &motion_estimator, defaults::kMotionEstimator, SettingEffect::kNone};
-inline constexpr Setting kSetMissingDepthPolicy{
-    kMissingDepthPolicyKey, &missing_depth_policy, defaults::kMissingDepthPolicy, SettingEffect::kNone};
-inline constexpr Setting kSetDepthModelInput{
-    kDepthModelInputKey, &depth_model_input, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisDetail{
     "NRAmdAnalysisDetail", &amd_analysis_detail, defaults::kAmdAnalysisDetail, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisSize{
@@ -34088,7 +34071,7 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
     &kSetHookPoint, &kSetPresentGuides, &kSetPresentEncoding,
-    &kSetTemporalGuideEstimation, &kSetNativeDlaa, &kSetMotionEstimator, &kSetMissingDepthPolicy, &kSetDepthModelInput,
+    &kSetTemporalGuideEstimation, &kSetNativeDlaa, &kSetMotionEstimator,
     &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
     &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetAmdFlowRefinement, &kSetNvofPreset,
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
@@ -34434,7 +34417,7 @@ inline void ResetSettings(std::initializer_list<SettingGroup> groups) {
     const auto before = ActiveNrModelRequests();
     for (const SettingGroup& group : groups) {
       for (const Setting* setting : group) {
-        if (!setting->Modified() || !setting->CanWrite()) continue;
+        if (!setting->Modified()) continue;
         if (setting->spatial_field != nullptr) {
           spatial_geometry = true;
           continue;
@@ -35491,82 +35474,6 @@ inline void DrawTemporalParameterSaveStatus(std::span<const TemporalParameterSav
   }
 }
 
-inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
-  using temporal_backend::DepthPolicy;
-  constexpr const char* kPolicies[] = {"Fixed plane", "DA2 every frame", "Intermittent DA2 + reprojection"};
-  const bool writable = kSetMissingDepthPolicy.CanWrite();
-  ImGui::BeginDisabled(!writable);
-  ChoiceSetting(text, kSetMissingDepthPolicy, "Depth estimator", kPolicies,
-      "Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.");
-  constexpr const char* kModelInputs[] = {
-      "518 x 294", "720p (1274 x 714)", "1080p (1918 x 1078)", "4K (3836 x 2156)",
-  };
-  static_assert(std::size(kModelInputs) == temporal_backend::DEPTH_MODEL_EXTENTS.size());
-  ChoiceSetting(text, kSetDepthModelInput, "DA2 input resolution", kModelInputs, nullptr);
-  ImGui::TextWrapped("%s", ui::Tr("Restart the game to apply. Higher resolutions use more GPU time and memory."));
-  ImGui::EndDisabled();
-  if (writable) {
-    DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).first<kDepthPersistenceCount>());
-  } else {
-    ImGui::TextWrapped("%s", ui::Tr("Newer or invalid game configuration is read-only."));
-  }
-  std::optional<DepthPolicy> active;
-  bool ready = false;
-  bool native = false;
-  bool plane = false;
-  const auto* device = (runtime != nullptr ? runtime->get_device() : nullptr);
-  if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && runtime->get_back_buffer_count() != 0) {
-    using temporal_backend::vulkan::DepthSource;
-    const auto present = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
-        reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
-    if (present.guide_depth) {
-      active = present.guide_depth->policy;
-      ready = present.guide_depth->source != DepthSource::UNAVAILABLE;
-      native = present.guide_depth->source == DepthSource::NATIVE;
-      plane = present.guide_depth->source == DepthSource::FALLBACK_PLANE;
-    }
-  } else if (const auto output = MatchRuntimeOutput(runtime); output) {
-    RuntimeTryLock lock(runtime_mutex);
-    if (lock.owns_lock()) {
-      const auto found = std::ranges::find_if(present_streams,
-          [&](const auto& entry) { return entry.second.application_output == output; });
-      if (found != present_streams.end()) {
-        const auto& scene = found->second;
-        const auto sequence = scene.temporal_source.pair.current.source.sequence;
-        for (const auto* delivery : {&scene.temporal_delivery, &scene.standalone_guides, &scene.temporal_nr_guides}) {
-          if (!delivery->depth_policy || !delivery->HasGuides(scene.temporal_epoch, sequence)) continue;
-          active = delivery->depth_policy;
-          ready = delivery->guides.depth_ready;
-          native = ready && delivery->native_depth;
-          if (ready && !native && *active != DepthPolicy::FIXED_PLANE) {
-            const auto coverage = delivery->ReadDepthCoverage();
-            plane = (coverage == temporal_backend::DepthCoverage::UNAVAILABLE
-                     || coverage == temporal_backend::DepthCoverage::INCOMPLETE);
-          }
-          break;
-        }
-      }
-    }
-  }
-  if (active) {
-    ImGui::TextWrapped("%s · %s", ui::Tr("Current"), ui::Tr(kPolicies[static_cast<uint32_t>(*active)]));
-  } else {
-    const auto policy = static_cast<uint32_t>(RequestedTemporalDepthPolicy());
-    const auto line = std::string(ui::Tr("Current")) + " · " + ui::Tr(kPolicies[policy]);
-    ImGui::Dummy({0.f, ImGui::CalcTextSize(line.c_str(), nullptr, false, ImGui::GetContentRegionAvail().x).y});
-  }
-  if (native) {
-    ImGui::TextUnformatted(ui::Tr("Game depth"));
-  } else if (plane) {
-    ImGui::TextUnformatted(ui::Tr("Fixed plane"));
-  } else if (active && !ready) {
-    ImGui::TextUnformatted(ui::Tr("Waiting for first valid frame"));
-  } else {
-    // The live coverage state can change on every frame.
-    ImGui::Dummy({0.f, ImGui::GetTextLineHeight()});
-  }
-}
-
 struct MotionEstimatorObservation {
   temporal_backend::MotionSourceDx12 produced_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   std::optional<temporal_backend::MotionSourceDx12> nr_source;
@@ -35827,8 +35734,8 @@ inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd, b
 }
 
 inline void DrawTemporalGuideEstimationToggle(const ui::PanelText& text) {
-  ToggleSetting(text, kSetTemporalGuideEstimation, "Optical flow and depth estimation",
-      "Enable Nexus optical flow and depth estimation for frames without usable game guides.",
+  ToggleSetting(text, kSetTemporalGuideEstimation, "Optical flow estimation",
+      "Estimate motion with Nexus optical flow when game motion vectors are unavailable.",
       /*wrap_label=*/true);
 }
 
@@ -35845,7 +35752,6 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
   constexpr const char* kNvofPresets[] = {"Quality", "Balanced", "Performance"};
   ChoiceSetting(text, kSetMotionEstimator, "Motion estimator", kMotionEstimators,
       "Choose the motion estimator for frames without usable game motion.", {}, kMotionEstimatorValues);
-  DrawMissingDepthPolicy(runtime, text);
   const bool nvof_selected = motion_estimator.load(std::memory_order_relaxed) == 1u;
   const auto observation = ObserveMotionEstimator(runtime);
   const bool shown_amd_refinement = DrawMotionEstimatorObservation(observation, nvof_selected);
@@ -35928,7 +35834,7 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
     }
   }
   DrawAmdMotionAnalysis(observation.amd, /*show_status=*/!shown_amd_refinement);
-  DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<kDepthPersistenceCount, kMotionPersistenceCount>());
+  DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).first<kMotionPersistenceCount>());
 }
 
 inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
@@ -36089,9 +35995,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
                      "Works independently of Neural Rendering. Restart the game after enabling it for the first time.");
   ImGui::EndDisabled();
   if (!estimation && !vfg_controls) {
-    ImGui::TextWrapped("%s", text.Tr("Enable optical flow and depth estimation to use independent frame generation."));
+    ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use independent frame generation."));
   }
-  if (estimation) DrawMissingDepthPolicy(runtime, text);
   settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   const auto status = panel::Project(settings, actual, estimation || vfg_for_window);
@@ -36330,7 +36235,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else if (status.progress == panel::Progress::UNAVAILABLE || status.enable_restart) {
     ImGui::TextWrapped("%s", ui::Tr(panel::RecoveryLabel(actual.availability)));
   }
-  DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<kDepthPersistenceCount + kMotionPersistenceCount>(),
+  DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<kMotionPersistenceCount>(),
       settings.enabled.awaiting_disk || settings.engine.awaiting_disk || settings.xefg_single_color.awaiting_disk
           || settings.hook_policy.awaiting_disk || settings.vfg_multiplier.awaiting_disk || settings.vfg_model.awaiting_disk,
       settings.enabled.save_failed || settings.engine.save_failed || settings.xefg_single_color.save_failed
@@ -41243,20 +41148,6 @@ inline void LoadConfiguration() {
   }
   native_dlaa_enabled = SanitizeEnumKey(saved_native_dlaa, 0u, 0u, 1u, kSetNativeDlaa.key);
   motion_estimator = SanitizeEnumKey(saved_motion_estimator, defaults::kMotionEstimator, 0u, 1u, kSetMotionEstimator.key);
-  uint32_t saved_depth_policy = defaults::kMissingDepthPolicy;
-  if (const auto raw = ReadPresentRestoreRaw(kSetMissingDepthPolicy.key)) {
-    const auto parsed = ParseIndependentTemporalParameterValue(0, *raw);
-    if (parsed) {
-      saved_depth_policy = static_cast<uint32_t>(*parsed);
-    } else {
-      NoteIniIssue(kSetMissingDepthPolicy.key, "Invalid depth policy");
-    }
-  }
-  missing_depth_policy.store(saved_depth_policy, std::memory_order_relaxed);
-  uint32_t saved_depth_model_input = 0;
-  read_temporal_setting(kSetDepthModelInput, &saved_depth_model_input);
-  depth_model_input.store(saved_depth_model_input, std::memory_order_relaxed);
-  temporal_backend::client::ConfigureDepthModelInput(static_cast<temporal_backend::DepthModelInput>(saved_depth_model_input));
   amd_analysis_detail = SanitizeEnumKey(saved_amd_analysis_detail, defaults::kAmdAnalysisDetail, 0u, 1u, kSetAmdAnalysisDetail.key);
   amd_analysis_size = SanitizeEnumKey(saved_amd_analysis_size, defaults::kAmdAnalysisSize, 0u, 4u, kSetAmdAnalysisSize.key);
   amd_analysis_width = (temporal_backend::ValidFixedAnalysisWidth(saved_amd_analysis_width, true)
