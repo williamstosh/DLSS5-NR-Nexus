@@ -59,7 +59,7 @@ class PhysicalPresentHistory {
   void SetDisplayEpoch(uint64_t epoch) noexcept { epoch_ = epoch; }
 
   Clock::time_point Earliest(uint32_t fps, std::optional<Clock::time_point> preceding = {}) const noexcept {
-    if (fps == 0) return {};
+    if (fps == 0 || timing_only_) return {};
     const auto count = accepted_.size() + (preceding ? 1u : 0u);
     if (count < fps) return {};
     const auto index = count - fps;
@@ -69,7 +69,7 @@ class PhysicalPresentHistory {
   Clock::time_point DisplayCallFloor(uint32_t fps, Clock::duration tail,
                                      std::optional<Clock::time_point> preceding_display = {}) const noexcept {
     const auto count = accepted_.size() + (preceding_display ? 1u : 0u);
-    if (fps == 0 || count < fps) return {};
+    if (fps == 0 || timing_only_ || count < fps) return {};
     const auto index = count - fps;
     if (index == accepted_.size()) return *preceding_display + std::chrono::seconds(1) - tail;
     const auto& entry = accepted_[index];
@@ -110,6 +110,10 @@ class PhysicalPresentHistory {
 
   void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {},
               size_t recent_only = 0) {
+    if ((recent_only != 0) != timing_only_) {
+      accepted_.clear();
+      timing_only_ = recent_only != 0;
+    }
     while (!accepted_.empty() && std::max(accepted_.front().display, accepted_.front().reported_by)
                                     + std::chrono::seconds(1) <= called) {
       accepted_.pop_front();
@@ -118,13 +122,17 @@ class PhysicalPresentHistory {
     accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_});
   }
 
-  void Reset() noexcept { accepted_.clear(); }
+  void Reset() noexcept {
+    accepted_.clear();
+    timing_only_ = false;
+  }
 
  private:
   // The same output and configured cap share one second of successful calls
   // across source changes. Failed attempts do not spend that budget.
   std::deque<Entry> accepted_;
   uint64_t epoch_ = 0;
+  bool timing_only_ = false;
 };
 
 constexpr bool SourceBudgetOffer(Clock::time_point now, Clock::time_point due, bool wait_for_source) noexcept {
