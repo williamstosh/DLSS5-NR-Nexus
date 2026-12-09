@@ -119,6 +119,9 @@ struct Observation {
   // original source period, capped at this B's natural time plus that period.
   // Only evaluates a currently writable I after a real busy B; never wakes B.
   std::optional<double> base_retry_recovery_until;
+  // Same-source physical B acceptance plus its measured output tail. This
+  // spacing hint is separate from a matched scan and never grants capacity.
+  std::optional<double> previous_base_estimate_at;
 };
 
 struct Choice {
@@ -126,6 +129,7 @@ struct Choice {
   uint32_t phase = 0;
   std::optional<double> wake_at;
   std::optional<double> display_at;
+  double preferred_advance_ms = 0.;
 };
 
 // Called once at source admission. No displayed/accepted previous-B time enters
@@ -333,11 +337,19 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
     if (!valid_opportunity(opportunity)) continue;
     uint32_t ready = 0;
     double expected_display = opportunity.display_at;
+    double preferred_advance = 0.;
     for (const auto& phase : input.phases) {
       if (!valid_phase(phase)) continue;
       if (fixed && phase.state == PhaseState::READABLE) continue;
       if (fixed && phase.not_before && opportunity.display_at < *phase.not_before) continue;
-      const auto nominal = nominal_for(phase, opportunity);
+      const auto original_nominal = nominal_for(phase, opportunity);
+      auto nominal = original_nominal;
+      if (!fixed && !current_image_only && !input.previous_base_output_at && input.previous_base_estimate_at
+          && !phase.not_before && phase.state == PhaseState::READABLE && phase.index == input.last_phase + 1) {
+        // An early publication can improve spacing between the preceding B
+        // and this group's unchanged B. Keep forecasts on the source clock.
+        nominal = std::min(nominal, group.PhaseAt(phase.index, input.previous_base_estimate_at));
+      }
       auto start = start_for(phase, opportunity);
       if (!fixed && !source_gap) start = std::max(start, nominal - phase.tail_ms);
       const auto submit_tail = phase.submit_tail_ms.value_or(phase.tail_ms);
@@ -352,6 +364,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         if (ready == input.retry_phase && ready != 0) continue;
         if (phase.index == input.retry_phase || phase.index > ready) {
           ready = phase.index;
+          preferred_advance = nominal < original_nominal ? std::max(0., original_nominal - phase.tail_ms - input.now) : 0.;
           if (!fixed) expected_display = (source_gap ? start + scan_tail : std::max(nominal, start + scan_tail));
         }
       } else {
@@ -359,7 +372,8 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
         if (next > input.now) wake = std::min(wake, next);
       }
     }
-    if (ready != 0) return {.action = Action::IMAGE, .phase = ready, .display_at = expected_display};
+    if (ready != 0) return {.action = Action::IMAGE, .phase = ready, .display_at = expected_display,
+                            .preferred_advance_ms = preferred_advance};
   }
   if (std::isfinite(wake)) return {.wake_at = wake};
   // A complete sequence keeps its last I-to-B interval. If a later phase

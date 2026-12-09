@@ -578,7 +578,7 @@ class Window {
     pacing::exact::Rational exact;
   };
 
-  struct ScannedBase {
+  struct BaseTime {
     uint64_t epoch;
     uint64_t sequence;
     uint64_t clock_epoch;
@@ -623,7 +623,7 @@ class Window {
     bool playout_has_previous_base_scan = false;
     bool playout_exhausted_without_image = false;
     int64_t playout_target_us = 0, playout_base_us = 0, playout_baseline_us = 0;
-    int64_t playout_previous_base_scan_us = 0;
+    int64_t playout_previous_base_scan_us = 0, playout_preferred_advance_us = 0;
     int64_t playout_i1_forecast_us = 0, playout_wait_us = 0, playout_source_period_us = 0;
     int64_t opportunity_us = 0, opportunity_width_us = 0, natural_base_us = 0;
     bool reachable_base = false, used_rolling_plan = false, fixed_opportunity = false, observed_cadence = false;
@@ -680,7 +680,7 @@ class Window {
   std::array<BaseReadiness, 2> accepted_base_readiness_;
   Clock::time_point last_output_submit_begin_, last_output_submitted_;
   Clock::time_point last_output_scan_;
-  std::optional<ScannedBase> previous_base_scan_;
+  std::optional<BaseTime> previous_base_scan_, previous_base_estimate_;
   Clock::time_point last_output_budget_wait_;
   Clock::time_point cap_idle_begin_, cap_idle_end_;
   bool last_output_was_base_ = false;
@@ -1921,8 +1921,8 @@ inline void Window::ObserveOutput() noexcept {
   }
   if (!history_) return;
   if (last_picture_.IsBase() && last_picture_.source == history_->sequence) {
-    previous_base_scan_ = ScannedBase{.epoch = history_->epoch, .sequence = history_->sequence,
-                                     .clock_epoch = pacing_epoch_, .at = clock_sample};
+    previous_base_scan_ = BaseTime{.epoch = history_->epoch, .sequence = history_->sequence,
+                                   .clock_epoch = pacing_epoch_, .at = clock_sample};
   }
   const auto& base = accepted_base_readiness_[history_->sequence % accepted_base_readiness_.size()];
   if (base.display_ready != Clock::time_point{}) {
@@ -2391,6 +2391,7 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingBool(pending.playout_has_previous_base_scan, "ProductPlayoutHasPreviousBScan"),
         TraceLoggingBool(pending.playout_exhausted_without_image, "ProductPlayoutExhaustedWithoutImage"),
         TraceLoggingInt64(pending.playout_previous_base_scan_us, "ProductPlayoutPreviousBScanFromArrivalUs"),
+        TraceLoggingInt64(pending.playout_preferred_advance_us, "ProductPlayoutPreferredAdvanceUs"),
         TraceLoggingInt64(pending.playout_target_us, "ProductPlayoutTargetFromArrivalUs"),
         TraceLoggingInt64(pending.playout_base_us, "ProductPlayoutBFromArrivalUs"),
         TraceLoggingInt64(pending.playout_baseline_us, "ProductPlayoutBaselineBFromArrivalUs"),
@@ -2718,10 +2719,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       const auto base_start = (fixed ? pacing::FixedDecisionAt(base_slot, fixed_clock_.PeriodMs(), base_tail, timer_tail)
                                      : std::max(writable, base_slot - base_tail));
-      std::optional<double> previous_base_output;
-      if (previous_base_scan_ && previous_base_scan_->epoch == pending.source.epoch
-          && previous_base_scan_->sequence == history_->sequence && previous_base_scan_->clock_epoch == pacing_epoch_) {
-        previous_base_output = Milliseconds(previous_base_scan_->at);
+      const auto previous_time = [&](const std::optional<BaseTime>& sample) -> std::optional<double> {
+        if (sample && sample->epoch == pending.source.epoch && sample->sequence == history_->sequence
+            && sample->clock_epoch == pacing_epoch_) return Milliseconds(sample->at);
+        return std::nullopt;
+      };
+      const auto previous_base_output = previous_time(previous_base_scan_);
+      auto previous_base_estimate = batch->media ? std::nullopt : previous_time(previous_base_estimate_);
+      if (previous_base_estimate && output_queued_ && last_picture_.IsBase() && last_picture_.source == history_->sequence) {
+        previous_base_estimate = std::max(*previous_base_estimate, now);
       }
       const bool base_source_pending = base_copy.Pending() && !pending.base_dependency_queued && !base_staged;
       const auto image_limit = (retry_base && pending.base_retry_recovery_until
@@ -2751,7 +2757,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           ? std::optional(full_scan_ms) : std::nullopt),
                                       .base_source_pending = base_source_pending,
                                       .base_retry_tail_ms = copy_submit + (fixed ? 0. : Milliseconds(base_display_cost_)),
-                                      .base_retry_recovery_until = pending.base_retry_recovery_until});
+                                      .base_retry_recovery_until = pending.base_retry_recovery_until,
+                                      .previous_base_estimate_at = previous_base_estimate});
       if (!fixed && choice.action == playout::Action::IMAGE && choice.display_at) {
         choice.display_at = std::max(*choice.display_at, earliest_distinct_scan);
       }
@@ -2781,6 +2788,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         pending.playout_has_previous_base_scan = previous_base_output.has_value();
         pending.playout_exhausted_without_image = exhausted_without_image;
         pending.playout_previous_base_scan_us = (previous_base_output ? from_arrival(*previous_base_output) : 0);
+        pending.playout_preferred_advance_us = static_cast<int64_t>(1000. * choice.preferred_advance_ms);
         pending.playout_base_us = from_arrival(group.base_at);
         pending.playout_baseline_us = from_arrival(pending.playout_baseline_b);
         pending.playout_target_us = from_arrival(choice.display_at.value_or(choice.wake_at.value_or(baseline_b)));
@@ -2948,6 +2956,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       last_fixed_slot_ = chosen_slot;
       if (last_fixed_slot_ && sync > 1) *last_fixed_slot_ += sync - 1;
       last_picture_ = {pending.source.sequence, pacing::BASE_PHASE};
+      // Start at this B's actual physical handoff. Its copy/submit/scan tail
+      // was estimated before the call; time already spent is counted once.
+      if (!pending.base_readiness.pending_at_present) {
+        previous_base_estimate_ = BaseTime{.epoch = pending.source.epoch, .sequence = pending.source.sequence,
+                                           .clock_epoch = pacing_epoch_,
+                                           .at = std::max(last_output_submitted_, TimeAt(now + base_tail))};
+      }
       last_base_used_optional_slot_ = pending.used_optional_slot;
       if (pending.source.sequence != 0) {
         // The earliest legitimate B-only opportunity remains a clock sample
