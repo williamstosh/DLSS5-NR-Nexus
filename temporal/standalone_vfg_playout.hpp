@@ -92,7 +92,7 @@ struct SourceBudgetLease {
 };
 
 struct SubmitBudget {
-  enum class Mode { PER_FRAME, SOURCE_GROUP };
+  enum class Mode { PER_FRAME, SOURCE_GROUP, VRR_INTERVAL };
 
   double next_at = 0., interval_ms = 0.;
   Mode mode = Mode::PER_FRAME;
@@ -103,8 +103,15 @@ struct SubmitBudget {
     return next_at - (mode == Mode::SOURCE_GROUP ? source_phase_allowance * interval_ms : 0.);
   }
 
+  SubmitBudget WithVrrSpacing(double previous_call, std::optional<double> previous_scan) const noexcept {
+    // A source interval may have paid for this group, but it cannot make the
+    // panel's next refresh occur before the preceding physical picture.
+    const auto previous = std::max(previous_call, previous_scan.value_or(previous_call));
+    return {std::max(next_at, previous + interval_ms), interval_ms, Mode::VRR_INTERVAL};
+  }
+
   SubmitBudget After(double submitted_at) const noexcept {
-    if (mode == Mode::SOURCE_GROUP) return AfterUnpaced(submitted_at);
+    if (mode != Mode::PER_FRAME) return AfterUnpaced(submitted_at);
     // The existing per-frame route preserves its phase through a late wake.
     // After missing a whole interval, idle time no longer funds a correction.
     const auto next = next_at + interval_ms;

@@ -555,6 +555,21 @@ inline void CheckRollingPhysicalLimit() {
                                     playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(vfg::TimeAt(paid.Earliest(2)) < start + 998ms && history.Earliest(VRR_CAP) == start + 1s,
         "VFG a paid 3x source cannot spend a 117th physical call inside the first second");
+
+  // A 3x source with a VRR ceiling: I1 was submitted at 0 and displayed at
+  // 2.9993 ms. I2's 7.5927 ms call and .3058 ms tail gave a 4.8992 ms gap.
+  const auto interval = 1000. / VRR_CAP;
+  const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
+                                      .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
+  Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");
+  const auto pending_scan = source.WithVrrSpacing(0., std::nullopt);
+  const auto observed_scan = source.WithVrrSpacing(0., 2.9993);
+  Check(pending_scan.Earliest(2) == interval && observed_scan.Earliest(2) == 2.9993 + interval,
+        "a paid source cannot borrow the next VRR call, and a matched late scan advances its floor");
+  const auto late = observed_scan.next_at + .6;
+  Check(observed_scan.After(late).Earliest(2) == late + interval
+            && source.WithVrrSpacing(-2. * interval, std::nullopt).next_at == source.next_at,
+        "the next VRR picture does not catch up a late call or forgive outstanding physical debt");
 }
 
 inline void CheckNaturallyPaidSourceBudget() {

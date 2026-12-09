@@ -2670,6 +2670,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const bool fixed = (!allow_tearing && !driver_vrr_active && fixed_clock_.IsValid() && !cancel_output
                         && (paired || pending.playout || cap != 0));
     const bool source_paced = (!fixed && cap != 0 && paired && !batch->media && source_budget_active());
+    const bool vrr_cap = (driver_vrr_active && cap != 0 && refresh_rate_.Denominator != 0
+                          && static_cast<uint64_t>(cap) * refresh_rate_.Denominator <= refresh_rate_.Numerator);
+    const bool group_borrow = source_paced && !vrr_cap;
     const double step = (source_paced ? min_display_step : std::max(min_display_step, cap_period));
     const double fixed_budget_wait_floor = (fixed && cap != 0 && last_output_submitted_ != Clock::time_point{}
                                                 ? Milliseconds(last_output_submitted_) + cap_period : now);
@@ -2713,12 +2716,16 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         next_submit = Milliseconds(last_output_submit_begin_) + cap_period;
       }
       physical_budget = playout::SubmitBudget{next_submit, cap_period};
+      if (vrr_cap && last_output_submit_begin_ != Clock::time_point{}) {
+        physical_budget = physical_budget->WithVrrSpacing(Milliseconds(last_output_submit_begin_),
+            last_output_scan_ != Clock::time_point{} ? std::optional(Milliseconds(last_output_scan_)) : std::nullopt);
+      }
     }
-    // On the source-paced route this is an egress bound only. The original
-    // playout still owns phase timing and uses the same B protection as cap=0.
+    // Above the active VRR range a paid source keeps its playout contract.
+    // Within the range, reserve each real physical call for both I and B.
     std::optional<playout::CappedOutput> capped_output;
     playout::PresentationWork capped_base_work;
-    if (physical_budget && !fixed && !cancel_output && !source_paced) {
+    if (physical_budget && !fixed && !cancel_output && !group_borrow) {
       const playout::PresentationWork base_work{.record_ms = Milliseconds(copy_cost_),
           .gpu_copy_ms = Milliseconds(base_copy_gpu_cost_), .submit_ms = Milliseconds(submit_cost_),
           .display_ms = Milliseconds(base_display_cost)};
@@ -3158,7 +3165,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // A legal copy into the owner's current buffer may run during this
     // interval. Consume the output budget only at physical Present.
     const bool delivered_image = (last_picture_.source == pending.source.sequence && !last_picture_.IsBase());
-    const auto source_phase_allowance = (source_paced && (generated || delivered_image) ? multiplier - 1 : 0u);
+    const auto source_phase_allowance = (group_borrow && (generated || delivered_image) ? multiplier - 1 : 0u);
     if (source_phase_allowance != 0) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
     const auto budget_target = (submit_budget != nullptr && !fixed
