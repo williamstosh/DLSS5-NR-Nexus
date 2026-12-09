@@ -479,7 +479,7 @@
         ["temporal/dx11_frontend.hpp", "input.producer_value = host_gui_ready_value;"],
         ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done)"],
         ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, sync, flags, 0, current, pending.last_read)"],
-        ["temporal/standalone_vfg_window.hpp", "generator.BeginEndpointCheck(submitted, &cuda_complete)"],
+        ["temporal/standalone_vfg_window.hpp", "generator.BeginCompletedEndpointCheck(submitted)"],
         ["temporal/standalone_vfg_window.hpp", "generator.FinishEndpointCheck(submitted)"],
         ["temporal/vfg_generator_dx12.hpp", "resources.cuda.copy_device_to_device("],
         ["temporal/standalone_vfg_window.hpp", "pending.playout = playout::Admit({"],

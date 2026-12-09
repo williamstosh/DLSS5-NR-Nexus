@@ -184,6 +184,7 @@ struct Batch {
   // A signal advanced during error cleanup does not set a ready bit.
   std::atomic_uint32_t ready_phases{0};
   std::atomic_uint32_t duplicate_phases{0};
+  std::atomic_uint32_t unverified_phases{0};
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_values{};
 #if defined(NR_NEXUS_DEV_CONTROL)
   vfg::RunTraceContext run_trace;
@@ -762,13 +763,17 @@ class PhaseVerifier {
   struct Result {
     vfg::Error error;
     bool certified_phase = false;
+
+    bool CanVerifyNext() const noexcept {
+      return error.Ok() || error.status == vfg::Status::ENDPOINT_READBACK_FAILED;
+    }
   };
 
   PhaseVerifier() : thread_([this](std::stop_token stop) { Run(stop); }) {}
 
   bool Enqueue(const Work& work) {
     std::unique_lock lock(mutex_);
-    if (!result_.error.Ok() || submitted_ == work_.size()) return false;
+    if (!result_.CanVerifyNext() || submitted_ == work_.size()) return false;
     if (work.batch.cancelled.load(std::memory_order_acquire)
         && (!work.time_after_base || !work.batch.base_presented.load(std::memory_order_acquire))) return false;
     work_[submitted_++].emplace(work);
@@ -788,12 +793,19 @@ class PhaseVerifier {
     auto& batch = work.batch;
     auto& generator = work.generator;
     const auto& submitted = work.submitted;
-    if (batch.cancelled.load(std::memory_order_acquire)) {
+    const auto needs_image = [&] {
+      if (!batch.output_closed.load(std::memory_order_acquire) && !batch.cancelled.load(std::memory_order_acquire)) {
+        return true;
+      }
+      if (!work.time_after_base) return false;
       std::shared_lock lock(work.worker.mutex);
-      if (!work.time_after_base || !work.worker.CanTimeClosedPhase(batch, work.request_revision)) return {};
-    }
+      return work.worker.CanTimeClosedPhase(batch, work.request_revision);
+    };
+    if (!needs_image()) return {};
     Clock::time_point cuda_complete;
-    const auto started = generator.BeginEndpointCheck(submitted, &cuda_complete);
+    if (const auto error = generator.WaitForPhaseExport(submitted, &cuda_complete); !error.Ok()) return {.error = error};
+    if (!needs_image()) return {};
+    const auto started = generator.BeginCompletedEndpointCheck(submitted);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (work.timing != nullptr) {
       work.timing->endpoint_enqueued = xefg_stage_timing::Qpc();
@@ -810,7 +822,14 @@ class PhaseVerifier {
       work.timing->endpoint_complete = xefg_stage_timing::Qpc();
     }
 #endif
-    if (!result) return {.error = result.error};
+    if (!result) {
+      if (result.error.status == vfg::Status::ENDPOINT_READBACK_FAILED) {
+        // The GPU read retired, but this phase can no longer become a certified image.
+        batch.unverified_phases.fetch_or(1u << phase, std::memory_order_release);
+        work.worker.NotifyOutput();
+      }
+      return {.error = result.error};
+    }
     std::unique_lock publish(work.worker.mutex);
     const bool live = !batch.cancelled.load(std::memory_order_acquire) && !batch.output_closed.load(std::memory_order_acquire);
     // A normal B acceptance can overtake the first Run. Learn from the
@@ -865,11 +884,13 @@ class PhaseVerifier {
     std::unique_lock lock(mutex_);
     while (wake_.wait(lock, stop, [&] { return retired_ < submitted_; })) {
       auto& entry = work_[retired_];
-      if (result_.error.Ok()) {
+      if (result_.CanVerifyNext()) {
         lock.unlock();
         const auto verified = Verify(*entry);
         lock.lock();
-        result_.error = verified.error;
+        if (!verified.error.Ok()) {
+          result_.error = verified.error;
+        }
         result_.certified_phase |= verified.certified_phase;
       }
       entry.reset();
@@ -2599,7 +2620,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (paired) {
       const auto ready = batch->ready_phases.load(std::memory_order_acquire);
       const auto completed = pending.images->image_ready->GetCompletedValue();
-      const auto failed = pending.failed_phases | batch->duplicate_phases.load(std::memory_order_acquire);
+      const auto failed = pending.failed_phases | batch->duplicate_phases.load(std::memory_order_acquire)
+          | batch->unverified_phases.load(std::memory_order_acquire);
       const bool finished = batch->finished.load(std::memory_order_acquire);
       if (completed != UINT64_MAX) {
         for (auto i = pending.next_phase; i < batch->EndPhase(); ++i) {

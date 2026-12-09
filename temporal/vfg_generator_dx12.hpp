@@ -53,6 +53,7 @@ enum class Status : uint8_t {
   OUTPUT_ALLOCATION_FAILED,
   OUTPUT_NOT_READY,
   INVALID_STATE,
+  ENDPOINT_READBACK_FAILED,
 };
 
 struct Error {
@@ -839,14 +840,15 @@ class Generator {
     return {.phase = phase, .output_slot = output_slot, .submitted_value = output_value};
   }
 
-  // A successful per-phase CUDA event and the exported fence certify the
-  // picture. The private comparator owns its reads until Finish returns.
-  [[nodiscard]] Error BeginEndpointCheck(const PhaseSubmission& submission,
-                                        std::chrono::steady_clock::time_point* cuda_complete = nullptr) noexcept {
+  // Observe this export before admitting any D3D read. The display may
+  // have closed the pair while the verifier was waiting for its CUDA event.
+  [[nodiscard]] Error WaitForPhaseExport(const PhaseSubmission& submission,
+                                       std::chrono::steady_clock::time_point* cuda_complete = nullptr) noexcept {
     using namespace internal;
     if (!resources_ || pending_endpoint_phase_ || !submission || submission.output_slot >= OUTPUT_SLOT_COUNT) {
-      return {Status::INVALID_STATE, "BeginEndpointCheck"};
+      return {Status::INVALID_STATE, "WaitForPhaseExport"};
     }
+    completed_export_ = {};
     auto& resources = *resources_;
     {
       CurrentContext context(resources.cuda, resources.context);
@@ -864,6 +866,15 @@ class Generator {
         return {Status::CUDA_FAILED, "cuCtxPopCurrent_v2", result};
       }
     }
+    completed_export_ = submission;
+    return {};
+  }
+
+  [[nodiscard]] Error BeginCompletedEndpointCheck(const PhaseSubmission& submission) noexcept {
+    using namespace internal;
+    if (!resources_ || !completed_export_.Matches(submission)) return {Status::INVALID_STATE, "BeginCompletedEndpointCheck"};
+    completed_export_ = {};
+    auto& resources = *resources_;
     const auto output_value = submission.submitted_value;
     const auto completed = resources.output_fence->GetCompletedValue();
     if (completed == REMOVED_FENCE_VALUE) {
@@ -883,6 +894,12 @@ class Generator {
     return {};
   }
 
+  [[nodiscard]] Error BeginEndpointCheck(const PhaseSubmission& submission,
+                                        std::chrono::steady_clock::time_point* cuda_complete = nullptr) noexcept {
+    if (const auto error = WaitForPhaseExport(submission, cuda_complete); !error.Ok()) return error;
+    return BeginCompletedEndpointCheck(submission);
+  }
+
   // The SDK can return an endpoint on a cut. Only the completed comparison
   // can certify this output. A later phase's submit failure leaves this check valid.
   [[nodiscard]] PhaseResult FinishEndpointCheck(const PhaseSubmission& submission) noexcept {
@@ -894,7 +911,8 @@ class Generator {
     bool duplicate_endpoint = false;
     uint32_t endpoint_differences = 0;
     uint64_t sample_witness = 0;
-    const auto hr = resources.endpoints.Finish(&duplicate_endpoint, &endpoint_differences, &sample_witness);
+    bool readback_failed = false;
+    const auto hr = resources.endpoints.Finish(&duplicate_endpoint, &endpoint_differences, &sample_witness, &readback_failed);
     pending_endpoint_phase_ = {};
     const auto completed = resources.output_fence->GetCompletedValue();
     Error error;
@@ -903,7 +921,14 @@ class Generator {
       error = {Status::DEVICE_REMOVED, "Finish VFG endpoint comparison",
                FAILED(removed) ? removed : DXGI_ERROR_DEVICE_REMOVED};
     } else if (FAILED(hr)) {
-      error = {Status::D3D12_FAILED, "Finish VFG endpoint comparison", hr};
+      const auto removed = resources.device->GetDeviceRemovedReason();
+      if (FAILED(removed)) {
+        error = {Status::DEVICE_REMOVED, "GetDeviceRemovedReason", removed};
+      } else {
+        // A failed CPU map after GPU retirement invalidates only this image.
+        error = {(readback_failed ? Status::ENDPOINT_READBACK_FAILED : Status::D3D12_FAILED),
+                 "Finish VFG endpoint comparison", hr};
+      }
     } else if (completed < submission.submitted_value) {
       error = {Status::OUTPUT_NOT_READY, "OutputFence"};
     }
@@ -939,6 +964,7 @@ class Generator {
       return failure_;
     }
     pending_endpoint_phase_ = {};
+    completed_export_ = {};
     if (failure_.status == Status::DEVICE_REMOVED) return failure_;
     if (!failure_.Ok() || !verification_error.Ok()) {
       const auto removed = resources.device->GetDeviceRemovedReason();
@@ -1040,6 +1066,7 @@ class Generator {
   DWORD worker_ = GetCurrentThreadId();
   Error failure_{};
   bool retryable_run_failure_ = false;
+  PhaseSubmission completed_export_{};
   PhaseSubmission pending_endpoint_phase_{};
   uint64_t next_output_value_ = 1;
   uint32_t multiplier_ = 0;

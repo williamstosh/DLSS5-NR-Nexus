@@ -322,7 +322,8 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
   }
 
   [[nodiscard]] HRESULT Finish(bool* duplicate_endpoint, uint32_t* observed_differences = nullptr,
-                               uint64_t* witness = nullptr) noexcept {
+                               uint64_t* witness = nullptr, bool* readback_failed = nullptr) noexcept {
+    if (readback_failed != nullptr) *readback_failed = false;
     if (duplicate_endpoint == nullptr) return E_POINTER;
     *duplicate_endpoint = false;
     auto& state = state_;
@@ -331,7 +332,10 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     void* mapped = nullptr;
     const D3D12_RANGE reads{0, RESULT_BYTES};
     const auto hr = state.readback->Map(0, &reads, &mapped);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+      if (readback_failed != nullptr) *readback_failed = true;
+      return hr;
+    }
     uint32_t differences = 0;
     std::memcpy(&differences, mapped, sizeof(differences));
     if (witness != nullptr && WITNESS_WORDS != 0) {
