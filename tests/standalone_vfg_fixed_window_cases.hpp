@@ -28,6 +28,74 @@ struct WindowPacingFixture {
     return S_OK;
   }
 
+  static void CheckReusableSourceSnapshots(d3d12_test::Gpu* gpu) {
+    using d3d12_test::Check;
+    using standalone_vfg_window_cases::Upload;
+    AsyncWindow window(nullptr);
+    window.reuse_source_storage_ = true;
+    Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&window.copied_)))
+              && SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&window.displayed_reads_))),
+          "VFG snapshot test fences");
+    auto& slot = window.slots_[0];
+    const auto close = [&]() {
+      slot.base.image = gpu->Texture();
+      slot.gui.image = gpu->Texture();
+      slot.textures = std::make_shared<SourceTextures>(SourceTextures{.complete_base = slot.base.image, .ui = slot.gui.image});
+      slot.state = AsyncWindow::State::RETIRING;
+      slot.copy_value = slot.read_value = 7;
+      return slot.textures;
+    };
+    auto first = close();
+    auto* original_b = first->complete_base.Get();
+    auto* original_gui = first->ui.Get();
+    Upload(gpu, original_b, std::vector<uint8_t>(8u * 8u * 4u, 0x51));
+    Upload(gpu, original_gui, std::vector<uint8_t>(8u * 8u * 4u, 0xa4));
+    gpu->Submit();
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::RETIRING, "VFG does not recycle ahead of source copy");
+    Check(SUCCEEDED(window.copied_->Signal(7)), "VFG snapshot copy signal");
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::RETIRING && slot.base.image.Get() == original_b,
+          "VFG does not recycle ahead of the display read fence");
+    slot.model_preparing = true;
+    Check(SUCCEEDED(window.displayed_reads_->Signal(7)), "VFG snapshot read signal");
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::RETIRING, "VFG preparing model keeps its source slot");
+    slot.model_preparing = false;
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::FREE && !slot.base.image && !slot.gui.image,
+          "VFG does not overwrite sources still serving a previous pair");
+    auto second = close();
+    window.Reclaim();
+    Check(!slot.base.image && !slot.gui.image, "a live previous source is not a reusable pair");
+    gpu->ExpectPixels(first->complete_base.Get(), 0x51);
+    gpu->ExpectPixels(first->ui.Get(), 0xa4);
+    first.reset();
+    auto third = close();
+    window.Reclaim();
+    Check(slot.base.image.Get() == original_b && slot.gui.image.Get() == original_gui,
+          "VFG reuses exactly the retired B and GUI backing textures");
+    // Neither an arbitrary old source nor the currently retained second source is writable.
+    Upload(gpu, slot.base.image.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x35));
+    Upload(gpu, slot.gui.image.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x63));
+    gpu->Submit();
+    gpu->ExpectPixels(slot.base.image.Get(), 0x35);
+    gpu->ExpectPixels(slot.gui.image.Get(), 0x63);
+    Check(slot.base.image.Get() != second->complete_base.Get() && slot.gui.image.Get() != third->ui.Get(),
+          "VFG retains independent images for live source pairs");
+    auto fourth = close();
+    window.Reclaim();
+    auto overflow = close();
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::FREE && !slot.base.image && !slot.gui.image,
+          "VFG cache pressure never waits for a reader or returns its image");
+    window.Disable();
+    Check(std::ranges::none_of(window.retained_storage_, [](const auto& s) { return s.base || s.gui; }),
+          "disabling VFG releases optional storage without releasing its borrowers");
+    Check(second->complete_base && third->ui && fourth->complete_base && overflow->ui,
+          "sources remain independently owned during disable");
+  }
+
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
     Window window(nullptr);

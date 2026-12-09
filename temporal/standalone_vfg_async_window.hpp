@@ -29,10 +29,18 @@ class AsyncWindow {
   void Query(WindowStatusDx12* status) const noexcept;
 
  private:
+  friend struct WindowPacingFixture;
   enum class State { FREE, STAGING, QUEUED, PRESENTING, RETIRING };
   struct Snapshot {
     ComPtr<ID3D12Resource> image;
     ComPtr<ID3D12Resource> source;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    bool reused = false;
+#endif
+  };
+  struct RetainedSourceStorage {
+    std::weak_ptr<const SourceTextures> readers;
+    ComPtr<ID3D12Resource> base, gui;
   };
   struct Slot {
     State state = State::FREE;
@@ -101,7 +109,11 @@ class AsyncWindow {
   ComPtr<ID3D12CommandQueue> producer_, physical_;
   IDXGISwapChain4* chain_ = nullptr;
   ComPtr<ID3D12Fence> copied_, displayed_reads_;
-  std::array<Slot, 3> slots_;
+  static constexpr size_t SOURCE_SLOTS = 3;
+  std::array<Slot, SOURCE_SLOTS> slots_;
+  // This cache never reserves source/output slots or stalls either owner.
+  std::array<RetainedSourceStorage, SOURCE_SLOTS> retained_storage_;
+  bool reuse_source_storage_ = false;
   Slot* staged_ = nullptr;
   std::optional<UnstagedBase> unstaged_;
   Slot* queued_ = nullptr;
@@ -198,6 +210,9 @@ inline HRESULT AsyncWindow::Copy(Snapshot& destination, ID3D12Resource* source, 
         || current.DepthOrArraySize != description.DepthOrArraySize) destination.image.Reset();
   }
   if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return E_INVALIDARG;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  destination.reused = destination.image != nullptr;
+#endif
   if (destination.image == nullptr) {
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     const auto result = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
@@ -245,9 +260,25 @@ inline void AsyncWindow::Reclaim() noexcept {
     if (slot.textures.use_count() > 1) {
       // A source can still seed a new pair or supply its GUI. Keep that
       // immutable content even though its intake slot can accept another B.
-      for (auto* snapshot : {&slot.base, &slot.gui, &slot.media}) {
-        snapshot->image.Reset();
+      // Only these two textures belong to intake. An active reader retains the
+      // immutable SourceTextures, including queued model copies and GUI reads.
+      // Swap back an older, unborrowed pair rather than freeing and allocating
+      // full-size GPU resources on every generated frame. Never cache a game texture.
+      auto available = retained_storage_.end();
+      if (reuse_source_storage_ && copied != UINT64_MAX && read != UINT64_MAX) {
+        available = std::ranges::find_if(retained_storage_, [](const auto& storage) {
+          return storage.readers.expired();
+        });
       }
+      if (available != retained_storage_.end()) {
+        available->readers = slot.textures;
+        available->base.Swap(slot.base.image);
+        available->gui.Swap(slot.gui.image);
+      } else {
+        slot.base.image.Reset();
+        slot.gui.image.Reset();
+      }
+      slot.media.image.Reset();
       if (slot.clean_producer == nullptr) slot.scene.image.Reset();
     }
     slot.textures.reset();
@@ -309,6 +340,8 @@ inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowRec
   {
     std::scoped_lock lock(mutex_);
     DiscardStaged();
+    if (reuse_source_storage_ && !frame.enabled) retained_storage_ = {};
+    reuse_source_storage_ = frame.enabled;
     Reclaim();
     if (FAILED(transfer_error_) || FAILED(device_->GetDeviceRemovedReason())) return receipt->result;
     const auto slot = std::ranges::find(slots_, State::FREE, &Slot::state);
@@ -555,6 +588,8 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(slot.frame.color_version, "ColorVersion"),
                       TraceLoggingUInt64(xefg_stage_timing::Qpc(), "IntakeQpc"),
                       TraceLoggingUInt64(slot.copy_value, "SnapshotFenceValue"),
+                      TraceLoggingBool(slot.base.reused, "ReusedBaseStorage"),
+                      TraceLoggingBool(slot.frame.ui != nullptr && slot.gui.reused, "ReusedGuiStorage"),
                       TraceLoggingBool(borrowed_clean, "BorrowedClean"),
                       TraceLoggingUInt64(borrowed_clean ? reinterpret_cast<uintptr_t>(slot.clean_producer.Get()) : 0,
                                          "BorrowedCleanProducerFence"),
@@ -798,6 +833,8 @@ inline void AsyncWindow::Consume() noexcept {
 inline void AsyncWindow::Disable() noexcept {
   std::scoped_lock lock(mutex_);
   DiscardStaged();
+  reuse_source_storage_ = false;
+  retained_storage_ = {};
   reset_requested_ = true;
   CancelModelPreparation();
 }
@@ -830,6 +867,8 @@ inline void AsyncWindow::BeginResize() noexcept {
   const auto result = Drain();
   std::scoped_lock lock(mutex_);
   if (SUCCEEDED(result)) {
+    reuse_source_storage_ = false;
+    retained_storage_ = {};
     output_.BeginResize();
     output_.Query(&status_);
   } else {

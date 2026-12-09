@@ -101,6 +101,7 @@ int main(int argc, char** argv) {
         if (fixed_window_only) return 0;
       }
       if (!ordered_input_only) {
+        vfg::WindowPacingFixture::CheckReusableSourceSnapshots(&gpu);
         RunAsyncIntake(&gpu, hidden.get());
         RunAsyncIntake(&gpu, hidden.get(), true);
         std::cout << "PASS standalone NVIDIA VFG async original-window intake evidence=WARP+MOCK\n";
