@@ -548,12 +548,14 @@ def reduce_vfg_timeline(trace, displays=None):
         fence, value = (etw_int(fields.get(label)) for label in ("Fence", "Value"))
         if fence and value and etw_int(fields.get("HResult")) == 0:
             pacing_by_fence[row["pid"], fence].append((row["qpc"], value, fields.get("Forced") in ("true", "1")))
+    work_flags = ("InputPackedOnCopyQueue", "FirstPhaseCalibration")
     for row in trace.get("work", []):
         fields = {name: etw_int(value) or None for name, value in row["fields"].items()
-                  if name != "InputPackedOnCopyQueue"}
-        packed = row["fields"].get("InputPackedOnCopyQueue")
-        if packed in ("true", "false", "1", "0"):
-            fields["InputPackedOnCopyQueue"] = packed in ("true", "1")
+                  if name not in work_flags}
+        for name in work_flags:
+            value = row["fields"].get(name)
+            if value in ("true", "false", "1", "0"):
+                fields[name] = value in ("true", "1")
         key = (row["pid"], fields.get("WindowGeneration"), fields.get("InputFence"), fields.get("InputFenceValue"))
         if trace["valid"] and all(key):
             work_by_batch[key].append(dict(fields, tid=row["tid"], event_qpc=row["qpc"]))

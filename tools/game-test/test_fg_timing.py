@@ -356,16 +356,19 @@ class VfgTimingTests(unittest.TestCase):
         trace, display = self.fixture()
         worker_fields = dict(WindowGeneration="7", InputFence="90", InputFenceValue="11",
                              Phase="3", PhasePublishedQpc="156", SubmitBeginQpc="147",
-                             InputPackedOnCopyQueue="true")
+                             InputPackedOnCopyQueue="true", FirstPhaseCalibration="false")
         trace["work"] = [dict(pid=12, tid=99, qpc=169, fields=worker_fields),
                          dict(pid=12, tid=99, qpc=170, fields=dict(worker_fields, InputFence="89"))]
         after = timing.reduce_vfg_timeline(trace, display)["attempts"][-1]
         self.assertEqual((after["last_wait_phase"], after["last_phase_wait_wake_qpc"]), (3, 154))
         self.assertEqual([work["PhasePublishedQpc"] for work in after["worker_phases"]], [156])
         self.assertIs(after["worker_phases"][0]["InputPackedOnCopyQueue"], True)
+        self.assertIs(after["worker_phases"][0]["FirstPhaseCalibration"], False)
         worker_fields["InputPackedOnCopyQueue"] = "false"
+        worker_fields["FirstPhaseCalibration"] = "true"
         after = timing.reduce_vfg_timeline(trace, display)["attempts"][-1]
         self.assertIs(after["worker_phases"][0]["InputPackedOnCopyQueue"], False)
+        self.assertIs(after["worker_phases"][0]["FirstPhaseCalibration"], True)
         trace["valid"] = False
         self.assertNotIn("worker_phases", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
 
