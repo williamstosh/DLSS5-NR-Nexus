@@ -104,7 +104,7 @@ inline constexpr Translation kEs[] = {
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG no admite el formato de color de esta ventana."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG no pudo cargar el modelo seleccionado."},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG no pudo generar fotogramas. Se muestran los fotogramas base."},
-    {"Intel XeSS-FG multiplier", "Multiplicador de Intel XeSS-FG"},
+    {"FG multiplier", "Multiplicador de generación de fotogramas"},
     {"The selected multiplier could not be applied.", "No se pudo aplicar el multiplicador seleccionado."},
     {"The selected multiplier is unsupported on this device.", "Este dispositivo no admite el multiplicador seleccionado."},
     {"Generated frames reported by SDK", "Fotogramas generados según el SDK"},

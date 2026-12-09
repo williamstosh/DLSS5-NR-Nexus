@@ -104,7 +104,7 @@ inline constexpr Translation kRu[] = {
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG не поддерживает цветовой формат этого окна."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG не удалось загрузить выбранную модель."},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG не удалось сгенерировать кадры. Отображаются базовые кадры."},
-    {"Intel XeSS-FG multiplier", "Множитель Intel XeSS-FG"},
+    {"FG multiplier", "Множитель генерации кадров"},
     {"The selected multiplier could not be applied.", "Не удалось применить выбранный множитель."},
     {"The selected multiplier is unsupported on this device.", "Устройство не поддерживает выбранный множитель."},
     {"Generated frames reported by SDK", "Число сгенерированных кадров по данным SDK"},

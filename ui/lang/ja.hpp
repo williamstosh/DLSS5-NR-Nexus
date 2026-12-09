@@ -104,7 +104,7 @@ inline constexpr Translation kJa[] = {
     {"NVIDIA VFG cannot use this color format.", "このウィンドウのカラー形式は NVIDIA VFG に対応していません。"},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG で選択したモデルを読み込めませんでした。"},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG でフレームを生成できませんでした。ベースフレームが表示されます。"},
-    {"Intel XeSS-FG multiplier", "Intel XeSS-FG の倍率"},
+    {"FG multiplier", "フレーム生成倍率"},
     {"The selected multiplier could not be applied.", "選択した倍率を適用できませんでした。"},
     {"The selected multiplier is unsupported on this device.", "選択した倍率はこのデバイスでは未対応です。"},
     {"Generated frames reported by SDK", "SDK が報告した生成フレーム数"},

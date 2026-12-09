@@ -35983,19 +35983,22 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
-  const bool vfg_requested = !external && !vulkan_output && requested_engine == panel::Engine::NVIDIA_VFG;
+  const auto settings_engine = (vulkan_output ? panel::Engine::AMD_FSR : requested_engine);
+  const bool vfg_controls = !external && settings_engine == panel::Engine::NVIDIA_VFG;
+  const bool xefg_controls = !external && settings_engine == panel::Engine::INTEL_XEFG;
+  const bool fsr_controls = !external && settings_engine == panel::Engine::AMD_FSR;
   const auto window_engine = actual.installed_engine.value_or(
       actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
   const bool vfg_for_window = !external && !vulkan_output && window_engine == panel::Engine::NVIDIA_VFG;
-  const bool vfg_controls = vfg_requested || vfg_for_window;
-  ImGui::BeginDisabled(!estimation && !vfg_controls);
+  const bool fg_toggle_available = estimation || vfg_controls || vfg_for_window;
+  ImGui::BeginDisabled(!fg_toggle_available);
   ToggleSetting(text, kSetIndependentFg, external
       ? "Provide inputs to external FG" : "Independent frame generation",
       vfg_controls ? "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time."
                    : "Generate an intermediate frame between application frames using estimated motion and depth. "
                      "Works independently of Neural Rendering. Restart the game after enabling it for the first time.");
   ImGui::EndDisabled();
-  if (!estimation && !vfg_controls) {
+  if (!fg_toggle_available) {
     ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use independent frame generation."));
   }
   settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
@@ -36046,17 +36049,17 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else {
     ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
   }
+  constexpr char kMultiplierLabel[] = "FG multiplier";
+  constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
   if (vfg_controls) {
-    constexpr const char* kVfgMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
     constexpr uint32_t kVfgMultiplierValues[] = {panel::kMinVfgMultiplier, 3u, 4u, 5u, 6u, 7u, panel::kMaxVfgMultiplier};
     ImGui::TextWrapped("%s", ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."));
-    ChoiceSetting(text, kSetIndependentVfgMultiplier, "NVIDIA VFG multiplier", kVfgMultipliers, nullptr,
-                  {}, kVfgMultiplierValues);
+    ChoiceSetting(text, kSetIndependentVfgMultiplier, kMultiplierLabel, kMultipliers, nullptr, {}, kVfgMultiplierValues);
     const auto multiplier_label = [&](std::optional<uint32_t> multiplier) {
       if (!multiplier || *multiplier < panel::kMinVfgMultiplier || *multiplier > panel::kMaxVfgMultiplier) {
         return ui::Tr("Unconfirmed");
       }
-      return ui::Tr(kVfgMultipliers[*multiplier - panel::kMinVfgMultiplier]);
+      return ui::Tr(kMultipliers[*multiplier - panel::kMinVfgMultiplier]);
     };
     const bool vfg_installed = actual.installed_engine == panel::Engine::NVIDIA_VFG;
     const auto applied_multiplier = (vfg_installed ? actual.vfg_applied_multiplier : std::nullopt);
@@ -36074,23 +36077,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         && (applied_multiplier != requested_multiplier || loaded_model != requested_model)) {
       ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
     }
-  }
-  if (!external && !vulkan_output
-      && (actual.owner == panel::Owner::NEXUS_XEFG || requested_engine == panel::Engine::INTEL_XEFG)) {
-    auto chosen = xefg_interpolations.load(std::memory_order_relaxed);
-    ui::RowLabel("Intel XeSS-FG multiplier");
-    const auto selected = std::to_string(chosen + 1u) + "x";
-    if (ImGui::BeginCombo("##independent_xefg_multiplier", selected.c_str())) {
-      for (uint32_t count = 1; count <= panel::kMaxSavedXeFGInterpolations; ++count) {
-        const auto label = std::to_string(count + 1u) + "x";
-        const auto flags = (panel::IsSelectableXeFGInterpolationCount(count) ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled);
-        if (ImGui::Selectable(label.c_str(), count == chosen, flags)) {
-          kSetXeFGInterpolations.Commit(static_cast<float>(count));
-          chosen = xefg_interpolations.load(std::memory_order_relaxed);
-        }
-      }
-      ImGui::EndCombo();
-    }
+  } else if (xefg_controls) {
+    constexpr uint32_t kXeFGMultiplierValues[] = {1u, 2u, panel::kMaxSelectableXeFGInterpolations};
+    // A legal request can reload the compatibility profile and rebuild the receiver.
+    // The old context's capacity only describes the current output.
+    ChoiceSetting(text, kSetXeFGInterpolations, kMultiplierLabel,
+                  std::span(kMultipliers).first<std::size(kXeFGMultiplierValues)>(), nullptr, {}, kXeFGMultiplierValues);
+    const auto chosen = xefg_interpolations.load(std::memory_order_relaxed);
     if (intel && actual.owner == panel::Owner::NEXUS_XEFG) {
       using IntelSetting = temporal_backend::standalone_xefg::SettingState;
       const auto& observed = intel->settings;
@@ -36165,8 +36158,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ui::DrawDisplayedFrameIntervals(temporal_backend::client::ReadDisplayIntervalsDxgi(
           xefg_frontend, static_cast<HWND>(runtime->get_hwnd()), xefg_generation));
     }
+  } else if (fsr_controls) {
+    if (text.modern) ui::RowLabel(kMultiplierLabel);
+    else ui::ControlLabel(kMultiplierLabel);
+    ImGui::BeginDisabled();
+    ui::Segmented("##fixed_fsr_multiplier", kMultipliers, 1, 0, nullptr, nullptr, nullptr, !text.modern);
+    ImGui::EndDisabled();
   }
-  if (!external && (vulkan_output || actual.owner == panel::Owner::NEXUS_FSR || requested_engine == panel::Engine::AMD_FSR)
+  if (fsr_controls
       && (!text.modern || ui::TreeNode("independent_ffx_pacing", ui::Tr("AMD FSR frame pacing")))) {
     SliderSetting(text, kSetFfxSafetyMargin, "Pacing safety margin (ms)", 0.f, 1.f, "%.2f",
         "Time subtracted from the presentation wait to leave headroom.");
@@ -36182,7 +36181,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ToggleSetting(text, kSetFfxFenceEvent, "Use fence event waits",
           "Wait for a Windows fence event instead of polling this pacing wait.");
     }
-    if (ffx) {
+    if (ffx && actual.owner == panel::Owner::NEXUS_FSR) {
       namespace pacing = temporal_backend::ffx_pacing;
       const auto requested = RequestedFfxPacing();
       const bool current = ffx->requested == requested;

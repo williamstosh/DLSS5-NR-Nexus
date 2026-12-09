@@ -104,7 +104,7 @@ inline constexpr Translation kBg[] = {
     {"NVIDIA VFG cannot use this color format.", "Цветовият формат на този прозорец не се поддържа от NVIDIA VFG."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG не успя да зареди избрания модел."},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG не успя да генерира кадри. Показват се базовите кадри."},
-    {"Intel XeSS-FG multiplier", "Множител на Intel XeSS-FG"},
+    {"FG multiplier", "Множител на кадрите"},
     {"The selected multiplier could not be applied.", "Избраният множител не можа да бъде приложен."},
     {"The selected multiplier is unsupported on this device.", "Устройството не поддържа избрания множител."},
     {"Generated frames reported by SDK", "Генерирани кадри, отчетени от SDK"},

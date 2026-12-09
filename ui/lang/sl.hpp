@@ -104,7 +104,7 @@ inline constexpr Translation kSl[] = {
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG ne podpira barvnega formata tega okna."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG ni mogel naložiti izbranega modela."},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG ni mogel ustvariti sličic. Prikazane so osnovne sličice."},
-    {"Intel XeSS-FG multiplier", "Množilnik Intel XeSS-FG"},
+    {"FG multiplier", "Množilnik ustvarjanja sličic"},
     {"The selected multiplier could not be applied.", "Izbranega množilnika ni bilo mogoče uporabiti."},
     {"The selected multiplier is unsupported on this device.", "Naprava ne podpira izbranega množilnika."},
     {"Generated frames reported by SDK", "Ustvarjene sličice po podatku SDK"},

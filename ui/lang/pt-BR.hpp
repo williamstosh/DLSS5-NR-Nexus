@@ -104,7 +104,7 @@ inline constexpr Translation kPtBr[] = {
     {"NVIDIA VFG cannot use this color format.", "O NVIDIA VFG não é compatível com o formato de cor desta janela."},
     {"NVIDIA VFG could not load the selected model.", "O NVIDIA VFG não conseguiu carregar o modelo selecionado."},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "O NVIDIA VFG não conseguiu gerar quadros. Os quadros base são exibidos."},
-    {"Intel XeSS-FG multiplier", "Multiplicador do Intel XeSS-FG"},
+    {"FG multiplier", "Multiplicador de geração de quadros"},
     {"The selected multiplier could not be applied.", "Não foi possível aplicar o multiplicador selecionado."},
     {"The selected multiplier is unsupported on this device.", "Este dispositivo não aceita o multiplicador selecionado."},
     {"Generated frames reported by SDK", "Quadros gerados informados pelo SDK"},

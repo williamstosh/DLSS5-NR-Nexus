@@ -104,7 +104,7 @@ inline constexpr Translation kTr[] = {
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG bu pencerenin renk biçimini desteklemiyor."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG seçilen modeli yükleyemedi."},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG kare oluşturamadı. Temel kareler gösteriliyor."},
-    {"Intel XeSS-FG multiplier", "Intel XeSS-FG çarpanı"},
+    {"FG multiplier", "Kare oluşturma çarpanı"},
     {"The selected multiplier could not be applied.", "Seçilen çarpan uygulanamadı."},
     {"The selected multiplier is unsupported on this device.", "Bu aygıt seçilen çarpanı desteklemiyor."},
     {"Generated frames reported by SDK", "SDK'nın bildirdiği üretilen kare sayısı"},

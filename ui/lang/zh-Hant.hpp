@@ -106,7 +106,7 @@ inline constexpr Translation kZhHant[] = {
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG 不支援目前視窗的色彩格式。"},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG 無法載入所選模型。"},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG 無法產生中間影格，目前顯示基礎影格。"},
-    {"Intel XeSS-FG multiplier", "Intel XeSS-FG 倍率"},
+    {"FG multiplier", "補幀倍率"},
     {"The selected multiplier could not be applied.", "無法套用所選倍率。"},
     {"The selected multiplier is unsupported on this device.", "目前裝置不支援所選的倍率。"},
     {"Generated frames reported by SDK", "SDK 回報的生成影格數"},

@@ -104,7 +104,7 @@ inline constexpr Translation kIt[] = {
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG non supporta il formato colore di questa finestra."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG non è riuscito a caricare il modello selezionato."},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG non è riuscito a generare fotogrammi. Vengono visualizzati i fotogrammi di base."},
-    {"Intel XeSS-FG multiplier", "Moltiplicatore Intel XeSS-FG"},
+    {"FG multiplier", "Moltiplicatore di generazione fotogrammi"},
     {"The selected multiplier could not be applied.", "Impossibile applicare il moltiplicatore selezionato."},
     {"The selected multiplier is unsupported on this device.", "Questo dispositivo non supporta il moltiplicatore selezionato."},
     {"Generated frames reported by SDK", "Fotogrammi generati segnalati dall'SDK"},

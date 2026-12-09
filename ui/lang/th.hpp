@@ -104,7 +104,7 @@ inline constexpr Translation kTh[] = {
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG ไม่รองรับรูปแบบสีของหน้าต่างนี้"},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG ไม่สามารถโหลดโมเดลที่เลือกได้"},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG ไม่สามารถสร้างเฟรมได้ ระบบจะแสดงเฟรมพื้นฐาน"},
-    {"Intel XeSS-FG multiplier", "ตัวคูณ Intel XeSS-FG"},
+    {"FG multiplier", "ตัวคูณการสร้างเฟรม"},
     {"The selected multiplier could not be applied.", "ไม่สามารถใช้ตัวคูณที่เลือกได้"},
     {"The selected multiplier is unsupported on this device.", "อุปกรณ์นี้ไม่รองรับตัวคูณที่เลือก"},
     {"Generated frames reported by SDK", "จำนวนเฟรมที่สร้างตามรายงานของ SDK"},

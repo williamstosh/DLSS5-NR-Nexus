@@ -104,7 +104,7 @@ inline constexpr Translation kDe[] = {
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG unterstützt das Farbformat dieses Fensters nicht."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG konnte das ausgewählte Modell nicht laden."},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG konnte keine Bilder generieren. Die Basisbilder werden angezeigt."},
-    {"Intel XeSS-FG multiplier", "Intel XeSS-FG-Multiplikator"},
+    {"FG multiplier", "Frame-Generierungsfaktor"},
     {"The selected multiplier could not be applied.", "Der gewählte Multiplikator konnte nicht angewendet werden."},
     {"The selected multiplier is unsupported on this device.", "Dieses Gerät unterstützt den gewählten Multiplikator nicht."},
     {"Generated frames reported by SDK", "Vom SDK gemeldete erzeugte Frames"},

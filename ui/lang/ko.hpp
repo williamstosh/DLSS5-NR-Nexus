@@ -104,7 +104,7 @@ inline constexpr Translation kKo[] = {
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG는 이 창의 색상 형식을 지원하지 않습니다."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG가 선택한 모델을 불러오지 못했습니다."},
     {"NVIDIA VFG could not generate frames. Base frames are displayed.", "NVIDIA VFG가 프레임을 생성하지 못했습니다. 기본 프레임이 표시됩니다."},
-    {"Intel XeSS-FG multiplier", "Intel XeSS-FG 배율"},
+    {"FG multiplier", "프레임 생성 배율"},
     {"The selected multiplier could not be applied.", "선택한 배율을 적용할 수 없었습니다."},
     {"The selected multiplier is unsupported on this device.", "이 장치는 선택한 배율을 지원하지 않습니다."},
     {"Generated frames reported by SDK", "SDK가 보고한 생성 프레임 수"},
