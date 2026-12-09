@@ -10,11 +10,24 @@
 #define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
 #include "../temporal_dxgi.hpp"
 #include "standalone_vfg_dx11_cases.hpp"
+#include "standalone_vfg_native_intake_cases.hpp"
 #include "standalone_vfg_pacing_cases.hpp"
 #include "standalone_vfg_window_cases.hpp"
 
 int main(int argc, char** argv) {
   try {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (argc == 3 && std::string_view(argv[1]) == "--native-intake") {
+      const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(
+          CreateWindowExW(0, L"STATIC", L"NVIDIA VFG native intake fixture", WS_OVERLAPPEDWINDOW,
+                          CW_USEDEFAULT, CW_USEDEFAULT, 980, 590, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),
+          &DestroyWindow);
+      d3d12_test::Check(window != nullptr, "native VFG fixture HWND");
+      ShowWindow(window.get(), SW_SHOW);
+      standalone_vfg_native_intake_cases::Run(window.get(), argv[2]);
+      return 0;
+    }
+#endif
     const auto mode = (argc == 2 ? std::string_view(argv[1]) : std::string_view{});
     const bool pacing_only = mode == "--pacing-only";
     const bool endpoints_only = mode == "--endpoints-only";
