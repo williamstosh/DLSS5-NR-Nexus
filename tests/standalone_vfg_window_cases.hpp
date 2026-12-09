@@ -111,6 +111,18 @@ inline void RunWorkerPairResults() {
   measuring.phases[0].Enter(vfg::ModelStage::INPUT_READY, queued + 4ms);
   measuring.phases[0].Enter(vfg::ModelStage::SUBMITTING, queued + 5ms);
   measuring.phases[0].Enter(vfg::ModelStage::CUDA, queued + 10ms);
+  vfg::ReportedBaseTiming clock;
+  vfg::PhysicalPresentHistory::Entry receipt{.called = queued, .reported_by = queued + 7ms, .ordinal = 5,
+                                              .phase = 0, .epoch = 8, .preceding_report = queued + 3ms};
+  clock.Observe(receipt);
+  Check(clock.Tail(8) == 3. && clock.Position(8, 5) == vfg::Milliseconds(queued + 3ms)
+            && !clock.Position(8, 4) && !clock.Tail(9),
+        "VFG uses a bracket from the same reported B, not the late first report or another clock or ordinal");
+  receipt.phase = 1;
+  receipt.ordinal = 6;
+  receipt.preceding_report = queued + 6ms;
+  clock.Observe(receipt);
+  Check(clock.Tail(8) == 3. && !clock.Position(8, 6), "VFG does not train B dispatch from a reported I");
   vfg::PhasePublicationHistory finished;
   for (const auto latency : {4ms, 5ms, 7ms}) {
     vfg::PhaseProgress old;

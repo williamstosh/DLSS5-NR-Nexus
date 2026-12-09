@@ -191,6 +191,40 @@ struct PhaseProgress {
   }
 };
 
+// Estimate, never certify, a B position from its exact OS ordinal transition.
+// The first poll reporting B can occur long after display. Use the preceding
+// poll only after that exact B has subsequently been reported on this clock.
+struct ReportedBaseTiming {
+  uint64_t epoch = 0;
+  uint32_t ordinal = 0;
+  Clock::time_point anchor;
+  pacing::SampleHistory tails;
+  double tail_ms = 0.;
+
+  void Observe(const PhysicalPresentHistory::Entry& entry) noexcept {
+    if (entry.phase != 0 || entry.ordinal == 0 || entry.preceding_report <= entry.called
+        || entry.reported_by < entry.preceding_report) return;
+    if (epoch != entry.epoch) *this = {};
+    epoch = entry.epoch;
+    ordinal = entry.ordinal;
+    anchor = entry.preceding_report;
+    tails.Record(Milliseconds(anchor - entry.called));
+    std::array<double, pacing::MAX_FORECAST_SAMPLES> samples{};
+    const auto values = tails.Durations();
+    std::copy(values.begin(), values.end(), samples.begin());
+    std::sort(samples.begin(), samples.begin() + values.size());
+    tail_ms = (samples[(values.size() - 1) / 2] + samples[values.size() / 2]) / 2.;
+  }
+
+  std::optional<double> Tail(uint64_t clock_epoch) const noexcept {
+    return clock_epoch == epoch && tail_ms > 0. ? std::optional(tail_ms) : std::nullopt;
+  }
+
+  std::optional<double> Position(uint64_t clock_epoch, uint32_t physical_ordinal) const noexcept {
+    return Tail(clock_epoch) && physical_ordinal == ordinal ? std::optional(Milliseconds(anchor)) : std::nullopt;
+  }
+};
+
 // Correlate each observed SDK milestone with the actual readable publication
 // of that phase. Capturing the whole remaining service preserves CPU/GPU overlap.
 struct PhasePublicationHistory {
@@ -823,6 +857,7 @@ class Window {
   pacing::SampleHistory base_ready_samples_, base_copy_ready_samples_;
   Clock::duration base_copy_gpu_cost_{};
   BaseDisplayTiming base_display_timing_;
+  ReportedBaseTiming reported_base_timing_;
   Clock::duration copy_cost_{}, submit_cost_{}, display_cost_{}, output_period_{};
   Clock::duration timer_latency_{};
   uint32_t last_output_ordinal_ = 0;
@@ -1658,6 +1693,7 @@ inline void Window::ResetHistory() noexcept {
   base_copy_gpu_cost_ = {};
   base_display_timing_ = {};
   call_to_scan_ = {};
+  reported_base_timing_ = {};
   display_cost_ = {};
   generated_presents_ = 0;
   ++generation_;
@@ -1786,6 +1822,7 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
 inline void Window::ResetDisplayClock() noexcept {
   base_display_timing_ = {};
   call_to_scan_ = {};
+  reported_base_timing_ = {};
   last_vrr_scan_slot_.reset();
   source_to_output_.reset();
   previous_base_scan_.reset();
@@ -1942,6 +1979,7 @@ inline void Window::RefreshDisplayVrr() noexcept {
   const auto reanchor = [&] {
     base_display_timing_ = {};
     call_to_scan_ = {};
+    reported_base_timing_ = {};
     last_vrr_scan_slot_.reset();
     fixed_clock_ = {};
     last_fixed_slot_.reset();
@@ -1992,7 +2030,8 @@ inline void Window::ObserveOutput() noexcept {
   const auto status = chain_->GetFrameStatistics(&statistics);
   physical_presents_.SetDisplayEpoch(pacing_epoch_);
   if (status == S_OK && statistics.PresentRefreshCount != 0) {
-    [[maybe_unused]] const auto* reported = physical_presents_.ObserveDisplayed(statistics.PresentCount, Clock::now());
+    const auto* reported = physical_presents_.ObserveDisplayed(statistics.PresentCount, Clock::now());
+    if (reported != nullptr) reported_base_timing_.Observe(*reported);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (reported != nullptr && xefg_stage_timing::Enabled()) {
       LARGE_INTEGER frequency{};
@@ -2014,6 +2053,7 @@ inline void Window::ObserveOutput() noexcept {
   if (status == DXGI_ERROR_FRAME_STATISTICS_DISJOINT || (!has_clock && fixed_clock_.IsValid())) {
     base_display_timing_ = {};
     call_to_scan_ = {};
+    reported_base_timing_ = {};
     last_vrr_scan_slot_.reset();
     fixed_clock_ = {};
     last_fixed_slot_.reset();
@@ -2733,6 +2773,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         // the saturated queue is not a display-tail sample of the new one.
         base_display_timing_ = {};
         call_to_scan_ = {};
+        reported_base_timing_ = {};
         display_cost_ = {};
       }
       output_limit_ = {.target_fps = cap, .owner = (cap != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
@@ -2819,6 +2860,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         ? last_output_scan_ - last_output_submit_begin_ : call_to_scan_[last_physical_phase_]);
     const auto call_tail = [&](uint32_t phase) {
       if (!vrr_cap) return 0.;
+      if (paid_vrr && phase == 0) {
+        if (const auto observed = reported_base_timing_.Tail(pacing_epoch_)) return *observed;
+      }
       if (call_to_scan_[phase] > Clock::duration{}) return Milliseconds(call_to_scan_[phase]);
       if (paid_vrr) {
         const auto residual = phase == 0 ? base_display_cost : display_cost_;
@@ -2844,7 +2888,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       // call. Keep the separately queued copy, but do not add B's old tail to I.
       image.display_ms = 0.;
       auto base = image;
-      base.display_ms = call_to_scan_[0] > Clock::duration{} ? 0. : Milliseconds(base_display_cost);
+      base.display_ms = (reported_base_timing_.Tail(pacing_epoch_) || call_to_scan_[0] > Clock::duration{})
+          ? 0. : Milliseconds(base_display_cost);
       const auto base_tail_ms = call_tail(0);
       const auto following_floor = std::max(physical_presents_.Earliest(cap, sampled),
           physical_presents_.DisplayCallFloor(cap, TimeAt(base_tail_ms).time_since_epoch(), sampled));
@@ -3193,6 +3238,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         paid_output->preceding_display = (last_output_scan_ != Clock::time_point{} ? Milliseconds(last_output_scan_)
             : std::max(Milliseconds(last_output_submitted_), Milliseconds(last_output_submit_begin_) + call_tail(last_phase)));
         paid_output->preceding_queued = last_output_scan_ == Clock::time_point{} && output_queued_;
+        if (last_is_reference_base) {
+          if (const auto observed = reported_base_timing_.Position(pacing_epoch_, last_output_ordinal_)) {
+            paid_output->preceding_display = *observed;
+            paid_output->preceding_queued = false;
+          }
+        }
       }
       const auto previous_base_estimate = (!batch->media && last_is_reference_base && !output_queued_
                                                ? previous_time(previous_base_estimate_) : std::nullopt);
