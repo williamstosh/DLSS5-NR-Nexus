@@ -169,6 +169,8 @@ struct Batch {
   uint64_t reference_sequence = 0;
   uint64_t input_value = 0;
   Clock::time_point queued_at;
+  std::atomic<Clock::time_point> dispatch_at{};
+  bool queued_behind_model = false;
   std::optional<MediaMidpoint> media;
   bool media_full_color = false;
   std::shared_ptr<const SourceTextures> overlay;
@@ -247,6 +249,7 @@ struct Worker {
   int32_t runtime_result = 0;
   std::array<std::array<pacing::SampleHistory, MODEL_STAGE_COUNT>, vfg::MAX_OUTPUT_SLOTS> phase_times;
   std::array<pacing::SampleHistory, vfg::MAX_OUTPUT_SLOTS> playout_service_times;
+  pacing::SampleHistory first_from_dispatch, first_from_busy_queue;
   uint64_t timing_generation = 0;
   bool first_phase_timed = false;
   std::optional<uint64_t> calibration_input;
@@ -258,6 +261,8 @@ struct Worker {
   void ResetPhaseTiming(uint64_t generation) noexcept {
     phase_times = {};
     playout_service_times = {};
+    first_from_dispatch = {};
+    first_from_busy_queue = {};
     timing_generation = generation;
     first_phase_timed = false;
     calibration_input.reset();
@@ -268,6 +273,14 @@ struct Worker {
         && !first_phase_timed && batch.base_presented.load(std::memory_order_acquire)
         && !(batch.first_phase_calibration.load(std::memory_order_acquire)
              && batch.cancelled.load(std::memory_order_acquire));
+  }
+
+  void RecordFirstService(const Batch& batch, Clock::time_point observed) noexcept {
+    const auto dispatched = batch.dispatch_at.load(std::memory_order_acquire);
+    if (dispatched != Clock::time_point{}) first_from_dispatch.Record(Milliseconds(observed - dispatched));
+    if (batch.queued_behind_model && batch.queued_at != Clock::time_point{}) {
+      first_from_busy_queue.Record(Milliseconds(observed - batch.queued_at));
+    }
   }
 
   void RecordSubmittedPhase(const Batch& batch, uint32_t phase, uint64_t revision) {
@@ -302,6 +315,7 @@ struct Worker {
         && batch.phases[index].entered[static_cast<size_t>(ModelStage::PUBLISHING)].load(std::memory_order_acquire)
                == Clock::time_point{}) {
       playout_service_times[index].Record(Milliseconds(observed - batch.queued_at));
+      RecordFirstService(batch, observed);
     }
     return true;
   }
@@ -868,6 +882,7 @@ class PhasePublisher {
       samples[publishing].Record(Milliseconds(published - readable_at));
       if (batch.queued_at != Clock::time_point{}) {
         work.worker.playout_service_times[phase - 1].Record(Milliseconds(published - batch.queued_at));
+        if (phase == batch.FirstPhase()) work.worker.RecordFirstService(batch, published);
       }
       if (phase == batch.FirstPhase() && !samples[cuda].Durations().empty()) {
         work.worker.first_phase_timed = true;
@@ -1047,6 +1062,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     worker.active_batch = handled_batch;
     banks[*bank] = handled_batch;
     auto& batch = *handled_batch;
+    batch.dispatch_at.store(Clock::now(), std::memory_order_release);
     lock.unlock();
     vfg::Error error;
     bool can_retry_evaluation = false;
@@ -2203,6 +2219,8 @@ inline Window::PreparedModel Window::PrepareModel(
       prepared.result = WindowResult::FAILED;
       return prepared;
     }
+    batch->queued_behind_model = !worker_->jobs.empty()
+        || (worker_->active_batch != nullptr && !worker_->active_batch->finished.load(std::memory_order_acquire));
     worker_->jobs.push_back(batch);
     worker_->wake.notify_all();
     worker_->NotifyOutput();
@@ -2750,26 +2768,48 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           playout_service_generation_ = batch->generation;
           playout_service_cache_ = {};
         }
+        const auto queued_at = (batch->queued_at == Clock::time_point{} ? now : Milliseconds(batch->queued_at));
+        const auto dispatched = batch->dispatch_at.load(std::memory_order_acquire);
+        const bool started = dispatched != Clock::time_point{} && dispatched <= sampled;
+        std::array<double, pacing::MAX_FORECAST_SAMPLES> i1_timing{};
+        size_t conditioned = 0;
+        bool measured_service = false;
         {
           std::shared_lock lock(worker_->mutex, std::try_to_lock);
           if (lock.owns_lock() && worker_->timing_generation == batch->generation) {
             playout_service_cache_ = worker_->playout_service_times;
+            if (!batch->media && (started || batch->queued_behind_model)) {
+              const auto& history = (started ? worker_->first_from_dispatch : worker_->first_from_busy_queue);
+              const auto stage_at = (started ? Milliseconds(dispatched) : queued_at);
+              measured_service = !history.Durations().empty();
+              conditioned = history.ProjectUnfinished(std::max(0., stage_at - time_of_source),
+                                                       now - stage_at, i1_timing);
+            }
           }
         }
         const auto source_cycle = (batch->media ? Milliseconds(batch->media->base_due - batch->media->previous_due)
                                    : exact_cycle > 0. ? exact_cycle : Milliseconds(source_period_));
-        const auto* first_phase = playout_service_cache_[batch->FirstPhase() - 1].Durations().data();
-        const auto first_count = playout_service_cache_[batch->FirstPhase() - 1].Durations().size();
-        std::array<double, pacing::MAX_FORECAST_SAMPLES> i1_timing{};
-        const auto queued_at = (batch->queued_at == Clock::time_point{} ? now : Milliseconds(batch->queued_at));
-        for (size_t i = 0; i < first_count; ++i) {
-          i1_timing[i] = std::max(0., queued_at - time_of_source) + first_phase[i];
+        const auto first = batch->FirstPhase();
+        const bool i1_ready = (readable & (1u << first)) != 0;
+        const auto prior = playout_service_cache_[first - 1].Durations();
+        size_t first_count = conditioned;
+        if (!batch->media && i1_ready) {
+          const auto published = batch->phases[first - 1].entered[static_cast<size_t>(ModelStage::PUBLISHING)]
+                                     .load(std::memory_order_acquire);
+          i1_timing[0] = std::max(0., (published != Clock::time_point{} ? Milliseconds(published) : now) - time_of_source);
+          first_count = 1;
+        } else if (first_count == 0 && !measured_service) {
+          first_count = prior.size();
+          for (size_t i = 0; i < first_count; ++i) i1_timing[i] = std::max(0., queued_at - time_of_source) + prior[i];
         }
-        const auto i1_ready = ((readable & (1u << batch->FirstPhase())) != 0);
+        // If every observed job finished before the current elapsed time,
+        // elapsed time is the only measured lower bound at admission.
+        std::optional<double> first_estimate;
+        if (i1_ready || measured_service) first_estimate = std::max(0., now - time_of_source);
         double natural_b = baseline_b;
         if (batch->media) {
           natural_b = Milliseconds(batch->media->base_due);
-        } else if ((first_count != 0 || readable != 0) && source_to_output_) {
+        } else if ((first_count != 0 || measured_service || readable != 0) && source_to_output_) {
           // A source-to-display sample predicts a useful playout interval only
           // once this model has timed a phase or the current pair has an image.
           natural_b = time_of_source + Milliseconds(*source_to_output_);
@@ -2789,7 +2829,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             .source = identity, .source_at = time_of_source, .source_period_ms = source_cycle,
             .first_image_tail_ms = image_tail, .base_tail_ms = base_tail, .multiplier = multiplier,
             .sample_model_generation = playout_service_generation_, .first_phase_samples_ms = {i1_timing.data(), first_count},
-            .first_phase_estimate_ms = (i1_ready ? std::optional(std::max(0., now - time_of_source)) : std::nullopt),
+            .first_phase_estimate_ms = first_estimate,
             .latest_base_at = latest_base, .natural_base_at = natural_b,
             .fixed_base_slots = {fixed_base_slots.data(), fixed_base_count}});
         pending.playout_clock_epoch = pacing_epoch_;
@@ -2802,7 +2842,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       for (size_t i = 0; i < phase_count; ++i) {
         auto& phase = phases[i];
         const auto durations = playout_service_cache_[phase.index - 1].Durations();
-        if (!durations.empty() && durations.data() != nullptr && batch->queued_at != Clock::time_point{}) {
+        if (!batch->media && phase.index == batch->FirstPhase() && group.first_readable_at) {
+          calibrated |= 1u << phase.index;
+          if (phase.state == playout::PhaseState::IN_FLIGHT) phase.readable_at = std::max(now, *group.first_readable_at);
+        } else if (!durations.empty() && durations.data() != nullptr && batch->queued_at != Clock::time_point{}) {
           calibrated |= 1u << phase.index;
           if (phase.state == playout::PhaseState::IN_FLIGHT) {
             std::array<double, pacing::MAX_FORECAST_SAMPLES> sorted{};

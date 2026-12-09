@@ -32,6 +32,16 @@ class SampleHistory {
     return {durations_.data(), count_};
   }
 
+  // The current job has spent this long in the observed stage and still has
+  // no readable image. Earlier completions cannot describe its remaining work.
+  size_t ProjectUnfinished(double start, double elapsed, std::span<double> projected) const noexcept {
+    size_t count = 0;
+    for (const auto duration : Durations()) {
+      if (duration >= elapsed && count < projected.size()) projected[count++] = start + duration;
+    }
+    return count;
+  }
+
  private:
   std::array<double, MAX_FORECAST_SAMPLES> durations_{};
   std::size_t count_ = 0;

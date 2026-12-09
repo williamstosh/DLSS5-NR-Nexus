@@ -24,6 +24,25 @@ inline void Check(bool condition, const char* message) {
 inline void CheckContinuous() {
   using namespace playout;
   constexpr std::array samples{5., 5., 5.};
+  {
+    pacing::SampleHistory service;
+    for (const double value : {4., 10., 12.}) service.Record(value);
+    std::array<double, pacing::MAX_FORECAST_SAMPLES> projected{};
+    const auto count = service.ProjectUnfinished(16., 8., projected);
+    Check(count == 2 && projected[0] == 26. && projected[1] == 28.
+              && service.ProjectUnfinished(16., 14., projected) == 0,
+          "VFG freezes admission from actual dispatch and comparable unfinished service");
+    const auto group = Admit({.source = {1, 2, 3, 4}, .source_at = 100., .source_period_ms = 20.,
+                              .first_image_tail_ms = 1., .base_tail_ms = 2., .multiplier = 2,
+                              .sample_model_generation = 4, .first_phase_samples_ms = {projected.data(), count},
+                              .latest_base_at = 152., .natural_base_at = 132.});
+    Check(group.first_readable_at == 127. && group.base_at == 138., "VFG charges the measured source wait once");
+    const Phase unseen{.index = 1, .state = PhaseState::IN_FLIGHT, .readable_at = 137., .tail_ms = 1.};
+    const Opportunity slot{.display_at = 138., .writable_at = 136.};
+    Check(Choose(group, {.source = group.source, .now = 136., .opportunities = {&slot, 1},
+                         .phases = {&unseen, 1}, .base_ready = true}).action == Action::BASE,
+          "VFG keeps the original B deadline when a still-unpublished phase exceeds its forecast");
+  }
   // The physical buffer is still current after a busy I. Its real copy fence
   // determines whether that work must still fit before B's existing slot.
   const PresentationWork full_copy{.record_ms = .75, .gpu_copy_ms = 3., .submit_ms = .5, .display_ms = 1.};

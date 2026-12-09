@@ -111,6 +111,8 @@ inline void RunWorkerPairResults() {
             && samples[static_cast<size_t>(vfg::ModelStage::PUBLISHING)].Durations().empty(),
         "VFG learns actual SDK time after B without treating CUDA or publication as complete");
   measuring.queued_at = queued;
+  measuring.queued_behind_model = true;
+  measuring.dispatch_at.store(queued + 14ms);
   const auto& service = worker.playout_service_times[0];
   Check(!worker.RecordOvertakenExport(measuring, 9, 10, 9, queued + 26ms)
             && !worker.RecordOvertakenExport(measuring, 9, 10, UINT64_MAX, queued + 26ms)
@@ -122,6 +124,9 @@ inline void RunWorkerPairResults() {
   Check(late_export && worker.RecordOvertakenExport(measuring, 9, 10, 10, queued + 30ms)
             && service.Durations().size() == 1 && service.Durations().front() == 26. && measuring.ready_phases.load() == 0,
         "VFG learns the late, fence-confirmed first export without publishing twice or extending the closed pair");
+  Check(worker.first_from_dispatch.Durations().size() == 1 && worker.first_from_dispatch.Durations().front() == 12.
+            && worker.first_from_busy_queue.Durations().size() == 1 && worker.first_from_busy_queue.Durations().front() == 26.,
+        "VFG separates actual model occupation from time the source spent behind its predecessor");
   worker.RecordPairResult(generation, run_failed, true, false);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == -1 && worker.retrying_evaluation,
         "VFG keeps the worker ready for a fresh pair after a safely retired Run failure");

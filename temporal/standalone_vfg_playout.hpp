@@ -51,6 +51,7 @@ struct Group {
   Timing timing = Timing::UNMEASURED;
   std::optional<double> first_image_at;
   std::optional<double> natural_base_at;
+  std::optional<double> first_readable_at;
 
   double PhaseAt(uint32_t index, std::optional<double> previous_base_output_at = {}) const noexcept {
     if (previous_base_output_at && std::isfinite(*previous_base_output_at)
@@ -251,6 +252,7 @@ inline Group Admit(const Admission& input) noexcept {
   } else {
     return group;
   }
+  group.first_readable_at = input.source_at + readable;
   const auto first = input.source_at + (readable + input.first_image_tail_ms);
   const auto tail = (multiplier - 1) * group.step_ms;
   const auto image_aligned_base = first + tail;
