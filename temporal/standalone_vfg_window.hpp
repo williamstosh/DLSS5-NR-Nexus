@@ -400,7 +400,9 @@ inline void RunGeneratorWorker(Worker& worker) {
     std::unique_lock lock(worker.mutex);
     worker.wake.wait(lock, [&] {
       return worker.stopping || worker.request.revision != revision
-          || (generator != nullptr && worker.batch != nullptr && worker.batch != handled_batch);
+          || (generator != nullptr && worker.availability == VfgAvailability::READY
+              && worker.batch != nullptr && worker.batch != handled_batch
+              && worker.batch->generation != worker.output_allocation_failed_generation);
     });
     if (worker.stopping) {
       lock.unlock();
@@ -560,6 +562,14 @@ inline void RunGeneratorWorker(Worker& worker) {
 #endif
     lock.lock();
     if (revision == worker.request.revision) worker.RecordPairResult(batch.generation, error, can_retry_evaluation, certified_phase);
+    if (worker.batch != nullptr && worker.batch != handled_batch
+        && (worker.availability != VfgAvailability::READY
+            || worker.batch->generation == worker.output_allocation_failed_generation)) {
+      // A queued successor may predate an unrecoverable result from this
+      // pair. It has no SDK readers and must not bind to the failed instance.
+      worker.Cancel(*worker.batch);
+      worker.batch->finished.store(true, std::memory_order_release);
+    }
     // An uncertain CUDA retirement makes this instance ineligible for any
     // later pair. Its mappings stay with the worker until real teardown.
     batch.finished.store(true, std::memory_order_release);
