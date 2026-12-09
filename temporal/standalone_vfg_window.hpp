@@ -3023,6 +3023,25 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         pending.reachable_phases = readable;
         pending.reachable_base = base_slot_ready;
+        if (last_phase != 0 && readable != 0 && (choice.action == playout::Action::IMAGE
+            || choice.action == playout::Action::BASE || choice.action == playout::Action::RETRY_BASE)) {
+          TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgRemainingHandoff", TraceLoggingLevel(5),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+              TraceLoggingUInt64(pending.source.epoch, "SourceEpoch"),
+              TraceLoggingUInt64(pending.source.sequence, "SourceSequence"),
+              TraceLoggingUInt32(last_phase, "LastAcceptedPhase"), TraceLoggingUInt32(readable, "ReadableMask"),
+              TraceLoggingUInt32(choice.phase, "ChosenPhase"), TraceLoggingUInt32(pending.playout_reason, "Action"),
+              TraceLoggingInt64(from_arrival(now), "DecisionFromArrivalUs"),
+              TraceLoggingInt64(from_arrival(Milliseconds(last_output_submitted_)), "LastAcceptanceFromArrivalUs"),
+              TraceLoggingInt64(from_arrival(due), "EffectiveBaseDueFromArrivalUs"),
+              TraceLoggingInt64(from_arrival(base_start), "BaseStartFromArrivalUs"),
+              TraceLoggingFloat64(group.base_tail_ms, "AdmissionBaseTailMs"),
+              TraceLoggingFloat64(base_tail, "CurrentBaseTailMs"), TraceLoggingFloat64(image_work.record_ms, "RecordMs"),
+              TraceLoggingFloat64(image_work.gpu_copy_ms, "GpuCopyMs"), TraceLoggingFloat64(image_work.submit_ms, "SubmitMs"),
+              TraceLoggingFloat64(Milliseconds(base_display_cost_), "BaseDisplayMs"),
+              TraceLoggingFloat64(image_work.display_ms, "ImageDisplayMs"),
+              TraceLoggingFloat64(choice.preferred_advance_ms, "PreferredAdvanceMs"));
+        }
         pending.fixed_opportunity = fixed;
         pending.observed_cadence = fixed || variable_refresh_.HasObservations();
         pending.opportunity_us = from_arrival(baseline_b);
