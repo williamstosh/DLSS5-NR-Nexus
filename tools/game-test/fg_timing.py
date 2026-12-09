@@ -575,6 +575,8 @@ def reduce_vfg_timeline(trace, displays=None):
                       event_qpc=row["qpc"], present_begin_qpc=begin, present_end_qpc=end,
                       present_ordinal=get("PresentOrdinal") or None, physical_buffer_index=get("PhysicalBufferIndex"),
                       hresult=get("HResult"), present_flags=get("PresentFlags"), sync_interval=get("SyncInterval"),
+                      output_limit_fps=get("OutputLimitFps"), output_limit_owner=get("OutputLimitOwner"),
+                      output_limit_wait_count=get("OutputLimitWaitCount"),
                       source_arrival_qpc=arrival, preparation=get("Preparation"),
                       queued_present_fence=pacing_fence, queued_present_fence_value=pacing_value,
                       queued_present_target_from_arrival_us=get("QueuedPresentTargetFromArrivalUs") if pacing_value else None,

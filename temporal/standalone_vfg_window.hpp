@@ -145,6 +145,7 @@ struct Batch {
   std::array<std::atomic<Clock::time_point>, vfg::MAX_OUTPUT_SLOTS> started_at{};
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_values{};
 #if defined(NR_NEXUS_DEV_CONTROL)
+  vfg::RunTraceContext run_trace;
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_qpc{};
   std::atomic_uint64_t input_ready_qpc{0};
   std::atomic_uint32_t submitted_phases{0};
@@ -766,6 +767,7 @@ inline void RunGeneratorWorker(Worker& worker) {
     bool inputs_retired = true;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool tracing = xefg_stage_timing::Enabled();
+    const auto* run_trace = (tracing ? &batch.run_trace : nullptr);
     const auto stamp = [&] { return (tracing ? xefg_stage_timing::Qpc() : 0); };
     const auto worker_begin = stamp();
     uint64_t bound_at = 0;
@@ -777,6 +779,8 @@ inline void RunGeneratorWorker(Worker& worker) {
         batch.input_ready_qpc.store(xefg_stage_timing::Qpc(), std::memory_order_release);
       }
     };
+#else
+    constexpr const vfg::RunTraceContext* run_trace = nullptr;
 #endif
     const auto input_status = worker.WaitForInput(images->input_ready.Get(), batch, &registered_input);
     if (FAILED(input_status)) {
@@ -800,7 +804,7 @@ inline void RunGeneratorWorker(Worker& worker) {
           work.submit_begin = stamp();
 #endif
           batch.started_at[phase - 1].store(Clock::now(), std::memory_order_release);
-          const auto submitted = generator->SubmitPhase(phase, *bank * vfg::MAX_OUTPUT_SLOTS + phase - 1);
+          const auto submitted = generator->SubmitPhase(phase, *bank * vfg::MAX_OUTPUT_SLOTS + phase - 1, run_trace);
 #if defined(NR_NEXUS_DEV_CONTROL)
           work.submit_end = stamp();
           if (submitted && tracing) {
@@ -1236,7 +1240,7 @@ inline bool Window::WaitForOutput(Clock::time_point target, bool nonblocking,
   const auto when = std::max(target, budget);
   if (when <= now) return true;
   if (nonblocking) return false;
-  if (budget > now) ++output_limit_.software_waits;
+  if (budget > now && budget >= target) ++output_limit_.software_waits;
   do {
     WaitForTarget(when);
   } while (Clock::now() < when);
@@ -1467,6 +1471,12 @@ inline Window::PreparedModel Window::PrepareModel(
   batch->model = settings.model;
   batch->input_value = input_value;
   batch->media = media;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  batch->run_trace = {.physical_swapchain = reinterpret_cast<uintptr_t>(chain_.Get()),
+      .model_generation = batch->generation, .source_epoch = frame.source_epoch,
+      .reference_sequence = previous->source.sequence, .reference_color_version = previous->source.color_version,
+      .source_sequence = frame.source_sequence, .color_version = frame.color_version};
+#endif
   if (ordinary_layer) {
     batch->overlay = previous->textures;
   } else if (media && media->has_ui) {
@@ -1642,6 +1652,8 @@ inline HRESULT Window::PresentPhysical(
         trace::Provider(), "StandaloneVfgDx12Present", TraceLoggingLevel(5),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
         TraceLoggingUInt64(batch != nullptr ? batch->generation : generation_, "WindowGeneration"),
+        TraceLoggingUInt64(presented_model_generation_, "ModelGeneration"),
+        TraceLoggingUInt64(generation_, "OutputGeneration"),
         TraceLoggingUInt64(pending.source.epoch, "SourceEpoch"),
         TraceLoggingUInt64(pending.source.sequence, "SourceSequence"),
         TraceLoggingUInt64(pending.source.color_version, "ColorVersion"),
@@ -1652,6 +1664,9 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt32(ordinal, "PresentOrdinal"),
         TraceLoggingUInt32(sync, "SyncInterval"),
         TraceLoggingUInt32(flags, "PresentFlags"),
+        TraceLoggingUInt32(output_limit_.target_fps, "OutputLimitFps"),
+        TraceLoggingUInt8(static_cast<uint8_t>(output_limit_.owner), "OutputLimitOwner"),
+        TraceLoggingUInt64(output_limit_.software_waits, "OutputLimitWaitCount"),
         TraceLoggingInt32(result, "HResult"),
         TraceLoggingUInt64(begin, "PresentBeginQpc"),
         TraceLoggingUInt64(end, "PresentEndQpc"),
