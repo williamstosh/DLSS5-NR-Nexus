@@ -62,6 +62,7 @@
   - `CudaObservedQpc` 是验证线程从本相 CUDA 导出事件成功返回时的 CPU 时钟。它与 `EndpointEnqueuedQpc`（D3D 端点比较调用结束）、`PhasePublishedQpc`（独立相图或重复端点判定发布）分开。按同一输入围栏和值、代和相号关联后一相的 SDK 调用即可判断 CPU 提交与前相验证的先后。旧采集缺这个字段；GPU 执行重叠与实显各需对应的 GPU 或显示证据。
   - 归约按同一 PID、物理链、模型代、源 epoch、相邻源号及各自的颜色版本匹配两个真实 B 的物理尝试，要求同一输出代。`reference_base_busy_attempts` 和 `reference_base_accept_qpc` 取已核实的 DXGI Start／Stop，后者用首次可确认接纳的 Stop QPC。`run_before_reference_accept` 比较下一对的 SDK 入口与参考 B 的接纳，同一 QPC 刻度时记 `null`。SDK 返回值和实显仍分别核对。旧采集缺事件、前序调用不明或归属冲突时不填写这一比较。
 - DEV 原窗夹具 `--native-intake <sdk-root>` 的 stdout 和 `StandaloneVfgNativeFixtureApplicationPresent` 记录紧贴 `AsyncWindow::Present` 的入口和返回 QPC。用源 epoch／序号和物理链关联同 ETL。夹具调用耗时从 `entry_qpc` 和 `return_qpc` 计算，涵盖这次调用内的工作。同步回执确认闭合 B 已接收，后台实际求值由相邻源对的 SDK Run 记录确认。
+- 用 DEV 的 `standalone_vfg_window_tests --native-same-pair-async <sdk-root>` 检查一个 effect 在同对三相的实际提交顺序、逐相独立图和末读退役。`--native-same-pair-map-failure` 在同一夹具中让首相的端点读回失败一次，核对后两相仍能验图。两个入口都读取已有 VFG 运行库的绝对路径。
 - 源进入 QPC、派发结果、可读时点、结组原因和剩余相位、输入／图像／复制围栏和延迟按原件保留。`input_cpu_observed_at_close_qpc` 属 CPU 观察。围栏完成值可判断采样时是否已达目标或设备是否移除，GPU 精确完成时点需单独关联。缺字段、丢事件、非唯一关联及缺显示行保留为未知。
   - `complete_base_fence`、`complete_base_fence_value` 和 `complete_base_fence_completed_at_plan` 记录完整 B 自身的快照围栏及呈现侧最近一次可读检查。模型输入围栏对应各相实际读取的颜色。
   - B 的 `final_color_producer` 给出交到 VFG 的最终色生产 fence、目标值及 Prepare 入站时的非阻塞完成值快照。`separate_host_layer` 表示本源还交出了可信的独立宿主层；最终颜色无法精确追溯的媒体层仍遵守原有准入条件。VFG 私有输入的实际入队和 worker 的 CPU 就绪观察仍分别使用 `input_fence` 和 `worker_phases`。该快照与 GPU 真正完成时刻分开解读。

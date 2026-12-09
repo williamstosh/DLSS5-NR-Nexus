@@ -13,11 +13,19 @@
 #include "standalone_vfg_fixed_window_cases.hpp"
 #include "standalone_vfg_native_intake_cases.hpp"
 #include "standalone_vfg_pacing_cases.hpp"
+#include "standalone_vfg_same_pair_cases.hpp"
 #include "standalone_vfg_window_cases.hpp"
 
 int main(int argc, char** argv) {
   try {
 #if defined(NR_NEXUS_DEV_CONTROL)
+    if (argc == 3) {
+      const std::string_view option = argv[1];
+      if (option == "--native-same-pair-async" || option == "--native-same-pair-map-failure") {
+        standalone_vfg_same_pair_cases::Run(argv[2], option == "--native-same-pair-map-failure");
+        return 0;
+      }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--native-intake") {
       const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(
           CreateWindowExW(0, L"STATIC", L"NVIDIA VFG native intake fixture", WS_OVERLAPPEDWINDOW,
@@ -44,6 +52,10 @@ int main(int argc, char** argv) {
       std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only | --dx11-bridge-only | "
                    "--ordered-input-only | --async-intake-only | --media-only | --fixed-window-only | "
                    "--double-busy-only | --cold-clocks-only]\n";
+#if defined(NR_NEXUS_DEV_CONTROL)
+      std::cerr << "       standalone_vfg_window_tests --native-same-pair-async <sdk-root>\n"
+                   "       standalone_vfg_window_tests --native-same-pair-map-failure <sdk-root>\n";
+#endif
       return 2;
     }
     if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only && !fixed_window_only
