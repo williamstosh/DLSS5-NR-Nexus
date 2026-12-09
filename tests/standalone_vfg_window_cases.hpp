@@ -375,6 +375,7 @@ struct Case {
   size_t busy_physical_calls = 0;
   bool physical_bound = false, busy_next_base = false, busy_next_generated = false, fake_worker = false;
   bool mock_physical_present = false;
+  HRESULT mock_first_result = S_OK;
   std::binary_semaphore* physical_entered = nullptr;
   std::binary_semaphore* physical_release = nullptr;
   std::future<std::shared_ptr<vfg::Batch>>* phase_before_present = nullptr;
@@ -390,12 +391,12 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
   if (active == nullptr || chain != active->physical.Get()) return native_present(chain, sync, flags);
   auto& test = *active;
   if (test.mock_physical_present) {
-    if (test.present_count == 0 && test.physical_entered != nullptr) {
+    const bool first = test.present_count++ == 0;
+    if (first && test.physical_entered != nullptr) {
       test.physical_entered->release();
       test.physical_release->acquire();
     }
-    ++test.present_count;
-    return S_OK;
+    return first ? test.mock_first_result : S_OK;
   }
   if ((flags & DXGI_PRESENT_TEST) != 0) {
     ++test.physical_tests;
@@ -449,7 +450,7 @@ inline constexpr DXGI_SWAP_CHAIN_DESC1 DESCRIPTION{.Width = WIDTH, .Height = HEI
 
 inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::vector<uint8_t>& pixels);
 
-inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
+inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt = false) {
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
   ComPtr<IDXGISwapChain1> swapchain;
@@ -474,9 +475,11 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
   const auto unblock = [&](void*) { open(); };
   const std::unique_ptr<void, decltype(unblock)> physical_permit(&test, unblock);
   const auto base = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+  const auto changed_base = gpu->Texture(WIDTH, HEIGHT, FORMAT);
   const auto closed_pixels = Pixels(WIDTH, Pixel{18, 177, 72, 255});
   const auto replacement = Pixels(WIDTH, Pixel{7, 21, 211, 255});
   Upload(gpu, base.Get(), closed_pixels);
+  Upload(gpu, changed_base.Get(), replacement);
   gpu->Submit();
   backend::WindowFrameDx12 frame{.enabled = false, .complete_base = base.Get()};
   backend::WindowReceiptDx12 receipt;
@@ -487,17 +490,34 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
   Check(window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
             && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == S_OK && receipt.backend_sequence == 2,
         "VFG can admit the next B while the first physical Present is pending");
+  ComPtr<ID3D12Fence> held_source_copy;
+  if (change_attempt) {
+    Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&held_source_copy)) == S_OK
+              && gpu->queue->Wait(held_source_copy.Get(), 1) == S_OK,
+          "VFG test holds the abandoned staging copy");
+  }
+  const auto release_copy = [](ID3D12Fence* gate) { gate->Signal(1); };
+  const std::unique_ptr<ID3D12Fence, decltype(release_copy)> copy_gate(held_source_copy.Get(), release_copy);
   Check(window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
             && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == DXGI_ERROR_WAS_STILL_DRAWING
             && receipt.backend_sequence == 0 && receipt.first_read_value != 0,
         "VFG closes the next B while the first is physically blocked and keeps it pending at full intake");
   const auto held_copy = receipt.first_read_value;
-  Check(receipt.first_read_fence->SetEventOnCompletion(held_copy, nullptr) == S_OK,
-        "VFG can finish reading the next B without releasing physical Present");
-  Upload(gpu, base.Get(), replacement);
-  gpu->Submit();
+  if (change_attempt) {
+    frame.complete_base = changed_base.Get();
+    Check(window.Prepare(frame, &receipt) == backend::WindowResult::WARMING
+              && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == DXGI_ERROR_WAS_STILL_DRAWING,
+          "A changed attempt stays busy until the abandoned copy retires");
+    Check(held_source_copy->Signal(1) == S_OK, "VFG abandoned copy may retire");
+  } else {
+    Check(receipt.first_read_fence->SetEventOnCompletion(held_copy, nullptr) == S_OK,
+          "VFG can finish reading the next B without releasing physical Present");
+    Upload(gpu, base.Get(), replacement);
+    gpu->Submit();
+  }
   open();
-  Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 3 && receipt.first_read_value == held_copy,
+  Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 3
+            && (change_attempt ? receipt.first_read_value > held_copy : receipt.first_read_value == held_copy),
         "VFG admits the original closed source after room becomes available");
   window.BeginResize();
   backend::WindowStatusDx12 status;
@@ -512,7 +532,25 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd) {
   gpu->RecordTextureReadback(displayed.Get(), readback);
   gpu->Transition(displayed.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
   gpu->Submit();
-  Check(gpu->ReadTexture(readback) == closed_pixels, "VFG retry displays the closed B rather than the modified producer texture");
+  Check(gpu->ReadTexture(readback) == (change_attempt ? replacement : closed_pixels),
+        "VFG retry uses the complete source of the intended attempt");
+
+  if (change_attempt) {
+    test.present_count = 0;
+    test.mock_first_result = DXGI_ERROR_WAS_STILL_DRAWING;
+    released = false;
+    Check(window.EndResize(SDR_SPACE) == backend::WindowResult::READY
+              && window.Prepare(frame, &receipt) == backend::WindowResult::DISABLED
+              && window.Present(0, 0, &receipt) == S_OK
+              && entered.try_acquire_for(2s), "VFG B remains owned until physical retry");
+    auto resizing = std::async(std::launch::async, [&] { window.BeginResize(); });
+    const auto resize_state = resizing.wait_for(20ms);
+    open();
+    resizing.get();
+    window.Query(&status);
+    Check(resize_state == std::future_status::timeout && test.present_count == 2 && status.base_callbacks == 4,
+          "VFG resize retries an already accepted busy B");
+  }
 }
 
 inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_SPACE_TYPE requested_space = SDR_SPACE) {

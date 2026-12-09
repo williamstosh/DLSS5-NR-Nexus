@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
       using namespace standalone_vfg_window_cases;
       if (!ordered_input_only) {
         RunAsyncIntake(&gpu, hidden.get());
+        RunAsyncIntake(&gpu, hidden.get(), true);
         std::cout << "PASS standalone NVIDIA VFG async original-window intake evidence=WARP+MOCK\n";
       }
       if (!async_intake_only) {

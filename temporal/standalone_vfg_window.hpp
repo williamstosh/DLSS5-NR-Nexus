@@ -269,7 +269,7 @@ class Window {
                        Clock::time_point arrival = Clock::now(), uint64_t arrival_qpc = 0,
                        ID3D12Fence* base_ready = nullptr, uint64_t base_ready_value = 0,
                        bool async_intake = false);
-  HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
+  HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted = nullptr) noexcept;
   HRESULT Test(UINT sync, UINT flags) noexcept {
     std::scoped_lock lock(flip_mutex_);
     return chain_->Present(sync, flags);
@@ -1405,7 +1405,10 @@ inline HRESULT Window::PresentGenerated(Pending& pending, ID3D12Resource* gui,
   return S_FALSE;
 }
 
-inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept {
+inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted) noexcept {
+  if (base_attempted != nullptr) {
+    *base_attempted = false;
+  }
   if ((flags & DXGI_PRESENT_TEST) != 0) return Test(sync, flags);
   if (!pending_.has_value() || pending_->base == nullptr || receipt == nullptr) return DXGI_ERROR_INVALID_CALL;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1590,7 +1593,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto copy = CopyToBackbuffer(pending.base.Get(), pending.base_state, nullptr, nullptr, nonblocking,
                                        &destination, &last_read);
     if (FAILED(copy)) {
-      if (copy != DXGI_ERROR_WAS_STILL_DRAWING) {
+      if (!pending.async_intake && copy != DXGI_ERROR_WAS_STILL_DRAWING) {
         CloseInterpolation(pending, InterpolationEnd::BASE_FAILED);
         pending_.reset();
         ResetHistory();
@@ -1642,6 +1645,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #endif
   }
   const auto submit_begin = Clock::now();
+  if (base_attempted != nullptr) {
+    *base_attempted = true;
+  }
   const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read);
   counters_.last_present_result = result;
   if (result == S_OK) {

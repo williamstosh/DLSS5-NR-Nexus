@@ -42,6 +42,12 @@ class AsyncWindow {
     UINT sync = 0, flags = 0;
     bool base_closed = false;
   };
+  struct UnstagedBase {
+    WindowFrameDx12 frame;
+    ComPtr<ID3D12Resource> image;
+    Clock::time_point arrival;
+    uint64_t arrival_qpc = 0;
+  };
 
   static HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value) noexcept;
   HRESULT Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state, Slot& slot) noexcept;
@@ -58,10 +64,11 @@ class AsyncWindow {
   ComPtr<ID3D12Fence> copied_, displayed_reads_;
   std::array<Slot, 3> slots_;
   Slot* staged_ = nullptr;
+  std::optional<UnstagedBase> unstaged_;
   Slot* queued_ = nullptr;
   Slot* presenting_ = nullptr;
   uint64_t copy_value_ = 0, read_value_ = 0, intake_count_ = 0;
-  HRESULT transfer_error_ = S_OK, deferred_result_ = S_OK;
+  HRESULT transfer_error_ = S_OK;
   bool stop_ = false, reset_requested_ = false;
   std::atomic_bool draining_{false};
   mutable std::mutex mutex_;
@@ -171,6 +178,7 @@ inline void AsyncWindow::Reclaim() noexcept {
 }
 
 inline void AsyncWindow::DiscardStaged() noexcept {
+  unstaged_.reset();
   if (staged_ == nullptr) return;
   staged_->state = State::RETIRING;
   staged_ = nullptr;
@@ -179,23 +187,40 @@ inline void AsyncWindow::DiscardStaged() noexcept {
 inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt) {
   *receipt = {.result = WindowResult::FAILED, .source_epoch = frame.source_epoch,
               .source_sequence = frame.source_sequence, .color_version = frame.color_version};
-  if (frame.complete_base == nullptr) return receipt->result;
+  if (frame.complete_base == nullptr) return WindowResult::FAILED;
+  const auto arrival = Clock::now();
+  uint64_t arrival_qpc = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (xefg_stage_timing::Enabled()) {
+    arrival_qpc = xefg_stage_timing::Qpc();
+  }
+#endif
   {
     std::scoped_lock lock(mutex_);
     DiscardStaged();
     Reclaim();
     if (FAILED(transfer_error_) || FAILED(device_->GetDeviceRemovedReason())) return receipt->result;
     const auto slot = std::ranges::find(slots_, State::FREE, &Slot::state);
-    if (slot == slots_.end()) return receipt->result;
+    if (slot == slots_.end()) {
+      // The frontend retains the closed B across retries. An early GUI
+      // capture can retire before a slot opens, so keep the full-color route.
+      unstaged_.emplace(UnstagedBase{.frame = frame, .image = frame.complete_base,
+                                    .arrival = arrival, .arrival_qpc = arrival_qpc});
+      auto& waiting = unstaged_->frame;
+      waiting.final_color = frame.complete_base;
+      waiting.ui = nullptr;
+      waiting.media.interpolation_ui = nullptr;
+      waiting.media.interpolation_ui_known = false;
+      receipt->result = WindowResult::WARMING;
+      return receipt->result;
+    }
     staged_ = &*slot;
     staged_->state = State::STAGING;
   }
   auto& slot = *staged_;
-  slot.arrival = Clock::now();
+  slot.arrival = arrival;
   slot.base_closed = false;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  slot.arrival_qpc = xefg_stage_timing::Enabled() ? xefg_stage_timing::Qpc() : 0;
-#endif
+  slot.arrival_qpc = arrival_qpc;
   slot.frame = frame;
   slot.frame.motion = nullptr;
   slot.frame.depth = nullptr;
@@ -240,6 +265,27 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   std::unique_lock lock(mutex_);
   if (FAILED(transfer_error_)) return transfer_error_;
   if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+  while (staged_ == nullptr && unstaged_) {
+    Reclaim();
+    const auto available = std::ranges::find(slots_, State::FREE, &Slot::state);
+    if (available != slots_.end()) {
+      available->state = State::STAGING;
+      available->frame = unstaged_->frame;
+      available->base.source = unstaged_->image;
+      available->frame.final_color = nullptr;
+      available->frame.color_state = D3D12_RESOURCE_STATE_COMMON;
+      available->arrival = unstaged_->arrival;
+      available->arrival_qpc = unstaged_->arrival_qpc;
+      available->base_closed = false;
+      staged_ = &*available;
+      unstaged_.reset();
+      break;
+    }
+    if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) return DXGI_ERROR_WAS_STILL_DRAWING;
+    wake_.wait_for(lock, std::chrono::milliseconds(1));
+    if (FAILED(transfer_error_)) return transfer_error_;
+    if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+  }
   if (staged_ == nullptr) return DXGI_ERROR_INVALID_CALL;
   auto& slot = *staged_;
   if (!slot.base_closed) {
@@ -278,10 +324,9 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
     wake_.wait_for(lock, std::chrono::milliseconds(1));
   }
-  const auto previous = FAILED(transfer_error_) ? transfer_error_ : std::exchange(deferred_result_, S_OK);
-  if (previous != S_OK) {
+  if (FAILED(transfer_error_)) {
     DiscardStaged();
-    return previous;
+    return transfer_error_;
   }
   slot.frame.complete_base = slot.base.image.Get();
   if (!slot.frame.enabled || slot.frame.final_color == nullptr) slot.frame.final_color = slot.frame.complete_base;
@@ -329,24 +374,36 @@ inline void AsyncWindow::Consume() noexcept {
     lock.unlock();
     // The available physical turn starts when the certified scene is
     // readable. The gameplay thread can already render the next source.
-    HRESULT result = slot.frame.enabled ? WaitForFence(copied_.Get(), slot.frame.producer_value) : S_OK;
-    if (SUCCEEDED(result)) result = physical_->Wait(copied_.Get(), slot.frame.producer_value);
-    if (SUCCEEDED(result)) {
+    HRESULT result = S_OK;
+    bool prepared = false;
+    WindowReceiptDx12 receipt;
+    for (;;) {
+      if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) {
+        result = removed;
+        break;
+      }
       try {
-        WindowReceiptDx12 receipt;
-        auto* base_ready = slot.frame.producer_value != slot.copy_value ? copied_.Get() : nullptr;
-        output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, base_ready, slot.copy_value, true);
-        if (draining_.load(std::memory_order_acquire)) output_.CancelPreparedInterpolation();
-        // The game-side DO_NOT_WAIT was honored at intake. This thread is
-        // responsible for the physical B and may use its full pacing window.
-        result = output_.Present(slot.sync, slot.flags & ~DXGI_PRESENT_DO_NOT_WAIT, &receipt);
-        while (result == DXGI_ERROR_WAS_STILL_DRAWING && !draining_.load(std::memory_order_acquire)) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          result = output_.Present(slot.sync, slot.flags & ~DXGI_PRESENT_DO_NOT_WAIT, &receipt);
+        if (!prepared) {
+          result = slot.frame.enabled ? WaitForFence(copied_.Get(), slot.frame.producer_value) : S_OK;
+          if (SUCCEEDED(result)) result = physical_->Wait(copied_.Get(), slot.frame.producer_value);
+          if (SUCCEEDED(result)) {
+            auto* base_ready = slot.frame.producer_value != slot.copy_value ? copied_.Get() : nullptr;
+            output_.Prepare(slot.frame, &receipt, slot.arrival, slot.arrival_qpc, base_ready, slot.copy_value, true);
+            prepared = true;
+          }
+        }
+        if (prepared) {
+          if (draining_.load(std::memory_order_acquire)) output_.CancelPreparedInterpolation();
+          // Intake already honored the application's DO_NOT_WAIT. The
+          // accepted B still belongs to this owner during a resize or handoff.
+          bool base_attempted = false;
+          result = output_.Present(slot.sync, slot.flags & ~DXGI_PRESENT_DO_NOT_WAIT, &receipt, &base_attempted);
+          if (base_attempted && result != DXGI_ERROR_WAS_STILL_DRAWING) break;
         }
       } catch (...) {
         result = E_FAIL;
       }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto value = ++read_value_;
     const auto sealed = physical_->Signal(displayed_reads_.Get(), value);
@@ -355,8 +412,8 @@ inline void AsyncWindow::Consume() noexcept {
     slot.state = State::RETIRING;
     presenting_ = nullptr;
     if (FAILED(sealed)) transfer_error_ = sealed;
-    if (result != S_OK && result != DXGI_ERROR_WAS_STILL_DRAWING && deferred_result_ == S_OK) deferred_result_ = result;
     output_.Query(&status_);
+    status_.last_present_result = result;
     wake_.notify_all();
   }
 }
@@ -390,7 +447,6 @@ inline HRESULT AsyncWindow::Drain() noexcept {
   if (SUCCEEDED(result)) {
     Reclaim();
     transfer_error_ = S_OK;
-    deferred_result_ = S_OK;
   }
   draining_.store(false, std::memory_order_release);
   return result;
