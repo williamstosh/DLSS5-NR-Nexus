@@ -400,7 +400,14 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
   const auto retry_limit = (input.base_retry && input.base_retry_recovery_until
                                 && std::isfinite(*input.base_retry_recovery_until)
                             ? std::max(group.base_at, *input.base_retry_recovery_until) : group.base_at);
-  const auto image_due = std::min(retry_limit, input.successor_base_at.value_or(retry_limit));
+  // An accepted source without a displayed I cannot borrow credit for its
+  // B. If even that physical call is past D, an immediately writable I may
+  // unlock the same B strictly earlier. Do not wait for a forecast here.
+  const auto no_image_call = input.source_credit ? input.source_credit->budget.Earliest(0) : 0.;
+  const bool credit_gap = input.source_credit && !fixed && input.base_ready && !input.base_retry
+      && !input.invalidated && input.last_phase == 0 && input.now < no_image_call && no_image_call > group.base_at;
+  const auto image_limit = credit_gap ? no_image_call : retry_limit;
+  const auto image_due = std::min(image_limit, input.successor_base_at.value_or(image_limit));
   const auto base_cutoff = due - group.base_tail_ms;
   const auto base_action = (input.base_retry ? Action::RETRY_BASE : Action::BASE);
   const auto after_image_base_tail = (input.base_retry
@@ -430,10 +437,10 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
   const bool image_time_left = (input.base_retry
       ? input.now < image_due - after_image_base_tail && (!fixed || reserved_base != nullptr)
       : !base_due);
-  if (!image_time_left && !source_gap) return base(base_action, next_base);
+  if (!image_time_left && !source_gap && !credit_gap) return base(base_action, next_base);
   // A retry can give the current slot to a verified I without reserving
   // a future image slot or changing the immediate B fallback.
-  const bool current_image_only = source_gap || input.base_retry;
+  const bool current_image_only = source_gap || credit_gap || input.base_retry;
 
   const auto interval = input.minimum_full_scan_interval_ms.value_or(0.);
   const auto full_scan_gap = (!fixed && input.scan_mode == ScanMode::FULL_FRAME
@@ -575,7 +582,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
           nominal = std::min(nominal, earlier + phase.tail_ms);
         }
       }
-      if (!fixed && !source_gap) {
+      if (!fixed && !source_gap && !credit_gap) {
         const auto preferred_start = nominal - phase.tail_ms;
         // With a real output budget the next call may already have a slot.
         // Prepare the next image for that slot if the pair still fits.

@@ -714,6 +714,20 @@ inline void CheckRollingPhysicalLimit() {
   open_time.source_credit->following_writable = 20.;
   Check(playout::Choose(open_group, open_time).action == playout::Action::IMAGE,
         "VFG keeps the same I2 when rolling and source meters jointly allow B's real copy before D25");
+  open_group.base_at = 20.;
+  near_b.index = 1;
+  open_time.last_phase = 0;
+  open_time.source_credit->budget.next_at = 17.9 + 2. * high_period;
+  open_time.source_credit->following_writable = 0.;
+  Check(playout::Choose(open_group, open_time).action == playout::Action::IMAGE,
+        "VFG may hand off an already readable first I when its B is earlier than the earliest legal B-only call");
+  near_b.state = playout::PhaseState::IN_FLIGHT;
+  Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
+        "VFG does not wait for an unready first I to turn overdue B-only credit into a group");
+  near_b.state = playout::PhaseState::READABLE;
+  open_time.successor_base_at = 24.;
+  Check(playout::Choose(open_group, open_time).action == playout::Action::BASE,
+        "VFG does not spend that opening when a ready successor owns it");
   const playout::SubmitBudget source{.next_at = interval, .interval_ms = interval,
                                       .mode = playout::SubmitBudget::Mode::SOURCE_GROUP};
   Check(source.Earliest(2) < 7.5927, "the paid group can shorten the I1/I2 interval");
