@@ -121,6 +121,10 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 
 NVIDIA VFG 倍率可用 `Client.set("NRIndependentVFGMultiplier", 3)` 调整。该命令使用正式菜单的倍率设置，读取 `nvidia_vfg.multiplier`、模型及呈现代次确认实际生效。在已确认进档的公共 Steam runner 中，`-CaptureScript tools/game-test/vfg_capture.py -CaptureSeconds 80` 默认记录 3×、B-only、2×、4× 的同窗 ETL、设置回执和转镜输入。定向复验可在受保护部署配置的 `vfg_capture.multipliers` 中只指定所需顺序，例如 `[0, 2]`。同步采样可提供 `vfg_capture.pixel_sampler` 和 `pixel_sampler_sha256`，并在 `runtime_sha256` 指定应映射的候选文件。ETL 关闭后用 [VFG 离线逐相时序](EVIDENCE.md#nvidia-vfg-原窗离线逐相时序) 关联物理接纳和显示。
 
+同窗 4× 限帧对照可在受保护部署配置中添加 `"vfg_capture": {"multipliers": [4], "cap_fps": 90}`，并保留本次已有的运行件校验和像素采样配置。采集器通过正式设置的 DEV 入口先设 `NRIndependentFGOutputFps=0`，接着只把该值切到 90。旧版 DEV 若无此设置会报告缺失。选择低于本次 4× 自然吞吐的上限，保持原测试场景、双 Pass、Medium、HDR 和同步设置。已有两个约 4.4 秒像素臂的 ETL 用时约 10.5 秒，脚本另留 12 秒停采及收尾余量。只采本对时可为已进档的 capture hold 预留约 30–40 秒，首次实测仍沿用已验证的时段预算。
+
+用同一 ETL 做逐相归约。用 `vfg-cap-stage.json` 的 `baseline_start_qpc` 在 `vfg-stages.json` 中定位 4×／0 对照臂，再用限帧回执自身的起止 QPC 定位限帧臂。限帧像素样本在 `capture-review/vfg-4-cap-<FPS>/`。`output_fps_setting_held` 记录保存设置读回，`same_presenter_generation` 检查两臂首尾的呈现代。另用 ETL 核对实际物理链、接纳与实显，用运行回执归因于主动限帧等待或容量返忙。
+
 启用像素采样时，采集器在既有采样时间内先留转镜前画面。每个方向的第一笔输入与后续同方向输入间隔 450 ms，供首响应归因。`vfg-stages.json` 的 `missing_pre_turn_frame` 表示本段仍保留转镜输入和 ETL，像素样本缺少可用于首响应对照的转镜前画面。
 
 空间取样对照用同一 DEV 接口提交 `set NRLookUpsample 2`（经典）和 `set NRFoveatedEnabled true|false`。

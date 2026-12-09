@@ -13,7 +13,7 @@ import uuid
 import camera_sweep
 import desktop
 import runner
-from static_capture import context, read
+from static_capture import context, integer, read
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dev_control import Client
@@ -28,6 +28,7 @@ PROVIDERS = (
     "{87F2230C-53B5-43B5-8EE0-106D7A6A62DD} 0xffffffffffffffff 5\n"
 )
 PHASES = (3, 0, 2, 4)
+OUTPUT_FPS_KEY = "NRIndependentFGOutputFps"
 PIXEL_MS = 4200
 PIXEL_BASELINE_SECONDS = .25
 FIRST_TURN_SAMPLE_SECONDS = .45
@@ -84,7 +85,22 @@ def trace(out, owner, stage_count):
         runner.dump(out / "vfg-capture-receipt.json", receipt)
 
 
-def selected_phase(client, multiplier, check):
+def capture_arms(options):
+    phases = options.get("multipliers", PHASES)
+    if not isinstance(phases, (list, tuple)) or not phases or not any(phases) or any(
+            type(phase) is not int or phase not in PHASES for phase in phases):
+        raise ValueError("VFG capture multipliers must include a supported generation mode")
+    if "cap_fps" not in options:
+        return [(multiplier, None) for multiplier in phases]
+    cap = integer(options["cap_fps"], "vfg_capture.cap_fps", 1, 1_000_000)
+    if phases.count(4) != 1:
+        raise ValueError("VFG cap comparison requires exactly one uncapped 4x arm")
+    arms = [(multiplier, 0) for multiplier in phases]
+    arms.insert(phases.index(4) + 1, (4, cap))
+    return arms
+
+
+def selected_phase(client, multiplier, check, output_fps=None):
     def set_value(key, value):
         check()
         result = client.set(key, value)
@@ -97,6 +113,11 @@ def selected_phase(client, multiplier, check):
     observed = client.status()["state"]
     saved = observed.get("settings", {})
     vfg = observed.get("nvidia_vfg") or {}
+    if output_fps is not None:
+        if OUTPUT_FPS_KEY not in saved:
+            raise RuntimeError("DEV candidate does not expose the common VFG output limit")
+        if saved[OUTPUT_FPS_KEY] != output_fps:
+            changes.append(set_value(OUTPUT_FPS_KEY, output_fps))
     if multiplier and vfg.get("multiplier") != multiplier:
         changes.append(set_value("NRIndependentVFGMultiplier", multiplier))
     if saved.get("NRIndependentFG") != int(multiplier != 0):
@@ -106,11 +127,12 @@ def selected_phase(client, multiplier, check):
         check()
         state = client.status()["state"]
         vfg = state.get("nvidia_vfg") or {}
-        if (not multiplier or (vfg.get("model") == 1 and vfg.get("multiplier") == multiplier
-                              and vfg.get("availability") == 2)):
+        cap_matches = output_fps is None or state.get("settings", {}).get(OUTPUT_FPS_KEY) == output_fps
+        if cap_matches and (not multiplier or (vfg.get("model") == 1 and vfg.get("multiplier") == multiplier
+                                               and vfg.get("availability") == 2)):
             return changes, state
         if time.monotonic() >= until:
-            raise TimeoutError(f"VFG Medium {multiplier}x did not become ready: {vfg}")
+            raise TimeoutError(f"VFG arm {multiplier}x, output FPS {output_fps}, did not become ready: {vfg}")
         time.sleep(.10)
 
 
@@ -195,10 +217,7 @@ def capture(run):
     deadline = time.monotonic() + remaining - 12
     target = read(out / "target.json")
     options = target.get("vfg_capture", {})
-    phases = options.get("multipliers", PHASES)
-    if not isinstance(phases, (list, tuple)) or not phases or not any(phases) or any(
-            type(phase) is not int or phase not in PHASES for phase in phases):
-        raise ValueError("VFG capture multipliers must include a supported generation mode")
+    arms = capture_arms(options)
     sampler = None
     if "pixel_sampler" in options:
         sampler = Path(options["pixel_sampler"]).resolve(strict=True)
@@ -216,21 +235,35 @@ def capture(run):
     check()
     rows = []
     mapped = False
-    with trace(out, owner, len(phases)) as receipt:
-        for multiplier in phases:
-            changes, beginning = selected_phase(client, multiplier, check)
+    with trace(out, owner, len(arms)) as receipt:
+        for multiplier, output_fps in arms:
+            changes, beginning = selected_phase(client, multiplier, check, output_fps)
             if multiplier and not mapped:
                 runner.dump(out / "vfg-mapped-modules.json", runtime_modules(owner, options.get("runtime_sha256", {})))
                 mapped = True
             time.sleep(.35)
             check()
             start = clock()
-            inputs, pixel_status = sample_pixels(sampler, pixel_root / f"vfg-{multiplier}", owner, check)
+            pixel_name = f"vfg-{multiplier}-cap-{output_fps}" if output_fps else f"vfg-{multiplier}"
+            inputs, pixel_status = sample_pixels(sampler, pixel_root / pixel_name, owner, check)
             end = clock()
             check()
-            rows.append(dict(multiplier=multiplier, start_qpc=start, end_qpc=end, input=inputs, pixels=pixel_status,
-                             requests=changes, before=beginning, after=client.status()["state"]))
-            runner.dump(out / "vfg-stages.json", rows)
+            after = client.status()["state"]
+            row = dict(multiplier=multiplier, start_qpc=start, end_qpc=end, input=inputs, pixels=pixel_status,
+                       requests=changes, before=beginning, after=after)
+            if output_fps is not None:
+                row["output_fps"] = output_fps
+                row["output_fps_setting_held"] = after.get("settings", {}).get(OUTPUT_FPS_KEY) == output_fps
+            if output_fps:
+                baseline = rows[-1]
+                generations = [(state.get("nvidia_vfg") or {}).get("presenter_generation")
+                               for state in (baseline["before"], baseline["after"], beginning, after)]
+                row["baseline_start_qpc"] = baseline["start_qpc"]
+                row["same_presenter_generation"] = bool(generations[0]) and len(set(generations)) == 1
+                runner.dump(out / "vfg-cap-stage.json", row)
+            else:
+                rows.append(row)
+                runner.dump(out / "vfg-stages.json", rows)
     if not receipt.get("etl_sha256"):
         raise RuntimeError("VFG unified ETL is missing")
     runner.dump(out / "capture-complete.json", {"pid": owner["pid"], "completed": True})

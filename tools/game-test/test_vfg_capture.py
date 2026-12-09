@@ -1,9 +1,64 @@
+from contextlib import nullcontext
 import tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
 
 import vfg_capture
+
+
+class VfgCapCaptureTests(unittest.TestCase):
+    def test_cap_arm_follows_the_uncapped_4x_in_the_same_capture(self):
+        self.assertEqual(vfg_capture.capture_arms({}), [(3, None), (0, None), (2, None), (4, None)])
+        self.assertEqual(vfg_capture.capture_arms({"multipliers": [4, 2], "cap_fps": 90}),
+                         [(4, 0), (4, 90), (2, 0)])
+        for options in ({"multipliers": [2], "cap_fps": 90}, {"multipliers": [4, 4], "cap_fps": 90},
+                        {"cap_fps": True}, {"cap_fps": 0}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                vfg_capture.capture_arms(options)
+
+    def test_cap_only_change_uses_the_saved_setting_and_waits_for_readback(self):
+        key = vfg_capture.OUTPUT_FPS_KEY
+        status = {"model": 1, "multiplier": 4, "availability": 2, "presenter_generation": 17}
+        states = [{"state": {"settings": {"NRIndependentFG": 1, key: fps}, "nvidia_vfg": status}}
+                  for fps in (0, 0, 90)]
+        client = mock.Mock()
+        client.set.return_value = {"ok": True}
+        client.status.side_effect = states
+        with mock.patch.object(vfg_capture.time, "sleep"):
+            changes, before = vfg_capture.selected_phase(client, 4, mock.Mock(), 90)
+        client.set.assert_called_once_with(key, 90)
+        self.assertEqual(changes, [{"ok": True}])
+        self.assertEqual(before, states[-1]["state"])
+
+    def test_cap_receipt_has_an_independent_window_and_pixel_directory(self):
+        directory = Path(__file__).resolve().parents[2] / "tmp"
+        key = vfg_capture.OUTPUT_FPS_KEY
+        owner = {"hwnd": 10, "pid": 20, "created": 30}
+        states = [{"settings": {key: fps}, "nvidia_vfg": {"presenter_generation": 17}} for fps in (0, 90)]
+        client = mock.Mock()
+        client.status.side_effect = [{"state": state} for state in states]
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            out = Path(temporary)
+            with (mock.patch.object(vfg_capture, "context", return_value=(out, owner, {}, 80)),
+                  mock.patch.object(vfg_capture, "read", return_value={"vfg_capture": {"multipliers": [4], "cap_fps": 90}}),
+                  mock.patch.object(vfg_capture.camera_sweep, "verify_scene"),
+                  mock.patch.object(vfg_capture.desktop, "require_foreground"),
+                  mock.patch.object(vfg_capture, "Client", return_value=client),
+                  mock.patch.object(vfg_capture, "trace", return_value=nullcontext({"etl_sha256": "sealed"})) as trace,
+                  mock.patch.object(vfg_capture, "selected_phase", side_effect=[([], state) for state in states]),
+                  mock.patch.object(vfg_capture, "runtime_modules", return_value={}),
+                  mock.patch.object(vfg_capture, "sample_pixels", return_value=([], "not_requested")) as sample,
+                  mock.patch.object(vfg_capture, "clock", side_effect=(100, 200, 300, 400)),
+                  mock.patch.object(vfg_capture.time, "sleep")):
+                vfg_capture.capture(out)
+            trace.assert_called_once_with(out, owner, 2)
+            self.assertEqual([call.args[1].name for call in sample.call_args_list], ["vfg-4", "vfg-4-cap-90"])
+            baseline, = vfg_capture.read(out / "vfg-stages.json")
+            cap = vfg_capture.read(out / "vfg-cap-stage.json")
+            self.assertEqual((baseline["output_fps"], cap["output_fps"]), (0, 90))
+            self.assertEqual((cap["baseline_start_qpc"], cap["start_qpc"], cap["end_qpc"]), (100, 300, 400))
+            self.assertTrue(cap["same_presenter_generation"] and cap["output_fps_setting_held"])
 
 
 class VfgPixelCaptureTests(unittest.TestCase):
