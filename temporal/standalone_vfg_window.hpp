@@ -152,6 +152,7 @@ struct Batch {
   std::atomic_bool finished{false};
   std::atomic_bool inputs_retired{false};
   std::atomic_bool output_closed{false};
+  std::atomic_bool base_presented{false};
   std::atomic_uint64_t last_display_read{0};
   std::array<PhaseProgress, vfg::MAX_OUTPUT_SLOTS> phases;
   // A signal advanced during error cleanup does not set a ready bit.
@@ -217,10 +218,17 @@ struct Worker {
   VfgAvailability availability = VfgAvailability::DISABLED;
   int32_t runtime_result = 0;
   std::array<std::array<pacing::SampleHistory, MODEL_STAGE_COUNT>, vfg::MAX_OUTPUT_SLOTS> phase_times;
+  uint64_t timing_generation = 0;
+  bool first_phase_timed = false;
   std::atomic_uint64_t output_revision{0};
   uint64_t output_allocation_failed_generation = 0;
   int32_t output_allocation_result = 0;
   bool retrying_evaluation = false;
+
+  bool CanTimeClosedPhase(const Batch& batch, uint64_t request_revision) const noexcept {
+    return !stopping && request.revision == request_revision && timing_generation == batch.generation
+        && !first_phase_timed && batch.base_presented.load(std::memory_order_acquire);
+  }
 
   void NotifyOutput() noexcept {
     output_revision.fetch_add(1, std::memory_order_release);
@@ -697,6 +705,8 @@ class PhaseVerifier {
     Batch& batch;
     vfg::Generator& generator;
     vfg::PhaseSubmission submitted;
+    uint64_t request_revision;
+    bool time_after_base = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     PhaseWorkTiming* timing = nullptr;
 #endif
@@ -712,7 +722,9 @@ class PhaseVerifier {
   bool Enqueue(const Work& work) {
     std::unique_lock lock(mutex_);
     wake_.wait(lock, [&] { return !work_; });
-    if (!result_.error.Ok() || work.batch.cancelled.load(std::memory_order_acquire)) return false;
+    if (!result_.error.Ok()) return false;
+    if (work.batch.cancelled.load(std::memory_order_acquire)
+        && (!work.time_after_base || !work.batch.base_presented.load(std::memory_order_acquire))) return false;
     comparison_started_ = false;
     work_.emplace(work);
     wake_.notify_all();
@@ -733,7 +745,10 @@ class PhaseVerifier {
     auto& batch = work.batch;
     auto& generator = work.generator;
     const auto& submitted = work.submitted;
-    if (batch.cancelled.load(std::memory_order_acquire)) return {};
+    if (batch.cancelled.load(std::memory_order_acquire)) {
+      std::shared_lock lock(work.worker.mutex);
+      if (!work.time_after_base || !work.worker.CanTimeClosedPhase(batch, work.request_revision)) return {};
+    }
     Clock::time_point cuda_complete;
     const auto started = generator.BeginEndpointCheck(submitted, &cuda_complete);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -759,7 +774,12 @@ class PhaseVerifier {
 #endif
     if (!result) return {.error = result.error};
     std::unique_lock publish(work.worker.mutex);
-    if (batch.cancelled.load(std::memory_order_acquire)) return {.certified_phase = true};
+    const bool live = !batch.cancelled.load(std::memory_order_acquire);
+    // A normal B acceptance can overtake the first Run. Learn from the
+    // completed result once so the next pair has a real measured duration.
+    const bool measure_closed = work.time_after_base && work.worker.CanTimeClosedPhase(batch, work.request_revision);
+    if (!live && !measure_closed) return {.certified_phase = true};
+    if (phase == batch.FirstPhase()) work.worker.first_phase_timed = true;
     if (!result.duplicate_endpoint) {
       const auto published = Clock::now();
       auto& samples = work.worker.phase_times[phase - 1];
@@ -769,6 +789,7 @@ class PhaseVerifier {
           samples[stage].Record(std::chrono::duration<double, std::milli>(published - entered).count());
         }
       }
+      if (!live) return {.certified_phase = true};
       const auto output = generator.OutputSlot(result.output_slot);
       batch.outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
       batch.ready_values[phase - 1] = result.ready_value;
@@ -778,6 +799,7 @@ class PhaseVerifier {
       }
 #endif
     }
+    if (!live) return {.certified_phase = true};
     auto& phases = (result.duplicate_endpoint ? batch.duplicate_phases : batch.ready_phases);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (work.timing != nullptr) {
@@ -989,6 +1011,11 @@ inline void RunGeneratorWorker(Worker& worker) {
 #endif
           batch.phases[phase - 1].Enter(ModelStage::SUBMITTING);
           worker.NotifyOutput();
+          bool time_after_base = false;
+          if (phase == batch.FirstPhase()) {
+            std::shared_lock timing_lock(worker.mutex);
+            time_after_base = !worker.first_phase_timed && worker.timing_generation == batch.generation;
+          }
           const auto submitted = generator->SubmitPhase(phase, *bank * vfg::MAX_OUTPUT_SLOTS + phase - 1, run_trace);
           if (submitted) {
             batch.phases[phase - 1].Enter(ModelStage::CUDA);
@@ -1004,6 +1031,7 @@ inline void RunGeneratorWorker(Worker& worker) {
           if (!submitted) break;
           PhaseVerifier::Work check{
               .worker = worker, .batch = batch, .generator = *generator, .submitted = submitted,
+              .request_revision = revision, .time_after_base = time_after_base,
           };
 #if defined(NR_NEXUS_DEV_CONTROL)
           check.timing = (tracing ? &work : nullptr);
@@ -1442,15 +1470,20 @@ inline void Window::ApplyModelSettings(Settings settings) noexcept {
   const bool changed = model_settings_ != settings;
   const bool admit = settings.enabled && surface_.SupportsInterpolation();
   std::unique_lock lock(worker_->mutex);
+  const bool request_changed = (worker_->request.enabled != admit || (admit && (worker_->request.surface != surface_
+                               || worker_->request.model != settings.model)));
   if (changed) {
     worker_->CancelBatches();
     model_history_.reset();
     ++model_generation_;
     model_settings_ = settings;
-    worker_->phase_times = {};
   }
-  if (worker_->request.enabled != admit || (admit && (worker_->request.surface != surface_
-      || worker_->request.model != settings.model))) {
+  if (changed || request_changed) {
+    worker_->phase_times = {};
+    worker_->timing_generation = model_generation_;
+    worker_->first_phase_timed = false;
+  }
+  if (request_changed) {
     worker_->CancelBatches();
     model_history_.reset();
     worker_->request = {.revision = worker_->request.revision + 1, .surface = surface_,
@@ -2125,6 +2158,7 @@ inline void Window::CloseInterpolation(Pending& pending, [[maybe_unused]] Interp
   pending.interpolation_closed = true;
   if (pending.batch == nullptr) return;
   auto& batch = *pending.batch;
+  if (reason == InterpolationEnd::BASE_PRESENTED) batch.base_presented.store(true, std::memory_order_release);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (xefg_stage_timing::Enabled()) {
     pending.end_reason = reason;
