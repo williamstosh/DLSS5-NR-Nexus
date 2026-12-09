@@ -24,6 +24,27 @@ enum class ScanMode : uint8_t { UNCONFIRMED, FULL_FRAME, TORN_REGIONS };
 enum class PhaseState : uint8_t { UNAVAILABLE, IN_FLIGHT, READABLE };
 enum class Action : uint8_t { WAIT, IMAGE, BASE, RETRY_BASE, OLDER_BASE };
 
+// A bounded presenter can release the game in alternating short and long
+// turns. One displaced arrival is a fact about the previous pair, not the
+// period of the next pair. Two new intervals carry a sustained cadence change.
+struct GameCadence {
+  std::array<double, 3> periods{};
+  unsigned count = 0, next = 0;
+
+  void Record(double period) noexcept {
+    if (!(period > 0.) || !std::isfinite(period)) return;
+    periods[next] = period;
+    next = (next + 1) % periods.size();
+    if (count < periods.size()) ++count;
+  }
+
+  double Period() const noexcept {
+    if (count < 2) return count ? periods[0] : 0.;
+    if (count == 2) return (periods[0] + periods[1]) / 2.;
+    return std::clamp(periods[2], std::min(periods[0], periods[1]), std::max(periods[0], periods[1]));
+  }
+};
+
 struct Admission {
   Source source;
   // Absolute source clock and all durations are in milliseconds on the same timebase.

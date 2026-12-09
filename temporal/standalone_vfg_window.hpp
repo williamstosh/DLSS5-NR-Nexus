@@ -839,6 +839,7 @@ class Window {
   bool last_base_used_optional_slot_ = false, output_queued_ = false;
   bool last_output_displayed_ = false;
   Clock::duration source_period_{};
+  pacing::playout::GameCadence game_cadence_;
   DXGI_RATIONAL refresh_rate_{};
   HMONITOR monitor_ = nullptr;
   HWND hwnd_ = nullptr;
@@ -1689,6 +1690,7 @@ inline void Window::ResetHistory() noexcept {
   armed_display_copy_ = 0;
   ++pacing_epoch_;
   source_period_ = {};
+  game_cadence_ = {};
   accepted_base_readiness_ = {};
   base_ready_samples_ = {};
   base_copy_ready_samples_ = {};
@@ -2438,6 +2440,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
       observed -= history_->late_pacing_time;
     }
     MeasureDuration(observed, &source_period_);
+    game_cadence_.Record(Milliseconds(observed));
   }
 
   PreparedModel direct;
@@ -3097,8 +3100,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             }
           }
         }
+        const auto game_period = cap == 0 && pending.async_intake && prepare_continuous ? game_cadence_.Period() : 0.;
         const auto source_cycle = (batch->media ? Milliseconds(batch->media->base_due - batch->media->previous_due)
-                                   : exact_cycle > 0. ? exact_cycle : Milliseconds(source_period_));
+                                   : game_period > 0. ? game_period : exact_cycle > 0. ? exact_cycle : Milliseconds(source_period_));
         const auto first = batch->FirstPhase();
         const bool i1_ready = (readable & (1u << first)) != 0;
         const auto prior = playout_service_cache_[first - 1].Durations();

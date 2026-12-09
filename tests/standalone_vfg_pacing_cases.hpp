@@ -25,6 +25,24 @@ inline void CheckContinuous() {
   using namespace playout;
   constexpr std::array samples{5., 5., 5.};
   {
+    GameCadence source;
+    const auto freeze = [&](double measured) {
+      source.Record(measured);
+      const double period = source.Period();
+      return Admit({.source = {1, 2, 9, 3}, .source_at = 0., .source_period_ms = period,
+                    .first_image_tail_ms = 1., .multiplier = 3, .sample_model_generation = 3,
+                    .first_phase_estimate_ms = 44., .latest_base_at = 40. + period, .natural_base_at = 40.});
+    };
+    Check(source.Period() == 0. && freeze(24.).base_at == 61. && freeze(24.).base_at == 61.,
+          "VFG seeds uncapped group spacing from real source intervals");
+    Check(freeze(15.).base_at == 61. && freeze(30.).base_at == 61. && freeze(24.).base_at == 61.,
+          "VFG absorbs one compressed owner turn and the following long return without pushing debt forward");
+    Check(freeze(12.).base_at == 61. && freeze(12.).base_at == 52.,
+          "VFG follows a sustained faster source within two completed intervals");
+    source = {};
+    Check(freeze(18.).base_at == 57., "VFG never carries pacing history across a source discontinuity");
+  }
+  {
     pacing::SampleHistory service;
     for (const double value : {4., 10., 12.}) service.Record(value);
     std::array<double, pacing::MAX_FORECAST_SAMPLES> projected{};
