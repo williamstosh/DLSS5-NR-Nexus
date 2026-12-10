@@ -489,8 +489,8 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       };
       metric(inputs.summary.fps_label, inputs.summary.fps.c_str(), inputs.summary.fps_tip);
       metric("NR GPU", inputs.summary.gpu.c_str(), inputs.summary.gpu_tip);
-      metric(inputs.output_rates.vfg_applied_multiplier ? "Applied to this window" : "FG",
-             fg_value, inputs.summary.fg_tip.c_str());
+      metric("FG", fg_value, inputs.summary.fg_tip.c_str());
+      if (inputs.output_rates.vfg_applied_multiplier && pacing == nullptr) pacing = Tr("Applied to this window");
       if (pacing != nullptr) {
         const float left = ImGui::GetCursorPosX();
         const float width = ImGui::GetContentRegionAvail().x;

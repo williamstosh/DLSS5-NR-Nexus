@@ -3029,6 +3029,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(vfg_monitor != nullptr && std::ranges::any_of(rendered_text, [&](const auto& text) {
         return text.window == vfg_monitor && text.text == ui::Tr("Applied to this window");
       }), "passive F11 labels the VFG multiplier as applied without requiring a tooltip");
+      check(vfg_monitor != nullptr && std::ranges::any_of(rendered_text, [&](const auto& text) {
+        return text.window == vfg_monitor && text.text == ui::Tr("FG");
+      }), "the passive VFG status does not replace the Frame Generation title");
 
       runtime::monitor_requested = saved_monitor_requested;
       independent_hud_fixture = saved_hud_fixture;
