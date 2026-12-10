@@ -4205,12 +4205,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                            .clock_epoch = pacing_epoch_,
                                            .at = std::max(last_output_submitted_, TimeAt(handoff))};
       }
-      last_base_used_optional_slot_ = pending.used_optional_slot || pending.base_blocked_by_output_limit
-          || metered_natural.has_value();
+      // This S_OK may itself disprove the external clock. Its B is already
+      // committed, but a source observation from the old clock cannot train the new one.
+      const bool same_meter_clock = metered_natural && DriverClock(sync, flags) == driver_token;
+      last_base_used_optional_slot_ = pending.used_optional_slot || pending.base_blocked_by_output_limit || same_meter_clock;
       if (pending.source.sequence != 0) {
         // Prefer the pre-owner observation to a clock sample that includes
         // queue residence. Neither a late call nor its report can teach it.
-        if (metered_natural) {
+        if (same_meter_clock) {
           RefineSourceToOutput(TimeAt(std::min(*metered_natural, baseline_b)) - pending.source.source_clock,
                                pending.source.sequence, false);
         } else if (pending.first_base_opportunity) {

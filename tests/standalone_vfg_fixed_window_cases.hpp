@@ -718,8 +718,10 @@ struct WindowPacingFixture {
       Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK && base_attempted && !window.pending_,
             "VFG delivers the same B copy regardless of which display timing can learn");
     }
-    for (const bool same_clock : {false, true}) {
+    enum class SnapshotClock { REPLACED_BEFORE_PREPARE, STABLE, WITHDRAWN_IN_PRESENT };
+    for (const auto clock : {SnapshotClock::REPLACED_BEFORE_PREPARE, SnapshotClock::STABLE, SnapshotClock::WITHDRAWN_IN_PRESENT}) {
       constexpr auto natural_tail = 15ms;
+      const bool same_clock = clock != SnapshotClock::REPLACED_BEFORE_PREPARE;
       const auto source = window.history_->sequence + 1;
       const auto next_arrival = Clock::now() - 51ms;
       window.history_->arrival = window.history_->source_clock = next_arrival - 34500us;
@@ -796,12 +798,34 @@ struct WindowPacingFixture {
       Check(group.natural_base_at && std::abs(*group.natural_base_at - Milliseconds(expected)) < 0.001
                 && group.base_at <= *group.natural_base_at + 34.5,
             "VFG freezes the new B from its own measured readiness, never the earlier owner's residence");
+      const auto ordinary_sample = TimeAt(window.pending_->first_base_opportunity->time) - window.pending_->source.source_clock;
+      if (clock == SnapshotClock::WITHDRAWN_IN_PRESENT) {
+        // Seed the same return detector that owns the external clock. This
+        // native B succeeds after the profile disappears, without a prior reset.
+        const auto period = PhysicalReturnCadence::Period(116);
+        auto previous_return = Clock::now() - 80ms;
+        for (uint32_t index = 0; index < 4; ++index) {
+          const auto next_return = previous_return + period;
+          window.physical_return_clock_.Observe(116, previous_return, previous_return + (index % 2 ? 6ms : 1ms),
+                                                next_return, index % 2);
+          previous_return = next_return;
+        }
+        Check(window.physical_return_clock_.OutputFps() == 116 && window.DriverProbeFps(0, CAPPED_FLAGS) == 0,
+              "VFG will observe the withdrawn profile on the next real physical call");
+        window.last_output_metered_ = false;
+      }
       window.last_output_submitted_ = Clock::now() - 20ms;
       Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK
                 && base_attempted && test.present_count == prior_calls + 1 && !window.pending_,
             "VFG delivers the same native B on the retained external permit");
-      Check(!same_clock || (window.last_base_used_optional_slot_ && window.source_to_output_ < 86ms),
-            "a later display receipt cannot restore old next_batch residence to the sampled B clock");
+      if (clock == SnapshotClock::WITHDRAWN_IN_PRESENT) {
+        Check(static_cast<uint32_t>(window.DriverClock(0, CAPPED_FLAGS)) == 0
+                  && window.source_to_output_ == (86ms * 3 + ordinary_sample) / 4,
+              "VFG cannot train a withdrawn clock from the successful B that disproved it");
+      } else if (same_clock) {
+        Check(window.last_base_used_optional_slot_ && window.source_to_output_ < 86ms,
+              "a later display receipt cannot restore old batch residence to the sampled B clock");
+      }
       expect_pixels(base_pixels, "VFG queued readiness did not change which B pixels were submitted");
     }
     window.BeginResize();
