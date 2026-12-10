@@ -1482,7 +1482,8 @@ inline void Run() {
               && FlipMeterDisplayAfterCall(external_entry, .5, .2, external_grant) == projected.display_at,
           "VFG metering reuses the real FRL admission instead of waiting or budgeting it twice");
 
-    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 34.483f, .first_display = 11.3, .base_due = 39.};
+    constexpr auto frl = (1ull << 32) | 116;
+    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 34.483f, .first_display = 11.3, .base_due = 39., .external_clock = frl};
     const playout::Phase i2{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 13., .tail_ms = 2.5,
                             .call_to_scan_ms = .5, .physical_submit_ms = .2};
     FlipMeterHandoff handoff{.now = 13., .call_floor = external_entry, .base_due = 39., .base_tail = 2.5,
@@ -1495,6 +1496,14 @@ inline void Run() {
     handoff.accepted_floor = external_grant;
     handoff.base_accepted_floor += 1.;
     Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)), "VFG reserved a phase without its true external B grant");
+
+    const FlipMeterPlan advanced{.outputs = 4, .batch_ms = 34.483f, .first_display = 10., .base_due = 39., .external_clock = frl};
+    const playout::Phase i3{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 14., .tail_ms = 2.5,
+                            .call_to_scan_ms = .4, .physical_submit_ms = .2};
+    handoff = {.now = 14., .call_floor = 26.6, .base_due = 39., .base_tail = 2.5, .base_call_floor = 0., .base_call_tail = 1.2,
+               .accepted_floor = 11.4 + p, .base_accepted_floor = 11.4 + 2 * p, .base_submit = .2};
+    Check(!ContinueFlipMeter(advanced, 3, handoff, std::span(&i3, 1)),
+          "VFG fed a late I through an early fictional external grant for the following B");
   }
   CheckDriverGrants();
   {
@@ -1538,6 +1547,16 @@ inline void Run() {
       }
       Check(clock.ReadyForFlipMeter(116) && clock.OutputFps() == 0,
             "VFG continued suppressing flip metering when this profile was observed not throttling");
+    }
+    {
+      vfg::PhysicalReturnCadence clock;
+      auto last = initial;
+      for (const unsigned phase : {0u, 1u}) {
+        clock.Observe(240, last, last + 9ms, last + 9100us, phase);
+        last += 9100us;
+      }
+      Check(clock.ReadyForFlipMeter(240) && clock.OutputFps() == 0,
+            "VFG treated a nonbinding profile at this native source cadence as a permanent metering barrier");
     }
     for (auto hint : {0u, 70u, 116u}) {
       auto last = initial;

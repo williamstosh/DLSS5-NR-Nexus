@@ -128,6 +128,13 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
   if (call_at && (FlipMeterDisplayAfterCall(call, std::max(phase.call_to_scan_ms, phase.physical_submit_ms),
                                           phase.physical_submit_ms, handoff.accepted_floor) > scan
                   || accepted + handoff.base_tail > base_limit)) return std::nullopt;
+  if (const auto fps = static_cast<uint32_t>(plan.external_clock); fps != 0) {
+    // A late current acceptance moves the following external grants. Test B
+    // from that acceptance, not from the earlier, unwritten schedule.
+    const auto base_grant = accepted + (plan.outputs - next_phase) * (1000. / fps);
+    if (FlipMeterDisplayAfterCall(std::max(accepted, handoff.base_call_floor), handoff.base_call_tail,
+                                 handoff.base_submit, base_grant) > base_slot) return std::nullopt;
+  }
   if (phase.state == PhaseState::READABLE && now <= latest) {
     return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = scan, .call_at = call_at};
   }

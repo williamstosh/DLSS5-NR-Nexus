@@ -67,11 +67,20 @@ class PhysicalReturnCadence {
     const auto period = std::chrono::round<Clock::duration>(std::chrono::duration<double>(1. / fps));
     const auto interval = returned - previous;
     const auto tolerance = period / 16;
+    if (learn && called >= previous + period && service < MinimumObservableHold(period)) {
+      // The profile is not observable as throttle when these native calls
+      // already arrived after the predicted grant and did not have to wait.
+      unblocked_phases_ |= (phase == 0 ? 1u : 2u);
+    }
     if (interval + tolerance < period) {
       if (++early_ >= 2) {
         held_ = {};
         confirmed_ = false;
-        if (!learn) early_ = 0;  // Recheck on the independent, unmetered path.
+        if (!learn) {
+          // Recheck on the independent, unmetered path.
+          early_ = 0;
+          unblocked_phases_ = 0;
+        }
       }
     } else if (std::chrono::abs(interval - period) <= tolerance) {
       early_ = 0;
@@ -106,7 +115,7 @@ class PhysicalReturnCadence {
 
   // A profile value alone is not evidence that its limit applies here.
   [[nodiscard]] bool ReadyForFlipMeter(uint32_t profile) const noexcept {
-    return profile == 0 || (profile == configured_ && (confirmed_ || early_ >= 2));
+    return profile == 0 || (profile == configured_ && (confirmed_ || early_ >= 2 || unblocked_phases_ == 3u));
   }
 
   [[nodiscard]] uint32_t ConfiguredFps() const noexcept { return configured_; }
@@ -116,7 +125,7 @@ class PhysicalReturnCadence {
   struct Held { Clock::duration service{}, grant_offset{}; bool base = false; };
   std::array<Held, 4> held_{};
   size_t next_ = 0;
-  uint32_t configured_ = 0, early_ = 0;
+  uint32_t configured_ = 0, early_ = 0, unblocked_phases_ = 0;
   bool confirmed_ = false;
 };
 

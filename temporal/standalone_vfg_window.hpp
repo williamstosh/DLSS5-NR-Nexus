@@ -2878,6 +2878,7 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingBool(meter_receipt.called, "Configured"), TraceLoggingInt32(meter_receipt.status, "Status"),
         TraceLoggingUInt32(meter_receipt.feedback, "Feedback"), TraceLoggingUInt32(meter_receipt.target.source, "DisplaySource"),
         TraceLoggingBool(metered && result == S_OK, "DriverAccepted"), TraceLoggingInt32(result, "PresentResult"),
+        TraceLoggingUInt64(metered_external_clock, "ExternalDriverClock"),
         TraceLoggingUInt64(begin, "PresentBeginQpc"), TraceLoggingUInt64(end, "PresentEndQpc"));
   }
   if (tracing) {
@@ -3740,8 +3741,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto call = (driver_output ? driver_output->EntryFloor(phase == 0 ? driver_output->base : driver_output->image,
                                   Milliseconds(floor), driver_output->last_return) : Milliseconds(floor));
         const bool same_driver = pending.flip_plan->external_clock == (driver_output ? driver_token : 0ull);
+        const auto restage_b_tail = (driver_output && phase != 0 ? driver_output->base.Project(0., 0.).display_at : base_tail);
         const auto metered_choice = (flip_eligible && same_driver ? ContinueFlipMeter(*pending.flip_plan, pending.next_phase,
-            {.now = now, .call_floor = call, .base_due = flip_due, .base_tail = base_tail,
+            {.now = now, .call_floor = call, .base_due = flip_due, .base_tail = restage_b_tail,
              .base_call_floor = Milliseconds(base_floor),
              .base_call_tail = (driver_output ? driver_output->base.submit_ms + driver_output->base.after_receipt_ms
                                               : std::max(Milliseconds(submit_cost_), call_tail(0))),
@@ -3775,7 +3777,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                                                 : TimeAt(quota_tail(phase)).time_since_epoch());
           const auto earliest = physical_presents_.NthBatchFloor(cap, index, vrr_cap, tail);
           if (driver_output) {
-            const auto work = (phase == 0 ? driver_output->base.WithCopyProgress(base_staged, base_staged && !staged_copy_pending)
+            // I consumes the current destination. B's old staged copy cannot
+            // satisfy the terminal handoff after any of these I presents.
+            const auto work = (phase == 0 ? driver_output->base
                 : driver_output->image.WithCopyProgress(phases[index].copy_enqueued, phases[index].copy_retired));
             const auto ready = (phase == 0 ? now : phases[index].readable_at.value_or(now));
             const auto at = driver_output->Project(work, std::max({now, ready, projected_return}), Milliseconds(earliest),
