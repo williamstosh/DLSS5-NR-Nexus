@@ -749,7 +749,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     if (multiplier[0] != 0) summary->fg = multiplier;
     summary->fg_tip = ui::Tr(independent ? "Submitted FPS" : output_framerate::SourceText(output_rate.source));
     if (output_rates.vfg_applied_multiplier) {
-      summary->fg_tip = std::string(ui::Tr("FG multiplier")) + " · " + ui::Tr("Applied to this window")
+      summary->fg_tip = std::string(ui::Tr("FG multiplier"))
           + "\n" + ui::Tr("Physically accepted FPS") + ": "
           + (cadence.text.empty() ? ui::Tr("Pending confirmation") : cadence.text);
     }

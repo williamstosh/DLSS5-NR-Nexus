@@ -3027,11 +3027,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the F11 overlay keeps the applied 3x mode and the lower physical output rate separate");
       const auto* vfg_monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
       check(vfg_monitor != nullptr && std::ranges::any_of(rendered_text, [&](const auto& text) {
-        return text.window == vfg_monitor && text.text == ui::Tr("Applied to this window");
-      }), "passive F11 labels the VFG multiplier as applied without requiring a tooltip");
+        return text.window == vfg_monitor && text.text == ui::Tr("Nexus pacing");
+      }), "passive F11 shows Nexus pacing alongside the applied VFG multiplier");
       check(vfg_monitor != nullptr && std::ranges::any_of(rendered_text, [&](const auto& text) {
         return text.window == vfg_monitor && text.text == ui::Tr("FG");
-      }), "the passive VFG status does not replace the Frame Generation title");
+      }), "the Frame Generation card keeps its own title");
 
       runtime::monitor_requested = saved_monitor_requested;
       independent_hud_fixture = saved_hud_fixture;
