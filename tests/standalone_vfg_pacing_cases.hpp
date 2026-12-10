@@ -1437,7 +1437,7 @@ inline void Run() {
     playout::Phase i3{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .tail_ms = 12.40,
                       .call_to_scan_ms = 1.95, .physical_submit_ms = .193};
     FlipMeterHandoff handoff{.now = 21.9427, .call_floor = 41.5884, .base_due = 52.267, .base_tail = 8.005,
-                             .base_call_floor = 44.2618, .base_call_tail = 2.};
+                             .base_call_floor = 44.2618, .base_call_tail = 8.};
     const auto wait = ContinueFlipMeter(plan, 3, handoff, std::span(&i3, 1));
     Check(wait && wait->wake_at && *wait->wake_at > 24.1543 && *wait->wake_at < handoff.call_floor,
           "a delayed native quota destroyed the still-legal preparation window");
@@ -1458,6 +1458,14 @@ inline void Run() {
     const auto base = ContinueFlipMeter(plan, 4, handoff, {});
     Check(base && base->call_at == handoff.base_call_floor && handoff.call_floor + handoff.base_tail > *base->display_at,
           "a future B call floor must not also delay recording the same B");
+
+    const FlipMeterPlan early_base{.outputs = 4, .batch_ms = 34.4f, .first_display = 10., .base_due = 50.};
+    const auto early_handoff = FlipMeterHandoff{.now = 20., .call_floor = 26., .base_due = 50., .base_tail = 13.,
+                                                .base_call_floor = 32., .base_call_tail = 2.};
+    i3.tail_ms = .4;
+    i3.call_to_scan_ms = .2;
+    Check(!ContinueFlipMeter(early_base, 3, early_handoff, std::span(&i3, 1)),
+          "preparing I must leave B's reserved driver slot, not merely its later expiration");
   }
   CheckDriverGrants();
   {

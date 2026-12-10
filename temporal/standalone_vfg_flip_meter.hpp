@@ -103,7 +103,8 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
   // the copy. Fixed refresh retains its existing writable-slot rules.
   const auto now = (plan.fixed ? std::max(handoff.now, handoff.call_floor) : handoff.now);
   const auto call_at = (plan.fixed ? std::nullopt : std::optional(handoff.call_floor));
-  if (base_slot > due || now + handoff.base_tail > due
+  const auto base_limit = (plan.fixed ? due : base_slot);
+  if (base_slot > due || now + handoff.base_tail > base_limit
       || (!plan.fixed && std::max(now, handoff.base_call_floor) + handoff.base_call_tail > base_slot)) return std::nullopt;
   if (next_phase == plan.outputs) {
     if (now + handoff.base_tail > base_slot) return std::nullopt;
@@ -112,10 +113,10 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
   if (phases.empty() || phases.front().index != next_phase) return std::nullopt;
   const auto& phase = phases.front();
   const auto scan = plan.DisplayAt(next_phase);
-  const auto latest = std::min(scan - phase.tail_ms, due - handoff.base_tail);
+  const auto latest = std::min(scan - phase.tail_ms, base_limit - handoff.base_tail);
   const auto call = std::max(now, handoff.call_floor);
   if (call_at && (call + std::max(phase.call_to_scan_ms, phase.physical_submit_ms) > scan
-                  || call + phase.physical_submit_ms + handoff.base_tail > due)) return std::nullopt;
+                  || call + phase.physical_submit_ms + handoff.base_tail > base_limit)) return std::nullopt;
   if (phase.state == PhaseState::READABLE && now <= latest) {
     return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = scan, .call_at = call_at};
   }
