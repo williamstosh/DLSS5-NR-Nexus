@@ -2790,16 +2790,17 @@ inline HRESULT Window::PresentPhysical(
         return S_FALSE;
       }
     }
-    if (eligible && continue_meter && pending.flip_plan) {
-      const auto next = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
-      metered = phase == next;
-      if (metered && Milliseconds(Clock::now()) + scan_tail > pending.flip_plan->DisplayAt(phase)) {
+    if (continue_meter) {
+      if (eligible && pending.flip_plan) {
+        const auto next = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
+        metered = phase == next && Milliseconds(Clock::now()) + scan_tail <= pending.flip_plan->DisplayAt(phase);
+      }
+      if (!metered) {
+        // A timed driver choice is not permission to submit B immediately
+        // after resetting it. The same copy is still valid for Nexus playout.
         ResetFlipMeterLocked();
-        metered = false;
-        if (phase != 0) {
-          *source_deferred = true;
-          return S_FALSE;
-        }
+        *source_deferred = true;
+        return S_FALSE;
       }
     }
     if ((candidate != nullptr || metered)

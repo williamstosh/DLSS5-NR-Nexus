@@ -576,6 +576,28 @@ struct WindowPacingFixture {
               && receipt.first_read_value == copied && !window.pending_,
           "VFG reselects and accepts the same staged B once after the source grant was revoked");
     expect_pixels(base_pixels, "VFG retains original B pixels after driver source grant revocation");
+
+    test.settings.prefer_driver_pacing = true;
+    const WindowFrameDx12 expired_frame{.source_epoch = 1, .source_sequence = 6, .color_version = 6, .complete_base = base.Get()};
+    Check(window.Prepare(expired_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING
+              && window.PrepareBaseCopy(*window.pending_, false) == S_OK,
+          "VFG stages B before an expiring driver window");
+    window.pending_->next_phase = 2;
+    window.pending_->flip_plan = FlipMeterPlan{.outputs = 2, .batch_ms = 16.f,
+        .first_display = Milliseconds(Clock::now()) - 10., .base_due = Milliseconds(Clock::now()) + 20.};
+    const auto expired_copy = window.pending_->last_read;
+    const auto calls_before_expiry = test.present_count;
+    bool expired = false;
+    Check(window.PresentPhysical(*window.pending_, 0, CAPPED_FLAGS, 0, *window.pending_->copied_to, expired_copy,
+                                 nullptr, {}, nullptr, false, &expired, nullptr, true, .2) == S_FALSE
+              && expired && !window.pending_->flip_plan && window.pending_->last_read == expired_copy
+              && test.present_count == calls_before_expiry,
+          "VFG expired metered B must not use the driver's old call time on the software path");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK
+              && base_attempted && test.present_count == calls_before_expiry + 1
+              && receipt.first_read_value == expired_copy && !window.pending_,
+          "VFG falls back with the same B and copy after the expired driver slot");
+    expect_pixels(base_pixels, "VFG fallback preserves the staged B after missing a driver slot");
     window.BeginResize();
     Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
           "VFG output rebuild discards the prior output's budget and submit anchor");
