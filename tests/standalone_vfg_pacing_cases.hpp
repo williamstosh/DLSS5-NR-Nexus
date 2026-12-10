@@ -1512,6 +1512,31 @@ inline void Run() {
     Check(!ContinueFlipMeter(advanced, 3, handoff, std::span(&i3, 1)),
           "VFG fed a late I through an early fictional external grant for the following B");
   }
+  {
+    // Source 1122's preceding return was 14.0475ms and the ordinary I1
+    // projection 28.967ms. Later phase forecasts here price the same prefix.
+    constexpr double period = 1000. / 116;
+    constexpr double due = 51.326;
+    const double first_grant = 14.0475 + period;
+    std::array phases{
+        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 21.185},
+        playout::Phase{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 26., .tail_ms = 8.},
+        playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 31., .tail_ms = 8.}};
+    const std::array openings{first_grant + .664, first_grant + period + .664,
+                              first_grant + 2 * period + .664, first_grant + 3 * period + .244};
+    const auto first = openings.front();
+    const auto metered = PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first, true);
+    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first)
+              && metered && metered->DisplayAt(1) == first && metered->DisplayAt(0) <= due,
+          "a qualified external tearing batch must not inherit the separate compositor tail");
+    auto blocked = openings;
+    blocked[3] = due + .01;
+    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, blocked, {}, first, true),
+          "the live B projection still has to fit the frozen deadline");
+    phases[2].state = playout::PhaseState::UNAVAILABLE;
+    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first, true),
+          "an external allowance cannot replace a real phase");
+  }
   CheckDriverGrants();
   {
     using namespace playout;

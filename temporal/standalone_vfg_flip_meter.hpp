@@ -21,6 +21,7 @@ struct FlipMeterPlan {
   bool fixed = false;
   std::array<double, vfg::MAX_MULTIPLIER> fixed_slots{};
   uint64_t external_clock = 0;
+  bool external_tearing = false;
 
   double Step() const noexcept { return static_cast<double>(batch_ms) / outputs; }
 
@@ -42,7 +43,7 @@ inline std::optional<FlipMeterPlan> PlanFlipMeter(
     uint32_t outputs, double first_display, double preferred_step, double physical_minimum,
     double base_due, std::span<const pacing::playout::Phase> phases, std::span<const double> earliest_outputs,
     std::span<const pacing::playout::Opportunity> fixed_slots = {},
-    std::optional<double> continuing_first_display = {}) noexcept {
+    std::optional<double> continuing_first_display = {}, bool external_tearing = false) noexcept {
   using pacing::playout::PhaseState;
   const bool fixed = !fixed_slots.empty();
   if (!fixed && continuing_first_display) first_display = *continuing_first_display;
@@ -67,7 +68,8 @@ inline std::optional<FlipMeterPlan> PlanFlipMeter(
     if (static_cast<double>(batch_ms) / outputs > maximum) return std::nullopt;
   }
   FlipMeterPlan plan{.outputs = outputs, .batch_ms = batch_ms,
-                     .first_display = first_display, .base_due = base_due, .fixed = fixed};
+                     .first_display = first_display, .base_due = base_due, .fixed = fixed,
+                     .external_tearing = external_tearing};
   auto slot = fixed_slots.begin();
   for (uint32_t index = 0; index < outputs; ++index) {
     const auto target = first_display + index * plan.Step();
@@ -84,8 +86,10 @@ inline std::optional<FlipMeterPlan> PlanFlipMeter(
     if (display > base_due || earliest_outputs[index] > display) return std::nullopt;
     if (index == 0 || index == outputs - 1) continue;
     const auto& phase = phases[index];
-    if (phase.index != index + 1 || phase.state == PhaseState::UNAVAILABLE || !phase.readable_at
-        || *phase.readable_at + phase.tail_ms > display) return std::nullopt;
+    if (phase.index != index + 1 || phase.state == PhaseState::UNAVAILABLE || !phase.readable_at) return std::nullopt;
+    // This combined path has already projected when copies can start and
+    // how they overlap the driver wait. Do not also charge the compositor tail.
+    if (!external_tearing && *phase.readable_at + phase.tail_ms > display) return std::nullopt;
   }
   return plan;
 }

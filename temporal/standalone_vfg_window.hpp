@@ -922,7 +922,7 @@ class Window {
   ReportedBaseTiming reported_base_timing_;
   Clock::duration copy_cost_{}, submit_cost_{}, display_cost_{}, output_period_{};
   PhysicalReturnCadence physical_return_clock_;
-  std::array<Clock::duration, 2> post_driver_return_{};
+  std::array<Clock::duration, 2> post_driver_return_{}, post_meter_return_{};
   // Intake sees the new app sync mode before the physical worker can retire the old epoch.
   static constexpr uint64_t SYNC_DRIVER_CLOCK_BIT = 1ull << 63;
   std::atomic_uint64_t driver_clock_{0};
@@ -2004,6 +2004,7 @@ inline void Window::PublishDriverClock(uint32_t fps) noexcept {
   // the admitted B and real physical-call ledger; retire only soft estimates.
   submit_cost_ = {};
   post_driver_return_ = {};
+  post_meter_return_ = {};
   call_to_scan_ = {};
   base_display_timing_ = {};
   reported_base_timing_ = {};
@@ -2312,10 +2313,18 @@ inline void Window::ObserveOutput() noexcept {
   const auto* recent = (MatchesPresentRefresh(statistics.PresentCount, statistics.PresentCount,
                                                statistics.PresentRefreshCount, statistics.SyncRefreshCount)
                             ? physical_presents_.Match(statistics.PresentCount, clock_sample, observed_at) : nullptr);
-  if (recent && !recent->metered && recent->InDriverClock(driver_clock_.load(std::memory_order_relaxed))) {
-    MeasureDuration(recent->display - recent->called, &call_to_scan_[recent->phase]);
-    if (physical_return_clock_.OutputFps() && recent->returned != Clock::time_point{} && recent->display > recent->returned) {
-      MeasureDuration(recent->display - recent->returned, &post_driver_return_[recent->phase != 0]);
+  const auto driver_clock = driver_clock_.load(std::memory_order_relaxed);
+  if (recent && recent->InDriverClock(driver_clock)) {
+    if (!recent->metered) {
+      MeasureDuration(recent->display - recent->called, &call_to_scan_[recent->phase]);
+      if (physical_return_clock_.OutputFps() && recent->returned != Clock::time_point{} && recent->display > recent->returned) {
+        MeasureDuration(recent->display - recent->returned, &post_driver_return_[recent->phase != 0]);
+      }
+    } else if (pacing_sync_ == 0 && pacing_tearing_ && static_cast<uint32_t>(driver_clock)
+               && recent->returned != Clock::time_point{} && recent->reported_by >= recent->display) {
+      // Use the matched clock as a metered-path estimate, not the time of
+      // the observation or the composited path that runs without metering.
+      MeasureDuration(recent->display - recent->returned, &post_meter_return_[recent->phase != 0]);
     }
   }
   const bool matched_scan = last_physical_epoch_ == pacing_epoch_ && MatchesPresentRefresh(last_output_ordinal_, statistics.PresentCount,
@@ -3788,26 +3797,33 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             && last_physical_epoch_ == pacing_epoch_ && flip_first_report_tail_ > Clock::duration{}
             && physical_presents_.LatestExactReport(last_output_ordinal_).has_value();
         const auto& first = phases.front();
-        flip_first_tail = std::max(confirmed_predecessor ? Milliseconds(flip_first_report_tail_) : first.call_to_scan_ms,
-                                    first.physical_submit_ms);
+        auto grants = driver_output;
+        const bool external_tearing = grants && sync == 0 && allow_tearing;
+        if (external_tearing) {
+          grants->image.after_receipt_ms = Milliseconds(post_meter_return_[1]);
+          grants->base.after_receipt_ms = Milliseconds(post_meter_return_[0]);
+        }
+        flip_first_tail = (external_tearing ? first.physical_submit_ms + grants->image.after_receipt_ms
+            : std::max(confirmed_predecessor ? Milliseconds(flip_first_report_tail_) : first.call_to_scan_ms,
+                       first.physical_submit_ms));
         const double first_display = std::max(choice.display_at.value_or(now), now + flip_first_tail);
         std::array<double, vfg::MAX_MULTIPLIER> earliest_outputs{};
-        double projected_return = (driver_output ? driver_output->last_return : 0.);
+        double projected_return = (grants ? grants->last_return : 0.);
         std::optional<double> external_entry_floor, projected_display;
         for (uint32_t index = 0; index < multiplier; ++index) {
           const auto phase = index + 1 < multiplier ? index + 1 : 0u;
           const auto tail = (confirmed_predecessor && index == 0 ? Clock::duration{}
                                                                 : TimeAt(quota_tail(phase)).time_since_epoch());
           const auto earliest = physical_presents_.NthBatchFloor(cap, index, vrr_cap, tail);
-          if (driver_output) {
+          if (grants) {
             // I consumes the current destination. B's old staged copy cannot
             // satisfy the terminal handoff after any of these I presents.
-            const auto work = (phase == 0 ? driver_output->base
-                : driver_output->image.WithCopyProgress(phases[index].copy_enqueued, phases[index].copy_retired));
+            const auto work = (phase == 0 ? grants->base
+                : grants->image.WithCopyProgress(phases[index].copy_enqueued, phases[index].copy_retired));
             const auto ready = (phase == 0 ? now : phases[index].readable_at.value_or(now));
-            const auto at = driver_output->Project(work, std::max({now, ready, projected_return}), Milliseconds(earliest),
-                                                  projected_return, projected_display);
-            if (index == 0) external_entry_floor = driver_output->EntryFloor(work, Milliseconds(earliest), projected_return);
+            const auto at = grants->Project(work, std::max({now, ready, projected_return}), Milliseconds(earliest),
+                                            projected_return, projected_display);
+            if (index == 0) external_entry_floor = grants->EntryFloor(work, Milliseconds(earliest), projected_return);
             earliest_outputs[index] = at.display_at;
             projected_return = at.accepted_at;
             projected_display = at.display_at;
@@ -3817,7 +3833,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             earliest_outputs[index] = Milliseconds(earliest) + call_to_display;
           }
         }
-        earliest_outputs[multiplier - 1] = std::max(earliest_outputs[multiplier - 1], now + base_tail);
+        if (!external_tearing) {
+          earliest_outputs[multiplier - 1] = std::max(earliest_outputs[multiplier - 1], now + base_tail);
+        }
         // With the last hardware B reported, the ordinary compositor's
         // preferred display slot is not a prerequisite for the next batch.
         const auto continuing_first = (driver_output ? std::optional(earliest_outputs[0])
@@ -3826,7 +3844,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto driver_due = (continuing_first ? std::min(flip_due, choice.retained_paid_base_at.value_or(flip_due)) : flip_due);
         flip_candidate = PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, driver_due,
                                       {phases.data(), phase_count}, {earliest_outputs.data(), multiplier},
-                                      {opportunities.data(), fixed ? opportunity_count : 0}, continuing_first);
+                                      {opportunities.data(), fixed ? opportunity_count : 0}, continuing_first, external_tearing);
         if (flip_candidate && continuing_first) {
           choice.display_at = flip_candidate->DisplayAt(1);
           choice.call_at = external_entry_floor;
