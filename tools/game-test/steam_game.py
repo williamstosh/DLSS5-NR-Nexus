@@ -183,6 +183,8 @@ def recover_launch(cfg, out, existing):
 
 
 class SteamSession(runner.Session):
+    prepared_controller = None
+
     def launch_direct_steam_game(self):
         self.launch_started = time.monotonic()
         deadline = self.launch_started + self.cfg["startup_timeout"]
@@ -228,6 +230,13 @@ class SteamSession(runner.Session):
     def launch(self):
         if runner.process_inventory(self.cfg["executable"]):
             raise RuntimeError("Target already running before Steam request")
+        if self.cfg.get("controller_prepare"):
+            controller_path = Path(self.cfg["controller_path"])
+            if runner.sha(controller_path) != virtual_controller.VERIFIED_PREPARE_SHA256:
+                raise RuntimeError("Qualified prepare/bind controller changed after preflight")
+            self.prepared_controller = virtual_controller.BoundController(
+                {"path": self.cfg["executable"]}, controller_path, self.out)
+            self.prepared_controller.prepare()
         if self.cfg.get("direct_steam_environment"):
             self.launch_direct_steam_game()
             return
@@ -614,11 +623,15 @@ class SteamSession(runner.Session):
         with ExitStack() as input_lifetime:
             controller = None
             if self.cfg["navigation_input"] == "controller":
-                path = Path(self.cfg["controller_path"])
-                if runner.sha(path) != virtual_controller.VERIFIED_SHA256:
-                    raise RuntimeError("Qualified controller helper changed after preflight")
-                controller = virtual_controller.BoundController(self.window, path, self.out)
-                input_lifetime.callback(controller.close)
+                controller = self.prepared_controller
+                if controller is None:
+                    path = Path(self.cfg["controller_path"])
+                    if runner.sha(path) != virtual_controller.VERIFIED_SHA256:
+                        raise RuntimeError("Qualified controller helper changed after preflight")
+                    controller = virtual_controller.BoundController(self.window, path, self.out)
+                    input_lifetime.callback(controller.close)
+                else:
+                    controller.owner = self.window
                 controller.attach()
             self.event("stray_navigation_input", backend=self.cfg["navigation_input"])
             if slot2:
@@ -638,6 +651,13 @@ class SteamSession(runner.Session):
             self.capture_hold()
 
     def shutdown(self):
+        try:
+            self.shutdown_game()
+        finally:
+            if self.prepared_controller is not None:
+                self.prepared_controller.close()
+
+    def shutdown_game(self):
         if not self.window:
             self.status["safe_exit"] = "no_owned_window"
             return
@@ -667,9 +687,12 @@ def input_profile(args):
                     navigation_input_reason=("explicit_keyboard" if args.input_mode == "keyboard"
                                              else "verified_controller_inputs_not_configured"))
     helper = helper.resolve(strict=True)
-    if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+    helper_sha = runner.sha(helper)
+    if (helper.drive.upper() != "D:" or helper_sha not in
+            (virtual_controller.VERIFIED_SHA256, virtual_controller.VERIFIED_PREPARE_SHA256)):
         raise ValueError("Use the qualified local D: XInput helper")
     return dict(navigation_input="controller", controller_path=str(helper),
+                controller_prepare=helper_sha == virtual_controller.VERIFIED_PREPARE_SHA256,
                 navigation_input_reason="qualified_local_helper_and_references_selected",
                 reference_dir=str(controller_refs.resolve(strict=True)))
 

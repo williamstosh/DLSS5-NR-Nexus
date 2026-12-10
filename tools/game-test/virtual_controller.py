@@ -7,6 +7,7 @@ import time
 import desktop
 
 VERIFIED_SHA256 = "36e3e4dd32e3aeee17fbfbd05584e4aeb41119f625ecfb4f01a3d8efddc9160e"
+VERIFIED_PREPARE_SHA256 = "47141c489bcc0e73d9c8ee308a29ae1a01256729d3913683654d6c8e1d24dcc1"
 BUTTONS = frozenset(("A", "B", "UP", "DOWN", "LEFT", "RIGHT", "START", "BACK"))
 
 
@@ -15,6 +16,8 @@ class BoundController:
         self.owner, self.helper, self.output = owner, Path(helper), output
         self.process, self.slot, self.offset = None, None, 0
         self.log = output / "pad-events.jsonl"
+        self.prepared_slot, self.prepared_session = None, None
+        self.removed = False
 
     def rows(self):
         if not self.log.exists():
@@ -26,29 +29,62 @@ class BoundController:
             if not record.endswith(b"\n"):
                 break
             self.offset += len(record)
-            yield json.loads(record)
+            row = json.loads(record)
+            if row.get("event") == "cleanup" and row.get("device_remove_succeeded") is True:
+                self.removed = True
+            yield row
 
     def check(self, action):
         desktop.require_foreground(self.owner, action)
 
+    def start_helper(self, target):
+        with (self.output / "pad-console.log").open("xb") as log:
+            self.process = subprocess.Popen([str(self.helper), target, self.owner["path"], str(self.log)],
+                stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True,
+                cwd=self.output, creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def prepare(self):
+        self.start_helper("--prepare")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            for row in self.rows():
+                if (row.get("event") == "before_connect" and row.get("client_pid") == self.process.pid
+                        and row.get("target_pid") == row.get("target_hwnd") == 0
+                        and type(row.get("client_session")) is int):
+                    self.prepared_session = row["client_session"]
+                if (row.get("event") == "prepared" and self.prepared_session is not None
+                        and row.get("awaiting_bound_hwnd") is True
+                        and type(row.get("slot")) is int and 0 <= row["slot"] <= 3):
+                    self.prepared_slot = row["slot"]
+                    return
+            if self.process.poll() is not None:
+                break
+            time.sleep(.05)
+        raise RuntimeError("No qualified XInput controller could be prepared before game launch")
+
     def attach(self):
         self.check("virtual controller attach")
-        with (self.output / "pad-console.log").open("xb") as log:
-            self.process = subprocess.Popen([str(self.helper), str(self.owner["hwnd"]),
-                self.owner["path"], str(self.log)], stdin=subprocess.PIPE, stdout=log,
-                stderr=subprocess.STDOUT, text=True, cwd=self.output, creationflags=subprocess.CREATE_NO_WINDOW)
+        if self.prepared_slot is None:
+            self.start_helper(str(self.owner["hwnd"]))
+        else:
+            self.process.stdin.write(f'BIND {self.owner["hwnd"]}\n')
+            self.process.stdin.flush()
         deadline = time.monotonic() + 15
         matched = False
         while time.monotonic() < deadline:
             self.check("virtual controller qualification")
             for row in self.rows():
-                if row.get("event") == "before_connect":
+                if self.prepared_slot is not None and row.get("event") == "bound":
+                    matched = (row.get("pid") == self.owner["pid"] and row.get("hwnd") == self.owner["hwnd"]
+                               and row.get("session") == self.prepared_session)
+                if self.prepared_slot is None and row.get("event") == "before_connect":
                     matched = (row.get("client_pid") == self.process.pid and row.get("target_pid") == self.owner["pid"]
                                and row.get("target_hwnd") == self.owner["hwnd"]
                                and type(row.get("client_session")) is int
                                and row["client_session"] == row.get("target_session"))
                 if (row.get("event") == "ready" and matched and row.get("readback_qualified") is True
-                        and type(row.get("slot")) is int and 0 <= row["slot"] <= 3):
+                        and type(row.get("slot")) is int and 0 <= row["slot"] <= 3
+                        and (self.prepared_slot is None or row["slot"] == self.prepared_slot)):
                     self.slot = row["slot"]
                     return
             if self.process.poll() is not None:
@@ -97,6 +133,7 @@ class BoundController:
             self.process.terminate()
             self.process.wait(5)
             raise RuntimeError("Controller helper stopped but removal was not verified")
-        if not any(row.get("event") == "cleanup" and row.get("device_remove_succeeded") is True
-                   for row in self.rows()):
+        for _ in self.rows():
+            pass
+        if not self.removed:
             raise RuntimeError("Controller removal was not verified")
