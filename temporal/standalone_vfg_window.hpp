@@ -3067,7 +3067,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto after_image = std::max(physical_presents_.Earliest(cap, sampled),
           vrr_cap ? physical_presents_.DisplayCallFloor(cap, {}, sampled) : Clock::time_point{});
       driver_output.emplace(playout::DriverReturnBudget{driver_period, Milliseconds(last_output_submitted_), image, base,
-          Milliseconds(local_floor), Milliseconds(after_image), timer_tail});
+          Milliseconds(local_floor), Milliseconds(after_image), timer_tail,
+          Milliseconds(physical_return_clock_.ObservedGrantLateness())});
     }
     std::optional<playout::PaidGroupOutput> paid_output;
     if (paid_vrr && physical_budget && !cancel_output) {

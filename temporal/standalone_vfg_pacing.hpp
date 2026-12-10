@@ -75,7 +75,7 @@ class PhysicalReturnCadence {
     } else if (std::chrono::abs(interval - period) <= tolerance) {
       early_ = 0;
       if (service >= MinimumObservableHold(period)) {
-        held_[next_] = {.service = service, .base = phase == 0};
+        held_[next_] = {.service = service, .grant_offset = interval - period, .base = phase == 0};
         next_ = (next_ + 1) % held_.size();
         auto lo = service, hi = service;
         bool base = false, image = false;
@@ -93,11 +93,21 @@ class PhysicalReturnCadence {
     return confirmed_ ? std::max(Clock::duration{}, returned - std::max(called, previous + period)) : service;
   }
 
+  // Early calls expose where this driver actually releases its next permit.
+  // A voluntarily late entry isn't a measurement of that boundary.
+  [[nodiscard]] Clock::duration ObservedGrantLateness() const noexcept {
+    Clock::duration late{};
+    if (confirmed_) {
+      for (const auto& h : held_) late = std::max(late, h.grant_offset);
+    }
+    return late;
+  }
+
   [[nodiscard]] uint32_t ConfiguredFps() const noexcept { return configured_; }
   [[nodiscard]] uint32_t OutputFps() const noexcept { return confirmed_ ? configured_ : 0; }
 
  private:
-  struct Held { Clock::duration service{}; bool base = false; };
+  struct Held { Clock::duration service{}, grant_offset{}; bool base = false; };
   std::array<Held, 4> held_{};
   size_t next_ = 0;
   uint32_t configured_ = 0, early_ = 0;

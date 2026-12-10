@@ -267,7 +267,7 @@ struct PaidGroupOutput {
 struct DriverReturnBudget {
   double period_ms = 0., last_return = 0.;
   PresentationWork image, base;
-  double local_call_floor = 0., following_local_floor = 0., wake_tail_ms = 0.;
+  double local_call_floor = 0., following_local_floor = 0., wake_tail_ms = 0., grant_lateness_ms = 0.;
 
   double EntryFloor(const PresentationWork& work, double requested, double preceding_return) const noexcept {
     // Leave the driver enough time to show that it still owns this cadence;
@@ -402,8 +402,11 @@ inline Group Admit(const Admission& input, const DriverReturnBudget* driver = nu
     }
     // The last admitted picture is B. Its own copy and receipt-to-display
     // tail are priced here just as they are when choosing each emitted I.
-    terminal = std::max(earliest, driver->Project(driver->base, returned, driver->following_local_floor,
-                                                  returned).display_at);
+    const auto base = driver->Project(driver->base, returned, driver->following_local_floor, returned);
+    // A measured displacement of the grant changes this reservation, not
+    // the preferred time of any picture or the entry/acceptance limiter.
+    terminal = std::max({earliest, base.display_at,
+                         base.accepted_at + driver->grant_lateness_ms + driver->base.after_receipt_ms});
   }
   const auto image_aligned_base = first + tail;
   const auto preferred = align(std::max(earliest, image_aligned_base));

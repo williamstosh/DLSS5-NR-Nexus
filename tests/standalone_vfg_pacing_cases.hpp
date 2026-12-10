@@ -962,6 +962,36 @@ inline void CheckDriverGrants() {
     const auto admitted = Admit(admission, &clock);
     const auto b_on_third = 12.2256 + 3 * p + 1.210;
     Check(admitted.base_at >= b_on_third - 1e-8, "the last B grant was valued with I1's display tail");
+    const Opportunity ready{28.397, 28.397};
+    Phase second{.index = 2, .state = PhaseState::READABLE, .readable_at = 23.};
+    auto returned = clock;
+    returned.last_return = 20.8532;
+    Observation choice{.source = src, .now = ready.writable_at, .opportunities = {&ready, 1},
+                       .phases = {&second, 1}, .last_phase = 1, .base_ready = true, .driver_output = returned};
+    Check(Choose(admitted, choice).action == Action::BASE,
+          "a later receipt silently moved the already frozen base deadline");
+    namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;
+    using namespace std::chrono_literals;
+    vfg::PhysicalReturnCadence observed;
+    auto prev = vfg::Clock::now();
+    const auto interval = std::chrono::round<vfg::Clock::duration>(std::chrono::duration<double>(1. / 116));
+    const std::array offsets{-8500ns, -7000ns, 17700ns, -11600ns};
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      const auto end = prev + interval + offsets[i];
+      observed.Observe(116, prev, prev + (i % 2 ? 1800us : 6000us), end, static_cast<uint32_t>(i % 3));
+      prev = end;
+    }
+    Check(observed.OutputFps() == 116 && observed.ObservedGrantLateness() == 17700ns,
+          "the terminal reservation must use only witnessed receipts in this physical rate generation");
+    clock.grant_lateness_ms = vfg::Milliseconds(observed.ObservedGrantLateness());
+    const auto protected_group = Admit(admission, &clock);
+    Check(Choose(protected_group, choice).action == Action::IMAGE,
+          "a normal measured driver receipt variation lost a reachable second phase");
+    Check(protected_group.first_image_at == admitted.first_image_at && protected_group.preferred_base_at == admitted.preferred_base_at,
+          "physical uncertainty became a mandatory wait for an already available image");
+    choice.successor_base_at = admitted.base_at + p;
+    Check(Choose(protected_group, choice).action == Action::BASE,
+          "a ready successor was overruled by a clock estimate");
     admission.latest_base_at = 35.;
     Check(Admit(admission, &clock).base_at == 35., "the driver's group crossed an already owed source deadline");
     Check(admitted.preferred_base_at && *admitted.preferred_base_at < admitted.base_at
@@ -1044,7 +1074,8 @@ inline void Run() {
         clock.Observe(hint, last, entry, early, i);
         last = early;
       }
-      Check(!clock.OutputFps(), "entry placement self-confirmed a limiter that no longer holds real calls");
+      Check(!clock.OutputFps() && clock.ObservedGrantLateness() == vfg::Clock::duration{},
+            "entry placement or an old grant observation survived withdrawal of the real limiter");
     }
   }
   CheckContinuous();
