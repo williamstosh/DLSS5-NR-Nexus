@@ -576,9 +576,10 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
     return {.action = Action::BASE, .display_at = retained, .call_at = retained - output.base_call_tail_ms,
             .retained_paid_base_at = retained};
   }
-  // A preferred source cadence must not make a physically eligible B miss
-  // its own deadline on a lease transition or when no picture buys the wait.
-  if (soft_floor > output.base_call_floor && incumbent_base > physical_due) {
+  // Once a phase has displayed, B terminates that already-started cadence.
+  // Only a B-only source that would otherwise miss its own deadline can
+  // drop the stale preference here; advancing B alone can open a long gap.
+  if (input.last_phase == 0 && soft_floor > output.base_call_floor && incumbent_base > group.base_at) {
     const auto possible = base_display(output.base_call_floor);
     if (possible <= physical_due) {
       const auto base_at = std::clamp(group.natural_base_at.value_or(physical_due), possible, physical_due);

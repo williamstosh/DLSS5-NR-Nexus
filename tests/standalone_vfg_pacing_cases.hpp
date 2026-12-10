@@ -749,6 +749,14 @@ inline void CheckRollingPhysicalLimit() {
     Check(playout::Choose(phased, known).display_at == phased.base_at,
           "VFG the same B reservation survives both images");
 
+    known.now = 18.;
+    known.paid_output->retained_base_at.reset();
+    phased.natural_base_at = 16.;
+    const auto complete_group = playout::Choose(phased, known);
+    Check(complete_group.action == playout::Action::BASE && complete_group.display_at == phased.base_at
+              && !complete_group.retained_paid_base_at,
+          "VFG a completed group does not advance B to its earliest natural time and open an across-source gap");
+    phased.natural_base_at.reset();
     known.now = 8.;
     known.last_phase = 0;
     known.paid_output->preceding_display = 0.;
