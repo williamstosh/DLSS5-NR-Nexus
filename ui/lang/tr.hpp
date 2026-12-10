@@ -114,7 +114,7 @@ inline constexpr Translation kTr[] = {
     {"Frame generation needs to be rebuilt for this window.", "Bu pencere için kare oluşturma bileşeninin yeniden kurulması gerekiyor."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Seçilen kare zamanlama sağlayıcısı kullanılamıyor. Yalnızca temel kareler gösteriliyor."},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "En iyi deneyim için grafik sürücüsünde veya RTSS'de FPS sınırını ekranın yenileme hızının 3–4 FPS altına ayarlayın ve dikey senkronizasyonu etkinleştirin."},
-    {"For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "NVIDIA VFG için grafik sürücüsünde veya RTSS’de FPS sınırlamak yerine aşağıdaki kare oluşturma çıkış FPS sınırını kullanın."},
+    {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "NVIDIA VFG için oyun içi dikey senkronizasyonu kapatın ve grafik sürücüsünde veya RTSS’de FPS sınırlamak yerine aşağıdaki kare oluşturma çıkış FPS sınırını kullanın."},
     {"XeLL output FPS limit", "XeLL çıktı FPS sınırı"},
     {"FG output FPS limit", "Kare üretimi çıktı FPS sınırı"},
     {"No independent FG limit", "Bağımsız kare üretimi için sınır yok"},

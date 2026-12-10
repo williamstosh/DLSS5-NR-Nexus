@@ -114,7 +114,7 @@ inline constexpr Translation kJa[] = {
     {"Frame generation needs to be rebuilt for this window.", "このウィンドウのフレーム生成を再構築する必要があります。"},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "選択したフレームペーシングは利用できません。ベースフレームのみ表示します。"},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "快適にプレイするには、グラフィックスドライバーまたは RTSS でフレームレートの上限をディスプレイのリフレッシュレートより 3～4 FPS 低く設定し、垂直同期を有効にすることをおすすめします。"},
-    {"For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "NVIDIA VFG では、グラフィックスドライバーや RTSS ではなく、下の補間後 FPS 上限を使用してください。"},
+    {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "NVIDIA VFG ではゲーム内の垂直同期をオフにし、グラフィックスドライバーや RTSS ではなく、下の補間後 FPS 上限を使用してください。"},
     {"XeLL output FPS limit", "XeLL 出力 FPS 上限"},
     {"FG output FPS limit", "フレーム生成の出力 FPS 上限"},
     {"No independent FG limit", "独立フレーム生成の上限なし"},

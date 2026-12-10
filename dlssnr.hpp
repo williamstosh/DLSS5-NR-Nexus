@@ -36011,7 +36011,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
   } else if (vfg_controls) {
     ImGui::TextWrapped("%s", text.Tr(
-        "For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS."));
+        "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
+        "instead of limiting FPS in the graphics driver or RTSS."));
   }
   ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
   const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);

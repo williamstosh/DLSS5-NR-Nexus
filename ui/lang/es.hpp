@@ -114,7 +114,7 @@ inline constexpr Translation kEs[] = {
     {"Frame generation needs to be rebuilt for this window.", "Es necesario reinicializar la generación de fotogramas para esta ventana."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "La opción seleccionada de ritmo de fotogramas no está disponible. Solo se muestran los fotogramas base."},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Para disfrutar de la mejor experiencia, fija el límite de FPS en el controlador gráfico o en RTSS a 3–4 FPS por debajo de la frecuencia de actualización de tu pantalla y activa la sincronización vertical."},
-    {"For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "Para NVIDIA VFG, usa el límite de FPS de salida de la generación de fotogramas que aparece abajo, en lugar del límite del controlador gráfico o de RTSS."},
+    {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "Para NVIDIA VFG, desactiva la sincronización vertical en el juego y usa el límite de FPS de salida de la generación de fotogramas que aparece abajo, en lugar del límite del controlador gráfico o de RTSS."},
     {"XeLL output FPS limit", "Límite de FPS de salida de XeLL"},
     {"FG output FPS limit", "Límite de FPS de salida de generación de fotogramas"},
     {"No independent FG limit", "Sin límite para la generación independiente"},
