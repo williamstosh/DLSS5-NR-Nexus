@@ -1402,6 +1402,26 @@ inline void Run() {
     Check(!PlanFlipMeter(4, r, r, r, 4 * r, phases, open, std::span(fixed).last(3)),
           "fixed metering reused the same refresh or counted a missing one");
   }
+  {
+    // Stray 4x/116, source 1135. Only I1 is published at this decision;
+    // the later values are forecasts and must not be treated as readable.
+    constexpr double period = 1000. / 116;
+    constexpr double software_first = 27.700, due = 50.598;
+    constexpr double hardware_first = 20.6741 + .15 + 2.7798;
+    const std::array phases{
+        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 20.6741},
+        playout::Phase{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 23.8, .tail_ms = 7.0},
+        playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 28., .tail_ms = 7.0}};
+    const std::array early_floors{10., 15., 21., 28.};
+    const std::array blocked_second{10., 34., 35., 36.};
+    const auto hardware = PlanFlipMeter(4, software_first, 35.148 / 4, period, due, phases, early_floors, {}, hardware_first);
+    Check(!PlanFlipMeter(4, software_first, 35.148 / 4, period, due, phases, early_floors)
+              && hardware && hardware->DisplayAt(1) == hardware_first && hardware->DisplayAt(0) <= due,
+          "VFG continues on the verified hardware clock instead of throwing out a batch at the ordinary display target");
+    Check(!PlanFlipMeter(4, software_first, 35.148 / 4, period, due, phases, blocked_second, {}, hardware_first)
+              && !PlanFlipMeter(4, 33.915, 29.563 / 4, period, 50.968, phases, early_floors, {}, 27.1108 + .16 + 2.1134),
+          "VFG still rejects a hard rolling floor or a late first picture on the hardware clock");
+  }
   CheckDriverGrants();
   {
     namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;

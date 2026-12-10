@@ -40,13 +40,15 @@ struct FlipMeterPlan {
 inline std::optional<FlipMeterPlan> PlanFlipMeter(
     uint32_t outputs, double first_display, double preferred_step, double physical_minimum,
     double base_due, std::span<const pacing::playout::Phase> phases, std::span<const double> earliest_outputs,
-    std::span<const pacing::playout::Opportunity> fixed_slots = {}) noexcept {
+    std::span<const pacing::playout::Opportunity> fixed_slots = {},
+    std::optional<double> continuing_first_display = {}) noexcept {
   using pacing::playout::PhaseState;
+  const bool fixed = !fixed_slots.empty();
+  if (!fixed && continuing_first_display) first_display = *continuing_first_display;
   if (outputs < vfg::MIN_MULTIPLIER || outputs > vfg::MAX_MULTIPLIER || phases.size() != outputs - 1
       || earliest_outputs.size() != outputs || phases.front().state != PhaseState::READABLE
       || !(preferred_step > 0.) || !std::isfinite(preferred_step) || !std::isfinite(first_display)
       || !std::isfinite(base_due) || !std::isfinite(physical_minimum)) return std::nullopt;
-  const bool fixed = !fixed_slots.empty();
   const auto minimum = std::max(0., physical_minimum);
   const auto maximum = (base_due - first_display) / (outputs - 1);
   if (maximum <= 0. || maximum < minimum) return std::nullopt;

@@ -851,6 +851,8 @@ class Window {
 #endif
   };
   std::optional<nvidia_flip_meter::DriverMeter::Target> flip_target_;
+  UINT flip_first_ordinal_ = 0;
+  Clock::duration flip_first_report_tail_{};
   PacingOwner pacing_owner_ = PacingOwner::UNCONFIRMED;
   VfgPacingDxgi published_pacing_;
   std::unique_ptr<void, decltype(&CloseHandle)> timer_{nullptr, &CloseHandle};
@@ -1990,6 +1992,8 @@ inline void Window::ResetFlipMeterLocked() noexcept {
     pending_->flip_plan.reset();
     pending_->flip_meter_refused = true;
   }
+  flip_first_ordinal_ = 0;
+  flip_first_report_tail_ = {};
   pacing_owner_ = PacingOwner::UNCONFIRMED;
 }
 
@@ -2233,6 +2237,11 @@ inline void Window::ObserveOutput() noexcept {
     const auto* reported = physical_presents_.ObserveDisplayed(statistics.PresentCount, Clock::now());
     if (reported && !reported->metered && reported->InDriverClock(driver_clock_.load(std::memory_order_relaxed))) {
       reported_base_timing_.Observe(*reported);
+    }
+    if (reported && reported->metered && reported->phase == 1 && reported->ordinal == flip_first_ordinal_) {
+      // Only the exact first I of this batch can price the next contiguous
+      // hardware first I. An earlier SyncQPC is not this image's scan.
+      flip_first_report_tail_ = reported->reported_by - reported->called;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (reported != nullptr && xefg_stage_timing::Enabled()) {
@@ -2823,8 +2832,12 @@ inline HRESULT Window::PresentPhysical(
     if (tracing) end = trace::Qpc();
 #endif
     if (result == S_OK) {
-      if (started) pending.flip_plan = started;
       if (FAILED(chain_->GetLastPresentCount(&ordinal))) ordinal = 0;
+      if (started) {
+        pending.flip_plan = started;
+        flip_first_ordinal_ = ordinal;
+        flip_first_report_tail_ = {};
+      }
       if (phase != 0) {
         pacing_owner_ = metered ? PacingOwner::NVIDIA_DRIVER
             : flip_meter_.NeedsReset() ? PacingOwner::UNCONFIRMED : PacingOwner::NEXUS;
@@ -3358,6 +3371,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     std::optional<double> successor_due, capped_successor_natural;
     std::optional<FlipMeterPlan> flip_candidate;
     bool flip_paces = false;
+    bool flip_starts_at_physical_floor = false;
     double flip_first_tail = 0.;
     const auto* next = (backpressure != nullptr ? backpressure->queued_base.load(std::memory_order_acquire) : nullptr);
     if (next != nullptr && next->epoch == pending.source.epoch && next->sequence == pending.source.sequence + 1) {
@@ -3711,21 +3725,35 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
       } else if (flip_eligible && full_base_ready && last_phase == 0 && choice.action == playout::Action::IMAGE
                  && choice.phase == 1 && phase_count == multiplier - 1 && (!cap || cap >= multiplier)) {
-        flip_first_tail = std::max(phases.front().call_to_scan_ms, phases.front().physical_submit_ms);
+        const bool confirmed_predecessor = !fixed && last_output_metered_ && last_output_was_base_
+            && last_physical_epoch_ == pacing_epoch_ && flip_first_report_tail_ > Clock::duration{}
+            && physical_presents_.LatestExactReport(last_output_ordinal_).has_value();
+        const auto& first = phases.front();
+        flip_first_tail = std::max(confirmed_predecessor ? Milliseconds(flip_first_report_tail_) : first.call_to_scan_ms,
+                                    first.physical_submit_ms);
         const double first_display = std::max(choice.display_at.value_or(now), now + flip_first_tail);
         std::array<double, vfg::MAX_MULTIPLIER> earliest_outputs{};
         for (uint32_t index = 0; index < multiplier; ++index) {
           const auto phase = index + 1 < multiplier ? index + 1 : 0u;
-          const auto earliest = physical_presents_.NthBatchFloor(cap, index, vrr_cap, TimeAt(quota_tail(phase)).time_since_epoch());
-          const double call_to_display = phase == 0
-              ? std::max(Milliseconds(submit_cost_), call_tail(0))
-              : std::max(phases[index].call_to_scan_ms, phases[index].physical_submit_ms);
+          const auto tail = (confirmed_predecessor && index == 0 ? Clock::duration{}
+                                                                : TimeAt(quota_tail(phase)).time_since_epoch());
+          const auto earliest = physical_presents_.NthBatchFloor(cap, index, vrr_cap, tail);
+          const double call_to_display = phase == 0 ? std::max(Milliseconds(submit_cost_), call_tail(0))
+              : index == 0 ? flip_first_tail : std::max(phases[index].call_to_scan_ms, phases[index].physical_submit_ms);
           earliest_outputs[index] = Milliseconds(earliest) + call_to_display;
         }
         earliest_outputs[multiplier - 1] = std::max(earliest_outputs[multiplier - 1], now + base_tail);
+        // With the last hardware B reported, the ordinary compositor's
+        // preferred display slot is not a prerequisite for the next batch.
+        const auto continuing_first = (confirmed_predecessor ? std::optional(std::max({earliest_outputs[0],
+            earliest_distinct_scan, now + (first.copy_enqueued ? 0. : image_work.record_ms) + flip_first_tail})) : std::nullopt);
         flip_candidate = PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, flip_due,
                                       {phases.data(), phase_count}, {earliest_outputs.data(), multiplier},
-                                      {opportunities.data(), fixed ? opportunity_count : 0});
+                                      {opportunities.data(), fixed ? opportunity_count : 0}, continuing_first);
+        if (flip_candidate && continuing_first) {
+          choice = {.action = playout::Action::IMAGE, .phase = 1, .display_at = flip_candidate->DisplayAt(1)};
+          flip_starts_at_physical_floor = true;
+        }
       }
       // The original B-only offset estimate never learns a discretionary
       // delay. Later groups remain anchored to their own source clocks.
@@ -3788,6 +3816,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       choice = {.action = playout::Action::BASE, .display_at = now};
       pending.retry_phase.reset();
       flip_paces = false;
+      flip_starts_at_physical_floor = false;
     } else if (fixed && !flip_paces && staged_copy_pending && (choice.action == playout::Action::BASE
                                                 || choice.action == playout::Action::RETRY_BASE)) {
       choice = {};
@@ -3840,7 +3869,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     // A selected fixed slot opens after the preceding refresh. Its latest
     // safe starting time is a deadline, not a wake time for nonblocking calls.
-    const auto submit_at = ((cancelled() || flip_paces) ? now
+    const auto submit_at = ((cancelled() || flip_paces || flip_starts_at_physical_floor) ? now
         : chosen_slot ? std::max(fixed_carry_floor, target_display - fixed_clock_.PeriodMs()) : writable);
     const auto wait_for_submit = [&](Clock::time_point target, bool budget_wait) {
       if (budget_wait && last_output_budget_wait_ != target) {
@@ -3868,11 +3897,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         && (choice.retained_paid_base_at || (!generated && paid_output->retained_base_at));
     if (source_phase_allowance != 0 || retain_paid) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
-    auto budget_target = (submit_budget != nullptr && !flip_paces && !fixed && !retain_paid
+    auto budget_target = (submit_budget != nullptr && !flip_paces && !flip_starts_at_physical_floor && !fixed && !retain_paid
         ? std::max(rolling_due, TimeAt(submit_budget->Earliest(source_phase_allowance, call_tail(phase)))) : rolling_due);
     if (choice.call_at && !cancelled()) budget_target = std::max(budget_target, TimeAt(*choice.call_at));
     if (vrr_cap && !cancelled()) {
-      budget_target = std::max(budget_target, physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(phase)).time_since_epoch()));
+      const auto tail = (flip_starts_at_physical_floor ? Clock::duration{} : TimeAt(quota_tail(phase)).time_since_epoch());
+      budget_target = std::max(budget_target, physical_presents_.DisplayCallFloor(cap, tail));
     }
     if (retain_paid) {
       // A displaced soft preference does not accrue again for the next
