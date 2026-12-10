@@ -927,6 +927,28 @@ inline void CheckDriverGrants() {
     Check(successor_needed.action == Action::BASE && successor_needed.display_at == no_room.display_at,
           "holding B stole the ready successor's grant");
   }
+  {
+    // The first copy is already queued before its original-window grant.
+    // Waiting for the natural first-image target fits I1+B but loses I2+B.
+    Group group{.source = src, .base_at = 40.714, .step_ms = 26.665 / 3., .multiplier = 3,
+                .timing = Timing::MEASURED, .first_image_at = 23.312};
+    const Opportunity room{19.161, 19.161};
+    std::array phases{
+        Phase{.index = 1, .state = PhaseState::READABLE, .readable_at = 18.068, .copy_enqueued = true},
+        Phase{.index = 2, .state = PhaseState::IN_FLIGHT, .readable_at = 22.}};
+    DriverReturnBudget clock{.period_ms = p, .last_return = 10.8801, .image = work, .base = work};
+    clock.base.after_receipt_ms = .731;
+    Observation o{.source = src, .now = room.writable_at, .opportunities = {&room, 1}, .phases = phases,
+                  .base_ready = true, .driver_output = clock};
+    const auto take_first = Choose(group, o);
+    Check(take_first.action == Action::IMAGE && take_first.phase == 1 && take_first.call_at
+          && *take_first.call_at <= clock.last_return + p,
+          "an optional first-image delay discarded a reachable following image on the driver's clock");
+    phases[1].state = PhaseState::UNAVAILABLE;
+    const auto no_second = Choose(group, o);
+    Check(no_second.call_at && *no_second.call_at > clock.last_return + p + 1.,
+          "an unavailable following phase forced the natural first-image timing earlier");
+  }
   // A late picture has no external wait left. Time spent on the copy remains outer work.
   const auto natural = driver.Project(work, 67., 67., 44.867);
   Check(std::abs(natural.submit_at - 67.2) < 1e-8 && std::abs(natural.accepted_at - 67.32) < 1e-8,

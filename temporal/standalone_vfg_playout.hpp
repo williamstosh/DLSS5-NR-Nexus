@@ -475,10 +475,42 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
     }
     auto image = meter.Project(work, start, call_floor, meter.last_return);
     auto base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
-    if (base.display_at > due && call_floor > std::max(start, meter.local_call_floor)) {
-      call_floor = std::max(start, meter.local_call_floor);
-      image = meter.Project(work, start, call_floor, meter.last_return);
-      base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
+    const auto earliest_floor = std::max(start, meter.local_call_floor);
+    if (call_floor > earliest_floor) {
+      // A source-phase preference may spend slack, but not a grant that a
+      // later phase can still use before this B. Compare the same ordered
+      // suffix, including B's own copy and display cost, at both call times.
+      const auto remaining_images = [&](double first_return) {
+        std::array<double, 8> earliest{};
+        earliest[0] = first_return;
+        size_t count = 0;
+        for (const auto& later : in.phases) {
+          if (later.index <= phase.index || later.index >= group.multiplier || later.state == PhaseState::UNAVAILABLE
+              || !later.readable_at || !std::isfinite(*later.readable_at)) continue;
+          for (size_t n = count + 1; n != 0; --n) {
+            const auto previous = earliest[n - 1];
+            const auto started = std::max(previous, *later.readable_at);
+            const auto projected = meter.Project(meter.image, started, meter.following_local_floor, previous);
+            const auto terminal = meter.Project(meter.base, projected.accepted_at,
+                                                meter.following_local_floor, projected.accepted_at);
+            if (projected.display_at >= due || terminal.display_at > due) continue;
+            if (n > count) {
+              earliest[n] = projected.accepted_at;
+              count = n;
+            } else {
+              earliest[n] = std::min(earliest[n], projected.accepted_at);
+            }
+          }
+        }
+        return count;
+      };
+      const auto early = meter.Project(work, start, earliest_floor, meter.last_return);
+      if (base.display_at > due || (early.accepted_at < image.accepted_at
+          && remaining_images(early.accepted_at) > remaining_images(image.accepted_at))) {
+        call_floor = earliest_floor;
+        image = early;
+        base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
+      }
     }
     const auto entry = meter.EntryFloor(work, call_floor, meter.last_return);
     if (image.display_at >= due || base.display_at > due || (in.base_retry && entry > in.now)) continue;
