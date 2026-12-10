@@ -730,6 +730,7 @@ class Window {
   struct GeneratedCopy {
     uint32_t phase = 0, destination = 0;
     uint64_t read_done = 0;
+    Clock::time_point submitted;
   };
 
   struct QueuedSnapshotReady {
@@ -773,7 +774,7 @@ class Window {
     std::shared_ptr<Batch> batch;
     std::shared_ptr<Images> images;
     std::optional<uint32_t> copied_to;
-    std::optional<GeneratedCopy> generated_copy;
+    std::optional<GeneratedCopy> generated_copy, uncapped_meter_copy;
     std::optional<uint32_t> retry_phase;
     std::optional<double> base_retry_recovery_until;
     std::optional<pacing::playout::Group> playout;
@@ -3510,7 +3511,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto completed = pending.images->image_ready->GetCompletedValue();
       const auto failed = pending.failed_phases | batch->unavailable_phases.load(std::memory_order_acquire);
       const bool finished = batch->finished.load(std::memory_order_acquire);
-      const auto completed_copy = (pending.generated_copy ? worker_->d3d_done->GetCompletedValue() : 0);
+      const auto completed_copy = (pending.generated_copy || (pending.uncapped_meter_copy
+          && pending.flip_plan && pending.flip_plan->uncapped_tearing) ? worker_->d3d_done->GetCompletedValue() : 0);
       if (completed != UINT64_MAX) {
         for (auto i = pending.next_phase; i < batch->EndPhase(); ++i) {
           const auto bit = 1u << i;
@@ -3852,30 +3854,41 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto call = (driver_output ? driver_output->EntryFloor(phase == 0 ? driver_output->base : driver_output->image,
                                   Milliseconds(floor), driver_output->last_return) : Milliseconds(floor));
         const bool same_driver = pending.flip_plan->external_clock == (driver_output ? driver_token : 0ull);
-        auto restage_b_tail = (driver_output && phase != 0 ? driver_output->base.Project(0., 0.).display_at : base_tail);
-        double uncapped_base_call_tail = 0.;
+        FlipMeterHandoff handoff{.now = now, .call_floor = call, .base_due = flip_due,
+            .base_tail = (driver_output && phase != 0 ? driver_output->base.Project(0., 0.).display_at : base_tail),
+            .base_call_floor = Milliseconds(base_floor),
+            .base_call_tail = (driver_output ? driver_output->base.submit_ms + driver_output->base.after_receipt_ms
+                                           : std::max(Milliseconds(submit_cost_), call_tail(0))),
+            .accepted_floor = (driver_output ? driver_output->last_return + driver_period : 0.),
+            .base_accepted_floor = (driver_output ? driver_output->last_return + (before_base + 1) * driver_period : 0.),
+            .base_submit = Milliseconds(submit_cost_),
+            .first_scan_floor = (driver_output && full_scan_ms > 0. ? std::optional(earliest_distinct_scan) : std::nullopt),
+            .wake_tail_ms = timer_tail};
         if (uncapped_batch) {
-          uncapped_base_call_tail = std::max(Milliseconds(submit_cost_ + base_display_cost), Milliseconds(call_to_scan_[0]));
+          handoff.image_copy = image_work;
+          handoff.base_copy = image_work;
+          handoff.base_copy.display_ms = Milliseconds(base_display_cost);
+          handoff.base_call_tail = std::max(Milliseconds(submit_cost_ + base_display_cost), Milliseconds(call_to_scan_[0]));
+          const auto retire_at = [&](Clock::time_point submitted) {
+            return std::max(now, std::max(handoff.copy_queue_ready_at, Milliseconds(submitted)) + image_work.gpu_copy_ms);
+          };
+          if (const auto& accepted = pending.uncapped_meter_copy;
+              accepted && accepted->read_done != 0 && completed_copy < accepted->read_done) {
+            handoff.copy_queue_ready_at = retire_at(accepted->submitted);
+          }
           if (phase == 0 && base_staged) {
-            const auto gpu_left = (staged_copy_pending ? std::max(0., Milliseconds(base_copy_gpu_cost_)
-                 - Milliseconds(sampled - base_copy.display_submitted)) : 0.);
-            restage_b_tail = std::max(uncapped_base_call_tail, gpu_left + Milliseconds(base_display_cost));
-          } else {
-            restage_b_tail = Milliseconds(copy_cost_)
-                + std::max(uncapped_base_call_tail, Milliseconds(base_copy_gpu_cost_ + base_display_cost));
+            handoff.base_copy.record_ms = 0.;
+            handoff.prepared_copy_ready_at = (base_copy.display_ready != Clock::time_point{} ? now
+                : retire_at(base_copy.display_submitted));
+          } else if (phase_count != 0 && phases.front().copy_enqueued) {
+            handoff.prepared_copy_ready_at = (phases.front().copy_retired ? now
+                : retire_at(pending.generated_copy->submitted));
           }
         }
-        const auto metered_choice = (flip_eligible && same_driver && (!uncapped_batch || uncapped_tearing) ? ContinueFlipMeter(*pending.flip_plan, pending.next_phase,
-            {.now = now, .call_floor = call, .base_due = flip_due, .base_tail = restage_b_tail,
-             .base_call_floor = Milliseconds(base_floor),
-             .base_call_tail = (driver_output ? driver_output->base.submit_ms + driver_output->base.after_receipt_ms
-                 : uncapped_batch ? uncapped_base_call_tail : std::max(Milliseconds(submit_cost_), call_tail(0))),
-             .accepted_floor = (driver_output ? driver_output->last_return + driver_period : 0.),
-             .base_accepted_floor = (driver_output ? driver_output->last_return + (before_base + 1) * driver_period : 0.),
-             .base_submit = Milliseconds(submit_cost_),
-             .first_scan_floor = (driver_output && full_scan_ms > 0. ? std::optional(earliest_distinct_scan) : std::nullopt),
-             .wake_tail_ms = timer_tail},
-            {phases.data(), phase_count}, external_tearing ? &*flip_grants : nullptr, &flip_latest_meter_call) : std::nullopt);
+        const auto metered_choice = (flip_eligible && same_driver && (!uncapped_batch || uncapped_tearing)
+            ? ContinueFlipMeter(*pending.flip_plan, pending.next_phase, handoff, {phases.data(), phase_count},
+                                external_tearing ? &*flip_grants : nullptr, &flip_latest_meter_call)
+            : std::nullopt);
         if (metered_choice) {
           choice = *metered_choice;
           flip_paces = true;
@@ -4125,10 +4138,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto result = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &batch->outputs[phase - 1], gui, true,
                                              &copy.destination, &copy.read_done, deadline);
         if (result == S_OK) {
-          MeasureDuration(Clock::now() - start, &copy_cost_);
+          copy.submitted = Clock::now();
+          MeasureDuration(copy.submitted - start, &copy_cost_);
           pending.generated_copy = copy;
           if (choice.retained_paid_base_at) pending.retained_paid_base_at = choice.retained_paid_base_at;
-          if (prepare_uncapped_flip_first) continue;
+          if (prepare_uncapped_flip_first || (flip_paces && pending.flip_plan->uncapped_tearing)) continue;
         } else {
           if (result != DXGI_ERROR_WAS_STILL_DRAWING && result != S_FALSE) {
             pending.failed_phases |= 1u << phase;
@@ -4173,6 +4187,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (choice.retained_paid_base_at) pending.retained_paid_base_at = choice.retained_paid_base_at;
         pending.used_optional_slot = true;
         pending.next_phase = phase + 1;
+        if (last_output_metered_ && pending.flip_plan && pending.flip_plan->uncapped_tearing) {
+          pending.uncapped_meter_copy = copy;
+        }
         pending.generated_copy.reset();
         pending.retry_phase.reset();
         ++generated_presents_;

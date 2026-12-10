@@ -1640,7 +1640,9 @@ inline void Run() {
         playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 61.71,
                       .tail_ms = 2.4, .submit_tail_ms = .37, .call_to_scan_ms = 2.18, .physical_submit_ms = .20}};
     FlipMeterHandoff handoff{.now = 53.04, .call_floor = 0., .base_due = 72.371, .base_tail = 3.35,
-                            .base_call_floor = 0., .base_call_tail = 2.3, .wake_tail_ms = .10};
+                            .base_call_floor = 0., .base_call_tail = 2.3, .wake_tail_ms = .10,
+                            .image_copy = {.gpu_copy_ms = 1., .display_ms = .2},
+                            .base_copy = {.record_ms = .45, .gpu_copy_ms = 2.05, .display_ms = .85}};
     std::optional<double> latest;
     const auto i2 = ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest);
     Check(i2 && i2->action == playout::Action::IMAGE && i2->call_at && *i2->call_at > 56.97
@@ -1650,11 +1652,21 @@ inline void Run() {
     const auto after_wake = ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest);
     Check(after_wake && after_wake->call_at && *after_wake->call_at >= 57.40 && latest && *latest > *after_wake->call_at,
           "a miss of the soft source target must not reset a physically feasible batch");
-    handoff.base_due = 60.1;
+    handoff.now = 53.04;
+    handoff.base_due = 60.4;
     Check(!ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest),
-          "the later-waking second image cannot displace an actually competing B");
+          "a later image not expected before an actually competing B cannot consume B's turn");
+    auto earlier_images = images;
+    earlier_images[1].state = playout::PhaseState::READABLE;
+    earlier_images[1].readable_at = 53.04;
+    const auto early = ContinueFlipMeter(plan, 2, handoff, earlier_images, nullptr, &latest);
+    Check(early && early->call_at && *early->call_at < 56.97 && *early->call_at >= handoff.now
+              && latest && *latest > *early->call_at,
+          "a tighter B keeps the same hardware batch when the real earlier image can fit");
     handoff.now = 63.10;
     handoff.base_due = 72.371;
+    handoff.base_copy.record_ms = 0.;
+    handoff.prepared_copy_ready_at = handoff.now;
     const auto base = ContinueFlipMeter(plan, 4, handoff, {}, nullptr, &latest);
     Check(base && base->action == playout::Action::BASE && base->call_at && *base->call_at > 69.95
               && latest && *latest > *base->call_at,
@@ -1664,6 +1676,20 @@ inline void Run() {
     Check(earlier_base && earlier_base->call_at && *earlier_base->call_at < 65.
               && earlier_base->display_at && *earlier_base->display_at == 67.,
           "the same terminal B can advance when a newly ready successor narrows its time");
+
+    playout::Phase last{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 66.,
+                       .copy_enqueued = true, .call_to_scan_ms = 6., .physical_submit_ms = .2};
+    handoff.now = 66.;
+    handoff.base_due = 72.2;
+    handoff.base_call_tail = 1.;
+    handoff.base_copy = {.record_ms = .15, .gpu_copy_ms = 2., .display_ms = 1.};
+    handoff.prepared_copy_ready_at = 71.;
+    Check(!ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)),
+          "an unretired image copy cannot leave its serial GPU work for the same terminal B");
+    last.copy_retired = true;
+    handoff.prepared_copy_ready_at = handoff.now;
+    Check(ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)).has_value(),
+          "a retired copy leaves no duplicate GPU charge when B still fits");
   }
   CheckDriverGrants();
   {

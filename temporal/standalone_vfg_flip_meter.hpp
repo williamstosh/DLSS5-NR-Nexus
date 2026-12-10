@@ -112,6 +112,9 @@ struct FlipMeterHandoff {
   double accepted_floor = 0., base_accepted_floor = 0., base_submit = 0.;
   std::optional<double> first_scan_floor;
   double wake_tail_ms = 0.;
+  pacing::playout::PresentationWork image_copy, base_copy;
+  double copy_queue_ready_at = -std::numeric_limits<double>::infinity();
+  std::optional<double> prepared_copy_ready_at;
 };
 
 inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
@@ -156,33 +159,70 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
     if (next_phase == plan.outputs) {
       const auto scan = std::min(plan.DisplayAt(0), due);
       const auto latest = due - handoff.base_call_tail;
-      const auto call = std::max({handoff.now, handoff.call_floor, scan - handoff.base_call_tail - handoff.wake_tail_ms});
-      if (call > latest || handoff.now + handoff.base_tail > due) return std::nullopt;
+      const auto recorded = handoff.now + handoff.base_copy.record_ms;
+      const auto gpu_ready = handoff.prepared_copy_ready_at.value_or(
+          std::max(recorded, handoff.copy_queue_ready_at) + handoff.base_copy.gpu_copy_ms);
+      const auto call = std::max({recorded, handoff.call_floor, handoff.base_call_floor,
+                                 scan - handoff.base_call_tail - handoff.wake_tail_ms});
+      const auto display = std::max(call + handoff.base_call_tail, gpu_ready + handoff.base_copy.display_ms);
+      if (display > due) return std::nullopt;
       if (latest_meter_call != nullptr) *latest_meter_call = latest;
-      return Choice{.action = Action::BASE, .display_at = std::max(scan, handoff.now + handoff.base_tail), .call_at = call};
+      return Choice{.action = Action::BASE, .display_at = std::max(scan, display), .call_at = call};
     }
     if (phases.empty() || phases.front().index != next_phase) return std::nullopt;
     const auto& phase = phases.front();
-    const auto record = std::max(0., phase.submit_tail_ms.value_or(phase.physical_submit_ms) - phase.physical_submit_ms);
-    const auto call_tail = std::max(phase.call_to_scan_ms, phase.tail_ms - record);
-    const auto scan = plan.DisplayAt(next_phase);
-    auto preceding_base_work = phase.physical_submit_ms;
-    uint32_t expected = next_phase + 1;
-    for (const auto& later : phases.subspan(1)) {
-      if (later.index != expected++ || later.state == PhaseState::UNAVAILABLE) return std::nullopt;
-      preceding_base_work += later.submit_tail_ms.value_or(later.physical_submit_ms);
+    uint32_t expected = next_phase;
+    for (const auto& remaining : phases) {
+      if (remaining.index != expected++ || remaining.state == PhaseState::UNAVAILABLE) return std::nullopt;
     }
     if (expected != plan.outputs) return std::nullopt;
-    // The source target is a preference, not a second deadline. On wake,
-    // keep a live batch if the actual remaining writes still leave room for B.
-    const auto latest = std::min(due - call_tail, due - handoff.base_tail - preceding_base_work);
-    const auto start = std::max(handoff.now + record, handoff.call_floor);
-    if (phase.state == PhaseState::IN_FLIGHT && start < latest) return Choice{.wake_at = latest - record};
-    if (phase.state != PhaseState::READABLE || start > latest) return std::nullopt;
-    const auto call = std::max(start, scan - call_tail - handoff.wake_tail_ms);
+    const auto record_work = [](const Phase& image) {
+      return std::max(0., image.submit_tail_ms.value_or(image.physical_submit_ms) - image.physical_submit_ms);
+    };
+    const auto call_tail = [](const Phase& image) {
+      return std::max(image.call_to_scan_ms, image.physical_submit_ms);
+    };
+    const auto record = record_work(phase);
+    const auto recorded = std::max(handoff.now, phase.readable_at.value_or(handoff.now)) + record;
+    const auto start = std::max(recorded, handoff.call_floor);
+    const auto first_gpu_ready = handoff.prepared_copy_ready_at.value_or(
+        std::max(recorded, handoff.copy_queue_ready_at) + handoff.image_copy.gpu_copy_ms);
+    const auto no_floor = -std::numeric_limits<double>::infinity();
+    const auto finish_batch = [&](double first_call, double gpu_ready, bool use_observed_times) {
+      auto returned = first_call + phase.physical_submit_ms;
+      auto scan = std::max(first_call + call_tail(phase), gpu_ready + handoff.image_copy.display_ms);
+      for (const auto& later : phases.subspan(1)) {
+        const auto release = (use_observed_times ? later.readable_at.value_or(handoff.now) : no_floor);
+        const auto submitted = std::max(returned, release) + record_work(later);
+        returned = submitted + later.physical_submit_ms;
+        gpu_ready = std::max(gpu_ready, submitted) + handoff.image_copy.gpu_copy_ms;
+        scan = std::max({scan, submitted + call_tail(later), gpu_ready + handoff.image_copy.display_ms});
+      }
+      const auto base_recorded = returned + handoff.base_copy.record_ms;
+      const auto base_call = std::max(base_recorded, use_observed_times ? handoff.base_call_floor : no_floor);
+      gpu_ready = std::max(gpu_ready, base_recorded) + handoff.base_copy.gpu_copy_ms;
+      return std::max({scan, base_call + handoff.base_call_tail, gpu_ready + handoff.base_copy.display_ms});
+    };
+    // The copies serialize on the physical queue. The earlier copy's GPU
+    // work can run during a CPU wait, but B cannot overtake that work.
+    if (finish_batch(start, first_gpu_ready, true) > due) return std::nullopt;
+    // With releases held fixed, any delay on the current CPU call reaches B
+    // through this same chain. The zero-origin projection gives that margin.
+    const auto latest = due - finish_batch(0., no_floor, false);
+    if (phase.state == PhaseState::IN_FLIGHT) {
+      const auto last_record = due - finish_batch(0., handoff.image_copy.gpu_copy_ms, false) - record;
+      if (handoff.now < last_record) return Choice{.wake_at = last_record};
+      return std::nullopt;
+    }
+    // An already queued first copy and observed release times are independent
+    // of its call. Within the resulting window the source slot is a preference.
+    const auto scan = std::min(plan.DisplayAt(next_phase), latest + call_tail(phase));
+    const auto call = std::max(start, scan - call_tail(phase) - handoff.wake_tail_ms);
     if (call > latest) return std::nullopt;
     if (latest_meter_call != nullptr) *latest_meter_call = latest;
-    return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = std::max(scan, call + call_tail), .call_at = call};
+    return Choice{.action = Action::IMAGE, .phase = next_phase,
+                  .display_at = std::max({scan, call + call_tail(phase), first_gpu_ready + handoff.image_copy.display_ms}),
+                  .call_at = call};
   }
   const auto base_slot = plan.DisplayAt(0);
   if (handoff.first_scan_floor && *handoff.first_scan_floor > plan.DisplayAt(next_phase == plan.outputs ? 0u : next_phase)) {

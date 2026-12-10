@@ -852,6 +852,13 @@ struct WindowPacingFixture {
                                    nullptr, false, &deferred, nullptr, true, .2, Milliseconds(start) + 100.) == S_FALSE
                 && deferred && pending.flip_plan && test.present_count == native_before,
             "staging does not send the B before its same-source call");
+      const auto plan = *pending.flip_plan;
+      deferred = false;
+      Check(window.PresentPhysical(pending, 0, CAPPED_FLAGS, 0, buffer, copy, nullptr, {}, nullptr, false, &deferred,
+                                   nullptr, true, .2, Milliseconds(start) - .001) == S_FALSE
+                && deferred && !pending.flip_plan && pending.last_read == copy && test.present_count == native_before,
+            "an expired meter hands the same prepared B back without a premature native call");
+      pending.flip_plan = plan;
       deferred = false;
       Check(window.PresentPhysical(pending, 0, CAPPED_FLAGS, 0, buffer, copy, nullptr, {}, nullptr, false, &deferred,
                                    nullptr, true, .2, Milliseconds(start) + 100.) == S_OK
