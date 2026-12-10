@@ -111,12 +111,13 @@ struct FlipMeterHandoff {
   double now, call_floor, base_due, base_tail, base_call_floor, base_call_tail;
   double accepted_floor = 0., base_accepted_floor = 0., base_submit = 0.;
   std::optional<double> first_scan_floor;
+  double wake_tail_ms = 0.;
 };
 
 inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
     const FlipMeterPlan& plan, uint32_t next_phase, const FlipMeterHandoff& handoff,
     std::span<const pacing::playout::Phase> phases, const pacing::playout::DriverReturnBudget* external_grants = nullptr,
-    std::optional<double>* latest_external_call = nullptr) noexcept {
+    std::optional<double>* latest_meter_call = nullptr) noexcept {
   using namespace pacing::playout;
   const auto due = std::min(plan.base_due, handoff.base_due);
   if (plan.external_tearing) {
@@ -145,8 +146,43 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
       return Choice{.wake_at = latest_record};
     }
     if (phase.state != PhaseState::READABLE) return std::nullopt;
-    if (latest_external_call != nullptr) *latest_external_call = latest_call;
+    if (latest_meter_call != nullptr) *latest_meter_call = latest_call;
     return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = image.display_at, .call_at = image.submit_at};
+  }
+  if (plan.uncapped_tearing) {
+    // There is no independent FRL in this mode. Offer each ready picture
+    // against the batch's own source cadence. Sending all ready pictures
+    // together can beat the reported flip targets, even with a live meter.
+    if (next_phase == plan.outputs) {
+      const auto scan = std::min(plan.DisplayAt(0), due);
+      const auto latest = due - handoff.base_call_tail;
+      const auto call = std::max({handoff.now, handoff.call_floor, scan - handoff.base_call_tail - handoff.wake_tail_ms});
+      if (call > latest || handoff.now + handoff.base_tail > due) return std::nullopt;
+      if (latest_meter_call != nullptr) *latest_meter_call = latest;
+      return Choice{.action = Action::BASE, .display_at = std::max(scan, handoff.now + handoff.base_tail), .call_at = call};
+    }
+    if (phases.empty() || phases.front().index != next_phase) return std::nullopt;
+    const auto& phase = phases.front();
+    const auto record = std::max(0., phase.submit_tail_ms.value_or(phase.physical_submit_ms) - phase.physical_submit_ms);
+    const auto call_tail = std::max(phase.call_to_scan_ms, phase.tail_ms - record);
+    const auto scan = plan.DisplayAt(next_phase);
+    auto preceding_base_work = phase.physical_submit_ms;
+    uint32_t expected = next_phase + 1;
+    for (const auto& later : phases.subspan(1)) {
+      if (later.index != expected++ || later.state == PhaseState::UNAVAILABLE) return std::nullopt;
+      preceding_base_work += later.submit_tail_ms.value_or(later.physical_submit_ms);
+    }
+    if (expected != plan.outputs) return std::nullopt;
+    // The source target is a preference, not a second deadline. On wake,
+    // keep a live batch if the actual remaining writes still leave room for B.
+    const auto latest = std::min(due - call_tail, due - handoff.base_tail - preceding_base_work);
+    const auto start = std::max(handoff.now + record, handoff.call_floor);
+    if (phase.state == PhaseState::IN_FLIGHT && start < latest) return Choice{.wake_at = latest - record};
+    if (phase.state != PhaseState::READABLE || start > latest) return std::nullopt;
+    const auto call = std::max(start, scan - call_tail - handoff.wake_tail_ms);
+    if (call > latest) return std::nullopt;
+    if (latest_meter_call != nullptr) *latest_meter_call = latest;
+    return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = std::max(scan, call + call_tail), .call_at = call};
   }
   const auto base_slot = plan.DisplayAt(0);
   if (handoff.first_scan_floor && *handoff.first_scan_floor > plan.DisplayAt(next_phase == plan.outputs ? 0u : next_phase)) {

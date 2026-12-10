@@ -828,6 +828,39 @@ struct WindowPacingFixture {
       }
       expect_pixels(base_pixels, "VFG queued readiness did not change which B pixels were submitted");
     }
+    {
+      window.PublishDriverClock(0);
+      const auto profile = window.worker_->driver_profile_fps.exchange(0);
+      const auto foreground = window.display_foreground_;
+      window.display_foreground_ = true;
+      const auto source = window.history_->sequence + 1;
+      const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = source,
+                                  .color_version = source, .complete_base = base.Get()};
+      Check(window.Prepare(frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING
+                && window.PrepareBaseCopy(*window.pending_, false) == S_OK,
+            "the uncapped physical owner keeps the real staged B");
+      auto& pending = *window.pending_;
+      const auto copy = pending.last_read;
+      const auto buffer = *pending.copied_to;
+      const auto start = Clock::now();
+      const auto native_before = test.present_count;
+      pending.next_phase = 2;
+      pending.flip_plan = FlipMeterPlan{.outputs = 2, .batch_ms = 16.f, .first_display = Milliseconds(start) - 20.,
+          .base_due = Milliseconds(start) + 100., .uncapped_tearing = true};
+      bool deferred = false;
+      Check(window.PresentPhysical(pending, 0, CAPPED_FLAGS, 0, buffer, copy, nullptr, start + 100ms,
+                                   nullptr, false, &deferred, nullptr, true, .2, Milliseconds(start) + 100.) == S_FALSE
+                && deferred && pending.flip_plan && test.present_count == native_before,
+            "staging does not send the B before its same-source call");
+      deferred = false;
+      Check(window.PresentPhysical(pending, 0, CAPPED_FLAGS, 0, buffer, copy, nullptr, {}, nullptr, false, &deferred,
+                                   nullptr, true, .2, Milliseconds(start) + 100.) == S_OK
+                && !deferred && test.present_count == native_before + 1 && window.last_output_metered_,
+            "after waking, the prepared B remains on the meter despite passing the soft nominal time");
+      window.worker_->driver_profile_fps.store(profile);
+      window.display_foreground_ = foreground;
+      expect_pixels(base_pixels, "the paced native submit uses the same original B pixels");
+    }
     window.BeginResize();
     Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
           "VFG output rebuild discards the prior output's budget and submit anchor");

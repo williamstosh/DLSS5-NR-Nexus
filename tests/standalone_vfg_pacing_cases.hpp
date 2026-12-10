@@ -1627,8 +1627,43 @@ inline void Run() {
           "quote a prepared uncapped first frame with room for the physical entry and keep the original B");
     auto unavailable = open;
     unavailable[2] = 66.;
-    Check(!PlanFlipMeter(4, 53.089, source_step, 0., 69., phases, unavailable, {}, 51.955, false, true),
-          "a late third image or earlier competing B still prevents quoting a full batch");
+    Check(!PlanFlipMeter(4, 53.089, source_step, 0., due, phases, unavailable, {}, 51.955, false, true)
+              && !PlanFlipMeter(4, 53.089, source_step, 0., 68.05, phases, open, {}, 51.955, false, true),
+          "a late third image or an earlier competing B independently prevents quoting a full batch");
+  }
+  {
+    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 26.410112f, .first_display = 52.563,
+                             .base_due = 72.371, .uncapped_tearing = true};
+    constexpr std::array images{
+        playout::Phase{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 53.03,
+                      .tail_ms = 2.21, .submit_tail_ms = .33, .call_to_scan_ms = 2.08, .physical_submit_ms = .20},
+        playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 61.71,
+                      .tail_ms = 2.4, .submit_tail_ms = .37, .call_to_scan_ms = 2.18, .physical_submit_ms = .20}};
+    FlipMeterHandoff handoff{.now = 53.04, .call_floor = 0., .base_due = 72.371, .base_tail = 3.35,
+                            .base_call_floor = 0., .base_call_tail = 2.3, .wake_tail_ms = .10};
+    std::optional<double> latest;
+    const auto i2 = ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest);
+    Check(i2 && i2->action == playout::Action::IMAGE && i2->call_at && *i2->call_at > 56.97
+              && *i2->call_at < 57.03 && latest && *latest > *i2->call_at,
+          "do not turn a ready second frame into an immediate flip on the uncapped driver batch");
+    handoff.now = 57.40;
+    const auto after_wake = ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest);
+    Check(after_wake && after_wake->call_at && *after_wake->call_at >= 57.40 && latest && *latest > *after_wake->call_at,
+          "a miss of the soft source target must not reset a physically feasible batch");
+    handoff.base_due = 60.1;
+    Check(!ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest),
+          "the later-waking second image cannot displace an actually competing B");
+    handoff.now = 63.10;
+    handoff.base_due = 72.371;
+    const auto base = ContinueFlipMeter(plan, 4, handoff, {}, nullptr, &latest);
+    Check(base && base->action == playout::Action::BASE && base->call_at && *base->call_at > 69.95
+              && latest && *latest > *base->call_at,
+          "a prepared terminal B must not erase the last interval of an uncapped batch");
+    handoff.base_due = 67.;
+    const auto earlier_base = ContinueFlipMeter(plan, 4, handoff, {});
+    Check(earlier_base && earlier_base->call_at && *earlier_base->call_at < 65.
+              && earlier_base->display_at && *earlier_base->display_at == 67.,
+          "the same terminal B can advance when a newly ready successor narrows its time");
   }
   CheckDriverGrants();
   {
