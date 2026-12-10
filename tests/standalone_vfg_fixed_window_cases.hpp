@@ -14,7 +14,10 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 struct WindowPacingFixture {
-  enum class Scenario { LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY, PUBLISHED_DURING_BASE_COPY, PUBLISHED_AFTER_DEADLINE };
+  enum class Scenario {
+    LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY,
+    PUBLISHED_DURING_BASE_COPY, PUBLISHED_AFTER_DEADLINE, PAID_SOURCE_PREFERENCE, PAID_ROLLING_LIMIT,
+  };
 
   using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
   inline static GetStatistics native_statistics = nullptr;
@@ -161,7 +164,10 @@ struct WindowPacingFixture {
     const bool phase_misses = scenario == Scenario::LATE_PHASE_MISSES;
     const UINT sync = (phase_reaches ? 0u : 1u);
     const bool slow_copy = scenario == Scenario::PENDING_BASE_COPY;
-    const bool during_copy = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || scenario == Scenario::PUBLISHED_AFTER_DEADLINE;
+    const bool paid_preference = scenario == Scenario::PAID_SOURCE_PREFERENCE;
+    const bool paid_rolling = scenario == Scenario::PAID_ROLLING_LIMIT;
+    const bool paid = paid_preference || paid_rolling;
+    const bool during_copy = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || scenario == Scenario::PUBLISHED_AFTER_DEADLINE || paid;
     const bool use_phase = phase_reaches || phase_misses || during_copy;
     const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
     // Keep the synthetic source dates away from a refresh boundary so QPC
@@ -170,6 +176,7 @@ struct WindowPacingFixture {
 
     Case test{.gpu = gpu, .mock_physical_present = true};
     if (during_copy) test.settings.multiplier = 2;
+    if (paid) test.settings.output_fps = 116;
     ComPtr<IDXGISwapChain1> chain;
     Check(active == nullptr
               && gpu->factory->CreateSwapChainForHwnd(gpu->queue.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &chain) == S_OK
@@ -181,14 +188,16 @@ struct WindowPacingFixture {
     const detours::Hook statistics_hook{"test VFG fixed refresh feedback", reinterpret_cast<void**>(&native_statistics),
         reinterpret_cast<void*>(&ObserveStatistics), &statistics_record};
     active = &test;
+    feedback = {};
     const auto unhook = [&](Case*) {
       detours::Detach(statistics_hook);
       detours::Detach(PresentHook());
+      Window::fixture_foreground_ = nullptr;
       active = nullptr;
     };
     const std::unique_ptr<Case, decltype(unhook)> registration(&test, unhook);
     size_t failed = 0;
-    Check(detours::AttachAll(std::array{PresentHook(), statistics_hook}, &failed) == 2, "VFG fixed pacing hooks");
+    Check(detours::AttachAll(std::array{PresentHook(), statistics_hook}, &failed) == 2, "VFG pacing hooks");
 
     Window window(+[]() noexcept { return active->settings; });
     Check(window.Initialize(gpu->queue.Get(), test.physical.Get(), SDR_SPACE, nullptr, +[](Worker&) {}) == S_OK,
@@ -261,16 +270,50 @@ struct WindowPacingFixture {
       };
       window.pacing_sync_ = 0;
       window.pacing_tearing_ = true;
-      const auto start = Milliseconds(Clock::now());
-      const bool room = scenario == Scenario::PUBLISHED_DURING_BASE_COPY;
+      const auto now = Clock::now();
+      const auto start = Milliseconds(now);
+      if (paid) {
+        // Only simulate the foreground fact for this hidden swap chain.
+        Window::fixture_foreground_ = hwnd;
+        window.display_vrr_ = {.status = DisplayVrrStatus::OK, .enabled = true, .in_vrr_mode = true};
+        window.next_vrr_sample_ = now + 1s;
+        window.refresh_rate_ = {120, 1};
+        window.output_limit_ = {.target_fps = 116, .owner = PacingOwner::NEXUS};
+        window.next_budget_submission_ = start + 65.;
+        if (paid_preference) {
+          test.mock_held_index = 1;
+          test.mock_held_result = DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+        if (paid_rolling) {
+          window.physical_presents_.SetDisplayEpoch(window.pacing_epoch_);
+          for (int i = 0; i < 115; ++i) window.physical_presents_.Record(now - 900ms + i * 7ms);
+        }
+      }
+      const bool room = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || paid_preference;
       auto& pending = *window.pending_;
       pending.playout = pacing::playout::Group{
           .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
-          .base_at = start + (room ? 35. : -2.), .step_ms = 15., .multiplier = 2,
+          .base_at = start + (room || paid ? 35. : -2.), .step_ms = 15., .multiplier = 2,
           .timing = pacing::playout::Timing::MEASURED, .first_image_at = start, .natural_base_at = start - 5.};
       pending.playout_clock_epoch = window.pacing_epoch_;
       bool attempted = false;
-      const auto result = window.Present(0, DXGI_PRESENT_ALLOW_TEARING, &receipt, &attempted);
+      const std::atomic<const Window::QueuedBase*> next{nullptr};
+      const std::atomic_bool no_stop{false};
+      pacing::playout::SourceBudgetLease lease;
+      lease.Publish(1);
+      const Window::Backpressure budget{gpu->fence.Get(), next, no_stop, no_stop, test.settings, lease, 1};
+      const auto result = window.Present(0, DXGI_PRESENT_ALLOW_TEARING, &receipt, &attempted, paid ? &budget : nullptr);
+      if (paid_preference) {
+        Check(result == DXGI_ERROR_WAS_STILL_DRAWING && attempted && test.present_count == 2
+                  && test.presents[0].result == S_OK && (test.presents[0].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0
+                  && (test.presents[1].flags & DXGI_PRESENT_DO_NOT_WAIT) == 0,
+              "VFG presents a rescued I before the original B even with a later source preference");
+        Check(window.Present(0, DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_DO_NOT_WAIT, &receipt, &attempted, &budget) == S_OK
+                  && attempted && test.present_count == 3 && window.counters_.base_callbacks == 1,
+              "VFG retries the same busy B immediately when the physical quota still allows it");
+        expect_pixels(base_pixels, "VFG preserves the original B after both the rescued I and real busy retry");
+        return;
+      }
       Check(result == S_OK && attempted && batch->ready_phases.load() == (1u << 1)
                 && test.present_count == (room ? 2u : 1u)
                 && (!room || (test.presents[0].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0)

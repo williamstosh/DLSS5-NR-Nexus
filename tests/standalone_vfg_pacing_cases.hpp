@@ -664,6 +664,45 @@ inline void CheckRollingPhysicalLimit() {
   Check(playout::Choose(paid_group, paying).action == playout::Action::IMAGE,
         "VFG a ready successor with a later free slot does not discard the current I2");
   paying.successor_base_at.reset();
+  {
+    // Matched Stray 3x/116 opportunities. When the rolling second still
+    // has capacity, carried source time is a preference, not another cap.
+    struct RecordedWindow {
+      double now, due, previous, next_source, base_tail;
+    };
+    for (const auto& observed : {RecordedWindow{21.439, 37.332, 21.433, 38.1337 + interval, .2159},
+                                 RecordedWindow{24.174, 39.806, 24.167, 39.3868 + interval, .67585}}) {
+      auto group = paid_group;
+      group.base_at = observed.due;
+      auto observation = paying;
+      observation.now = observed.now;
+      const playout::Opportunity writable{.display_at = observed.due, .writable_at = observed.now};
+      observation.opportunities = {&writable, 1};
+      observation.paid_output = playout::PaidGroupOutput{.period_ms = interval, .base_call_tail_ms = observed.base_tail,
+          .source_next = observed.next_source, .image = {.record_ms = .10, .gpu_copy_ms = 1.024, .submit_ms = .17},
+          .base = {.record_ms = .10, .gpu_copy_ms = 1.024, .submit_ms = .17}, .preceding_display = observed.previous};
+      auto ready = ready_i2;
+      ready.readable_at = observed.now;
+      ready.copy_enqueued = ready.copy_retired = false;
+      ready.call_to_scan_ms = .54;
+      observation.phases = {&ready, 1};
+      Check(playout::Choose(group, observation).phase == 2,
+            "VFG keeps a truly readable I2 when the source preference alone would miss the frozen B");
+      observation.paid_output->following_base_call_floor = group.base_at - observed.base_tail + .1;
+      Check(playout::Choose(group, observation).action == playout::Action::BASE,
+            "VFG still rejects I2 when the real B write plus its own display tail crosses the same deadline");
+      observation.paid_output->following_base_call_floor = 0.;
+      observation.paid_output->source_next = group.base_at + 3. * interval;
+      const auto earlier = playout::Choose(group, observation);
+      Check(earlier.action == playout::Action::IMAGE && earlier.call_at < group.base_at,
+            "VFG can also choose the legal I call when its own source preference would be too late");
+      observation.last_phase = 2;
+      const auto base = playout::Choose(group, observation);
+      Check(base.action == playout::Action::BASE && base.display_at == group.base_at
+                && base.call_at == group.base_at - observed.base_tail,
+            "VFG keeps the unchanged original B reservation after the rescued I");
+    }
+  }
   paying.paid_output.reset();
   paying.base_retry = true;
   paid_group.base_at = 36.;
