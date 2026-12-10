@@ -183,6 +183,17 @@ class PhysicalPresentHistory {
     return reported;
   }
 
+  std::optional<Clock::time_point> LatestExactReport(uint32_t ordinal) const noexcept {
+    if (!ordinal || accepted_.empty()) return std::nullopt;
+    const auto& latest = accepted_.back();
+    // The last entry can only be reported explicitly, not retired by a
+    // report advancing past it. This is an observation bound, not a scan.
+    if (latest.epoch != epoch_ || latest.ordinal != ordinal || latest.reported_by == Clock::time_point{}) {
+      return std::nullopt;
+    }
+    return latest.reported_by;
+  }
+
   const Entry* Match(uint32_t ordinal, Clock::time_point scan, Clock::time_point observed) noexcept {
     if (!ordinal || accepted_.empty() || !accepted_.back().ordinal) return nullptr;
     const uint32_t behind = accepted_.back().ordinal - ordinal;

@@ -262,6 +262,7 @@ struct PaidGroupOutput {
   double following_image_call_floor = 0., after_two_call_floor = 0., after_three_call_floor = 0.;
   uint32_t rolling_limit = 0;
   double wake_tail_ms = 0.;
+  bool preceding_reported = false;
 
   double Terminal(const Group& group, std::optional<double> successor) const noexcept {
     // The successor is an already ready, different B. If it has not generated
@@ -512,6 +513,18 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
   }
   if (std::isfinite(wake)) return {.wake_at = wake};
 
+  const auto soft_floor = output.source_next - (input.last_phase ? group.multiplier - 1 : 0) * output.period_ms;
+  if (output.full_scan_ms > 0. && output.preceding_reported && output.preceding_display
+      && !output.retained_base_at && input.last_phase + 1 == group.multiplier) {
+    // The last I has been reported on this output. An earlier completed pair
+    // does not need to keep B waiting until its frozen latest time.
+    const auto next_scan = *output.preceding_display + std::max({output.full_scan_ms, output.period_ms, group.step_ms});
+    const auto target = std::max(next_scan, group.natural_base_at.value_or(next_scan));
+    const auto base = output.base_only.Project(writable,
+        std::max({target - output.base_call_tail_ms, output.base_call_floor, soft_floor}));
+    const auto display = std::max({base.display_at, base.submit_at + output.base_call_tail_ms, output.first_scan});
+    if (display < due) return {.action = Action::BASE, .display_at = display, .call_at = base.submit_at};
+  }
   const Choice incumbent{.action = Action::BASE, .display_at = due,
       .call_at = (input.last_phase + 1 == group.multiplier
                       ? std::optional(due - output.base_call_tail_ms) : std::nullopt)};
@@ -519,7 +532,6 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
     const auto base = output.base_only.Project(writable, floor);
     return std::max({base.display_at, base.submit_at + output.base_call_tail_ms, output.first_scan});
   };
-  const auto soft_floor = output.source_next - (input.last_phase ? group.multiplier - 1 : 0) * output.period_ms;
   const auto incumbent_base = base_display(std::max({output.base_call_floor, soft_floor,
                                                     incumbent.call_at.value_or(writable)}));
   const auto physical_due = (output.successor_without_extra

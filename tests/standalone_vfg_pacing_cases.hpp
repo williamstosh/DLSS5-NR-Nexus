@@ -578,10 +578,16 @@ inline void CheckRollingPhysicalLimit() {
         "VFG a delayed matching ordinal refines that output's one-second display floor, not the newest phase or its call time");
   auto brackets = receipts;
   brackets.ObserveDisplayed(40, start + 10500us);
+  Check(!brackets.LatestExactReport(40) && !brackets.LatestExactReport(41),
+        "VFG an earlier ordinal report cannot shift the latest picture's slot");
   const auto* exact_report = brackets.ObserveDisplayed(41, start + 11ms);
+  Check(brackets.LatestExactReport(41) == start + 11ms && !brackets.LatestExactReport(40),
+        "VFG only an exact current ordinal supplies its report bound");
   Check(exact_report && exact_report->ordinal == 41 && exact_report->preceding_report == start + 10500us
             && exact_report->reported_by == start + 11ms && !brackets.ObserveDisplayed(41, start + 12ms),
         "VFG distinguishes a bracket on the OS ordinal report from the scan clock or a skipped ordinal");
+  brackets.SetDisplayEpoch(9);
+  Check(!brackets.LatestExactReport(41), "VFG an ordinal report is not reused across clock generations");
   receipts.ObserveDisplayed(41, start + 11ms);
   Check(receipts.DisplayCallFloor(2, 500us) == start + 1s + 11ms,
         "VFG an earlier refresh timestamp cannot retire the rolling display quota before DXGI actually reported that ordinal");
@@ -839,6 +845,35 @@ inline void CheckRollingPhysicalLimit() {
     input.paid_output->preceding_display = 36.;
     Check(playout::Choose(synced, input).action == playout::Action::BASE,
           "VFG reaching I3 cannot advance a truly unavailable full scan");
+  }
+  {
+    // Stray #1139: by the first same-ordinal report, its final I was
+    // already displayed earlier than estimated and B's copy had retired.
+    constexpr double original_due = 50.056;
+    const playout::Group synced{.base_at = original_due, .step_ms = interval, .multiplier = 4,
+        .natural_base_at = 20.};
+    const playout::Opportunity slot{.display_at = 41.16, .writable_at = 37.232};
+    playout::Observation input{.source = synced.source, .now = 37.232, .opportunities = {&slot, 1},
+        .last_phase = 3, .base_ready = true,
+        .paid_output = playout::PaidGroupOutput{.period_ms = interval, .full_scan_ms = 1000. / 120.,
+            .first_scan = slot.display_at, .base_call_tail_ms = 1.9, .source_next = 63.,
+            .preceding_display = 37.232, .base_only = {.submit_ms = .167}, .preceding_reported = true},
+        .last_phase_accepted_at = 32.993};
+    const auto base = playout::Choose(synced, input);
+    Check(base.action == playout::Action::BASE && base.display_at && base.call_at
+              && std::abs(*base.display_at - (37.232 + interval)) < 1.e-6 && *base.call_at < 45.,
+          "VFG a reported terminal I frees the next natural B slot inside the same deadline");
+    input.paid_output->base_call_floor = 49.;
+    Check(playout::Choose(synced, input).display_at == original_due,
+          "VFG choosing an earlier B slot does not spend unavailable rolling allowance");
+    input.paid_output->base_call_floor = 0.;
+    input.paid_output->preceding_reported = false;
+    Check(playout::Choose(synced, input).display_at == original_due,
+          "VFG an estimate of the final image is not a report for advancing B");
+    input.paid_output->preceding_reported = true;
+    input.paid_output->full_scan_ms = 0.;
+    Check(playout::Choose(synced, input).display_at == original_due,
+          "VFG synchronized base feedback does not move the Sync0 target");
   }
   {
     const playout::Group tight{.base_at = 37.332, .multiplier = 3};

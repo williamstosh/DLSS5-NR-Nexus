@@ -3463,6 +3463,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (last_is_reference_base) {
           paid_output->preceding_display = reported_base_timing_.Constrain(pacing_epoch_, last_output_ordinal_,
               *paid_output->preceding_display);
+        } else if (paid_output->full_scan_ms > 0. && last_phase + 1 == multiplier) {
+          if (const auto report = physical_presents_.LatestExactReport(last_output_ordinal_)) {
+            // Earlier display is possible even if SyncQPCTime could not
+            // match the flip. Do not change the rolling display ledger.
+            paid_output->preceding_display = std::min(*paid_output->preceding_display, Milliseconds(*report));
+            paid_output->preceding_reported = true;
+          }
         }
       }
       const auto previous_base_estimate = (!batch->media && last_is_reference_base && !output_queued_
