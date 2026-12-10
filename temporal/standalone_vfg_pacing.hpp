@@ -109,6 +109,9 @@ class PhysicalPresentHistory {
     uint64_t epoch = 0;
     bool matched = false;
     Clock::time_point preceding_report, returned;
+    uint64_t driver_clock = 0;
+
+    bool InDriverClock(uint64_t clock) const noexcept { return clock == driver_clock; }
   };
 
   void SetDisplayEpoch(uint64_t epoch) noexcept { epoch_ = epoch; }
@@ -175,7 +178,7 @@ class PhysicalPresentHistory {
   }
 
   void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {},
-              size_t recent_only = 0, Clock::time_point returned = {}) {
+              size_t recent_only = 0, Clock::time_point returned = {}, uint64_t driver_clock = 0) {
     if ((recent_only != 0) != timing_only_) {
       accepted_.clear();
       timing_only_ = recent_only != 0;
@@ -185,7 +188,7 @@ class PhysicalPresentHistory {
       accepted_.pop_front();
     }
     if (recent_only && accepted_.size() >= recent_only) accepted_.pop_front();
-    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_, false, {}, returned});
+    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_, false, {}, returned, driver_clock});
   }
 
   void Reset() noexcept {

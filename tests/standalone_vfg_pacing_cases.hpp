@@ -894,6 +894,16 @@ inline void Run() {
     using namespace std::chrono_literals;
     const auto period = std::chrono::round<vfg::Clock::duration>(std::chrono::duration<double>(1. / 116));
     const auto initial = vfg::Clock::now();
+    {
+      vfg::PhysicalPresentHistory history;
+      constexpr uint64_t first = (1ull << 32) | 116, resumed = (3ull << 32) | 116;
+      history.Record(initial, 101, 0, {}, 0, initial + 4ms, first);
+      history.Record(initial + 9ms, 102, 1, {}, 0, initial + 12ms, resumed);
+      const auto* old = history.Match(101, initial + 5ms, initial + 13ms);
+      const auto* current = history.Match(102, initial + 13ms, initial + 14ms);
+      Check(old && current && !old->InDriverClock(resumed) && current->InDriverClock(resumed)
+            && history.Earliest(2) == initial + 1s, "late same-rate receipt retrained another driver generation or erased calls");
+    }
     for (auto hint : {0u, 70u, 116u}) {
       auto last = initial;
       vfg::PhysicalReturnCadence clock;

@@ -2162,7 +2162,9 @@ inline void Window::ObserveOutput() noexcept {
   physical_presents_.SetDisplayEpoch(pacing_epoch_);
   if (status == S_OK && statistics.PresentRefreshCount != 0) {
     const auto* reported = physical_presents_.ObserveDisplayed(statistics.PresentCount, Clock::now());
-    if (reported != nullptr) reported_base_timing_.Observe(*reported);
+    if (reported && reported->InDriverClock(driver_clock_.load(std::memory_order_relaxed))) {
+      reported_base_timing_.Observe(*reported);
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (reported != nullptr && xefg_stage_timing::Enabled()) {
       LARGE_INTEGER frequency{};
@@ -2204,7 +2206,7 @@ inline void Window::ObserveOutput() noexcept {
   const auto* recent = (MatchesPresentRefresh(statistics.PresentCount, statistics.PresentCount,
                                                statistics.PresentRefreshCount, statistics.SyncRefreshCount)
                             ? physical_presents_.Match(statistics.PresentCount, clock_sample, observed_at) : nullptr);
-  if (recent != nullptr) {
+  if (recent && recent->InDriverClock(driver_clock_.load(std::memory_order_relaxed))) {
     MeasureDuration(recent->display - recent->called, &call_to_scan_[recent->phase]);
     if (physical_return_clock_.OutputFps() && recent->returned != Clock::time_point{} && recent->display > recent->returned) {
       MeasureDuration(recent->display - recent->returned, &post_driver_return_[recent->phase != 0]);
@@ -2742,7 +2744,8 @@ inline HRESULT Window::PresentPhysical(
     // Without a cap there is no rolling quota. Only keep recent physical
     // ordinals to calibrate the actual phase, even when DXGI reports it late.
     physical_presents_.Record(called, ordinal, phase, call_to_scan_[phase],
-                              output_limit_.target_fps == 0 ? vfg::MAX_OUTPUT_SLOTS + 1 : 0, returned);
+                              output_limit_.target_fps == 0 ? vfg::MAX_OUTPUT_SLOTS + 1 : 0, returned,
+                              driver_clock_.load(std::memory_order_relaxed));
     if (budget != nullptr && budget->mode != pacing::playout::SubmitBudget::Mode::VRR_INTERVAL) {
       next_budget_submission_ = budget->After(Milliseconds(called)).next_at;
     } else {
