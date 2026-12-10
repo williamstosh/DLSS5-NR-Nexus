@@ -21,6 +21,7 @@
     file << page_keys.dump(2) << '\n';
     if (!file) throw std::runtime_error("Cannot write page-defaults.json.");
   }
+  // A fixture snapshot preserves an absent FG output cap, not an explicit zero.
   auto original = full_defaults;
   for (auto& [key, value] : original.settings.items()) value = adapter::ReadSetting(key);
   Check(adapter::Apply({.scope = presets::Scope::FULL,
@@ -50,7 +51,7 @@
             && full_defaults.settings["UiHudOffsetX"] == 0.f
             && full_defaults.settings["UiHudOffsetY"] == 0.f,
         "Advanced and global defaults own the new placement fields.");
-  Check(adapter::Apply(original, true, false, &error, false, nullptr, true),
+  Check(adapter::Apply(original, true, false, &error, true, nullptr, true),
         "Restore placement before the existing reset matrix.");
   const auto config_values = [&]() {
     Json result = Json::object();
@@ -396,7 +397,7 @@
   Check(!profile::Resetting() && !profile::Busy() && slot_bytes(profile::storage_path) == recovered_bytes,
         "Recovery retry is inert after successful restoration.");
   profile::active = -1;
-  Check(adapter::Apply(original, true, false, &error, false, nullptr, true), "Restore all fixture settings after reset safety cases.");
+  Check(adapter::Apply(original, true, false, &error, true, nullptr, true), "Restore all fixture settings after reset safety cases.");
   profile::observed_snapshot = profile::Snapshot();
   profile::observed_epoch = runtime::profile_commit_epoch.load();
   profile::observed_reload_epoch = runtime::profile_reload_epoch.load();
