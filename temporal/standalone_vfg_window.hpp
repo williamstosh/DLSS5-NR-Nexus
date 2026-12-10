@@ -819,7 +819,7 @@ class Window {
   HRESULT PresentPhysical(Pending& pending, UINT sync, UINT flags, uint32_t phase,
                           uint32_t buffer_index, uint64_t copy_value,
                           const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
-                          const Backpressure* source_grant, bool* source_deferred) noexcept;
+                          const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred) noexcept;
 
   ReadSettings settings_ = nullptr;
   Settings current_settings_;
@@ -2665,7 +2665,7 @@ inline HRESULT Window::PresentPhysical(
     Pending& pending, UINT sync, UINT flags, uint32_t phase,
     [[maybe_unused]] uint32_t buffer_index, [[maybe_unused]] uint64_t copy_value,
     const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
-    const Backpressure* source_grant, bool* source_deferred) noexcept {
+    const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred) noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = xefg_stage_timing;
   const bool tracing = trace::Enabled();
@@ -2681,8 +2681,10 @@ inline HRESULT Window::PresentPhysical(
       pending.base_readiness.pending_at_present = pending.base_readiness.Pending();
     }
     called = Clock::now();
+    const bool uses_source_grant = driver_paces_source
+        || (budget != nullptr && budget->mode == pacing::playout::SubmitBudget::Mode::SOURCE_GROUP);
     if (called < budget_target
-        || (source_grant != nullptr && (source_grant->Cancelled() || !source_grant->SourceBudgetMatches(current_settings_)
+        || (uses_source_grant && source_grant != nullptr && (source_grant->Cancelled() || !source_grant->SourceBudgetMatches(current_settings_)
              || (source_grant->driver_clock && source_grant->driver_clock != DriverClock(sync, flags))))) {
       *source_deferred = true;
       return S_FALSE;
@@ -3689,7 +3691,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       bool source_deferred = false;
       const auto result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done,
                                           fixed ? nullptr : submit_budget, budget_target,
-                                          source_phase_allowance != 0 ? backpressure : nullptr, &source_deferred);
+                                          backpressure, driver_paces_source, &source_deferred);
       if (source_deferred) continue;
       if (result == S_OK) {
         last_fixed_slot_ = chosen_slot;
@@ -3742,7 +3744,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     bool source_deferred = false;
     const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read,
                                          fixed ? nullptr : submit_budget, budget_target,
-                                         source_phase_allowance != 0 ? backpressure : nullptr, &source_deferred);
+                                         backpressure, driver_paces_source, &source_deferred);
     if (source_deferred) continue;
     if (base_attempted != nullptr) *base_attempted = true;
     ObserveBaseReadiness(&pending.base_readiness, Clock::now());

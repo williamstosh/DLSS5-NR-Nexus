@@ -482,6 +482,34 @@ struct WindowPacingFixture {
               && base_attempted && test.present_count == calls_before_cancel + 1 && !window.next_budget_submission_
               && window.physical_presents_.Earliest(1) == Clock::time_point{},
           "VFG clearing the cap releases the same cancelled group's B without another cap wait");
+
+    const WindowFrameDx12 driver_frame{.source_epoch = 1, .source_sequence = 5, .color_version = 5, .complete_base = base.Get()};
+    Check(window.Prepare(driver_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING
+              && window.PrepareBaseCopy(*window.pending_, false) == S_OK,
+          "VFG keeps a staged B for a source paced by the driver");
+    window.PublishDriverClock(116);
+    const auto driver_clock = window.DriverClock(0, CAPPED_FLAGS);
+    pacing::playout::SourceBudgetLease driver_lease;
+    driver_lease.Publish(5);
+    const Window::Backpressure driver_source{gpu->fence.Get(), queued_base, draining, draining, test.settings, driver_lease, 5,
+                                             driver_clock, true};
+    const auto calls_before_revoke = test.present_count;
+    const auto copied = window.pending_->last_read;
+    const auto prior_return = window.last_output_submitted_;
+    Check(driver_clock != 0 && driver_source.SourceBudgetMatches(test.settings) && driver_lease.Revoke(5),
+          "VFG revokes the same confirmed source grant after choosing the physical output");
+    for (const auto phase : {0u, 1u}) {
+      bool deferred = false;
+      Check(window.PresentPhysical(*window.pending_, 0, CAPPED_FLAGS, phase, *window.pending_->copied_to, copied,
+                                   nullptr, {}, &driver_source, true, &deferred) == S_FALSE && deferred
+                && test.present_count == calls_before_revoke && window.last_output_submitted_ == prior_return,
+            "VFG rechecks the driver source lease inside the physical lock before B or I can consume a grant");
+    }
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted, &driver_source) == S_OK
+              && base_attempted && test.present_count == calls_before_revoke + 1
+              && receipt.first_read_value == copied && !window.pending_,
+          "VFG reselects and accepts the same staged B once after the source grant was revoked");
+    expect_pixels(base_pixels, "VFG retains original B pixels after driver source grant revocation");
     window.BeginResize();
     Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
           "VFG output rebuild discards the prior output's budget and submit anchor");
