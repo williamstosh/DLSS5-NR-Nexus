@@ -4,7 +4,7 @@
 
 ## English
 
-This guide covers **v1.0.0**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [v1.0.0 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.0.0)
+This guide covers **v1.1.0**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [v1.1.0 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.1.0)
 
 Images are reviewed offscreen previews with example states and numbers. See each feature's text for supported paths and usage.
 
@@ -21,14 +21,14 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The v1.0.0 ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies and the DLSS SR file for Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
+Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The v1.1.0 ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies (including the NVIDIA VFG runtime and model), and the DLSS SR file for Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
 
 #### Install ReShade and NR Nexus
 
-1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [v1.0.0 Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.0.0). Find the actual game EXE; it may be under `Binaries/Win64`.
+1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [v1.1.0 Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.1.0/NR-Nexus-v1.1.0-704d789f-windows-x64.zip). Find the actual game EXE; it may be under `Binaries/Win64`.
 2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE if no proxy is present. Keep its name. Retain existing proxy, ReShade or OptiScaler setups and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
 3. Copy `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder into the active ReShade Add-on directory. Follow `AddonPath` if set; otherwise use the actual EXE directory. Keep the bundled licenses.
-4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Keep the name `nvngx_dlssnr.dll` and put it beside the add-on or game EXE. The main ZIP does not include this community runtime for RTX 20–50 series.
+4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.1.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Keep the name `nvngx_dlssnr.dll` and put it beside the add-on or game EXE. The main ZIP does not include this community runtime for RTX 20–50 series.
 5. **For Nexus optical-flow DLAA:** Keep a compatible `nvngx_dlss.dll` beside the add-on, or put the bundled DLL there if absent. Keep the game's existing SR DLL. This is not `nvngx_dlssnr.dll`.
 6. Open **Home → Add-ons → NR Nexus**. To use Nexus estimates, independent AMD FSR or Intel XeSS-FG, or optical-flow DLAA, turn on **Optical flow estimation**. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
 
@@ -138,11 +138,11 @@ The Intel engine needs compatible camera and motion inputs for the current game 
 With Nexus independent XeSS-FG active, **F11** and **Frame generation** also show **Displayed frame intervals**. The P50 and P95 reflect recent adjacent frames whose display timestamps Windows confirmed. Both base and generated frames contribute to the sample count. The reading is available while the relevant panel is open and enough display feedback is available.
 
 <a id="en-nvidia-vfg"></a>
-##### NVIDIA VFG (unreleased)
+##### NVIDIA VFG
 
 NVIDIA VFG uses two consecutive color frames to generate intermediate frames in the original game window. It works with optical flow estimation turned off. On Windows x64, compatible DirectX 12 and DX11 Bridge windows use the same NVIDIA Ada or Blackwell GPU for rendering and presentation. Supported single-sample formats are 8-bit RGBA8 or BGRA8 for SDR, 10-bit RGB10A2 for SDR or HDR10, and FP16 scRGB for HDR.
 
-1. Extract the full Nexus package with NVIDIA VFG into the folder containing the game executable. Keep the `nexus-temporal/nvidia-vfg/nvvfx/libs` folder structure. The package includes the runtime and model.
+1. Install the main ZIP as described above. Keep `nexus-temporal/nvidia-vfg/nvvfx/libs` next to the add-on, inside `nexus-temporal/`. The runtime and model are already included; no separate SDK or manual path is needed.
 2. In **NR Nexus → Frame generation**, select **NVIDIA VFG** as the engine (`NRIndependentFGBackend=2`), enable **Independent frame generation**, and restart the game.
 3. Choose **FG multiplier** (`NRIndependentVFGMultiplier`, default **2×**) and **NVIDIA VFG model** (`NRIndependentVFGModel`), with **Low (0)**, **Medium (1, default)** or **High (2)**. Initial runtime validation covers 2×–4×. Check **This window** for the active settings.
 
@@ -362,7 +362,7 @@ The add-on reports locations available through the actual input path. Standalone
 | Independent frame generation | **Off** / On | Nexus can insert frames between game frames in a compatible window, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
 | DLAA (Estimated Motion) | **Off** / On | Runs NVIDIA DLAA at the current output size using Nexus optical flow, including with NR and independent FG off. Requires the DLSS Super Resolution runtime. Use it in games without temporal upscaling or DLAA. |
 | Depth and motion | **Optional** / Required / Never | Optional prefers matching game depth and motion and can fill in missing inputs. Required needs valid game motion vectors for the current frame. If only depth is missing, Required uses a fixed plane. Never uses neutral depth and motion for Present NR. |
-| Independent FG engine | **Intel XeSS-FG** / AMD FSR / NVIDIA VFG (unreleased) | Select the independent backend and restart. DX11 Bridge and DX12 prefer Intel when compatible. Vulkan uses AMD FSR. Intel can run without OptiScaler. Game or external FG keeps control of its output. [NVIDIA VFG setup](#en-nvidia-vfg) |
+| Independent FG engine | **Intel XeSS-FG** / NVIDIA VFG / AMD FSR | Select the independent backend and restart. DX11 Bridge and DX12 prefer Intel when compatible. Vulkan uses AMD FSR. Intel can run without OptiScaler. Game or external FG keeps control of its output. [NVIDIA VFG setup](#en-nvidia-vfg) |
 | Motion estimator | **NVIDIA Optical Flow** / AMD FidelityFX | Select the estimator if game motion is unavailable. AMD works across compatible GPUs. Settings are kept for both estimators. **Motion vectors** shows the confirmed source separately for NR and independent FG. |
 | NVOF analysis size | **Compatible (960 pixels)** / Half source / Original source / Custom source scale / Fixed width | Nexus may scale both axes to fit device limits. Actual grid and size appear in Motion settings. Preset (**Quality** / Balanced / Performance), supported output grids (**4 × 4** by default), and temporal hints (**on**) are separate. |
 | AMD analysis detail | Standard / **Fine** | Selects the grid when analysis size is **Use preset**: 960 × 544 Standard or 1280 × 720 Fine for full 4K. Larger grids can cost more GPU time and do not improve every scene. Diagnostics shows the actual grid. |
@@ -707,7 +707,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 ## 简体中文
 
-本指南对应 **v1.0.0**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[v1.0.0 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.0.0)
+本指南对应 **v1.1.0**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[v1.1.0 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.1.0)
 
 配图来自已审核的开发界面离屏预览，状态和数字为界面示例；各功能的安装包支持范围见正文。
 
@@ -724,14 +724,14 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。v1.0.0 安装包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖及 Nexus DLAA 所用的 DLSS SR DLL。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
+需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。v1.1.0 安装包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖（含 NVIDIA VFG 运行库和模型）及 Nexus DLAA 所用的 DLSS SR DLL。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
 
 #### 安装 ReShade 和 NR Nexus
 
-1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [v1.0.0 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.0.0)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
+1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [v1.1.0 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.1.0/NR-Nexus-v1.1.0-704d789f-windows-x64.zip)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
 2. **DX11 或 DX12** 首次安装、且没有图形代理时，将包内 **`dxgi.dll`** 放在实际 EXE 旁，保留文件名。已有代理、ReShade 或 OptiScaler 则保留原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
 3. 将 `renodx-dlss5.addon64` 和整个 `nexus-temporal/` 放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。
-4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
+4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.1.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
 5. **用于 Nexus 光流 DLAA：** 使用插件旁已有兼容的 `nvngx_dlss.dll`；没有时可放入包内文件，保留游戏自带 SR DLL。它不是 `nvngx_dlssnr.dll`。
 6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要 Nexus 估算、独立 AMD FSR 或 Intel XeSS-FG 补帧、光流 DLAA 时，开启**光流估算**。到**版本与关于／诊断**核对版本及 Runtime，按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
 
@@ -841,11 +841,11 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 Nexus 独立 XeSS-FG 生效时，**F11** 和**补帧**页还会显示**实显帧间隔**。P50 和 P95 来自最近有 Windows 出屏时间反馈的相邻帧，样本包含基础帧和生成帧。打开相应面板且取得有效反馈时才显示读数。
 
 <a id="zh-nvidia-vfg"></a>
-##### NVIDIA VFG（未发布）
+##### NVIDIA VFG
 
 NVIDIA VFG 用相邻两张颜色帧生成中间画面，并在游戏原窗口呈现，关闭光流估算也可运行。适用于 Windows x64 下兼容的 DirectX 12 和 DX11 Bridge 窗口，游戏渲染和呈现须使用同一块 NVIDIA Ada 或 Blackwell GPU。支持的单采样格式包括 8 位 RGBA8 或 BGRA8 SDR、10 位 RGB10A2 SDR 或 HDR10，以及 FP16 scRGB HDR。
 
-1. 将包含 NVIDIA VFG 的完整 Nexus 包解压到游戏 EXE 所在目录。保留 `nexus-temporal/nvidia-vfg/nvvfx/libs` 目录结构。运行时和模型随包提供。
+1. 按上面的安装步骤放置主包，把 `nexus-temporal/` 放在插件旁，保留其中 `nvidia-vfg/nvvfx/libs` 的目录结构。主包已带运行库和模型，不用另装 SDK 或手填路径。
 2. 在 **NR Nexus → 补帧**选择 **NVIDIA VFG** 引擎（`NRIndependentFGBackend=2`），开启**独立帧生成**，然后重启游戏。
 3. 设置**补帧倍率**（`NRIndependentVFGMultiplier`，默认 **2×**）和 **NVIDIA VFG 模型**（`NRIndependentVFGModel`）。模型可选**低（0）**、**中（1，默认）**或**高（2）**。首轮运行验证覆盖 2×–4×。在**本局**查看实际生效的设置。
 
@@ -1065,7 +1065,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 独立帧生成 | **关** / 开 | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
 | DLAA（估算运动） | **关** / 开 | 在当前输出尺寸运行 NVIDIA DLAA，使用 Nexus 光流。关闭 NR 和独立补帧时也可单独使用。需要 DLSS Super Resolution 运行时。适合未使用时域超分或 DLAA 的游戏。 |
 | 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选模式优先使用匹配的游戏深度和运动，也可补足缺项。必需模式要求当前帧有有效的游戏运动矢量。若只缺深度，就用固定平面补足。从不模式为 Present NR 使用中性深度和运动。 |
-| 独立帧生成引擎 | **Intel XeSS-FG**／AMD FSR／NVIDIA VFG（未发布） | 选择后重启。兼容 DX11 Bridge 和 DX12 默认用 Intel，Vulkan 使用 AMD FSR。Intel 无需 OptiScaler。游戏或外部补帧仍负责各自的输出。[NVIDIA VFG 设置](#zh-nvidia-vfg) |
+| 独立帧生成引擎 | **Intel XeSS-FG**／NVIDIA VFG／AMD FSR | 选择后重启。兼容 DX11 Bridge 和 DX12 默认用 Intel，Vulkan 使用 AMD FSR。Intel 无需 OptiScaler。游戏或外部补帧仍负责各自的输出。[NVIDIA VFG 设置](#zh-nvidia-vfg) |
 | 运动估算器 | **NVIDIA光流**／AMD光流 | 游戏运动矢量不可用时选择估算器。AMD 适用于兼容显卡。菜单分别保存各估算器的设置；**运动矢量**分开显示 NR 和独立补帧已确认的来源。 |
 | NVIDIA光流分析尺寸 | **兼容（960 像素）**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | Nexus 按设备限制等比调整；实际尺寸和网格见运动设置。档位（**画质**／均衡／性能）、支持的输出网格（默认 **4×4**）和时序提示（默认**开**）可分别选择。 |
 | AMD 分析精细度 | 标准／**精细** | 分析尺寸设为**使用预设**时，此项决定网格，完整 4K 为标准 960 × 544、精细 1280 × 720。较大网格可能更耗 GPU，不一定改善每个场景；诊断页显示实际网格。 |
