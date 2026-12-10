@@ -1700,6 +1700,26 @@ inline void Run() {
     Check(ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)).has_value(),
           "observation of that exact retirement removes old queue work within the same batch");
   }
+  {
+    // Stray source 1620: a completed B was switched back to software even
+    // though this batch still owed it and the original B window was open.
+    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 23.468843f, .first_display = 52.138,
+                             .base_due = 69.740, .uncapped_tearing = true};
+    FlipMeterHandoff handoff{.now = 65.268, .call_floor = 0., .base_due = 69.740, .base_tail = 5.2,
+                             .base_call_floor = 0., .base_call_tail = 5.2,
+                             .base_copy = {.submit_ms = .169, .display_ms = 3.48},
+                             .prepared_copy_ready_at = 64.681};
+    std::optional<double> latest;
+    const auto owed = ContinueFlipMeter(plan, 4, handoff, {}, nullptr, &latest);
+    Check(owed && owed->action == playout::Action::BASE && owed->call_at == handoff.now
+              && latest && *latest > handoff.now,
+          "the software display estimate cannot reset a retired original B with physical time left");
+    handoff.prepared_copy_ready_at = 69.741;
+    Check(!ContinueFlipMeter(plan, 4, handoff, {}), "true remaining B copy work must fit the same frozen deadline");
+    handoff.prepared_copy_ready_at = 64.681;
+    handoff.now = 69.60;
+    Check(!ContinueFlipMeter(plan, 4, handoff, {}), "a completed B does not make a missed native deadline feasible");
+  }
   CheckDriverGrants();
   {
     using namespace playout;

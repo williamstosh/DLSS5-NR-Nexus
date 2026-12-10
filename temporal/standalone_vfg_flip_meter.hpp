@@ -158,16 +158,18 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
     // together can beat the reported flip targets, even with a live meter.
     if (next_phase == plan.outputs) {
       const auto scan = std::min(plan.DisplayAt(0), due);
-      const auto latest = due - handoff.base_call_tail;
+      const auto latest = due - handoff.base_copy.submit_ms;
       const auto recorded = handoff.now + handoff.base_copy.record_ms;
       const auto gpu_ready = handoff.prepared_copy_ready_at.value_or(
           std::max(recorded, handoff.copy_queue_ready_at) + handoff.base_copy.gpu_copy_ms);
+      // B is already owed by this hardware batch. Software composition can
+      // price how early to offer it, but cannot disqualify the same ready B.
       const auto call = std::max({recorded, handoff.call_floor, handoff.base_call_floor,
                                  scan - handoff.base_call_tail - handoff.wake_tail_ms});
-      const auto display = std::max(call + handoff.base_call_tail, gpu_ready + handoff.base_copy.display_ms);
-      if (display > due) return std::nullopt;
+      if (call > latest || gpu_ready > due) return std::nullopt;
       if (latest_meter_call != nullptr) *latest_meter_call = latest;
-      return Choice{.action = Action::BASE, .display_at = std::max(scan, display), .call_at = call};
+      return Choice{.action = Action::BASE, .display_at = std::max({scan, call + handoff.base_copy.submit_ms, gpu_ready}),
+                    .call_at = call};
     }
     if (phases.empty() || phases.front().index != next_phase) return std::nullopt;
     const auto& phase = phases.front();
