@@ -3747,11 +3747,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         // preferred display slot is not a prerequisite for the next batch.
         const auto continuing_first = (confirmed_predecessor ? std::optional(std::max({earliest_outputs[0],
             earliest_distinct_scan, now + (first.copy_enqueued ? 0. : image_work.record_ms) + flip_first_tail})) : std::nullopt);
-        flip_candidate = PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, flip_due,
+        const auto driver_due = (continuing_first ? std::min(flip_due, choice.retained_paid_base_at.value_or(flip_due)) : flip_due);
+        flip_candidate = PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, driver_due,
                                       {phases.data(), phase_count}, {earliest_outputs.data(), multiplier},
                                       {opportunities.data(), fixed ? opportunity_count : 0}, continuing_first);
         if (flip_candidate && continuing_first) {
-          choice = {.action = playout::Action::IMAGE, .phase = 1, .display_at = flip_candidate->DisplayAt(1)};
+          choice.display_at = flip_candidate->DisplayAt(1);
+          choice.call_at.reset();
           flip_starts_at_physical_floor = true;
         }
       }

@@ -1419,8 +1419,9 @@ inline void Run() {
               && hardware && hardware->DisplayAt(1) == hardware_first && hardware->DisplayAt(0) <= due,
           "VFG continues on the verified hardware clock instead of throwing out a batch at the ordinary display target");
     Check(!PlanFlipMeter(4, software_first, 35.148 / 4, period, due, phases, blocked_second, {}, hardware_first)
+              && !PlanFlipMeter(4, software_first, 35.148 / 4, period, 48.9, phases, early_floors, {}, hardware_first)
               && !PlanFlipMeter(4, 33.915, 29.563 / 4, period, 50.968, phases, early_floors, {}, 27.1108 + .16 + 2.1134),
-          "VFG still rejects a hard rolling floor or a late first picture on the hardware clock");
+          "VFG still rejects a hard rolling floor or a tighter retained B or late first-picture window");
   }
   CheckDriverGrants();
   {
