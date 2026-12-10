@@ -556,6 +556,23 @@ int main() {
                           "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(engine.Get() == 1.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f,
               "invalid saved engine, VFG multiplier and model values fall back to their defaults");
+        const auto& driver = runtime::kSetVfgPreferDriver;
+        const auto driver_index = runtime::IndependentTemporalParameterIndex(driver.key);
+        const auto* driver_rule = presets::FindRule(driver.key);
+        check(driver.Get() == 0.f && driver_index && driver_rule && ui::independent_fg_panel::OwnsSetting(driver.key)
+                  && !runtime::ParseIndependentTemporalParameterValue(*driver_index, "2"),
+              "VFG software pacing remains the default and the driver preference is a boolean");
+        const auto xefg_pacing = runtime::kSetXeFGHighMultiplierPacing.Get();
+        driver.Commit(1.f);
+        runtime::LoadConfiguration();
+        check(driver.Get() == 1.f && runtime::ReadPresentRestoreRaw(driver.key) == "1"
+                  && runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())
+                          .settings.value(driver.key, false)
+                  && runtime::kSetXeFGHighMultiplierPacing.Get() == xefg_pacing,
+              "VFG pacing preference round-trips without changing the XeSS-FG setting");
+        driver.Commit(0.f);
+        runtime::LoadConfiguration();
+        check(driver.Get() == 0.f, "disabling driver preference restores the saved Nexus choice");
         std::puts("PASS production NVIDIA VFG configuration and preset ranges");
       }
       {

@@ -17,7 +17,7 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
-      kSetIndependentVfgMultiplier.key, kSetIndependentFgOutputFps.key,
+      kSetIndependentVfgMultiplier.key, kSetVfgPreferDriver.key, kSetIndependentFgOutputFps.key,
       kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
       kSetFoveatedEnabled.key, kSetLookUpsample.key,
@@ -1456,8 +1456,8 @@ inline Json Execute(const Json& request) {
     applied = resolution_edit::Confirm();
     error = resolution_edit::error;
     resolution_edit::Cancel();
-  } else if (is_foveated_toggle) {
-    // Spatial settings are global preferences, separate from quality presets.
+  } else if (is_foveated_toggle || setting == &kSetVfgPreferDriver) {
+    // Live switches use their own menu setter, not the preset compatibility filter.
     if (!unchanged) {
       setting->Commit(value.get<bool>() ? 1.f : 0.f);
     }

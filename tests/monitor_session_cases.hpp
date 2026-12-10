@@ -1349,7 +1349,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     }
     const auto& confirmed = r::RefreshMonitorSnapshot(true);
     check(confirmed.summary.fg == "2x"
-          && confirmed.summary.fg_tip.find(ui::Tr("Applied to this window")) != std::string::npos
+          && confirmed.summary.fg_tip.find(ui::Tr("Applied to this window")) == std::string::npos
           && confirmed.summary.fg_tip.find(std::string(ui::Tr("Physically accepted FPS")) + ": "
               + ui::Tr("Pending confirmation")) != std::string::npos
           && confirmed.monitor.output_rates.accepted_multiplier == 0.

@@ -1,3 +1,5 @@
+import io
+import json
 from pathlib import Path
 import struct
 import sys
@@ -247,6 +249,61 @@ class StraySceneTests(unittest.TestCase):
             info = receipt.call_args.args[1]
             self.assertEqual((info["slot"], info["saved_file_sha256"], info["identity"]), (2, "proof", session.window))
 
+
+    def test_prepared_controller_binds_the_same_owned_window_before_enabling_input(self):
+        control = steam_game.virtual_controller
+        with project_temporary_directory() as temporary:
+            out = Path(temporary)
+            for hwnd in (456, 457):
+                with self.subTest(hwnd=hwnd):
+                    ctl = control.BoundController({"path": "Stray.exe"}, out / "pad.exe", out)
+                    stdin = io.StringIO()
+                    process = SimpleNamespace(pid=12, stdin=stdin, poll=lambda: 0)
+                    prepared = [{"event": "before_connect", "client_pid": 12, "target_pid": 0,
+                                 "target_hwnd": 0, "client_session": 1},
+                                {"event": "prepared", "slot": 1, "awaiting_bound_hwnd": True}]
+                    bound = [{"event": "bound", "pid": 123, "hwnd": hwnd, "session": 1},
+                             {"event": "ready", "slot": 1, "readback_qualified": True}]
+                    with patch.object(ctl, "start_helper") as start, patch.object(
+                            ctl, "rows", side_effect=[iter(prepared), iter(bound)]), patch.object(ctl, "check"):
+                        start.side_effect = lambda _: setattr(ctl, "process", process)
+                        ctl.prepare()
+                        start.assert_called_once_with("--prepare")
+                        self.assertIsNone(ctl.slot)
+                        ctl.owner.update(pid=123, hwnd=456)
+                        if hwnd == 456:
+                            ctl.attach()
+                            self.assertEqual(ctl.slot, 1)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "no button sent"):
+                                ctl.attach()
+                            self.assertIsNone(ctl.slot)
+                        self.assertEqual(stdin.getvalue(), "BIND 456\n")
+
+    def test_prepare_before_steam_launch_and_close_on_shutdown(self):
+        session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+        session.cfg = dict(executable="Stray.exe", controller_prepare=True, controller_path="pad.exe",
+                           direct_steam_environment=True)
+        session.out = Path("output")
+        order = []
+        controller = SimpleNamespace(prepare=lambda: order.append("prepare"), close=lambda: order.append("close"))
+        session.launch_direct_steam_game = lambda: order.append("launch")
+        session.shutdown_game = lambda: order.append("shutdown")
+        with (patch.object(steam_game.runner, "process_inventory", return_value=[]),
+              patch.object(steam_game.runner, "sha", return_value=steam_game.virtual_controller.VERIFIED_PREPARE_SHA256),
+              patch.object(steam_game.virtual_controller, "BoundController", return_value=controller)):
+            session.launch()
+            session.shutdown()
+        self.assertEqual(order, ["prepare", "launch", "shutdown", "close"])
+
+    def test_already_read_removal_receipt_survives_failed_qualification(self):
+        with project_temporary_directory() as temporary:
+            ctl = steam_game.virtual_controller.BoundController({}, "pad.exe", Path(temporary))
+            ctl.log.write_text(json.dumps({"event": "cleanup", "device_remove_succeeded": True}) + "\n",
+                               encoding="utf-8")
+            ctl.process = SimpleNamespace(poll=lambda: 1, wait=lambda _: 1)
+            list(ctl.rows())
+            ctl.close()
 
 if __name__ == "__main__":
     unittest.main()

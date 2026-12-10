@@ -57,6 +57,7 @@
   - 异步呈现以 `StandaloneVfgIntake` 的同链、同源和入站 QPC 关联游戏线程与呈现线程。`intake_qpc` 表示 Nexus 接收基础帧的时点，`dxgi_acceptance` 仍由物理调用核定。游戏调用耗时使用游戏线程的入口和返回时间。
   - DX11 Bridge 的 `BorrowedClean` 表示入站取得 GUI 合成前场景图的读权。用过滤读取器导出 XML，按物理链、源 epoch、序号和颜色版本关联 `StandaloneVfgBorrowedCleanPack`，可确认哪张场景图实际提交了模型输入复制。事件保留源围栏、复制围栏及各自的值，复制完成时间和实显时间分别从 GPU 和显示记录取证。
   - DEV 的 `StandaloneVfgOrdinalObservation` 用物理链及成功序号关联同图：上一序号最后一次查询、本序号首次查询与 DXGI 同步钟分别计时，和原 ETL 的同图硬件呈现核对。查询区间本身不是硬件扫描区间。`StandaloneVfgBaseCopyAtPresent` 单列实际调用前是否已经观察到基础图复制围栏完成。
+  - `StandaloneVfgFlipMeterRequest` 记录原窗 D3D12 队列每次真实 NVIDIA 配置请求及拒绝、复位（`Outputs=0`）；配置成功需同时看到状态和反馈为 0。`StandaloneVfgFlipMeter` 用同一队列、物理交换链、源代/序号和相位连接 NVIDIA 接管的实际调用；只把同组首插帧真实 `S_OK` 接纳后其成功序号计为驱动排帧，用同序号的独立显示事件另算实显。
   - 同一 `StandaloneVfgIntake` 的 `ReusedBaseStorage / ReusedGuiStorage` 表示此次实际入站复制使用既有且同规格的目标纹理；无 GUI 时后者为 false。`UsedRetainedStorageMask` 仅在本次确实用到已结束借期的回收缓存时置位（位 0：B；位 1：GUI）；原入站槽自身的继续复用不置位。
   - 原窗备图 `StandaloneVfgOutputPrepare / StandaloneVfgOutputChoice` 提供每次真实 CPU 录制/调用的选择时点；`FrameGpuStages`（StageGroup 4）仅在同源复制围栏退役后读回实际 GPU 指令时间。用相同复制围栏和值关联同图物理 Present，区分 CPU 开销、GPU 启动前排队、图像转换及 GUI，再按原 ETL 的同图实显判断显示尾段。
   - 已接纳同源插帧后，`StandaloneVfgRemainingHandoff` 记录仍有可读相时准备提交的选择。源入站是各 `FromArrivalUs` 的零点。`AdmissionBaseTailMs` 为入组时预留的基础帧尾耗，`CurrentBaseTailMs` 和各成本字段为本次选择的估计。按同源序号和相位对照随后的物理 Present、GPU 退役和实扫，可以复核一次选择实际用去的时间。

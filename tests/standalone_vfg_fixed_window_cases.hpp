@@ -576,6 +576,298 @@ struct WindowPacingFixture {
               && receipt.first_read_value == copied && !window.pending_,
           "VFG reselects and accepts the same staged B once after the source grant was revoked");
     expect_pixels(base_pixels, "VFG retains original B pixels after driver source grant revocation");
+
+    test.settings.prefer_driver_pacing = true;
+    const WindowFrameDx12 expired_frame{.source_epoch = 1, .source_sequence = 6, .color_version = 6, .complete_base = base.Get()};
+    Check(window.Prepare(expired_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING
+              && window.PrepareBaseCopy(*window.pending_, false) == S_OK,
+          "VFG stages B before an expiring driver window");
+    window.pending_->next_phase = 2;
+    window.pending_->flip_plan = FlipMeterPlan{.outputs = 2, .batch_ms = 16.f,
+        .first_display = Milliseconds(Clock::now()) - 10., .base_due = Milliseconds(Clock::now()) + 20.};
+    const auto expired_copy = window.pending_->last_read;
+    const auto calls_before_expiry = test.present_count;
+    bool expired = false;
+    Check(window.PresentPhysical(*window.pending_, 0, CAPPED_FLAGS, 0, *window.pending_->copied_to, expired_copy,
+                                 nullptr, {}, nullptr, false, &expired, nullptr, true, .2) == S_FALSE
+              && expired && !window.pending_->flip_plan && window.pending_->last_read == expired_copy
+              && test.present_count == calls_before_expiry,
+          "VFG expired metered B must not use the driver's old call time on the software path");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK
+              && base_attempted && test.present_count == calls_before_expiry + 1
+              && receipt.first_read_value == expired_copy && !window.pending_,
+          "VFG falls back with the same B and copy after the expired driver slot");
+    expect_pixels(base_pixels, "VFG fallback preserves the staged B after missing a driver slot");
+
+    const WindowFrameDx12 external_frame{.source_epoch = 1, .source_sequence = 7, .color_version = 7,
+                                         .complete_base = base.Get()};
+    Check(window.Prepare(external_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING
+              && window.PrepareBaseCopy(*window.pending_, false) == S_OK,
+          "VFG stages the B for a combined external driver grant");
+    window.PublishDriverClock(116);
+    auto& external = *window.pending_;
+    const auto last_read = external.last_read;
+    external.next_phase = 2;
+    external.flip_plan = FlipMeterPlan{.outputs = 2, .batch_ms = 100.f, .first_display = Milliseconds(Clock::now()),
+        .base_due = Milliseconds(Clock::now() + 100ms), .external_clock = window.DriverClock(0, CAPPED_FLAGS),
+        .external_tearing = true};
+    const auto previous_calls = test.present_count;
+    {
+      ComPtr<ID3D12Fence> next_fence;
+      Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&next_fence))),
+            "VFG successor readiness comes from a native snapshot fence");
+      const Window::QueuedBase new_base{.value = 1, .epoch = 1, .sequence = 8, .arrival = Clock::now()};
+      const std::atomic<const Window::QueuedBase*> successor = &new_base;
+      const Window::Backpressure competition{next_fence.Get(), successor, draining, draining, test.settings, driver_lease,
+                                              5, external.flip_plan->external_clock, true};
+      external.next_phase = 1;
+      const auto* known = window.ReadySuccessor(external, &competition);
+      Check(known == nullptr && SUCCEEDED(next_fence->Signal(1)), "the successor retires only after planning this I");
+      bool reconsider = false;
+      Check(window.PresentPhysical(external, 0, CAPPED_FLAGS, 1, *external.copied_to, last_read, nullptr, {},
+                                   &competition, false, &reconsider, nullptr, true, .2,
+                                   Milliseconds(Clock::now() + 100ms)) == S_FALSE
+                && reconsider && external.flip_plan && external.last_read == last_read && test.present_count == previous_calls
+                && window.ReadySuccessor(external, &competition) == &new_base,
+            "an actual just-ready B causes a same-group rechoice before a metered I spends the grant");
+      external.next_phase = 2;
+    }
+    bool clock_deferred = false;
+    Check(window.PresentPhysical(external, 0, CAPPED_FLAGS, 0, *external.copied_to, last_read, nullptr, Clock::now() + 25ms,
+                                 nullptr, false, &clock_deferred, nullptr, true, .2) == S_FALSE
+              && clock_deferred && external.flip_plan && test.present_count == previous_calls,
+          "VFG preparation with an external grant still cannot issue a native call before the granted floor");
+    window.PublishDriverClock(0);
+    Check(window.PresentPhysical(external, 0, CAPPED_FLAGS, 0, *external.copied_to, last_read, nullptr, {},
+                                 nullptr, false, &clock_deferred, nullptr, true, .2) == S_FALSE
+              && clock_deferred && !external.flip_plan && external.last_read == last_read && test.present_count == previous_calls,
+          "VFG will not present a combined batch against a withdrawn FRL clock");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK && base_attempted && !window.pending_
+              && test.present_count == previous_calls + 1 && receipt.first_read_value == last_read,
+          "VFG loss of the combined driver clock reselects and submits the same physical B");
+
+    {
+      const auto original_refresh = window.refresh_rate_;
+      const auto original_foreground = window.display_foreground_;
+      const auto original_sync = window.pacing_sync_;
+      const auto original_cap = window.current_settings_.output_fps;
+      const auto profile = window.worker_->driver_profile_fps.exchange(116);
+      window.refresh_rate_ = {120, 1};
+      window.display_foreground_ = true;
+      window.current_settings_.output_fps = 0;
+      Check(window.DriverProbeFps(1, 0) == 116 && !window.DriverClock(1, 0) && !window.DriverClock(1, DXGI_PRESENT_DO_NOT_WAIT),
+            "synchronized B and I may observe the profile but cannot spend it before real confirmation");
+      window.pacing_sync_ = 0;
+      window.PublishDriverClock(116);
+      const auto unsynchronized = window.DriverClock(0, DXGI_PRESENT_ALLOW_TEARING);
+      Check(static_cast<uint32_t>(unsynchronized) == 116 && !window.DriverClock(1, 0),
+            "switching to Sync1 must not borrow the tearing mode's confirmed native clock");
+      window.pacing_sync_ = 1;
+      window.PublishDriverClock(116);
+      const auto synchronized = window.DriverClock(1, 0);
+      Check(static_cast<uint32_t>(synchronized) == 116 && synchronized != unsynchronized
+                && window.DriverClock(1, DXGI_PRESENT_DO_NOT_WAIT) == synchronized
+                && !window.DriverClock(0, DXGI_PRESENT_ALLOW_TEARING),
+            "game and generated presents share only their own synchronized external clock");
+      window.current_settings_.output_fps = 116;
+      Check(window.DriverProbeFps(1, 0) == 0, "an equal Nexus cap cannot start a second output meter");
+      window.PublishDriverClock(0);
+      window.current_settings_.output_fps = original_cap;
+      window.pacing_sync_ = original_sync;
+      window.refresh_rate_ = original_refresh;
+      window.display_foreground_ = original_foreground;
+      window.worker_->driver_profile_fps.store(profile);
+    }
+
+    for (const bool metered : {false, true}) {
+      const auto sequence = (metered ? 9u : 8u);
+      const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = sequence,
+          .color_version = sequence, .complete_base = base.Get()};
+      Check(window.Prepare(frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING,
+            "VFG copy timing fixture opens the next B");
+      window.ObserveBaseReadiness(&window.pending_->base_readiness, Clock::now());
+      Check(!window.pending_->base_readiness.Pending(), "VFG copy timing fixture isolates the display fence from the producer");
+      ComPtr<ID3D12Fence> gate;
+      Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))),
+            "VFG copy timing fixture blocks the same output queue");
+      const auto signal = [](ID3D12Fence* fence) { fence->Signal(1); };
+      const std::unique_ptr<ID3D12Fence, decltype(signal)> unblock(gate.Get(), signal);
+      window.last_output_metered_ = metered;
+      window.last_physical_epoch_ = window.pacing_epoch_;
+      window.base_copy_gpu_cost_ = {};
+      window.base_copy_ready_samples_ = {};
+      Check(SUCCEEDED(gpu->queue->Wait(gate.Get(), 1)) && window.PrepareBaseCopy(*window.pending_, true) == S_OK,
+            "VFG records B behind an output fence that has not retired");
+      auto& prepared = window.pending_->base_readiness;
+      const auto enqueued = prepared.display_submitted;
+      window.ObserveBaseReadiness(&prepared, enqueued + 6ms);
+      Check(prepared.display_pending == enqueued + 6ms && prepared.display_ready == Clock::time_point{},
+            "VFG did not see a copy retire while its real fence was held");
+      // A software fallback/native receipt can change the current owner
+      // before observation, but not the owner this copy was queued behind.
+      window.last_output_metered_ = !metered;
+      Check(SUCCEEDED(gate->Signal(1))
+                && SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(prepared.display_copy, nullptr)),
+            "VFG waits for the identical WARP copy before comparing training");
+      window.ObserveBaseReadiness(&prepared, enqueued + 8ms);
+      const auto samples = window.base_copy_ready_samples_.Durations();
+      Check(prepared.display_ready == enqueued + 8ms
+                && window.base_copy_gpu_cost_ == (metered ? Clock::duration{} : Clock::duration(6ms))
+                && (metered ? samples.empty() : (samples.size() == 1 && samples.front() == 7.)),
+            "VFG observes real copy readiness without training software on a driver-paced queue");
+      Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK && base_attempted && !window.pending_,
+            "VFG delivers the same B copy regardless of which display timing can learn");
+    }
+    enum class SnapshotClock { REPLACED_BEFORE_PREPARE, STABLE, WITHDRAWN_IN_PRESENT };
+    for (const auto clock : {SnapshotClock::REPLACED_BEFORE_PREPARE, SnapshotClock::STABLE, SnapshotClock::WITHDRAWN_IN_PRESENT}) {
+      constexpr auto natural_tail = 15ms;
+      const bool same_clock = clock != SnapshotClock::REPLACED_BEFORE_PREPARE;
+      const auto source = window.history_->sequence + 1;
+      const auto next_arrival = Clock::now() - 51ms;
+      window.history_->arrival = window.history_->source_clock = next_arrival - 34500us;
+      window.history_->late_pacing_time = {};
+      window.PublishDriverClock(116);
+      const auto token = window.DriverClock(0, CAPPED_FLAGS);
+      ComPtr<ID3D12Fence> snapshot;
+      Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&snapshot))),
+            "VFG queued B natural clock owns an actual snapshot fence");
+      const Window::Pending previous{.source = *window.history_};
+      const Window::QueuedBase queued{.value = 1, .epoch = previous.source.epoch, .sequence = source, .arrival = next_arrival};
+      queued_base.store(&queued);
+      const Window::Backpressure backlog{snapshot.Get(), queued_base, draining, draining, test.settings, driver_lease, 0, token};
+      Check(window.ReadySuccessor(previous, &backlog, token) == nullptr && !window.queued_snapshot_ready_,
+            "VFG does not predict an earlier ready time when the queued B fence has not retired");
+      Check(SUCCEEDED(gpu->queue->Signal(snapshot.Get(), queued.value))
+                && SUCCEEDED(snapshot->SetEventOnCompletion(queued.value, nullptr))
+                && window.ReadySuccessor(previous, &backlog, token) == &queued,
+            "VFG observes the exact full B snapshot while its predecessor owns the window");
+      const auto observed_ready = window.queued_snapshot_ready_->at;
+      Check(window.ReadySuccessor(previous, &backlog, token) == &queued
+                && window.queued_snapshot_ready_->at == observed_ready,
+            "VFG keeps the first completed snapshot observation, not a later poll");
+      queued_base.store(nullptr);
+      if (!same_clock) {
+        window.PublishDriverClock(0);
+        window.PublishDriverClock(116);
+        Check(window.DriverClock(0, CAPPED_FLAGS) != token, "same external FPS after rearm is a different clock");
+      }
+
+      const auto next_batch = std::make_shared<Batch>();
+      next_batch->generation = window.model_generation_;
+      next_batch->reference_sequence = previous.source.sequence;
+      next_batch->multiplier = test.settings.multiplier;
+      next_batch->finished = true;
+      const auto next_images = std::make_shared<Images>();
+      next_images->input_ready = next_images->image_ready = snapshot;
+      const Window::PreparedModel model{.batch = next_batch, .images = next_images, .result = WindowResult::READY};
+      const WindowFrameDx12 queued_frame{.source_epoch = queued.epoch, .source_sequence = source,
+          .color_version = source, .enabled = true, .complete_base = base.Get()};
+      Check(window.Prepare(queued_frame, &receipt, next_arrival, 0, snapshot.Get(), queued.value, &model) == WindowResult::READY
+                && receipt.generation_scheduled
+                && window.pending_->base_readiness.ready_before_owner == (same_clock ? observed_ready : Clock::time_point{}),
+            "VFG installs only the matching source and clock's real queued readiness");
+
+      window.worker_->timing_generation = next_batch->generation;
+      window.worker_->playout_service_times[0].Record(17.);
+      window.source_to_output_ = 86ms;
+      window.source_to_output_sample_ = previous.source.sequence;
+      window.source_to_output_from_scan_ = false;
+      window.accepted_base_readiness_ = {};
+      window.copy_cost_ = window.submit_cost_ = 1ms;
+      window.base_copy_gpu_cost_ = 12ms;
+      window.post_meter_return_[0] = 2ms;
+      window.post_driver_return_[0] = 22ms;
+      window.flip_target_.emplace();
+      window.last_physical_epoch_ = window.pacing_epoch_;
+      window.last_output_submitted_ = Clock::now() + 20ms;
+      const auto prior_calls = test.present_count;
+      Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+                && !base_attempted && test.present_count == prior_calls && window.pending_->playout,
+            "VFG stages the same late B without taking an unearned driver grant");
+      const auto& group = *window.pending_->playout;
+      const auto expected = same_clock ? observed_ready + natural_tail : next_arrival + 86ms;
+      if (!group.natural_base_at || std::abs(*group.natural_base_at - Milliseconds(expected)) >= 0.001
+          || group.base_at > group.natural_base_at.value_or(0.) + 34.5) {
+        std::cerr << "VFG queued anchor same_clock=" << same_clock
+                  << " natural=" << group.natural_base_at.value_or(0.) - Milliseconds(next_arrival)
+                  << " expected=" << Milliseconds(expected - next_arrival)
+                  << " D=" << group.base_at - Milliseconds(next_arrival)
+                  << " source=" << group.source.sequence
+                  << " cycle=" << window.pending_->playout_source_period << '\n';
+      }
+      Check(group.natural_base_at && std::abs(*group.natural_base_at - Milliseconds(expected)) < 0.001
+                && group.base_at <= *group.natural_base_at + 34.5,
+            "VFG freezes the new B from its own measured readiness, never the earlier owner's residence");
+      const auto ordinary_sample = TimeAt(window.pending_->first_base_opportunity->time) - window.pending_->source.source_clock;
+      if (clock == SnapshotClock::WITHDRAWN_IN_PRESENT) {
+        // Seed the same return detector that owns the external clock. This
+        // native B succeeds after the profile disappears, without a prior reset.
+        const auto period = PhysicalReturnCadence::Period(116);
+        auto previous_return = Clock::now() - 80ms;
+        for (uint32_t index = 0; index < 4; ++index) {
+          const auto next_return = previous_return + period;
+          window.physical_return_clock_.Observe(116, previous_return, previous_return + (index % 2 ? 6ms : 1ms),
+                                                next_return, index % 2);
+          previous_return = next_return;
+        }
+        Check(window.physical_return_clock_.OutputFps() == 116 && window.DriverProbeFps(0, CAPPED_FLAGS) == 0,
+              "VFG will observe the withdrawn profile on the next real physical call");
+        window.last_output_metered_ = false;
+      }
+      window.last_output_submitted_ = Clock::now() - 20ms;
+      Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK
+                && base_attempted && test.present_count == prior_calls + 1 && !window.pending_,
+            "VFG delivers the same native B on the retained external permit");
+      if (clock == SnapshotClock::WITHDRAWN_IN_PRESENT) {
+        Check(static_cast<uint32_t>(window.DriverClock(0, CAPPED_FLAGS)) == 0
+                  && window.source_to_output_ == (86ms * 3 + ordinary_sample) / 4,
+              "VFG cannot train a withdrawn clock from the successful B that disproved it");
+      } else if (same_clock) {
+        Check(window.last_base_used_optional_slot_ && window.source_to_output_ < 86ms,
+              "a later display receipt cannot restore old batch residence to the sampled B clock");
+      }
+      expect_pixels(base_pixels, "VFG queued readiness did not change which B pixels were submitted");
+    }
+    {
+      window.PublishDriverClock(0);
+      const auto profile = window.worker_->driver_profile_fps.exchange(0);
+      const auto foreground = window.display_foreground_;
+      window.display_foreground_ = true;
+      const auto source = window.history_->sequence + 1;
+      const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = source,
+                                  .color_version = source, .complete_base = base.Get()};
+      Check(window.Prepare(frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING
+                && window.PrepareBaseCopy(*window.pending_, false) == S_OK,
+            "the uncapped physical owner keeps the real staged B");
+      auto& pending = *window.pending_;
+      const auto copy = pending.last_read;
+      const auto buffer = *pending.copied_to;
+      const auto start = Clock::now();
+      const auto native_before = test.present_count;
+      pending.next_phase = 2;
+      pending.flip_plan = FlipMeterPlan{.outputs = 2, .batch_ms = 16.f, .first_display = Milliseconds(start) - 20.,
+          .base_due = Milliseconds(start) + 100., .uncapped_tearing = true};
+      bool deferred = false;
+      Check(window.PresentPhysical(pending, 0, CAPPED_FLAGS, 0, buffer, copy, nullptr, start + 100ms,
+                                   nullptr, false, &deferred, nullptr, true, .2, Milliseconds(start) + 100.) == S_FALSE
+                && deferred && pending.flip_plan && test.present_count == native_before,
+            "staging does not send the B before its same-source call");
+      const auto plan = *pending.flip_plan;
+      deferred = false;
+      Check(window.PresentPhysical(pending, 0, CAPPED_FLAGS, 0, buffer, copy, nullptr, {}, nullptr, false, &deferred,
+                                   nullptr, true, .2, Milliseconds(start) - .001) == S_FALSE
+                && deferred && !pending.flip_plan && pending.last_read == copy && test.present_count == native_before,
+            "an expired meter hands the same prepared B back without a premature native call");
+      pending.flip_plan = plan;
+      deferred = false;
+      Check(window.PresentPhysical(pending, 0, CAPPED_FLAGS, 0, buffer, copy, nullptr, {}, nullptr, false, &deferred,
+                                   nullptr, true, .2, Milliseconds(start) + 100.) == S_OK
+                && !deferred && test.present_count == native_before + 1 && window.last_output_metered_,
+            "after waking, the prepared B remains on the meter despite passing the soft nominal time");
+      window.worker_->driver_profile_fps.store(profile);
+      window.display_foreground_ = foreground;
+      expect_pixels(base_pixels, "the paced native submit uses the same original B pixels");
+    }
     window.BeginResize();
     Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
           "VFG output rebuild discards the prior output's budget and submit anchor");

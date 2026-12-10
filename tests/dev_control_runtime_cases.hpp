@@ -91,6 +91,21 @@
                 && runtime::SavedIndependentFgOutputFps() == fps,
             "the DEV cap command commits the same explicit VFG output FPS as the player's setting");
     }
+    const auto& prefer_driver = runtime::kSetVfgPreferDriver;
+    check(control::Snapshot()["settings"][prefer_driver.key] == false
+              && set(prefer_driver.key, 1)["reason"] == "invalid_value",
+          "the VFG driver preference starts off and takes a JSON boolean");
+    for (const bool requested : {true, false}) {
+      const auto toggled = set(prefer_driver.key, requested);
+      check(toggled["ok"] && toggled["state"]["settings"][prefer_driver.key] == requested
+                && control::Snapshot()["settings"][prefer_driver.key] == requested
+                && prefer_driver.Get() == (requested ? 1.f : 0.f)
+                && runtime::ReadPresentRestoreRaw(prefer_driver.key) == (requested ? "1" : "0"),
+            "the production DEV switch writes and immediately reads the actual VFG menu preference");
+      runtime::LoadConfiguration();
+      check(prefer_driver.Get() == (requested ? 1.f : 0.f),
+            "the ordinary configuration loader restores the VFG preference just written through DEV");
+    }
     configuration_fixture::use_cache = false;
     configuration_fixture::cache.clear();
     std::puts("PASS VFG development control setting");

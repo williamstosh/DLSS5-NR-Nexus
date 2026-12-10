@@ -2612,12 +2612,13 @@ inline bool ExternalIndependentFgGuideFeedEnabled() {
 }
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
 inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
+inline std::atomic_bool independent_vfg_prefer_driver{false};
 // These preferences are sampled when creating a standalone XeFG swap chain.
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr std::array<std::string_view, 28> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 29> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
@@ -2627,7 +2628,7 @@ inline constexpr std::array<std::string_view, 28> independent_temporal_parameter
     presets::XEFG_PRESENT_PACING_KEY, presets::XEFG_DX11_COPY_ORDER_KEY, presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY,
     presets::XEFG_HIGH_MULTIPLIER_PACING_KEY,
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
-    "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent"};
+    "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent", ui::independent_fg_panel::kVfgPreferDriverKey};
 inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
@@ -32997,7 +32998,7 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if (key == "NRIndependentXeFGFrames"
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
   if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
-       || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY) && number > 1) return {};
+       || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY || key == ui::independent_fg_panel::kVfgPreferDriverKey) && number > 1) return {};
   if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
       && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)) return {};
   if (key == ui::independent_fg_panel::kOutputFpsKey && number > ui::independent_fg_panel::kMaxOutputFps) return {};
@@ -33434,6 +33435,8 @@ inline constexpr Setting kSetIndependentVfgMultiplier{
 inline constexpr Setting kSetIndependentVfgModel{
     ui::independent_fg_panel::kVfgModelKey, &independent_vfg_model,
     ui::independent_fg_panel::kDefaultVfgModel, SettingEffect::kNone};
+inline constexpr Setting kSetVfgPreferDriver{
+    ui::independent_fg_panel::kVfgPreferDriverKey, &independent_vfg_prefer_driver, false, SettingEffect::kNone};
 inline constexpr Setting kSetTemporalGuideEstimation{
     "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
@@ -34079,7 +34082,7 @@ inline constexpr const Setting* kHookPointSettings[] = {
 inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
-    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
+    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
     &kSetXeFGHighMultiplierPacing, &kSetIndependentFgOutputFps,
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
@@ -36010,8 +36013,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s", text.Tr(
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
   } else if (vfg_controls) {
-    ImGui::TextWrapped("%s", text.Tr(
-        "For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS."));
+    ImGui::TextWrapped("%s", text.Tr(independent_vfg_prefer_driver.load(std::memory_order_relaxed)
+        ? "For NVIDIA VFG driver pacing, turn off in-game VSync. To cap FPS, use the NVIDIA Control Panel "
+          "and set the Nexus limit to 0."
+        : "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
+          "instead of limiting FPS in the graphics driver or RTSS."));
   }
   ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
   const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
@@ -36071,6 +36077,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto requested_multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed);
     draw_setting_status(multiplier_label(requested_multiplier), multiplier_label(settings.vfg_multiplier.confirmed),
                         multiplier_label(applied_multiplier));
+    ToggleSetting(text, kSetVfgPreferDriver, "Prefer NVIDIA driver", nullptr);
     ChoiceSetting(text, kSetIndependentVfgModel, "NVIDIA VFG model", panel::kVfgModelNames, nullptr);
     const auto model_label = [](std::optional<uint32_t> model) {
       return ui::Tr(model && *model < panel::kVfgModelNames.size() ? panel::kVfgModelNames[*model] : "Unconfirmed");
@@ -40070,6 +40077,7 @@ inline void LoadConfiguration() {
   uint32_t saved_xefg_interpolations = 1, saved_xell_output_fps = 0;
   bool saved_xefg_present_pacing = defaults::kStandaloneXeFGPresentPacing;
   uint32_t saved_xefg_high_multiplier_pacing = defaults::kStandaloneXeFGHighMultiplierPacing;
+  bool saved_vfg_prefer_driver = false;
   bool saved_xefg_dx11_copy_order = defaults::kStandaloneXeFGDx11CopyOrder;
   bool saved_xefg_high_priority_display_queue = defaults::kStandaloneXeFGHighPriorityDisplayQueue;
   bool saved_nvof_temporal_hints = true;
@@ -40226,6 +40234,7 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetXeFGInterpolations, &saved_xefg_interpolations);
   read_temporal_setting(kSetXeFGPresentPacing, &saved_xefg_present_pacing);
   read_temporal_setting(kSetXeFGHighMultiplierPacing, &saved_xefg_high_multiplier_pacing);
+  read_temporal_setting(kSetVfgPreferDriver, &saved_vfg_prefer_driver);
   read_temporal_setting(kSetXeFGDx11CopyOrder, &saved_xefg_dx11_copy_order);
   read_temporal_setting(kSetXeFGDisplayQueuePriority, &saved_xefg_high_priority_display_queue);
   read_temporal_setting(kSetXeLLOutputFps, &saved_xell_output_fps);
@@ -41165,6 +41174,7 @@ inline void LoadConfiguration() {
   xefg_interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(saved_xefg_interpolations);
   standalone_xefg_present_pacing.store(saved_xefg_present_pacing, std::memory_order_relaxed);
   standalone_xefg_high_multiplier_pacing.store(saved_xefg_high_multiplier_pacing, std::memory_order_relaxed);
+  independent_vfg_prefer_driver.store(saved_vfg_prefer_driver, std::memory_order_relaxed);
   standalone_xefg_dx11_copy_order.store(saved_xefg_dx11_copy_order, std::memory_order_relaxed);
   standalone_xefg_high_priority_display_queue.store(saved_xefg_high_priority_display_queue, std::memory_order_relaxed);
   xell_output_fps = std::min(saved_xell_output_fps, 1'000'000u);

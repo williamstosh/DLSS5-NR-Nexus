@@ -11,7 +11,7 @@
 #include <iterator>
 #include <mutex>
 
-namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::sdk_direct::nvapi {
+namespace renodx::addons::dlss5::temporal_backend::nvidia_flip_meter::nvapi {
 
 // Flip metering ABI and interface IDs from the NVIDIA NVAPI headers at
 // 51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e. See THIRD_PARTY_NOTICES.md.
@@ -94,4 +94,4 @@ class FlipMetering {
   Status status_ = NO_IMPLEMENTATION;
 };
 
-}  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::sdk_direct::nvapi
+}  // namespace renodx::addons::dlss5::temporal_backend::nvidia_flip_meter::nvapi

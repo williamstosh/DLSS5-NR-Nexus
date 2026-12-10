@@ -68,6 +68,8 @@
   输入尚未配置时选已验证的键盘路线，结果会记录实际导航方式。已尝试连接但读回失败
   时当轮停止，不继续盲发按键。11 月 24 日 4807 已用 A 三次进死城并采集和退出；
   该局自动制图失败。原始导航／采集、后续离线图、迁入代码的软件回归分别记录。
+- 物理手柄与虚拟手柄并存时，可用 `-ControllerPath` 显式指定已核定的两段式 helper。它在游戏还未启动时识别本次虚拟槽，
+  然后只绑定本次游戏已确权的前台窗口并送键。默认 helper 和菜单验证保持原样。
 
 墙内二档使用 `-Scene inside-wall-slot-2 -ReferenceDirectory <本地 D 盘参考图目录>`。目录提供同一场景与菜单布局实拍的
 `slot2-title.png`、`slot2-left-focus.png`、`slot2-middle-focus.png`、`slot2-continue.png`、`slot2-actual-unpaused.png`。

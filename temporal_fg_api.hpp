@@ -133,6 +133,13 @@ struct OutputLimitStatus {
 };
 using VfgOutputLimitDxgi = OutputLimitStatus;
 
+inline constexpr GUID NVIDIA_VFG_PACING_DXGI{0x3a45cd37, 0x71ba, 0x43ce, {0x93, 0x7d, 0xf6, 0xf0, 0x2a, 0xbe, 0xab, 0xf1}};
+struct VfgPacingDxgi {
+  uint64_t generation = 0;
+  PacingOwner owner = PacingOwner::UNCONFIRMED;
+  bool operator==(const VfgPacingDxgi&) const = default;
+};
+
 // The FSR frontend and its companion exchange only this window's request
 // and the owner's actual result. Older companions ignore these private keys.
 inline constexpr GUID INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI{0xc3adf90a, 0x957a, 0x4d42, {0xb6, 0x45, 0x32, 0xef, 0x71, 0xd9, 0x24, 0xe6}};

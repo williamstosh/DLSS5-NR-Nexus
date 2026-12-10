@@ -48,6 +48,10 @@ inline Clock::time_point TimeAt(double milliseconds) noexcept {
   return Clock::time_point(std::chrono::ceil<Clock::duration>(std::chrono::duration<double, std::milli>(milliseconds)));
 }
 
+constexpr bool SupportsDriverReturnClock(uint32_t sync, bool tearing) noexcept {
+  return (sync == 0 && tearing) || (sync == 1 && !tearing);
+}
+
 // The applied foreground profile is a hint, not a clock. Confirm its period
 // on this physical window: both B and I must actually be held to the same
 // returns despite different arrival times. No diagnosis from frame rate alone.
@@ -56,25 +60,51 @@ class PhysicalReturnCadence {
   template <typename Duration>
   static constexpr Duration MinimumObservableHold(Duration period) noexcept { return period / 8; }
 
+  static Clock::duration Period(uint32_t fps) noexcept {
+    if (fps == 0) return {};
+    return std::chrono::round<Clock::duration>(std::chrono::duration<double>(1. / fps));
+  }
+
+  static Clock::duration Tolerance(Clock::duration period, Clock::duration scan_period = {}) noexcept {
+    const auto normal = period / 16;
+    if (scan_period <= Clock::duration{}) return normal;
+    // A synchronized caller can also return on a refresh (or a multiple).
+    // Only accept the band closer to the profile than that refresh timing.
+    const auto scans = std::max<Clock::duration::rep>(1, (period + scan_period / 2) / scan_period);
+    return std::min(normal, std::chrono::abs(period - scans * scan_period) / 2);
+  }
+
   Clock::duration Observe(uint32_t fps, Clock::time_point previous, Clock::time_point called,
-                          Clock::time_point returned, uint32_t phase) noexcept {
+                          Clock::time_point returned, uint32_t phase, bool learn = true,
+                          Clock::duration scan_period = {}) noexcept {
     const auto service = returned - called;
     if (fps != configured_) {
       *this = {};
       configured_ = fps;
     }
     if (!fps || previous == Clock::time_point{} || called < previous || service <= Clock::duration{}) return service;
-    const auto period = std::chrono::round<Clock::duration>(std::chrono::duration<double>(1. / fps));
+    const auto period = Period(fps);
+    const auto tolerance = Tolerance(period, scan_period);
+    if (tolerance <= Clock::duration{}) return service;
     const auto interval = returned - previous;
-    const auto tolerance = period / 16;
+    if (learn && called >= previous + period && service < MinimumObservableHold(period)) {
+      // The profile is not observable as throttle when these native calls
+      // already arrived after the predicted grant and did not have to wait.
+      unblocked_phases_ |= (phase == 0 ? 1u : 2u);
+    }
     if (interval + tolerance < period) {
       if (++early_ >= 2) {
         held_ = {};
         confirmed_ = false;
+        if (!learn) {
+          // Recheck on the independent, unmetered path.
+          early_ = 0;
+          unblocked_phases_ = 0;
+        }
       }
     } else if (std::chrono::abs(interval - period) <= tolerance) {
       early_ = 0;
-      if (service >= MinimumObservableHold(period)) {
+      if (learn && service >= MinimumObservableHold(period)) {
         held_[next_] = {.service = service, .grant_offset = interval - period, .base = phase == 0};
         next_ = (next_ + 1) % held_.size();
         auto lo = service, hi = service;
@@ -103,6 +133,11 @@ class PhysicalReturnCadence {
     return late;
   }
 
+  // A profile value alone is not evidence that its limit applies here.
+  [[nodiscard]] bool ReadyForFlipMeter(uint32_t profile) const noexcept {
+    return profile == 0 || (profile == configured_ && (confirmed_ || early_ >= 2 || unblocked_phases_ == 3u));
+  }
+
   [[nodiscard]] uint32_t ConfiguredFps() const noexcept { return configured_; }
   [[nodiscard]] uint32_t OutputFps() const noexcept { return confirmed_ ? configured_ : 0; }
 
@@ -110,7 +145,7 @@ class PhysicalReturnCadence {
   struct Held { Clock::duration service{}, grant_offset{}; bool base = false; };
   std::array<Held, 4> held_{};
   size_t next_ = 0;
-  uint32_t configured_ = 0, early_ = 0;
+  uint32_t configured_ = 0, early_ = 0, unblocked_phases_ = 0;
   bool confirmed_ = false;
 };
 
@@ -123,6 +158,7 @@ class PhysicalPresentHistory {
     bool matched = false;
     Clock::time_point preceding_report, returned;
     uint64_t driver_clock = 0;
+    bool metered = false;
 
     bool InDriverClock(uint64_t clock) const noexcept { return clock == driver_clock; }
   };
@@ -160,6 +196,17 @@ class PhysicalPresentHistory {
     return entry.display + std::chrono::seconds(1) - tail;
   }
 
+  Clock::time_point NthBatchFloor(uint32_t fps, size_t earlier, bool include_display, Clock::duration tail) const noexcept {
+    // The batch has not issued those earlier calls yet. When it fits a
+    // single rolling second, its limiting ordinal comes from real history.
+    if (fps == 0 || timing_only_ || accepted_.size() + earlier < fps) return {};
+    if (earlier >= fps) return Clock::time_point::max();
+    const auto& old = accepted_[accepted_.size() + earlier - fps];
+    const auto display = (include_display && old.epoch == epoch_
+        ? (old.reported_by != Clock::time_point{} ? old.reported_by : old.display - tail) : old.called);
+    return std::max(old.called, display) + std::chrono::seconds(1);
+  }
+
   const Entry* ObserveDisplayed(uint32_t ordinal, Clock::time_point observed) noexcept {
     if (!ordinal || accepted_.empty() || !accepted_.back().ordinal) return nullptr;
     const uint32_t behind = accepted_.back().ordinal - ordinal;
@@ -183,6 +230,17 @@ class PhysicalPresentHistory {
     return reported;
   }
 
+  std::optional<Clock::time_point> LatestExactReport(uint32_t ordinal) const noexcept {
+    if (!ordinal || accepted_.empty()) return std::nullopt;
+    const auto& latest = accepted_.back();
+    // The last entry can only be reported explicitly, not retired by a
+    // report advancing past it. This is an observation bound, not a scan.
+    if (latest.epoch != epoch_ || latest.ordinal != ordinal || latest.reported_by == Clock::time_point{}) {
+      return std::nullopt;
+    }
+    return latest.reported_by;
+  }
+
   const Entry* Match(uint32_t ordinal, Clock::time_point scan, Clock::time_point observed) noexcept {
     if (!ordinal || accepted_.empty() || !accepted_.back().ordinal) return nullptr;
     const uint32_t behind = accepted_.back().ordinal - ordinal;
@@ -196,7 +254,7 @@ class PhysicalPresentHistory {
   }
 
   void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {},
-              size_t recent_only = 0, Clock::time_point returned = {}, uint64_t driver_clock = 0) {
+              size_t recent_only = 0, Clock::time_point returned = {}, uint64_t driver_clock = 0, bool metered = false) {
     if ((recent_only != 0) != timing_only_) {
       accepted_.clear();
       timing_only_ = recent_only != 0;
@@ -206,7 +264,7 @@ class PhysicalPresentHistory {
       accepted_.pop_front();
     }
     if (recent_only && accepted_.size() >= recent_only) accepted_.pop_front();
-    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_, false, {}, returned, driver_clock});
+    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_, false, {}, returned, driver_clock, metered});
   }
 
   void Reset() noexcept {
