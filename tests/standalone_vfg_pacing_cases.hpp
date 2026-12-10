@@ -1467,6 +1467,35 @@ inline void Run() {
     Check(!ContinueFlipMeter(early_base, 3, early_handoff, std::span(&i3, 1)),
           "preparing I must leave B's reserved driver slot, not merely its later expiration");
   }
+  {
+    // FRL holds real acceptance until a driver grant, while the same work can
+    // be recorded and the native call can start inside the existing lead.
+    constexpr double p = 1000. / 116;
+    const playout::PresentationWork work{.record_ms = .2, .gpu_copy_ms = 2., .submit_ms = .2, .after_receipt_ms = .3};
+    const playout::DriverReturnBudget driver{.period_ms = p, .last_return = 11., .image = work, .base = work};
+    const auto external_entry = driver.EntryFloor(work, 0., driver.last_return);
+    const auto external_grant = driver.last_return + p;
+    const auto projected = driver.Project(work, 13., 0., driver.last_return);
+    using renodx::addons::dlss5::temporal_backend::standalone_vfg::FlipMeterDisplayAfterCall;
+    Check(projected.submit_at == external_entry && projected.submit_at < external_grant
+              && projected.accepted_at == external_grant
+              && FlipMeterDisplayAfterCall(external_entry, .5, .2, external_grant) == projected.display_at,
+          "VFG metering reuses the real FRL admission instead of waiting or budgeting it twice");
+
+    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 34.483f, .first_display = 11.3, .base_due = 39.};
+    const playout::Phase i2{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 13., .tail_ms = 2.5,
+                            .call_to_scan_ms = .5, .physical_submit_ms = .2};
+    FlipMeterHandoff handoff{.now = 13., .call_floor = external_entry, .base_due = 39., .base_tail = 2.5,
+                             .base_call_floor = 0., .base_call_tail = .5, .accepted_floor = external_grant,
+                             .base_accepted_floor = driver.last_return + 3 * p, .base_submit = .2};
+    const auto ok = ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1));
+    Check(ok && ok->phase == 2 && ok->call_at == external_entry, "VFG canceled a lawful metered phase behind FRL");
+    handoff.accepted_floor += 1.;
+    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)), "VFG counted a DXGI entry as the actual external grant");
+    handoff.accepted_floor = external_grant;
+    handoff.base_accepted_floor += 1.;
+    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)), "VFG reserved a phase without its true external B grant");
+  }
   CheckDriverGrants();
   {
     namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;
@@ -1482,6 +1511,33 @@ inline void Run() {
       const auto* current = history.Match(102, initial + 13ms, initial + 14ms);
       Check(old && current && !old->InDriverClock(resumed) && current->InDriverClock(resumed)
             && history.Earliest(2) == initial + 1s, "late same-rate receipt retrained another driver generation or erased calls");
+    }
+    {
+      vfg::PhysicalReturnCadence clock;
+      Check(clock.ReadyForFlipMeter(0) && !clock.ReadyForFlipMeter(116),
+            "VFG treated a configured but unverified profile as either no limiter or an active one");
+      auto last = initial;
+      for (const bool learn : {false, true}) {
+        for (uint32_t i = 0; i < 6; ++i) {
+          const auto next = last + period;
+          clock.Observe(116, last, last + (i % 2 ? 6100us : 700us), next, i % 3, learn);
+          last = next;
+        }
+        Check(clock.ReadyForFlipMeter(116) == learn && (clock.OutputFps() == 116) == learn,
+              "VFG confirmed an external cap from its own flip meter instead of separate native evidence");
+      }
+      for (uint32_t i = 0; i < 2; ++i) {
+        clock.Observe(116, last, last + 1ms, last + 3ms, i, false);
+        last += 3ms;
+      }
+      Check(!clock.ReadyForFlipMeter(116) && clock.OutputFps() == 0,
+            "VFG combined flip pacing held an invalid external clock instead of returning to ordinary observation");
+      for (uint32_t i = 0; i < 2; ++i) {
+        clock.Observe(116, last, last + 1ms, last + 3ms, i);
+        last += 3ms;
+      }
+      Check(clock.ReadyForFlipMeter(116) && clock.OutputFps() == 0,
+            "VFG continued suppressing flip metering when this profile was observed not throttling");
     }
     for (auto hint : {0u, 70u, 116u}) {
       auto last = initial;

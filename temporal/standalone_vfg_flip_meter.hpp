@@ -20,6 +20,7 @@ struct FlipMeterPlan {
   double first_display = 0., base_due = 0.;
   bool fixed = false;
   std::array<double, vfg::MAX_MULTIPLIER> fixed_slots{};
+  uint64_t external_clock = 0;
 
   double Step() const noexcept { return static_cast<double>(batch_ms) / outputs; }
 
@@ -89,8 +90,14 @@ inline std::optional<FlipMeterPlan> PlanFlipMeter(
   return plan;
 }
 
+inline double FlipMeterDisplayAfterCall(double call, double tail, double submit, double accepted_floor) noexcept {
+  // FRL's wait is already included in the acceptance floor, not in tail.
+  return (accepted_floor > 0. ? std::max(call + tail, accepted_floor + std::max(0., tail - submit)) : call + tail);
+}
+
 struct FlipMeterHandoff {
   double now, call_floor, base_due, base_tail, base_call_floor, base_call_tail;
+  double accepted_floor = 0., base_accepted_floor = 0., base_submit = 0.;
 };
 
 inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
@@ -105,7 +112,8 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
   const auto call_at = (plan.fixed ? std::nullopt : std::optional(handoff.call_floor));
   const auto base_limit = (plan.fixed ? due : base_slot);
   if (base_slot > due || now + handoff.base_tail > base_limit
-      || (!plan.fixed && std::max(now, handoff.base_call_floor) + handoff.base_call_tail > base_slot)) return std::nullopt;
+      || (!plan.fixed && FlipMeterDisplayAfterCall(std::max(now, handoff.base_call_floor),
+                handoff.base_call_tail, handoff.base_submit, handoff.base_accepted_floor) > base_slot)) return std::nullopt;
   if (next_phase == plan.outputs) {
     if (now + handoff.base_tail > base_slot) return std::nullopt;
     return Choice{.action = Action::BASE, .display_at = base_slot, .call_at = call_at};
@@ -115,8 +123,11 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
   const auto scan = plan.DisplayAt(next_phase);
   const auto latest = std::min(scan - phase.tail_ms, base_limit - handoff.base_tail);
   const auto call = std::max(now, handoff.call_floor);
-  if (call_at && (call + std::max(phase.call_to_scan_ms, phase.physical_submit_ms) > scan
-                  || call + phase.physical_submit_ms + handoff.base_tail > base_limit)) return std::nullopt;
+  const auto accepted = (handoff.accepted_floor > 0. ? std::max(call + phase.physical_submit_ms, handoff.accepted_floor)
+                                                     : call + phase.physical_submit_ms);
+  if (call_at && (FlipMeterDisplayAfterCall(call, std::max(phase.call_to_scan_ms, phase.physical_submit_ms),
+                                          phase.physical_submit_ms, handoff.accepted_floor) > scan
+                  || accepted + handoff.base_tail > base_limit)) return std::nullopt;
   if (phase.state == PhaseState::READABLE && now <= latest) {
     return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = scan, .call_at = call_at};
   }

@@ -599,8 +599,34 @@ struct WindowPacingFixture {
           "VFG falls back with the same B and copy after the expired driver slot");
     expect_pixels(base_pixels, "VFG fallback preserves the staged B after missing a driver slot");
 
+    const WindowFrameDx12 external_frame{.source_epoch = 1, .source_sequence = 7, .color_version = 7,
+                                         .complete_base = base.Get()};
+    Check(window.Prepare(external_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING
+              && window.PrepareBaseCopy(*window.pending_, false) == S_OK,
+          "VFG stages the B for a combined external driver grant");
+    window.PublishDriverClock(116);
+    auto& external = *window.pending_;
+    const auto last_read = external.last_read;
+    external.next_phase = 2;
+    external.flip_plan = FlipMeterPlan{.outputs = 2, .batch_ms = 100.f, .first_display = Milliseconds(Clock::now()),
+        .base_due = Milliseconds(Clock::now() + 100ms), .external_clock = window.DriverClock(0, CAPPED_FLAGS)};
+    const auto previous_calls = test.present_count;
+    bool clock_deferred = false;
+    Check(window.PresentPhysical(external, 0, CAPPED_FLAGS, 0, *external.copied_to, last_read, nullptr, Clock::now() + 25ms,
+                                 nullptr, false, &clock_deferred, nullptr, true, .2) == S_FALSE
+              && clock_deferred && external.flip_plan && test.present_count == previous_calls,
+          "VFG preparation with an external grant still cannot issue a native call before the granted floor");
+    window.PublishDriverClock(0);
+    Check(window.PresentPhysical(external, 0, CAPPED_FLAGS, 0, *external.copied_to, last_read, nullptr, {},
+                                 nullptr, false, &clock_deferred, nullptr, true, .2) == S_FALSE
+              && clock_deferred && !external.flip_plan && external.last_read == last_read && test.present_count == previous_calls,
+          "VFG will not present a combined batch against a withdrawn FRL clock");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK && base_attempted && !window.pending_
+              && test.present_count == previous_calls + 1 && receipt.first_read_value == last_read,
+          "VFG loss of the combined driver clock reselects and submits the same physical B");
+
     for (const bool metered : {false, true}) {
-      const auto sequence = (metered ? 8u : 7u);
+      const auto sequence = (metered ? 9u : 8u);
       const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = sequence,
           .color_version = sequence, .complete_base = base.Get()};
       Check(window.Prepare(frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING,

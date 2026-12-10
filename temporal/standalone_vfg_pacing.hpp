@@ -57,7 +57,7 @@ class PhysicalReturnCadence {
   static constexpr Duration MinimumObservableHold(Duration period) noexcept { return period / 8; }
 
   Clock::duration Observe(uint32_t fps, Clock::time_point previous, Clock::time_point called,
-                          Clock::time_point returned, uint32_t phase) noexcept {
+                          Clock::time_point returned, uint32_t phase, bool learn = true) noexcept {
     const auto service = returned - called;
     if (fps != configured_) {
       *this = {};
@@ -71,10 +71,11 @@ class PhysicalReturnCadence {
       if (++early_ >= 2) {
         held_ = {};
         confirmed_ = false;
+        if (!learn) early_ = 0;  // Recheck on the independent, unmetered path.
       }
     } else if (std::chrono::abs(interval - period) <= tolerance) {
       early_ = 0;
-      if (service >= MinimumObservableHold(period)) {
+      if (learn && service >= MinimumObservableHold(period)) {
         held_[next_] = {.service = service, .grant_offset = interval - period, .base = phase == 0};
         next_ = (next_ + 1) % held_.size();
         auto lo = service, hi = service;
@@ -101,6 +102,11 @@ class PhysicalReturnCadence {
       for (const auto& h : held_) late = std::max(late, h.grant_offset);
     }
     return late;
+  }
+
+  // A profile value alone is not evidence that its limit applies here.
+  [[nodiscard]] bool ReadyForFlipMeter(uint32_t profile) const noexcept {
+    return profile == 0 || (profile == configured_ && (confirmed_ || early_ >= 2));
   }
 
   [[nodiscard]] uint32_t ConfiguredFps() const noexcept { return configured_; }
