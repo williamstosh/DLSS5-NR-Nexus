@@ -53,6 +53,9 @@ inline Clock::time_point TimeAt(double milliseconds) noexcept {
 // returns despite different arrival times. No diagnosis from frame rate alone.
 class PhysicalReturnCadence {
  public:
+  template <typename Duration>
+  static constexpr Duration MinimumObservableHold(Duration period) noexcept { return period / 8; }
+
   Clock::duration Observe(uint32_t fps, Clock::time_point previous, Clock::time_point called,
                           Clock::time_point returned, uint32_t phase) noexcept {
     const auto service = returned - called;
@@ -71,7 +74,7 @@ class PhysicalReturnCadence {
       }
     } else if (std::chrono::abs(interval - period) <= tolerance) {
       early_ = 0;
-      if (service >= period / 8) {
+      if (service >= MinimumObservableHold(period)) {
         held_[next_] = {.service = service, .base = phase == 0};
         next_ = (next_ + 1) % held_.size();
         auto lo = service, hi = service;

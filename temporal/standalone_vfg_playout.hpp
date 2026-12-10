@@ -12,6 +12,8 @@
 #include <span>
 #include <utility>
 
+#include "standalone_vfg_pacing.hpp"
+
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg::pacing::playout {
 
 struct Source {
@@ -257,17 +259,24 @@ struct PaidGroupOutput {
   }
 };
 
-// Unlike a Nexus budget this is a return/acceptance floor, never a
-// permission to start Present. Copies and the call itself may start earlier.
+// The driver owns acceptance; record the copy early and keep its avoidable
+// wait outside native Present so the game can continue producing the next source.
 struct DriverReturnBudget {
   double period_ms = 0., last_return = 0.;
   PresentationWork image, base;
   double local_call_floor = 0., following_local_floor = 0., wake_tail_ms = 0.;
 
+  double EntryFloor(const PresentationWork& work, double requested, double preceding_return) const noexcept {
+    // Leave the driver enough time to show that it still owns this cadence;
+    // an early return can then withdraw the clock instead of our timer sustaining it.
+    const auto lead = PhysicalReturnCadence::MinimumObservableHold(period_ms) + work.submit_ms + wake_tail_ms;
+    return std::max(requested, preceding_return + period_ms - lead);
+  }
+
   PresentationWork::Projection Project(const PresentationWork& work, double start,
                                        double call_floor, double preceding_return) const noexcept {
     const auto recorded = start + work.record_ms;
-    const auto called = std::max(recorded, call_floor);
+    const auto called = EntryFloor(work, std::max(recorded, call_floor), preceding_return);
     const auto returned = std::max(called + work.submit_ms, preceding_return + period_ms);
     return {called, returned, std::max(recorded + work.gpu_copy_ms, returned) + work.after_receipt_ms};
   }
@@ -458,8 +467,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
     if (!phase.readable_at || !std::isfinite(*phase.readable_at)) continue;
     const auto start = std::max(writable, *phase.readable_at);
     if (in.base_retry && (phase.state != PhaseState::READABLE || start > in.now)) continue;
-    // Natural source undersupply can leave spare time between pictures; when
-    // the driver is the bottleneck, hand it the image as soon as it is ready.
+    // A slow source can leave more space than the driver needs between pictures.
     auto call_floor = std::max(start, meter.local_call_floor);
     if (!in.base_retry && group.step_ms > meter.period_ms) {
       const auto target = group.PhaseAt(phase.index, in.previous_base_output_at) - work.after_receipt_ms;
@@ -472,10 +480,10 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
       image = meter.Project(work, start, call_floor, meter.last_return);
       base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
     }
-    if (image.display_at >= due || base.display_at > due || (in.base_retry && call_floor > in.now)) continue;
+    const auto entry = meter.EntryFloor(work, call_floor, meter.last_return);
+    if (image.display_at >= due || base.display_at > due || (in.base_retry && entry > in.now)) continue;
     if (phase.state == PhaseState::READABLE && start <= in.now) {
-      return {.action = Action::IMAGE, .phase = phase.index, .display_at = image.display_at,
-              .call_at = call_floor};
+      return {.action = Action::IMAGE, .phase = phase.index, .display_at = image.display_at, .call_at = entry};
     }
     // Wait only for evidence of this reachable I, never consume the grant
     // needed for B after it. Publication also wakes the physical owner.
@@ -487,9 +495,10 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
   if (std::isfinite(wake)) return {.wake_at = wake};
   // Nothing to gain by waiting for an absent I. Only a genuinely slower
   // source with all its I delivered still needs its remaining source spacing.
-  const auto base_call = std::max(meter.local_call_floor, (!in.base_retry && in.last_phase + 1 == group.multiplier && group.step_ms > meter.period_ms
+  const auto source_floor = (!in.base_retry && in.last_phase + 1 == group.multiplier && group.step_ms > meter.period_ms
       && due - meter.base.after_receipt_ms > next
-      ? std::max(writable, due - meter.base.after_receipt_ms - meter.base.submit_ms) : revocable_until));
+      ? std::max(writable, due - meter.base.after_receipt_ms - meter.base.submit_ms) : revocable_until);
+  const auto base_call = meter.EntryFloor(meter.base, std::max(meter.local_call_floor, source_floor), meter.last_return);
   return {.action = in.base_retry ? Action::RETRY_BASE : Action::BASE, .display_at = std::max(next, base_call + meter.base.submit_ms) + meter.base.after_receipt_ms,
           .call_at = base_call};
 }

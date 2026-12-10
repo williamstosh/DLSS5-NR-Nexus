@@ -851,9 +851,28 @@ inline void CheckDriverGrants() {
   obs.base_ready = true;
   obs.base_source_pending = false;
   const auto take = Choose(g, obs);
-  Check(take.action == Action::IMAGE && take.phase == 2 && take.call_at == obs.now
-        && std::abs(*take.display_at - (44.867 + p + .35)) < 1e-8,
-        "a ready I should enter before the driver grant, not sleep for a second clock");
+  const double grant = driver.last_return + p;
+  const double interruptible_until = grant - p / 8. - work.submit_ms;
+  Check(take.action == Action::IMAGE && take.phase == 2 && take.call_at
+        && std::abs(*take.call_at - interruptible_until) < 1e-8
+        && std::abs(*take.display_at - (grant + .35)) < 1e-8,
+        "ready I spent the whole external hold inside DXGI instead of reaching the same admission");
+  Check(std::abs(driver.Project(work, obs.now, obs.now, driver.last_return).submit_at - *take.call_at) < 1e-8,
+        "the driver projection and the real I call used different physical intervals");
+  auto no_image = obs;
+  no_image.phases = {};
+  const auto take_base = Choose(g, no_image);
+  Check(take_base.action == Action::BASE && take_base.call_at
+        && std::abs(*take_base.call_at - interruptible_until) < 1e-8
+        && std::abs(*take_base.display_at - (grant + .35)) < 1e-8,
+        "B should preserve the same external admission without blocking the original window early");
+  auto busy = obs;
+  busy.base_retry = true;
+  Check(Choose(g, busy).action == Action::RETRY_BASE, "a busy B was displaced for an I unable to enter yet");
+  busy.now = interruptible_until;
+  const auto retry_choice = Choose(g, busy);
+  Check(retry_choice.action == Action::IMAGE && retry_choice.call_at == busy.now,
+        "a ready I was discarded at the real retry entry despite room for B");
   obs.driver_output->following_local_floor = 70.;
   Check(Choose(g, obs).action == Action::BASE, "a coexisting rolling budget was omitted from the B projection");
   obs.driver_output->following_local_floor = 0.;
@@ -899,12 +918,31 @@ inline void CheckDriverGrants() {
     choice.now = room.writable_at = 30.; choice.driver_output->last_return = 46.430 - 2. * p;
     salvage.base_at = 42.140;
     const auto no_room = Choose(salvage, choice);
-    Check(no_room.action == Action::BASE && no_room.call_at == choice.now, "an impossible I delayed B");
+    const double first_admission = choice.driver_output->last_return + p;
+    Check(no_room.action == Action::BASE && no_room.call_at && *no_room.call_at < first_admission
+          && std::abs(*no_room.display_at - (first_admission + work.after_receipt_ms)) < 1e-8,
+          "an impossible I delayed B beyond its first real grant");
     salvage.base_at = 57.; choice.successor_base_at = 49.;
-    Check(Choose(salvage, choice).call_at == choice.now, "holding B stole the ready successor's grant");
+    const auto successor_needed = Choose(salvage, choice);
+    Check(successor_needed.action == Action::BASE && successor_needed.display_at == no_room.display_at,
+          "holding B stole the ready successor's grant");
   }
+  // A late picture has no external wait left. Time spent on the copy remains outer work.
   const auto natural = driver.Project(work, 67., 67., 44.867);
-  Check(std::abs(natural.accepted_at - 67.32) < 1e-8, "late call paid another driver interval");
+  Check(std::abs(natural.submit_at - 67.2) < 1e-8 && std::abs(natural.accepted_at - 67.32) < 1e-8,
+        "late call paid another driver interval");
+  for (double phase : {8., p, 1000. / 144.}) {
+    auto m = driver;
+    m.period_ms = phase;
+    m.wake_tail_ms = .19;
+    const double next = m.last_return + phase;
+    const auto projected = m.Project(work, m.last_return, m.last_return, m.last_return);
+    Check(std::abs(projected.submit_at - (next - phase / 8. - work.submit_ms - .19)) < 1e-8
+          && std::abs(projected.accepted_at - next) < 1e-8,
+          "moving the external wait changed the physical allowance at another rate");
+    Check(projected.submit_at + .19 + work.submit_ms < next - phase / 16.,
+          "a disabled driver could self-confirm on the presenter's own new entry clock");
+  }
   auto group = Admit({.source = src, .source_at = 0., .source_period_ms = 3*p, .first_image_tail_ms = .2,
       .base_tail_ms = 1., .multiplier = 3, .sample_model_generation = 7, .first_phase_estimate_ms = 31.,
       .latest_base_at = 70., .natural_base_at = 45., .minimum_output_period_ms = p, .first_output_floor = 46.});
@@ -954,12 +992,17 @@ inline void Run() {
       last = next;
       Check(clock.Observe(hint, last, last + 14ms, last + 17ms, 1) == 3ms, "erased a genuine late workload");
       last += 17ms;
+      // The DRS hint may still be set when its limiter stops acting. Feed
+      // actual proposed entry times back to the same production recognizer.
+      const playout::PresentationWork work{.submit_ms = .15};
+      playout::DriverReturnBudget grants{.period_ms = 1000. / hint, .wake_tail_ms = .19};
       for (uint32_t i = 0; i < 2; ++i) {
-        const auto early = last + 4100us;
-        clock.Observe(hint, last, early - 150us, early, i);
+        const auto entry = last + vfg::TimeAt(grants.Project(work, 0., 0., 0.).submit_at).time_since_epoch() + 190us;
+        const auto early = entry + 150us;
+        clock.Observe(hint, last, entry, early, i);
         last = early;
       }
-      Check(!clock.OutputFps(), "kept a physical clock after earlier admissions");
+      Check(!clock.OutputFps(), "entry placement self-confirmed a limiter that no longer holds real calls");
     }
   }
   CheckContinuous();
