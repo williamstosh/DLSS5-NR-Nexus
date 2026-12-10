@@ -605,6 +605,8 @@ struct WindowPacingFixture {
           .color_version = sequence, .complete_base = base.Get()};
       Check(window.Prepare(frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING,
             "VFG copy timing fixture opens the next B");
+      window.ObserveBaseReadiness(&window.pending_->base_readiness, Clock::now());
+      Check(!window.pending_->base_readiness.Pending(), "VFG copy timing fixture isolates the display fence from the producer");
       ComPtr<ID3D12Fence> gate;
       Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))),
             "VFG copy timing fixture blocks the same output queue");
