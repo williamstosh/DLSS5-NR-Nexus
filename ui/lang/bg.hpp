@@ -114,6 +114,7 @@ inline constexpr Translation kBg[] = {
     {"Frame generation needs to be rebuilt for this window.", "Генерирането на кадри за този прозорец трябва да се инициализира отново."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Избраният механизъм за каданс е недостъпен. Показват се само базовите кадри."},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "За най-добро изживяване задайте в графичния драйвер или в RTSS лимит на кадрите с 3–4 FPS под честотата на опресняване на дисплея и включете вертикалната синхронизация."},
+    {"For NVIDIA VFG driver pacing, turn off in-game VSync. To cap FPS, use the NVIDIA Control Panel and set the Nexus limit to 0.", "За NVIDIA VFG с управление от драйвера изключете VSync в играта. Ограничете FPS в контролния панел на NVIDIA и задайте 0 в Nexus."},
     {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "За NVIDIA VFG изключете вертикалната синхронизация в играта и използвайте ограничението на изходните кадри по-долу вместо това в графичния драйвер или RTSS."},
     {"XeLL output FPS limit", "Лимит на изходния FPS от XeLL"},
     {"FG output FPS limit", "Лимит на изходния FPS за генериране на кадри"},

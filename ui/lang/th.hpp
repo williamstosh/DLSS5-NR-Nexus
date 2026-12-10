@@ -114,6 +114,7 @@ inline constexpr Translation kTh[] = {
     {"Frame generation needs to be rebuilt for this window.", "ต้องเริ่มต้นระบบสร้างเฟรมใหม่สำหรับหน้าต่างนี้"},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "ไม่สามารถใช้ตัวจัดจังหวะเฟรมที่เลือกได้ แสดงเฉพาะเฟรมพื้นฐาน"},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "เพื่อประสบการณ์ที่ดีที่สุด แนะนำให้ตั้งขีดจำกัดอัตราเฟรมในไดรเวอร์กราฟิกหรือ RTSS ให้ต่ำกว่าอัตรารีเฟรชของจอแสดงผล 3–4 FPS และเปิดการซิงค์แนวตั้ง"},
+    {"For NVIDIA VFG driver pacing, turn off in-game VSync. To cap FPS, use the NVIDIA Control Panel and set the Nexus limit to 0.", "เมื่อใช้ไดรเวอร์จัดจังหวะเฟรมของ NVIDIA VFG ให้ปิด VSync ในเกม ตั้งขีดจำกัด FPS ในแผงควบคุม NVIDIA และตั้งขีดจำกัดใน Nexus เป็น 0"},
     {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "สำหรับ NVIDIA VFG ให้ปิดการซิงค์แนวตั้งในเกมและใช้ขีดจำกัด FPS ของเอาต์พุตด้านล่าง แทนการจำกัด FPS ในไดรเวอร์กราฟิกหรือ RTSS"},
     {"XeLL output FPS limit", "ขีดจำกัด FPS เอาต์พุตของ XeLL"},
     {"FG output FPS limit", "ขีดจำกัด FPS เอาต์พุตของการสร้างเฟรม"},

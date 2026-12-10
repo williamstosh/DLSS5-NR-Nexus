@@ -1222,6 +1222,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto* vfg_guidance = ui::Tr(
           "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
           "instead of limiting FPS in the graphics driver or RTSS.");
+      const auto* vfg_driver_guidance = ui::Tr(
+          "For NVIDIA VFG driver pacing, turn off in-game VSync. To cap FPS, use the NVIDIA Control Panel "
+          "and set the Nexus limit to 0.");
       const auto select_page = [&](fg_panel::Page page) {
         const bool dropdown = std::ranges::any_of(items, [](const auto& item) { return item.second.label == "##nr_pages"; });
         if (dropdown) click(find("##nr_pages"));
@@ -1304,6 +1307,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && !shows(ui::Tr("Depth estimator")) && shows(ui::Tr("FG output FPS limit"))
                   && shows(vfg_guidance) && !shows(cap_guidance) && shows(ui::Tr("Prefer NVIDIA driver")),
               "VFG shows its pacing preference and advice even when AMD still owns the window");
+        click(items.at(toggle_id(runtime::kSetVfgPreferDriver)));
+        settle();
+        check(shows(vfg_driver_guidance) && !shows(vfg_guidance) && !shows(cap_guidance),
+              "VFG driver pacing shows driver cap advice instead of Nexus software advice");
+        click(items.at(toggle_id(runtime::kSetVfgPreferDriver)));
+        settle();
         toggle_fg(false);
         toggle_fg(true);
         choose_engine(fg_panel::Engine::AMD_FSR);

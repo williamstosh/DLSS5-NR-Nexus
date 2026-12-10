@@ -114,6 +114,7 @@ inline constexpr Translation kKo[] = {
     {"Frame generation needs to be rebuilt for this window.", "이 창의 프레임 생성 기능을 다시 구성해야 합니다."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "선택한 프레임 페이싱을 사용할 수 없습니다. 기본 프레임만 표시됩니다."},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "최상의 경험을 위해 그래픽 드라이버 또는 RTSS에서 프레임 속도 제한을 디스플레이 주사율보다 3~4 FPS 낮게 설정하고 수직 동기화를 켜는 것을 권장합니다."},
+    {"For NVIDIA VFG driver pacing, turn off in-game VSync. To cap FPS, use the NVIDIA Control Panel and set the Nexus limit to 0.", "NVIDIA VFG에서 드라이버 페이싱을 사용하려면 게임 내 수직 동기화를 끄세요. FPS 제한은 NVIDIA 제어판에서 설정하고 Nexus 제한은 0으로 두세요."},
     {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "NVIDIA VFG를 사용할 때는 게임 내 수직 동기화를 끄고, 그래픽 드라이버나 RTSS 대신 아래의 프레임 생성 출력 FPS 제한을 사용하세요."},
     {"XeLL output FPS limit", "XeLL 출력 FPS 제한"},
     {"FG output FPS limit", "프레임 생성 출력 FPS 제한"},
