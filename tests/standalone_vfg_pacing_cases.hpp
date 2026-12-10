@@ -1364,7 +1364,6 @@ inline void CheckDriverGrants() {
 
 inline void Run() {
   using renodx::addons::dlss5::temporal_backend::standalone_vfg::ContinueFlipMeter;
-  using renodx::addons::dlss5::temporal_backend::standalone_vfg::FlipBatchMode;
   using renodx::addons::dlss5::temporal_backend::standalone_vfg::FlipMeterHandoff;
   using renodx::addons::dlss5::temporal_backend::standalone_vfg::FlipMeterPlan;
   using renodx::addons::dlss5::temporal_backend::standalone_vfg::PlanFlipMeter;
@@ -1526,16 +1525,16 @@ inline void Run() {
     const std::array openings{first_grant + .664, first_grant + period + .664,
                               first_grant + 2 * period + .664, first_grant + 3 * period + .244};
     const auto first = openings.front();
-    const auto metered = PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first, FlipBatchMode::EXTERNAL_TEARING);
+    const auto metered = PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first, true);
     Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first)
               && metered && metered->DisplayAt(1) == first && metered->DisplayAt(0) <= due,
           "a qualified external tearing batch must not inherit the separate compositor tail");
     auto blocked = openings;
     blocked[3] = due + .01;
-    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, blocked, {}, first, FlipBatchMode::EXTERNAL_TEARING),
+    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, blocked, {}, first, true),
           "the live B projection still has to fit the frozen deadline");
     phases[2].state = playout::PhaseState::UNAVAILABLE;
-    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first, FlipBatchMode::EXTERNAL_TEARING),
+    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first, true),
           "an external allowance cannot replace a real phase");
   }
   {
@@ -1553,7 +1552,7 @@ inline void Run() {
         .base_call_floor = 0., .base_call_tail = 1.83, .accepted_floor = grants.last_return + p,
         .base_accepted_floor = grants.last_return + 3 * p, .base_submit = 1.191};
     Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)), "the old nominal scan can reject the 1105 input");
-    plan.mode = FlipBatchMode::EXTERNAL_TEARING;
+    plan.external_tearing = true;
     std::optional<double> latest_call;
     const auto image = ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1), &grants, &latest_call);
     Check(image && image->phase == 2 && image->call_at == handoff.call_floor && latest_call && *latest_call < 33.,
@@ -1574,7 +1573,7 @@ inline void Run() {
     // grant, and its copy was already complete at native entry.
     const auto base_submit_at = 47.6678, preceding_return = 40.999;
     plan = {.outputs = 4, .batch_ms = 34.800201f, .first_display = 26.45,
-        .base_due = 52.807, .external_clock = frl, .mode = FlipBatchMode::EXTERNAL_TEARING};
+        .base_due = 52.807, .external_clock = frl, .external_tearing = true};
     grants.last_return = preceding_return;
     grants.base = work.WithCopyProgress(true, true);
     handoff = {.now = base_submit_at, .call_floor = base_submit_at, .base_due = 52.807,
@@ -1599,42 +1598,17 @@ inline void Run() {
         playout::Phase{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 21.027},
         playout::Phase{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 23.137}};
     const std::array earliest{first, first + period, first + 2 * period, first + 3 * period + base_residual};
-    const auto meter = PlanFlipMeter(4, first, period, period, due, stages, earliest, {}, first, FlipBatchMode::EXTERNAL_TEARING);
+    const auto meter = PlanFlipMeter(4, first, period, period, due, stages, earliest, {}, first, true);
     Check(!PlanFlipMeter(4, first, period, period, due, stages, earliest, {}, first)
               && meter && meter->DisplayAt(1) == first && meter->DisplayAt(0) >= earliest.back()
               && meter->DisplayAt(0) <= due && meter->Step() > 8.98 && meter->Step() < 9.,
           "use the legal batch interval instead of rejecting an arbitrary preferred spacing");
     auto later = earliest;
     later[1] = first + 9.2;
-    const auto room = PlanFlipMeter(4, first, period, period, due, stages, later, {}, first, FlipBatchMode::EXTERNAL_TEARING);
+    const auto room = PlanFlipMeter(4, first, period, period, due, stages, later, {}, first, true);
     Check(room && room->DisplayAt(2) >= later[1] && room->DisplayAt(0) <= due
-              && !PlanFlipMeter(4, first, period, period, first + 3 * 9.19, stages, later, {}, first, FlipBatchMode::EXTERNAL_TEARING),
+              && !PlanFlipMeter(4, first, period, period, first + 3 * 9.19, stages, later, {}, first, true),
           "the solution must honor every projected slot, not only the terminal B");
-  }
-  {
-    // Keep the observed Sync1 source deadline; the projected scans include
-    // both the independent 116 grants and a full 120-Hz interval per frame.
-    constexpr auto p = 1000. / 116., refresh = 1000. / 120.;
-    constexpr double first = 18.945, due = 53.493;
-    constexpr std::array projected{first, 27.625, 36.313, 46.552};
-    std::array phases{
-        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 18.35},
-        playout::Phase{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 20.90},
-        playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 23.05}};
-    const auto full = PlanFlipMeter(4, first, p, std::max(p, refresh), due, phases, projected, {}, first,
-                                    FlipBatchMode::EXTERNAL_FULL_SCAN);
-    Check(!PlanFlipMeter(4, first, p, std::max(p, refresh), due, phases, projected, {}, first)
-              && full && full->mode == FlipBatchMode::EXTERNAL_FULL_SCAN && full->Step() >= refresh
-              && full->DisplayAt(2) >= projected[1] && full->DisplayAt(3) >= projected[2]
-              && full->DisplayAt(0) >= projected[3] && full->DisplayAt(0) <= due,
-          "a synchronized batch may fit a legal full-scan period rather than clearing the driver");
-    Check(!PlanFlipMeter(4, first, p, std::max(p, refresh), projected[3] - .1, phases, projected, {}, first,
-                         FlipBatchMode::EXTERNAL_FULL_SCAN),
-          "the same projection still cannot spend the promised B window");
-    phases[2].readable_at.reset();
-    Check(!PlanFlipMeter(4, first, p, std::max(p, refresh), due, phases, projected, {}, first,
-                         FlipBatchMode::EXTERNAL_FULL_SCAN),
-          "full-scan metering cannot reserve an image with no readiness evidence");
   }
   CheckDriverGrants();
   {

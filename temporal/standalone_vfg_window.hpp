@@ -2351,9 +2351,7 @@ inline void Window::ObserveOutput() noexcept {
       if (physical_return_clock_.OutputFps() && recent->returned != Clock::time_point{} && recent->display > recent->returned) {
         MeasureDuration(recent->display - recent->returned, &post_driver_return_[recent->phase != 0]);
       }
-    } else if (static_cast<uint32_t>(driver_clock)
-               && ((pacing_sync_ == 0 && pacing_tearing_)
-                   || (pacing_sync_ == 1 && !pacing_tearing_ && output_limit_.target_fps == 0))
+    } else if (pacing_sync_ == 0 && pacing_tearing_ && static_cast<uint32_t>(driver_clock)
                && recent->returned != Clock::time_point{} && recent->reported_by >= recent->display) {
       // Use the matched clock as a metered-path estimate, not the time of
       // the observation or the composited path that runs without metering.
@@ -2889,7 +2887,7 @@ inline HRESULT Window::PresentPhysical(
     if (continue_meter) {
       if (eligible && pending.flip_plan) {
         const auto next = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
-        const auto ready = (pending.flip_plan->mode == FlipBatchMode::EXTERNAL_TEARING
+        const auto ready = (pending.flip_plan->external_tearing
             ? phase == 0 || (latest_external_call && Milliseconds(Clock::now()) <= *latest_external_call)
             : paint_at(Clock::now()) <= pending.flip_plan->DisplayAt(phase));
         metered = phase == next && ready;
@@ -2909,8 +2907,8 @@ inline HRESULT Window::PresentPhysical(
       *source_deferred = true;
       return S_FALSE;
     }
-    if (phase != 0 && ((started && started->mode == FlipBatchMode::EXTERNAL_TEARING)
-                       || (metered && pending.flip_plan->mode == FlipBatchMode::EXTERNAL_TEARING))) {
+    if (phase != 0 && ((started && started->external_tearing)
+                       || (metered && pending.flip_plan->external_tearing))) {
       // A newly retired successor was absent from the live I-versus-B
       // decision. Reconsider that same image and B before spending a grant.
       if (const auto* next = ReadySuccessor(pending, source_grant, external_clock);
@@ -3830,13 +3828,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           && (driver_output || (driver_fps == 0 && physical_return_clock_.ReadyForFlipMeter(DriverProbeFps(sync, flags))))
           && ((native_flags == 0 && sync <= 1) || (sync == 0 && native_flags == DXGI_PRESENT_ALLOW_TEARING));
       auto flip_grants = driver_output;
-      const bool external_full_scan = flip_grants && cap == 0 && sync == 1 && full_scan_ms > 0.;
-      const auto flip_batch_mode = (external_tearing ? FlipBatchMode::EXTERNAL_TEARING
-          : external_full_scan ? FlipBatchMode::EXTERNAL_FULL_SCAN : FlipBatchMode::LOCAL);
-      if (external_tearing || (external_full_scan && post_meter_return_[1] > Clock::duration{})) {
+      if (external_tearing) {
         flip_grants->image.after_receipt_ms = Milliseconds(post_meter_return_[1]);
-      }
-      if (external_tearing || (external_full_scan && post_meter_return_[0] > Clock::duration{})) {
         flip_grants->base.after_receipt_ms = Milliseconds(post_meter_return_[0]);
       }
       if (pending.flip_plan) {
@@ -3876,7 +3869,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             && last_physical_epoch_ == pacing_epoch_ && flip_first_report_tail_ > Clock::duration{}
             && physical_presents_.LatestExactReport(last_output_ordinal_).has_value();
         const auto& first = phases.front();
-        flip_first_tail = (flip_batch_mode != FlipBatchMode::LOCAL ? first.physical_submit_ms + flip_grants->image.after_receipt_ms
+        flip_first_tail = (external_tearing ? first.physical_submit_ms + flip_grants->image.after_receipt_ms
             : std::max(confirmed_predecessor ? Milliseconds(flip_first_report_tail_) : first.call_to_scan_ms,
                        first.physical_submit_ms));
         const double first_display = std::max(choice.display_at.value_or(now), now + flip_first_tail);
@@ -3906,7 +3899,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             earliest_outputs[index] = Milliseconds(earliest) + call_to_display;
           }
         }
-        if (flip_batch_mode == FlipBatchMode::LOCAL) {
+        if (!external_tearing) {
           earliest_outputs[multiplier - 1] = std::max(earliest_outputs[multiplier - 1], now + base_tail);
         }
         // With the last hardware B reported, the ordinary compositor's
@@ -3917,7 +3910,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto driver_due = (continuing_first ? std::min(flip_due, choice.retained_paid_base_at.value_or(flip_due)) : flip_due);
         flip_candidate = PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, driver_due,
                                       {phases.data(), phase_count}, {earliest_outputs.data(), multiplier},
-                                      {opportunities.data(), fixed ? opportunity_count : 0}, continuing_first, flip_batch_mode);
+                                      {opportunities.data(), fixed ? opportunity_count : 0}, continuing_first, external_tearing);
         if (flip_candidate && continuing_first) {
           choice.display_at = flip_candidate->DisplayAt(1);
           choice.call_at = external_entry_floor;
