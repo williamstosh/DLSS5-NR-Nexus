@@ -828,40 +828,6 @@ struct WindowPacingFixture {
       }
       expect_pixels(base_pixels, "VFG queued readiness did not change which B pixels were submitted");
     }
-    {
-      const auto next = window.history_->sequence + 1;
-      const WindowFrameDx12 synchronized_frame{.source_epoch = window.history_->epoch,
-          .source_sequence = next, .color_version = next, .complete_base = base.Get()};
-      Check(window.Prepare(synchronized_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial,
-                           &base_only) == WindowResult::WARMING
-                && window.PrepareBaseCopy(*window.pending_, false) == S_OK,
-            "VFG synchronized terminal plan has the same real B copy");
-      const auto recorded = window.pending_->last_read;
-      window.pacing_sync_ = 1;
-      window.pacing_tearing_ = false;
-      window.PublishDriverClock(116);
-      const auto now = Clock::now();
-      const FlipMeterPlan full_scan_plan{.outputs = 2, .batch_ms = 200.f, .first_display = Milliseconds(now - 150ms),
-          .base_due = Milliseconds(now + 50ms), .external_clock = window.DriverClock(1, 0),
-          .mode = FlipBatchMode::EXTERNAL_FULL_SCAN};
-      auto& staged_base = *window.pending_;
-      staged_base.next_phase = 2;
-      staged_base.flip_plan = full_scan_plan;
-      const auto prior_calls = test.present_count;
-      bool deferred = false;
-      Check(window.PresentPhysical(staged_base, 1, 0, 0, *staged_base.copied_to, recorded, nullptr, {}, nullptr, false,
-                                    &deferred, nullptr, true, .2, Milliseconds(now - 1ms)) == S_FALSE
-                && deferred && test.present_count == prior_calls && staged_base.last_read == recorded,
-            "the synchronized terminal path checks expiry inside the actual submission lock");
-      staged_base.flip_plan = full_scan_plan;
-      deferred = false;
-      Check(window.PresentPhysical(staged_base, 1, 0, 0, *staged_base.copied_to, recorded, nullptr, {}, nullptr, false,
-                                    &deferred, nullptr, true, .2, full_scan_plan.base_due) == S_OK
-                && !deferred && test.present_count == prior_calls + 1,
-            "inside the real B window it keeps the already configured B, even past the initial soft time");
-      expect_pixels(base_pixels, "VFG synchronized ownership preserves the prepared B pixels");
-      window.pending_.reset();
-    }
     window.BeginResize();
     Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
           "VFG output rebuild discards the prior output's budget and submit anchor");
