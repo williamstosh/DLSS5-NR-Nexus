@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Game,
     [string]$Scene = 'window',
+    [string]$SaveName,
     [string]$CandidateDirectory,
     [string]$ReferenceDirectory,
     [ValidateSet('auto','controller','keyboard')][string]$InputMode = 'auto',
@@ -27,6 +28,7 @@ try {
     if ($null -ne $relayed) { exit $relayed }
 
     $arguments = @('-B', (Join-Path $PSScriptRoot 'steam_game.py'), '--game', $Game, '--scene', $Scene)
+    if ($SaveName) { $arguments += @('--save-name', $SaveName) }
     if ($OutputRoot) { $arguments += @('--output-root', $OutputRoot) }
     if ($CandidateDirectory) { $arguments += @('--candidate-dir', $CandidateDirectory) }
     if ($ReferenceDirectory) { $arguments += @('--reference-dir', $ReferenceDirectory) }

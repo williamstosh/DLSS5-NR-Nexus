@@ -667,8 +667,12 @@ struct PresentStream {
   temporal_backend::client::MotionUseReceipt temporal_external_fg_motion;
   fg::xefg::ExternalSourceFrame external_source_frame;
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> temporal_xefg_ui;
+  std::optional<temporal_backend::VfgStatusDxgi> temporal_vfg_status;
+  temporal_backend::StandaloneSourceFrame temporal_vfg_source;
   std::optional<temporal_backend::ffx_pacing::Receipt> temporal_ffx_pacing;
+  std::optional<temporal_backend::OutputLimitStatusDxgi> temporal_fsr_output_limit;
   uintptr_t temporal_registered_frontend = 0;
+  HWND temporal_registered_window = nullptr;
   bool temporal_fg_owner = false;
   bool temporal_provider_consumer = false;
   uintptr_t temporal_frontend = 0;
@@ -7880,7 +7884,8 @@ inline void RunPresentPath(
     target.temporal_reset = !temporal_pair.continuous || (new_frame && contract.frame_reset != 0);
     stream.temporal_game_reset |= target.temporal_reset;
     target.temporal_fg_consumer = (stream.temporal_fg_owner || stream.temporal_provider_consumer)
-        && EffectiveIndependentFgEnabled();
+        && EffectiveIndependentFgEnabled()
+        && stream.temporal_fg_ui.installed_engine != ui::independent_fg_panel::Engine::NVIDIA_VFG;
     target.temporal_xefg_camera = target.temporal_fg_consumer && stream.temporal_frontend != 0
         && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
         && !stream.temporal_media_source.associated;

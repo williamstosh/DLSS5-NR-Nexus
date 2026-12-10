@@ -60,7 +60,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   const float2 position = visible_uv * float2(analysis_size);
   const float2 shift = MotionAt(FlowToPrevious, position);
   const float2 prior_position = position + shift;
-  const bool covered = all(prior_position >= 0.5) && all(prior_position <= float2(analysis_size) - 0.5);
+  // Coverage uses the visible image extent. The flow and luma samplers already
+  // clamp their taps at the texture edge.
+  const bool covered = all(prior_position >= 0.0) && all(prior_position < float2(analysis_size));
   if (!covered) {
     Motion[pixel] = 0.0;
     Confidence[pixel] = 0.0;
@@ -95,12 +97,16 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     }
   }
 
-  Motion[pixel] = shift * source_visible.xy / float2(analysis_size);
   const float difference = abs(CurrentLuma.SampleLevel(LinearClamp, visible_uv, 0)
       - PreviousLuma.SampleLevel(LinearClamp, prior_position / float2(analysis_size), 0));
   uint cost_width, cost_height;
   CostToPrevious.GetDimensions(cost_width, cost_height);
   const uint2 cell = min(uint2(position) / grid, uint2(cost_width - 1, cost_height - 1));
-  Confidence[pixel] = saturate(1.0 - float(CostToPrevious[cell]) / 255.0)
+  const float confidence = saturate(1.0 - float(CostToPrevious[cell]) / 255.0)
       * closure * saturate(1.0 - difference / 0.25);
+  const bool edge_taps = any(prior_position < 0.5) || any(prior_position > float2(analysis_size) - 0.5);
+  // Consumers that only read motion must still get a neutral vector when a
+  // correspondence at the clamped edge has no support.
+  Motion[pixel] = (edge_taps && confidence == 0.0) ? 0.0 : shift * source_visible.xy / float2(analysis_size);
+  Confidence[pixel] = confidence;
 }

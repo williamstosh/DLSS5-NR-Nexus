@@ -24,6 +24,7 @@
 #include "amd_flow_plan.hpp"
 #include "amd_flow_search.h"
 #include "amd_flow_status.hpp"
+#include "../brand.h"
 #include "depth_worker.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -566,6 +567,7 @@ struct Context {
   std::array<std::shared_ptr<Anchor>, RING_SIZE> pending_anchors;
   std::shared_ptr<AnchorWorker> anchor_worker;
   std::shared_ptr<CurrentDepthModel> current_depth;
+  DepthModelInput depth_model_input = DepthModelInput::ORIGINAL;
   std::array<std::unique_ptr<StandaloneEstimateSlot>, RING_SIZE> standalone_estimates;
   std::atomic<AnchorWorker*> stage_worker{nullptr};
   std::atomic<bool> stage_refresh{false};
@@ -626,6 +628,7 @@ struct Context {
   bool standalone_estimate_requested = false;
 
   void EnableStandaloneEstimate(ID3D12CommandQueue* queue, ID3D12CommandQueue* preferred = nullptr) {
+    if constexpr (!DA2_RESEARCH_BUILD) return;
     standalone_estimate_requested = true;
     if (current_depth != nullptr || queue == nullptr || assets.empty() || body_only
         || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
@@ -634,6 +637,7 @@ struct Context {
     state->queue = queue;
     state->preferred_queue = preferred;
     state->assets = assets;
+    state->model_input = depth_model_input;
     auto argument = std::make_unique<std::shared_ptr<CurrentDepthModel>>(state);
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                             reinterpret_cast<LPCWSTR>(&LoadCurrentDepthModel), &state->module)) return;
@@ -814,6 +818,7 @@ struct Context {
 
   Result StageMedia(const StageMediaDx12& input, StagedMediaDx12* staged) {
     *staged = {};
+    if constexpr (!DA2_RESEARCH_BUILD) return Result::UNSUPPORTED;
     if (body_only || !estimate_depth || assets.empty()) return Result::UNSUPPORTED;
     const bool probe = input.color == nullptr && input.available == nullptr && input.available_value == 0;
     LARGE_INTEGER now;
@@ -1368,6 +1373,9 @@ struct Context {
     auto* native_motion = (!input.motion_includes_jitter || jitter_known ? input.native_motion : nullptr);
     if (!allow_estimation && native_motion == nullptr && input.native_depth == nullptr) return Result::UNSUPPORTED;
     const bool missing_depth = allow_estimation && estimate_depth && input.want_estimated_depth && input.native_depth == nullptr;
+    if constexpr (!DA2_RESEARCH_BUILD) {
+      if (missing_depth) depth_policy = DepthPolicy::FIXED_PLANE;
+    }
     const bool infer_depth = missing_depth && depth_policy.value_or(DepthPolicy::INTERMITTENT) == DepthPolicy::INTERMITTENT;
     const bool fixed_depth = missing_depth && depth_policy == DepthPolicy::FIXED_PLANE;
     const bool current_model_depth = missing_depth && depth_policy == DepthPolicy::EVERY_FRAME;
@@ -1380,6 +1388,7 @@ struct Context {
       anchor_worker = std::make_shared<AnchorWorker>();
       anchor_worker->device = device;
       anchor_worker->assets = assets;
+      anchor_worker->model_input = depth_model_input;
       anchor_worker->guide_root = root;
       anchor_worker->guide_pipeline = pipeline;
       if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,

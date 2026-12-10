@@ -6,19 +6,45 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
 #include <shared_mutex>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <wrl/client.h>
 
 #include "../temporal_backend_api.hpp"
+#include "../temporal_depth_policy.hpp"
+#if defined(NR_NEXUS_DA2_RESEARCH)
 #include "depth.hpp"
+#endif
 #include "dev_xefg_stage_timing.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
+
+#if defined(NR_NEXUS_DA2_RESEARCH)
+inline constexpr bool DA2_RESEARCH_BUILD = true;
+#else
+inline constexpr bool DA2_RESEARCH_BUILD = false;
+
+// Keep the surrounding guide recorder and its ABI intact in player builds.
+struct DepthSession {
+  struct Binding {};
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  uint32_t width = 0, height = 0;
+  std::string error;
+
+  bool Initialize(ID3D12Device*, ID3D12CommandQueue*, const std::filesystem::path&, bool, DepthModelInput) { return false; }
+  void ReportSelection(std::string_view) const {}
+  bool Bind(ID3D12Resource*, ID3D12Resource*, Binding*) { return false; }
+  bool Run(Binding&) { return false; }
+  bool RunQueued(Binding&) { return false; }
+};
+#endif
 
 struct Buffer {
   Microsoft::WRL::ComPtr<ID3D12Resource> resource;
@@ -46,11 +72,12 @@ struct CurrentDepthModel {
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> preferred_queue;
   std::filesystem::path assets;
   HMODULE module = nullptr;
+  DepthModelInput model_input = DepthModelInput::ORIGINAL;
 
   std::shared_ptr<DepthSession> OpenSession() const {
     const auto open = [&](ID3D12CommandQueue* target, std::string_view purpose) -> std::shared_ptr<DepthSession> {
       auto session = std::make_shared<DepthSession>();
-      const bool initialized = session->Initialize(device.Get(), target, assets, true);
+      const bool initialized = session->Initialize(device.Get(), target, assets, true, model_input);
       session->ReportSelection(purpose);
       if (!initialized) return {};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -140,6 +167,7 @@ struct AnchorWorker {
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   std::filesystem::path assets;
   HMODULE worker_module = nullptr;
+  DepthModelInput model_input = DepthModelInput::ORIGINAL;
   std::array<std::shared_ptr<Anchor>, 3> pool;
   std::shared_ptr<Anchor> pending;
   std::shared_ptr<Anchor> completed;
@@ -203,7 +231,8 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
     if (!queue_ready) {
       session->error = "Depth worker compute queue creation failed";
     }
-    const bool initialized = queue_ready && session->Initialize(state->device.Get(), queue.Get(), state->assets);
+    const bool initialized = queue_ready
+                           && session->Initialize(state->device.Get(), queue.Get(), state->assets, false, state->model_input);
     session->ReportSelection("anchor worker");
     auto& completed = dispatch->completed;
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);

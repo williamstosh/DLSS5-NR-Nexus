@@ -4,6 +4,7 @@
 // Included inside vk after the existing NR command recorder and ownership
 // code. WSI's driver identity does not depend on an NGX feature handle.
 namespace vulkan_backend = temporal_backend::vulkan;
+using SetFfxOutputLimitVk = bool (*)(void*, uint32_t, temporal_backend::OutputLimitStatus*) noexcept;
 
 struct PresentTexture {
   reshade::api::device* device = nullptr;
@@ -88,6 +89,7 @@ struct PresentWindow {
   temporal_backend::AmdAnalysisUse amd_analysis;
   temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx_pacing;
+  std::optional<temporal_backend::OutputLimitStatus> output_limit;
   output_framerate::PresenterCadence::Counter fg_submitted;
   output_framerate::AcceptedOutputRate fg_accepted_output;
   bool fg_accepted_output_owner = false;
@@ -102,6 +104,7 @@ struct PresentWindow {
   int64_t motion_observed_ns = 0;
   std::shared_ptr<temporal_backend::client::Module> module;
   vulkan_backend::SdkApi sdk;
+  SetFfxOutputLimitVk set_output_limit = nullptr;
   void* proxy = nullptr;
   std::unique_ptr<vulkan_backend::InteropDevice> prepared_interop;
   std::unique_ptr<vulkan_backend::Estimator> estimator;
@@ -218,6 +221,7 @@ struct PresentOutputReceipt {
   bool accepted_output_owner = false;
   double accepted_multiplier = 0.;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx_pacing;
+  std::optional<temporal_backend::OutputLimitStatus> output_limit;
   std::optional<int64_t> last_nr_submission_ns;
   std::optional<vulkan_backend::SdkPresentCounts> driver;
   std::optional<PresentNvofReceipt> nvof;
@@ -272,6 +276,10 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
         receipt.accepted_output_fps = window->fg_accepted_output.Read(now);
         receipt.accepted_output_identity = {.swapchain = reinterpret_cast<uintptr_t>(window->identity.native),
             .device = reinterpret_cast<uintptr_t>(device), .generation = window->identity.generation};
+      }
+      receipt.output_limit = window->output_limit;
+      if (receipt.output_limit && receipt.output_limit->owner == temporal_backend::PacingOwner::NEXUS) {
+        receipt.output_limit->accepted_fps = static_cast<float>(receipt.accepted_output_fps.value_or(0.));
       }
       if (window->fg_driver_counts.base != 0 || window->fg_driver_counts.generated != 0) {
         receipt.driver = window->fg_driver_counts;
@@ -653,7 +661,10 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     }
     using Startup = temporal_dxgi::StartupOutcome;
     using Companion = temporal_backend::client::CompanionStatus;
-    if (!EffectiveIndependentFgEnabled()) {
+    if (independent_dxgi_backend.load(std::memory_order_relaxed) == kNvidiaVfgEngine
+        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+      window->fg_startup = Startup::UNSUPPORTED;
+    } else if (!EffectiveIndependentFgEnabled()) {
       window->fg_startup = Startup::NOT_REQUESTED;
     } else if (window->module == nullptr && companion == Companion::MISSING_OR_INCOMPATIBLE) {
       window->fg_startup = Startup::MISSING_COMPONENTS;
@@ -677,6 +688,10 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
           // The SDK may already have touched an old swapchain. Preserve the
           // actual Vulkan failure; do not create a second inconsistent chain.
           return true;
+        }
+        if (window->proxy != nullptr) {
+          window->set_output_limit = reinterpret_cast<SetFfxOutputLimitVk>(
+              GetProcAddress(window->module->image, "NexusTemporalSetFfxOutputLimitVk"));
         }
       }
     }
@@ -1445,6 +1460,10 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       const auto settings = RequestedFfxPacing();
       window->module->apply_ffx_pacing_vk(window->proxy, window->identity.generation, &settings, &pacing);
     }
+    const auto cap = (fg && !NrYieldsToForeign() ? ConfiguredIndependentFgOutputFps() : 0u);
+    temporal_backend::OutputLimitStatus limit;
+    const bool limit_bound = window->set_output_limit != nullptr
+        && window->set_output_limit(window->proxy, cap, &limit);
     const auto result = window->sdk.present(window->proxy, native_queue, &request, &config);
     vulkan_backend::SdkPresentCounts counts;
     window->sdk.counts(window->proxy, &counts);
@@ -1452,6 +1471,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       std::unique_lock lock(window->native_guides_mutex);
       const auto now = SteadyNowNs();
       if (pacing.supported_fields != 0) window->ffx_pacing = pacing;
+      window->output_limit = (limit_bound ? std::optional{limit} : std::nullopt);
       const auto submitted = counts.base + counts.generated;
       if (window->fg_accepted_output_owner != fg) {
         window->fg_accepted_output_owner = fg;

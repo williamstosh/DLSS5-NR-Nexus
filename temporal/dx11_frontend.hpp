@@ -87,6 +87,36 @@ struct SharedScene {
     return S_OK;
   }
 };
+class CleanSceneLease final : public IUnknown {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) noexcept override {
+    if (result == nullptr) return E_POINTER;
+    *result = nullptr;
+    if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+    *result = static_cast<IUnknown*>(this);
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+    return refs_.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  ULONG STDMETHODCALLTYPE Release() noexcept override {
+    const auto refs = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (refs == 0) delete this;
+    return refs;
+  }
+  bool Idle() const noexcept {
+    // Only the frontend and the texture's private data own this token.
+    return refs_.load(std::memory_order_acquire) == 2;
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+};
+struct BorrowableCleanScene {
+  SharedScene scene;
+  ComPtr<CleanSceneLease> lease;
+};
 struct BufferAllocation {
   ComPtr<IDXGISwapChain1> sdr_storage;
   std::vector<ApplicationBuffer> application_buffers;
@@ -461,12 +491,17 @@ class Frontend final : public IDXGISwapChain4 {
   std::array<SharedScene, 2> scenes;
   SharedScene pre_effects;
   SharedScene host_gui_scene, host_gui_layer;
+  std::array<BorrowableCleanScene, 3> host_clean_pool;
+  SharedScene* host_clean_capture = nullptr;
+  SharedScene* unfenced_host_clean = nullptr;
+  bool vfg_clean_borrow = false, host_clean_allocation_failed = false;
   ComPtr<ID3D11Texture2D> host_gui_input;
   ComPtr<ID3D11ShaderResourceView> host_gui_input_view;
   bool host_gui_needs_clean_scene = true;
   bool host_gui_reads_end_in_prepare = false;
   uint64_t host_gui_draw_attempt = 0;
   uint64_t host_gui_attempt = 0;
+  uint64_t host_gui_ready_value = 0;
   uint64_t pre_effects_attempt = 0, pre_effects_value = 0;
   bool pre_effects_reader_unfenced = false;
   DXGI_COLOR_SPACE_TYPE pre_effects_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -475,6 +510,8 @@ class Frontend final : public IDXGISwapChain4 {
   uint64_t generation = 1, application_sequence = 0, application_attempt = 1;
   uint64_t ready_value = 0, completed_value = 0;
   bool pending = false, expand_bgra = false;
+  bool nvidia_vfg_output = false, nvidia_vfg_retry = false;
+  const PrepareDx11FrameWithReceipt vfg_prepare_metadata;
   bool begin_resize_failed = false, end_resize_pending = false;
   bool preserve_native_output_pending = false;
   bool superseded = false, pending_gui_read = false, pending_scene_read = false;
@@ -489,6 +526,7 @@ class Frontend final : public IDXGISwapChain4 {
   uint64_t pending_callback_revision = 0;
   CopySlot* unfenced_copy = nullptr;
   SharedScene* unfenced_scene = nullptr;
+  SharedScene* unfenced_vfg_scene = nullptr;
   ComPtr<ID3D12Resource> unfenced_destination;
   bool unfenced_gui = false, unfenced_pre_effects = false;
   DXGI_SWAP_CHAIN_DESC1 description{};
@@ -517,12 +555,16 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT initialization = E_FAIL;
   WindowResult creation_failure = WindowResult::FAILED;
   Frontend(const CreateFrontendDx11& information, const WindowFunctionsDx12& functions,
-           PrepareDx11FrameWithReceipt prepare_with_receipt)
-      : window_functions(functions) {
+           PrepareDx11FrameWithReceipt prepare_with_receipt, bool require_nvidia_vfg, bool metadata_prepare = false)
+      : window_functions(functions), vfg_prepare_metadata(metadata_prepare ? prepare_with_receipt : nullptr) {
     registration.Replace(information.callbacks, nullptr, prepare_with_receipt);
     description = *information.window.description;
     fullscreen = (information.window.fullscreen != nullptr ? *information.window.fullscreen : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{.Windowed = TRUE});
     color_space = information.window.color_space;
+    if (require_nvidia_vfg && description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
+      color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    }
     window_handle = information.window.window;
     device12 = information.bridge_device;
     queue12 = information.window.queue;
@@ -622,13 +664,36 @@ class Frontend final : public IDXGISwapChain4 {
     AdoptBuffers(std::move(initial_buffers), false);
     auto creation = information.window;
     creation.description = &physical_description;
+    creation.color_space = color_space;
     const auto created = window_functions.create(&creation, &window_owner, &physical);
     if (created != WindowResult::READY) {
-      if (created == WindowResult::EXTERNAL_PENDING) creation_failure = created;
+      if (require_nvidia_vfg || created == WindowResult::EXTERNAL_PENDING) {
+        creation_failure = created;
+      }
       initialization = E_FAIL;
       return;
     }
-    if (window_functions.prepare != &NexusTemporalPrepareWindowDx12) {
+    if (require_nvidia_vfg) {
+      uint32_t version = 0;
+      UINT size = sizeof(version);
+      HWND physical_window = nullptr;
+      if (window_owner == nullptr || physical == nullptr || FAILED(physical->GetHwnd(&physical_window))
+          || physical_window != window_handle
+          || FAILED(physical->GetPrivateData(NVIDIA_VFG_PHYSICAL_OUTPUT, &size, &version))
+          || size != sizeof(version) || version != NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION) {
+        initialization = E_NOINTERFACE;
+        return;
+      }
+      nvidia_vfg_output = true;
+      size = sizeof(version);
+      vfg_clean_borrow = metadata_prepare
+          && SUCCEEDED(physical->GetPrivateData(NVIDIA_VFG_DX11_CLEAN_BORROW, &size, &version))
+          && size == sizeof(version) && version == NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION;
+      BOOL exclusive = FALSE;
+      if (physical->GetFullscreenState(&exclusive, nullptr) == S_OK) {
+        fullscreen.Windowed = !exclusive;
+      }
+    } else if (window_functions.prepare != &NexusTemporalPrepareWindowDx12) {
       uint32_t version = 0;
       UINT size = sizeof(version);
       host_gui_needs_clean_scene = FAILED(physical->GetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI, &size, &version))
@@ -637,37 +702,39 @@ class Frontend final : public IDXGISwapChain4 {
       host_gui_reads_end_in_prepare = SUCCEEDED(physical->GetPrivateData(HOST_GUI_READS_END_IN_PREPARE_DXGI, &size, &version))
                                      && size == sizeof(version) && version == HOST_GUI_READS_END_IN_PREPARE_DXGI_VERSION;
     }
-    application_latency_chain = TakeXeFGApplicationLatencyChain(physical.Get());
-    const auto read_route = [&](REFGUID name, auto* route) {
-      UINT size = sizeof(*route);
-      if (FAILED(physical->GetPrivateData(name, &size, route)) || size != sizeof(*route)) {
-        *route = {};
+    if (!require_nvidia_vfg) {
+      application_latency_chain = TakeXeFGApplicationLatencyChain(physical.Get());
+      const auto read_route = [&](REFGUID name, auto* route) {
+        UINT size = sizeof(*route);
+        if (FAILED(physical->GetPrivateData(name, &size, route)) || size != sizeof(*route)) {
+          *route = {};
+        }
+      };
+      read_route(XEFG_SELECT_BASE_DXGI, &xefg_handoff);
+      if (xefg_handoff.select_base != nullptr) {
+        read_route(XEFG_SELECT_BASE_WITH_FLAGS_DXGI, &select_base_with_flags);
+        read_route(standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI, &resize_route);
+        read_route(standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI, &output_change);
+        read_route(standalone_xefg_output::BEGIN_WINDOW_CHANGE_DX11_DXGI, &begin_window_change_dx11);
+        read_route(standalone_xefg_output::BEGIN_EXPLICIT_RESIZE_DX11_DXGI, &begin_explicit_resize_dx11);
+        if ((resize_route.begin == nullptr) != (resize_route.resize == nullptr)) {
+          resize_route = {};
+        }
+        if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0
+            && application_latency_chain == nullptr) {
+          initialization = DXGI_ERROR_UNSUPPORTED;
+          return;
+        }
       }
-    };
-    read_route(XEFG_SELECT_BASE_DXGI, &xefg_handoff);
-    if (xefg_handoff.select_base != nullptr) {
-      read_route(XEFG_SELECT_BASE_WITH_FLAGS_DXGI, &select_base_with_flags);
-      read_route(standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI, &resize_route);
-      read_route(standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI, &output_change);
-      read_route(standalone_xefg_output::BEGIN_WINDOW_CHANGE_DX11_DXGI, &begin_window_change_dx11);
-      read_route(standalone_xefg_output::BEGIN_EXPLICIT_RESIZE_DX11_DXGI, &begin_explicit_resize_dx11);
-      if ((resize_route.begin == nullptr) != (resize_route.resize == nullptr)) {
-        resize_route = {};
-      }
-      if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0
-          && application_latency_chain == nullptr) {
-        initialization = DXGI_ERROR_UNSUPPORTED;
-        return;
-      }
-    }
-    copy_order = TakeXeFGDx11CopyOrderControl(physical.Get());
-    if (application_latency_chain == nullptr && (description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
-      // Standalone XeFG records its fixed proxy buffer count when it creates the physical owner.
-      UINT fixed_count = 0, size = sizeof(fixed_count);
-      if (SUCCEEDED(physical->GetPrivateData(FIXED_BUFFER_COUNT_DXGI, &size, &fixed_count))
-          && size == sizeof(fixed_count) && fixed_count != 0) {
-        frame_latency_bridge.emplace();
-        if (FAILED(initialization = frame_latency_bridge->Initialize())) return;
+      copy_order = TakeXeFGDx11CopyOrderControl(physical.Get());
+      if (application_latency_chain == nullptr && (description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
+        // Standalone XeFG records its fixed proxy buffer count when it creates the physical owner.
+        UINT fixed_count = 0, size = sizeof(fixed_count);
+        if (SUCCEEDED(physical->GetPrivateData(FIXED_BUFFER_COUNT_DXGI, &size, &fixed_count))
+            && size == sizeof(fixed_count) && fixed_count != 0) {
+          frame_latency_bridge.emplace();
+          if (FAILED(initialization = frame_latency_bridge->Initialize())) return;
+        }
       }
     }
     initialization = S_OK;
@@ -720,7 +787,8 @@ class Frontend final : public IDXGISwapChain4 {
   }
 
   HRESULT SealReads() {
-    if (!pre_effects_reader_unfenced && !unfenced_pre_effects && unfenced_copy == nullptr && !unfenced_gui) return S_OK;
+    if (!pre_effects_reader_unfenced && !unfenced_pre_effects && unfenced_copy == nullptr
+        && unfenced_vfg_scene == nullptr && !unfenced_gui) return S_OK;
     if (completed12->GetCompletedValue() == UINT64_MAX) return device12->GetDeviceRemovedReason();
     const auto next = completed_value + 1;
     const auto result = queue12->Signal(completed12.Get(), next);
@@ -737,8 +805,17 @@ class Frontend final : public IDXGISwapChain4 {
       unfenced_copy = nullptr;
       unfenced_scene = nullptr;
     }
+    if (unfenced_vfg_scene != nullptr) {
+      unfenced_vfg_scene->read_completed = next;
+      unfenced_vfg_scene = nullptr;
+    }
     if (unfenced_gui) {
-      if (host_gui_needs_clean_scene) host_gui_scene.read_completed = next;
+      if (unfenced_host_clean != nullptr) {
+        unfenced_host_clean->read_completed = next;
+        unfenced_host_clean = nullptr;
+      } else if (host_gui_needs_clean_scene) {
+        host_gui_scene.read_completed = next;
+      }
       host_gui_layer.read_completed = next;
       unfenced_gui = false;
     }
@@ -789,6 +866,8 @@ class Frontend final : public IDXGISwapChain4 {
       pre_effects = {};
       host_gui_scene = {};
       host_gui_layer = {};
+      host_clean_pool = {};
+      host_clean_allocation_failed = false;
       host_gui_input_view.Reset();
       host_gui_input.Reset();
     }
@@ -803,12 +882,15 @@ class Frontend final : public IDXGISwapChain4 {
     if (pending) ++application_attempt;
     host_gui_draw_attempt = 0;
     host_gui_attempt = 0;
+    host_gui_ready_value = 0;
+    host_clean_capture = nullptr;
     pre_effects_attempt = 0;
     pre_effects_value = 0;
     pending_source = {};
     pending_receipt = {};
     pending_callback_revision = 0;
     pending = false;
+    nvidia_vfg_retry = false;
     pending_gui_read = false;
     pending_scene_read = false;
     superseded = false;
@@ -1065,6 +1147,10 @@ class Frontend final : public IDXGISwapChain4 {
         scene->image11.Detach();
         scene->image12.Detach();
       }
+      for (auto& slot : host_clean_pool) {
+        slot.scene.image11.Detach();
+        slot.scene.image12.Detach();
+      }
       for (auto& copy : copy_slots) {
         copy.allocator.Detach();
         copy.commands.Detach();
@@ -1137,8 +1223,10 @@ class Frontend final : public IDXGISwapChain4 {
     if (!lock.owns_lock() || frame_active || resizing || application_buffers.empty()
         || application_buffers[0].texture == nullptr) return false;
     if (pending) {
-      // A new host effects event supersedes the previous nonblocking submission.
-      superseded = true;
+      // Legacy owners use this event to supersede a pending submission.
+      if (!nvidia_vfg_output) {
+        superseded = true;
+      }
       return false;
     }
     const auto attempt = application_attempt;
@@ -1206,7 +1294,9 @@ class Frontend final : public IDXGISwapChain4 {
     std::unique_lock lock(frame_mutex);
     if (frame_active || resizing) return false;
     if (pending) {
-      superseded = true;
+      if (!nvidia_vfg_output) {
+        superseded = true;
+      }
       return false;
     }
     host_gui_draw_attempt = application_attempt;
@@ -1231,6 +1321,8 @@ class Frontend final : public IDXGISwapChain4 {
                   || physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
                  && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) return false;
     host_gui_attempt = 0;
+    host_gui_ready_value = 0;
+    host_clean_capture = nullptr;
     D3D11_TEXTURE2D_DESC info{};
     layer->GetDesc(&info);
     if (info.Width != description.Width || info.Height != description.Height
@@ -1246,10 +1338,10 @@ class Frontend final : public IDXGISwapChain4 {
       const auto* identity = identify_device(layer_device.Get());
       if (identity == nullptr || identity != identify_device(device11.Get())) return false;
     }
-    const bool ffx = window_functions.prepare == &NexusTemporalPrepareWindowDx12;
-    if (!ffx && physical_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) return false;
+    const bool use_fp16_layer = nvidia_vfg_output || window_functions.prepare == &NexusTemporalPrepareWindowDx12;
+    if (!use_fp16_layer && physical_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) return false;
     auto layer_description = physical_description;
-    if (ffx) {
+    if (use_fp16_layer) {
       layer_description.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     } else if (host_gui_input.Get() != layer) {
       ComPtr<ID3D11ShaderResourceView> input_view;
@@ -1257,12 +1349,38 @@ class Frontend final : public IDXGISwapChain4 {
       host_gui_input = layer;
       host_gui_input_view = std::move(input_view);
     }
-    if ((host_gui_needs_clean_scene && host_gui_scene.image12 == nullptr
-         && FAILED(InitializeSharedScene(physical_description, &host_gui_scene)))
+    auto* capture = &host_gui_scene;
+    if (vfg_clean_borrow && physical_description.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+      const auto free = std::ranges::find_if(host_clean_pool, [](const BorrowableCleanScene& slot) {
+        return slot.lease != nullptr && slot.lease->Idle();
+      });
+      if (free != host_clean_pool.end()) {
+        capture = &free->scene;
+      } else if (!host_clean_allocation_failed) {
+        // Intake bounds the overlap to one staging and two accepted sources.
+        // A retained older model input can still use up the pool; keep fallback.
+        const auto empty = std::ranges::find_if(host_clean_pool, [](const BorrowableCleanScene& slot) {
+          return slot.lease == nullptr;
+        });
+        if (empty != host_clean_pool.end()) {
+          BorrowableCleanScene clean;
+          clean.lease.Attach(new (std::nothrow) CleanSceneLease);
+          if (clean.lease == nullptr || FAILED(InitializeSharedScene(physical_description, &clean.scene))
+              || FAILED(clean.scene.image12->SetPrivateDataInterface(NVIDIA_VFG_DX11_CLEAN_BORROW, clean.lease.Get()))) {
+            host_clean_allocation_failed = true;
+          } else {
+            *empty = std::move(clean);
+            capture = &empty->scene;
+          }
+        }
+      }
+    }
+    if ((host_gui_needs_clean_scene && capture->image12 == nullptr
+         && FAILED(InitializeSharedScene(physical_description, capture)))
         || (host_gui_layer.image12 == nullptr && FAILED(InitializeSharedScene(layer_description, &host_gui_layer)))) return false;
-    if (FAILED(SealReads()) || FAILED(host_gui_scene.RetireReader(true))
+    if (FAILED(SealReads()) || FAILED(capture->RetireReader(true))
         || FAILED(host_gui_layer.RetireReader(true))) return false;
-    const auto prior_reader = std::max(host_gui_scene.read_completed, host_gui_layer.read_completed);
+    const auto prior_reader = std::max(capture->read_completed, host_gui_layer.read_completed);
     if (prior_reader != 0 && FAILED(context11->Wait(completed11.Get(), prior_reader))) return false;
     // Only the SDK layer is packed. ReShade still composites its original
     // FP16 layer into the application buffer before the final B copy.
@@ -1270,12 +1388,12 @@ class Frontend final : public IDXGISwapChain4 {
       if (expand_bgra) {
         // Use the same UNORM channel conversion as B, before the host's blend.
         CopyUnpredicated(raw_color.Get(), scene);
-        DrawColor(host_gui_scene, raw_view.Get(), 0, nullptr);
+        DrawColor(*capture, raw_view.Get(), 0, nullptr);
       } else {
-        CopyUnpredicated(host_gui_scene.image11.Get(), scene);
+        CopyUnpredicated(capture->image11.Get(), scene);
       }
     }
-    if (ffx) {
+    if (use_fp16_layer) {
       CopyUnpredicated(host_gui_layer.image11.Get(), layer);
     } else {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1287,6 +1405,16 @@ class Frontend final : public IDXGISwapChain4 {
       if (sample_pack) base_gpu_timing.Mark(context11.Get(), BaseGpuTiming::PackEnd);
 #endif
     }
+    if (vfg_prepare_metadata != nullptr) {
+      const auto next = ready_value + 1;
+      // Submit with the normal final flush. The copies above can become
+      // readable independently of composing and copying the complete B.
+      if (SUCCEEDED(context11->Signal(ready11.Get(), next))) {
+        host_gui_ready_value = next;
+        ready_value = next;
+      }
+    }
+    host_clean_capture = capture;
     host_gui_attempt = application_attempt;
     return true;
   }
@@ -1349,6 +1477,10 @@ class Frontend final : public IDXGISwapChain4 {
         pre_effects_value = 0;
         host_gui_draw_attempt = 0;
         host_gui_attempt = 0;
+        host_gui_ready_value = 0;
+      }
+      if (nvidia_vfg_output) {
+        nvidia_vfg_retry = pending;
       }
       frame_active = false;
       lock.unlock();
@@ -1356,7 +1488,22 @@ class Frontend final : public IDXGISwapChain4 {
     };
     int frame_key = 0;
     const std::unique_ptr<int, decltype(settle_frame)> frame_scope(&frame_key, settle_frame);
-    if ((flags & DXGI_PRESENT_ALLOW_TEARING) != 0 && ((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0 || !current_windowed || sync != 0)) return DXGI_ERROR_INVALID_CALL;
+    if ((flags & DXGI_PRESENT_ALLOW_TEARING) != 0) {
+      if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0 || sync != 0) {
+        retain_source = retain_source || nvidia_vfg_output;
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      if (nvidia_vfg_output) {
+        BOOL exclusive = FALSE;
+        const auto result = physical->GetFullscreenState(&exclusive, nullptr);
+        if (FAILED(result) || exclusive) {
+          retain_source = true;
+          return (FAILED(result) ? result : DXGI_ERROR_INVALID_CALL);
+        }
+      } else if (!current_windowed) {
+        return DXGI_ERROR_INVALID_CALL;
+      }
+    }
     if (parameters != nullptr) {
       if (parameters->DirtyRectsCount != 0 && parameters->pDirtyRects == nullptr) return E_INVALIDARG;
       if ((parameters->pScrollRect == nullptr) != (parameters->pScrollOffset == nullptr)) return E_INVALIDARG;
@@ -1422,13 +1569,19 @@ class Frontend final : public IDXGISwapChain4 {
                     && EqualRect(parameters->pScrollRect, &pending_scroll)
                     && parameters->pScrollOffset->x == pending_scroll_offset.x
                     && parameters->pScrollOffset->y == pending_scroll_offset.y));
-      if (superseded || callback_revision != pending_callback_revision || sync != pending_sync
-          || flags != pending_flags || !same_regions
-           || (!managed && physical->GetCurrentBackBufferIndex() != pending_buffer_index)) {
+      const auto changed_flags = flags ^ pending_flags;
+      const bool same_present = (nvidia_vfg_output ? (changed_flags & ~NVIDIA_VFG_RETRY_PACING_FLAGS) == 0
+          : !superseded && callback_revision == pending_callback_revision && changed_flags == 0
+            && (managed || physical->GetCurrentBackBufferIndex() == pending_buffer_index));
+      const bool same_source = same_present && same_regions && (nvidia_vfg_output || sync == pending_sync);
+      if (!same_source) {
         window_functions.disable(window_owner);
         std::unique_lock lock(frame_mutex);
         ClearApplicationAttempt();
         retain_source = false;
+      } else if (nvidia_vfg_output) {
+        pending_sync = sync;
+        pending_flags = flags;
       } else if (select_base_with_flags != nullptr) {
         // The owner may move this exact ticket to the host after a setting
         // change. It retains the closed image and the original Present call.
@@ -1443,7 +1596,7 @@ class Frontend final : public IDXGISwapChain4 {
       } else if (managed) {
         host_base = xefg_handoff.select_base(window_owner);
       }
-      const bool copy_to_window = !managed || host_base;
+      const bool copy_to_window = !nvidia_vfg_output && (!managed || host_base);
       const auto buffer_index = (copy_to_window ? physical->GetCurrentBackBufferIndex() : 0u);
       auto& copy = copy_slots[application_attempt % copy_slots.size()];
       // A recovered tail can belong to an earlier attempt's slot.
@@ -1592,12 +1745,21 @@ class Frontend final : public IDXGISwapChain4 {
         timing->late_flush_end_qpc = xefg_stage_timing::Qpc();
       }
 #endif
-      if (const auto result = queue12->Wait(ready12.Get(), ready_value); FAILED(result)) return result;
+      const auto wait_for_base_color = [&] {
+        const auto waited = queue12->Wait(ready12.Get(), ready_value);
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (timing != nullptr) {
-        timing->ready_wait_enqueued_qpc = xefg_stage_timing::Qpc();
-      }
+        if (SUCCEEDED(waited) && timing != nullptr) {
+          timing->ready_wait_enqueued_qpc = xefg_stage_timing::Qpc();
+        }
 #endif
+        return waited;
+      };
+      const bool can_prepare_before_base = vfg_prepare_metadata != nullptr && prepare_with_receipt == vfg_prepare_metadata
+                                           && full_source
+                                           && host_gui_attempt == application_attempt && host_gui_ready_value != 0;
+      if (!can_prepare_before_base) {
+        if (const auto result = wait_for_base_color(); FAILED(result)) return result;
+      }
       if (destination != nullptr) {
         if (const auto result = copy.allocator->Reset(); FAILED(result)) return result;
         const auto open = (copy.commands == nullptr
@@ -1640,6 +1802,7 @@ class Frontend final : public IDXGISwapChain4 {
           .color_space = current_color_space, .enabled = false, .do_not_wait = do_not_wait, .complete_base = complete_base};
       pending_receipt = {.result = WindowResult::DISABLED};
       bool queued_gui_read = false;
+      bool early_color = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (timing != nullptr) {
         timing->prepare_begin_qpc = xefg_stage_timing::Qpc();
@@ -1647,14 +1810,48 @@ class Frontend final : public IDXGISwapChain4 {
 #endif
       Dx11PrepareReceipt prepare_receipt;
       bool prepared = false;
-      if (current_windowed) {
+      if (current_windowed || nvidia_vfg_output) {
         if (prepare_with_receipt != nullptr) {
           prepared = prepare_with_receipt(&pending_source, &input, &prepare_receipt, callbacks_for_frame.context);
         } else if (callbacks_for_frame.prepare != nullptr) {
           prepared = callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context);
         }
       }
-      if (managed && (host_base || !prepared || !input.enabled || !full_source)) {
+      if (nvidia_vfg_output) {
+        input.complete_base = scene.image12.Get();
+        input.enabled = prepared && input.enabled;
+        if ((flags & DXGI_PRESENT_RESTART) != 0) {
+          input.discontinuity = true;
+        }
+        if (!input.enabled) {
+          input.ui = nullptr;
+        } else if (!input.media.identified) {
+          // Source-matched media timing and midpoint layers are independent of the host GUI on B.
+          if (full_source && host_gui_attempt == pending_source.application_attempt && input.ui == nullptr) {
+            input.final_color = host_clean_capture->image12.Get();
+            input.color_state = D3D12_RESOURCE_STATE_COMMON;
+            input.ui = host_gui_layer.image12.Get();
+            input.premultiplied_ui = true;
+            queued_gui_read = true;
+          } else if (host_gui_draw_attempt == pending_source.application_attempt) {
+            // The closed B still provides the final NR/FX color with GUI baked in.
+            input.final_color = input.complete_base;
+            input.color_state = D3D12_RESOURCE_STATE_COMMON;
+            input.ui = nullptr;
+          }
+        }
+        if (can_prepare_before_base) {
+          // The metadata callback has no GPU reads. The VFG owner imports
+          // the confirmed clean scene and layer before the wait for B.
+          early_color = queued_gui_read && SUCCEEDED(queue12->Wait(ready12.Get(), host_gui_ready_value));
+          if (early_color) {
+            input.producer_value = host_gui_ready_value;
+          } else if (const auto result = wait_for_base_color(); FAILED(result)) {
+            return result;
+          }
+        }
+        window_functions.prepare(window_owner, &input, &pending_receipt);
+      } else if (managed && (host_base || !prepared || !input.enabled || !full_source)) {
         input.enabled = false;
         window_functions.prepare(window_owner, &input, &pending_receipt);
       } else if (prepared) {
@@ -1731,13 +1928,20 @@ class Frontend final : public IDXGISwapChain4 {
         RememberManagedReader();
       } else {
         unfenced_gui = queued_gui_read;
+        // Keep the normal DIRECT tail as well, including the fallback in
+        // which Prepare snapshots this texture instead of holding a lease.
+        unfenced_host_clean = (queued_gui_read ? host_clean_capture : nullptr);
       }
       unfenced_pre_effects = pending_source.pre_effects_color != nullptr
                             && (!prepared || !prepare_receipt.pre_effects_not_read);
-      const auto signal_result = SealReads();
+      if (nvidia_vfg_output) {
+        unfenced_vfg_scene = &scene;
+      }
+      const auto signal_result = (early_color ? wait_for_base_color() : (nvidia_vfg_output ? S_OK : SealReads()));
       if (FAILED(signal_result)) {
         unfenced_destination = destination;
         window_functions.disable(window_owner);
+        if (early_color) SealReads();
       }
       const auto pre_present_result = FAILED(signal_result) ? signal_result : device12->GetDeviceRemovedReason();
       if (FAILED(pre_present_result)) {
@@ -1751,7 +1955,7 @@ class Frontend final : public IDXGISwapChain4 {
       pending_sync = sync;
       pending_flags = flags;
       pending_buffer_index = buffer_index;
-      if (!managed) {
+      if (!managed && !nvidia_vfg_output) {
         pending_gui_read = queued_gui_read && window_functions.prepare != &NexusTemporalPrepareWindowDx12 && !gui_reads_sealed;
       }
       pending = true;
@@ -1769,7 +1973,13 @@ class Frontend final : public IDXGISwapChain4 {
 #endif
     const bool host_gui_failed = pending_receipt.result == WindowResult::HOST_GUI_FAILED;
     const auto result = window_functions.present(window_owner, pending_sync, pending_flags, &pending_receipt);
-    if (managed) {
+    if (nvidia_vfg_output) {
+      // The VFG owner reads the Bridge textures on queue12 during Prepare
+      // and B copy. This tail also covers an executed copy whose own Signal
+      // failed. An unsealed read stays recorded for the next write or drain.
+      unfenced_vfg_scene = &scenes[1u - previous_scene];
+      SealReads();
+    } else if (managed) {
       RememberManagedReader();
     }
     if (host_gui_failed) {
@@ -1840,7 +2050,7 @@ class Frontend final : public IDXGISwapChain4 {
                                     sequence_color != nullptr ? sequence_color.Get() : raw_color.Get());
           }
         }
-      } else {
+      } else if (!nvidia_vfg_output) {
         window_functions.disable(window_owner);
       }
       pending = false;
@@ -2098,6 +2308,12 @@ class Frontend final : public IDXGISwapChain4 {
     const auto result = physical->SetFullscreenState(enabled, output);
     if (SUCCEEDED(result)) {
       fullscreen.Windowed = !enabled;
+      if (nvidia_vfg_output) {
+        BOOL exclusive = FALSE;
+        if (physical->GetFullscreenState(&exclusive, nullptr) == S_OK) {
+          fullscreen.Windowed = !exclusive;
+        }
+      }
       ++generation;
       display_cadence.ClearAccepted();
     }
@@ -2129,13 +2345,15 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return physical->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return physical->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
-    if (name != APPLICATION_FRAME_IDENTITY_DXGI) return physical->GetPrivateData(name, size, data);
+    const bool retry_identity = nvidia_vfg_output && name == NVIDIA_VFG_RETRY_DXGI;
+    if (!retry_identity && name != APPLICATION_FRAME_IDENTITY_DXGI) return physical->GetPrivateData(name, size, data);
+    std::shared_lock lock(frame_mutex);
+    if (retry_identity && !nvidia_vfg_retry) return DXGI_ERROR_NOT_FOUND;
     if (size == nullptr) return E_INVALIDARG;
     const auto capacity = *size;
     *size = sizeof(ApplicationFrameIdentityDxgi);
     if (data == nullptr) return S_OK;
     if (capacity < *size) return DXGI_ERROR_MORE_DATA;
-    std::shared_lock lock(frame_mutex);
     const ApplicationFrameIdentityDxgi identity{.buffer_generation = generation, .application_attempt = application_attempt};
     std::memcpy(data, &identity, sizeof(identity));
     return S_OK;
@@ -2207,27 +2425,21 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F* value) override { return physical->GetMatrixTransform(value); }
   HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE space, UINT* flags) override { return physical->CheckColorSpaceSupport(space, flags); }
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* value) override {
-    if (xefg_handoff.output_control == nullptr) return physical->SetHDRMetaData(type, size, value);
+    if (!nvidia_vfg_output && xefg_handoff.output_control == nullptr) return physical->SetHDRMetaData(type, size, value);
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
     return OutputControl()->SetHDRMetaData(type, size, value);
   }
 };
 
-}  // namespace renodx::addons::dlss5::temporal_backend::dx11_frontend
-
-extern "C" __declspec(dllexport) void NexusTemporalSupportsXeFGHandoffDx11() noexcept {}
-
-extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateConfiguredFrontendWithReceiptDx11(
-    const renodx::addons::dlss5::temporal_backend::CreateFrontendDx11* information,
-    const renodx::addons::dlss5::temporal_backend::WindowFunctionsDx12* functions,
-    renodx::addons::dlss5::temporal_backend::PrepareDx11FrameWithReceipt prepare_with_receipt,
-    void** owner, IDXGISwapChain4** output) noexcept {
-  using namespace renodx::addons::dlss5::temporal_backend;
+inline WindowResult CreateConfiguredFrontend(const CreateFrontendDx11* information, const WindowFunctionsDx12* functions,
+                                             PrepareDx11FrameWithReceipt prepare_with_receipt, void** owner,
+                                             IDXGISwapChain4** output, bool require_nvidia_vfg, bool metadata_prepare = false) noexcept {
   if (functions == nullptr || functions->create == nullptr || functions->prepare == nullptr
       || functions->disable == nullptr || functions->observe_present == nullptr
       || functions->begin_resize == nullptr || functions->end_resize == nullptr
-      || functions->destroy == nullptr || functions->present == nullptr) return WindowResult::INVALID_INPUT;
+      || functions->destroy == nullptr || functions->present == nullptr
+      || (require_nvidia_vfg && functions->query == nullptr)) return WindowResult::INVALID_INPUT;
   if (information == nullptr || owner == nullptr || output == nullptr || information->abi_version != WINDOW_ABI_VERSION
       || information->application_device == nullptr || information->bridge_device == nullptr
       || information->window.queue == nullptr || information->window.description == nullptr
@@ -2236,7 +2448,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   *owner = nullptr;
   *output = nullptr;
   try {
-    auto frontend = std::make_unique<dx11_frontend::Frontend>(*information, *functions, prepare_with_receipt);
+    auto frontend = std::make_unique<Frontend>(*information, *functions, prepare_with_receipt, require_nvidia_vfg, metadata_prepare);
     if (FAILED(frontend->initialization)) return frontend->creation_failure;
     *output = frontend.release();
     *owner = *output;
@@ -2244,6 +2456,41 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   } catch (...) {
     return WindowResult::FAILED;
   }
+}
+
+}  // namespace renodx::addons::dlss5::temporal_backend::dx11_frontend
+
+extern "C" __declspec(dllexport) void NexusTemporalSupportsXeFGHandoffDx11() noexcept {}
+
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateNvidiaVfgFrontendDx11(
+    const renodx::addons::dlss5::temporal_backend::CreateFrontendDx11* information,
+    const renodx::addons::dlss5::temporal_backend::WindowFunctionsDx12* functions,
+    renodx::addons::dlss5::temporal_backend::PrepareDx11FrameWithReceipt prepare_with_receipt,
+    void** owner, IDXGISwapChain4** output) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend;
+  return dx11_frontend::CreateConfiguredFrontend(information, functions, prepare_with_receipt, owner, output, true);
+}
+
+// The metadata callback must not submit GPU work or wait for the closed base.
+// The VFG owner may read final_color and its layer during Prepare. It reads
+// complete_base during Present, after that resource's own producer wait.
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateNvidiaVfgMetadataFrontendDx11(
+    const renodx::addons::dlss5::temporal_backend::CreateFrontendDx11* information,
+    const renodx::addons::dlss5::temporal_backend::WindowFunctionsDx12* functions,
+    renodx::addons::dlss5::temporal_backend::PrepareDx11FrameWithReceipt prepare_metadata,
+    void** owner, IDXGISwapChain4** output) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend;
+  if (prepare_metadata == nullptr) return WindowResult::INVALID_INPUT;
+  return dx11_frontend::CreateConfiguredFrontend(information, functions, prepare_metadata, owner, output, true, true);
+}
+
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateConfiguredFrontendWithReceiptDx11(
+    const renodx::addons::dlss5::temporal_backend::CreateFrontendDx11* information,
+    const renodx::addons::dlss5::temporal_backend::WindowFunctionsDx12* functions,
+    renodx::addons::dlss5::temporal_backend::PrepareDx11FrameWithReceipt prepare_with_receipt,
+    void** owner, IDXGISwapChain4** output) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend;
+  return dx11_frontend::CreateConfiguredFrontend(information, functions, prepare_with_receipt, owner, output, false);
 }
 
 extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateConfiguredFrontendDx11(

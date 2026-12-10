@@ -61,6 +61,7 @@ struct MonitorOutputRates {
   double submitted = 0.;
   double sdk_estimate = 0.;
   double accepted_multiplier = 0.;
+  std::optional<uint32_t> vfg_applied_multiplier;
   bool independent_attached = false;
   std::optional<output_framerate::DisplayIntervals> displayed_intervals;
 };
@@ -488,7 +489,8 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       };
       metric(inputs.summary.fps_label, inputs.summary.fps.c_str(), inputs.summary.fps_tip);
       metric("NR GPU", inputs.summary.gpu.c_str(), inputs.summary.gpu_tip);
-      metric("FG", fg_value, inputs.summary.fg_tip.c_str());
+      metric(inputs.output_rates.vfg_applied_multiplier ? "Applied to this window" : "FG",
+             fg_value, inputs.summary.fg_tip.c_str());
       if (pacing != nullptr) {
         const float left = ImGui::GetCursorPosX();
         const float width = ImGui::GetContentRegionAvail().x;

@@ -1,0 +1,24 @@
+{
+  "sdkVersion": "1.3.0.0",
+  "wheel": {
+    "filename": "nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl",
+    "version": "0.2.0.0",
+    "url": "https://pypi.nvidia.com/nvidia-vfx/nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl",
+    "sha256": "CEBAA12411F7E22B39293205C5C4D07B8073D14CA1E0E7727EE4375207A36445"
+  },
+  "runtime": [
+    "cudart64_12.dll",
+    "NVCVImage.dll",
+    "nvngxruntime.dll",
+    "NVVideoEffects.dll",
+    "nvVFXVideoFrameGeneration.dll"
+  ],
+  "embeddedModelDll": "nvVFXVideoFrameGeneration.dll",
+  "licenses": [
+    "NVIDIA-Open-Model-License-Agreements-24-10-2025.pdf",
+    "NVIDIA-Software-License-Agreement-2025.05.05.pdf",
+    "product-specific-terms-for-nvidia-ai-products-2025.05.05.pdf",
+    "ThirdPartyLicenses_VFX_SDK.txt",
+    "THIRD_PARTY.md"
+  ]
+}

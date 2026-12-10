@@ -240,10 +240,11 @@ class DesktopTests(unittest.TestCase):
         with mock.patch.object(desktop, 'ensure_foreground') as activate, \
                 mock.patch.object(desktop.time, 'sleep') as sleep:
             desktop.park_cursor(self.window)
-        activate.assert_called_once_with(self.window)
+            desktop.park_cursor(self.window, client_point=(220, 1020))
+        self.assertEqual(activate.call_args_list, [mock.call(self.window)] * 2)
         self.u.SetCursorPos.assert_not_called()
-        self.assertEqual(movements, [(0, 32763, 65535, 0xC001)])
-        sleep.assert_called_once_with(.12)
+        self.assertEqual(movements, [(0, 32763, 65535, 0xC001), (0, 1878, 30961, 0xC001)])
+        self.assertEqual(sleep.call_args_list, [mock.call(.12)] * 2)
 
     def test_park_cursor_movement_rejection_does_not_wait_for_frame(self):
         self.u.GetClientRect.side_effect = lambda hwnd, rect: (

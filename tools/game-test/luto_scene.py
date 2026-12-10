@@ -1,8 +1,9 @@
-"""Check Luto's main title in saved Windows OCR output, without running the game."""
+"""Reuse the exact Luto main-title check on a protected session or saved Windows OCR."""
 import argparse
 import json
 from pathlib import Path
 import re
+import time
 
 TITLE_LABELS = (
     frozenset(("新游戏", "选项", "制作团队", "退出到桌面")),
@@ -23,6 +24,32 @@ def read_title(path):
     if not isinstance(state, dict) or not isinstance(state.get("lines"), list):
         raise ValueError("Expected a Windows OCR object with a lines list")
     return in_main_title(state)
+
+
+def confirm_owned_title(session, deadline, *, phase="before", tick=time.monotonic, sleep=time.sleep):
+    """Recheck the main title on an existing independently owned game session."""
+    import desktop
+    import runner
+
+    if phase not in ("before", "after"):
+        raise ValueError("Use before or after for Luto title capture")
+    owner = session.window or {}
+    if (owner.get("termination_authorized") is not True
+            or Path(owner.get("path", "")).name.casefold() != "luto-win64-shipping.exe"
+            or owner.get("title", "").strip().casefold() != "luto"):
+        raise ValueError("Luto title requires this run's independently owned render window")
+    label = "luto-title-" + phase
+    while tick() < deadline:
+        desktop.require_foreground(owner, label)
+        state = session.observe(label)
+        desktop.require_foreground(owner, label)
+        if in_main_title(state) and tick() < deadline:
+            session.evidence(label)
+            receipt = dict(scene="main-title", phase=phase, identity=owner)
+            runner.dump(session.out / (label + "-receipt.json"), receipt)
+            return receipt
+        sleep(min(.65, max(0, deadline - tick())))
+    raise TimeoutError("Luto's four title labels were not confirmed " + phase)
 
 
 def main(argv=None):

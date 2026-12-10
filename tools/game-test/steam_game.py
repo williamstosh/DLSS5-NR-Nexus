@@ -1,5 +1,6 @@
 """Reuse the protected runner for Steam games with an evidenced launch path."""
 import argparse
+from contextlib import ExitStack
 import ctypes
 from pathlib import Path
 import json
@@ -19,26 +20,52 @@ import stray_scene
 import ffxv_scene
 import steam_tracking
 import virtual_controller
+import bridge_curse_scene
 
 
 PROFILES = {
     "ffxv": {
         "app_id": "637650", "install_dir": "FINAL FANTASY XV", "exe": "ffxv_s.exe",
-        "direct_steam_environment": True,
+        "direct_steam_environment": True, "direct_window_prefix": "FINAL FANTASY XV",
         "scenes": ("window", "hammerhead-05"),
     },
     "bridge-curse-dx12": {
         "app_id": "1611430", "install_dir": "TheBridgeCurse",
         "exe": "TBC/Binaries/Win64/TBC-Win64-Shipping.exe",
         "save_dir": "TBC/Saved/SaveGames", "save_glob": "*.sav",
-        "steam_uri": "steam://launch/1611430/option2", "required_argument": "-dx12",
+        "direct_steam_environment": True, "steam_arguments": ("-dx12",),
+        "scenes": ("window", "continue"),
+    },
+    "bg3-vulkan": {
+        "app_id": "1086940", "install_dir": "Baldurs Gate 3", "exe": "bin/bg3.exe",
+        "scenes": ("window", "continue-save"),
+    },
+    "mhr": {
+        "app_id": "1446780", "install_dir": "MonsterHunterRise", "exe": "MonsterHunterRise.exe",
+        "scenes": ("window", "title-probe"), "installed_mod": "renodx-mhrise.addon64",
+    },
+    "mafia-de": {
+        "app_id": "1030840", "install_dir": "Mafia Definitive Edition",
+        "exe": "mafiadefinitiveedition.exe", "direct_steam_environment": True,
+        "direct_window_titles": ("mafia: definitive edition", "mafia definitive edition",
+                                 "《四海兄弟: 最终版》"),
         "scenes": ("window",),
+    },
+    "forest": {
+        "app_id": "1326470", "install_dir": "Sons Of The Forest", "exe": "SonsOfTheForest.exe",
+        "scenes": ("window", "day-00"),
+    },
+    "pal7": {
+        "app_id": "1543030", "install_dir": "仙剑奇侠传七",
+        "exe": "Pal7/Binaries/Win64/Pal7-Win64-Shipping.exe",
+        "save_dir": "Pal7/Saved/steam", "save_glob": "*/*.sav",
+        "scenes": ("window", "continue-103"),
     },
     "stray": {
         "app_id": "1332010", "install_dir": "Stray",
         "exe": "Hk_project/Binaries/Win64/Stray-Win64-Shipping.exe",
         "save_dir": "Hk_project/Saved/SaveGames",
-        "scenes": ("window", "dead-city"),
+        "scenes": ("window", "dead-city", stray_scene.SLOT2_SCENE),
     },
 }
 MODULES = (
@@ -82,6 +109,9 @@ def has_flag(command, flag):
 
 def find_owned(cfg, launch):
     """The launch nonce, real Windows creation time and executable identify the child."""
+    if launch.get("bg3_broker"):
+        import bg3_steam
+        return bg3_steam.find_owned(cfg, launch)
     exe = Path(cfg["executable"])
     candidates = []
     nonce = launch.get("nonce")
@@ -117,6 +147,20 @@ def bound_windows(owner):
             and Path(window["path"]) == Path(owner["path"])]
 
 
+def direct_window_matches(title, cfg):
+    options = cfg.get("direct_window_titles")
+    if options:
+        return title.replace("\u200b", "").strip().casefold() in options
+    return title.upper().startswith(cfg.get("direct_window_prefix", ""))
+
+
+def mhr_title_text(text):
+    visible = re.sub(r"[^\w]", "", text.casefold())
+    name = any(w in visible for w in ("monsterhunterrise", "怪物猎人", "怪物獵人"))
+    prompt = any(w in visible for w in ("pressanykey", "pressanybutton", "按任意键", "按任意鍵"))
+    return name and prompt
+
+
 def recover_launch(cfg, out, existing):
     # Parent watchdog can see a Steam child that appeared after the worker stopped.
     # Use only an existing receipt for the actual request and the same nonce proof.
@@ -142,15 +186,14 @@ class SteamSession(runner.Session):
     def launch_direct_steam_game(self):
         self.launch_started = time.monotonic()
         deadline = self.launch_started + self.cfg["startup_timeout"]
-        # Match the verified FFXV route: the already running Steam client,
-        # the installed game EXE, and only a child-local Steam app environment.
+        # Bind the original process handle and use only a child-local Steam app environment.
         expected_steam = Path(self.cfg["steam"])
         steam = [row for row in runner.process_inventory(expected_steam)
                  if row.get("ExecutablePath") and Path(row["ExecutablePath"]) == expected_steam]
         if len(steam) != 1:
-            raise RuntimeError("FFXV requires its exact already running Steam client")
+            raise RuntimeError("Direct Steam launch requires its exact already running client")
         executable = Path(self.cfg["executable"])
-        argv = [str(executable)]
+        argv = [str(executable), *self.cfg.get("steam_args", ())]
         runner.dump(self.out / "startup-pending.json", dict(time=runner.stamp(), command=argv,
                     deadline=deadline, direct_child=True))
         env = os.environ | dict(SteamAppId=self.cfg["app_id"], SteamGameId=self.cfg["app_id"])
@@ -160,19 +203,19 @@ class SteamSession(runner.Session):
         actual = desktop.process_path(pid)
         identity = desktop.process_metrics(pid)
         if not actual or Path(actual) != executable or not identity:
-            raise RuntimeError("The directly launched PID was not the actual FFXV executable")
+            raise RuntimeError("The directly launched PID did not map the configured game executable")
         self.window = dict(pid=pid, created=identity["created"], path=str(executable), hwnd=0,
                            termination_authorized=True)
         if not desktop.same_process(self.window):
             self.window = None
-            raise RuntimeError("FFXV process identity changed before binding")
+            raise RuntimeError("Directly launched process identity changed before binding")
         runner.dump(self.out / "owned-process.json", self.window)
         self.event("steam_direct_child_bound", **self.window)
         while time.monotonic() < deadline and self.steam_game_child.poll() is None:
             matches = [window for window in bound_windows(self.window)
-                       if window["title"].upper().startswith("FINAL FANTASY XV")]
+                       if direct_window_matches(window["title"], self.cfg)]
             if len(matches) > 1:
-                raise RuntimeError("Multiple FF XV render windows for this process")
+                raise RuntimeError("Multiple render windows for this directly launched process")
             if matches and desktop.window_alive(matches[0]):
                 self.window = self.window | matches[0]
                 runner.dump(self.out / "owned-process.json", self.window)
@@ -180,7 +223,7 @@ class SteamSession(runner.Session):
                 self.event("window", **self.window)
                 return
             time.sleep(.4)
-        raise TimeoutError("The owned FF XV process did not open its verified window")
+        raise TimeoutError("The owned Steam game did not open its verified window")
 
     def launch(self):
         if runner.process_inventory(self.cfg["executable"]):
@@ -189,7 +232,16 @@ class SteamSession(runner.Session):
             self.launch_direct_steam_game()
             return
         deadline = time.monotonic() + self.cfg["startup_timeout"]
-        if self.cfg.get("steam_uri"):
+        if self.cfg.get("bg3_launcher"):
+            import bg3_steam
+
+            related = (self.cfg["bg3_launcher"], str(Path(self.cfg["executable"]).with_name("bg3_dx11.exe")))
+            if any(runner.process_inventory(path) for path in related):
+                raise RuntimeError("BG3 launcher or DirectX process is already running")
+            self.bg3_before_logs = set(Path(self.cfg["executable"]).parent.glob("network.*.log"))
+            argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"]]
+            proof = dict(bg3_broker=bg3_steam.log_start(self.cfg["steam"]))
+        elif self.cfg.get("steam_uri"):
             argv = [self.cfg["steam"], self.cfg["steam_uri"]]
             proof = dict(steam_log=steam_tracking.log_start(self.cfg["steam"]),
                          required_argument=self.cfg["required_argument"])
@@ -211,22 +263,263 @@ class SteamSession(runner.Session):
                 if not desktop.same_process(self.window):
                     raise RuntimeError("Owned game exited before its first usable window")
                 windows = bound_windows(self.window)
+                if self.cfg.get("pal7_engine_log"):
+                    windows = self.pal7_render_windows(windows)
+                if self.cfg.get("game") == "forest":
+                    windows = [window for window in windows if window["title"] == "SonsOfTheForest"]
+                if self.cfg.get("bg3_launcher"):
+                    windows = [window for window in windows if self.bg3_window_title(window)]
+                if self.cfg.get("game") == "mhr":
+                    windows = [window for window in windows if window["title"].strip() == "Monster Hunter Rise"]
                 if len(windows) > 1:
                     raise RuntimeError("Multiple windows belong to this game; refusing input")
                 if windows:
                     self.window.update(windows[0])
                     runner.dump(self.out / "owned-process.json", self.window)
-                    self.status["startup"] = ("steam_app_tracking_and_window_confirmed" if self.cfg.get("steam_uri")
+                    self.status["startup"] = ("steam_bg3_ancestry_and_window_confirmed"
+                                              if self.cfg.get("bg3_launcher") else
+                                              "steam_app_tracking_and_window_confirmed" if self.cfg.get("steam_uri")
                                               else "steam_nonce_and_window_confirmed")
                     self.event("window", **self.window)
                     return
             time.sleep(.35)
         raise TimeoutError("Steam did not produce the exact game process and a window")
 
+    def pal7_render_windows(self, windows):
+        import pal7_scene
+
+        title = Path(self.cfg["install"]).name
+        matches = [window for window in windows
+                   if window["title"] == title and desktop.window_alive(window)]
+        if not matches:
+            return []
+        try:
+            with Path(self.cfg["pal7_engine_log"]).open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 2_500_000))
+                log = stream.read(2_500_000).decode("utf-8", "replace")
+        except FileNotFoundError:
+            return []
+        started = datetime.fromtimestamp((self.window["created"] - FILETIME_EPOCH) / 1e7)
+        return matches if pal7_scene.login_ready(log, started) else []
+
+    def pal7_continue(self):
+        import pal7_scene
+
+        save = Path(self.cfg["save_path"])
+        template = Path(self.cfg["reference_image"])
+        if runner.sha(template) != self.cfg["reference_sha256"]:
+            raise RuntimeError("PAL7 reference changed after preflight")
+        deadline = time.monotonic() + self.cfg["load_timeout"]
+        scratch = self.out / "pal7-latest-menu.png"
+        engine = Path(self.cfg["pal7_engine_log"])
+        with pal7_scene.reference_image(template) as reference:
+            while time.monotonic() < deadline:
+                desktop.capture(self.window, scratch, activate=False)
+                with pal7_scene.Image.open(scratch) as image:
+                    found = pal7_scene.locate_continue(image, reference)
+                if found is not None:
+                    break
+                time.sleep(.35)
+            else:
+                raise TimeoutError("The owned PAL7 window did not show the verified 4K Continue menu")
+        if (pal7_scene.latest_continue_save(Path(self.cfg["pal7_save_root"])) != save
+                or runner.sha(save) != self.cfg["save_sha256"]):
+            raise RuntimeError("PAL7 Continue save changed after preflight")
+        x, y, scores = found
+        with engine.open("rb") as stream:
+            initial = os.fstat(stream.fileno())
+            offset = stream.seek(0, os.SEEK_END)
+            self.event("pal7_continue", point=[x, y], scores=scores, log_offset=offset,
+                       image_sha256=runner.sha(scratch))
+            desktop.click(self.window, x, y, activate=False)
+            while time.monotonic() < deadline:
+                desktop.require_foreground(self.window, "PAL7 save confirmation")
+                current = engine.stat()
+                count = current.st_size - offset
+                if (current.st_dev, current.st_ino) != (initial.st_dev, initial.st_ino) or count < 0:
+                    raise RuntimeError("PAL7 log rotated or truncated during Continue")
+                if count > 2_500_000:
+                    raise RuntimeError("PAL7 log exceeded the bounded scene window")
+                stream.seek(offset)
+                fresh = stream.read(count).decode("utf-8", "replace").rpartition("\n")[0]
+                if pal7_scene.loaded_save_103(fresh):
+                    self.status["save_load"] = "pal7_save_103_level_001_confirmed"
+                    runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="continue-103",
+                        save="103.sav", saved_file_sha256=self.cfg["save_sha256"], identity=self.window,
+                        observed_map="Level_001", game_log_bytes_after_click=count))
+                    return
+                time.sleep(.25)
+        raise TimeoutError("No scene receipt after the verified PAL7 Continue click")
+
+    def forest_day_00(self):
+        import forest_scene
+
+        directory = Path(self.cfg["reference_dir"])
+        references = forest_scene.load_references(directory)
+        for name, digest in self.cfg["reference_sha256"].items():
+            if runner.sha(directory / (name + ".png")) != digest:
+                raise RuntimeError("Forest reference changed after preflight: " + name)
+        scratch = self.out / "forest-latest.png"
+        save_root = Path(self.cfg["forest_save_root"])
+        log = Path(self.cfg["forest_engine_log"])
+        before_click = None
+
+        def observe():
+            desktop.capture(self.window, scratch, activate=False)
+            with forest_scene.Image.open(scratch) as image:
+                return forest_scene.normalize(image) if image.size == forest_scene.SIZE else forest_scene.Image.new("L", (1, 1))
+
+        def click(stage, x, y):
+            nonlocal before_click
+            if stage == "saves":
+                actual = {str(p): runner.sha(p) for p in forest_scene.save_inputs(save_root)}
+                if actual != self.cfg["forest_save_sha256"]:
+                    raise RuntimeError("The verified Forest Day 00 save changed after preflight")
+                stat = log.stat()
+                before_click = (stat.st_dev, stat.st_ino, stat.st_size)
+            desktop.click(self.window, x, y, activate=False)
+            self.event("forest_input", state=stage, point=[x, y])
+
+        def loaded():
+            with log.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                dev, ino, offset = before_click
+                count = stat.st_size - offset
+                if (stat.st_dev, stat.st_ino) != (dev, ino) or not 0 <= count <= 2_500_000:
+                    raise RuntimeError("Forest Player.log changed identity or exceeded the scene window")
+                stream.seek(offset)
+                return forest_scene.loaded_since_click(stream.read(count).decode("utf-8", "replace"))
+
+        def record(stage, image, scores):
+            image.save(self.out / ("forest-" + stage + ".png"))
+            self.event("forest_scene", state=stage, scores=scores)
+
+        scene = forest_scene.navigate(references, observe, click, record, loaded,
+                                      time.monotonic() + self.cfg["load_timeout"])
+        self.status["save_load"] = "forest_day_00_visual_and_log_confirmed"
+        runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window,
+                    save_sha256=self.cfg["forest_save_sha256"], **scene))
+
+    @staticmethod
+    def bg3_window_title(window):
+        title = window["title"].casefold()
+        return title.startswith("baldur") and "(vulkan)" in title
+
+    def bg3_continue(self):
+        import bg3_scene
+
+        save = Path(self.cfg["save_path"])
+        profile = Path(self.cfg["bg3_profiles"])
+        expected = self.cfg["bg3_save_name"]
+        started = False
+        needs_focus = True
+        previous = None
+        image = self.out / "bg3-latest-menu.png"
+        deadline = time.monotonic() + self.cfg["load_timeout"]
+        while time.monotonic() < deadline:
+            try:
+                if needs_focus:
+                    self.activate(startup_observation=True)
+                    needs_focus = False
+                desktop.capture(self.window, image, activate=False)
+            except desktop.WindowDestroyed:
+                if started:
+                    raise
+                # Some launches replace the first render HWND before any input.
+                if self.refresh_startup_window():
+                    if not self.bg3_window_title(self.window):
+                        raise RuntimeError("Recreated BG3 window is not the bound Vulkan renderer")
+                    needs_focus = True
+                previous = None
+                time.sleep(.25)
+                continue
+            proc = subprocess.run([self.cfg["ocr_executable"], str(image)], cwd=self.out,
+                                  capture_output=True, check=True, timeout=8)
+            observation = json.loads(proc.stdout.decode("utf-8-sig"))
+            if not started and bg3_scene.choose(observation["lines"], "title", ""):
+                desktop.key(self.window, "ENTER", seconds=.18, activate=False)
+                started = True
+                previous = None
+                self.event("bg3_title_started")
+                time.sleep(.9)
+                continue
+            decision = bg3_scene.choose(observation["lines"], "main", "", continue_target_proven=True)
+            if decision and decision[0] == "continue":
+                x, y = bg3_scene.point(decision[1])
+                if previous and abs(previous[0] - x) <= 12 and abs(previous[1] - y) <= 12:
+                    runner.dump(self.out / "bg3-menu.json", observation)
+                    break
+                previous = (x, y)
+            else:
+                previous = None
+            time.sleep(.55)
+        else:
+            raise TimeoutError("No unique BG3 Continue in two stable verified menu observations")
+        target, _ = bg3_scene.latest_story_save(profile, expected)
+        if target != save or runner.sha(save) != self.cfg["save_sha256"]:
+            raise RuntimeError("BG3 expected Continue save changed after preflight")
+        logs = [path for path in Path(self.cfg["executable"]).parent.glob("network.*.log")
+                if path not in self.bg3_before_logs
+                and path.stat().st_mtime_ns // 100 + FILETIME_EPOCH >= self.window["created"]]
+        if len(logs) != 1:
+            raise RuntimeError("Expected one newly created network log for the owned BG3 renderer")
+        log = logs[0]
+        with log.open("rb") as stream:
+            initial = os.fstat(stream.fileno())
+            if initial.st_size > 1 << 20:
+                raise RuntimeError("BG3 new network log already exceeds the startup bound")
+            prefix = stream.read(initial.st_size)
+            if len(prefix) != initial.st_size:
+                raise RuntimeError("BG3 network-log offset changed before Continue")
+            desktop.click(self.window, x, y, activate=False)
+            self.event("bg3_continue", point=[x, y], log_name=log.name, offset=len(prefix))
+            finish = time.monotonic() + 46
+            while time.monotonic() < finish:
+                desktop.require_foreground(self.window, "BG3 exact Continue confirmation")
+                current = log.stat()
+                if (current.st_dev, current.st_ino) != (initial.st_dev, initial.st_ino):
+                    raise RuntimeError("BG3 network log changed identity during Continue")
+                stream.seek(0)
+                raw = stream.read((1 << 21) + 1)
+                if len(raw) > (1 << 21) or not raw.startswith(prefix):
+                    raise RuntimeError("BG3 network log prefix changed during Continue or exceeded the guard")
+                suffix = raw[len(prefix):].rpartition(b"\n")[0]
+                if bg3_scene.loaded_exact_target(suffix, expected, require_running=True):
+                    self.status["save_load"] = "bg3_exact_save_and_both_running_confirmed"
+                    runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="continue-save",
+                        save_name=expected, save_sha256=self.cfg["save_sha256"], identity=self.window,
+                        network_log=log.name, log_offset=len(prefix), server_running=True, client_running=True))
+                    return
+                time.sleep(.3)
+        raise TimeoutError("BG3 did not confirm the expected save and both Running transitions")
+
+    def mhr_title_probe(self):
+        helper = Path(self.cfg["controller_path"])
+        if runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+            raise RuntimeError("Qualified title controller changed after preflight")
+        deadline = time.monotonic() + self.cfg["load_timeout"]
+        while time.monotonic() < deadline:
+            reading = self.observe("mhr-title")
+            if mhr_title_text(reading["text"]):
+                break
+            time.sleep(.55)
+        else:
+            raise TimeoutError("The owned Monster Hunter Rise window did not show the verified title prompt")
+        self.evidence("mhr-title")
+        pad = virtual_controller.BoundController(self.window, helper, self.out)
+        try:
+            pad.attach()
+            pad.press("A")
+        finally:
+            pad.close()
+        runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window,
+                    scene="title-probe", controller_a_readback=True))
+        self.status["functionality"] = "title_and_controller_readback_only"
+
     def verify_module(self):
         # Candidate matching and module loading are separate evidence; neither
         # implies that NR or FG ran. Companions can load later, in the collector.
-        required = Path(self.cfg["executable"]).parent / MODULES[0]
+        required = Path(self.cfg["executable"]).parent / self.cfg.get("required_module", MODULES[0])
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             if not desktop.same_process(self.window):
@@ -265,47 +558,84 @@ class SteamSession(runner.Session):
                     slot=5, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
 
     def smoke(self):
-        self.activate()
+        # BG3 observes and may rebind its initial Vulkan HWND before any input.
+        if self.cfg["steam_scene"] != "continue-save":
+            self.activate()
+        if self.cfg["steam_scene"] == "continue":
+            scene = bridge_curse_scene.navigate(
+                self.window, self.out, bridge_curse_scene.load_references(self.cfg["reference_dir"]),
+                time.monotonic() + self.cfg["load_timeout"], self.event)
+            self.status["save_load"] = "bridge_curse_checkpoint_confirmed"
+            runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window, **scene))
+        if self.cfg["steam_scene"] == "continue-save":
+            self.bg3_continue()
+        if self.cfg["steam_scene"] == "day-00":
+            self.forest_day_00()
+        if self.cfg["steam_scene"] == "continue-103":
+            self.pal7_continue()
         if self.cfg["steam_scene"] == "hammerhead-05":
             self.ffxv_05()
-        if self.cfg["steam_scene"] == "dead-city":
-            if runner.sha(Path(self.cfg["save_path"])) != self.cfg["save_sha256"]:
-                raise RuntimeError("Stray Slot 1 changed after preflight")
-            references = stray_scene.load_references(self.cfg["reference_dir"])
-            scratch = self.out / "latest.png"
+        if self.cfg["steam_scene"] in ("dead-city", stray_scene.SLOT2_SCENE):
+            self.stray_save_scene()
+        else:
+            self.verify_module()
+            if self.cfg["steam_scene"] == "title-probe":
+                self.mhr_title_probe()
+            self.capture_hold()
+        if self.cfg["steam_scene"] != "title-probe":
+            self.status["functionality"] = "game_entry_only_or_caller_capture"
 
-            def observe():
-                desktop.require_foreground(self.window, "Stray menu observation")
-                desktop.capture(self.window, scratch, activate=False)
-                return stray_scene.image(scratch)
+    def stray_save_scene(self):
+        scene = self.cfg["steam_scene"]
+        slot2 = scene == stray_scene.SLOT2_SCENE
+        slot = 2 if slot2 else 1
+        if runner.sha(Path(self.cfg["save_path"])) != self.cfg["save_sha256"]:
+            raise RuntimeError(f"Stray Slot {slot} changed after preflight")
+        load_references = stray_scene.load_slot2_references if slot2 else stray_scene.load_references
+        references = load_references(self.cfg["reference_dir"])
+        scratch = self.out / "latest.png"
+        images = self.out
+        if slot2:
+            images = self.out / runner.output_lifecycle.CAPTURE_REVIEW
+            images.mkdir(exist_ok=True)
 
-            def confirm():
-                desktop.key(self.window, "ENTER", seconds=.12, activate=False)
+        def observe():
+            desktop.require_foreground(self.window, "Stray menu observation")
+            desktop.capture(self.window, scratch, activate=False)
+            return stray_scene.image(scratch)
 
-            def record(stage, frame, result):
-                frame.save(self.out / ("navigation-" + stage + ".png"))
-                self.event("stray_navigation", state=stage, scores=result)
+        def confirm():
+            desktop.key(self.window, "ENTER", seconds=.12, activate=False)
 
+        def record(stage, frame, result):
+            frame.save(images / ("navigation-" + stage + ".png"))
+            self.event("stray_navigation", state=stage, scores=result)
+
+        with ExitStack() as input_lifetime:
             controller = None
-            try:
-                if self.cfg["navigation_input"] == "controller":
-                    path = Path(self.cfg["controller_path"])
-                    if runner.sha(path) != virtual_controller.VERIFIED_SHA256:
-                        raise RuntimeError("Qualified controller helper changed after preflight")
-                    controller = virtual_controller.BoundController(self.window, path, self.out)
-                    controller.attach()
-                self.event("stray_navigation_input", backend=self.cfg["navigation_input"])
+            if self.cfg["navigation_input"] == "controller":
+                path = Path(self.cfg["controller_path"])
+                if runner.sha(path) != virtual_controller.VERIFIED_SHA256:
+                    raise RuntimeError("Qualified controller helper changed after preflight")
+                controller = virtual_controller.BoundController(self.window, path, self.out)
+                input_lifetime.callback(controller.close)
+                controller.attach()
+            self.event("stray_navigation_input", backend=self.cfg["navigation_input"])
+            if slot2:
+                stray_scene.navigate_slot2(references, observe, controller.press, record, self.cfg["load_timeout"])
+                self.status["save_load"] = "stray_inside_wall_slot_2_visual_match"
+            else:
                 action = (lambda: controller.press("A")) if controller else confirm
                 stray_scene.navigate(references, observe, action, record, self.cfg["load_timeout"])
-            finally:
-                if controller:
-                    controller.close()
-            self.status["save_load"] = "stray_dead_city_slot_1_visual_match"
-            runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="dead-city",
-                slot=1, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
-        self.verify_module()
-        self.capture_hold()
-        self.status["functionality"] = "game_entry_only_or_caller_capture"
+                input_lifetime.close()
+                self.status["save_load"] = "stray_dead_city_slot_1_visual_match"
+
+            runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene=scene,
+                slot=slot, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
+            self.verify_module()
+            # Keep Slot 2's controller attached through capture, as in the
+            # confirmed run. Detaching can pause Stray after the world check.
+            self.capture_hold()
 
     def shutdown(self):
         if not self.window:
@@ -383,17 +713,21 @@ def resolve_target(args):
     save_glob = profile.get("save_glob", "*/Slots/Slot_*/Data.sav")
     saves = sorted(savedir.glob(save_glob)) if savedir is not None and savedir.is_dir() else []
     protected += [str(path) for path in saves]
+    primary = MODULES[0]
+    if not args.candidate_dir and not (binary / primary).is_file() and profile.get("installed_mod"):
+        primary = profile["installed_mod"]
+    modules = (primary, *MODULES[1:])
     expected = {}
-    for relative in MODULES:
+    for relative in modules:
         path = binary / relative
-        if relative == MODULES[0] or path.is_file():
+        if relative == primary or path.is_file():
             expected[relative] = runner.sha(path)
             protected.append(str(path))
     if args.candidate_dir:
         declared = args.candidate_dir.resolve(strict=True)
-        for relative in MODULES:
+        for relative in modules:
             path = declared / relative
-            if relative == MODULES[0] or path.is_file():
+            if relative == primary or path.is_file():
                 if relative not in expected or runner.sha(path) != expected[relative]:
                     raise ValueError("Selected candidate is not installed: " + relative)
     cfg = dict(game=args.game, platform="steam", steam_scene=args.scene, app_id=profile["app_id"],
@@ -401,7 +735,7 @@ def resolve_target(args):
                steam=str(steam / "steam.exe"), steam_args=args.launch_arg, steam_build_id=build_id,
                manifest_sha256=runner.sha(manifest), lock_files=protected,
                logs=["ReShade.log", "OptiScaler.log", "RenoDX-DLSS5-crash.log"],
-               required_module=MODULES[0], addon_sha256=expected[MODULES[0]], module_sha256=expected,
+               required_module=primary, addon_sha256=expected[primary], module_sha256=expected,
                candidate_dir=str(args.candidate_dir.resolve()) if args.candidate_dir else None,
                startup_timeout=65, load_timeout=70, capture_hold_seconds=args.capture_seconds,
                run_timeout=175 + args.capture_seconds)
@@ -410,20 +744,145 @@ def resolve_target(args):
             raise ValueError("This Steam launch option is fixed; app arguments are not added to its URI")
         cfg.update(steam_uri=profile["steam_uri"], required_argument=profile["required_argument"])
         cfg["steam_tracking_log"] = steam_tracking.log_start(cfg["steam"])["path"]
-    if args.scene == "dead-city":
+    if profile.get("steam_arguments"):
+        if args.launch_arg:
+            raise ValueError("The Bridge Curse profile supplies the fixed DX12 argument")
+        cfg["steam_args"] = list(profile["steam_arguments"])
+        settings = Path(os.environ["LOCALAPPDATA"]) / "TBC/Saved/Config/WindowsNoEditor"
+        cfg["lock_files"].extend(str(path) for path in sorted(settings.glob("*.ini")))
+        if savedir is not None:
+            cloud_index = savedir / "steam_autocloud.vdf"
+            if cloud_index.is_file():
+                cfg["lock_files"].append(str(cloud_index))
+    if args.scene == "continue":
+        references = args.reference_dir or runner.ROOT / ".local/game-test/bridge-curse-reference"
+        bridge_curse_scene.load_references(references)
+        cfg["reference_dir"] = str(references.resolve())
+    if args.scene in ("dead-city", stray_scene.SLOT2_SCENE):
+        slot2 = args.scene == stray_scene.SLOT2_SCENE
+        if slot2 and args.reference_dir is None:
+            raise ValueError("Stray Slot 2 requires --reference-dir with the matching slot2-*.png images")
         cfg.update(input_profile(args))
+        if slot2 and (cfg["navigation_input"] != "controller" or Path(cfg["reference_dir"]).drive.upper() != "D:"):
+            raise ValueError("Stray Slot 2 requires the qualified controller and matching local D: references")
         if cfg.get("controller_path"):
             cfg["lock_files"].append(cfg["controller_path"])
-        stray_scene.load_references(cfg["reference_dir"])
-        first_slots = [path for path in saves if path.parent.name == "Slot_1"]
-        if len(first_slots) != 1:
-            raise ValueError("Dead City requires a unique installed Steam Slot 1 save")
-        save = first_slots[0]
-        if stray_scene.saved_zone(save) != stray_scene.DEAD_CITY:
-            raise ValueError("Stray Slot 1 does not point to the supported Dead City scene")
+        load_references = stray_scene.load_slot2_references if slot2 else stray_scene.load_references
+        load_references(cfg["reference_dir"])
+        slot, zone = (2, stray_scene.INSIDE_WALL) if slot2 else (1, stray_scene.DEAD_CITY)
+        matching_saves = [path for path in saves if path.parent.name == f"Slot_{slot}"]
+        if len(matching_saves) != 1:
+            raise ValueError(f"Stray requires a unique installed Steam Slot {slot} save")
+        save = matching_saves[0]
+        if stray_scene.saved_zone(save) != zone:
+            raise ValueError(f"Stray Slot {slot} does not point to the selected scene")
         cfg.update(save_path=str(save), save_sha256=runner.sha(save))
     if profile.get("direct_steam_environment"):
+        cfg.update(direct_steam_environment=True, direct_window_prefix=profile.get("direct_window_prefix", ""),
+                   direct_window_titles=profile.get("direct_window_titles", ()))
+    if args.game == "ffxv":
         configure_ffxv(cfg, args)
+    if args.game == "bg3-vulkan":
+        import bg3_scene
+        import bg3_steam
+
+        if args.launch_arg:
+            raise ValueError("The verified BG3 launch relies on the already configured Steam options")
+        launcher = (install / "Launcher/LariLauncher.exe").resolve(strict=True)
+        if not launcher.is_file() or not launcher.is_relative_to(install):
+            raise ValueError("BG3 registered launcher escaped its Steam installation")
+        data = Path(os.environ["LOCALAPPDATA"]) / "Larian Studios/Baldur's Gate 3"
+        profiles = data / "PlayerProfiles"
+        graphics = (data / "graphicSettings.lsx").resolve(strict=True)
+        cfg.update(bg3_launcher=str(launcher), bg3_profiles=str(profiles),
+                   bg3_steam_logs={name: value["path"] for name, value in bg3_steam.log_start(cfg["steam"]).items()},
+                   startup_timeout=55, load_timeout=66, run_timeout=198 + args.capture_seconds)
+        cfg["lock_files"].append(str(graphics))
+        saves = sorted(profiles.glob("*/Savegames/Story/*/*.lsv"))
+        if args.scene == "continue-save":
+            selected = args.save_name
+            local = None
+            if not selected:
+                path = runner.ROOT / ".local/game-test/bg3-vulkan.json"
+                local = json.loads(path.read_text(encoding="utf-8-sig"))
+                selected = local["save_name"]
+            target, saves = bg3_scene.latest_story_save(profiles, selected)
+            digest = runner.sha(target)
+            if local and digest != local["save_sha256"].lower():
+                raise ValueError("BG3 local exact Continue save hash changed")
+            cfg.update(bg3_save_name=selected, save_path=str(target), save_sha256=digest,
+                       navigation_input="keyboard-and-mouse")
+        cfg["lock_files"].extend(str(path) for path in saves)
+    if args.game == "mhr":
+        saves = sorted((steam / "userdata").glob("*/1446780/remote/win64_save/*.bin"))
+        if not saves:
+            raise ValueError("Expected Monster Hunter Rise Steam save files")
+        cfg["lock_files"].extend(str(path) for path in saves)
+        cfg.update(startup_timeout=45, load_timeout=65, run_timeout=132 + args.capture_seconds)
+        if args.scene == "title-probe":
+            if args.input_mode == "keyboard":
+                raise ValueError("The verified Monster Hunter Rise title probe uses the virtual controller")
+            helper = (args.controller_path or runner.ROOT / ".local/game-test/xinput-readback.exe").resolve(strict=True)
+            if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+                raise ValueError("Use the qualified local D: XInput helper")
+            cfg.update(controller_path=str(helper), navigation_input="controller")
+            cfg["lock_files"].append(str(helper))
+    if args.game == "mafia-de":
+        if args.launch_arg:
+            raise ValueError("The verified Mafia direct launch uses its installed EXE without extra arguments")
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+            documents = Path(os.path.expandvars(winreg.QueryValueEx(key, "Personal")[0]))
+        profile_path = documents / "My Games/Mafia Definitive Edition"
+        saves = sorted(path for path in profile_path.rglob("*") if path.is_file()
+                       and path.suffix.casefold() in (".sav", ".pf", ".cfg", ".vdf"))
+        if not any(path.suffix.casefold() == ".sav" for path in saves):
+            raise ValueError("Mafia's installed player-save files are missing")
+        modules = [binary / name for name in ("dxgi.dll", "renodx-mafiade.addon64", "nvngx_dlssnr.dll")
+                   if (binary / name).is_file()]
+        cfg["lock_files"].extend(str(path) for path in [*saves, *modules])
+        cfg.update(startup_timeout=55, run_timeout=90 + args.capture_seconds)
+    if args.game == "forest":
+        import forest_scene
+
+        source = Path(os.environ["USERPROFILE"]) / "AppData/LocalLow/Endnight/SonsOfTheForest"
+        settings = source / "SonsGameSettings.cfg"
+        save_tree = source / "Saves"
+        saves = sorted(path for path in save_tree.rglob("*") if path.is_file())
+        if not settings.is_file() or not saves:
+            raise ValueError("Forest installed settings or protected save tree missing")
+        cfg["lock_files"].extend(str(path) for path in [settings, *saves])
+        cfg.update(forest_save_root=str(save_tree), forest_engine_log=str(source / "Player.log"),
+                   load_timeout=115, run_timeout=205 + args.capture_seconds)
+        if args.scene == "day-00":
+            targets = forest_scene.save_inputs(save_tree)
+            directory = (args.reference_dir or runner.ROOT / ".local/game-test/forest-reference").resolve(strict=True)
+            if directory.drive.upper() != "D:":
+                raise ValueError("Forest references must be local to D:")
+            forest_scene.load_references(directory)
+            cfg.update(reference_dir=str(directory), reference_sha256={
+                           name: runner.sha(directory / (name + ".png")) for name in forest_scene.REGIONS},
+                       forest_save_sha256={str(path): runner.sha(path) for path in targets},
+                       navigation_input="mouse")
+    if args.game == "pal7":
+        import pal7_scene
+
+        source = Path(os.environ["LOCALAPPDATA"]) / "Pal7/Saved"
+        config = source / "Config/WindowsNoEditor/GameUserSettings.ini"
+        cfg.update(pal7_engine_log=str(source / "Logs/Pal7.log"), startup_timeout=70)
+        if config.is_file():
+            cfg["lock_files"].append(str(config))
+        if args.scene == "continue-103":
+            save = pal7_scene.latest_continue_save(savedir)
+            reference_dir = args.reference_dir or runner.ROOT / ".local/game-test/pal7-reference"
+            reference = (reference_dir / pal7_scene.CONTINUE_IMAGE).resolve(strict=True)
+            if reference.drive.upper() != "D:":
+                raise ValueError("PAL7 reference must be local to D:")
+            with pal7_scene.reference_image(reference):
+                pass
+            cfg.update(pal7_save_root=str(savedir), save_path=str(save), save_sha256=runner.sha(save),
+                       reference_image=str(reference), reference_sha256=runner.sha(reference),
+                       navigation_input="mouse")
     if args.capture_script:
         script = runner.capture_script_path(args.capture_script)
         cfg.update(capture_script=str(script), capture_script_sha256=runner.sha(script))
@@ -450,6 +909,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", required=True, choices=PROFILES)
     parser.add_argument("--scene", default="window")
+    parser.add_argument("--save-name", help="Exact existing BG3 Continue save directory name (otherwise local profile)")
     parser.add_argument("--reference-dir", type=Path)
     parser.add_argument("--input-mode", choices=("auto", "controller", "keyboard"), default="auto")
     parser.add_argument("--controller-path", type=Path)
@@ -463,10 +923,12 @@ def main():
     if bool(args.capture_script) != bool(args.capture_seconds) or not (
             args.capture_seconds == 0 or 10 <= args.capture_seconds <= 360):
         parser.error("Provide --capture-script and --capture-seconds (10-360) together")
-    if args.scene not in ("dead-city", "hammerhead-05") and (args.input_mode != "auto" or args.controller_path):
-        parser.error("Controller options require the Stray Dead City or FF XV Hammerhead scene")
+    if args.scene not in ("dead-city", stray_scene.SLOT2_SCENE, "hammerhead-05", "title-probe") and (args.input_mode != "auto" or args.controller_path):
+        parser.error("Controller options require a matching game navigation or title-probe scene")
     if args.controller_path and args.input_mode == "keyboard":
         parser.error("--controller-path requires controller or auto input")
+    if args.save_name is not None and (args.game, args.scene) != ("bg3-vulkan", "continue-save"):
+        parser.error("--save-name applies to BG3 continue-save only")
     if not args.preflight and PROFILES[args.game].get("steam_uri"):
         parser.error("Steam URI entry is preflight-only until launch-request ownership can be verified")
     verify_write_scope(args.output_root)
@@ -482,6 +944,8 @@ def main():
         if runner.process_inventory(cfg["executable"]):
             raise RuntimeError("An existing game session cannot be adopted")
         output = runner.local_output_root(args.output_root)
+        if (args.game, args.scene) in (("bg3-vulkan", "continue-save"), ("mhr", "title-probe")):
+            cfg["ocr_executable"] = runner.prepare_ocr(cfg, output)
         out = output / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
         return runner.run_trials(cfg, out, retries=0)
 

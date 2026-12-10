@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cwchar>
 #include <future>
 #include <iostream>
 #include <map>
@@ -432,7 +433,18 @@ struct ManagedDx11Peer {
 };
 
 int wmain(int count, wchar_t** arguments) {
-  if (count != 2) return 2;
+  const bool native_output_limit = (count == 3 || count == 4) && std::wstring_view(arguments[2]) == L"--native-output-limit";
+  if (count != 2 && !native_output_limit) return 2;
+  uint32_t native_target_fps = 40;
+  if (native_output_limit && count == 4) {
+    wchar_t* end = nullptr;
+    const auto target = std::wcstoull(arguments[3], &end, 10);
+    if (*end != L'\0' || arguments[3][0] < L'0' || arguments[3][0] > L'9' || target == 0 || target > UINT32_MAX) {
+      std::wcerr << L"Provide a positive integer output cap after --native-output-limit\n";
+      return 2;
+    }
+    native_target_fps = static_cast<uint32_t>(target);
+  }
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   std::cout << std::unitbuf;
   std::cerr << std::unitbuf;
@@ -443,6 +455,242 @@ int wmain(int count, wchar_t** arguments) {
   ComPtr<IDXGISwapChain4> swapchain;
   Observations observations, dx11_observations;
   try {
+    if (std::wstring_view(arguments[1]) == L"--output-limit-contract") {
+      struct LimitSwapchain final : DriverSwapchain {
+        LimitSwapchain() : DriverSwapchain(nullptr, nullptr) {}
+
+        backend::OutputLimitRequestDxgi request{.buffer_generation = 1, .target_fps = 20};
+        backend::OutputLimitStatusDxgi status;
+        backend::fg_dx12::Window* owner = nullptr;
+        uint64_t ready_i = 0;
+        UINT native_presents = 0, base_calls = 0, tests = 0;
+        UINT live_fps = 20, cap_reads = 0, withdraw_on_read = 0;
+        bool owns_limit = true, native_interpolation = true;
+        HRESULT next_result = S_OK;
+
+        HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+          if (name != backend::INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI) return DXGI_ERROR_NOT_FOUND;
+          if (*size < sizeof(request)) return DXGI_ERROR_MORE_DATA;
+          *size = sizeof(request);
+          *static_cast<backend::OutputLimitRequestDxgi*>(data) = request;
+          return S_OK;
+        }
+
+        HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override {
+          if (name != backend::INDEPENDENT_FG_OUTPUT_LIMIT_STATUS_DXGI || size != sizeof(status)) return E_INVALIDARG;
+          status = *static_cast<const backend::OutputLimitStatusDxgi*>(data);
+          return S_OK;
+        }
+
+        HRESULT STDMETHODCALLTYPE Present(UINT, UINT flags) override {
+          if ((flags & DXGI_PRESENT_TEST) != 0) {
+            ++tests;
+            return S_OK;
+          }
+          ++base_calls;
+          const auto result = std::exchange(next_result, S_OK);
+          if (result == S_OK) {
+            ++native_presents;
+            if (std::exchange(ready_i, 0) != 0) {
+              ++owner->status.generated_callbacks;
+              native_presents += native_interpolation;
+            }
+          }
+          return result;
+        }
+
+        HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* count) override {
+          *count = native_presents;
+          return S_OK;
+        }
+
+        UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return 0; }
+      } chain;
+
+      using namespace std::chrono_literals;
+      backend::fg_dx12::Window owner;
+      owner.swapchain = &chain;
+      owner.primary_owned = false;
+      owner.output_limit_source_active = true;
+      chain.owner = &owner;
+      chain.request.read_current = +[](uintptr_t frontend) noexcept -> uint32_t {
+        auto& limit = *reinterpret_cast<LimitSwapchain*>(frontend);
+        if (++limit.cap_reads == limit.withdraw_on_read) limit.live_fps = 0;
+        return limit.owns_limit ? limit.live_fps : 0u;
+      };
+      chain.request.frontend = reinterpret_cast<uintptr_t>(&chain);
+      backend::WindowReceiptDx12 receipt{.backend_sequence = 1, .generation_scheduled = true};
+      const auto present = [&](UINT flags = 0) { return NexusTemporalPresentWindowDx12(&owner, 0, flags, &receipt); };
+      require(present(DXGI_PRESENT_TEST) == S_OK && chain.tests == 1 && chain.base_calls == 0
+                  && chain.status.limit.owner == backend::PacingOwner::UNCONFIRMED,
+              "DXGI TEST leaves an unbound FFX cap untouched");
+      chain.ready_i = 1;
+      require(present() == S_OK && chain.native_presents == 2 && chain.status.limit.target_fps == 20
+                  && chain.status.limit.owner == backend::PacingOwner::NEXUS,
+              "FFX source budget binds on accepted B and real SDK interpolation evidence");
+      receipt.backend_sequence = 2;
+      chain.ready_i = 2;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING && chain.base_calls == 1
+                  && receipt.backend_sequence == 2 && chain.status.limit.software_waits == 0,
+              "busy source budget leaves the same IP input and SDK untouched");
+      const auto paced_start = backend::fg_limit::Clock::now();
+      require(present() == S_OK && chain.native_presents == 4 && chain.status.limit.software_waits == 1
+                  && backend::fg_limit::Clock::now() - paced_start >= 75ms,
+              "two submitted pictures share one 100ms source turn");
+      receipt.backend_sequence = 3;
+      require(present() == S_OK && chain.native_presents == 5 && chain.status.limit.software_waits == 2
+                  && owner.output_limit_budget.NextBaseFrames(true) == 1,
+              "a scheduled pair without an SDK I receipt charges the one real B");
+      const auto before_busy = owner.output_limit_clock.Deadline(20, 1);
+      std::this_thread::sleep_until(before_busy);
+      chain.next_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+                  && owner.output_limit_clock.Deadline(20, 1) == before_busy,
+              "SDK busy does not advance the source clock");
+      chain.request.buffer_generation = 2;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.buffer_generation == 2
+                  && chain.status.limit.software_waits == 0,
+              "new physical generation starts with zero old budget debt");
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING, "the same retained B has cap debt");
+      chain.live_fps = 0;
+      const auto cap_reads = chain.cap_reads;
+      require(present(DXGI_PRESENT_TEST) == S_OK && chain.cap_reads == cap_reads
+                  && chain.status.limit.target_fps == 20,
+              "DXGI TEST does not refresh or mutate the held budget");
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.request.target_fps == 20
+                  && chain.status.limit.target_fps == 0 && chain.status.limit.owner == backend::PacingOwner::UNCONFIRMED,
+              "the same B sees zero without a new Prepare or private request");
+      chain.live_fps = 20;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.target_fps == 20
+                  && present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING,
+              "same bound frontend can re-enable the cap and acquire new debt");
+      chain.owns_limit = false;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.target_fps == 0
+                  && chain.status.limit.owner == backend::PacingOwner::UNCONFIRMED,
+              "foreign takeover withdraws the cap before retrying the same B");
+      chain.owns_limit = true;
+      chain.live_fps = 2;
+      require(present() == S_OK && chain.status.limit.target_fps == 2, "blocking cap begins with an accepted B");
+      chain.withdraw_on_read = chain.cap_reads + 2;
+      require(present() == S_OK && chain.cap_reads == chain.withdraw_on_read && chain.status.limit.target_fps == 0
+                  && chain.status.limit.software_waits == 0,
+              "blocking Present re-reads zero while waiting and discards the former turn");
+      chain.live_fps = 20;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK, "re-enabled owned output starts a new source turn");
+      receipt.generation_scheduled = false;
+      NexusTemporalDisableWindowDx12(&owner);
+      const auto before_fallback = chain.native_presents;
+      require(!owner.output_limit_source_active
+                  && present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+                  && chain.native_presents == before_fallback && chain.status.limit.target_fps == 20,
+              "frontend generation disable on a missing guide retains the owned B's budget");
+      require(present() == S_OK && chain.native_presents == before_fallback + 1
+                  && chain.status.limit.software_waits == 1 && owner.output_limit_budget.NextBaseFrames(true) == 1,
+              "the retained physical B pays for one frame");
+      chain.owns_limit = false;
+      NexusTemporalDisableWindowDx12(&owner);
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.target_fps == 0
+                  && chain.status.limit.owner == backend::PacingOwner::UNCONFIRMED,
+              "revoked ownership ignores a stale nonzero request");
+      owner.output_limit_source_active = true;
+      chain.owns_limit = true;
+      chain.live_fps = 0;
+      require(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && chain.status.limit.software_waits == 0,
+              "zero cap passes the original call");
+
+      chain.live_fps = 5;
+      const auto begin_media = [&](uint64_t sequence) {
+        owner.media_present = {.source = {.timing = {.identified = true}, .epoch = 3, .sequence = sequence},
+                               .missed_interpolation = true};
+        receipt = {.source_epoch = 3, .source_sequence = sequence};
+        owner.PresentMediaInterpolation(0, 0, chain.native_presents, receipt);
+      };
+      const auto native_before_media = chain.native_presents;
+      begin_media(1);
+      const auto due_b = owner.output_limit_clock.Deadline(5, 1);
+      const auto two_more_turns = owner.output_limit_clock.Deadline(5, 2);
+      require(chain.status.limit.owner == backend::PacingOwner::NEXUS && owner.status.media_generated_presents == 1
+                  && chain.native_presents == native_before_media + 1 && receipt.generation_scheduled,
+              "real manual I starts its own cap turn before B attempts to present");
+      chain.next_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      const auto busy_b = present();
+      NexusTemporalObserveWindowPresentDx12(&owner, busy_b);
+      require(busy_b == DXGI_ERROR_WAS_STILL_DRAWING && owner.output_limit_clock.Deadline(5, 1) == due_b
+                  && owner.status.media_generated_presents == 1 && owner.status.accepted_app_presents == 0,
+              "busy B leaves accepted I charged and leaves B pending");
+      const auto accepted_b = present();
+      const auto returned_b = backend::fg_limit::Clock::now();
+      NexusTemporalObserveWindowPresentDx12(&owner, accepted_b);
+      require(accepted_b == S_OK && returned_b >= due_b && returned_b < two_more_turns
+                  && chain.native_presents == native_before_media + 2 && owner.status.media_generated_presents == 1
+                  && owner.status.accepted_app_presents == 1 && chain.status.limit.software_waits == 1,
+              "retried B spends only one turn without sending or charging I again");
+
+      begin_media(2);
+      const auto due_after_second_i = owner.output_limit_clock.Deadline(5, 1);
+      chain.next_result = DXGI_ERROR_DEVICE_REMOVED;
+      const auto failed_b = present();
+      NexusTemporalObserveWindowPresentDx12(&owner, failed_b);
+      require(failed_b == DXGI_ERROR_DEVICE_REMOVED && owner.output_limit_clock.Deadline(5, 1) == due_after_second_i
+                  && chain.native_presents == native_before_media + 3 && owner.status.media_generated_presents == 2
+                  && owner.status.accepted_app_presents == 1 && !owner.media_present.source.timing.identified,
+              "terminal B clears the pending source while preserving its already accepted manual I");
+
+      chain.live_fps = 200;
+      chain.native_interpolation = false;
+      const auto before_composed = owner.status.generated_callbacks;
+      const auto before_physical = chain.native_presents;
+      for (uint32_t sequence = 1; sequence <= 9; ++sequence) {
+        const bool composited = (sequence % 2 != 0);
+        receipt = {.backend_sequence = sequence, .generation_scheduled = composited};
+        if (composited) chain.ready_i = sequence;
+        else NexusTemporalDisableWindowDx12(&owner);
+        require(present() == S_OK, "physical baseline with SDK-composed I");
+      }
+      require(owner.status.generated_callbacks == before_composed + 5 && chain.native_presents == before_physical + 9
+                  && owner.output_limit_budget.NextBaseFrames(true) == 1,
+              "interleaved generation disable and unpresented compositions each cost one physical B");
+      ++chain.native_presents;  // A delayed real I from an earlier pair.
+      receipt = {.backend_sequence = 10};
+      const auto late_i_due = owner.output_limit_clock.Deadline(200, 2);
+      require(present() == S_OK && backend::fg_limit::Clock::now() >= late_i_due
+                  && chain.native_presents == before_physical + 11 && owner.output_limit_budget.NextBaseFrames(true) == 1,
+              "a preceding late I uses one extra turn and does not change later group size");
+
+      backend::ffx_pacing::SourceOutputBudget asynchronous;
+      asynchronous.Observe(100);
+      require(asynchronous.AcceptBase(101, true) == 1 && asynchronous.AcceptBase(std::nullopt, true) == 1,
+              "B remains accounted when the driver sample is unavailable");
+      asynchronous.Observe(103);
+      require(asynchronous.NextBaseFrames(true) == 2 && asynchronous.AcceptBase(103, true) == 2
+                  && asynchronous.AcceptBase(105, true) == 1,
+              "a proved late I stays paid when a queued B subsequently catches up");
+      asynchronous.AcceptManualInterpolation(105, 106);
+      require(asynchronous.AcceptBase(107, false) == 1 && asynchronous.NextBaseFrames(true) == 1,
+              "the aggregate counter cannot charge a manual I already paid separately");
+
+      backend::ffx_pacing::PhysicalOutputLimit physical;
+      physical.Configure(20);
+      require(!physical.Read().executing, "request alone does not identify the Vulkan physical executor");
+      {
+        const auto turn = physical.BeforePresent();
+        require(!physical.Read().executing && !turn.waited, "first physical attempt has no prior debt or acceptance");
+        physical.Accepted(turn, backend::fg_limit::Clock::now());
+        require(physical.Read().executing, "first accepted physical picture starts tracking the active cap");
+      }
+      {
+        const auto turn = physical.BeforePresent();
+        require(turn.waited, "second actual picture on this output waits for the shared physical cap");
+        physical.Accepted(turn, backend::fg_limit::Clock::now());
+      }
+      require(physical.Read().software_waits == 1, "physical gate counts only an accepted wait");
+      physical.Configure(0);
+      const auto bypass = physical.BeforePresent();
+      require(!bypass.writer.owns_lock() && !physical.Read().executing && physical.Read().software_waits == 0,
+              "zero physical cap withdraws the owner and wait state");
+      std::cout << "FFX_OUTPUT_LIMIT_CONTRACT DXGI=source Vulkan=physical 2x=2 B-only=1\n";
+      return 0;
+    }
     if (std::wstring_view(arguments[1]) == L"--media-scheduling-contract") {
       struct TestSwapchain final : DriverSwapchain {
         TestSwapchain() : DriverSwapchain(nullptr, nullptr) {}
@@ -457,6 +705,7 @@ int wmain(int count, wchar_t** arguments) {
           return result;
         }
 
+        HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return DXGI_ERROR_NOT_FOUND; }
         UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return 0; }
       } chain;
 
@@ -601,6 +850,8 @@ int wmain(int count, wchar_t** arguments) {
     adapter->GetDesc1(&adapter_description);
     require(!managed_dx11 || (adapter_description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0,
             "Managed DX11 software fixture requires a software adapter");
+    require(!native_output_limit || (adapter_description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0,
+            "Native output-limit fixture requires a hardware adapter");
     std::wcout << L"Adapter=" << adapter_description.Description << L'\n';
     ComPtr<ID3D12Device> device;
     require(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))), "Device creation failed");
@@ -1542,6 +1793,25 @@ int wmain(int count, wchar_t** arguments) {
     const backend::CreateWindowDx12 information{.queue = queue.Get(), .factory = observed_factory.Get(), .window = hwnd, .description = &description, .library_path = arguments[1], .observer = Observe, .observer_context = &observations};
     const auto created = NexusTemporalCreateWindowDx12(&information, &window, &swapchain);
     require(created == backend::WindowResult::READY, "Real SDK window creation failed");
+    constexpr uint64_t BUFFER_GENERATION = 1;
+    uint32_t live_output_fps = 0;
+    struct LimitSample {
+      backend::fg_limit::Clock::time_point at;
+      uint64_t source;
+      uint32_t physical;
+      backend::OutputLimitStatusDxgi status;
+    };
+    // Endpoints are accepted source ordinals, after each setting settles.
+    constexpr std::array sample_at{8u, 24u, 36u, 52u, 64u, 80u};
+    std::array<LimitSample, sample_at.size()> limit_samples{};
+    size_t sample = 0;
+    if (native_output_limit) {
+      const backend::OutputLimitRequestDxgi cap_request{.buffer_generation = BUFFER_GENERATION,
+          .read_current = +[](uintptr_t context) noexcept { return *reinterpret_cast<const uint32_t*>(context); },
+          .frontend = reinterpret_cast<uintptr_t>(&live_output_fps)};
+      require(SUCCEEDED(swapchain->SetPrivateData(backend::INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI,
+                                                 sizeof(cap_request), &cap_request)), "Output limit request handoff failed");
+    }
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     DXGI_FRAME_STATISTICS initial_statistics{};
     swapchain->GetFrameStatistics(&initial_statistics);
@@ -1591,8 +1861,8 @@ int wmain(int count, wchar_t** arguments) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
       }
-      const uint32_t object_x = 48 + (frame % 40) * 8;
-      if (frame != 0 && frame % 40 == 0) {
+      const uint32_t object_x = 48 + (native_output_limit ? frame * 4 : (frame % 40) * 8);
+      if (!native_output_limit && frame != 0 && frame % 40 == 0) {
         ++epoch;
         sequence = 0;
       }
@@ -1606,9 +1876,9 @@ int wmain(int count, wchar_t** arguments) {
           const bool object = x >= object_x && x < object_x + 64 && y >= 48 && y < 144;
           color[pixel * 4] = (object ? 230 : 10);
           color[pixel * 4 + 1] = (object ? 20 : 35);
-          color[pixel * 4 + 2] = (object ? (frame >= 20 && frame < 40 ? 180 : 40) : 80);
+          color[pixel * 4 + 2] = (object ? (!native_output_limit && frame >= 20 && frame < 40 ? 180 : 40) : 80);
           color[pixel * 4 + 3] = 255;
-          motion[pixel * 2] = (object ? -8.f / width : 0.f);
+          motion[pixel * 2] = (object ? (native_output_limit ? -4.f : -8.f) / width : 0.f);
           motion[pixel * 2 + 1] = 0.f;
           depth[pixel] = (object ? 0.8f : 0.1f);
         }
@@ -1647,15 +1917,30 @@ int wmain(int count, wchar_t** arguments) {
       queue->ExecuteCommandLists(1, lists);
       require(SUCCEEDED(queue->Signal(producer.Get(), ++producer_value)), "Source signal failed");
       backend::WindowReceiptDx12 receipt;
-      const backend::WindowFrameDx12 input{.final_color = backbuffer.Get(), .motion = textures[1].Get(), .depth = textures[2].Get(), .producer_fence = producer.Get(), .producer_value = producer_value, .source_epoch = epoch, .source_sequence = sequence, .color_version = frame + 1, .source_time_ns = int64_t{frame} * 33'333'333, .frame_time_ms = 1000.f / 30.f, .motion_scale_x = width, .motion_scale_y = height, .enabled = !(frame >= 60 && frame < 68), .nr_edited = frame >= 20 && frame < 40};
+      const backend::WindowFrameDx12 input{.final_color = backbuffer.Get(), .motion = textures[1].Get(), .depth = textures[2].Get(), .producer_fence = producer.Get(), .producer_value = producer_value, .source_epoch = epoch, .source_sequence = sequence, .color_version = frame + 1, .source_time_ns = int64_t{frame} * 33'333'333, .frame_time_ms = 1000.f / 30.f, .motion_scale_x = width, .motion_scale_y = height, .enabled = native_output_limit || !(frame >= 60 && frame < 68), .nr_edited = !native_output_limit && frame >= 20 && frame < 40};
       if (frame % 20 == 0) std::cout << "source=" << frame << " prepare\n";
       const auto prepared = NexusTemporalPrepareWindowDx12(window, &input, &receipt);
       require(prepared == backend::WindowResult::READY || prepared == backend::WindowResult::WARMING || prepared == backend::WindowResult::DISABLED,
               "Real window FG preparation failed");
       scheduled += receipt.generation_scheduled;
-      const auto presented = swapchain->Present(0, 0);
+      if (native_output_limit && frame == 24) live_output_fps = native_target_fps;
+      if (native_output_limit && frame == 52) live_output_fps = 0;
+      const auto presented = native_output_limit ? NexusTemporalPresentWindowDx12(window, 0, 0, &receipt)
+                                                 : swapchain->Present(0, 0);
       NexusTemporalObserveWindowPresentDx12(window, presented);
       require(SUCCEEDED(presented), "Real window Present failed");
+      if (native_output_limit && sample < sample_at.size() && frame + 1 == sample_at[sample]) {
+        auto& point = limit_samples[sample++];
+        point.at = backend::fg_limit::Clock::now();
+        backend::WindowStatusDx12 owner_status;
+        NexusTemporalQueryWindowDx12(window, &owner_status);
+        point.source = owner_status.accepted_app_presents;
+        require(SUCCEEDED(observations.driver->GetLastPresentCount(&point.physical)), "Physical Present count unavailable");
+        UINT size = sizeof(point.status);
+        require(SUCCEEDED(swapchain->GetPrivateData(backend::INDEPENDENT_FG_OUTPUT_LIMIT_STATUS_DXGI, &size, &point.status))
+                    && size == sizeof(point.status) && point.status.buffer_generation == BUFFER_GENERATION,
+                "Output limit receipt does not match the request generation");
+      }
       // The synthetic source upload is CPU-owned and reused, independently of
       // the production provider's asynchronous frame/physical-present lifetime.
       require(SUCCEEDED(producer->SetEventOnCompletion(producer_value, completed))
@@ -1675,6 +1960,64 @@ int wmain(int count, wchar_t** arguments) {
     for (const auto& event : display.displayed) seen_presentations.insert(event.PresentCount);
     uint32_t physical_count = 0;
     swapchain->GetLastPresentCount(&physical_count);
+    if (native_output_limit) {
+      uint32_t drained_physical = 0;
+      require(sample == sample_at.size() && SUCCEEDED(observations.driver->GetLastPresentCount(&drained_physical))
+                  && physical_count == drained_physical, "Drained SDK and physical Present counts disagree");
+      std::array<double, 3> source_fps{}, physical_fps{}, sample_seconds{};
+      for (size_t phase = 0; phase < source_fps.size(); ++phase) {
+        const auto& start = limit_samples[2 * phase];
+        const auto& end = limit_samples[2 * phase + 1];
+        const auto sources = end.source - start.source;
+        const auto pictures = end.physical - start.physical;
+        const auto seconds = std::chrono::duration<double>(end.at - start.at).count();
+        sample_seconds[phase] = seconds;
+        source_fps[phase] = sources / seconds;
+        physical_fps[phase] = pictures / seconds;
+        uint32_t matched_base = 0, matched_interpolated = 0;
+        for (const auto& [ordinal, capture] : observations.presented) {
+          if (ordinal <= start.physical || ordinal > end.physical || capture >= observations.frames.size()) continue;
+          if (observations.frames[capture].frame.generated) ++matched_interpolated;
+          else ++matched_base;
+        }
+        const bool capped = phase == 1;
+        std::cout << "FFX_NATIVE_CAP phase=" << phase << " generation=" << end.status.buffer_generation
+                  << " target=" << end.status.limit.target_fps << " owner=" << static_cast<uint32_t>(end.status.limit.owner)
+                  << " waits=" << end.status.limit.software_waits << " seconds=" << seconds
+                  << " source_count=" << sources << " physical_count=" << pictures
+                  << " matched_b=" << matched_base << " matched_i=" << matched_interpolated
+                  << " source_fps=" << source_fps[phase] << " physical_fps=" << physical_fps[phase] << '\n';
+        const auto expected_owner = capped ? backend::PacingOwner::NEXUS : backend::PacingOwner::UNCONFIRMED;
+        require(start.status.limit.target_fps == (capped ? native_target_fps : 0)
+                    && end.status.limit.target_fps == start.status.limit.target_fps
+                    && end.status.limit.owner == expected_owner && (end.status.limit.software_waits > 0) == capped,
+                "Live cap receipt does not match actual execution in this phase");
+        require(sources == 16 && pictures >= 28 && matched_base >= 8 && matched_interpolated >= 8,
+                "Insufficient native one-B/one-I traffic for a cap comparison");
+      }
+      const double target_source = native_target_fps / 2.;
+      const double source_sample_step = 1. / sample_seconds[1];
+      require((std::min)(physical_fps[0], physical_fps[2]) > native_target_fps
+                  && (std::min)(source_fps[0], source_fps[2]) > target_source,
+              "Uncapped traffic did not exceed the test cap; choose a lower cap for this machine");
+      // The accepted-source endpoints can straddle one asynchronously
+      // presented group. Allow one source or two pictures over this window.
+      require(std::abs(source_fps[1] - target_source) <= source_sample_step
+                  && std::abs(physical_fps[1] - native_target_fps) <= 2. * source_sample_step
+                  && source_fps[1] < (std::min)(source_fps[0], source_fps[2])
+                  && physical_fps[1] < (std::min)(physical_fps[0], physical_fps[2]),
+              "Measured capped source and physical rates did not move to the requested 2x budget");
+      swapchain.Reset();
+      NexusTemporalDestroyWindowDx12(window);
+      window = nullptr;
+      DestroyWindow(hwnd);
+      hwnd = nullptr;
+      for (size_t index = 0; index < uploads.size(); ++index) uploads[index]->Unmap(0, nullptr);
+      CloseHandle(completed);
+      UnregisterClassW(window_class.lpszClassName, instance);
+      std::cout << "PASS FFX native output cap evidence=NATIVE_GPU target=" << native_target_fps << " multiplier=2\n";
+      return 0;
+    }
     uint32_t pixel_generated = 0, distinct_generated = 0, displayed_generated = 0, color_errors = 0;
     for (uint32_t index = 0; index < std::min<uint32_t>(observations.count.load(), static_cast<uint32_t>(observations.frames.size())); ++index) {
       const auto& observed = observations.frames[index];

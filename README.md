@@ -44,12 +44,12 @@ The Witcher 3 — Velen · Crookback Bog
 <a id="en-features"></a>
 ### What makes Nexus different
 
-This page describes the features in v1.0.0. See the guide for compatibility conditions on specific combinations.
+The table reflects the current development build. It uses a fixed plane when game depth is missing and labels the switch **Optical flow estimation**. The published v1.0.0 ZIP still includes DA2 and uses **Optical flow and depth estimation**. See the guide for compatibility conditions on specific combinations.
 
 | Feature | What you can use it for |
 | --- | --- |
-| **Estimate missing motion and choose shared depth** | Turn on **Optical flow and depth estimation** to use NVIDIA Optical Flow or AMD Optical Flow when game motion is unavailable. Present NR, Nexus DLAA and independent FG share the depth estimator: Fixed plane, DA2 every frame, and Intermittent DA2 + reprojection (default). Estimation is off by default; valid game guides can still be used. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
-| **Independent frame generation** | Turn on estimation, then enable independent FG for a compatible game without active FG. It can run with NR off. Compatible DX11 Bridge/DX12 windows default to Intel XeSS-FG; Vulkan uses AMD FSR. Nexus-estimated guides are the general route. Selected DirectX paths can instead use game guides that pass their checks; native motion and depth are not a general independent FG capability. Compatible DX11 and DX12 windows can use 3× or 4× XeSS-FG with selectable pacing. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
+| **Estimate missing motion** | Turn on **Optical flow estimation** to use NVIDIA Optical Flow or AMD Optical Flow when game motion is unavailable. Present NR, Nexus DLAA and independent FG prefer valid game depth and use a fixed plane when depth is missing. Optical flow estimation is off by default. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
+| **Independent frame generation** | Turn on estimation, then enable independent FG for a compatible game without active FG. It can run with NR off. Compatible DX11 Bridge/DX12 windows default to Intel XeSS-FG; Vulkan uses AMD FSR. Nexus-estimated guides are the general route. Selected DirectX paths can instead use game guides that pass their checks; native motion and depth are not a general independent FG capability. Compatible DX11 and DX12 windows can use 3× or 4× XeSS-FG with selectable pacing. With estimated optical flow, independent FG worked in menus and pre-rendered cutscenes in Mafia: Definitive Edition. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
 | **Foveated NR and optical-flow accumulation** | Prioritize detail in an adjustable area, and use motion to stabilize NR edits across frames. Both work with the other quality controls on compatible paths. [Quality controls](docs/USER_GUIDE.md#en-quality) |
 | **Nexus optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. Use it on a compatible path with the game's and other add-ons' temporal upscaling and DLAA disabled. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
 | **Set a target FPS and adjust NR resolution automatically** | Set a target output FPS including generated frames, a minimum scale and Default or 2–15 levels. Choose Prepare all levels or experimental On-demand preparation. NR lowers its resolution one level at a time while FPS stays below target, holds at the exact target and tries a higher level only with sustained FPS headroom. [Adaptive resolution and supported paths](docs/USER_GUIDE.md#en-adaptive-resolution) |
@@ -191,7 +191,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 ```
 
 On the development branch, use a D-drive checkout for the fixed temporal dependency preparation.
-[host/temporal-lock.json](host/temporal-lock.json) pins the frame-generation, estimation and depth assets.
+[host/temporal-lock.json](host/temporal-lock.json) pins the frame generation and optical flow inputs.
 The output is **`build/Release/renodx-dlss5.addon64`**, with the companion DLL and assets in **`build/Release/nexus-temporal/`**.
 For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP.
 
@@ -200,9 +200,7 @@ pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Sourc
 pwsh ./tools/package.ps1
 ```
 
-The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. Keep companion files in their package layout when testing. The package includes the FG provider and one shared depth model,
-`nexus-temporal/depth-anything-v2-small-nexus.onnx`. Setup renames an existing, hash-verified
-`depth-anything-v2-small-xefg.onnx` in the local dependency directory without regenerating it.
+The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. Keep companion files in their package layout when testing. The package includes the FG provider. DA2 is retained for source research only. `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` prepares its separately pinned test inputs.
 
 Run software regressions with `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`.
 Vulkan tests prepare pinned, SHA-256-checked public headers under `.local/`.
@@ -307,12 +305,12 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-features"></a>
 ### 核心特色
 
-本页介绍 v1.0.0 的功能。特殊组合的兼容性条件见指南。
+下表按当前开发版说明。缺少游戏深度时，开发版使用固定平面，开关名为**光流估算**。已发布的 v1.0.0 ZIP 仍包含 DA2，开关名为**光流和深度估算**。特殊组合的兼容性条件见指南。
 
 | 能力 | 玩家用途 |
 | --- | --- |
-| **补足缺失的运动矢量，共用深度设置** | 开启**光流和深度估算**之后，缺少游戏运动矢量时可用 NVIDIA 光流或 AMD 光流。Present NR、Nexus DLAA 和独立补帧共用深度估算器：固定平面、每帧 DA2 或间歇 DA2＋重投影（默认）。估算默认关闭，游戏的有效引导仍可使用。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
-| **独立补帧** | 开启估算后，为未启用其他补帧的兼容游戏开启独立补帧，关闭 NR 时也可使用。兼容 DX11 Bridge／DX12 窗口默认用 Intel XeSS-FG；Vulkan 使用 AMD FSR。独立补帧通常使用 Nexus 估算引导；部分 DirectX 路径可采用通过检查的原生引导，不是所有后端都支持原生运动和深度。兼容的 DX11／DX12 窗口可采用 3×／4× XeSS-FG，并选择排帧方案。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
+| **补足缺失的运动矢量** | 开启**光流估算**后，缺少游戏运动矢量时可用 NVIDIA 光流或 AMD 光流。Present NR、Nexus DLAA 和独立补帧优先使用有效的游戏深度，缺少深度时使用固定平面。光流估算默认关闭。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
+| **独立补帧** | 开启估算后，为未启用其他补帧的兼容游戏开启独立补帧，关闭 NR 时也可使用。兼容 DX11 Bridge／DX12 窗口默认用 Intel XeSS-FG；Vulkan 使用 AMD FSR。独立补帧通常使用 Nexus 估算引导；部分 DirectX 路径可采用通过检查的原生引导，不是所有后端都支持原生运动和深度。兼容的 DX11／DX12 窗口可采用 3×／4× XeSS-FG，并选择排帧方案。使用估算光流时，《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
 | **中心画质优先与光流累积** | 在可调区域优先保留细节，并利用运动信息稳定连续帧的 NR 编辑。兼容路径下可以与其他画质控件搭配。[画质设置](docs/USER_GUIDE.md#zh-quality) |
 | **Nexus 光流 DLAA** | 在游戏输出分辨率平滑边缘，无需放大画面。适用于兼容路径，使用前关闭游戏及其他插件的时域超分和 DLAA。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
 | **设定目标帧率，自动调整 NR 分辨率** | 设置含生成帧的目标输出 FPS、最低比例和默认或 2–15 档，选择全档预备或按需备档（实验）。持续欠帧时逐档降低 NR 分辨率，恰好达标即保持，持续有帧率余量才试升。[自适应分辨率与支持范围](docs/USER_GUIDE.md#zh-adaptive-resolution) |
@@ -458,8 +456,7 @@ pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Sourc
 pwsh ./tools/package.ps1
 ```
 
-准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。测试时保持包内伴随文件布局。包内含 FG 组件和一份共用深度模型
-`nexus-temporal/depth-anything-v2-small-nexus.onnx`。本地依赖目录已有 `depth-anything-v2-small-xefg.onnx` 时，准备脚本会在校验哈希后直接改名，省去重新生成。
+准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。测试时保持包内伴随文件布局。包内含 FG 组件。DA2 仅保留源码供研究，可用 `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` 准备独立锁定的测试输入。
 
 软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
 Vulkan 测试会在 `.local/` 准备固定且校验 SHA-256 的公开头文件；`SoftwareOnly`

@@ -1,0 +1,123 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <mutex>
+#include <optional>
+
+#include "fg_source_limit.hpp"
+#include "fg_source_wait.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::ffx_pacing {
+
+using fg_limit::OutputLimitWake;
+
+class SourceOutputBudget {
+ public:
+  bool HasBaseline() const noexcept { return last_physical_.has_value(); }
+
+  void Observe(std::optional<uint32_t> count) noexcept {
+    if (!count) return;
+    if (last_physical_) physical_ += static_cast<uint32_t>(*count - *last_physical_);
+    last_physical_ = count;
+    if (physical_ > known_pictures_) {
+      // A later B may still be queued. Keep the extra already proved by an
+      // earlier sample even when that B temporarily reduces the difference.
+      proved_extra_ = (std::max)(proved_extra_, physical_ - known_pictures_);
+    }
+  }
+
+  uint32_t NextBaseFrames(bool allow_extra) const noexcept {
+    return 1u + uint32_t(allow_extra && charged_extra_ < proved_extra_);
+  }
+
+  uint32_t AcceptBase(std::optional<uint32_t> count, bool allow_extra) noexcept {
+    ++known_pictures_;
+    Observe(count);
+    const auto frames = NextBaseFrames(allow_extra);
+    charged_extra_ += frames - 1;
+    return frames;
+  }
+
+  void AcceptManualInterpolation(uint32_t before, uint32_t after) noexcept {
+    Observe(before);
+    ++known_pictures_;
+    Observe(after);
+  }
+
+ private:
+  std::optional<uint32_t> last_physical_;
+  uint64_t physical_ = 0, known_pictures_ = 0, proved_extra_ = 0, charged_extra_ = 0;
+};
+
+class PhysicalOutputLimit {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  struct Turn {
+    std::unique_lock<std::mutex> writer;
+    uint64_t revision = 0;
+    bool waited = false;
+  };
+
+  struct Status {
+    uint32_t target_fps;  // Bound request, including before the first physical acceptance.
+    bool executing;      // The current request has accounted for an accepted physical Present.
+    uint64_t software_waits;
+  };
+
+  void Configure(uint32_t fps) noexcept {
+    std::scoped_lock lock(state_mutex_);
+    if (target_fps_ == fps) return;
+    target_fps_ = fps;
+    executing_ = false;
+    ++revision_;
+    clock_.Reset();
+    wake_.Notify();
+  }
+
+  [[nodiscard]] Status Read() noexcept {
+    std::scoped_lock lock(state_mutex_);
+    return {.target_fps = target_fps_, .executing = executing_, .software_waits = clock_.Waits()};
+  }
+
+  [[nodiscard]] Turn BeforePresent() noexcept {
+    {
+      std::scoped_lock lock(state_mutex_);
+      if (target_fps_ == 0) return {};
+    }
+    Turn turn{.writer = std::unique_lock(writer_mutex_)};
+    std::unique_lock lock(state_mutex_);
+    turn.revision = revision_;
+    for (;;) {
+      if (turn.revision != revision_) {
+        turn.revision = revision_;
+        turn.waited = false;
+      }
+      const auto due = clock_.Deadline(target_fps_, 1);
+      if (due <= Clock::now()) return turn;
+      turn.waited = true;
+      wake_.Until(lock, due);
+    }
+  }
+
+  void Accepted(const Turn& turn, Clock::time_point called_at) noexcept {
+    if (!turn.writer.owns_lock()) return;
+    std::scoped_lock lock(state_mutex_);
+    if (turn.revision == revision_ && target_fps_ != 0) {
+      clock_.Accepted(target_fps_, 1, called_at, turn.waited);
+      executing_ = true;
+    }
+  }
+
+ private:
+  std::mutex state_mutex_, writer_mutex_;
+  OutputLimitWake wake_;
+  fg_limit::SourceClock clock_;
+  uint32_t target_fps_ = 0;
+  uint64_t revision_ = 0;
+  bool executing_ = false;
+};
+
+}  // namespace renodx::addons::dlss5::temporal_backend::ffx_pacing

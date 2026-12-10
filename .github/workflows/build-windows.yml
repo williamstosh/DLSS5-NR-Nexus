@@ -89,7 +89,16 @@ jobs:
         env:
           EXPECTED_TAG: ${{ inputs.expected_tag }}
         run: |
-          $package = ./tools/check-publishing.ps1 -ExpectedTag $env:EXPECTED_TAG
+          $packageInputs = @{}
+          if ($env:EXPECTED_TAG) {
+            $wheel = (Get-Content -LiteralPath host/nvidia-vfg-lock.json -Raw | ConvertFrom-Json).wheel
+            $downloadDir = Join-Path $PWD.Path 'tmp/release-package'
+            [IO.Directory]::CreateDirectory($downloadDir) | Out-Null
+            $wheelPath = Join-Path $downloadDir $wheel.filename
+            Invoke-WebRequest -Uri $wheel.url -OutFile $wheelPath -ErrorAction Stop
+            $packageInputs.NvidiaVfgWheelPath = $wheelPath
+          }
+          $package = ./tools/check-publishing.ps1 -ExpectedTag $env:EXPECTED_TAG @packageInputs
           "artifact_name=windows-x64-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
           "archive_name=$([IO.Path]::GetFileName($package.ArchivePath))" >> $env:GITHUB_OUTPUT
       - name: Upload installable archive and checksum

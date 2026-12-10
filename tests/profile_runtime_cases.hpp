@@ -300,28 +300,21 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
 
   auto legacy_custom = profile::Snapshot();
   legacy_custom.erase("NREditReuse");
-  legacy_custom.erase(runtime::kSetMissingDepthPolicy.key);
   profile::Assign(3, legacy_custom);
   settle();
   Check(!disk().slots[3].snapshot.contains("NREditReuse"),
         "An older custom Slot can remain stored without an x2 field.");
-  Check(!disk().slots[3].snapshot.contains(runtime::kSetMissingDepthPolicy.key),
-        "An older custom Slot can remain stored without a missing-depth policy.");
   commit(runtime::kSetEditReuse, 1.f);
-  commit(runtime::kSetMissingDepthPolicy, 0.f);
   select(3);
   Check(runtime::edit_reuse_enabled.load(), "Selecting an older custom Slot preserves the missing x2 request.");
-  Check(runtime::kSetMissingDepthPolicy.Get() == 0.f,
-        "Selecting an older custom Slot preserves the current missing-depth policy.");
   namespace preset_ui = runtime::preset_ui;
   using Scope = renodx::addons::dlss5::presets::Scope;
-  const auto depth_key = runtime::kSetMissingDepthPolicy.key;
-  Check(preset_ui::Apply({.scope = Scope::QUALITY, .settings = {{"NRIntensity", 1.f}}}, false, false, &error)
-            && runtime::kSetMissingDepthPolicy.Get() == 0.f,
-        "A partial preset without the policy preserves a fixed-plane selection.");
-  Check(preset_ui::Apply({.scope = Scope::QUALITY, .settings = {{depth_key, 1u}}}, false, false, &error)
-            && runtime::kSetMissingDepthPolicy.Get() == 1.f && runtime::ReadPresentRestoreRaw(depth_key) == "1",
-        "An explicit quality preset writes the policy to the same runtime selection and INI key.");
+  Check(preset_ui::Apply({.scope = Scope::QUALITY, .settings = {{"NRIntensity", 1.f},
+            {"NRMissingDepthPolicy", 2u}, {"NRDepthModelInput", 3u}}}, false, false, &error)
+            && runtime::RequestedTemporalDepthPolicy() ==
+                renodx::addons::dlss5::temporal_backend::DepthPolicy::FIXED_PLANE
+            && !profile::Snapshot().contains("NRMissingDepthPolicy"),
+        "A legacy preset still applies quality settings without reactivating DA2.");
   select(0);
   Check(!runtime::edit_reuse_enabled.load(), "An unmodified official template uses the disabled x2 default.");
   seed();

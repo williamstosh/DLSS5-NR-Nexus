@@ -41,9 +41,7 @@ if(NR_NEXUS_DEV_CONTROL)
 endif()
 target_compile_options(nexus_temporal PRIVATE /W4 /utf-8)
 target_include_directories(nexus_temporal SYSTEM PRIVATE "${ffx}/include" "${vulkan_stage}" "${vk_swapchain}"
-  "${NEXUS_TEMPORAL_DEPENDENCIES}/fidelityfx-v1.1.4/ffx-api/include"
-  "${NEXUS_TEMPORAL_DEPENDENCIES}/onnxruntime-directml-1.24.4/build/native/include"
-  "${NEXUS_TEMPORAL_DEPENDENCIES}/directml-1.15.4/include")
+  "${NEXUS_TEMPORAL_DEPENDENCIES}/fidelityfx-v1.1.4/ffx-api/include")
 target_link_libraries(nexus_temporal PRIVATE bcrypt d3d12 d3d11 d3dcompiler dxgi user32 winmm
   "${ffx}/bin/ffx_sdk/ffx_backend_dx12_x64.lib"
   "${ffx}/bin/ffx_sdk/ffx_opticalflow_x64.lib"

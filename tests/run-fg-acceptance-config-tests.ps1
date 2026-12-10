@@ -5,7 +5,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
-foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherUnlimitedFps','Get-WitcherLookReplaySettings','Set-WitcherLookReplaySettings','Restore-WitcherLookReplaySettings','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
+foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherFpsLimit','Get-WitcherLookReplaySettings','Set-WitcherLookReplaySettings','Restore-WitcherLookReplaySettings','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
     $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     if ($null -eq $definition) { throw "Missing production transform: $name" }
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -20,13 +20,15 @@ foreach ($invalidExtension in @($extensionFixture.Replace('DisableLogging=true',
     if (-not $rejected) { throw 'Extension logging accepted a missing or ambiguous setting' }
 }
 $fpsFixture = "[Rendering]`r`nVSync=false`r`nHdrEnabled=true`r`nDLSSGMode=1`r`n[Engine]`r`nLimitFPS=120`r`n[StartupFlow]`r`nLaunchCounter=8`r`n"
-if ((Set-WitcherUnlimitedFps $fpsFixture) -cne $fpsFixture.Replace('LimitFPS=120', 'LimitFPS=0')) {
-    throw 'Uncapping FPS changed unrelated game settings or line endings'
+foreach ($fps in 0,30) {
+    if ((Set-WitcherFpsLimit $fpsFixture $fps) -cne $fpsFixture.Replace('LimitFPS=120', "LimitFPS=$fps")) {
+        throw 'Changing the FPS limit changed unrelated game settings or line endings'
+    }
 }
 foreach ($invalidFps in @($fpsFixture.Replace('LimitFPS=120', ''), ($fpsFixture + "LimitFPS=60`r`n"))) {
     $rejected = $false
-    try { Set-WitcherUnlimitedFps $invalidFps | Out-Null } catch { $rejected = $true }
-    if (-not $rejected) { throw 'Uncapping accepted a missing or ambiguous limit' }
+    try { Set-WitcherFpsLimit $invalidFps 0 | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw 'The FPS override accepted a missing or ambiguous limit' }
 }
 foreach ($invalidSession in @(@(), @('-RestoreInstallation','-InstallOnly'))) {
     $rejection = & pwsh.exe -NoProfile -File (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1') `

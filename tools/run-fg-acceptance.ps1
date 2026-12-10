@@ -17,6 +17,10 @@ param(
     [switch]$SrOnly,
     [switch]$DisableOptiScalerFg,
     [switch]$PassThroughOptiScalerFg,
+    [string]$NvidiaVfgSdkDirectory,
+    [ValidateRange(2,8)][int]$NvidiaVfgMultiplier = 2,
+    [ValidateRange(0,2)][int]$NvidiaVfgModel = 1,
+    [ValidateRange(0,300)][int]$NvidiaVfgSourceFps = 0,
     [switch]$CleanEnvironment,
     [switch]$BlockOptionalHudless,
     [ValidateRange(-1,1)][int]$XeFGUiComposition = -1,
@@ -69,6 +73,20 @@ if ($UncapGameFps -and (-not $RestoreInstallation -or $InstallOnly)) {
 }
 if ($DisableOptiScalerFg -and (-not $RestoreInstallation -or $InstallOnly)) {
     throw 'DisableOptiScalerFg requires a restored test session, not InstallOnly.'
+}
+if ($NvidiaVfgSourceFps -gt 0 -and (-not $NvidiaVfgSdkDirectory -or $UncapGameFps)) {
+    throw '-NvidiaVfgSourceFps requires the VFG SDK directory and its own game FPS limit.'
+}
+$taskGameFpsLimit = if ($UncapGameFps) { 0 } elseif ($NvidiaVfgSourceFps -gt 0) { $NvidiaVfgSourceFps }
+if ($NvidiaVfgSdkDirectory) {
+    if (-not $RestoreInstallation -or $InstallOnly) {
+        throw '-NvidiaVfgSdkDirectory requires a restored game run.'
+    }
+    $NvidiaVfgSdkDirectory = (Resolve-Path -LiteralPath $NvidiaVfgSdkDirectory).Path
+    if (-not (Test-Path -LiteralPath $NvidiaVfgSdkDirectory -PathType Container)) { throw 'Missing NVIDIA VFG SDK directory.' }
+    $PSBoundParameters['NvidiaVfgSdkDirectory'] = $NvidiaVfgSdkDirectory
+} elseif ($PSBoundParameters.ContainsKey('NvidiaVfgMultiplier') -or $PSBoundParameters.ContainsKey('NvidiaVfgModel')) {
+    throw '-NvidiaVfgMultiplier and -NvidiaVfgModel require -NvidiaVfgSdkDirectory.'
 }
 if ($PassThroughOptiScalerFg -and (-not $RestoreInstallation -or $InstallOnly -or $DisableOptiScalerFg -or
         $CleanEnvironment -or $SrOnly -or $ControlMaskCase -or $XeFGUiComposition -ge 0)) {
@@ -337,11 +355,11 @@ function Remove-FgAcceptanceBinaryBackups {
     $result.status = if ($result.deleted_files -eq $binaries.Count) { 'cleaned' } else { 'incomplete' }
     return $result
 }
-function Set-WitcherUnlimitedFps([string]$Text) {
+function Set-WitcherFpsLimit([string]$Text, [uint32]$Limit) {
     if ([regex]::Matches($Text, '(?m)^LimitFPS=[0-9]+\r?$').Count -ne 1) {
         throw 'Expected one explicit LimitFPS game setting'
     }
-    return [regex]::Replace($Text, '(?m)^LimitFPS=[0-9]+(?=\r?$)', 'LimitFPS=0')
+    return [regex]::Replace($Text, '(?m)^LimitFPS=[0-9]+(?=\r?$)', "LimitFPS=$Limit")
 }
 function Get-WitcherLookReplaySettings([string]$Resolution, [bool]$RequestSdr) {
     $size = [regex]::Match($Resolution, '^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$')
@@ -745,7 +763,7 @@ if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg -or $CleanEnvironment -or 
 if ($CleanEnvironment) {
     $taskBackupFiles += Join-Path $taskGame 'ReShadePreset.ini'
 }
-if ($SdrGameOutput -or $ShowGameHud -or $SrOnly -or $UncapGameFps) {
+if ($SdrGameOutput -or $ShowGameHud -or $SrOnly -or $null -ne $taskGameFpsLimit) {
     if (-not (Test-Path -LiteralPath $taskGameConfig -PathType Leaf)) { throw 'Missing game HDR settings file' }
     $taskBackupFiles += $taskGameConfig
 }
@@ -758,9 +776,9 @@ if ($SdrGameOutput) {
     $taskHdrMatches = [regex]::Matches([IO.File]::ReadAllText($taskGameConfig), '(?m)^HdrEnabled=(true|false)\r?$')
     if ($taskHdrMatches.Count -ne 1) { throw 'Expected one explicit HdrEnabled game setting' }
 }
-if ($UncapGameFps) {
+if ($null -ne $taskGameFpsLimit) {
     $taskFpsText = [IO.File]::ReadAllText($taskGameConfig)
-    $null = Set-WitcherUnlimitedFps $taskFpsText
+    $null = Set-WitcherFpsLimit $taskFpsText $taskGameFpsLimit
     $taskOriginalFpsLimit = [int][regex]::Match($taskFpsText, '(?m)^LimitFPS=([0-9]+)\r?$').Groups[1].Value
 }
 if ($ShowGameHud) {
@@ -829,9 +847,10 @@ $taskReceipt = [ordered]@{
     xefg_extension_logging=[bool]$XeFgExtensionLogging
     look_replay_game_settings=$taskLookReplaySettings
     temporary_game_sdr=[bool]$SdrGameOutput
-    game_fps_limit=$(if ($UncapGameFps) { @{original=$taskOriginalFpsLimit; requested=0; configured=$false} } else { $null })
+    game_fps_limit=$(if ($null -ne $taskGameFpsLimit) { @{original=$taskOriginalFpsLimit; requested=$taskGameFpsLimit; configured=$false} } else { $null })
     start_nr_disabled=[bool]$StartNrDisabled
     requested_sr_only=[bool]$SrOnly
+    nvidia_vfg_test=$(if ($NvidiaVfgSdkDirectory) { @{multiplier=$NvidiaVfgMultiplier; model=$NvidiaVfgModel} } else { $null })
     pass_through_optiscaler_fg_requested=[bool]$PassThroughOptiScalerFg
     clean_environment=[bool]$CleanEnvironment
     block_optional_hudless=[bool]$BlockOptionalHudless
@@ -969,6 +988,14 @@ try {
     $taskSectionText = Set-XeFgDetourSetting $taskSectionText (-not [bool]$DisableXeFGSdkDetours)
     if ($EnableStreamlineFallback) { $taskSectionText = Set-StreamlineFallback $taskSectionText }
     $taskModelSettings = Get-NrTestColorSettings $NrCodecMode $NrFeedMode
+    if ($NvidiaVfgSdkDirectory) {
+        $taskModelSettings.NRIndependentFG = 1
+        $taskModelSettings.NRIndependentFGBackend = 2
+        $taskModelSettings.NRIndependentVFGSdkDirectory = $NvidiaVfgSdkDirectory
+        $taskModelSettings.NRIndependentVFGMultiplier = $NvidiaVfgMultiplier
+        $taskModelSettings.NRIndependentVFGModel = $NvidiaVfgModel
+        $taskModelSettings.NRTemporalGuideEstimation = 0
+    }
     if ($TelemetrySeconds -ge 0) { $taskModelSettings.NRTelemetrySeconds = $TelemetrySeconds }
     if ($NrPreset -ge 0) { $taskModelSettings.NRPreset = $NrPreset }
     if ($NrPass2Preset -ge 0) { $taskModelSettings.NRPass2Preset = $NrPass2Preset }
@@ -1014,7 +1041,7 @@ try {
         $taskPattern = '(?m)^' + $taskEntry.Key + '=[^\r\n]*'
         $taskLine = $taskEntry.Key + '=' + $taskEntry.Value
         if ($taskSectionText -match $taskPattern) {
-            $taskSectionText = [regex]::Replace($taskSectionText, $taskPattern, $taskLine)
+            $taskSectionText = [regex]::Replace($taskSectionText, $taskPattern, [Text.RegularExpressions.MatchEvaluator]{ $taskLine })
         } else {
             $taskSectionText = $taskSectionText.TrimEnd() + "`r`n$taskLine`r`n"
         }
@@ -1069,12 +1096,12 @@ try {
         [IO.File]::WriteAllText($taskGameConfig, $taskGameConfigText, [Text.UTF8Encoding]::new($false))
         $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
     }
-    if ($UncapGameFps) {
+    if ($null -ne $taskGameFpsLimit) {
         [IO.File]::WriteAllText($taskGameConfig,
-            (Set-WitcherUnlimitedFps ([IO.File]::ReadAllText($taskGameConfig))),
+            (Set-WitcherFpsLimit ([IO.File]::ReadAllText($taskGameConfig)) $taskGameFpsLimit),
             [Text.UTF8Encoding]::new($false))
-        if ([regex]::Matches([IO.File]::ReadAllText($taskGameConfig), '(?m)^LimitFPS=0\r?$').Count -ne 1) {
-            throw 'Unlimited game FPS setting was not written'
+        if ([regex]::Matches([IO.File]::ReadAllText($taskGameConfig), "(?m)^LimitFPS=$taskGameFpsLimit\r?$").Count -ne 1) {
+            throw 'Requested game FPS limit was not written'
         }
         $taskReceipt.game_fps_limit.configured = $true
         $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash

@@ -1,10 +1,11 @@
 from pathlib import Path
 import struct
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 import steam_game
 import stray_scene
@@ -62,16 +63,27 @@ class SteamLaunchTests(unittest.TestCase):
                              dict(pid=42, created=101, path=exe, hwnd=0, termination_authorized=True))
 
 
-    def test_steam_uri_must_prove_request_ownership_before_live_launch(self):
-        with (
-            patch.object(sys, "argv", ["steam_game", "--game", "bridge-curse-dx12"]),
-            patch.object(steam_game, "verify_write_scope") as verify,
-            patch("sys.stderr"),
-            self.assertRaises(SystemExit) as blocked,
-        ):
-            steam_game.main()
-        self.assertEqual(blocked.exception.code, 2)
-        verify.assert_not_called()
+    def test_mhr_title_needs_the_real_prompt_and_game_name(self):
+        self.assertTrue(steam_game.mhr_title_text("MONSTER HUNTER R I S E SUNBREAK 按 任 意 键 LTD"))
+        self.assertTrue(steam_game.mhr_title_text("怪物獵人：按任意鍵"))
+        self.assertFalse(steam_game.mhr_title_text("MONSTER HUNTER RISE Auto Save Warning"))
+        self.assertFalse(steam_game.mhr_title_text("Press any button to continue"))
+
+    def test_mafia_direct_profile_requires_and_accepts_the_actual_render_window_title(self):
+        cfg = steam_game.PROFILES["mafia-de"]
+        self.assertEqual(cfg["app_id"], "1030840")
+        self.assertTrue(cfg["direct_steam_environment"])
+        self.assertEqual(cfg["scenes"], ("window",))
+        self.assertTrue(steam_game.direct_window_matches(" 《四海兄弟: 最终版》\u200b", cfg))
+        self.assertTrue(steam_game.direct_window_matches("Mafia: Definitive Edition", cfg))
+        self.assertFalse(steam_game.direct_window_matches("2K Launcher", cfg))
+        self.assertFalse(steam_game.direct_window_matches("Game Settings", cfg))
+
+    def test_bridge_curse_launch_option_is_explicit_dx12(self):
+        profile = steam_game.PROFILES["bridge-curse-dx12"]
+        self.assertEqual(profile["steam_arguments"], ("-dx12",))
+        self.assertTrue(profile["direct_steam_environment"])
+        self.assertNotIn("steam_uri", profile)
 
     def test_expired_launch_still_checks_for_late_owned_child(self):
         with project_temporary_directory() as temporary:
@@ -84,6 +96,28 @@ class SteamLaunchTests(unittest.TestCase):
             ):
                 self.assertEqual(steam_game.recover_launch({}, out, None), {"pid": 42})
             find_owned.assert_called_once_with({}, {"deadline": 1})
+
+
+class Pal7EntryTests(unittest.TestCase):
+    def test_match_only_the_real_window_after_its_own_login(self):
+        import datetime
+
+        with project_temporary_directory() as temporary:
+            out = Path(temporary)
+            source = out / "Pal7.log"
+            sess = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            received = datetime.datetime(2026, 12, 8, 14, 16, 17).timestamp()
+            sess.window = {"created": int(received * 1e7) + steam_game.FILETIME_EPOCH}
+            sess.cfg = {"install": str(out / "Pal7 Fixture"), "pal7_engine_log": str(source)}
+            splash = {"title": "Loading"}
+            real = {"title": "Pal7 Fixture"}
+            with patch.object(steam_game.desktop, "window_alive", return_value=True):
+                self.assertEqual(sess.pal7_render_windows([splash, real]), [])
+                format_line = "[2026.12.08-{}:624][843]LogLoad: Took 0.139809 seconds to LoadMap(/Game/Designer/Level/Login)\n"
+                source.write_text(format_line.format("14.16.15"), encoding="utf-8")
+                self.assertEqual(sess.pal7_render_windows([splash, real]), [])
+                source.write_text(format_line.format("14.16.49"), encoding="utf-8")
+                self.assertEqual(sess.pal7_render_windows([splash, real]), [real])
 
 
 class StraySceneTests(unittest.TestCase):
@@ -135,6 +169,83 @@ class StraySceneTests(unittest.TestCase):
                                  tick=lambda: now[0],
                                  sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
         self.assertEqual(received, ["start-game", "press", "slot", "press", "continue", "press", "gameplay"])
+
+    def test_slot2_selects_only_the_confirmed_middle_card_and_waits_for_gameplay(self):
+        now = [0.]
+        actions = []
+        states = iter([1, 1, 2, 2, 2, 3, 3, 4, 4, 0, 5, 5])
+        stages = {"start-game": 1, "left-focus": 2, "middle-focus": 3, "continue": 4, "gameplay": 5}
+
+        def recognize(stage, frame, _refs):
+            return frame.getpixel((0, 0)) == stages[stage], []
+
+        with patch.object(stray_scene, "matches_slot2", side_effect=recognize):
+            stray_scene.navigate_slot2({}, lambda: Image.new("L", (1, 1), next(states)), actions.append,
+                                      lambda stage, *_: actions.append(stage), 8., tick=lambda: now[0],
+                                      sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        self.assertEqual(actions, ["start-game", "A", "left-focus", "RIGHT", "middle-focus", "A", "continue", "A", "gameplay"])
+
+    def test_slot2_focus_and_continue_use_relative_exposure(self):
+        def menu(borders, continued=False):
+            frame = Image.new("L", (1280, 720), 12)
+            draw = ImageDraw.Draw(frame)
+            draw.rectangle((582, 120, 698, 126), fill=242)
+            draw.rectangle((474, 203, 510, 209), fill=242)
+            draw.rectangle((474, 440, 507, 450), fill=242)
+            for (start, end), level in zip(((110, 439), (475, 805), (841, 1169)), borders, strict=True):
+                draw.line((start, 242, end, 242), fill=level)
+                draw.line((start, 427, end, 427), fill=level)
+            if continued:
+                draw.rectangle((613, 491, 667, 515), fill=238)
+                draw.rectangle((633, 501, 646, 506), fill=22)
+            return frame
+
+        with menu((202, 50, 49)) as left, menu((47, 204, 49)) as middle, menu((47, 204, 49), True) as proceed:
+            cases = {"left-focus": left, "middle-focus": middle, "continue": proceed}
+            refs = {stage: [stray_scene.vector(frame, roi) for roi, _ in stray_scene.SLOT2_REGIONS[stage]]
+                    for stage, frame in cases.items()}
+            for stage, frame in cases.items():
+                with self.subTest(stage=stage), frame.point(lambda value: int(value * .55 + 13)) as dimmed:
+                    self.assertTrue(stray_scene.matches_slot2(stage, frame, refs)[0])
+                    self.assertTrue(stray_scene.matches_slot2(stage, dimmed, refs)[0])
+            self.assertFalse(stray_scene.matches_slot2("middle-focus", left, refs)[0])
+            self.assertFalse(stray_scene.matches_slot2("continue", middle, refs)[0])
+            with menu((204, 204, 49)) as tied:
+                self.assertFalse(stray_scene.matches_slot2("middle-focus", tied, refs)[0])
+
+            button_roi, threshold = stray_scene.SLOT2_REGIONS["continue"][0]
+            with proceed.copy() as inactive, proceed.crop(button_roi).point(lambda value: int(value * .2 + 9)) as button:
+                inactive.paste(button, button_roi[:2])
+                self.assertGreater(stray_scene.scores("continue", inactive, refs["continue"],
+                                                       regions=stray_scene.SLOT2_REGIONS)[0], threshold)
+                self.assertFalse(stray_scene.matches_slot2("continue", inactive, refs)[0])
+
+    def test_slot2_keeps_the_controller_bound_through_capture_and_records_the_save_identity(self):
+        with project_temporary_directory() as temporary:
+            out = Path(temporary)
+            session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            session.cfg = {"steam_scene": stray_scene.SLOT2_SCENE, "save_path": str(out / "Slot_2/Data.sav"),
+                           "save_sha256": "proof", "reference_dir": str(out), "navigation_input": "controller",
+                           "controller_path": str(out / "pad.exe"), "load_timeout": 20}
+            session.out, session.window, session.status = out, {"pid": 123, "hwnd": 456, "created": 789}, {}
+            order = []
+            session.event = lambda *_args, **_kwargs: None
+            session.verify_module = lambda: order.append("module")
+            session.capture_hold = lambda: order.append("capture")
+            controller = SimpleNamespace(attach=lambda: order.append("attach"), press=lambda _: None,
+                                         close=lambda: order.append("close"))
+            with (
+                patch.object(steam_game.runner, "sha", side_effect=["proof", steam_game.virtual_controller.VERIFIED_SHA256]),
+                patch.object(steam_game.virtual_controller, "BoundController", return_value=controller),
+                patch.object(stray_scene, "load_slot2_references", return_value={}),
+                patch.object(stray_scene, "navigate_slot2", side_effect=lambda *_: order.append("navigate")),
+                patch.object(steam_game.runner, "dump") as receipt,
+            ):
+                session.stray_save_scene()
+            self.assertEqual(order, ["attach", "navigate", "module", "capture", "close"])
+            self.assertEqual(receipt.call_args.args[0], out / "scene.json")
+            info = receipt.call_args.args[1]
+            self.assertEqual((info["slot"], info["saved_file_sha256"], info["identity"]), (2, "proof", session.window))
 
 
 if __name__ == "__main__":

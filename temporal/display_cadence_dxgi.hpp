@@ -49,9 +49,11 @@ class VisibleDisplayCadence {
     return fps;
   }
 
-  void BindAccepted(IDXGISwapChain* chain, HWND window, uint64_t generation, bool attached) {
+  void BindAccepted(IDXGISwapChain* chain, HWND window, uint64_t generation, bool attached,
+                    uint64_t presenter_generation = 0) {
     std::unique_lock lock(mutex_);
-    if (!accepted_mode_ || chain_ != chain || window_ != window || generation_ != generation || !attached) {
+    if (!accepted_mode_ || chain_ != chain || window_ != window || generation_ != generation
+        || presenter_generation_ != presenter_generation || !attached) {
       accepted_ = {};
       interval_deadline_ = {};
       interval_snapshot_.reset();
@@ -61,6 +63,7 @@ class VisibleDisplayCadence {
     chain_ = attached ? chain : nullptr;
     window_ = window;
     generation_ = generation;
+    presenter_generation_ = presenter_generation;
     if (chain_ != nullptr && !thread_.joinable()) {
       thread_ = std::jthread([this](std::stop_token stop) { Observe(stop); });
     }
@@ -232,7 +235,7 @@ class VisibleDisplayCadence {
   uint64_t binding_ = 0;
   IDXGISwapChain* chain_ = nullptr;
   HWND window_ = nullptr;
-  uint64_t generation_ = 0;
+  uint64_t generation_ = 0, presenter_generation_ = 0;
   int64_t frequency_ = 0;
   Clock::time_point deadline_{};
   Clock::time_point interval_deadline_{};

@@ -1,0 +1,585 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <thread>
+
+#include "standalone_vfg_window_cases.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
+
+struct WindowPacingFixture {
+  enum class Scenario {
+    LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY, PUBLISHED_DURING_BASE_COPY,
+    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE
+  };
+
+  using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
+  inline static GetStatistics native_statistics = nullptr;
+  inline static detour_guard::Record statistics_record;
+  inline static DXGI_FRAME_STATISTICS feedback{};
+  inline static decltype(&GetForegroundWindow) native_foreground = GetForegroundWindow;
+  inline static detour_guard::Record foreground_record;
+  inline static HWND fixture_foreground = nullptr;
+
+  static HWND WINAPI ObserveForeground() { return fixture_foreground; }
+
+  static HRESULT STDMETHODCALLTYPE ObserveStatistics(IDXGISwapChain4* chain, DXGI_FRAME_STATISTICS* statistics) {
+    const auto* test = standalone_vfg_window_cases::active;
+    if (test == nullptr || test->physical.Get() != chain) return native_statistics(chain, statistics);
+    *statistics = feedback;
+    return S_OK;
+  }
+
+  static void CheckReusableSourceSnapshots(d3d12_test::Gpu* gpu) {
+    using d3d12_test::Check;
+    using standalone_vfg_window_cases::Upload;
+    AsyncWindow window(nullptr);
+    window.reuse_source_storage_ = true;
+    Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&window.copied_)))
+              && SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&window.displayed_reads_))),
+          "VFG snapshot test fences");
+    auto& slot = window.slots_[0];
+    const auto close = [&]() {
+      slot.base.image = gpu->Texture();
+      slot.gui.image = gpu->Texture();
+      slot.textures = std::make_shared<SourceTextures>(SourceTextures{.complete_base = slot.base.image, .ui = slot.gui.image});
+      slot.state = AsyncWindow::State::RETIRING;
+      slot.copy_value = slot.read_value = 7;
+      return slot.textures;
+    };
+    auto first = close();
+    auto* original_b = first->complete_base.Get();
+    auto* original_gui = first->ui.Get();
+    Upload(gpu, original_b, std::vector<uint8_t>(8u * 8u * 4u, 0x51));
+    Upload(gpu, original_gui, std::vector<uint8_t>(8u * 8u * 4u, 0xa4));
+    gpu->Submit();
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::RETIRING, "VFG does not recycle ahead of source copy");
+    Check(SUCCEEDED(window.copied_->Signal(7)), "VFG snapshot copy signal");
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::RETIRING && slot.base.image.Get() == original_b,
+          "VFG does not recycle ahead of the display read fence");
+    slot.model_preparing = true;
+    Check(SUCCEEDED(window.displayed_reads_->Signal(7)), "VFG snapshot read signal");
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::RETIRING, "VFG preparing model keeps its source slot");
+    slot.model_preparing = false;
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::FREE && !slot.base.image && !slot.gui.image,
+          "VFG does not overwrite sources still serving a previous pair");
+    auto second = close();
+    window.Reclaim();
+    Check(!slot.base.image && !slot.gui.image, "a live previous source is not a reusable pair");
+    gpu->ExpectPixels(first->complete_base.Get(), 0x51);
+    gpu->ExpectPixels(first->ui.Get(), 0xa4);
+    first.reset();
+    auto third = close();
+    window.Reclaim();
+    Check(slot.base.image.Get() == original_b && slot.gui.image.Get() == original_gui,
+          "VFG reuses exactly the retired B and GUI backing textures");
+    // Exercise the real early GUI copy and closed B copy, with the physical owner
+    // already busy. The intake retry must keep the same images and copy receipt.
+    window.device_ = gpu->device;
+    window.producer_ = gpu->queue;
+    window.copy_value_ = 7;
+    Check(SUCCEEDED(gpu->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
+              && SUCCEEDED(gpu->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
+                                                          nullptr, IID_PPV_ARGS(&slot.commands)))
+              && SUCCEEDED(slot.commands->Close()), "VFG recovered snapshot recording slot");
+    auto new_base = gpu->Texture();
+    auto new_gui = gpu->Texture();
+    Upload(gpu, new_base.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x35));
+    Upload(gpu, new_gui.Get(), std::vector<uint8_t>(8u * 8u * 4u, 0x63));
+    gpu->Submit();
+    WindowFrameDx12 frame{.enabled = true, .ui = new_gui.Get(), .complete_base = new_base.Get()};
+    WindowReceiptDx12 receipt;
+    Check(window.Prepare(frame, &receipt) == WindowResult::WARMING && receipt.first_color_read_submitted,
+          "VFG real Prepare stages GUI in the returned storage");
+    window.queued_ = &window.slots_[1];
+    Check(window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == DXGI_ERROR_WAS_STILL_DRAWING
+              && slot.base_closed && slot.base.image.Get() == original_b && slot.gui.image.Get() == original_gui,
+          "VFG real Present stages the new B without overwriting live sources or consuming a busy output");
+    const auto copied = slot.copy_value;
+    Check(copied > 7 && SUCCEEDED(window.copied_->SetEventOnCompletion(copied, nullptr))
+              && window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == DXGI_ERROR_WAS_STILL_DRAWING
+              && slot.copy_value == copied, "VFG intake retry uses the already copied B");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(slot.base.from_retained && slot.base.reused && slot.gui.from_retained && slot.gui.reused,
+          "VFG both actual matching copies consumed retired storage");
+#endif
+    window.queued_ = window.staged_ = nullptr;
+    gpu->ExpectPixels(slot.base.image.Get(), 0x35);
+    gpu->ExpectPixels(slot.gui.image.Get(), 0x63);
+    Check(slot.base.image.Get() != second->complete_base.Get() && slot.gui.image.Get() != third->ui.Get(),
+          "VFG retains independent images for live source pairs");
+    auto fourth = close();
+    window.Reclaim();
+    auto overflow = close();
+    window.Reclaim();
+    Check(slot.state == AsyncWindow::State::FREE && !slot.base.image && !slot.gui.image,
+          "VFG cache pressure never waits for a reader or returns its image");
+    window.Disable();
+    Check(std::ranges::none_of(window.retained_storage_, [](const auto& s) { return s.base || s.gui; }),
+          "disabling VFG releases optional storage without releasing its borrowers");
+    Check(second->complete_base && third->ui && fourth->complete_base && overflow->ui,
+          "sources remain independently owned during disable");
+  }
+
+  static void CheckSourceAnchor() {
+    using namespace std::chrono_literals;
+    Window window(nullptr);
+    window.source_knots_.push_back({.time = 10.4, .source = 1});
+    window.RefineSourceToOutput(10400us, 1, false);
+    window.RefineSourceToOutput(22400us, 2, false);
+    d3d12_test::Check(window.source_to_output_ == 13400us && std::abs(window.source_knots_[0].time - 13.4) < 1e-9
+                         && window.source_knots_[0].exact_time == pacing::exact::Rational(134, 10),
+                      "VFG Window updates an intake estimate from the B-only opportunity");
+    window.RefineSourceToOutput(24100us, 2, true);
+    window.RefineSourceToOutput(18400us, 2, false);
+    d3d12_test::Check(window.source_to_output_ == 24100us && std::abs(window.source_knots_[0].time - 24.1) < 1e-9,
+                      "VFG Window uses matched actual scan in preference to an estimated B opportunity");
+    window.RefineSourceToOutput(26500us, 3, false);
+    d3d12_test::Check(window.source_to_output_ == 24700us,
+                      "a missing scan for the next source does not permanently freeze the old presentation offset");
+    constexpr int64_t ticks = 499999, frequency = 10000000;
+    const auto point = TimeFromQpc(ticks, frequency);
+    const auto exact = pacing::exact::FromQpc(ticks, 0, frequency);
+    pacing::FixedOpportunityClock clock;
+    clock.Reset(3, Milliseconds(point), 60, 1, 40, 0., exact);
+    d3d12_test::Check(ExactMilliseconds(point.time_since_epoch()) == exact
+                         && clock.ExactTimeOf(3) == pacing::exact::Rational(499999, 10000)
+                         && clock.ExactTimeOf(4) == exact + pacing::exact::Rational(50, 3),
+                      "DXGI QPC and fixed opportunities keep their actual anchor on the source clock");
+  }
+
+  static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {
+    using namespace std::chrono_literals;
+    using namespace standalone_vfg_window_cases;
+    constexpr UINT FLAGS = DXGI_PRESENT_DO_NOT_WAIT;
+    constexpr UINT ANCHOR_REFRESH = 100;
+    constexpr UINT PREVIOUS_PRESENT = 7;
+    constexpr uint8_t PHASE_BYTE = 0x58;
+    const bool phase_reaches = scenario == Scenario::LATE_PHASE_REACHES;
+    const bool phase_misses = scenario == Scenario::LATE_PHASE_MISSES;
+    const UINT sync = (phase_reaches ? 0u : 1u);
+    const bool slow_copy = scenario == Scenario::PENDING_BASE_COPY;
+    const bool paid_retry = scenario == Scenario::PAID_VRR_BUSY_BASE;
+    const bool during_copy = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || scenario == Scenario::PUBLISHED_AFTER_DEADLINE;
+    const bool use_phase = phase_reaches || phase_misses || during_copy;
+    const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
+    // Keep the synthetic source dates away from a refresh boundary so QPC
+    // conversion differences do not move the reserved B into a different slot.
+    const auto source_interval = (phase_reaches ? 110ms : phase_misses ? 95ms : 33ms);
+
+    Case test{.gpu = gpu, .mock_physical_present = true};
+    if (during_copy) test.settings.multiplier = 2;
+    if (paid_retry) test.settings.output_fps = 116;
+    ComPtr<IDXGISwapChain1> chain;
+    Check(active == nullptr
+              && gpu->factory->CreateSwapChainForHwnd(gpu->queue.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &chain) == S_OK
+              && SUCCEEDED(chain.As(&test.physical)),
+          "VFG fixed pacing creates a WARP swap chain on the fixture window");
+    auto** vtable = *reinterpret_cast<void***>(test.physical.Get());
+    native_present = reinterpret_cast<NativePresent>(vtable[8]);
+    native_statistics = reinterpret_cast<GetStatistics>(vtable[16]);
+    const detours::Hook statistics_hook{"test VFG fixed refresh feedback", reinterpret_cast<void**>(&native_statistics),
+        reinterpret_cast<void*>(&ObserveStatistics), &statistics_record};
+    active = &test;
+    const detours::Hook foreground_hook{"test VFG VRR window eligibility", reinterpret_cast<void**>(&native_foreground),
+        reinterpret_cast<void*>(&ObserveForeground), &foreground_record};
+    const auto unhook = [&](Case*) {
+      if (paid_retry) {
+        detours::Detach(foreground_hook);
+        fixture_foreground = nullptr;
+      }
+      detours::Detach(statistics_hook);
+      detours::Detach(PresentHook());
+      active = nullptr;
+    };
+    const std::unique_ptr<Case, decltype(unhook)> registration(&test, unhook);
+    size_t failed = 0;
+    Check(detours::AttachAll(std::array{PresentHook(), statistics_hook}, &failed) == 2, "VFG fixed pacing hooks");
+    if (paid_retry) {
+      fixture_foreground = hwnd;
+      Check(detours::AttachAll(std::array{foreground_hook}, &failed) == 1, "VFG mock foreground query");
+    }
+
+    Window window(+[]() noexcept { return active->settings; });
+    Check(window.Initialize(gpu->queue.Get(), test.physical.Get(), SDR_SPACE, nullptr, +[](Worker&) {}) == S_OK,
+          "VFG fixed pacing initializes production Window");
+    auto base = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+    const auto base_pixels = Pixels(WIDTH, Pixel{20, 153, 52, 255});
+    Upload(gpu, base.Get(), base_pixels);
+    const auto images = std::make_shared<Images>();
+    const auto batch = std::make_shared<Batch>();
+    batch->generation = window.model_generation_;
+    batch->reference_sequence = 1;
+    batch->multiplier = test.settings.multiplier;
+    Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&images->image_ready))),
+          "VFG fixed pacing uses a WARP output fence");
+    if (use_phase) {
+      auto& output = batch->outputs[0];
+      const auto desc = base->GetDesc();
+      UINT64 bytes = 0;
+      gpu->device->GetCopyableFootprints(&desc, 0, 1, 0, &output.footprint, nullptr, nullptr, &bytes);
+      const auto upload = gpu->Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
+      void* mapped = nullptr;
+      const D3D12_RANGE no_reads{};
+      Check(SUCCEEDED(upload->Map(0, &no_reads, &mapped)), "VFG late phase maps WARP staging pixels");
+      std::memset(mapped, PHASE_BYTE, static_cast<size_t>(bytes));
+      upload->Unmap(0, nullptr);
+      output.buffer = gpu->Buffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
+      gpu->Retain(upload.Get());
+      gpu->list->CopyResource(output.buffer.Get(), upload.Get());
+      gpu->Transition(output.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      batch->ready_values[0] = 1;
+    }
+    gpu->Submit();
+    ComPtr<ID3D12Resource> backbuffer;
+    Check(SUCCEEDED(test.physical->GetBuffer(test.physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer))),
+          "VFG fixed pacing writable WARP backbuffer");
+    const auto expect_pixels = [&](const auto& pixels, const char* message) {
+      auto transfer = gpu->CreateTextureTransfer(backbuffer.Get());
+      gpu->Transition(backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu->RecordTextureReadback(backbuffer.Get(), transfer);
+      gpu->Transition(backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+      gpu->Submit();
+      Check(gpu->ReadTexture(transfer) == pixels, message);
+    };
+
+    const auto arrival = Clock::now();
+    batch->queued_at = arrival;
+    window.history_ = Source{.epoch = 1, .sequence = 1, .color_version = 1, .arrival = arrival - source_interval,
+                             .source_clock = arrival - source_interval};
+    window.last_picture_ = {.source = 1, .phase = pacing::BASE_PHASE};
+    const Window::PreparedModel prepared{.batch = batch, .images = images, .result = WindowResult::READY,
+                                         .generation = batch->generation};
+    const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = 2, .color_version = 2, .complete_base = base.Get()};
+    WindowReceiptDx12 receipt;
+    Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared) == WindowResult::READY
+              && receipt.generation_scheduled && gpu->fence->GetCompletedValue() >= gpu->serial,
+          "VFG fixed pacing has a readable B and an active pair");
+    if (paid_retry) {
+      // Only DXGI acceptance, ownership and VRR feedback are mocked. B's
+      // retries exercise the real Window, copy fence and backbuffer.
+      const auto start = Clock::now();
+      window.pacing_sync_ = 0;
+      window.pacing_tearing_ = true;
+      window.output_limit_.target_fps = 116;
+      window.refresh_rate_ = {120, 1};
+      window.display_foreground_ = true;
+      window.display_vrr_ = {.status = DisplayVrrStatus::OK, .enabled = true, .in_vrr_mode = true};
+      window.next_vrr_sample_ = start + 2s;
+      window.next_budget_submission_ = Milliseconds(start + 2s);
+      feedback = {};
+      auto& pending = *window.pending_;
+      pending.playout = pacing::playout::Group{
+          .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
+          .base_at = Milliseconds(start + 100ms), .step_ms = 1000. / 116., .multiplier = batch->multiplier,
+          .natural_base_at = Milliseconds(start + 10ms)};
+      pending.playout_clock_epoch = window.pacing_epoch_;
+      batch->finished.store(true, std::memory_order_release);
+      std::atomic<const Window::QueuedBase*> queued = nullptr;
+      const std::atomic_bool idle = false;
+      pacing::playout::SourceBudgetLease lease;
+      lease.Publish(2);
+      const Window::Backpressure granted{gpu->fence.Get(), queued, idle, idle, test.settings, lease, 2};
+      test.mock_held_index = 0;
+      test.mock_held_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      constexpr UINT flags = FLAGS | DXGI_PRESENT_ALLOW_TEARING;
+      bool attempted = false;
+      for (auto result = DXGI_ERROR_WAS_STILL_DRAWING; !attempted && Clock::now() < start + 350ms;) {
+        result = window.Present(0, flags, &receipt, &attempted, &granted);
+        Check(result == DXGI_ERROR_WAS_STILL_DRAWING, "VFG first paid physical B is busy");
+        if (!attempted) std::this_thread::sleep_for(1ms);
+      }
+      Check(attempted && test.present_count == 1 && window.pending_ && window.pending_->retained_paid_base_at
+              && window.physical_presents_.Earliest(1) == Clock::time_point{},
+            "VFG the reserved B reaches a real busy attempt without charging quota");
+      const auto read = window.pending_->last_read;
+      Check(window.Present(0, flags, &receipt, &attempted, &granted) == S_OK && attempted
+              && test.present_count == 2 && !window.pending_ && receipt.first_read_value == read
+              && window.physical_presents_.Earliest(1) != Clock::time_point{}
+              && window.physical_presents_.Earliest(2) == Clock::time_point{},
+            "VFG retries the identical B without restoring its stale source preference and charges once");
+      expect_pixels(base_pixels, "VFG source-paid VRR fallback preserves the physical B pixels");
+      return;
+    }
+    if (during_copy) {
+      // Publish on the real WARP fence at the first settings observation after
+      // staging B. Both decisions began with the same unpublished image.
+      test.window_owner = &window;
+      window.settings_ = +[]() noexcept {
+        auto& owner = *active->window_owner;
+        if (owner.pending_ && owner.pending_->copied_to && owner.pending_->batch
+            && owner.pending_->batch->ready_phases.load() == 0
+            && SUCCEEDED(owner.pending_->images->image_ready->Signal(1))) {
+          owner.pending_->batch->ready_phases.store(1u << 1, std::memory_order_release);
+          owner.worker_->NotifyOutput();
+        }
+        return active->settings;
+      };
+      window.pacing_sync_ = 0;
+      window.pacing_tearing_ = true;
+      const auto start = Milliseconds(Clock::now());
+      const bool room = scenario == Scenario::PUBLISHED_DURING_BASE_COPY;
+      auto& pending = *window.pending_;
+      pending.playout = pacing::playout::Group{
+          .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
+          .base_at = start + (room ? 35. : -2.), .step_ms = 15., .multiplier = 2,
+          .timing = pacing::playout::Timing::MEASURED, .first_image_at = start, .natural_base_at = start - 5.};
+      pending.playout_clock_epoch = window.pacing_epoch_;
+      bool attempted = false;
+      const auto result = window.Present(0, DXGI_PRESENT_ALLOW_TEARING, &receipt, &attempted);
+      Check(result == S_OK && attempted && batch->ready_phases.load() == (1u << 1)
+                && test.present_count == (room ? 2u : 1u)
+                && (!room || (test.presents[0].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0)
+                && (test.presents[test.present_count - 1].flags & DXGI_PRESENT_DO_NOT_WAIT) == 0,
+            "VFG reconsiders a publication during the B copy only if the original group still has a usable slot");
+      expect_pixels(base_pixels, "VFG restores the original B after a last-minute publication");
+      return;
+    }
+    if (phase_misses) {
+      Check(window.PrepareBaseCopy(*window.pending_, true) == S_OK && window.pending_->last_read != 0
+                && SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(window.pending_->last_read, nullptr)),
+            "VFG missed phase fixture has a completed B copy");
+    }
+
+    // Reuse one matched scan from this chain without reporting future scans.
+    const auto since_anchor = (phase_reaches ? 60ms : phase_misses ? 90ms : slow_copy ? 50ms : 2ms);
+    LARGE_INTEGER qpc{}, frequency{};
+    Check(QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&qpc), "VFG fixed pacing QPC");
+    const auto anchor = Clock::now() - since_anchor;
+    feedback = {.PresentCount = PREVIOUS_PRESENT, .PresentRefreshCount = ANCHOR_REFRESH,
+                .SyncRefreshCount = ANCHOR_REFRESH};
+    feedback.SyncQPCTime.QuadPart = qpc.QuadPart - (frequency.QuadPart * since_anchor.count()) / 1000;
+    window.pacing_sync_ = sync;
+    window.refresh_rate_ = {refresh_hz, 1};
+    window.refresh_raw_ = ANCHOR_REFRESH;
+    window.refresh_ordinal_ = ANCHOR_REFRESH;
+    window.refresh_clock_at_ = anchor;
+    const double anchor_ms = Milliseconds(anchor);
+    window.fixed_clock_.Reset(ANCHOR_REFRESH, anchor_ms, refresh_hz, 1);
+    window.fixed_classifier_.Reset(refresh_hz, 1);
+    for (int preceding = 2; preceding >= 0; --preceding) {
+      window.fixed_classifier_.Observe(ANCHOR_REFRESH - preceding,
+                                      anchor_ms - preceding * window.fixed_clock_.PeriodMs(), true);
+    }
+    window.last_output_ordinal_ = PREVIOUS_PRESENT;
+    window.last_output_was_base_ = true;
+    window.last_output_submit_begin_ = anchor - 2ms;
+    window.last_output_submitted_ = anchor - 2ms;
+    window.source_to_output_ = anchor - window.history_->source_clock;
+    window.base_copy_gpu_cost_ = (phase_reaches ? 4ms : phase_misses ? 24ms : slow_copy ? 2ms : 10ms);
+    if (phase_reaches) {
+      // Seed a measured earlier pair so the first fixed opportunity is reachable
+      // in the clock before this pair's image is verified on its own fence.
+      window.worker_->timing_generation = batch->generation;
+      window.worker_->playout_service_times[0].Record(28.);
+    }
+
+    if (slow_copy) {
+      ComPtr<ID3D12Fence> gate;
+      Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))),
+            "VFG staged B can hold a real copy fence");
+      const auto signal = [](ID3D12Fence* fence) { fence->Signal(1); };
+      const std::unique_ptr<ID3D12Fence, decltype(signal)> unblock(gate.Get(), signal);
+      Check(gpu->queue->Wait(gate.Get(), 1) == S_OK && window.PrepareBaseCopy(*window.pending_, true) == S_OK,
+            "VFG stages B while the physical copy waits on the GPU");
+      window.timer_latency_ = 55ms;
+      std::this_thread::sleep_for(5ms);
+      const auto staged_read = window.pending_->last_read;
+      bool base_attempted = false;
+      const auto deferred = window.Present(sync, FLAGS, &receipt, &base_attempted);
+      const bool recorded = window.pending_ && window.pending_->first_base_opportunity.has_value();
+      if (deferred != DXGI_ERROR_WAS_STILL_DRAWING || base_attempted || !window.pending_ || recorded
+          || test.present_count != 0) {
+        std::cerr << "fixed staged B result=" << deferred << " B_attempted=" << base_attempted
+                  << " has_pending=" << window.pending_.has_value() << " recorded_slot=" << recorded
+                  << " physical_calls=" << test.present_count
+                  << " copy_completed=" << window.worker_->CompletedDisplayReads() << " copy_required=" << staged_read
+                  << " fixed=" << window.fixed_clock_.IsValid() << '\n';
+      }
+      Check(deferred == DXGI_ERROR_WAS_STILL_DRAWING && !base_attempted && window.pending_ && !recorded
+                && test.present_count == 0,
+            "VFG does not book an earlier B opportunity when its staged copy outlasts the measured mean");
+      Check(SUCCEEDED(gate->Signal(1))
+                && SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(window.pending_->last_read, nullptr)),
+            "VFG staged B completes after its real copy signal");
+    }
+
+    const auto publish = [&] {
+      // Submit already completed the image. Set its fence at the chosen time.
+      Check(SUCCEEDED(images->image_ready->Signal(1)), "VFG publishes late I1 on the WARP timeline");
+      batch->ready_phases.store(1u << 1, std::memory_order_release);
+      window.worker_->NotifyOutput();
+    };
+    if (phase_misses) {
+      window.timer_latency_ = 6ms;
+      publish();
+    }
+    if (phase_reaches) {
+      // Scale 5, 7.4 and 8.333 ms to 60, 88.8 and 100 ms. Allow for
+      // timer wake latency while retaining a real copy-to-scan budget.
+      window.timer_latency_ = 6ms;
+      bool base_attempted = false;
+      Check(window.Present(sync, FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+                && !base_attempted && test.present_count == 0,
+            "VFG keeps the first fixed slot open while only B is readable");
+      const auto planned_base = (window.pending_ && window.pending_->playout
+                                     ? window.pending_->playout->base_at - anchor_ms : -1.);
+      const auto publication = anchor + 88800us;
+      std::this_thread::sleep_until(publication - 16ms);
+      while (Clock::now() < publication) std::this_thread::yield();
+      publish();
+
+      HRESULT result = DXGI_ERROR_WAS_STILL_DRAWING;
+      while (test.present_count == 0 && result == DXGI_ERROR_WAS_STILL_DRAWING && Clock::now() < anchor + 100ms) {
+        result = window.Present(sync, FLAGS, &receipt, &base_attempted);
+      }
+      if (test.present_count != 1 || base_attempted || window.last_fixed_slot_ != ANCHOR_REFRESH + 1) {
+        std::cerr << "fixed fixture elapsed_ms=" << Milliseconds(Clock::now() - anchor)
+                  << " physical_calls=" << test.present_count << " result=" << result
+                  << " B=" << base_attempted << " slot=" << window.last_fixed_slot_.value_or(-1)
+                  << " phase_copy=" << batch->last_display_read.load() << " phase_ready=" << images->image_ready->GetCompletedValue()
+                  << " generation_closed=" << batch->output_closed.load() << " fixed=" << window.fixed_clock_.IsValid()
+                  << " admitted_B_ms=" << planned_base << '\n';
+      }
+      Check(result == DXGI_ERROR_WAS_STILL_DRAWING && !base_attempted && test.present_count == 1
+                && window.last_fixed_slot_ == ANCHOR_REFRESH + 1 && batch->last_display_read.load() != 0,
+            "VFG submits late I1 to physical Present in the first fixed slot before B");
+      expect_pixels(Pixels(WIDTH, Pixel{PHASE_BYTE, PHASE_BYTE, PHASE_BYTE, PHASE_BYTE}), "VFG late I1 copy pixels");
+      batch->Finish(true);
+      window.worker_->NotifyOutput();
+    }
+
+    const auto retry_until = Clock::now() + 500ms;
+    HRESULT result = DXGI_ERROR_WAS_STILL_DRAWING;
+    bool base_attempted = false;
+    while (result == DXGI_ERROR_WAS_STILL_DRAWING && Clock::now() < retry_until) {
+      result = window.Present(sync, FLAGS, &receipt, &base_attempted);
+      if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+        window.WaitForTarget(Clock::now() + 1ms, nullptr);
+      }
+    }
+    WindowStatusDx12 status;
+    window.Query(&status);
+    const size_t generated = (phase_reaches ? 1 : 0);
+    const bool delivered = result == S_OK && base_attempted && window.last_fixed_slot_.has_value()
+        && receipt.backend_sequence == 1 && receipt.first_read_fence != nullptr && receipt.first_read_value != 0
+        && status.base_callbacks == 1 && status.generated_callbacks == generated && test.present_count == generated + 1;
+    if (!delivered) {
+      std::cerr << "fixed scenario=" << static_cast<int>(scenario) << " result=" << result << " B_attempted=" << base_attempted
+                << " fixed=" << window.fixed_clock_.IsValid() << " selected_slot=" << window.last_fixed_slot_.value_or(-1)
+                << " backend_sequence=" << receipt.backend_sequence << " has_read_fence=" << (receipt.first_read_fence != nullptr)
+                << " read_value=" << receipt.first_read_value << " B=" << status.base_callbacks
+                << " I=" << status.generated_callbacks << " expected_I=" << generated << " calls=" << test.present_count
+                << " has_pending=" << window.pending_.has_value()
+                << " admitted_B_ms=" << (window.pending_ && window.pending_->playout
+                                             ? window.pending_->playout->base_at - anchor_ms : -1.)
+                << " staged_copy=" << (window.pending_ ? window.pending_->last_read : 0)
+                << " copy_completed=" << window.worker_->CompletedDisplayReads()
+                << " timer_ms=" << Milliseconds(window.timer_latency_) << '\n';
+    }
+    Check(delivered, "VFG stages and accepts one B on the fixed grid via bounded nonblocking retries");
+    if (phase_misses) {
+      if (window.last_fixed_slot_ != ANCHOR_REFRESH + 1 || test.presents[0].entered >= anchor + 100ms) {
+        std::cerr << "fixed missed I chose slot=" << window.last_fixed_slot_.value_or(-1)
+                  << " B_entry_ms=" << Milliseconds(test.presents[0].entered - anchor)
+                  << " physical_calls=" << test.present_count << " generated=" << status.generated_callbacks
+                  << " retired_copy=" << window.worker_->CompletedDisplayReads() << '\n';
+      }
+      Check(window.last_fixed_slot_ == ANCHOR_REFRESH + 1 && test.presents[0].entered < anchor + 100ms,
+            "VFG selects the retired B copy for the slot the published I1 cannot reach");
+    }
+    expect_pixels(base_pixels, "VFG fixed-grid B copy pixels");
+    Check(receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value, "VFG fixed-grid B copy retired on WARP");
+
+    if (scenario != Scenario::LONG_BASE_COPY) return;
+    // Give the WARP copy a deterministic amount of time between physical
+    // calls. The exact 104 FPS schedule and I3 admission are covered on CPU.
+    constexpr UINT CAPPED_FLAGS = FLAGS | DXGI_PRESENT_ALLOW_TEARING;
+    test.settings.output_fps = 5;
+    const auto budget_due = window.last_output_submit_begin_ + 200ms;
+    const auto calls_before_cap = test.present_count;
+    const Window::PreparedModel base_only{.result = WindowResult::WARMING};
+    const WindowFrameDx12 next_frame{.source_epoch = 1, .source_sequence = 3, .color_version = 3, .complete_base = base.Get()};
+    Check(window.Prepare(next_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING,
+          "VFG continuous cap prepares a real B on the owner queue");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+              && !base_attempted && test.present_count == calls_before_cap && window.pending_ && window.pending_->last_read != 0,
+          "VFG continuous cap enqueues B's physical copy before the next physical call is due");
+    const auto staged_read = window.pending_->last_read;
+    Check(SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(staged_read, nullptr)),
+          "VFG staged B copy retires while capped");
+    test.mock_held_index = calls_before_cap;
+    test.mock_held_result = DXGI_ERROR_WAS_STILL_DRAWING;
+    std::this_thread::sleep_until(budget_due);
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+              && base_attempted && test.present_count == calls_before_cap + 1 && !window.next_budget_submission_,
+          "VFG physical busy does not consume the capped opportunity");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK
+              && base_attempted && test.present_count == calls_before_cap + 2 && receipt.first_read_value == staged_read
+              && test.presents[calls_before_cap].entered >= budget_due && window.next_budget_submission_,
+          "VFG retries the same staged B without another cap wait and consumes one opportunity on success");
+
+    std::atomic<const Window::QueuedBase*> queued_base = nullptr;
+    const std::atomic_bool draining = false, cancelled = true;
+    const pacing::playout::SourceBudgetLease source_budget;
+    const Window::Backpressure cancellation{gpu->fence.Get(), queued_base, draining, cancelled, {}, source_budget, 0};
+    test.settings.multiplier = 3;
+    const auto calls_before_cancel = test.present_count;
+    const auto previous_budget = window.next_budget_submission_;
+    const WindowFrameDx12 cancelled_frame{.source_epoch = 1, .source_sequence = 4, .color_version = 4, .complete_base = base.Get()};
+    Check(window.Prepare(cancelled_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING,
+          "VFG preserves the full B while replacing an interpolation source");
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted, &cancellation) == DXGI_ERROR_WAS_STILL_DRAWING
+              && !base_attempted && test.present_count == calls_before_cancel && window.pending_
+              && window.next_budget_submission_ == previous_budget,
+          "VFG retains the real output cap when the current B's interpolation is cancelled during a hot change");
+    test.settings.output_fps = 0;
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted, &cancellation) == S_OK
+              && base_attempted && test.present_count == calls_before_cancel + 1 && !window.next_budget_submission_
+              && window.physical_presents_.Earliest(1) == Clock::time_point{},
+          "VFG clearing the cap releases the same cancelled group's B without another cap wait");
+
+    const WindowFrameDx12 driver_frame{.source_epoch = 1, .source_sequence = 5, .color_version = 5, .complete_base = base.Get()};
+    Check(window.Prepare(driver_frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING
+              && window.PrepareBaseCopy(*window.pending_, false) == S_OK,
+          "VFG keeps a staged B for a source paced by the driver");
+    window.PublishDriverClock(116);
+    const auto driver_clock = window.DriverClock(0, CAPPED_FLAGS);
+    pacing::playout::SourceBudgetLease driver_lease;
+    driver_lease.Publish(5);
+    const Window::Backpressure driver_source{gpu->fence.Get(), queued_base, draining, draining, test.settings, driver_lease, 5,
+                                             driver_clock, true};
+    const auto calls_before_revoke = test.present_count;
+    const auto copied = window.pending_->last_read;
+    const auto prior_return = window.last_output_submitted_;
+    Check(driver_clock != 0 && driver_source.SourceBudgetMatches(test.settings) && driver_lease.Revoke(5),
+          "VFG revokes the same confirmed source grant after choosing the physical output");
+    for (const auto phase : {0u, 1u}) {
+      bool deferred = false;
+      Check(window.PresentPhysical(*window.pending_, 0, CAPPED_FLAGS, phase, *window.pending_->copied_to, copied,
+                                   nullptr, {}, &driver_source, true, &deferred) == S_FALSE && deferred
+                && test.present_count == calls_before_revoke && window.last_output_submitted_ == prior_return,
+            "VFG rechecks the driver source lease inside the physical lock before B or I can consume a grant");
+    }
+    Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted, &driver_source) == S_OK
+              && base_attempted && test.present_count == calls_before_revoke + 1
+              && receipt.first_read_value == copied && !window.pending_,
+          "VFG reselects and accepts the same staged B once after the source grant was revoked");
+    expect_pixels(base_pixels, "VFG retains original B pixels after driver source grant revocation");
+    window.BeginResize();
+    Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
+          "VFG output rebuild discards the prior output's budget and submit anchor");
+  }
+};
+
+}  // namespace renodx::addons::dlss5::temporal_backend::standalone_vfg

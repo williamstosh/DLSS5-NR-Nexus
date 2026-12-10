@@ -753,6 +753,9 @@ int main() {
       }
     }
     for (const auto& rule : renodx::addons::dlss5::presets::FieldRules()) {
+      const std::string_view key(rule.key);
+      // These retired keys are retained only to recognize old preset files.
+      if (key == "NRMissingDepthPolicy" || key == "NRDepthModelInput") continue;
       if (!check_preset_translation(rule.label)) return 7;
     }
     std::printf("%s: %s | %s\n", kLanguages[language].code, welcome.data(), crash.data());

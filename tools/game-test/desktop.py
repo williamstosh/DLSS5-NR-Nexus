@@ -414,7 +414,7 @@ def move_camera(window, dx, dy):
         raise RuntimeError('Camera movement failed')
 
 
-def park_cursor(window, *, activate=True):
+def park_cursor(window, *, activate=True, client_point=None):
     """Keep the rendered menu cursor outside the text without clicking."""
     if activate:
         ensure_foreground(window)
@@ -425,7 +425,10 @@ def park_cursor(window, *, activate=True):
         raise C.WinError(C.get_last_error())
     if rect.right <= 0 or rect.bottom <= 0:
         raise ValueError('Empty client area')
-    point = W.POINT(rect.right - 1, rect.bottom - 1)
+    x, y = client_point if client_point is not None else (rect.right - 1, rect.bottom - 1)
+    if not (0 <= x < rect.right and 0 <= y < rect.bottom):
+        raise ValueError('Cursor target outside the owned client area')
+    point = W.POINT(x, y)
     if not u.ClientToScreen(window['hwnd'], C.byref(point)):
         raise C.WinError(C.get_last_error())
     left, top = u.GetSystemMetrics(76), u.GetSystemMetrics(77)

@@ -110,6 +110,71 @@ enum class WindowResult : uint32_t { READY,
 
 enum class PacingOwner : uint8_t { UNCONFIRMED, NVIDIA_DRIVER, INTEL_SDK, NEXUS };
 
+// Private data on the native chain lets the separately built DXGI frontend
+// select isolated application buffers without changing the window-function ABI.
+inline constexpr GUID NVIDIA_VFG_PHYSICAL_OUTPUT{0x82d29896, 0x1ed2, 0x4d75, {0x96, 0x63, 0x66, 0xaf, 0x2d, 0xc0, 0x3a, 0x25}};
+inline constexpr uint32_t NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION = 1;
+// Optional clean-color handoff. The texture's IUnknown keeps that exact
+// capture unwritable until the model history and its recorded reads release it.
+inline constexpr GUID NVIDIA_VFG_DX11_CLEAN_BORROW{0x4f532b38, 0xe10e, 0x4e3e, {0x9c, 0x24, 0xfc, 0xdf, 0x3b, 0xbc, 0x72, 0xc0}};
+inline constexpr uint32_t NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION = 1;
+inline constexpr GUID NVIDIA_VFG_RETRY_DXGI{0x96fe864f, 0xe21f, 0x451a, {0x89, 0x6f, 0x64, 0x26, 0x88, 0x9b, 0xee, 0x4c}};
+// Switching from an unsynchronized retry to a synchronized one requires dropping ALLOW_TEARING.
+inline constexpr UINT NVIDIA_VFG_RETRY_PACING_FLAGS = DXGI_PRESENT_DO_NOT_WAIT | DXGI_PRESENT_ALLOW_TEARING;
+inline constexpr GUID NVIDIA_VFG_STATUS_DXGI{0x0006afac, 0x4c8d, 0x4ee7, {0xaa, 0x2f, 0xb3, 0x8d, 0xbd, 0xa5, 0xdd, 0xb5}};
+inline constexpr GUID NVIDIA_VFG_OUTPUT_LIMIT_DXGI{0x3cf5e8af, 0x4efb, 0x46c5, {0x8a, 0xb6, 0x1a, 0xfa, 0xf8, 0x60, 0x9f, 0x81}};
+
+struct OutputLimitStatus {
+  uint32_t target_fps = 0;
+  PacingOwner owner = PacingOwner::UNCONFIRMED;
+  uint64_t software_waits = 0;
+  float accepted_fps = 0.f;
+  bool operator==(const OutputLimitStatus&) const = default;
+};
+using VfgOutputLimitDxgi = OutputLimitStatus;
+
+// The FSR frontend and its companion exchange only this window's request
+// and the owner's actual result. Older companions ignore these private keys.
+inline constexpr GUID INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI{0xc3adf90a, 0x957a, 0x4d42, {0xb6, 0x45, 0x32, 0xef, 0x71, 0xd9, 0x24, 0xe6}};
+inline constexpr GUID INDEPENDENT_FG_OUTPUT_LIMIT_STATUS_DXGI{0xdbc4d4f7, 0x60e2, 0x48b2, {0xb3, 0x12, 0x98, 0x25, 0x93, 0xda, 0x21, 0x77}};
+
+struct OutputLimitRequestDxgi {
+  uint64_t buffer_generation = 0;
+  uint32_t target_fps = 0;
+  // A retained DO_NOT_WAIT retry skips Prepare. The registered frontend can
+  // still release or change the limit on that same source.
+  uint32_t (*read_current)(uintptr_t frontend) noexcept = nullptr;
+  uintptr_t frontend = 0;
+  bool operator==(const OutputLimitRequestDxgi&) const = default;
+};
+
+struct OutputLimitStatusDxgi {
+  uint64_t buffer_generation = 0;
+  OutputLimitStatus limit;
+  bool operator==(const OutputLimitStatusDxgi&) const = default;
+};
+
+enum class VfgAvailability : uint32_t {
+  DISABLED,
+  WARMING,
+  READY,
+  MISSING_RUNTIME,
+  UNSUPPORTED_DEVICE,
+  UNSUPPORTED_COLOR,
+  MODEL_LOAD_FAILED,
+  EVALUATION_FAILED,
+};
+struct VfgStatusDxgi {
+  VfgAvailability availability = VfgAvailability::DISABLED;
+  uint32_t model = 0, multiplier = 0;
+  uint64_t generation = 0, generated_presents = 0;
+  int32_t runtime_result = 0;
+  uint32_t present_flags = 0;
+  WindowResult preparation = WindowResult::DISABLED;
+  uint64_t prepared_sources = 0, scheduled_pairs = 0;
+  bool operator==(const VfgStatusDxgi&) const = default;
+};
+
 struct WindowObservationDx12 {
   ID3D12GraphicsCommandList* commands = nullptr;
   ID3D12Resource* color = nullptr;
@@ -319,9 +384,9 @@ using ObserveHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, DXGI_COLOR_SPACE
 
 using CreateWindowDx12Fn = WindowResult (*)(const CreateWindowDx12*, void**, IDXGISwapChain4**) noexcept;
 using PrepareWindowDx12Fn = WindowResult (*)(void*, const WindowFrameDx12*, WindowReceiptDx12*) noexcept;
-// Submits at most one new application base. Any physical interpolation is
-// performed by this same window owner before the base and updates the receipt.
-// The caller still observes the returned base result exactly once.
+// Accepts at most one application base. Synchronous owners return the actual
+// base Present result. An asynchronous VFG owner returns its bounded intake
+// result and records physical B and I independently on the same chain.
 using PresentWindowDx12Fn = HRESULT (*)(void*, UINT, UINT, WindowReceiptDx12*) noexcept;
 using DisableWindowDx12Fn = void (*)(void*) noexcept;
 using ObserveWindowPresentDx12Fn = void (*)(void*, HRESULT) noexcept;

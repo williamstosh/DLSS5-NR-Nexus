@@ -1,4 +1,17 @@
-# BG3 Vulkan: offline exact-save recognition
+# 博德之门 3 Steam／Vulkan
+
+```powershell
+./tools/game-test/run-steam-game.ps1 -Game bg3-vulkan -Scene window -Preflight
+./tools/game-test/run-steam-game.ps1 -Game bg3-vulkan -Scene continue-save -Preflight
+./tools/game-test/run-steam-game.ps1 -Game bg3-vulkan -Scene continue-save
+```
+
+- 沿用现有 Steam `--skip-launcher` 启动配置，不写 Steam 设置，也不直启 `bg3.exe`。实际退出前仍核对本轮 Steam 请求、唯一 Steam Action、`LariLauncher`→Vulkan 的 Win32 父链、PID 和创建时间。
+- `continue-save` 从本地 `.local/game-test/bg3-vulkan.json` 读取 `save_name`（Story 下完整存档目录名）和 `save_sha256`，或由 `-SaveName` 明确指定最新的存档目录名。原档须是唯一最新的剧情存档；已存在的图形配置和实际存档受保护。
+- 菜单按原实机：只在实际提示上按一次 Enter，同一「继续」控件连续两次稳定识别后点击一次。随后只看该局点击后新增日志，指定档进入 LoadLevel 再到服务端和客户端 Running。等到真场景才放行 `-CaptureScript`。
+- 12/08 的新证据确认 Steam 绑定与 Vulkan 窗口，但没有载档；旧 r19 已确认同一目标档的菜单、进场、采集和恢复。新固定入口已做无启动预检和旧证回放，首次完整实机待验。不会在 DX11、启动参数弹框或未知菜单上发送替代输入。
+
+## 离线保留的历史识别入口
 
 日志输入应从调用方确认属于本局的偏移开始。OCR 的 selected 只确认目标行和唯一载入按钮同屏，选中高亮须另行确认。已有两张实机主菜单图的「载入游戏」OCR 带误识字符，精确匹配会停下；当时实机通过的是已独立确认目标后选「继续」。
 

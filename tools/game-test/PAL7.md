@@ -1,4 +1,20 @@
-# PAL7 DX12: offline recognition for Continue and save 110
+# 仙剑奇侠传 7：固定启动与 103 号存档
+
+在仓库根运行：
+
+```powershell
+./tools/game-test/run-steam-game.ps1 -Game pal7 -Scene window -Preflight
+./tools/game-test/run-steam-game.ps1 -Game pal7 -Scene continue-103 -Preflight
+./tools/game-test/run-steam-game.ps1 -Game pal7 -Scene continue-103
+```
+
+- 游戏按当前 Steam 安装启动。本次请求给游戏传独有标记，确认 PID、创建时间和实际主窗口；启动过渡窗口不会接收操作。
+- 使用本机已确认的 3840×2160 简中 `continue-4k.png`，默认目录 `.local/game-test/pal7-reference/`，也可用 `-ReferenceDirectory` 指定 D 盘目录。保留玩家当前分辨率与设置；不同布局需要另行验证。
+- `103.sav` 须唯一且是当前账户最新的编号存档。三个菜单字形匹配后只点击一次「继续」，随后从点击前的实际日志位置开始找 103 和 Level_001。该路径有已验证的鼠标输入，手柄进档未验证。
+- 需要采集时传 `-CaptureScript` 和 `-CaptureSeconds`；继承公共候选校验、场景确认、前台、进程退出和原文件核对流程。若不传采集脚本，只检查进场。
+- 历史受保护轮次用同一 Steam 标记确认 103、实际 Level_001 和采集／恢复，1080p 菜单由人工确认视觉位置；另一历史 4K 轮次自动识别相同「继续」布局。历史原图和当前安装通过离线核对；新固定入口首次完整实机待验。
+
+## 离线核对旧 110 号场景
 
 Run from the repository root with the same Python/Pillow/NumPy environment used by the previous recorder:
 

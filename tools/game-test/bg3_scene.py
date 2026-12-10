@@ -12,6 +12,8 @@ LOAD_ACTION = {"load", "载入", "載入", "加载", "讀取"}
 MENU_STATES = ("title", "main", "load", "selected")
 REQUEST = b"ServerLoadProtocol: Load savegame request: "
 ENTER_LEVEL = b"CLIENT STATE SWAP - from: LoadSession, to: LoadLevel"
+SERVER_READY = b"SERVER STATE SWAP - from: Sync, to: Running"
+CLIENT_READY = b"CLIENT STATE SWAP - from: PrepareRunning, to: Running"
 
 
 def normalize(text):
@@ -50,22 +52,47 @@ def choose(lines, state, target_title, *, continue_target_proven=False):
     return None
 
 
-def loaded_exact_target(data, target_id):
-    """Require one exact request before the load-level marker in a session suffix."""
+def latest_story_save(profile, target):
+    if not target or Path(target).name != target or any(ch in target for ch in "\r\n\\/:"):
+        raise ValueError("BG3 Continue needs a plain exact save name")
+    files = sorted(profile.glob("*/Savegames/Story/*/*.lsv"))
+    candidates = [path for path in files if path.parent.name == target]
+    if len(candidates) != 1:
+        raise ValueError("BG3 Continue needs one unique .lsv inside the exact save directory")
+    mtimes = {path: path.stat().st_mtime_ns for path in files}
+    newest = max(mtimes.values())
+    pairs = [path for path, mtime in mtimes.items() if mtime == newest]
+    if pairs != candidates:
+        raise ValueError("BG3 Continue target is not the unique newest story save")
+    return candidates[0], files
+
+
+def point(row):
+    words = row["words"]
+    return ((min(w["x"] for w in words) + max(w["x"] + w["width"] for w in words)) / 2,
+            (min(w["y"] for w in words) + max(w["y"] + w["height"] for w in words)) / 2)
+
+
+def loaded_exact_target(data, target_id, *, require_running=False):
+    """Require the exact request then the current load, optionally through both Running states."""
     expected = target_id.encode("utf-8")
     if not expected or b"\n" in expected or b"\r" in expected:
         raise ValueError("BG3 save ID must be one nonempty line")
     requested = False
-    entered = False
+    entered, server, client = False, False, False
     for line in data.splitlines():
         if REQUEST in line:
             if line.split(REQUEST, 1)[1] != expected:
                 raise ValueError("Different BG3 save requested; discard this evidence window")
             requested = True
-            entered = False
+            entered, server, client = False, False, False
         elif requested and ENTER_LEVEL in line:
             entered = True
-    return entered
+        elif entered and SERVER_READY in line:
+            server = True
+        elif server and CLIENT_READY in line:
+            client = True
+    return client if require_running else entered
 
 
 def main(argv=None):

@@ -22,6 +22,7 @@
 #include "temporal/ffx_pacing_types.hpp"
 #include "temporal/standalone_xefg_guides.hpp"
 #include "temporal_backend_api.hpp"
+#include "temporal_depth_policy.hpp"
 #include "temporal_dxgi.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::client {

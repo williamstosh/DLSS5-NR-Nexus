@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -76,15 +76,17 @@ $sources = [ordered]@{
     'temporal-guides'='temporal_guides_tests'
     'standalone-camera'='standalone_camera_source_tests'
     'standalone-xefg'='standalone_xefg_owner_tests'
+    'standalone-vfg'='standalone_vfg_window_tests'
     'standalone-depth-dx11'='standalone_depth_dx11_tests'
     'host-gui-dx12'='host_gui_dx12_tests'
     'temporal-submission'='temporal_guide_submission_tests'
     'temporal-media'='temporal_media_tests'
     'temporal-opti-ffx'='temporal_opti_ffx_contract_tests'
+    'temporal-ffx-vulkan'='temporal_ffx_vulkan_limit_tests'
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -ne 'vulkan-look-accumulation' -or $Suite -contains $_ })
 }
@@ -184,7 +186,7 @@ if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
     if (-not $productionNgx) { throw 'Use the current Release build project containing the production NGX link input.' }
 }
 $vulkanGpuSuites = @('vulkan-control-mask','vulkan-look-accumulation')
-if (@($Suite | Where-Object { $_ -in $productionHeaderSuites -or $_ -in $vulkanGpuSuites }).Count -gt 0) {
+if (@($Suite | Where-Object { $_ -in $productionHeaderSuites -or $_ -in $vulkanGpuSuites -or $_ -eq 'temporal-ffx-vulkan' }).Count -gt 0) {
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
     }
@@ -268,13 +270,24 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
+    if ($item -eq 'temporal-ffx-vulkan') { $link = @() }
     if ($item -eq 'foveated-nr') { $link = @('d3d12.lib','dxgi.lib','d3dcompiler.lib') }
     if ($item -eq 'vulkan-look-accumulation') {
         $arguments += "/I$ShaderIncludeDirectory"
         $link = @('d3d12.lib','dxgi.lib')
     }
-    if ($item -in @('standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
+    if ($item -in @('standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
         $link += @('d3dcompiler.lib','user32.lib')
+    }
+    if ($item -eq 'standalone-vfg') {
+        # The production DX11 frontend also compiles the shared FFX window entry points.
+        $ffxApiInclude = [IO.Path]::GetFullPath($FidelityFxIncludeDirectory)
+        $ffxSdk = Join-Path (Split-Path (Split-Path $ffxApiInclude -Parent) -Parent) 'sdk'
+        $vfgFfxLibraries = @('bin/ffx_sdk/ffx_backend_dx12_x64.lib', 'bin/ffx_sdk/ffx_opticalflow_x64.lib',
+            'bin/ffx_sdk/ffx_frameinterpolation_x64.lib', 'libs/pix/bin/x64/WinPixEventRuntime.lib') |
+            ForEach-Object { Join-Path $ffxSdk $_ }
+        $arguments = @($arguments | Where-Object { $_ -ne '/MT' }) + @('/MD', "/I$ffxApiInclude", "/I$ffxSdk/include")
+        $link += $vfgFfxLibraries
     }
     if ($item -eq 'host-gui-dx12') { $arguments += "/I$ShaderIncludeDirectory" }
     if ($item -eq 'lastgasp') { $arguments += "/I$HostRoot/external/json/include" }
@@ -312,7 +325,7 @@ foreach ($item in $Suite) {
             $arguments += '/DNR_NEXUS_TEST_XEFG_PRESENT_PROBE'
         }
         if ($item -eq 'vulkan-control-mask') { $arguments += "/I$VulkanIncludeDirectory" }
-        $link += @('user32.lib','gdi32.lib','ole32.lib','psapi.lib')
+        $link += @('user32.lib','gdi32.lib','ole32.lib','psapi.lib','d3dcompiler.lib')
         $ngxLink = $productionNgx
         if (($item -in @('fg-native','vulkan-control-mask') -or ($item -eq 'bridge-motion' -and $bridgeNativeNgx)) -and $NativeNgxSdkLibraryDirectory) {
             $arguments += '/DNR_NEXUS_TEST_NATIVE_NGX'
@@ -332,10 +345,8 @@ foreach ($item in $Suite) {
         }
         if ($item -eq 'fg-native' -and $foveatedNrNative) {
             $arguments += '/DNR_NEXUS_TEST_FOVEATED_NR_NATIVE'
-            $link += 'd3dcompiler.lib'
         }
         $link += 'mfuuid.lib'
-        if ($item -eq 'bridge-motion') { $link += 'd3dcompiler.lib' }
     }
     if ($explicitMode -and $DevControlMode -eq 'On') { $arguments += '/DNR_NEXUS_DEV_CONTROL' }
     if ($explicitMode -and $DevControlMode -eq 'Off') { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
@@ -349,6 +360,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
+    if ($item -eq 'standalone-vfg') { $inputPaths += $vfgFfxLibraries }
     if ($item -eq 'foveated-nr' -or ($item -eq 'fg-native' -and $foveatedNrNative)) {
         $inputPaths += @('shaders/foveated_nr_probe.hlsl','shaders/foveated_nr_math.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
     }
@@ -404,7 +416,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) {
         $inputPaths += @((Join-Path $repositoryRoot 'host/lock.json'), (Join-Path $repositoryRoot 'host/tools.lock.json'),
             (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'), (Join-Path $testRoot 'test-support.ps1'))
-        if ($item -notin @('adaptive-resolution','temporal-guides')) { $inputPaths += $DetoursLibrary }
+        if ($item -notin @('adaptive-resolution','temporal-guides','temporal-ffx-vulkan')) { $inputPaths += $DetoursLibrary }
     }
     if ($item -in $dependencyCheckedSuites) {
         $policyChecker = Join-Path $PSScriptRoot 'check-execution-policy-dependencies.ps1'
@@ -768,6 +780,12 @@ foreach ($item in $Suite) {
         $result['providerFixture'] = @{ name = [IO.Path]::GetFileName($providerFixture); sha256 = $providerFixtureHash }
     }
     if ($skipVulkanRun) { $result.skip_reason = 'software_only_native_gpu_required' }
+    if ($item -eq 'temporal-ffx-vulkan' -and $result.run -eq 'passed') {
+        $receipt = @(Get-Content -LiteralPath (Join-Path $directory 'test.stdout.log') |
+            Where-Object { $_ -cmatch '^PASS ffx Vulkan output limit evidence=MOCK calls=[1-9][0-9]* owned_i=[1-9][0-9]*$' })
+        if ($receipt.Count -ne 1) { throw "Missing or ambiguous mocked Vulkan output limit receipt: $directory/test.stdout.log" }
+        $result.evidence = 'MOCK'
+    }
     if ($item -eq 'vulkan-look-accumulation' -and $result.run -eq 'passed') {
         $receipt = @(Get-Content -LiteralPath (Join-Path $directory 'test.stdout.log') |
             Where-Object { $_ -cmatch '^PASS vulkan look accumulation evidence=NATIVE_GPU: [1-9][0-9]* fence-proved Vulkan submissions;' })

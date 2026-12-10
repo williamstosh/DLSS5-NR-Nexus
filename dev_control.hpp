@@ -17,7 +17,8 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
-      kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
+      kSetIndependentVfgMultiplier.key, kSetIndependentFgOutputFps.key,
+      kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
       kSetFoveatedEnabled.key, kSetLookUpsample.key,
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
@@ -38,8 +39,9 @@ inline bool Allowed(std::string_view key) {
 }
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
-  if (key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
+  if (key == kSetAmdFlowRefinement.key
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
+      || key == kSetIndependentVfgMultiplier.key
       || key == kSetFoveatedEnabled.key || key == kSetLookUpsample.key || IsFoveatedLayoutSetting(key)) return true;
   // A mode switch reports its applied value without expanding every FG
   // trace status and its cached receipt with all four passes' settings.
@@ -205,7 +207,23 @@ inline Json Snapshot(bool include_spatial = false) {
       sizes[name].push_back({{"pass", pass + 1}, {"width", (*values)[pass].width}, {"height", (*values)[pass].height}});
     }
   }
-  const auto output = output_framerate::Read(MatchRuntimeOutput(monitor_runtime.load()), now);
+  const auto selected_output = MatchRuntimeOutput(monitor_runtime.load());
+  const auto output = output_framerate::Read(selected_output, now);
+  Json nvidia_vfg = nullptr;
+  if (const auto selected = present_streams.find(reinterpret_cast<const void*>(selected_output.swapchain));
+      selected_output && selected != present_streams.end() && selected->second.application_output == selected_output
+      && selected->second.temporal_fg_owner && selected->second.temporal_vfg_status.has_value()) {
+    const auto& stream = selected->second;
+    const auto& receipt = *stream.temporal_vfg_status;
+    if (stream.temporal_fg_status_ns > 0 && now >= stream.temporal_fg_status_ns
+        && now - stream.temporal_fg_status_ns <= output_framerate::PresenterCadence::STALE_NS) {
+      nvidia_vfg = {{"presenter_generation", receipt.generation}, {"availability", static_cast<uint32_t>(receipt.availability)},
+          {"model", receipt.model}, {"multiplier", receipt.multiplier}, {"generated_presents_accepted", receipt.generated_presents},
+          {"application_present_flags", receipt.present_flags}, {"preparation", static_cast<uint32_t>(receipt.preparation)},
+          {"prepared_sources", receipt.prepared_sources}, {"scheduled_pairs", receipt.scheduled_pairs},
+          {"runtime_result", receipt.runtime_result}, {"sampled_ns", stream.temporal_fg_status_ns}};
+    }
+  }
   const auto fg_environment = ReadEditReuseFgEnvironmentLocked();
   Json native_evaluate = nullptr;
   if (edit_reuse_enabled.load() && edit_reuse_fg_experiment.load()) {
@@ -511,6 +529,7 @@ inline Json Snapshot(bool include_spatial = false) {
           {"edit_reuse_fg_evidence", "requested_enabled_not_activation"},
           {"evidence", "requested_mode_not_activation"}}},
       {"adaptive_caches", std::move(caches)},
+      {"nvidia_vfg", std::move(nvidia_vfg)},
       {"output_framerate", {{"available", output.available}, {"reason", output_framerate::ReasonText(output.reason)},
           {"source", output_framerate::SourceText(output.source)}, {"source_generation", output.source_generation},
           {"identity", output.identity}, {"fg_off", output.fg_off},
@@ -1443,7 +1462,8 @@ inline Json Execute(const Json& request) {
       setting->Commit(value.get<bool>() ? 1.f : 0.f);
     }
     applied = preset_ui::ReadSetting(key) == value;
-  } else if (is_foveated_layout || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
+  } else if (is_foveated_layout || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
+             || setting == &kSetIndependentVfgMultiplier || setting == &kSetIndependentFgOutputFps) {
     if (!unchanged) {
       setting->Commit(value.get<float>());
     }

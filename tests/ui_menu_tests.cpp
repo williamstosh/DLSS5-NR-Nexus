@@ -467,6 +467,8 @@ int main() {
     {
       namespace temporal = renodx::addons::dlss5::temporal_backend;
       const auto& engine = runtime::kSetIndependentDxgiBackend;
+      const auto& vfg_multiplier = runtime::kSetIndependentVfgMultiplier;
+      const auto& vfg_model = runtime::kSetIndependentVfgModel;
       const auto& motion = runtime::kSetMotionEstimator;
       const auto& amd_detail = runtime::kSetAmdAnalysisDetail;
       const auto& amd_size = runtime::kSetAmdAnalysisSize;
@@ -487,6 +489,9 @@ int main() {
         check(runtime::kSetXeFGInterpolations.Get() == 1.f && runtime::kSetXeFGInterpolations.fallback == 1.f
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
               "a missing XeFG multiplier preference starts at 2x for both the picker and the frontend");
+        check(vfg_multiplier.Get() == 2.f && vfg_multiplier.fallback == 2.f
+                  && vfg_model.Get() == 1.f && vfg_model.fallback == 1.f,
+              "missing NVIDIA VFG preferences start at 2x and Medium");
         check(!runtime::TemporalGuideEstimationEnabled(), "a missing master setting starts estimation Off");
       };
       load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
@@ -507,6 +512,105 @@ int main() {
                 && saved_amd.quality == temporal::AmdAnalysisQuality::STANDARD && saved_amd.size == temporal::AmdAnalysisSize::PRESET,
             "older explicit FSR, AMD Standard and Preset, and NVOF Balanced selections survive an upgrade");
       std::puts("PASS production FG and motion defaults and saved preferences");
+      {
+        namespace presets = renodx::addons::dlss5::presets;
+        constexpr uint32_t kVfgTestMaxMultiplier = 4;
+        for (const auto* setting : {&engine, &vfg_multiplier, &vfg_model}) {
+          const auto index = runtime::IndependentFgConfigurationIndex(setting->key);
+          const auto* rule = presets::FindRule(setting->key);
+          check(index && rule && rule->category == presets::FieldRule::COMPATIBILITY
+                    && ui::independent_fg_panel::OwnsSetting(setting->key),
+                "the engine and VFG preferences share save tracking and belong to the FG compatibility settings");
+          const auto production_maximum = static_cast<uint32_t>(rule->maximum);
+          const auto last_test_value = (setting == &vfg_multiplier ? kVfgTestMaxMultiplier : production_maximum);
+          for (auto value = static_cast<uint32_t>(rule->minimum); value <= last_test_value; ++value) {
+            const auto saved_value = std::to_string(value);
+            setting->Commit(static_cast<float>(value));
+            {
+              std::shared_lock lock(runtime::independent_fg_saved.mutex);
+              const auto* saved = runtime::IndependentFgConfigurationFields(&runtime::independent_fg_saved.values)[*index];
+              check(saved->requested == value && saved->awaiting_disk && !saved->save_failed,
+                    "a successful VFG cache write awaits independent disk confirmation");
+            }
+            runtime::LoadConfiguration();
+            check(setting->Get() == static_cast<float>(value) && runtime::ReadPresentRestoreRaw(setting->key) == saved_value
+                      && runtime::ParseIndependentFgConfigurationValue(*index, saved_value) == value
+                      && runtime::preset_ui::ValidateValue(*rule, value),
+                  "each engine, VFG multiplier or model choice persists and reloads through the production configuration");
+          }
+          const auto out_of_range = production_maximum + 1;
+          setting->Commit(static_cast<float>(out_of_range));
+          setting->Commit(rule->minimum + .5f);
+          check(setting->Get() == static_cast<float>(last_test_value)
+                    && runtime::ReadPresentRestoreRaw(setting->key) == std::to_string(last_test_value)
+                    && !runtime::preset_ui::ValidateValue(*rule, out_of_range)
+                    && !runtime::preset_ui::ValidateValue(*rule, rule->minimum + .5f),
+                "direct setting writes and presets reject fractional and out-of-range choices");
+        }
+        const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
+        check(captured.settings.value(engine.key, 0u) == 2u
+                  && captured.settings.value(vfg_multiplier.key, 0u) == kVfgTestMaxMultiplier
+                  && captured.settings.value(vfg_model.key, 0u) == 2u && runtime::kSetXeFGInterpolations.Get() == 1.f,
+              "full presets capture VFG separately from the existing XeFG multiplier");
+        load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
+                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(engine.Get() == 1.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f,
+              "invalid saved engine, VFG multiplier and model values fall back to their defaults");
+        std::puts("PASS production NVIDIA VFG configuration and preset ranges");
+      }
+      {
+        namespace presets = renodx::addons::dlss5::presets;
+        namespace preset_ui = runtime::preset_ui;
+        const auto& limit = runtime::kSetIndependentFgOutputFps;
+        const auto* const legacy_key = runtime::kSetXeLLOutputFps.key;
+        const auto input = section + "UiTheme=cyber_neon\nNRIndependentXeLLOutputFps=120\n";
+        load_theme_case(input.c_str(), ui::ThemeId::CYBER_NEON);
+        limit.Persist();
+        const auto captured = preset_ui::Capture(presets::Scope::FULL, preset_ui::Json::object());
+        check(!runtime::ReadPresentRestoreRaw(limit.key) && !captured.settings.contains(limit.key)
+                  && captured.settings.at(legacy_key) == 120u && runtime::ConfiguredXeLLOutputFps() == 120
+                  && runtime::RequestedStandaloneXeFGSettings().xell_minimum_interval_us == 8333u
+                  && runtime::ConfiguredIndependentFgOutputFps() == 0 && !runtime::profile_ui::Managed(limit.key),
+              "legacy INI and full backup preserve the XeFG-only scope and the Local Profile allowlist");
+        presets::Document preset{.metadata = preset_ui::Json::object(), .scope = presets::Scope::FULL,
+                                 .settings = {{limit.key, 120u}}};
+        const auto rows = preset_ui::Preview(preset, true);
+        check(std::ranges::any_of(rows, [&](const auto& row) {
+                return row.key == limit.key && row.apply && row.before.is_null() && row.after == 120u;
+              }), "preview can adopt the existing legacy number into the unified scope");
+        std::string error;
+        check(preset_ui::Apply(preset, false, false, &error) && !runtime::SavedIndependentFgOutputFps(),
+              "compatibility-disabled import preserves absence");
+        check(preset_ui::Apply(preset, true, true, &error)
+                  && runtime::ConfiguredIndependentFgOutputFps() == 120
+                  && runtime::RequestedStandaloneXeFGSettings().output_fps == 120
+                  && runtime::RequestedStandaloneXeFGSettings().xell_minimum_interval_us == 0,
+              "saving the same number selects the shared output cap and clears the legacy XeLL interval");
+        check(preset_ui::Undo(&error) && !runtime::ReadPresentRestoreRaw(limit.key)
+                  && !runtime::SavedIndependentFgOutputFps()
+                  && runtime::RequestedStandaloneXeFGSettings().xell_minimum_interval_us == 8333u,
+              "preset undo restores the absent field and the prior XeFG scope");
+        limit.Commit(0.f);
+        runtime::LoadConfiguration();
+        check(runtime::ReadPresentRestoreRaw(limit.key) == "0" && runtime::SavedIndependentFgOutputFps() == 0u
+                  && runtime::RequestedStandaloneXeFGSettings().output_fps == 0
+                  && runtime::RequestedStandaloneXeFGSettings().xell_minimum_interval_us == 0
+                  && preset_ui::Capture(presets::Scope::FULL, preset_ui::Json::object()).settings.at(limit.key) == 0u,
+              "explicit zero persists, suppresses the old XeLL value and exports as a value");
+        preset.settings = {{legacy_key, 90u}};
+        check(preset_ui::Apply(preset, true, false, &error) && runtime::SavedIndependentFgOutputFps() == 0u
+                  && runtime::ReadPresentRestoreRaw(legacy_key) == "90"
+                  && runtime::RequestedStandaloneXeFGSettings().xell_minimum_interval_us == 0,
+              "legacy-only import updates the dormant XeLL value without displacing unified zero");
+        preset.settings = {{limit.key, 2.5}};
+        check(!preset_ui::Apply(preset, true, false, &error) && runtime::SavedIndependentFgOutputFps() == 0u,
+              "unified output limits reject a fractional preset value");
+        load_theme_case((input + "NRIndependentFGOutputFps=1000001\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(!runtime::SavedIndependentFgOutputFps()
+                  && runtime::RequestedStandaloneXeFGSettings().xell_minimum_interval_us == 8333u,
+              "an invalid unified value preserves the valid legacy scope");
+        std::puts("PASS independent FG output limit scope, presets and legacy values");
+      }
       const std::string controls =
           "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRIndependentFG=1\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=1\nNRAmdAnalysisSize=3\nNRAmdAnalysisWidth=1280\nNRAmdAnalysisPercent=70\nNRAmdFlowRefinement=1\n"
@@ -695,25 +799,17 @@ int main() {
         check(runtime::kSetAmdFlowRefinement.Get() == 0.f && runtime::RequestedAmdAnalysisSettings() == expected,
               "missing or invalid AMD refinement uses Standard and preserves all analysis size settings");
       }
-      using DepthPolicy = temporal::DepthPolicy;
       const auto depth_config = section + "ConfigVersion=" + std::to_string(runtime::kConfigVersion) + "\n" + controls;
-      for (const auto policy : {DepthPolicy::FIXED_PLANE, DepthPolicy::EVERY_FRAME, DepthPolicy::INTERMITTENT}) {
-        const auto fixture = depth_config + "NRMissingDepthPolicy=" + std::to_string(static_cast<uint32_t>(policy)) + '\n';
-        load_theme_case(fixture.c_str(), ui::ThemeId::CYBER_NEON);
-        check(runtime::RequestedTemporalDepthPolicy() == policy, "all three explicit depth policies survive INI loading");
+      for (const std::string_view old : {"", "NRMissingDepthPolicy=1\nNRDepthModelInput=3\n",
+                                         "NRMissingDepthPolicy=2\nNRDepthModelInput=1\n",
+                                         "NRMissingDepthPolicy=3\nNRDepthModelInput=1x\n"}) {
+        load_theme_case((depth_config + std::string(old)).c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::RequestedTemporalDepthPolicy() == temporal::DepthPolicy::FIXED_PLANE
+                  && !runtime::preset_ui::FindSetting("NRMissingDepthPolicy")
+                  && !runtime::preset_ui::FindSetting("NRDepthModelInput"),
+              "legacy DA2 settings cannot change the fixed-plane player policy");
       }
-      for (const char* line : {"", "NRMissingDepthPolicy=3\n", "NRMissingDepthPolicy=1.5\n", "NRMissingDepthPolicy=1x\n"}) {
-        runtime::kSetMissingDepthPolicy.Store(1.f);
-        load_theme_case((depth_config + line).c_str(), ui::ThemeId::CYBER_NEON);
-        check(runtime::RequestedTemporalDepthPolicy() == DepthPolicy::INTERMITTENT,
-              "missing or invalid full depth policy defaults to intermittent with a saved Intel FG preference");
-      }
-      {
-        std::lock_guard lock(runtime::ini_issues_mutex);
-        check(std::ranges::any_of(runtime::ini_issues, [](const auto& issue) {
-          return issue.first == runtime::kSetMissingDepthPolicy.key && issue.second.ends_with("(using 2)");
-        }), "the invalid full depth value records the applied default");
-      }
+      std::puts("PASS legacy DA2 settings leave the production policy fixed-plane");
       std::puts("PASS production DLAA and FSR pacing request mapping");
       std::puts("PASS production AMD and NVOF request mapping");
       std::puts("PASS production Intel FG and XeLL request mapping");
@@ -768,13 +864,10 @@ int main() {
     load_theme_case((section + "ConfigVersion=8\n").c_str(), ui::ThemeId::NEXUS_DARK);
     load_theme_case((section + "UiTheme=invalid-theme\nNRIntensity=1.3\n").c_str(), ui::ThemeId::CYBER_NEON);
     load_theme_case((section + "UiTheme=\n").c_str(), ui::ThemeId::NEXUS_DARK);
-    const std::string future_ini = section + "ConfigVersion=4294967295\nNRIntensity=1.3\nNRMissingDepthPolicy=0\n";
+    const std::string future_ini = section + "ConfigVersion=4294967295\nNRIntensity=1.3\nNRMissingDepthPolicy=2\n";
     load_theme_case(future_ini.c_str(), ui::ThemeId::NEXUS_DARK);
-    runtime::kSetMissingDepthPolicy.Commit(1.f);
-    const runtime::Setting* depth_settings[] = {&runtime::kSetMissingDepthPolicy};
-    runtime::ResetSettings({depth_settings});
-    check(runtime::kSetMissingDepthPolicy.Get() == 0.f && !runtime::kSetMissingDepthPolicy.CanWrite(),
-          "future schema reads the saved depth policy and rejects widget or reset writes");
+    check(runtime::RequestedTemporalDepthPolicy() == renodx::addons::dlss5::temporal_backend::DepthPolicy::FIXED_PLANE,
+          "future schema cannot reactivate the retired depth policy");
     {
       std::ifstream input("ReShade.ini", std::ios::binary);
       const std::string actual((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());

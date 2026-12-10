@@ -12,6 +12,8 @@
 #include <string_view>
 
 #include "../brand.h"
+#include "../temporal_fg_api.hpp"
+#include "../temporal/vfg_configuration.hpp"
 
 namespace renodx::addons::dlss5::ui::independent_fg_panel {
 
@@ -42,18 +44,28 @@ constexpr std::optional<int> ResetTarget(Page page) {
   return {};
 }
 
+inline constexpr char kVfgMultiplierKey[] = "NRIndependentVFGMultiplier";
+inline constexpr char kVfgModelKey[] = "NRIndependentVFGModel";
+inline constexpr char kOutputFpsKey[] = "NRIndependentFGOutputFps";
+inline constexpr uint32_t kMaxOutputFps = 1'000'000;
+inline constexpr uint32_t kMinVfgMultiplier = temporal_backend::vfg::MIN_MULTIPLIER;
+inline constexpr uint32_t kMaxVfgMultiplier = temporal_backend::vfg::MAX_MULTIPLIER;
+inline constexpr uint32_t kDefaultVfgMultiplier = temporal_backend::vfg::DEFAULT_MULTIPLIER;
+inline constexpr uint32_t kDefaultVfgModel = 1;
+inline constexpr std::array kVfgModelNames{"Low", "Medium", "High"};
+
 constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
-      || key == "NRPresentFgSource" || key == "NRPresentBlockHudless"
+      || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
       || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeFGPresentPacing"
       || key == "NRIndependentXeFGHighMultiplierPacing"
       || key == "NRIndependentXeFGDx11CopyOrder"
-      || key == "NRIndependentXeFGDisplayQueuePriority" || key == "NRIndependentXeLLOutputFps"
+      || key == "NRIndependentXeFGDisplayQueuePriority" || key == "NRIndependentXeLLOutputFps" || key == kOutputFpsKey
       || key == "NRIndependentFfxSafetyMarginMs" || key == "NRIndependentFfxVariance" || key == "NRIndependentFfxHybridSleep"
       || key == "NRIndependentFfxHybridSpin" || key == "NRIndependentFfxFenceEvent";
 }
 
-enum class Engine : uint8_t { AMD_FSR, INTEL_XEFG };
+enum class Engine : uint8_t { AMD_FSR = 0, INTEL_XEFG = 1, NVIDIA_VFG = 2 };
 // Counts are inserted frames. Keep the displayed choices and legacy file range
 // separate from the counts offered for new independent XeFG requests.
 inline constexpr uint32_t kMaxSavedXeFGInterpolations = 5;
@@ -69,14 +81,15 @@ constexpr uint32_t NormalizeSavedXeFGInterpolationCount(uint32_t count) noexcept
   return (count > kMaxSelectableXeFGInterpolations ? kMaxSelectableXeFGInterpolations : count);
 }
 
-enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME, EXTERNAL_XEFG };
+enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME, EXTERNAL_XEFG, NEXUS_VFG };
 constexpr bool IsExternalOwner(Owner owner) {
   return owner == Owner::OPTI_XEFG || owner == Owner::GAME || owner == Owner::EXTERNAL_XEFG;
 }
 
 enum class Availability : uint8_t { UNKNOWN, NOT_ATTACHED, ATTACHED, MISSING_COMPONENTS, UNSUPPORTED, FAILED };
+enum class VfgFailure : uint8_t { MISSING_RUNTIME, UNSUPPORTED_DEVICE, UNSUPPORTED_COLOR, MODEL_LOAD_FAILED, EVALUATION_FAILED };
 enum class Progress : uint8_t { UNKNOWN, OFF, STOPPING, RESTART, PREPARING, FIRST_READ, SCHEDULED, SUBMITTED, DISPLAYED, UNAVAILABLE, EXTERNAL_INPUT };
-enum class RateBasis : uint8_t { NONE, APPLICATION, SUBMITTED, SDK_ESTIMATE, DISPLAYED };
+enum class RateBasis : uint8_t { NONE, APPLICATION, SUBMITTED, SDK_ESTIMATE, DISPLAYED, PHYSICALLY_ACCEPTED };
 
 struct SettingState {
   uint32_t requested = 0;
@@ -109,6 +122,18 @@ struct Settings {
   SettingState engine;
   SettingState xefg_single_color;
   SettingState hook_policy;
+  SettingState vfg_multiplier;
+  SettingState vfg_model;
+};
+
+struct VfgOutputLimitObservation {
+  uint32_t target_fps = 0;
+  temporal_backend::PacingOwner owner = temporal_backend::PacingOwner::UNCONFIRMED;
+  uint64_t software_waits = 0;
+  float accepted_fps = 0.f;
+  uintptr_t frontend = 0;
+  uint64_t buffer_generation = 0, vfg_generation = 0;
+  int64_t observed_ns = 0;
 };
 
 struct Runtime {
@@ -125,6 +150,10 @@ struct Runtime {
   bool generation_scheduled = false;
   bool generated_submitted = false;
   bool generated_displayed = false;
+  std::optional<uint32_t> vfg_loaded_model;
+  std::optional<uint32_t> vfg_applied_multiplier;
+  std::optional<VfgFailure> vfg_failure;
+  std::optional<VfgOutputLimitObservation> vfg_output_limit;
 };
 
 struct Rate {
@@ -144,22 +173,24 @@ struct Projection {
   bool NeedsRestart() const { return enable_restart || engine_restart || single_color_restart || hook_restart; }
 };
 
-inline Projection Project(const Settings& settings, const Runtime& runtime) {
+inline Projection Project(const Settings& settings, const Runtime& runtime, bool enable_available = true) {
   Projection result;
   if (!runtime.current_output) return result;
 
-  const bool nexus = runtime.owner == Owner::NEXUS_UNKNOWN || runtime.owner == Owner::NEXUS_FSR || runtime.owner == Owner::NEXUS_XEFG;
+  const bool nexus = runtime.owner == Owner::NEXUS_UNKNOWN || runtime.owner == Owner::NEXUS_FSR
+      || runtime.owner == Owner::NEXUS_XEFG || runtime.owner == Owner::NEXUS_VFG;
   const bool external = IsExternalOwner(runtime.owner);
-  const bool unavailable = runtime.availability == Availability::MISSING_COMPONENTS
+  const bool unavailable = (!external && runtime.vfg_failure.has_value()) || runtime.availability == Availability::MISSING_COMPONENTS
       || runtime.availability == Availability::UNSUPPORTED || runtime.availability == Availability::FAILED;
-  result.enable_restart = !unavailable && !external && !(nexus && runtime.availability == Availability::ATTACHED)
+  const bool enabled = settings.enabled.requested != 0 && enable_available;
+  result.enable_restart = enable_available && !unavailable && !external && !(nexus && runtime.availability == Availability::ATTACHED)
       && settings.enabled.NeedsRestart();
   result.engine_restart = nexus && settings.engine.creation_locked && runtime.installed_engine
       && settings.engine.requested != static_cast<uint32_t>(*runtime.installed_engine);
   result.single_color_restart = settings.xefg_single_color.NeedsRestart();
   result.hook_restart = settings.hook_policy.NeedsRestart();
 
-  if (settings.enabled.requested == 0) {
+  if (!enabled) {
     result.progress = (runtime.draining || runtime.enabled.value_or(false) ? Progress::STOPPING : Progress::OFF);
   } else if (unavailable) {
     result.progress = Progress::UNAVAILABLE;
@@ -183,7 +214,12 @@ inline Projection Project(const Settings& settings, const Runtime& runtime) {
 }
 
 constexpr const char* EngineLabel(Engine engine) {
-  return (engine == Engine::INTEL_XEFG ? "Intel XeSS-FG" : "AMD FSR");
+  switch (engine) {
+    case Engine::AMD_FSR: return "AMD FSR";
+    case Engine::INTEL_XEFG: return "Intel XeSS-FG";
+    case Engine::NVIDIA_VFG: return "NVIDIA VFG";
+  }
+  return "Unconfirmed";
 }
 
 constexpr const char* OwnerLabel(Owner owner) {
@@ -191,6 +227,7 @@ constexpr const char* OwnerLabel(Owner owner) {
     case Owner::NEXUS_UNKNOWN: return NR_NEXUS_NAME " independent FG";
     case Owner::NEXUS_FSR: return NR_NEXUS_NAME " · AMD FSR";
     case Owner::NEXUS_XEFG: return NR_NEXUS_NAME " · Intel XeSS-FG";
+    case Owner::NEXUS_VFG: return NR_NEXUS_NAME " · NVIDIA VFG";
     case Owner::OPTI_XEFG: return "OptiScaler · XeFG";
     case Owner::GAME: return "Game frame generation";
     case Owner::EXTERNAL_XEFG: return "External XeSS-FG";
@@ -221,6 +258,7 @@ constexpr const char* RateLabel(RateBasis basis) {
     case RateBasis::SUBMITTED: return "Submitted FPS";
     case RateBasis::SDK_ESTIMATE: return "Estimated output FPS";
     case RateBasis::DISPLAYED: return "Displayed output FPS";
+    case RateBasis::PHYSICALLY_ACCEPTED: return "Physically accepted FPS";
     default: return "Output FPS unmeasured";
   }
 }
@@ -233,6 +271,17 @@ constexpr const char* RecoveryLabel(Availability availability) {
     case Availability::NOT_ATTACHED: return "This window requires frame generation to be attached when it is created.";
     default: return "";
   }
+}
+
+constexpr const char* VfgFailureLabel(VfgFailure failure) {
+  switch (failure) {
+    case VfgFailure::MISSING_RUNTIME: return "Extract the full package with NVIDIA VFG and restart the game.";
+    case VfgFailure::UNSUPPORTED_DEVICE: return "This device does not support NVIDIA VFG.";
+    case VfgFailure::UNSUPPORTED_COLOR: return "NVIDIA VFG cannot use this color format.";
+    case VfgFailure::MODEL_LOAD_FAILED: return "NVIDIA VFG could not load the selected model.";
+    case VfgFailure::EVALUATION_FAILED: return "NVIDIA VFG could not generate frames. Base frames are displayed.";
+  }
+  return "";
 }
 
 }  // namespace renodx::addons::dlss5::ui::independent_fg_panel

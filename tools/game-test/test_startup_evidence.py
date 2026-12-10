@@ -231,6 +231,23 @@ class StartupEvidenceTests(unittest.TestCase):
         self.assertEqual(records[0]["status"], "failed")
         self.assertEqual(contents, [])
 
+    @unittest.skipUnless(os.name == "nt", "Windows sharing status")
+    def test_state_receipt_retries_a_temporarily_unshareable_destination(self):
+        path = self.root / "state.json"
+        path.write_text('{"state":"attaching"}', encoding="utf-8")
+        original = os.replace
+        attempts = []
+        def replace_once_busy(temporary, destination):
+            attempts.append(destination)
+            if len(attempts) == 1:
+                raise C.WinError(5)
+            return original(temporary, destination)
+        with mock.patch.object(os, "replace", side_effect=replace_once_busy):
+            evidence.write_json(path, {"state": "observing"})
+        self.assertEqual(attempts, [path, path])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["state"], "observing")
+        self.assertFalse(path.with_suffix(".json.new").exists())
+
     @unittest.skipUnless(os.name == "nt" and C.sizeof(C.c_void_p) == 8, "native Windows x64 only")
     def test_owned_cpu_process_real_attach_exception_memory_and_detach(self):
         child_script = self.root / "fixture.py"

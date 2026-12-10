@@ -1,7 +1,8 @@
-"""Match saved LAD8 Xbox DX12 screenshots against the proven manual-02 scene flow."""
+"""Recognize and enter the proven LAD8 Xbox DX12 manual-02 scene."""
 import argparse
 import json
 from pathlib import Path
+import time
 
 import numpy as np
 from PIL import Image
@@ -19,6 +20,12 @@ REFS = {
 }
 
 
+MANUAL_02 = (
+    ("title", "ENTER", 65), ("main", "E", 8), ("slot", "E", 8),
+    ("no", "UP", 8), ("yes", "E", 8), ("world", None, 25),
+)
+
+
 def normalize(image, *, preview=False):
     required = SMALL if preview else SIZE
     if image.size != required:
@@ -27,8 +34,8 @@ def normalize(image, *, preview=False):
     return rgb if preview else rgb.resize(SMALL, Image.Resampling.LANCZOS)
 
 
-def load_references(folder, kind):
-    stages = ("no", "yes") if kind == "no" else (kind,)
+def load_references(folder, kind=None):
+    stages = tuple(REFS) if kind is None else ("no", "yes") if kind == "no" else (kind,)
     result = {}
     for stage in stages:
         with Image.open(folder / REFS[stage][0]) as image:
@@ -86,13 +93,109 @@ def is_ref(image, references, kind):
     return matched, [round(score, 4) for score in scores]
 
 
+def navigate_manual_02(references, observe, send, record, deadline, *,
+                       before_title_action=None, tick=time.monotonic, sleep=time.sleep):
+    """Advance the observed stages once each; never press ahead of the current state."""
+    for state, key, budget in MANUAL_02:
+        until = min(deadline, tick() + budget)
+        while tick() < until:
+            with observe(state) as frame:
+                if frame.size == SMALL:
+                    matched, scores = is_ref(frame, references, state)
+                    if matched and tick() < until:
+                        record(state, frame, scores)
+                        break
+            sleep(min(.35, max(0, until - tick())))
+        else:
+            raise TimeoutError("LAD8 manual 02 did not reach the verified " + state + " state")
+        if key:
+            if state == "title" and before_title_action:
+                before_title_action()
+            if tick() >= until:
+                raise TimeoutError("LAD8 state confirmation expired before input")
+            send(key)
+    return {"scene": "manual-02", "slot": 2}
+
+
+def run_manual_02(window, output, deadline, *, reference_dir=None, event=None, before_title_action=None):
+    """Run inside the caller's protected session with an independently proven owned HWND."""
+    import desktop
+    import runner
+
+    if (window.get("termination_authorized") is not True
+            or window.get("title") != "Like a Dragon: Infinite Wealth"
+            or Path(window.get("path", "")).name.casefold() != "likeadragon8.exe"):
+        raise ValueError("LAD8 manual 02 needs the current test's independently owned game window")
+    desktop.require_foreground(window, "LAD8 manual 02")
+    directory = Path(output).resolve(strict=True)
+    tmp = (runner.ROOT / "tmp").resolve(strict=True)
+    if tmp.drive.upper() != "D:" or not directory.is_relative_to(tmp) or not directory.is_dir():
+        raise ValueError("LAD8 menu evidence requires the current test directory in D: project tmp")
+    template_dir = Path(reference_dir or runner.ROOT / ".local/game-test/lad8-reference").resolve(strict=True)
+    if template_dir.drive.upper() != "D:":
+        raise ValueError("LAD8 references must be local to D:")
+    references = load_references(template_dir)
+    scratch = directory / "lad8-latest-client.png"
+
+    def observe(_state):
+        desktop.capture(window, scratch, activate=False)
+        with Image.open(scratch) as image:
+            return normalize(image) if image.size == SIZE else Image.new("RGB", (1, 1))
+
+    def send(key):
+        desktop.key(window, key, activate=False)
+        if event:
+            event("lad8_input", key=key)
+
+    def record(state, frame, scores):
+        frame.save(directory / ("lad8-" + state + ".png"))
+        if event:
+            event("lad8_scene", state=state, scores=scores)
+
+    try:
+        scene = navigate_manual_02(references, observe, send, record, deadline,
+                                   before_title_action=before_title_action)
+        runner.dump(directory / "scene.json", dict(time=runner.stamp(), identity=window, **scene))
+        return scene
+    finally:
+        if scratch.exists():
+            scratch.unlink()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--image", type=Path)
+    inputs.add_argument("--replay-dir", type=Path, help="Offline stage images named title.png through world.png")
     parser.add_argument("--reference-dir", type=Path, required=True)
-    parser.add_argument("--state", choices=tuple(REFS), required=True)
+    parser.add_argument("--state", choices=tuple(REFS))
     parser.add_argument("--preview", action="store_true", help="Read the historical downsampled 880x495 frame")
     args = parser.parse_args(argv)
+    if args.replay_dir:
+        if args.state or not args.preview:
+            parser.error("--replay-dir requires --preview and does not use --state")
+        observed, actions = {}, []
+        def observe(state):
+            with Image.open(args.replay_dir / (state + ".png")) as image:
+                return normalize(image, preview=True)
+        def record(state, _frame, scores):
+            observed[state] = scores
+        try:
+            # One archived frame per state; advance virtual time on a mismatch.
+            now = [0.]
+            def skip_wait(_seconds):
+                now[0] += 65.
+            receipt = navigate_manual_02(load_references(args.reference_dir), observe, actions.append,
+                                        record, 200., tick=lambda: now[0], sleep=skip_wait)
+        except TimeoutError as error:
+            print(json.dumps({"matched": False, "actions": actions, "states": observed, "error": str(error)}))
+            return 1
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps({"matched": True, "actions": actions, "states": observed, **receipt}))
+        return 0
+    if args.state is None:
+        parser.error("--image requires --state")
     try:
         refs = load_references(args.reference_dir, args.state)
         with Image.open(args.image) as image:

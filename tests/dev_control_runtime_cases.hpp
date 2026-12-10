@@ -70,6 +70,32 @@
     }
     return reply;
   };
+  if (std::getenv("NR_NEXUS_VFG_CONTROL_ONLY") != nullptr) {
+    const auto& multiplier = runtime::kSetIndependentVfgMultiplier;
+    const auto previous = static_cast<uint32_t>(multiplier.Get());
+    const auto reply = set(multiplier.key, 4u);
+    check(reply["ok"] && reply["state"]["settings"][multiplier.key] == 4u && multiplier.Get() == 4.f,
+          "the VFG live command uses the player's multiplier setting");
+    check(!control::Snapshot()["settings"].contains(multiplier.key),
+          "plain status does not duplicate the multiplier from its setting receipt");
+    check(set(multiplier.key, 9u)["reason"] == "invalid_value" && multiplier.Get() == 4.f,
+          "the VFG live command rejects an unsupported multiplier");
+    check(set(multiplier.key, previous)["ok"] && multiplier.Get() == static_cast<float>(previous),
+          "the VFG live command restores the initial multiplier");
+    const auto& output_fps = runtime::kSetIndependentFgOutputFps;
+    check(control::Snapshot()["settings"].contains(output_fps.key),
+          "VFG capture sees the common output cap in ordinary DEV status");
+    for (const auto fps : {0u, 80u, 0u}) {
+      const auto cap_reply = set(output_fps.key, fps);
+      check(cap_reply["ok"] && control::Snapshot()["settings"][output_fps.key] == fps
+                && runtime::SavedIndependentFgOutputFps() == fps,
+            "the DEV cap command commits the same explicit VFG output FPS as the player's setting");
+    }
+    configuration_fixture::use_cache = false;
+    configuration_fixture::cache.clear();
+    std::puts("PASS VFG development control setting");
+    return;
+  }
   auto status = control::Execute({{"id", "status-1"}, {"op", "status"}});
   check(status["ok"] && status["state"]["available"] && status["state"]["pid"] == GetCurrentProcessId(),
       "status captures configuration without Home or a device");
@@ -696,17 +722,11 @@
       "OFF release policy keeps the registered value range");
   check(set("NRDisableRelease", saved_release_mode)["ok"] && runtime::disable_release_mode == saved_release_mode,
       "DEV can restore the original OFF resource retention policy");
-  const auto saved_depth_policy = runtime::missing_depth_policy.load();
-  const auto before_depth_writes = configuration_writes;
-  for (const uint32_t policy : {0u, 1u, 2u}) {
-    reply = set(runtime::kSetMissingDepthPolicy.key, policy);
-    check(reply["ok"] && reply["state"]["settings"][runtime::kSetMissingDepthPolicy.key] == policy
-              && static_cast<uint32_t>(runtime::RequestedTemporalDepthPolicy()) == policy,
-          "DEV submits the saved shared depth policy through the player configuration");
-  }
-  check(configuration_writes > before_depth_writes && set(runtime::kSetMissingDepthPolicy.key, 3u)["reason"] == "invalid_value",
-      "shared depth switch persists and rejects values outside the registered options");
-  check(set(runtime::kSetMissingDepthPolicy.key, saved_depth_policy)["ok"], "DEV restores the saved shared depth policy");
+  check(set("NRMissingDepthPolicy", 2u)["reason"] == "invalid_setting"
+            && set("NRDepthModelInput", 3u)["reason"] == "invalid_setting"
+            && runtime::RequestedTemporalDepthPolicy() ==
+                renodx::addons::dlss5::temporal_backend::DepthPolicy::FIXED_PLANE,
+        "DEV cannot enable the source-only depth model");
   const auto workset_policy = runtime::workset_free_policy.load();
   check(set("NRWorksetFreePolicy", 0u)["reason"] == "invalid_setting"
           && runtime::workset_free_policy == workset_policy,

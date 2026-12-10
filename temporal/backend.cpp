@@ -2,6 +2,7 @@
  * Copyright (C) 2026
  * SPDX-License-Identifier: MIT
  */
+#include <atomic>
 #include <optional>
 
 #include "dx12.hpp"
@@ -12,6 +13,16 @@
 #undef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
 
 namespace backend = renodx::addons::dlss5::temporal_backend;
+
+namespace {
+constinit std::atomic<backend::DepthModelInput> depth_model_input{backend::DepthModelInput::ORIGINAL};
+}
+
+extern "C" __declspec(dllexport) void NexusTemporalSetDepthModelInput(uint32_t input) noexcept {
+  if (backend::ValidDepthModelInput(input)) {
+    depth_model_input.store(static_cast<backend::DepthModelInput>(input), std::memory_order_relaxed);
+  }
+}
 
 extern "C" __declspec(dllexport) uint64_t NexusTemporalObserveHostGuiFrontendDx12(
     const backend::HostGuiDrawDx12* draw) noexcept {
@@ -31,6 +42,7 @@ static backend::Result CreateGuidesDx12(const backend::CreateDx12* info, void** 
   *context = nullptr;
   try {
     auto result = std::make_unique<backend::dx12::Context>();
+    result->depth_model_input = depth_model_input.load(std::memory_order_relaxed);
     if (!result->Initialize(*info, native_only)) return backend::Result::FAILED;
     *context = result.release();
     return backend::Result::READY;

@@ -81,8 +81,10 @@ inline bool ValidateSettings(const Json& settings, const Validator& validator, s
   return true;
 }
 
+enum class ManifestSource { STORED, GENERATED };
+
 // The exact key sets are also used on generated documents before publishing.
-inline bool Decode(const Json& root, const Validator& validator, State* output, std::string* error) {
+inline bool Decode(const Json& root, ManifestSource source, const Validator& validator, State* output, std::string* error) {
   if (!root.is_object() || root.size() != 7 || !root.contains("format") || !root.contains("schema_version")
       || !root.contains("revision") || !root.contains("owner") || !root.contains("selected")
       || !root.contains("last_applied") || !root.contains("slots")) {
@@ -103,7 +105,15 @@ inline bool Decode(const Json& root, const Validator& validator, State* output, 
   if (!root["slots"].is_object() || root["slots"].size() != SLOT_IDS.size()) {
     return Fail(error, "Profiles must contain exactly the six fixed Slot IDs.");
   }
-  if (!ValidateSettings(state.last_applied, validator, error)) return false;
+  const auto validate_settings = [&](Json* settings) {
+    if (source == ManifestSource::STORED && settings->is_object() && settings->size() <= presets::MAX_SETTINGS) {
+      // Older Slots saved these retired DA2 choices as quality settings.
+      settings->erase("NRMissingDepthPolicy");
+      settings->erase("NRDepthModelInput");
+    }
+    return ValidateSettings(*settings, validator, error);
+  };
+  if (!validate_settings(&state.last_applied)) return false;
   for (std::size_t index = 0; index < SLOT_IDS.size(); ++index) {
     const auto id = SLOT_IDS[index];
     if (!root["slots"].contains(id)) return Fail(error, "Missing fixed Slot ID.");
@@ -120,7 +130,7 @@ inline bool Decode(const Json& root, const Validator& validator, State* output, 
     slot = Slot{.name = name, .populated = entry["populated"].get<bool>(),
                 .template_version = static_cast<std::uint32_t>(version),
                 .overrides = entry["overrides"], .snapshot = entry["snapshot"]};
-    if (!ValidateSettings(slot.overrides, validator, error) || !ValidateSettings(slot.snapshot, validator, error)) return false;
+    if (!validate_settings(&slot.overrides) || !validate_settings(&slot.snapshot)) return false;
     if (index < 3 && !slot.populated) return Fail(error, "Official Slots must be populated.");
   }
   if (!state.selected.empty()) {
@@ -227,7 +237,7 @@ inline bool Read(const std::filesystem::path& path, const Validator& validator, 
     Json root;
     if (!presets::internal::ReadTextFile(path, &manifest, error) || !presets::ParseJson(manifest, &root, error)) return false;
     State decoded;
-    if (!internal::Decode(root, validator, &decoded, error)) return false;
+    if (!internal::Decode(root, internal::ManifestSource::STORED, validator, &decoded, error)) return false;
     Json extension;
     if (presets::ReadJsonFile(internal::ResourceStrategyPath(path), &extension) && extension.is_object()) {
       const auto entry = extension.find(internal::ManifestDigest(manifest));
@@ -242,7 +252,7 @@ inline bool Read(const std::filesystem::path& path, const Validator& validator, 
             }
           }
           State extended;
-          if (internal::Decode(root, validator, &extended, nullptr)) {
+          if (internal::Decode(root, internal::ManifestSource::STORED, validator, &extended, nullptr)) {
             decoded = std::move(extended);
           }
         }
@@ -265,7 +275,9 @@ inline bool Write(const std::filesystem::path& path, State* state, std::uint64_t
       return internal::Fail(error, "Profiles revision conflict or overflow.");
     }
     State checked;
-    if (!internal::Decode(internal::Encode(*state), validator, &checked, error)) return false;
+    if (!internal::Decode(internal::Encode(*state), internal::ManifestSource::GENERATED, validator, &checked, error)) {
+      return false;
+    }
     std::vector<presets::internal::Handle> ancestors;
     if (!presets::internal::OpenDirectory(path.parent_path(), false, &ancestors, error)) return false;
     auto lock_path = path;
@@ -288,7 +300,8 @@ inline bool Write(const std::filesystem::path& path, State* state, std::uint64_t
       State current;
       if (!presets::internal::ReadTextFile(path, &existing_manifest, error)
           || !presets::ParseJson(existing_manifest, &current_manifest, error)
-          || !internal::Decode(current_manifest, previous_validator ? previous_validator : validator, &current, error)) {
+          || !internal::Decode(current_manifest, internal::ManifestSource::STORED,
+                               previous_validator ? previous_validator : validator, &current, error)) {
         return false;
       }
       if (current.revision != expected_revision) return internal::Fail(error, "Profiles revision conflict; reload before saving.");
@@ -335,7 +348,7 @@ inline bool Write(const std::filesystem::path& path, State* state, std::uint64_t
     if (!presets::WriteJsonFile(path, text, exists,
                                [&](const Json& root, std::string* message) {
                                  State parsed;
-                                 return internal::Decode(root, validator, &parsed, message);
+                                 return internal::Decode(root, internal::ManifestSource::GENERATED, validator, &parsed, message);
                                }, error)) return false;
     state->revision = checked.revision;
     return true;

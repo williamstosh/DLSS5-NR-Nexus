@@ -44,7 +44,7 @@ function(nr_nexus_apply_version)
   # The SDK and the add-on must share the process-gate implementation for NGX.
   # Static libraries are build inputs only. No NVIDIA SR runtime is copied here.
   set(nexus_ngx_lib "${nexus_root}/.local/temporal/nvidia-ngx-a291cc7/lib/Windows_x86_64/x64")
-  target_link_libraries(dlss5 PRIVATE d3d12 dxgi mfuuid
+  target_link_libraries(dlss5 PRIVATE d3d12 d3dcompiler dxgi mfuuid
     debug "${nexus_ngx_lib}/nvsdk_ngx_s_dbg.lib"
     optimized "${nexus_ngx_lib}/nvsdk_ngx_s.lib")
   # The ordinary HLSL embed builds DXIL. Use the same locked SPIR-V bytecode
@@ -83,9 +83,6 @@ function(nr_nexus_apply_version)
       "${nexus_root}/.local/temporal/msvc-crt-x64/msvcp140_1.dll"
       "${nexus_root}/.local/temporal/msvc-crt-x64/vcruntime140.dll"
       "${nexus_root}/.local/temporal/msvc-crt-x64/vcruntime140_1.dll"
-      "${nexus_root}/.local/temporal/onnxruntime-directml-1.24.4/runtimes/win-x64/native/onnxruntime.dll"
-      "${nexus_root}/.local/temporal/directml-1.15.4/bin/x64-win/DirectML.dll"
-      "${nexus_root}/.local/temporal/depth-anything-v2-small-nexus.onnx"
       "${nexus_root}/.local/temporal/intel-xess-v3.0.2/bin/libxess_fg.dll"
       "${nexus_root}/.local/temporal/intel-xess-v3.0.2/bin/libxell.dll"
       "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/"

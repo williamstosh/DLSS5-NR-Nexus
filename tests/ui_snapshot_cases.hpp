@@ -43,6 +43,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-restart", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
+      scenarios.push_back({.id = "frame-generation-vfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+                           .action = "frame-generation-vfg", .language = language,
+                           .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
       scenarios.push_back({.id = "frame-generation-f11" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-f11", .language = language});
       scenarios.push_back({.id = "motion-estimator" + suffix, .action = "motion-estimator", .language = language,
@@ -386,6 +389,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
+    const bool fg_vfg_snapshot = scenario.action == "frame-generation-vfg";
     const bool fg_monitor_snapshot = scenario.action == "frame-generation-f11";
     const bool fg_motion_snapshot = scenario.action == "motion-estimator";
     const bool amd_flow_snapshot = scenario.action == "amd-flow-feedback";
@@ -467,44 +471,57 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     std::optional<OutputRuntimeFixture> fg_runtime;
     fg_panel::Settings saved_fg_confirmation;
     decltype(runtime::independent_fg_saved.parameters) saved_fg_parameters;
-    std::array<std::optional<uint32_t>, 4> saved_fg_disk_expected;
+    decltype(runtime::independent_fg_saved.expected) saved_fg_disk_expected;
     int64_t saved_fg_disk_check_ns = 0;
     bool saved_fg_disk_observed = false;
-    const auto wait_for_fg_disk = [&](std::optional<uint32_t> expected = std::nullopt) {
+    const auto wait_for_fg_disk = [&](std::optional<uint32_t> expected = std::nullopt,
+                                     fg_panel::SettingState fg_panel::Settings::* field = &fg_panel::Settings::engine) {
       for (int attempt = 0; attempt < 250; ++attempt) {
+        {
+          std::shared_lock lock(runtime::independent_fg_saved.mutex);
+          const auto& saved = runtime::independent_fg_saved.values.*field;
+          if (expected ? (saved.confirmed == expected && !saved.awaiting_disk && !saved.save_failed)
+                       : !runtime::independent_fg_saved.disk_check_running) {
+            return true;
+          }
+        }
         if (expected) {
           // The test shim writes synchronously; exercise the real observer
           // without sleeping through its production cadence on a stale read.
           runtime::ObserveIndependentFgConfigurationFile(runtime::SteadyNowNs() + 1'100'000'000);
         }
-        {
-          std::shared_lock lock(runtime::independent_fg_saved.mutex);
-          const auto& saved = runtime::independent_fg_saved.values.engine;
-          if (!runtime::independent_fg_saved.disk_check_running
-              && (!expected || (saved.confirmed == expected && !saved.awaiting_disk && !saved.save_failed))) {
-            return true;
-          }
-        }
         Sleep(2);
+      }
+      if (expected) {
+        std::shared_lock lock(runtime::independent_fg_saved.mutex);
+        const auto& saved = runtime::independent_fg_saved.values.*field;
+        const auto confirmed = (saved.confirmed ? std::to_string(*saved.confirmed) : "none");
+        std::fprintf(stderr, "%s INI confirmation: expected=%u confirmed=%s awaiting=%d failed=%d worker=%d\n",
+                     scenario.id.c_str(), *expected, confirmed.c_str(), saved.awaiting_disk, saved.save_failed,
+                     runtime::independent_fg_saved.disk_check_running);
       }
       return false;
     };
     constexpr std::array fg_settings{&runtime::kSetIndependentFg, &runtime::kSetIndependentDxgiBackend,
                                      &runtime::kSetMotionEstimator, &runtime::kSetNvofInputWidth,
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
-                                     &runtime::kSetMissingDepthPolicy, &runtime::kSetTemporalGuideEstimation,
+                                     &runtime::kSetTemporalGuideEstimation,
+                                     &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel,
                                      &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
-    const std::array requested_fg_settings{1.f, 0.f, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
-                                          runtime::kSetMissingDepthPolicy.fallback, (fg_panel_snapshot ? 0.f : 1.f), 0.f};
+    const float fixture_engine = (fg_monitor_snapshot ? static_cast<float>(fg_panel::Engine::INTEL_XEFG)
+        : fg_vfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_VFG) : static_cast<float>(fg_panel::Engine::AMD_FSR));
+    const std::array requested_fg_settings{1.f, fixture_engine, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
+                                          (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
+                                          runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
     std::optional<std::string> saved_xefg_high_multiplier_pacing_ini;
     float saved_xefg_multiplier = 1.f;
     float saved_xefg_high_multiplier_pacing = 0.f;
-    if (fg_panel_snapshot || fg_monitor_snapshot || fg_motion_snapshot || amd_flow_snapshot) {
+    if (fg_panel_snapshot || fg_vfg_snapshot || fg_monitor_snapshot || fg_motion_snapshot || amd_flow_snapshot) {
       check(wait_for_fg_disk(), "wait for the prior snapshot's settings reader");
       {
         std::shared_lock lock(runtime::independent_fg_saved.mutex);
@@ -541,6 +558,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui = {.current_output = true, .owner = fg_panel::Owner::NEXUS_FSR,
                                  .availability = fg_panel::Availability::ATTACHED,
                                  .installed_engine = fg_panel::Engine::AMD_FSR, .enabled = true};
+        if (fg_vfg_snapshot) {
+          stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_VFG;
+          stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
+          stream.temporal_fg_ui.vfg_loaded_model = 1u;
+          stream.temporal_fg_ui.vfg_applied_multiplier = 2u;
+        }
         if (fg_monitor_snapshot) {
           namespace backend = renodx::addons::dlss5::temporal_backend;
           stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_XEFG;
@@ -1189,11 +1212,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     };
     ImGuiID fg_switch_id = 0;
     ImRect motion_bounds;
-    constexpr char xefg_multiplier_combo[] = "##independent_xefg_multiplier";
+    const auto multiplier_option_id = [](const ImGuiWindow* window, const runtime::Setting& setting, const char* label) {
+      return ImHashStr(ui::Tr(label), 0, ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID)));
+    };
     if (fg_panel_snapshot) {
       const auto& shows = shows_temporal_text;
       const auto* cap_guidance = ui::Tr(
           "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.");
+      const auto* vfg_cap_guidance = ui::Tr("For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.");
       const auto select_page = [&](fg_panel::Page page) {
         const bool dropdown = std::ranges::any_of(items, [](const auto& item) { return item.second.label == "##nr_pages"; });
         if (dropdown) click(find("##nr_pages"));
@@ -1253,26 +1279,45 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(std::string_view(ui::Tr("Nexus pacing")) == "Nexus 排帧", "all XeFG multipliers use the same short Nexus label");
         check(std::string_view(cap_guidance)
                   == "建议在显卡驱动或 RTSS 中将帧率上限设为比显示器刷新率低 3–4 FPS，并开启垂直同步，以获得最佳体验",
-              "the always-visible FG guidance uses the exact Simplified Chinese wording");
+              "XeSS-FG guidance uses its Simplified Chinese translation");
+        check(std::string_view(vfg_cap_guidance)
+                  == "使用 NVIDIA VFG 时，请用下方的「补帧输出上限（FPS）」限帧，不要用显卡驱动或 RTSS 锁帧。",
+              "VFG guidance uses the Simplified Chinese output limit label");
       }
       const auto* fg_window = find("open_fg_diagnostics").window;
       const auto toggle_id = [&](const runtime::Setting& setting) {
         return ImHashStr("##value", 0, ImHashStr(setting.key, 0, fg_window->ID));
       };
       check(items.at(toggle_id(runtime::kSetIndependentFg)).disabled
-                && shows(ui::Tr("Optical flow and depth estimation"))
+                && shows(ui::Tr("Optical flow estimation"))
                 && !shows(ui::Tr("Depth estimator"))
-                && shows(cap_guidance)
-                && shows(ui::Tr("Enable optical flow and depth estimation to use independent frame generation.")),
+                && !shows(cap_guidance) && !shows(vfg_cap_guidance)
+                && shows(ui::Tr("Enable optical flow estimation to use independent frame generation.")),
             "master Off shows the persistent dependency notice and disables the FG switch");
+      {
+        choose_engine(fg_panel::Engine::NVIDIA_VFG, "AMD FSR");
+        check(!items.at(toggle_id(runtime::kSetIndependentFg)).disabled && shows(restart_line)
+                  && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_FSR)))
+                  && shows(ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."))
+                  && !shows(ui::Tr("Depth estimator")) && shows(ui::Tr("FG output FPS limit"))
+                  && shows(vfg_cap_guidance) && !shows(cap_guidance),
+              "VFG immediately shows the Nexus cap guidance even when AMD still owns the window");
+        toggle_fg(false);
+        toggle_fg(true);
+        choose_engine(fg_panel::Engine::AMD_FSR);
+        check(items.at(toggle_id(runtime::kSetIndependentFg)).disabled,
+              "returning to the installed AMD engine restores its estimation requirement");
+      }
       click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
       settle();
       check(runtime::EffectiveIndependentFgEnabled() && !items.at(toggle_id(runtime::kSetIndependentFg)).disabled,
             "enabling the master restores the dormant independent FG request");
-      check(shows(engine_line("AMD FSR")) && !shows(restart_line), "the installed engine matches the initial saved engine");
+      check(shows(engine_line("AMD FSR")) && !shows(restart_line) && shows(ui::Tr("FG output FPS limit")),
+            "the installed AMD engine shows the shared output cap");
       toggle_fg(false);
-      check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING))) && shows(cap_guidance),
-            "the attached AMD window reports stopping and keeps the frame cap and VSync tip when FG is Off");
+      check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING)))
+                && !shows(cap_guidance) && !shows(vfg_cap_guidance),
+            "the attached AMD window reports stopping without showing another engine's guidance");
       toggle_fg(true);
       check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
             "the attached window reports its existing preparing state when the request is turned On");
@@ -1285,34 +1330,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && shows(ui::Tr("Allow hybrid sleep")) && shows(ui::Tr("Use fence event waits")),
               "the AMD-owned DXGI window exposes its actual advanced pacing controls");
       }
-      check(shows(scenario.language == 14 ? "深度估算器" : "Depth estimator"),
-            "the generation page draws the full localized depth estimator label");
-      choose_setting(find("open_fg_diagnostics").window, runtime::kSetMissingDepthPolicy, "Fixed plane");
-      check(runtime::kSetMissingDepthPolicy.Get() == 0.f
-                && runtime::ReadPresentRestoreRaw(runtime::kSetMissingDepthPolicy.key) == "0",
-            "the generation page changes the shared request and INI");
-      choose_engine(fg_panel::Engine::INTEL_XEFG, "AMD FSR");
-      {
-        std::shared_lock lock(runtime::independent_fg_saved.mutex);
-        const auto index = *runtime::IndependentTemporalParameterIndex(runtime::kSetMissingDepthPolicy.key);
-        const auto& saved = runtime::independent_fg_saved.parameters[index];
-        check(saved.confirmed == 0. && !saved.awaiting_disk && !saved.save_failed,
-              "the disk observer confirms the missing-depth policy independently of the current engine");
-      }
-      check(shows(restart_line), "choosing a different saved engine draws the visible restart warning");
+      check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
+            "the generation page omits the retired depth estimator controls");
+      choose_engine(fg_panel::Engine::INTEL_XEFG, "NVIDIA VFG");
+      check(shows(restart_line) && shows(cap_guidance) && !shows(vfg_cap_guidance),
+            "selecting XeSS-FG shows its driver cap tip and the visible restart warning");
       click(find("open_motion_settings"));
       settle();
       check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::QUALITY),
             "Frame generation links back to the common motion settings");
-      const auto depth_row = std::ranges::find_if(rendered_text, [&](const auto& row) {
-        return row.text == (scenario.language == 14 ? "深度估算器" : "Depth estimator");
-      });
-      check(depth_row != rendered_text.end() && runtime::kSetMissingDepthPolicy.Get() == 0.f,
-            "the Neural Rendering page opens with the generation page's request");
-      choose_setting(depth_row->window, runtime::kSetMissingDepthPolicy, "DA2 every frame");
-      check(runtime::kSetMissingDepthPolicy.Get() == 1.f
-                && runtime::ReadPresentRestoreRaw(runtime::kSetMissingDepthPolicy.key) == "1",
-            "the Neural Rendering page changes the same request and INI key");
+      check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
+            "the quality page also omits the retired controls");
       check(shows(ui::Tr("Motion vectors"))
                 && shows(std::string(ui::Tr("Independent frame generation")) + ": " + ui::Tr("Unconfirmed")),
             "the motion settings show their consumer separately without counting the selected estimator as use");
@@ -1322,14 +1350,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       choose_engine(fg_panel::Engine::AMD_FSR);
       check(!shows(restart_line), "returning to the current engine clears this restart warning");
       choose_engine(fg_panel::Engine::INTEL_XEFG);
-      check(shows(restart_line) && shows(ui::Tr("Unmeasured")), "pending engine keeps real output rate unmeasured");
+      check(shows(restart_line) && shows(ui::Tr("Unmeasured")) && shows(ui::Tr("FG output FPS limit")),
+            "the Intel selection keeps the shared output cap and the pending output rate unmeasured");
       fit_settings_page();
-      const auto multiplier_combo = find(xefg_multiplier_combo);
-      check(!multiplier_combo.disabled && shows(ui::Tr("XeLL output FPS limit")) && shows(ui::Tr("FG engine")),
-            "a saved Intel engine exposes its controls when Nexus owns frame generation");
+      const auto& multiplier = runtime::kSetXeFGInterpolations;
+      const auto xefg_choice = [&](const char* label) { return multiplier_option_id(fg_window, multiplier, label); };
+      check(items.contains(xefg_choice("2x")) && !items.at(xefg_choice("2x")).disabled
+                && shows(ui::Tr("FG output FPS limit")) && shows(ui::Tr("FG engine"))
+                && !items.contains(ImHashStr("independent_ffx_pacing", 0, fg_window->ID)),
+            "selecting Intel exposes its settings while AMD still owns the current window");
       check(shows(ui::Tr("If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.")),
             "the XeSS-FG pacing guidance is visible without a tooltip");
-      const auto& multiplier = runtime::kSetXeFGInterpolations;
       const auto& high_multiplier_pacing = runtime::kSetXeFGHighMultiplierPacing;
       saved_xefg_multiplier = multiplier.Get();
       saved_xefg_multiplier_ini = runtime::ReadPresentRestoreRaw(multiplier.key);
@@ -1427,7 +1458,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows(ui::Tr("Provide inputs to external FG"))
                 && runtime::kSetIndependentDxgiBackend.Get() == 1,
             "the actual external owner is rendered without changing the saved Intel engine");
-      check(!items.contains(multiplier_combo.id) && !shows(ui::Tr("XeLL output FPS limit"))
+      check(!items.contains(xefg_choice("2x")) && !shows(ui::Tr("FG multiplier")) && shows(ui::Tr("FG output FPS limit"))
                 && !items.contains(copy_order_id) && !shows(ui::Tr("XeSS-FG display queue priority"))
                 && !shows(ui::Tr("FG engine")),
             "external frame generation hides saved Intel controls and the independent engine summary");
@@ -1451,25 +1482,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the live multiplier starts at 2x in the fixture");
       check(shows(std::string(ui::Tr("Generated frames reported by SDK")) + ": 1"),
             "the matching Intel receipt still displays its SDK diagnostic");
+      check(!items.at(xefg_choice("3x")).disabled && !items.at(xefg_choice("4x")).disabled
+                && !items.contains(xefg_choice("5x")) && !items.contains(xefg_choice("6x")),
+            "a stock 2x receipt leaves the legal Intel rebuild requests available");
       const auto current_prefix = std::string(ui::Tr("This window")) + ": ";
-      click(find(xefg_multiplier_combo));
-      for (const char* label : {"5x", "6x"}) {
-        const auto option = find(label);
-        check(option.disabled && (option.window->Flags & ImGuiWindowFlags_Popup) != 0,
-              "the independent Intel multiplier shows unsupported high choices as disabled");
-      }
-      click(find("2x"));
       for (const uint32_t count : {3u, 1u, 2u}) {
-        click(find(xefg_multiplier_combo));
         const auto label = std::to_string(count + 1u) + "x";
-        const auto option = find(label);
-        check(option.label == label && (option.window->Flags & ImGuiWindowFlags_Popup) != 0 && !option.disabled,
-              "the live multiplier popup enables 2x through 4x with a 2x Intel receipt");
-        click(option);
+        choose_setting(fg_window, multiplier, label.c_str());
         check(multiplier.Get() == static_cast<float>(count)
                   && runtime::ReadPresentRestoreRaw(multiplier.key) == std::to_string(count)
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == count,
-              "clicking a multiplier saves the interpolation count and updates the frontend request immediately");
+               "clicking a multiplier with unchanged stock capacity saves and updates the actual frontend request");
         check(!shows(ui::Tr("Restart required")) && !shows(current_prefix + "2x")
                   && !shows(current_prefix + ui::Tr("Unconfirmed")),
               "the live multiplier has no restart warning or separate current multiplier row");
@@ -1523,6 +1546,92 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fit_settings_page();
       interaction = "production OnOverlay, ImGui navigation, FG switch, engine and live multiplier, isolated INI readback; "
                     "synthetic AMD-owned DX12 window, no generation or display evidence";
+    } else if (fg_vfg_snapshot) {
+      const auto& shows = shows_temporal_text;
+      fit_settings_page();
+      const auto* window = find("open_fg_diagnostics").window;
+      choose_setting(window, runtime::kSetIndependentVfgMultiplier, "4x");
+      choose_setting(window, runtime::kSetIndependentVfgModel, "High");
+      check(wait_for_fg_disk(4u, &fg_panel::Settings::vfg_multiplier)
+                && wait_for_fg_disk(2u, &fg_panel::Settings::vfg_model),
+            "the production controls save both VFG choices with estimation Off");
+      settle();
+      const auto setting_line = [](const char* requested, const char* current) {
+        return std::string(ui::Tr("Requested")) + ": " + ui::Tr(requested)
+            + " | " + ui::Tr("Saved") + ": " + ui::Tr(requested)
+            + " | " + ui::Tr("This window") + ": " + ui::Tr(current);
+      };
+      check(!shows(restart_line) && !runtime::TemporalGuideEstimationEnabled()
+                && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_VFG)))
+                && shows(setting_line("4x", "2x")) && shows(setting_line("High", "Medium"))
+                && shows(ui::Tr("Pending confirmation")),
+            "a VFG window displays its last loaded values separately from the saved ones");
+      const auto* stream_key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
+      const auto fsr_pacing_id = ImHashStr("independent_ffx_pacing", 0, window->ID);
+      fg_panel::Runtime loaded_window;
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
+        loaded_window = actual;
+      }
+      const auto select_engine = [&](fg_panel::Engine engine) {
+        choose_setting(window, runtime::kSetIndependentDxgiBackend, fg_panel::EngineLabel(engine));
+        check(wait_for_fg_disk(static_cast<uint32_t>(engine)), "the engine switch is saved without restarting the fixture");
+        fit_settings_page();
+        check(std::ranges::count_if(rendered_text, [&](const auto& item) {
+                return item.window == window && item.text == ui::Tr("FG multiplier");
+              }) == 1,
+              "each selected backend renders exactly one shared multiplier row");
+      };
+      select_engine(fg_panel::Engine::INTEL_XEFG);
+      check(shows(restart_line) && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_VFG)))
+                && shows(ui::Tr("XeSS-FG display queue priority")) && !shows(ui::Tr("NVIDIA VFG model"))
+                && !items.contains(fsr_pacing_id),
+            "VFG to Intel switches the editor immediately and preserves the actual VFG owner");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
+        actual = {.current_output = true, .owner = fg_panel::Owner::NEXUS_XEFG,
+                  .availability = fg_panel::Availability::ATTACHED, .installed_engine = fg_panel::Engine::INTEL_XEFG,
+                  .enabled = true};
+      }
+      select_engine(fg_panel::Engine::AMD_FSR);
+      const auto fsr_2x = ImHashStr(ui::Tr("2x"), 0, ImHashStr("##fixed_fsr_multiplier", 0, window->ID));
+      check(shows(restart_line) && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_XEFG))),
+            "selecting AMD keeps the actual Intel owner and the restart warning");
+      check(items.contains(fsr_pacing_id) && !shows(ui::Tr("XeSS-FG display queue priority"))
+                && !shows(ui::Tr("NVIDIA VFG model")),
+            "selecting AMD displays its pacing controls and removes the Intel and VFG settings");
+      check(items.contains(fsr_2x) && items.at(fsr_2x).disabled
+                && !items.contains(ImHashStr(ui::Tr("3x"), 0, ImHashStr("##fixed_fsr_multiplier", 0, window->ID))),
+            "the AMD multiplier has a single read-only 2x choice");
+      select_engine(fg_panel::Engine::INTEL_XEFG);
+      check(!shows(restart_line) && shows(ui::Tr("XeSS-FG display queue priority")) && !items.contains(fsr_pacing_id),
+            "AMD to Intel restores its controls and clears the restart warning on the Intel window");
+      select_engine(fg_panel::Engine::NVIDIA_VFG);
+      check(shows(restart_line) && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_XEFG)))
+                && shows(ui::Tr("NVIDIA VFG model")) && !shows(ui::Tr("XeSS-FG display queue priority"))
+                && runtime::kSetIndependentVfgMultiplier.Get() == 4.f && runtime::kSetIndependentVfgModel.Get() == 2.f,
+            "Intel to VFG restores its saved multiplier and model while Intel still owns the output");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
+        actual = loaded_window;
+        actual.vfg_loaded_model.reset();
+        actual.vfg_applied_multiplier.reset();
+        actual.vfg_failure = fg_panel::VfgFailure::MISSING_RUNTIME;
+      }
+      settle();
+      check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::UNAVAILABLE)))
+                && shows(ui::Tr(fg_panel::VfgFailureLabel(fg_panel::VfgFailure::MISSING_RUNTIME)))
+                && shows(setting_line("High", "Unconfirmed")),
+            "missing Maxine runtime reports a specific recovery without a loaded model claim");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(stream_key).temporal_fg_ui = loaded_window;
+      }
+      fit_settings_page();
+      interaction = "production multiplier and model edits, VFG/Intel/AMD switching in both directions, isolated INI readback; synthetic DX12 receipts";
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;
       const auto& estimator = runtime::kSetMotionEstimator;
@@ -1617,7 +1726,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check_motion_label("NVOF source scale", "NVIDIA光流源画面比例");
       }
       const auto& estimator_label = check_motion_label("Motion estimator", "运动估算器");
-      check_motion_label("Depth estimator", "深度估算器");
+      check(std::ranges::none_of(rendered_text, [](const auto& row) {
+        return row.text == "Depth estimator" || row.text == "深度估算器"
+            || row.text == "DA2 input resolution" || row.text == "DA2 推理分辨率";
+      }), "the quality page omits the retired depth estimator controls");
       check_motion_label("NVOF preset", "NVIDIA光流档位");
       check_motion_label("NVOF analysis size", "NVIDIA光流分析尺寸");
       check_motion_label("NVOF output grid", "NVIDIA光流输出网格");
@@ -1767,15 +1879,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(inputs.output_rates.accepted_output_owner && !inputs.output_rates.accepted_output_fps.has_value()
                 && inputs.output_rates.displayed == 0. && inputs.output_rates.sdk_estimate == 0.,
             "the independent owner has no accepted, displayed or SDK rate sample");
-      check(std::string_view(summary.fps_label) == "Game FPS" && summary.fps.empty()
-                && std::string_view(summary.fps_tip) == "Submitted FPS"
+      check(std::string_view(summary.fps_label) == "Submitted FPS" && summary.fps.empty()
+                && std::string_view(summary.fps_tip) == "Physically accepted FPS"
                 && summary.fg == ui::Tr("Pending confirmation")
                 && summary.fg_tip.find(ui::Tr("Waiting for first valid frame")) != std::string::npos,
             "the actual F11 monitor leaves the independent accepted rate pending during warm-up");
-      for (const auto& expected : {ui::Tr("Game FPS"), "—", ui::Tr("Pending confirmation"), ui::Tr("Nexus pacing")}) {
+      for (const auto& expected : {ui::Tr("Submitted FPS"), "—", ui::Tr("Pending confirmation"), ui::Tr("Nexus pacing")}) {
         check(std::ranges::any_of(rendered_text, [&](const auto& text) {
           return text.window == monitor && text.text == expected;
-        }), "F11 renders the Game FPS label, unmeasured rate and warming status");
+        }), "F11 renders the submitted FPS label, unmeasured rate and warming status");
       }
       const auto pacing = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == monitor && text.text == ui::Tr("Nexus pacing");
@@ -1785,7 +1897,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }), "F11 renders the pacing owner below the FG status");
       check(std::ranges::none_of(rendered_text, [&](const auto& text) {
         return text.window == monitor && (text.text == "45" || text.text == "90" || text.text == ui::Tr("Displayed output FPS")
-            || text.text.starts_with(ui::Tr("Submitted FPS")) || text.text == ui::Tr("Motion vectors"));
+            || text.text == ui::Tr("Game FPS") || text.text == ui::Tr("Motion vectors"));
       }), "F11 keeps application cadence, unmeasured output and menu-only details out of the accepted rate readout");
       interaction = "production passive OnHudOverlay with synthetic 45 FPS application cadence and an Intel "
                     "window with a submitted pacing owner and no accepted or displayed rate sample";
@@ -2456,14 +2568,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& toggle = items.at(fg_switch_id);
       check(toggle.window->InnerClipRect.Contains(toggle.rect), "the production FG switch is visible in the capture");
       regions["fg_switch"] = {toggle.rect.Min.x, toggle.rect.Min.y, toggle.rect.Max.x, toggle.rect.Max.y};
-      const auto combo = find(xefg_multiplier_combo);
       const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
-        return text.window == combo.window && text.text == ui::Tr("Intel XeSS-FG multiplier");
+        return text.window == toggle.window && text.text == ui::Tr("FG multiplier");
       });
       check(label != rendered_text.end(), "the capture shows the live multiplier label");
-      auto bounds = combo.rect;
-      bounds.Add(label->rect);
-      check(combo.window->InnerClipRect.Contains(bounds), "the live multiplier control fits in the capture");
+      auto bounds = label->rect;
+      for (const char* option : {"2x", "3x", "4x"}) {
+        bounds.Add(items.at(multiplier_option_id(toggle.window, runtime::kSetXeFGInterpolations, option)).rect);
+      }
+      check(toggle.window->InnerClipRect.Contains(bounds), "the live multiplier control fits in the capture");
       regions["xefg_multiplier"] = {bounds.Min.x, bounds.Min.y, bounds.Max.x, bounds.Max.y};
       std::printf("PASS production XeFG multiplier live clicks scenario=%s\n", scenario.id.c_str());
     } else if (fg_motion_snapshot) {
@@ -2601,6 +2714,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       entry["checks"]["xefg_multiplier_live_clicks_and_ini"] = true;
       entry["frame_generation"] = {{"synthetic", true}, {"saved_engine", "Intel XeSS-FG"},
                                      {"current_engine", "AMD FSR"}, {"xefg_multiplier", 3}, {"observed_display", false}};
+    } else if (fg_vfg_snapshot) {
+      entry["checks"]["vfg_live_choices_and_window_receipts"] = true;
+      entry["checks"]["engine_settings_follow_selection"] = true;
     } else if (fg_motion_snapshot) {
       entry["checks"]["motion_choice_order_and_ini"] = true;
       entry["checks"]["unclipped_motion_labels"] = true;
@@ -2746,7 +2862,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(std::exchange(calls.accepted, 0u) > 0 && monitor.output_rates.accepted_output_fps.has_value()
                   && std::abs(*monitor.output_rates.accepted_output_fps - expected) < 0.001
                   && monitor.summary.fps == std::to_string(std::lround(expected))
-                  && std::string_view(monitor.summary.fps_tip) == "Submitted FPS",
+                  && std::string_view(monitor.summary.fps_label) == "Submitted FPS"
+                  && std::string_view(monitor.summary.fps_tip) == "Physically accepted FPS",
               "visible UI routes keep the independent accepted FPS on its existing submission source");
       };
       {
@@ -2888,6 +3005,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fixture_rate::DestroyPresentOutput(other_window);
       std::puts("PASS F11 independent output counts and application/SDK identity");
 
+      const auto vfg_output = runtime::MatchRuntimeOutput(&*fg_runtime);
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& stream = runtime::present_streams.at(owner_key);
+        stream.application_output = vfg_output;
+        stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_VFG;
+        stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
+      }
+      ++calls.generation;
+      calls.physical_rate = {};
+      publish_groups(1);
+      const backend::VfgStatusDxgi vfg{.availability = backend::VfgAvailability::READY, .multiplier = 3,
+                                      .generation = 1, .generated_presents = 7};
+      runtime::PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(calls.frontend), calls.generation,
+          {.result = backend::WindowResult::WARMING}, S_OK, {}, 0., -1, 0, nullptr, &vfg);
+      settle();
+      check_accepted(20.);
+      check(runtime::monitor_snapshot.monitor.summary.fg == "3x"
+                && runtime::monitor_snapshot.monitor.output_rates.accepted_multiplier == 0.,
+            "the F11 overlay keeps the applied 3x mode and the lower physical output rate separate");
+      const auto* vfg_monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
+      check(vfg_monitor != nullptr && std::ranges::any_of(rendered_text, [&](const auto& text) {
+        return text.window == vfg_monitor && text.text == ui::Tr("Applied to this window");
+      }), "passive F11 labels the VFG multiplier as applied without requiring a tooltip");
+
       runtime::monitor_requested = saved_monitor_requested;
       independent_hud_fixture = saved_hud_fixture;
       runtime::ui_runtime_monitor_state = saved_monitor_state;
@@ -2900,6 +3042,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui = saved_owner;
         stream.temporal_fg_cadence.application_generation = saved_generation;
         stream.temporal_xefg_ui = std::move(saved_diagnostics);
+        stream.temporal_vfg_status.reset();
         stream.temporal_fg_status = saved_fg_status;
         stream.temporal_fg_status_ns = saved_fg_status_ns;
       }

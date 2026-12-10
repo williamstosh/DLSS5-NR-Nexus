@@ -238,17 +238,32 @@ player package rather than downloaded by a game's rendering thread.
 | --- | --- | --- |
 | AMD FidelityFX SDK 1.1.4 | [Commit c6efa6bf7f2027b3ec94f28578bb5965eabb9e55](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55), MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. | Optical Flow 1.1.2 and Frame Interpolation/Swapchain 1.1.3 APIs; SDK code linked into `nexus-temporal.dll` and the unmodified official `amd_fidelityfx_dx12.dll` (packaged as `nexus-ffx-dx12.dll`). Nexus supplies resource, source-frame, guide and window adapters; the upstream algorithms are not rewritten. The Vulkan window target compiles the four pinned upstream swapchain sources unmodified. A local Vulkan dispatch shim and the required SDK format mappings in temporal/vk_sdk_formats.hpp preserve upstream MIT notices. The DX12 backend also preserves Microsoft's included MIT notice. |
 | Intel XeSS Frame Generation (XeFG) and Xe Low Latency (XeLL) | [Intel XeSS SDK v3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2), commit `8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0`. [Intel Simplified Software License (Version October 2022)](https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/LICENSE.txt). Copyright (C) 2025 Intel Corporation. See Intel's [third-party programs notice](https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/third-party-programs.txt). | Unmodified Windows x64 `nexus-temporal/libxess_fg.dll` (PE 1.3.1.78) and `nexus-temporal/libxell.dll` (PE 1.3.2.10). Nexus supplies the D3D12 presentation adapter and D3D11 bridge. The package includes both original texts as `licenses/temporal/IntelXeSS/LICENSE.txt` and `licenses/temporal/IntelXeSS/third-party-programs.txt`. |
-| ONNX Runtime DirectML 1.24.4 | [Microsoft.ML.OnnxRuntime.DirectML NuGet](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4), source commit `2d924974ef147392ced8409d36bd6d2e7fcc8a74`, MIT and included third-party notices. | Unmodified Windows x64 `onnxruntime.dll`. DirectML is the built-in execution provider in this package; no CUDA/TensorRT provider is distributed. |
-| Microsoft DirectML 1.15.4 | [Microsoft.AI.DirectML NuGet](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4). The binary uses the Microsoft DirectML Software License Terms; headers/build files use the separately supplied MIT license. | Unmodified `DirectML.dll`, distributed with this Windows game add-on under the terms permitting distribution in Windows/Xbox applications and games. The binary is not relicensed as MIT. |
+| ONNX Runtime DirectML 1.24.4 | [Microsoft.ML.OnnxRuntime.DirectML NuGet](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4), source commit `2d924974ef147392ced8409d36bd6d2e7fcc8a74`, MIT and included third-party notices. | Source research dependency for DA2. The Windows x64 `onnxruntime.dll` is excluded from the player archive. |
+| Microsoft DirectML 1.15.4 | [Microsoft.AI.DirectML NuGet](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4). The binary uses the Microsoft DirectML Software License Terms; headers/build files use the separately supplied MIT license. | Source research dependency for DA2. `DirectML.dll` is excluded from the player archive. |
 | WinPixEventRuntime 1.0.240308001 | [Official NuGet](https://www.nuget.org/packages/WinPixEventRuntime/1.0.240308001), MIT and included third-party notices. | Unmodified x64 `WinPixEventRuntime.dll` used by the FidelityFX backend. It is the same binary supplied in the pinned SDK. No PIX capture/debugger application is included. |
-| Depth Anything V2 Small | [Source commit a561b849ebae10a6f5ef49e26c83cbbcd36c71bf](https://github.com/DepthAnything/Depth-Anything-V2/tree/a561b849ebae10a6f5ef49e26c83cbbcd36c71bf), [official Small weights](https://huggingface.co/depth-anything/Depth-Anything-V2-Small), Apache-2.0. | The official Small weights (SHA-256 `715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378`) are converted by `tools/export-temporal-depth.py` to an intermediate fixed `1x3x294x518`, opset-17 FP32 ONNX graph. `tools/fuse-temporal-depth.py` produces the sole bundled graph, `depth-anything-v2-small-nexus.onnx`, by replacing 12 attention subgraphs with `com.microsoft.MultiHeadAttention` and reordering the corresponding QKV weights and biases. The bundled graph retains the original DINOv2 notice. No Base/Large/Giant weights are included; their different licenses are not covered by Small's Apache terms. |
+| Depth Anything V2 Small | [Source commit a561b849ebae10a6f5ef49e26c83cbbcd36c71bf](https://github.com/DepthAnything/Depth-Anything-V2/tree/a561b849ebae10a6f5ef49e26c83cbbcd36c71bf), [official Small weights](https://huggingface.co/depth-anything/Depth-Anything-V2-Small), Apache-2.0. | The official Small weights (SHA-256 `715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378`) are converted by `tools/export-temporal-depth.py` to an intermediate fixed `1x3x294x518`, opset-17 FP32 ONNX graph. `tools/fuse-temporal-depth.py` produces the retained research graph, `depth-anything-v2-small-nexus.onnx`, by replacing 12 attention subgraphs with `com.microsoft.MultiHeadAttention` and reordering the corresponding QKV weights and biases. The research graph retains the original DINOv2 notice. The player archive excludes the graph and its runtime. No Base/Large/Giant weights are included; their different licenses are not covered by Small's Apache terms. |
 | Microsoft Visual C++ x64 Release runtime 14.44.35211.0 | [Visual Studio 2022 distributable-code list](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution#visual-c-runtime-files) and the [Visual C++ Runtime 2015-2022 terms](https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/). Redistribution is under the applicable Visual Studio license. | Four unmodified app-local files from `Microsoft.VC143.CRT`: `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`. The files stay in the bundled `nexus-temporal/` directory with their consumers. No compiler, SDK, debug CRT, installer or system-wide installation is included. |
 
 Original texts and notices are retained under `third_party/temporal/` in the
 source tree and `licenses/temporal/` in the binary package. Legal text is not
 translated. PyTorch, torchvision, ONNX, OpenCV and their exporter environment
 are build tools only; their binaries are not included in the player package.
-No Maxine VFG runtime or model is included.
+
+### NVIDIA Maxine Video Frame Generation
+
+The local Nexus candidate with NVIDIA VFG includes the unmodified Windows x64
+NVIDIA Maxine VFX 1.3.0.0 Video Frame Generation runtime from NVIDIA's official
+[`nvidia-vfx` 0.2.0.0 package](https://pypi.nvidia.com/nvidia-vfx/).
+The source wheel is `nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl`. The package
+includes `cudart64_12.dll`, `NVCVImage.dll`, `nvngxruntime.dll`,
+`NVVideoEffects.dll`, and `nvVFXVideoFrameGeneration.dll` under
+`nexus-temporal/nvidia-vfg/nvvfx/libs`. The VFG model weights are embedded in
+the `MODEL_WEIGHT` PE resource of `nvVFXVideoFrameGeneration.dll`.
+
+The five original documents from the wheel are retained under
+`licenses/temporal/NVIDIA-VFG/`. They include the NVIDIA Software License
+Agreement, Product-Specific Terms for NVIDIA AI Products, NVIDIA Open Model
+License Agreements, `THIRD_PARTY.md`, and `ThirdPartyLicenses_VFX_SDK.txt`.
 
 ### NVIDIA DLSS Super Resolution runtime for Nexus DLAA
 
@@ -273,13 +288,14 @@ Nexus loads the installed driver's nvofapi64.dll from Windows System32
 only when selected. No NVIDIA Optical Flow SDK binary, model, or driver
 is included in the source distribution or add-on package.
 
-### Optional NVIDIA NVAPI flip metering
+### Optional NVIDIA NVAPI flip metering and display settings
 
 `temporal/driver_nvapi_input.hpp` adapts the flip metering V2 ABI, status
-values, and three interface IDs from NVIDIA's MIT-licensed public NVAPI
+values, and three interface IDs; `temporal/standalone_vfg_display_vrr.hpp` uses the display and read-only foreground frame-limit profile ABIs from NVIDIA's MIT-licensed public NVAPI
 headers at commit `51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e`:
 [`nvapi.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi.h),
 [`nvapi_lite_common.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_lite_common.h),
+[`NvApiDriverSettings.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/NvApiDriverSettings.h)
 and [`nvapi_interface.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_interface.h).
 Nexus supplies the Windows loader and the physical swap chain adapter.
 The loader uses `nvapi64.dll` from the installed NVIDIA driver in Windows

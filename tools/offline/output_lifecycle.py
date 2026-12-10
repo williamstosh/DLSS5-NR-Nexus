@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Iterable
@@ -15,6 +16,7 @@ DEFAULT_BUDGET_BYTES = 10 * 1024 * 1024 * 1024
 GAME_CAPTURE_KIND = "protected-game-capture"
 CAPTURE_WORK = "capture-work"
 CAPTURE_REVIEW = "capture-review"
+PRIVATE_SCRATCH = "private-scratch"
 
 
 def utc_now() -> str:
@@ -167,6 +169,21 @@ def register_disposable(directory: Path, paths: Iterable[Path]) -> None:
     _write(directory, state)
 
 
+def register_private_scratch(directory: Path, name: str) -> Path:
+    """Create and register a fresh direct child for an exporter's temporary files."""
+    directory = directory.resolve()
+    state = _read(directory)
+    if state.get("status") != "Running" or state.get("ownerPid") != os.getpid():
+        raise RuntimeError("private scratch requires the active output owner")
+    relative, scratch = _relative_file(directory, Path(name))
+    if relative != name or scratch.parent != directory:
+        raise ValueError("private scratch must be a direct child of the output directory")
+    scratch.mkdir()
+    state["disposables"].append({"path": relative, "kind": PRIVATE_SCRATCH})
+    _write(directory, state)
+    return scratch
+
+
 def _add_retained(directory: Path, state: dict[str, Any], paths: Iterable[Path]) -> None:
     for path in paths:
         relative, _ = _relative_file(directory, path)
@@ -186,25 +203,69 @@ def _path_key(path: str) -> str:
     return os.path.normcase(path).replace(os.sep, "/")
 
 
+def _is_retained(path: str, retained: tuple[str, ...]) -> bool:
+    key = _path_key(path)
+    return any(key == saved or key.startswith(saved.rstrip("/") + "/") for saved in retained)
+
+
+def _release_file(path: Path, relative: str, state: dict[str, Any], kind: str) -> None:
+    size = path.stat().st_size
+    path.unlink()
+    state.setdefault("cleanup", []).append({"path": relative, "bytes": size, "kind": kind})
+
+
+def _release_private_scratch(directory: Path, scratch: Path, state: dict[str, Any], retained: tuple[str, ...]) -> bool:
+    try:
+        info = scratch.lstat()
+    except FileNotFoundError:
+        return True
+    if (scratch.parent != directory or not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("expected a registered private scratch directory")
+    for entry in scratch.iterdir():
+        relative = entry.relative_to(directory).as_posix()
+        if _is_retained(relative, retained):
+            continue
+        try:
+            # iterdir gives direct children of this owned scratch. Inspect and
+            # unlink the directory entry itself so resolution cannot select a target.
+            info = entry.lstat()
+            if (not stat.S_ISREG(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError("expected a regular file in private scratch")
+            entry.unlink()
+            state.setdefault("cleanup", []).append({"path": relative, "bytes": info.st_size, "kind": PRIVATE_SCRATCH})
+        except (OSError, ValueError) as error:
+            state.setdefault("cleanupErrors", []).append({"path": relative, "error": str(error)})
+    if any(scratch.iterdir()):
+        return False
+    scratch.rmdir()
+    return True
+
+
 def _cleanup(directory: Path, state: dict[str, Any]) -> None:
     if state.get("keepRawArtifacts") is True:
         return
     remaining = []
     retained = tuple(_path_key(saved) for saved in state.get("retainedPaths", []))
     for record in state.get("disposables", []):
-        key = _path_key(record.get("path", ""))
-        if any(key == saved or key.startswith(saved.rstrip("/") + "/") for saved in retained):
+        if _is_retained(record.get("path", ""), retained):
             remaining.append(record)
             continue
         try:
-            relative, path = _relative_file(directory, Path(str(record.get("path", ""))))
+            recorded_path = Path(str(record.get("path", "")))
+            kind = record.get("kind", "raw-readback")
+            if kind == PRIVATE_SCRATCH:
+                if recorded_path.name != str(recorded_path) or recorded_path.name == "..":
+                    raise ValueError("private scratch must be a direct child of the output directory")
+                if not _release_private_scratch(directory, directory / recorded_path, state, retained):
+                    remaining.append(record)
+                continue
+            relative, path = _relative_file(directory, recorded_path)
             if not path.exists():
                 continue
             if path.is_file():
-                size = path.stat().st_size
-                path.unlink()
-                state.setdefault("cleanup", []).append({"path": relative, "bytes": size,
-                                                        "kind": record.get("kind", "raw-readback")})
+                _release_file(path, relative, state, kind)
             else:
                 remaining.append(record)
         except (OSError, ValueError) as error:
@@ -231,6 +292,21 @@ def _finish(directory: Path, state: dict[str, Any], status: str) -> None:
     _cleanup(directory, state)
     state["finishedUtc"] = utc_now()
     _write(directory, state)
+
+
+def recover_orphaned_work(directory: Path, run_id: str, owner_pid: int) -> None:
+    """Release one ordinary registered run after its exact owner has exited."""
+    directory = Path(os.path.abspath(directory))
+    if any(_is_link(path) for path in (_state_path(directory), directory, *directory.parents)):
+        raise ValueError(f"Orphaned work crosses a reparse point: {directory}")
+    state = _read(directory)
+    if (state.get("schema"), state.get("runId"), state.get("ownerPid")) != (SCHEMA, run_id, owner_pid):
+        raise ValueError("Orphaned work ownership changed")
+    if state.get("artifactKind") == GAME_CAPTURE_KIND:
+        raise RuntimeError("Protected game outputs need verified capture finalization")
+    if state.get("status") == "Running" and not state.get("keepRawArtifacts") and not _owner_active(owner_pid):
+        state.update(failureReason="owner process no longer exists", orphanedUtc=utc_now())
+        _finish(directory, state, "Failed")
 
 
 def _game_capture_state(directory: Path) -> tuple[Path, dict[str, Any]]:

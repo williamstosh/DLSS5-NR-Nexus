@@ -4567,27 +4567,44 @@
       }
     ]
   },
-  "packages": [
-    {
-      "id": "Microsoft.ML.OnnxRuntime.DirectML",
-      "version": "1.24.4",
-      "archive": "onnxruntime-directml-1.24.4.nupkg",
-      "directory": "onnxruntime-directml-1.24.4",
-      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
-      "sha256": "57E9F11B73437BEF7A309496135D4C1F96B1A8E9DDBA60013FA27BFC1D788681",
-      "probe": "build/native/include/onnxruntime_c_api.h"
-    },
-    {
-      "id": "Microsoft.AI.DirectML",
-      "version": "1.15.4",
-      "archive": "directml-1.15.4.nupkg",
-      "directory": "directml-1.15.4",
-      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg",
-      "sha256": "4E7CB7DDCE8CF837A7A75DC029209B520CA0101470FCDF275C1F49736A3615B9",
-      "probe": "include/DirectML.h"
-    }
-  ],
   "depth": {
+    "packages": [
+      {
+        "id": "Microsoft.ML.OnnxRuntime.DirectML",
+        "version": "1.24.4",
+        "archive": "onnxruntime-directml-1.24.4.nupkg",
+        "directory": "onnxruntime-directml-1.24.4",
+        "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
+        "sha256": "57E9F11B73437BEF7A309496135D4C1F96B1A8E9DDBA60013FA27BFC1D788681",
+        "probe": "build/native/include/onnxruntime_c_api.h"
+      },
+      {
+        "id": "Microsoft.AI.DirectML",
+        "version": "1.15.4",
+        "archive": "directml-1.15.4.nupkg",
+        "directory": "directml-1.15.4",
+        "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg",
+        "sha256": "4E7CB7DDCE8CF837A7A75DC029209B520CA0101470FCDF275C1F49736A3615B9",
+        "probe": "include/DirectML.h"
+      }
+    ],
+    "runtime_files": [
+      {
+        "source": "onnxruntime-directml-1.24.4/runtimes/win-x64/native/onnxruntime.dll",
+        "package": "nexus-temporal/onnxruntime.dll",
+        "sha256": "E7EEDEC6A6F26DC39DC948276A75EF6D2BEE3FFF944D874CEED0BBD3B97BFF40"
+      },
+      {
+        "source": "directml-1.15.4/bin/x64-win/DirectML.dll",
+        "package": "nexus-temporal/DirectML.dll",
+        "sha256": "9C9E6D822561C6C41B90E6994B3E8857CF1D66DBFB1E0C4C799C7C89B4E92DA1"
+      },
+      {
+        "source": "depth-anything-v2-small-nexus.onnx",
+        "package": "nexus-temporal/depth-anything-v2-small-nexus.onnx",
+        "sha256": "DF5CCD641D2467F57E7889958AF63A347A7861ABB57105A3989750B8F6C453F0"
+      }
+    ],
     "name": "Depth Anything V2 Small",
     "source_commit": "a561b849ebae10a6f5ef49e26c83cbbcd36c71bf",
     "source_directory": "Depth-Anything-V2-a561b849ebae10a6f5ef49e26c83cbbcd36c71bf",
@@ -4667,21 +4684,6 @@
       "sha256": "81ADCFD8253C3489BE720DA7E30F16004DC9A1F02A8B418C6C3AEF4993032E6D"
     },
     {
-      "source": "onnxruntime-directml-1.24.4/runtimes/win-x64/native/onnxruntime.dll",
-      "package": "nexus-temporal/onnxruntime.dll",
-      "sha256": "E7EEDEC6A6F26DC39DC948276A75EF6D2BEE3FFF944D874CEED0BBD3B97BFF40"
-    },
-    {
-      "source": "directml-1.15.4/bin/x64-win/DirectML.dll",
-      "package": "nexus-temporal/DirectML.dll",
-      "sha256": "9C9E6D822561C6C41B90E6994B3E8857CF1D66DBFB1E0C4C799C7C89B4E92DA1"
-    },
-    {
-      "source": "depth-anything-v2-small-nexus.onnx",
-      "package": "nexus-temporal/depth-anything-v2-small-nexus.onnx",
-      "sha256": "DF5CCD641D2467F57E7889958AF63A347A7861ABB57105A3989750B8F6C453F0"
-    },
-    {
       "source": "msvc-crt-x64/msvcp140.dll",
       "package": "nexus-temporal/msvcp140.dll",
       "sha256": "0F885B509A685D2BBFA652FED26B5FB31D88FBDAB0A978C641D1C7B8AA460AA9"
@@ -4745,31 +4747,6 @@
       "sha256": "E8D8899DBFC4DE0E8CA25560BE9358E03C1405D7C956D20A1838C3C709B9B51C"
     },
     {
-      "source": "third_party/temporal/DepthAnythingV2/LICENSE",
-      "package": "licenses/temporal/DepthAnythingV2/LICENSE",
-      "sha256": "C71D239DF91726FC519C6EB72D318EC65820627232B2F796219E87DCF35D0AB4"
-    },
-    {
-      "source": "third_party/temporal/DepthAnythingV2/NOTICE.txt",
-      "package": "licenses/temporal/DepthAnythingV2/NOTICE.txt",
-      "sha256": "FB7787E5DAA4BCB0777674C8CDAA8AB324E1489C3BDEBA77924E90BFC5929441"
-    },
-    {
-      "source": "third_party/temporal/DirectML/LICENSE-CODE.txt",
-      "package": "licenses/temporal/DirectML/LICENSE-CODE.txt",
-      "sha256": "903DF5512F7D02609FED0C780A9B704F5A3EEB6E4D84EBE42A29845C81899A3C"
-    },
-    {
-      "source": "third_party/temporal/DirectML/LICENSE.txt",
-      "package": "licenses/temporal/DirectML/LICENSE.txt",
-      "sha256": "A05138E3A085FF60A44881EEDFA58DCCB03ECC1D7B1F6AE888418E8C2FEC4B8D"
-    },
-    {
-      "source": "third_party/temporal/DirectML/ThirdPartyNotices.txt",
-      "package": "licenses/temporal/DirectML/ThirdPartyNotices.txt",
-      "sha256": "2C95795C13FF48A58B6ED916F37901C23D964B5D9D601AF422F17AD2172E7950"
-    },
-    {
       "source": "third_party/temporal/FidelityFX/LICENSE.txt",
       "package": "licenses/temporal/FidelityFX/LICENSE.txt",
       "sha256": "82CF74FC23885107C7F69249AC3F1DAC55898FF68320EB2C753984CAE6B2D78A"
@@ -4788,16 +4765,6 @@
       "source": "third_party/temporal/MSVC/NOTICE.txt",
       "package": "licenses/temporal/MSVC/NOTICE.txt",
       "sha256": "B011C15B18E792D88B8124860CAE1AEFBC8F44E6BBA45CB4083AB25FC7576CD8"
-    },
-    {
-      "source": "third_party/temporal/ONNXRuntime/LICENSE",
-      "package": "licenses/temporal/ONNXRuntime/LICENSE",
-      "sha256": "C250D6278F0B47A6439FB7592B08B58A55EB9F535AA49A1DB63211C3F982B674"
-    },
-    {
-      "source": "third_party/temporal/ONNXRuntime/ThirdPartyNotices.txt",
-      "package": "licenses/temporal/ONNXRuntime/ThirdPartyNotices.txt",
-      "sha256": "FB0AF774B4D7CFFC5B9D046F2AAEADE2F37DF2F80ABF8033C95DFFFCC77A8866"
     },
     {
       "source": "third_party/temporal/WinPixEventRuntime/LICENSE.txt",

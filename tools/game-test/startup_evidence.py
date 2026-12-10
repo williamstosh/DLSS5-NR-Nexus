@@ -19,6 +19,7 @@ import sys
 import time
 
 import hang_evidence
+from receipt_json import write_json as write_receipt
 
 
 EXCEPTION_DEBUG_EVENT = 1
@@ -105,9 +106,7 @@ def stamp():
 
 
 def write_json(path, value):
-    temporary = path.with_suffix(path.suffix + ".new")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    write_receipt(path, value, suffix=".new", newline=True)
 
 
 def number(value):
