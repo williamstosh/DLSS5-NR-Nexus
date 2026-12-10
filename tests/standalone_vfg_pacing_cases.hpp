@@ -1645,12 +1645,17 @@ inline void Run() {
                             .base_copy = {.record_ms = .45, .gpu_copy_ms = 2.05, .display_ms = .85}};
     std::optional<double> latest;
     const auto i2 = ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest);
-    Check(i2 && i2->action == playout::Action::IMAGE && i2->call_at && *i2->call_at > 56.97
-              && *i2->call_at < 57.03 && latest && *latest > *i2->call_at,
+    Check(i2 && i2->action == playout::Action::IMAGE && i2->call_at && *i2->call_at > 58.64
+              && *i2->call_at < 58.69 && latest && *latest > *i2->call_at,
           "do not turn a ready second frame into an immediate flip on the uncapped driver batch");
-    handoff.now = 57.40;
+    auto mixed_composition = images;
+    mixed_composition.front().call_to_scan_ms = 11.16;
+    const auto no_compositor_tail = ContinueFlipMeter(plan, 2, handoff, mixed_composition);
+    Check(no_compositor_tail && no_compositor_tail->call_at == i2->call_at,
+          "ordinary display tail cannot move the offer of a prepared driver picture");
+    handoff.now = 59.40;
     const auto after_wake = ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest);
-    Check(after_wake && after_wake->call_at && *after_wake->call_at >= 57.40 && latest && *latest > *after_wake->call_at,
+    Check(after_wake && after_wake->call_at && *after_wake->call_at >= 59.40 && latest && *latest > *after_wake->call_at,
           "a miss of the soft source target must not reset a physically feasible batch");
     handoff.now = 53.04;
     handoff.base_due = 60.4;
@@ -1660,20 +1665,21 @@ inline void Run() {
     earlier_images[1].state = playout::PhaseState::READABLE;
     earlier_images[1].readable_at = 53.04;
     const auto early = ContinueFlipMeter(plan, 2, handoff, earlier_images, nullptr, &latest);
-    Check(early && early->call_at && *early->call_at < 56.97 && *early->call_at >= handoff.now
+    Check(early && early->call_at && *early->call_at < 58.64 && *early->call_at >= handoff.now
               && latest && *latest > *early->call_at,
           "a tighter B keeps the same hardware batch when the real earlier image can fit");
     handoff.now = 63.10;
     handoff.base_due = 72.371;
     handoff.base_copy.record_ms = 0.;
+    handoff.base_copy.submit_ms = handoff.base_call_tail = .2;
     handoff.prepared_copy_ready_at = handoff.now;
     const auto base = ContinueFlipMeter(plan, 4, handoff, {}, nullptr, &latest);
-    Check(base && base->action == playout::Action::BASE && base->call_at && *base->call_at > 69.95
+    Check(base && base->action == playout::Action::BASE && base->call_at && *base->call_at > 72.06
               && latest && *latest > *base->call_at,
           "a prepared terminal B must not erase the last interval of an uncapped batch");
     handoff.base_due = 67.;
     const auto earlier_base = ContinueFlipMeter(plan, 4, handoff, {});
-    Check(earlier_base && earlier_base->call_at && *earlier_base->call_at < 65.
+    Check(earlier_base && earlier_base->call_at && *earlier_base->call_at < 66.9
               && earlier_base->display_at && *earlier_base->display_at == 67.,
           "the same terminal B can advance when a newly ready successor narrows its time");
 

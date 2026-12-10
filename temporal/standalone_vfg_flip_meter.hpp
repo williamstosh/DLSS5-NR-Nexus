@@ -162,8 +162,8 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
       const auto recorded = handoff.now + handoff.base_copy.record_ms;
       const auto gpu_ready = handoff.prepared_copy_ready_at.value_or(
           std::max(recorded, handoff.copy_queue_ready_at) + handoff.base_copy.gpu_copy_ms);
-      // B is already owed by this hardware batch. Software composition can
-      // price how early to offer it, but cannot disqualify the same ready B.
+      // B is already owed by this hardware batch. The source target can
+      // move its offer within the window, but cannot disqualify a ready B.
       const auto call = std::max({recorded, handoff.call_floor, handoff.base_call_floor,
                                  scan - handoff.base_call_tail - handoff.wake_tail_ms});
       if (call > latest || gpu_ready > due) return std::nullopt;
@@ -181,8 +181,9 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
     const auto record_work = [](const Phase& image) {
       return std::max(0., image.submit_tail_ms.value_or(image.physical_submit_ms) - image.physical_submit_ms);
     };
-    const auto call_tail = [](const Phase& image) {
-      return std::max(image.call_to_scan_ms, image.physical_submit_ms);
+    const auto call_tail = [&](const Phase& image) {
+      // The ordinary composition path is not this hardware queue's timing.
+      return image.physical_submit_ms + handoff.image_copy.display_ms;
     };
     const auto record = record_work(phase);
     const auto recorded = std::max(handoff.now, phase.readable_at.value_or(handoff.now)) + record;

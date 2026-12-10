@@ -3872,9 +3872,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             .wake_tail_ms = timer_tail};
         if (uncapped_batch) {
           handoff.image_copy = image_work;
-          handoff.base_copy = image_work;
-          handoff.base_copy.display_ms = Milliseconds(base_display_cost);
-          handoff.base_call_tail = std::max(Milliseconds(submit_cost_ + base_display_cost), Milliseconds(call_to_scan_[0]));
+          handoff.image_copy.display_ms = 0.;
+          handoff.base_copy = handoff.image_copy;
+          handoff.base_call_tail = handoff.base_copy.submit_ms;
           const auto retire_at = [&](Clock::time_point submitted) {
             return std::max(now, std::max(handoff.copy_queue_ready_at, Milliseconds(submitted)) + image_work.gpu_copy_ms);
           };
@@ -3899,7 +3899,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (metered_choice) {
           choice = *metered_choice;
           flip_paces = true;
-          if (phase != 0) flip_first_tail = std::max(phases.front().call_to_scan_ms, phases.front().physical_submit_ms);
+          if (phase != 0) {
+            flip_first_tail = (uncapped_batch ? phases.front().physical_submit_ms
+                : std::max(phases.front().call_to_scan_ms, phases.front().physical_submit_ms));
+          }
         } else {
           std::scoped_lock lock(flip_mutex_);
           ResetFlipMeterLocked();
@@ -3911,12 +3914,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             && last_physical_epoch_ == pacing_epoch_ && flip_first_report_tail_ > Clock::duration{}
             && physical_presents_.LatestExactReport(last_output_ordinal_).has_value();
         const auto& first = phases.front();
-        flip_first_tail = (external_tearing ? first.physical_submit_ms + flip_grants->image.after_receipt_ms
+        flip_first_tail = (uncapped_tearing ? first.physical_submit_ms
+            : external_tearing ? first.physical_submit_ms + flip_grants->image.after_receipt_ms
             : std::max(confirmed_predecessor ? Milliseconds(flip_first_report_tail_) : first.call_to_scan_ms,
                        first.physical_submit_ms));
         const double first_display = std::max(choice.display_at.value_or(now), now + flip_first_tail);
         std::array<double, vfg::MAX_MULTIPLIER> earliest_outputs{};
-        double projected_return = (flip_grants ? flip_grants->last_return : 0.);
+        double projected_return = (flip_grants ? flip_grants->last_return : now);
+        auto projected_gpu_ready = now;
         std::optional<double> external_entry_floor, projected_display;
         for (uint32_t index = 0; index < multiplier; ++index) {
           const auto phase = index + 1 < multiplier ? index + 1 : 0u;
@@ -3936,34 +3941,48 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             projected_return = at.accepted_at;
             projected_display = at.display_at;
           } else if (uncapped_tearing) {
-            earliest_outputs[index] = (phase == 0 ? now + base_tail
-                : std::max(now, phases[index].readable_at.value_or(now)) + phases[index].tail_ms);
+            const auto work = (phase == 0 ? image_work
+                : image_work.WithCopyProgress(phases[index].copy_enqueued, phases[index].copy_retired));
+            const auto ready = (phase == 0 ? now : phases[index].readable_at.value_or(now));
+            const auto recorded = std::max({now, ready, projected_return}) + work.record_ms;
+            projected_return = recorded + work.submit_ms;
+            if (index == 0 && first.copy_enqueued) {
+              projected_gpu_ready = std::max(now, Milliseconds(pending.generated_copy->submitted) + work.gpu_copy_ms);
+            } else {
+              projected_gpu_ready = std::max(projected_gpu_ready, recorded) + work.gpu_copy_ms;
+            }
+            earliest_outputs[index] = std::max(projected_return, projected_gpu_ready);
+            if (index == 0) flip_first_tail = earliest_outputs[0] - now;
           } else {
             const double call_to_display = phase == 0 ? std::max(Milliseconds(submit_cost_), call_tail(0))
                 : index == 0 ? flip_first_tail : std::max(phases[index].call_to_scan_ms, phases[index].physical_submit_ms);
             earliest_outputs[index] = Milliseconds(earliest) + call_to_display;
           }
         }
-        if (!external_tearing) {
+        if (!external_tearing && !uncapped_tearing) {
           earliest_outputs[multiplier - 1] = std::max(earliest_outputs[multiplier - 1], now + base_tail);
         }
-        // With the last hardware B reported, the ordinary compositor's
-        // preferred display slot is not a prerequisite for the next batch.
-        // This frame has already been prepared. Reserve the observed CPU
-        // handoff cost for configuring/entering Present, not another copy or
-        // the compositor's preferred scan. Otherwise a quote pinned to D
-        // expires on the first clock advance at the physical entry.
+        // A prepared hardware I has the copy queue and the native handoff
+        // costs, not the ordinary compositor's preferred slot. Allow for
+        // entering Present after the driver's configuration call.
+        const auto uncapped_first = earliest_outputs[0] + first.physical_submit_ms;
         const auto continuing_first = (driver_output ? std::optional(earliest_outputs[0])
-            : uncapped_tearing ? std::optional(std::max(earliest_outputs[0], now + flip_first_tail)
-                                              + first.physical_submit_ms)
+            : uncapped_tearing ? std::optional(confirmed_predecessor
+                ? std::max(uncapped_first, now + Milliseconds(flip_first_report_tail_) + first.physical_submit_ms) : uncapped_first)
             : confirmed_predecessor ? std::optional(std::max({earliest_outputs[0], earliest_distinct_scan,
                 now + (first.copy_enqueued ? 0. : image_work.record_ms) + flip_first_tail})) : std::nullopt);
         const auto driver_due = (continuing_first ? std::min(flip_due, choice.retained_paid_base_at.value_or(flip_due)) : flip_due);
         if (!prepare_uncapped_flip_first) {
-          flip_candidate = PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, driver_due,
-                                        {phases.data(), phase_count}, {earliest_outputs.data(), multiplier},
-                                        {opportunities.data(), fixed ? opportunity_count : 0}, continuing_first,
-                                        external_tearing, uncapped_tearing);
+          const auto quote = [&](std::optional<double> first_at) {
+            return PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, driver_due,
+                                 {phases.data(), phase_count}, {earliest_outputs.data(), multiplier},
+                                 {opportunities.data(), fixed ? opportunity_count : 0}, first_at,
+                                 external_tearing, uncapped_tearing);
+          };
+          flip_candidate = quote(continuing_first);
+          if (!flip_candidate && uncapped_tearing && *continuing_first > uncapped_first) {
+            flip_candidate = quote(uncapped_first);
+          }
         }
         if (flip_candidate && continuing_first) {
           choice.display_at = flip_candidate->DisplayAt(1);
