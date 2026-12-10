@@ -294,6 +294,7 @@ try {
             $devBuilds[$suite] $buildContext
     }
     $ordinaryBuilds['ui'] = Join-Path $suiteOutput 'ui'
+    $devBuilds['ui'] = Join-Path $devOutput 'ui'
     $devController = Get-Content -LiteralPath (Join-Path $devBuilds['adaptive-resolution'] 'result.json') -Raw | ConvertFrom-Json
     if ($devController.dependency_policy -cne 'passed') { throw 'DEV controller requires STATIC dependency isolation.' }
     $devFg = Join-Path $devOutput 'fg-native'
