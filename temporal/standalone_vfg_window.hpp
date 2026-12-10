@@ -3101,7 +3101,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
               physical_presents_.DisplayCallFloor(cap, {}, sampled))),
           .after_two_call_floor = Milliseconds(std::max(physical_presents_.Earliest(cap, sampled, sampled),
               physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(0)).time_since_epoch(), sampled, sampled))),
-          .rolling_limit = cap});
+          .rolling_limit = cap, .wake_tail_ms = timer_tail});
     }
     // A paid source reserves one group; B-only and unpaid sources reserve
     // individual calls. Both spend the same one-second physical allowance.

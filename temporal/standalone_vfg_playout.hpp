@@ -261,6 +261,7 @@ struct PaidGroupOutput {
   std::optional<double> successor_without_extra;
   double following_image_call_floor = 0., after_two_call_floor = 0., after_three_call_floor = 0.;
   uint32_t rolling_limit = 0;
+  double wake_tail_ms = 0.;
 
   double Terminal(const Group& group, std::optional<double> successor) const noexcept {
     // The successor is an already ready, different B. If it has not generated
@@ -462,17 +463,37 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
         // it cannot establish that the next physical slot opened sooner.
         call = std::max(call, group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due));
       }
-      call = std::max({call, phase.paid_call_floor, output.source_next - (group.multiplier - 1) * output.period_ms});
+      const auto call_floor = std::max(phase.paid_call_floor, output.source_next - (group.multiplier - 1) * output.period_ms);
+      call = std::max(call, call_floor);
       const auto probe_at = call - work.record_ms;
       // A new model generation has no publication sample for this phase yet.
       // If its evaluation has already begun, keep the next booked opportunity
       // revocable until its normal recording time rather than close on I1 again.
       if (cold_running && probe_at <= writable) continue;
       const double start = std::max(writable, cold_running ? probe_at : *phase.readable_at);
+      const auto picture_at = [&](const PresentationWork::Projection& image) {
+        return std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
+      };
       const auto image = work.Project(start, call);
-      const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
+      const auto display = picture_at(image);
       if (display >= due || following_base(image, display, true) > due) continue;
       if (phase.state == PhaseState::READABLE && start <= input.now) {
+        if (output.full_scan_ms > 0. && output.wake_tail_ms > 0. && output.preceding_display
+            && input.last_phase != 0 && phase.index + 1 == group.multiplier && call > start + work.record_ms) {
+          // The synchronized terminal I already fits. Aim its call inside the available
+          // time for waking, so a late timer doesn't forfeit the separate scan owed to B.
+          const auto late = work.Project(start, call + output.wake_tail_ms);
+          const auto overrun = following_base(late, picture_at(late), true) - due;
+          if (overrun > 0.) {
+            const auto preceding_call = *output.preceding_display + output.full_scan_ms - phase.call_to_scan_ms;
+            const auto earlier = std::max({call_floor, preceding_call, start + work.record_ms,
+                                           call - std::min(overrun, output.wake_tail_ms)});
+            if (earlier < call) {
+              return {.action = Action::IMAGE, .phase = phase.index, .display_at = picture_at(work.Project(start, earlier)),
+                      .call_at = earlier};
+            }
+          }
+        }
         return {.action = Action::IMAGE, .phase = phase.index, .display_at = display, .call_at = call};
       }
       const auto latest = due - std::max(output.base.record_ms + output.base_call_tail_ms,

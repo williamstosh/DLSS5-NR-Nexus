@@ -748,6 +748,60 @@ inline void CheckRollingPhysicalLimit() {
           "VFG a publication before the cold opportunity uses the same paid base reservation");
   }
   {
+    // Same-ready synchronized Stray #1303. The copy has completed when its
+    // original timer wakes, but the remaining two physical scans no longer fit.
+    constexpr double full_scan = 1000. / 120.;
+    constexpr double wake_delay = .104;
+    const playout::Group synced{.base_at = 47.412, .multiplier = 4};
+    playout::Phase image{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 23.2552,
+                         .call_to_scan_ms = 6.908342};
+    const playout::Opportunity slot{.display_at = 33.008, .writable_at = 24.832};
+    playout::Observation input{.source = synced.source, .now = 24.832, .opportunities = {&slot, 1},
+        .phases = {&image, 1}, .last_phase = 2, .base_ready = true,
+        .paid_output = playout::PaidGroupOutput{.period_ms = interval, .full_scan_ms = full_scan,
+            .first_scan = slot.display_at, .base_call_tail_ms = .36, .source_next = 40.,
+            .image = {.record_ms = .135, .gpu_copy_ms = 3.782, .submit_ms = .177},
+            .base = {.record_ms = .135, .gpu_copy_ms = 3.782, .submit_ms = .177},
+            .preceding_display = 30.617, .preceding_queued = true}};
+    const auto before = playout::Choose(synced, input);
+    Check(before.action == playout::Action::IMAGE && before.call_at && *before.call_at > 32.1,
+          "VFG synchronized real-case equivalent chooses the late nominal I3 before sleeping");
+    auto recheck = input;
+    image.copy_enqueued = image.copy_retired = true;
+    recheck.now = *before.call_at + wake_delay;
+    Check(playout::Choose(synced, recheck).action == playout::Action::BASE,
+          "VFG the original wake exhausts the two remaining physical scan intervals");
+    image.copy_enqueued = image.copy_retired = false;
+    input.paid_output->wake_tail_ms = .12;
+    const auto early = playout::Choose(synced, input);
+    Check(early.action == playout::Action::IMAGE && early.call_at && *early.call_at < *before.call_at
+              && *early.display_at >= 30.617 + full_scan,
+          "VFG makes room for the measured wake without moving the predecessor's earliest full scan");
+    image.copy_enqueued = image.copy_retired = true;
+    recheck = input;
+    recheck.now = *early.call_at + wake_delay;
+    Check(playout::Choose(synced, recheck).phase == 3,
+          "VFG a synchronized, already ready terminal I still fits with the same B at its real wake");
+    auto finish = recheck;
+    finish.last_phase = 3;
+    finish.phases = {};
+    Check(playout::Choose(synced, finish).display_at == synced.base_at,
+          "VFG the earlier wake keeps the original B time");
+    input.paid_output->following_base_call_floor = 47.412;
+    Check(playout::Choose(synced, input).action == playout::Action::BASE,
+          "VFG waking earlier cannot borrow a missing physical B allowance");
+    input.paid_output->following_base_call_floor = 0.;
+    input.paid_output->preceding_display = 38.1295;
+    Check(playout::Choose(synced, input).action == playout::Action::BASE,
+          "VFG a genuinely late I2 cannot buy two more synchronized scans");
+    input.paid_output->preceding_display = 30.617;
+    input.paid_output->full_scan_ms = 0.;
+    const auto tearing = playout::Choose(synced, input);
+    input.paid_output->wake_tail_ms = 0.;
+    Check(tearing.call_at == playout::Choose(synced, input).call_at,
+          "VFG synchronized wake compensation does not change the Sync0 route");
+  }
+  {
     const playout::Group tight{.base_at = 37.332, .multiplier = 3};
     const playout::Phase picture{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 20.3454,
                                   .call_to_scan_ms = 1.432};
