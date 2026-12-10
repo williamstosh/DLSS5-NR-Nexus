@@ -107,9 +107,39 @@ struct FlipMeterHandoff {
 
 inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
     const FlipMeterPlan& plan, uint32_t next_phase, const FlipMeterHandoff& handoff,
-    std::span<const pacing::playout::Phase> phases) noexcept {
+    std::span<const pacing::playout::Phase> phases, const pacing::playout::DriverReturnBudget* external_grants = nullptr,
+    std::optional<double>* latest_external_call = nullptr) noexcept {
   using namespace pacing::playout;
   const auto due = std::min(plan.base_due, handoff.base_due);
+  if (plan.external_tearing) {
+    if (external_grants == nullptr) return std::nullopt;
+    const auto& grants = *external_grants;
+    if (next_phase == plan.outputs) {
+      // B is already next. Clearing the meter cannot buy an earlier FRL
+      // grant for this same B. Submit it at the first legal opportunity.
+      const auto base = grants.Project(grants.base, handoff.now, handoff.call_floor, grants.last_return);
+      return Choice{.action = Action::BASE, .display_at = base.display_at, .call_at = base.submit_at};
+    }
+    if (phases.empty() || phases.front().index != next_phase) return std::nullopt;
+    const auto& phase = phases.front();
+    const auto work = grants.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
+    // A configured batch owns the spacing after admission. Preserve the
+    // terminal B by reserving its own recopy and the intervening grants,
+    // instead of expiring an already readable I at a nominal scan time.
+    const auto following_image = grants.Project(grants.image, 0., 0., 0.).accepted_at;
+    const auto following_base = grants.Project(grants.base, 0., 0., 0.).display_at;
+    const auto last_return = due - following_base - (plan.outputs - next_phase - 1) * following_image;
+    const auto latest_call = last_return - work.submit_ms;
+    const auto latest_record = latest_call - work.record_ms;
+    const auto image = grants.Project(work, handoff.now, handoff.call_floor, grants.last_return);
+    if (image.accepted_at > last_return || image.display_at > due) return std::nullopt;
+    if (phase.state == PhaseState::IN_FLIGHT && handoff.now < latest_record) {
+      return Choice{.wake_at = latest_record};
+    }
+    if (phase.state != PhaseState::READABLE) return std::nullopt;
+    if (latest_external_call != nullptr) *latest_external_call = latest_call;
+    return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = image.display_at, .call_at = image.submit_at};
+  }
   const auto base_slot = plan.DisplayAt(0);
   if (handoff.first_scan_floor && *handoff.first_scan_floor > plan.DisplayAt(next_phase == plan.outputs ? 0u : next_phase)) {
     return std::nullopt;

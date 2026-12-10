@@ -609,7 +609,8 @@ struct WindowPacingFixture {
     const auto last_read = external.last_read;
     external.next_phase = 2;
     external.flip_plan = FlipMeterPlan{.outputs = 2, .batch_ms = 100.f, .first_display = Milliseconds(Clock::now()),
-        .base_due = Milliseconds(Clock::now() + 100ms), .external_clock = window.DriverClock(0, CAPPED_FLAGS)};
+        .base_due = Milliseconds(Clock::now() + 100ms), .external_clock = window.DriverClock(0, CAPPED_FLAGS),
+        .external_tearing = true};
     const auto previous_calls = test.present_count;
     bool clock_deferred = false;
     Check(window.PresentPhysical(external, 0, CAPPED_FLAGS, 0, *external.copied_to, last_read, nullptr, Clock::now() + 25ms,

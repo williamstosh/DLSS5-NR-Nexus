@@ -1537,6 +1537,57 @@ inline void Run() {
     Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first, true),
           "an external allowance cannot replace a real phase");
   }
+  {
+    // Source 1105: both remaining I were readable when the first native
+    // returned, and the next three driver grants could still finish before B.
+    constexpr double p = 1000. / 116;
+    constexpr auto frl = (5ull << 32) | 116;
+    FlipMeterPlan plan{.outputs = 4, .batch_ms = 34.482761f, .first_display = 24.673,
+        .base_due = 51.560, .external_clock = frl};
+    playout::Phase i2{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 20.8476,
+        .tail_ms = 6.8, .call_to_scan_ms = 3.02, .physical_submit_ms = 1.191};
+    const playout::PresentationWork work{.record_ms = .10, .gpu_copy_ms = 5.598841, .submit_ms = 1.191, .after_receipt_ms = .244};
+    playout::DriverReturnBudget grants{.period_ms = p, .last_return = 23.0592, .image = work, .base = work};
+    FlipMeterHandoff handoff{.now = 23.067, .call_floor = 29.492, .base_due = 51.560, .base_tail = 7.524,
+        .base_call_floor = 0., .base_call_tail = 1.83, .accepted_floor = grants.last_return + p,
+        .base_accepted_floor = grants.last_return + 3 * p, .base_submit = 1.191};
+    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)), "the old nominal scan can reject the 1105 input");
+    plan.external_tearing = true;
+    std::optional<double> latest_call;
+    const auto image = ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1), &grants, &latest_call);
+    Check(image && image->phase == 2 && image->call_at == handoff.call_floor && latest_call && *latest_call < 33.,
+          "the same real I and remaining grants can keep the batch without moving B");
+    handoff.base_due = 49.;
+    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1), &grants),
+          "a new ready successor that takes away B's end still defeats an optional I");
+    handoff.base_due = 51.560;
+    i2.state = playout::PhaseState::IN_FLIGHT;
+    const auto wait = ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1), &grants);
+    Check(wait && wait->wake_at && !wait->call_at && *wait->wake_at < *latest_call,
+          "wait only for a real publication before the last possible copy");
+    handoff.now = *latest_call + .01;
+    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1), &grants),
+          "a late unpublished image cannot keep a metered slot alive");
+
+    // Source 1112 after I3. Resetting here did not advance B's next physical
+    // grant, and its copy was already complete at native entry.
+    const auto base_submit_at = 47.6678, preceding_return = 40.999;
+    plan = {.outputs = 4, .batch_ms = 34.800201f, .first_display = 26.45,
+        .base_due = 52.807, .external_clock = frl, .external_tearing = true};
+    grants.last_return = preceding_return;
+    grants.base = work.WithCopyProgress(true, true);
+    handoff = {.now = base_submit_at, .call_floor = base_submit_at, .base_due = 52.807,
+        .base_tail = 1.83, .base_call_floor = 0., .base_call_tail = 1.83};
+    const auto base = ContinueFlipMeter(plan, 4, handoff, {}, &grants);
+    const auto old_slot = plan.DisplayAt(0);
+    Check(base && base->action == playout::Action::BASE && base->call_at == base_submit_at
+              && base->display_at && *base->display_at < old_slot,
+          "the promised terminal B should take the existing real grant without a reset");
+    handoff.base_due = 49.;
+    const auto owed = ContinueFlipMeter(plan, 4, handoff, {}, &grants);
+    Check(owed && owed->call_at == base->call_at && owed->phase == 0,
+          "do not postpone the only remaining real B or insert an extra frame when its deadline tightens");
+  }
   CheckDriverGrants();
   {
     using namespace playout;
