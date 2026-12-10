@@ -1636,6 +1636,37 @@ inline void Run() {
                          FlipBatchMode::EXTERNAL_FULL_SCAN),
           "full-scan metering cannot reserve an image with no readiness evidence");
   }
+  {
+    // Sync1 source 1158: I3 returned and B's copy was recorded at +36.174ms.
+    // The old proof priced that entire ordinary tail again at B's call.
+    constexpr double p = 1000. / 116., last = 36.1082, scan = 1000. / 120.;
+    const FlipMeterHandoff ready{.now = 43.29, .call_floor = 43.29, .base_due = 54.078,
+        .base_tail = 14.945601, .base_call_floor = 43.29, .base_call_tail = 12.,
+        .accepted_floor = last + p, .base_accepted_floor = last + p, .base_submit = .2, .first_scan_floor = 43.7892 + scan};
+    FlipMeterPlan plan{.outputs = 4, .batch_ms = 34.482761f, .first_display = 27.649,
+        .base_due = 54.078, .external_clock = (5ull << 32) | 116};
+    Check(!ContinueFlipMeter(plan, 4, ready, {}),
+          "the ordinary B price wrongly clears an otherwise reachable driver batch");
+    plan.mode = FlipBatchMode::EXTERNAL_FULL_SCAN;
+    const playout::DriverReturnBudget grants{.period_ms = p, .last_return = last,
+        .base = {.gpu_copy_ms = 2., .submit_ms = .2, .after_receipt_ms = 1.},
+        .full_scan_ms = scan, .first_scan_at = *ready.first_scan_floor};
+    std::optional<double> latest_call;
+    const auto retained = ContinueFlipMeter(plan, 4, ready, {}, &grants, &latest_call);
+    Check(retained && retained->action == playout::Action::BASE && retained->phase == 0
+              && retained->call_at && *retained->call_at < last + p
+              && retained->display_at == ready.first_scan_floor && latest_call && *latest_call < ready.base_due,
+          "synchronized B keeps the same FRL grant and its true distinct scan without a reset");
+    auto tighter = ready;
+    tighter.base_due = *ready.first_scan_floor - .1;
+    Check(!ContinueFlipMeter(plan, 4, tighter, {}, &grants),
+          "a metered B cannot steal a full sweep from an already runnable successor");
+    tighter.base_due = ready.base_due;
+    auto not_ready = grants;
+    not_ready.base.gpu_copy_ms = 15.;
+    Check(!ContinueFlipMeter(plan, 4, tighter, {}, &not_ready),
+          "a known unfinished copy still has to fit the same original B deadline");
+  }
   CheckDriverGrants();
   {
     using namespace playout;

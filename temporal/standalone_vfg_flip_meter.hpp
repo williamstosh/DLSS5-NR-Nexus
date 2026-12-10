@@ -149,6 +149,18 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
     if (latest_external_call != nullptr) *latest_external_call = latest_call;
     return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = image.display_at, .call_at = image.submit_at};
   }
+  if (plan.mode == FlipBatchMode::EXTERNAL_FULL_SCAN && next_phase == plan.outputs) {
+    if (external_grants == nullptr) return std::nullopt;
+    // All generated phases have been accepted. Keep the configured B on its
+    // actual next grant and distinct scan rather than resetting at an old quote.
+    const auto& grants = *external_grants;
+    const auto base = grants.Project(grants.base, handoff.now, handoff.call_floor, grants.last_return);
+    if (base.display_at > due) return std::nullopt;
+    if (latest_external_call != nullptr) {
+      *latest_external_call = due - grants.base.submit_ms - grants.base.after_receipt_ms;
+    }
+    return Choice{.action = Action::BASE, .display_at = base.display_at, .call_at = base.submit_at};
+  }
   const auto base_slot = plan.DisplayAt(0);
   if (handoff.first_scan_floor && *handoff.first_scan_floor > plan.DisplayAt(next_phase == plan.outputs ? 0u : next_phase)) {
     return std::nullopt;

@@ -2889,9 +2889,15 @@ inline HRESULT Window::PresentPhysical(
     if (continue_meter) {
       if (eligible && pending.flip_plan) {
         const auto next = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
-        const auto ready = (pending.flip_plan->mode == FlipBatchMode::EXTERNAL_TEARING
-            ? phase == 0 || (latest_external_call && Milliseconds(Clock::now()) <= *latest_external_call)
-            : paint_at(Clock::now()) <= pending.flip_plan->DisplayAt(phase));
+        bool ready;
+        const auto at = Clock::now();
+        if (pending.flip_plan->mode == FlipBatchMode::EXTERNAL_TEARING
+            || (phase == 0 && pending.flip_plan->mode == FlipBatchMode::EXTERNAL_FULL_SCAN)) {
+          ready = (pending.flip_plan->mode == FlipBatchMode::EXTERNAL_TEARING && phase == 0)
+              || (latest_external_call && Milliseconds(at) <= *latest_external_call);
+        } else {
+          ready = paint_at(at) <= pending.flip_plan->DisplayAt(phase);
+        }
         metered = phase == next && ready;
       }
       if (!metered) {
@@ -3841,8 +3847,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       if (pending.flip_plan) {
         const auto phase = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
-        if (external_tearing && phase == 0) {
+        if (flip_batch_mode != FlipBatchMode::LOCAL && phase == 0) {
           flip_grants->base = flip_grants->base.WithCopyProgress(base_staged, base_staged && !staged_copy_pending);
+          if (external_full_scan && staged_copy_pending) {
+            // The staged copy has already used part of its output-queue time.
+            // Advancing the writable call does not start that GPU work again.
+            flip_grants->base.gpu_copy_ms = std::max(0., flip_grants->base.gpu_copy_ms
+                - Milliseconds(sampled - base_copy.display_submitted));
+          }
         }
         const auto floor = (vrr_cap ? std::max(rolling_due,
             physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(phase)).time_since_epoch())) : rolling_due);
@@ -3861,7 +3873,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
              .base_accepted_floor = (driver_output ? driver_output->last_return + (before_base + 1) * driver_period : 0.),
              .base_submit = Milliseconds(submit_cost_),
              .first_scan_floor = (driver_output && full_scan_ms > 0. ? std::optional(earliest_distinct_scan) : std::nullopt)},
-            {phases.data(), phase_count}, external_tearing ? &*flip_grants : nullptr, &flip_latest_external_call) : std::nullopt);
+            {phases.data(), phase_count}, flip_batch_mode != FlipBatchMode::LOCAL ? &*flip_grants : nullptr,
+            &flip_latest_external_call) : std::nullopt);
         if (metered_choice) {
           choice = *metered_choice;
           flip_paces = true;
@@ -4195,7 +4208,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                            backpressure, driver_paces_source, &source_deferred, nullptr, flip_paces,
                                            (flip_paces && driver_output
                                                ? driver_output->base.submit_ms + driver_output->base.after_receipt_ms
-                                               : std::max(Milliseconds(submit_cost_), call_tail(0))));
+                                               : std::max(Milliseconds(submit_cost_), call_tail(0))),
+                                          flip_latest_external_call);
     if (source_deferred) continue;
     if (base_attempted != nullptr) *base_attempted = true;
     ObserveBaseReadiness(&pending.base_readiness, Clock::now());
