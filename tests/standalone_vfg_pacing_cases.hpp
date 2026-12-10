@@ -1364,6 +1364,8 @@ inline void CheckDriverGrants() {
 
 inline void Run() {
   using renodx::addons::dlss5::temporal_backend::standalone_vfg::ContinueFlipMeter;
+  using renodx::addons::dlss5::temporal_backend::standalone_vfg::FlipMeterHandoff;
+  using renodx::addons::dlss5::temporal_backend::standalone_vfg::FlipMeterPlan;
   using renodx::addons::dlss5::temporal_backend::standalone_vfg::PlanFlipMeter;
   {
     constexpr double p = 1000. / 116;
@@ -1379,18 +1381,23 @@ inline void Run() {
     Check(plan->ReanchorFirst(6.1) && !plan->ReanchorFirst(7.1),
           "late request accepted a batch that spends the existing B deadline");
     const auto remainder = std::span(phases).subspan(1);
-    const auto wait = ContinueFlipMeter(*plan, 2, 13., 33., 1., remainder);
+    FlipMeterHandoff handoff{.now = 13., .call_floor = 13., .base_due = 33., .base_tail = 1., .base_call_floor = 24., .base_call_tail = .2};
+    const auto wait = ContinueFlipMeter(*plan, 2, handoff, remainder);
     Check(wait && wait->action == playout::Action::WAIT && wait->wake_at && *wait->wake_at < 15.,
           "published first picture required all phases ready or did not bound the next phase");
     phases[1].state = playout::PhaseState::READABLE;
-    const auto image = ContinueFlipMeter(*plan, 2, 13., 33., 1., remainder);
-    Check(image && image->phase == 2
-          && !ContinueFlipMeter(*plan, 2, 16., 33., 1., remainder)
-          && !ContinueFlipMeter(*plan, 2, 13., 31., 1., remainder),
-          "metered continuation submitted unavailable or infringed an existing B window");
-    const auto base = ContinueFlipMeter(*plan, 4, 30., 33., 1., {});
-    Check(base && base->action == playout::Action::BASE
-          && !ContinueFlipMeter(*plan, 4, 32., 33., 1., {}),
+    const auto image = ContinueFlipMeter(*plan, 2, handoff, remainder);
+    handoff.now = 16.;
+    Check(image && image->phase == 2 && !ContinueFlipMeter(*plan, 2, handoff, remainder),
+          "metered continuation used a picture after the preparation window");
+    handoff.now = 13.;
+    handoff.base_due = 31.;
+    Check(!ContinueFlipMeter(*plan, 2, handoff, remainder), "metered continuation infringed an existing B window");
+    handoff.now = handoff.call_floor = handoff.base_call_floor = 30.;
+    handoff.base_due = 33.;
+    const auto base = ContinueFlipMeter(*plan, 4, handoff, {});
+    handoff.now = 32.;
+    Check(base && base->action == playout::Action::BASE && !ContinueFlipMeter(*plan, 4, handoff, {}),
           "metered final B missed its physical estimate instead of taking the ordinary path");
 
     constexpr double r = 1000. / 120;
@@ -1422,6 +1429,35 @@ inline void Run() {
               && !PlanFlipMeter(4, software_first, 35.148 / 4, period, 48.9, phases, early_floors, {}, hardware_first)
               && !PlanFlipMeter(4, 33.915, 29.563 / 4, period, 50.968, phases, early_floors, {}, 27.1108 + .16 + 2.1134),
           "VFG still rejects a hard rolling floor or a tighter retained B or late first-picture window");
+  }
+  {
+    // Stray source 1138: the old I3 and B ordinals open separate rolling
+    // call floors. I3 publication may wake recording before its call floor.
+    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 34.655296f, .first_display = 26.275, .base_due = 52.267};
+    playout::Phase i3{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .tail_ms = 12.40,
+                      .call_to_scan_ms = 1.95, .physical_submit_ms = .193};
+    FlipMeterHandoff handoff{.now = 21.9427, .call_floor = 41.5884, .base_due = 52.267, .base_tail = 8.005,
+                             .base_call_floor = 44.2618, .base_call_tail = 2.};
+    const auto wait = ContinueFlipMeter(plan, 3, handoff, std::span(&i3, 1));
+    Check(wait && wait->wake_at && *wait->wake_at > 24.1543 && *wait->wake_at < handoff.call_floor,
+          "a delayed native quota destroyed the still-legal preparation window");
+    handoff.now = 24.1543;
+    i3.state = playout::PhaseState::READABLE;
+    const auto image = ContinueFlipMeter(plan, 3, handoff, std::span(&i3, 1));
+    Check(image && image->phase == 3 && image->call_at == handoff.call_floor
+              && handoff.call_floor + i3.tail_ms > *image->display_at,
+          "metered preparation must be early without making an early native call or charging copy twice");
+    auto tight = handoff;
+    tight.call_floor = 42.;
+    Check(!ContinueFlipMeter(plan, 3, tight, std::span(&i3, 1)), "true late I call was allowed to spend the driver slot");
+    tight = handoff;
+    tight.base_call_floor = 51.;
+    Check(!ContinueFlipMeter(plan, 3, tight, std::span(&i3, 1)), "an early copy displaced B's true physical allowance");
+    handoff.now = 42.3;
+    handoff.call_floor = handoff.base_call_floor;
+    const auto base = ContinueFlipMeter(plan, 4, handoff, {});
+    Check(base && base->call_at == handoff.base_call_floor && handoff.call_floor + handoff.base_tail > *base->display_at,
+          "a future B call floor must not also delay recording the same B");
   }
   CheckDriverGrants();
   {

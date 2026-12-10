@@ -89,22 +89,35 @@ inline std::optional<FlipMeterPlan> PlanFlipMeter(
   return plan;
 }
 
+struct FlipMeterHandoff {
+  double now, call_floor, base_due, base_tail, base_call_floor, base_call_tail;
+};
+
 inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
-    const FlipMeterPlan& plan, uint32_t next_phase, double now, double effective_base_due,
-    double base_tail, std::span<const pacing::playout::Phase> phases) noexcept {
+    const FlipMeterPlan& plan, uint32_t next_phase, const FlipMeterHandoff& handoff,
+    std::span<const pacing::playout::Phase> phases) noexcept {
   using namespace pacing::playout;
-  const auto due = std::min(plan.base_due, effective_base_due);
-  if (plan.DisplayAt(0) > due || now + base_tail > due) return std::nullopt;
+  const auto due = std::min(plan.base_due, handoff.base_due);
+  const auto base_slot = plan.DisplayAt(0);
+  // A rolling write allowance holds the call, not recording or execution of
+  // the copy. Fixed refresh retains its existing writable-slot rules.
+  const auto now = (plan.fixed ? std::max(handoff.now, handoff.call_floor) : handoff.now);
+  const auto call_at = (plan.fixed ? std::nullopt : std::optional(handoff.call_floor));
+  if (base_slot > due || now + handoff.base_tail > due
+      || (!plan.fixed && std::max(now, handoff.base_call_floor) + handoff.base_call_tail > base_slot)) return std::nullopt;
   if (next_phase == plan.outputs) {
-    if (now + base_tail > plan.DisplayAt(0)) return std::nullopt;
-    return Choice{.action = Action::BASE, .display_at = plan.DisplayAt(0)};
+    if (now + handoff.base_tail > base_slot) return std::nullopt;
+    return Choice{.action = Action::BASE, .display_at = base_slot, .call_at = call_at};
   }
   if (phases.empty() || phases.front().index != next_phase) return std::nullopt;
   const auto& phase = phases.front();
   const auto scan = plan.DisplayAt(next_phase);
-  const auto latest = std::min(scan - phase.tail_ms, due - base_tail);
+  const auto latest = std::min(scan - phase.tail_ms, due - handoff.base_tail);
+  const auto call = std::max(now, handoff.call_floor);
+  if (call_at && (call + std::max(phase.call_to_scan_ms, phase.physical_submit_ms) > scan
+                  || call + phase.physical_submit_ms + handoff.base_tail > due)) return std::nullopt;
   if (phase.state == PhaseState::READABLE && now <= latest) {
-    return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = scan};
+    return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = scan, .call_at = call_at};
   }
   if (phase.state == PhaseState::IN_FLIGHT && now < latest) return Choice{.wake_at = latest};
   return std::nullopt;

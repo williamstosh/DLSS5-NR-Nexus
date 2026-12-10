@@ -3713,8 +3713,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto phase = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
         const auto floor = (vrr_cap ? std::max(rolling_due,
             physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(phase)).time_since_epoch())) : rolling_due);
+        const auto base_floor = physical_presents_.NthBatchFloor(cap, pending.flip_plan->outputs - pending.next_phase,
+            vrr_cap, TimeAt(quota_tail(0)).time_since_epoch());
         const auto metered_choice = (flip_eligible ? ContinueFlipMeter(*pending.flip_plan, pending.next_phase,
-            std::max(now, Milliseconds(floor)), flip_due, base_tail, {phases.data(), phase_count}) : std::nullopt);
+            {.now = now, .call_floor = Milliseconds(floor), .base_due = flip_due, .base_tail = base_tail,
+             .base_call_floor = Milliseconds(base_floor), .base_call_tail = std::max(Milliseconds(submit_cost_), call_tail(0))},
+            {phases.data(), phase_count}) : std::nullopt);
         if (metered_choice) {
           choice = *metered_choice;
           flip_paces = true;
