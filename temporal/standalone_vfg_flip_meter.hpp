@@ -1,0 +1,111 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <span>
+
+#include "standalone_vfg_playout.hpp"
+#include "vfg_configuration.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
+
+struct FlipMeterPlan {
+  uint32_t outputs = 0;
+  float batch_ms = 0.f;
+  double first_display = 0., base_due = 0.;
+  bool fixed = false;
+  std::array<double, vfg::MAX_MULTIPLIER> fixed_slots{};
+
+  double Step() const noexcept { return static_cast<double>(batch_ms) / outputs; }
+
+  double DisplayAt(uint32_t phase) const noexcept {
+    const auto index = (phase == 0 ? outputs - 1 : phase - 1);
+    return fixed ? fixed_slots[index] : first_display + index * Step();
+  }
+
+  bool ReanchorFirst(double projected) noexcept {
+    if (fixed) return projected <= first_display;
+    const auto first = std::max(first_display, projected);
+    if (first + (outputs - 1) * Step() > base_due) return false;
+    first_display = first;
+    return true;
+  }
+};
+
+inline std::optional<FlipMeterPlan> PlanFlipMeter(
+    uint32_t outputs, double first_display, double preferred_step, double physical_minimum,
+    double base_due, std::span<const pacing::playout::Phase> phases, std::span<const double> earliest_outputs,
+    std::span<const pacing::playout::Opportunity> fixed_slots = {}) noexcept {
+  using pacing::playout::PhaseState;
+  if (outputs < vfg::MIN_MULTIPLIER || outputs > vfg::MAX_MULTIPLIER || phases.size() != outputs - 1
+      || earliest_outputs.size() != outputs || phases.front().state != PhaseState::READABLE
+      || !(preferred_step > 0.) || !std::isfinite(preferred_step) || !std::isfinite(first_display)
+      || !std::isfinite(base_due) || !std::isfinite(physical_minimum)) return std::nullopt;
+  const bool fixed = !fixed_slots.empty();
+  const auto minimum = std::max(0., physical_minimum);
+  const auto maximum = (base_due - first_display) / (outputs - 1);
+  if (maximum <= 0. || maximum < minimum) return std::nullopt;
+  // The driver takes a float batch period. Project exactly the spacing we
+  // request, including which side of a consecutive physical window it lands on.
+  const auto desired = std::min(std::max(preferred_step, minimum), maximum);
+  auto batch_ms = static_cast<float>(desired * outputs);
+  if (static_cast<double>(batch_ms) / outputs > (fixed ? desired : maximum)) {
+    batch_ms = std::nextafter(batch_ms, 0.f);
+  }
+  // On the fixed grid a sub-tick representation of an exact period still
+  // requires distinct allowed refreshes. Do not round that slot up by a refresh.
+  if (!fixed && static_cast<double>(batch_ms) / outputs < minimum) {
+    batch_ms = std::nextafter(batch_ms, std::numeric_limits<float>::infinity());
+    if (static_cast<double>(batch_ms) / outputs > maximum) return std::nullopt;
+  }
+  FlipMeterPlan plan{.outputs = outputs, .batch_ms = batch_ms,
+                     .first_display = first_display, .base_due = base_due, .fixed = fixed};
+  auto slot = fixed_slots.begin();
+  for (uint32_t index = 0; index < outputs; ++index) {
+    const auto target = first_display + index * plan.Step();
+    auto display = target;
+    if (fixed) {
+      slot = std::find_if(slot, fixed_slots.end(), [target](const auto& candidate) { return candidate.display_at >= target; });
+      if (slot == fixed_slots.end()) return std::nullopt;
+      display = (slot++)->display_at;
+      plan.fixed_slots[index] = display;
+      // The first picture has already been assigned a specific software slot.
+      if (index == 0 && display != first_display) return std::nullopt;
+    }
+
+    if (display > base_due || earliest_outputs[index] > display) return std::nullopt;
+    if (index == 0 || index == outputs - 1) continue;
+    const auto& phase = phases[index];
+    if (phase.index != index + 1 || phase.state == PhaseState::UNAVAILABLE || !phase.readable_at
+        || *phase.readable_at + phase.tail_ms > display) return std::nullopt;
+  }
+  return plan;
+}
+
+inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
+    const FlipMeterPlan& plan, uint32_t next_phase, double now, double effective_base_due,
+    double base_tail, std::span<const pacing::playout::Phase> phases) noexcept {
+  using namespace pacing::playout;
+  const auto due = std::min(plan.base_due, effective_base_due);
+  if (plan.DisplayAt(0) > due || now + base_tail > due) return std::nullopt;
+  if (next_phase == plan.outputs) {
+    if (now + base_tail > plan.DisplayAt(0)) return std::nullopt;
+    return Choice{.action = Action::BASE, .display_at = plan.DisplayAt(0)};
+  }
+  if (phases.empty() || phases.front().index != next_phase) return std::nullopt;
+  const auto& phase = phases.front();
+  const auto scan = plan.DisplayAt(next_phase);
+  const auto latest = std::min(scan - phase.tail_ms, due - base_tail);
+  if (phase.state == PhaseState::READABLE && now <= latest) {
+    return Choice{.action = Action::IMAGE, .phase = next_phase, .display_at = scan};
+  }
+  if (phase.state == PhaseState::IN_FLIGHT && now < latest) return Choice{.wake_at = latest};
+  return std::nullopt;
+}
+
+}  // namespace renodx::addons::dlss5::temporal_backend::standalone_vfg

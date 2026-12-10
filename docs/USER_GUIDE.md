@@ -121,7 +121,7 @@ Since v1.0.0, you can also select **Nexus pacing** at 3× and 4×. Intel generat
 
 For **XeSS-FG**, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
 
-For **NVIDIA VFG**, use Nexus’s **FG output FPS limit** instead of limiting FPS in the graphics driver or RTSS. It limits base and generated frames together; 0 adds no Nexus cap.
+For **NVIDIA VFG**, turn off in-game VSync and use Nexus’s **FG output FPS limit** instead of limiting FPS in the graphics driver or RTSS. It limits base and generated frames together; 0 adds no Nexus cap.
 
 In **F11**, the FG cell shows the XeSS-FG multiplier and its latest confirmed pacing owner. For VFG, it shows the mode once the current output has accepted a generated frame in that mode. **Pending confirmation** appears while a new mode is awaiting its first attributable submission.
 
@@ -145,6 +145,8 @@ NVIDIA VFG uses two consecutive color frames to generate intermediate frames in 
 1. Install the main ZIP as described above. Keep `nexus-temporal/nvidia-vfg/nvvfx/libs` next to the add-on, inside `nexus-temporal/`. The runtime and model are already included; no separate SDK or manual path is needed.
 2. In **NR Nexus → Frame generation**, select **NVIDIA VFG** as the engine (`NRIndependentFGBackend=2`), enable **Independent frame generation**, and restart the game.
 3. Choose **FG multiplier** (`NRIndependentVFGMultiplier`, default **2×**) and **NVIDIA VFG model** (`NRIndependentVFGModel`), with **Low (0)**, **Medium (1, default)** or **High (2)**. Initial runtime validation covers 2×–4×. Check **This window** for the active settings.
+
+**Prefer NVIDIA driver** is an opt-in pacing option in development builds and is off by default. NVIDIA VFG still generates the frames. When the driver accepts a group, it spaces its flips; Nexus keeps the selected output limit and falls back to Nexus pacing when needed. Check **Current pacing** in the detailed F11 monitor for the latest confirmed provider. This option does not set the NVIDIA Control Panel’s Max Frame Rate.
 
 VFG interpolates HDR frames in 10-bit PQ. For scRGB, Nexus converts the inputs to PQ and converts the generated frames back to FP16 scRGB for presentation. The game's base frames retain their original HDR signal and continue to display if VFG components are missing or a frame cannot be generated. HDR10 interpolation has been observed in games on both DirectX 12 and DX11 Bridge. scRGB has been verified in a DirectX 12 test window.
 
@@ -824,7 +826,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 使用 **XeSS-FG** 时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。按 F11 可查看最近一批已确认的插帧实际由谁排帧。
 
-使用 **NVIDIA VFG** 时，请用 Nexus 的 **补帧输出上限（FPS）** 限帧，不要用显卡驱动或 RTSS 锁帧。上限按基础帧和插帧合计，填 0 表示 Nexus 不限帧。
+使用 **NVIDIA VFG** 时，建议关闭游戏内垂直同步，并使用 Nexus 的 **补帧输出上限（FPS）** 限帧，不要用显卡驱动或 RTSS 锁帧。上限按基础帧和插帧合计，填 0 表示 Nexus 不限帧。
 
 **F11** 的补帧栏显示 XeSS-FG 倍率和最近确认的排帧方。使用 VFG 时，当前窗口成功接纳该档第一张插帧后显示生效倍率。新档仍在等待可归属的插帧时显示**待确认**。
 
@@ -848,6 +850,8 @@ NVIDIA VFG 用相邻两张颜色帧生成中间画面，并在游戏原窗口呈
 1. 按上面的安装步骤放置主包，把 `nexus-temporal/` 放在插件旁，保留其中 `nvidia-vfg/nvvfx/libs` 的目录结构。主包已带运行库和模型，不用另装 SDK 或手填路径。
 2. 在 **NR Nexus → 补帧**选择 **NVIDIA VFG** 引擎（`NRIndependentFGBackend=2`），开启**独立帧生成**，然后重启游戏。
 3. 设置**补帧倍率**（`NRIndependentVFGMultiplier`，默认 **2×**）和 **NVIDIA VFG 模型**（`NRIndependentVFGModel`）。模型可选**低（0）**、**中（1，默认）**或**高（2）**。首轮运行验证覆盖 2×–4×。在**本局**查看实际生效的设置。
+
+开发版提供默认关闭的 **NVIDIA 驱动优先** 排帧选项。插帧仍由 NVIDIA VFG 生成。驱动接管时由驱动安排同组画面的送显间距；Nexus 仍遵循所设输出上限，驱动无法接管时恢复自身排帧。F11 详细模式的**当前排帧方**显示最近一次插帧由谁负责。该选项不会改变 NVIDIA 控制面板里的「最大帧率」。
 
 VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输入转换为 PQ，再将生成帧转换回 FP16 scRGB 呈现。游戏基础帧保留原始 HDR 信号，缺少 VFG 组件或某一帧无法生成时仍继续显示。HDR10 插帧已在 DirectX 12 和 DX11 Bridge 游戏中观察到实际出屏。scRGB 已在 DirectX 12 测试窗口验证。
 

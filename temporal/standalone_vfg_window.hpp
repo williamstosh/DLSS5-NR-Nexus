@@ -31,8 +31,10 @@
 #include "../brand.h"
 #include "../temporal_fg_api.hpp"
 #include "dev_xefg_stage_timing.hpp"
+#include "driver_nvapi_meter.hpp"
 #include "fg_ui_composition_dx12.hpp"
 #include "standalone_vfg_display_vrr.hpp"
+#include "standalone_vfg_flip_meter.hpp"
 #include "standalone_vfg_pacing.hpp"
 #include "standalone_vfg_forecast.hpp"
 #include "standalone_vfg_opportunities.hpp"
@@ -61,6 +63,7 @@ struct Settings {
   uint32_t model = 1;
   uint32_t multiplier = vfg::DEFAULT_MULTIPLIER;
   uint32_t output_fps = 0;
+  bool prefer_driver_pacing = false;
   bool operator==(const Settings&) const = default;
 };
 
@@ -658,7 +661,8 @@ class Window {
 
   HRESULT Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
                      const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
-                     ID3D12CommandQueue* input_queue = nullptr, ID3D12Fence* display_tail = nullptr);
+                     ID3D12CommandQueue* input_queue = nullptr, ID3D12Fence* display_tail = nullptr,
+                      ID3D12CommandQueue* meter_queue = nullptr);
   ~Window();
 
   PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
@@ -763,6 +767,7 @@ class Window {
     std::optional<uint32_t> retry_phase;
     std::optional<double> base_retry_recovery_until;
     std::optional<pacing::playout::Group> playout;
+    std::optional<FlipMeterPlan> flip_plan;
     std::optional<double> retained_paid_base_at;
     uint64_t playout_clock_epoch = 0;
     double playout_baseline_b = 0.;
@@ -772,6 +777,7 @@ class Window {
     std::optional<SlotTime> first_base_opportunity;
     uint32_t failed_phases = 0;
     bool async_intake = false;
+    bool flip_meter_refused = false;
     bool interpolation_closed = false;
     bool used_optional_slot = false;
     bool base_blocked_by_output_limit = false;
@@ -812,6 +818,7 @@ class Window {
   void RefineSourceToOutput(Clock::duration sample, uint64_t source, bool from_scan) noexcept;
   void ResetDisplayClock() noexcept;
   void AdvancePacingEpoch() noexcept;
+  void ResetFlipMeterLocked() noexcept;
   void PublishDriverClock(uint32_t fps) noexcept;
   HRESULT CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
                            const SharedImage* image, ID3D12Resource* ui, bool nonblocking,
@@ -820,13 +827,32 @@ class Window {
   HRESULT PresentPhysical(Pending& pending, UINT sync, UINT flags, uint32_t phase,
                           uint32_t buffer_index, uint64_t copy_value,
                           const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
-                          const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred) noexcept;
+                          const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred,
+                          const FlipMeterPlan* candidate = nullptr, bool continue_meter = false, double scan_tail = 0.) noexcept;
 
   ReadSettings settings_ = nullptr;
   Settings current_settings_;
   ComPtr<IDXGISwapChain4> chain_;
   ComPtr<ID3D12CommandQueue> queue_;
   std::mutex flip_mutex_;
+  ComPtr<ID3D12CommandQueue> meter_queue_;
+  nvidia_flip_meter::DriverMeter flip_meter_{
+#if defined(NR_NEXUS_DEV_CONTROL)
+      +[](ID3D12CommandQueue* queue, UINT outputs, const nvidia_flip_meter::DriverMeter::Receipt& receipt) noexcept {
+        namespace trace = xefg_stage_timing;
+        if (trace::Enabled()) {
+          TraceLoggingWrite(trace::Provider(), "StandaloneVfgFlipMeterRequest", TraceLoggingLevel(5),
+              TraceLoggingPointer(queue, "Queue"), TraceLoggingUInt32(outputs, "Outputs"),
+              TraceLoggingUInt32(receipt.target.source, "DisplaySource"),
+              TraceLoggingInt32(receipt.status, "Status"), TraceLoggingUInt32(receipt.feedback, "Feedback"),
+              TraceLoggingBool(receipt.accepted, "Accepted"));
+        }
+      },
+#endif
+  };
+  std::optional<nvidia_flip_meter::DriverMeter::Target> flip_target_;
+  PacingOwner pacing_owner_ = PacingOwner::UNCONFIRMED;
+  VfgPacingDxgi published_pacing_;
   std::unique_ptr<void, decltype(&CloseHandle)> timer_{nullptr, &CloseHandle};
   std::shared_ptr<Worker> worker_;
   uint64_t armed_snapshot_ = 0, armed_base_ = 0, armed_display_copy_ = 0;
@@ -862,6 +888,7 @@ class Window {
   PhysicalPresentHistory physical_presents_;
   Clock::time_point cap_idle_begin_, cap_idle_end_;
   bool last_output_was_base_ = false;
+  bool last_output_metered_ = false;
   bool last_base_used_optional_slot_ = false, output_queued_ = false;
   bool last_output_displayed_ = false;
   Clock::duration source_period_{};
@@ -1387,7 +1414,8 @@ inline HRESULT RecordingPool::Initialize(ID3D12Device* device, ID3D12CommandQueu
 
 inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
                                   const wchar_t* sdk_directory, void (*run_worker)(Worker&),
-                                   ID3D12CommandQueue* input_queue, ID3D12Fence* display_tail) {
+                                   ID3D12CommandQueue* input_queue, ID3D12Fence* display_tail,
+                                   ID3D12CommandQueue* meter_queue) {
   if (queue == nullptr || chain == nullptr || settings_ == nullptr) return E_INVALIDARG;
   auto worker = std::make_shared<Worker>();
   worker->input_arrived.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -1425,6 +1453,7 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   if (sdk_directory != nullptr) worker->sdk_directory = sdk_directory;
   chain_ = chain;
   queue_ = queue;
+  meter_queue_ = meter_queue;
   timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                       TIMER_MODIFY_STATE | SYNCHRONIZE));
   worker_ = worker;
@@ -1817,11 +1846,19 @@ inline void Window::ApplySettings(Settings settings) noexcept {
   if (current_settings_.output_fps != settings.output_fps) {
     AdvancePacingEpoch();
   }
+  if (current_settings_.prefer_driver_pacing != settings.prefer_driver_pacing) {
+    std::scoped_lock lock(flip_mutex_);
+    ResetFlipMeterLocked();
+    if (settings.prefer_driver_pacing && meter_queue_ != nullptr) {
+      flip_meter_.Prepare();
+    }
+  }
   current_settings_ = settings;
 }
 
 inline void Window::ApplyModelSettings(Settings settings) noexcept {
   settings.output_fps = 0;
+  settings.prefer_driver_pacing = false;
   const bool changed = model_settings_ != settings;
   const bool admit = settings.enabled && surface_.SupportsInterpolation();
   std::unique_lock lock(worker_->mutex);
@@ -1884,6 +1921,10 @@ inline void Window::PublishStatus() noexcept {
       && SUCCEEDED(chain_->SetPrivateData(NVIDIA_VFG_OUTPUT_LIMIT_DXGI, sizeof(output_limit_), &output_limit_))) {
     published_output_limit_ = output_limit_;
   }
+  const VfgPacingDxgi pacing{.generation = generation_, .owner = pacing_owner_};
+  if (published_pacing_ != pacing && SUCCEEDED(chain_->SetPrivateData(NVIDIA_VFG_PACING_DXGI, sizeof(pacing), &pacing))) {
+    published_pacing_ = pacing;
+  }
 }
 
 inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept {
@@ -1943,7 +1984,20 @@ inline void Window::PublishDriverClock(uint32_t fps) noexcept {
   driver_clock_.store(token, std::memory_order_release);
 }
 
+inline void Window::ResetFlipMeterLocked() noexcept {
+  if (flip_meter_.NeedsReset()) flip_meter_.Reset(meter_queue_.Get());
+  if (pending_ && pending_->flip_plan) {
+    pending_->flip_plan.reset();
+    pending_->flip_meter_refused = true;
+  }
+  pacing_owner_ = PacingOwner::UNCONFIRMED;
+}
+
 inline void Window::AdvancePacingEpoch() noexcept {
+  if (flip_meter_.NeedsReset() || pacing_owner_ != PacingOwner::UNCONFIRMED) {
+    std::scoped_lock lock(flip_mutex_);
+    ResetFlipMeterLocked();
+  }
   ++pacing_epoch_;
   physical_return_clock_ = {};
   post_driver_return_ = {};
@@ -1969,6 +2023,7 @@ inline void Window::ResetDisplayClock() noexcept {
   refresh_clock_at_ = {};
   refresh_exact_time_.reset();
   refresh_rate_ = {};
+  flip_target_.reset();
   cap_idle_begin_ = {};
   cap_idle_end_ = {};
   AdvancePacingEpoch();
@@ -1985,6 +2040,8 @@ inline void Window::ResetDisplayClock() noexcept {
     }
   }
   if (monitor.DeviceName[0] != L'\0') {
+    bool ambiguous_flip_target = false;
+    const auto meter_adapter = worker_->device->GetAdapterLuid();
     DEVMODEW mode{.dmSize = sizeof(mode)};
     if (EnumDisplaySettingsW(monitor.DeviceName, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) {
       seed_ms = 1000. / mode.dmDisplayFrequency;
@@ -2007,12 +2064,21 @@ inline void Window::ResetDisplayClock() noexcept {
                 || CompareStringOrdinal(name.viewGdiDeviceName, -1, monitor.DeviceName, -1, TRUE) != CSTR_EQUAL) {
               continue;
             }
+            if (meter_queue_ != nullptr && described && monitor.AttachedToDesktop
+                && path.sourceInfo.adapterId.LowPart == meter_adapter.LowPart
+                && path.sourceInfo.adapterId.HighPart == meter_adapter.HighPart) {
+              const nvidia_flip_meter::DriverMeter::Target target{
+                  .adapter = path.sourceInfo.adapterId, .source = path.sourceInfo.id};
+              ambiguous_flip_target |= flip_target_ && *flip_target_ != target;
+              flip_target_ = target;
+            }
             const auto rate = path.targetInfo.refreshRate;
             if (rate.Numerator == 0 || rate.Denominator == 0) continue;
             if (refresh_rate_.Numerator != 0
                 && static_cast<uint64_t>(refresh_rate_.Numerator) * rate.Denominator
                     != static_cast<uint64_t>(rate.Numerator) * refresh_rate_.Denominator) {
               refresh_rate_ = {};
+              ambiguous_flip_target = true;
               break;
             }
             refresh_rate_ = {rate.Numerator, rate.Denominator};
@@ -2022,6 +2088,7 @@ inline void Window::ResetDisplayClock() noexcept {
     } catch (const std::bad_alloc&) {
       refresh_rate_ = {};
     }
+    if (ambiguous_flip_target) flip_target_.reset();
     if (refresh_rate_.Numerator != 0) {
       seed_ms = 1000. * refresh_rate_.Denominator / refresh_rate_.Numerator;
     }
@@ -2164,7 +2231,7 @@ inline void Window::ObserveOutput() noexcept {
   physical_presents_.SetDisplayEpoch(pacing_epoch_);
   if (status == S_OK && statistics.PresentRefreshCount != 0) {
     const auto* reported = physical_presents_.ObserveDisplayed(statistics.PresentCount, Clock::now());
-    if (reported && reported->InDriverClock(driver_clock_.load(std::memory_order_relaxed))) {
+    if (reported && !reported->metered && reported->InDriverClock(driver_clock_.load(std::memory_order_relaxed))) {
       reported_base_timing_.Observe(*reported);
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -2208,7 +2275,7 @@ inline void Window::ObserveOutput() noexcept {
   const auto* recent = (MatchesPresentRefresh(statistics.PresentCount, statistics.PresentCount,
                                                statistics.PresentRefreshCount, statistics.SyncRefreshCount)
                             ? physical_presents_.Match(statistics.PresentCount, clock_sample, observed_at) : nullptr);
-  if (recent && recent->InDriverClock(driver_clock_.load(std::memory_order_relaxed))) {
+  if (recent && !recent->metered && recent->InDriverClock(driver_clock_.load(std::memory_order_relaxed))) {
     MeasureDuration(recent->display - recent->called, &call_to_scan_[recent->phase]);
     if (physical_return_clock_.OutputFps() && recent->returned != Clock::time_point{} && recent->display > recent->returned) {
       MeasureDuration(recent->display - recent->returned, &post_driver_return_[recent->phase != 0]);
@@ -2261,10 +2328,12 @@ inline void Window::ObserveOutput() noexcept {
   }
 
   if (last_physical_epoch_ != pacing_epoch_) return;
-  base_display_timing_.ObserveReceipt(feedback, last_output_submitted_, observed_at);
+  if (!last_output_metered_) base_display_timing_.ObserveReceipt(feedback, last_output_submitted_, observed_at);
   if (last_output_scan_ != Clock::time_point{} || !matched_scan) return;
   last_output_scan_ = clock_sample;
-  if (recent == nullptr) MeasureDuration(last_output_scan_ - last_output_submit_begin_, &call_to_scan_[last_physical_phase_]);
+  if (recent == nullptr && !last_output_metered_) {
+    MeasureDuration(last_output_scan_ - last_output_submit_begin_, &call_to_scan_[last_physical_phase_]);
+  }
   if (fixed_clock_.IsValid()) {
     const auto retired_slot = refresh_ordinal_ + (last_output_was_base_ && pacing_sync_ > 1 ? pacing_sync_ - 1 : 0);
     if (!last_fixed_slot_ || *last_fixed_slot_ < retired_slot) {
@@ -2272,7 +2341,7 @@ inline void Window::ObserveOutput() noexcept {
     }
   }
   if (!last_output_was_base_) {
-    MeasureDuration(last_output_scan_ - last_output_submitted_, &display_cost_);
+    if (!last_output_metered_) MeasureDuration(last_output_scan_ - last_output_submitted_, &display_cost_);
     return;
   }
   if (!history_) return;
@@ -2281,7 +2350,7 @@ inline void Window::ObserveOutput() noexcept {
                                    .clock_epoch = pacing_epoch_, .at = clock_sample};
   }
   const auto& base = accepted_base_readiness_[history_->sequence % accepted_base_readiness_.size()];
-  if (base.display_ready != Clock::time_point{}) {
+  if (!last_output_metered_ && base.display_ready != Clock::time_point{}) {
     base_display_timing_.ObserveScan(last_output_scan_ - std::max(base.display_ready, last_output_submitted_));
   }
   if (!last_base_used_optional_slot_ && history_->source_clock != Clock::time_point{}) {
@@ -2666,7 +2735,10 @@ inline HRESULT Window::PresentPhysical(
     Pending& pending, UINT sync, UINT flags, uint32_t phase,
     [[maybe_unused]] uint32_t buffer_index, [[maybe_unused]] uint64_t copy_value,
     const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
-    const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred) noexcept {
+    const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred,
+    const FlipMeterPlan* candidate, bool continue_meter, double scan_tail) noexcept {
+  nvidia_flip_meter::DriverMeter::Receipt meter_receipt;
+  bool metered = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = xefg_stage_timing;
   const bool tracing = trace::Enabled();
@@ -2684,12 +2756,63 @@ inline HRESULT Window::PresentPhysical(
     called = Clock::now();
     const bool uses_source_grant = driver_paces_source
         || (budget != nullptr && budget->mode == pacing::playout::SubmitBudget::Mode::SOURCE_GROUP);
-    if (called < budget_target
-        || (uses_source_grant && source_grant != nullptr && (source_grant->Cancelled() || !source_grant->SourceBudgetMatches(current_settings_)
-             || (source_grant->driver_clock && source_grant->driver_clock != DriverClock(sync, flags))))) {
+    const auto lease_revoked = [&] {
+      return uses_source_grant && source_grant != nullptr && (source_grant->Cancelled()
+          || !source_grant->SourceBudgetMatches(current_settings_)
+          || (source_grant->driver_clock && source_grant->driver_clock != DriverClock(sync, flags)));
+    };
+    if (called < budget_target || lease_revoked()) {
       *source_deferred = true;
       return S_FALSE;
     }
+    const bool was_configured = flip_meter_.NeedsReset();
+    const bool eligible = current_settings_.prefer_driver_pacing && !driver_paces_source
+        && (!source_grant || !source_grant->Cancelled()) && settings_() == current_settings_;
+    std::optional<FlipMeterPlan> started;
+    if (candidate != nullptr) {
+      if (eligible && flip_target_) {
+        started = *candidate;
+        if (started->ReanchorFirst(Milliseconds(called) + scan_tail)) {
+          meter_receipt = flip_meter_.Configure(meter_queue_.Get(), *flip_target_, candidate->outputs, candidate->batch_ms);
+          if (!meter_receipt.accepted || !started->ReanchorFirst(Milliseconds(Clock::now()) + scan_tail)) {
+            started.reset();
+          }
+        } else {
+          started.reset();
+        }
+      }
+      if (!started) {
+        // The old decision priced I before this request. Re-price the same
+        // optional I and its B at the new clock rather than submit it blindly.
+        if (flip_meter_.NeedsReset()) ResetFlipMeterLocked();
+        pending.flip_meter_refused = true;
+        *source_deferred = true;
+        return S_FALSE;
+      }
+    }
+    if (eligible && continue_meter && pending.flip_plan) {
+      const auto next = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
+      metered = phase == next;
+      if (metered && Milliseconds(Clock::now()) + scan_tail > pending.flip_plan->DisplayAt(phase)) {
+        ResetFlipMeterLocked();
+        metered = false;
+        if (phase != 0) {
+          *source_deferred = true;
+          return S_FALSE;
+        }
+      }
+    }
+    if ((candidate != nullptr || metered)
+        && (lease_revoked() || settings_() != current_settings_ || (phase && source_grant && source_grant->Cancelled()))) {
+      ResetFlipMeterLocked();
+      pending.flip_meter_refused = true;
+      *source_deferred = true;
+      return S_FALSE;
+    }
+    if (!metered && !started && flip_meter_.NeedsReset()) ResetFlipMeterLocked();
+    metered = metered || started.has_value();
+    // Do not count the display-target lookup or NVAPI call as DXGI/FRL waiting.
+    if (candidate != nullptr || was_configured) called = Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) begin = trace::Qpc();
 #endif
@@ -2698,9 +2821,31 @@ inline HRESULT Window::PresentPhysical(
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) end = trace::Qpc();
 #endif
-    if (result == S_OK && FAILED(chain_->GetLastPresentCount(&ordinal))) ordinal = 0;
+    if (result == S_OK) {
+      if (started) pending.flip_plan = started;
+      if (FAILED(chain_->GetLastPresentCount(&ordinal))) ordinal = 0;
+      if (phase != 0) {
+        pacing_owner_ = metered ? PacingOwner::NVIDIA_DRIVER
+            : flip_meter_.NeedsReset() ? PacingOwner::UNCONFIRMED : PacingOwner::NEXUS;
+      }
+    } else if (started || (metered && result != DXGI_ERROR_WAS_STILL_DRAWING && result != S_FALSE)) {
+      ResetFlipMeterLocked();
+      pending.flip_meter_refused = true;
+    }
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
+  if (tracing && (candidate != nullptr || metered)) {
+    TraceLoggingWrite(trace::Provider(), "StandaloneVfgFlipMeter", TraceLoggingLevel(5),
+        TraceLoggingPointer(chain_.Get(), "PhysicalSwapChain"), TraceLoggingPointer(meter_queue_.Get(), "Queue"),
+        TraceLoggingUInt64(generation_, "WindowGeneration"), TraceLoggingUInt64(pending.source.epoch, "SourceEpoch"),
+        TraceLoggingUInt64(pending.source.sequence, "SourceSequence"), TraceLoggingUInt32(phase, "Phase"),
+        TraceLoggingUInt32(ordinal, "PresentOrdinal"), TraceLoggingUInt32(candidate ? candidate->outputs : 0, "Outputs"),
+        TraceLoggingFloat64(candidate ? candidate->batch_ms : 0., "BatchPeriodMs"),
+        TraceLoggingBool(meter_receipt.called, "Configured"), TraceLoggingInt32(meter_receipt.status, "Status"),
+        TraceLoggingUInt32(meter_receipt.feedback, "Feedback"), TraceLoggingUInt32(meter_receipt.target.source, "DisplaySource"),
+        TraceLoggingBool(metered && result == S_OK, "DriverAccepted"), TraceLoggingInt32(result, "PresentResult"),
+        TraceLoggingUInt64(begin, "PresentBeginQpc"), TraceLoggingUInt64(end, "PresentEndQpc"));
+  }
   if (tracing) {
     // A copy may have been prepared by an earlier decision. Record the actual calling turn separately.
     TraceLoggingWrite(trace::Provider(), "StandaloneVfgOutputChoice", TraceLoggingLevel(5),
@@ -2732,12 +2877,12 @@ inline HRESULT Window::PresentPhysical(
         ? worker_->driver_profile_fps.load(std::memory_order_acquire) : 0u);
     // A tighter Nexus budget still owns this output; its history is unchanged.
     const auto probe = (!current_settings_.output_fps || hint < current_settings_.output_fps ? hint : 0u);
-    if (probe || physical_return_clock_.ConfiguredFps()) {
+    if (!metered && !last_output_metered_ && (probe || physical_return_clock_.ConfiguredFps())) {
       const auto previous = last_physical_epoch_ == pacing_epoch_ ? last_output_submitted_ : Clock::time_point{};
       submit_work = physical_return_clock_.Observe(probe, previous, called, returned, phase);
       PublishDriverClock(physical_return_clock_.OutputFps());
     }
-    if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
+    if (!metered && (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
       // A blocking Present can return after the opportunity it consumed.
       // Its wall time is not all pre-scan work for the following picture.
       MeasureDuration(submit_work, &submit_cost_);
@@ -2747,9 +2892,11 @@ inline HRESULT Window::PresentPhysical(
     physical_presents_.SetDisplayEpoch(pacing_epoch_);
     // Without a cap there is no rolling quota. Only keep recent physical
     // ordinals to calibrate the actual phase, even when DXGI reports it late.
-    physical_presents_.Record(called, ordinal, phase, call_to_scan_[phase],
+    const auto predicted_tail = metered ? std::max(call_to_scan_[phase], TimeAt(pending.flip_plan->DisplayAt(phase)) - called)
+                                         : call_to_scan_[phase];
+    physical_presents_.Record(called, ordinal, phase, predicted_tail,
                               output_limit_.target_fps == 0 ? vfg::MAX_OUTPUT_SLOTS + 1 : 0, returned,
-                              driver_clock_.load(std::memory_order_relaxed));
+                              driver_clock_.load(std::memory_order_relaxed), metered);
     if (budget != nullptr && budget->mode != pacing::playout::SubmitBudget::Mode::VRR_INTERVAL) {
       next_budget_submission_ = budget->After(Milliseconds(called)).next_at;
     } else {
@@ -2762,7 +2909,8 @@ inline HRESULT Window::PresentPhysical(
     last_physical_phase_ = phase;
     last_physical_epoch_ = pacing_epoch_;
     last_output_was_base_ = phase == 0;
-    base_display_timing_.OnAccepted(last_output_was_base_);
+    last_output_metered_ = metered;
+    base_display_timing_.OnAccepted(last_output_was_base_ && !metered);
     output_queued_ = false;
     last_output_displayed_ = false;
     if (output_limit_.owner == PacingOwner::NEXUS && output_period_ > Clock::duration::zero()) {
@@ -3207,6 +3355,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     std::array<playout::Phase, vfg::MAX_OUTPUT_SLOTS> phases{};
     size_t phase_count = 0;
     std::optional<double> successor_due, capped_successor_natural;
+    std::optional<FlipMeterPlan> flip_candidate;
+    bool flip_paces = false;
+    double flip_first_tail = 0.;
     const auto* next = (backpressure != nullptr ? backpressure->queued_base.load(std::memory_order_acquire) : nullptr);
     if (next != nullptr && next->epoch == pending.source.epoch && next->sequence == pending.source.sequence + 1) {
       const auto completed = backpressure->snapshots->GetCompletedValue();
@@ -3537,6 +3688,44 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           choice.wake_at = std::min(choice.wake_at.value_or(base_start), base_start);
         }
       }
+      const auto minimum_step = std::max(full_scan_ms, cap_period);
+      const auto flip_due = successor_due ? std::min(image_limit, *successor_due - minimum_step) : image_limit;
+      const auto native_flags = flags & ~DXGI_PRESENT_DO_NOT_WAIT;
+      const bool flip_eligible = current_settings_.prefer_driver_pacing && flip_target_
+          && !pending.flip_meter_refused && !invalid && !batch->media && driver_fps == 0
+          && ((native_flags == 0 && sync <= 1) || (sync == 0 && native_flags == DXGI_PRESENT_ALLOW_TEARING));
+      if (pending.flip_plan) {
+        const auto phase = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
+        const auto floor = (vrr_cap ? std::max(rolling_due,
+            physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(phase)).time_since_epoch())) : rolling_due);
+        const auto metered_choice = (flip_eligible ? ContinueFlipMeter(*pending.flip_plan, pending.next_phase,
+            std::max(now, Milliseconds(floor)), flip_due, base_tail, {phases.data(), phase_count}) : std::nullopt);
+        if (metered_choice) {
+          choice = *metered_choice;
+          flip_paces = true;
+          if (phase != 0) flip_first_tail = std::max(phases.front().call_to_scan_ms, phases.front().physical_submit_ms);
+        } else {
+          std::scoped_lock lock(flip_mutex_);
+          ResetFlipMeterLocked();
+        }
+      } else if (flip_eligible && full_base_ready && last_phase == 0 && choice.action == playout::Action::IMAGE
+                 && choice.phase == 1 && phase_count == multiplier - 1 && (!cap || cap >= multiplier)) {
+        flip_first_tail = std::max(phases.front().call_to_scan_ms, phases.front().physical_submit_ms);
+        const double first_display = std::max(choice.display_at.value_or(now), now + flip_first_tail);
+        std::array<double, vfg::MAX_MULTIPLIER> earliest_outputs{};
+        for (uint32_t index = 0; index < multiplier; ++index) {
+          const auto phase = index + 1 < multiplier ? index + 1 : 0u;
+          const auto earliest = physical_presents_.NthBatchFloor(cap, index, vrr_cap, TimeAt(quota_tail(phase)).time_since_epoch());
+          const double call_to_display = phase == 0
+              ? std::max(Milliseconds(submit_cost_), call_tail(0))
+              : std::max(phases[index].call_to_scan_ms, phases[index].physical_submit_ms);
+          earliest_outputs[index] = Milliseconds(earliest) + call_to_display;
+        }
+        earliest_outputs[multiplier - 1] = std::max(earliest_outputs[multiplier - 1], now + base_tail);
+        flip_candidate = PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, flip_due,
+                                      {phases.data(), phase_count}, {earliest_outputs.data(), multiplier},
+                                      {opportunities.data(), fixed ? opportunity_count : 0});
+      }
       // The original B-only offset estimate never learns a discretionary
       // delay. Later groups remain anchored to their own source clocks.
       pending.used_optional_slot |= group.base_at > pending.playout_baseline_b;
@@ -3597,14 +3786,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (cancelled()) {
       choice = {.action = playout::Action::BASE, .display_at = now};
       pending.retry_phase.reset();
-    } else if (fixed && staged_copy_pending && (choice.action == playout::Action::BASE
+      flip_paces = false;
+    } else if (fixed && !flip_paces && staged_copy_pending && (choice.action == playout::Action::BASE
                                                 || choice.action == playout::Action::RETRY_BASE)) {
       choice = {};
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     pending.decision_end_qpc = (pending.decision_begin_qpc != 0 ? xefg_stage_timing::Qpc() : 0);
 #endif
-    if (fixed && full_base_ready && !base_staged && !pending.generated_copy
+    if (fixed && !flip_paces && full_base_ready && !base_staged && !pending.generated_copy
         && first_base == base_opportunities_end && !cancel_output && choice.action != playout::Action::IMAGE) {
       // A long B copy can span refreshes. Start it on the writable buffer;
       // the actual fence will then tell us which remaining slot it can use.
@@ -3641,9 +3831,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
       }
     }
+    if (flip_paces && pending.flip_plan->fixed
+        && (!chosen_slot || fixed_clock_.TimeOf(*chosen_slot) != target_display)) {
+      std::scoped_lock lock(flip_mutex_);
+      ResetFlipMeterLocked();
+      continue;
+    }
     // A selected fixed slot opens after the preceding refresh. Its latest
     // safe starting time is a deadline, not a wake time for nonblocking calls.
-    const auto submit_at = (cancelled() ? now
+    const auto submit_at = ((cancelled() || flip_paces) ? now
         : chosen_slot ? std::max(fixed_carry_floor, target_display - fixed_clock_.PeriodMs()) : writable);
     const auto wait_for_submit = [&](Clock::time_point target, bool budget_wait) {
       if (budget_wait && last_output_budget_wait_ != target) {
@@ -3671,7 +3867,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         && (choice.retained_paid_base_at || (!generated && paid_output->retained_base_at));
     if (source_phase_allowance != 0 || retain_paid) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
-    auto budget_target = (submit_budget != nullptr && !fixed && !retain_paid
+    auto budget_target = (submit_budget != nullptr && !flip_paces && !fixed && !retain_paid
         ? std::max(rolling_due, TimeAt(submit_budget->Earliest(source_phase_allowance, call_tail(phase)))) : rolling_due);
     if (choice.call_at && !cancelled()) budget_target = std::max(budget_target, TimeAt(*choice.call_at));
     if (vrr_cap && !cancelled()) {
@@ -3695,7 +3891,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                      : batch->media ? batch->overlay->media_ui.Get() : batch->overlay->ui.Get());
         GeneratedCopy copy{.phase = phase};
         const auto start = Clock::now();
-        const auto deadline = (chosen_slot ? TimeAt(target_display) - submit_cost_ : Clock::time_point{});
+        const auto deadline = (flip_paces ? TimeAt(target_display - flip_first_tail)
+            : chosen_slot ? TimeAt(target_display) - submit_cost_ : Clock::time_point{});
         const auto result = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &batch->outputs[phase - 1], gui, true,
                                              &copy.destination, &copy.read_done, deadline);
         if (result == S_OK) {
@@ -3708,8 +3905,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             pending.retry_phase.reset();
             continue;
           }
-          if (result == S_FALSE && chosen_slot && Clock::now() >= deadline) {
-            last_fixed_slot_ = chosen_slot;
+          if (result == S_FALSE && deadline != Clock::time_point{} && Clock::now() >= deadline) {
+            if (flip_paces) {
+              std::scoped_lock lock(flip_mutex_);
+              ResetFlipMeterLocked();
+            } else {
+              last_fixed_slot_ = chosen_slot;
+            }
             continue;
           }
           if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
@@ -3731,7 +3933,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       bool source_deferred = false;
       const auto result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done,
                                           fixed ? nullptr : submit_budget, budget_target,
-                                          backpressure, driver_paces_source, &source_deferred);
+                                          backpressure, driver_paces_source, &source_deferred,
+                                          flip_candidate ? &*flip_candidate : nullptr, flip_paces, flip_first_tail);
       if (source_deferred) continue;
       if (result == S_OK) {
         last_fixed_slot_ = chosen_slot;
@@ -3786,7 +3989,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     bool source_deferred = false;
     const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read,
                                          fixed ? nullptr : submit_budget, budget_target,
-                                         backpressure, driver_paces_source, &source_deferred);
+                                           backpressure, driver_paces_source, &source_deferred, nullptr, flip_paces,
+                                          std::max(Milliseconds(submit_cost_), call_tail(0)));
     if (source_deferred) continue;
     if (base_attempted != nullptr) *base_attempted = true;
     ObserveBaseReadiness(&pending.base_readiness, Clock::now());
@@ -3798,9 +4002,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       // Start at this B's actual physical handoff. Its copy/submit/scan tail
       // was estimated before the call; time already spent is counted once.
       if (!pending.base_readiness.pending_at_present) {
+        const auto handoff = (last_output_metered_ ? std::max(now + base_tail, target_display) : now + base_tail);
         previous_base_estimate_ = BaseTime{.epoch = pending.source.epoch, .sequence = pending.source.sequence,
                                            .clock_epoch = pacing_epoch_,
-                                           .at = std::max(last_output_submitted_, TimeAt(now + base_tail))};
+                                           .at = std::max(last_output_submitted_, TimeAt(handoff))};
       }
       last_base_used_optional_slot_ = pending.used_optional_slot || pending.base_blocked_by_output_limit;
       if (pending.source.sequence != 0) {
@@ -3867,6 +4072,7 @@ inline void Window::Disable(ResetScope scope) noexcept {
     last_output_ordinal_ = 0;
     last_output_scan_ = {};
     last_output_was_base_ = false;
+    last_output_metered_ = false;
     last_output_budget_wait_ = {};
     next_budget_submission_.reset();
     last_vrr_scan_slot_.reset();

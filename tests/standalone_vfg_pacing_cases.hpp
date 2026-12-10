@@ -9,6 +9,7 @@
 #include <span>
 #include <stdexcept>
 
+#include "../temporal/standalone_vfg_flip_meter.hpp"
 #include "../temporal/standalone_vfg_opportunities.hpp"
 #include "../temporal/standalone_vfg_pacing.hpp"
 #include "../temporal/standalone_vfg_playout.hpp"
@@ -1362,6 +1363,45 @@ inline void CheckDriverGrants() {
 }
 
 inline void Run() {
+  using renodx::addons::dlss5::temporal_backend::standalone_vfg::ContinueFlipMeter;
+  using renodx::addons::dlss5::temporal_backend::standalone_vfg::PlanFlipMeter;
+  {
+    constexpr double p = 1000. / 116;
+    std::array phases{
+        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 4.},
+        playout::Phase{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 13., .tail_ms = .5},
+        playout::Phase{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 8., .tail_ms = .5}};
+    const std::array open{2., 14., 19., 24.};
+    const std::array blocked_second{2., 17., 19., 24.};
+    auto plan = PlanFlipMeter(4, 6., 8.65, p, 33., phases, open);
+    Check(plan && !PlanFlipMeter(4, 6., 8.65, p, 33., phases, blocked_second),
+          "metered whole batch ignored an intermediate rolling grant");
+    Check(plan->ReanchorFirst(6.1) && !plan->ReanchorFirst(7.1),
+          "late request accepted a batch that spends the existing B deadline");
+    const auto remainder = std::span(phases).subspan(1);
+    const auto wait = ContinueFlipMeter(*plan, 2, 13., 33., 1., remainder);
+    Check(wait && wait->action == playout::Action::WAIT && wait->wake_at && *wait->wake_at < 15.,
+          "published first picture required all phases ready or did not bound the next phase");
+    phases[1].state = playout::PhaseState::READABLE;
+    const auto image = ContinueFlipMeter(*plan, 2, 13., 33., 1., remainder);
+    Check(image && image->phase == 2
+          && !ContinueFlipMeter(*plan, 2, 16., 33., 1., remainder)
+          && !ContinueFlipMeter(*plan, 2, 13., 31., 1., remainder),
+          "metered continuation submitted unavailable or infringed an existing B window");
+    const auto base = ContinueFlipMeter(*plan, 4, 30., 33., 1., {});
+    Check(base && base->action == playout::Action::BASE
+          && !ContinueFlipMeter(*plan, 4, 32., 33., 1., {}),
+          "metered final B missed its physical estimate instead of taking the ordinary path");
+
+    constexpr double r = 1000. / 120;
+    const std::array fixed{playout::Opportunity{r, 0.}, playout::Opportunity{2 * r, r},
+                           playout::Opportunity{3 * r, 2 * r}, playout::Opportunity{4 * r, 3 * r}};
+    const auto fixed_plan = PlanFlipMeter(4, r, r, r, 4 * r, phases, open, fixed);
+    Check(fixed_plan && fixed_plan->DisplayAt(0) == 4 * r,
+          "valid fixed slots vanished when the float batch interval was marshalled");
+    Check(!PlanFlipMeter(4, r, r, r, 4 * r, phases, open, std::span(fixed).last(3)),
+          "fixed metering reused the same refresh or counted a missing one");
+  }
   CheckDriverGrants();
   {
     namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;

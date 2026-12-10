@@ -46,6 +46,7 @@ constexpr std::optional<int> ResetTarget(Page page) {
 
 inline constexpr char kVfgMultiplierKey[] = "NRIndependentVFGMultiplier";
 inline constexpr char kVfgModelKey[] = "NRIndependentVFGModel";
+inline constexpr char kVfgPreferDriverKey[] = "NRIndependentVFGPreferDriverPacing";
 inline constexpr char kOutputFpsKey[] = "NRIndependentFGOutputFps";
 inline constexpr uint32_t kMaxOutputFps = 1'000'000;
 inline constexpr uint32_t kMinVfgMultiplier = temporal_backend::vfg::MIN_MULTIPLIER;
@@ -57,7 +58,7 @@ inline constexpr std::array kVfgModelNames{"Low", "Medium", "High"};
 constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
-      || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeFGPresentPacing"
+      || key == kVfgPreferDriverKey || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeFGPresentPacing"
       || key == "NRIndependentXeFGHighMultiplierPacing"
       || key == "NRIndependentXeFGDx11CopyOrder"
       || key == "NRIndependentXeFGDisplayQueuePriority" || key == "NRIndependentXeLLOutputFps" || key == kOutputFpsKey

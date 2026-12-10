@@ -20,7 +20,8 @@ class AsyncWindow {
   ~AsyncWindow();
 
   HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
-                     DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr);
+                     DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
+                     ID3D12CommandQueue* meter_queue = nullptr);
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
   void Disable() noexcept;
@@ -145,7 +146,7 @@ class AsyncWindow {
 
 inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
                                        DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory,
-                                       void (*run_worker)(Worker&)) {
+                                       void (*run_worker)(Worker&), ID3D12CommandQueue* meter_queue) {
   producer_ = producer;
   physical_ = output;
   chain_ = chain;
@@ -170,7 +171,7 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   model_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
   device_->CreateCommandQueue(&model_desc, IID_PPV_ARGS(&model_queue));
   result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
-                              (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get());
+                              (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get(), meter_queue);
   if (FAILED(result)) return result;
   UpdateSourceSurface(space);
   source_timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,

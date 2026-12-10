@@ -123,6 +123,7 @@ class PhysicalPresentHistory {
     bool matched = false;
     Clock::time_point preceding_report, returned;
     uint64_t driver_clock = 0;
+    bool metered = false;
 
     bool InDriverClock(uint64_t clock) const noexcept { return clock == driver_clock; }
   };
@@ -158,6 +159,17 @@ class PhysicalPresentHistory {
     // against the actual observation time. The next call has no guaranteed tail.
     if (entry.reported_by != Clock::time_point{}) return entry.reported_by + std::chrono::seconds(1);
     return entry.display + std::chrono::seconds(1) - tail;
+  }
+
+  Clock::time_point NthBatchFloor(uint32_t fps, size_t earlier, bool include_display, Clock::duration tail) const noexcept {
+    // The batch has not issued those earlier calls yet. When it fits a
+    // single rolling second, its limiting ordinal comes from real history.
+    if (fps == 0 || timing_only_ || accepted_.size() + earlier < fps) return {};
+    if (earlier >= fps) return Clock::time_point::max();
+    const auto& old = accepted_[accepted_.size() + earlier - fps];
+    const auto display = (include_display && old.epoch == epoch_
+        ? (old.reported_by != Clock::time_point{} ? old.reported_by : old.display - tail) : old.called);
+    return std::max(old.called, display) + std::chrono::seconds(1);
   }
 
   const Entry* ObserveDisplayed(uint32_t ordinal, Clock::time_point observed) noexcept {
@@ -207,7 +219,7 @@ class PhysicalPresentHistory {
   }
 
   void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {},
-              size_t recent_only = 0, Clock::time_point returned = {}, uint64_t driver_clock = 0) {
+              size_t recent_only = 0, Clock::time_point returned = {}, uint64_t driver_clock = 0, bool metered = false) {
     if ((recent_only != 0) != timing_only_) {
       accepted_.clear();
       timing_only_ = recent_only != 0;
@@ -217,7 +229,7 @@ class PhysicalPresentHistory {
       accepted_.pop_front();
     }
     if (recent_only && accepted_.size() >= recent_only) accepted_.pop_front();
-    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_, false, {}, returned, driver_clock});
+    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_, false, {}, returned, driver_clock, metered});
   }
 
   void Reset() noexcept {

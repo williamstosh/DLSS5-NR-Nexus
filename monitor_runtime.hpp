@@ -638,7 +638,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             } else if (need_monitor && fg_requested && cadence.independent_vfg && cadence.independent_frontend != 0) {
               cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
                   stream->second.temporal_fg_pacing_reset,
-                  vfg_confirmed() ? temporal_backend::PacingOwner::NEXUS : temporal_backend::PacingOwner::UNCONFIRMED, now);
+                  vfg_confirmed() && stream->second.temporal_vfg_pacing.generation == vfg_generation
+                      ? stream->second.temporal_vfg_pacing.owner : temporal_backend::PacingOwner::UNCONFIRMED, now);
             }
           } else {
             cadence.ClearIndependentOutput();

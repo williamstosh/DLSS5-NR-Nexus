@@ -2288,7 +2288,8 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
     std::optional<uint64_t> submitted_id, double displayed_fps, int64_t display_age_ns, int64_t display_query_ns,
     bool* accepted_owner = nullptr, const temporal_backend::VfgStatusDxgi* vfg = nullptr,
     const temporal_backend::VfgOutputLimitDxgi* vfg_output_limit = nullptr,
-    const temporal_backend::OutputLimitStatusDxgi* fsr_output_limit = nullptr) noexcept {
+    const temporal_backend::OutputLimitStatusDxgi* fsr_output_limit = nullptr,
+    const temporal_backend::VfgPacingDxgi* vfg_pacing = nullptr) noexcept {
   if (frontend == 0) return;
   GuardHook([&] {
     RuntimeLock lock(runtime_mutex);
@@ -2331,6 +2332,9 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
         entry->second.temporal_fg_cadence.accepted = {};
       }
       previous = *vfg;
+      entry->second.temporal_vfg_pacing = (vfg_pacing != nullptr && vfg_pacing->generation == vfg->generation
+          && source_generation == buffer_generation && entry->second.temporal_fg_owner)
+          ? *vfg_pacing : temporal_backend::VfgPacingDxgi{};
       actual.vfg_failure.reset();
       switch (vfg->availability) {
         case VfgAvailability::MISSING_RUNTIME: actual.vfg_failure = VfgFailure::MISSING_RUNTIME; break;
@@ -2444,6 +2448,11 @@ inline void AfterIndependentWindowFrame(
   const bool vfg_current = matched && engine == kNvidiaVfgEngine
       && SUCCEEDED(source->application->GetPrivateData(temporal_backend::NVIDIA_VFG_STATUS_DXGI, &vfg_size, &vfg))
       && vfg_size == sizeof(vfg);
+  temporal_backend::VfgPacingDxgi vfg_pacing;
+  UINT pacing_size = sizeof(vfg_pacing);
+  const bool pacing_current = vfg_current
+      && SUCCEEDED(source->application->GetPrivateData(temporal_backend::NVIDIA_VFG_PACING_DXGI, &pacing_size, &vfg_pacing))
+      && pacing_size == sizeof(vfg_pacing) && vfg_pacing.generation == vfg.generation;
   temporal_backend::VfgOutputLimitDxgi vfg_output_limit;
   UINT limit_size = sizeof(vfg_output_limit);
   temporal_backend::VfgStatusDxgi verified_vfg;
@@ -2465,7 +2474,8 @@ inline void AfterIndependentWindowFrame(
       && fsr_limit.buffer_generation == source->buffer_generation;
   PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(source->application), source->buffer_generation,
                                 *receipt, result, submitted_id, 0., -1, 0, &accepted_owner, (vfg_current ? &vfg : nullptr),
-                                (limit_current ? &vfg_output_limit : nullptr), (fsr_current ? &fsr_limit : nullptr));
+                                (limit_current ? &vfg_output_limit : nullptr), (fsr_current ? &fsr_limit : nullptr),
+                                 (pacing_current ? &vfg_pacing : nullptr));
   if (!matched) return;
   std::shared_ptr<temporal_backend::client::Module> module;
   {
@@ -3146,9 +3156,13 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunct
                   && IndependentFgEnabledForEngine(kNvidiaVfgEngine),
               .model = independent_vfg_model.load(std::memory_order_relaxed),
               .multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed),
-              .output_fps = ConfiguredIndependentFgOutputFps()};
+              .output_fps = ConfiguredIndependentFgOutputFps(),
+              .prefer_driver_pacing = independent_vfg_prefer_driver.load(std::memory_order_relaxed)};
         });
-        if (FAILED(window->Initialize(info->queue, output_queue, chain.Get(), info->color_space, info->library_path))) return WindowResult::FAILED;
+        auto* meter_queue = output_queue;
+        renodx::utils::directx::NativeFromReShadeProxy(&meter_queue);
+        if (FAILED(window->Initialize(info->queue, output_queue, chain.Get(), info->color_space, info->library_path,
+                                      nullptr, meter_queue))) return WindowResult::FAILED;
         *output = chain.Detach();
         *owner = window.release();
         return WindowResult::READY;

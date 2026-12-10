@@ -1302,8 +1302,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_FSR)))
                   && shows(ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."))
                   && !shows(ui::Tr("Depth estimator")) && shows(ui::Tr("FG output FPS limit"))
-                  && shows(vfg_guidance) && !shows(cap_guidance),
-              "VFG shows its in-game VSync and Nexus cap advice even when AMD still owns the window");
+                  && shows(vfg_guidance) && !shows(cap_guidance) && shows(ui::Tr("Prefer NVIDIA driver")),
+              "VFG shows its pacing preference and advice even when AMD still owns the window");
         toggle_fg(false);
         toggle_fg(true);
         choose_engine(fg_panel::Engine::AMD_FSR);

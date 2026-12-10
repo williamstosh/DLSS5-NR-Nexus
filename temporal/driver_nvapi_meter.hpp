@@ -88,20 +88,31 @@ class DriverMeter {
       target = match;
     }
     if (!target) return {};
-    if (configured_ && *configured_ != *target) {
-      return {.prior_reset_required = true, .target = *target};
-    }
+    return Configure(queue, *target, outputs, period_ms);
+  }
 
+  nvapi::Status Prepare() noexcept {
     if (!api_) {
       api_.emplace();
     }
-    if (api_->GetStatus() != nvapi::OK) return {.status = api_->GetStatus(), .target = *target};
+    return api_->GetStatus();
+  }
 
-    const auto receipt = Apply(queue, *target, outputs, period_ms);
+  Receipt Configure(ID3D12CommandQueue* queue, Target target, UINT outputs, float period_ms) noexcept {
+    if (queue == nullptr || outputs == 0 || outputs > nvapi::MAX_FRAMES_PER_FLIP_BATCH) {
+      return {.status = nvapi::INVALID_ARGUMENT};
+    }
+    if (configured_ && *configured_ != target) {
+      return {.prior_reset_required = true, .target = target};
+    }
+    const auto status = Prepare();
+    if (status != nvapi::OK) return {.status = status, .target = target};
+
+    const auto receipt = Apply(queue, target, outputs, period_ms);
     // NO_IFLIP cannot start metering on this batch. It also cannot clear any
     // earlier configuration, which still owns its usual reset obligation.
     if (receipt.AddsResetTarget()) {
-      configured_ = *target;
+      configured_ = target;
     }
     return receipt;
   }

@@ -159,6 +159,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRIndependentXeFGFrames", .label = "Intel XeSS-FG generated frames", .group = "Frame generation", .minimum = 1, .maximum = ui::independent_fg_panel::kMaxSelectableXeFGInterpolations, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kVfgMultiplierKey, .label = "NVIDIA VFG multiplier", .group = "Frame generation", .minimum = ui::independent_fg_panel::kMinVfgMultiplier, .maximum = ui::independent_fg_panel::kMaxVfgMultiplier, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kVfgModelKey, .label = "NVIDIA VFG model", .group = "Frame generation", .minimum = 0, .maximum = static_cast<double>(ui::independent_fg_panel::kVfgModelNames.size() - 1), .category = FieldRule::COMPATIBILITY},
+      {.key = ui::independent_fg_panel::kVfgPreferDriverKey, .label = "Prefer NVIDIA driver", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_PRESENT_PACING_KEY, .label = "XeSS-FG 2x pacing (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_HIGH_MULTIPLIER_PACING_KEY, .label = "Frame pacing", .group = "Frame generation", .minimum = 0, .maximum = 3, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_DX11_COPY_ORDER_KEY, .label = "DX11 copy ordering (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
