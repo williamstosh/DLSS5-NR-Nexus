@@ -998,6 +998,46 @@ inline void CheckDriverGrants() {
           && std::abs(admitted.PhaseAt(1) - (12.2256 + p + .589)) < 1e-8,
           "B's display tail unnecessarily deferred the first image");
   }
+  {
+    // A ready, retired I2 can use the next driver grant without moving the frozen B or its successor.
+    Group group{.source = src, .base_at = 39.252, .step_ms = 27.106 / 3., .multiplier = 3,
+                .timing = Timing::MEASURED, .preferred_base_at = 39.252};
+    DriverReturnBudget meter{.period_ms = p, .last_return = 20.829,
+        .image = {.record_ms = .143, .gpu_copy_ms = .623, .submit_ms = .119, .after_receipt_ms = .35},
+        .base = {.record_ms = .143, .gpu_copy_ms = .623, .submit_ms = .119, .after_receipt_ms = .692}};
+    Opportunity room{24.991, 24.991};
+    Phase ready{.index = 2, .state = PhaseState::READABLE, .readable_at = 19.159,
+                .copy_enqueued = true, .copy_retired = true};
+    Observation at{.source = src, .now = 24.991, .opportunities = {&room, 1}, .phases = {&ready, 1},
+                   .last_phase = 1, .base_ready = true, .driver_output = meter};
+    const auto unpaced = Choose(group, at);
+    at.driver_output->pacing_source_return = true;
+    const auto paced = Choose(group, at);
+    Check(paced.action == Action::IMAGE && unpaced.action == Action::IMAGE
+          && paced.call_at && unpaced.call_at && *paced.call_at < *unpaced.call_at
+          && std::abs(*paced.call_at - (20.829 + p - p / 8. - .119)) < .001,
+          "a source already awaiting this driver rate was paced a second time");
+    at.now = *paced.call_at + 1.;
+    room.writable_at = at.now;
+    Check(Choose(group, at).action == Action::IMAGE, "an already staged I was lost before the reserved driver grant");
+    at.successor_base_at = 38.;
+    Check(Choose(group, at).action == Action::BASE, "two driver grants were used at an owed successor's expense");
+    at.successor_base_at.reset();
+    at.driver_output->pacing_source_return = false;
+    at.now = *unpaced.call_at + 1.;
+    room.writable_at = at.now;
+    Check(Choose(group, at).action == Action::BASE, "late wake moved a frozen base instead of dropping the image");
+    group.base_at = 60.;
+    group.preferred_base_at = 60.;
+    group.step_ms = 20.;
+    at.last_phase = 2;
+    const auto slow = Choose(group, at);
+    Check(slow.action == Action::BASE && slow.call_at && *slow.call_at > 59.,
+          "a naturally slower source lost its final source spacing");
+    at.driver_output->pacing_source_return = true;
+    Check(Choose(group, at).call_at.value_or(60.) < *slow.call_at,
+          "a source paced by the driver unnecessarily held its complete base");
+  }
   // A late picture has no external wait left. Time spent on the copy remains outer work.
   const auto natural = driver.Project(work, 67., 67., 44.867);
   Check(std::abs(natural.submit_at - 67.2) < 1e-8 && std::abs(natural.accepted_at - 67.32) < 1e-8,

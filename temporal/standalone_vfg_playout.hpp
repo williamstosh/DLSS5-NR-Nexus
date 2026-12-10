@@ -268,6 +268,7 @@ struct DriverReturnBudget {
   double period_ms = 0., last_return = 0.;
   PresentationWork image, base;
   double local_call_floor = 0., following_local_floor = 0., wake_tail_ms = 0., grant_lateness_ms = 0.;
+  bool pacing_source_return = false;
 
   double EntryFloor(const PresentationWork& work, double requested, double preceding_return) const noexcept {
     // Leave the driver enough time to show that it still owns this cadence;
@@ -467,6 +468,9 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
       ? std::max(group.base_at, *in.base_retry_recovery_until) : group.base_at;
   const auto due = std::min(bound, in.successor_base_at ? *in.successor_base_at - meter.period_ms : bound);
   const auto next = meter.last_return + meter.period_ms;
+  // A source delivered ahead of its active driver-rate deadline already earns
+  // one group at that cadence. Render-arrival jitter is not another output wait.
+  const bool pace_slow_source = !meter.pacing_source_return && group.step_ms > meter.period_ms;
   const auto writable = std::max(in.now, in.opportunities.front().writable_at);
   double wake = std::numeric_limits<double>::infinity();
   double revocable_until = writable;
@@ -490,7 +494,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
     if (in.base_retry && (phase.state != PhaseState::READABLE || start > in.now)) continue;
     // A slow source can leave more space than the driver needs between pictures.
     auto call_floor = std::max(start, meter.local_call_floor);
-    if (!in.base_retry && group.step_ms > meter.period_ms) {
+    if (!in.base_retry && pace_slow_source) {
       const auto target = group.PhaseAt(phase.index, in.previous_base_output_at) - work.after_receipt_ms;
       if (target > next) call_floor = std::max(call_floor, target - work.submit_ms);
     }
@@ -549,7 +553,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
   // Nothing to gain by waiting for an absent I. Only a genuinely slower
   // source with all its I delivered still needs its remaining source spacing.
   const auto preferred = std::min(due, group.preferred_base_at.value_or(due));
-  const auto source_floor = (!in.base_retry && in.last_phase + 1 == group.multiplier && group.step_ms > meter.period_ms
+  const auto source_floor = (!in.base_retry && in.last_phase + 1 == group.multiplier && pace_slow_source
       && preferred - meter.base.after_receipt_ms > next
       ? std::max(writable, preferred - meter.base.after_receipt_ms - meter.base.submit_ms) : revocable_until);
   const auto base_call = meter.EntryFloor(meter.base, std::max(meter.local_call_floor, source_floor), meter.last_return);

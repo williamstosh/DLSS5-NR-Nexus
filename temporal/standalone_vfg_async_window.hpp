@@ -739,7 +739,8 @@ inline void AsyncWindow::Consume() noexcept {
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
     const Window::Backpressure backpressure{copied_.Get(), queued_base_, draining_, slot.model_cancelled,
-                                           slot.source_settings, slot.source_budget, slot.source_budget.Current(), slot.source_driver_clock};
+                                           slot.source_settings, slot.source_budget, slot.source_budget.Current(),
+                                           slot.source_driver_clock, slot.queued_base.accepted < slot.source_budget_due};
     queued_base_.store(nullptr, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;

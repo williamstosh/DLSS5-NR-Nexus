@@ -637,6 +637,7 @@ class Window {
     const pacing::playout::SourceBudgetLease& source_budget;
     uint64_t source_admission;
     uint64_t driver_clock = 0;
+    bool accepted_before_source_due = false;
 
     bool SourceBudgetMatches(const Settings& settings) const noexcept {
       return source_settings == settings && source_budget.Active(source_admission);
@@ -2982,6 +2983,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const bool driver_group = driver_fps && !fixed && paired && !batch->media && !cancel_output
         && last_physical_epoch_ == pacing_epoch_ && last_output_submitted_ != Clock::time_point{};
     const auto driver_period = driver_group ? 1000. / driver_fps : 0.;
+    const bool driver_paces_source = driver_group && backpressure && backpressure->driver_clock != 0
+        && backpressure->accepted_before_source_due && source_budget_active();
     const bool source_paced = (!driver_group && !fixed && cap != 0 && paired && !batch->media && source_budget_active());
     const bool vrr_cap = (driver_vrr_active && display_vrr_.in_vrr_mode && cap != 0 && refresh_rate_.Denominator != 0
                           && static_cast<uint64_t>(cap) * refresh_rate_.Denominator <= refresh_rate_.Numerator);
@@ -3068,7 +3071,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           vrr_cap ? physical_presents_.DisplayCallFloor(cap, {}, sampled) : Clock::time_point{});
       driver_output.emplace(playout::DriverReturnBudget{driver_period, Milliseconds(last_output_submitted_), image, base,
           Milliseconds(local_floor), Milliseconds(after_image), timer_tail,
-          Milliseconds(physical_return_clock_.ObservedGrantLateness())});
+          Milliseconds(physical_return_clock_.ObservedGrantLateness()), driver_paces_source});
     }
     std::optional<playout::PaidGroupOutput> paid_output;
     if (paid_vrr && physical_budget && !cancel_output) {
@@ -3672,7 +3675,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           continue;
         }
       }
-      if (cancelled() || settings_() != current_settings_ || (source_paced && !source_budget_active())) continue;
+      if (cancelled() || settings_() != current_settings_ || ((source_paced || driver_paces_source) && !source_budget_active())) continue;
       if (Clock::now() < budget_target) {
         if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
         wait_for_submit(budget_target, cap != 0);
@@ -3721,7 +3724,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
     const bool cancel_base = cancelled();
     if (cancel_base != cancel_output || retiring_output() != retire_output || settings_() != current_settings_
-        || (source_paced && !source_budget_active())) continue;
+        || ((source_paced || driver_paces_source) && !source_budget_active())) continue;
     if (Clock::now() < budget_target) {
       if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
       wait_for_submit(budget_target, driver_output ? cap != 0 && budget_target == rolling_due : cap != 0);
