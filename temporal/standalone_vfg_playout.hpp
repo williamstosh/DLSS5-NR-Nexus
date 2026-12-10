@@ -458,9 +458,12 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
       const auto work = output.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
       auto call = group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due,
                                    output.preceding_display, input.last_phase);
-      if (output.preceding_queued) {
-        // A queued predecessor's estimated display can warn that I is early;
-        // it cannot establish that the next physical slot opened sooner.
+      const bool synchronized_suffix = (output.full_scan_ms > 0. && output.preceding_queued
+          && output.preceding_display && input.last_phase_accepted_at
+          && *output.preceding_display >= *input.last_phase_accepted_at
+          && input.last_phase != 0 && input.last_phase + 1 == phase.index && phase.index + 1 == group.multiplier);
+      if (output.preceding_queued && !synchronized_suffix) {
+        // A queued predecessor alone cannot move the first image earlier.
         call = std::max(call, group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due));
       }
       const auto call_floor = std::max(phase.paid_call_floor, output.source_next - (group.multiplier - 1) * output.period_ms);
@@ -471,8 +474,14 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
       // revocable until its normal recording time rather than close on I1 again.
       if (cold_running && probe_at <= writable) continue;
       const double start = std::max(writable, cold_running ? probe_at : *phase.readable_at);
+      // This I follows an already accepted I in the same synchronized pair.
+      // Reserve a distinct scan from that predecessor, then another for B;
+      // a late nominal cap slot is not an additional physical constraint.
+      const auto first_scan = (synchronized_suffix
+          ? std::max(output.first_scan, *output.preceding_display + output.full_scan_ms)
+          : output.first_scan);
       const auto picture_at = [&](const PresentationWork::Projection& image) {
-        return std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
+        return std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, first_scan});
       };
       const auto image = work.Project(start, call);
       const auto display = picture_at(image);

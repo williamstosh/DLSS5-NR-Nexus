@@ -651,6 +651,7 @@ inline void CheckRollingPhysicalLimit() {
         "VFG admits staged I2 against the paid group and current B work after the original 9.2 ms forecast expired");
   paying.paid_output->preceding_display = 13.;
   paying.paid_output->preceding_queued = true;
+  paying.last_phase_accepted_at = 27.9;
   Check(playout::Choose(paid_group, paying).call_at == room.call_at,
         "VFG an estimated queued predecessor cannot move a paid I earlier than its own source time");
   paying.paid_output->preceding_display.reset();
@@ -800,6 +801,44 @@ inline void CheckRollingPhysicalLimit() {
     input.paid_output->wake_tail_ms = 0.;
     Check(tearing.call_at == playout::Choose(synced, input).call_at,
           "VFG synchronized wake compensation does not change the Sync0 route");
+  }
+  {
+    // Stray #1273: I3 was already prepared. Waiting to D - cap_period
+    // behind the accepted I2 spent the room the two physical scans could use.
+    constexpr double full_scan = 1000. / 120.;
+    constexpr double wake_delay = .329;
+    const playout::Group synced{.base_at = 48.126, .multiplier = 4};
+    playout::Phase image{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 22.243,
+                         .call_to_scan_ms = 5.297212};
+    const playout::Opportunity slot{.display_at = 31.381, .writable_at = 23.261};
+    playout::Observation input{.source = synced.source, .now = 23.261, .opportunities = {&slot, 1},
+        .phases = {&image, 1}, .last_phase = 2, .base_ready = true,
+        .paid_output = playout::PaidGroupOutput{.period_ms = interval, .full_scan_ms = full_scan,
+            .first_scan = slot.display_at, .base_call_tail_ms = 2., .source_next = 57.53,
+            .image = {.record_ms = .134, .gpu_copy_ms = 4.72, .submit_ms = .183},
+            .base = {.record_ms = .134, .gpu_copy_ms = 4.72, .submit_ms = .183},
+            .preceding_display = 29.257636, .preceding_queued = true, .wake_tail_ms = .1},
+        .last_phase_accepted_at = 23.2565};
+    const auto selected = playout::Choose(synced, input);
+    Check(selected.action == playout::Action::IMAGE && selected.phase == 3
+              && selected.call_at && *selected.call_at < 34.
+              && selected.display_at && *selected.display_at >= 29.257636 + full_scan,
+          "VFG a timed same-pair I2 leaves room for I3 and B without a late nominal cap slot");
+    image.copy_enqueued = image.copy_retired = true;
+    input.now = *selected.call_at + wake_delay;
+    Check(playout::Choose(synced, input).phase == 3,
+          "VFG a real same-prefix wake and retired I3 still fit with the frozen B");
+    input.paid_output->preceding_queued = false;
+    Check(playout::Choose(synced, input).phase == 3,
+          "VFG the same wake keeps I3 available after its predecessor reports");
+    input.paid_output->preceding_queued = true;
+    input.paid_output->following_base_call_floor = 48.126;
+    Check(playout::Choose(synced, input).action == playout::Action::BASE,
+          "VFG a queued I2 cannot waive the shared counting limit for B");
+    input.paid_output->following_base_call_floor = 0.;
+    input.paid_output->preceding_display = 36.;
+    Check(playout::Choose(synced, input).action == playout::Action::BASE,
+          "VFG reaching I3 cannot advance a truly unavailable full scan");
   }
   {
     const playout::Group tight{.base_at = 37.332, .multiplier = 3};
