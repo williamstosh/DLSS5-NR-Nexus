@@ -438,40 +438,27 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
       call = std::max(call, group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due));
     }
     call = std::max(call, phase.paid_call_floor);
-    // Source credit shapes a steady group; it cannot invalidate a pair of
-    // physical opportunities that can still deliver this B on time.
-    const auto preferred = std::max(call, output.source_next - (group.multiplier - 1) * output.period_ms);
-    const auto try_call = [&](double at) -> std::optional<double> {
-      const auto image = work.Project(start, at);
-      const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
-      const auto base_floor = output.one_per_second
-          ? std::max({output.following_base_call_floor, image.submit_at + 1000., display + 1000. - output.base_call_tail_ms})
-          : output.following_base_call_floor;
-      const auto base = output.base.Project(image.accepted_at, base_floor);
-      const auto earliest_base = std::max({base.display_at, base.submit_at + output.base_call_tail_ms,
-                                           display + output.full_scan_ms});
-      if (display >= due || earliest_base > due) return std::nullopt;
-      return display;
-    };
-    auto selected_call = preferred;
-    auto display = try_call(selected_call);
-    if (!display && preferred > call) {
-      selected_call = call;
-      display = try_call(selected_call);
-    }
-    if (!display) continue;
+    const auto image = work.Project(start, call);
+    const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
+    const auto base_floor = output.one_per_second
+        ? std::max({output.following_base_call_floor, image.submit_at + 1000., display + 1000. - output.base_call_tail_ms})
+        : output.following_base_call_floor;
+    const auto paid_floor = std::max(output.source_next, image.submit_at) + (2. - group.multiplier) * output.period_ms;
+    const auto base = output.base.Project(image.accepted_at, std::max(base_floor, paid_floor));
+    const auto earliest_base = std::max({base.display_at, base.submit_at + output.base_call_tail_ms,
+                                         display + output.full_scan_ms});
+    if (display >= due || earliest_base > due) continue;
     if (phase.state == PhaseState::READABLE && start <= input.now) {
-      return {.action = Action::IMAGE, .phase = phase.index, .display_at = display, .call_at = selected_call};
+      return {.action = Action::IMAGE, .phase = phase.index, .display_at = display, .call_at = call};
     }
     const auto latest = due - std::max(output.base.record_ms + output.base_call_tail_ms,
                                        output.base.Project(0., 0.).display_at);
     if (input.now < latest) wake = std::min(wake, (start > input.now ? std::min(start, latest) : latest));
   }
   if (std::isfinite(wake)) return {.wake_at = wake};
-  const auto last_call = due - output.base_call_tail_ms;
-  const auto preferred = output.source_next - (input.last_phase != 0 ? (group.multiplier - 1) * output.period_ms : 0.);
   return {.action = Action::BASE, .display_at = due,
-          .call_at = (input.last_phase + 1 == group.multiplier ? last_call : std::min(preferred, last_call))};
+          .call_at = (input.last_phase + 1 == group.multiplier
+                          ? std::optional(due - output.base_call_tail_ms) : std::nullopt)};
 }
 
 // Compare the next two real driver admissions before occupying the buffer

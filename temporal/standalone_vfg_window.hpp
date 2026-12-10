@@ -819,11 +819,8 @@ class Window {
   HRESULT PresentPhysical(Pending& pending, UINT sync, UINT flags, uint32_t phase,
                           uint32_t buffer_index, uint64_t copy_value,
                           const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
-                          const Backpressure* source_grant, bool needs_source_grant, bool* source_deferred) noexcept;
+                          const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred) noexcept;
 
-#if defined(NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT)
-  inline static HWND fixture_foreground_ = nullptr;
-#endif
   ReadSettings settings_ = nullptr;
   Settings current_settings_;
   ComPtr<IDXGISwapChain4> chain_;
@@ -2121,11 +2118,7 @@ inline void Window::RefreshDisplayVrr() noexcept {
     source_to_output_.reset();
     AdvancePacingEpoch();
   };
-#if defined(NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT)
-  const auto foreground = fixture_foreground_ != nullptr ? fixture_foreground_ : GetForegroundWindow();
-#else
   const auto foreground = GetForegroundWindow();
-#endif
   const bool was_foreground = display_foreground_;
   display_foreground_ = (hwnd_ != nullptr && foreground == hwnd_ && monitor_ != nullptr);
   if (!display_foreground_) {
@@ -2672,7 +2665,7 @@ inline HRESULT Window::PresentPhysical(
     Pending& pending, UINT sync, UINT flags, uint32_t phase,
     [[maybe_unused]] uint32_t buffer_index, [[maybe_unused]] uint64_t copy_value,
     const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
-    const Backpressure* source_grant, bool needs_source_grant, bool* source_deferred) noexcept {
+    const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred) noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = xefg_stage_timing;
   const bool tracing = trace::Enabled();
@@ -2688,7 +2681,7 @@ inline HRESULT Window::PresentPhysical(
       pending.base_readiness.pending_at_present = pending.base_readiness.Pending();
     }
     called = Clock::now();
-    const bool uses_source_grant = needs_source_grant
+    const bool uses_source_grant = driver_paces_source
         || (budget != nullptr && budget->mode == pacing::playout::SubmitBudget::Mode::SOURCE_GROUP);
     if (called < budget_target
         || (uses_source_grant && source_grant != nullptr && (source_grant->Cancelled() || !source_grant->SourceBudgetMatches(current_settings_)
@@ -3100,8 +3093,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           .one_per_second = cap == 1,
           .image = image, .base = base});
     }
-    const bool use_paid = paid_output && base_slot_ready && pending.retry_phase != 0u
-        && (!pending.playout || pending.playout_clock_epoch == pacing_epoch_);
     // A paid source reserves one group; B-only and unpaid sources reserve
     // individual calls. Both spend the same one-second physical allowance.
     std::optional<playout::CappedOutput> capped_output;
@@ -3261,10 +3252,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           } else if (vrr_cap && physical_budget) {
             auto budget = *physical_budget;
             if (group_borrow) budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
-            auto hard_floor = std::max(rolling_floor,
-                Milliseconds(physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(i)).time_since_epoch())));
-            if (!use_paid) hard_floor = std::max(hard_floor, budget.Earliest(multiplier - 1, call_tail(i)));
-            phases[phase_count - 1].paid_call_floor = hard_floor;
+            phases[phase_count - 1].paid_call_floor = std::max({rolling_floor, budget.Earliest(multiplier - 1, call_tail(i)),
+                Milliseconds(physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(i)).time_since_epoch()))});
           }
         }
       }
@@ -3388,6 +3377,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const bool invalid = pending.playout_clock_epoch != pacing_epoch_ || cancel_output;
       const bool retry_base = pending.retry_phase == 0u;
       const auto natural_base = group.natural_base_at.value_or(group.base_at);
+      const bool use_paid = paid_output && base_slot_ready && !retry_base && !invalid;
       if (capped_successor_natural && capped_output) {
         const auto& cap = *capped_output;
         const auto base_only = capped_base_work.Project(std::max(now, natural_base - group.base_tail_ms),
@@ -3401,13 +3391,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       } else if (capped_successor_natural && use_paid) {
         const auto& paid = *paid_output;
         const auto work = paid.base.WithCopyProgress(base_staged, base_staged && !staged_copy_pending);
-        const auto call_floor = std::max(rolling_floor, Milliseconds(physical_presents_.DisplayCallFloor(
-            cap, TimeAt(quota_tail(0)).time_since_epoch())));
-        const auto base = work.Project(std::max(now, natural_base - base_tail), call_floor);
+        const auto base = work.Project(std::max(now, natural_base - base_tail), std::max(rolling_floor, paid.source_next));
         const auto base_scan = std::max({base.display_at, base.submit_at + paid.base_call_tail_ms, paid.first_scan});
-        const auto next_call = paid.one_per_second
-            ? std::max({paid.following_base_call_floor, base.submit_at + 1000., base_scan + 1000. - paid.base_call_tail_ms})
-            : paid.following_base_call_floor;
+        const auto next_call = std::max(paid.following_base_call_floor,
+                                        std::max(paid.source_next, base.submit_at) + paid.period_ms);
         const auto successor = paid.base.Project(base.accepted_at, next_call);
         successor_due = std::max({*capped_successor_natural, successor.display_at, successor.submit_at + paid.base_call_tail_ms,
                                   base_scan + std::max(paid.period_ms, paid.full_scan_ms)});
@@ -3650,12 +3637,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto source_phase_allowance = (group_borrow && (generated || delivered_image) ? multiplier - 1 : 0u);
     if (source_phase_allowance != 0) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
-    // Paid VRR choices compare their preferred call with the actual rolling
-    // limits. Do not reinstate the source preference at the physical write.
-    // A real B retry is already owed; a source preference cannot re-arm a
-    // wait that was waived by its earlier physical choice.
-    const bool uses_paid_choice = !cancelled() && (use_paid || (paid_output && phase == 0 && pending.retry_phase == 0u));
-    auto budget_target = (submit_budget != nullptr && !fixed && !uses_paid_choice
+    auto budget_target = (submit_budget != nullptr && !fixed
         ? std::max(rolling_due, TimeAt(submit_budget->Earliest(source_phase_allowance, call_tail(phase)))) : rolling_due);
     if (choice.call_at && !cancelled()) budget_target = std::max(budget_target, TimeAt(*choice.call_at));
     if (vrr_cap && !cancelled()) {
@@ -3709,7 +3691,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       bool source_deferred = false;
       const auto result = PresentPhysical(pending, (sync > 0 ? 1u : 0u), generated_flags, phase, copy.destination, copy.read_done,
                                           fixed ? nullptr : submit_budget, budget_target,
-                                          backpressure, (driver_paces_source || uses_paid_choice), &source_deferred);
+                                          backpressure, driver_paces_source, &source_deferred);
       if (source_deferred) continue;
       if (result == S_OK) {
         last_fixed_slot_ = chosen_slot;
@@ -3762,7 +3744,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     bool source_deferred = false;
     const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read,
                                          fixed ? nullptr : submit_budget, budget_target,
-                                         backpressure, (driver_paces_source || uses_paid_choice), &source_deferred);
+                                         backpressure, driver_paces_source, &source_deferred);
     if (source_deferred) continue;
     if (base_attempted != nullptr) *base_attempted = true;
     ObserveBaseReadiness(&pending.base_readiness, Clock::now());
