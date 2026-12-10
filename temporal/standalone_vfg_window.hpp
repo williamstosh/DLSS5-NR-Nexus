@@ -732,11 +732,19 @@ class Window {
     uint64_t read_done = 0;
   };
 
+  struct QueuedSnapshotReady {
+    ComPtr<ID3D12Fence> fence;
+    uint64_t value, epoch, sequence, driver_clock;
+    Clock::time_point at;
+  };
+
   struct BaseReadiness {
     ComPtr<ID3D12Fence> fence;
     uint64_t value = 0, completed = 0;
     Clock::time_point arrival, last_pending, observed_ready;
     bool pending_at_present = false;
+    Clock::time_point ready_before_owner;
+    uint64_t ready_driver_clock = 0;
     uint64_t display_copy = 0;
     Clock::time_point display_submitted, display_pending, display_ready;
     bool display_copy_after_metered_present = false;
@@ -821,14 +829,24 @@ class Window {
   void ResetDisplayClock() noexcept;
   void AdvancePacingEpoch() noexcept;
   void ResetFlipMeterLocked() noexcept;
-  static const QueuedBase* ReadySuccessor(const Pending& pending, const Backpressure* backpressure) noexcept {
+  const QueuedBase* ReadySuccessor(const Pending& pending, const Backpressure* backpressure,
+                                  uint64_t observe_driver_clock = 0) noexcept {
     if (backpressure == nullptr) return nullptr;
     const auto* next = backpressure->queued_base.load(std::memory_order_acquire);
     if (next == nullptr || next->epoch != pending.source.epoch || next->sequence != pending.source.sequence + 1) {
       return nullptr;
     }
     const auto completed = backpressure->snapshots->GetCompletedValue();
-    return completed != UINT64_MAX && completed >= next->value ? next : nullptr;
+    if (completed == UINT64_MAX || completed < next->value) return nullptr;
+    if (observe_driver_clock && (!queued_snapshot_ready_
+        || queued_snapshot_ready_->value != next->value
+        || queued_snapshot_ready_->fence.Get() != backpressure->snapshots
+        || queued_snapshot_ready_->epoch != next->epoch || queued_snapshot_ready_->sequence != next->sequence
+        || queued_snapshot_ready_->driver_clock != observe_driver_clock)) {
+      queued_snapshot_ready_ = QueuedSnapshotReady{.fence = backpressure->snapshots, .value = next->value,
+          .epoch = next->epoch, .sequence = next->sequence, .driver_clock = observe_driver_clock, .at = Clock::now()};
+    }
+    return next;
   }
   Clock::duration SyncReturnReference(UINT sync) const noexcept;
   uint32_t DriverProbeFps(UINT sync, UINT flags) const noexcept;
@@ -890,6 +908,7 @@ class Window {
   uint64_t source_to_output_sample_ = 0;
   bool source_to_output_from_scan_ = false;
   std::optional<Pending> pending_;
+  std::optional<QueuedSnapshotReady> queued_snapshot_ready_;
   // At most two accepted B packets can be in flight in AsyncWindow.
   std::array<BaseReadiness, 2> accepted_base_readiness_;
   Clock::time_point last_output_submit_begin_, last_output_submitted_;
@@ -1837,6 +1856,7 @@ inline void Window::ResetHistory() noexcept {
   source_to_output_.reset();
   source_to_output_sample_ = 0;
   source_to_output_from_scan_ = false;
+  queued_snapshot_ready_.reset();
   last_picture_ = {};
   armed_base_ = 0;
   armed_display_copy_ = 0;
@@ -2012,6 +2032,7 @@ inline void Window::PublishDriverClock(uint32_t fps) noexcept {
   if (static_cast<uint32_t>(previous) == fps && (previous & SYNC_DRIVER_CLOCK_BIT) == sync_bit) return;
   // Receipts in distinct pacing regimes are not interchangeable. Preserve
   // the admitted B and real physical-call ledger; retire only soft estimates.
+  queued_snapshot_ready_.reset();
   submit_cost_ = {};
   post_driver_return_ = {};
   post_meter_return_ = {};
@@ -2723,6 +2744,12 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   auto& pending = pending_.emplace();
   pending.base = frame.complete_base;
   pending.base_readiness = {.fence = base_ready, .value = base_ready_value, .arrival = now};
+  if (const auto ready = std::exchange(queued_snapshot_ready_, std::nullopt);
+      ready && ready->fence.Get() == base_ready && ready->value == base_ready_value
+      && ready->epoch == frame.source_epoch && ready->sequence == frame.source_sequence) {
+    pending.base_readiness.ready_before_owner = ready->at;
+    pending.base_readiness.ready_driver_clock = ready->driver_clock;
+  }
   pending.async_intake = prepared_model != nullptr;
   auto source_clock = now;
   if (history_ && history_->source_clock != Clock::time_point{} && now > history_->arrival) {
@@ -2884,7 +2911,8 @@ inline HRESULT Window::PresentPhysical(
                        || (metered && pending.flip_plan->external_tearing))) {
       // A newly retired successor was absent from the live I-versus-B
       // decision. Reconsider that same image and B before spending a grant.
-      if (const auto* next = ReadySuccessor(pending, source_grant); next != nullptr && next->value != planned_successor) {
+      if (const auto* next = ReadySuccessor(pending, source_grant, external_clock);
+          next != nullptr && next->value != planned_successor) {
         if (started) ResetFlipMeterLocked();
         *source_deferred = true;
         return S_FALSE;
@@ -3315,6 +3343,16 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           .grant_lateness_ms = Milliseconds(physical_return_clock_.ObservedGrantLateness()), .pacing_source_return = driver_paces_source,
           .full_scan_ms = full_scan_ms, .first_scan_at = earliest_distinct_scan});
     }
+    const bool external_tearing = driver_output && cap == 0 && sync == 0 && allow_tearing;
+    const bool observe_early_snapshot = external_tearing && current_settings_.prefer_driver_pacing && flip_target_;
+    // This snapshot was confirmed ready while an older group owned the output.
+    // Its B-only clock includes work on this picture, not the older batch's grants.
+    std::optional<double> metered_natural;
+    if (observe_early_snapshot && full_base_ready && base_copy.ready_driver_clock == driver_token
+        && post_meter_return_[0] > Clock::duration{}) {
+      metered_natural = Milliseconds(base_copy.ready_before_owner + copy_cost_
+                                     + std::max(base_copy_gpu_cost_, submit_cost_) + post_meter_return_[0]);
+    }
     std::optional<playout::PaidGroupOutput> paid_output;
     if (paid_vrr && physical_budget && !cancel_output) {
       auto image = image_work;
@@ -3451,7 +3489,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     bool flip_starts_at_physical_floor = false;
     double flip_first_tail = 0.;
     std::optional<double> flip_latest_external_call;
-    const auto* next = ReadySuccessor(pending, backpressure);
+    const auto* next = ReadySuccessor(pending, backpressure, observe_early_snapshot ? driver_token : 0);
     const auto planned_successor = (next != nullptr ? next->value : 0);
     if (next != nullptr) {
       const auto next_interval = std::max(Clock::duration{1}, next->arrival - pending.source.arrival - pending.source.late_pacing_time);
@@ -3572,6 +3610,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           // A source-to-display sample predicts a useful playout interval only
           // once this model has timed a phase or the current pair has an image.
           natural_b = time_of_source + Milliseconds(*source_to_output_);
+        }
+        if (metered_natural) {
+          natural_b = std::min(natural_b, *metered_natural);
         }
         const auto latest_base = (batch->media ? natural_b : natural_b + source_cycle);
         std::array<double, pacing::MAX_SLOTS> fixed_base_slots{};
@@ -3787,7 +3828,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           && (driver_output || (driver_fps == 0 && physical_return_clock_.ReadyForFlipMeter(DriverProbeFps(sync, flags))))
           && ((native_flags == 0 && sync <= 1) || (sync == 0 && native_flags == DXGI_PRESENT_ALLOW_TEARING));
       auto flip_grants = driver_output;
-      const bool external_tearing = flip_grants && cap == 0 && sync == 0 && allow_tearing;
       if (external_tearing) {
         flip_grants->image.after_receipt_ms = Milliseconds(post_meter_return_[1]);
         flip_grants->base.after_receipt_ms = Milliseconds(post_meter_return_[0]);
@@ -4165,11 +4205,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                            .clock_epoch = pacing_epoch_,
                                            .at = std::max(last_output_submitted_, TimeAt(handoff))};
       }
-      last_base_used_optional_slot_ = pending.used_optional_slot || pending.base_blocked_by_output_limit;
+      last_base_used_optional_slot_ = pending.used_optional_slot || pending.base_blocked_by_output_limit
+          || metered_natural.has_value();
       if (pending.source.sequence != 0) {
-        // The earliest legitimate B-only opportunity remains a clock sample
-        // even when playout chose to use a later opportunity for this B.
-        if (pending.first_base_opportunity) {
+        // Prefer the pre-owner observation to a clock sample that includes
+        // queue residence. Neither a late call nor its report can teach it.
+        if (metered_natural) {
+          RefineSourceToOutput(TimeAt(std::min(*metered_natural, baseline_b)) - pending.source.source_clock,
+                               pending.source.sequence, false);
+        } else if (pending.first_base_opportunity) {
           RefineSourceToOutput(TimeAt(pending.first_base_opportunity->time) - pending.source.source_clock,
                                pending.source.sequence, false);
         } else if (!source_to_output_ && !last_base_used_optional_slot_) {

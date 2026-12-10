@@ -718,6 +718,92 @@ struct WindowPacingFixture {
       Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK && base_attempted && !window.pending_,
             "VFG delivers the same B copy regardless of which display timing can learn");
     }
+    for (const bool same_clock : {false, true}) {
+      constexpr auto natural_tail = 15ms;
+      const auto source = window.history_->sequence + 1;
+      const auto next_arrival = Clock::now() - 51ms;
+      window.history_->arrival = window.history_->source_clock = next_arrival - 34500us;
+      window.history_->late_pacing_time = {};
+      window.PublishDriverClock(116);
+      const auto token = window.DriverClock(0, CAPPED_FLAGS);
+      ComPtr<ID3D12Fence> snapshot;
+      Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&snapshot))),
+            "VFG queued B natural clock owns an actual snapshot fence");
+      const Window::Pending previous{.source = *window.history_};
+      const Window::QueuedBase queued{.value = 1, .epoch = previous.source.epoch, .sequence = source, .arrival = next_arrival};
+      queued_base.store(&queued);
+      const Window::Backpressure backlog{snapshot.Get(), queued_base, draining, draining, test.settings, driver_lease, 0, token};
+      Check(window.ReadySuccessor(previous, &backlog, token) == nullptr && !window.queued_snapshot_ready_,
+            "VFG does not predict an earlier ready time when the queued B fence has not retired");
+      Check(SUCCEEDED(gpu->queue->Signal(snapshot.Get(), queued.value))
+                && SUCCEEDED(snapshot->SetEventOnCompletion(queued.value, nullptr))
+                && window.ReadySuccessor(previous, &backlog, token) == &queued,
+            "VFG observes the exact full B snapshot while its predecessor owns the window");
+      const auto observed_ready = window.queued_snapshot_ready_->at;
+      Check(window.ReadySuccessor(previous, &backlog, token) == &queued
+                && window.queued_snapshot_ready_->at == observed_ready,
+            "VFG keeps the first completed snapshot observation, not a later poll");
+      queued_base.store(nullptr);
+      if (!same_clock) {
+        window.PublishDriverClock(0);
+        window.PublishDriverClock(116);
+        Check(window.DriverClock(0, CAPPED_FLAGS) != token, "same external FPS after rearm is a different clock");
+      }
+
+      const auto next_batch = std::make_shared<Batch>();
+      next_batch->generation = window.model_generation_;
+      next_batch->reference_sequence = previous.source.sequence;
+      next_batch->multiplier = test.settings.multiplier;
+      next_batch->finished = true;
+      const auto next_images = std::make_shared<Images>();
+      next_images->input_ready = next_images->image_ready = snapshot;
+      const Window::PreparedModel model{.batch = next_batch, .images = next_images, .result = WindowResult::READY};
+      const WindowFrameDx12 queued_frame{.source_epoch = queued.epoch, .source_sequence = source,
+          .color_version = source, .enabled = true, .complete_base = base.Get()};
+      Check(window.Prepare(queued_frame, &receipt, next_arrival, 0, snapshot.Get(), queued.value, &model) == WindowResult::READY
+                && receipt.generation_scheduled
+                && window.pending_->base_readiness.ready_before_owner == (same_clock ? observed_ready : Clock::time_point{}),
+            "VFG installs only the matching source and clock's real queued readiness");
+
+      window.worker_->timing_generation = next_batch->generation;
+      window.worker_->playout_service_times[0].Record(17.);
+      window.source_to_output_ = 86ms;
+      window.source_to_output_sample_ = previous.source.sequence;
+      window.source_to_output_from_scan_ = false;
+      window.accepted_base_readiness_ = {};
+      window.copy_cost_ = window.submit_cost_ = 1ms;
+      window.base_copy_gpu_cost_ = 12ms;
+      window.post_meter_return_[0] = 2ms;
+      window.post_driver_return_[0] = 22ms;
+      window.flip_target_.emplace();
+      window.last_physical_epoch_ = window.pacing_epoch_;
+      window.last_output_submitted_ = Clock::now() + 20ms;
+      const auto prior_calls = test.present_count;
+      Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == DXGI_ERROR_WAS_STILL_DRAWING
+                && !base_attempted && test.present_count == prior_calls && window.pending_->playout,
+            "VFG stages the same late B without taking an unearned driver grant");
+      const auto& group = *window.pending_->playout;
+      const auto expected = same_clock ? observed_ready + natural_tail : next_arrival + 86ms;
+      if (!group.natural_base_at || std::abs(*group.natural_base_at - Milliseconds(expected)) >= 0.001
+          || group.base_at > group.natural_base_at.value_or(0.) + 34.5) {
+        std::cerr << "VFG queued anchor same_clock=" << same_clock
+                  << " natural=" << group.natural_base_at.value_or(0.) - Milliseconds(next_arrival)
+                  << " expected=" << Milliseconds(expected - next_arrival)
+                  << " D=" << group.base_at - Milliseconds(next_arrival)
+                  << " source=" << group.source.sequence
+                  << " cycle=" << window.pending_->playout_source_period << '\n';
+      }
+      Check(group.natural_base_at && std::abs(*group.natural_base_at - Milliseconds(expected)) < 0.001
+                && group.base_at <= *group.natural_base_at + 34.5,
+            "VFG freezes the new B from its own measured readiness, never the earlier owner's residence");
+      window.last_output_submitted_ = Clock::now() - 20ms;
+      Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK
+                && base_attempted && test.present_count == prior_calls + 1 && !window.pending_,
+            "VFG delivers the same native B on the retained external permit");
+      Check(!same_clock || (window.last_base_used_optional_slot_ && window.source_to_output_ < 86ms),
+            "a later display receipt cannot restore old next_batch residence to the sampled B clock");
+      expect_pixels(base_pixels, "VFG queued readiness did not change which B pixels were submitted");
+    }
     window.BeginResize();
     Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
           "VFG output rebuild discards the prior output's budget and submit anchor");
