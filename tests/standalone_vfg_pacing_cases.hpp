@@ -1588,6 +1588,28 @@ inline void Run() {
     Check(owed && owed->call_at == base->call_at && owed->phase == 0,
           "do not postpone the only remaining real B or insert an extra frame when its deadline tightens");
   }
+  {
+    // cd9 result, source 1110: actual first FRL grant ~25.758ms; a prior
+    // same-clock B report left a 1.0972ms residual, but no positive I tail.
+    constexpr double period = 1000. / 116;
+    constexpr double first = 25.758, due = 54.500, base_residual = 1.0972;
+    constexpr std::array stages{
+        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 18.716},
+        playout::Phase{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 21.027},
+        playout::Phase{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 23.137}};
+    const std::array earliest{first, first + period, first + 2 * period, first + 3 * period + base_residual};
+    const auto meter = PlanFlipMeter(4, first, period, period, due, stages, earliest, {}, first, true);
+    Check(!PlanFlipMeter(4, first, period, period, due, stages, earliest, {}, first)
+              && meter && meter->DisplayAt(1) == first && meter->DisplayAt(0) >= earliest.back()
+              && meter->DisplayAt(0) <= due && meter->Step() > 8.98 && meter->Step() < 9.,
+          "use the legal batch interval instead of rejecting an arbitrary preferred spacing");
+    auto later = earliest;
+    later[1] = first + 9.2;
+    const auto room = PlanFlipMeter(4, first, period, period, due, stages, later, {}, first, true);
+    Check(room && room->DisplayAt(2) >= later[1] && room->DisplayAt(0) <= due
+              && !PlanFlipMeter(4, first, period, period, first + 3 * 9.19, stages, later, {}, first, true),
+          "the solution must honor every projected slot, not only the terminal B");
+  }
   CheckDriverGrants();
   {
     using namespace playout;

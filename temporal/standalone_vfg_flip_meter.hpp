@@ -51,7 +51,14 @@ inline std::optional<FlipMeterPlan> PlanFlipMeter(
       || earliest_outputs.size() != outputs || phases.front().state != PhaseState::READABLE
       || !(preferred_step > 0.) || !std::isfinite(preferred_step) || !std::isfinite(first_display)
       || !std::isfinite(base_due) || !std::isfinite(physical_minimum)) return std::nullopt;
-  const auto minimum = std::max(0., physical_minimum);
+  auto minimum = std::max(0., physical_minimum);
+  if (external_tearing) {
+    // Each projected output supplies a lower bound on the configurable
+    // spacing. A slower B tail must not reject an otherwise feasible batch.
+    for (uint32_t index = 1; index < outputs; ++index) {
+      minimum = std::max(minimum, (earliest_outputs[index] - first_display) / index);
+    }
+  }
   const auto maximum = (base_due - first_display) / (outputs - 1);
   if (maximum <= 0. || maximum < minimum) return std::nullopt;
   // The driver takes a float batch period. Project exactly the spacing we
