@@ -598,6 +598,44 @@ struct WindowPacingFixture {
               && receipt.first_read_value == expired_copy && !window.pending_,
           "VFG falls back with the same B and copy after the expired driver slot");
     expect_pixels(base_pixels, "VFG fallback preserves the staged B after missing a driver slot");
+
+    for (const bool metered : {false, true}) {
+      const auto sequence = (metered ? 8u : 7u);
+      const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = sequence,
+          .color_version = sequence, .complete_base = base.Get()};
+      Check(window.Prepare(frame, &receipt, Clock::now(), 0, gpu->fence.Get(), gpu->serial, &base_only) == WindowResult::WARMING,
+            "VFG copy timing fixture opens the next B");
+      ComPtr<ID3D12Fence> gate;
+      Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))),
+            "VFG copy timing fixture blocks the same output queue");
+      const auto signal = [](ID3D12Fence* fence) { fence->Signal(1); };
+      const std::unique_ptr<ID3D12Fence, decltype(signal)> unblock(gate.Get(), signal);
+      window.last_output_metered_ = metered;
+      window.last_physical_epoch_ = window.pacing_epoch_;
+      window.base_copy_gpu_cost_ = {};
+      window.base_copy_ready_samples_ = {};
+      Check(SUCCEEDED(gpu->queue->Wait(gate.Get(), 1)) && window.PrepareBaseCopy(*window.pending_, true) == S_OK,
+            "VFG records B behind an output fence that has not retired");
+      auto& prepared = window.pending_->base_readiness;
+      const auto enqueued = prepared.display_submitted;
+      window.ObserveBaseReadiness(&prepared, enqueued + 6ms);
+      Check(prepared.display_pending == enqueued + 6ms && prepared.display_ready == Clock::time_point{},
+            "VFG did not see a copy retire while its real fence was held");
+      // A software fallback/native receipt can change the current owner
+      // before observation, but not the owner this copy was queued behind.
+      window.last_output_metered_ = !metered;
+      Check(SUCCEEDED(gate->Signal(1))
+                && SUCCEEDED(window.worker_->d3d_done->SetEventOnCompletion(prepared.display_copy, nullptr)),
+            "VFG waits for the identical WARP copy before comparing training");
+      window.ObserveBaseReadiness(&prepared, enqueued + 8ms);
+      const auto samples = window.base_copy_ready_samples_.Durations();
+      Check(prepared.display_ready == enqueued + 8ms
+                && window.base_copy_gpu_cost_ == (metered ? Clock::duration{} : Clock::duration(6ms))
+                && (metered ? samples.empty() : (samples.size() == 1 && samples.front() == 7.)),
+            "VFG observes real copy readiness without training software on a driver-paced queue");
+      Check(window.Present(0, CAPPED_FLAGS, &receipt, &base_attempted) == S_OK && base_attempted && !window.pending_,
+            "VFG delivers the same B copy regardless of which display timing can learn");
+    }
     window.BeginResize();
     Check(!window.next_budget_submission_ && window.last_output_submit_begin_ == Clock::time_point{},
           "VFG output rebuild discards the prior output's budget and submit anchor");

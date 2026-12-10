@@ -738,6 +738,7 @@ class Window {
     bool pending_at_present = false;
     uint64_t display_copy = 0;
     Clock::time_point display_submitted, display_pending, display_ready;
+    bool display_copy_after_metered_present = false;
 
     [[nodiscard]] bool Pending() const noexcept { return fence != nullptr && completed < value; }
   };
@@ -2125,9 +2126,9 @@ inline void Window::ObserveBaseReadiness(BaseReadiness* base, Clock::time_point 
     return;
   }
   base->display_ready = now;
-  if (base->display_pending != Clock::time_point{}) {
-    // A blocked CPU Present can span most of this bracket after the copy
-    // already completed. Only charge time the actual fence was still pending.
+  if (base->display_pending != Clock::time_point{} && !base->display_copy_after_metered_present) {
+    // A blocked CPU Present can outlast the copy. Also keep driver flip
+    // cadence, which can hold this queue's earlier work, out of software cost.
     const auto copy_start = std::max(base->display_submitted, base->observed_ready);
     MeasureDuration(base->display_pending - copy_start, &base_copy_gpu_cost_);
     const auto completed_at = base->display_pending + (now - base->display_pending) / 2;
@@ -2153,6 +2154,7 @@ inline HRESULT Window::PrepareBaseCopy(Pending& pending, bool nonblocking) noexc
   pending.copied_to = destination;
   pending.generated_copy.reset();
   base.display_copy = last_read;
+  base.display_copy_after_metered_present = last_output_metered_ && last_physical_epoch_ == pacing_epoch_;
   base.display_submitted = Clock::now();
   base.display_pending = {};
   base.display_ready = {};
