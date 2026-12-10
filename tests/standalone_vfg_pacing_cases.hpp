@@ -949,6 +949,25 @@ inline void CheckDriverGrants() {
     Check(no_second.call_at && *no_second.call_at > clock.last_return + p + 1.,
           "an unavailable following phase forced the natural first-image timing earlier");
   }
+  {
+    // The I and B have different post-acceptance tails on the same physical clock.
+    Admission admission{.source = src, .source_at = 0., .source_period_ms = 23.937,
+                        .first_image_tail_ms = .85, .base_tail_ms = 2.493, .multiplier = 3,
+                        .sample_model_generation = 7, .first_phase_estimate_ms = 18.885,
+                        .latest_base_at = 50., .natural_base_at = 20.,
+                        .minimum_output_period_ms = p};
+    DriverReturnBudget clock{.period_ms = p, .last_return = 12.2256, .image = work, .base = work};
+    clock.image.after_receipt_ms = .589;
+    clock.base.after_receipt_ms = 1.210;
+    const auto admitted = Admit(admission, &clock);
+    const auto b_on_third = 12.2256 + 3 * p + 1.210;
+    Check(admitted.base_at >= b_on_third - 1e-8, "the last B grant was valued with I1's display tail");
+    admission.latest_base_at = 35.;
+    Check(Admit(admission, &clock).base_at == 35., "the driver's group crossed an already owed source deadline");
+    Check(admitted.preferred_base_at && *admitted.preferred_base_at < admitted.base_at
+          && std::abs(admitted.PhaseAt(1) - (12.2256 + p + .589)) < 1e-8,
+          "B's display tail unnecessarily deferred the first image");
+  }
   // A late picture has no external wait left. Time spent on the copy remains outer work.
   const auto natural = driver.Project(work, 67., 67., 44.867);
   Check(std::abs(natural.submit_at - 67.2) < 1e-8 && std::abs(natural.accepted_at - 67.32) < 1e-8,
@@ -965,14 +984,15 @@ inline void CheckDriverGrants() {
     Check(projected.submit_at + .19 + work.submit_ms < next - phase / 16.,
           "a disabled driver could self-confirm on the presenter's own new entry clock");
   }
+  DriverReturnBudget admission_clock{.period_ms = p, .last_return = 46. - p};
   auto group = Admit({.source = src, .source_at = 0., .source_period_ms = 3*p, .first_image_tail_ms = .2,
       .base_tail_ms = 1., .multiplier = 3, .sample_model_generation = 7, .first_phase_estimate_ms = 31.,
-      .latest_base_at = 70., .natural_base_at = 45., .minimum_output_period_ms = p, .first_output_floor = 46.});
+      .latest_base_at = 70., .natural_base_at = 45., .minimum_output_period_ms = p}, &admission_clock);
   Check(std::abs(group.base_at - (46. + 2*p)) < 1e-8 && group.step_ms == p,
         "frozen source group offered windows the physical owner cannot open");
   group = Admit({.source = src, .source_at = 0., .source_period_ms = 3*p, .first_image_tail_ms = .2,
       .base_tail_ms = 1., .multiplier = 3, .sample_model_generation = 7, .first_phase_estimate_ms = 31.,
-      .latest_base_at = 51., .natural_base_at = 45., .minimum_output_period_ms = p, .first_output_floor = 46.});
+      .latest_base_at = 51., .natural_base_at = 45., .minimum_output_period_ms = p}, &admission_clock);
   Check(group.base_at == 51., "an older physical group rolled delay through a bounded new B");
 }
 

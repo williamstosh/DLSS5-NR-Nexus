@@ -3320,16 +3320,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         pending.playout = playout::Admit({
             .source = identity, .source_at = time_of_source, .source_period_ms = source_cycle,
-             .first_image_tail_ms = (driver_output ? driver_output->image.Project(0., 0.).display_at
-                 : paid_output ? std::max(paid_output->image.Project(0., 0.).display_at,
-                 paid_output->image.record_ms + call_tail(1)) : image_tail), .base_tail_ms = base_tail, .multiplier = multiplier,
+            .first_image_tail_ms = (paid_output ? std::max(paid_output->image.Project(0., 0.).display_at,
+                paid_output->image.record_ms + call_tail(1)) : image_tail), .base_tail_ms = base_tail, .multiplier = multiplier,
             .sample_model_generation = playout_service_generation_, .first_phase_samples_ms = {i1_timing.data(), first_count},
             .first_phase_estimate_ms = first_estimate,
             .latest_base_at = latest_base, .natural_base_at = natural_b,
-             .fixed_base_slots = {fixed_base_slots.data(), fixed_base_count},
-             .minimum_output_period_ms = (driver_output ? driver_period : paid_output ? cap_period : 0.),
-             .first_output_floor = (driver_output ? std::optional(driver_output->last_return + driver_period
-                 + driver_output->image.after_receipt_ms) : std::nullopt)});
+            .fixed_base_slots = {fixed_base_slots.data(), fixed_base_count},
+            .minimum_output_period_ms = (driver_output ? driver_period : paid_output ? cap_period : 0.),
+            .physical_writable_at = writable}, driver_output ? &*driver_output : nullptr);
         pending.playout_clock_epoch = pacing_epoch_;
         pending.playout_baseline_b = baseline_b;
         pending.playout_source_period = source_cycle;

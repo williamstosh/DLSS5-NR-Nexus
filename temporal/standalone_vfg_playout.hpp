@@ -74,7 +74,7 @@ struct Admission {
   // Include the same fractional-cap grid used by the physical owner.
   std::span<const double> fixed_base_slots;
   double minimum_output_period_ms = 0.;
-  std::optional<double> first_output_floor;
+  double physical_writable_at = 0.;
 };
 
 struct Group {
@@ -85,14 +85,17 @@ struct Group {
   std::optional<double> first_image_at;
   std::optional<double> natural_base_at;
   std::optional<double> first_readable_at;
+  // Holding room for B's distinct display tail must not move an image's preferred time.
+  std::optional<double> preferred_base_at;
 
   double PhaseAt(uint32_t index, std::optional<double> previous_base_output_at = {}) const noexcept {
+    const auto preferred = preferred_base_at.value_or(base_at);
     if (previous_base_output_at && std::isfinite(*previous_base_output_at)
-        && *previous_base_output_at < base_at) {
-      return std::lerp(*previous_base_output_at, base_at, static_cast<double>(index) / multiplier);
+        && *previous_base_output_at < preferred) {
+      return std::lerp(*previous_base_output_at, preferred, static_cast<double>(index) / multiplier);
     }
     if (index == 1 && first_image_at) return *first_image_at;
-    return base_at - static_cast<double>(multiplier - index) * step_ms;
+    return preferred - static_cast<double>(multiplier - index) * step_ms;
   }
 
   // One source admission has paid for these outputs. Place the whole group
@@ -340,7 +343,7 @@ struct Choice {
 
 // Called once at source admission. No displayed/accepted previous-B time enters
 // the new source clock. A new lateness observation cannot extend an admitted D.
-inline Group Admit(const Admission& input) noexcept {
+inline Group Admit(const Admission& input, const DriverReturnBudget* driver = nullptr) noexcept {
   const auto multiplier = std::clamp(input.multiplier, 2u, 8u);
   const auto base_tail = (std::isfinite(input.base_tail_ms) && input.base_tail_ms >= 0. ? input.base_tail_ms : 0.);
   Group group{.source = input.source, .base_at = input.source_at + base_tail,
@@ -386,14 +389,29 @@ inline Group Admit(const Admission& input) noexcept {
     return group;
   }
   group.first_readable_at = input.source_at + readable;
-  const auto first = std::max(input.source_at + (readable + input.first_image_tail_ms),
-                              input.first_output_floor.value_or(-std::numeric_limits<double>::infinity()));
   const auto tail = (multiplier - 1) * group.step_ms;
+  auto first = input.source_at + (readable + input.first_image_tail_ms);
+  double terminal = earliest;
+  if (driver) {
+    const auto open = std::max(*group.first_readable_at, input.physical_writable_at);
+    const auto image = driver->Project(driver->image, open, driver->local_call_floor, driver->last_return);
+    first = image.display_at;
+    auto returned = image.accepted_at;
+    for (uint32_t i = 2; i < multiplier; ++i) {
+      returned = driver->Project(driver->image, returned, driver->following_local_floor, returned).accepted_at;
+    }
+    // The last admitted picture is B. Its own copy and receipt-to-display
+    // tail are priced here just as they are when choosing each emitted I.
+    terminal = std::max(earliest, driver->Project(driver->base, returned, driver->following_local_floor,
+                                                  returned).display_at);
+  }
   const auto image_aligned_base = first + tail;
-  group.base_at = align(std::max(earliest, image_aligned_base));
+  const auto preferred = align(std::max(earliest, image_aligned_base));
+  group.base_at = align(std::max(terminal, image_aligned_base));
+  if (driver) group.preferred_base_at = preferred;
   // Preserve the measured first-imaging anchor across fractional subtraction
-  // at a large clock origin. A clipped D shifts the entire group.
-  group.first_image_at = (group.base_at == image_aligned_base ? first : group.base_at - tail);
+  // at a large clock origin. A clipped preference shifts the source targets.
+  group.first_image_at = (preferred == image_aligned_base ? first : preferred - tail);
   return group;
 }
 
@@ -527,9 +545,10 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
   if (std::isfinite(wake)) return {.wake_at = wake};
   // Nothing to gain by waiting for an absent I. Only a genuinely slower
   // source with all its I delivered still needs its remaining source spacing.
+  const auto preferred = std::min(due, group.preferred_base_at.value_or(due));
   const auto source_floor = (!in.base_retry && in.last_phase + 1 == group.multiplier && group.step_ms > meter.period_ms
-      && due - meter.base.after_receipt_ms > next
-      ? std::max(writable, due - meter.base.after_receipt_ms - meter.base.submit_ms) : revocable_until);
+      && preferred - meter.base.after_receipt_ms > next
+      ? std::max(writable, preferred - meter.base.after_receipt_ms - meter.base.submit_ms) : revocable_until);
   const auto base_call = meter.EntryFloor(meter.base, std::max(meter.local_call_floor, source_floor), meter.last_return);
   return {.action = in.base_retry ? Action::RETRY_BASE : Action::BASE, .display_at = std::max(next, base_call + meter.base.submit_ms) + meter.base.after_receipt_ms,
           .call_at = base_call};
