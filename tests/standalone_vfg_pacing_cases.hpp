@@ -1610,6 +1610,26 @@ inline void Run() {
               && !PlanFlipMeter(4, first, period, period, first + 3 * 9.19, stages, later, {}, first, true),
           "the solution must honor every projected slot, not only the terminal B");
   }
+  {
+    // Uncapped source 1585: the software quote consumes all the interval
+    // remaining after 53.089ms. A later entry cannot reuse that exact quote.
+    constexpr double due = 70.387, source_step = 27.408 / 4.;
+    constexpr std::array phases{
+        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 49.895},
+        playout::Phase{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 52.434},
+        playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 60.989}};
+    constexpr std::array open{51.802, 54.141, 62.696, 64.};
+    auto old = PlanFlipMeter(4, 53.089, source_step, 0., due, phases, open);
+    auto prepared = PlanFlipMeter(4, 53.089, source_step, 0., due, phases, open, {}, 51.955, false, true);
+    Check(old && !old->ReanchorFirst(53.089 + .05)
+              && prepared && prepared->uncapped_tearing && prepared->ReanchorFirst(51.802 + .05)
+              && prepared->DisplayAt(0) <= due && prepared->DisplayAt(3) >= open[2],
+          "quote a prepared uncapped first frame with room for the physical entry and keep the original B");
+    auto unavailable = open;
+    unavailable[2] = 66.;
+    Check(!PlanFlipMeter(4, 53.089, source_step, 0., 69., phases, unavailable, {}, 51.955, false, true),
+          "a late third image or earlier competing B still prevents quoting a full batch");
+  }
   CheckDriverGrants();
   {
     using namespace playout;

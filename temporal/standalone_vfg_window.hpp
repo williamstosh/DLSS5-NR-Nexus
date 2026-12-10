@@ -3486,7 +3486,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     std::optional<double> successor_due, capped_successor_natural;
     std::optional<FlipMeterPlan> flip_candidate;
     bool flip_paces = false;
-    bool flip_starts_at_physical_floor = false;
+    bool flip_starts_at_physical_floor = false, prepare_uncapped_flip_first = false;
     double flip_first_tail = 0.;
     std::optional<double> flip_latest_external_call;
     const auto* next = ReadySuccessor(pending, backpressure, observe_early_snapshot ? driver_token : 0);
@@ -3823,10 +3823,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto minimum_step = std::max({full_scan_ms, cap_period, driver_period});
       const auto flip_due = successor_due ? std::min(image_limit, *successor_due - minimum_step) : image_limit;
       const auto native_flags = flags & ~DXGI_PRESENT_DO_NOT_WAIT;
+      const auto driver_probe = DriverProbeFps(sync, flags);
       const bool flip_eligible = current_settings_.prefer_driver_pacing && flip_target_
           && !pending.flip_meter_refused && !invalid && !batch->media
-          && (driver_output || (driver_fps == 0 && physical_return_clock_.ReadyForFlipMeter(DriverProbeFps(sync, flags))))
+          && (driver_output || (driver_fps == 0 && physical_return_clock_.ReadyForFlipMeter(driver_probe)))
           && ((native_flags == 0 && sync <= 1) || (sync == 0 && native_flags == DXGI_PRESENT_ALLOW_TEARING));
+      const bool uncapped_tearing = cap == 0 && driver_fps == 0 && driver_probe == 0
+          && !fixed && sync == 0 && allow_tearing;
       auto flip_grants = driver_output;
       if (external_tearing) {
         flip_grants->image.after_receipt_ms = Milliseconds(post_meter_return_[1]);
@@ -3865,6 +3868,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
       } else if (flip_eligible && full_base_ready && last_phase == 0 && choice.action == playout::Action::IMAGE
                  && choice.phase == 1 && phase_count == multiplier - 1 && (!cap || cap >= multiplier)) {
+        prepare_uncapped_flip_first = uncapped_tearing && !phases.front().copy_enqueued;
         const bool confirmed_predecessor = !driver_output && !fixed && last_output_metered_ && last_output_was_base_
             && last_physical_epoch_ == pacing_epoch_ && flip_first_report_tail_ > Clock::duration{}
             && physical_presents_.LatestExactReport(last_output_ordinal_).has_value();
@@ -3893,6 +3897,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             earliest_outputs[index] = at.display_at;
             projected_return = at.accepted_at;
             projected_display = at.display_at;
+          } else if (uncapped_tearing) {
+            earliest_outputs[index] = (phase == 0 ? now + base_tail
+                : std::max(now, phases[index].readable_at.value_or(now)) + phases[index].tail_ms);
           } else {
             const double call_to_display = phase == 0 ? std::max(Milliseconds(submit_cost_), call_tail(0))
                 : index == 0 ? flip_first_tail : std::max(phases[index].call_to_scan_ms, phases[index].physical_submit_ms);
@@ -3904,13 +3911,22 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         // With the last hardware B reported, the ordinary compositor's
         // preferred display slot is not a prerequisite for the next batch.
+        // This frame has already been prepared. Reserve the observed CPU
+        // handoff cost for configuring/entering Present, not another copy or
+        // the compositor's preferred scan. Otherwise a quote pinned to D
+        // expires on the first clock advance at the physical entry.
         const auto continuing_first = (driver_output ? std::optional(earliest_outputs[0])
+            : uncapped_tearing ? std::optional(std::max(earliest_outputs[0], now + flip_first_tail)
+                                              + first.physical_submit_ms)
             : confirmed_predecessor ? std::optional(std::max({earliest_outputs[0], earliest_distinct_scan,
                 now + (first.copy_enqueued ? 0. : image_work.record_ms) + flip_first_tail})) : std::nullopt);
         const auto driver_due = (continuing_first ? std::min(flip_due, choice.retained_paid_base_at.value_or(flip_due)) : flip_due);
-        flip_candidate = PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, driver_due,
-                                      {phases.data(), phase_count}, {earliest_outputs.data(), multiplier},
-                                      {opportunities.data(), fixed ? opportunity_count : 0}, continuing_first, external_tearing);
+        if (!prepare_uncapped_flip_first) {
+          flip_candidate = PlanFlipMeter(multiplier, first_display, group.step_ms, minimum_step, driver_due,
+                                        {phases.data(), phase_count}, {earliest_outputs.data(), multiplier},
+                                        {opportunities.data(), fixed ? opportunity_count : 0}, continuing_first,
+                                        external_tearing, uncapped_tearing);
+        }
         if (flip_candidate && continuing_first) {
           choice.display_at = flip_candidate->DisplayAt(1);
           choice.call_at = external_entry_floor;
@@ -4094,6 +4110,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           MeasureDuration(Clock::now() - start, &copy_cost_);
           pending.generated_copy = copy;
           if (choice.retained_paid_base_at) pending.retained_paid_base_at = choice.retained_paid_base_at;
+          if (prepare_uncapped_flip_first) continue;
         } else {
           if (result != DXGI_ERROR_WAS_STILL_DRAWING && result != S_FALSE) {
             pending.failed_phases |= 1u << phase;
