@@ -262,7 +262,7 @@ struct PaidGroupOutput {
 struct DriverReturnBudget {
   double period_ms = 0., last_return = 0.;
   PresentationWork image, base;
-  double local_call_floor = 0., following_local_floor = 0.;
+  double local_call_floor = 0., following_local_floor = 0., wake_tail_ms = 0.;
 
   PresentationWork::Projection Project(const PresentationWork& work, double start,
                                        double call_floor, double preceding_return) const noexcept {
@@ -439,13 +439,25 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
   const auto next = meter.last_return + meter.period_ms;
   const auto writable = std::max(in.now, in.opportunities.front().writable_at);
   double wake = std::numeric_limits<double>::infinity();
+  double revocable_until = writable;
   for (const auto& phase : in.phases) {
-    if (phase.index <= in.last_phase || phase.index >= group.multiplier || !phase.readable_at
-        || !std::isfinite(*phase.readable_at) || phase.state == PhaseState::UNAVAILABLE
+    if (phase.index <= in.last_phase || phase.index >= group.multiplier || phase.state == PhaseState::UNAVAILABLE
         || (in.retry_phase && in.retry_phase != phase.index)) continue;
+    const auto work = meter.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
+    if (!in.base_retry && phase.state == PhaseState::IN_FLIGHT && next > writable) {
+      // The driver will hold an early DXGI call without allowing us to change
+      // the image. Keep B staged instead, but only inside that same grant and
+      // only if an actual publication could still buy I plus the following B.
+      const auto image = meter.Project(work, writable, meter.local_call_floor, meter.last_return);
+      const auto base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
+      if (image.display_at < due && base.display_at <= due) {
+        const auto lead = std::max(meter.base.submit_ms, work.record_ms + work.submit_ms) + meter.wake_tail_ms;
+        revocable_until = std::max(revocable_until, next - lead);
+      }
+    }
+    if (!phase.readable_at || !std::isfinite(*phase.readable_at)) continue;
     const auto start = std::max(writable, *phase.readable_at);
     if (in.base_retry && (phase.state != PhaseState::READABLE || start > in.now)) continue;
-    const auto work = meter.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
     // Natural source undersupply can leave spare time between pictures; when
     // the driver is the bottleneck, hand it the image as soon as it is ready.
     auto call_floor = std::max(start, meter.local_call_floor);
@@ -477,7 +489,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
   // source with all its I delivered still needs its remaining source spacing.
   const auto base_call = std::max(meter.local_call_floor, (!in.base_retry && in.last_phase + 1 == group.multiplier && group.step_ms > meter.period_ms
       && due - meter.base.after_receipt_ms > next
-      ? std::max(writable, due - meter.base.after_receipt_ms - meter.base.submit_ms) : writable));
+      ? std::max(writable, due - meter.base.after_receipt_ms - meter.base.submit_ms) : revocable_until));
   return {.action = in.base_retry ? Action::RETRY_BASE : Action::BASE, .display_at = std::max(next, base_call + meter.base.submit_ms) + meter.base.after_receipt_ms,
           .call_at = base_call};
 }

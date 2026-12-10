@@ -3067,7 +3067,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto after_image = std::max(physical_presents_.Earliest(cap, sampled),
           vrr_cap ? physical_presents_.DisplayCallFloor(cap, {}, sampled) : Clock::time_point{});
       driver_output.emplace(playout::DriverReturnBudget{driver_period, Milliseconds(last_output_submitted_), image, base,
-          Milliseconds(local_floor), Milliseconds(after_image)});
+          Milliseconds(local_floor), Milliseconds(after_image), timer_tail});
     }
     std::optional<playout::PaidGroupOutput> paid_output;
     if (paid_vrr && physical_budget && !cancel_output) {
@@ -3725,7 +3725,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         || (source_paced && !source_budget_active())) continue;
     if (Clock::now() < budget_target) {
       if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
-      wait_for_submit(budget_target, true);
+      wait_for_submit(budget_target, driver_output ? cap != 0 && budget_target == rolling_due : cap != 0);
       continue;
     }
     // While B was being staged, a previously unavailable phase may have

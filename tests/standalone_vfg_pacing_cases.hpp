@@ -874,6 +874,35 @@ inline void CheckDriverGrants() {
          .base_ready = true, .driver_output = slow_b});
     Check(wait.action == Action::WAIT && wait.wake_at && *wait.wake_at <= 15., "wait overran B's actual copy budget");
   }
+  {
+    // Stray #2209: the driver had not accepted the next picture when I2
+    // published. Holding a staged B is revocable; an early DXGI B is not.
+    Group salvage{.source = src, .base_at = 45.906, .step_ms = p, .multiplier = 3};
+    DriverReturnBudget meter{.period_ms = p, .last_return = 26.491 - p, .image = work, .base = work,
+                             .wake_tail_ms = .12};
+    Opportunity room{21.847, 21.847};
+    Phase pending{.index = 2, .state = PhaseState::IN_FLIGHT};
+    Observation choice{.source = src, .now = 21.847, .opportunities = {&room, 1}, .phases = {&pending, 1},
+                       .last_phase = 1, .base_ready = true, .driver_output = meter};
+    const auto reserve = Choose(salvage, choice);
+    Check(reserve.action == Action::BASE && reserve.call_at && *reserve.call_at > 23.075 && *reserve.call_at < 26.491,
+          "B locked the grant before the in-flight opportunity could change the picture");
+    pending.readable_at = 63.;  // A stale ETA is not evidence that B must enter an uninterruptible driver call.
+    Check(Choose(salvage, choice).call_at == reserve.call_at, "a soft forecast spent an already blocked grant");
+    pending.state = PhaseState::READABLE; pending.readable_at = 23.075; choice.now = 23.075;
+    Check(Choose(salvage, choice).action == Action::IMAGE, "published I2 lost its available grant");
+    pending.state = PhaseState::IN_FLIGHT; pending.readable_at.reset();
+    choice.now = *reserve.call_at;
+    const auto expires = Choose(salvage, choice);
+    Check(expires.action == Action::BASE && expires.call_at == choice.now, "no publication rolled B into another grant");
+    // Stray #2176: even instant work cannot put I and B inside this original D.
+    choice.now = room.writable_at = 30.; choice.driver_output->last_return = 46.430 - 2. * p;
+    salvage.base_at = 42.140;
+    const auto no_room = Choose(salvage, choice);
+    Check(no_room.action == Action::BASE && no_room.call_at == choice.now, "an impossible I delayed B");
+    salvage.base_at = 57.; choice.successor_base_at = 49.;
+    Check(Choose(salvage, choice).call_at == choice.now, "holding B stole the ready successor's grant");
+  }
   const auto natural = driver.Project(work, 67., 67., 44.867);
   Check(std::abs(natural.accepted_at - 67.32) < 1e-8, "late call paid another driver interval");
   auto group = Admit({.source = src, .source_at = 0., .source_period_ms = 3*p, .first_image_tail_ms = .2,
