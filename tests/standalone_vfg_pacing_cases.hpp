@@ -603,6 +603,9 @@ inline void CheckRollingPhysicalLimit() {
             && history.Earliest(1, start + 1s) == start + 2s,
         "VFG projects the following B after an additional I without consuming that I");
   Check(history.Earliest(3) == start + 1s, "VFG a busy or predicted Present consumes no allowance");
+  Check(history.DisplayCallFloor(3, {}, start + 1s, start + 1010ms) == start + 1009ms
+            && history.DisplayCallFloor(1, 2ms, start + 1s, start + 1010ms) == start + 2008ms,
+        "VFG a ready successor looks up the third shared call; small caps include the proposed new displays");
   history.Record(start + 5s);
   Check(history.Earliest(1) == start + 6s && history.Earliest(2) == vfg::Clock::time_point{},
         "VFG a late wake expires old calls and records just the current success");
@@ -663,6 +666,123 @@ inline void CheckRollingPhysicalLimit() {
   paying.successor_base_at = 55.;
   Check(playout::Choose(paid_group, paying).action == playout::Action::IMAGE,
         "VFG a ready successor with a later free slot does not discard the current I2");
+  {
+    // Same-source prefixes observed after editing a cadence preference into a hard floor.
+    constexpr double printed_source_lease = 49.3464;
+    const playout::Group delayed{.base_at = 38.424, .multiplier = 3};
+    playout::Phase picture{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 17.5852,
+                            .call_to_scan_ms = .519};
+    playout::Opportunity opportunity{.display_at = 38.424, .writable_at = 18.};
+    playout::Observation known{.source = delayed.source, .now = 18., .opportunities = {&opportunity, 1},
+        .phases = {&picture, 1}, .base_ready = true,
+        .paid_output = playout::PaidGroupOutput{.period_ms = interval, .base_call_tail_ms = .8,
+            .source_next = printed_source_lease,
+            .image = {.record_ms = .25, .gpu_copy_ms = .4, .submit_ms = .15},
+            .base = {.record_ms = .25, .gpu_copy_ms = .4, .submit_ms = .15},
+            .preceding_display = 13.2231,
+            .base_only = {.record_ms = .25, .gpu_copy_ms = .4, .submit_ms = .15}}};
+    const auto earlier = playout::Choose(delayed, known);
+    Check(earlier.action == playout::Action::IMAGE && earlier.phase == 1 && earlier.call_at && *earlier.call_at < 23.
+              && earlier.retained_paid_base_at == delayed.base_at,
+          "VFG spends an open paid VRR slot to split a long gap instead of enforcing a stale source meter");
+    known.paid_output->retained_base_at = earlier.retained_paid_base_at;
+    known.now = *earlier.call_at;
+    picture.copy_enqueued = picture.copy_retired = true;
+    Check(playout::Choose(delayed, known).action == playout::Action::IMAGE,
+          "VFG retains the same B bound when re-evaluating a staged phase at its physical call");
+    known.paid_output->successor_without_extra = 48.;
+    known.paid_output->after_two_call_floor = 50.;
+    known.paid_output->rolling_limit = VRR_CAP;
+    Check(playout::Choose(delayed, known).action == playout::Action::BASE,
+          "VFG does not borrow the B-after-B rolling allowance from an available successor");
+    known.paid_output->retained_base_at.reset();
+    known.paid_output->successor_without_extra.reset();
+    known.paid_output->following_base_call_floor = 39.4394;
+    Check(playout::Choose(delayed, known).action == playout::Action::BASE,
+          "VFG a real following-base call floor cannot be waived with a source preference");
+    known.paid_output->following_base_call_floor = 0.;
+    known.paid_output->preceding_display.reset();
+    known.phases = {};
+    const auto hot_b = playout::Choose(delayed, known);
+    Check(hot_b.action == playout::Action::BASE && hot_b.call_at && *hot_b.call_at < 38.
+              && hot_b.retained_paid_base_at == delayed.base_at,
+          "VFG the outgoing source prediction cannot keep a real B past its deadline on a cold display clock");
+  }
+  {
+    const playout::Group tight{.base_at = 37.332, .multiplier = 3};
+    const playout::Phase picture{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 20.3454,
+                                  .call_to_scan_ms = 1.432};
+    const playout::Opportunity opportunity{.display_at = 29.452, .writable_at = 22.187};
+    playout::Observation known{.source = tight.source, .now = 22.187, .opportunities = {&opportunity, 1},
+        .phases = {&picture, 1}, .last_phase = 1, .base_ready = true,
+        .paid_output = playout::PaidGroupOutput{.period_ms = interval, .base_call_tail_ms = .216,
+            .source_next = 29.236 + 2.*interval, .image = {.record_ms = .25, .submit_ms = .12},
+            .base = {.record_ms = .2, .submit_ms = .12}, .preceding_display = 22.187,
+            .base_only = {.record_ms = .2, .submit_ms = .12}}};
+    Check(playout::Choose(tight, known).action == playout::Action::BASE,
+          "VFG two approximately 3.63 ms gaps do not justify displacing the shared allowance");
+  }
+  {
+    playout::Group phased{.base_at = 3. * interval, .multiplier = 3};
+    std::array pictures{
+        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 8., .call_to_scan_ms = .2},
+        playout::Phase{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 8., .call_to_scan_ms = 5.}};
+    const playout::Opportunity slot{.display_at = phased.base_at, .writable_at = 8.};
+    playout::Observation known{.source = phased.source, .now = 8., .opportunities = {&slot, 1},
+        .phases = pictures, .base_ready = true,
+        .paid_output = playout::PaidGroupOutput{.period_ms = interval, .base_call_tail_ms = .2, .source_next = 45.,
+            .image = {.record_ms = .1, .submit_ms = .1}, .base = {.record_ms = .1, .submit_ms = .1},
+            .preceding_display = 0., .base_only = {.record_ms = .1, .submit_ms = .1}}};
+    const auto first = playout::Choose(phased, known);
+    Check(first.action == playout::Action::IMAGE && first.phase == 1 && first.display_at
+              && std::abs(*first.display_at - interval) < 1.e-9,
+          "VFG does not exchange a feasible I1 for a later I2 just because one picture splits the initial gap better");
+    known.now = *first.call_at + .1;
+    known.last_phase = 1;
+    known.paid_output->preceding_display = first.display_at;
+    known.paid_output->retained_base_at = first.retained_paid_base_at;
+    const auto second = playout::Choose(phased, known);
+    Check(second.action == playout::Action::IMAGE && second.phase == 2 && second.display_at
+              && std::abs(*second.display_at - 2. * interval) < 1.e-9,
+          "VFG after I1 acceptance rechecks and retains I2 with the same frozen B");
+    known.last_phase = 2;
+    Check(playout::Choose(phased, known).display_at == phased.base_at,
+          "VFG the same B reservation survives both images");
+
+    known.now = 8.;
+    known.last_phase = 0;
+    known.paid_output->preceding_display = 0.;
+    known.paid_output->retained_base_at.reset();
+    known.paid_output->full_scan_ms = 1000. / 120.;
+    pictures[1].call_to_scan_ms = 9.02;
+    const auto earlier_open = playout::Choose(phased, known);
+    Check(earlier_open.action == playout::Action::IMAGE && earlier_open.phase == 1 && earlier_open.call_at
+              && std::abs(*earlier_open.call_at - 8.1) < 1.e-9,
+          "VFG the first image takes the earlier legal slot when its nominal time crowds a known ready next image");
+    known.now = *earlier_open.call_at + .1;
+    known.last_phase = 1;
+    known.paid_output->preceding_display = earlier_open.display_at;
+    known.paid_output->retained_base_at = earlier_open.retained_paid_base_at;
+    Check(playout::Choose(phased, known).phase == 2,
+          "VFG the previously protected next image still reaches the same deadline with its own display tail");
+
+    phased.base_at = 140.;
+    const playout::Opportunity later{.display_at = 140., .writable_at = 119.9};
+    known.now = 119.9;
+    known.opportunities = {&later, 1};
+    pictures[0].readable_at = 119.9;
+    known.phases = {pictures.data(), 1};
+    known.last_phase = 0;
+    known.paid_output->preceding_display = 100.;
+    known.paid_output->preceding_queued = true;
+    known.paid_output->full_scan_ms = 0.;
+    known.paid_output->retained_base_at.reset();
+    known.paid_output->source_next = 170.;
+    const auto before_confirm = playout::Choose(phased, known);
+    Check(before_confirm.action == playout::Action::IMAGE && before_confirm.call_at
+              && *before_confirm.call_at >= phased.PaidCallAt(1, interval, .2),
+          "VFG an earlier candidate does not use an unconfirmed predecessor as permission to advance");
+  }
   paying.successor_base_at.reset();
   paying.paid_output.reset();
   paying.base_retry = true;

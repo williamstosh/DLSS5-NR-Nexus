@@ -254,6 +254,12 @@ struct PaidGroupOutput {
   PresentationWork image, base;
   std::optional<double> preceding_display;
   bool preceding_queued = false;
+  PresentationWork base_only;
+  double base_call_floor = 0.;
+  std::optional<double> retained_base_at;
+  std::optional<double> successor_without_extra;
+  double following_image_call_floor = 0., after_two_call_floor = 0., after_three_call_floor = 0.;
+  uint32_t rolling_limit = 0;
 
   double Terminal(const Group& group, std::optional<double> successor) const noexcept {
     // The successor is an already ready, different B. If it has not generated
@@ -340,6 +346,8 @@ struct Choice {
   std::optional<double> display_at;
   double preferred_advance_ms = 0.;
   std::optional<double> call_at;
+  // This decision uses only physical quota and keeps the incumbent B time.
+  std::optional<double> retained_paid_base_at;
 };
 
 // Called once at source admission. No displayed/accepted previous-B time enters
@@ -424,41 +432,161 @@ inline Group Admit(const Admission& input, const DriverReturnBudget* driver = nu
 inline Choice ChoosePaidGroup(const Group& group, const Observation& input, const PaidGroupOutput& output) noexcept {
   const double due = output.Terminal(group, input.successor_base_at);
   double wake = std::numeric_limits<double>::infinity();
-  for (const auto& phase : input.phases) {
-    if (phase.index <= input.last_phase || phase.index >= group.multiplier || !phase.readable_at
-        || !std::isfinite(*phase.readable_at) || phase.state == PhaseState::UNAVAILABLE
-        || (input.retry_phase && input.retry_phase != phase.index)) continue;
-    const double start = std::max({input.now, *phase.readable_at, input.opportunities.front().writable_at});
-    const auto work = output.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
-    auto call = group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due,
-                                 output.preceding_display, input.last_phase);
-    if (output.preceding_queued) {
-      // A queued predecessor's estimated display can warn that I is early;
-      // it cannot establish that the next physical slot opened sooner.
-      call = std::max(call, group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due));
+  const auto writable = std::max(input.now, input.opportunities.front().writable_at);
+  const auto following_base = [&](const PresentationWork::Projection& image, double display, bool with_preference) {
+    auto floor = output.following_base_call_floor;
+    if (output.one_per_second) {
+      floor = std::max({floor, image.submit_at + 1000., display + 1000. - output.base_call_tail_ms});
     }
-    call = std::max(call, phase.paid_call_floor);
-    const auto image = work.Project(start, call);
-    const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
-    const auto base_floor = output.one_per_second
-        ? std::max({output.following_base_call_floor, image.submit_at + 1000., display + 1000. - output.base_call_tail_ms})
-        : output.following_base_call_floor;
-    const auto paid_floor = std::max(output.source_next, image.submit_at) + (2. - group.multiplier) * output.period_ms;
-    const auto base = output.base.Project(image.accepted_at, std::max(base_floor, paid_floor));
-    const auto earliest_base = std::max({base.display_at, base.submit_at + output.base_call_tail_ms,
-                                         display + output.full_scan_ms});
-    if (display >= due || earliest_base > due) continue;
-    if (phase.state == PhaseState::READABLE && start <= input.now) {
-      return {.action = Action::IMAGE, .phase = phase.index, .display_at = display, .call_at = call};
+    if (with_preference) {
+      floor = std::max(floor, std::max(output.source_next, image.submit_at)
+                                   + (2. - group.multiplier) * output.period_ms);
     }
-    const auto latest = due - std::max(output.base.record_ms + output.base_call_tail_ms,
-                                       output.base.Project(0., 0.).display_at);
-    if (input.now < latest) wake = std::min(wake, (start > input.now ? std::min(start, latest) : latest));
+    const auto base = output.base.Project(image.accepted_at, floor);
+    return std::max({base.display_at, base.submit_at + output.base_call_tail_ms, display + output.full_scan_ms});
+  };
+
+  if (!output.retained_base_at) {
+    for (const auto& phase : input.phases) {
+      if (phase.index <= input.last_phase || phase.index >= group.multiplier || !phase.readable_at
+          || !std::isfinite(*phase.readable_at) || phase.state == PhaseState::UNAVAILABLE
+          || (input.retry_phase && input.retry_phase != phase.index)) continue;
+      const double start = std::max(writable, *phase.readable_at);
+      const auto work = output.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
+      auto call = group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due,
+                                   output.preceding_display, input.last_phase);
+      if (output.preceding_queued) {
+        // A queued predecessor's estimated display can warn that I is early;
+        // it cannot establish that the next physical slot opened sooner.
+        call = std::max(call, group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due));
+      }
+      call = std::max({call, phase.paid_call_floor, output.source_next - (group.multiplier - 1) * output.period_ms});
+      const auto image = work.Project(start, call);
+      const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
+      if (display >= due || following_base(image, display, true) > due) continue;
+      if (phase.state == PhaseState::READABLE && start <= input.now) {
+        return {.action = Action::IMAGE, .phase = phase.index, .display_at = display, .call_at = call};
+      }
+      const auto latest = due - std::max(output.base.record_ms + output.base_call_tail_ms,
+                                         output.base.Project(0., 0.).display_at);
+      if (input.now < latest) wake = std::min(wake, (start > input.now ? std::min(start, latest) : latest));
+    }
   }
   if (std::isfinite(wake)) return {.wake_at = wake};
-  return {.action = Action::BASE, .display_at = due,
-          .call_at = (input.last_phase + 1 == group.multiplier
-                          ? std::optional(due - output.base_call_tail_ms) : std::nullopt)};
+
+  const Choice incumbent{.action = Action::BASE, .display_at = due,
+      .call_at = (input.last_phase + 1 == group.multiplier
+                      ? std::optional(due - output.base_call_tail_ms) : std::nullopt)};
+  const auto base_display = [&](double floor) {
+    const auto base = output.base_only.Project(writable, floor);
+    return std::max({base.display_at, base.submit_at + output.base_call_tail_ms, output.first_scan});
+  };
+  const auto soft_floor = output.source_next - (input.last_phase ? group.multiplier - 1 : 0) * output.period_ms;
+  const auto incumbent_base = base_display(std::max({output.base_call_floor, soft_floor,
+                                                    incumbent.call_at.value_or(writable)}));
+  const auto physical_due = (output.successor_without_extra
+      ? std::min(due, *output.successor_without_extra - std::max(output.period_ms, output.full_scan_ms)) : due);
+  const auto retained = std::min(physical_due, output.retained_base_at.value_or(incumbent_base));
+  if (output.retained_base_at && input.last_phase + 1 == group.multiplier) {
+    return {.action = Action::BASE, .display_at = retained, .call_at = retained - output.base_call_tail_ms,
+            .retained_paid_base_at = retained};
+  }
+  // Only replace an incumbent B action with an actually ready picture that
+  // fits with that B. Two compressed gaps can be worse than the original one.
+  if (output.preceding_display && *output.preceding_display < retained) {
+    const auto previous = *output.preceding_display;
+    const auto error = [&](double gap) {
+      const auto delta = gap - output.period_ms;
+      return delta * delta;
+    };
+    const auto successor_fits = [&](double floor) {
+      if (!output.successor_without_extra) return true;
+      const auto next = output.base.Project(retained - output.base_call_tail_ms + output.base.submit_ms, floor);
+      return std::max(next.display_at, next.submit_at + output.base_call_tail_ms) <= *output.successor_without_extra;
+    };
+    for (const auto& phase : input.phases) {
+      if (phase.index <= input.last_phase || phase.index >= group.multiplier || !phase.readable_at
+          || !std::isfinite(*phase.readable_at) || *phase.readable_at > input.now || phase.state != PhaseState::READABLE
+          || (input.retry_phase && input.retry_phase != phase.index)) continue;
+      auto best_error = error(retained - previous);
+      Choice best;
+      const auto work = output.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
+      auto open = std::max(writable + work.record_ms, phase.paid_call_floor);
+      const auto target = group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, retained,
+                                           previous, input.last_phase);
+      if (output.preceding_queued) {
+        open = std::max(open, group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, retained));
+      }
+      for (const auto call : {open, std::max(open, target)}) {
+        const auto image = work.Project(writable, call);
+        const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
+        if (display <= previous || display >= retained || following_base(image, display, false) > retained) continue;
+        auto next_call_floor = output.after_two_call_floor;
+        if (output.one_per_second) {
+          next_call_floor = std::max(next_call_floor, retained + 1000.);
+        } else if (output.rolling_limit == 2) {
+          next_call_floor = std::max({next_call_floor, image.submit_at + 1000.,
+                                      display + 1000. - output.base_call_tail_ms});
+        }
+        if (!successor_fits(next_call_floor)) continue;
+        auto cost = error(display - previous) + error(retained - display);
+        // Include an already readable next phase when choosing between the
+        // two times for this phase. The earlier call may leave a slot that a
+        // slightly nicer-looking single interval would consume.
+        if (!output.one_per_second) {
+          for (const auto& later : input.phases) {
+            if (later.index <= phase.index || later.index >= group.multiplier || !later.readable_at
+                || !std::isfinite(*later.readable_at) || *later.readable_at > input.now
+                || later.state != PhaseState::READABLE) continue;
+            const auto next = output.image.Project(image.accepted_at, output.following_image_call_floor);
+            const auto next_scan = std::max({next.display_at, next.submit_at + later.call_to_scan_ms,
+                                             display + output.full_scan_ms});
+            auto B_floor = output.after_two_call_floor;
+            if (output.rolling_limit == 2) {
+              B_floor = std::max({B_floor, image.submit_at + 1000., display + 1000. - output.base_call_tail_ms});
+            }
+            const auto base = output.base.Project(next.accepted_at, B_floor);
+            if (next_scan <= display || next_scan >= retained
+                || std::max({base.display_at, base.submit_at + output.base_call_tail_ms,
+                             next_scan + output.full_scan_ms}) > retained) continue;
+            auto successor_floor = output.after_three_call_floor;
+            if (output.rolling_limit == 2) {
+              successor_floor = std::max({successor_floor, next.submit_at + 1000.,
+                                          next_scan + 1000. - output.base_call_tail_ms});
+            } else if (output.rolling_limit == 3) {
+              successor_floor = std::max({successor_floor, image.submit_at + 1000.,
+                                          display + 1000. - output.base_call_tail_ms});
+            }
+            if (successor_fits(successor_floor)) {
+              cost = std::min(cost, error(display - previous) + error(next_scan - display) + error(retained - next_scan));
+            }
+          }
+        }
+        if (cost >= best_error) continue;
+        best_error = cost;
+        best = {.action = Action::IMAGE, .phase = phase.index, .display_at = display,
+                .call_at = call, .retained_paid_base_at = retained};
+      }
+      // Taking a later phase discards every earlier one. Compare times for
+      // this phase before considering which not-yet-accepted phase to skip.
+      if (best.action == Action::IMAGE) return best;
+    }
+  }
+  if (output.retained_base_at) {
+    return {.action = Action::BASE, .display_at = retained, .call_at = retained - output.base_call_tail_ms,
+            .retained_paid_base_at = retained};
+  }
+  // A preferred source cadence must not make a physically eligible B miss
+  // its own deadline on a lease transition or when no picture buys the wait.
+  if (soft_floor > output.base_call_floor && incumbent_base > physical_due) {
+    const auto possible = base_display(output.base_call_floor);
+    if (possible <= physical_due) {
+      const auto base_at = std::clamp(group.natural_base_at.value_or(physical_due), possible, physical_due);
+      return {.action = Action::BASE, .display_at = base_at, .call_at = base_at - output.base_call_tail_ms,
+              .retained_paid_base_at = base_at};
+    }
+  }
+  return incumbent;
 }
 
 // Compare the next two real driver admissions before occupying the buffer

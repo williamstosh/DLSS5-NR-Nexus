@@ -763,6 +763,7 @@ class Window {
     std::optional<uint32_t> retry_phase;
     std::optional<double> base_retry_recovery_until;
     std::optional<pacing::playout::Group> playout;
+    std::optional<double> retained_paid_base_at;
     uint64_t playout_clock_epoch = 0;
     double playout_baseline_b = 0.;
     double playout_source_period = 0.;
@@ -3091,7 +3092,16 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           .first_scan = earliest_distinct_scan, .base_call_tail_ms = base_tail_ms,
           .following_base_call_floor = Milliseconds(following_floor), .source_next = physical_budget->next_at,
           .one_per_second = cap == 1,
-          .image = image, .base = base});
+          .image = image, .base = base,
+          .base_only = base.WithCopyProgress(base_staged, base_staged && !staged_copy_pending),
+          .base_call_floor = Milliseconds(std::max(rolling_due,
+              physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(0)).time_since_epoch()))),
+          .retained_base_at = (pending.playout_clock_epoch == pacing_epoch_ ? pending.retained_paid_base_at : std::nullopt),
+          .following_image_call_floor = Milliseconds(std::max(physical_presents_.Earliest(cap, sampled),
+              physical_presents_.DisplayCallFloor(cap, {}, sampled))),
+          .after_two_call_floor = Milliseconds(std::max(physical_presents_.Earliest(cap, sampled, sampled),
+              physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(0)).time_since_epoch(), sampled, sampled))),
+          .rolling_limit = cap});
     }
     // A paid source reserves one group; B-only and unpaid sources reserve
     // individual calls. Both spend the same one-second physical allowance.
@@ -3250,10 +3260,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           if (source_credit) {
             phases[phase_count - 1].paid_call_floor = std::max(rolling_floor, source_credit->budget.Earliest(multiplier - 1));
           } else if (vrr_cap && physical_budget) {
-            auto budget = *physical_budget;
-            if (group_borrow) budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
-            phases[phase_count - 1].paid_call_floor = std::max({rolling_floor, budget.Earliest(multiplier - 1, call_tail(i)),
-                Milliseconds(physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(i)).time_since_epoch()))});
+            const auto display_floor = Milliseconds(physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(i)).time_since_epoch()));
+            phases[phase_count - 1].paid_call_floor = std::max(rolling_floor, display_floor);
+            if (!paid_output || !base_slot_ready || pending.retry_phase == 0u
+                || (pending.playout && pending.playout_clock_epoch != pacing_epoch_)) {
+              auto budget = *physical_budget;
+              if (group_borrow) budget.mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
+              phases[phase_count - 1].paid_call_floor = std::max(phases[phase_count - 1].paid_call_floor,
+                                                               budget.Earliest(multiplier - 1, call_tail(i)));
+            }
           }
         }
       }
@@ -3389,7 +3404,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         // the two actual bases already incur without inserting an image.
         successor_due = std::max({*capped_successor_natural, successor.display_at, base_scan + full_scan_ms});
       } else if (capped_successor_natural && use_paid) {
-        const auto& paid = *paid_output;
+        auto& paid = *paid_output;
         const auto work = paid.base.WithCopyProgress(base_staged, base_staged && !staged_copy_pending);
         const auto base = work.Project(std::max(now, natural_base - base_tail), std::max(rolling_floor, paid.source_next));
         const auto base_scan = std::max({base.display_at, base.submit_at + paid.base_call_tail_ms, paid.first_scan});
@@ -3398,6 +3413,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const auto successor = paid.base.Project(base.accepted_at, next_call);
         successor_due = std::max({*capped_successor_natural, successor.display_at, successor.submit_at + paid.base_call_tail_ms,
                                   base_scan + std::max(paid.period_ms, paid.full_scan_ms)});
+        const auto native_base = work.Project(std::max(now, natural_base - base_tail), paid.base_call_floor);
+        const auto native_scan = std::max({native_base.display_at, native_base.submit_at + paid.base_call_tail_ms, paid.first_scan});
+        const auto native_successor = paid.base.Project(native_base.accepted_at, paid.following_base_call_floor);
+        paid.successor_without_extra = std::max({*capped_successor_natural, native_successor.display_at,
+            native_successor.submit_at + paid.base_call_tail_ms, native_scan + std::max(paid.period_ms, paid.full_scan_ms)});
+        paid.after_three_call_floor = Milliseconds(std::max(physical_presents_.Earliest(cap, sampled, sampled, sampled),
+            physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(0)).time_since_epoch(), sampled, sampled, sampled)));
       } else if (capped_successor_natural) {
         successor_due = std::max(*capped_successor_natural, baseline_b);
       }
@@ -3635,13 +3657,20 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // interval. Consume the output budget only at physical Present.
     const bool delivered_image = (last_picture_.source == pending.source.sequence && !last_picture_.IsBase());
     const auto source_phase_allowance = (group_borrow && (generated || delivered_image) ? multiplier - 1 : 0u);
-    if (source_phase_allowance != 0) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
+    const bool retain_paid = paid_output
+        && (choice.retained_paid_base_at || (!generated && paid_output->retained_base_at));
+    if (source_phase_allowance != 0 || retain_paid) physical_budget->mode = playout::SubmitBudget::Mode::SOURCE_GROUP;
     const auto* submit_budget = (physical_budget ? &*physical_budget : nullptr);
-    auto budget_target = (submit_budget != nullptr && !fixed
+    auto budget_target = (submit_budget != nullptr && !fixed && !retain_paid
         ? std::max(rolling_due, TimeAt(submit_budget->Earliest(source_phase_allowance, call_tail(phase)))) : rolling_due);
     if (choice.call_at && !cancelled()) budget_target = std::max(budget_target, TimeAt(*choice.call_at));
     if (vrr_cap && !cancelled()) {
       budget_target = std::max(budget_target, physical_presents_.DisplayCallFloor(cap, TimeAt(quota_tail(phase)).time_since_epoch()));
+    }
+    if (retain_paid) {
+      // A displaced soft preference does not accrue again for the next
+      // source. PresentPhysical still records the actual call and checks the lease.
+      physical_budget->next_at = std::min(physical_budget->next_at, Milliseconds(budget_target));
     }
 
     auto current = chain_->GetCurrentBackBufferIndex();
@@ -3662,6 +3691,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (result == S_OK) {
           MeasureDuration(Clock::now() - start, &copy_cost_);
           pending.generated_copy = copy;
+          if (choice.retained_paid_base_at) pending.retained_paid_base_at = choice.retained_paid_base_at;
         } else {
           if (result != DXGI_ERROR_WAS_STILL_DRAWING && result != S_FALSE) {
             pending.failed_phases |= 1u << phase;
@@ -3696,6 +3726,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (result == S_OK) {
         last_fixed_slot_ = chosen_slot;
         last_picture_ = {pending.source.sequence, phase};
+        if (choice.retained_paid_base_at) pending.retained_paid_base_at = choice.retained_paid_base_at;
         pending.used_optional_slot = true;
         pending.next_phase = phase + 1;
         pending.generated_copy.reset();
@@ -3727,6 +3758,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const bool cancel_base = cancelled();
     if (cancel_base != cancel_output || retiring_output() != retire_output || settings_() != current_settings_
         || ((source_paced || driver_paces_source) && !source_budget_active())) continue;
+    if (choice.retained_paid_base_at) pending.retained_paid_base_at = choice.retained_paid_base_at;
     if (Clock::now() < budget_target) {
       if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
       wait_for_submit(budget_target, driver_output ? cap != 0 && budget_target == rolling_due : cap != 0);

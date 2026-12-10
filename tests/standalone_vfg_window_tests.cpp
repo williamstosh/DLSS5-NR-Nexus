@@ -97,6 +97,7 @@ int main(int argc, char** argv) {
         vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::PUBLISHED_AFTER_DEADLINE);
         vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::LATE_PHASE_REACHES);
         vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::LATE_PHASE_MISSES);
+        vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::PAID_VRR_BUSY_BASE);
         std::cout << "PASS standalone NVIDIA VFG fixed-slot liveness and late phase evidence=WARP+MOCK\n";
         if (fixed_window_only) return 0;
       }

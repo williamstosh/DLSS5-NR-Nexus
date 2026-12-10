@@ -130,22 +130,27 @@ class PhysicalPresentHistory {
   void SetDisplayEpoch(uint64_t epoch) noexcept { epoch_ = epoch; }
 
   Clock::time_point Earliest(uint32_t fps, std::optional<Clock::time_point> preceding = {},
-                             std::optional<Clock::time_point> following = {}) const noexcept {
+                             std::optional<Clock::time_point> following = {},
+                             std::optional<Clock::time_point> third = {}) const noexcept {
     if (fps == 0 || timing_only_) return {};
-    const auto count = accepted_.size() + (preceding ? 1u : 0u) + (following ? 1u : 0u);
+    const auto count = accepted_.size() + (preceding ? 1u : 0u) + (following ? 1u : 0u) + (third ? 1u : 0u);
     if (count < fps) return {};
     const auto index = count - fps;
     const auto called = (index < accepted_.size() ? accepted_[index].called
-        : index == accepted_.size() && preceding ? *preceding : *following);
+        : Upcoming(index - accepted_.size(), preceding, following, third));
     return called + std::chrono::seconds(1);
   }
 
   Clock::time_point DisplayCallFloor(uint32_t fps, Clock::duration tail,
-                                     std::optional<Clock::time_point> preceding_display = {}) const noexcept {
-    const auto count = accepted_.size() + (preceding_display ? 1u : 0u);
+                                     std::optional<Clock::time_point> preceding = {},
+                                     std::optional<Clock::time_point> following = {},
+                                     std::optional<Clock::time_point> third = {}) const noexcept {
+    const auto count = accepted_.size() + (preceding ? 1u : 0u) + (following ? 1u : 0u) + (third ? 1u : 0u);
     if (fps == 0 || timing_only_ || count < fps) return {};
     const auto index = count - fps;
-    if (index == accepted_.size()) return *preceding_display + std::chrono::seconds(1) - tail;
+    if (index >= accepted_.size()) {
+      return Upcoming(index - accepted_.size(), preceding, following, third) + std::chrono::seconds(1) - tail;
+    }
     const auto& entry = accepted_[index];
     if (entry.epoch != epoch_) return entry.called + std::chrono::seconds(1);
     // SyncQPCTime may precede the presentation event even when the ordinal
@@ -210,6 +215,14 @@ class PhysicalPresentHistory {
   }
 
  private:
+  static Clock::time_point Upcoming(size_t index, std::optional<Clock::time_point> first,
+                                    std::optional<Clock::time_point> next,
+                                    std::optional<Clock::time_point> third) noexcept {
+    if (first && index-- == 0) return *first;
+    if (next && index-- == 0) return *next;
+    return third.value_or(Clock::time_point{});
+  }
+
   // The same output and configured cap share one second of successful calls
   // across source changes. Failed attempts do not spend that budget.
   std::deque<Entry> accepted_;

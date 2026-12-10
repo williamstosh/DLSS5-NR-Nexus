@@ -14,12 +14,20 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 struct WindowPacingFixture {
-  enum class Scenario { LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY, PUBLISHED_DURING_BASE_COPY, PUBLISHED_AFTER_DEADLINE };
+  enum class Scenario {
+    LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY, PUBLISHED_DURING_BASE_COPY,
+    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE
+  };
 
   using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
   inline static GetStatistics native_statistics = nullptr;
   inline static detour_guard::Record statistics_record;
   inline static DXGI_FRAME_STATISTICS feedback{};
+  inline static decltype(&GetForegroundWindow) native_foreground = GetForegroundWindow;
+  inline static detour_guard::Record foreground_record;
+  inline static HWND fixture_foreground = nullptr;
+
+  static HWND WINAPI ObserveForeground() { return fixture_foreground; }
 
   static HRESULT STDMETHODCALLTYPE ObserveStatistics(IDXGISwapChain4* chain, DXGI_FRAME_STATISTICS* statistics) {
     const auto* test = standalone_vfg_window_cases::active;
@@ -161,6 +169,7 @@ struct WindowPacingFixture {
     const bool phase_misses = scenario == Scenario::LATE_PHASE_MISSES;
     const UINT sync = (phase_reaches ? 0u : 1u);
     const bool slow_copy = scenario == Scenario::PENDING_BASE_COPY;
+    const bool paid_retry = scenario == Scenario::PAID_VRR_BUSY_BASE;
     const bool during_copy = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || scenario == Scenario::PUBLISHED_AFTER_DEADLINE;
     const bool use_phase = phase_reaches || phase_misses || during_copy;
     const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
@@ -170,6 +179,7 @@ struct WindowPacingFixture {
 
     Case test{.gpu = gpu, .mock_physical_present = true};
     if (during_copy) test.settings.multiplier = 2;
+    if (paid_retry) test.settings.output_fps = 116;
     ComPtr<IDXGISwapChain1> chain;
     Check(active == nullptr
               && gpu->factory->CreateSwapChainForHwnd(gpu->queue.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &chain) == S_OK
@@ -181,7 +191,13 @@ struct WindowPacingFixture {
     const detours::Hook statistics_hook{"test VFG fixed refresh feedback", reinterpret_cast<void**>(&native_statistics),
         reinterpret_cast<void*>(&ObserveStatistics), &statistics_record};
     active = &test;
+    const detours::Hook foreground_hook{"test VFG VRR window eligibility", reinterpret_cast<void**>(&native_foreground),
+        reinterpret_cast<void*>(&ObserveForeground), &foreground_record};
     const auto unhook = [&](Case*) {
+      if (paid_retry) {
+        detours::Detach(foreground_hook);
+        fixture_foreground = nullptr;
+      }
       detours::Detach(statistics_hook);
       detours::Detach(PresentHook());
       active = nullptr;
@@ -189,6 +205,10 @@ struct WindowPacingFixture {
     const std::unique_ptr<Case, decltype(unhook)> registration(&test, unhook);
     size_t failed = 0;
     Check(detours::AttachAll(std::array{PresentHook(), statistics_hook}, &failed) == 2, "VFG fixed pacing hooks");
+    if (paid_retry) {
+      fixture_foreground = hwnd;
+      Check(detours::AttachAll(std::array{foreground_hook}, &failed) == 1, "VFG mock foreground query");
+    }
 
     Window window(+[]() noexcept { return active->settings; });
     Check(window.Initialize(gpu->queue.Get(), test.physical.Get(), SDR_SPACE, nullptr, +[](Worker&) {}) == S_OK,
@@ -245,6 +265,52 @@ struct WindowPacingFixture {
     Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared) == WindowResult::READY
               && receipt.generation_scheduled && gpu->fence->GetCompletedValue() >= gpu->serial,
           "VFG fixed pacing has a readable B and an active pair");
+    if (paid_retry) {
+      // Only DXGI acceptance, ownership and VRR feedback are mocked. B's
+      // retries exercise the real Window, copy fence and backbuffer.
+      const auto start = Clock::now();
+      window.pacing_sync_ = 0;
+      window.pacing_tearing_ = true;
+      window.output_limit_.target_fps = 116;
+      window.refresh_rate_ = {120, 1};
+      window.display_foreground_ = true;
+      window.display_vrr_ = {.status = DisplayVrrStatus::OK, .enabled = true, .in_vrr_mode = true};
+      window.next_vrr_sample_ = start + 2s;
+      window.next_budget_submission_ = Milliseconds(start + 2s);
+      feedback = {};
+      auto& pending = *window.pending_;
+      pending.playout = pacing::playout::Group{
+          .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
+          .base_at = Milliseconds(start + 100ms), .step_ms = 1000. / 116., .multiplier = batch->multiplier,
+          .natural_base_at = Milliseconds(start + 10ms)};
+      pending.playout_clock_epoch = window.pacing_epoch_;
+      batch->finished.store(true, std::memory_order_release);
+      std::atomic<const Window::QueuedBase*> queued = nullptr;
+      const std::atomic_bool idle = false;
+      pacing::playout::SourceBudgetLease lease;
+      lease.Publish(2);
+      const Window::Backpressure granted{gpu->fence.Get(), queued, idle, idle, test.settings, lease, 2};
+      test.mock_held_index = 0;
+      test.mock_held_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      constexpr UINT flags = FLAGS | DXGI_PRESENT_ALLOW_TEARING;
+      bool attempted = false;
+      for (auto result = DXGI_ERROR_WAS_STILL_DRAWING; !attempted && Clock::now() < start + 350ms;) {
+        result = window.Present(0, flags, &receipt, &attempted, &granted);
+        Check(result == DXGI_ERROR_WAS_STILL_DRAWING, "VFG first paid physical B is busy");
+        if (!attempted) std::this_thread::sleep_for(1ms);
+      }
+      Check(attempted && test.present_count == 1 && window.pending_ && window.pending_->retained_paid_base_at
+              && window.physical_presents_.Earliest(1) == Clock::time_point{},
+            "VFG the reserved B reaches a real busy attempt without charging quota");
+      const auto read = window.pending_->last_read;
+      Check(window.Present(0, flags, &receipt, &attempted, &granted) == S_OK && attempted
+              && test.present_count == 2 && !window.pending_ && receipt.first_read_value == read
+              && window.physical_presents_.Earliest(1) != Clock::time_point{}
+              && window.physical_presents_.Earliest(2) == Clock::time_point{},
+            "VFG retries the identical B without restoring its stale source preference and charges once");
+      expect_pixels(base_pixels, "VFG source-paid VRR fallback preserves the physical B pixels");
+      return;
+    }
     if (during_copy) {
       // Publish on the real WARP fence at the first settings observation after
       // staging B. Both decisions began with the same unpublished image.
