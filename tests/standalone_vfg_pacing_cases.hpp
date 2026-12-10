@@ -1491,6 +1491,13 @@ inline void Run() {
                              .base_accepted_floor = driver.last_return + 3 * p, .base_submit = .2};
     const auto ok = ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1));
     Check(ok && ok->phase == 2 && ok->call_at == external_entry, "VFG canceled a lawful metered phase behind FRL");
+    handoff.first_scan_floor = plan.DisplayAt(2);
+    Check(ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)).has_value(),
+          "a metered I can use its actual synchronized opportunity");
+    handoff.first_scan_floor = plan.DisplayAt(2) + .1;
+    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)),
+          "a new same-window full-scan bound can invalidate a proposed metered slot");
+    handoff.first_scan_floor.reset();
     handoff.accepted_floor += 1.;
     Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)), "VFG counted a DXGI entry as the actual external grant");
     handoff.accepted_floor = external_grant;
@@ -1507,10 +1514,56 @@ inline void Run() {
   }
   CheckDriverGrants();
   {
+    using namespace playout;
+    constexpr double p = 1000. / 116., scan = 1000. / 120.;
+    const PresentationWork work{.record_ms = .2, .gpu_copy_ms = .4, .submit_ms = .15, .after_receipt_ms = .3};
+    const Source source{1, 2, 1605, 6};
+    Group group{.source = source, .base_at = 43., .step_ms = p, .multiplier = 4};
+    const Phase i3{.index = 3, .state = PhaseState::READABLE, .readable_at = 21.};
+    const Opportunity opportunity{.display_at = 29., .writable_at = 21.};
+    DriverReturnBudget grants{.period_ms = p, .last_return = 20., .image = work, .base = work};
+    Observation obs{.source = source, .now = 21., .opportunities = {&opportunity, 1},
+                    .phases = {&i3, 1}, .last_phase = 2, .base_ready = true, .driver_output = grants};
+    const auto uncoupled = Choose(group, obs);
+    Check(uncoupled.action == Action::IMAGE, "the return grants alone leave room for the optional I");
+    obs.driver_output->full_scan_ms = scan;
+    obs.driver_output->first_scan_at = 36.;
+    Check(Choose(group, obs).action == Action::BASE, "Sync1 gives the same B its own full scan after I");
+    group.base_at = 46.;
+    const auto visible = Choose(group, obs);
+    Check(visible.action == Action::IMAGE && visible.display_at == 36. && visible.call_at == uncoupled.call_at,
+          "Sync1 schedules distinct scans without adding another native wait to the FRL grant");
+    obs.successor_base_at = 52.;
+    Check(Choose(group, obs).action == Action::BASE, "Sync1 preserves the confirmed following source");
+  }
+  {
     namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;
     using namespace std::chrono_literals;
     const auto period = std::chrono::round<vfg::Clock::duration>(std::chrono::duration<double>(1. / 116));
     const auto initial = vfg::Clock::now();
+    {
+      const auto scan = vfg::PhysicalReturnCadence::Period(120);
+      vfg::PhysicalReturnCadence clock;
+      auto last = initial;
+      for (uint32_t i = 0; i < 8; ++i) {
+        const auto next = last + scan;
+        clock.Observe(116, last, last + (i % 2 ? 6100us : 700us), next, i % 3, true, scan);
+        last = next;
+      }
+      Check(!clock.OutputFps() && clock.ReadyForFlipMeter(116),
+            "ordinary 120-Hz synchronized returns must not claim an unbound 116-FPS profile");
+      Check(vfg::PhysicalReturnCadence::Tolerance(vfg::PhysicalReturnCadence::Period(60), scan) == vfg::Clock::duration{},
+            "indistinguishable synchronized return periods are not positive FRL evidence");
+      for (uint32_t i = 0; i < 8; ++i) {
+        const auto next = last + period + (i % 2 ? 65us : -45us);
+        clock.Observe(116, last, last + (i % 2 ? 6100us : 700us), next, i % 3, true, scan);
+        last = next;
+      }
+      Check(clock.OutputFps() == 116 && clock.ObservedGrantLateness() == 65us,
+            "actual synchronized B and I returns with measured holds should share the external cadence");
+      Check(clock.Observe(116, last, last + 600us, last + period + 65us, 0, true, scan) == 65us,
+            "the synchronized path must only charge the work left after the native grant");
+    }
     {
       vfg::PhysicalPresentHistory history;
       constexpr uint64_t first = (1ull << 32) | 116, resumed = (3ull << 32) | 116;

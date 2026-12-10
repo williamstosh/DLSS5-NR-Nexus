@@ -625,6 +625,39 @@ struct WindowPacingFixture {
               && test.present_count == previous_calls + 1 && receipt.first_read_value == last_read,
           "VFG loss of the combined driver clock reselects and submits the same physical B");
 
+    {
+      const auto original_refresh = window.refresh_rate_;
+      const auto original_foreground = window.display_foreground_;
+      const auto original_sync = window.pacing_sync_;
+      const auto original_cap = window.current_settings_.output_fps;
+      const auto profile = window.worker_->driver_profile_fps.exchange(116);
+      window.refresh_rate_ = {120, 1};
+      window.display_foreground_ = true;
+      window.current_settings_.output_fps = 0;
+      Check(window.DriverProbeFps(1, 0) == 116 && !window.DriverClock(1, 0) && !window.DriverClock(1, DXGI_PRESENT_DO_NOT_WAIT),
+            "synchronized B and I may observe the profile but cannot spend it before real confirmation");
+      window.pacing_sync_ = 0;
+      window.PublishDriverClock(116);
+      const auto unsynchronized = window.DriverClock(0, DXGI_PRESENT_ALLOW_TEARING);
+      Check(static_cast<uint32_t>(unsynchronized) == 116 && !window.DriverClock(1, 0),
+            "switching to Sync1 must not borrow the tearing mode's confirmed native clock");
+      window.pacing_sync_ = 1;
+      window.PublishDriverClock(116);
+      const auto synchronized = window.DriverClock(1, 0);
+      Check(static_cast<uint32_t>(synchronized) == 116 && synchronized != unsynchronized
+                && window.DriverClock(1, DXGI_PRESENT_DO_NOT_WAIT) == synchronized
+                && !window.DriverClock(0, DXGI_PRESENT_ALLOW_TEARING),
+            "game and generated presents share only their own synchronized external clock");
+      window.current_settings_.output_fps = 116;
+      Check(window.DriverProbeFps(1, 0) == 0, "an equal Nexus cap cannot start a second output meter");
+      window.PublishDriverClock(0);
+      window.current_settings_.output_fps = original_cap;
+      window.pacing_sync_ = original_sync;
+      window.refresh_rate_ = original_refresh;
+      window.display_foreground_ = original_foreground;
+      window.worker_->driver_profile_fps.store(profile);
+    }
+
     for (const bool metered : {false, true}) {
       const auto sequence = (metered ? 9u : 8u);
       const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = sequence,

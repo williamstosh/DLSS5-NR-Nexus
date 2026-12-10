@@ -98,6 +98,7 @@ inline double FlipMeterDisplayAfterCall(double call, double tail, double submit,
 struct FlipMeterHandoff {
   double now, call_floor, base_due, base_tail, base_call_floor, base_call_tail;
   double accepted_floor = 0., base_accepted_floor = 0., base_submit = 0.;
+  std::optional<double> first_scan_floor;
 };
 
 inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
@@ -106,6 +107,9 @@ inline std::optional<pacing::playout::Choice> ContinueFlipMeter(
   using namespace pacing::playout;
   const auto due = std::min(plan.base_due, handoff.base_due);
   const auto base_slot = plan.DisplayAt(0);
+  if (handoff.first_scan_floor && *handoff.first_scan_floor > plan.DisplayAt(next_phase == plan.outputs ? 0u : next_phase)) {
+    return std::nullopt;
+  }
   // A rolling write allowance holds the call, not recording or execution of
   // the copy. Fixed refresh retains its existing writable-slot rules.
   const auto now = (plan.fixed ? std::max(handoff.now, handoff.call_floor) : handoff.now);

@@ -48,6 +48,10 @@ inline Clock::time_point TimeAt(double milliseconds) noexcept {
   return Clock::time_point(std::chrono::ceil<Clock::duration>(std::chrono::duration<double, std::milli>(milliseconds)));
 }
 
+constexpr bool SupportsDriverReturnClock(uint32_t sync, bool tearing) noexcept {
+  return (sync == 0 && tearing) || (sync == 1 && !tearing);
+}
+
 // The applied foreground profile is a hint, not a clock. Confirm its period
 // on this physical window: both B and I must actually be held to the same
 // returns despite different arrival times. No diagnosis from frame rate alone.
@@ -56,17 +60,33 @@ class PhysicalReturnCadence {
   template <typename Duration>
   static constexpr Duration MinimumObservableHold(Duration period) noexcept { return period / 8; }
 
+  static Clock::duration Period(uint32_t fps) noexcept {
+    if (fps == 0) return {};
+    return std::chrono::round<Clock::duration>(std::chrono::duration<double>(1. / fps));
+  }
+
+  static Clock::duration Tolerance(Clock::duration period, Clock::duration scan_period = {}) noexcept {
+    const auto normal = period / 16;
+    if (scan_period <= Clock::duration{}) return normal;
+    // A synchronized caller can also return on a refresh (or a multiple).
+    // Only accept the band closer to the profile than that refresh timing.
+    const auto scans = std::max<Clock::duration::rep>(1, (period + scan_period / 2) / scan_period);
+    return std::min(normal, std::chrono::abs(period - scans * scan_period) / 2);
+  }
+
   Clock::duration Observe(uint32_t fps, Clock::time_point previous, Clock::time_point called,
-                          Clock::time_point returned, uint32_t phase, bool learn = true) noexcept {
+                          Clock::time_point returned, uint32_t phase, bool learn = true,
+                          Clock::duration scan_period = {}) noexcept {
     const auto service = returned - called;
     if (fps != configured_) {
       *this = {};
       configured_ = fps;
     }
     if (!fps || previous == Clock::time_point{} || called < previous || service <= Clock::duration{}) return service;
-    const auto period = std::chrono::round<Clock::duration>(std::chrono::duration<double>(1. / fps));
+    const auto period = Period(fps);
+    const auto tolerance = Tolerance(period, scan_period);
+    if (tolerance <= Clock::duration{}) return service;
     const auto interval = returned - previous;
-    const auto tolerance = period / 16;
     if (learn && called >= previous + period && service < MinimumObservableHold(period)) {
       // The profile is not observable as throttle when these native calls
       // already arrived after the predicted grant and did not have to wait.

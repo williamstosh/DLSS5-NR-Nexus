@@ -278,6 +278,7 @@ struct DriverReturnBudget {
   PresentationWork image, base;
   double local_call_floor = 0., following_local_floor = 0., wake_tail_ms = 0., grant_lateness_ms = 0.;
   bool pacing_source_return = false;
+  double full_scan_ms = 0., first_scan_at = 0.;
 
   double EntryFloor(const PresentationWork& work, double requested, double preceding_return) const noexcept {
     // Leave the driver enough time to show that it still owns this cadence;
@@ -287,11 +288,16 @@ struct DriverReturnBudget {
   }
 
   PresentationWork::Projection Project(const PresentationWork& work, double start,
-                                       double call_floor, double preceding_return) const noexcept {
+                                       double call_floor, double preceding_return,
+                                       std::optional<double> preceding_display = {}) const noexcept {
     const auto recorded = start + work.record_ms;
     const auto called = EntryFloor(work, std::max(recorded, call_floor), preceding_return);
     const auto returned = std::max(called + work.submit_ms, preceding_return + period_ms);
-    return {called, returned, std::max(recorded + work.gpu_copy_ms, returned) + work.after_receipt_ms};
+    auto displayed = std::max(recorded + work.gpu_copy_ms, returned) + work.after_receipt_ms;
+    if (full_scan_ms > 0.) {
+      displayed = std::max(displayed, preceding_display ? *preceding_display + full_scan_ms : first_scan_at);
+    }
+    return {called, returned, displayed};
   }
 };
 
@@ -408,13 +414,15 @@ inline Group Admit(const Admission& input, const DriverReturnBudget* driver = nu
     const auto open = std::max(*group.first_readable_at, input.physical_writable_at);
     const auto image = driver->Project(driver->image, open, driver->local_call_floor, driver->last_return);
     first = image.display_at;
-    auto returned = image.accepted_at;
+    auto previous = image;
     for (uint32_t i = 2; i < multiplier; ++i) {
-      returned = driver->Project(driver->image, returned, driver->following_local_floor, returned).accepted_at;
+      previous = driver->Project(driver->image, previous.accepted_at, driver->following_local_floor,
+                                 previous.accepted_at, previous.display_at);
     }
     // The last admitted picture is B. Its own copy and receipt-to-display
     // tail are priced here just as they are when choosing each emitted I.
-    const auto base = driver->Project(driver->base, returned, driver->following_local_floor, returned);
+    const auto base = driver->Project(driver->base, previous.accepted_at, driver->following_local_floor,
+                                      previous.accepted_at, previous.display_at);
     // A measured displacement of the grant changes this reservation, not
     // the preferred time of any picture or the entry/acceptance limiter.
     terminal = std::max({earliest, base.display_at,
@@ -645,7 +653,8 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
 inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const DriverReturnBudget& meter) noexcept {
   const auto bound = in.base_retry && in.base_retry_recovery_until
       ? std::max(group.base_at, *in.base_retry_recovery_until) : group.base_at;
-  const auto due = std::min(bound, in.successor_base_at ? *in.successor_base_at - meter.period_ms : bound);
+  const auto output_spacing = std::max(meter.period_ms, meter.full_scan_ms);
+  const auto due = std::min(bound, in.successor_base_at ? *in.successor_base_at - output_spacing : bound);
   const auto next = meter.last_return + meter.period_ms;
   // A source delivered ahead of its active driver-rate deadline already earns
   // one group at that cadence. Render-arrival jitter is not another output wait.
@@ -653,6 +662,10 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
   const auto writable = std::max(in.now, in.opportunities.front().writable_at);
   double wake = std::numeric_limits<double>::infinity();
   double revocable_until = writable;
+  const auto project_base = [&](const PresentationWork::Projection& preceding) {
+    return meter.Project(meter.base, preceding.accepted_at, meter.following_local_floor,
+                         preceding.accepted_at, preceding.display_at);
+  };
   for (const auto& phase : in.phases) {
     if (phase.index <= in.last_phase || phase.index >= group.multiplier || phase.state == PhaseState::UNAVAILABLE
         || (in.retry_phase && in.retry_phase != phase.index)) continue;
@@ -662,7 +675,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
       // the image. Keep B staged instead, but only inside that same grant and
       // only if an actual publication could still buy I plus the following B.
       const auto image = meter.Project(work, writable, meter.local_call_floor, meter.last_return);
-      const auto base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
+      const auto base = project_base(image);
       if (image.display_at < due && base.display_at <= due) {
         const auto lead = std::max(meter.base.submit_ms, work.record_ms + work.submit_ms) + meter.wake_tail_ms;
         revocable_until = std::max(revocable_until, next - lead);
@@ -678,31 +691,30 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
       if (target > next) call_floor = std::max(call_floor, target - work.submit_ms);
     }
     auto image = meter.Project(work, start, call_floor, meter.last_return);
-    auto base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
+    auto base = project_base(image);
     const auto earliest_floor = std::max(start, meter.local_call_floor);
     if (call_floor > earliest_floor) {
       // A source-phase preference may spend slack, but not a grant that a
       // later phase can still use before this B. Compare the same ordered
       // suffix, including B's own copy and display cost, at both call times.
-      const auto remaining_images = [&](double first_return) {
-        std::array<double, 8> earliest{};
-        earliest[0] = first_return;
+      const auto remaining_images = [&](const PresentationWork::Projection& first) {
+        std::array<PresentationWork::Projection, 8> earliest{};
+        earliest[0] = first;
         size_t count = 0;
         for (const auto& later : in.phases) {
           if (later.index <= phase.index || later.index >= group.multiplier || later.state == PhaseState::UNAVAILABLE
               || !later.readable_at || !std::isfinite(*later.readable_at)) continue;
           for (size_t n = count + 1; n != 0; --n) {
             const auto previous = earliest[n - 1];
-            const auto started = std::max(previous, *later.readable_at);
-            const auto projected = meter.Project(meter.image, started, meter.following_local_floor, previous);
-            const auto terminal = meter.Project(meter.base, projected.accepted_at,
-                                                meter.following_local_floor, projected.accepted_at);
+            const auto started = std::max(previous.accepted_at, *later.readable_at);
+            const auto projected = meter.Project(meter.image, started, meter.following_local_floor,
+                                                 previous.accepted_at, previous.display_at);
+            const auto terminal = project_base(projected);
             if (projected.display_at >= due || terminal.display_at > due) continue;
-            if (n > count) {
-              earliest[n] = projected.accepted_at;
-              count = n;
-            } else {
-              earliest[n] = std::min(earliest[n], projected.accepted_at);
+            if (n > count || projected.accepted_at < earliest[n].accepted_at
+                || (projected.accepted_at == earliest[n].accepted_at && projected.display_at < earliest[n].display_at)) {
+              earliest[n] = projected;
+              count = std::max(count, n);
             }
           }
         }
@@ -710,10 +722,10 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
       };
       const auto early = meter.Project(work, start, earliest_floor, meter.last_return);
       if (base.display_at > due || (early.accepted_at < image.accepted_at
-          && remaining_images(early.accepted_at) > remaining_images(image.accepted_at))) {
+          && remaining_images(early) > remaining_images(image))) {
         call_floor = earliest_floor;
         image = early;
-        base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
+        base = project_base(image);
       }
     }
     const auto entry = meter.EntryFloor(work, call_floor, meter.last_return);
@@ -724,7 +736,7 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
     // Wait only for evidence of this reachable I, never consume the grant
     // needed for B after it. Publication also wakes the physical owner.
     const auto latest = due - meter.base.after_receipt_ms
-        - std::max(meter.period_ms, meter.base.record_ms + std::max(meter.base.submit_ms, meter.base.gpu_copy_ms))
+        - std::max(output_spacing, meter.base.record_ms + std::max(meter.base.submit_ms, meter.base.gpu_copy_ms))
         - work.record_ms - work.submit_ms;
     if (in.now < latest) wake = std::min(wake, start > in.now ? std::min(start, latest) : latest);
   }
@@ -736,8 +748,9 @@ inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const
       && preferred - meter.base.after_receipt_ms > next
       ? std::max(writable, preferred - meter.base.after_receipt_ms - meter.base.submit_ms) : revocable_until);
   const auto base_call = meter.EntryFloor(meter.base, std::max(meter.local_call_floor, source_floor), meter.last_return);
-  return {.action = in.base_retry ? Action::RETRY_BASE : Action::BASE, .display_at = std::max(next, base_call + meter.base.submit_ms) + meter.base.after_receipt_ms,
-          .call_at = base_call};
+  auto base_display = std::max(next, base_call + meter.base.submit_ms) + meter.base.after_receipt_ms;
+  if (meter.full_scan_ms > 0.) base_display = std::max(base_display, meter.first_scan_at);
+  return {.action = in.base_retry ? Action::RETRY_BASE : Action::BASE, .display_at = base_display, .call_at = base_call};
 }
 
 // The physical owner consumes only IMAGE/BASE/RETRY_BASE, and advances last_phase

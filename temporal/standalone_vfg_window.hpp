@@ -655,8 +655,9 @@ class Window {
   explicit Window(ReadSettings read_settings) : settings_(read_settings) {}
 
   [[nodiscard]] uint64_t DriverClock(UINT sync, UINT flags) const noexcept {
-    return sync == 0 && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0
-        ? driver_clock_.load(std::memory_order_acquire) : 0;
+    if (!SupportsDriverReturnClock(sync, (flags & DXGI_PRESENT_ALLOW_TEARING) != 0)) return 0;
+    const auto token = driver_clock_.load(std::memory_order_acquire);
+    return ((token & SYNC_DRIVER_CLOCK_BIT) != 0) == (sync == 1) ? token : 0;
   }
 
   HRESULT Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, DXGI_COLOR_SPACE_TYPE space,
@@ -820,6 +821,7 @@ class Window {
   void ResetDisplayClock() noexcept;
   void AdvancePacingEpoch() noexcept;
   void ResetFlipMeterLocked() noexcept;
+  Clock::duration SyncReturnReference(UINT sync) const noexcept;
   uint32_t DriverProbeFps(UINT sync, UINT flags) const noexcept;
   void PublishDriverClock(uint32_t fps) noexcept;
   HRESULT CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
@@ -921,6 +923,8 @@ class Window {
   Clock::duration copy_cost_{}, submit_cost_{}, display_cost_{}, output_period_{};
   PhysicalReturnCadence physical_return_clock_;
   std::array<Clock::duration, 2> post_driver_return_{};
+  // Intake sees the new app sync mode before the physical worker can retire the old epoch.
+  static constexpr uint64_t SYNC_DRIVER_CLOCK_BIT = 1ull << 63;
   std::atomic_uint64_t driver_clock_{0};
   bool display_foreground_ = false;
   Clock::duration timer_latency_{};
@@ -1973,15 +1977,29 @@ inline void Window::WaitForTarget(Clock::time_point target, const Backpressure* 
   }
 }
 
+inline Clock::duration Window::SyncReturnReference(UINT sync) const noexcept {
+  if (sync != 1 || refresh_rate_.Numerator == 0 || refresh_rate_.Denominator == 0) return {};
+  return std::chrono::round<Clock::duration>(std::chrono::duration<double>(
+      static_cast<double>(refresh_rate_.Denominator) / refresh_rate_.Numerator));
+}
+
 inline uint32_t Window::DriverProbeFps(UINT sync, UINT flags) const noexcept {
-  const auto hint = (display_foreground_ && sync == 0 && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0
-      ? worker_->driver_profile_fps.load(std::memory_order_acquire) : 0u);
-  return (!current_settings_.output_fps || hint < current_settings_.output_fps ? hint : 0u);
+  if (!display_foreground_ || !SupportsDriverReturnClock(sync, (flags & DXGI_PRESENT_ALLOW_TEARING) != 0)) return 0;
+  const auto hint = worker_->driver_profile_fps.load(std::memory_order_acquire);
+  if (!hint || (current_settings_.output_fps && hint >= current_settings_.output_fps)) return 0;
+  if (sync == 1) {
+    // A confirmed fixed grid keeps the existing fixed-slot scheduler.
+    const auto refresh = SyncReturnReference(sync);
+    if (fixed_clock_.IsValid() || refresh == Clock::duration{}
+        || PhysicalReturnCadence::Tolerance(PhysicalReturnCadence::Period(hint), refresh) == Clock::duration{}) return 0;
+  }
+  return hint;
 }
 
 inline void Window::PublishDriverClock(uint32_t fps) noexcept {
   const auto previous = driver_clock_.load(std::memory_order_relaxed);
-  if (static_cast<uint32_t>(previous) == fps) return;
+  const auto sync_bit = (fps && pacing_sync_ == 1 ? SYNC_DRIVER_CLOCK_BIT : 0ull);
+  if (static_cast<uint32_t>(previous) == fps && (previous & SYNC_DRIVER_CLOCK_BIT) == sync_bit) return;
   // Receipts in distinct pacing regimes are not interchangeable. Preserve
   // the admitted B and real physical-call ledger; retire only soft estimates.
   submit_cost_ = {};
@@ -1990,7 +2008,8 @@ inline void Window::PublishDriverClock(uint32_t fps) noexcept {
   base_display_timing_ = {};
   reported_base_timing_ = {};
   display_cost_ = {};
-  const auto token = (((previous >> 32) + 1) << 32) | fps;
+  const auto epoch = (((previous & ~SYNC_DRIVER_CLOCK_BIT) >> 32) + 1) << 32;
+  const auto token = (epoch & ~SYNC_DRIVER_CLOCK_BIT) | sync_bit | fps;
   driver_clock_.store(token, std::memory_order_release);
 }
 
@@ -2914,7 +2933,8 @@ inline HRESULT Window::PresentPhysical(
       const auto previous = last_physical_epoch_ == pacing_epoch_ ? last_output_submitted_ : Clock::time_point{};
       // A combined batch can invalidate its external clock, but must never
       // use its own metered spacing to confirm the independent FRL.
-      submit_work = physical_return_clock_.Observe(probe, previous, called, returned, phase, clean_frl_sample);
+      submit_work = physical_return_clock_.Observe(probe, previous, called, returned, phase, clean_frl_sample,
+                                                   SyncReturnReference(sync));
       PublishDriverClock(physical_return_clock_.OutputFps());
     }
     if (!metered && (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
@@ -3256,9 +3276,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto local_floor = std::max(rolling_due, vrr_cap ? physical_presents_.DisplayCallFloor(cap, {}) : Clock::time_point{});
       const auto after_image = std::max(physical_presents_.Earliest(cap, sampled),
           vrr_cap ? physical_presents_.DisplayCallFloor(cap, {}, sampled) : Clock::time_point{});
-      driver_output.emplace(playout::DriverReturnBudget{driver_period, Milliseconds(last_output_submitted_), image, base,
-          Milliseconds(local_floor), Milliseconds(after_image), timer_tail,
-          Milliseconds(physical_return_clock_.ObservedGrantLateness()), driver_paces_source});
+      driver_output.emplace(playout::DriverReturnBudget{
+          .period_ms = driver_period, .last_return = Milliseconds(last_output_submitted_), .image = image, .base = base,
+          .local_call_floor = Milliseconds(local_floor), .following_local_floor = Milliseconds(after_image), .wake_tail_ms = timer_tail,
+          .grant_lateness_ms = Milliseconds(physical_return_clock_.ObservedGrantLateness()), .pacing_source_return = driver_paces_source,
+          .full_scan_ms = full_scan_ms, .first_scan_at = earliest_distinct_scan});
     }
     std::optional<playout::PaidGroupOutput> paid_output;
     if (paid_vrr && physical_budget && !cancel_output) {
@@ -3538,7 +3560,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             .first_phase_estimate_ms = first_estimate,
             .latest_base_at = latest_base, .natural_base_at = natural_b,
             .fixed_base_slots = {fixed_base_slots.data(), fixed_base_count},
-            .minimum_output_period_ms = (driver_output ? driver_period : paid_output ? cap_period : 0.),
+            .minimum_output_period_ms = (driver_output ? std::max(driver_period, full_scan_ms) : paid_output ? cap_period : 0.),
             .physical_writable_at = writable}, driver_output ? &*driver_output : nullptr);
         pending.playout_clock_epoch = pacing_epoch_;
         pending.playout_baseline_b = baseline_b;
@@ -3749,7 +3771,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                               : std::max(Milliseconds(submit_cost_), call_tail(0))),
              .accepted_floor = (driver_output ? driver_output->last_return + driver_period : 0.),
              .base_accepted_floor = (driver_output ? driver_output->last_return + (before_base + 1) * driver_period : 0.),
-             .base_submit = Milliseconds(submit_cost_)},
+             .base_submit = Milliseconds(submit_cost_),
+             .first_scan_floor = (driver_output && full_scan_ms > 0. ? std::optional(earliest_distinct_scan) : std::nullopt)},
             {phases.data(), phase_count}) : std::nullopt);
         if (metered_choice) {
           choice = *metered_choice;
@@ -3770,7 +3793,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         const double first_display = std::max(choice.display_at.value_or(now), now + flip_first_tail);
         std::array<double, vfg::MAX_MULTIPLIER> earliest_outputs{};
         double projected_return = (driver_output ? driver_output->last_return : 0.);
-        std::optional<double> external_entry_floor;
+        std::optional<double> external_entry_floor, projected_display;
         for (uint32_t index = 0; index < multiplier; ++index) {
           const auto phase = index + 1 < multiplier ? index + 1 : 0u;
           const auto tail = (confirmed_predecessor && index == 0 ? Clock::duration{}
@@ -3783,10 +3806,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                 : driver_output->image.WithCopyProgress(phases[index].copy_enqueued, phases[index].copy_retired));
             const auto ready = (phase == 0 ? now : phases[index].readable_at.value_or(now));
             const auto at = driver_output->Project(work, std::max({now, ready, projected_return}), Milliseconds(earliest),
-                                                  projected_return);
+                                                  projected_return, projected_display);
             if (index == 0) external_entry_floor = driver_output->EntryFloor(work, Milliseconds(earliest), projected_return);
             earliest_outputs[index] = at.display_at;
             projected_return = at.accepted_at;
+            projected_display = at.display_at;
           } else {
             const double call_to_display = phase == 0 ? std::max(Milliseconds(submit_cost_), call_tail(0))
                 : index == 0 ? flip_first_tail : std::max(phases[index].call_to_scan_ms, phases[index].physical_submit_ms);
