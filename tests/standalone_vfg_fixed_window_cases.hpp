@@ -612,6 +612,26 @@ struct WindowPacingFixture {
         .base_due = Milliseconds(Clock::now() + 100ms), .external_clock = window.DriverClock(0, CAPPED_FLAGS),
         .external_tearing = true};
     const auto previous_calls = test.present_count;
+    {
+      ComPtr<ID3D12Fence> next_fence;
+      Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&next_fence))),
+            "VFG successor readiness comes from a native snapshot fence");
+      const Window::QueuedBase new_base{.value = 1, .epoch = 1, .sequence = 8, .arrival = Clock::now()};
+      const std::atomic<const Window::QueuedBase*> successor = &new_base;
+      const Window::Backpressure competition{next_fence.Get(), successor, draining, draining, test.settings, driver_lease,
+                                              5, external.flip_plan->external_clock, true};
+      external.next_phase = 1;
+      const auto* known = window.ReadySuccessor(external, &competition);
+      Check(known == nullptr && SUCCEEDED(next_fence->Signal(1)), "the successor retires only after planning this I");
+      bool reconsider = false;
+      Check(window.PresentPhysical(external, 0, CAPPED_FLAGS, 1, *external.copied_to, last_read, nullptr, {},
+                                   &competition, false, &reconsider, nullptr, true, .2,
+                                   Milliseconds(Clock::now() + 100ms)) == S_FALSE
+                && reconsider && external.flip_plan && external.last_read == last_read && test.present_count == previous_calls
+                && window.ReadySuccessor(external, &competition) == &new_base,
+            "an actual just-ready B causes a same-group rechoice before a metered I spends the grant");
+      external.next_phase = 2;
+    }
     bool clock_deferred = false;
     Check(window.PresentPhysical(external, 0, CAPPED_FLAGS, 0, *external.copied_to, last_read, nullptr, Clock::now() + 25ms,
                                  nullptr, false, &clock_deferred, nullptr, true, .2) == S_FALSE

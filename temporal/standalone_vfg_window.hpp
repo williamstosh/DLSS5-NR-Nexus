@@ -821,6 +821,15 @@ class Window {
   void ResetDisplayClock() noexcept;
   void AdvancePacingEpoch() noexcept;
   void ResetFlipMeterLocked() noexcept;
+  static const QueuedBase* ReadySuccessor(const Pending& pending, const Backpressure* backpressure) noexcept {
+    if (backpressure == nullptr) return nullptr;
+    const auto* next = backpressure->queued_base.load(std::memory_order_acquire);
+    if (next == nullptr || next->epoch != pending.source.epoch || next->sequence != pending.source.sequence + 1) {
+      return nullptr;
+    }
+    const auto completed = backpressure->snapshots->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= next->value ? next : nullptr;
+  }
   Clock::duration SyncReturnReference(UINT sync) const noexcept;
   uint32_t DriverProbeFps(UINT sync, UINT flags) const noexcept;
   void PublishDriverClock(uint32_t fps) noexcept;
@@ -833,7 +842,7 @@ class Window {
                           const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
                           const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred,
                           const FlipMeterPlan* candidate = nullptr, bool continue_meter = false, double scan_tail = 0.,
-                          std::optional<double> latest_external_call = {}) noexcept;
+                          std::optional<double> latest_external_call = {}, uint64_t planned_successor = 0) noexcept;
 
   ReadSettings settings_ = nullptr;
   Settings current_settings_;
@@ -2784,7 +2793,7 @@ inline HRESULT Window::PresentPhysical(
     const pacing::playout::SubmitBudget* budget, Clock::time_point budget_target,
     const Backpressure* source_grant, bool driver_paces_source, bool* source_deferred,
     const FlipMeterPlan* candidate, bool continue_meter, double scan_tail,
-    std::optional<double> latest_external_call) noexcept {
+    std::optional<double> latest_external_call, uint64_t planned_successor) noexcept {
   nvidia_flip_meter::DriverMeter::Receipt meter_receipt;
   bool metered = false;
   uint64_t metered_external_clock = 0;
@@ -2870,6 +2879,16 @@ inline HRESULT Window::PresentPhysical(
       pending.flip_meter_refused = true;
       *source_deferred = true;
       return S_FALSE;
+    }
+    if (phase != 0 && ((started && started->external_tearing)
+                       || (metered && pending.flip_plan->external_tearing))) {
+      // A newly retired successor was absent from the live I-versus-B
+      // decision. Reconsider that same image and B before spending a grant.
+      if (const auto* next = ReadySuccessor(pending, source_grant); next != nullptr && next->value != planned_successor) {
+        if (started) ResetFlipMeterLocked();
+        *source_deferred = true;
+        return S_FALSE;
+      }
     }
     if (!metered && !started && flip_meter_.NeedsReset()) ResetFlipMeterLocked();
     metered = metered || started.has_value();
@@ -3432,17 +3451,15 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     bool flip_starts_at_physical_floor = false;
     double flip_first_tail = 0.;
     std::optional<double> flip_latest_external_call;
-    const auto* next = (backpressure != nullptr ? backpressure->queued_base.load(std::memory_order_acquire) : nullptr);
-    if (next != nullptr && next->epoch == pending.source.epoch && next->sequence == pending.source.sequence + 1) {
-      const auto completed = backpressure->snapshots->GetCompletedValue();
-      if (completed != UINT64_MAX && completed >= next->value) {
-        const auto next_interval = std::max(Clock::duration{1}, next->arrival - pending.source.arrival - pending.source.late_pacing_time);
-        const auto natural_next = Milliseconds(pending.source.source_clock + next_interval + source_to_output_.value_or(Clock::duration{}));
-        if (capped_output || paid_output) {
-          capped_successor_natural = natural_next;
-        } else {
-          successor_due = std::max(natural_next, baseline_b + (fixed ? step : 0.));
-        }
+    const auto* next = ReadySuccessor(pending, backpressure);
+    const auto planned_successor = (next != nullptr ? next->value : 0);
+    if (next != nullptr) {
+      const auto next_interval = std::max(Clock::duration{1}, next->arrival - pending.source.arrival - pending.source.late_pacing_time);
+      const auto natural_next = Milliseconds(pending.source.source_clock + next_interval + source_to_output_.value_or(Clock::duration{}));
+      if (capped_output || paid_output) {
+        capped_successor_natural = natural_next;
+      } else {
+        successor_due = std::max(natural_next, baseline_b + (fixed ? step : 0.));
       }
     }
     if (paired) {
@@ -4073,7 +4090,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           fixed ? nullptr : submit_budget, budget_target,
                                           backpressure, driver_paces_source, &source_deferred,
                                           flip_candidate ? &*flip_candidate : nullptr, flip_paces, flip_first_tail,
-                                          flip_latest_external_call);
+                                          flip_latest_external_call, planned_successor);
       if (source_deferred) continue;
       if (result == S_OK) {
         last_fixed_slot_ = chosen_slot;
