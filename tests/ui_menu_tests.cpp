@@ -567,7 +567,7 @@ int main() {
         runtime::LoadConfiguration();
         check(driver.Get() == 1.f && runtime::ReadPresentRestoreRaw(driver.key) == "1"
                   && runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())
-                          .settings.value(driver.key, 0.) == 1.
+                          .settings.value(driver.key, false)
                   && runtime::kSetXeFGHighMultiplierPacing.Get() == xefg_pacing,
               "VFG pacing preference round-trips without changing the XeSS-FG setting");
         driver.Commit(0.f);
