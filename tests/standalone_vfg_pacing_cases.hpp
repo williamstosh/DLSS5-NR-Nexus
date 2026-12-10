@@ -1690,6 +1690,15 @@ inline void Run() {
     handoff.prepared_copy_ready_at = handoff.now;
     Check(ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)).has_value(),
           "a retired copy leaves no duplicate GPU charge when B still fits");
+    last.copy_enqueued = last.copy_retired = false;
+    handoff.image_copy.gpu_copy_ms = 1.;
+    handoff.prepared_copy_ready_at.reset();
+    handoff.copy_queue_ready_at = 69.;
+    Check(!ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)),
+          "the last accepted image can still owe its predecessors' serial queue work");
+    handoff.copy_queue_ready_at = handoff.now;
+    Check(ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)).has_value(),
+          "observation of that exact retirement removes old queue work within the same batch");
   }
   CheckDriverGrants();
   {

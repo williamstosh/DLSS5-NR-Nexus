@@ -733,6 +733,11 @@ class Window {
     Clock::time_point submitted;
   };
 
+  struct MeteredCopy {
+    uint64_t read_done;
+    double gpu_ready_at;
+  };
+
   struct QueuedSnapshotReady {
     ComPtr<ID3D12Fence> fence;
     uint64_t value, epoch, sequence, driver_clock;
@@ -774,7 +779,8 @@ class Window {
     std::shared_ptr<Batch> batch;
     std::shared_ptr<Images> images;
     std::optional<uint32_t> copied_to;
-    std::optional<GeneratedCopy> generated_copy, uncapped_meter_copy;
+    std::optional<GeneratedCopy> generated_copy;
+    std::optional<MeteredCopy> uncapped_meter_copy;
     std::optional<uint32_t> retry_phase;
     std::optional<double> base_retry_recovery_until;
     std::optional<pacing::playout::Group> playout;
@@ -3493,7 +3499,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     bool flip_paces = false;
     bool flip_starts_at_physical_floor = false, prepare_uncapped_flip_first = false;
     double flip_first_tail = 0.;
-    std::optional<double> flip_latest_meter_call;
+    std::optional<double> flip_latest_meter_call, flip_prepared_copy_ready;
     const auto* next = ReadySuccessor(pending, backpressure, observe_early_snapshot ? driver_token : 0);
     const auto planned_successor = (next != nullptr ? next->value : 0);
     if (next != nullptr) {
@@ -3874,7 +3880,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           };
           if (const auto& accepted = pending.uncapped_meter_copy;
               accepted && accepted->read_done != 0 && completed_copy < accepted->read_done) {
-            handoff.copy_queue_ready_at = retire_at(accepted->submitted);
+            handoff.copy_queue_ready_at = std::max(now, accepted->gpu_ready_at);
           }
           if (phase == 0 && base_staged) {
             handoff.base_copy.record_ms = 0.;
@@ -3883,6 +3889,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           } else if (phase_count != 0 && phases.front().copy_enqueued) {
             handoff.prepared_copy_ready_at = (phases.front().copy_retired ? now
                 : retire_at(pending.generated_copy->submitted));
+            flip_prepared_copy_ready = handoff.prepared_copy_ready_at;
           }
         }
         const auto metered_choice = (flip_eligible && same_driver && (!uncapped_batch || uncapped_tearing)
@@ -4188,7 +4195,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         pending.used_optional_slot = true;
         pending.next_phase = phase + 1;
         if (last_output_metered_ && pending.flip_plan && pending.flip_plan->uncapped_tearing) {
-          pending.uncapped_meter_copy = copy;
+          // The next GPU copy follows this one even when the native call has
+          // returned. Carry its projected completion until its fence retires.
+          pending.uncapped_meter_copy = MeteredCopy{copy.read_done, flip_prepared_copy_ready.value_or(
+              Milliseconds(copy.submitted) + image_work.gpu_copy_ms)};
         }
         pending.generated_copy.reset();
         pending.retry_phase.reset();
