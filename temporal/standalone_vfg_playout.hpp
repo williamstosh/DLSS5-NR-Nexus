@@ -72,6 +72,7 @@ struct Admission {
   // Include the same fractional-cap grid used by the physical owner.
   std::span<const double> fixed_base_slots;
   double minimum_output_period_ms = 0.;
+  std::optional<double> first_output_floor;
 };
 
 struct Group {
@@ -256,6 +257,22 @@ struct PaidGroupOutput {
   }
 };
 
+// Unlike a Nexus budget this is a return/acceptance floor, never a
+// permission to start Present. Copies and the call itself may start earlier.
+struct DriverReturnBudget {
+  double period_ms = 0., last_return = 0.;
+  PresentationWork image, base;
+  double local_call_floor = 0., following_local_floor = 0.;
+
+  PresentationWork::Projection Project(const PresentationWork& work, double start,
+                                       double call_floor, double preceding_return) const noexcept {
+    const auto recorded = start + work.record_ms;
+    const auto called = std::max(recorded, call_floor);
+    const auto returned = std::max(called + work.submit_ms, preceding_return + period_ms);
+    return {called, returned, std::max(recorded + work.gpu_copy_ms, returned) + work.after_receipt_ms};
+  }
+};
+
 struct Observation {
   Source source;
   double now = 0.;
@@ -300,6 +317,7 @@ struct Observation {
   // A source may borrow phase credit above the refresh range as well. Its
   // accepted I still advances the shared meter before its own B can submit.
   std::optional<SourceGroupCredit> source_credit;
+  std::optional<DriverReturnBudget> driver_output;
 };
 
 struct Choice {
@@ -359,7 +377,8 @@ inline Group Admit(const Admission& input) noexcept {
     return group;
   }
   group.first_readable_at = input.source_at + readable;
-  const auto first = input.source_at + (readable + input.first_image_tail_ms);
+  const auto first = std::max(input.source_at + (readable + input.first_image_tail_ms),
+                              input.first_output_floor.value_or(-std::numeric_limits<double>::infinity()));
   const auto tail = (multiplier - 1) * group.step_ms;
   const auto image_aligned_base = first + tail;
   group.base_at = align(std::max(earliest, image_aligned_base));
@@ -411,12 +430,68 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
                           ? std::optional(due - output.base_call_tail_ms) : std::nullopt)};
 }
 
+// Compare the next two real driver admissions before occupying the buffer
+// with I. A later source can compete for the following grant, not this B's.
+inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const DriverReturnBudget& meter) noexcept {
+  const auto bound = in.base_retry && in.base_retry_recovery_until
+      ? std::max(group.base_at, *in.base_retry_recovery_until) : group.base_at;
+  const auto due = std::min(bound, in.successor_base_at ? *in.successor_base_at - meter.period_ms : bound);
+  const auto next = meter.last_return + meter.period_ms;
+  const auto writable = std::max(in.now, in.opportunities.front().writable_at);
+  double wake = std::numeric_limits<double>::infinity();
+  for (const auto& phase : in.phases) {
+    if (phase.index <= in.last_phase || phase.index >= group.multiplier || !phase.readable_at
+        || !std::isfinite(*phase.readable_at) || phase.state == PhaseState::UNAVAILABLE
+        || (in.retry_phase && in.retry_phase != phase.index)) continue;
+    const auto start = std::max(writable, *phase.readable_at);
+    if (in.base_retry && (phase.state != PhaseState::READABLE || start > in.now)) continue;
+    const auto work = meter.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
+    // Natural source undersupply can leave spare time between pictures; when
+    // the driver is the bottleneck, hand it the image as soon as it is ready.
+    auto call_floor = std::max(start, meter.local_call_floor);
+    if (!in.base_retry && group.step_ms > meter.period_ms) {
+      const auto target = group.PhaseAt(phase.index, in.previous_base_output_at) - work.after_receipt_ms;
+      if (target > next) call_floor = std::max(call_floor, target - work.submit_ms);
+    }
+    auto image = meter.Project(work, start, call_floor, meter.last_return);
+    auto base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
+    if (base.display_at > due && call_floor > std::max(start, meter.local_call_floor)) {
+      call_floor = std::max(start, meter.local_call_floor);
+      image = meter.Project(work, start, call_floor, meter.last_return);
+      base = meter.Project(meter.base, image.accepted_at, meter.following_local_floor, image.accepted_at);
+    }
+    if (image.display_at >= due || base.display_at > due || (in.base_retry && call_floor > in.now)) continue;
+    if (phase.state == PhaseState::READABLE && start <= in.now) {
+      return {.action = Action::IMAGE, .phase = phase.index, .display_at = image.display_at,
+              .call_at = call_floor};
+    }
+    // Wait only for evidence of this reachable I, never consume the grant
+    // needed for B after it. Publication also wakes the physical owner.
+    const auto latest = due - meter.base.after_receipt_ms
+        - std::max(meter.period_ms, meter.base.record_ms + std::max(meter.base.submit_ms, meter.base.gpu_copy_ms))
+        - work.record_ms - work.submit_ms;
+    if (in.now < latest) wake = std::min(wake, start > in.now ? std::min(start, latest) : latest);
+  }
+  if (std::isfinite(wake)) return {.wake_at = wake};
+  // Nothing to gain by waiting for an absent I. Only a genuinely slower
+  // source with all its I delivered still needs its remaining source spacing.
+  const auto base_call = std::max(meter.local_call_floor, (!in.base_retry && in.last_phase + 1 == group.multiplier && group.step_ms > meter.period_ms
+      && due - meter.base.after_receipt_ms > next
+      ? std::max(writable, due - meter.base.after_receipt_ms - meter.base.submit_ms) : writable));
+  return {.action = in.base_retry ? Action::RETRY_BASE : Action::BASE, .display_at = std::max(next, base_call + meter.base.submit_ms) + meter.base.after_receipt_ms,
+          .call_at = base_call};
+}
+
 // The physical owner consumes only IMAGE/BASE/RETRY_BASE, and advances last_phase
 // only on acceptance. A WAIT expires against this same group and may wake earlier
 // on real input/image/capacity changes.
 inline Choice Choose(const Group& group, const Observation& input) noexcept {
   if (input.older_base_owed) return {.action = Action::OLDER_BASE};
   if (input.source != group.source || !std::isfinite(input.now)) return {};
+  if (input.driver_output && !input.invalidated
+      && input.output == Output::CONTINUOUS && !input.opportunities.empty()) {
+    return ChooseDriverGroup(group, input, *input.driver_output);
+  }
   if (input.paid_output && input.base_ready && !input.base_retry && !input.invalidated
       && input.output == Output::CONTINUOUS && !input.opportunities.empty()) {
     return ChoosePaidGroup(group, input, *input.paid_output);

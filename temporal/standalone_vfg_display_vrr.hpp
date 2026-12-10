@@ -3,7 +3,9 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <bit>
+#include <iterator>
 #include <cstdint>
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
@@ -30,13 +32,17 @@ struct DisplayVrrSample {
 class DisplayVrrProbe {
  public:
   DisplayVrrProbe() noexcept {
-    module_ = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    wchar_t path[MAX_PATH]{};
+    constexpr wchar_t dll[] = L"\\nvapi64.dll";
+    const auto length = GetSystemDirectoryW(path, MAX_PATH);
+    if (length == 0 || length > std::size(path) - std::size(dll)) return;
+    std::copy_n(dll, std::size(dll), path + length);
+    module_ = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (module_ == nullptr) {
       load_status_ = -2;  // NVAPI_LIBRARY_NOT_FOUND
       return;
     }
 
-    using QueryInterface = void*(__cdecl*)(uint32_t);
     const auto query = std::bit_cast<QueryInterface>(GetProcAddress(module_, "nvapi_QueryInterface"));
     if (query == nullptr) return;
 
@@ -44,10 +50,11 @@ class DisplayVrrProbe {
     const auto unload = reinterpret_cast<LibraryCall>(query(0xD22BDD7E));
     const auto display_id = reinterpret_cast<GetDisplayIdCall>(query(0xAE457190));
     const auto get_vrr_info = reinterpret_cast<GetVrrInfoCall>(query(0xDF8FDA57));
-    if (initialize == nullptr || unload == nullptr || display_id == nullptr || get_vrr_info == nullptr) return;
+    if (initialize == nullptr || unload == nullptr) return;
 
     load_status_ = initialize();
     if (load_status_ != 0) return;
+    query_ = query;
     unload_ = unload;
     get_display_id_ = display_id;
     get_vrr_info_ = get_vrr_info;
@@ -67,8 +74,8 @@ class DisplayVrrProbe {
 
   [[nodiscard]] DisplayVrrSample Read(const wchar_t* output_name) const noexcept {
     if (output_name == nullptr || *output_name == L'\0') return {};
-    if (get_vrr_info_ == nullptr) {
-      return {.status = DisplayVrrStatus::NVAPI_UNAVAILABLE, .nvapi_status = load_status_};
+    if (get_display_id_ == nullptr || get_vrr_info_ == nullptr) {
+      return {.status = DisplayVrrStatus::NVAPI_UNAVAILABLE, .nvapi_status = load_status_ == 0 ? -3 : load_status_};
     }
 
     // DXGI and MONITORINFOEXW supply GDI device names such as \\.\DISPLAY1.
@@ -99,6 +106,42 @@ class DisplayVrrProbe {
     };
   }
 
+  // Read-only, on VFG model initialization, never on a Present call. A
+  // profile is an upper bound to confirm against actual B and I receipts.
+  [[nodiscard]] uint32_t ReadProcessFrameRateLimit() const noexcept {
+    if (!query_) return 0;
+    const auto create = reinterpret_cast<int32_t(__cdecl*)(void**)>(query_(0x0694D52E));
+    const auto destroy = reinterpret_cast<int32_t(__cdecl*)(void*)>(query_(0xDAD9CFF8));
+    const auto load = reinterpret_cast<int32_t(__cdecl*)(void*)>(query_(0x375DBD6B));
+    const auto find = reinterpret_cast<int32_t(__cdecl*)(void*, wchar_t*, void**, DrsApplication*)>(query_(0xEEE566B2));
+    const auto global = reinterpret_cast<int32_t(__cdecl*)(void*, void**)>(query_(0x617BFF9F));
+    const auto read = reinterpret_cast<int32_t(__cdecl*)(void*, void*, uint32_t, DrsSetting*)>(query_(0x73BF8338));
+    if (!create || !destroy || !load || !find || !global || !read) return 0;
+    wchar_t path[2048]{};
+    const auto length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    if (!length || length >= std::size(path)) return 0;
+    std::replace(path, path + length, L'\\', L'/');
+    void* session = nullptr;
+    if (create(&session) != 0) return 0;
+    uint32_t fps = 0;
+    if (load(session) == 0) {
+      void* profile = nullptr;
+      DrsApplication app{.version = sizeof(DrsApplication) | (4u << 16)};
+      const auto match = find(session, path, &profile, &app);
+      // An unregistered EXE inherits the active global profile. Ambiguous
+      // and all other failed matches have no attributable setting.
+      if (match == 0 || (match == -166 && global(session, &profile) == 0)) {
+        DrsSetting setting{.version = sizeof(DrsSetting) | (1u << 16)};
+        if (read(session, profile, 0x10835002, &setting) == 0 && setting.type == 0) {
+          const auto current = setting.current[0];
+          if (current <= 1023) fps = current;  // FRL_FPS_MAX
+        }
+      }
+    }
+    destroy(session);
+    return fps;
+  }
+
   [[nodiscard]] DisplayVrrSample Read(HWND hwnd) const noexcept {
     if (hwnd == nullptr) return {};
     const auto monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
@@ -119,11 +162,28 @@ class DisplayVrrProbe {
   };
   static_assert(sizeof(VrrInfoV1) == 24 && alignof(VrrInfoV1) == 4);
 
+  // Public NVDRS_APPLICATION_V4 and NVDRS_SETTING_V1, 32-bit aligned.
+  struct DrsApplication {
+    uint32_t version, predefined;
+    wchar_t names[4][2048];
+    uint32_t flags;
+    wchar_t command_line[2048];
+  };
+  struct DrsSetting {
+    uint32_t version;
+    wchar_t name[2048];
+    uint32_t id, type, location, current_predefined, predefined_valid;
+    uint32_t predefined[1025], current[1025];
+  };
+  static_assert(sizeof(DrsApplication) == 20492 && sizeof(DrsSetting) == 12320);
+
+  using QueryInterface = void*(__cdecl*)(uint32_t);
   using LibraryCall = int32_t(__cdecl*)();
   using GetDisplayIdCall = int32_t(__cdecl*)(const char*, uint32_t*);
   using GetVrrInfoCall = int32_t(__cdecl*)(uint32_t, VrrInfoV1*);
 
   HMODULE module_ = nullptr;
+  QueryInterface query_ = nullptr;
   LibraryCall unload_ = nullptr;
   GetDisplayIdCall get_display_id_ = nullptr;
   GetVrrInfoCall get_vrr_info_ = nullptr;

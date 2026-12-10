@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -47,6 +48,59 @@ inline Clock::time_point TimeAt(double milliseconds) noexcept {
   return Clock::time_point(std::chrono::ceil<Clock::duration>(std::chrono::duration<double, std::milli>(milliseconds)));
 }
 
+// The applied foreground profile is a hint, not a clock. Confirm its period
+// on this physical window: both B and I must actually be held to the same
+// returns despite different arrival times. No diagnosis from frame rate alone.
+class PhysicalReturnCadence {
+ public:
+  Clock::duration Observe(uint32_t fps, Clock::time_point previous, Clock::time_point called,
+                          Clock::time_point returned, uint32_t phase) noexcept {
+    const auto service = returned - called;
+    if (fps != configured_) {
+      *this = {};
+      configured_ = fps;
+    }
+    if (!fps || previous == Clock::time_point{} || called < previous || service <= Clock::duration{}) return service;
+    const auto period = std::chrono::round<Clock::duration>(std::chrono::duration<double>(1. / fps));
+    const auto interval = returned - previous;
+    const auto tolerance = period / 16;
+    if (interval + tolerance < period) {
+      if (++early_ >= 2) {
+        held_ = {};
+        confirmed_ = false;
+      }
+    } else if (std::chrono::abs(interval - period) <= tolerance) {
+      early_ = 0;
+      if (service >= period / 8) {
+        held_[next_] = {.service = service, .base = phase == 0};
+        next_ = (next_ + 1) % held_.size();
+        auto lo = service, hi = service;
+        bool base = false, image = false;
+        for (const auto& h : held_) {
+          lo = std::min(lo, h.service);
+          hi = std::max(hi, h.service);
+          base |= h.base;
+          image |= !h.base;
+        }
+        if (lo > Clock::duration{} && base && image && hi - lo > period / 4) confirmed_ = true;
+      }
+    }
+    // Late arrivals do not wait for another whole interval. Keep only
+    // actual remaining service, never charge the driver-owned wait twice.
+    return confirmed_ ? std::max(Clock::duration{}, returned - std::max(called, previous + period)) : service;
+  }
+
+  [[nodiscard]] uint32_t ConfiguredFps() const noexcept { return configured_; }
+  [[nodiscard]] uint32_t OutputFps() const noexcept { return confirmed_ ? configured_ : 0; }
+
+ private:
+  struct Held { Clock::duration service{}; bool base = false; };
+  std::array<Held, 4> held_{};
+  size_t next_ = 0;
+  uint32_t configured_ = 0, early_ = 0;
+  bool confirmed_ = false;
+};
+
 class PhysicalPresentHistory {
  public:
   struct Entry {
@@ -54,7 +108,7 @@ class PhysicalPresentHistory {
     uint32_t ordinal = 0, phase = 0;
     uint64_t epoch = 0;
     bool matched = false;
-    Clock::time_point preceding_report;
+    Clock::time_point preceding_report, returned;
   };
 
   void SetDisplayEpoch(uint64_t epoch) noexcept { epoch_ = epoch; }
@@ -121,7 +175,7 @@ class PhysicalPresentHistory {
   }
 
   void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {},
-              size_t recent_only = 0) {
+              size_t recent_only = 0, Clock::time_point returned = {}) {
     if ((recent_only != 0) != timing_only_) {
       accepted_.clear();
       timing_only_ = recent_only != 0;
@@ -131,7 +185,7 @@ class PhysicalPresentHistory {
       accepted_.pop_front();
     }
     if (recent_only && accepted_.size() >= recent_only) accepted_.pop_front();
-    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_});
+    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_, false, {}, returned});
   }
 
   void Reset() noexcept {

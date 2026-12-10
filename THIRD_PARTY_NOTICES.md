@@ -288,13 +288,14 @@ Nexus loads the installed driver's nvofapi64.dll from Windows System32
 only when selected. No NVIDIA Optical Flow SDK binary, model, or driver
 is included in the source distribution or add-on package.
 
-### Optional NVIDIA NVAPI flip metering
+### Optional NVIDIA NVAPI flip metering and display settings
 
 `temporal/driver_nvapi_input.hpp` adapts the flip metering V2 ABI, status
-values, and three interface IDs from NVIDIA's MIT-licensed public NVAPI
+values, and three interface IDs; `temporal/standalone_vfg_display_vrr.hpp` uses the display and read-only foreground frame-limit profile ABIs from NVIDIA's MIT-licensed public NVAPI
 headers at commit `51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e`:
 [`nvapi.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi.h),
 [`nvapi_lite_common.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_lite_common.h),
+[`NvApiDriverSettings.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/NvApiDriverSettings.h)
 and [`nvapi_interface.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_interface.h).
 Nexus supplies the Windows loader and the physical swap chain adapter.
 The loader uses `nvapi64.dll` from the installed NVIDIA driver in Windows

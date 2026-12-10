@@ -49,6 +49,7 @@ class AsyncWindow {
     bool received_uncapped = false;
     pacing::playout::SourceBudgetLease source_budget;
     Clock::time_point source_budget_due, arrival;
+    uint64_t source_driver_clock = 0;
     Clock::duration intake_wait{};
     uint64_t arrival_qpc = 0;
     Snapshot base, scene, gui, media;
@@ -74,6 +75,7 @@ class AsyncWindow {
   };
   struct SourceCadence {
     Settings settings;
+    uint64_t driver_clock = 0;
     uint64_t epoch = 0, sequence = 0;
     Clock::time_point anchor;
   };
@@ -90,6 +92,11 @@ class AsyncWindow {
   void Reclaim() noexcept;
   void DiscardStaged() noexcept;
   void UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexcept;
+  uint64_t SourceDriverClock(const Settings& settings, UINT sync, UINT flags) const noexcept {
+    const auto token = output_.DriverClock(sync, flags);
+    const auto fps = static_cast<uint32_t>(token);
+    return fps && (!settings.output_fps || fps < settings.output_fps) ? token : 0;
+  }
   bool SourceBudgetEligible(const Settings& settings) const noexcept;
   bool SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept;
   void NotifySourceCadenceChange() noexcept {
@@ -521,12 +528,14 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     return transfer_error_;
   }
   const auto settings = settings_();
-  const auto source = SourceCadence{.settings = settings, .epoch = slot.frame.source_epoch,
+  const auto driver_clock = SourceDriverClock(settings, sync, flags);
+  const auto output_fps = driver_clock ? static_cast<uint32_t>(driver_clock) : settings.output_fps;
+  const auto source = SourceCadence{.settings = settings, .driver_clock = driver_clock, .epoch = slot.frame.source_epoch,
                                     .sequence = slot.frame.source_sequence};
   // Without a usable media due time the existing media path only outputs B.
   const bool media_base_only = slot.frame.media.identified
       && (slot.frame.media.observed_timing || slot.frame.media.base_due_qpc <= 0);
-  const bool budget_candidate = slot.frame.enabled && settings.enabled && settings.output_fps != 0
+  const bool budget_candidate = slot.frame.enabled && settings.enabled && output_fps != 0
       && settings.multiplier >= vfg::MIN_MULTIPLIER && settings.multiplier <= vfg::MAX_MULTIPLIER
       && source.epoch != 0 && source.sequence != 0 && !media_base_only
       && slot.frame.color_space == source_surface_.space && source_surface_.SupportsInterpolation();
@@ -535,10 +544,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   Clock::duration period{};
   if (budget_candidate && SourceBudgetEligible(settings) && !slot.frame.discontinuity
       && source_cadence_.anchor != Clock::time_point{}
-      && source_cadence_.settings == settings && source_cadence_.epoch == source.epoch
+      && source_cadence_.settings == settings && source_cadence_.driver_clock == driver_clock && source_cadence_.epoch == source.epoch
       && source_cadence_.sequence == source.sequence - 1) {
     period = std::chrono::ceil<Clock::duration>(
-        std::chrono::duration<double>(static_cast<double>(settings.multiplier) / settings.output_fps));
+        std::chrono::duration<double>(static_cast<double>(settings.multiplier) / output_fps));
     deadline = source_cadence_.anchor + period;
   }
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
@@ -558,10 +567,11 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     slot.frame.producer_fence = slot.clean_producer.Get();
     slot.frame.producer_value = slot.clean_producer_value;
   }
-  slot.received_uncapped = settings.output_fps == 0;
+  slot.received_uncapped = output_fps == 0;
   slot.source_settings = (budget_candidate ? settings : Settings{});
   const auto admission = ++intake_count_;
   slot.source_budget_due = deadline;
+  slot.source_driver_clock = driver_clock;
   // Withdrawal stops imposing a source wait. A source that already spent
   // the interval may still use the shared physical pacing route.
   const bool source_budgeted = !slot.frame.media.identified && SourceBudgetOffer(Clock::now(), deadline, limit_source);
@@ -604,7 +614,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                       TraceLoggingUInt64(borrowed_clean ? reinterpret_cast<uintptr_t>(slot.clean_producer.Get()) : 0,
                                          "BorrowedCleanProducerFence"),
                       TraceLoggingUInt64(borrowed_clean ? slot.clean_producer_value : 0, "BorrowedCleanProducerValue"),
-                      TraceLoggingUInt32(source_budgeted ? settings.output_fps : 0u, "SourceBudgetOutputFps"),
+                      TraceLoggingUInt32(source_budgeted ? output_fps : 0u, "SourceBudgetOutputFps"),
                       TraceLoggingUInt32(source_budgeted ? settings.multiplier : 0u, "SourceBudgetMultiplier"));
   }
 #endif
@@ -617,7 +627,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     // can use the remainder of this period concurrently.
     while (SourceBudgetAvailable(settings, source.epoch)
            && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence
-           && settings_() == settings) {
+           && SourceDriverClock(settings, sync, flags) == driver_clock && settings_() == settings) {
       const auto now = Clock::now();
       if (now >= deadline) break;
       waited_for_source = true;
@@ -638,7 +648,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       wake_.wait_until(lock, recheck);
     }
   }
-  if (source_budgeted && (Clock::now() < deadline || !SourceBudgetEligible(settings)
+  if (source_budgeted && (Clock::now() < deadline || !SourceBudgetEligible(settings) || SourceDriverClock(settings, sync, flags) != driver_clock
       || source_cadence_.epoch != source.epoch || source_cadence_.sequence != source.sequence || settings_() != settings)) {
     if (slot.source_budget.Revoke(admission)) output_.NotifySourceAccepted();
   }
@@ -729,7 +739,7 @@ inline void AsyncWindow::Consume() noexcept {
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
     const Window::Backpressure backpressure{copied_.Get(), queued_base_, draining_, slot.model_cancelled,
-                                           slot.source_settings, slot.source_budget, slot.source_budget.Current()};
+                                           slot.source_settings, slot.source_budget, slot.source_budget.Current(), slot.source_driver_clock};
     queued_base_.store(nullptr, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;
@@ -780,7 +790,7 @@ inline void AsyncWindow::Consume() noexcept {
     status_.last_present_result = result;
     const auto settings = settings_();
     bool backend_became_ready = false;
-    if (frame.enabled && settings.output_fps != 0 && !slot.model_cancelled.load(std::memory_order_acquire)) {
+    if (frame.enabled && (settings.output_fps != 0 || SourceDriverClock(settings, slot.sync, slot.flags)) && !slot.model_cancelled.load(std::memory_order_acquire)) {
       VfgStatusDxgi vfg_status{};
       UINT status_size = sizeof(vfg_status);
       if (SUCCEEDED(chain_->GetPrivateData(NVIDIA_VFG_STATUS_DXGI, &status_size, &vfg_status))

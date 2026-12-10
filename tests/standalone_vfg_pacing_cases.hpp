@@ -831,7 +831,98 @@ inline void CheckNaturallyPaidSourceBudget() {
         "VFG shares the paid group time without refunding the physical allowance");
 }
 
+inline void CheckDriverGrants() {
+  using namespace playout;
+  constexpr double p = 1000. / 116.;
+  const Source src{1, 2, 1951, 7};
+  Group g{.source = src, .base_at = 51.069, .step_ms = p, .multiplier = 3, .timing = Timing::MEASURED};
+  const PresentationWork work{.record_ms = .2, .gpu_copy_ms = .4, .submit_ms = .12, .after_receipt_ms = .35};
+  DriverReturnBudget driver{.period_ms = p, .last_return = 44.867, .image = work, .base = work};
+  const Opportunity slot{.display_at = 45., .writable_at = 44.873};
+  Phase image{.index = 2, .state = PhaseState::READABLE, .readable_at = 44.873};
+  Observation obs{.source = src, .now = 44.873, .opportunities = {&slot, 1}, .phases = {&image, 1},
+                  .last_phase = 1, .base_ready = true, .driver_output = driver};
+  Check(Choose(g, obs).action == Action::BASE, "two new physical grants cannot fit a late B");
+  obs.base_ready = false;
+  obs.base_source_pending = true;
+  Check(Choose(g, obs).action != Action::IMAGE, "pending B must still have a genuine next physical grant");
+  g.base_at = 63.;
+  Check(Choose(g, obs).action == Action::IMAGE, "pending B unnecessarily killed a feasible ready I");
+  obs.base_ready = true;
+  obs.base_source_pending = false;
+  const auto take = Choose(g, obs);
+  Check(take.action == Action::IMAGE && take.phase == 2 && take.call_at == obs.now
+        && std::abs(*take.display_at - (44.867 + p + .35)) < 1e-8,
+        "a ready I should enter before the driver grant, not sleep for a second clock");
+  obs.driver_output->following_local_floor = 70.;
+  Check(Choose(g, obs).action == Action::BASE, "a coexisting rolling budget was omitted from the B projection");
+  obs.driver_output->following_local_floor = 0.;
+  obs.successor_base_at = 69.;
+  Check(Choose(g, obs).action == Action::BASE, "I cannot consume the already owed successor grant");
+  obs.successor_base_at.reset();
+  image.state = PhaseState::IN_FLIGHT; image.readable_at = 49.;
+  Check(Choose(g, obs).action == Action::WAIT, "an unfinished image with a reachable slot was discarded");
+  image.readable_at = 56.;
+  Check(Choose(g, obs).action == Action::BASE, "an estimated late image postponed B");
+  {
+    const Opportunity open{10., 10.};
+    Phase forecast{.index = 1, .state = PhaseState::IN_FLIGHT, .readable_at = 10.};
+    const DriverReturnBudget slow_b{.period_ms = 8., .last_return = 0., .image = {.submit_ms = .2},
+        .base = {.gpu_copy_ms = 15., .submit_ms = .2}};
+    const auto wait = Choose(Group{.source = src, .base_at = 30., .step_ms = 8., .multiplier = 2},
+        {.source = src, .now = 10., .opportunities = {&open, 1}, .phases = {&forecast, 1},
+         .base_ready = true, .driver_output = slow_b});
+    Check(wait.action == Action::WAIT && wait.wake_at && *wait.wake_at <= 15., "wait overran B's actual copy budget");
+  }
+  const auto natural = driver.Project(work, 67., 67., 44.867);
+  Check(std::abs(natural.accepted_at - 67.32) < 1e-8, "late call paid another driver interval");
+  auto group = Admit({.source = src, .source_at = 0., .source_period_ms = 3*p, .first_image_tail_ms = .2,
+      .base_tail_ms = 1., .multiplier = 3, .sample_model_generation = 7, .first_phase_estimate_ms = 31.,
+      .latest_base_at = 70., .natural_base_at = 45., .minimum_output_period_ms = p, .first_output_floor = 46.});
+  Check(std::abs(group.base_at - (46. + 2*p)) < 1e-8 && group.step_ms == p,
+        "frozen source group offered windows the physical owner cannot open");
+  group = Admit({.source = src, .source_at = 0., .source_period_ms = 3*p, .first_image_tail_ms = .2,
+      .base_tail_ms = 1., .multiplier = 3, .sample_model_generation = 7, .first_phase_estimate_ms = 31.,
+      .latest_base_at = 51., .natural_base_at = 45., .minimum_output_period_ms = p, .first_output_floor = 46.});
+  Check(group.base_at == 51., "an older physical group rolled delay through a bounded new B");
+}
+
 inline void Run() {
+  CheckDriverGrants();
+  {
+    namespace vfg = renodx::addons::dlss5::temporal_backend::standalone_vfg;
+    using namespace std::chrono_literals;
+    const auto period = std::chrono::round<vfg::Clock::duration>(std::chrono::duration<double>(1. / 116));
+    const auto initial = vfg::Clock::now();
+    for (auto hint : {0u, 70u, 116u}) {
+      auto last = initial;
+      vfg::PhysicalReturnCadence clock;
+      for (uint32_t i = 0; i < 8; ++i) {
+        const auto next = last + period;
+        clock.Observe(hint, last, next - 150us, next, i % 3);
+        last = next;
+      }
+      Check(!clock.OutputFps(), "ordinary coincident returns acquired a physical meter");
+      for (uint32_t i = 0; i < 6; ++i) {
+        const auto next = last + period;
+        clock.Observe(hint, last, last + (i % 2 ? 6100us : 700us), next, i % 3);
+        last = next;
+      }
+      Check(clock.OutputFps() == (hint == 116 ? 116u : 0u), "unattributed or mismatched rate acquired");
+      if (hint != 116) continue;
+      const auto next = last + period + 90us;
+      Check(clock.Observe(hint, last, last + 500us, next, 1) == 90us, "double charged driver-owned wait");
+      last = next;
+      Check(clock.Observe(hint, last, last + 14ms, last + 17ms, 1) == 3ms, "erased a genuine late workload");
+      last += 17ms;
+      for (uint32_t i = 0; i < 2; ++i) {
+        const auto early = last + 4100us;
+        clock.Observe(hint, last, early - 150us, early, i);
+        last = early;
+      }
+      Check(!clock.OutputFps(), "kept a physical clock after earlier admissions");
+    }
+  }
   CheckContinuous();
   CheckDisplayOpportunities();
   CheckContinuousCap();
