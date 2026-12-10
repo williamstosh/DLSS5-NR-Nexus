@@ -35881,8 +35881,6 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
 
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
   namespace panel = ui::independent_fg_panel;
-  ImGui::TextWrapped("%s", text.Tr(
-      "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
   const auto now = SteadyNowNs();
   ObserveIndependentFgConfigurationFile(now);
   panel::Settings settings;
@@ -35973,11 +35971,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool estimation = TemporalGuideEstimationEnabled();
   if (!vulkan_output && !external) {
     constexpr const char* kIndependentFgEngines[] = {
-        panel::EngineLabel(panel::Engine::INTEL_XEFG), panel::EngineLabel(panel::Engine::AMD_FSR),
-        panel::EngineLabel(panel::Engine::NVIDIA_VFG)};
+        panel::EngineLabel(panel::Engine::INTEL_XEFG), panel::EngineLabel(panel::Engine::NVIDIA_VFG),
+        panel::EngineLabel(panel::Engine::AMD_FSR)};
     constexpr uint32_t kIndependentFgEngineValues[] = {
-        static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::AMD_FSR),
-        static_cast<uint32_t>(panel::Engine::NVIDIA_VFG)};
+        static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::NVIDIA_VFG),
+        static_cast<uint32_t>(panel::Engine::AMD_FSR)};
     ChoiceSetting(text, kSetIndependentDxgiBackend, "Independent FG engine", kIndependentFgEngines,
         "The change takes effect after restarting the game.", {}, kIndependentFgEngineValues);
   }
@@ -36008,6 +36006,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
         ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
   };
+  if (xefg_controls) {
+    ImGui::TextWrapped("%s", text.Tr(
+        "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
+  } else if (vfg_controls) {
+    ImGui::TextWrapped("%s", text.Tr(
+        "For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS."));
+  }
   ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
   const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
   const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG

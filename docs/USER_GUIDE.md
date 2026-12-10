@@ -119,7 +119,9 @@ Since v1.0.0, you can also select **Nexus pacing** at 3× and 4×. Intel generat
 
 **FG multiplier** shows the choices for the engine selected on this page. AMD FSR uses 2×, Intel XeSS-FG offers 2×, 3× and 4×, and NVIDIA VFG offers 2× through 8×. Selecting an engine immediately shows its controls. **This window** identifies the engine currently presenting until the game restarts. Compatible DX11 Bridge and DX12 windows can switch XeSS-FG multipliers during play. The game can briefly show base frames while the new mode starts.
 
-For the best frame generation experience, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
+For **XeSS-FG**, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
+
+For **NVIDIA VFG**, use Nexus’s **FG output FPS limit** instead of limiting FPS in the graphics driver or RTSS. It limits base and generated frames together; 0 adds no Nexus cap.
 
 In **F11**, the FG cell shows the XeSS-FG multiplier and its latest confirmed pacing owner. For VFG, it shows the mode once the current output has accepted a generated frame in that mode. **Pending confirmation** appears while a new mode is awaiting its first attributable submission.
 
@@ -820,7 +822,9 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 **补帧倍率**按本页选中的引擎显示。AMD FSR 固定 2×，Intel XeSS-FG 可选 2×、3×、4×，NVIDIA VFG 可选 2× 至 8×。更换引擎后即可设置它的参数，**本局**显示重启前仍在送显的引擎。兼容的 DX11 Bridge 和 DX12 窗口可在游戏中切换 XeSS-FG 倍率，新档启动期间可能短暂只显示基础帧。
 
-使用补帧时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。按 F11 可查看最近一批已确认的插帧实际由谁排帧。
+使用 **XeSS-FG** 时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。按 F11 可查看最近一批已确认的插帧实际由谁排帧。
+
+使用 **NVIDIA VFG** 时，请用 Nexus 的 **补帧输出上限（FPS）** 限帧，不要用显卡驱动或 RTSS 锁帧。上限按基础帧和插帧合计，填 0 表示 Nexus 不限帧。
 
 **F11** 的补帧栏显示 XeSS-FG 倍率和最近确认的排帧方。使用 VFG 时，当前窗口成功接纳该档第一张插帧后显示生效倍率。新档仍在等待可归属的插帧时显示**待确认**。
 

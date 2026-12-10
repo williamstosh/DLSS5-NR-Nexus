@@ -116,6 +116,7 @@ inline constexpr Translation kZhHant[] = {
     {"Frame generation needs to be rebuilt for this window.", "目前視窗的影格生成需要重建。"},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "選擇的排幀方無法使用，僅顯示基礎影格。"},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "建議在顯示卡驅動程式或 RTSS 中將影格率上限設為比顯示器更新率低 3–4 FPS，並開啟垂直同步，以獲得最佳體驗。"},
+    {"For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "使用 NVIDIA VFG 時，請用下方的「補幀輸出上限（FPS）」限幀，不要用顯示卡驅動程式或 RTSS 鎖幀。"},
     {"XeLL output FPS limit", "XeLL 輸出影格率上限"},
     {"FG output FPS limit", "補幀輸出上限（FPS）"},
     {"No independent FG limit", "獨立補幀不限幀數"},

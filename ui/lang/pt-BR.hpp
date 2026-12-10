@@ -114,6 +114,7 @@ inline constexpr Translation kPtBr[] = {
     {"Frame generation needs to be rebuilt for this window.", "É necessário recriar a geração de quadros para esta janela."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "O modo de cadência de quadros selecionado está indisponível. Apenas os quadros base são exibidos."},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Para obter a melhor experiência, limite a taxa de quadros no driver de vídeo ou no RTSS a 3–4 FPS abaixo da taxa de atualização da tela e ative a sincronização vertical."},
+    {"For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "Para NVIDIA VFG, use o limite de FPS de saída da geração de quadros abaixo, em vez do limite do driver de vídeo ou do RTSS."},
     {"XeLL output FPS limit", "Limite de FPS de saída do XeLL"},
     {"FG output FPS limit", "Limite de FPS de saída da geração de quadros"},
     {"No independent FG limit", "Sem limite para a geração independente"},

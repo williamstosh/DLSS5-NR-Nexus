@@ -116,6 +116,7 @@ inline constexpr Translation kZhHans[] = {
     {"Frame generation needs to be rebuilt for this window.", "当前窗口的补帧需要重建。"},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "选择的排帧方不可用，仅显示基础帧。"},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "建议在显卡驱动或 RTSS 中将帧率上限设为比显示器刷新率低 3–4 FPS，并开启垂直同步，以获得最佳体验"},
+    {"For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "使用 NVIDIA VFG 时，请用下方的「补帧输出上限（FPS）」限帧，不要用显卡驱动或 RTSS 锁帧。"},
     {"XeLL output FPS limit", "XeLL 输出帧率上限"},
     {"FG output FPS limit", "补帧输出上限（FPS）"},
     {"No independent FG limit", "独立补帧不限帧"},

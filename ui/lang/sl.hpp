@@ -114,6 +114,7 @@ inline constexpr Translation kSl[] = {
     {"Frame generation needs to be rebuilt for this window.", "Ustvarjanje sličic je treba za to okno znova vzpostaviti."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Izbrani način časovne razporeditve sličic ni na voljo. Prikazane so samo osnovne sličice."},
     {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Za najboljšo izkušnjo v grafičnem gonilniku ali RTSS nastavite omejitev hitrosti sličic na 3–4 FPS pod frekvenco osveževanja zaslona in vklopite navpično sinhronizacijo."},
+    {"For NVIDIA VFG, use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "Za NVIDIA VFG uporabite spodnjo omejitev izhodnih FPS namesto omejitve v grafičnem gonilniku ali RTSS."},
     {"XeLL output FPS limit", "Omejitev izhodnih FPS XeLL"},
     {"FG output FPS limit", "Omejitev izhodnih FPS pri ustvarjanju sličic"},
     {"No independent FG limit", "Brez omejitve neodvisnega ustvarjanja sličic"},
