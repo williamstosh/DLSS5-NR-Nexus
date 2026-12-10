@@ -490,16 +490,17 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       metric(inputs.summary.fps_label, inputs.summary.fps.c_str(), inputs.summary.fps_tip);
       metric("NR GPU", inputs.summary.gpu.c_str(), inputs.summary.gpu_tip);
       metric("FG", fg_value, inputs.summary.fg_tip.c_str());
-      if (inputs.output_rates.vfg_applied_multiplier && pacing == nullptr) pacing = Tr("Applied to this window");
-      if (pacing != nullptr) {
+      const auto secondary_label = [](const char* label) {
         const float left = ImGui::GetCursorPosX();
         const float width = ImGui::GetContentRegionAvail().x;
-        const float text_width = ImGui::CalcTextSize(pacing, nullptr, false, width).x;
+        const float text_width = ImGui::CalcTextSize(label, nullptr, false, width).x;
         ImGui::SetCursorPosX(left + (std::max)(0.f, (width - text_width) * .5f));
         ImGui::PushTextWrapPos(left + width);
-        ImGui::TextUnformatted(pacing);
+        ImGui::TextUnformatted(label);
         ImGui::PopTextWrapPos();
-      }
+      };
+      if (inputs.output_rates.vfg_applied_multiplier) secondary_label(Tr("Applied to this window"));
+      if (pacing != nullptr) secondary_label(pacing);
       ImGui::EndTable();
     }
     if (inputs.output_rates.displayed_intervals) {
