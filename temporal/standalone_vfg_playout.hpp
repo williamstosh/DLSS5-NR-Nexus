@@ -132,6 +132,7 @@ struct Phase {
   double call_to_scan_ms = 0.;
   double paid_call_floor = 0.;
   double physical_submit_ms = 0.;
+  bool evaluation_started = false;
 };
 
 struct SourceBudgetLease {
@@ -448,10 +449,11 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
 
   if (!output.retained_base_at) {
     for (const auto& phase : input.phases) {
-      if (phase.index <= input.last_phase || phase.index >= group.multiplier || !phase.readable_at
-          || !std::isfinite(*phase.readable_at) || phase.state == PhaseState::UNAVAILABLE
+      if (phase.index <= input.last_phase || phase.index >= group.multiplier || phase.state == PhaseState::UNAVAILABLE
           || (input.retry_phase && input.retry_phase != phase.index)) continue;
-      const double start = std::max(writable, *phase.readable_at);
+      const bool cold_running = (phase.state == PhaseState::IN_FLIGHT && !phase.readable_at && phase.evaluation_started
+          && input.last_phase != 0 && phase.index == input.last_phase + 1);
+      if (!cold_running && (!phase.readable_at || !std::isfinite(*phase.readable_at))) continue;
       const auto work = output.image.WithCopyProgress(phase.copy_enqueued, phase.copy_retired);
       auto call = group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due,
                                    output.preceding_display, input.last_phase);
@@ -461,6 +463,12 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
         call = std::max(call, group.PaidCallAt(phase.index, output.period_ms, phase.call_to_scan_ms, due));
       }
       call = std::max({call, phase.paid_call_floor, output.source_next - (group.multiplier - 1) * output.period_ms});
+      const auto probe_at = call - work.record_ms;
+      // A new model generation has no publication sample for this phase yet.
+      // If its evaluation has already begun, keep the next booked opportunity
+      // revocable until its normal recording time rather than close on I1 again.
+      if (cold_running && probe_at <= writable) continue;
+      const double start = std::max(writable, cold_running ? probe_at : *phase.readable_at);
       const auto image = work.Project(start, call);
       const auto display = std::max({image.display_at, image.submit_at + phase.call_to_scan_ms, output.first_scan});
       if (display >= due || following_base(image, display, true) > due) continue;

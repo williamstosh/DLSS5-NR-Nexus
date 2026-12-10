@@ -3242,6 +3242,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           const bool copy_retired = staged && pending.generated_copy->read_done != 0
               && completed_copy >= pending.generated_copy->read_done && completed_copy != UINT64_MAX;
           const auto work = image_work.WithCopyProgress(staged, copy_retired);
+          const auto evaluation_begin = batch->phases[i - 1].entered[static_cast<size_t>(ModelStage::SUBMITTING)]
+              .load(std::memory_order_acquire);
           const double phase_call_tail = (driver_group ? Milliseconds(submit_cost_ + post_driver_return_[1]) : prepare_continuous
               ? Milliseconds(call_to_scan_[i] > Clock::duration{} ? call_to_scan_[i] : submit_cost_ + display_cost_)
               : call_tail(i));
@@ -3256,7 +3258,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                       ? std::optional(Milliseconds(batch->media->PhaseDue(i, batch->multiplier)))
                                       : std::nullopt),
                                    .copy_enqueued = staged, .copy_retired = copy_retired, .call_to_scan_ms = phase_call_tail,
-                                   .physical_submit_ms = work.submit_ms};
+                                   .physical_submit_ms = work.submit_ms,
+                                   .evaluation_started = evaluation_begin != Clock::time_point{} && evaluation_begin <= sampled};
           if (source_credit) {
             phases[phase_count - 1].paid_call_floor = std::max(rolling_floor, source_credit->budget.Earliest(multiplier - 1));
           } else if (vrr_cap && physical_budget) {

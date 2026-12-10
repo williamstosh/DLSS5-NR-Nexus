@@ -709,6 +709,45 @@ inline void CheckRollingPhysicalLimit() {
           "VFG the outgoing source prediction cannot keep a real B past its deadline on a cold display clock");
   }
   {
+    // Stray 3x -> 4x, the first generated image was accepted but the
+    // next evaluation had never reached publication in this model generation.
+    const playout::Group hot{.base_at = 46.054, .multiplier = 4};
+    playout::Phase next{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .call_to_scan_ms = 1.53,
+                        .evaluation_started = true};
+    const playout::Opportunity slot{.display_at = 46.054, .writable_at = 17.43};
+    playout::Observation input{.source = hot.source, .now = 17.43, .opportunities = {&slot, 1},
+        .phases = {&next, 1}, .last_phase = 1, .base_ready = true,
+        .paid_output = playout::PaidGroupOutput{.period_ms = interval, .base_call_tail_ms = .35,
+            .source_next = 25.8, .image = {.record_ms = .15, .gpu_copy_ms = 1., .submit_ms = .12},
+            .base = {.record_ms = .18, .gpu_copy_ms = .9, .submit_ms = .12},
+            .preceding_display = 19.272, .base_only = {.record_ms = .18, .gpu_copy_ms = .9, .submit_ms = .12}}};
+    const auto cold = playout::Choose(hot, input);
+    Check(cold.action == playout::Action::WAIT && cold.wake_at && *cold.wake_at > input.now
+              && *cold.wake_at < hot.base_at,
+          "VFG preserves a still-open paid opportunity for the next running phase without a publication sample");
+    next.evaluation_started = false;
+    Check(playout::Choose(hot, input).action == playout::Action::BASE,
+          "VFG does not hold the paid base for a cold phase whose evaluation has not begun");
+    next.evaluation_started = true;
+    auto no_slot = input;
+    no_slot.paid_output->following_base_call_floor = hot.base_at;
+    Check(playout::Choose(hot, no_slot).action == playout::Action::BASE,
+          "VFG a cold phase cannot spend the physical allowance needed by its base");
+    no_slot = input;
+    no_slot.successor_base_at = 24.;
+    Check(playout::Choose(hot, no_slot).action == playout::Action::BASE,
+          "VFG keeps the already available successor's time when the cold phase cannot fit");
+    input.now = *cold.wake_at;
+    Check(playout::Choose(hot, input).action == playout::Action::BASE,
+          "VFG does not continue to wait once the cold phase misses its recording opportunity");
+    input.now = 19.8;
+    next.state = playout::PhaseState::READABLE;
+    next.readable_at = input.now;
+    const auto ready = playout::Choose(hot, input);
+    Check(ready.action == playout::Action::IMAGE && ready.phase == 2 && ready.call_at && *ready.call_at < hot.base_at,
+          "VFG a publication before the cold opportunity uses the same paid base reservation");
+  }
+  {
     const playout::Group tight{.base_at = 37.332, .multiplier = 3};
     const playout::Phase picture{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 20.3454,
                                   .call_to_scan_ms = 1.432};
