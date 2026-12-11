@@ -661,6 +661,14 @@ struct WindowPacingFixture {
 
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
+    const auto busy = Clock::time_point{34ms};
+    const auto margin = Milliseconds(busy + 500us);
+    d3d12_test::Check(!BusyImageRetryAt(busy, margin, true) && !BusyImageRetryAt(busy, margin, false),
+                      "a newly metered I cannot retry past the remaining ordinary B window");
+    d3d12_test::Check(BusyImageRetryAt(busy, Milliseconds(busy + 2ms), false) == busy + 1ms
+                          && !BusyImageRetryAt(busy, Milliseconds(busy + 2ms), true)
+                          && BusyImageRetryAt(busy, {}, true) == busy + 1ms,
+                      "only a still viable copy or an ordinary I retains its existing busy retry");
     Window window(nullptr);
     window.source_knots_.push_back({.time = 10.4, .source = 1});
     window.RefineSourceToOutput(10400us, 1, false);

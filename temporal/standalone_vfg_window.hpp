@@ -122,6 +122,13 @@ inline void MeasureDuration(Clock::duration sample, Clock::duration* estimate) n
   *estimate = (*estimate > Clock::duration::zero() ? (*estimate * 3 + sample) / 4 : sample);
 }
 
+inline std::optional<Clock::time_point> BusyImageRetryAt(
+    Clock::time_point now, std::optional<double> first_pair_recovery, bool native_rejected) noexcept {
+  const auto retry = now + std::chrono::milliseconds(1);
+  if (first_pair_recovery && (native_rejected || Milliseconds(retry) >= *first_pair_recovery)) return std::nullopt;
+  return retry;
+}
+
 class BaseDisplayTiming {
   enum class Observation { NO_BASE, AWAITING_RECEIPT, RECEIVED };
 
@@ -3015,11 +3022,11 @@ inline HRESULT Window::PresentPhysical(
       const auto accepted = external_fps ? Milliseconds(last_output_submitted_) + 1000. / external_fps : 0.;
       return FlipMeterDisplayAfterCall(Milliseconds(call), scan_tail, Milliseconds(submit_cost_), accepted);
     };
+    const auto before_recovery_limit = [&](Clock::time_point at) {
+      return !latest_meter_call || Milliseconds(at) <= *latest_meter_call;
+    };
     std::optional<FlipMeterPlan> started;
     if (candidate != nullptr) {
-      const auto before_recovery_limit = [&](Clock::time_point at) {
-        return !latest_meter_call || Milliseconds(at) <= *latest_meter_call;
-      };
       if (eligible && flip_target_ && before_recovery_limit(called)) {
         started = *candidate;
         if (started->ReanchorFirst(paint_at(called))) {
@@ -3082,6 +3089,12 @@ inline HRESULT Window::PresentPhysical(
     if (metered) metered_external_clock = external_clock;
     // Do not count the display-target lookup or NVAPI call as DXGI/FRL waiting.
     if (candidate != nullptr || was_configured) called = Clock::now();
+    if (started && !before_recovery_limit(called)) {
+      ResetFlipMeterLocked();
+      pending.flip_meter_refused = true;
+      *source_deferred = true;
+      return S_FALSE;
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) begin = trace::Qpc();
 #endif
@@ -4358,8 +4371,13 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             }
             continue;
           }
+          const auto retry_at = BusyImageRetryAt(Clock::now(), choice.first_pair_meter_latest_call, false);
+          if (!retry_at) {
+            pending.flip_meter_refused = true;
+            continue;
+          }
           if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
-          WaitForTarget(Clock::now() + std::chrono::milliseconds(1), backpressure);
+          WaitForTarget(*retry_at, backpressure);
           continue;
         }
       }
@@ -4405,8 +4423,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #if defined(NR_NEXUS_DEV_CONTROL)
         batch->busy_phases |= 1u << phase;
 #endif
+        const auto retry_at = BusyImageRetryAt(Clock::now(), choice.first_pair_meter_latest_call, true);
+        if (!retry_at) continue;
         if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
-        WaitForTarget(Clock::now() + std::chrono::milliseconds(1), backpressure);
+        WaitForTarget(*retry_at, backpressure);
       } else {
         pending.failed_phases |= 1u << phase;
         pending.retry_phase.reset();
