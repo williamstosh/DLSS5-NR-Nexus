@@ -36129,7 +36129,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           if (basis != nullptr) {
             ImGui::TextWrapped("%s: %.1f FPS · %s", ui::Tr("Auto"), real.target, ui::Tr(basis));
           } else {
-            ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Auto"), real.target);
+            ImGui::TextUnformatted(ui::Tr("Auto"));
           }
         } else {
           ImGui::TextUnformatted(ui::Tr("Auto"));

@@ -1671,6 +1671,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
             "a confirmed external limit caps the effective target without changing the entered target or pretending to warm up");
       runtime::kSetIndependentFgDynamicTarget.Commit(0.f);
+      fit_settings_page();
+      check(shows(ui::Tr("Auto")) && !shows(std::string(ui::Tr("Auto")) + ": 120.0 FPS"),
+            "a previous custom target does not appear as an Auto result");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& dynamic = *runtime::present_streams.at(stream_key).temporal_fg_ui.vfg_dynamic;
