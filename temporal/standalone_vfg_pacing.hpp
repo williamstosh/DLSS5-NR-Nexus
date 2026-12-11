@@ -158,9 +158,18 @@ class PhysicalPresentHistory {
     bool matched = false;
     Clock::time_point preceding_report, returned;
     uint64_t driver_clock = 0;
-    bool metered = false;
+    bool metered = false, base_source_pending = false;
 
     bool InDriverClock(uint64_t clock) const noexcept { return clock == driver_clock; }
+
+    std::optional<Clock::duration> OrdinaryDriverTail() const noexcept {
+      // A B accepted before the complete source was available can still hold
+      // upstream GPU work. Its statistics are not a price for a ready B.
+      if (!matched || metered || base_source_pending || returned == Clock::time_point{} || display <= returned) {
+        return std::nullopt;
+      }
+      return display - returned;
+    }
   };
 
   void SetDisplayEpoch(uint64_t epoch) noexcept { epoch_ = epoch; }
@@ -254,7 +263,8 @@ class PhysicalPresentHistory {
   }
 
   void Record(Clock::time_point called, uint32_t ordinal = 0, uint32_t phase = 0, Clock::duration predicted_tail = {},
-              size_t recent_only = 0, Clock::time_point returned = {}, uint64_t driver_clock = 0, bool metered = false) {
+              size_t recent_only = 0, Clock::time_point returned = {}, uint64_t driver_clock = 0,
+              bool metered = false, bool base_source_pending = false) {
     if ((recent_only != 0) != timing_only_) {
       accepted_.clear();
       timing_only_ = recent_only != 0;
@@ -264,7 +274,8 @@ class PhysicalPresentHistory {
       accepted_.pop_front();
     }
     if (recent_only && accepted_.size() >= recent_only) accepted_.pop_front();
-    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_, false, {}, returned, driver_clock, metered});
+    accepted_.push_back({called, called + predicted_tail, {}, ordinal, phase, epoch_, false, {}, returned, driver_clock,
+                         metered, base_source_pending});
   }
 
   void Reset() noexcept {

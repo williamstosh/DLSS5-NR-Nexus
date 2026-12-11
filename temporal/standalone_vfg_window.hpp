@@ -2447,8 +2447,8 @@ inline void Window::ObserveOutput() noexcept {
   if (recent && recent->InDriverClock(driver_clock)) {
     if (!recent->metered) {
       MeasureDuration(recent->display - recent->called, &call_to_scan_[recent->phase]);
-      if (physical_return_clock_.OutputFps() && recent->returned != Clock::time_point{} && recent->display > recent->returned) {
-        MeasureDuration(recent->display - recent->returned, &post_driver_return_[recent->phase != 0]);
+      if (const auto tail = recent->OrdinaryDriverTail(); physical_return_clock_.OutputFps() && tail) {
+        MeasureDuration(*tail, &post_driver_return_[recent->phase != 0]);
       }
     } else if (pacing_sync_ == 0 && pacing_tearing_ && static_cast<uint32_t>(driver_clock)
                && recent->returned != Clock::time_point{} && recent->reported_by >= recent->display) {
@@ -3137,7 +3137,8 @@ inline HRESULT Window::PresentPhysical(
                                          : call_to_scan_[phase];
     physical_presents_.Record(called, ordinal, phase, predicted_tail,
                               output_limit_.target_fps == 0 ? vfg::MAX_OUTPUT_SLOTS + 1 : 0, returned,
-                              driver_clock_.load(std::memory_order_relaxed), metered);
+                              driver_clock_.load(std::memory_order_relaxed), metered,
+                              phase == 0 && pending.base_readiness.pending_at_present);
     if (budget != nullptr && budget->mode != pacing::playout::SubmitBudget::Mode::VRR_INTERVAL) {
       next_budget_submission_ = budget->After(Milliseconds(called)).next_at;
     } else {
