@@ -2499,6 +2499,7 @@ inline constexpr Translation kSl[] = {
     {"Also use the target as the Nexus FPS limit", "Uporabi cilj tudi kot omejitev FPS v Nexusu"},
     {"Leave this off when using a driver or RTSS FPS limit.", "Pustite izklopljeno, če FPS omejujete z gonilnikom ali RTSS."},
     {"External driver limit active. No linked Nexus limit was added.", "Omejitev gonilnika je aktivna. Povezana omejitev Nexus ni bila dodana."},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "V gonilniku je nastavljena omejitev FPS. Nexus ne doda povezane omejitve."},
     {"Waiting for a verified Auto target.", "Čakanje na potrjen samodejni cilj."},
     {"Base frames only", "Samo osnovne slike"},
     {"Last confirmed multiplier", "Zadnji potrjeni množitelj"},

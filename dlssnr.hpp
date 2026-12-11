@@ -36113,12 +36113,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else {
     ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
   }
-  const auto draw_target_limit = [&](const Setting& setting, uint32_t external_fps) {
+  const auto draw_target_limit = [&](const Setting& setting, uint32_t external_fps, bool driver_limit_configured) {
     ToggleSetting(text, setting, "Also use the target as the Nexus FPS limit",
                   "Leave this off when using a driver or RTSS FPS limit.");
     if (setting.Get() == 0.f) return;
     if (external_fps != 0) {
       ImGui::TextWrapped("%s", ui::Tr("External driver limit active. No linked Nexus limit was added."));
+    } else if (driver_limit_configured) {
+      ImGui::TextWrapped("%s", ui::Tr("A driver FPS limit is configured. Nexus has not added a linked limit."));
     } else if (!output_limit || output_limit->target_fps == 0) {
       const bool automatic = kSetIndependentFgDynamicTarget.Get() == 0.f;
       if (!automatic || saved_cap.value_or(inherited_fps) == 0) {
@@ -36177,7 +36179,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           ImGui::TextUnformatted(ui::Tr("Auto"));
         }
       }
-      draw_target_limit(kSetIndependentVfgTargetLimit, actual.vfg_dynamic ? actual.vfg_dynamic->driver_limit : 0u);
+      draw_target_limit(kSetIndependentVfgTargetLimit, actual.vfg_dynamic ? actual.vfg_dynamic->driver_limit : 0u,
+                        actual.vfg_dynamic && actual.vfg_dynamic->driver_limit_configured);
     }
     const auto multiplier_label = [&](std::optional<uint32_t> multiplier) {
       if (!multiplier || *multiplier < panel::kMinVfgMultiplier || *multiplier > panel::kMaxVfgMultiplier) {
@@ -36296,7 +36299,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           ImGui::TextUnformatted(ui::Tr("Auto"));
         }
       }
-      draw_target_limit(kSetIndependentXeFGTargetLimit, dynamic != nullptr ? dynamic->external_output : 0u);
+      draw_target_limit(kSetIndependentXeFGTargetLimit, dynamic != nullptr ? dynamic->external_output : 0u,
+                        intel && intel->driver_limit_configured);
       ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
           dynamic == nullptr ? ui::Tr("Unconfirmed") : dynamic->accepted_mask == 1u
               ? ui::Tr("Base frames only") : multiplier_label(dynamic->applied));

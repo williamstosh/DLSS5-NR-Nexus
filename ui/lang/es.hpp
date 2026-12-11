@@ -2499,6 +2499,7 @@ inline constexpr Translation kEs[] = {
     {"Also use the target as the Nexus FPS limit", "Usar también el objetivo como límite de FPS de Nexus"},
     {"Leave this off when using a driver or RTSS FPS limit.", "Deja esta opción desactivada si limitas los FPS con el controlador o RTSS."},
     {"External driver limit active. No linked Nexus limit was added.", "El límite del controlador está activo. No se ha añadido un límite vinculado de Nexus."},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "Hay un límite de FPS configurado en el controlador. Nexus no añade otro."},
     {"Waiting for a verified Auto target.", "Esperando un objetivo automático verificado."},
     {"Base frames only", "Solo fotogramas base"},
     {"Last confirmed multiplier", "Último multiplicador confirmado"},

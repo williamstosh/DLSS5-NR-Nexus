@@ -74,6 +74,19 @@ inline void Run() {
         "external driver limiting never stacks another automatic cap");
   reference.Observe({.nexus_output = 116}, 0, false, false);
   Check(reference.value.fps == 0, "the previously applied cap cannot be its own verified Auto reference");
+  auto manual = linked;
+  manual.target_fps = 100;
+  dyn::AutoOutputReference configured;
+  configured.Observe(display, 116, true, true);
+  Check(!configured.value.external && !dyn::SelectLinkedOutputLimit(manual, 0, configured.value).linked
+            && dyn::SelectLinkedOutputLimit(manual, 105, configured.value).fps == 105,
+        "a positive profile reading blocks a new manual link without claiming the driver actually paces");
+  configured.Observe(display, {}, false, true);
+  Check(!dyn::SelectLinkedOutputLimit(manual, 0, configured.value).linked,
+        "one missing observation does not erase a known configured external limit");
+  configured.Observe(display, 0, true, true);
+  Check(dyn::SelectLinkedOutputLimit(manual, 0, configured.value).fps == 100,
+        "a verified profile with no limiter permits the opted-in concrete cap again");
 
   const auto unknown = dyn::EstimateSource(40., 8.);
   const auto overlapping = dyn::EstimateSource(40., 8., 3.);

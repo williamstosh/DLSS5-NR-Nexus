@@ -2499,6 +2499,7 @@ inline constexpr Translation kIt[] = {
     {"Also use the target as the Nexus FPS limit", "Usa il target anche come limite FPS di Nexus"},
     {"Leave this off when using a driver or RTSS FPS limit.", "Lascia questa opzione disattivata se limiti gli FPS nel driver o in RTSS."},
     {"External driver limit active. No linked Nexus limit was added.", "Il limite del driver è attivo. Non è stato aggiunto un limite Nexus collegato."},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "È configurato un limite FPS nel driver. Nexus non aggiunge un limite collegato."},
     {"Waiting for a verified Auto target.", "In attesa di un target automatico verificato."},
     {"Base frames only", "Solo fotogrammi base"},
     {"Last confirmed multiplier", "Ultimo moltiplicatore confermato"},

@@ -1781,6 +1781,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "linked Auto with a confirmed external limiter explains that no second cap is added");
       check(shows(std::string(ui::Tr("Auto")) + ": 100.0 FPS · " + ui::Tr("External output limit")) && shows(external_limit),
             "Auto names the confirmed external limit when it selects the target");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& dynamic = *runtime::present_streams.at(stream_key).temporal_fg_ui.vfg_dynamic;
+        dynamic.driver_limit = 0;
+        dynamic.driver_limit_configured = true;
+      }
+      fit_settings_page();
+      check(shows(ui::Tr("A driver FPS limit is configured. Nexus has not added a linked limit."))
+                && !shows(ui::Tr("External driver limit active. No linked Nexus limit was added.")),
+            "a driver profile setting blocks linkage without showing a physically confirmed limiter");
       interaction = "production VFG controls, confirmed 2x and distinct B-only state, engine switching and isolated INI; synthetic DX12 receipts";
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;

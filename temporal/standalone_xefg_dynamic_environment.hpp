@@ -61,8 +61,13 @@ class DynamicDisplayProbe {
         SubmitThreadpoolWork(work_);
       }
     }
+    auto hints = Cached();
+    return (hints.monitor == monitor ? hints : DisplayHints{.monitor = monitor});
+  }
+
+  [[nodiscard]] DisplayHints Cached() const noexcept {
     std::lock_guard lock(mutex_);
-    return (hints_.monitor == monitor ? hints_ : DisplayHints{.monitor = monitor});
+    return hints_;
   }
 
  private:
@@ -94,7 +99,7 @@ class DynamicDisplayProbe {
   fg_limit::Clock::time_point next_{};
   PTP_WORK work_ = nullptr;
   std::atomic_bool queued_{false};
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   DisplayHints hints_;
 };
 

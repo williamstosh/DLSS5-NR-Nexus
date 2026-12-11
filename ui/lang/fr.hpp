@@ -2499,6 +2499,7 @@ inline constexpr Translation kFr[] = {
     {"Also use the target as the Nexus FPS limit", "Utiliser aussi la cible comme limite de FPS Nexus"},
     {"Leave this off when using a driver or RTSS FPS limit.", "Laissez cette option désactivée si vous limitez les FPS dans le pilote ou RTSS."},
     {"External driver limit active. No linked Nexus limit was added.", "La limite du pilote est active. Aucune limite Nexus liée n’a été ajoutée."},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "Une limite de FPS est définie dans le pilote. Nexus n’ajoute pas de limite liée."},
     {"Waiting for a verified Auto target.", "En attente d’une cible automatique confirmée."},
     {"Base frames only", "Images de base uniquement"},
     {"Last confirmed multiplier", "Dernier multiplicateur confirmé"},

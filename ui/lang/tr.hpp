@@ -2499,6 +2499,7 @@ inline constexpr Translation kTr[] = {
     {"Also use the target as the Nexus FPS limit", "Hedefi Nexus FPS sınırı olarak da kullan"},
     {"Leave this off when using a driver or RTSS FPS limit.", "FPS'yi sürücü veya RTSS ile sınırlıyorsanız kapalı bırakın."},
     {"External driver limit active. No linked Nexus limit was added.", "Sürücünün FPS sınırı etkin. Bağlı Nexus sınırı eklenmedi."},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "Sürücüde FPS sınırı ayarlı. Nexus bağlantılı bir sınır eklemez."},
     {"Waiting for a verified Auto target.", "Doğrulanmış otomatik hedef bekleniyor."},
     {"Base frames only", "Yalnızca temel kareler"},
     {"Last confirmed multiplier", "Son doğrulanan çarpan"},

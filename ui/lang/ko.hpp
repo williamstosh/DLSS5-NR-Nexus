@@ -2499,6 +2499,7 @@ inline constexpr Translation kKo[] = {
     {"Also use the target as the Nexus FPS limit", "목표 FPS를 Nexus FPS 제한으로도 사용"},
     {"Leave this off when using a driver or RTSS FPS limit.", "드라이버나 RTSS에서 FPS를 제한하는 경우 끄세요."},
     {"External driver limit active. No linked Nexus limit was added.", "드라이버 FPS 제한이 적용 중입니다. 연결된 Nexus 제한은 추가되지 않았습니다."},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "드라이버에 FPS 제한이 설정되어 있습니다. Nexus 연동 제한은 추가되지 않습니다."},
     {"Waiting for a verified Auto target.", "확인된 자동 목표를 기다리는 중입니다."},
     {"Base frames only", "기본 프레임만"},
     {"Last confirmed multiplier", "마지막으로 확인된 배율"},

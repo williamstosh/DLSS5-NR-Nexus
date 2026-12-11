@@ -2499,6 +2499,7 @@ inline constexpr Translation kJa[] = {
     {"Also use the target as the Nexus FPS limit", "目標値を Nexus の FPS 上限にも使う"},
     {"Leave this off when using a driver or RTSS FPS limit.", "ドライバーや RTSS で FPS を制限する場合はオフにしてください。"},
     {"External driver limit active. No linked Nexus limit was added.", "ドライバー側の FPS 制限が有効です。Nexus の連動上限は追加されません。"},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "ドライバーに FPS 上限が設定されています。Nexus の連動上限は追加されません。"},
     {"Waiting for a verified Auto target.", "自動目標値の確認を待っています。"},
     {"Base frames only", "ベースフレームのみ"},
     {"Last confirmed multiplier", "最後に確認した倍率"},

@@ -143,6 +143,7 @@ struct VfgDynamicStatusDxgi {
   VfgDynamicDeliveryState delivery = VfgDynamicDeliveryState::PREPARING;
   WindowResult preparation = WindowResult::DISABLED;
   bool rate_comparable = false, allocation_refused = false;
+  bool driver_limit_configured = false;
   bool operator==(const VfgDynamicStatusDxgi&) const = default;
 };
 

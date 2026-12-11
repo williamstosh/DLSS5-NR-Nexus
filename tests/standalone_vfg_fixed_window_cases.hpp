@@ -147,6 +147,30 @@ struct WindowPacingFixture {
       raw.dynamic.enabled = false;
       d3d12_test::Check(window.output_.OutputSettings().output_fps == 105,
                        "the original VFG cap returns when the player selects a fixed mode");
+      raw.output_fps = 0;
+      raw.dynamic.target_fps = 100;
+      window.output_.pacing_sync_ = 0;
+      window.output_.PublishDriverClock(116);
+      const auto clock = window.output_.DriverClock(0, DXGI_PRESENT_ALLOW_TEARING);
+      raw.dynamic.enabled = true;
+      d3d12_test::Check(static_cast<uint32_t>(clock) == 116 && window.output_.OutputSettings().output_fps == 0
+                            && window.output_.DriverClock(0, DXGI_PRESENT_ALLOW_TEARING) == clock,
+                       "the fixed output's actual driver clock displaces a new linked cap before Auto starts");
+
+      window.output_.PublishDriverClock(0);
+      const auto display = dynamic_fg::Limits{.refresh_hz = 120., .display = dynamic_fg::DisplayMode::VRR};
+      auto& reference = window.output_.auto_output_reference_;
+      reference.Observe(display, 0, true, true);
+      window.output_.output_link_reference_.store(reference.value);
+      raw.dynamic.target_fps = 0;
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 116,
+                        "the display reference can start a linked Auto cap while freshly verified");
+      raw.dynamic.enabled = false;
+      window.output_.display_foreground_ = true;
+      window.output_.RefreshDisplayVrr();
+      raw.dynamic.enabled = true;
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 0,
+                        "a missing fixed-mode observation cannot start a new linked cap from a stale Auto reference");
     }
     {
       AsyncWindow input(+[]() noexcept { return Settings{}; });

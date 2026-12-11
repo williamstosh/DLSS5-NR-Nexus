@@ -2499,6 +2499,7 @@ inline constexpr Translation kTh[] = {
     {"Also use the target as the Nexus FPS limit", "ใช้เป้าหมายเป็นขีดจำกัด FPS ของ Nexus ด้วย"},
     {"Leave this off when using a driver or RTSS FPS limit.", "ปิดตัวเลือกนี้ไว้หากจำกัด FPS ผ่านไดรเวอร์หรือ RTSS"},
     {"External driver limit active. No linked Nexus limit was added.", "ขีดจำกัด FPS ของไดรเวอร์กำลังทำงาน จึงไม่ได้เพิ่มขีดจำกัดที่เชื่อมกับ Nexus"},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "มีการตั้งขีดจำกัด FPS ในไดรเวอร์ Nexus ไม่เพิ่มขีดจำกัดที่เชื่อมโยง"},
     {"Waiting for a verified Auto target.", "กำลังรอการยืนยันเป้าหมายอัตโนมัติ"},
     {"Base frames only", "เฉพาะเฟรมพื้นฐาน"},
     {"Last confirmed multiplier", "ตัวคูณที่ยืนยันล่าสุด"},

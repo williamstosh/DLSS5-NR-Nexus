@@ -124,6 +124,7 @@ struct Diagnostics {
   xefg_swapchain_result_t resize_end_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   std::optional<OutputLimitStatus> output_limit;
   sdk::DynamicStatus dynamic;
+  bool driver_limit_configured = false;
 };
 
 struct DeferredFrame {
@@ -379,10 +380,19 @@ struct Owner {
     ResetOutputLimit();
   }
 
+  [[nodiscard]] dynamic_fg::OutputLinkReference OutputLinkEvidence() const noexcept {
+    auto reference = output_link_reference.load(std::memory_order_acquire);
+    const auto display = display_probe.Cached();
+    if (display.monitor != nullptr) {
+      reference.UpdateDriverProfile(display.profile_limit_known ? std::optional{display.profile_limit} : std::nullopt);
+      reference.fresh &= display.vrr.status == standalone_vfg::DisplayVrrStatus::OK;
+    }
+    return reference;
+  }
+
   dynamic_fg::OutputLimitChoice ReadLiveOutputLimit() const noexcept {
     if (options.read_output_fps == nullptr) return {};
-    return options.read_output_fps(options.context, output_link_reference.load(std::memory_order_acquire),
-                                   applied_auto_limit.load(std::memory_order_acquire));
+    return options.read_output_fps(options.context, OutputLinkEvidence(), applied_auto_limit.load(std::memory_order_acquire));
   }
 
   void SetLiveOutputFps(dynamic_fg::OutputLimitChoice choice) noexcept {
@@ -451,8 +461,7 @@ inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested)
     requested.interpolations = owner.selected_run.multiplier - 1;
   }
   if (requested.xell_minimum_interval_us != 0) {
-    const auto reference = owner.output_link_reference.load(std::memory_order_acquire);
-    const auto limit = SelectLinkedOutputLimit(requested.dynamic, requested.output_fps, true, reference);
+    const auto limit = SelectLinkedOutputLimit(requested.dynamic, requested.output_fps, true, owner.OutputLinkEvidence());
     if (limit.linked) {
       requested.xell_minimum_interval_us = 0;
     } else if (owner.linked_limit_active) {
@@ -1782,6 +1791,7 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
   owner.DrainDynamic();
   auto diagnostics = owner.diagnostics;
   diagnostics.dynamic = owner.dynamic.Read();
+  diagnostics.driver_limit_configured = owner.OutputLinkEvidence().driver_configured;
   const auto& physical = owner.latest_dynamic_physical;
   if (diagnostics.dynamic.applied != 0 && physical != nullptr
       && physical->epoch == diagnostics.dynamic.source_epoch && physical->sequence == diagnostics.dynamic.source_sequence) {

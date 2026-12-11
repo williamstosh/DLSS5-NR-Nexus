@@ -70,7 +70,15 @@ inline Goal ResolveGoal(const Options& options, const Limits& limits) noexcept {
 
 struct OutputLinkReference {
   uint32_t fps = 0;
-  bool fresh = false, external = false;
+  bool fresh = false, external = false, driver_configured = false;
+
+  constexpr void UpdateDriverProfile(std::optional<uint32_t> fps) noexcept {
+    if (fps) {
+      driver_configured = *fps != 0;
+    } else {
+      fresh = false;
+    }
+  }
 };
 
 struct OutputLimitChoice {
@@ -80,7 +88,7 @@ struct OutputLimitChoice {
 
 constexpr OutputLimitChoice SelectLinkedOutputLimit(const Options& options, uint32_t saved,
     OutputLinkReference reference = {}, uint32_t applied_auto = 0) noexcept {
-  if (!options.enabled || !options.target_as_limit || reference.external) return {.fps = saved};
+  if (!options.enabled || !options.target_as_limit || reference.external || reference.driver_configured) return {.fps = saved};
   if (options.target_fps != 0) return {.fps = options.target_fps, .linked = true};
   if (saved != 0 || reference.fps == 0 || (!reference.fresh && reference.fps != applied_auto)) return {.fps = saved};
   return {.fps = reference.fps, .linked = true, .linked_auto = true};
@@ -94,12 +102,13 @@ struct AutoOutputReference {
 
   void Observe(Limits limits, std::optional<uint32_t> driver_profile, bool display_verified, bool vrr_requested) noexcept {
     value.fresh = false;
+    value.UpdateDriverProfile(driver_profile);
     if (limits.external_output != 0) {
       value.external = true;
     } else if (driver_profile == 0u) {
       value.external = false;
     }
-    if (value.external || (driver_profile && *driver_profile != 0)) {
+    if (value.external || value.driver_configured) {
       display = DisplayMode::UNKNOWN;
       value.fps = 0;
       return;

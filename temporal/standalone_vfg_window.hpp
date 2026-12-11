@@ -735,10 +735,20 @@ class Window {
 
   explicit Window(ReadSettings read_settings) : settings_(read_settings) {}
 
+  [[nodiscard]] dynamic_fg::OutputLinkReference OutputLinkEvidence() const noexcept {
+    auto reference = output_link_reference_.load(std::memory_order_acquire);
+    if (worker_ != nullptr) {
+      reference.UpdateDriverProfile(worker_->DriverProfile());
+    }
+    reference.external |= static_cast<uint32_t>(driver_clock_.load(std::memory_order_acquire)) != 0;
+    return reference;
+  }
+
   [[nodiscard]] Settings OutputSettings() const noexcept {
     auto settings = settings_();
     const auto limit = dynamic_fg::SelectLinkedOutputLimit(settings.dynamic, settings.output_fps,
-        output_link_reference_.load(std::memory_order_acquire), applied_auto_limit_.load(std::memory_order_acquire));
+        (settings.dynamic.enabled && settings.dynamic.target_as_limit ? OutputLinkEvidence() : dynamic_fg::OutputLinkReference{}),
+        applied_auto_limit_.load(std::memory_order_acquire));
     settings.output_fps = limit.fps;
     settings.linked_auto_limit = limit.linked_auto;
     return settings;
@@ -2376,6 +2386,8 @@ inline void Window::RefreshDisplayVrr() noexcept {
     fixed_classifier_.Reset(refresh_rate_.Numerator, refresh_rate_.Denominator);
     previous_base_scan_.reset();
     source_to_output_.reset();
+    auto_output_reference_.value.fresh = false;
+    output_link_reference_.store(auto_output_reference_.value, std::memory_order_release);
     AdvancePacingEpoch();
   };
   const auto foreground = GetForegroundWindow();
@@ -2410,6 +2422,9 @@ inline void Window::RefreshDisplayVrr() noexcept {
   const bool active = display_vrr_.status == DisplayVrrStatus::OK && display_vrr_.enabled;
   if (active != was_active || display_vrr_.in_vrr_mode != was_in_mode) {
     reanchor();
+  } else if (display_vrr_.status != DisplayVrrStatus::OK && !fixed_clock_.IsValid() && auto_output_reference_.value.fresh) {
+    auto_output_reference_.value.fresh = false;
+    output_link_reference_.store(auto_output_reference_.value, std::memory_order_release);
   }
 }
 
@@ -4422,17 +4437,26 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (base_attempted != nullptr) *base_attempted = true;
     ObserveBaseReadiness(&pending.base_readiness, Clock::now());
     counters_.last_present_result = result;
+    const auto external = DriverClock(sync, flags);
+    const auto mode = (driver_vrr_active && display_vrr_.in_vrr_mode ? dynamic_fg::DisplayMode::VRR
+        : !allow_tearing && fixed_clock_.IsValid() ? dynamic_fg::DisplayMode::FIXED_FULL_SCAN
+        : sync == 0 && allow_tearing ? dynamic_fg::DisplayMode::TEARING : dynamic_fg::DisplayMode::UNKNOWN);
+    const dynamic_fg::Limits limits{.nexus_output = output_limit_.owner == PacingOwner::NEXUS ? output_limit_.target_fps : 0,
+                                   .external_output = static_cast<uint32_t>(external),
+                                   .refresh_hz = refresh_rate_.Denominator != 0
+                                       ? static_cast<double>(refresh_rate_.Numerator) / refresh_rate_.Denominator : 0.,
+                                   .display = mode};
+    const auto driver_profile = worker_->DriverProfile();
+    if (result == S_OK) {
+      // Keep the output reference current even before the player enters Auto.
+      auto_output_reference_.Observe(limits, driver_profile,
+          display_foreground_ && (display_vrr_.status == DisplayVrrStatus::OK || mode == dynamic_fg::DisplayMode::FIXED_FULL_SCAN),
+          display_vrr_.status == DisplayVrrStatus::OK && display_vrr_.enabled && display_vrr_.requested);
+      output_link_reference_.store(auto_output_reference_.value, std::memory_order_release);
+    }
     if (pending.run.dynamic && result != DXGI_ERROR_WAS_STILL_DRAWING) {
       auto& delivery = pending.delivery;
-      const auto external = DriverClock(sync, flags);
-      const auto mode = (driver_vrr_active && display_vrr_.in_vrr_mode ? dynamic_fg::DisplayMode::VRR
-          : !allow_tearing && fixed_clock_.IsValid() ? dynamic_fg::DisplayMode::FIXED_FULL_SCAN
-          : sync == 0 && allow_tearing ? dynamic_fg::DisplayMode::TEARING : dynamic_fg::DisplayMode::UNKNOWN);
-      delivery.limits = {.nexus_output = output_limit_.owner == PacingOwner::NEXUS ? output_limit_.target_fps : 0,
-                         .external_output = static_cast<uint32_t>(external),
-                         .refresh_hz = refresh_rate_.Denominator != 0
-                             ? static_cast<double>(refresh_rate_.Numerator) / refresh_rate_.Denominator : 0.,
-                         .display = mode};
+      delivery.limits = limits;
       delivery.run = pending.run;
       delivery.generation = generation_;
       delivery.clock_epoch = pacing_epoch_;
@@ -4444,14 +4468,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       delivery.display_monitor = reinterpret_cast<uintptr_t>(monitor_);
       delivery.model = (batch != nullptr ? batch->model : current_settings_.model);
       delivery.sync_interval = sync;
-      const auto driver_profile = worker_->DriverProfile();
       delivery.driver_limit_hint = driver_profile.value_or(0);
-      if (result == S_OK) {
-        auto_output_reference_.Observe(delivery.limits, driver_profile,
-            display_foreground_ && (display_vrr_.status == DisplayVrrStatus::OK || mode == dynamic_fg::DisplayMode::FIXED_FULL_SCAN),
-            display_vrr_.status == DisplayVrrStatus::OK && display_vrr_.enabled && display_vrr_.requested);
-        output_link_reference_.store(auto_output_reference_.value, std::memory_order_release);
-      }
       delivery.allow_tearing = allow_tearing;
       delivery.display_observation_missing = display_foreground_ && display_vrr_.status != DisplayVrrStatus::OK;
       delivery.arrival = pending.source.arrival;

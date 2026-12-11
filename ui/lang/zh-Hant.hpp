@@ -2500,6 +2500,7 @@ inline constexpr Translation kZhHant[] = {
     {"Also use the target as the Nexus FPS limit", "同時用作 Nexus 限幀"},
     {"Leave this off when using a driver or RTSS FPS limit.", "使用顯示卡驅動程式或 RTSS 限幀時，請保持關閉。"},
     {"External driver limit active. No linked Nexus limit was added.", "驅動程式限幀已生效，未疊加連動的 Nexus 限幀。"},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "驅動程式已設定限幀，Nexus 未疊加連動限幀。"},
     {"Waiting for a verified Auto target.", "等待確認自動目標。"},
     {"Base frames only", "僅基礎影格"},
     {"Last confirmed multiplier", "上次確認的倍率"},

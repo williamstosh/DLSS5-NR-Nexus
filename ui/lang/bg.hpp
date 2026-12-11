@@ -2499,6 +2499,7 @@ inline constexpr Translation kBg[] = {
     {"Also use the target as the Nexus FPS limit", "Използване на целта и като FPS лимит на Nexus"},
     {"Leave this off when using a driver or RTSS FPS limit.", "Оставете изключено, ако ограничавате FPS чрез драйвера или RTSS."},
     {"External driver limit active. No linked Nexus limit was added.", "Лимитът на драйвера е активен. Не е добавен свързан лимит на Nexus."},
+    {"A driver FPS limit is configured. Nexus has not added a linked limit.", "В драйвера е зададен FPS лимит. Nexus не добавя свързан лимит."},
     {"Waiting for a verified Auto target.", "Изчаква се потвърдена автоматична цел."},
     {"Base frames only", "Само базови кадри"},
     {"Last confirmed multiplier", "Последен потвърден множител"},
