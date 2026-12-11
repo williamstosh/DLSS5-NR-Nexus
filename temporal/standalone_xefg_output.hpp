@@ -95,6 +95,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
     ConfirmedOutputPacing::Batch batch;
     uint64_t pacing_epoch = 0;
     bool nexus_legacy_pair = false;
+    std::shared_ptr<standalone_xefg::PhysicalGroup> physical;
   };
 
   struct SdkRelaySetupFailure {
@@ -717,7 +718,9 @@ class SwapChain final : public IDXGISwapChain4 {
     try {
       auto preserved = base;
       preserved.delivery = BaseDelivery::PREPARING;
-      preserved.physical_acceptance = std::make_shared<std::atomic_bool>(false);
+      preserved.physical_acceptance = (preserved.physical != nullptr
+          ? std::shared_ptr<std::atomic_bool>(preserved.physical, &preserved.physical->base_accepted)
+          : std::make_shared<std::atomic_bool>(false));
       std::lock_guard images(relay_images_mutex_);
       relay_sources_.push_back({.source = source, .base = std::move(preserved)});
     } catch (...) {
@@ -861,8 +864,11 @@ class SwapChain final : public IDXGISwapChain4 {
       if (final_base != nullptr) {
         if (sequence == *confirmed_sequence_) return false;
         try {
-          auto accepted = std::make_shared<std::atomic_bool>(false);
-          confirmed_bases_.push_back({sequence, accepted});
+          const auto& physical = final_base->physical;
+          auto accepted = (physical != nullptr
+              ? std::shared_ptr<std::atomic_bool>(physical, &physical->base_accepted)
+              : std::make_shared<std::atomic_bool>(false));
+          confirmed_bases_.push_back({sequence, accepted, physical});
           final_base->physical_acceptance = std::move(accepted);
         } catch (const std::bad_alloc&) {
           return false;
@@ -875,6 +881,7 @@ class SwapChain final : public IDXGISwapChain4 {
       if (snapshot_batch || legacy_pair) {
         const auto tail = (confirmation_head_ + confirmation_count_) % confirmations_.size();
         confirmations_[tail] = timing_->ConfirmedBatch(*confirmed_sequence_ + 1, outputs, source_id, legacy_pair);
+        if (final_base != nullptr) confirmations_[tail].physical = final_base->physical;
         ++confirmation_count_;
       }
       confirmed_sequence_ = sequence;
@@ -1031,8 +1038,9 @@ class SwapChain final : public IDXGISwapChain4 {
       auto submission = output->LockSubmission();
       if (!output->CanPresent(this)) return DXGI_ERROR_INVALID_CALL;
       result = physical_->Present(base.interval, base.flags);
-      if (result == S_OK && base.physical_acceptance != nullptr) {
-        base.physical_acceptance->store(true, std::memory_order_release);
+      if (result == S_OK) {
+        if (base.physical != nullptr) base.physical->Accepted(0, OutputQpc());
+        if (base.physical_acceptance != nullptr) base.physical_acceptance->store(true, std::memory_order_release);
       }
     }
     if (result != DXGI_ERROR_WAS_STILL_DRAWING) retained_copy_ = {};
@@ -1404,6 +1412,7 @@ class SwapChain final : public IDXGISwapChain4 {
   struct BaseOutputReceipt {
     uint64_t sequence;
     std::shared_ptr<std::atomic_bool> accepted;
+    std::shared_ptr<standalone_xefg::PhysicalGroup> physical;
   };
 
   struct RelaySourceReceipt {
@@ -1415,11 +1424,11 @@ class SwapChain final : public IDXGISwapChain4 {
     uint32_t next_position = 0;
   };
 
-  std::shared_ptr<std::atomic_bool> TakeBaseReceiptLocked(uint64_t sequence) noexcept {
+  BaseOutputReceipt TakeBaseReceiptLocked(uint64_t sequence) noexcept {
     while (!confirmed_bases_.empty() && confirmed_bases_.front().sequence <= sequence) {
       auto receipt = std::move(confirmed_bases_.front());
       confirmed_bases_.pop_front();
-      if (receipt.sequence == sequence) return std::move(receipt.accepted);
+      if (receipt.sequence == sequence) return receipt;
     }
     return {};
   }
@@ -1587,6 +1596,11 @@ class SwapChain final : public IDXGISwapChain4 {
           receipt->batch = submitted->batch;
           receipt->outputs = submitted->outputs;
           ++receipt->next_position;
+          if (receipt->base.physical != nullptr
+              && (submitted->outputs == 1 || submitted->outputs == receipt->base.physical->multiplier)) {
+            const auto phase = (submitted->role == Role::BASE ? 0u : submitted->position + 1);
+            receipt->base.physical->Accepted(phase, OutputQpc());
+          }
           if (submitted->role == Role::BASE) {
             receipt->base.physical_acceptance->store(true, std::memory_order_release);
             if (receipt->base.delivery == BaseDelivery::SDK) {
@@ -1765,7 +1779,7 @@ class SwapChain final : public IDXGISwapChain4 {
       BaseFrame recovered;
       Timing::ConfirmedOutput confirmation;
       const auto& confirmed_batch = confirmation.batch;
-      std::shared_ptr<std::atomic_bool> base_acceptance;
+      BaseOutputReceipt base_receipt{};
       {
         std::unique_lock lock(work_mutex_);
         work_changed_.wait(lock, [this] { return pending_ != 0 || !recovered_bases_.empty() || stopping_; });
@@ -1796,7 +1810,7 @@ class SwapChain final : public IDXGISwapChain4 {
         if (!confirmed() || stopping_) {
           result = S_FALSE;
         } else {
-          base_acceptance = TakeBaseReceiptLocked(item.sequence);
+          base_receipt = TakeBaseReceiptLocked(item.sequence);
           confirmation = TakeConfirmationLocked(item.sequence);
           if (confirmed_batch.outputs != 0) confirmed_position = static_cast<unsigned>(item.sequence - confirmed_batch.first);
         }
@@ -1914,8 +1928,9 @@ class SwapChain final : public IDXGISwapChain4 {
         work_changed_.wait(lock, [&] { return stopping_ || confirmed() || discard_unconfirmed_; });
         waiting_for_confirmation_ = false;
         if (confirmed() && !HasUnacceptedBase()) {
-          base_acceptance = TakeBaseReceiptLocked(item.sequence);
+          base_receipt = TakeBaseReceiptLocked(item.sequence);
           confirmation = TakeConfirmationLocked(item.sequence);
+          if (confirmed_batch.outputs != 0) confirmed_position = static_cast<unsigned>(item.sequence - confirmed_batch.first);
           can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && timing_->BeginRelease(item.arrival);
         } else {
           result = S_FALSE;
@@ -2000,7 +2015,7 @@ class SwapChain final : public IDXGISwapChain4 {
                                       : physical_->Present(item.interval, flags));
               if (result == S_OK && item.sequence != 0) {
                 submitted_sequence_.store(item.sequence, std::memory_order_release);
-                if (base_acceptance != nullptr) base_acceptance->store(true, std::memory_order_release);
+                if (base_receipt.accepted != nullptr) base_receipt.accepted->store(true, std::memory_order_release);
               }
               if (result == S_OK && recovered.physical_acceptance != nullptr) {
                 recovered.physical_acceptance->store(true, std::memory_order_release);
@@ -2064,14 +2079,25 @@ class SwapChain final : public IDXGISwapChain4 {
       } else if (software_group && confirmed_interpolation && result == S_OK) {
         timing_->RecordPacingOwner(confirmation.pacing_epoch, PacingOwner::UNCONFIRMED);
       }
-      if (software_ && !software_group && base_acceptance && result == S_OK) {
+      if (software_ && !software_group && base_receipt.accepted && result == S_OK) {
         software_->BaseOnly();
         last_software_accept = 0;
       }
+      auto owner = PacingOwner::UNCONFIRMED;
       if (!software_mode) {
-        if (const auto owner = pacing_attribution.Observe(confirmed_batch, item.sequence, confirmation.nexus_legacy_pair,
-                plan.scheduled && waited && entry >= plan.target, result); owner.has_value()) {
-          timing_->RecordPacingOwner(confirmation.pacing_epoch, *owner);
+        if (const auto actual = pacing_attribution.Observe(confirmed_batch, item.sequence, confirmation.nexus_legacy_pair,
+                plan.scheduled && waited && entry >= plan.target, result); actual.has_value()) {
+          owner = *actual;
+          timing_->RecordPacingOwner(confirmation.pacing_epoch, owner);
+        }
+      }
+      if (result == S_OK) {
+        if (recovered.physical != nullptr) {
+          recovered.physical->Accepted(0, returned);
+        } else if (base_receipt.physical != nullptr) {
+          base_receipt.physical->Accepted(0, returned, owner);
+        } else if (confirmation.physical != nullptr && confirmed_batch.outputs == confirmation.physical->multiplier) {
+          confirmation.physical->Accepted(confirmed_position + 1, returned, owner);
         }
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -2084,7 +2110,7 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingBool(issued, "Issued"), TraceLoggingHResult(result, "Result"));
       }
 #endif
-      if (base_acceptance != nullptr && result != S_OK) {
+      if (base_receipt.accepted != nullptr && result != S_OK) {
         // A later I or B must not overtake this source. RetireTo can recover
         // the unaccepted B from its ingress image on the original chain.
         missed_base_.store(true, std::memory_order_release);

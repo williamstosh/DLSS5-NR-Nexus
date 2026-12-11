@@ -118,7 +118,8 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
 
   const auto make_base = [&](uint64_t sequence) {
     staged::BaseFrame result{.ready_fence = fixture.application_progress, .ready_value = sequence,
-                             .source_sequence = sequence, .color_version = 1};
+        .source_sequence = sequence, .color_version = 1,
+        .physical = std::make_shared<sdk::PhysicalGroup>(1, sequence, 1, 16u + static_cast<uint32_t>(sequence), 4)};
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     const auto desc = fixture.backbuffers.front()->GetDesc();
     if (FAILED(fixture.graphics_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -136,11 +137,18 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
     return fixture.AdmitTagged(role == Role::BASE ? Output::OLD_SDK_BASE : Output::OLD_INTERPOLATION, 0, 0, relay.Get());
   };
   const direct::RelaySource first{.epoch = 1, .sequence = 1, .present_id = 17};
-  if (!require(receiver->RegisterRelaySource(first, make_base(1)) == S_OK
+  const auto first_base = make_base(1);
+  if (!require(receiver->RegisterRelaySource(first, first_base) == S_OK
                  && emit(first, Role::FIRST, 0, 4) == S_OK && emit(first, Role::EXTRA, 1, 4) == S_OK
                  && emit(first, Role::EXTRA, 2, 4) == S_OK && emit(first, Role::BASE, 3, 4) == S_OK,
              "the first source claims exactly three I and one B")) return;
   receiver->FinishRelaySource(first, S_OK);
+  const auto first_delivery = first_base.physical->Read();
+  check(first_delivery.mask == 15 && first_delivery.phases[1].returned > 0
+            && first_delivery.phases[1].returned <= first_delivery.phases[2].returned
+            && first_delivery.phases[2].returned <= first_delivery.phases[3].returned
+            && first_delivery.phases[3].returned <= first_delivery.phases[0].returned,
+        "the group receipt contains the real ordered I1, I2, I3 and B acceptances");
   ComPtr<ID3D12Fence> held_display_read;
   const auto unblock_display = [&held_display_read](void*) {
     if (held_display_read != nullptr) {
@@ -164,6 +172,8 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
                  && receiver->SubmittedSequence() == 5,
              "the same five physical acceptances can end at either B or I1")) return;
   receiver->FinishRelaySource(second, S_OK);
+  check(old_base.physical->Read().mask == (fifth_is_base ? 1u : 2u),
+        "an SDK success with the same count does not affirm a still-unpaid physical B");
   check(receiver->RetainsRelayBase(old_base.image.Get()) != fifth_is_base
             && receiver->HasOwedRelayBase() != fifth_is_base,
         "only an unpaid B keeps its snapshot reserved after the SDK application result");
@@ -341,6 +351,10 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
                  && SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), 2))
                  && handoff::Await([&] { return fixture.display_progress->GetCompletedValue() == 2; }),
              "the host presents and its reads retire while the old producer and relay reference remain held")) return;
+  const auto restored = old_base.physical->Read();
+  check(restored.mask == (fifth_is_base ? 1u : 3u) && retry_base.physical->Read().mask == 1u
+            && (fifth_is_base || restored.phases[0].returned > restored.phases[1].returned),
+        "writer handoff finishes the original physical B without replaying a missing I");
   const UINT last = (fifth_is_base ? 6u : 7u);
   check(fixture.presented == last + 1 && fixture.old_progress->GetCompletedValue() == 0 && fixture.creations == 1,
         "the host fills only unpaid old frames and never creates a second physical chain");

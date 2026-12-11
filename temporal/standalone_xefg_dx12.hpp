@@ -443,6 +443,7 @@ struct Receipt {
   bool reset_history = false;
   bool base_already_queued = false;
   bool recoverable_output_failure = false;
+  std::shared_ptr<PhysicalGroup> physical;
 
   xefg_swapchain_result_t Record(xefg_swapchain_result_t result) {
     if ((sdk_result >= 0 && result < 0) || sdk_result == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
@@ -1817,9 +1818,18 @@ class Window {
       }
     }
     if (result < 0) return finish(E_FAIL, result);
+    const auto* const relay = RelayPresenter();
+    if (frame.source_sequence != 0 && (presenter != nullptr || (relay != nullptr && relay->RequiresRelaySourceOwnership()))) {
+      try {
+        prepared.physical = std::make_shared<PhysicalGroup>(frame.source_epoch, frame.source_sequence,
+            frame.color_version, frame.present_id, settings_.status.applied_interpolations + 1);
+      } catch (const std::bad_alloc&) {
+        // A missing observation does not affect the existing writer or lease.
+      }
+    }
     if (presenter != nullptr) {
       pending_bases_.push_back({.image = slot.ingress_images.front(), .ready_fence = ingress_fence_,
-          .ready_value = slot.ingress_value, .source_sequence = frame.source_sequence});
+          .ready_value = slot.ingress_value, .source_sequence = frame.source_sequence, .physical = prepared.physical});
     }
     current_ = prepared;
     current_slot_ = index;
@@ -1901,7 +1911,7 @@ class Window {
       const auto admitted = relay->RegisterRelaySource(relay_source, {
           .image = slot.ingress_images.front(), .ready_fence = ingress_fence_, .ready_value = slot.ingress_value,
           .source_sequence = current_.source_sequence, .interval = interval, .flags = flags,
-          .color_version = current_.color_version});
+          .color_version = current_.color_version, .physical = current_.physical});
       if (admitted != S_OK) {
         // S_FALSE means that the original B already reached DXGI even
         // though its application Present has not yet been acknowledged.

@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "standalone_xefg_output_factory.hpp"
+#include "standalone_xefg_physical_group.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -38,6 +39,7 @@ struct BaseFrame {
   UINT interval = 0;
   UINT flags = 0;
   uint64_t color_version = 0;
+  std::shared_ptr<standalone_xefg::PhysicalGroup> physical;
 
   bool PhysicallyAccepted() const noexcept {
     return physical_acceptance != nullptr && physical_acceptance->load(std::memory_order_acquire);
