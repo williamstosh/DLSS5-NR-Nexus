@@ -15,7 +15,7 @@ class PhysicalGroup {
  public:
   static constexpr uint32_t MAX_PICTURES = 8;
   struct Time {
-    int64_t returned = 0;
+    int64_t returned = 0, entered = 0;
     PacingOwner owner = PacingOwner::UNCONFIRMED;
   };
   struct Snapshot {
@@ -29,12 +29,13 @@ class PhysicalGroup {
 
   // All calls belong to the single physical writer, possibly transferred to
   // the host for the final B. Index zero is B; it closes the accepted range.
-  void Accepted(uint32_t phase, int64_t returned, PacingOwner owner = PacingOwner::UNCONFIRMED) noexcept {
+  void Accepted(uint32_t phase, int64_t returned, PacingOwner owner = PacingOwner::UNCONFIRMED,
+                int64_t entered = 0) noexcept {
     if (phase >= multiplier || phase >= MAX_PICTURES || returned <= 0) return;
     const auto previous = mask_.load(std::memory_order_relaxed);
     const auto bit = 1u << phase;
     if ((previous & (1u | bit)) != 0) return;
-    phases_[phase] = {.returned = returned, .owner = owner};
+    phases_[phase] = {.returned = returned, .entered = entered, .owner = owner};
     mask_.store(previous | bit, std::memory_order_release);
   }
 

@@ -1037,9 +1037,10 @@ class SwapChain final : public IDXGISwapChain4 {
     {
       auto submission = output->LockSubmission();
       if (!output->CanPresent(this)) return DXGI_ERROR_INVALID_CALL;
+      const auto entered = (base.physical != nullptr ? OutputQpc() : 0);
       result = physical_->Present(base.interval, base.flags);
       if (result == S_OK) {
-        if (base.physical != nullptr) base.physical->Accepted(0, OutputQpc());
+        if (base.physical != nullptr) base.physical->Accepted(0, OutputQpc(), PacingOwner::UNCONFIRMED, entered);
         if (base.physical_acceptance != nullptr) base.physical_acceptance->store(true, std::memory_order_release);
       }
     }
@@ -1549,10 +1550,12 @@ class SwapChain final : public IDXGISwapChain4 {
       const bool trace_relay = submitted != nullptr && xefg_stage_timing::Enabled();
       int64_t present_enter = 0;
 #endif
+      int64_t observed_entry = 0;
       const auto result = standalone_xefg::sdk_direct::PresentRelay(this, interval, flags, [&] {
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (trace_relay) present_enter = OutputQpc();
 #endif
+        if (receipt != nullptr && receipt->base.physical != nullptr) observed_entry = OutputQpc();
         const auto physical_result = (is_present1 ? physical_->Present1(interval, flags, parameters)
                                                   : physical_->Present(interval, flags));
         if (physical_result == S_OK && receipt != nullptr && submitted->role == Role::BASE && submitted->outputs > 1) {
@@ -1599,7 +1602,7 @@ class SwapChain final : public IDXGISwapChain4 {
           if (receipt->base.physical != nullptr
               && (submitted->outputs == 1 || submitted->outputs == receipt->base.physical->multiplier)) {
             const auto phase = (submitted->role == Role::BASE ? 0u : submitted->position + 1);
-            receipt->base.physical->Accepted(phase, OutputQpc());
+            receipt->base.physical->Accepted(phase, OutputQpc(), PacingOwner::UNCONFIRMED, observed_entry);
           }
           if (submitted->role == Role::BASE) {
             receipt->base.physical_acceptance->store(true, std::memory_order_release);
@@ -1967,6 +1970,7 @@ class SwapChain final : public IDXGISwapChain4 {
       bool issued = false;
       bool backpressured = false;
       bool rejected_host_base = false;
+      int64_t observed_entry = 0, observed_return = 0;
       if (result == S_OK && software_release) result = software_->RecoverFailedGate();
       if (result == S_OK) {
         const DXGI_PRESENT_PARAMETERS damage{
@@ -2011,8 +2015,12 @@ class SwapChain final : public IDXGISwapChain4 {
                 if (!first_attempt) first_attempt = entry;
               }
               issued = true;
+              const bool observe = recovered.physical != nullptr || base_receipt.physical != nullptr
+                  || confirmation.physical != nullptr;
+              if (observe) observed_entry = OutputQpc();
               result = (item.present1 ? physical_->Present1(item.interval, flags, item.parameters ? &damage : nullptr)
                                       : physical_->Present(item.interval, flags));
+              if (observe && result == S_OK) observed_return = OutputQpc();
               if (result == S_OK && item.sequence != 0) {
                 submitted_sequence_.store(item.sequence, std::memory_order_release);
                 if (base_receipt.accepted != nullptr) base_receipt.accepted->store(true, std::memory_order_release);
@@ -2093,11 +2101,11 @@ class SwapChain final : public IDXGISwapChain4 {
       }
       if (result == S_OK) {
         if (recovered.physical != nullptr) {
-          recovered.physical->Accepted(0, returned);
+          recovered.physical->Accepted(0, observed_return, PacingOwner::UNCONFIRMED, observed_entry);
         } else if (base_receipt.physical != nullptr) {
-          base_receipt.physical->Accepted(0, returned, owner);
+          base_receipt.physical->Accepted(0, observed_return, owner, observed_entry);
         } else if (confirmation.physical != nullptr && confirmed_batch.outputs == confirmation.physical->multiplier) {
-          confirmation.physical->Accepted(confirmed_position + 1, returned, owner);
+          confirmation.physical->Accepted(confirmed_position + 1, observed_return, owner, observed_entry);
         }
       }
 #if defined(NR_NEXUS_DEV_CONTROL)

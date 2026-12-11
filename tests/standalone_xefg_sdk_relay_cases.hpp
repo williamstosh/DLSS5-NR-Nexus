@@ -144,7 +144,9 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
              "the first source claims exactly three I and one B")) return;
   receiver->FinishRelaySource(first, S_OK);
   const auto first_delivery = first_base.physical->Read();
-  check(first_delivery.mask == 15 && first_delivery.phases[1].returned > 0
+  check(first_delivery.mask == 15 && first_delivery.phases[1].entered > 0
+            && first_delivery.phases[1].entered <= first_delivery.phases[1].returned
+            && first_delivery.phases[3].returned <= first_delivery.phases[0].entered
             && first_delivery.phases[1].returned <= first_delivery.phases[2].returned
             && first_delivery.phases[2].returned <= first_delivery.phases[3].returned
             && first_delivery.phases[3].returned <= first_delivery.phases[0].returned,

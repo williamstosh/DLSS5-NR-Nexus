@@ -1819,7 +1819,8 @@ class Window {
     }
     if (result < 0) return finish(E_FAIL, result);
     const auto* const relay = RelayPresenter();
-    if (frame.source_sequence != 0 && (presenter != nullptr || (relay != nullptr && relay->RequiresRelaySourceOwnership()))) {
+    if (frame.source_sequence != 0 && (presenter != nullptr || direct_controller_ != nullptr
+        || (relay != nullptr && relay->RequiresRelaySourceOwnership()))) {
       try {
         prepared.physical = std::make_shared<PhysicalGroup>(frame.source_epoch, frame.source_sequence,
             frame.color_version, frame.present_id, settings_.status.applied_interpolations + 1);
@@ -1972,7 +1973,7 @@ class Window {
           && bound_source && applied_interpolations > 1 && settings_.status.xell_minimum_interval_us == 0);
       if (bound_source) {
         direct_controller_->BeginApplicationSource(current_.source_epoch, current_.source_sequence, current_.present_id,
-            relay != nullptr && (!current_.interpolation_enabled || current_.reset_history));
+            !current_.interpolation_enabled || current_.reset_history, current_.physical);
       }
     }
     if (relay == nullptr || current_.PresentIdBound()) {
