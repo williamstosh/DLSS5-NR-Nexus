@@ -55,8 +55,8 @@ inline void Run() {
   auto a = slow.Observe(identical, output_limited);
   auto b = fast.Observe(identical, output_limited);
   Check(a.action == Action::HOLD && a.multiplier == b.multiplier, "identical prefix with hidden supply is not inferred");
-  a = slow.Observe(identical, output_limited);
-  b = fast.Observe(identical, output_limited);
+  a = slow.Observe(identical, output_limited, {.changes_lost = 10.});
+  b = fast.Observe(identical, output_limited, {.changes_lost = 10.});
   Check(a.action == Action::PROBE_DOWN && a.multiplier == 3 && b.action == a.action && b.multiplier == a.multiplier,
       "both identical external-cap prefixes take the same bounded first probe");
   Check(slow.Observe(window(3, 87., 29., 35.), output_limited).action == Action::RESTORE && slow.Desired() == 4,
@@ -99,6 +99,17 @@ inline void Run() {
   Check(burden.Observe(heavy, capped).action == Action::PROBE_DOWN
       && burden.Observe(window(3, 100., 100. / 3., 33.), capped).action == Action::ACCEPT_TRIAL,
       "a paid cap can hide a faster source; trial keeps the identical cap");
+
+  dyn::Controller range;
+  range.Reset(4, 0x3eu);
+  range.Observe(heavy, uncapped);
+  Check(range.Observe(heavy, uncapped).multiplier == 5, "first offer can try the untested higher mode");
+  Check(range.Observe(window(5, 95., 19., 46.), uncapped).action == Action::RESTORE, "higher observation was worse");
+  range.Observe(heavy, uncapped);
+  range.Observe(heavy, uncapped);
+  Check(range.Observe(heavy, uncapped).multiplier == 3
+      && range.Observe(window(3, 111., 37., 35.), uncapped).action == Action::ACCEPT_TRIAL,
+      "a known worse higher neighbor must not permanently block a rewarding lower trial");
 
   dyn::Controller base;
   base.Reset(2, legal);

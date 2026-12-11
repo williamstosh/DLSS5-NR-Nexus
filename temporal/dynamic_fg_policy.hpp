@@ -238,15 +238,22 @@ class Controller {
         const double ceiling = actual.candidate_source_ceiling[neighbor];
         if (ceiling > 0. && ceiling * neighbor + slack < std::min(fps, goal.effective)
             && actual.late_phase_mask == 0 && actual.missing_base == 0) return false;
-        return cost.changes_lost < horizon * std::max(slack, std::abs(fps - goal.effective) - slack);
+        // At the target, a lower mode can exchange generated slots for
+        // fresh game frames. Price only that potential; the trial still has
+        // to demonstrate it in B age or long intervals before we keep it.
+        const double fresh_base_potential = neighbor < multiplier
+            ? std::max(0., std::min(fps, goal.effective) / neighbor - actual.source_fps) : 0.;
+        return cost.changes_lost < horizon * std::max(fresh_base_potential, std::abs(fps - goal.effective) - slack)
+            || cost.changes_lost == 0.;
       };
+      const bool can_probe_up = worth_probe(moves[1]);
       if (worth_probe(moves[0]) && (near_goal || fps > goal.effective + slack
           || actual.late_phase_mask != 0 || actual.missing_base != 0
           || actual.source_fps * moves[0] >= goal.effective - slack
-          || (moves[1] == 0 && fps < goal.effective - slack))) {
+          || (!can_probe_up && fps < goal.effective - slack))) {
         next = moves[0];
         action = Action::PROBE_DOWN;
-      } else if (worth_probe(moves[1]) && fps < goal.effective - slack && actual.missing_base == 0) {
+      } else if (can_probe_up && fps < goal.effective - slack && actual.missing_base == 0) {
         next = moves[1];
         action = Action::PROBE_UP;
       }
