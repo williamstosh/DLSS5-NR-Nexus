@@ -3942,7 +3942,18 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           phase.state = playout::PhaseState::UNAVAILABLE;
         }
       }
-      choice = playout::Choose(group, {.source = identity, .now = now,
+      const auto native_flags = flags & ~DXGI_PRESENT_DO_NOT_WAIT;
+      const auto driver_probe = DriverProbeFps(sync, flags);
+      const bool flip_eligible = current_settings_.prefer_driver_pacing && flip_target_
+          && !pending.flip_meter_refused && !invalid && !batch->media
+          && (driver_output || (driver_fps == 0 && physical_return_clock_.ReadyForFlipMeter(driver_probe)))
+          && ((native_flags == 0 && sync <= 1) || (sync == 0 && native_flags == DXGI_PRESENT_ALLOW_TEARING));
+      auto flip_grants = driver_output;
+      if (external_tearing) {
+        flip_grants->image.after_receipt_ms = Milliseconds(post_meter_return_[1]);
+        flip_grants->base.after_receipt_ms = Milliseconds(post_meter_return_[0]);
+      }
+      const playout::Observation observation{.source = identity, .now = now,
                                       .opportunities = {opportunities.data(), opportunity_count},
                                       .phases = {phases.data(), phase_count}, .last_phase = last_phase,
                                       .base_ready = base_slot_ready, .base_retry = retry_base, .invalidated = invalid,
@@ -3962,8 +3973,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           ? std::optional(Milliseconds(last_output_submitted_)) : std::nullopt),
                                       .uncapped_base_start = (!fixed && cap == 0 && base_slot_ready && !base_staged && !batch->media
                                            ? std::optional(base_start) : std::nullopt),
-                                       .prepare_continuous = prepare_continuous, .source_credit = source_credit,
-                                       .driver_output = driver_output});
+                                      .prepare_continuous = prepare_continuous, .source_credit = source_credit,
+                                      .driver_output = driver_output,
+                                      .first_pair_meter = (external_tearing && flip_eligible && !pending.flip_plan
+                                          ? &*flip_grants : nullptr)};
+      choice = playout::Choose(group, observation);
       // Both source-group planners have already priced the following B
       // against the physical rolling write and the group's own meter.
       if (cap != 0 && !driver_output && !use_paid && !source_credit && choice.action == playout::Action::IMAGE && base_slot_ready) {
@@ -3995,19 +4009,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       const auto minimum_step = std::max({full_scan_ms, cap_period, driver_period});
       const auto flip_due = successor_due ? std::min(image_limit, *successor_due - minimum_step) : image_limit;
-      const auto native_flags = flags & ~DXGI_PRESENT_DO_NOT_WAIT;
-      const auto driver_probe = DriverProbeFps(sync, flags);
-      const bool flip_eligible = current_settings_.prefer_driver_pacing && flip_target_
-          && !pending.flip_meter_refused && !invalid && !batch->media
-          && (driver_output || (driver_fps == 0 && physical_return_clock_.ReadyForFlipMeter(driver_probe)))
-          && ((native_flags == 0 && sync <= 1) || (sync == 0 && native_flags == DXGI_PRESENT_ALLOW_TEARING));
       const bool uncapped_tearing = cap == 0 && driver_fps == 0 && driver_probe == 0
           && !fixed && sync == 0 && allow_tearing;
-      auto flip_grants = driver_output;
-      if (external_tearing) {
-        flip_grants->image.after_receipt_ms = Milliseconds(post_meter_return_[1]);
-        flip_grants->base.after_receipt_ms = Milliseconds(post_meter_return_[0]);
-      }
       if (pending.flip_plan) {
         const bool uncapped_batch = pending.flip_plan->uncapped_tearing;
         const auto phase = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
@@ -4150,6 +4153,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           choice.call_at = external_entry_floor;
           flip_candidate->external_clock = (driver_output ? driver_token : 0ull);
           flip_starts_at_physical_floor = true;
+        } else if (choice.requires_first_pair_meter) {
+          // A hardware-only option is not an ordinary I. Leave the same B
+          // to the software route if the full batch cannot be configured.
+          choice = playout::ChooseDriverGroup(group, observation, *driver_output);
         }
       }
       // The original B-only offset estimate never learns a discretionary

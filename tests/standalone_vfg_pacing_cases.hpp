@@ -1194,6 +1194,77 @@ inline void CheckDriverGrants() {
   image.readable_at = 56.;
   Check(Choose(g, obs).action == Action::BASE, "an estimated late image postponed B");
   {
+    // DX12 fixed 2x, real external 116: #1306 closed at 20.1621ms with
+    // I1 running and a live 30.019ms forecast. #1378 already had real I1.
+    // The ordinary B-only targets are observed; work costs are replay inputs
+    // bounded by the same-scene prefix, not a claim to know the live EWMA.
+    Group pair{.source = src, .base_at = 46.190, .step_ms = 22.079 / 2., .multiplier = 2};
+    Opportunity open{26.834, 19.8335};
+    Phase first{.index = 1, .state = PhaseState::IN_FLIGHT, .readable_at = 30.019};
+    const PresentationWork work{.record_ms = .58, .gpu_copy_ms = 2.2, .submit_ms = .205};
+    DriverReturnBudget ordinary{.period_ms = p, .last_return = 8.10569 - p,
+        .image = work, .base = work, .wake_tail_ms = .12};
+    ordinary.base.after_receipt_ms = 6.7955;
+    auto hardware = ordinary;
+    hardware.image.after_receipt_ms = 1.410;
+    hardware.base.after_receipt_ms = 0.;
+    Observation input{.source = src, .now = open.writable_at, .opportunities = {&open, 1}, .phases = {&first, 1},
+                       .base_ready = true, .driver_output = ordinary};
+    const auto old = Choose(pair, input);
+    Check(old.action == Action::BASE && std::abs(*old.display_at - open.display_at) < .001,
+          "the ordinary projection reproduces #1306's early B");
+    input.first_pair_meter = &hardware;
+    const auto pending = Choose(pair, input);
+    Check(pending.action == Action::WAIT && pending.wake_at == first.readable_at && !pending.call_at,
+          "a diagnosed external 2x pair must stay revocable for its real I1 publication");
+    first.readable_at = 43.;
+    Check(Choose(pair, input).action == Action::BASE, "a genuinely late I1 must not delay its B");
+    first.readable_at = 30.019;
+    input.driver_output->base.after_receipt_ms = 14.;
+    Check(Choose(pair, input).action == Action::BASE, "waiting for I1 cannot spend the ordinary B recovery window");
+
+    pair.base_at = 43.794;
+    pair.step_ms = 21.971 / 2.;
+    open = {34.860, 29.7653};
+    input.now = open.writable_at;
+    first.state = PhaseState::READABLE;
+    first.readable_at = input.now;
+    ordinary.last_return = -1.8229;
+    ordinary.image = {.record_ms = .43, .gpu_copy_ms = 2.2, .submit_ms = .21};
+    ordinary.base = ordinary.image;
+    ordinary.base.after_receipt_ms = 4.8847;
+    hardware = ordinary;
+    hardware.image.after_receipt_ms = 1.968;
+    hardware.base.after_receipt_ms = .284;
+    input.driver_output = ordinary;
+    input.first_pair_meter = nullptr;
+    Check(Choose(pair, input).action == Action::BASE, "the ordinary tail reproduces #1378's ready I1 refusal");
+    input.first_pair_meter = &hardware;
+    const auto ready = Choose(pair, input);
+    const auto i = hardware.Project(hardware.image, input.now, hardware.local_call_floor, hardware.last_return);
+    const auto b = hardware.Project(hardware.base, i.accepted_at, hardware.following_local_floor, i.accepted_at, i.display_at);
+    const std::array physical{i.display_at, b.display_at};
+    const auto quote = renodx::addons::dlss5::temporal_backend::standalone_vfg::PlanFlipMeter(
+        2, *old.display_at, pair.step_ms, p, pair.base_at, input.phases, physical, {}, i.display_at, true);
+    Check(ready.action == Action::IMAGE && ready.phase == 1 && ready.requires_first_pair_meter
+              && quote && quote->DisplayAt(0) <= pair.base_at && b.accepted_at >= i.accepted_at + p,
+          "a ready I1 can be offered only as a real two-grant hardware quote under the same B deadline");
+    input.successor_base_at = 47.;
+    Check(Choose(pair, input).action == Action::BASE, "a ready successor keeps its own physical grant");
+    input.successor_base_at.reset();
+    input.base_retry = true;
+    Check(Choose(pair, input).action == Action::RETRY_BASE, "a busy B is not held for a new hardware batch");
+    input.base_retry = false;
+    input.now = open.writable_at = 30.2216;
+    first.readable_at = input.now;
+    pair.base_at = 45.981;
+    pair.step_ms = 21.612 / 2.;
+    hardware.last_return = input.driver_output->last_return = 10.0724;
+    const auto healthy = Choose(pair, input);
+    Check(healthy.action == Action::IMAGE && !healthy.requires_first_pair_meter,
+          "an already qualified #1379-shaped group keeps its existing first-I route");
+  }
+  {
     const Opportunity open{10., 10.};
     Phase forecast{.index = 1, .state = PhaseState::IN_FLIGHT, .readable_at = 10.};
     const DriverReturnBudget slow_b{.period_ms = 8., .last_return = 0., .image = {.submit_ms = .2},

@@ -346,6 +346,7 @@ struct Observation {
   // accepted I still advances the shared meter before its own B can submit.
   std::optional<SourceGroupCredit> source_credit;
   std::optional<DriverReturnBudget> driver_output;
+  const DriverReturnBudget* first_pair_meter = nullptr;
 };
 
 struct Choice {
@@ -357,6 +358,7 @@ struct Choice {
   std::optional<double> call_at;
   // This decision uses only physical quota and keeps the incumbent B time.
   std::optional<double> retained_paid_base_at;
+  bool requires_first_pair_meter = false;
 };
 
 // Called once at source admission. No displayed/accepted previous-B time enters
@@ -648,13 +650,17 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
   return incumbent;
 }
 
+inline double DriverGroupDeadline(const Group& group, const Observation& in, const DriverReturnBudget& meter) noexcept {
+  const auto bound = in.base_retry && in.base_retry_recovery_until
+      ? std::max(group.base_at, *in.base_retry_recovery_until) : group.base_at;
+  return (in.successor_base_at ? std::min(bound, *in.successor_base_at - std::max(meter.period_ms, meter.full_scan_ms)) : bound);
+}
+
 // Compare the next two real driver admissions before occupying the buffer
 // with I. A later source can compete for the following grant, not this B's.
 inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const DriverReturnBudget& meter) noexcept {
-  const auto bound = in.base_retry && in.base_retry_recovery_until
-      ? std::max(group.base_at, *in.base_retry_recovery_until) : group.base_at;
   const auto output_spacing = std::max(meter.period_ms, meter.full_scan_ms);
-  const auto due = std::min(bound, in.successor_base_at ? *in.successor_base_at - output_spacing : bound);
+  const auto due = DriverGroupDeadline(group, in, meter);
   const auto next = meter.last_return + meter.period_ms;
   // A source delivered ahead of its active driver-rate deadline already earns
   // one group at that cadence. Render-arrival jitter is not another output wait.
@@ -761,7 +767,32 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
   if (input.source != group.source || !std::isfinite(input.now)) return {};
   if (input.driver_output && !input.invalidated
       && input.output == Output::CONTINUOUS && !input.opportunities.empty()) {
-    return ChooseDriverGroup(group, input, *input.driver_output);
+    const auto& ordinary = *input.driver_output;
+    const auto fallback = ChooseDriverGroup(group, input, ordinary);
+    if (fallback.action != Action::BASE || !input.first_pair_meter || group.multiplier != 2
+        || !input.base_ready || input.base_retry || input.last_phase != 0 || input.phases.size() != 1) return fallback;
+
+    // The ordinary compositor tail is not the price of a metered I+B.
+    // Keep the same physical grants, frozen B and ready-successor boundary.
+    auto metered = ChooseDriverGroup(group, input, *input.first_pair_meter);
+    if (metered.action != Action::IMAGE && !metered.wake_at) return fallback;
+
+    // Configuring a new batch can still fail. Preserve time to recopy and
+    // submit the original ordinary B, even if I takes its staged buffer.
+    const auto due = DriverGroupDeadline(group, input, ordinary);
+    const auto offer = std::max({input.now, input.opportunities.front().writable_at,
+                                metered.call_at.value_or(input.phases.front().readable_at.value_or(input.now))});
+    const auto retry = ordinary.Project(ordinary.base, offer + ordinary.wake_tail_ms,
+                                        ordinary.local_call_floor, ordinary.last_return);
+    if (retry.display_at > due) return fallback;
+    if (metered.action == Action::IMAGE) {
+      metered.requires_first_pair_meter = true;
+    } else {
+      const auto latest = due - ordinary.base.Project(0., 0.).display_at - ordinary.wake_tail_ms;
+      metered.wake_at = std::min(*metered.wake_at, latest);
+      if (*metered.wake_at <= input.now) return fallback;
+    }
+    return metered;
   }
   if (input.paid_output && input.base_ready && !input.base_retry && !input.invalidated
       && input.output == Output::CONTINUOUS && !input.opportunities.empty()) {
