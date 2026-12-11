@@ -2389,8 +2389,9 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
             .rate_multiplier = measured.accepted_multiplier, .rate_comparable = available});
       } else {
         if (was_dynamic) output_framerate::PublishIndependentVariable(entry->second.application_output, 0);
-        actual.generated_submitted = ready && vfg->generated_presents != 0;
-        actual.vfg_applied_multiplier = (actual.generated_submitted ? std::optional(vfg->multiplier) : std::nullopt);
+        actual.generated_submitted = ready && vfg->generated_presents != 0 && vfg->multiplier > 1;
+        actual.vfg_applied_multiplier = (actual.generated_submitted || (ready && vfg->multiplier == 1)
+            ? std::optional(vfg->multiplier) : std::nullopt);
       }
       if (result == DXGI_ERROR_WAS_STILL_DRAWING && actual.generated_submitted) {
         entry->second.temporal_fg_status_ns = now;

@@ -140,6 +140,50 @@ struct WindowPacingFixture {
 
   static void CheckDynamicFeedback() {
     using namespace std::chrono_literals;
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const Settings settings{.enabled = true, .multiplier = 4,
+                              .dynamic = {.enabled = true, .maximum = 4, .target_fps = 116}};
+      input.StartDynamic(settings.dynamic, settings.multiplier);
+      AsyncWindow::Slot slot;
+      slot.frame.source_epoch = 7;
+      slot.frame.source_sequence = 1;
+      slot.run = {.multiplier = 4, .dynamic = true, .intent = input.dynamic_.intent, .admission = 1};
+      slot.queued_base.accepted = Clock::time_point{100ms};
+      DynamicDelivery delivered{.limits = {.nexus_output = 116}, .run = slot.run, .generation = 1,
+          .clock_epoch = 1, .source_epoch = 7, .source_sequence = 1, .model = settings.model,
+          .arrival = Clock::time_point{90ms}, .completed = Clock::time_point{133ms},
+          .accepted = 1, .usable = true, .preparation = WindowResult::WARMING};
+      input.ObserveDynamic(slot, delivered, settings);
+      d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.applied == 0,
+                       "a warmed or partial base is not an applied multiplier or a capability failure");
+      slot.frame.source_sequence = 2;
+      slot.run.admission = 2;
+      delivered.run = slot.run;
+      delivered.source_sequence = 2;
+      delivered.arrival = Clock::time_point{124ms};
+      delivered.completed = Clock::time_point{167ms};
+      delivered.refused_multipliers = 1u << 4;
+      delivered.preparation = WindowResult::FAILED;
+      input.ObserveDynamic(slot, delivered, settings);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.applied == 0
+                           && input.dynamic_.decision.action == dynamic_fg::Action::REFUSED,
+                       "a real first-mode refusal selects a legal neighbor without labeling the fault as a policy base");
+      slot.frame.source_sequence = 3;
+      slot.run = {.multiplier = 3, .dynamic = true, .intent = input.dynamic_.intent, .admission = 3};
+      delivered.run = slot.run;
+      delivered.source_sequence = 3;
+      delivered.arrival = Clock::time_point{158ms};
+      delivered.completed = Clock::time_point{193ms};
+      delivered.accepted = 7;
+      delivered.pictures[0] = {.returned = Clock::time_point{193ms}, .ordinal = 5, .clock_epoch = 1};
+      delivered.pictures[1] = {.returned = Clock::time_point{175ms}, .ordinal = 3, .clock_epoch = 1};
+      delivered.pictures[2] = {.returned = Clock::time_point{184ms}, .ordinal = 4, .clock_epoch = 1};
+      delivered.preparation = WindowResult::READY;
+      input.ObserveDynamic(slot, delivered, settings);
+      d3d12_test::Check(input.dynamic_.applied == 3 && input.dynamic_.refused == (1u << 4),
+                       "the lower choice becomes applied only from its own physical interpolation");
+    }
     for (const bool more_sources : {false, true}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
       const Settings settings{.enabled = true, .multiplier = 4,

@@ -115,7 +115,7 @@ struct Cost {
   double changes_lost = 0.;
 };
 
-enum class Action { HOLD, INITIAL, ADAPT, PROBE_UP, PROBE_DOWN, RESTORE, ACCEPT_TRIAL };
+enum class Action { HOLD, INITIAL, ADAPT, PROBE_UP, PROBE_DOWN, RESTORE, ACCEPT_TRIAL, REFUSED };
 
 struct Decision {
   uint32_t multiplier = 1;
@@ -139,6 +139,7 @@ class Controller {
   // A refusal belongs to this output and capability version. The caller resets
   // when the underlying capacity is actually different, not on the next B.
   Decision Refused(uint32_t multiplier) noexcept {
+    const auto previous = desired_;
     if (multiplier > MIN_MULTIPLIER && multiplier <= MAX_MULTIPLIER) {
       legal_ &= ~(1u << multiplier);
       if (desired_ == multiplier) {
@@ -150,7 +151,7 @@ class Controller {
       trial_.reset();
     }
     votes_ = 0;
-    return {desired_, Action::HOLD};
+    return {desired_, desired_ != previous ? Action::REFUSED : Action::HOLD};
   }
 
   using NeighborCosts = std::array<Cost, MAX_MULTIPLIER + 1>;

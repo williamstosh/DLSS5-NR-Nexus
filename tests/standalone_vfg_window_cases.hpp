@@ -239,6 +239,26 @@ inline void RunWorkerPairResults() {
             && !allocation_worker.retrying_evaluation && allocation_worker.output_allocation_failed_generation == generation
             && allocation_worker.output_allocation_result == E_OUTOFMEMORY,
         "VFG keeps output allocation failure scoped to the requesting generation");
+
+  vfg::Worker dynamic_worker{.availability = VfgAvailability::READY};
+  const auto next_four = std::make_shared<vfg::Batch>();
+  next_four->generation = generation;
+  next_four->multiplier = 4;
+  next_four->variable_timing = true;
+  const auto next_three = std::make_shared<vfg::Batch>();
+  next_three->generation = generation;
+  next_three->multiplier = 3;
+  next_three->variable_timing = true;
+  dynamic_worker.jobs.push_back(next_four);
+  dynamic_worker.jobs.push_back(next_three);
+  dynamic_worker.RecordPairResult(generation, {Status::OUTPUT_ALLOCATION_FAILED, "output slot", E_OUTOFMEMORY},
+                                  false, true, 4);
+  dynamic_worker.CancelQueued(true);
+  Check(dynamic_worker.availability == VfgAvailability::READY && dynamic_worker.AllocationRefused(generation, 4)
+            && !dynamic_worker.AllocationRefused(generation, 3) && !dynamic_worker.AllocationRefused(generation)
+            && dynamic_worker.jobs.size() == 1 && dynamic_worker.jobs.front() == next_three
+            && next_four->finished && !next_three->cancelled,
+        "a dynamic output refusal retires only queued work at the refused multiplier in the same generator");
 }
 
 template <typename PixelType>

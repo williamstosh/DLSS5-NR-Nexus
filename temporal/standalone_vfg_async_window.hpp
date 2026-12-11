@@ -115,7 +115,7 @@ class AsyncWindow {
     Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
     Clock::time_point sample_begin, measured_begin, measured_at;
     uint64_t intent = 0, last_source = 0, window_serial = 0;
-    uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0;
+    uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0, refused = 0;
     dynamic_fg::Decision decision;
     dynamic_fg::Goal goal;
   };
@@ -882,6 +882,31 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
 
   const auto returned = delivery.completed;
   const bool base_accepted = (delivery.accepted & 1u) != 0;
+  const auto issued = [&](dynamic_fg::Decision decision) {
+    if (decision.action != dynamic_fg::Action::HOLD) state.decision = decision;
+    if (decision.multiplier == state.requested) return;
+    state.from = state.applied;
+    state.requested = decision.multiplier;
+    state.intent = ++next_dynamic_intent_;
+    state.transition_begin = {};
+    state.transition_outputs = 0;
+    state.conversion_cost = {};
+    state.window.Reset();
+  };
+  const auto new_refusals = delivery.refused_multipliers & ~state.refused;
+  if (new_refusals != 0) {
+    state.refused |= new_refusals;
+    for (uint32_t mode = vfg::MIN_MULTIPLIER; mode <= vfg::MAX_MULTIPLIER; ++mode) {
+      if ((new_refusals & (1u << mode)) != 0) state.controller.Refused(mode);
+    }
+    if (state.controller.Desired() != state.requested) {
+      // The failed mode may already have delivered a real I. A B-only failure
+      // instead leaves the last confirmed multiplier alone until a new turn.
+      if (base_accepted && (delivery.accepted & ~1u) != 0) state.applied = run.multiplier;
+      issued({state.controller.Desired(), dynamic_fg::Action::REFUSED});
+      return;
+    }
+  }
   if (run.nr_size_pending) {
     state.window.Reset();
     state.last_window.reset();
@@ -897,17 +922,6 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
             || delivery.pictures[phase].external_clock != scope.external_clock)) return;
   }
 
-  const auto issued = [&](dynamic_fg::Decision decision) {
-    if (decision.action != dynamic_fg::Action::HOLD) state.decision = decision;
-    if (decision.multiplier == state.requested) return;
-    state.from = state.applied;
-    state.requested = decision.multiplier;
-    state.intent = ++next_dynamic_intent_;
-    state.transition_begin = {};
-    state.transition_outputs = 0;
-    state.conversion_cost = {};
-    state.window.Reset();
-  };
   const auto count = static_cast<uint32_t>(std::popcount(delivery.accepted));
   if (state.applied != run.multiplier) {
     if (state.transition_begin == Clock::time_point{}) state.transition_begin = slot.queued_base.accepted;
@@ -973,7 +987,8 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
     if (state.last_window && state.last_window->multiplier == run.multiplier && feedback->pacing_mask != 0
         && state.last_window->pacing_mask != 0 && state.last_window->pacing_mask != feedback->pacing_mask) {
       const auto highest = std::clamp(state.options.maximum, vfg::MIN_MULTIPLIER, vfg::MAX_MULTIPLIER);
-      state.controller.Reset(run.multiplier, (1u << (highest + 1)) - (1u << dynamic_fg::MIN_MULTIPLIER));
+      const auto legal = ((1u << (highest + 1)) - (1u << dynamic_fg::MIN_MULTIPLIER)) & ~state.refused;
+      state.controller.Reset(run.multiplier, legal);
       state.costs = {};
       state.conversion_cost = {};
     }

@@ -99,7 +99,7 @@ struct DynamicDelivery {
   uint32_t model = 0;
   Clock::time_point arrival, completed;
   std::array<Picture, vfg::MAX_MULTIPLIER> pictures;
-  uint32_t accepted = 0, gpu_readable = 0;
+  uint32_t accepted = 0, gpu_readable = 0, refused_multipliers = 0;
   bool usable = false, nr_edited = false, prefer_driver = false;
   WindowResult preparation = WindowResult::DISABLED;
 };
@@ -414,6 +414,7 @@ struct Worker {
   std::atomic_uint32_t driver_profile_fps{0};
   uint64_t output_allocation_failed_generation = 0;
   int32_t output_allocation_result = 0;
+  uint32_t refused_dynamic_multipliers = 0;
   bool retrying_evaluation = false;
 
   PhaseTiming& Timings(const Batch& batch) noexcept { return phase_timing[batch.TimingClass()]; }
@@ -493,15 +494,21 @@ struct Worker {
         && !batch.finished.load(std::memory_order_acquire)) SetEvent(input_cancelled.get());
   }
 
-  void CancelQueued() noexcept {
-    for (const auto& job : jobs) {
+  bool AllocationRefused(uint64_t generation, uint32_t dynamic_multiplier = 0) const noexcept {
+    return dynamic_multiplier != 0 ? (refused_dynamic_multipliers & (1u << dynamic_multiplier)) != 0
+                                   : output_allocation_failed_generation == generation;
+  }
+
+  void CancelQueued(bool allocation_only = false) noexcept {
+    std::erase_if(jobs, [&](const auto& job) {
+      if (allocation_only && !AllocationRefused(job->generation, job->variable_timing ? job->multiplier : 0)) return false;
       Cancel(*job);
       if (timing_generation == job->generation && calibration_input == job->input_value) {
         calibration_input.reset();
       }
       job->Finish(true);
-    }
-    jobs.clear();
+      return true;
+    });
   }
 
   void CancelBatches() noexcept {
@@ -556,15 +563,22 @@ struct Worker {
     return S_FALSE;
   }
 
-  void RecordPairResult(uint64_t generation, const vfg::Error& error, bool can_retry_evaluation, bool completed_phase) noexcept {
+  void RecordPairResult(uint64_t generation, const vfg::Error& error, bool can_retry_evaluation, bool completed_phase,
+                        uint32_t dynamic_multiplier = 0) noexcept {
     if (completed_phase) retrying_evaluation = false;
     if (error.Ok()) {
       if (completed_phase) runtime_result = 0;
       return;
     }
     if (error.status == vfg::Status::OUTPUT_ALLOCATION_FAILED) {
-      output_allocation_failed_generation = generation;
-      output_allocation_result = static_cast<int32_t>(error.native_code);
+      if (dynamic_multiplier != 0) {
+        // Capacity belongs to this generator's actual revision and this M.
+        // Other modes and already-published phases are still usable.
+        refused_dynamic_multipliers |= 1u << dynamic_multiplier;
+      } else {
+        output_allocation_failed_generation = generation;
+        output_allocation_result = static_cast<int32_t>(error.native_code);
+      }
       return;
     }
     runtime_result = static_cast<int32_t>(error.native_code);
@@ -672,7 +686,7 @@ class Window {
     std::shared_ptr<Images> images;
     WindowResult result = WindowResult::DISABLED;
     ID3D12Fence* read_fence = nullptr;
-    uint64_t read_value = 0, generation = 0;
+    uint64_t read_value = 0, generation = 0, generator_revision = 0;
     bool layered = false;
   };
 
@@ -837,6 +851,7 @@ class Window {
     Source source;
     SourceRun run;
     DynamicDelivery delivery;
+    uint64_t generator_revision = 0;
     ComPtr<ID3D12Resource> base;
     BaseReadiness base_readiness;
     bool base_dependency_queued = false;
@@ -1039,6 +1054,7 @@ class Window {
   uint32_t present_flags_ = 0;
 #endif
   uint64_t generated_presents_ = 0;
+  uint32_t last_dynamic_multiplier_ = 0;
   std::array<pacing::SampleHistory, vfg::MAX_OUTPUT_SLOTS> playout_service_cache_;
   std::array<PhasePublicationHistory, vfg::MAX_OUTPUT_SLOTS> phase_publication_cache_;
   uint64_t playout_service_generation_ = 0;
@@ -1460,10 +1476,14 @@ inline void RunGeneratorWorker(Worker& worker) {
     if (worker.timing_generation == batch.generation && worker.calibration_input == batch.input_value) {
       worker.calibration_input.reset();
     }
-    if (revision == worker.request.revision) worker.RecordPairResult(batch.generation, error, can_retry_evaluation, completed_phase);
-    if (revision == worker.request.revision && (worker.availability != VfgAvailability::READY
-        || batch.generation == worker.output_allocation_failed_generation)) {
-      worker.CancelQueued();
+    if (revision == worker.request.revision) {
+      worker.RecordPairResult(batch.generation, error, can_retry_evaluation, completed_phase,
+                              batch.variable_timing ? batch.multiplier : 0);
+      if (worker.availability != VfgAvailability::READY) {
+        worker.CancelQueued();
+      } else if (error.status == vfg::Status::OUTPUT_ALLOCATION_FAILED) {
+        worker.CancelQueued(true);
+      }
     }
     // An uncertain CUDA retirement makes this instance ineligible for any
     // later pair. Its mappings stay with the worker until real teardown.
@@ -1947,6 +1967,7 @@ inline void Window::ResetHistory() noexcept {
   reported_base_timing_ = {};
   display_cost_ = {};
   generated_presents_ = 0;
+  last_dynamic_multiplier_ = 0;
   ++generation_;
   ++counters_.reset_dispatches;
 }
@@ -1991,6 +2012,7 @@ inline void Window::ApplyModelSettings(Settings settings, bool ordered_run) noex
   if (request_changed) {
     worker_->CancelBatches();
     model_history_.reset();
+    worker_->refused_dynamic_multipliers = 0;
     worker_->request = {.revision = worker_->request.revision + 1, .surface = surface_,
                         .model = settings.model, .enabled = admit};
     worker_->availability = (admit ? VfgAvailability::WARMING : VfgAvailability::DISABLED);
@@ -2005,7 +2027,7 @@ inline void Window::ApplyModelSettings(Settings settings, bool ordered_run) noex
 inline void Window::PublishStatus() noexcept {
   auto status = status_;
   status.generation = generation_;
-  status.multiplier = current_settings_.multiplier;
+  status.multiplier = last_dynamic_multiplier_ != 0 ? last_dynamic_multiplier_ : current_settings_.multiplier;
   status.model = current_settings_.model;
   status.generated_presents = generated_presents_;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -2018,8 +2040,8 @@ inline void Window::PublishStatus() noexcept {
     std::shared_lock lock(worker_->mutex);
     status.availability = worker_->availability;
     status.runtime_result = worker_->runtime_result;
-    if (status.availability == VfgAvailability::READY && presented_model_generation_ != 0
-        && worker_->output_allocation_failed_generation == presented_model_generation_) {
+    if (!current_settings_.dynamic.enabled && status.availability == VfgAvailability::READY
+        && presented_model_generation_ != 0 && worker_->AllocationRefused(presented_model_generation_)) {
       status.availability = VfgAvailability::EVALUATION_FAILED;
       status.runtime_result = worker_->output_allocation_result;
     }
@@ -2564,8 +2586,9 @@ inline Window::PreparedModel Window::PrepareModel(
   uint32_t borrowed_inputs = 0;
   {
     std::shared_lock lock(worker_->mutex);
+    prepared.generator_revision = worker_->request.revision;
     if (worker_->availability != VfgAvailability::READY || worker_->images == nullptr
-        || worker_->output_allocation_failed_generation == model_generation_) {
+        || worker_->AllocationRefused(model_generation_, run.dynamic ? multiplier : 0)) {
       prepared.result = (worker_->availability == VfgAvailability::WARMING ? WindowResult::WARMING : WindowResult::FAILED);
       return prepared;
     }
@@ -2770,7 +2793,7 @@ inline Window::PreparedModel Window::PrepareModel(
     // published. A delayed pack may retire, but must not register a new Run.
     if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return prepared;
     if (worker_->images != images || worker_->availability != VfgAvailability::READY
-        || worker_->output_allocation_failed_generation == model_generation_) {
+        || worker_->AllocationRefused(model_generation_, run.dynamic ? multiplier : 0)) {
       prepared.result = WindowResult::FAILED;
       return prepared;
     }
@@ -2829,6 +2852,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   presented_model_generation_ = model.generation;
   auto& pending = pending_.emplace();
   pending.run = run;
+  pending.generator_revision = model.generator_revision;
   pending.delivery.nr_edited = frame.nr_edited;
   pending.base = frame.complete_base;
   pending.base_readiness = {.fence = base_ready, .value = base_ready_value, .arrival = now};
@@ -3098,6 +3122,9 @@ inline HRESULT Window::PresentPhysical(
     }
     last_output_submit_begin_ = called;
     last_output_submitted_ = returned;
+    if (phase != 0 || pending.run.BaseOnly()) {
+      last_dynamic_multiplier_ = pending.run.dynamic ? pending.run.multiplier : 0;
+    }
     if (pending.run.dynamic) {
       pending.delivery.accepted |= 1u << phase;
       pending.delivery.pictures[phase] = {.returned = returned, .ordinal = ordinal, .clock_epoch = pacing_epoch_,
@@ -4366,7 +4393,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (base_attempted != nullptr) *base_attempted = true;
     ObserveBaseReadiness(&pending.base_readiness, Clock::now());
     counters_.last_present_result = result;
-      if (pending.run.dynamic && result != DXGI_ERROR_WAS_STILL_DRAWING) {
+    if (pending.run.dynamic && result != DXGI_ERROR_WAS_STILL_DRAWING) {
       auto& delivery = pending.delivery;
       const auto external = DriverClock(sync, flags);
       const auto mode = (driver_vrr_active && display_vrr_.in_vrr_mode ? dynamic_fg::DisplayMode::VRR
@@ -4392,6 +4419,12 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       delivery.usable = counters_.enabled && current_settings_.enabled && surface_.SupportsInterpolation()
           && !cancel_output && !retire_output && pending.source.epoch != 0 && pending.source.sequence != 0;
       delivery.preparation = receipt->result;
+      if (pending.generator_revision != 0) {
+        std::shared_lock lock(worker_->mutex);
+        if (worker_->request.revision == pending.generator_revision) {
+          delivery.refused_multipliers = worker_->refused_dynamic_multipliers;
+        }
+      }
       dynamic_delivery_ = std::move(delivery);
     }
     if (result == S_OK) {
