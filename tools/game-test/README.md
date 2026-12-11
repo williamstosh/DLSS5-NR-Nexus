@@ -221,6 +221,10 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 
 在同一 DEV 会话中，`StandaloneVfgDynamicGroup` 记录每个动态源组真正承诺的倍率、请求代、真实物理成功掩码和驱动排帧掩码；`BasePresentOrdinal` 为末 B 的实际提交号（零为缺少可归属序号，是否接纳看掩码与返回）。`Preparation`、`RefusedModes` 与 `BaseResult` 用于区别暖机、拒绝和仅基础帧。`StandaloneVfgDynamicWindow` 记录已结的两段同工况统计，`AcceptedFps`、基础帧龄和间隔均以唯一物理接纳为代理；实扫仍从同窗 Present ordinal 关联显示事件。普通构建不需要打开采集。
 
+XeFG Auto 使用同一 `NRNexusXeFGGpu` 提供者的 `StandaloneXeFGDynamicGroup`。用同进程、`Owner / SourceEpoch / SourceSequence / PresentId` 识别本源和冻结的 `Intent / Committed`。掩码第零位是 B，第 1 位开始为实际 I；`CompleteRange=false` 表示尚无完整归属，不能把缺槽当漏帧。逐相 QPC 数组的零表示未观测；与已有 `StandaloneXeFGRelayPresent`／`StandaloneXeFGOutputPresent` 的实际原窗和调用 QPC 关联，再核同次显示事件。由 Intel SDK 报的提交数继续读取 `StandaloneXeFGRelayStatus`，不是该掩码。F11 的当前倍率和排帧方以同源真实提交为依据，与可见扫描分列。
+
+`NexusLimit` 是本源使用的现有限额，`DriverProfileHint` 是只读线索，`ExternalLimit` 才是从独立原生返回确认的外限。软件 gate 已装或实际软件计时不表示驱动外限存在。`GoalSource` 区分手填软目标、已确认外限、现有 Nexus 限额和刷新参考。`Decision / NextIntent / NextDesired` 记录这个源被处理后真正发出的变更或闭窗决策；旧意图晚到仍保原身份。普通构建和决策不依赖该事件。
+
 原窗备图的同一 DEV 提供者还记录 `StandaloneVfgOutputPrepare`（开始选择、取得背缓和录制槽、探针自身、录制颜色/GUI、Close、Execute、信号返回的 CPU QPC），以及实际尝试 Present 的 `StandaloneVfgOutputChoice`。提前备图时这两次选择可不同。`FrameGpuStages` 的 `StageGroup=4` 是 VFG 原窗输出列表：同一进程、源代/序号、已认证的复制围栏及值匹配后，`(Gpu1−Gpu0)/Frequency` 为色彩复制/解包，`(Gpu2−Gpu1)/Frequency` 为后续 GUI 区间（须核 `HasGui`）。GPU 原始刻度通过该事件的 CPU/GPU 校准点换算；仅在槽复用且其围栏已完成时读数，不等待 GPU。缺样、无法匹配或回退围栏另记；CPU 的 Execute/Signal 返回、GPU 执行结束与实际翻转分别计量。
 
 用 `SourceArrivalQpc` 和 `Preparation` 对齐源帧进入原窗与派发结果。`InputFence / InputFenceValue` 标识同组最终色输入，`ImageFence / ImageFenceValue` 标识生成图的 CUDA 信号，`ImageFenceCompletedAtPresent` 记录交图时观测到的完成值。`Phase=0` 的 `PhaseCloseQpc` 记结组时刻，`PhaseCloseReason` 区分真实帧接纳、真实帧失败、逐相处理完毕、期限已到、无可用时隙和输出失败。`PhaseDeadlineFromArrivalUs` 与 `PhaseTargetFromArrivalUs` 分别记录该组期限和最近所查相位的目标。

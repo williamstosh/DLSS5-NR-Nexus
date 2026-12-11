@@ -21,6 +21,9 @@
 #include "../temporal_backend_api.hpp"
 #include "../temporal_depth_policy.hpp"
 #include "../temporal_fg_api.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_present {
 namespace sdk = standalone_xefg;
@@ -223,6 +226,49 @@ struct Owner {
     host_receipt.reset();
   }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  void TraceDynamicGroup(const DynamicGroup& group, const sdk::PhysicalGroup::Snapshot& actual,
+                         const dynamic_fg::Limits& limits, const sdk::DynamicStatus& before) const noexcept {
+    constexpr auto count = sdk::PhysicalGroup::MAX_PICTURES;
+    std::array<int64_t, count> entry{}, returned{};
+    for (size_t phase = 0; phase < count; ++phase) {
+      entry[phase] = actual.phases[phase].entered;
+      returned[phase] = actual.phases[phase].returned;
+    }
+    const auto state = dynamic.Read();
+    const auto& run = group.source.run;
+    const bool current = run.intent == before.intent && (actual.mask & 1u) != 0;
+    const auto goal = (current ? state.goal : dynamic_fg::Goal{});
+    const auto decision = (current && (state.intent != before.intent || state.window_serial != before.window_serial)
+        ? state.decision : dynamic_fg::Action::HOLD);
+    TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGDynamicGroup", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Owner"),
+        TraceLoggingUInt64(group.source.epoch, "SourceEpoch"), TraceLoggingUInt64(group.source.sequence, "SourceSequence"),
+        TraceLoggingUInt64(group.source.color, "ColorVersion"), TraceLoggingUInt32(group.physical->present_id, "PresentId"),
+        TraceLoggingUInt64(run.intent, "Intent"), TraceLoggingUInt32(run.multiplier, "Desired"),
+        TraceLoggingUInt32(group.physical->multiplier, "Committed"),
+        TraceLoggingUInt32(current && state.intent == run.intent ? state.applied : 0, "Applied"),
+        TraceLoggingUInt32(actual.mask, "AcceptedMask"), TraceLoggingBool(actual.complete_range, "CompleteRange"),
+        TraceLoggingBool(group.attempted, "SdkAttempt"), TraceLoggingBool(group.rejected, "SdkRejected"),
+        TraceLoggingUInt32(static_cast<uint32_t>(actual.phases[1].owner), "FirstPacingOwner"),
+        TraceLoggingBool(actual.gate_installed, "SoftwareGate"), TraceLoggingBool(actual.software_waited, "SoftwareWait"),
+        TraceLoggingUInt32(actual.phases[0].sync, "BaseSync"), TraceLoggingUInt32(actual.phases[0].flags, "BaseFlags"),
+        TraceLoggingUInt32(actual.phases[1].sync, "FirstSync"), TraceLoggingUInt32(actual.phases[1].flags, "FirstFlags"),
+        TraceLoggingInt64Array(entry.data(), count, "PhaseEntryQpc"),
+        TraceLoggingInt64Array(returned.data(), count, "PhaseReturnQpc"),
+        TraceLoggingInt64(group.source.source_ns, "SourceNs"), TraceLoggingDouble(group.source.wait_ms, "SourceWaitMs"),
+        TraceLoggingUInt64(group.source.nr_workload, "NrWorkload"), TraceLoggingBool(group.source.nr_pending, "NrPending"),
+        TraceLoggingUInt32(group.nexus_fps, "NexusLimit"), TraceLoggingUInt32(group.display.profile_limit, "DriverProfileHint"),
+        TraceLoggingUInt32(limits.external_output, "ExternalLimit"),
+        TraceLoggingUInt32(static_cast<uint32_t>(limits.display), "DisplayMode"),
+        TraceLoggingDouble(goal.requested, "Target"), TraceLoggingDouble(goal.effective, "Goal"),
+        TraceLoggingUInt32(static_cast<uint32_t>(goal.source), "GoalSource"),
+        TraceLoggingUInt32(static_cast<uint32_t>(decision), "Decision"),
+        TraceLoggingUInt64(state.intent, "NextIntent"), TraceLoggingUInt32(state.desired, "NextDesired"),
+        TraceLoggingUInt64(current ? state.window_serial : 0, "WindowSerial"));
+  }
+#endif
+
   void DrainDynamic() noexcept {
     while (!dynamic_groups.empty()) {
       auto& group = dynamic_groups.front();
@@ -233,6 +279,11 @@ struct Owner {
         if (std::ranges::none_of(dynamic_groups, [](const DynamicGroup& newer) {
           return (newer.physical->Read().mask & 1u) != 0;
         })) break;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (group.source.run.intent != 0 && xefg_stage_timing::Enabled()) {
+          TraceDynamicGroup(group, actual, {}, dynamic.Read());
+        }
+#endif
       } else {
         sdk::DynamicOutput::Delivery delivered{.source = group.source, .accepted_mask = actual.mask,
             .multiplier = group.physical->multiplier, .first_owner = actual.phases[1].owner,
@@ -243,7 +294,14 @@ struct Owner {
         // A verified fixed-mode prefix remains useful after the player
         // enables Auto on this output. No render or limiter is changed.
         const auto limits = return_clock.Observe(group.display, actual, group.nexus_fps);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const bool traced = group.source.run.intent != 0 && xefg_stage_timing::Enabled();
+        const auto before = (traced ? dynamic.Read() : sdk::DynamicStatus{});
+#endif
         dynamic.Observe(delivered, limits);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (traced) TraceDynamicGroup(group, actual, limits, before);
+#endif
         if (group.source.run.intent != 0 && dynamic.Read().intent == group.source.run.intent) {
           latest_dynamic_physical = group.physical;
         }
