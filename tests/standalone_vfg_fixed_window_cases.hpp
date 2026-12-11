@@ -273,6 +273,40 @@ struct WindowPacingFixture {
       d3d12_test::Check(input.SelectSourceRun(frame, settings).multiplier == 4 && input.dynamic_.applied == 0,
                        "explicitly reentering dynamic starts on fixed until the first real receipt");
     }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const Settings settings{.enabled = true, .multiplier = 4, .output_fps = 0,
+                              .dynamic = {.enabled = true, .maximum = 2, .target_fps = 24}};
+      input.StartDynamic(settings.dynamic, settings.multiplier);
+      AsyncWindow::Slot slot;
+      const auto close = [&](uint32_t mode, WindowResult preparation) {
+        const auto source = ++slot.frame.source_sequence;
+        slot.frame.source_epoch = 7;
+        slot.run = {.multiplier = mode, .dynamic = true, .intent = input.dynamic_.intent, .admission = source};
+        const auto arrival = Clock::time_point{source * 17ms};
+        slot.queued_base.accepted = arrival + 1ms;
+        DynamicDelivery observed{.limits = {.external_output = 116}, .run = slot.run,
+            .generation = 6, .clock_epoch = 17, .external_clock = (3ull << 32) | 116,
+            .source_epoch = 7, .source_sequence = source, .arrival = arrival, .completed = arrival + 4ms,
+            .accepted = 1, .usable = true, .preparation = preparation};
+        observed.pictures[0] = {.returned = observed.completed, .ordinal = static_cast<uint32_t>(source), .clock_epoch = 17};
+        input.ObserveDynamic(slot, observed, settings);
+      };
+      for (int n = 0; n < 140; ++n) close(2, WindowResult::WARMING);
+      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.applied == 0,
+                       "normal warming is not evidence for an initial fallback even after two seconds");
+      for (int n = 0; n < 118; ++n) close(2, WindowResult::READY);
+      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.applied == 0,
+                       "the sustained interval starts on the first genuinely prepared but unapplied group");
+      for (int n = 0; n < 8 && input.dynamic_.requested == 2; ++n) close(2, WindowResult::READY);
+      d3d12_test::Check(input.dynamic_.requested == 1 && input.dynamic_.applied == 0
+                           && input.dynamic_.decision.action == dynamic_fg::Action::INITIAL_FALLBACK
+                           && !input.dynamic_.last_window,
+                       "confirmed B-only delivery with repeated prepared 2x requests recovers without mislabeling them");
+      close(1, WindowResult::READY);
+      d3d12_test::Check(input.dynamic_.applied == 1 && input.dynamic_.scope->limits.external_output == 116,
+                       "only the new strategy's own B confirms 1x on the same external clock");
+    }
     for (const bool more_sources : {false, true}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
       const Settings settings{.enabled = true, .multiplier = 4,

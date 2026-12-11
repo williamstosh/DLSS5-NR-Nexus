@@ -113,8 +113,8 @@ class AsyncWindow {
     std::array<std::array<dynamic_fg::Cost, dynamic_fg::MAX_MULTIPLIER + 1>, dynamic_fg::MAX_MULTIPLIER + 1> costs{};
     dynamic_fg::Cost conversion_cost;
     Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
-    Clock::time_point sample_begin, measured_begin, measured_at;
-    uint64_t intent = 0, last_source = 0, window_serial = 0;
+    Clock::time_point sample_begin, measured_begin, measured_at, unapplied_since;
+    uint64_t intent = 0, last_source = 0, window_serial = 0, unapplied_source = 0;
     uint32_t requested = 0, applied = 0, restart_anchor = 0, from = 0, transition_outputs = 0, refused = 0;
     dynamic_fg::Decision decision;
     dynamic_fg::Goal goal;
@@ -894,6 +894,8 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
     state.intent = ++next_dynamic_intent_;
     state.transition_begin = {};
     state.transition_outputs = 0;
+    state.unapplied_since = {};
+    state.unapplied_source = 0;
     state.conversion_cost = {};
     state.window.Reset();
   };
@@ -934,6 +936,25 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       // These B-only turns belong to an attempted transition, not the
       // steady-state delivery of the requested multiplier.
       state.transition_outputs += count;
+      if (state.applied == 0 && base_accepted && delivery.preparation == WindowResult::READY) {
+        if (state.unapplied_since == Clock::time_point{} || state.unapplied_source + 1 != delivery.source_sequence) {
+          state.unapplied_since = returned;
+        }
+        state.unapplied_source = delivery.source_sequence;
+        // A newly selected mode has no prior comparable trial to roll back.
+        // Repeated prepared groups with only an accepted B are evidence that
+        // it did not apply, unlike model warmup or a missing/failed B.
+        if (returned - state.unapplied_since >= std::chrono::seconds(2)) {
+          const auto recovery = state.controller.RecoverUnappliedInitial(state.restart_anchor);
+          if (recovery.action == dynamic_fg::Action::INITIAL_FALLBACK) {
+            issued(recovery);
+            return;
+          }
+        }
+      } else {
+        state.unapplied_since = {};
+        state.unapplied_source = 0;
+      }
       issued(state.controller.Observe({.multiplier = state.applied != 0 ? state.applied : run.multiplier,
                                        .seconds = elapsed, .request_unapplied = true},
                                       state.goal, state.costs[state.from][run.multiplier]));

@@ -187,6 +187,13 @@ inline void Run() {
   not_applied.request_unapplied = true;
   Check(failed_tail.Observe(not_applied, output_limited).action == Action::RESTORE && failed_tail.Desired() == 4,
       "an unresolved request is bounded by real newer attempts, not retired resources or old feeds");
+  dyn::Controller fresh;
+  fresh.Reset(2, 0x6u);
+  Check(fresh.RecoverUnappliedInitial(3).action == Action::INITIAL_FALLBACK && fresh.Desired() == 1,
+        "a genuinely unapplied initial mode cannot restore a now-illegal higher mode");
+  fresh.Reset(2, 0x1eu);
+  Check(fresh.RecoverUnappliedInitial(3).action == Action::INITIAL_FALLBACK && fresh.Desired() == 3,
+        "a still legal previously confirmed mode is the preferred recovery");
   failed_tail.Reset(8, legal);
   Check(failed_tail.Desired() == 4 && failed_tail.Refused(4).multiplier == 3, "entry clamps and a specific refusal is retained");
 }
