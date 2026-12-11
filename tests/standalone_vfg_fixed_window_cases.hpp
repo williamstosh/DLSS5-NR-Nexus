@@ -213,6 +213,66 @@ struct WindowPacingFixture {
                            && input.dynamic_.scope->limits.nexus_output == 116,
                        "new real NR geometry retires predictions without changing the hard output limit");
     }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      Settings settings{.enabled = true, .multiplier = 4, .output_fps = 116,
+                        .dynamic = {.enabled = true, .maximum = 2, .target_fps = 24}};
+      WindowFrameDx12 frame{.source_epoch = 7, .source_sequence = 1885, .color_version = 3, .enabled = true};
+      AsyncWindow::Slot slot;
+      slot.frame = frame;
+      slot.run = input.SelectSourceRun(frame, settings);
+      slot.run.admission = frame.source_sequence;
+      slot.queued_base.accepted = Clock::time_point{125ms};
+      DynamicDelivery accepted{.limits = {.nexus_output = 116},
+          .run = slot.run, .generation = 6, .clock_epoch = 17,
+          .source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,
+          .arrival = Clock::time_point{100ms}, .completed = Clock::time_point{144ms},
+          .accepted = 3, .usable = true, .preparation = WindowResult::READY};
+      accepted.pictures[1] = {.returned = Clock::time_point{135ms}, .ordinal = 6207, .clock_epoch = 17};
+      accepted.pictures[0] = {.returned = Clock::time_point{144ms}, .ordinal = 6208, .clock_epoch = 17};
+      input.ObserveDynamic(slot, accepted, settings);
+      d3d12_test::Check(input.dynamic_.applied == 2, "initial two-times is confirmed by its own I and B");
+
+      frame.source_sequence = 1887;
+      settings.dynamic.maximum = 4;
+      const auto first = input.SelectSourceRun(frame, settings);
+      d3d12_test::Check(first.multiplier == 2 && first.intent != slot.run.intent,
+                       "raising the maximum starts with the actually applied mode");
+      settings.dynamic.target_fps = 116;
+      const auto retry = input.SelectSourceRun(frame, settings);
+      d3d12_test::Check(retry.intent == first.intent && retry.multiplier == 2,
+                       "a return-busy attempt keeps its original dynamic decision");
+      frame.source_sequence = 1889;
+      const auto second = input.SelectSourceRun(frame, settings);
+      d3d12_test::Check(second.multiplier == 2 && second.intent != first.intent && input.dynamic_.applied == 0
+                           && !input.dynamic_.last_window && !input.dynamic_.scope,
+                       "adjacent soft edits keep the confirmed mode as a starting point");
+
+      slot.frame = frame;
+      slot.run = second;
+      slot.run.admission = frame.source_sequence;
+      slot.queued_base.accepted = Clock::time_point{215ms};
+      accepted.run = slot.run;
+      accepted.source_sequence = frame.source_sequence;
+      accepted.arrival = Clock::time_point{211ms};
+      accepted.completed = Clock::time_point{230ms};
+      accepted.accepted = 1;
+      accepted.pictures[0] = {.returned = accepted.completed, .ordinal = 6212, .clock_epoch = 17};
+      accepted.pictures[1] = {};
+      accepted.preparation = WindowResult::WARMING;
+      input.ObserveDynamic(slot, accepted, settings);
+      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.applied == 0 && input.dynamic_.window.Empty(),
+                       "the carried starting point never confirms or trains a warmed new intent");
+
+      ++frame.source_sequence;
+      settings.dynamic.enabled = false;
+      d3d12_test::Check(input.SelectSourceRun(frame, settings).Multiplier(settings) == 4,
+                       "leaving dynamic still restores the saved fixed setting");
+      ++frame.source_sequence;
+      settings.dynamic.enabled = true;
+      d3d12_test::Check(input.SelectSourceRun(frame, settings).multiplier == 4 && input.dynamic_.applied == 0,
+                       "explicitly reentering dynamic starts on fixed until the first real receipt");
+    }
     for (const bool more_sources : {false, true}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
       const Settings settings{.enabled = true, .multiplier = 4,

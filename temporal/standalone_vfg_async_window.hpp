@@ -115,7 +115,7 @@ class AsyncWindow {
     Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
     Clock::time_point sample_begin, measured_begin, measured_at;
     uint64_t intent = 0, last_source = 0, window_serial = 0;
-    uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0, refused = 0;
+    uint32_t requested = 0, applied = 0, restart_anchor = 0, from = 0, transition_outputs = 0, refused = 0;
     dynamic_fg::Decision decision;
     dynamic_fg::Goal goal;
   };
@@ -413,7 +413,11 @@ inline SourceRun AsyncWindow::SelectSourceRun(const WindowFrameDx12& frame, cons
   SourceRun run;
   if (settings.enabled && settings.dynamic.enabled && frame.enabled) {
     if (dynamic_.intent == 0 || dynamic_.options != settings.dynamic) {
-      StartDynamic(settings.dynamic, dynamic_.applied != 0 ? dynamic_.applied : settings.multiplier);
+      // The next options edit may arrive before this intent can show a
+      // group. Carry the last physical mode without confirming the new one.
+      const auto confirmed = (dynamic_.applied != 0 ? dynamic_.applied : dynamic_.restart_anchor);
+      StartDynamic(settings.dynamic, (confirmed != 0 ? confirmed : settings.multiplier));
+      dynamic_.restart_anchor = confirmed;
     }
     run = {.multiplier = dynamic_.requested, .dynamic = true, .intent = dynamic_.intent};
     if (frame.nr_edited && chain_ != nullptr) {
