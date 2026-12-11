@@ -93,9 +93,9 @@ class DynamicOutput {
     }
   }
 
-  void Invalidate() noexcept {
+  void Invalidate(bool same_output = true) noexcept {
     unapplied_ = {};
-    const auto last = status_.last_confirmed;
+    const auto last = (same_output ? status_.last_confirmed : 0u);
     status_ = {.last_confirmed = last};
     window_.Reset();
     prior_ = {};

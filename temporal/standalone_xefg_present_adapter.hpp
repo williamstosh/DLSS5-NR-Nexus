@@ -201,14 +201,15 @@ struct Owner {
   sdk::DynamicOutput dynamic;
   sdk::DynamicDisplayProbe display_probe;
   sdk::DynamicReturnClock return_clock;
+  HMONITOR dynamic_monitor = nullptr;
   sdk::Settings selected;
   sdk::DynamicOutput::Run selected_run;
   sdk::DynamicOutput::Source source_attempt;
   std::deque<DynamicGroup> dynamic_groups;
   std::shared_ptr<sdk::PhysicalGroup> host_receipt, latest_dynamic_physical;
 
-  void ResetDynamic() noexcept {
-    dynamic.Invalidate();
+  void ResetDynamic(bool same_output = true) noexcept {
+    dynamic.Invalidate(same_output);
     return_clock.Reset();
     dynamic_groups.clear();
     latest_dynamic_physical.reset();
@@ -304,6 +305,11 @@ inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested)
     requested.interpolations = owner.selected.interpolations;
     requested.pacing_mode = owner.selected.pacing_mode;
     return requested;
+  }
+  const auto monitor = owner.display_probe.CurrentMonitor();
+  if (monitor != nullptr && owner.dynamic_monitor != monitor) {
+    if (owner.dynamic_monitor != nullptr) owner.ResetDynamic(false);
+    owner.dynamic_monitor = monitor;
   }
   owner.DrainDynamic();
   if (owner.selected.dynamic.enabled && requested.dynamic.enabled && owner.selected.pacing_mode != requested.pacing_mode) {

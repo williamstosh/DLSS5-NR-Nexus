@@ -39,8 +39,12 @@ class DynamicDisplayProbe {
     Read();
   }
 
+  HMONITOR CurrentMonitor() const noexcept {
+    return window_ != nullptr ? MonitorFromWindow(window_, MONITOR_DEFAULTTONULL) : nullptr;
+  }
+
   DisplayHints Read() noexcept {
-    const auto monitor = window_ != nullptr ? MonitorFromWindow(window_, MONITOR_DEFAULTTONULL) : nullptr;
+    const auto monitor = CurrentMonitor();
     if (monitor == nullptr) return {};
     const auto now = fg_limit::Clock::now();
     if ((monitor != requested_monitor_ || now >= next_) && !queued_.load(std::memory_order_acquire)) {
@@ -151,7 +155,8 @@ class DynamicReturnClock {
     }
 
     const auto first = pictures.phases[1].owner;
-    const bool timed_by_output = pictures.pending_gate || first == PacingOwner::NVIDIA_DRIVER || first == PacingOwner::NEXUS;
+    const bool timed_by_output = pictures.pending_gate || pictures.paced_gate
+        || first == PacingOwner::NVIDIA_DRIVER || first == PacingOwner::NEXUS;
     const auto observe = [&](uint32_t phase) {
       if ((pictures.mask & (1u << phase)) == 0) return;
       const auto& picture = pictures.phases[phase];

@@ -355,7 +355,7 @@ class SoftwareFlipQueue {
     std::lock_guard lock(mutex_);
     const bool current = image.epoch == last_epoch_ && image.generation == last_generation_;
     if (current && image.source && image.position + 1 < image.outputs) {
-      if (image.position == 0 && image.physical != nullptr && decision.gate != 0) image.physical->ExpectFirstGate();
+      if (image.physical != nullptr && decision.gate != 0) image.physical->ExpectGate(image.position + 1);
       if (!decision.gate && (!decision.serial || decision.serial == serial_.load())) {
         // A physical bypass can succeed without ever calling BeforePresent.
         if (image.sequence > owner_sequence_) SelectOwnerScope(image);
@@ -458,8 +458,8 @@ class SoftwareFlipQueue {
   void PublishOutcome(const Image& image, GateOutcome outcome) noexcept {
     // This callback is reached only after both gate outcome and real Present
     // acceptance. Keep the late proof on this exact source, not the latest UI owner.
-    if (outcome != GateOutcome::PENDING && image.position == 0 && image.physical != nullptr) {
-      image.physical->ResolveFirstGate(outcome == GateOutcome::PACED ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED);
+    if (outcome != GateOutcome::PENDING && image.physical != nullptr) {
+      image.physical->ResolveGate(image.position + 1, outcome == GateOutcome::PACED);
     }
     if (outcome == GateOutcome::PENDING || image.sequence <= owner_sequence_
         || image.outputs != owner_outputs_ || image.pacing_epoch != owner_epoch_) return;
