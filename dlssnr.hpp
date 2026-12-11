@@ -36112,7 +36112,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ui::RowLabel("Target output FPS", "0 uses Auto. This target does not limit FPS.");
       EditTemporalIntegerSetting("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget, 0, panel::kMaxOutputFps,
                                  false, static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
-      if (kSetIndependentFgDynamicTarget.Get() == 0.f) ImGui::TextUnformatted(ui::Tr("Auto"));
+      if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
+        if (actual.vfg_dynamic && actual.vfg_dynamic->target > 0.) {
+          ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Auto"), actual.vfg_dynamic->target);
+        } else {
+          ImGui::TextUnformatted(ui::Tr("Auto"));
+        }
+      }
     }
     const auto multiplier_label = [&](std::optional<uint32_t> multiplier) {
       if (multiplier == 1u) return ui::Tr("1x");
@@ -36126,14 +36132,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto requested_multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed);
     const bool wants_dynamic = kSetIndependentVfgDynamic.Get() != 0.f;
     if (wants_dynamic) {
-      if (actual.vfg_dynamic && actual.vfg_dynamic->accepted_fps > 0.) {
-        ImGui::TextWrapped("%s: %s · %.0f FPS", ui::Tr("This window"),
-                           multiplier_label(applied_multiplier), actual.vfg_dynamic->accepted_fps);
-      } else {
-        ImGui::TextWrapped("%s: %s", ui::Tr("This window"), multiplier_label(applied_multiplier));
-      }
-      if (actual.vfg_dynamic && actual.vfg_dynamic->desired != actual.vfg_dynamic->applied) {
-        ImGui::TextWrapped("%s: %s", ui::Tr("Requested"), multiplier_label(actual.vfg_dynamic->desired));
+      ImGui::TextWrapped("%s: %s", ui::Tr("This window"), multiplier_label(applied_multiplier));
+      if (actual.vfg_dynamic) {
+        const auto& real = *actual.vfg_dynamic;
+        if (real.desired != real.applied) {
+          ImGui::TextWrapped("%s: %s", ui::Tr("Requested"), multiplier_label(real.desired));
+        }
+        if (real.goal > 0.) {
+          ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Effective target FPS"), real.goal);
+        }
+        if (real.full_refresh_capacity > 0.) {
+          ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Full-refresh capacity"), real.full_refresh_capacity);
+        }
       }
     } else {
       draw_setting_status(multiplier_label(requested_multiplier), multiplier_label(settings.vfg_multiplier.confirmed),
@@ -36344,7 +36354,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       || actual.owner == panel::Owner::NEXUS_VFG) {
     rate_detail(panel::RateBasis::SUBMITTED, submitted_fps);
   }
-  if (output_limit) rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, output_limit->accepted_fps);
+  if (reported.available && reported.source == output_framerate::Source::INDEPENDENT_PHYSICAL) {
+    rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, reported.fps);
+  } else if (output_limit) {
+    rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, output_limit->accepted_fps);
+  }
   rate_detail(panel::RateBasis::DISPLAYED, displayed_fps);
   if (estimation && ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
     ui_menu_page = static_cast<int>(panel::Page::QUALITY);

@@ -94,7 +94,9 @@ constexpr bool IsExternalOwner(Owner owner) {
 
 enum class Availability : uint8_t { UNKNOWN, NOT_ATTACHED, ATTACHED, MISSING_COMPONENTS, UNSUPPORTED, FAILED };
 enum class VfgFailure : uint8_t { MISSING_RUNTIME, UNSUPPORTED_DEVICE, UNSUPPORTED_COLOR, MODEL_LOAD_FAILED, EVALUATION_FAILED };
-enum class Progress : uint8_t { UNKNOWN, OFF, STOPPING, RESTART, PREPARING, FIRST_READ, SCHEDULED, SUBMITTED, DISPLAYED, UNAVAILABLE, EXTERNAL_INPUT };
+enum class Progress : uint8_t {
+  UNKNOWN, OFF, STOPPING, RESTART, PREPARING, FIRST_READ, SCHEDULED, SUBMITTED, DISPLAYED, UNAVAILABLE, EXTERNAL_INPUT, BASE_ONLY,
+};
 enum class RateBasis : uint8_t { NONE, APPLICATION, SUBMITTED, SDK_ESTIMATE, DISPLAYED, PHYSICALLY_ACCEPTED };
 
 struct SettingState {
@@ -203,6 +205,8 @@ inline Projection Project(const Settings& settings, const Runtime& runtime, bool
     result.progress = Progress::UNAVAILABLE;
   } else if (external && runtime.external_input_submitted) {
     result.progress = Progress::EXTERNAL_INPUT;
+  } else if (runtime.owner == Owner::NEXUS_VFG && runtime.vfg_dynamic && runtime.vfg_dynamic->applied == 1) {
+    result.progress = Progress::BASE_ONLY;
   } else if (runtime.generated_displayed) {
     result.progress = Progress::DISPLAYED;
   } else if (runtime.generated_submitted) {
@@ -249,6 +253,7 @@ constexpr const char* ProgressLabel(Progress progress) {
     case Progress::STOPPING: return "Stopping frame generation";
     case Progress::RESTART: return "Restart the game to attach frame generation";
     case Progress::PREPARING: return "This window is attached; preparing frame generation";
+    case Progress::BASE_ONLY: return "Base frames only";
     case Progress::FIRST_READ: return "Frame input read submitted; output unconfirmed";
     case Progress::EXTERNAL_INPUT: return "External frame input submitted; consumption and display unconfirmed";
     case Progress::SCHEDULED: return "Generated frame scheduled";

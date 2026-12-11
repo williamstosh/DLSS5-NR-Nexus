@@ -1012,6 +1012,9 @@ inline void AsyncWindow::PublishDynamicStatus(const Settings& settings) noexcept
               .target_fps = state.options.target_fps, .nexus_limit = state.scope ? state.scope->limits.nexus_output : 0,
               .driver_limit = state.scope ? state.scope->limits.external_output : 0,
               .goal = state.goal.effective, .target = state.goal.requested};
+    if (state.scope && state.scope->limits.display == dynamic_fg::DisplayMode::FIXED_FULL_SCAN) {
+      status.full_refresh_capacity = state.scope->limits.refresh_hz;
+    }
     if (state.last_window && state.last_window->multiplier == state.applied && state.applied == state.requested) {
       const auto& sample = *state.last_window;
       status.window_serial = state.window_serial;

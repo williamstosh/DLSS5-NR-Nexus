@@ -1653,8 +1653,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::present_streams.at(stream_key).temporal_fg_ui = loaded_window;
       }
       choose_setting(window, runtime::kSetIndependentVfgMultiplier, "Dynamic");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
+        actual.vfg_applied_multiplier = 1;
+        actual.vfg_dynamic = renodx::addons::dlss5::temporal_backend::VfgDynamicStatusDxgi{
+            .desired = 1, .applied = 1, .maximum = 4, .goal = 116., .target = 120.};
+        actual.generated_submitted = actual.generation_scheduled = actual.first_color_read_submitted = false;
+      }
       fit_settings_page();
-      interaction = "production fixed and dynamic VFG multiplier controls, engine switching and isolated INI; synthetic DX12 receipts";
+      check(shows(ui::Tr("Base frames only")) && shows(std::string(ui::Tr("Effective target FPS")) + ": 116.0 FPS")
+                && shows(std::string(ui::Tr("Auto")) + ": 120.0 FPS")
+                && !shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
+            "a confirmed dynamic base can report different requested and effective targets without claiming warmup");
+      interaction = "production fixed and dynamic VFG controls, intentional 1x, engine switching and isolated INI; synthetic DX12 receipts";
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;
       const auto& estimator = runtime::kSetMotionEstimator;
