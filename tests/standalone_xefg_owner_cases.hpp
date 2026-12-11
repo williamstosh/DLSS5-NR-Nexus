@@ -491,11 +491,17 @@ void RunOutputLimit(Check check) {
     old->Accepted(1, 10);
     check(held.OutputBudgetFrames() == 4 && held.output_limit_clock.Deadline(116, held.OutputBudgetFrames()) == full,
           "an open source retains all possible slots even after one physical I");
-    old->Accepted(0, 20);
+    old->Accepted(0, 20, backend::PacingOwner::UNCONFIRMED, 0, true);
     old->Accepted(2, 30);
     check(held.OutputBudgetFrames() == 2
               && held.output_limit_clock.Deadline(116, held.OutputBudgetFrames()) == held.output_limit_clock.Deadline(116, 2),
           "a late tagged B closes only its original source and cannot accept a following I");
+    auto legacy = std::make_shared<sdk::PhysicalGroup>(1, 8, 1, 41, 2);
+    legacy->Accepted(0, 40);
+    held.last_group_physical = legacy;
+    held.last_group_frames = 2;
+    check(held.OutputBudgetFrames() == 2 && legacy->Read().mask == 1,
+          "a known B does not discharge the earlier unidentified legacy range");
     sdk::Receipt status{.interpolation_enabled = true, .planned_outputs = 4};
     check(adapter::AcceptedGroupReservation(status) == 4, "missing SDK status does not buy the next turn for one B");
     status.present_id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;

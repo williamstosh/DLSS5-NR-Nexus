@@ -756,7 +756,7 @@ class Controller {
           && application_source_.physical != nullptr && application_source_.base_only
           && submitted.source == RelaySource{.epoch = application_source_.epoch,
               .sequence = application_source_.sequence, .present_id = application_source_.sdk_present_id}) {
-        application_source_.physical->Accepted(0, returned, PacingOwner::UNCONFIRMED, entered);
+        application_source_.physical->Accepted(0, returned, PacingOwner::UNCONFIRMED, entered, true);
       }
       return;
     }
@@ -776,7 +776,7 @@ class Controller {
     }
     if (result == S_OK && batch_->physical != nullptr && submitted.source == batch_->source) {
       const auto phase = (submitted.role == Role::BASE ? 0u : submitted.position + 1);
-      batch_->physical->Accepted(phase, returned, batch_->accepted_owner, entered);
+      batch_->physical->Accepted(phase, returned, batch_->accepted_owner, entered, true);
     }
     if (result != S_OK) {
       RejectLocked();

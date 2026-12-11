@@ -190,11 +190,11 @@ struct Owner {
 
   uint32_t OutputBudgetFrames() const noexcept {
     if (last_group_physical == nullptr) return last_group_frames;
-    const auto mask = last_group_physical->Read().mask;
-    const auto accepted = static_cast<uint32_t>(std::popcount(mask));
+    const auto receipt = last_group_physical->Read();
+    const auto accepted = static_cast<uint32_t>(std::popcount(receipt.mask));
     // Past B no I can legally be inserted into this source. Before B, an
     // observed I is a lower bound, not permission to release the balance.
-    return ((mask & 1u) != 0 ? accepted : (std::max)(last_group_frames, accepted));
+    return (receipt.complete_range ? accepted : (std::max)(last_group_frames, accepted));
   }
 
   void ResetOutputLimit() noexcept {
@@ -233,6 +233,7 @@ inline void ObserveBase(ID3D12GraphicsCommandList* commands, ID3D12Resource* col
 
 inline uint32_t AcceptedGroupReservation(const sdk::Receipt& receipt) noexcept {
   const auto possible = (receipt.interpolation_enabled ? (std::max)(1u, receipt.planned_outputs) : 1u);
+  if (receipt.physical != nullptr) return possible;
   const auto sdk_count = receipt.sdk_present.framesPresented;
   // A bound SDK status can reduce a queue reservation, but cannot confirm
   // the actual B or any physical interpolation. A late, unsourced or

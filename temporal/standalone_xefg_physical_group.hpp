@@ -21,6 +21,7 @@ class PhysicalGroup {
   struct Snapshot {
     std::array<Time, MAX_PICTURES> phases;
     uint32_t mask = 0;
+    bool complete_range = false;
   };
 
   PhysicalGroup(uint64_t epoch, uint64_t sequence, uint64_t color, uint32_t present_id,
@@ -30,17 +31,18 @@ class PhysicalGroup {
   // All calls belong to the single physical writer, possibly transferred to
   // the host for the final B. Index zero is B; it closes the accepted range.
   void Accepted(uint32_t phase, int64_t returned, PacingOwner owner = PacingOwner::UNCONFIRMED,
-                int64_t entered = 0) noexcept {
+                int64_t entered = 0, bool complete_range = false) noexcept {
     if (phase >= multiplier || phase >= MAX_PICTURES || returned <= 0) return;
     const auto previous = mask_.load(std::memory_order_relaxed);
     const auto bit = 1u << phase;
     if ((previous & (1u | bit)) != 0) return;
     phases_[phase] = {.returned = returned, .entered = entered, .owner = owner};
-    mask_.store(previous | bit, std::memory_order_release);
+    mask_.store(previous | bit | ((phase == 0 && complete_range) ? COMPLETE_RANGE : 0u), std::memory_order_release);
   }
 
   Snapshot Read() const noexcept {
-    Snapshot result{.mask = mask_.load(std::memory_order_acquire)};
+    const auto accepted = mask_.load(std::memory_order_acquire);
+    Snapshot result{.mask = accepted & (COMPLETE_RANGE - 1u), .complete_range = (accepted & COMPLETE_RANGE) != 0};
     for (uint32_t phase = 0; phase < MAX_PICTURES; ++phase) {
       if ((result.mask & (1u << phase)) != 0) result.phases[phase] = phases_[phase];
     }
@@ -52,6 +54,7 @@ class PhysicalGroup {
   std::atomic_bool base_accepted{false};  // Existing retained-B writer receipt.
 
  private:
+  static constexpr uint32_t COMPLETE_RANGE = 1u << MAX_PICTURES;
   std::array<Time, MAX_PICTURES> phases_{};
   std::atomic_uint32_t mask_{0};
 };

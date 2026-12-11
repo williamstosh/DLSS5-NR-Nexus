@@ -40,6 +40,7 @@ struct BaseFrame {
   UINT flags = 0;
   uint64_t color_version = 0;
   std::shared_ptr<standalone_xefg::PhysicalGroup> physical;
+  bool physical_range_known = false;
 
   bool PhysicallyAccepted() const noexcept {
     return physical_acceptance != nullptr && physical_acceptance->load(std::memory_order_acquire);

@@ -718,6 +718,7 @@ class SwapChain final : public IDXGISwapChain4 {
     try {
       auto preserved = base;
       preserved.delivery = BaseDelivery::PREPARING;
+      preserved.physical_range_known = true;
       preserved.physical_acceptance = (preserved.physical != nullptr
           ? std::shared_ptr<std::atomic_bool>(preserved.physical, &preserved.physical->base_accepted)
           : std::make_shared<std::atomic_bool>(false));
@@ -861,14 +862,19 @@ class SwapChain final : public IDXGISwapChain4 {
         if (outputs > timing_->snapshot_group_size_ || sequence - *confirmed_sequence_ != outputs || sequence_ > sequence
             || confirmation_count_ == confirmations_.size()) return false;
       }
+      // The B can be identifiable even when earlier slots in this range are not.
+      const bool legacy_pair = !snapshot_batch && outputs == 2 && final_base != nullptr
+          && sequence - *confirmed_sequence_ == outputs && confirmation_count_ < confirmations_.size();
       if (final_base != nullptr) {
         if (sequence == *confirmed_sequence_) return false;
+        const bool known_range = snapshot_batch || legacy_pair || sequence - *confirmed_sequence_ == 1;
         try {
           const auto& physical = final_base->physical;
           auto accepted = (physical != nullptr
               ? std::shared_ptr<std::atomic_bool>(physical, &physical->base_accepted)
               : std::make_shared<std::atomic_bool>(false));
-          confirmed_bases_.push_back({sequence, accepted, physical});
+          confirmed_bases_.push_back({sequence, accepted, physical, known_range});
+          final_base->physical_range_known = known_range;
           final_base->physical_acceptance = std::move(accepted);
         } catch (const std::bad_alloc&) {
           return false;
@@ -876,8 +882,6 @@ class SwapChain final : public IDXGISwapChain4 {
       }
       // Legacy 2× can carry the same proven I…B range without changing its
       // copy/schedule path. The caller only supplies the count for a known set.
-      const bool legacy_pair = !snapshot_batch && outputs == 2 && final_base != nullptr
-          && sequence - *confirmed_sequence_ == outputs && confirmation_count_ < confirmations_.size();
       if (snapshot_batch || legacy_pair) {
         const auto tail = (confirmation_head_ + confirmation_count_) % confirmations_.size();
         confirmations_[tail] = timing_->ConfirmedBatch(*confirmed_sequence_ + 1, outputs, source_id, legacy_pair);
@@ -1040,7 +1044,9 @@ class SwapChain final : public IDXGISwapChain4 {
       const auto entered = (base.physical != nullptr ? OutputQpc() : 0);
       result = physical_->Present(base.interval, base.flags);
       if (result == S_OK) {
-        if (base.physical != nullptr) base.physical->Accepted(0, OutputQpc(), PacingOwner::UNCONFIRMED, entered);
+        if (base.physical != nullptr) {
+          base.physical->Accepted(0, OutputQpc(), PacingOwner::UNCONFIRMED, entered, base.physical_range_known);
+        }
         if (base.physical_acceptance != nullptr) base.physical_acceptance->store(true, std::memory_order_release);
       }
     }
@@ -1414,6 +1420,7 @@ class SwapChain final : public IDXGISwapChain4 {
     uint64_t sequence;
     std::shared_ptr<std::atomic_bool> accepted;
     std::shared_ptr<standalone_xefg::PhysicalGroup> physical;
+    bool known_range = false;
   };
 
   struct RelaySourceReceipt {
@@ -1602,7 +1609,7 @@ class SwapChain final : public IDXGISwapChain4 {
           if (receipt->base.physical != nullptr
               && (submitted->outputs == 1 || submitted->outputs == receipt->base.physical->multiplier)) {
             const auto phase = (submitted->role == Role::BASE ? 0u : submitted->position + 1);
-            receipt->base.physical->Accepted(phase, OutputQpc(), PacingOwner::UNCONFIRMED, observed_entry);
+            receipt->base.physical->Accepted(phase, OutputQpc(), PacingOwner::UNCONFIRMED, observed_entry, true);
           }
           if (submitted->role == Role::BASE) {
             receipt->base.physical_acceptance->store(true, std::memory_order_release);
@@ -2101,9 +2108,10 @@ class SwapChain final : public IDXGISwapChain4 {
       }
       if (result == S_OK) {
         if (recovered.physical != nullptr) {
-          recovered.physical->Accepted(0, observed_return, PacingOwner::UNCONFIRMED, observed_entry);
+          recovered.physical->Accepted(0, observed_return, PacingOwner::UNCONFIRMED, observed_entry,
+                                       recovered.physical_range_known);
         } else if (base_receipt.physical != nullptr) {
-          base_receipt.physical->Accepted(0, observed_return, owner, observed_entry);
+          base_receipt.physical->Accepted(0, observed_return, owner, observed_entry, base_receipt.known_range);
         } else if (confirmation.physical != nullptr && confirmed_batch.outputs == confirmation.physical->multiplier) {
           confirmation.physical->Accepted(confirmed_position + 1, observed_return, owner, observed_entry);
         }
