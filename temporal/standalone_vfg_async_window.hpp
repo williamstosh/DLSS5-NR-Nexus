@@ -883,7 +883,7 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
   const auto returned = delivery.completed;
   const bool base_accepted = (delivery.accepted & 1u) != 0;
   const auto issued = [&](dynamic_fg::Decision decision) {
-    if (decision.action != dynamic_fg::Action::HOLD) state.decision = decision;
+    state.decision = decision;
     if (decision.multiplier == state.requested) return;
     state.from = state.applied;
     state.requested = decision.multiplier;
@@ -1143,7 +1143,7 @@ inline void AsyncWindow::Consume() noexcept {
         if (delivery->pictures[phase].pacing == PacingOwner::NVIDIA_DRIVER) metered |= 1u << phase;
       }
       TraceLoggingWrite(trace::Provider(), "StandaloneVfgDynamicGroup", TraceLoggingLevel(5),
-          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_), "PhysicalSwapChain"),
           TraceLoggingUInt64(delivery->generation, "WindowGeneration"),
           TraceLoggingUInt64(delivery->source_epoch, "SourceEpoch"), TraceLoggingUInt64(delivery->source_sequence, "SourceSequence"),
           TraceLoggingUInt64(slot.arrival_qpc, "SourceArrivalQpc"), TraceLoggingUInt64(delivery->run.admission, "Admission"),
@@ -1163,7 +1163,7 @@ inline void AsyncWindow::Consume() noexcept {
       if (dynamic_.window_serial != prior_window && dynamic_.last_window) {
         const auto& sample = *dynamic_.last_window;
         TraceLoggingWrite(trace::Provider(), "StandaloneVfgDynamicWindow", TraceLoggingLevel(5),
-            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_), "PhysicalSwapChain"),
             TraceLoggingUInt64(delivery->generation, "WindowGeneration"),
             TraceLoggingUInt64(delivery->run.intent, "GroupIntent"), TraceLoggingUInt64(dynamic_.window_serial, "WindowSerial"),
             TraceLoggingUInt32(sample.multiplier, "Applied"), TraceLoggingFloat64(sample.seconds, "Seconds"),
