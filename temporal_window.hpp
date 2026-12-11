@@ -2195,17 +2195,20 @@ inline const char* IndependentFgStatusText(temporal_backend::WindowResult status
   return "FG activity unconfirmed";
 }
 
-inline uint32_t LiveStandaloneDxgiOutputFps(uintptr_t frontend) noexcept {
-  const auto fps = ConfiguredIndependentFgOutputFps();
+inline uint32_t StandaloneOutputFpsIfOwned(uintptr_t frontend, uint32_t fps) noexcept {
   if (fps == 0 || !temporal_callbacks_active.load(std::memory_order_acquire) || !EffectiveIndependentFgEnabled()) return 0;
   const auto output = output_framerate::MatchNativeSwapchain(frontend);
   return output && !OtherFgOwnsTemporalOutput(output)
       && fg::xefg::ReadExternalOwner(output) == fg::xefg::ObservedOwner::NONE ? fps : 0u;
 }
 
+inline uint32_t LiveStandaloneDxgiOutputFps(uintptr_t frontend) noexcept {
+  return StandaloneOutputFpsIfOwned(frontend, ConfiguredIndependentFgOutputFps());
+}
+
 inline uint32_t StandaloneDxgiOutputFps(uintptr_t frontend, ui::independent_fg_panel::Owner backend,
-                                        HWND window = nullptr) noexcept {
-  const auto fps = LiveStandaloneDxgiOutputFps(frontend);
+                                        HWND window = nullptr, std::optional<uint32_t> selected_fps = {}) noexcept {
+  const auto fps = StandaloneOutputFpsIfOwned(frontend, selected_fps.value_or(ConfiguredIndependentFgOutputFps()));
   if (fps == 0) return 0;
   RuntimeLock lock(runtime_mutex);
   const auto match = std::ranges::find_if(present_streams, [&](const auto& entry) {
@@ -2915,17 +2918,23 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     return;
   }
 }
+inline temporal_backend::dynamic_fg::Options ConfiguredXeFGDynamic() noexcept {
+  return {.enabled = independent_xefg_dynamic.load(std::memory_order_relaxed) != 0,
+          .maximum = independent_xefg_dynamic_maximum.load(std::memory_order_relaxed),
+          .target_fps = independent_fg_dynamic_target_fps.load(std::memory_order_relaxed),
+          .target_as_limit = independent_xefg_dynamic_target_limit.load(std::memory_order_relaxed) != 0};
+}
+
 inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings() noexcept {
   using temporal_backend::standalone_xefg::PacingMode;
-  const auto output_fps = ConfiguredXeLLOutputFps();
+  const auto dynamic = ConfiguredXeFGDynamic();
+  const auto cap = ConfiguredIndependentFgOutputFps();
+  const auto legacy = ConfiguredXeLLOutputFps();
   return {.interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
               xefg_interpolations.load(std::memory_order_relaxed)),
-          .xell_minimum_interval_us = (output_fps == 0 ? 0u : std::max(1u, 1'000'000u / output_fps)),
+          .xell_minimum_interval_us = (legacy == 0 ? 0u : std::max(1u, 1'000'000u / legacy)),
           .pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed)),
-          .output_fps = ConfiguredIndependentFgOutputFps(),
-          .dynamic = {.enabled = independent_xefg_dynamic.load(std::memory_order_relaxed) != 0,
-                      .maximum = independent_xefg_dynamic_maximum.load(std::memory_order_relaxed),
-                      .target_fps = independent_fg_dynamic_target_fps.load(std::memory_order_relaxed)}};
+          .output_fps = cap, .dynamic = dynamic};
 }
 
 inline void RememberStandaloneXeFGSettings(void* context) noexcept {
@@ -3099,9 +3108,16 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           },
           .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11,
           .external_receiver = dx11 ? &fg::xefg::HasExternalReceiver : nullptr,
-          .read_output_fps = +[](void* window_context) noexcept {
-            return StandaloneDxgiOutputFps(standalone_xefg_frontend.load(std::memory_order_acquire),
-                ui::independent_fg_panel::Owner::NEXUS_XEFG, static_cast<HWND>(window_context));
+          .read_output_fps = +[](void* window_context, temporal_backend::dynamic_fg::OutputLinkReference reference,
+                                uint32_t applied_auto) noexcept {
+            if (ConfiguredXeLLOutputFps() != 0) {
+              reference.fps = 0;
+            }
+            auto limit = temporal_backend::dynamic_fg::SelectLinkedOutputLimit(
+                ConfiguredXeFGDynamic(), ConfiguredIndependentFgOutputFps(), reference, applied_auto);
+            limit.fps = StandaloneDxgiOutputFps(standalone_xefg_frontend.load(std::memory_order_acquire),
+                ui::independent_fg_panel::Owner::NEXUS_XEFG, static_cast<HWND>(window_context), limit.fps);
+            return limit;
           }};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
@@ -3241,7 +3257,8 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunct
               .prefer_driver_pacing = independent_vfg_prefer_driver.load(std::memory_order_relaxed),
               .dynamic = {.enabled = independent_vfg_dynamic.load(std::memory_order_relaxed) != 0,
                           .maximum = independent_vfg_dynamic_maximum.load(std::memory_order_relaxed),
-                          .target_fps = independent_fg_dynamic_target_fps.load(std::memory_order_relaxed)}};
+                          .target_fps = independent_fg_dynamic_target_fps.load(std::memory_order_relaxed),
+                          .target_as_limit = independent_vfg_dynamic_target_limit.load(std::memory_order_relaxed) != 0}};
         });
         auto* meter_queue = output_queue;
         renodx::utils::directx::NativeFromReShadeProxy(&meter_queue);

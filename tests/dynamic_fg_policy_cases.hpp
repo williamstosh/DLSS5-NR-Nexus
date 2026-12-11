@@ -40,6 +40,41 @@ inline void Run() {
   Check(dyn::ResolveGoal(automatic, {.nexus_output = 116, .external_output = 100, .refresh_hz = 144.,
                                    .display = dyn::DisplayMode::VRR}).requested == 100, "auto honors true final limiter first");
 
+  auto linked = custom;
+  linked.target_as_limit = true;
+  Check(dyn::SelectLinkedOutputLimit(custom, 105, {.fps = 116, .fresh = true}).fps == 105
+            && dyn::SelectLinkedOutputLimit(linked, 105).fps == 116,
+        "the optional manual link overrides the active local cap, never the stored value");
+  Check(dyn::SelectLinkedOutputLimit(linked, 0, {.external = true}).fps == 0
+            && dyn::SelectLinkedOutputLimit(linked, 105, {.external = true}).fps == 105,
+        "even a manual linked target adds no second cap to a proven external limiter and keeps an existing independent cap");
+  linked.enabled = false;
+  Check(dyn::SelectLinkedOutputLimit(linked, 105, {.fps = 120, .fresh = true}).fps == 105,
+        "the linked target is dormant in a fixed mode");
+  linked.enabled = true;
+  linked.target_fps = 0;
+  dyn::AutoOutputReference reference;
+  auto display = dyn::Limits{.refresh_hz = 120., .display = dyn::DisplayMode::VRR};
+  reference.Observe(display, {}, true, true);
+  Check(dyn::SelectLinkedOutputLimit(linked, 0, reference.value).fps == 0,
+        "unknown profile zero cannot seed an automatic hard limit");
+  reference.Observe(display, 0, true, true);
+  Check(dyn::SelectLinkedOutputLimit(linked, 0, reference.value).fps == 116
+            && dyn::SelectLinkedOutputLimit(linked, 105, reference.value).fps == 105,
+        "confirmed 120 Hz VRR supplies the independent Auto target, unless an independent cap already applies");
+  reference.Observe({.nexus_output = 116}, {}, false, false);
+  Check(dyn::SelectLinkedOutputLimit(linked, 0, reference.value).fps == 0
+            && dyn::SelectLinkedOutputLimit(linked, 0, reference.value, 116).fps == 116,
+        "a transient missing observation retains an active link but cannot start a new cap from an old reference");
+  auto driver = display;
+  driver.external_output = 116;
+  reference.Observe(driver, 116, true, true);
+  reference.Observe(display, 116, true, true);
+  Check(dyn::SelectLinkedOutputLimit(linked, 0, reference.value, 116).fps == 0,
+        "external driver limiting never stacks another automatic cap");
+  reference.Observe({.nexus_output = 116}, 0, false, false);
+  Check(reference.value.fps == 0, "the previously applied cap cannot be its own verified Auto reference");
+
   const auto unknown = dyn::EstimateSource(40., 8.);
   const auto overlapping = dyn::EstimateSource(40., 8., 3.);
   const auto exclusive = dyn::EstimateSource(40., 8., 8.);

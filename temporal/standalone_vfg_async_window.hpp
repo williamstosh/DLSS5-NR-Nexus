@@ -18,7 +18,7 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 // one consumer owns the physical chain, its history and all generated phases.
 class AsyncWindow {
  public:
-  explicit AsyncWindow(Window::ReadSettings settings) : output_(settings), settings_(settings) {}
+  explicit AsyncWindow(Window::ReadSettings settings) : output_(settings) {}
   ~AsyncWindow();
 
   HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
@@ -154,7 +154,7 @@ class AsyncWindow {
   HRESULT Drain() noexcept;
 
   Window output_;
-  Window::ReadSettings settings_;
+
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> producer_, physical_;
   IDXGISwapChain4* chain_ = nullptr;
@@ -560,7 +560,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   std::unique_lock lock(mutex_);
   if (FAILED(transfer_error_)) return transfer_error_;
   if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
-  if (staged_ == nullptr && unstaged_) SelectSourceRun(unstaged_->frame, settings_());
+  if (staged_ == nullptr && unstaged_) SelectSourceRun(unstaged_->frame, output_.OutputSettings());
   while (staged_ == nullptr && unstaged_) {
     Reclaim();
     const auto available = std::ranges::find(slots_, State::FREE, &Slot::state);
@@ -585,7 +585,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   }
   if (staged_ == nullptr) return DXGI_ERROR_INVALID_CALL;
   auto& slot = *staged_;
-  const auto run = SelectSourceRun(slot.frame, settings_());
+  const auto run = SelectSourceRun(slot.frame, output_.OutputSettings());
   if (!slot.base_closed) {
     lock.unlock();
     // Bridge has now enqueued B's dependency even when the clean scene was
@@ -628,7 +628,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     DiscardStaged();
     return transfer_error_;
   }
-  const auto settings = settings_();
+  const auto settings = output_.OutputSettings();
   const auto driver_clock = SourceDriverClock(settings, sync, flags);
   const auto output_fps = driver_clock ? static_cast<uint32_t>(driver_clock) : settings.output_fps;
   const auto multiplier = run.Multiplier(settings);
@@ -738,7 +738,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     while (SourceBudgetAvailable(settings, source.epoch, run)
            && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence
            && SourceDriverClock(settings, sync, flags) == driver_clock
-           && SameSourceBudget(settings, settings_(), run.multiplier != 0)) {
+           && SameSourceBudget(settings, output_.OutputSettings(), run.multiplier != 0)) {
       const auto now = Clock::now();
       if (now >= deadline) break;
       if (source_wait_began == Clock::time_point{}) source_wait_began = now;
@@ -762,7 +762,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   if (source_budgeted && (Clock::now() < deadline || !SourceBudgetEligible(settings, run)
       || SourceDriverClock(settings, sync, flags) != driver_clock
       || source_cadence_.epoch != source.epoch || source_cadence_.sequence != source.sequence
-      || !SameSourceBudget(settings, settings_(), run.multiplier != 0))) {
+      || !SameSourceBudget(settings, output_.OutputSettings(), run.multiplier != 0))) {
     if (slot.source_budget.Revoke(admission)) output_.NotifySourceAccepted();
   }
   if (budget_candidate && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence) {
@@ -1136,7 +1136,7 @@ inline void AsyncWindow::CancelModelPreparation() noexcept {
   previous_run_ = {};
   prior_source_wait_ = {};
   if (dynamic_.intent != 0) dynamic_ = {};
-  if (dynamic_status_.intent != 0) PublishDynamicStatus(settings_());
+  if (dynamic_status_.intent != 0) PublishDynamicStatus(output_.OutputSettings());
   source_cadence_ = {};
   source_feedback_ = {};
   source_status_ = {};
@@ -1158,7 +1158,7 @@ inline void AsyncWindow::Consume() noexcept {
       // Discard the source attempt while the same window still owns the
       // physical chain. BeginResize and destruction release the output.
       output_.Disable(Window::ResetScope::SOURCE);
-      if (dynamic_status_.intent != 0) PublishDynamicStatus(settings_());
+      if (dynamic_status_.intent != 0) PublishDynamicStatus(output_.OutputSettings());
     }
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
@@ -1215,7 +1215,7 @@ inline void AsyncWindow::Consume() noexcept {
     if (FAILED(sealed)) transfer_error_ = sealed;
     output_.Query(&status_);
     status_.last_present_result = result;
-    const auto settings = settings_();
+    const auto settings = output_.OutputSettings();
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto prior_intent = dynamic_.intent;
     const auto prior_window = dynamic_.window_serial;

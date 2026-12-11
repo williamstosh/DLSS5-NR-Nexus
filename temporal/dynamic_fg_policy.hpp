@@ -16,7 +16,8 @@ inline constexpr uint32_t DEFAULT_MAXIMUM = 4;
 struct Options {
   bool enabled = false;
   uint32_t maximum = DEFAULT_MAXIMUM;
-  uint32_t target_fps = 0;  // Auto is independent of the output limiter.
+  uint32_t target_fps = 0;
+  bool target_as_limit = false;
   bool operator==(const Options&) const = default;
 };
 
@@ -66,6 +67,58 @@ inline Goal ResolveGoal(const Options& options, const Limits& limits) noexcept {
   }
   return goal;
 }
+
+struct OutputLinkReference {
+  uint32_t fps = 0;
+  bool fresh = false, external = false;
+};
+
+struct OutputLimitChoice {
+  uint32_t fps = 0;
+  bool linked = false, linked_auto = false;
+};
+
+constexpr OutputLimitChoice SelectLinkedOutputLimit(const Options& options, uint32_t saved,
+    OutputLinkReference reference = {}, uint32_t applied_auto = 0) noexcept {
+  if (!options.enabled || !options.target_as_limit || reference.external) return {.fps = saved};
+  if (options.target_fps != 0) return {.fps = options.target_fps, .linked = true};
+  if (saved != 0 || reference.fps == 0 || (!reference.fresh && reference.fps != applied_auto)) return {.fps = saved};
+  return {.fps = reference.fps, .linked = true, .linked_auto = true};
+}
+
+// The reference belongs to the physical output, never to its own cap.
+// Short observation gaps can retain an existing link but cannot start one.
+struct AutoOutputReference {
+  DisplayMode display = DisplayMode::UNKNOWN;
+  OutputLinkReference value;
+
+  void Observe(Limits limits, std::optional<uint32_t> driver_profile, bool display_verified, bool vrr_requested) noexcept {
+    value.fresh = false;
+    if (limits.external_output != 0) {
+      value.external = true;
+    } else if (driver_profile == 0u) {
+      value.external = false;
+    }
+    if (value.external || (driver_profile && *driver_profile != 0)) {
+      display = DisplayMode::UNKNOWN;
+      value.fps = 0;
+      return;
+    }
+    if (!driver_profile || !display_verified || limits.display == DisplayMode::UNKNOWN) return;
+    if (value.fps != 0 && ((display == DisplayMode::FIXED_FULL_SCAN && limits.display == display)
+                    || (display == DisplayMode::VRR && vrr_requested && limits.display != display))) {
+      value.fresh = true;
+      return;
+    }
+    limits.nexus_output = 0;
+    const auto target = ResolveGoal({}, limits).effective;
+    if (target >= 1. && target <= 1'000'000.) {
+      display = limits.display;
+      value.fps = static_cast<uint32_t>(target);
+      value.fresh = true;
+    }
+  }
+};
 
 struct SourceSupply {
   double observed = 0.;

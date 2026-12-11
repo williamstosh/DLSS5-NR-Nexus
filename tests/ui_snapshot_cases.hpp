@@ -510,6 +510,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetIndependentVfgDynamic, &runtime::kSetIndependentVfgDynamicMaximum,
                                      &runtime::kSetIndependentFgDynamicTarget,
                                      &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
+                                     &runtime::kSetIndependentVfgTargetLimit, &runtime::kSetIndependentXeFGTargetLimit,
                                      &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
@@ -519,7 +520,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                           (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
-                                          0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f};
+                                          0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1423,16 +1424,27 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!items.contains(pacing_value) && !items.contains(explicit_driver) && high_multiplier_pacing.Get() == 3.f,
             "2x retains its read-only pacing row and preserves the higher-multiplier Nexus preference");
       const auto& dynamic = runtime::kSetIndependentXeFGDynamic;
+      const auto manual_cap_id = ImHashStr("##independent_fg_output_fps", 0, fg_window->ID);
+      const auto auto_target_id = ImHashStr("##independent_fg_dynamic_target", 0, fg_window->ID);
       click(items.at(xefg_choice("Dynamic")));
       settle();
       check(dynamic.Get() == 1.f && multiplier.Get() == 1.f && shows(ui::Tr("Maximum FG multiplier"))
                 && shows(ui::Tr("Target output FPS")) && shows(ui::Tr("Pending confirmation"))
                 && items.contains(toggle_id(runtime::kSetXeFGPresentPacing)) && high_multiplier_pacing.Get() == 3.f,
             "XeFG Auto displays its separate maximum and soft target without changing saved 2x or high-multiplier owner");
+      const auto xe_limit = toggle_id(runtime::kSetIndependentXeFGTargetLimit);
+      check(items.contains(auto_target_id) && !items.contains(manual_cap_id) && items.contains(xe_limit)
+                && runtime::kSetIndependentXeFGTargetLimit.Get() == 0.f,
+            "XeFG Auto offers one FPS input and the default-off Nexus link");
+      click(items.at(xe_limit));
+      settle();
+      check(runtime::kSetIndependentXeFGTargetLimit.Get() == 1.f && runtime::kSetIndependentVfgTargetLimit.Get() == 0.f,
+            "the production link is saved only for the selected backend");
       click(items.at(xefg_choice("2x")));
       settle();
-      check(dynamic.Get() == 0.f && !shows(ui::Tr("Maximum FG multiplier")) && multiplier.Get() == 1.f,
-            "the existing fixed choice exits XeFG Auto and removes its controls");
+      check(dynamic.Get() == 0.f && !shows(ui::Tr("Maximum FG multiplier")) && multiplier.Get() == 1.f
+                && items.contains(manual_cap_id) && !items.contains(auto_target_id) && !items.contains(xe_limit),
+            "the existing fixed choice restores the original independent FPS input and hides the Auto link");
       const char* priority_combo = "##independent_xefg_display_queue_priority";
       const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
       const auto copy_order_id = ImHashStr("##value", 0, ImHashStr(copy_order.key, 0, find(priority_combo).window->ID));
@@ -1716,6 +1728,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         actual.generated_submitted = actual.generation_scheduled = actual.first_color_read_submitted = false;
       }
       fit_settings_page();
+      const auto vfg_target_limit = ImHashStr("##value", 0,
+          ImHashStr(runtime::kSetIndependentVfgTargetLimit.key, 0, window->ID));
+      check(!items.contains(ImHashStr("##independent_fg_output_fps", 0, window->ID)) && items.contains(vfg_target_limit)
+                && runtime::kSetIndependentVfgTargetLimit.Get() == 0.f,
+            "VFG Auto replaces the second FPS box with its own default-off Nexus link");
       const auto external_limit = std::string(ui::Tr("External output limit")) + ": 100 FPS";
       check(shows(ui::Tr("Base frames only")) && shows(ui::Tr("No interpolated frame was submitted."))
                 && shows(std::string(ui::Tr("Effective target FPS")) + ": 100.0 FPS")
@@ -1757,6 +1774,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         dynamic.target_source = static_cast<uint32_t>(GoalSource::EXTERNAL_LIMIT);
       }
       fit_settings_page();
+      click(items.at(vfg_target_limit));
+      fit_settings_page();
+      check(runtime::kSetIndependentVfgTargetLimit.Get() == 1.f
+                && shows(ui::Tr("External driver limit active. No linked Nexus limit was added.")),
+            "linked Auto with a confirmed external limiter explains that no second cap is added");
       check(shows(std::string(ui::Tr("Auto")) + ": 100.0 FPS · " + ui::Tr("External output limit")) && shows(external_limit),
             "Auto names the confirmed external limit when it selects the target");
       interaction = "production VFG controls, confirmed 2x and distinct B-only state, engine switching and isolated INI; synthetic DX12 receipts";

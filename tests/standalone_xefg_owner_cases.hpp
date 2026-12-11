@@ -363,11 +363,12 @@ struct Mock {
   }
 
   xefg_swapchain_result_t Initialize(sdk::Window* window, const sdk::Settings& settings = {},
-                                   uint32_t maximum_interpolations = 0) {
+                                   uint32_t maximum_interpolations = 0, sdk::QuiesceXeLLGpu quiesce = nullptr) {
     return window->Initialize({.runtime = runtime, .queue = queue.As<ID3D12CommandQueue>(),
         .factory = proxy.As<IDXGIFactory2>(), .window = reinterpret_cast<HWND>(this),
         .description = {.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1},
-        .maximum_interpolations = maximum_interpolations, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO, .settings = settings});
+        .maximum_interpolations = maximum_interpolations, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO,
+        .settings = settings, .quiesce_xell_gpu = quiesce});
   }
 
   backend::WindowFrameDx12 Frame(uint64_t sequence) {
@@ -524,7 +525,9 @@ void RunOutputLimit(Check check) {
   mock.output_fps = 20;
   adapter::Owner owner;
   owner.options = {.resolve = &Mock::Resolve, .context = &mock,
-      .read_output_fps = +[](void* context) noexcept { return static_cast<Mock*>(context)->output_fps.load(); }};
+      .read_output_fps = +[](void* context, backend::dynamic_fg::OutputLinkReference, uint32_t) noexcept {
+        return backend::dynamic_fg::OutputLimitChoice{.fps = static_cast<Mock*>(context)->output_fps.load()};
+      }};
   const sdk::Settings settings{.interpolations = 3, .output_fps = mock.output_fps};
   const bool initialized = mock.Initialize(owner.window.get(), settings) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(initialized, "initialize the owner with a unified cap and a 4x request");
@@ -639,6 +642,29 @@ void RunDynamicWorkload(Check check) {
 
 template <typename Check>
 void RunDynamicStability(Check check) {
+  {
+    Mock legacy;
+    adapter::Owner owner;
+    legacy.runtime->xellSleep = +[](xell_context_handle_t, uint32_t) { return XELL_RESULT_SUCCESS; };
+    const sdk::Settings old_settings{.xell_minimum_interval_us = 10'000};
+    const bool booted = legacy.Initialize(owner.window.get(), {}, 0, +[](void*) noexcept { return true; })
+        == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    check(booted, "initialize a legacy XeLL writer");
+    if (booted) {
+      owner.window->SleepBeforeInput(1);
+      const auto prior = owner.window->ApplySettings(old_settings);
+      owner.SetLiveOutputFps({.fps = 116, .linked = true});
+      check(prior.xell_mode_valid && prior.xell_minimum_interval_us == 10'000 && owner.output_fps == 0,
+            "the existing live source budget cannot stack with an active legacy XeLL interval");
+      const auto released = owner.window->ApplySettings({});
+      owner.SetLiveOutputFps({.fps = 116, .linked = true});
+      check(released.xell_mode_valid && released.xell_minimum_interval_us == 0 && owner.output_fps == 116,
+            "the same live budget starts only after the SDK confirms the legacy interval is released");
+      adapter::SelectSourceSettings(owner, old_settings);
+      check(owner.output_fps == 0,
+            "restoring the legacy XeLL setting retires the temporary Nexus budget first");
+    }
+  }
   namespace policy = backend::dynamic_fg;
   using Owner = backend::PacingOwner;
   using Group = sdk::DynamicOutput::Run;

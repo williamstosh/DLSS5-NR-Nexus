@@ -50,6 +50,8 @@ inline constexpr char kVfgDynamicMaximumKey[] = "NRIndependentVFGDynamicMaxMulti
 inline constexpr char kXeFGDynamicKey[] = "NRIndependentXeFGDynamic";
 inline constexpr char kXeFGDynamicMaximumKey[] = "NRIndependentXeFGDynamicMaxMultiplier";
 inline constexpr char kDynamicTargetFpsKey[] = "NRIndependentFGDynamicTargetFps";
+inline constexpr char kVfgTargetLimitKey[] = "NRIndependentVFGDynamicTargetLimit";
+inline constexpr char kXeFGTargetLimitKey[] = "NRIndependentXeFGDynamicTargetLimit";
 inline constexpr uint32_t kDefaultDynamicMaximum = 4;
 inline constexpr char kVfgModelKey[] = "NRIndependentVFGModel";
 inline constexpr char kVfgPreferDriverKey[] = "NRIndependentVFGPreferDriverPacing";
@@ -65,6 +67,7 @@ constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
       || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
+      || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey
       || key == "NRIndependentXeFGFrames" || key == kXeFGDynamicKey || key == kXeFGDynamicMaximumKey
       || key == "NRIndependentXeFGPresentPacing"
       || key == "NRIndependentXeFGHighMultiplierPacing"

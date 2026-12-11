@@ -2619,13 +2619,15 @@ inline std::atomic_uint32_t independent_vfg_dynamic_maximum{ui::independent_fg_p
 inline std::atomic_uint32_t independent_xefg_dynamic{0};
 inline std::atomic_uint32_t independent_xefg_dynamic_maximum{ui::independent_fg_panel::kDefaultDynamicMaximum};
 inline std::atomic_uint32_t independent_fg_dynamic_target_fps{0};
+inline std::atomic_uint32_t independent_vfg_dynamic_target_limit{0};
+inline std::atomic_uint32_t independent_xefg_dynamic_target_limit{0};
 inline std::atomic_bool independent_vfg_prefer_driver{false};
 // These preferences are sampled when creating a standalone XeFG swap chain.
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr std::array<std::string_view, 34> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 36> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
@@ -2638,7 +2640,8 @@ inline constexpr std::array<std::string_view, 34> independent_temporal_parameter
     "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent", ui::independent_fg_panel::kVfgPreferDriverKey,
     ui::independent_fg_panel::kVfgDynamicKey, ui::independent_fg_panel::kVfgDynamicMaximumKey,
     ui::independent_fg_panel::kDynamicTargetFpsKey,
-    ui::independent_fg_panel::kXeFGDynamicKey, ui::independent_fg_panel::kXeFGDynamicMaximumKey};
+    ui::independent_fg_panel::kXeFGDynamicKey, ui::independent_fg_panel::kXeFGDynamicMaximumKey,
+    ui::independent_fg_panel::kVfgTargetLimitKey, ui::independent_fg_panel::kXeFGTargetLimitKey};
 inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
@@ -33016,7 +33019,8 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY || key == ui::independent_fg_panel::kVfgPreferDriverKey) && number > 1) return {};
   if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
       && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)) return {};
-  if ((key == ui::independent_fg_panel::kVfgDynamicKey || key == ui::independent_fg_panel::kXeFGDynamicKey)
+  if ((key == ui::independent_fg_panel::kVfgDynamicKey || key == ui::independent_fg_panel::kXeFGDynamicKey
+       || key == ui::independent_fg_panel::kVfgTargetLimitKey || key == ui::independent_fg_panel::kXeFGTargetLimitKey)
       && number > 1) return {};
   if (key == ui::independent_fg_panel::kXeFGDynamicMaximumKey
       && (number < 2 || number > ui::independent_fg_panel::kMaxSelectableXeFGInterpolations + 1)) return {};
@@ -33382,7 +33386,8 @@ struct Setting {
              && std::floor(value) == value;
     }
     if (u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model
-        || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum) {
+        || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum
+        || u == &independent_vfg_dynamic_target_limit || u == &independent_xefg_dynamic_target_limit) {
       const auto* rule = presets::FindRule(key);
       return rule != nullptr && value >= rule->minimum && value <= rule->maximum && std::floor(value) == value;
     }
@@ -33461,6 +33466,10 @@ inline constexpr Setting kSetIndependentVfgDynamicMaximum{
     ui::independent_fg_panel::kDefaultDynamicMaximum, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentFgDynamicTarget{
     ui::independent_fg_panel::kDynamicTargetFpsKey, &independent_fg_dynamic_target_fps, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentVfgTargetLimit{
+    ui::independent_fg_panel::kVfgTargetLimitKey, &independent_vfg_dynamic_target_limit, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentXeFGTargetLimit{
+    ui::independent_fg_panel::kXeFGTargetLimitKey, &independent_xefg_dynamic_target_limit, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentVfgModel{
     ui::independent_fg_panel::kVfgModelKey, &independent_vfg_model,
     ui::independent_fg_panel::kDefaultVfgModel, SettingEffect::kNone};
@@ -34119,6 +34128,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
     &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
+    &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
     &kSetXeFGHighMultiplierPacing, &kSetIndependentFgOutputFps,
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
@@ -36055,18 +36065,25 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         : "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
           "instead of limiting FPS in the graphics driver or RTSS."));
   }
-  ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
+  const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
+      || (xefg_controls && kSetIndependentXeFGDynamic.Get() != 0.f);
   const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
-  const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG
-                              ? legacy_fps : 0u);
-  EditTemporalIntegerSetting("##independent_fg_output_fps", kSetIndependentFgOutputFps, 0, panel::kMaxOutputFps,
-                             false, SavedIndependentFgOutputFps().value_or(inherited_fps));
-  if (const auto fps = SavedIndependentFgOutputFps()) {
-    ImGui::TextWrapped("%u FPS · %s", *fps, ui::Tr(*fps == 0 ? "No independent FG limit" : "Supported independent FG"));
-  } else if (legacy_fps != 0) {
-    ImGui::TextWrapped("%u FPS · %s", legacy_fps, ui::Tr("Legacy value, XeSS-FG only"));
-  } else {
-    ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+  const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG ? legacy_fps : 0u);
+  const auto saved_cap = SavedIndependentFgOutputFps();
+  if (!dynamic_controls) {
+    ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
+    EditTemporalIntegerSetting("##independent_fg_output_fps", kSetIndependentFgOutputFps, 0, panel::kMaxOutputFps,
+                               false, saved_cap.value_or(inherited_fps));
+    if (saved_cap) {
+      ImGui::TextWrapped("%u FPS · %s", *saved_cap, ui::Tr(*saved_cap == 0 ? "No independent FG limit" : "Supported independent FG"));
+    } else if (legacy_fps != 0) {
+      ImGui::TextWrapped("%u FPS · %s", legacy_fps, ui::Tr("Legacy value, XeSS-FG only"));
+    } else {
+      ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+    }
+  } else if (saved_cap.value_or(inherited_fps) != 0) {
+    ImGui::TextWrapped("%s: %u FPS · %s", ui::Tr("Saved"), saved_cap.value_or(inherited_fps),
+                       ui::Tr(saved_cap ? "FG output FPS limit" : "Legacy value, XeSS-FG only"));
   }
   ui::RowLabel("Current output limit");
   if (external) {
@@ -36096,6 +36113,19 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else {
     ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
   }
+  const auto draw_target_limit = [&](const Setting& setting, uint32_t external_fps) {
+    ToggleSetting(text, setting, "Also use the target as the Nexus FPS limit",
+                  "Leave this off when using a driver or RTSS FPS limit.");
+    if (setting.Get() == 0.f) return;
+    if (external_fps != 0) {
+      ImGui::TextWrapped("%s", ui::Tr("External driver limit active. No linked Nexus limit was added."));
+    } else if (!output_limit || output_limit->target_fps == 0) {
+      const bool automatic = kSetIndependentFgDynamicTarget.Get() == 0.f;
+      if (!automatic || saved_cap.value_or(inherited_fps) == 0) {
+        ImGui::TextWrapped("%s", ui::Tr(automatic ? "Waiting for a verified Auto target." : "Pending confirmation"));
+      }
+    }
+  };
   constexpr char kMultiplierLabel[] = "FG multiplier";
   constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
   if (vfg_controls) {
@@ -36119,10 +36149,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       kSetIndependentVfgDynamic.Commit(0.f);
     }
     ImGui::PopID();
-    if (kSetIndependentVfgDynamic.Get() != 0.f) {
+    if (dynamic_controls) {
       ChoiceSetting(text, kSetIndependentVfgDynamicMaximum, "Maximum FG multiplier", kMultipliers,
                     nullptr, {}, kVfgMultiplierValues);
-      ui::RowLabel("Target output FPS", "0 uses Auto. This target does not limit FPS.");
+      ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
       EditTemporalIntegerSetting("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget, 0, panel::kMaxOutputFps,
                                  false, static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
       if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
@@ -36147,6 +36177,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           ImGui::TextUnformatted(ui::Tr("Auto"));
         }
       }
+      draw_target_limit(kSetIndependentVfgTargetLimit, actual.vfg_dynamic ? actual.vfg_dynamic->driver_limit : 0u);
     }
     const auto multiplier_label = [&](std::optional<uint32_t> multiplier) {
       if (!multiplier || *multiplier < panel::kMinVfgMultiplier || *multiplier > panel::kMaxVfgMultiplier) {
@@ -36240,10 +36271,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const bool dynamic_pacing_unavailable = dynamic != nullptr && dynamic->accepted_mask == 1u && chosen > 1
         && pacing_mode == PacingMode::NVIDIA_DRIVER && intel->settings.requested.interpolations == chosen
         && intel->settings.requested.pacing_mode == pacing_mode && intel->settings.pacing_unavailable;
-    if (wants_dynamic) {
+    if (wants_dynamic && dynamic_controls) {
       ChoiceSetting(text, kSetIndependentXeFGDynamicMaximum, "Maximum FG multiplier",
                     std::span(choices).first<3>(), nullptr, {}, maximum_values);
-      ui::RowLabel("Target output FPS", "0 uses Auto. This target does not limit FPS.");
+      ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
       EditTemporalIntegerSetting("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget, 0, panel::kMaxOutputFps,
                                  false, static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
       if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
@@ -36265,6 +36296,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           ImGui::TextUnformatted(ui::Tr("Auto"));
         }
       }
+      draw_target_limit(kSetIndependentXeFGTargetLimit, dynamic != nullptr ? dynamic->external_output : 0u);
       ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
           dynamic == nullptr ? ui::Tr("Unconfirmed") : dynamic->accepted_mask == 1u
               ? ui::Tr("Base frames only") : multiplier_label(dynamic->applied));
@@ -41377,7 +41409,8 @@ inline void LoadConfiguration() {
     setting->u->store(value, std::memory_order_relaxed);
   }
   for (const auto* setting : {&kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
-                              &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum}) {
+                              &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
+                              &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit}) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
       const auto parsed = ParseIndependentTemporalParameterValue(*IndependentTemporalParameterIndex(setting->key), *raw);

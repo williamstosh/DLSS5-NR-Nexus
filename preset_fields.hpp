@@ -163,6 +163,8 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = ui::independent_fg_panel::kVfgDynamicKey, .label = "Dynamic", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kVfgDynamicMaximumKey, .label = "Maximum FG multiplier", .group = "Frame generation", .minimum = ui::independent_fg_panel::kMinVfgMultiplier, .maximum = ui::independent_fg_panel::kMaxVfgMultiplier, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kDynamicTargetFpsKey, .label = "Target output FPS", .group = "Frame generation", .minimum = 0, .maximum = ui::independent_fg_panel::kMaxOutputFps, .category = FieldRule::COMPATIBILITY},
+      {.key = ui::independent_fg_panel::kVfgTargetLimitKey, .label = "Also use the target as the Nexus FPS limit", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = ui::independent_fg_panel::kXeFGTargetLimitKey, .label = "Also use the target as the Nexus FPS limit", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kVfgModelKey, .label = "NVIDIA VFG model", .group = "Frame generation", .minimum = 0, .maximum = static_cast<double>(ui::independent_fg_panel::kVfgModelNames.size() - 1), .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kVfgPreferDriverKey, .label = "Prefer NVIDIA driver", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_PRESENT_PACING_KEY, .label = "XeSS-FG 2x pacing (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},

@@ -136,6 +136,19 @@ struct WindowPacingFixture {
   static void CheckDynamicFeedback() {
     using namespace std::chrono_literals;
     {
+      static Settings raw;
+      raw = {.enabled = true, .output_fps = 105, .dynamic = {.enabled = true, .target_fps = 116}};
+      AsyncWindow window(+[]() noexcept { return raw; });
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 105,
+                       "unlinked VFG source and physical settings share the saved independent cap");
+      raw.dynamic.target_as_limit = true;
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 116 && raw.output_fps == 105,
+                       "VFG's physical and source settings read the linked manual target without overwriting the old cap");
+      raw.dynamic.enabled = false;
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 105,
+                       "the original VFG cap returns when the player selects a fixed mode");
+    }
+    {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
       const Settings settings{.enabled = true, .multiplier = 4,
                               .dynamic = {.enabled = true, .maximum = 4, .target_fps = 116}};

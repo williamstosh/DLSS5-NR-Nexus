@@ -117,6 +117,15 @@
           "the soft target and the applied mode reload independently from fixed settings and explicit zero cap");
     check(set(maximum.key, 1u)["reason"] == "invalid_value" && set(dynamic.key, 0u)["ok"],
           "DEV rejects an invalid maximum and restores the player's fixed choice");
+    const auto& vfg_limit = runtime::kSetIndependentVfgTargetLimit;
+    const auto& xe_limit = runtime::kSetIndependentXeFGTargetLimit;
+    check(vfg_limit.Get() == 0.f && xe_limit.Get() == 0.f && set(vfg_limit.key, 2u)["reason"] == "invalid_value"
+              && set(vfg_limit.key, 1u)["state"]["settings"][vfg_limit.key] == 1u,
+          "independent output target links default off and the VFG link uses the actual constrained production setter");
+    runtime::LoadConfiguration();
+    check(vfg_limit.Get() == 1.f && xe_limit.Get() == 0.f && runtime::SavedIndependentFgOutputFps() == 0u
+              && set(vfg_limit.key, 0u)["ok"] && set(xe_limit.key, 1u)["ok"],
+          "the VFG and XeFG links persist separately without writing the saved cap");
     const auto& xe_mode = runtime::kSetIndependentXeFGDynamic;
     const auto& xe_max = runtime::kSetIndependentXeFGDynamicMaximum;
     const auto& xe_fixed = runtime::kSetXeFGInterpolations;
@@ -126,7 +135,9 @@
     runtime::LoadConfiguration();
     check(xe_mode.Get() == 1.f && xe_max.Get() == 3.f && xe_fixed.Get() == 1.f && dynamic.Get() == 0.f
               && target.Get() == 116.f && runtime::SavedIndependentFgOutputFps() == 0u
-              && set(xe_mode.key, 0u)["ok"],
+              && vfg_limit.Get() == 0.f && xe_limit.Get() == 1.f
+              && runtime::ConfiguredXeFGDynamic().target_as_limit && set(xe_mode.key, 0u)["ok"]
+              && !runtime::ConfiguredXeFGDynamic().enabled && runtime::RequestedStandaloneXeFGSettings().output_fps == 0u,
           "XeFG Auto reloads separately from VFG and neither changes the hard cap nor the saved 2x");
     configuration_fixture::use_cache = false;
     configuration_fixture::cache.clear();

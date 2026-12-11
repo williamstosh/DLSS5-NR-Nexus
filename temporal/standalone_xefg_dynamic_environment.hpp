@@ -21,6 +21,7 @@ struct DisplayHints {
   uint32_t profile_limit = 0;
   double nominal_refresh = 0.;
   standalone_vfg::DisplayVrrSample vrr;
+  bool profile_limit_known = false;
 };
 
 // This reads only the current display and driver profile. No driver query,
@@ -77,7 +78,9 @@ class DynamicDisplayProbe {
       }
       standalone_vfg::DisplayVrrProbe probe;
       sample.vrr = probe.Read(monitor.szDevice);
-      sample.profile_limit = probe.ReadProcessFrameRateLimit();
+      const auto profile_limit = probe.ReadProcessFrameRateLimit();
+      sample.profile_limit = profile_limit.value_or(0);
+      sample.profile_limit_known = profile_limit.has_value();
     }
     {
       std::lock_guard lock(mutex_);

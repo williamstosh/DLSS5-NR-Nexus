@@ -66,6 +66,7 @@ struct Settings {
   uint32_t output_fps = 0;
   bool prefer_driver_pacing = false;
   dynamic_fg::Options dynamic;
+  bool linked_auto_limit = false;  // Derived for this output; not a saved setting.
   bool operator==(const Settings&) const = default;
 };
 
@@ -413,7 +414,11 @@ struct Worker {
   uint64_t timing_generation = 0;
   std::optional<uint64_t> calibration_input;
   std::atomic_uint64_t output_revision{0};
-  std::atomic_uint32_t driver_profile_fps{0};
+  std::atomic_uint32_t driver_profile_fps{UINT32_MAX};
+  [[nodiscard]] std::optional<uint32_t> DriverProfile() const noexcept {
+    const auto fps = driver_profile_fps.load(std::memory_order_acquire);
+    return (fps == UINT32_MAX ? std::nullopt : std::optional{fps});
+  }
   uint64_t output_allocation_failed_generation = 0;
   int32_t output_allocation_result = 0;
   uint32_t refused_dynamic_multipliers = 0;
@@ -730,6 +735,15 @@ class Window {
 
   explicit Window(ReadSettings read_settings) : settings_(read_settings) {}
 
+  [[nodiscard]] Settings OutputSettings() const noexcept {
+    auto settings = settings_();
+    const auto limit = dynamic_fg::SelectLinkedOutputLimit(settings.dynamic, settings.output_fps,
+        output_link_reference_.load(std::memory_order_acquire), applied_auto_limit_.load(std::memory_order_acquire));
+    settings.output_fps = limit.fps;
+    settings.linked_auto_limit = limit.linked_auto;
+    return settings;
+  }
+
   [[nodiscard]] uint64_t DriverClock(UINT sync, UINT flags) const noexcept {
     if (!SupportsDriverReturnClock(sync, (flags & DXGI_PRESENT_ALLOW_TEARING) != 0)) return 0;
     const auto token = driver_clock_.load(std::memory_order_acquire);
@@ -1028,6 +1042,9 @@ class Window {
   bool pacing_tearing_ = false;
   std::optional<DisplayVrrProbe> display_vrr_probe_;
   DisplayVrrSample display_vrr_;
+  dynamic_fg::AutoOutputReference auto_output_reference_;
+  std::atomic<dynamic_fg::OutputLinkReference> output_link_reference_{};
+  std::atomic_uint32_t applied_auto_limit_{0};
   Clock::time_point next_vrr_sample_;
   uint32_t refresh_raw_ = 0;
   int64_t refresh_ordinal_ = 0;
@@ -1320,10 +1337,11 @@ inline void RunGeneratorWorker(Worker& worker) {
       lock.unlock();
       retire();
       if (!request.enabled) {
-        worker.driver_profile_fps.store(0, std::memory_order_release);
+        worker.driver_profile_fps.store(UINT32_MAX, std::memory_order_release);
         continue;
       }
-      worker.driver_profile_fps.store(DisplayVrrProbe{}.ReadProcessFrameRateLimit(), std::memory_order_release);
+      worker.driver_profile_fps.store(DisplayVrrProbe{}.ReadProcessFrameRateLimit().value_or(UINT32_MAX),
+                                      std::memory_order_release);
       // Allocate the D3D view holder first: the generator and its descriptors
       // remain owned by this thread even if a model reload invalidates the view.
       images = std::make_shared<Images>();
@@ -2122,7 +2140,7 @@ inline Clock::duration Window::SyncReturnReference(UINT sync) const noexcept {
 
 inline uint32_t Window::DriverProbeFps(UINT sync, UINT flags) const noexcept {
   if (!display_foreground_ || !SupportsDriverReturnClock(sync, (flags & DXGI_PRESENT_ALLOW_TEARING) != 0)) return 0;
-  const auto hint = worker_->driver_profile_fps.load(std::memory_order_acquire);
+  const auto hint = worker_->DriverProfile().value_or(0);
   if (!hint || (current_settings_.output_fps && hint >= current_settings_.output_fps)) return 0;
   if (sync == 1) {
     // A confirmed fixed grid keeps the existing fixed-slot scheduler.
@@ -2175,6 +2193,9 @@ inline void Window::AdvancePacingEpoch() noexcept {
 }
 
 inline void Window::ResetDisplayClock() noexcept {
+  auto_output_reference_ = {};
+  output_link_reference_.store({}, std::memory_order_release);
+  applied_auto_limit_.store(0, std::memory_order_release);
   base_display_timing_ = {};
   call_to_scan_ = {};
   reported_base_timing_ = {};
@@ -2547,7 +2568,7 @@ inline Window::PreparedModel Window::PrepareModel(
     const std::atomic_bool* cancelled, ComPtr<IUnknown> clean_borrow, SourceRun run) {
   std::scoped_lock admission(model_mutex_);
   if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return {};
-  const auto settings = settings_();
+  const auto settings = OutputSettings();
   const auto multiplier = run.Multiplier(settings);
   ApplyModelSettings(settings, run.multiplier != 0);
   PreparedModel prepared{.generation = model_generation_};
@@ -2821,7 +2842,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (arrival_qpc == 0 && xefg_stage_timing::Enabled()) arrival_qpc = xefg_stage_timing::Qpc();
 #endif
-  const auto settings = settings_();
+  const auto settings = OutputSettings();
   ApplySettings(settings, run.multiplier != 0);
   if (pending_ || frame.discontinuity || (history_ && (history_->epoch != frame.source_epoch
       || history_->sequence + 1 != frame.source_sequence || history_->color_version >= frame.color_version))) {
@@ -2974,7 +2995,7 @@ inline HRESULT Window::PresentPhysical(
         : continue_meter && pending.flip_plan && pending.flip_plan->uncapped_tearing);
     const bool eligible = current_settings_.prefer_driver_pacing && clock_matches
         && (!uncapped_meter || DriverProbeFps(sync, flags) == 0)
-        && (!source_grant || !source_grant->Cancelled()) && SamePhysicalSettings(settings_(), current_settings_, pending.run);
+        && (!source_grant || !source_grant->Cancelled()) && SamePhysicalSettings(OutputSettings(), current_settings_, pending.run);
     const auto paint_at = [&](Clock::time_point call) {
       const auto accepted = external_fps ? Milliseconds(last_output_submitted_) + 1000. / external_fps : 0.;
       return FlipMeterDisplayAfterCall(Milliseconds(call), scan_tail, Milliseconds(submit_cost_), accepted);
@@ -3019,7 +3040,7 @@ inline HRESULT Window::PresentPhysical(
       }
     }
     if ((candidate != nullptr || metered)
-        && (lease_revoked() || !SamePhysicalSettings(settings_(), current_settings_, pending.run) || (phase && source_grant && source_grant->Cancelled()))) {
+        && (lease_revoked() || !SamePhysicalSettings(OutputSettings(), current_settings_, pending.run) || (phase && source_grant && source_grant->Cancelled()))) {
       ResetFlipMeterLocked();
       pending.flip_meter_refused = true;
       *source_deferred = true;
@@ -3322,7 +3343,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   RefreshDisplayVrr();
 
   for (;;) {
-    ApplySettings(settings_(), pending.run.multiplier != 0);
+    ApplySettings(OutputSettings(), pending.run.multiplier != 0);
     const bool cancel_output = cancelled();
     const bool retire_output = retiring_output();
     // An actual resize/close drains accepted B and retires the clock.
@@ -3330,6 +3351,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto cap = (!retire_output && current_settings_.enabled
                           && (counters_.enabled || output_limit_.owner == PacingOwner::NEXUS)
                           && surface_.SupportsInterpolation() ? current_settings_.output_fps : 0u);
+    applied_auto_limit_.store(current_settings_.linked_auto_limit ? cap : 0u, std::memory_order_release);
     if (cap != output_limit_.target_fps) {
       if (display_vrr_.status == DisplayVrrStatus::OK && display_vrr_.in_vrr_mode) {
         // A new source pacing contract changes queue residency. Timing from
@@ -4171,7 +4193,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #endif
     }
 
-    if (!SamePhysicalSettings(settings_(), current_settings_, pending.run)) continue;
+    if (!SamePhysicalSettings(OutputSettings(), current_settings_, pending.run)) continue;
     if (cancelled()) {
       choice = {.action = playout::Action::BASE, .display_at = now};
       pending.retry_phase.reset();
@@ -4313,7 +4335,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           continue;
         }
       }
-      if (cancelled() || !SamePhysicalSettings(settings_(), current_settings_, pending.run) || ((source_paced || driver_paces_source) && !source_budget_active())) continue;
+      if (cancelled() || !SamePhysicalSettings(OutputSettings(), current_settings_, pending.run) || ((source_paced || driver_paces_source) && !source_budget_active())) continue;
       if (Clock::now() < budget_target) {
         if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
         wait_for_submit(budget_target, cap != 0);
@@ -4371,7 +4393,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (flip_paces && pending.flip_plan->uncapped_tearing) continue;
     }
     const bool cancel_base = cancelled();
-    if (cancel_base != cancel_output || retiring_output() != retire_output || !SamePhysicalSettings(settings_(), current_settings_, pending.run)
+    if (cancel_base != cancel_output || retiring_output() != retire_output || !SamePhysicalSettings(OutputSettings(), current_settings_, pending.run)
         || ((source_paced || driver_paces_source) && !source_budget_active())) continue;
     if (choice.retained_paid_base_at) pending.retained_paid_base_at = choice.retained_paid_base_at;
     if (Clock::now() < budget_target) {
@@ -4422,7 +4444,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       delivery.display_monitor = reinterpret_cast<uintptr_t>(monitor_);
       delivery.model = (batch != nullptr ? batch->model : current_settings_.model);
       delivery.sync_interval = sync;
-      delivery.driver_limit_hint = worker_->driver_profile_fps.load(std::memory_order_acquire);
+      const auto driver_profile = worker_->DriverProfile();
+      delivery.driver_limit_hint = driver_profile.value_or(0);
+      if (result == S_OK) {
+        auto_output_reference_.Observe(delivery.limits, driver_profile,
+            display_foreground_ && (display_vrr_.status == DisplayVrrStatus::OK || mode == dynamic_fg::DisplayMode::FIXED_FULL_SCAN),
+            display_vrr_.status == DisplayVrrStatus::OK && display_vrr_.enabled && display_vrr_.requested);
+        output_link_reference_.store(auto_output_reference_.value, std::memory_order_release);
+      }
       delivery.allow_tearing = allow_tearing;
       delivery.display_observation_missing = display_foreground_ && display_vrr_.status != DisplayVrrStatus::OK;
       delivery.arrival = pending.source.arrival;
@@ -4519,7 +4548,7 @@ inline void Window::Disable(ResetScope scope) noexcept {
   ResetHistory();
   pending_.reset();
   dynamic_delivery_.reset();
-  const auto settings = settings_();
+  const auto settings = OutputSettings();
   if (scope == ResetScope::OUTPUT || !settings.enabled || settings.output_fps == 0
       || output_limit_.owner != PacingOwner::NEXUS) {
     last_output_submit_begin_ = {};
@@ -4569,7 +4598,7 @@ inline WindowResult Window::EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept {
   counters_.sdk_return_code = static_cast<uint32_t>(result);
   if (FAILED(result)) return WindowResult::FAILED;
   surface_ = {.width = desc.Width, .height = desc.Height, .format = desc.Format, .space = space, .alpha = desc.AlphaMode};
-  ApplySettings(settings_());
+  ApplySettings(OutputSettings());
   ResetDisplayClock();
   {
     std::scoped_lock lock(model_mutex_);

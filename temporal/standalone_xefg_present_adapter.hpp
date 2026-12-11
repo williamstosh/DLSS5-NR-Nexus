@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -95,7 +96,7 @@ struct Options {
   standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
   // The frontend's arbiter supplies the current cap, including zero upon
   // losing ownership. Sample outside the owner lock, even on a Present retry.
-  uint32_t (*read_output_fps)(void*) noexcept = nullptr;
+  dynamic_fg::OutputLimitChoice (*read_output_fps)(void*, dynamic_fg::OutputLinkReference, uint32_t applied_auto) noexcept = nullptr;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -190,6 +191,7 @@ struct Owner {
   fg_limit::SourceClock output_limit_clock;
   fg_limit::OutputLimitWake output_limit_wake;
   uint32_t output_fps = 0;
+  bool legacy_interval_active = false, linked_limit_active = false;
   uint32_t last_group_frames = 1;
   std::shared_ptr<sdk::PhysicalGroup> last_group_physical;
   uint64_t output_limit_revision = 0;
@@ -204,6 +206,9 @@ struct Owner {
   sdk::DynamicOutput dynamic;
   sdk::DynamicDisplayProbe display_probe;
   sdk::DynamicReturnClock return_clock;
+  dynamic_fg::AutoOutputReference auto_output_reference;
+  std::atomic<dynamic_fg::OutputLinkReference> output_link_reference{};
+  std::atomic_uint32_t applied_auto_limit{0};
   HMONITOR dynamic_monitor = nullptr;
   sdk::Settings selected;
   sdk::DynamicOutput::Run selected_run;
@@ -214,6 +219,9 @@ struct Owner {
   void ResetDynamic(bool same_output = true) noexcept {
     dynamic.Invalidate(same_output);
     return_clock.Reset();
+    auto_output_reference = {};
+    output_link_reference.store({}, std::memory_order_release);
+    applied_auto_limit.store(0, std::memory_order_release);
     dynamic_groups.clear();
     latest_dynamic_physical.reset();
     source_attempt = {};
@@ -294,7 +302,16 @@ struct Owner {
         }
         // A verified fixed-mode prefix remains useful after the player
         // enables Auto on this output. No render or limiter is changed.
+        const auto previously = return_clock.ScopeEpoch();
         const auto limits = return_clock.Observe(group.display, actual, group.nexus_fps);
+        if (previously != return_clock.ScopeEpoch()) {
+          auto_output_reference = {};
+        }
+        auto_output_reference.Observe(limits,
+            group.display.profile_limit_known ? std::optional{group.display.profile_limit} : std::nullopt,
+            group.display.monitor != nullptr && group.display.vrr.status == standalone_vfg::DisplayVrrStatus::OK,
+            group.display.vrr.enabled && group.display.vrr.requested);
+        output_link_reference.store(auto_output_reference.value, std::memory_order_release);
 #if defined(NR_NEXUS_DEV_CONTROL)
         const bool traced = group.source.run.intent != 0 && xefg_stage_timing::Enabled();
         const auto before = (traced ? dynamic.Read() : sdk::DynamicStatus{});
@@ -346,8 +363,30 @@ struct Owner {
 
   void SetOutputFps(uint32_t fps) noexcept {
     if (fps == output_fps) return;
+    applied_auto_limit.store(0, std::memory_order_release);
     output_fps = fps;
+    linked_limit_active = false;
     ResetOutputLimit();
+  }
+
+  dynamic_fg::OutputLimitChoice ReadLiveOutputLimit() const noexcept {
+    if (options.read_output_fps == nullptr) return {};
+    return options.read_output_fps(options.context, output_link_reference.load(std::memory_order_acquire),
+                                   applied_auto_limit.load(std::memory_order_acquire));
+  }
+
+  void SetLiveOutputFps(dynamic_fg::OutputLimitChoice choice) noexcept {
+    if (choice.linked && choice.fps != 0 && window != nullptr && (output_fps == 0 || legacy_interval_active)) {
+      const auto status = window->ReadSettings();
+      if (status.xell_mode_valid) {
+        legacy_interval_active = status.xell_minimum_interval_us != 0;
+      }
+    }
+    // The XeLL transition uses its existing SDK receipt. Don't start a
+    // second Nexus budget while the previous interval is still in force.
+    SetOutputFps(choice.linked && legacy_interval_active ? 0u : choice.fps);
+    linked_limit_active = choice.linked && output_fps != 0;
+    applied_auto_limit.store(choice.linked_auto ? output_fps : 0u, std::memory_order_release);
   }
 };
 
@@ -379,6 +418,9 @@ inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested)
   uint32_t maximum = requested.interpolations + 1;
   if (owner.window != nullptr) {
     const auto actual = owner.window->ReadSettings();
+    if (actual.xell_mode_valid) {
+      owner.legacy_interval_active = actual.xell_minimum_interval_us != 0;
+    }
     const auto limit = (owner.handoff != nullptr ? actual.device_max_interpolations : actual.initialized_max_interpolations);
     if (limit != 0) maximum = limit + 1;
   }
@@ -397,6 +439,15 @@ inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested)
   owner.selected_run = owner.dynamic.Select(requested.dynamic, requested.interpolations + 1, possible);
   if (requested.dynamic.enabled && owner.selected_run.multiplier >= dynamic_fg::MIN_MULTIPLIER) {
     requested.interpolations = owner.selected_run.multiplier - 1;
+  }
+  if (requested.xell_minimum_interval_us != 0) {
+    const auto reference = owner.output_link_reference.load(std::memory_order_acquire);
+    const auto manual = dynamic_fg::SelectLinkedOutputLimit(requested.dynamic, requested.output_fps, reference);
+    if (manual.linked) {
+      requested.xell_minimum_interval_us = 0;
+    } else if (owner.linked_limit_active) {
+      owner.SetOutputFps(0);
+    }
   }
   owner.selected = requested;
   return requested;
@@ -1239,11 +1290,11 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
   auto& owner = *static_cast<Owner*>(context);
   const auto read_output_fps = owner.options.read_output_fps;
   const bool test = (flags & DXGI_PRESENT_TEST) != 0;
-  const auto live_fps = (!test && read_output_fps != nullptr ? read_output_fps(owner.options.context) : 0u);
+  const auto live_limit = (!test ? owner.ReadLiveOutputLimit() : dynamic_fg::OutputLimitChoice{});
   std::unique_lock lock(owner.mutex);
   try {
     if (!test && read_output_fps != nullptr) {
-      owner.SetOutputFps(live_fps);
+      owner.SetLiveOutputFps(live_limit);
     }
     const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
     bool limit_waited = false;
@@ -1262,10 +1313,10 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         owner.source_attempt.wait_ms += std::chrono::duration<double, std::milli>(fg_limit::Clock::now() - wait_start).count();
         if (read_output_fps != nullptr && revision == owner.output_limit_revision) {
           lock.unlock();
-          const auto fps = read_output_fps(owner.options.context);
+          const auto limit = owner.ReadLiveOutputLimit();
           lock.lock();
           if (revision == owner.output_limit_revision) {
-            owner.SetOutputFps(fps);
+            owner.SetLiveOutputFps(limit);
           }
         }
         if (revision != owner.output_limit_revision) {
@@ -1459,10 +1510,9 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
 inline void Disable(void* context) noexcept {
   if (context == nullptr) return;
   auto& owner = *static_cast<Owner*>(context);
-  const auto read_output_fps = owner.options.read_output_fps;
-  const auto live_fps = (read_output_fps != nullptr ? read_output_fps(owner.options.context) : 0u);
+  const auto live_limit = owner.ReadLiveOutputLimit();
   std::unique_lock lock(owner.mutex);
-  owner.SetOutputFps(live_fps);
+  owner.SetLiveOutputFps(live_limit);
   if (FAILED(CancelPendingLocked(&owner))) return;
   owner.ResetDynamic();
   if (owner.window == nullptr) {
