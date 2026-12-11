@@ -99,8 +99,9 @@ class AsyncWindow {
 
   struct DynamicScope {
     uint64_t generation = 0, clock_epoch = 0, external_clock = 0, source_epoch = 0, nr_workload = 0;
-    uint32_t model = 0;
-    bool nr_edited = false, prefer_driver = false;
+    uintptr_t display_monitor = 0;
+    uint32_t model = 0, sync_interval = 0;
+    bool allow_tearing = false, nr_edited = false, prefer_driver = false;
     dynamic_fg::Limits limits;
     bool operator==(const DynamicScope&) const = default;
   };
@@ -116,7 +117,7 @@ class AsyncWindow {
     Clock::time_point sample_begin, measured_begin, measured_at;
     uint64_t intent = 0, applied_intent = 0, last_source = 0, window_serial = 0;
     uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0, refused = 0, refused_model = 0;
-    uint32_t group_accepted_mask = 0;
+    uint32_t group_accepted_mask = 0, confirmed_external_limit = 0;
     VfgDynamicDeliveryState delivery = VfgDynamicDeliveryState::PREPARING;
     WindowResult preparation = WindowResult::DISABLED;
     dynamic_fg::Decision decision;
@@ -863,8 +864,9 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       .external_clock = delivery.external_clock, .source_epoch = delivery.source_epoch,
       .nr_workload = (run.nr_workload != 0 ? run.nr_workload
                       : delivery.nr_edited && state.scope ? state.scope->nr_workload : 0),
-      .model = delivery.model,
-      .nr_edited = delivery.nr_edited, .prefer_driver = delivery.prefer_driver, .limits = delivery.limits};
+      .display_monitor = delivery.display_monitor, .model = delivery.model, .sync_interval = delivery.sync_interval,
+      .allow_tearing = delivery.allow_tearing, .nr_edited = delivery.nr_edited, .prefer_driver = delivery.prefer_driver,
+      .limits = delivery.limits};
   const auto returned = delivery.completed;
   if (returned == Clock::time_point{} || returned <= state.last_closed) return;
   const bool base_accepted = (delivery.accepted & 1u) != 0;
@@ -873,21 +875,43 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
   if (mode_delivered) {
     confirmed_mode_ = {.multiplier = run.multiplier, .model = delivery.model};
   }
+  const auto goal = dynamic_fg::ResolveGoal(state.options, scope.limits);
   if (state.scope && *state.scope != scope) {
-    const bool same_generation = state.scope->generation == scope.generation && state.scope->source_epoch == scope.source_epoch;
-    const auto prior_intent = state.intent;
-    const auto start = (mode_delivered || state.applied == 0 ? run.multiplier : state.applied);
-    StartDynamic(settings.dynamic, start, delivery.refused_multipliers, delivery.model);
-    if (!same_generation || state.requested != run.multiplier) {
-      state.scope = scope;
-      return;
+    auto with_new_clock = *state.scope;
+    with_new_clock.clock_epoch = scope.clock_epoch;
+    with_new_clock.external_clock = scope.external_clock;
+    with_new_clock.limits.external_output = scope.limits.external_output;
+    // A zero profile hint can also mean the profile could not be read.
+    const bool same_external_limit = (scope.limits.external_output != 0
+        ? scope.limits.external_output == state.confirmed_external_limit
+        : state.confirmed_external_limit == 0 || delivery.driver_limit_hint == 0
+            || delivery.driver_limit_hint == state.confirmed_external_limit);
+    if (scope.display_monitor != 0 && with_new_clock == scope && same_external_limit
+        && goal.effective > 0. && state.goal.effective == goal.effective) {
+      // A clock reacquisition invalidates the window, not the trial. A
+      // physically delivered candidate still needs its comparable result.
+      state.window.Reset();
+      state.last_window.reset();
+      state.last_source = 0;
+      state.controller.InvalidateSamples();
+    } else {
+      const bool same_generation = state.scope->generation == scope.generation && state.scope->source_epoch == scope.source_epoch;
+      const auto prior_intent = state.intent;
+      const auto start = (mode_delivered || state.applied == 0 ? run.multiplier : state.applied);
+      StartDynamic(settings.dynamic, start, delivery.refused_multipliers, delivery.model);
+      if (!same_generation || state.requested != run.multiplier) {
+        state.scope = scope;
+        state.confirmed_external_limit = scope.limits.external_output;
+        return;
+      }
+      // A sizing or timing change invalidates comparisons, not the actual
+      // I and B that just closed under the unchanged source intent.
+      state.intent = prior_intent;
     }
-    // A sizing or timing change invalidates comparisons, not the actual
-    // I and B that just closed under the unchanged source intent.
-    state.intent = prior_intent;
   }
   state.scope = scope;
-  state.goal = dynamic_fg::ResolveGoal(state.options, scope.limits);
+  if (scope.limits.external_output != 0) state.confirmed_external_limit = scope.limits.external_output;
+  state.goal = goal;
   state.group_accepted_mask = delivery.accepted;
   state.preparation = delivery.preparation;
   if (mode_delivered) {

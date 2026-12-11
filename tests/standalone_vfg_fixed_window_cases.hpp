@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <thread>
+#include <utility>
 
 #include "standalone_vfg_window_cases.hpp"
 
@@ -462,16 +464,21 @@ struct WindowPacingFixture {
                                                                             : dynamic_fg::Action::RESTORE),
                        "the same physical clock accepts or rejects a probe only from its measured delivery");
     }
-    {
+    enum class TrialChange { OWNER, CLOCK, UNKNOWN_PROFILE, LIMIT, MONITOR };
+    for (const auto change : {TrialChange::OWNER, TrialChange::CLOCK, TrialChange::UNKNOWN_PROFILE,
+                              TrialChange::LIMIT, TrialChange::MONITOR}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const bool reacquire = change == TrialChange::CLOCK || change == TrialChange::UNKNOWN_PROFILE;
       const Settings settings{.enabled = true, .multiplier = 3, .prefer_driver_pacing = true,
-                              .dynamic = {.enabled = true, .maximum = 4, .target_fps = 116}};
+                              .dynamic = {.enabled = true, .maximum = 4, .target_fps = (reacquire ? 0u : 116u)}};
       // Isolate the upper neighbor; this simulated runtime has refused 2x.
       input.StartDynamic(settings.dynamic, settings.multiplier, 1u << 2, settings.model);
       AsyncWindow::Slot slot;
       auto at = Clock::time_point{1s};
-      uint32_t ordinal = 0;
-      const auto close = [&](Clock::duration step, bool nexus_first) {
+      uint32_t ordinal = 0, profile_cap = 116;
+      uintptr_t monitor = 1;
+      uint64_t epoch = 3, external = (3ull << 32) | 116;
+      const auto close = [&](Clock::duration step, bool nexus_first, std::optional<uint64_t> first_clock = {}) {
         const auto source = ++slot.frame.source_sequence;
         slot.frame.source_epoch = 7;
         const auto mode = input.dynamic_.requested;
@@ -479,14 +486,17 @@ struct WindowPacingFixture {
         at += mode * step;
         const auto arrival = at - 35ms;
         slot.queued_base.accepted = arrival + 1ms;
-        DynamicDelivery delivery{.limits = {.external_output = 116, .refresh_hz = 120., .display = dynamic_fg::DisplayMode::VRR},
-            .run = slot.run, .generation = 1, .clock_epoch = 3, .external_clock = (3ull << 32) | 116,
-            .source_epoch = 7, .source_sequence = source, .model = settings.model,
+        DynamicDelivery delivery{.limits = {.external_output = static_cast<uint32_t>(external), .refresh_hz = 120.,
+                                           .display = dynamic_fg::DisplayMode::VRR},
+            .run = slot.run, .generation = 1, .clock_epoch = epoch, .external_clock = external,
+            .source_epoch = 7, .source_sequence = source, .display_monitor = monitor, .model = settings.model,
+            .driver_limit_hint = profile_cap, .allow_tearing = true,
             .arrival = arrival, .completed = at, .accepted = (1u << mode) - 1, .gpu_readable = ((1u << mode) - 1) & ~1u,
             .usable = true, .prefer_driver = true, .preparation = WindowResult::READY};
         for (uint32_t phase = 1; phase < mode; ++phase) {
           delivery.pictures[phase] = {.returned = at - (mode - phase) * step, .ordinal = ++ordinal,
-              .clock_epoch = delivery.clock_epoch, .external_clock = delivery.external_clock,
+              .clock_epoch = delivery.clock_epoch,
+              .external_clock = (phase == 1 ? first_clock.value_or(external) : external),
               .pacing = (phase == 1 && nexus_first ? PacingOwner::NEXUS : PacingOwner::NVIDIA_DRIVER)};
         }
         delivery.pictures[0] = {.returned = at, .ordinal = ++ordinal, .clock_epoch = delivery.clock_epoch,
@@ -503,6 +513,42 @@ struct WindowPacingFixture {
       score(8772us);
       d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.decision.action == dynamic_fg::Action::PROBE_UP,
                        "a measured deficit at 3x starts a trial of the legal higher mode");
+      if (reacquire) {
+        const auto trial = input.dynamic_.intent;
+        const auto old_clock = std::exchange(external, 0);
+        if (change == TrialChange::UNKNOWN_PROFILE) profile_cap = 0;
+        close(8772us, false, old_clock);
+        d3d12_test::Check(input.dynamic_.intent == trial && input.dynamic_.applied == 4
+                             && input.confirmed_mode_.multiplier == 4 && input.dynamic_.controller.Active() == 3
+                             && input.dynamic_.controller.Changing() && input.dynamic_.goal.effective == 116.,
+                         "briefly unknown E preserves the 3x trial anchor despite real 4x I and B");
+        // The returning clock changes identity, not the cap or the goal.
+        profile_cap = 116;
+        external = (5ull << 32) | 116;
+        ++epoch;
+        close(8772us, false, 0);
+        d3d12_test::Check(!input.dynamic_.last_window && input.dynamic_.window.Empty()
+                             && input.dynamic_.intent == trial && input.dynamic_.controller.Active() == 3,
+                         "mixed clocks cannot finish a trial or pollute its next complete window");
+        score(8772us);
+        d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE,
+                         "the first comparable 4x window still restores its incumbent when it gains nothing");
+        continue;
+      }
+      if (change == TrialChange::LIMIT || change == TrialChange::MONITOR) {
+        if (change == TrialChange::LIMIT) {
+          profile_cap = 118;
+          external = (5ull << 32) | profile_cap;
+        } else {
+          monitor = 2;
+        }
+        ++epoch;
+        close(8772us, false);
+        d3d12_test::Check(input.dynamic_.applied == 4 && input.dynamic_.controller.Active() == 4
+                             && !input.dynamic_.controller.Changing() && input.dynamic_.goal.effective == 116.,
+                         "an actual new limit or monitor starts a distinct comparison even at the same goal");
+        continue;
+      }
       score(8772us);
       d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE,
                        "equal 4x delivery fails its own measured trial");
