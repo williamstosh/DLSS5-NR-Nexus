@@ -610,6 +610,47 @@ void RunOutputLimit(Check check) {
 }
 
 template <typename Check>
+void RunDynamicExternalLimit(Check check) {
+  sdk::DisplayHints display{.monitor = reinterpret_cast<HMONITOR>(uintptr_t{1}), .profile_limit = 116,
+      .nominal_refresh = 120., .vrr = {.status = backend::standalone_vfg::DisplayVrrStatus::OK,
+                                     .enabled = true, .requested = true, .in_vrr_mode = true}};
+  const auto handoff = [&](sdk::DynamicReturnClock& cadence, int64_t period, backend::PacingOwner owner, uint32_t cap = 0) {
+    backend::dynamic_fg::Limits limits;
+    int64_t at = 1'000'000'000;
+    for (uint32_t source = 1; source <= 8; ++source) {
+      sdk::PhysicalGroup fresh(1, source, 1, source, 3);
+      for (const auto phase : {1u, 2u, 0u}) {
+        at += period;
+        const auto hold = (phase == 1 ? 1'400'000ll : phase == 2 ? 5'100'000ll : 3'600'000ll);
+        fresh.Accepted(phase, sdk::sdk_direct::internal::AsQpc(at), owner,
+                       sdk::sdk_direct::internal::AsQpc(at - hold), true);
+      }
+      limits = cadence.Observe(display, fresh.Read(), 1, 0, cap);
+    }
+    return limits;
+  };
+  sdk::DynamicReturnClock verified;
+  const auto proven = handoff(verified, 8'620'690, backend::PacingOwner::INTEL_SDK);
+  const auto automatic = backend::dynamic_fg::ResolveGoal({}, proven);
+  check(proven.external_output == 116 && proven.nexus_output == 0 && automatic.effective == 116
+            && automatic.source == backend::dynamic_fg::GoalSource::EXTERNAL_LIMIT,
+        "physical B and I blocked by the same external 116 grant drive Auto without adding Nexus limit");
+  sdk::DynamicReturnClock refresh_only;
+  const auto no_frl = handoff(refresh_only, 8'333'333, backend::PacingOwner::INTEL_SDK);
+  check(no_frl.external_output == 0 && backend::dynamic_fg::ResolveGoal({}, no_frl).source == backend::dynamic_fg::GoalSource::VRR_HEADROOM,
+        "the same DRS hint and a 120Hz return do not masquerade as an external output cap");
+  sdk::DynamicReturnClock only_meter;
+  check(handoff(only_meter, 8'620'690, backend::PacingOwner::NVIDIA_DRIVER).external_output == 0,
+        "a known NVAPI batch alone cannot teach an independent driver limiter");
+  sdk::DynamicReturnClock nexus;
+  display.profile_limit = 0;
+  const auto internal = handoff(nexus, 8'620'690, backend::PacingOwner::NVIDIA_DRIVER, 116);
+  check(internal.nexus_output == 116 && internal.external_output == 0
+            && backend::dynamic_fg::ResolveGoal({}, internal).source == backend::dynamic_fg::GoalSource::NEXUS_LIMIT,
+        "only the existing Nexus budget is named when the external limiter is disabled");
+}
+
+template <typename Check>
 void Run(Check check) {
   CheckPhysicalOutputRebinding(check);
   Mock mock;

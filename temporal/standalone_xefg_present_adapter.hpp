@@ -17,6 +17,7 @@
 #include "fg_source_limit.hpp"
 #include "fg_source_wait.hpp"
 #include "standalone_xefg_dx12.hpp"
+#include "standalone_xefg_dynamic_environment.hpp"
 #include "../temporal_backend_api.hpp"
 #include "../temporal_depth_policy.hpp"
 #include "../temporal_fg_api.hpp"
@@ -92,7 +93,6 @@ struct Options {
   // The frontend's arbiter supplies the current cap, including zero upon
   // losing ownership. Sample outside the owner lock, even on a Present retry.
   uint32_t (*read_output_fps)(void*) noexcept = nullptr;
-  dynamic_fg::Limits (*read_dynamic_limits)(void*, UINT, UINT) noexcept = nullptr;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -194,10 +194,14 @@ struct Owner {
   struct DynamicGroup {
     sdk::DynamicOutput::Source source;
     std::shared_ptr<sdk::PhysicalGroup> physical;
-    dynamic_fg::Limits limits;
+    sdk::DisplayHints display;
+    UINT sync = 0, flags = 0;
+    uint32_t nexus_fps = 0;
     bool rejected = false, attempted = false;
   };
   sdk::DynamicOutput dynamic;
+  sdk::DynamicDisplayProbe display_probe;
+  sdk::DynamicReturnClock return_clock;
   sdk::Settings selected;
   sdk::DynamicOutput::Run selected_run;
   sdk::DynamicOutput::Source source_attempt;
@@ -206,6 +210,7 @@ struct Owner {
 
   void ResetDynamic() noexcept {
     dynamic.Invalidate();
+    return_clock.Reset();
     dynamic_groups.clear();
     source_attempt = {};
     host_receipt.reset();
@@ -234,7 +239,10 @@ struct Owner {
         for (uint32_t phase = 0; phase < delivered.accepted_ns.size(); ++phase) {
           delivered.accepted_ns[phase] = sdk::sdk_direct::internal::ToNs(actual.phases[phase].returned);
         }
-        dynamic.Observe(delivered, group.limits);
+        const auto limits = (group.source.run.intent != 0
+            ? return_clock.Observe(group.display, actual, group.sync, group.flags, group.nexus_fps)
+            : dynamic_fg::Limits{.nexus_output = group.nexus_fps});
+        dynamic.Observe(delivered, limits);
       }
       dynamic_groups.pop_front();
     }
@@ -244,13 +252,11 @@ struct Owner {
                     bool rejected = false, bool attempted = false) noexcept {
     if (physical == nullptr || source_attempt.sequence == 0 || physical->epoch != source_attempt.epoch
         || physical->sequence != source_attempt.sequence || physical->color != source_attempt.color) return;
-    auto limits = (source_attempt.run.intent != 0 && options.read_dynamic_limits != nullptr
-        ? options.read_dynamic_limits(options.context, sync, flags) : dynamic_fg::Limits{});
-    limits.nexus_output = output_fps;
+    const auto display = source_attempt.run.intent != 0 ? display_probe.Read() : sdk::DisplayHints{};
     DrainDynamic();
     // Observation is bounded by the existing physical in-flight capacity.
     try {
-      dynamic_groups.push_back({source_attempt, std::move(physical), limits, rejected, attempted});
+      dynamic_groups.push_back({source_attempt, std::move(physical), display, sync, flags, output_fps, rejected, attempted});
       if (dynamic_groups.size() > standalone_xefg_output::StagedOutput::SNAPSHOT_CAPACITY) dynamic_groups.pop_front();
     } catch (const std::bad_alloc&) {
       // The accepted B and its source budget stay owned by the original path.
@@ -609,6 +615,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
   try {
     owner = std::make_unique<Owner>();
     owner->options = options;
+    owner->display_probe.Bind(info->window);
     owner->SetOutputFps(options.settings.output_fps);
     owner->observer = info->observer;
     owner->observer_context = info->observer_context;
@@ -1612,10 +1619,14 @@ inline WindowResult EndResize(void* context, DXGI_COLOR_SPACE_TYPE color_space) 
 inline void Query(void* context, WindowStatusDx12* status) noexcept {
   if (context == nullptr || status == nullptr) return;
   auto& owner = *static_cast<Owner*>(context);
-  std::shared_lock lock(owner.mutex);
+  std::unique_lock lock(owner.mutex);
   *status = owner.status;
   auto* chain = (owner.handoff != nullptr ? owner.handoff->setup.retained_output->Chain() : owner.window->SwapChain());
   status->display_statistics_valid = chain != nullptr && SUCCEEDED(chain->GetFrameStatistics(&status->display_statistics));
+  if (status->display_statistics_valid && owner.selected_run.intent != 0) {
+    const auto& stats = status->display_statistics;
+    owner.return_clock.ObserveScan(stats.SyncRefreshCount, stats.SyncQPCTime.QuadPart);
+  }
 }
 inline sdk::SettingsStatus ApplySettings(void* context, const sdk::Settings& settings) noexcept {
   if (context == nullptr) return {};

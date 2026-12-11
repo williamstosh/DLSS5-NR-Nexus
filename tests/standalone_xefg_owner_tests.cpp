@@ -38,6 +38,11 @@ int main() {
   }
   standalone_xefg_owner_cases::Run(check);
   standalone_xefg_owner_cases::RunOutputLimit(check);
+  const auto physical_clock_begin = failures;
+  standalone_xefg_owner_cases::RunDynamicExternalLimit(check);
+  if (failures == physical_clock_begin) {
+    std::cout << "PASS XeFG Auto distinguishes external output grants and refresh evidence=CPU\n";
+  }
   standalone_xefg_relay_lifetime_cases::Run(check);
   const auto pacing_begin = failures;
   standalone_xefg_pacing_cases::Run(check);
