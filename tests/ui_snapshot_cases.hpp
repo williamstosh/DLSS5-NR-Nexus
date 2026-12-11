@@ -2918,6 +2918,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto* saved_monitor_view = runtime::ui_monitor_view;
       const auto saved_fg_status = runtime::present_streams.at(owner_key).temporal_fg_status;
       const auto saved_fg_status_ns = runtime::present_streams.at(owner_key).temporal_fg_status_ns;
+      const auto saved_vfg_source = runtime::present_streams.at(owner_key).temporal_vfg_source;
+      const auto saved_vfg_pacing = runtime::present_streams.at(owner_key).temporal_vfg_pacing;
       const bool saved_monitor_requested = runtime::monitor_requested.exchange(false);
       const bool saved_hud_fixture = std::exchange(independent_hud_fixture, false);
       const auto publish_batch = [&](uint64_t source, UINT interpolations, bool have_sample = true) {
@@ -3143,12 +3145,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
       }
       ++calls.generation;
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(owner_key).temporal_vfg_source.buffer_generation = calls.generation;
+      }
       calls.physical_rate = {};
       publish_groups(1);
       const backend::VfgStatusDxgi vfg{.availability = backend::VfgAvailability::READY, .multiplier = 3,
                                       .generation = 1, .generated_presents = 7};
+      const backend::VfgPacingDxgi vfg_pacing{.generation = vfg.generation, .owner = backend::PacingOwner::NEXUS};
       runtime::PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(calls.frontend), calls.generation,
-          {.result = backend::WindowResult::WARMING}, S_OK, {}, 0., -1, 0, nullptr, &vfg);
+          {.result = backend::WindowResult::WARMING}, S_OK, {}, 0., -1, 0, nullptr, &vfg, nullptr, nullptr, &vfg_pacing);
       settle();
       check_accepted(20.);
       check(runtime::monitor_snapshot.monitor.summary.fg == "3x"
@@ -3175,6 +3182,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_cadence.application_generation = saved_generation;
         stream.temporal_xefg_ui = std::move(saved_diagnostics);
         stream.temporal_vfg_status.reset();
+        stream.temporal_vfg_source = saved_vfg_source;
+        stream.temporal_vfg_pacing = saved_vfg_pacing;
         stream.temporal_fg_status = saved_fg_status;
         stream.temporal_fg_status_ns = saved_fg_status_ns;
       }
