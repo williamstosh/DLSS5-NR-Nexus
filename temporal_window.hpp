@@ -603,6 +603,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.standalone_camera_samples_sequence = 0;
       stream.standalone_camera_samples_epoch = 0;
       stream.dx11_ordered_sr_primary = {};
+      if (std::exchange(stream.temporal_fg_variable, false)) {
+        output_framerate::PublishIndependentVariable(stream.application_output, 0);
+      }
       stream.application_output = output;
       stream.application_sequence = 0;
       stream.application_time_ns = 0;
@@ -702,13 +705,16 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_registered_frontend = registered_frontend;
     stream.temporal_registered_window = own_window ? static_cast<HWND>(swapchain->get_hwnd()) : nullptr;
     stream.temporal_fg_owner = requested && own_window && !foreign;
+    if (!stream.temporal_fg_owner && std::exchange(stream.temporal_fg_variable, false)) {
+      output_framerate::PublishIndependentVariable(stream.application_output, 0);
+    }
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
     stream.temporal_vfg_source = {};
     if ((!vfg_window || !stream.temporal_fg_owner) && stream.temporal_vfg_status.has_value()) {
       stream.temporal_vfg_status.reset();
       actual.vfg_dynamic.reset();
-      if (std::exchange(stream.temporal_vfg_variable, false)) {
+      if (std::exchange(stream.temporal_fg_variable, false)) {
         output_framerate::PublishIndependentVariable(stream.application_output, 0);
       }
       actual.generated_submitted = false;
@@ -2362,7 +2368,7 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       actual.vfg_dynamic.reset();
       const bool dynamic_requested = independent_vfg_dynamic.load(std::memory_order_relaxed) != 0
           && entry->second.temporal_fg_owner;
-      const bool was_dynamic = std::exchange(entry->second.temporal_vfg_variable, dynamic_requested);
+      const bool was_dynamic = std::exchange(entry->second.temporal_fg_variable, dynamic_requested);
       if (dynamic_requested && vfg_dynamic != nullptr && vfg_dynamic->intent != 0 && entry->second.temporal_fg_owner
           && source_generation == buffer_generation && vfg_dynamic->generation == vfg->generation) {
         actual.vfg_dynamic = *vfg_dynamic;
@@ -2942,7 +2948,29 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
           && stream.temporal_xefg_ui->pacing_owner != PacingOwner::UNCONFIRMED) {
         ++stream.temporal_fg_pacing_reset;
       }
-      stream.temporal_xefg_ui = facts;
+      const bool dynamic_requested = stream.temporal_fg_owner && independent_xefg_dynamic.load(std::memory_order_relaxed) != 0;
+      const bool was_dynamic = std::exchange(stream.temporal_fg_variable, dynamic_requested);
+      if (dynamic_requested) {
+        const auto& measured = facts.dynamic;
+        const auto now = SteadyNowNs();
+        const bool available = measured.intent != 0 && measured.window_serial != 0 && measured.physical_fps > 0.
+            && measured.multiplier_observed >= 1. && measured.window_begin_ns > 0
+            && measured.window_end_ns > measured.window_begin_ns && measured.window_end_ns <= now;
+        output_framerate::PublishIndependentVariable(stream.application_output, now, output_framerate::Snapshot{
+            .available = available, .reason = (available ? output_framerate::Reason::kREADY : output_framerate::Reason::kWARMUP),
+            .source = output_framerate::Source::INDEPENDENT_PHYSICAL,
+            .source_generation = stream.temporal_fg_cadence.application_generation,
+            .configuration_generation = measured.intent, .window_serial = measured.window_serial,
+            .window_begin_ns = measured.window_begin_ns, .window_end_ns = measured.window_end_ns,
+            .fps = measured.physical_fps, .fps_mad = measured.proxy_error, .requested_multiplier = measured.desired,
+            .observed_multiplier = measured.multiplier_observed, .dynamic = true,
+            .maximum_multiplier = independent_xefg_dynamic_maximum.load(std::memory_order_relaxed),
+            .multiplier_variable = true, .split_available = available, .split_fps = measured.split_fps,
+            .rate_multiplier = measured.multiplier_observed, .rate_comparable = available});
+      } else if (was_dynamic) {
+        output_framerate::PublishIndependentVariable(stream.application_output, 0);
+      }
+      stream.temporal_xefg_ui = std::move(facts);
     }
   });
 }

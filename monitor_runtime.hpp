@@ -82,6 +82,11 @@ struct MonitorCadence {
     int64_t observed_ns = 0;
     uint32_t multiplier = 0;
   } vfg;
+  struct XeFGSample {
+    bool dynamic = false;
+    uint32_t multiplier = 0;
+    bool base_only = false;
+  } xefg;
   struct PacingSample {
     uintptr_t frontend = 0;
     uint64_t generation = 0;
@@ -103,6 +108,7 @@ struct MonitorCadence {
     independent_xefg = false;
     independent_vfg = false;
     vfg = {};
+    xefg = {};
     pacing = {};
   }
 
@@ -633,11 +639,18 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 : vfg_generation != 0 && vfg->availability == temporal_backend::VfgAvailability::READY
                     && vfg->generated_presents != 0 ? vfg->multiplier : 0);
             cadence.vfg = {vfg_generation, stream->second.temporal_fg_status_ns, multiplier};
+            const bool dynamic_xefg = fg_requested && cadence.independent_xefg
+                && independent_xefg_dynamic.load(std::memory_order_relaxed) != 0;
+            const auto& facts = stream->second.temporal_xefg_ui;
+            cadence.xefg = {.dynamic = dynamic_xefg,
+                .multiplier = dynamic_xefg && facts ? facts->dynamic.applied : 0u,
+                .base_only = dynamic_xefg && facts && facts->dynamic.accepted_mask == 1u};
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
-              const auto& facts = stream->second.temporal_xefg_ui;
+              const auto actual_owner = (dynamic_xefg
+                  ? facts && cadence.xefg.multiplier >= 2 ? facts->dynamic.first_owner : temporal_backend::PacingOwner::UNCONFIRMED
+                  : facts ? facts->pacing_owner : temporal_backend::PacingOwner::UNCONFIRMED);
               cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
-                  stream->second.temporal_fg_pacing_reset,
-                  facts ? facts->pacing_owner : temporal_backend::PacingOwner::UNCONFIRMED, now);
+                  stream->second.temporal_fg_pacing_reset, actual_owner, now);
             } else if (need_monitor && fg_requested && cadence.independent_vfg && cadence.independent_frontend != 0) {
               cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
                   stream->second.temporal_fg_pacing_reset,
@@ -651,7 +664,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       // A busy runtime is not a transfer of ownership. The frontend publication
       // independently expires its measurement; retain the selected identity only.
-      if (cadence.independent_vfg && !fg_requested) {
+      if ((cadence.independent_vfg || cadence.xefg.dynamic) && !fg_requested) {
         cadence.ClearIndependentOutput();
       }
       if (cadence.independent_frontend != 0 && cadence.independent_rates.output == output) {
@@ -664,6 +677,12 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
           if (vfg_confirmed()) {
             output_rates.vfg_applied_multiplier = cadence.vfg.multiplier;
           }
+        } else if (cadence.xefg.dynamic) {
+          output_rates.accepted_multiplier = 0.;
+          if (cadence.xefg.multiplier >= 2) {
+            output_rates.xefg_applied_multiplier = cadence.xefg.multiplier;
+          }
+          output_rates.xefg_base_only = cadence.xefg.base_only;
         }
         output_rates.accepted_output_owner = true;
         headline_output = output;
@@ -712,6 +731,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       || previous_rates.accepted_output_owner != output_rates.accepted_output_owner
       || previous_rates.independent_attached != output_rates.independent_attached
       || previous_rates.vfg_applied_multiplier != output_rates.vfg_applied_multiplier
+      || previous_rates.xefg_applied_multiplier != output_rates.xefg_applied_multiplier
+      || previous_rates.xefg_base_only != output_rates.xefg_base_only
       || (previous_rates.accepted_multiplier > 0.) != (output_rates.accepted_multiplier > 0.);
   const auto refresh_cadence = [&] {
     cached.summary.fps = cached.monitor.summary.fps = monitor_cadence.text;
@@ -731,8 +752,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const double observed_multiplier = (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier);
     if (native_off || (independent && independent_fg == temporal_backend::WindowResult::DISABLED)) {
       summary->fg = ui::Tr("Not enabled");
-    } else if (output_rates.vfg_applied_multiplier) {
-      std::snprintf(multiplier, sizeof(multiplier), "%ux", *output_rates.vfg_applied_multiplier);
+    } else if (output_rates.vfg_applied_multiplier || output_rates.xefg_applied_multiplier) {
+      const auto applied = output_rates.vfg_applied_multiplier.value_or(output_rates.xefg_applied_multiplier.value_or(0u));
+      std::snprintf(multiplier, sizeof(multiplier), "%ux", applied);
     } else if (observed_multiplier > 0.) {
       std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Observed ~%.1fx"), observed_multiplier);
       const double rounded = std::round(observed_multiplier);
@@ -752,13 +774,15 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     }
     if (multiplier[0] != 0) summary->fg = multiplier;
     summary->fg_tip = ui::Tr(independent ? "Submitted FPS" : output_framerate::SourceText(output_rate.source));
-    if (output_rates.vfg_applied_multiplier) {
+    if (output_rates.vfg_applied_multiplier || output_rates.xefg_applied_multiplier) {
       summary->fg_tip = std::string(ui::Tr("FG multiplier"))
           + "\n" + ui::Tr("Physically accepted FPS") + ": "
           + (cadence.text.empty() ? ui::Tr("Pending confirmation") : cadence.text);
     }
     if (multiplier_detail[0] != 0) summary->fg_tip += std::string("\n") + multiplier_detail;
-    if (independent && multiplier[0] == 0) {
+    if (output_rates.xefg_base_only && independent_fg != temporal_backend::WindowResult::DISABLED) {
+      summary->fg = ui::Tr("Base frames only");
+    } else if (independent && multiplier[0] == 0) {
       if (independent_fg != temporal_backend::WindowResult::DISABLED) {
         summary->fg = ui::Tr("Pending confirmation");
       }

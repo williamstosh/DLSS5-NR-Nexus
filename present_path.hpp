@@ -668,7 +668,7 @@ struct PresentStream {
   fg::xefg::ExternalSourceFrame external_source_frame;
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> temporal_xefg_ui;
   std::optional<temporal_backend::VfgStatusDxgi> temporal_vfg_status;
-  bool temporal_vfg_variable = false;
+  bool temporal_fg_variable = false;
   temporal_backend::VfgPacingDxgi temporal_vfg_pacing;
   temporal_backend::StandaloneSourceFrame temporal_vfg_source;
   std::optional<temporal_backend::ffx_pacing::Receipt> temporal_ffx_pacing;
