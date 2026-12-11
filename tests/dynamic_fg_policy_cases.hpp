@@ -1,0 +1,137 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <cmath>
+#include <stdexcept>
+
+#include "../temporal/dynamic_fg_policy.hpp"
+
+namespace dynamic_fg_policy_cases {
+
+namespace dyn = renodx::addons::dlss5::temporal_backend::dynamic_fg;
+
+inline void Check(bool ok, const char* message) {
+  if (!ok) throw std::runtime_error(message);
+}
+
+inline void Run() {
+  using dyn::Action;
+  constexpr auto legal = 0x1eu;  // 1x through 4x.
+  constexpr dyn::Options custom{.enabled = true, .maximum = 4, .target_fps = 116};
+  const auto output_limited = dyn::ResolveGoal(custom, {.external_output = 116});
+  const auto capped = dyn::ResolveGoal(custom, {.nexus_output = 100});
+  const auto uncapped = dyn::ResolveGoal(custom, {});
+  Check(output_limited.effective == 116 && capped.requested == 116 && capped.effective == 100
+      && uncapped.effective == 116, "dynamic target remains a separate setting");
+  Check(dyn::ResolveGoal(custom, {.external_source = 40, .refresh_hz = 90., .display = dyn::DisplayMode::TEARING})
+                .effective == 116
+      && dyn::ResolveGoal(custom, {.refresh_hz = 90., .display = dyn::DisplayMode::FIXED_FULL_SCAN}).effective == 90,
+      "only independent same-layer capacity limits G");
+  constexpr dyn::Options automatic{.enabled = true};
+  Check(dyn::ResolveGoal(automatic, {.refresh_hz = 120., .display = dyn::DisplayMode::VRR}).requested == 116
+      && dyn::ResolveGoal(automatic, {.refresh_hz = 144., .display = dyn::DisplayMode::VRR}).requested == 138
+      && dyn::ResolveGoal(automatic, {}).source == dyn::GoalSource::UNAVAILABLE, "auto chooses from observed display facts");
+  Check(dyn::ResolveGoal(automatic, {.nexus_output = 116, .external_output = 100, .refresh_hz = 144.,
+                                   .display = dyn::DisplayMode::VRR}).requested == 100, "auto honors true final limiter first");
+
+  const auto unknown = dyn::EstimateSource(40., 8.);
+  const auto overlapping = dyn::EstimateSource(40., 8., 3.);
+  const auto exclusive = dyn::EstimateSource(40., 8., 8.);
+  Check(unknown.observed == 25. && unknown.estimate == 25. && unknown.possible == 31.25
+      && std::abs(overlapping.estimate - 1000. / 37.) < 1e-9 && overlapping.possible == overlapping.estimate
+      && exclusive.estimate == 31.25, "only actual exclusive delay changes the supply estimate");
+  Check(dyn::EstimateSource(40., 8., 35.).possible == 31.25 && dyn::EstimateSource(40., 8., -5.).possible == 25.,
+      "exclusive interval cannot exceed the attributed wait or reverse time");
+
+  const auto window = [](uint32_t m, double rate, double source, double age = 40., double gap = 10.) {
+    return dyn::Sample{.multiplier = m, .evidence = dyn::Evidence::PHYSICAL, .seconds = 2., .shown = rate * 2.,
+                       .left_fps = rate, .right_fps = rate, .source_fps = source,
+                       .base_age_p95 = age, .gap_p95 = gap, .age_error = 0.5, .gap_error = 0.5, .comparable = true};
+  };
+  dyn::Controller slow, fast;
+  slow.Reset(4, legal);
+  fast.Reset(4, legal);
+  const auto identical = window(4, 116., 29.);
+  auto a = slow.Observe(identical, output_limited);
+  auto b = fast.Observe(identical, output_limited);
+  Check(a.action == Action::HOLD && a.multiplier == b.multiplier, "identical prefix with hidden supply is not inferred");
+  a = slow.Observe(identical, output_limited);
+  b = fast.Observe(identical, output_limited);
+  Check(a.action == Action::PROBE_DOWN && a.multiplier == 3 && b.action == a.action && b.multiplier == a.multiplier,
+      "both identical external-cap prefixes take the same bounded first probe");
+  Check(slow.Observe(window(3, 87., 29., 35.), output_limited).action == Action::RESTORE && slow.Desired() == 4,
+      "restore 4x if 3x cannot sustain the target without future source-rate knowledge");
+  Check(fast.Observe(window(3, 116., 116. / 3., 34.), output_limited).action == Action::ACCEPT_TRIAL,
+      "retain actual lower multiplier with unchanged throughput and fresher B");
+  fast.Observe(window(3, 116., 116. / 3., 34.), output_limited);
+  Check(fast.Observe(window(3, 116., 116. / 3., 34.), output_limited).multiplier == 2
+      && fast.Observe(window(2, 116., 58., 29.), output_limited).action == Action::ACCEPT_TRIAL,
+      "each lower neighbor must earn its own trial");
+  slow.Observe(identical, output_limited);
+  for (int i = 0; i != 4; ++i) Check(slow.Observe(identical, output_limited).multiplier == 4, "failed trial has backoff");
+
+  dyn::Controller varying;
+  varying.Reset(2, legal);
+  Check(varying.Observe(window(2, 116., 58.), uncapped).multiplier == 2, "stable two-times at 58 B/s");
+  Check(varying.Observe(window(2, 78., 39.), uncapped).multiplier == 2, "first lower window does not switch");
+  Check(varying.Observe(window(2, 116., 58.), uncapped).multiplier == 2, "isolated short dip does not switch");
+  varying.Observe(window(2, 78., 39.), uncapped);
+  Check(varying.Observe(window(2, 78., 39.), uncapped).multiplier == 3, "persistence can request three-times");
+  Check(varying.Observe(window(3, 117., 39.), uncapped).action == Action::ACCEPT_TRIAL, "soft goal allows 117");
+  varying.Observe(window(3, 87., 29.), uncapped);
+  Check(varying.Observe(window(3, 87., 29.), uncapped).multiplier == 4
+      && varying.Observe(window(4, 116., 29.), uncapped).action == Action::ACCEPT_TRIAL, "sustained 29 prefers four-times");
+
+  dyn::Controller burden;
+  burden.Reset(4, legal);
+  const auto heavy = window(4, 100., 25., 46.);
+  burden.Observe(heavy, uncapped);
+  Check(burden.Observe(heavy, uncapped).action == Action::PROBE_DOWN
+      && burden.Observe(window(3, 111., 37., 35.), uncapped, {.changes_lost = 10.}).action == Action::ACCEPT_TRIAL,
+      "3x can improve real deliverable output over the division by capped observed 25");
+  burden.Reset(4, legal);
+  burden.Observe(heavy, uncapped);
+  burden.Observe(heavy, uncapped);
+  Check(burden.Observe(window(3, 111., 37., 35.), uncapped, {.changes_lost = 60.}).action == Action::RESTORE,
+      "a measured transition loss must be amortized");
+  burden.Reset(4, legal);
+  burden.Observe(heavy, capped);
+  Check(burden.Observe(heavy, capped).action == Action::PROBE_DOWN
+      && burden.Observe(window(3, 100., 100. / 3., 33.), capped).action == Action::ACCEPT_TRIAL,
+      "a paid cap can hide a faster source; trial keeps the identical cap");
+
+  dyn::Controller base;
+  base.Reset(2, legal);
+  const auto too_many = window(2, 240., 120.);
+  base.Observe(too_many, uncapped);
+  Check(base.Observe(too_many, uncapped).multiplier == 1
+      && base.Observe(window(1, 120., 120., 30.), uncapped).action == Action::ACCEPT_TRIAL,
+      "strategy base-only is actionable and remains uncapped");
+  base.Observe(window(1, 58., 58., 30.), uncapped);
+  Check(base.Observe(window(1, 58., 58., 30.), uncapped).multiplier == 2
+      && base.Observe(window(2, 116., 58., 30.), uncapped).action == Action::ACCEPT_TRIAL,
+      "real B clock recovers 1x, without requiring an I first");
+
+  dyn::Controller failed_tail;
+  failed_tail.Reset(4, legal);
+  auto tail = window(4, 90., 30.);
+  tail.late_phase_mask = 1u << 3;
+  failed_tail.Observe(tail, output_limited);
+  Check(failed_tail.Observe(tail, output_limited).multiplier == 3 && output_limited.effective == 116,
+      "missed terminal phase is a supply signal, not a 90 fps target");
+  dyn::Sample unknown_trial{.multiplier = 3, .seconds = 2.03};
+  Check(failed_tail.Observe(unknown_trial, output_limited).action == Action::RESTORE,
+      "an interval without comparable evidence does not pass a trial");
+  failed_tail.Reset(4, legal);
+  failed_tail.Observe(identical, output_limited);
+  failed_tail.Observe(identical, output_limited);
+  Check(failed_tail.Observe(identical, output_limited).multiplier == 3, "late old group does not close trial");
+  auto not_applied = identical;
+  not_applied.request_unapplied = true;
+  Check(failed_tail.Observe(not_applied, output_limited).action == Action::RESTORE && failed_tail.Desired() == 4,
+      "an unresolved request is bounded by real newer attempts, not retired resources or old feeds");
+  failed_tail.Reset(8, legal);
+  Check(failed_tail.Desired() == 4 && failed_tail.Refused(4).multiplier == 3, "entry clamps and a specific refusal is retained");
+}
+
+}  // namespace dynamic_fg_policy_cases

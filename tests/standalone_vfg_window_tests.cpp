@@ -9,6 +9,7 @@
 
 #define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
 #include "../temporal_dxgi.hpp"
+#include "dynamic_fg_policy_cases.hpp"
 #include "standalone_vfg_dx11_cases.hpp"
 #include "standalone_vfg_fixed_window_cases.hpp"
 #include "standalone_vfg_native_intake_cases.hpp"
@@ -70,6 +71,7 @@ int main(int argc, char** argv) {
     }
     if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only && !fixed_window_only
         && !double_busy_only && !cold_clocks_only) {
+      dynamic_fg_policy_cases::Run();
       standalone_vfg_pacing_cases::Run();
       standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckSourceAnchor();
       standalone_vfg_window_cases::RunGamePacing();
