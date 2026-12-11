@@ -1,10 +1,16 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <optional>
+#include <span>
 #include <stdexcept>
+#include <utility>
 
-#include "../temporal/dynamic_fg_policy.hpp"
+#include "../temporal/dynamic_fg_feedback.hpp"
 
 namespace dynamic_fg_policy_cases {
 
@@ -82,6 +88,57 @@ inline void Run() {
   varying.Observe(window(3, 87., 29.), uncapped);
   Check(varying.Observe(window(3, 87., 29.), uncapped).multiplier == 4
       && varying.Observe(window(4, 116., 29.), uncapped).action == Action::ACCEPT_TRIAL, "sustained 29 prefers four-times");
+
+  const auto phase_counts = [](uint32_t multiplier, uint32_t left, uint32_t left_tail, uint32_t right, uint32_t right_tail) {
+    dyn::FeedbackWindow feedback;
+    std::optional<dyn::Sample> complete;
+    for (const auto [sources, full] : std::array{std::pair{left, left_tail}, std::pair{right, right_tail}}) {
+      uint32_t elapsed = 0;
+      for (uint32_t n = 0; n < sources; ++n) {
+        const auto interval = (n + 1 == sources ? 1000 - elapsed : 1000 / sources);
+        elapsed += interval;
+        const auto mask = (1u << (n < full ? multiplier : multiplier - 1)) - 1;
+        const auto shown = std::popcount(mask);
+        std::array<double, dyn::MAX_MULTIPLIER> gaps{};
+        gaps.fill(static_cast<double>(interval) / shown);
+        complete = feedback.Record({.elapsed_ms = static_cast<double>(interval),
+            .source_interval_ms = static_cast<double>(interval), .base_age_ms = 40.,
+            .gaps_ms = std::span<const double>(gaps).first(shown), .accepted_mask = mask},
+            multiplier, dyn::Evidence::PHYSICAL);
+      }
+    }
+    Check(complete && complete->Valid(), "actual phase counts close both independent one-second windows");
+    return *complete;
+  };
+  const auto steady_three = phase_counts(3, 38, 38, 38, 38);
+  const auto one_half_spike = phase_counts(3, 42, 30, 38, 38);
+  Check(steady_three.Fps() == 114. && one_half_spike.Fps() == 114. && one_half_spike.source_fps == 40.
+            && steady_three.Error() == one_half_spike.Error() && one_half_spike.late_phase_mask == 0,
+        "one busier half carries the same actual output and no persistent missing-phase evidence");
+  dyn::Controller transient;
+  transient.Reset(3, legal);
+  const auto replay_three = [&](const dyn::Sample* sample = nullptr) {
+    return transient.Observe(sample != nullptr ? *sample : steady_three, output_limited);
+  };
+  Check(replay_three().action == Action::HOLD && replay_three().action == Action::PROBE_UP
+            && transient.Observe(phase_counts(4, 28, 28, 28, 28), output_limited).action == Action::RESTORE,
+        "the 112 FPS four-times trial fails against a sustained 114 FPS three-times baseline");
+  replay_three();
+  Check(replay_three().action == Action::HOLD && replay_three().action == Action::PROBE_DOWN
+            && transient.Observe(phase_counts(2, 43, 43, 43, 43), output_limited).action == Action::RESTORE,
+        "the known failed upper neighbor does not block a first legal lower trial, which also fails at 86 FPS");
+  replay_three();
+  Check(replay_three(&one_half_spike).action == Action::HOLD && replay_three().action == Action::HOLD
+            && replay_three().action == Action::HOLD,
+        "a temporary B-rate change in one half cannot erase both measured failures or restart 3x to 4x");
+  const auto opposite = phase_counts(3, 36, 36, 36, 36);
+  Check(replay_three(&one_half_spike).action == Action::HOLD && replay_three(&opposite).action == Action::HOLD
+            && replay_three().action == Action::HOLD && replay_three().action == Action::HOLD,
+        "faster and slower fluctuations are not consecutive evidence of a new supply regime");
+  Check(replay_three(&one_half_spike).action == Action::HOLD && replay_three(&one_half_spike).action == Action::PROBE_UP,
+        "a repeated real change reopens a rejected neighbor within the original two decision votes");
+  Check(transient.Observe(phase_counts(4, 29, 29, 29, 29), output_limited).action == Action::ACCEPT_TRIAL,
+        "fresh sustained 116 FPS can now establish the new four-times mode");
 
   dyn::Controller burden;
   burden.Reset(4, legal);

@@ -150,6 +150,7 @@ class Controller {
   void InvalidateSamples() noexcept {
     last_ = {};
     votes_ = 0;
+    ClearChangeVotes();
   }
 
   // A refusal belongs to this output and capability version. The caller resets
@@ -202,6 +203,7 @@ class Controller {
       if (actual.Valid() && Better(before, actual, goal.effective, cost, true)) {
         last_[multiplier] = actual;
         active_ = multiplier;
+        rejected_[multiplier] = {};
         trial_.reset();
         votes_ = 0;
         return {desired_, Action::ACCEPT_TRIAL};
@@ -212,6 +214,7 @@ class Controller {
 
     if (!actual.Valid()) {
       votes_ = 0;
+      ClearChangeVotes();
       return {desired_, Action::HOLD};
     }
     active_ = multiplier;
@@ -219,16 +222,38 @@ class Controller {
         prior && std::abs(prior->source_fps - actual.source_fps) > prior->Error() + actual.Error()) {
       // A supply change measured at the same multiplier invalidates cross-mode
       // predictions. The other mode's old FPS is not this workload's ceiling.
-      InvalidateSamples();
+      last_ = {};
+      votes_ = 0;
     }
     last_[multiplier] = actual;
-    for (auto& rejection : rejected_) {
+    uint32_t reopening = 0;
+    const auto direction = [](double delta, double band) { return (delta > band ? 1 : delta < -band ? -1 : 0); };
+    for (uint32_t candidate = MIN_MULTIPLIER; candidate <= MAX_MULTIPLIER; ++candidate) {
+      auto& rejection = rejected_[candidate];
       if (rejection.attempts == 0) continue;
+      const auto& baseline = rejection.baseline;
+      if (baseline.multiplier != multiplier || baseline.evidence != actual.evidence) {
+        rejection.change = {};
+        continue;
+      }
       ++rejection.windows;
-      if (std::abs(rejection.baseline.Fps() - actual.Fps()) > rejection.baseline.Error() + actual.Error()
-          || std::abs(rejection.baseline.source_fps - actual.source_fps) > 2. * actual.Error()
-          || rejection.baseline.late_phase_mask != actual.late_phase_mask) {
+      const Change change{.output = direction(actual.Fps() - baseline.Fps(), baseline.Error() + actual.Error()),
+          .source = direction(actual.source_fps - baseline.source_fps, 2. * actual.Error()),
+          .new_late = actual.late_phase_mask & ~baseline.late_phase_mask,
+          .recovered = baseline.late_phase_mask & ~actual.late_phase_mask};
+      const auto& previous = rejection.change;
+      // A short spike can invalidate rate estimates without making the
+      // same rejected move useful. Reopen only on repeated, same-direction
+      // evidence against the original mode and output evidence layer.
+      if ((change.output != 0 && change.output == previous.output) || (change.source != 0 && change.source == previous.source)
+          || (change.new_late & previous.new_late) != 0 || (change.recovered & previous.recovered) != 0) {
         rejection = {};
+        last_[candidate].reset();
+      } else {
+        rejection.change = change;
+        if (change.output != 0 || change.source != 0 || change.new_late != 0 || change.recovered != 0) {
+          reopening |= 1u << candidate;
+        }
       }
     }
 
@@ -252,7 +277,7 @@ class Controller {
         const auto transition = price(neighbor);
         const double horizon = std::max(4., transition.recovery_seconds);
         const auto& retry = rejected_[neighbor];
-        if (retry.attempts != 0
+        if (retry.attempts != 0 && (reopening & (1u << neighbor)) == 0
             && (!retry.inconclusive || retry.attempts >= 2 || retry.windows * actual.seconds < horizon)) return false;
         if (last_[neighbor].has_value() && retry.attempts == 0) return false;
         // The measured B rate is not an independent upper bound under a
@@ -287,8 +312,11 @@ class Controller {
     }
     votes_ = (next == voted_ ? votes_ + 1 : 1);
     voted_ = next;
-    if (votes_ < 2) return {desired_, Action::HOLD};
+    // The first plausible reopening can count as a normal vote but cannot
+    // issue a request until the failed move has real corroboration.
+    if (votes_ < 2 || (reopening & (1u << next)) != 0) return {desired_, Action::HOLD};
     votes_ = 0;
+    ClearChangeVotes();
     desired_ = next;
     trial_ = Trial{actual, next};
     return {desired_, action};
@@ -299,12 +327,23 @@ class Controller {
     Sample baseline;
     uint32_t candidate;
   };
+  struct Change {
+    int output = 0, source = 0;
+    uint32_t new_late = 0, recovered = 0;
+  };
   struct Rejection {
     Sample baseline;
     uint32_t windows = 0;
     bool inconclusive = false;
     uint32_t attempts = 0;
+    Change change;
   };
+
+  void ClearChangeVotes() noexcept {
+    for (auto& rejection : rejected_) {
+      rejection.change = {};
+    }
+  }
 
   Decision RejectTrial(bool measured, uint32_t applied) noexcept {
     auto& rejection = rejected_[trial_->candidate];
