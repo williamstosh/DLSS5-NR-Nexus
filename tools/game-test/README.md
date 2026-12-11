@@ -219,6 +219,8 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 
 在 DEV 版使用同一 `NRNexusXeFGGpu` 提供者可采集 `StandaloneVfgDx12Present`。按进程、线程、`PhysicalSwapChain`、`WindowGeneration` 和提交 QPC 区间关联同次 DXGI Present，再使用该物理链的显示事件确认实际翻转。`SourceEpoch / SourceSequence` 标识右端基础帧，`ReferenceSequence` 标识生成图的左端，`Phase=0` 表示基础帧，生成图的目标相位是 `Phase / Multiplier`。`ImageReadyQpc` 记录生成图已可读的时点，`CopyFence / CopyFenceValue` 用于关联背缓复制退休。`OnlinePixelWitnessAvailable=false` 表示该构建没有实时像素见证，缺字段保留为未知。像素见证缺失时仍可用唯一的 DXGI 与显示事件分别核对接纳和实显。判断图像内容须另有同图像素，缺显示事件则实显状态未知。
 
+在同一 DEV 会话中，`StandaloneVfgDynamicGroup` 记录每个动态源组真正承诺的倍率、请求代、真实物理成功掩码和驱动排帧掩码；`BasePresentOrdinal` 为末 B 的实际提交号（零为缺少可归属序号，是否接纳看掩码与返回）。`Preparation`、`RefusedModes` 与 `BaseResult` 用于区别暖机、拒绝和仅基础帧。`StandaloneVfgDynamicWindow` 记录已结的两段同工况统计，`AcceptedFps`、基础帧龄和间隔均以唯一物理接纳为代理；实扫仍从同窗 Present ordinal 关联显示事件。普通构建不需要打开采集。
+
 原窗备图的同一 DEV 提供者还记录 `StandaloneVfgOutputPrepare`（开始选择、取得背缓和录制槽、探针自身、录制颜色/GUI、Close、Execute、信号返回的 CPU QPC），以及实际尝试 Present 的 `StandaloneVfgOutputChoice`。提前备图时这两次选择可不同。`FrameGpuStages` 的 `StageGroup=4` 是 VFG 原窗输出列表：同一进程、源代/序号、已认证的复制围栏及值匹配后，`(Gpu1−Gpu0)/Frequency` 为色彩复制/解包，`(Gpu2−Gpu1)/Frequency` 为后续 GUI 区间（须核 `HasGui`）。GPU 原始刻度通过该事件的 CPU/GPU 校准点换算；仅在槽复用且其围栏已完成时读数，不等待 GPU。缺样、无法匹配或回退围栏另记；CPU 的 Execute/Signal 返回、GPU 执行结束与实际翻转分别计量。
 
 用 `SourceArrivalQpc` 和 `Preparation` 对齐源帧进入原窗与派发结果。`InputFence / InputFenceValue` 标识同组最终色输入，`ImageFence / ImageFenceValue` 标识生成图的 CUDA 信号，`ImageFenceCompletedAtPresent` 记录交图时观测到的完成值。`Phase=0` 的 `PhaseCloseQpc` 记结组时刻，`PhaseCloseReason` 区分真实帧接纳、真实帧失败、逐相处理完毕、期限已到、无可用时隙和输出失败。`PhaseDeadlineFromArrivalUs` 与 `PhaseTargetFromArrivalUs` 分别记录该组期限和最近所查相位的目标。

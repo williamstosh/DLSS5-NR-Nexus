@@ -1126,11 +1126,56 @@ inline void AsyncWindow::Consume() noexcept {
     output_.Query(&status_);
     status_.last_present_result = result;
     const auto settings = settings_();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto prior_intent = dynamic_.intent;
+    const auto prior_window = dynamic_.window_serial;
+#endif
     if (delivery && SUCCEEDED(sealed) && !slot.model_cancelled.load(std::memory_order_acquire)
         && !draining_.load(std::memory_order_relaxed)) {
       ObserveDynamic(slot, *delivery, settings);
     }
     if (settings.dynamic.enabled || dynamic_status_.intent != 0) PublishDynamicStatus(settings);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = xefg_stage_timing;
+    if (delivery && slot.arrival_qpc != 0 && trace::Enabled()) {
+      uint32_t metered = 0;
+      for (uint32_t phase = 0; phase < delivery->run.multiplier; ++phase) {
+        if (delivery->pictures[phase].pacing == PacingOwner::NVIDIA_DRIVER) metered |= 1u << phase;
+      }
+      TraceLoggingWrite(trace::Provider(), "StandaloneVfgDynamicGroup", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+          TraceLoggingUInt64(delivery->generation, "WindowGeneration"),
+          TraceLoggingUInt64(delivery->source_epoch, "SourceEpoch"), TraceLoggingUInt64(delivery->source_sequence, "SourceSequence"),
+          TraceLoggingUInt64(slot.arrival_qpc, "SourceArrivalQpc"), TraceLoggingUInt64(delivery->run.admission, "Admission"),
+          TraceLoggingUInt64(delivery->run.intent, "GroupIntent"), TraceLoggingUInt64(dynamic_.intent, "IntentAfterGroup"),
+          TraceLoggingUInt64(delivery->clock_epoch, "PacingEpoch"), TraceLoggingUInt64(delivery->external_clock, "ExternalClock"),
+          TraceLoggingUInt64(delivery->run.nr_workload, "NrWorkload"), TraceLoggingUInt32(delivery->run.multiplier, "Committed"),
+          TraceLoggingUInt32(dynamic_.requested, "Desired"), TraceLoggingUInt32(dynamic_.applied, "Applied"),
+          TraceLoggingUInt32(delivery->limits.nexus_output, "NexusLimit"),
+          TraceLoggingUInt32(static_cast<uint32_t>(delivery->limits.display), "DisplayMode"),
+          TraceLoggingUInt32(delivery->accepted, "AcceptedMask"), TraceLoggingUInt32(delivery->gpu_readable, "GpuReadableMask"),
+          TraceLoggingUInt32(metered, "NvidiaMeteredMask"), TraceLoggingUInt32(delivery->pictures[0].ordinal, "BasePresentOrdinal"),
+          TraceLoggingUInt32(delivery->refused_multipliers, "RefusedModes"),
+          TraceLoggingUInt32(static_cast<uint32_t>(delivery->preparation), "Preparation"),
+          TraceLoggingUInt32(static_cast<uint32_t>(prior_intent != dynamic_.intent || prior_window != dynamic_.window_serial
+                       ? dynamic_.decision.action : dynamic_fg::Action::HOLD), "Decision"),
+          TraceLoggingHResult(result, "BaseResult"), TraceLoggingBool(delivery->usable, "EligibleOutput"));
+      if (dynamic_.window_serial != prior_window && dynamic_.last_window) {
+        const auto& sample = *dynamic_.last_window;
+        TraceLoggingWrite(trace::Provider(), "StandaloneVfgDynamicWindow", TraceLoggingLevel(5),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+            TraceLoggingUInt64(delivery->generation, "WindowGeneration"),
+            TraceLoggingUInt64(delivery->run.intent, "GroupIntent"), TraceLoggingUInt64(dynamic_.window_serial, "WindowSerial"),
+            TraceLoggingUInt32(sample.multiplier, "Applied"), TraceLoggingFloat64(sample.seconds, "Seconds"),
+            TraceLoggingFloat64(sample.Fps(), "AcceptedFps"), TraceLoggingFloat64(sample.source_fps, "SourceFps"),
+            TraceLoggingFloat64(sample.left_fps, "LeftFps"), TraceLoggingFloat64(sample.right_fps, "RightFps"),
+            TraceLoggingFloat64(dynamic_.goal.requested, "SoftTarget"), TraceLoggingFloat64(dynamic_.goal.effective, "EffectiveTarget"),
+            TraceLoggingFloat64(sample.base_age_p95.value_or(-1.), "BaseAcceptanceAgeP95Ms"),
+            TraceLoggingFloat64(sample.gap_p95.value_or(-1.), "AcceptanceGapP95Ms"),
+            TraceLoggingUInt32(sample.late_phase_mask, "MissingPhaseMask"), TraceLoggingUInt32(sample.missing_base, "MissingBases"));
+      }
+    }
+#endif
     const auto multiplier = slot.run.Multiplier(settings);
     bool backend_became_ready = false;
     if (frame.enabled && (settings.output_fps != 0 || SourceDriverClock(settings, slot.sync, slot.flags)) && !slot.model_cancelled.load(std::memory_order_acquire)) {
