@@ -656,6 +656,12 @@ void RunDynamicStability(Check check) {
       owner.SetLiveOutputFps({.fps = 116, .linked = true});
       check(prior.xell_mode_valid && prior.xell_minimum_interval_us == 10'000 && owner.output_fps == 0,
             "the existing live source budget cannot stack with an active legacy XeLL interval");
+      owner.output_link_reference.store({.fps = 116, .fresh = true});
+      auto linked_auto = old_settings;
+      linked_auto.dynamic = {.enabled = true, .target_as_limit = true};
+      const auto retained = adapter::SelectSourceSettings(owner, linked_auto);
+      check(retained.xell_minimum_interval_us == 10'000 && owner.output_fps == 0,
+            "Auto with a fresh display reference must retain the existing legacy XeLL interval");
       const auto released = owner.window->ApplySettings({});
       owner.SetLiveOutputFps({.fps = 116, .linked = true});
       check(released.xell_mode_valid && released.xell_minimum_interval_us == 0 && owner.output_fps == 116,

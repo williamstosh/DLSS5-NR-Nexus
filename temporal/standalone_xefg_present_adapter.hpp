@@ -30,6 +30,16 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_present {
 namespace sdk = standalone_xefg;
 using Microsoft::WRL::ComPtr;
 
+inline constexpr dynamic_fg::OutputLimitChoice SelectLinkedOutputLimit(const dynamic_fg::Options& options,
+    uint32_t saved, bool has_legacy_interval, dynamic_fg::OutputLinkReference reference, uint32_t applied_auto = 0) noexcept {
+  // A legacy XeLL interval is not an independently verified output FPS target.
+  // Only a concrete linked target may replace it.
+  if (has_legacy_interval) {
+    reference.fps = 0;
+  }
+  return dynamic_fg::SelectLinkedOutputLimit(options, saved, reference, applied_auto);
+}
+
 // Camera constants belong to the selected guide domain, including the
 // virtual projection paired with relative depth and estimated motion.
 struct FrameCamera {
@@ -442,8 +452,8 @@ inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested)
   }
   if (requested.xell_minimum_interval_us != 0) {
     const auto reference = owner.output_link_reference.load(std::memory_order_acquire);
-    const auto manual = dynamic_fg::SelectLinkedOutputLimit(requested.dynamic, requested.output_fps, reference);
-    if (manual.linked) {
+    const auto limit = SelectLinkedOutputLimit(requested.dynamic, requested.output_fps, true, reference);
+    if (limit.linked) {
       requested.xell_minimum_interval_us = 0;
     } else if (owner.linked_limit_active) {
       owner.SetOutputFps(0);
