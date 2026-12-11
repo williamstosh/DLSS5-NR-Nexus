@@ -36073,10 +36073,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
   const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG ? legacy_fps : 0u);
   const auto saved_cap = SavedIndependentFgOutputFps();
+  const auto draw_fg_fps = [](const char* id, const Setting& setting, uint32_t shown) {
+    ImGui::SetNextItemWidth((std::min)(ImGui::CalcItemWidth(), 8.f * ImGui::GetFontSize()));
+    EditTemporalIntegerSetting(id, setting, 0, panel::kMaxOutputFps, false, shown);
+  };
   if (!dynamic_controls) {
     ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
-    EditTemporalIntegerSetting("##independent_fg_output_fps", kSetIndependentFgOutputFps, 0, panel::kMaxOutputFps,
-                               false, saved_cap.value_or(inherited_fps));
+    draw_fg_fps("##independent_fg_output_fps", kSetIndependentFgOutputFps, saved_cap.value_or(inherited_fps));
     if (saved_cap) {
       ImGui::TextWrapped("%u FPS · %s", *saved_cap, ui::Tr(*saved_cap == 0 ? "No independent FG limit" : "Supported independent FG"));
     } else if (legacy_fps != 0) {
@@ -36158,8 +36161,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ChoiceSetting(text, kSetIndependentVfgDynamicMaximum, "Maximum FG multiplier", kMultipliers,
                     nullptr, {}, kVfgMultiplierValues);
       ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
-      EditTemporalIntegerSetting("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget, 0, panel::kMaxOutputFps,
-                                 false, static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
+      draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget,
+                  static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
       if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
         if (actual.vfg_dynamic && actual.vfg_dynamic->target > 0.) {
           using GoalSource = temporal_backend::dynamic_fg::GoalSource;
@@ -36281,8 +36284,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ChoiceSetting(text, kSetIndependentXeFGDynamicMaximum, "Maximum FG multiplier",
                     std::span(choices).first<3>(), nullptr, {}, maximum_values);
       ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
-      EditTemporalIntegerSetting("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget, 0, panel::kMaxOutputFps,
-                                 false, static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
+      draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget,
+                  static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
       if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
         using GoalSource = temporal_backend::dynamic_fg::GoalSource;
         const char* basis = nullptr;

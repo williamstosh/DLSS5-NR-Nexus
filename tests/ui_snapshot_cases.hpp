@@ -1436,6 +1436,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(items.contains(auto_target_id) && !items.contains(manual_cap_id) && items.contains(xe_limit)
                 && runtime::kSetIndependentXeFGTargetLimit.Get() == 0.f,
             "XeFG Auto offers one FPS input and the default-off Nexus link");
+      const auto auto_fps_width = items.at(auto_target_id).rect.GetWidth();
       click(items.at(xe_limit));
       settle();
       check(runtime::kSetIndependentXeFGTargetLimit.Get() == 1.f && runtime::kSetIndependentVfgTargetLimit.Get() == 0.f,
@@ -1445,6 +1446,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(dynamic.Get() == 0.f && !shows(ui::Tr("Maximum FG multiplier")) && multiplier.Get() == 1.f
                 && items.contains(manual_cap_id) && !items.contains(auto_target_id) && !items.contains(xe_limit),
             "the existing fixed choice restores the original independent FPS input and hides the Auto link");
+      check(auto_fps_width <= 8.f * scenario.font + 1.f && std::abs(items.at(manual_cap_id).rect.GetWidth() - auto_fps_width) <= 1.f,
+            "the XeFG target and fixed limit have the same compact input width");
       const char* priority_combo = "##independent_xefg_display_queue_priority";
       const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
       const auto copy_order_id = ImHashStr("##value", 0, ImHashStr(copy_order.key, 0, find(priority_combo).window->ID));
@@ -1624,6 +1627,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& shows = shows_temporal_text;
       fit_settings_page();
       const auto* window = find("open_fg_diagnostics").window;
+      const auto fixed_fps_width = items.at(ImHashStr("##independent_fg_output_fps", 0, window->ID)).rect.GetWidth();
       choose_setting(window, runtime::kSetIndependentVfgMultiplier, "4x");
       choose_setting(window, runtime::kSetIndependentVfgModel, "High");
       check(wait_for_fg_disk(4u, &fg_panel::Settings::vfg_multiplier)
@@ -1645,6 +1649,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::kSetIndependentVfgDynamic.Get() == 1.f && runtime::kSetIndependentVfgMultiplier.Get() == 4.f
                 && shows(ui::Tr("Maximum FG multiplier")) && shows(ui::Tr("Target output FPS")),
             "the shared multiplier row enters Dynamic without overwriting VFG's fixed choice");
+      const auto target_fps_width = items.at(ImHashStr("##independent_fg_dynamic_target", 0, window->ID)).rect.GetWidth();
+      check(target_fps_width <= 8.f * scenario.font + 1.f && std::abs(target_fps_width - fixed_fps_width) <= 1.f,
+            "the VFG target and fixed limit have the same compact input width");
       choose_setting(window, runtime::kSetIndependentVfgMultiplier, "4x");
       fit_settings_page();
       check(runtime::kSetIndependentVfgDynamic.Get() == 0.f && !shows(ui::Tr("Maximum FG multiplier")),
