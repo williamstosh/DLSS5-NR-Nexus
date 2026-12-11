@@ -23,7 +23,7 @@ class PhysicalGroup {
   struct Snapshot {
     std::array<Time, MAX_PICTURES> phases;
     uint32_t mask = 0;
-    bool complete_range = false;
+    bool complete_range = false, pending_gate = false;
   };
 
   PhysicalGroup(uint64_t epoch, uint64_t sequence, uint64_t color, uint32_t present_id,
@@ -42,11 +42,24 @@ class PhysicalGroup {
     mask_.store(previous | bit | ((phase == 0 && complete_range) ? COMPLETE_RANGE : 0u), std::memory_order_release);
   }
 
+  void ExpectFirstGate() noexcept { first_gate_expected_.store(true, std::memory_order_release); }
+
+  void ResolveFirstGate(PacingOwner owner) noexcept {
+    if (owner != PacingOwner::UNCONFIRMED) first_owner_.store(owner, std::memory_order_release);
+    first_gate_resolved_.store(true, std::memory_order_release);
+  }
+
   Snapshot Read() const noexcept {
     const auto accepted = mask_.load(std::memory_order_acquire);
     Snapshot result{.mask = accepted & (COMPLETE_RANGE - 1u), .complete_range = (accepted & COMPLETE_RANGE) != 0};
     for (uint32_t phase = 0; phase < MAX_PICTURES; ++phase) {
       if ((result.mask & (1u << phase)) != 0) result.phases[phase] = phases_[phase];
+    }
+    if ((result.mask & 2u) != 0) {
+      result.pending_gate = first_gate_expected_.load(std::memory_order_acquire)
+          && !first_gate_resolved_.load(std::memory_order_acquire);
+      const auto asynchronous = first_owner_.load(std::memory_order_acquire);
+      if (asynchronous != PacingOwner::UNCONFIRMED) result.phases[1].owner = asynchronous;
     }
     return result;
   }
@@ -59,6 +72,8 @@ class PhysicalGroup {
   static constexpr uint32_t COMPLETE_RANGE = 1u << MAX_PICTURES;
   std::array<Time, MAX_PICTURES> phases_{};
   std::atomic_uint32_t mask_{0};
+  std::atomic<PacingOwner> first_owner_{PacingOwner::UNCONFIRMED};
+  std::atomic_bool first_gate_expected_{false}, first_gate_resolved_{false};
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg

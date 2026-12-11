@@ -205,12 +205,13 @@ struct Owner {
   sdk::DynamicOutput::Run selected_run;
   sdk::DynamicOutput::Source source_attempt;
   std::deque<DynamicGroup> dynamic_groups;
-  std::shared_ptr<sdk::PhysicalGroup> host_receipt;
+  std::shared_ptr<sdk::PhysicalGroup> host_receipt, latest_dynamic_physical;
 
   void ResetDynamic() noexcept {
     dynamic.Invalidate();
     return_clock.Reset();
     dynamic_groups.clear();
+    latest_dynamic_physical.reset();
     source_attempt = {};
     host_receipt.reset();
   }
@@ -242,6 +243,9 @@ struct Owner {
         // enables Auto on this output. No render or limiter is changed.
         const auto limits = return_clock.Observe(group.display, actual, group.nexus_fps);
         dynamic.Observe(delivered, limits);
+        if (group.source.run.intent != 0 && dynamic.Read().intent == group.source.run.intent) {
+          latest_dynamic_physical = group.physical;
+        }
       }
       dynamic_groups.pop_front();
     }
@@ -1649,6 +1653,11 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
   owner.DrainDynamic();
   auto diagnostics = owner.diagnostics;
   diagnostics.dynamic = owner.dynamic.Read();
+  const auto& physical = owner.latest_dynamic_physical;
+  if (diagnostics.dynamic.applied != 0 && physical != nullptr
+      && physical->epoch == diagnostics.dynamic.source_epoch && physical->sequence == diagnostics.dynamic.source_sequence) {
+    diagnostics.dynamic.first_owner = physical->Read().phases[1].owner;
+  }
   if (owner.window != nullptr) {
     diagnostics.settings = owner.window->ReadSettings();
     diagnostics.pacing_owner = owner.window->ReadPacingOwner();

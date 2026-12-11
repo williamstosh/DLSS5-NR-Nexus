@@ -151,7 +151,7 @@ class DynamicReturnClock {
     }
 
     const auto first = pictures.phases[1].owner;
-    const bool timed_by_output = first == PacingOwner::NVIDIA_DRIVER || first == PacingOwner::NEXUS;
+    const bool timed_by_output = pictures.pending_gate || first == PacingOwner::NVIDIA_DRIVER || first == PacingOwner::NEXUS;
     const auto observe = [&](uint32_t phase) {
       if ((pictures.mask & (1u << phase)) == 0) return;
       const auto& picture = pictures.phases[phase];

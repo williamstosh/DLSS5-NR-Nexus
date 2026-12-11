@@ -16,7 +16,7 @@ enum class DynamicDelivery { PREPARING, CONFIRMED, BASE_ONLY, UNAVAILABLE };
 enum class DynamicStart { FIXED_SETTING, CONFIRMED_OUTPUT, DEFAULT };
 
 struct DynamicStatus {
-  uint64_t intent = 0;
+  uint64_t intent = 0, source_epoch = 0, source_sequence = 0;
   uint32_t desired = 0, applied = 0, last_confirmed = 0, multiplier_seen = 0;
   uint32_t accepted_mask = 0, legal = 0;
   double physical_fps = 0.;
@@ -121,6 +121,8 @@ class DynamicOutput {
     if ((accepted & 3u) == 3u && (confirmed || source.run.intent == 0)) status_.last_confirmed = frame.multiplier;
     if (source.run.intent == 0 || source.run.intent != status_.intent || source.run.multiplier != status_.desired) return;
     const auto& actual = frame.accepted_ns;
+    status_.source_epoch = source.epoch;
+    status_.source_sequence = source.sequence;
     status_.accepted_mask = accepted;
     status_.multiplier_seen = frame.multiplier;
     status_.first_owner = ((accepted & 2u) != 0 ? frame.first_owner : PacingOwner::UNCONFIRMED);
@@ -232,6 +234,7 @@ class DynamicOutput {
   void Issue(uint32_t multiplier, dynamic_fg::Action action) noexcept {
     from_ = status_.last_confirmed;
     status_.intent = ++serial_;
+    status_.source_epoch = status_.source_sequence = 0;
     status_.desired = multiplier;
     status_.applied = 0;
     status_.accepted_mask = 0;

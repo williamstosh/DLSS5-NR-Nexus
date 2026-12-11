@@ -356,7 +356,9 @@ void RunSoftware(const Check& check) {
     const auto accept = [&](const Gate::Image& image, const Gate::Decision& decision) {
       const auto entry = output::OutputQpc();
       if (fixture.AdmitTagged(Output::NEW_INTERPOLATION, image.sync, image.flags, fixture.original_chain) != S_OK) return false;
-      worker.PresentAccepted(image, decision, entry, output::OutputQpc(), false);
+      const auto returned = output::OutputQpc();
+      worker.PresentAccepted(image, decision, entry, returned, false);
+      if (image.physical != nullptr) image.physical->Accepted(image.position + 1, returned);
       return true;
     };
     const auto retire_copy = [&](uint64_t ready, uint64_t marker) {
@@ -413,16 +415,18 @@ void RunSoftware(const Check& check) {
     check(released_in_order, "three successive GPU waits pass when the real worker observes each copy fence");
     check(separate_proofs, "I1 opening and I2 acceptance cannot confirm pacing until I2's own gate opens");
 
+    const auto own_gate = std::make_shared<sdk::PhysicalGroup>(1, 4, 1, 4, 3);
     const Gate::Image next{.epoch = 1, .generation = current.batch.generation, .sequence = 10, .copy = 4,
-        .pacing_epoch = current.pacing_epoch, .source = 4, .outputs = 3, .sync = 1};
+        .pacing_epoch = current.pacing_epoch, .source = 4, .outputs = 3, .sync = 1, .physical = own_gate};
     const auto previous_opening = worker.LastOpening(next);
     const auto pending = worker.BeforePresent(next);
     const bool queued = pending.gate > previous_gate && pending.bypass == Gate::Bypass::NONE
         && SUCCEEDED(queue->Signal(passed, 5));
     check(separate_proofs && queued && accept(next, pending) && copy->GetCompletedValue() == 3
               && passed->GetCompletedValue() < 5 && worker.LastOpening(next) == previous_opening
-              && timing.ReadPacingOwner() == PacingOwner::NEXUS,
-          "an accepted I in the next batch keeps the last successful owner while its gate is still closed");
+              && timing.ReadPacingOwner() == PacingOwner::NEXUS && own_gate->Read().pending_gate
+              && own_gate->Read().phases[1].owner == PacingOwner::UNCONFIRMED,
+          "an accepted I cannot borrow the preceding batch's confirmed owner while its own gate is still closed");
     fixture.physical_capacity_known = false;
     const Gate::Image bypass{.epoch = 1, .generation = current.batch.generation, .sequence = 13, .copy = 4,
         .pacing_epoch = current.pacing_epoch, .source = 5, .outputs = 3, .sync = 1};
@@ -433,8 +437,9 @@ void RunSoftware(const Check& check) {
           "a known bypass clears the last owner only after that interpolation reaches the physical receiver");
     const bool next_retired = retire_copy(4, 5)
         && handoff::Await([&] { return worker.LastOpening(next) > previous_opening; });
-    check(next_retired && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED,
-          "an older accepted interpolation opening later cannot overtake the confirmed bypass");
+    check(next_retired && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED
+              && !own_gate->Read().pending_gate && own_gate->Read().phases[1].owner == PacingOwner::NEXUS,
+          "a late opening belongs to its original accepted source, not the newer confirmed bypass");
 
     fixture.physical_capacity_known = true;
     const Gate::Image recovered{.epoch = 1, .generation = current.batch.generation, .sequence = 16, .copy = 4,

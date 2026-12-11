@@ -1976,7 +1976,7 @@ class SwapChain final : public IDXGISwapChain4 {
           .source = confirmed_batch.source_id, .outputs = confirmed_batch.outputs, .position = confirmed_position,
           .sync = item.interval, .flags = item.flags & ~DXGI_PRESENT_DO_NOT_WAIT,
           .receiver_arrival = item.handoff, .source_entry = confirmed_batch.source_entry,
-          .source_period = confirmed_batch.period, .stage_ready = head};
+          .source_period = confirmed_batch.period, .stage_ready = head, .physical = confirmation.physical};
       SoftwareFlipQueue::Decision decision;
       bool considered = false;
       bool serial_ready = false;
