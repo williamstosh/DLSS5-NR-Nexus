@@ -8,6 +8,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -91,6 +92,7 @@ struct Options {
   // The frontend's arbiter supplies the current cap, including zero upon
   // losing ownership. Sample outside the owner lock, even on a Present retry.
   uint32_t (*read_output_fps)(void*) noexcept = nullptr;
+  dynamic_fg::Limits (*read_dynamic_limits)(void*, UINT, UINT) noexcept = nullptr;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -107,6 +109,7 @@ struct Diagnostics {
   xefg_swapchain_result_t resize_begin_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t resize_end_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   std::optional<OutputLimitStatus> output_limit;
+  sdk::DynamicStatus dynamic;
 };
 
 struct DeferredFrame {
@@ -188,6 +191,73 @@ struct Owner {
   std::shared_ptr<sdk::PhysicalGroup> last_group_physical;
   uint64_t output_limit_revision = 0;
 
+  struct DynamicGroup {
+    sdk::DynamicOutput::Source source;
+    std::shared_ptr<sdk::PhysicalGroup> physical;
+    dynamic_fg::Limits limits;
+    bool rejected = false, attempted = false;
+  };
+  sdk::DynamicOutput dynamic;
+  sdk::Settings selected;
+  sdk::DynamicOutput::Run selected_run;
+  sdk::DynamicOutput::Source source_attempt;
+  std::deque<DynamicGroup> dynamic_groups;
+  std::shared_ptr<sdk::PhysicalGroup> host_receipt;
+
+  void ResetDynamic() noexcept {
+    dynamic.Invalidate();
+    dynamic_groups.clear();
+    source_attempt = {};
+    host_receipt.reset();
+  }
+
+  void SetSource(const WindowFrameDx12& frame) noexcept {
+    source_attempt = {.run = selected_run, .epoch = frame.source_epoch, .sequence = frame.source_sequence,
+        .color = frame.color_version, .source_ns = frame.source_time_ns};
+    host_receipt.reset();
+  }
+
+  void DrainDynamic() noexcept {
+    while (!dynamic_groups.empty()) {
+      auto& group = dynamic_groups.front();
+      const auto actual = group.physical->Read();
+      if ((actual.mask & 1u) == 0) {
+        // Once a newer B is known to have reached the same physical writer,
+        // this old attribution is no longer pending. Its outcome is unknown.
+        if (std::ranges::none_of(dynamic_groups, [](const DynamicGroup& newer) {
+          return (newer.physical->Read().mask & 1u) != 0;
+        })) break;
+      } else {
+        sdk::DynamicOutput::Delivery delivered{.source = group.source, .accepted_mask = actual.mask,
+            .multiplier = group.physical->multiplier, .first_owner = actual.phases[1].owner,
+            .rejected = group.rejected, .complete_range = actual.complete_range, .attempted = group.attempted};
+        for (uint32_t phase = 0; phase < delivered.accepted_ns.size(); ++phase) {
+          delivered.accepted_ns[phase] = sdk::sdk_direct::internal::ToNs(actual.phases[phase].returned);
+        }
+        dynamic.Observe(delivered, group.limits);
+      }
+      dynamic_groups.pop_front();
+    }
+  }
+
+  void AcceptSource(std::shared_ptr<sdk::PhysicalGroup> physical, UINT sync, UINT flags,
+                    bool rejected = false, bool attempted = false) noexcept {
+    if (physical == nullptr || source_attempt.sequence == 0 || physical->epoch != source_attempt.epoch
+        || physical->sequence != source_attempt.sequence || physical->color != source_attempt.color) return;
+    auto limits = (source_attempt.run.intent != 0 && options.read_dynamic_limits != nullptr
+        ? options.read_dynamic_limits(options.context, sync, flags) : dynamic_fg::Limits{});
+    limits.nexus_output = output_fps;
+    DrainDynamic();
+    // Observation is bounded by the existing physical in-flight capacity.
+    try {
+      dynamic_groups.push_back({source_attempt, std::move(physical), limits, rejected, attempted});
+      if (dynamic_groups.size() > standalone_xefg_output::StagedOutput::SNAPSHOT_CAPACITY) dynamic_groups.pop_front();
+    } catch (const std::bad_alloc&) {
+      // The accepted B and its source budget stay owned by the original path.
+    }
+    DrainDynamic();
+  }
+
   uint32_t OutputBudgetFrames() const noexcept {
     if (last_group_physical == nullptr) return last_group_frames;
     const auto receipt = last_group_physical->Read();
@@ -217,6 +287,41 @@ inline IDXGISwapChain4* OutputControl(void* context) noexcept {
   auto& owner = *static_cast<Owner*>(context);
   std::shared_lock lock(owner.mutex);
   return (owner.window != nullptr ? owner.window->OutputControl() : nullptr);
+}
+
+inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested) noexcept {
+  if ((requested.dynamic.enabled || owner.selected.dynamic.enabled)
+      && (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()
+          || owner.retry_flags.has_value() || (owner.handoff != nullptr && owner.handoff->HasBaseRetry()))) {
+    requested.interpolations = owner.selected.interpolations;
+    requested.pacing_mode = owner.selected.pacing_mode;
+    return requested;
+  }
+  owner.DrainDynamic();
+  uint32_t maximum = requested.interpolations + 1;
+  if (owner.window != nullptr) {
+    const auto actual = owner.window->ReadSettings();
+    const auto limit = (owner.handoff != nullptr ? actual.device_max_interpolations : actual.initialized_max_interpolations);
+    if (limit != 0) maximum = limit + 1;
+  }
+  if (owner.handoff != nullptr) {
+    const auto& runtime = owner.handoff->setup.runtime;
+    if (runtime != nullptr) {
+      // The legacy pair's native Init is one. A previous approved managed
+      // profile can legally create a different receiver for a higher request.
+      maximum = (std::max)(maximum, runtime->compatibility_capacity + 1);
+    }
+  }
+  uint32_t possible = 0;
+  for (uint32_t m = dynamic_fg::MIN_MULTIPLIER; m <= (std::min)(maximum, dynamic_fg::MAX_MULTIPLIER); ++m) {
+    if (sdk::ResolvePacingAdmission(requested.pacing_mode, m - 1) != sdk::PacingAdmission::UNSUPPORTED) possible |= 1u << m;
+  }
+  owner.selected_run = owner.dynamic.Select(requested.dynamic, requested.interpolations + 1, possible);
+  if (requested.dynamic.enabled && owner.selected_run.multiplier >= dynamic_fg::MIN_MULTIPLIER) {
+    requested.interpolations = owner.selected_run.multiplier - 1;
+  }
+  owner.selected = requested;
+  return requested;
 }
 
 inline void ObserveBase(ID3D12GraphicsCommandList* commands, ID3D12Resource* color, D3D12_RESOURCE_STATES state,
@@ -504,8 +609,15 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     owner->observer_context = info->observer_context;
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))) return WindowResult::INVALID_INPUT;
-    const auto requested = options.settings.interpolations;
-    if (sdk::ResolvePacingAdmission(options.settings.pacing_mode, requested) == sdk::PacingAdmission::UNSUPPORTED) {
+    auto initial = options.settings;
+    if (initial.dynamic.enabled) {
+      const auto maximum = std::clamp(initial.dynamic.maximum, dynamic_fg::MIN_MULTIPLIER, dynamic_fg::MAX_MULTIPLIER);
+      initial.interpolations = (std::min)(initial.interpolations, maximum - 1);
+    }
+    owner->selected = initial;
+    owner->selected_run = {.multiplier = initial.interpolations + 1};
+    const auto requested = initial.interpolations;
+    if (sdk::ResolvePacingAdmission(initial.pacing_mode, requested) == sdk::PacingAdmission::UNSUPPORTED) {
       return WindowResult::INVALID_INPUT;
     }
     auto* application_queue = info->queue;
@@ -533,7 +645,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
       if (runtime == nullptr) return WindowResult::FAILED;
     }
     ComPtr<ID3D12CommandQueue> fg_queue;
-    const bool software_pacing = sdk::RequestsNexusSoftwarePacing(options.settings.pacing_mode, requested);
+    const bool software_pacing = sdk::RequestsNexusSoftwarePacing(initial.pacing_mode, requested);
     const bool staged_multiframe = runtime->SupportsStagedMultiframe(requested) || software_pacing;
     if (can_handoff && (options.managed_dx11_bridge
         || ((options.pace_output || nvidia_hardware || software_pacing) && (requested == 1 || staged_multiframe)))) {
@@ -574,7 +686,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         .ui_mode = options.ui_mode,
         .observe_base = &ObserveBase,
         .observer_context = owner.get(),
-        .settings = options.settings,
+        .settings = initial,
         .quiesce_xell_gpu = options.quiesce_xell_gpu,
         .xell_context = options.context,
         .device_identity = options.device_identity,
@@ -786,10 +898,11 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
   // An ordinary host retry still lives in the host's current virtual slot.
   // Draining previously admitted work does not settle that request.
   if (handoff.HasBaseRetry() || (handoff.base_active && owner.retry_flags.has_value())) return true;
-  auto requested = settings;
+  auto requested = SelectSourceSettings(owner, settings);
   if (handoff.refused_cold_request.has_value()) {
     const auto& refused = *handoff.refused_cold_request;
     if (requested.interpolations == refused.interpolations && requested.pacing_mode == refused.pacing_mode) {
+      if (requested.dynamic.enabled) owner.dynamic.Refused(owner.selected_run);
       // Reuse the legal fallback until the request or window changes.
       requested.interpolations = 1;
     } else {
@@ -914,6 +1027,8 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       if (handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE) {
         if (!handoff.replacement->ProxyRetired()) return true;
       } else if (same_request && handoff.result != XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS) {
+        if (requested.dynamic.enabled && (handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED
+            || handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT)) owner.dynamic.Refused(owner.selected_run);
         return true;
       }
     }
@@ -936,6 +1051,7 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
       *receipt = owner.receipt;
       return WindowResult::REPEATED;
     }
+    owner.SetSource(*frame);
     owner.receipt = {.result = WindowResult::DISABLED, .backend_sequence = owner.next_sequence,
                      .source_epoch = frame->source_epoch, .source_sequence = frame->source_sequence,
                      .color_version = frame->color_version};
@@ -961,6 +1077,7 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
     *receipt = {};
     return WindowResult::FAILED;
   }
+  owner.SetSource(*frame);
   try {
     FrameInputs inputs;
     inputs.motion.texture = frame->motion;
@@ -1050,9 +1167,11 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         if (due <= now) return true;
         if (nonblocking) return false;
         limit_waited = true;
+        const auto wait_start = fg_limit::Clock::now();
         const auto revision = owner.output_limit_revision;
         const auto recheck = (read_output_fps == nullptr ? due : (std::min)(due, now + std::chrono::milliseconds(16)));
         owner.output_limit_wake.Until(lock, recheck);
+        owner.source_attempt.wait_ms += std::chrono::duration<double, std::milli>(fg_limit::Clock::now() - wait_start).count();
         if (read_output_fps != nullptr && revision == owner.output_limit_revision) {
           lock.unlock();
           const auto fps = read_output_fps(owner.options.context);
@@ -1103,7 +1222,17 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       const bool accepted_retry = retrying && handoff.retry_base.PhysicallyAccepted();
       if (!accepted_retry && !wait_for_turn()) return report_limit_busy();
       auto entered = (owner.output_fps == 0 ? fg_limit::Clock::time_point{} : fg_limit::Clock::now());
-      auto physical = (retrying ? handoff.retry_base.physical : nullptr);
+      auto physical = (retrying ? handoff.retry_base.physical : owner.host_receipt);
+      if (!retrying && physical == nullptr && owner.source_attempt.run.intent != 0
+          && owner.source_attempt.sequence != 0) {
+        try {
+          physical = std::make_shared<sdk::PhysicalGroup>(owner.source_attempt.epoch, owner.source_attempt.sequence,
+              owner.receipt.color_version, owner.next_present_id, owner.source_attempt.run.multiplier);
+          owner.host_receipt = physical;
+        } catch (const std::bad_alloc&) {
+          // Continue the existing physical B path without this observation.
+        }
+      }
       if (accepted_retry && physical != nullptr && owner.output_fps != 0) {
         entered = PhysicalEntry(physical->Read().phases[0].entered, entered);
       }
@@ -1112,7 +1241,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         // already got S_OK for this B. This retry only owes the app receipt.
         result = (accepted_retry ? S_OK : handoff.base->PresentRetainedBase(handoff.retry_base));
       } else {
-        result = handoff.base->Present(sync, flags);
+        result = handoff.base->PresentHostBase(sync, flags, physical);
       }
       if (result == S_OK) {
         if (!accepted_retry) ++handoff.base_outputs;  // An already presented B only owes the app receipt.
@@ -1138,6 +1267,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         owner.receipt = {};
       }
       if (result == S_OK) {
+        owner.AcceptSource(physical, sync, flags);
         account_accepted(1, entered, std::move(physical));
       }
       return result;
@@ -1203,6 +1333,9 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         if (owner.receipt.generation_scheduled) {
           owner.status.generated_dispatches += native.sdk_present.framesPresented - 1;
         }
+        owner.AcceptSource(native.physical, sync, flags, native.sdk_result < 0,
+            native.planned_outputs == owner.source_attempt.run.multiplier && native.PresentIdBound()
+                && native.interpolation_enabled && native.resources_tagged && !native.reset_history);
         account_accepted(AcceptedGroupReservation(native), entered, native.physical);
       }
     }
@@ -1243,6 +1376,7 @@ inline void Disable(void* context) noexcept {
   std::unique_lock lock(owner.mutex);
   owner.SetOutputFps(live_fps);
   if (FAILED(CancelPendingLocked(&owner))) return;
+  owner.ResetDynamic();
   if (owner.window == nullptr) {
     owner.receipt = {};
     return;
@@ -1389,6 +1523,7 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
   owner.diagnostics.resize_begin_result = result;
   if (result >= 0 && SUCCEEDED(failure)) {
     owner.ResetOutputLimit();
+    owner.ResetDynamic();
   }
   owner.status.sdk_return_code = static_cast<uint32_t>(result);
   owner.status.enabled = false;
@@ -1485,14 +1620,16 @@ inline sdk::SettingsStatus ApplySettings(void* context, const sdk::Settings& set
     owner.SetOutputFps(settings.output_fps);
   }
   if (owner.handoff != nullptr) return owner.diagnostics.settings;
-  return owner.window->ApplySettings(settings);
+  return owner.window->ApplySettings(SelectSourceSettings(owner, settings));
 }
 
 inline Diagnostics QueryDiagnostics(void* context) noexcept {
   if (context == nullptr) return {};
   auto& owner = *static_cast<Owner*>(context);
-  std::shared_lock lock(owner.mutex);
+  std::unique_lock lock(owner.mutex);
+  owner.DrainDynamic();
   auto diagnostics = owner.diagnostics;
+  diagnostics.dynamic = owner.dynamic.Read();
   if (owner.window != nullptr) {
     diagnostics.settings = owner.window->ReadSettings();
     diagnostics.pacing_owner = owner.window->ReadPacingOwner();

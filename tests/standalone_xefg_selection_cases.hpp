@@ -132,7 +132,8 @@ struct Fixture : handoff::Fixture {
           frame->color_version = source->application_attempt;
           frame->motion = state.motion_texture.Get();
           frame->depth = state.depth_texture.Get();
-          frame->enabled = true;
+          frame->enabled = state.dynamic_guides_available;
+          frame->source_time_ns = sdk::sdk_direct::internal::ToNs(sdk::sdk_direct::Qpc());
           frame->nr_edited = true;
           return true;
         }, .submitted = +[](const dxgi::Dx12SourceFrame*, const backend::WindowReceiptDx12* receipt,
@@ -287,6 +288,38 @@ bool Run(const Check& check) {
   check(run(SELECTIONS[4], {"4x Auto", 3, sdk::PacingMode::DRIVER_PREFERRED, backend::PacingOwner::INTEL_SDK}, false),
         "automatic 4x uses Intel after an unavailable strict NVIDIA selection");
   return directed_passed;
+}
+
+template <typename Check>
+void RunDynamic(const Check& check) {
+  Fixture fixture;
+  if (!fixture.Initialize(LEGACY) || !fixture.SubmitSource() || !fixture.SubmitSource()) {
+    check(false, "initialize and establish actual legacy fixed 2x on one physical writer");
+    return;
+  }
+  fixture.requested_dynamic = {.enabled = true, .maximum = 4, .target_fps = 116};
+  const auto status = [&] { return adapter::QueryDiagnostics(fixture.managed).dynamic; };
+  const auto step = [&] { return fixture.SubmitSource(); };
+  if (!step() || !handoff::Await([&] { return status().applied == 2; })) {
+    check(false, "an Auto 2x intent requires a new actual physical I1 and B");
+    return;
+  }
+  const auto enabled = status();
+  check(enabled.intent != 0 && enabled.desired == 2 && enabled.applied == 2 && enabled.accepted_mask == 3
+            && enabled.start == sdk::DynamicStart::CONFIRMED_OUTPUT,
+        "the real adapter uses its last confirmed fixed pair to start a fresh Auto 2x intent");
+  fixture.dynamic_guides_available = false;
+  check(step() && handoff::Await([&] { return status().delivery == sdk::DynamicDelivery::BASE_ONLY; })
+            && status().intent == enabled.intent && status().desired == 2 && status().applied == 0
+            && status().last_confirmed == 2 && status().accepted_mask == 1,
+        "a real base-only source does not advertise the preceding Auto 2x pair");
+  fixture.dynamic_guides_available = true;
+  check(step() && step() && handoff::Await([&] { return status().applied == 2; })
+            && status().intent == enabled.intent && status().accepted_mask == 3,
+        "the same intent recovers only after its own new physical I1 and B");
+  fixture.requested_dynamic.enabled = false;
+  check(step() && status().intent == 0 && fixture.requested == 1 && fixture.physical->Chain() == fixture.original_chain,
+        "disabling XeFG Auto restores the saved ordinary legacy mode on the original chain");
 }
 
 template <typename Check>

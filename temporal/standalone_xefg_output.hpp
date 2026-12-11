@@ -1115,6 +1115,10 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   HRESULT STDMETHODCALLTYPE Present(UINT interval, UINT flags) override { return PresentOutput(interval, flags, nullptr, false); }
+
+  HRESULT PresentHostBase(UINT interval, UINT flags, std::shared_ptr<standalone_xefg::PhysicalGroup> physical) noexcept {
+    return PresentOutput(interval, flags, nullptr, false, std::move(physical));
+  }
   HRESULT STDMETHODCALLTYPE Present1(UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) override {
     return PresentOutput(interval, flags, parameters, true);
   }
@@ -1414,6 +1418,7 @@ class SwapChain final : public IDXGISwapChain4 {
     bool parameters = false;
     bool scroll = false;
     bool display_paced = false;
+    std::shared_ptr<standalone_xefg::PhysicalGroup> host_receipt;
   };
 
   struct BaseOutputReceipt {
@@ -1500,7 +1505,8 @@ class SwapChain final : public IDXGISwapChain4 {
     return result;
   }
 
-  HRESULT PresentOutput(UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters, bool is_present1) noexcept {
+  HRESULT PresentOutput(UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters, bool is_present1,
+                        std::shared_ptr<standalone_xefg::PhysicalGroup> host_receipt = {}) noexcept {
     if ((flags & DXGI_PRESENT_TEST) != 0) {
       return (is_present1 ? physical_->Present1(interval, flags, parameters) : physical_->Present(interval, flags));
     }
@@ -1625,7 +1631,7 @@ class SwapChain final : public IDXGISwapChain4 {
       return result;
     }
     Output item{.handoff = OutputQpc(), .caller = GetCurrentThreadId(), .interval = interval,
-                .flags = flags, .present1 = is_present1, .parameters = parameters != nullptr};
+                .flags = flags, .present1 = is_present1, .parameters = parameters != nullptr, .host_receipt = std::move(host_receipt)};
     if (parameters != nullptr) {
       if (parameters->DirtyRectsCount != 0) {
         try {
@@ -2023,7 +2029,7 @@ class SwapChain final : public IDXGISwapChain4 {
               }
               issued = true;
               const bool observe = recovered.physical != nullptr || base_receipt.physical != nullptr
-                  || confirmation.physical != nullptr;
+                  || confirmation.physical != nullptr || item.host_receipt != nullptr;
               if (observe) observed_entry = OutputQpc();
               result = (item.present1 ? physical_->Present1(item.interval, flags, item.parameters ? &damage : nullptr)
                                       : physical_->Present(item.interval, flags));
@@ -2107,7 +2113,9 @@ class SwapChain final : public IDXGISwapChain4 {
         }
       }
       if (result == S_OK) {
-        if (recovered.physical != nullptr) {
+        if (item.host_receipt != nullptr) {
+          item.host_receipt->Accepted(0, observed_return, PacingOwner::UNCONFIRMED, observed_entry, true);
+        } else if (recovered.physical != nullptr) {
           recovered.physical->Accepted(0, observed_return, PacingOwner::UNCONFIRMED, observed_entry,
                                        recovered.physical_range_known);
         } else if (base_receipt.physical != nullptr) {

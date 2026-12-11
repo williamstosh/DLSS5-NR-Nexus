@@ -62,6 +62,11 @@ int main() {
   if (standalone_xefg_selection_cases::Run(check)) {
     std::cout << "PASS standalone XeFG five-state directed selections (20) evidence=WARP+MOCK\n";
   }
+  const auto auto_selection_begin = failures;
+  standalone_xefg_selection_cases::RunDynamic(check);
+  if (failures == auto_selection_begin) {
+    std::cout << "PASS standalone XeFG Auto 2x physical apply, base-only and recovery evidence=WARP+MOCK\n";
+  }
   const auto software_selection_begin = failures;
   standalone_xefg_selection_cases::RunSoftware(check);
   if (failures == software_selection_begin) {

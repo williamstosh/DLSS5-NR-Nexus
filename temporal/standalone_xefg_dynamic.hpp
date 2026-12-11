@@ -1,0 +1,260 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <span>
+
+#include "../temporal_fg_api.hpp"
+#include "dynamic_fg_feedback.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
+
+enum class DynamicDelivery { PREPARING, CONFIRMED, BASE_ONLY, UNAVAILABLE };
+enum class DynamicStart { FIXED_SETTING, CONFIRMED_OUTPUT, DEFAULT };
+
+struct DynamicStatus {
+  uint64_t intent = 0;
+  uint32_t desired = 0, applied = 0, last_confirmed = 0, multiplier_seen = 0;
+  uint32_t accepted_mask = 0, legal = 0;
+  double physical_fps = 0.;
+  dynamic_fg::Goal goal;
+  uint32_t external_output = 0;
+  DynamicDelivery delivery = DynamicDelivery::PREPARING;
+  DynamicStart start = DynamicStart::DEFAULT;
+  PacingOwner first_owner = PacingOwner::UNCONFIRMED;
+  dynamic_fg::Action decision = dynamic_fg::Action::HOLD;
+};
+
+class DynamicOutput {
+ public:
+  struct Run {
+    uint64_t intent = 0;
+    uint32_t multiplier = 0;
+  };
+  struct Source {
+    Run run;
+    uint64_t epoch = 0, sequence = 0, color = 0;
+    int64_t source_ns = 0;
+    double wait_ms = 0.;
+    uint64_t nr_workload = 0;
+  };
+  struct Delivery {
+    Source source;
+    uint32_t accepted_mask = 0, multiplier = 0;
+    std::array<int64_t, dynamic_fg::MAX_MULTIPLIER> accepted_ns{};
+    PacingOwner first_owner = PacingOwner::UNCONFIRMED;
+    bool rejected = false, complete_range = true, attempted = false;
+  };
+
+  Run Select(dynamic_fg::Options options, uint32_t fixed, uint32_t possible) noexcept {
+    if (!options.enabled) {
+      if (options_.enabled) Invalidate();
+      options_ = options;
+      return {.multiplier = fixed};
+    }
+    const auto maximum = std::clamp(options.maximum, dynamic_fg::MIN_MULTIPLIER, dynamic_fg::MAX_MULTIPLIER);
+    const auto allowed = possible & ((1u << (maximum + 1)) - (1u << dynamic_fg::MIN_MULTIPLIER));
+    if (options_ != options || possible_ != possible || status_.intent == 0) {
+      const auto old_requested = status_.desired;
+      const auto actual = status_.last_confirmed;
+      const bool reconfigure = options_.enabled && status_.intent != 0;
+      const auto anchor = (reconfigure && old_requested != 0 ? old_requested : actual != 0 ? actual : fixed);
+      status_.start = (actual != 0 ? DynamicStart::CONFIRMED_OUTPUT
+                                    : fixed != 0 ? DynamicStart::FIXED_SETTING : DynamicStart::DEFAULT);
+      if (possible_ != possible) refused_ &= possible;
+      possible_ = possible;
+      const auto legal = allowed & ~refused_;
+      const auto preferred = (anchor < dynamic_fg::MIN_MULTIPLIER ? dynamic_fg::MIN_MULTIPLIER : anchor);
+      const bool own_two_failed = reconfigure && old_requested == 2 && (refused_ & (1u << 2)) != 0;
+      policy_.Reset(preferred, legal, own_two_failed);
+      status_.legal = legal;
+      Issue(policy_.Desired(), dynamic_fg::Action::INITIAL);
+      options_ = options;
+    }
+    return {.intent = status_.intent, .multiplier = status_.desired};
+  }
+
+  void Refused(Run run) noexcept {
+    if (run.intent == 0 || run.intent != status_.intent || run.multiplier != status_.desired) return;
+    refused_ |= 1u << run.multiplier;
+    status_.legal &= ~(1u << run.multiplier);
+    const auto decision = policy_.Refused(run.multiplier);
+    if (decision.multiplier != run.multiplier) {
+      Issue(decision.multiplier, decision.action);
+    } else {
+      status_.applied = 0;
+      status_.delivery = DynamicDelivery::UNAVAILABLE;
+    }
+  }
+
+  void Invalidate() noexcept {
+    unapplied_ = {};
+    const auto last = status_.last_confirmed;
+    status_ = {.last_confirmed = last};
+    window_.Reset();
+    prior_ = {};
+    latest_ = {};
+    costs_ = {};
+    options_ = {};
+    possible_ = 0;
+    refused_ = 0;
+    scope_initialized_ = false;
+    change_start_ns_ = 0;
+    change_losses_ = 0;
+  }
+
+  DynamicStatus Read() const noexcept { return status_; }
+
+  void Observe(const Delivery& frame, const dynamic_fg::Limits& limits) noexcept {
+    const auto& source = frame.source;
+    const auto accepted = frame.accepted_mask;
+    if (source.sequence == 0 || (latest_.epoch == source.epoch && latest_.sequence >= source.sequence)
+        || latest_.epoch > source.epoch || !(accepted & 1u)) return;
+    const bool confirmed = (accepted & 3u) == 3u && frame.multiplier == source.run.multiplier;
+    latest_ = source;
+    if ((accepted & 3u) == 3u && (confirmed || source.run.intent == 0)) status_.last_confirmed = frame.multiplier;
+    if (source.run.intent == 0 || source.run.intent != status_.intent || source.run.multiplier != status_.desired) return;
+    const auto& actual = frame.accepted_ns;
+    status_.accepted_mask = accepted;
+    status_.multiplier_seen = frame.multiplier;
+    status_.first_owner = ((accepted & 2u) != 0 ? frame.first_owner : PacingOwner::UNCONFIRMED);
+    status_.applied = confirmed ? frame.multiplier : 0;
+    status_.delivery = confirmed ? DynamicDelivery::CONFIRMED : frame.rejected ? DynamicDelivery::UNAVAILABLE : DynamicDelivery::BASE_ONLY;
+    status_.external_output = limits.external_output;
+    status_.goal = dynamic_fg::ResolveGoal(options_, limits);
+
+    const auto base = actual[0];
+    const bool epoch_changed = prior_.source.sequence != 0 && prior_.source.epoch != source.epoch;
+    const bool work_changed = scope_initialized_ && (limits != limits_ || source.nr_workload != workload_ || epoch_changed);
+    if (work_changed) {
+      window_.Reset();
+      status_.physical_fps = 0.;
+      prior_ = {};
+      costs_ = {};
+      change_start_ns_ = 0;
+      change_losses_ = 0;
+      // Keep this already-issued mode. Neither an environmental change nor
+      // a stale trial can choose a different mode without fresh observations.
+      policy_.Reset(status_.desired, status_.legal, true);
+    }
+    scope_initialized_ = true;
+    limits_ = limits;
+    workload_ = source.nr_workload;
+    if (change_start_ns_ == 0) change_start_ns_ = source.source_ns;
+    if (!confirmed) {
+      if (!intent_confirmed_) {
+        change_losses_ += source.run.multiplier - std::popcount(accepted);
+        const bool comparable_attempt = frame.attempted && frame.complete_range;
+        if (!comparable_attempt || unapplied_.epoch != source.epoch
+            || unapplied_.sequence + 1 != source.sequence || base <= unapplied_.base) {
+          unapplied_ = {.epoch = source.epoch, .sequence = source.sequence, .base = base, .start = (comparable_attempt ? base : 0)};
+          return;
+        }
+        if (unapplied_.start == 0) unapplied_.start = base;
+        unapplied_.sequence = source.sequence;
+        unapplied_.base = base;
+        const auto duration = Milliseconds(base - unapplied_.start) / 1000.;
+        if (duration >= 2.) {
+          const auto decision = policy_.Observe({.multiplier = source.run.multiplier, .seconds = duration, .request_unapplied = true},
+              status_.goal, CurrentCost());
+          if (decision.multiplier != status_.desired) Issue(decision.multiplier, decision.action);
+        }
+        return;
+      }
+    } else if (!intent_confirmed_) {
+      intent_confirmed_ = true;
+      if (from_ >= dynamic_fg::MIN_MULTIPLIER && from_ != status_.desired && change_start_ns_ > 0 && base >= change_start_ns_) {
+        auto& cost = costs_[from_][status_.desired];
+        cost = {.recovery_seconds = Milliseconds(base - change_start_ns_) / 1000., .changes_lost = change_losses_};
+      }
+    }
+    if (!frame.complete_range) {
+      window_.Reset();
+      prior_ = {};
+      return;
+    }
+    const auto previous = prior_;
+    prior_ = frame;
+    if (previous.source.sequence == 0 || previous.source.epoch != source.epoch
+        || previous.source.sequence + 1 != source.sequence || !(base > previous.accepted_ns[0])
+        || source.source_ns <= previous.source.source_ns || previous.source.source_ns <= 0
+        || base < source.source_ns) {
+      window_.Reset();
+      return;
+    }
+
+    std::array<double, dynamic_fg::MAX_MULTIPLIER> gaps{};
+    size_t used = 0;
+    auto preceding = previous.accepted_ns[0];
+    for (uint32_t phase = 1; phase < source.run.multiplier; ++phase) {
+      if (!(accepted & (1u << phase))) continue;
+      if (actual[phase] < preceding || actual[phase] > base) {
+        window_.Reset();
+        return;
+      }
+      gaps[used++] = Milliseconds(actual[phase] - preceding);
+      preceding = actual[phase];
+    }
+    gaps[used++] = Milliseconds(base - preceding);
+    const auto evidence = window_.Record({.elapsed_ms = Milliseconds(base - previous.accepted_ns[0]),
+        .source_interval_ms = Milliseconds(source.source_ns - previous.source.source_ns),
+        .source_wait_ms = source.wait_ms, .base_age_ms = Milliseconds(base - source.source_ns),
+        .gaps_ms = std::span(gaps).first(used), .accepted_mask = accepted,
+        .pacing_mask = (accepted & 2u) != 0 ? 1u << static_cast<uint32_t>(frame.first_owner) : 0u},
+        source.run.multiplier, dynamic_fg::Evidence::PHYSICAL);
+    if (!evidence) return;
+    status_.physical_fps = evidence->Fps();
+    const auto decision = policy_.Observe(*evidence, status_.goal, CurrentCost(), &costs_[source.run.multiplier]);
+    status_.decision = decision.action;
+    if (decision.multiplier != status_.desired) Issue(decision.multiplier, decision.action);
+  }
+
+ private:
+  static double Milliseconds(int64_t ns) noexcept { return static_cast<double>(ns) / 1'000'000.; }
+  dynamic_fg::Cost CurrentCost() const noexcept {
+    return from_ <= dynamic_fg::MAX_MULTIPLIER ? costs_[from_][status_.desired] : dynamic_fg::Cost{};
+  }
+
+  void Issue(uint32_t multiplier, dynamic_fg::Action action) noexcept {
+    from_ = status_.last_confirmed;
+    status_.intent = ++serial_;
+    status_.desired = multiplier;
+    status_.applied = 0;
+    status_.accepted_mask = 0;
+    status_.multiplier_seen = 0;
+    status_.physical_fps = 0.;
+    status_.delivery = DynamicDelivery::PREPARING;
+    status_.first_owner = PacingOwner::UNCONFIRMED;
+    status_.decision = action;
+    window_.Reset();
+    prior_ = {};
+    intent_confirmed_ = false;
+    change_start_ns_ = 0;
+    change_losses_ = 0.;
+    unapplied_ = {};
+  }
+
+  struct Unapplied {
+    uint64_t epoch = 0, sequence = 0;
+    int64_t base = 0, start = 0;
+  } unapplied_;
+
+  dynamic_fg::Options options_;
+  dynamic_fg::Limits limits_;
+  dynamic_fg::Controller policy_;
+  dynamic_fg::FeedbackWindow window_;
+  std::array<dynamic_fg::Controller::NeighborCosts, dynamic_fg::MAX_MULTIPLIER + 1> costs_{};
+  DynamicStatus status_;
+  Delivery prior_;
+  Source latest_;
+  uint64_t serial_ = 0, workload_ = 0;
+  uint32_t from_ = 0, possible_ = 0, refused_ = 0;
+  bool intent_confirmed_ = false, scope_initialized_ = false;
+  int64_t change_start_ns_ = 0;
+  double change_losses_ = 0.;
+};
+
+}  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg

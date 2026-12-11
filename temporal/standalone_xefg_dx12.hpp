@@ -38,6 +38,7 @@
 #include "standalone_xefg_compatibility.hpp"
 #include "standalone_xefg_direct.hpp"
 #include "standalone_xefg_guides.hpp"
+#include "standalone_xefg_dynamic.hpp"
 #include "standalone_xefg_output.hpp"
 #include "standalone_xefg_output_factory.hpp"
 
@@ -244,6 +245,7 @@ struct Settings {
   uint32_t xell_minimum_interval_us = 0;
   PacingMode pacing_mode = PacingMode::DRIVER_PREFERRED;
   uint32_t output_fps = 0;
+  dynamic_fg::Options dynamic;
 };
 
 enum class SettingState : uint8_t {
