@@ -704,6 +704,9 @@ struct WindowPacingFixture {
     };
     if (phase_misses) {
       window.timer_latency_ = 6ms;
+      // The playout calculation may already have moved B for an opportunity
+      // that ultimately did not produce any physical I.
+      window.pending_->used_optional_slot = true;
       publish();
     }
     if (phase_reaches) {
@@ -770,6 +773,8 @@ struct WindowPacingFixture {
                 << " timer_ms=" << Milliseconds(window.timer_latency_) << '\n';
     }
     Check(delivered, "VFG stages and accepts one B on the fixed grid via bounded nonblocking retries");
+    Check(window.LastClosedMode().multiplier == (generated != 0 ? batch->multiplier : 0),
+          "a fixed-mode anchor requires this B's own physical I, not a planned optional slot");
     if (phase_misses) {
       if (window.last_fixed_slot_ != ANCHOR_REFRESH + 1 || test.presents[0].entered >= anchor + 100ms) {
         std::cerr << "fixed missed I chose slot=" << window.last_fixed_slot_.value_or(-1)

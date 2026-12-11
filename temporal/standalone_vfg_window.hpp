@@ -3123,8 +3123,8 @@ inline HRESULT Window::PresentPhysical(
     if (phase != 0) {
       last_dynamic_multiplier_ = pending.run.dynamic ? pending.run.multiplier : 0;
     }
+    pending.delivery.accepted |= 1u << phase;
     if (pending.run.dynamic) {
-      pending.delivery.accepted |= 1u << phase;
       pending.delivery.pictures[phase] = {.returned = returned, .ordinal = ordinal, .clock_epoch = pacing_epoch_,
           .external_clock = DriverClock(sync, flags), .pacing = (metered ? PacingOwner::NVIDIA_DRIVER : phase != 0 ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED)};
     }
@@ -4427,8 +4427,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       dynamic_delivery_ = std::move(delivery);
     }
     if (result == S_OK) {
-      // Optional output is set only by a successful physical I of this B's batch.
-      closed_mode_ = (pending.used_optional_slot && batch != nullptr
+      const bool has_interpolation = (pending.delivery.accepted & ~1u) != 0;
+      closed_mode_ = (has_interpolation && batch != nullptr
                           ? ClosedMode{.multiplier = batch->multiplier, .model = batch->model} : ClosedMode{});
       last_fixed_slot_ = chosen_slot;
       if (last_fixed_slot_ && sync > 1) *last_fixed_slot_ += sync - 1;
