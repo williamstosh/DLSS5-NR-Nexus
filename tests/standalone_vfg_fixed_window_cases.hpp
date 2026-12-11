@@ -332,6 +332,15 @@ struct WindowPacingFixture {
           .arrival = Clock::time_point{8ms}, .completed = Clock::time_point{22ms}, .accepted = 1,
           .refused_multipliers = (1u << 2), .usable = true, .preparation = WindowResult::FAILED}, settings);
       ++slot.frame.source_sequence;
+      settings.dynamic.maximum = 2;
+      const auto limited = input.SelectSourceRun(slot.frame, settings);
+      ++slot.frame.source_sequence;
+      input.confirmed_mode_ = {.multiplier = 3, .model = settings.model};
+      settings.dynamic.maximum = 4;
+      const auto lifted = input.SelectSourceRun(slot.frame, settings);
+      d3d12_test::Check(limited.multiplier == 2 && lifted.multiplier == 2 && !input.dynamic_.scope,
+                       "editing the maximum alone does not install a previously failed 2x or skip it");
+      ++slot.frame.source_sequence;
       settings.dynamic.target_fps = 100;
       const auto retry = input.SelectSourceRun(slot.frame, settings);
       d3d12_test::Check(retry.multiplier == 2 && retry.intent != slot.run.intent && input.dynamic_.applied == 0

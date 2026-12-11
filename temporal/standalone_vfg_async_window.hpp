@@ -115,7 +115,7 @@ class AsyncWindow {
     Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
     Clock::time_point sample_begin, measured_begin, measured_at;
     uint64_t intent = 0, last_source = 0, window_serial = 0;
-    uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0, refused = 0;
+    uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0, refused = 0, refused_model = 0;
     dynamic_fg::Decision decision;
     dynamic_fg::Goal goal;
   };
@@ -134,7 +134,7 @@ class AsyncWindow {
   bool SourceBudgetEligible(const Settings& settings, SourceRun run = {}) const noexcept;
   bool SourceBudgetAvailable(const Settings& settings, uint64_t epoch, SourceRun run = {}) const noexcept;
   SourceRun SelectSourceRun(const WindowFrameDx12& frame, const Settings& settings) noexcept;
-  void StartDynamic(const dynamic_fg::Options& options, uint32_t start, uint32_t refused = 0) noexcept;
+  void StartDynamic(const dynamic_fg::Options& options, uint32_t start, uint32_t refused = 0, uint32_t model = 0) noexcept;
   void ObserveDynamic(const Slot& slot, const DynamicDelivery& delivery, const Settings& settings) noexcept;
   void PublishDynamicStatus(const Settings& settings) noexcept;
   void NotifySourceCadenceChange() noexcept {
@@ -414,8 +414,8 @@ inline SourceRun AsyncWindow::SelectSourceRun(const WindowFrameDx12& frame, cons
       const auto start = (confirmed_mode_.model == settings.model && confirmed_mode_.multiplier != 0
                               ? confirmed_mode_.multiplier : settings.multiplier);
       // Changing T or Mmax does not restore resource-capability bits.
-      const auto refused = (dynamic_.scope && dynamic_.scope->model == settings.model ? dynamic_.refused : 0u);
-      StartDynamic(settings.dynamic, start, refused);
+      const auto refused = (dynamic_.refused_model == settings.model ? dynamic_.refused : 0u);
+      StartDynamic(settings.dynamic, start, refused, settings.model);
     }
     run = {.multiplier = dynamic_.requested, .dynamic = true, .intent = dynamic_.intent};
     if (frame.nr_edited && chain_ != nullptr) {
@@ -832,12 +832,13 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
   }
 }
 
-inline void AsyncWindow::StartDynamic(const dynamic_fg::Options& options, uint32_t start, uint32_t refused) noexcept {
+inline void AsyncWindow::StartDynamic(const dynamic_fg::Options& options, uint32_t start, uint32_t refused, uint32_t model) noexcept {
   const bool retain_two = dynamic_.requested == vfg::MIN_MULTIPLIER
       && dynamic_.controller.Active() == vfg::MIN_MULTIPLIER && (refused & (1u << vfg::MIN_MULTIPLIER)) != 0;
   dynamic_ = {};
   dynamic_.options = options;
   dynamic_.refused = refused;
+  dynamic_.refused_model = model;
   prior_source_wait_ = {};
   const auto highest = std::clamp(options.maximum, vfg::MIN_MULTIPLIER, vfg::MAX_MULTIPLIER);
   const auto range = (1u << (highest + 1)) - (1u << dynamic_fg::MIN_MULTIPLIER);
@@ -873,7 +874,7 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
     const bool same_generation = state.scope->generation == scope.generation && state.scope->source_epoch == scope.source_epoch;
     const auto prior_intent = state.intent;
     const auto start = (mode_delivered || state.applied == 0 ? run.multiplier : state.applied);
-    StartDynamic(settings.dynamic, start, delivery.refused_multipliers);
+    StartDynamic(settings.dynamic, start, delivery.refused_multipliers, delivery.model);
     if (!same_generation || state.requested != run.multiplier) {
       state.scope = scope;
       return;
@@ -898,6 +899,7 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
   const auto new_refusals = delivery.refused_multipliers & ~state.refused;
   if (new_refusals != 0) {
     state.refused |= new_refusals;
+    state.refused_model = delivery.model;
     for (uint32_t mode = vfg::MIN_MULTIPLIER; mode <= vfg::MAX_MULTIPLIER; ++mode) {
       if ((new_refusals & (1u << mode)) != 0) state.controller.Refused(mode);
     }
