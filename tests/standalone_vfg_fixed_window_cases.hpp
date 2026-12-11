@@ -464,11 +464,14 @@ struct WindowPacingFixture {
                                                                             : dynamic_fg::Action::RESTORE),
                        "the same physical clock accepts or rejects a probe only from its measured delivery");
     }
-    enum class TrialChange { OWNER, CLOCK, UNKNOWN_PROFILE, LIMIT, MONITOR };
+    enum class TrialChange { OWNER, CLOCK, UNKNOWN_PROFILE, FALLBACK_REFERENCE, UNOBSERVABLE, SWITCH_COST, LIMIT, REVOKED, MONITOR };
     for (const auto change : {TrialChange::OWNER, TrialChange::CLOCK, TrialChange::UNKNOWN_PROFILE,
-                              TrialChange::LIMIT, TrialChange::MONITOR}) {
+                              TrialChange::FALLBACK_REFERENCE, TrialChange::UNOBSERVABLE, TrialChange::SWITCH_COST,
+                              TrialChange::LIMIT, TrialChange::REVOKED, TrialChange::MONITOR}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
-      const bool reacquire = change == TrialChange::CLOCK || change == TrialChange::UNKNOWN_PROFILE;
+      const bool new_constraint = change == TrialChange::LIMIT || change == TrialChange::REVOKED || change == TrialChange::MONITOR;
+      const bool reacquire = change != TrialChange::OWNER && !new_constraint;
+      const bool tearing_reference = change == TrialChange::FALLBACK_REFERENCE;
       const Settings settings{.enabled = true, .multiplier = 3, .prefer_driver_pacing = true,
                               .dynamic = {.enabled = true, .maximum = 4, .target_fps = (reacquire ? 0u : 116u)}};
       // Isolate the upper neighbor; this simulated runtime has refused 2x.
@@ -477,8 +480,9 @@ struct WindowPacingFixture {
       auto at = Clock::time_point{1s};
       uint32_t ordinal = 0, profile_cap = 116;
       uintptr_t monitor = 1;
-      uint64_t epoch = 3, external = (3ull << 32) | 116;
-      const auto close = [&](Clock::duration step, bool nexus_first, std::optional<uint64_t> first_clock = {}) {
+      uint64_t epoch = 3, external = (3ull << 32) | 116, driver_limit_epoch = 0;
+      const auto close = [&](Clock::duration step, bool nexus_first, std::optional<uint64_t> first_clock = {},
+                             bool images = true) {
         const auto source = ++slot.frame.source_sequence;
         slot.frame.source_epoch = 7;
         const auto mode = input.dynamic_.requested;
@@ -486,14 +490,16 @@ struct WindowPacingFixture {
         at += mode * step;
         const auto arrival = at - 35ms;
         slot.queued_base.accepted = arrival + 1ms;
+        const auto output_mode = (tearing_reference ? dynamic_fg::DisplayMode::TEARING : dynamic_fg::DisplayMode::VRR);
         DynamicDelivery delivery{.limits = {.external_output = static_cast<uint32_t>(external), .refresh_hz = 120.,
-                                           .display = dynamic_fg::DisplayMode::VRR},
+                                           .display = output_mode},
             .run = slot.run, .generation = 1, .clock_epoch = epoch, .external_clock = external,
-            .source_epoch = 7, .source_sequence = source, .display_monitor = monitor, .model = settings.model,
+            .driver_limit_epoch = driver_limit_epoch, .source_epoch = 7, .source_sequence = source, .display_monitor = monitor, .model = settings.model,
             .driver_limit_hint = profile_cap, .allow_tearing = true,
-            .arrival = arrival, .completed = at, .accepted = (1u << mode) - 1, .gpu_readable = ((1u << mode) - 1) & ~1u,
+            .arrival = arrival, .completed = at, .accepted = (images ? (1u << mode) - 1 : 1u),
+            .gpu_readable = (images ? ((1u << mode) - 1) & ~1u : 0u),
             .usable = true, .prefer_driver = true, .preparation = WindowResult::READY};
-        for (uint32_t phase = 1; phase < mode; ++phase) {
+        for (uint32_t phase = 1; images && phase < mode; ++phase) {
           delivery.pictures[phase] = {.returned = at - (mode - phase) * step, .ordinal = ++ordinal,
               .clock_epoch = delivery.clock_epoch,
               .external_clock = (phase == 1 ? first_clock.value_or(external) : external),
@@ -509,19 +515,41 @@ struct WindowPacingFixture {
         d3d12_test::Check(input.dynamic_.window_serial > serial && input.dynamic_.last_window,
                          "each replay supplies a full physical-count window");
       };
-      score(8772us);
-      score(8772us);
+      const auto incumbent_step = (change == TrialChange::SWITCH_COST ? 9091us : 8772us);
+      score(incumbent_step);
+      score(incumbent_step);
       d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.decision.action == dynamic_fg::Action::PROBE_UP,
                        "a measured deficit at 3x starts a trial of the legal higher mode");
       if (reacquire) {
         const auto trial = input.dynamic_.intent;
+        if (change == TrialChange::SWITCH_COST) {
+          for (int n = 0; n < 12; ++n) {
+            close(8772us, false, {}, false);
+          }
+        }
         const auto old_clock = std::exchange(external, 0);
-        if (change == TrialChange::UNKNOWN_PROFILE) profile_cap = 0;
+        if (change == TrialChange::UNKNOWN_PROFILE) {
+          profile_cap = 0;
+        }
         close(8772us, false, old_clock);
         d3d12_test::Check(input.dynamic_.intent == trial && input.dynamic_.applied == 4
                              && input.confirmed_mode_.multiplier == 4 && input.dynamic_.controller.Active() == 3
-                             && input.dynamic_.controller.Changing() && input.dynamic_.goal.effective == 116.,
-                         "briefly unknown E preserves the 3x trial anchor despite real 4x I and B");
+                             && input.dynamic_.controller.Changing()
+                             && input.dynamic_.goal.effective == (tearing_reference ? 120. : 116.),
+                         "a temporary fallback reference is live, but real 4x does not replace its 3x trial incumbent");
+        if (change == TrialChange::SWITCH_COST) {
+          d3d12_test::Check(input.dynamic_.conversion_cost.changes_lost > 20.,
+                           "the frozen 110-FPS baseline still prices a switch across a lost-clock first 4x receipt");
+        }
+        if (change == TrialChange::UNOBSERVABLE) {
+          for (int n = 0; n < 100 && input.dynamic_.requested == 4; ++n) {
+            close(8621us, false);
+          }
+          d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE
+                               && !input.dynamic_.last_window,
+                           "an entire 116-FPS interval on an unobserved external clock bounds the old trial without a score");
+          continue;
+        }
         // The returning clock changes identity, not the cap or the goal.
         profile_cap = 116;
         external = (5ull << 32) | 116;
@@ -530,15 +558,18 @@ struct WindowPacingFixture {
         d3d12_test::Check(!input.dynamic_.last_window && input.dynamic_.window.Empty()
                              && input.dynamic_.intent == trial && input.dynamic_.controller.Active() == 3,
                          "mixed clocks cannot finish a trial or pollute its next complete window");
-        score(8772us);
+        score(change == TrialChange::SWITCH_COST ? 8621us : 8772us);
         d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE,
-                         "the first comparable 4x window still restores its incumbent when it gains nothing");
+                         "the first comparable 4x window still restores when throughput fails to repay the trial");
         continue;
       }
-      if (change == TrialChange::LIMIT || change == TrialChange::MONITOR) {
+      if (new_constraint) {
         if (change == TrialChange::LIMIT) {
           profile_cap = 118;
           external = (5ull << 32) | profile_cap;
+        } else if (change == TrialChange::REVOKED) {
+          external = 0;
+          ++driver_limit_epoch;
         } else {
           monitor = 2;
         }

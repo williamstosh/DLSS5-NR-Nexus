@@ -94,6 +94,7 @@ struct DynamicDelivery {
   dynamic_fg::Limits limits;
   SourceRun run;
   uint64_t generation = 0, clock_epoch = 0, external_clock = 0, model_generation = 0;
+  uint64_t driver_limit_epoch = 0;
   uint64_t source_epoch = 0, source_sequence = 0;
   uintptr_t display_monitor = 0;
   uint32_t model = 0, sync_interval = 0, driver_limit_hint = 0;
@@ -992,7 +993,7 @@ class Window {
   std::optional<ModelSource> model_history_;
   Settings model_settings_;
   uint64_t input_value_ = 0, model_generation_ = 1, generation_ = 1;
-  uint64_t pacing_epoch_ = 0;
+  uint64_t pacing_epoch_ = 0, driver_limit_epoch_ = 0;
   uint64_t presented_model_generation_ = 0;
   std::optional<Source> history_;
   std::vector<pacing::SourceKnot> source_knots_;
@@ -3111,9 +3112,14 @@ inline HRESULT Window::PresentPhysical(
       const auto previous = last_physical_epoch_ == pacing_epoch_ ? last_output_submitted_ : Clock::time_point{};
       // A combined batch can invalidate its external clock, but must never
       // use its own metered spacing to confirm the independent FRL.
+      const auto confirmed_external = physical_return_clock_.OutputFps();
       submit_work = physical_return_clock_.Observe(probe, previous, called, returned, phase, clean_frl_sample,
                                                    SyncReturnReference(sync));
-      PublishDriverClock(physical_return_clock_.OutputFps());
+      const auto native_external = physical_return_clock_.OutputFps();
+      if (probe != 0 && confirmed_external != 0 && native_external == 0) {
+        ++driver_limit_epoch_;
+      }
+      PublishDriverClock(native_external);
     }
     if (!metered && (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
       // A blocking Present can return after the opportunity it consumed.
@@ -4410,6 +4416,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       delivery.clock_epoch = pacing_epoch_;
       delivery.external_clock = external;
       delivery.model_generation = presented_model_generation_;
+      delivery.driver_limit_epoch = driver_limit_epoch_;
       delivery.source_epoch = pending.source.epoch;
       delivery.source_sequence = pending.source.sequence;
       delivery.display_monitor = reinterpret_cast<uintptr_t>(monitor_);

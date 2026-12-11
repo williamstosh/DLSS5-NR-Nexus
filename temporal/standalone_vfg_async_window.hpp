@@ -98,7 +98,7 @@ class AsyncWindow {
   };
 
   struct DynamicScope {
-    uint64_t generation = 0, clock_epoch = 0, external_clock = 0, source_epoch = 0, nr_workload = 0;
+    uint64_t generation = 0, clock_epoch = 0, external_clock = 0, driver_limit_epoch = 0, source_epoch = 0, nr_workload = 0;
     uintptr_t display_monitor = 0;
     uint32_t model = 0, sync_interval = 0;
     bool allow_tearing = false, nr_edited = false, prefer_driver = false;
@@ -113,6 +113,7 @@ class AsyncWindow {
     std::optional<dynamic_fg::Sample> last_window;
     std::array<std::array<dynamic_fg::Cost, dynamic_fg::MAX_MULTIPLIER + 1>, dynamic_fg::MAX_MULTIPLIER + 1> costs{};
     dynamic_fg::Cost conversion_cost;
+    double transition_baseline_fps = 0.;
     Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
     Clock::time_point sample_begin, measured_begin, measured_at;
     uint64_t intent = 0, applied_intent = 0, last_source = 0, window_serial = 0;
@@ -861,7 +862,8 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       || delivery.source_epoch != slot.frame.source_epoch || delivery.source_sequence != slot.frame.source_sequence) return;
 
   const DynamicScope scope{.generation = delivery.generation, .clock_epoch = delivery.clock_epoch,
-      .external_clock = delivery.external_clock, .source_epoch = delivery.source_epoch,
+      .external_clock = delivery.external_clock, .driver_limit_epoch = delivery.driver_limit_epoch,
+      .source_epoch = delivery.source_epoch,
       .nr_workload = (run.nr_workload != 0 ? run.nr_workload
                       : delivery.nr_edited && state.scope ? state.scope->nr_workload : 0),
       .display_monitor = delivery.display_monitor, .model = delivery.model, .sync_interval = delivery.sync_interval,
@@ -886,10 +888,9 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
         ? scope.limits.external_output == state.confirmed_external_limit
         : state.confirmed_external_limit == 0 || delivery.driver_limit_hint == 0
             || delivery.driver_limit_hint == state.confirmed_external_limit);
-    if (scope.display_monitor != 0 && with_new_clock == scope && same_external_limit
-        && goal.effective > 0. && state.goal.effective == goal.effective) {
-      // A clock reacquisition invalidates the window, not the trial. A
-      // physically delivered candidate still needs its comparable result.
+    if (scope.display_monitor != 0 && with_new_clock == scope && same_external_limit) {
+      // The public target can temporarily come from the display reference.
+      // That fallback is not a new hard constraint or proof the trial won.
       state.window.Reset();
       state.last_window.reset();
       state.last_source = 0;
@@ -910,8 +911,17 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
     }
   }
   state.scope = scope;
-  if (scope.limits.external_output != 0) state.confirmed_external_limit = scope.limits.external_output;
+  if (scope.limits.external_output != 0) {
+    state.confirmed_external_limit = scope.limits.external_output;
+  }
   state.goal = goal;
+  const bool external_unknown = scope.limits.external_output == 0 && state.confirmed_external_limit != 0;
+  auto comparison_goal = goal;
+  if (external_unknown) {
+    auto previous_limits = scope.limits;
+    previous_limits.external_output = state.confirmed_external_limit;
+    comparison_goal = dynamic_fg::ResolveGoal(state.options, previous_limits);
+  }
   state.group_accepted_mask = delivery.accepted;
   state.preparation = delivery.preparation;
   if (mode_delivered) {
@@ -929,6 +939,8 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
     state.decision = decision;
     if (decision.multiplier == state.requested) return;
     state.from = state.applied;
+    state.transition_baseline_fps = (state.last_window && state.last_window->Valid()
+                                         && state.last_window->multiplier == state.from ? state.last_window->Fps() : 0.);
     state.requested = decision.multiplier;
     state.intent = ++next_dynamic_intent_;
     state.group_accepted_mask = 0;
@@ -967,12 +979,12 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       state.transition_outputs += count;
       issued(state.controller.Observe({.multiplier = state.applied != 0 ? state.applied : run.multiplier,
                                        .seconds = elapsed, .request_unapplied = true},
-                                      state.goal, state.costs[state.from][run.multiplier]));
+                                      comparison_goal, state.costs[state.from][run.multiplier]));
       return;
     }
-    if (state.from != 0 && state.from != run.multiplier && state.last_window) {
+    if (state.from != 0 && state.from != run.multiplier && state.transition_baseline_fps > 0.) {
       state.conversion_cost = {.recovery_seconds = elapsed,
-          .changes_lost = std::max(0., state.last_window->Fps() * elapsed - state.transition_outputs - count)};
+          .changes_lost = std::max(0., state.transition_baseline_fps * elapsed - state.transition_outputs - count)};
       state.costs[state.from][run.multiplier] = state.conversion_cost;
     }
     state.applied = run.multiplier;
@@ -1030,13 +1042,21 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
   if (base_accepted) add(delivery.pictures[0].returned);
   state.last_physical = before;
   if (state.window.Empty()) state.sample_begin = previous;
-  if (const auto feedback = state.window.Record(
+  if (auto feedback = state.window.Record(
           {.elapsed_ms = Milliseconds(returned - previous), .source_interval_ms = Milliseconds(delivery.arrival - previous_arrival),
            .source_wait_ms = Milliseconds(slot.prior_source_wait),
            .base_age_ms = Milliseconds(returned - delivery.arrival), .gaps_ms = {gaps.data(), gaps_count},
            .accepted_mask = delivery.accepted, .readable_mask = delivery.gpu_readable, .missing_base = base_accepted ? 0u : 1u,
            .pacing_mask = pacing},
           run.multiplier, dynamic_fg::Evidence::PHYSICAL)) {
+    if (external_unknown) {
+      // A whole interval with an unobserved external bound can close a
+      // trial without evidence, but cannot score it or train a new move.
+      feedback->comparable = false;
+      state.last_window.reset();
+      issued(state.controller.Observe(*feedback, comparison_goal, state.conversion_cost, &state.costs[run.multiplier]));
+      return;
+    }
     // Mixed ownership changes which scores can be compared, not which
     // changes already failed at this target and workload.
     if (state.last_window && state.last_window->multiplier == run.multiplier && feedback->pacing_mask != 0
