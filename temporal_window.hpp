@@ -1819,8 +1819,7 @@ inline bool PrepareIndependentWindow(
     frame->source_sequence = source.source_sequence;
     stream.temporal_vfg_source.source_epoch = source.source_epoch;
     stream.temporal_vfg_source.source_sequence = source.source_sequence;
-    if (frame->nr_edited && independent_vfg_dynamic.load(std::memory_order_relaxed) != 0
-        && nr_adaptive_enabled.load(std::memory_order_relaxed)) {
+    if (frame->nr_edited && independent_vfg_dynamic.load(std::memory_order_relaxed) != 0) {
       // This receipt comes from the NR write in this same application turn,
       // rather than a requested resolution or the last UI sample.
       const temporal_backend::VfgNrWorkloadDxgi size{frame->source_epoch, frame->source_sequence,

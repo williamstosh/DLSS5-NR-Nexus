@@ -183,6 +183,28 @@ struct WindowPacingFixture {
       input.ObserveDynamic(slot, delivered, settings);
       d3d12_test::Check(input.dynamic_.applied == 3 && input.dynamic_.refused == (1u << 4),
                        "the lower choice becomes applied only from its own physical interpolation");
+      const auto deliver_nr = [&](uint64_t actual_workload) {
+        ++slot.frame.source_sequence;
+        slot.run.admission = slot.frame.source_sequence;
+        slot.run.intent = input.dynamic_.intent;
+        slot.run.nr_workload = actual_workload;
+        delivered.run = slot.run;
+        delivered.source_sequence = slot.frame.source_sequence;
+        delivered.nr_edited = true;
+        delivered.arrival += 30ms;
+        delivered.completed += 30ms;
+        input.ObserveDynamic(slot, delivered, settings);
+      };
+      deliver_nr(64u * 43u);
+      deliver_nr(64u * 43u);
+      const auto same_work = input.dynamic_.intent;
+      d3d12_test::Check(input.dynamic_.applied == 3 && input.dynamic_.scope->nr_workload == 64u * 43u,
+                       "actual NR geometry is comparable across consecutive groups");
+      deliver_nr(32u * 21u);
+      d3d12_test::Check(input.dynamic_.intent != same_work && !input.dynamic_.last_window
+                           && input.dynamic_.scope->nr_workload == 32u * 21u
+                           && input.dynamic_.scope->limits.nexus_output == 116,
+                       "new real NR geometry retires predictions without changing the hard output limit");
     }
     for (const bool more_sources : {false, true}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
