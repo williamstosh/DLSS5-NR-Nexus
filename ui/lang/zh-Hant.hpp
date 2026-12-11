@@ -2500,6 +2500,8 @@ inline constexpr Translation kZhHant[] = {
     {"Base frames only", "僅基礎影格"},
     {"Last confirmed multiplier", "上次確認的倍率"},
     {"Minimum dynamic multiplier", "動態倍率下限"},
+    {"Could not allocate frames for this multiplier.", "無法為此倍率配置補幀資源。"},
+    {"No interpolated frame was submitted.", "本組沒有提交插幀。"},
     {"Effective target FPS", "實際選檔目標影格率"},
     {"Full-refresh capacity", "全幅更新容量"},
     {"External output limit", "外部輸出上限"},

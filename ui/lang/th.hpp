@@ -2499,6 +2499,8 @@ inline constexpr Translation kTh[] = {
     {"Base frames only", "เฉพาะเฟรมพื้นฐาน"},
     {"Last confirmed multiplier", "ตัวคูณที่ยืนยันล่าสุด"},
     {"Minimum dynamic multiplier", "ตัวคูณไดนามิกขั้นต่ำ"},
+    {"Could not allocate frames for this multiplier.", "จัดสรรเฟรมสำหรับตัวคูณนี้ไม่ได้"},
+    {"No interpolated frame was submitted.", "ไม่มีการส่งเฟรมแทรก"},
     {"Effective target FPS", "FPS เป้าหมายที่ใช้จริง"},
     {"Full-refresh capacity", "ขีดจำกัดการรีเฟรชเต็มเฟรม"},
     {"External output limit", "ขีดจำกัด FPS ภายนอก"},

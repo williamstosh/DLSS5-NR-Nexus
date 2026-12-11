@@ -2499,6 +2499,8 @@ inline constexpr Translation kBg[] = {
     {"Base frames only", "Само базови кадри"},
     {"Last confirmed multiplier", "Последен потвърден множител"},
     {"Minimum dynamic multiplier", "Минимален динамичен множител"},
+    {"Could not allocate frames for this multiplier.", "Не могат да се заделят кадри за този множител."},
+    {"No interpolated frame was submitted.", "Не е подаден интерполиран кадър."},
     {"Effective target FPS", "Ефективна цел (FPS)"},
     {"Full-refresh capacity", "Капацитет при пълно опресняване"},
     {"External output limit", "Външен лимит на кадрите"},

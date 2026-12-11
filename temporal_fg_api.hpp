@@ -142,7 +142,7 @@ struct VfgDynamicStatusDxgi {
   uint32_t last_confirmed = 0, group_accepted_mask = 0;
   VfgDynamicDeliveryState delivery = VfgDynamicDeliveryState::PREPARING;
   WindowResult preparation = WindowResult::DISABLED;
-  bool rate_comparable = false;
+  bool rate_comparable = false, allocation_refused = false;
   bool operator==(const VfgDynamicStatusDxgi&) const = default;
 };
 

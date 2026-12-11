@@ -2499,6 +2499,8 @@ inline constexpr Translation kJa[] = {
     {"Base frames only", "ベースフレームのみ"},
     {"Last confirmed multiplier", "最後に確認した倍率"},
     {"Minimum dynamic multiplier", "動的倍率の下限"},
+    {"Could not allocate frames for this multiplier.", "この倍率のフレームを確保できませんでした。"},
+    {"No interpolated frame was submitted.", "補間フレームは送信されませんでした。"},
     {"Effective target FPS", "実効目標 FPS"},
     {"Full-refresh capacity", "全画面更新の上限"},
     {"External output limit", "外部の出力 FPS 上限"},

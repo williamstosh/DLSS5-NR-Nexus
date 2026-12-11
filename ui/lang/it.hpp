@@ -2499,6 +2499,8 @@ inline constexpr Translation kIt[] = {
     {"Base frames only", "Solo fotogrammi base"},
     {"Last confirmed multiplier", "Ultimo moltiplicatore confermato"},
     {"Minimum dynamic multiplier", "Moltiplicatore dinamico minimo"},
+    {"Could not allocate frames for this multiplier.", "Impossibile allocare fotogrammi per questo moltiplicatore."},
+    {"No interpolated frame was submitted.", "Non è stato inviato alcun fotogramma interpolato."},
     {"Effective target FPS", "FPS obiettivo effettivi"},
     {"Full-refresh capacity", "Capacità di aggiornamento completo"},
     {"External output limit", "Limite FPS esterno"},

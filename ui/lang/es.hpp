@@ -2499,6 +2499,8 @@ inline constexpr Translation kEs[] = {
     {"Base frames only", "Solo fotogramas base"},
     {"Last confirmed multiplier", "Último multiplicador confirmado"},
     {"Minimum dynamic multiplier", "Multiplicador dinámico mínimo"},
+    {"Could not allocate frames for this multiplier.", "No se pudieron reservar fotogramas para este multiplicador."},
+    {"No interpolated frame was submitted.", "No se envió ningún fotograma interpolado."},
     {"Effective target FPS", "FPS objetivo efectivos"},
     {"Full-refresh capacity", "Capacidad de refresco completo"},
     {"External output limit", "Límite de FPS externo"},

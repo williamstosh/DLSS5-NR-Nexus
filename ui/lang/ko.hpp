@@ -2499,6 +2499,8 @@ inline constexpr Translation kKo[] = {
     {"Base frames only", "기본 프레임만"},
     {"Last confirmed multiplier", "마지막으로 확인된 배율"},
     {"Minimum dynamic multiplier", "최소 동적 배율"},
+    {"Could not allocate frames for this multiplier.", "이 배율에 필요한 프레임을 할당하지 못했습니다."},
+    {"No interpolated frame was submitted.", "보간 프레임이 제출되지 않았습니다."},
     {"Effective target FPS", "유효 목표 FPS"},
     {"Full-refresh capacity", "전체 새로 고침 용량"},
     {"External output limit", "외부 출력 FPS 제한"},

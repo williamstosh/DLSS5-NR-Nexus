@@ -2499,6 +2499,8 @@ inline constexpr Translation kPtBr[] = {
     {"Base frames only", "Apenas quadros base"},
     {"Last confirmed multiplier", "Último multiplicador confirmado"},
     {"Minimum dynamic multiplier", "Multiplicador dinâmico mínimo"},
+    {"Could not allocate frames for this multiplier.", "Não foi possível alocar quadros para este multiplicador."},
+    {"No interpolated frame was submitted.", "Nenhum quadro interpolado foi enviado."},
     {"Effective target FPS", "FPS alvo efetivo"},
     {"Full-refresh capacity", "Capacidade de atualização completa"},
     {"External output limit", "Limite externo de FPS"},

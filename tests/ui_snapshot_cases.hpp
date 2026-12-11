@@ -1668,12 +1668,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       fit_settings_page();
       const auto external_limit = std::string(ui::Tr("External output limit")) + ": 100 FPS";
-      check(shows(ui::Tr("Base frames only")) && shows(std::string(ui::Tr("Effective target FPS")) + ": 100.0 FPS")
+      check(shows(ui::Tr("Base frames only")) && shows(ui::Tr("No interpolated frame was submitted."))
+                && shows(std::string(ui::Tr("Effective target FPS")) + ": 100.0 FPS")
                 && shows(std::string(ui::Tr("Requested")) + ": " + ui::Tr("2x"))
                 && shows(std::string(ui::Tr("Last confirmed multiplier")) + ": " + ui::Tr("3x"))
                 && shows(external_limit) && runtime::kSetIndependentFgDynamicTarget.Get() == 120.f
                 && !shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
             "a confirmed external limit caps the effective target without changing the entered target or pretending to warm up");
+      {
+        using namespace renodx::addons::dlss5::temporal_backend;
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& real = *runtime::present_streams.at(stream_key).temporal_fg_ui.vfg_dynamic;
+        real.delivery = VfgDynamicDeliveryState::UNAVAILABLE;
+        real.preparation = WindowResult::FAILED;
+        real.allocation_refused = true;
+      }
+      fit_settings_page();
+      check(shows(ui::Tr("Could not allocate frames for this multiplier."))
+                && shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::UNAVAILABLE))),
+            "a real multiplier allocation refusal has its own explanation even with the engine attached");
       runtime::kSetIndependentFgDynamicTarget.Commit(0.f);
       fit_settings_page();
       check(shows(ui::Tr("Auto")) && !shows(std::string(ui::Tr("Auto")) + ": 120.0 FPS"),
@@ -1688,6 +1701,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         dynamic.applied = dynamic.last_confirmed = 2;
         dynamic.group_accepted_mask = 3;
         dynamic.delivery = VfgDynamicDeliveryState::CONFIRMED;
+        dynamic.allocation_refused = false;
+        dynamic.preparation = WindowResult::READY;
         dynamic.target_fps = 0;
         dynamic.target = 100.;
         dynamic.target_source = static_cast<uint32_t>(GoalSource::EXTERNAL_LIMIT);

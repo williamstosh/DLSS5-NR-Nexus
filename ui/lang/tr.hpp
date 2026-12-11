@@ -2499,6 +2499,8 @@ inline constexpr Translation kTr[] = {
     {"Base frames only", "Yalnızca temel kareler"},
     {"Last confirmed multiplier", "Son doğrulanan çarpan"},
     {"Minimum dynamic multiplier", "En düşük dinamik çarpan"},
+    {"Could not allocate frames for this multiplier.", "Bu çarpan için kare ayrılamadı."},
+    {"No interpolated frame was submitted.", "Ara kare gönderilmedi."},
     {"Effective target FPS", "Geçerli hedef FPS"},
     {"Full-refresh capacity", "Tam yenileme kapasitesi"},
     {"External output limit", "Harici FPS sınırı"},

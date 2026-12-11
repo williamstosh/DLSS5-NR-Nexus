@@ -2499,6 +2499,8 @@ inline constexpr Translation kDe[] = {
     {"Base frames only", "Nur Basisbilder"},
     {"Last confirmed multiplier", "Zuletzt bestätigter Multiplikator"},
     {"Minimum dynamic multiplier", "Kleinster dynamischer Multiplikator"},
+    {"Could not allocate frames for this multiplier.", "Für diesen Multiplikator konnten keine Frames zugewiesen werden."},
+    {"No interpolated frame was submitted.", "Es wurde kein Zwischenbild eingereicht."},
     {"Effective target FPS", "Effektive Zielbildrate"},
     {"Full-refresh capacity", "Kapazität bei voller Bildwiederholung"},
     {"External output limit", "Externes FPS-Limit"},

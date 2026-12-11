@@ -1046,7 +1046,8 @@ inline void AsyncWindow::PublishDynamicStatus(const Settings& settings) noexcept
               .target_source = static_cast<uint32_t>(state.goal.source),
               .last_confirmed = (confirmed_mode_.model == settings.model ? confirmed_mode_.multiplier : 0),
               .group_accepted_mask = state.group_accepted_mask,
-              .delivery = state.delivery, .preparation = state.preparation};
+              .delivery = state.delivery, .preparation = state.preparation,
+              .allocation_refused = (state.refused & (1u << state.requested)) != 0};
     if (state.scope && state.scope->limits.display == dynamic_fg::DisplayMode::FIXED_FULL_SCAN) {
       status.full_refresh_capacity = state.scope->limits.refresh_hz;
     }

@@ -2499,6 +2499,8 @@ inline constexpr Translation kRu[] = {
     {"Base frames only", "Только базовые кадры"},
     {"Last confirmed multiplier", "Последний подтверждённый множитель"},
     {"Minimum dynamic multiplier", "Минимальный динамический множитель"},
+    {"Could not allocate frames for this multiplier.", "Не удалось выделить кадры для этого множителя."},
+    {"No interpolated frame was submitted.", "Интерполированный кадр не отправлен."},
     {"Effective target FPS", "Эффективная цель FPS"},
     {"Full-refresh capacity", "Предел полного обновления"},
     {"External output limit", "Внешний лимит FPS"},

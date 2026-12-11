@@ -36345,6 +36345,20 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   restart(status.hook_restart, "Hook policy");
   if (!external && actual.vfg_failure && status.progress == panel::Progress::UNAVAILABLE) {
     ImGui::TextWrapped("%s", ui::Tr(panel::VfgFailureLabel(*actual.vfg_failure)));
+  } else if (actual.vfg_dynamic && actual.vfg_dynamic->allocation_refused && status.progress == panel::Progress::UNAVAILABLE) {
+    ImGui::TextWrapped("%s", ui::Tr("Could not allocate frames for this multiplier."));
+  } else if (actual.vfg_dynamic && status.progress == panel::Progress::BASE_ONLY) {
+    using temporal_backend::WindowResult;
+    switch (actual.vfg_dynamic->preparation) {
+      case WindowResult::MEDIA_BASE_ONLY:
+        ImGui::TextWrapped("%s", ui::Tr("Media: base frames only"));
+        break;
+      case WindowResult::READY:
+        ImGui::TextWrapped("%s", ui::Tr("No interpolated frame was submitted."));
+        break;
+      default:
+        break;
+    }
   } else if (status.progress == panel::Progress::UNAVAILABLE || status.enable_restart) {
     ImGui::TextWrapped("%s", ui::Tr(panel::RecoveryLabel(actual.availability)));
   }

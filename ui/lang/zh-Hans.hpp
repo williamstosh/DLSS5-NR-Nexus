@@ -2510,6 +2510,8 @@ inline constexpr Translation kZhHans[] = {
     {"Base frames only", "仅基础帧"},
     {"Last confirmed multiplier", "上次确认的倍率"},
     {"Minimum dynamic multiplier", "动态倍率下限"},
+    {"Could not allocate frames for this multiplier.", "无法为该倍率分配补帧资源。"},
+    {"No interpolated frame was submitted.", "本组没有提交插帧。"},
     {"Effective target FPS", "实际选档目标帧率"},
     {"Full-refresh capacity", "全幅刷新容量"},
     {"External output limit", "外部输出上限"},

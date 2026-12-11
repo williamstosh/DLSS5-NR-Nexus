@@ -2499,6 +2499,8 @@ inline constexpr Translation kSl[] = {
     {"Base frames only", "Samo osnovne slike"},
     {"Last confirmed multiplier", "Zadnji potrjeni množitelj"},
     {"Minimum dynamic multiplier", "Najmanjši dinamični množitelj"},
+    {"Could not allocate frames for this multiplier.", "Za ta množitelj ni bilo mogoče dodeliti slik."},
+    {"No interpolated frame was submitted.", "Interpolirana slika ni bila poslana."},
     {"Effective target FPS", "Dejanski cilj FPS"},
     {"Full-refresh capacity", "Zmogljivost polnega osveževanja"},
     {"External output limit", "Zunanja omejitev FPS"},

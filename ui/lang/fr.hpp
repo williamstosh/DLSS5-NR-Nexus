@@ -2499,6 +2499,8 @@ inline constexpr Translation kFr[] = {
     {"Base frames only", "Images de base uniquement"},
     {"Last confirmed multiplier", "Dernier multiplicateur confirmé"},
     {"Minimum dynamic multiplier", "Multiplicateur dynamique minimal"},
+    {"Could not allocate frames for this multiplier.", "Impossible d’allouer des images pour ce multiplicateur."},
+    {"No interpolated frame was submitted.", "Aucune image interpolée n’a été soumise."},
     {"Effective target FPS", "FPS cibles effectifs"},
     {"Full-refresh capacity", "Capacité de rafraîchissement complet"},
     {"External output limit", "Limite d’images/s externe"},
