@@ -115,7 +115,7 @@ class AsyncWindow {
     Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
     Clock::time_point sample_begin, measured_begin, measured_at;
     uint64_t intent = 0, last_source = 0, window_serial = 0;
-    uint32_t requested = 0, applied = 0, restart_anchor = 0, from = 0, transition_outputs = 0, refused = 0;
+    uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0, refused = 0;
     dynamic_fg::Decision decision;
     dynamic_fg::Goal goal;
   };
@@ -134,7 +134,7 @@ class AsyncWindow {
   bool SourceBudgetEligible(const Settings& settings, SourceRun run = {}) const noexcept;
   bool SourceBudgetAvailable(const Settings& settings, uint64_t epoch, SourceRun run = {}) const noexcept;
   SourceRun SelectSourceRun(const WindowFrameDx12& frame, const Settings& settings) noexcept;
-  void StartDynamic(const dynamic_fg::Options& options, uint32_t start) noexcept;
+  void StartDynamic(const dynamic_fg::Options& options, uint32_t start, uint32_t refused = 0) noexcept;
   void ObserveDynamic(const Slot& slot, const DynamicDelivery& delivery, const Settings& settings) noexcept;
   void PublishDynamicStatus(const Settings& settings) noexcept;
   void NotifySourceCadenceChange() noexcept {
@@ -175,6 +175,8 @@ class AsyncWindow {
   SourceFeedback source_feedback_;
   std::optional<SourceAttempt> source_attempt_;
   SourceRun previous_run_;
+  // A physical receipt on this output can seed a new intent, not confirm it.
+  Window::ClosedMode confirmed_mode_;
   DynamicState dynamic_;
   uint64_t next_dynamic_intent_ = 0, next_dynamic_window_ = 0;
   VfgDynamicStatusDxgi dynamic_status_;
@@ -400,7 +402,8 @@ inline SourceRun AsyncWindow::SelectSourceRun(const WindowFrameDx12& frame, cons
       && source_attempt_->color_version == frame.color_version) {
     // An attempt begun on the fixed path still belongs to that path when
     // the player selects Dynamic before its nonblocking retry succeeds.
-    if (settings.dynamic.enabled && source_attempt_->run.multiplier == 0) {
+    if (source_attempt_->run.multiplier == 0
+        && (settings.dynamic.enabled || source_attempt_->fixed_multiplier != settings.multiplier)) {
       source_attempt_->run.multiplier = source_attempt_->fixed_multiplier;
     }
     return source_attempt_->run;
@@ -408,11 +411,11 @@ inline SourceRun AsyncWindow::SelectSourceRun(const WindowFrameDx12& frame, cons
   SourceRun run;
   if (settings.enabled && settings.dynamic.enabled && frame.enabled) {
     if (dynamic_.intent == 0 || dynamic_.options != settings.dynamic) {
-      // The next options edit may arrive before this intent can show a
-      // group. Carry the last physical mode without confirming the new one.
-      const auto confirmed = (dynamic_.applied != 0 ? dynamic_.applied : dynamic_.restart_anchor);
-      StartDynamic(settings.dynamic, (confirmed != 0 ? confirmed : settings.multiplier));
-      dynamic_.restart_anchor = confirmed;
+      const auto start = (confirmed_mode_.model == settings.model && confirmed_mode_.multiplier != 0
+                              ? confirmed_mode_.multiplier : settings.multiplier);
+      // Changing T or Mmax does not restore resource-capability bits.
+      const auto refused = (dynamic_.scope && dynamic_.scope->model == settings.model ? dynamic_.refused : 0u);
+      StartDynamic(settings.dynamic, start, refused);
     }
     run = {.multiplier = dynamic_.requested, .dynamic = true, .intent = dynamic_.intent};
     if (frame.nr_edited && chain_ != nullptr) {
@@ -426,6 +429,7 @@ inline SourceRun AsyncWindow::SelectSourceRun(const WindowFrameDx12& frame, cons
       }
     }
   } else if (!settings.enabled || !settings.dynamic.enabled) {
+    if (!settings.enabled) confirmed_mode_ = {};
     if (previous_run_.dynamic) run.multiplier = settings.multiplier;
     if (dynamic_.intent != 0) dynamic_ = {};
   }
@@ -828,12 +832,14 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
   }
 }
 
-inline void AsyncWindow::StartDynamic(const dynamic_fg::Options& options, uint32_t start) noexcept {
+inline void AsyncWindow::StartDynamic(const dynamic_fg::Options& options, uint32_t start, uint32_t refused) noexcept {
   dynamic_ = {};
   dynamic_.options = options;
+  dynamic_.refused = refused;
   prior_source_wait_ = {};
   const auto highest = std::clamp(options.maximum, vfg::MIN_MULTIPLIER, vfg::MAX_MULTIPLIER);
-  dynamic_.controller.Reset(start, (1u << (highest + 1)) - (1u << dynamic_fg::MIN_MULTIPLIER));
+  const auto range = (1u << (highest + 1)) - (1u << dynamic_fg::MIN_MULTIPLIER);
+  dynamic_.controller.Reset(start, range & ~refused);
   dynamic_.intent = ++next_dynamic_intent_;
   dynamic_.requested = dynamic_.controller.Desired();
   dynamic_.decision = {dynamic_.requested, dynamic_fg::Action::INITIAL};
@@ -842,8 +848,9 @@ inline void AsyncWindow::StartDynamic(const dynamic_fg::Options& options, uint32
 inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery& delivery, const Settings& settings) noexcept {
   auto& state = dynamic_;
   const auto& run = delivery.run;
-  if (!delivery.usable || !settings.dynamic.enabled || state.options != settings.dynamic || run.intent == 0
-      || run.intent != state.intent || run.admission != slot.run.admission
+  if (!delivery.usable || !settings.dynamic.enabled || state.options != settings.dynamic || !run.dynamic
+      || run.intent == 0 || run.intent != state.intent || run.admission == 0 || run.admission != slot.run.admission
+      || run.multiplier != state.requested || run.multiplier < vfg::MIN_MULTIPLIER
       || delivery.source_epoch != slot.frame.source_epoch || delivery.source_sequence != slot.frame.source_sequence) return;
 
   const DynamicScope scope{.generation = delivery.generation, .clock_epoch = delivery.clock_epoch,
@@ -852,19 +859,29 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
                       : delivery.nr_edited && state.scope ? state.scope->nr_workload : 0),
       .model = delivery.model,
       .nr_edited = delivery.nr_edited, .prefer_driver = delivery.prefer_driver, .limits = delivery.limits};
+  const auto returned = delivery.completed;
+  if (returned == Clock::time_point{} || returned <= state.last_closed) return;
+  const bool base_accepted = (delivery.accepted & 1u) != 0;
+  const bool mode_delivered = base_accepted && (run.multiplier == 2
+      ? (delivery.accepted & 2u) != 0 : (delivery.accepted & ~1u) != 0);
+  if (mode_delivered) {
+    confirmed_mode_ = {.multiplier = run.multiplier, .model = delivery.model};
+  }
   if (state.scope && *state.scope != scope) {
-    // Keep the actual current choice as the starting point, but never
-    // compare a previous output/NR/limiter context with this one.
-    const auto start = state.applied != 0 ? state.applied : run.multiplier;
-    StartDynamic(settings.dynamic, start);
-    state.scope = scope;
-    return;
+    const bool same_generation = state.scope->generation == scope.generation && state.scope->source_epoch == scope.source_epoch;
+    const auto prior_intent = state.intent;
+    const auto start = (mode_delivered || state.applied == 0 ? run.multiplier : state.applied);
+    StartDynamic(settings.dynamic, start, delivery.refused_multipliers);
+    if (!same_generation || state.requested != run.multiplier) {
+      state.scope = scope;
+      return;
+    }
+    // A sizing or timing change invalidates comparisons, not the actual
+    // I and B that just closed under the unchanged source intent.
+    state.intent = prior_intent;
   }
   state.scope = scope;
   state.goal = dynamic_fg::ResolveGoal(state.options, scope.limits);
-
-  const auto returned = delivery.completed;
-  const bool base_accepted = (delivery.accepted & 1u) != 0;
   const auto issued = [&](dynamic_fg::Decision decision) {
     state.decision = decision;
     if (decision.multiplier == state.requested) return;
@@ -885,31 +902,18 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
     if (state.controller.Desired() != state.requested) {
       // The failed mode may already have delivered a real I. A B-only failure
       // instead leaves the last confirmed multiplier alone until a new turn.
-      if (base_accepted && (delivery.accepted & ~1u) != 0) state.applied = run.multiplier;
+      if (mode_delivered) {
+        state.applied = run.multiplier;
+      }
       issued({state.controller.Desired(), dynamic_fg::Action::REFUSED});
       return;
     }
   }
-  if (run.nr_size_pending) {
-    state.window.Reset();
-    state.last_window.reset();
-    state.last_source = 0;
-    return;
-  }
-  if (returned == Clock::time_point{} || returned <= state.last_closed) return;
-  // A clock can be revoked by the physical Present that closes this B.
-  // The group still exists, but its different clock epochs are not comparable.
-  for (uint32_t phase = 1; phase < run.multiplier; ++phase) {
-    if ((delivery.accepted & (1u << phase)) != 0
-        && (delivery.pictures[phase].clock_epoch != scope.clock_epoch
-            || delivery.pictures[phase].external_clock != scope.external_clock)) return;
-  }
-
   const auto count = static_cast<uint32_t>(std::popcount(delivery.accepted));
   if (state.applied != run.multiplier) {
     if (state.transition_begin == Clock::time_point{}) state.transition_begin = slot.queued_base.accepted;
     const auto elapsed = std::max(0., Milliseconds(returned - state.transition_begin)) / 1000.;
-    if (!base_accepted || (delivery.accepted & ~1u) == 0) {
+    if (!mode_delivered) {
       // These B-only turns belong to an attempted transition, not the
       // steady-state delivery of the requested multiplier.
       state.transition_outputs += count;
@@ -929,6 +933,24 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
     state.last_source = delivery.source_sequence;
     return;
   }
+  // Mixed clock epochs and an unknown current NR size are not comparable.
+  // Neither invalidates the physical application receipt above.
+  bool comparable = !run.nr_size_pending;
+  for (uint32_t phase = 1; phase < run.multiplier; ++phase) {
+    if ((delivery.accepted & (1u << phase)) != 0
+        && (delivery.pictures[phase].clock_epoch != scope.clock_epoch
+            || delivery.pictures[phase].external_clock != scope.external_clock)) {
+      comparable = false;
+      break;
+    }
+  }
+  if (!comparable) {
+    state.window.Reset();
+    state.last_window.reset();
+    state.last_source = 0;
+    return;
+  }
+
   const auto previous = state.last_closed;
   const auto previous_arrival = state.last_arrival;
   const auto previous_source = state.last_source;
@@ -1109,9 +1131,16 @@ inline void AsyncWindow::Consume() noexcept {
     const auto prior_intent = dynamic_.intent;
     const auto prior_window = dynamic_.window_serial;
 #endif
-    if (delivery && SUCCEEDED(sealed) && !slot.model_cancelled.load(std::memory_order_acquire)
+    if (SUCCEEDED(sealed) && !slot.model_cancelled.load(std::memory_order_acquire)
         && !draining_.load(std::memory_order_relaxed)) {
-      ObserveDynamic(slot, *delivery, settings);
+      if (delivery) {
+        ObserveDynamic(slot, *delivery, settings);
+      } else if (result == S_OK && !slot.run.dynamic && frame.enabled && slot.run.admission != 0
+                 && status_.last_source_epoch == frame.source_epoch && status_.last_source_sequence == frame.source_sequence) {
+        if (const auto closed = output_.LastClosedMode(); closed.multiplier != 0) {
+          confirmed_mode_ = closed;
+        }
+      }
     }
     if (settings.dynamic.enabled || dynamic_status_.intent != 0) PublishDynamicStatus(settings);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1225,6 +1254,7 @@ inline void AsyncWindow::Disable() noexcept {
   DiscardStaged();
   reuse_source_storage_ = false;
   retained_storage_ = {};
+  confirmed_mode_ = {};
   reset_requested_ = true;
   CancelModelPreparation();
 }

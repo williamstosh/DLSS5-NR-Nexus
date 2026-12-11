@@ -785,6 +785,10 @@ class Window {
   void Disable(ResetScope scope = ResetScope::OUTPUT) noexcept;
   void BeginResize() noexcept;
   WindowResult EndResize(DXGI_COLOR_SPACE_TYPE space) noexcept;
+  struct ClosedMode {
+    uint32_t multiplier = 0, model = 0;
+  };
+  ClosedMode LastClosedMode() const noexcept { return closed_mode_; }
   std::optional<DynamicDelivery> TakeDynamicDelivery() noexcept { return std::exchange(dynamic_delivery_, std::nullopt); }
   void Query(WindowStatusDx12* status) const noexcept { *status = counters_; }
 
@@ -1054,6 +1058,7 @@ class Window {
 #endif
   uint64_t generated_presents_ = 0;
   uint32_t last_dynamic_multiplier_ = 0;
+  ClosedMode closed_mode_;
   std::array<pacing::SampleHistory, vfg::MAX_OUTPUT_SLOTS> playout_service_cache_;
   std::array<PhasePublicationHistory, vfg::MAX_OUTPUT_SLOTS> phase_publication_cache_;
   uint64_t playout_service_generation_ = 0;
@@ -1967,6 +1972,7 @@ inline void Window::ResetHistory() noexcept {
   display_cost_ = {};
   generated_presents_ = 0;
   last_dynamic_multiplier_ = 0;
+  closed_mode_ = {};
   ++generation_;
   ++counters_.reset_dispatches;
 }
@@ -4421,6 +4427,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       dynamic_delivery_ = std::move(delivery);
     }
     if (result == S_OK) {
+      // Optional output is set only by a successful physical I of this B's batch.
+      closed_mode_ = (pending.used_optional_slot && batch != nullptr
+                          ? ClosedMode{.multiplier = batch->multiplier, .model = batch->model} : ClosedMode{});
       last_fixed_slot_ = chosen_slot;
       if (last_fixed_slot_ && sync > 1) *last_fixed_slot_ += sync - 1;
       last_picture_ = {pending.source.sequence, pacing::BASE_PHASE};

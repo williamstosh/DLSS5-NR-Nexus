@@ -201,8 +201,8 @@ struct WindowPacingFixture {
                            && input.dynamic_.scope->nr_workload == 64u * 43u,
                        "actual NR geometry is comparable across consecutive groups");
       deliver_nr(32u * 21u);
-      d3d12_test::Check(input.dynamic_.intent != same_work && !input.dynamic_.last_window
-                           && input.dynamic_.scope->nr_workload == 32u * 21u
+      d3d12_test::Check(input.dynamic_.intent == same_work && input.dynamic_.applied == 3
+                           && !input.dynamic_.last_window && input.dynamic_.scope->nr_workload == 32u * 21u
                            && input.dynamic_.scope->limits.nexus_output == 116,
                        "new real NR geometry retires predictions without changing the hard output limit");
     }
@@ -263,8 +263,32 @@ struct WindowPacingFixture {
                        "leaving dynamic still restores the saved fixed setting");
       ++frame.source_sequence;
       settings.dynamic.enabled = true;
+      d3d12_test::Check(input.SelectSourceRun(frame, settings).multiplier == 2 && input.dynamic_.applied == 0,
+                       "reentry without a newly delivered fixed group starts from this output's last real mode");
+      ++frame.source_sequence;
+      settings.dynamic.enabled = false;
+      settings.multiplier = 8;
+      input.confirmed_mode_ = {.multiplier = 8, .model = settings.model};
+      const auto fixed = input.SelectSourceRun(frame, settings);
+      settings.dynamic.enabled = true;
+      const auto pending_fixed = input.SelectSourceRun(frame, settings);
+      d3d12_test::Check(!fixed.dynamic && !pending_fixed.dynamic && pending_fixed.multiplier == 8,
+                       "a retried fixed B's original plan is not replaced by dynamic admission");
+      ++frame.source_sequence;
       d3d12_test::Check(input.SelectSourceRun(frame, settings).multiplier == 4 && input.dynamic_.applied == 0,
-                       "explicitly reentering dynamic starts on fixed until the first real receipt");
+                       "a real fixed 8x is clipped to the dynamic maximum without applying the new intent");
+      settings.dynamic.enabled = false;
+      settings.multiplier = 4;
+      ++frame.source_sequence;
+      input.SelectSourceRun(frame, settings);
+      input.confirmed_mode_ = {.multiplier = 3, .model = settings.model};
+      settings.dynamic.enabled = true;
+      ++frame.source_sequence;
+      d3d12_test::Check(input.SelectSourceRun(frame, settings).multiplier == 3 && input.dynamic_.applied == 0,
+                       "a same-output real 3x is a better starting point than unexecuted fixed 4x");
+      AsyncWindow another(+[]() noexcept { return Settings{}; });
+      d3d12_test::Check(another.SelectSourceRun(frame, settings).multiplier == 4 && another.dynamic_.applied == 0,
+                       "another output starts from its saved mode rather than this output's confirmation");
     }
     {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
