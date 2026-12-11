@@ -610,6 +610,34 @@ void RunOutputLimit(Check check) {
 }
 
 template <typename Check>
+void RunDynamicWorkload(Check check) {
+  sdk::DynamicOutput output;
+  const auto select = [&] { return output.Select({.enabled = true, .maximum = 2, .target_fps = 116}, 2, 0x1c); };
+  const auto mode = select();
+  const auto delivery = [&](uint64_t sequence, uint64_t work, bool pending) {
+    const auto at = static_cast<int64_t>(sequence) * 18'000'000;
+    output.Observe({.source = {.run = mode, .epoch = 1, .sequence = sequence, .source_ns = at, .nr_workload = work,
+                              .nr_pending = pending},
+        .accepted_mask = 3, .multiplier = 2, .accepted_ns = {at + 10'000'000, at + 2'000'000},
+        .first_owner = backend::PacingOwner::NEXUS}, {});
+  };
+  for (uint64_t n = 1; n <= 120; ++n) delivery(n, 42, false);
+  const auto first = output.Read();
+  check(first.applied == 2 && first.window_serial != 0 && first.multiplier_observed == 2.
+            && first.window_end_ns - first.window_begin_ns >= 2'000'000'000ll,
+        "the true paired receipts yield a current two-half physical interval for adaptive NR");
+  delivery(121, 0, true);
+  const auto unknown = output.Read();
+  check(unknown.applied == 2 && unknown.window_serial == 0 && unknown.physical_fps == 0.,
+        "an unassociated NR workload cannot use the preceding allocation as this source's rate scope");
+  for (uint64_t n = 122; n <= 241; ++n) delivery(n, 84, false);
+  const auto changed = output.Read();
+  check(changed.intent == first.intent && changed.applied == 2 && changed.window_serial > first.window_serial
+            && changed.window_begin_ns >= 122 * 18'000'000ll,
+        "the new actual size starts its own observation without forcing a multiplier change");
+}
+
+template <typename Check>
 void RunDynamicExternalLimit(Check check) {
   sdk::DisplayHints display{.monitor = reinterpret_cast<HMONITOR>(uintptr_t{1}), .profile_limit = 116,
       .nominal_refresh = 120., .vrr = {.status = backend::standalone_vfg::DisplayVrrStatus::OK,

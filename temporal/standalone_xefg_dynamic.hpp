@@ -19,7 +19,10 @@ struct DynamicStatus {
   uint64_t intent = 0, source_epoch = 0, source_sequence = 0;
   uint32_t desired = 0, applied = 0, last_confirmed = 0, multiplier_seen = 0;
   uint32_t accepted_mask = 0, legal = 0;
-  double physical_fps = 0.;
+  double physical_fps = 0., multiplier_observed = 0., proxy_error = 0.;
+  std::array<double, 2> split_fps{};
+  int64_t window_begin_ns = 0, window_end_ns = 0;
+  uint64_t window_serial = 0;
   dynamic_fg::Goal goal;
   uint32_t external_output = 0;
   DynamicDelivery delivery = DynamicDelivery::PREPARING;
@@ -40,6 +43,7 @@ class DynamicOutput {
     int64_t source_ns = 0;
     double wait_ms = 0.;
     uint64_t nr_workload = 0;
+    bool nr_pending = false;
   };
   struct Delivery {
     Source source;
@@ -138,11 +142,11 @@ class DynamicOutput {
     const bool changed_owner = confirmed && prior_.source.run.multiplier == frame.multiplier
         && (prior_.accepted_mask & 2u) != 0 && prior_.first_owner != PacingOwner::UNCONFIRMED
         && frame.first_owner != PacingOwner::UNCONFIRMED && prior_.first_owner != frame.first_owner;
-    const bool work_changed = scope_initialized_ && (limits != limits_ || source.nr_workload != workload_
-        || epoch_changed || changed_owner);
+    const bool work_changed = scope_initialized_ && (limits != limits_
+        || (!source.nr_pending && source.nr_workload != workload_) || epoch_changed || changed_owner);
     if (work_changed) {
       window_.Reset();
-      status_.physical_fps = 0.;
+      InvalidateRate();
       prior_ = {};
       costs_ = {};
       change_start_ns_ = 0;
@@ -151,10 +155,20 @@ class DynamicOutput {
       // a stale trial can choose a different mode without fresh observations.
       policy_.Reset(status_.desired, status_.legal, true);
     }
-    scope_initialized_ = true;
+    scope_initialized_ = !source.nr_pending || scope_initialized_;
     limits_ = limits;
-    workload_ = source.nr_workload;
+    if (!source.nr_pending) workload_ = source.nr_workload;
     if (change_start_ns_ == 0) change_start_ns_ = source.source_ns;
+    if (source.nr_pending) {
+      if (!intent_confirmed_ && !confirmed) {
+        change_losses_ += source.run.multiplier - std::popcount(accepted);
+      }
+      window_.Reset();
+      InvalidateRate();
+      prior_ = {};
+      unapplied_ = {};
+      return;
+    }
     if (!confirmed) {
       if (!intent_confirmed_) {
         change_losses_ += source.run.multiplier - std::popcount(accepted);
@@ -210,6 +224,7 @@ class DynamicOutput {
       preceding = actual[phase];
     }
     gaps[used++] = Milliseconds(base - preceding);
+    if (window_.Empty()) window_begin_ns_ = previous.accepted_ns[0];
     const auto evidence = window_.Record({.elapsed_ms = Milliseconds(base - previous.accepted_ns[0]),
         .source_interval_ms = Milliseconds(source.source_ns - previous.source.source_ns),
         // A wait after the preceding source entered can affect this interval,
@@ -219,7 +234,17 @@ class DynamicOutput {
         .pacing_mask = (accepted & 2u) != 0 ? 1u << static_cast<uint32_t>(frame.first_owner) : 0u},
         source.run.multiplier, dynamic_fg::Evidence::PHYSICAL);
     if (!evidence) return;
-    status_.physical_fps = evidence->Fps();
+    if (evidence->Valid()) {
+      status_.physical_fps = evidence->Fps();
+      status_.multiplier_observed = evidence->shown / evidence->groups;
+      status_.proxy_error = evidence->Error();
+      status_.split_fps = {evidence->left_fps, evidence->right_fps};
+      status_.window_serial = ++window_serial_;
+      status_.window_begin_ns = window_begin_ns_;
+      status_.window_end_ns = base;
+    } else {
+      InvalidateRate();
+    }
     const auto decision = policy_.Observe(*evidence, status_.goal, CurrentCost(), &costs_[source.run.multiplier]);
     status_.decision = decision.action;
     if (decision.multiplier != status_.desired) Issue(decision.multiplier, decision.action);
@@ -227,6 +252,12 @@ class DynamicOutput {
 
  private:
   static double Milliseconds(int64_t ns) noexcept { return static_cast<double>(ns) / 1'000'000.; }
+  void InvalidateRate() noexcept {
+    status_.physical_fps = status_.multiplier_observed = status_.proxy_error = 0.;
+    status_.window_begin_ns = status_.window_end_ns = 0;
+    status_.window_serial = 0;
+    status_.split_fps = {};
+  }
   dynamic_fg::Cost CurrentCost() const noexcept {
     return from_ <= dynamic_fg::MAX_MULTIPLIER ? costs_[from_][status_.desired] : dynamic_fg::Cost{};
   }
@@ -239,7 +270,7 @@ class DynamicOutput {
     status_.applied = 0;
     status_.accepted_mask = 0;
     status_.multiplier_seen = 0;
-    status_.physical_fps = 0.;
+    InvalidateRate();
     status_.delivery = DynamicDelivery::PREPARING;
     status_.first_owner = PacingOwner::UNCONFIRMED;
     status_.decision = action;
@@ -264,10 +295,10 @@ class DynamicOutput {
   DynamicStatus status_;
   Delivery prior_;
   Source latest_;
-  uint64_t serial_ = 0, workload_ = 0;
+  uint64_t serial_ = 0, workload_ = 0, window_serial_ = 0;
   uint32_t from_ = 0, possible_ = 0, refused_ = 0;
   bool intent_confirmed_ = false, scope_initialized_ = false;
-  int64_t change_start_ns_ = 0;
+  int64_t change_start_ns_ = 0, window_begin_ns_ = 0;
   double change_losses_ = 0.;
 };
 

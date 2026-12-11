@@ -2670,6 +2670,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     });
     if (stream == present_streams.end()) return;
     auto& state = stream->second;
+    if (frame->nr_edited && state.temporal_delivery.edited && state.temporal_color_version == frame->color_version) {
+      inputs->nr_workload = state.temporal_delivery.nr_workload;
+    }
     const auto color = inputs->complete_base.texture->GetDesc();
     const auto& visible = state.temporal_source.pair.current.region;
     if (color.Width == 0 || color.Width > UINT32_MAX || color.Height == 0

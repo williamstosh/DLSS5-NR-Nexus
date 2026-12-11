@@ -40,6 +40,7 @@ int main() {
   standalone_xefg_owner_cases::RunOutputLimit(check);
   const auto physical_clock_begin = failures;
   standalone_xefg_owner_cases::RunDynamicExternalLimit(check);
+  standalone_xefg_owner_cases::RunDynamicWorkload(check);
   if (failures == physical_clock_begin) {
     std::cout << "PASS XeFG Auto distinguishes external output grants and refresh evidence=CPU\n";
   }

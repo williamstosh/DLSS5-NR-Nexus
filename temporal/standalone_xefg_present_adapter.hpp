@@ -49,7 +49,7 @@ struct FrameInputs {
   CameraDepthMapDx12 depth_map;
   ID3D12Fence* guides_fence = nullptr;
   uint64_t guides_value = 0;
-  uint64_t estimate_reference_sequence = 0;
+  uint64_t estimate_reference_sequence = 0, nr_workload = 0;
   std::optional<DepthPolicy> shared_depth_policy;
   std::optional<float> relative_depth_device_scale;
   std::shared_ptr<const sdk::EarlyGuides> early_guides;
@@ -219,7 +219,7 @@ struct Owner {
 
   void SetSource(const WindowFrameDx12& frame) noexcept {
     source_attempt = {.run = selected_run, .epoch = frame.source_epoch, .sequence = frame.source_sequence,
-        .color = frame.color_version, .source_ns = (frame.media.identified ? 0 : frame.source_time_ns)};
+        .color = frame.color_version, .source_ns = (frame.media.identified ? 0 : frame.source_time_ns), .nr_pending = frame.nr_edited};
     host_receipt.reset();
   }
 
@@ -1113,6 +1113,10 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
                             .state = frame->color_state};
     inputs.complete_base_known = inputs.complete_base.texture != nullptr;
     if (owner.options.resolve != nullptr) owner.options.resolve(frame, owner.window->SwapChain(), &inputs, owner.options.context);
+    if (frame->nr_edited && inputs.nr_workload != 0) {
+      owner.source_attempt.nr_workload = inputs.nr_workload;
+      owner.source_attempt.nr_pending = false;
+    }
     owner.diagnostics.camera_read = inputs.camera_read;
     ComPtr<ID3D12Resource> proxy_buffer;
     if (!inputs.complete_base_known || inputs.complete_base.texture == nullptr) {
