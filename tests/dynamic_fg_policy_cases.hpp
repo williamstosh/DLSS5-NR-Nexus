@@ -105,11 +105,21 @@ inline void Run() {
   range.Observe(heavy, uncapped);
   Check(range.Observe(heavy, uncapped).multiplier == 5, "first offer can try the untested higher mode");
   Check(range.Observe(window(5, 95., 19., 46.), uncapped).action == Action::RESTORE, "higher observation was worse");
-  range.Observe(heavy, uncapped);
-  range.Observe(heavy, uncapped);
-  Check(range.Observe(heavy, uncapped).multiplier == 3
-      && range.Observe(window(3, 111., 37., 35.), uncapped).action == Action::ACCEPT_TRIAL,
-      "a known worse higher neighbor must not permanently block a rewarding lower trial");
+  dyn::Controller::NeighborCosts different_directions;
+  different_directions[5].changes_lost = 60.;
+  different_directions[3].changes_lost = 8.;
+  range.Observe(heavy, uncapped, {}, &different_directions);
+  range.Observe(heavy, uncapped, {}, &different_directions);
+  Check(range.Observe(heavy, uncapped, {}, &different_directions).multiplier == 3
+      && range.Observe(window(3, 111., 37., 35.), uncapped, {.changes_lost = 8.}).action == Action::ACCEPT_TRIAL,
+      "an expensive higher transition cannot price the rewarding lower trial");
+
+  dyn::Controller same_rate;
+  same_rate.Reset(4, legal);
+  same_rate.Observe(identical, output_limited);
+  same_rate.Observe(identical, output_limited);
+  Check(same_rate.Observe(window(3, 116., 116. / 3., 34.), output_limited, {.changes_lost = 60.}).action == Action::RESTORE,
+      "an equal-output trial still has to repay a measured transition cost");
 
   dyn::Controller base;
   base.Reset(2, legal);

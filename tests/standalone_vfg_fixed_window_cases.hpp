@@ -138,6 +138,53 @@ struct WindowPacingFixture {
     return (hold ? std::unique_lock(input.output_.model_mutex_) : std::unique_lock<std::mutex>{});
   }
 
+  static void CheckDynamicFeedback() {
+    using namespace std::chrono_literals;
+    for (const bool more_sources : {false, true}) {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const Settings settings{.enabled = true, .multiplier = 4,
+                              .dynamic = {.enabled = true, .maximum = 4, .target_fps = 116}};
+      input.StartDynamic(settings.dynamic, settings.multiplier);
+      AsyncWindow::Slot slot;
+      auto at = Clock::time_point{1s};
+      const auto deliver = [&](uint32_t multiplier, Clock::duration cycle, uint64_t intent = 0) {
+        const auto source = ++slot.frame.source_sequence;
+        slot.frame.source_epoch = 7;
+        slot.run = {.multiplier = multiplier, .dynamic = true,
+                    .intent = intent != 0 ? intent : input.dynamic_.intent, .admission = source};
+        at += cycle;
+        slot.queued_base.accepted = at - 12ms;
+        DynamicDelivery delivery{.limits = {.external_output = 116},
+            .run = slot.run, .generation = 1, .clock_epoch = 3, .external_clock = (3ull << 32) | 116,
+            .source_epoch = 7, .source_sequence = source, .model = settings.model,
+            .arrival = at - (more_sources && multiplier == 3 ? 10ms : 15ms), .completed = at,
+            .accepted = (1u << multiplier) - 1, .gpu_readable = ((1u << multiplier) - 1) & ~1u,
+            .usable = true, .preparation = WindowResult::READY};
+        for (uint32_t phase = 1; phase < multiplier; ++phase) {
+          delivery.pictures[phase] = {.returned = at - cycle + cycle * phase / multiplier,
+                                      .ordinal = static_cast<uint32_t>(source * 8 + phase), .clock_epoch = 3, .external_clock = delivery.external_clock};
+        }
+        delivery.pictures[0] = {.returned = at, .ordinal = static_cast<uint32_t>(source * 8 + 7), .clock_epoch = 3};
+        input.ObserveDynamic(slot, delivery, settings);
+      };
+      const auto old = input.dynamic_.intent;
+      for (unsigned n = 0; n < 130 && input.dynamic_.requested == 4; ++n) deliver(4, 34482us);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.applied == 4 && input.dynamic_.intent != old,
+                       "both observed external 116 prefixes try the same adjacent mode");
+      deliver(4, 34482us, old);
+      d3d12_test::Check(input.dynamic_.applied == 4 && input.dynamic_.requested == 3,
+                       "a closed old source is not a success receipt for a new intent");
+      for (unsigned n = 0; n < 100 && input.dynamic_.requested == 3; ++n) {
+        deliver(3, more_sources ? 25862us : 34482us);
+        if (more_sources && input.dynamic_.decision.action == dynamic_fg::Action::ACCEPT_TRIAL) break;
+      }
+      d3d12_test::Check(input.dynamic_.requested == (more_sources ? 3u : 4u)
+                           && input.dynamic_.decision.action == (more_sources ? dynamic_fg::Action::ACCEPT_TRIAL
+                                                                            : dynamic_fg::Action::RESTORE),
+                       "the same physical clock accepts or rejects a probe only from its measured delivery");
+    }
+  }
+
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
     Window window(nullptr);
@@ -169,7 +216,8 @@ struct WindowPacingFixture {
                       .dynamic = {.enabled = true, .maximum = 4}};
     WindowFrameDx12 frame{.source_epoch = 5, .source_sequence = 7, .color_version = 7, .enabled = true};
     const auto old = input.SelectSourceRun(frame, selected);
-    selected.multiplier = 4;
+    input.dynamic_.requested = 4;
+    input.dynamic_.intent = ++input.next_dynamic_intent_;
     d3d12_test::Check(old.dynamic && old.multiplier == 3 && input.SelectSourceRun(frame, selected).multiplier == 3,
                       "busy retry retains the same source plan despite a newer selection");
     auto next = frame;

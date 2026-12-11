@@ -28,6 +28,7 @@ struct Limits {
   uint32_t external_source = 0;  // Not an output ceiling.
   double refresh_hz = 0.;
   DisplayMode display = DisplayMode::UNKNOWN;
+  bool operator==(const Limits&) const = default;
 };
 
 enum class GoalSource { UNAVAILABLE, CUSTOM, NEXUS_LIMIT, EXTERNAL_LIMIT, FIXED_REFRESH, VRR_HEADROOM, TEARING_REFERENCE };
@@ -90,11 +91,12 @@ struct Sample {
   uint32_t multiplier = 1;
   Evidence evidence = Evidence::NONE;
   double seconds = 0., shown = 0., left_fps = 0., right_fps = 0., proxy_error = 0.;
-  double source_fps = 0.;
+  double source_fps = 0., possible_source_fps = 0.;
   std::array<double, MAX_MULTIPLIER + 1> candidate_source_ceiling{};
   std::optional<double> base_age_p95, gap_p95;
   double age_error = 0., gap_error = 0.;
-  uint32_t missing_base = 0, late_phase_mask = 0;
+  uint32_t missing_base = 0, late_phase_mask = 0, groups = 0, pacing_mask = 0;
+  std::array<uint32_t, MAX_MULTIPLIER> accepted_phases{}, readable_phases{};
   bool comparable = false;
   bool request_unapplied = false;  // Only attempts belonging to the current request.
 
@@ -151,7 +153,10 @@ class Controller {
     return {desired_, Action::HOLD};
   }
 
-  Decision Observe(const Sample& actual, const Goal& goal, Cost cost = {}) noexcept {
+  using NeighborCosts = std::array<Cost, MAX_MULTIPLIER + 1>;
+  Decision Observe(const Sample& actual, const Goal& goal, Cost cost = {},
+                   const NeighborCosts* costs_from_current = nullptr) noexcept {
+    const auto price = [&](uint32_t next) { return costs_from_current != nullptr ? (*costs_from_current)[next] : cost; };
     const auto multiplier = actual.multiplier;
     if (multiplier < MIN_MULTIPLIER || multiplier > MAX_MULTIPLIER
         || !(legal_ & (1u << multiplier)) || !(goal.effective > 0.)) {
@@ -216,7 +221,7 @@ class Controller {
     auto next = multiplier;
     Action action = Action::HOLD;
     for (const auto neighbor : moves) {
-      if (neighbor == 0 || !last_[neighbor].has_value() || !Better(actual, *last_[neighbor], goal.effective, cost, false)) continue;
+      if (neighbor == 0 || !last_[neighbor].has_value() || !Better(actual, *last_[neighbor], goal.effective, price(neighbor), false)) continue;
       if (next == multiplier || Better(*last_[next], *last_[neighbor], goal.effective, {}, false)) {
         next = neighbor;
         action = Action::ADAPT;
@@ -226,9 +231,10 @@ class Controller {
     if (next == multiplier) {
       const double fps = actual.Fps(), slack = actual.Error();
       const bool near_goal = std::abs(fps - goal.effective) <= slack;
-      const double horizon = std::max(4., cost.recovery_seconds);
       const auto worth_probe = [&](uint32_t neighbor) {
         if (neighbor == 0) return false;
+        const auto transition = price(neighbor);
+        const double horizon = std::max(4., transition.recovery_seconds);
         const auto& retry = rejected_[neighbor];
         if (retry.attempts != 0
             && (!retry.inconclusive || retry.attempts >= 2 || retry.windows * actual.seconds < horizon)) return false;
@@ -243,8 +249,8 @@ class Controller {
         // to demonstrate it in B age or long intervals before we keep it.
         const double fresh_base_potential = neighbor < multiplier
             ? std::max(0., std::min(fps, goal.effective) / neighbor - actual.source_fps) : 0.;
-        return cost.changes_lost < horizon * std::max(fresh_base_potential, std::abs(fps - goal.effective) - slack)
-            || cost.changes_lost == 0.;
+        return transition.changes_lost < horizon * std::max(fresh_base_potential, std::abs(fps - goal.effective) - slack)
+            || transition.changes_lost == 0.;
       };
       const bool can_probe_up = worth_probe(moves[1]);
       if (worth_probe(moves[0]) && (near_goal || fps > goal.effective + slack
@@ -310,9 +316,15 @@ class Controller {
     if (horizon * (improvement - band) > cost.changes_lost) return true;
     if (std::abs(improvement) > band || after.multiplier >= before.multiplier) return false;
     if (age < 0 || gap < 0 || after.missing_base < before.missing_base) {
-      return already_changed || horizon * band > cost.changes_lost;
+      // At the same output rate only the demonstrated increase in fresh Bs
+      // can repay a measured output loss. Timing improvements with no lost
+      // output still break the tie; prediction error is not a benefit.
+      return cost.changes_lost == 0.
+          || horizon * std::max(0., after.source_fps - before.source_fps) > cost.changes_lost;
     }
-    return already_changed && cost.changes_lost == 0.
+    // A probe at the same throughput needs an observed experience gain.
+    // Among known candidates, prefer the smaller neutral mode at zero cost.
+    return !already_changed && cost.changes_lost == 0.
         && before.base_age_p95 && after.base_age_p95 && before.gap_p95 && after.gap_p95;
   }
 

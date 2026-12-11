@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
       dynamic_fg_policy_cases::Run();
       standalone_vfg_pacing_cases::Run();
       standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckSourceAnchor();
+      standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckDynamicFeedback();
       standalone_vfg_window_cases::RunGamePacing();
       standalone_vfg_window_cases::RunWorkerPairResults();
       std::cout << "PASS standalone NVIDIA VFG source-clock playout evidence=CPU\n";
