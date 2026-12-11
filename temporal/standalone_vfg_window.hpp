@@ -2526,14 +2526,19 @@ inline Window::PreparedModel Window::PrepareModel(
       .scene_state = frame.color_state, .nr_edited = frame.nr_edited,
       .identified_media = frame.media.identified, .premultiplied_ui = frame.premultiplied_ui,
   });
+  if (run.BaseOnly()) {
+    // Preserve the real complete B and, if borrowed, its clean-color lease.
+    // The next multi-frame pair can pack it; there is no model work owed now.
+    prepared.result = WindowResult::READY;
+    return prepared;
+  }
   std::shared_ptr<Images> images;
   uint32_t borrowed_inputs = 0;
   {
     std::shared_lock lock(worker_->mutex);
     if (worker_->availability != VfgAvailability::READY || worker_->images == nullptr
         || worker_->output_allocation_failed_generation == model_generation_) {
-      prepared.result = (run.BaseOnly() ? WindowResult::READY
-          : worker_->availability == VfgAvailability::WARMING ? WindowResult::WARMING : WindowResult::FAILED);
+      prepared.result = (worker_->availability == VfgAvailability::WARMING ? WindowResult::WARMING : WindowResult::FAILED);
       return prepared;
     }
     images = worker_->images;
@@ -2681,7 +2686,7 @@ inline Window::PreparedModel Window::PrepareModel(
     return result;
   };
 
-  if (!run.BaseOnly() && previous && !previous_input) {
+  if (previous && !previous_input) {
     if (const auto slot = claim_input(); slot && pack(*previous, *slot) == S_OK) {
       previous_input = slot;
     }
@@ -2700,10 +2705,8 @@ inline Window::PreparedModel Window::PrepareModel(
     prepared.result = WindowResult::FAILED;
     return prepared;
   }
-  if (run.BaseOnly() || !previous_input || !previous) {
-    // Keep the last actual source and its clean input for a future pair,
-    // without opening a generation batch or issuing a multiplier of one.
-    prepared.result = (run.BaseOnly() ? WindowResult::READY : WindowResult::WARMING);
+  if (!previous_input || !previous) {
+    prepared.result = WindowResult::WARMING;
     return prepared;
   }
   auto batch = std::make_shared<Batch>();
@@ -2828,7 +2831,8 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   if (model.read_value != 0) {
     ++counters_.prepared_sources;
   }
-  receipt->result = model.result;
+  receipt->result = (run.BaseOnly() && settings.enabled && frame.enabled
+                         ? WindowResult::READY : model.result);
   if (pending.batch != nullptr) {
     pending.next_phase = pending.batch->FirstPhase();
     if (history_ && history_->sequence == pending.batch->reference_sequence && frame.enabled

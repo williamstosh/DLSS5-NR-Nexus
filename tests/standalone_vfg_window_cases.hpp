@@ -667,13 +667,14 @@ struct ModelInputGate {
   ID3D12Fence* fence;
   ID3D12CommandQueue* snapshot_queue = nullptr;
   ID3D12Fence* gui_gate = nullptr;
+  uint64_t trigger_value = 2;
   std::atomic_bool hold_next_snapshot{false};
   D3D12_COMMAND_LIST_TYPE queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
   std::binary_semaphore entered{0}, release{0};
 
   static HRESULT STDMETHODCALLTYPE Invoke(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
     auto* gate = active;
-    if (gate != nullptr && gate->fence == fence && value == 2) {
+    if (gate != nullptr && gate->fence == fence && value == gate->trigger_value) {
       gate->queue_type = queue->GetDesc().Type;
       gate->entered.release();
       gate->release.acquire();
@@ -688,7 +689,10 @@ struct ModelInputGate {
 
 enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE };
 
-inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED) {
+using HoldPolicyHistory = std::unique_lock<std::mutex> (*)(vfg::AsyncWindow&, const backend::WindowFrameDx12&, bool);
+
+inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED,
+                                     HoldPolicyHistory hold_policy_history = nullptr) {
   const bool disable = scenario == AsyncModelCase::DISABLED;
   const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER;
   const bool busy_base = scenario == AsyncModelCase::BUSY_BASE;
@@ -751,7 +755,8 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
   ComPtr<IDXGISwapChain1> swapchain;
-  Case test{.gpu = gpu, .settings = {.enabled = true, .multiplier = 2}, .mock_physical_present = true};
+  Case test{.gpu = gpu, .settings = {.enabled = true, .multiplier = 2,
+      .dynamic = {.enabled = hold_policy_history != nullptr}}, .mock_physical_present = true};
   Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
             && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
             && SUCCEEDED(swapchain.As(&test.physical)), "VFG async model physical chain");
@@ -766,7 +771,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   test.physical_release = &present_release;
   test.generated_entered = (delayed ? &generated_entered : nullptr);
   ModelInputGate gate{.fence = script->images->input_ready.Get(), .snapshot_queue = delayed ? gpu->queue.Get() : nullptr,
-                      .gui_gate = producer_gate.Get()};
+                      .gui_gate = producer_gate.Get(), .trigger_value = hold_policy_history != nullptr ? 1u : 2u};
   ModelInputGate::active = &gate;
   ModelInputGate::native = reinterpret_cast<ModelInputGate::Signal>((*reinterpret_cast<void***>(output.Get()))[14]);
   const detours::Hook signal_hook{"test VFG model-input Signal gate", reinterpret_cast<void**>(&ModelInputGate::native),
@@ -827,12 +832,39 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
       .frame_time_ms = (delayed || busy_base ? 80.f : 100.f), .color_space = SDR_SPACE,
       .ui = gui.Get(), .complete_base = base.Get()};
   backend::WindowReceiptDx12 receipt;
+  auto policy_history = (hold_policy_history != nullptr ? hold_policy_history(window, frame, true)
+                                                        : std::unique_lock<std::mutex>{});
   window.Prepare(frame, &receipt);
   if (delayed) {
     Check(gpu->queue->Wait(producer_gate.Get(), 1) == S_OK, "VFG warm-up B has outstanding producer work");
   }
   Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 1
             && (busy_base || present_entered.try_acquire_for(2s)), "VFG seed B reaches physical Present");
+  constexpr uint64_t POLICY_BASES = 4;
+  if (policy_history.owns_lock()) {
+    release_physical();
+    for (uint64_t count = 1; count <= POLICY_BASES; ++count) {
+      if (count > 1) {
+        ++frame.source_sequence;
+        ++frame.color_version;
+        hold_policy_history(window, frame, false);
+        window.Prepare(frame, &receipt);
+        const auto deadline = vfg::Clock::now() + 2s;
+        HRESULT result;
+        do {
+          result = window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt);
+          if (result == DXGI_ERROR_WAS_STILL_DRAWING) std::this_thread::sleep_for(1ms);
+        } while (result == DXGI_ERROR_WAS_STILL_DRAWING && vfg::Clock::now() < deadline);
+        Check(result == S_OK && receipt.backend_sequence == count, "VFG can admit more policy Bs than intake slots");
+      }
+      const auto shown = wait_for_bases(count);
+      Check(shown.base_callbacks == count && shown.last_source_sequence == count && shown.generated_dispatches == 0
+                && shown.generated_callbacks == 0 && script->images->input_ready->GetCompletedValue() == 0,
+            "VFG policy 1x delivers B without waiting for model history, packing, or starting a batch");
+    }
+    policy_history.unlock();
+  }
+  const auto preceding_source = frame.source_sequence;
   constexpr Pixel RETRY_BASE{74, 39, 164, 255};
   if (busy_base) {
     Check(seed_entered.try_acquire_for(2s), "VFG reaches the held seed B physical call");
@@ -879,7 +911,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     release_seed();
     release_model();
   }
-  Check(accepted.get() == S_OK && app_returned && pack_entered && receipt.backend_sequence == 2
+  Check(accepted.get() == S_OK && app_returned && pack_entered && receipt.backend_sequence == preceding_source + 1
             && receipt.result == backend::WindowResult::WARMING && !receipt.generation_scheduled
             && receipt.first_read_fence != nullptr && receipt.first_read_value != 0,
         "VFG accepts the next B while its private model pack is held, without a generation receipt");
@@ -991,14 +1023,18 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
           "VFG restores the exact B1 pixels after I1 overwrites the physical buffer");
   } else {
     release_model();
-    Check(received_pair.wait_for(2s) == std::future_status::ready && received_pair.get()->reference_sequence == 1,
-          "VFG model worker receives the adjacent source pair before the preceding physical B returns");
+    Check(received_pair.wait_for(2s) == std::future_status::ready, "VFG worker receives the adjacent source pair");
+    const auto pair = received_pair.get();
+    Check(pair->reference_sequence == preceding_source && pair->multiplier == 2
+              && (hold_policy_history == nullptr || pair->variable_timing),
+          hold_policy_history == nullptr ? "VFG pre-feeds model input while the previous B is in flight"
+                                         : "VFG recovers to 2x using the valid preceding policy B");
   }
   release_physical();
   window.BeginResize();
   backend::WindowStatusDx12 status;
   window.Query(&status);
-  Check(status.base_callbacks == 2, "VFG async preparation still delivers both accepted bases at drain");
+  Check(status.base_callbacks == preceding_source + 1, "VFG async preparation delivers every accepted base at drain");
   if (disable) {
     Check(received_pair.wait_for(0s) != std::future_status::ready, "VFG cancelled model preparation cannot publish a pair");
   }

@@ -65,7 +65,7 @@ class AsyncWindow {
     ComPtr<ID3D12GraphicsCommandList> commands;
     uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
     UINT sync = 0, flags = 0;
-    bool base_closed = false, model_preparing = false;
+    bool base_closed = false, model_preparing = false, model_history_superseded = false;
     std::atomic_bool model_prepared{false};
     std::atomic_bool model_cancelled{false};
   };
@@ -98,7 +98,7 @@ class AsyncWindow {
   static HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value) noexcept;
   HRESULT Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state, Slot& slot) noexcept;
   HRESULT Execute(Slot& slot) noexcept;
-  void Reclaim() noexcept;
+  size_t Reclaim() noexcept;
   void DiscardStaged() noexcept;
   void UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexcept;
   uint64_t SourceDriverClock(const Settings& settings, UINT sync, UINT flags) const noexcept {
@@ -270,11 +270,23 @@ inline HRESULT AsyncWindow::Execute(Slot& slot) noexcept {
   return result;
 }
 
-inline void AsyncWindow::Reclaim() noexcept {
+inline size_t AsyncWindow::Reclaim() noexcept {
   const auto copied = copied_->GetCompletedValue();
   const auto read = displayed_reads_->GetCompletedValue();
+  size_t outstanding = 0;
   for (auto& slot : slots_) {
-    if (slot.state != State::RETIRING || slot.model_preparing || copied < slot.copy_value || read < slot.read_value) continue;
+    if (slot.state != State::RETIRING) {
+      if (slot.state == State::QUEUED || slot.state == State::PRESENTING) ++outstanding;
+      continue;
+    }
+    const bool gpu_live = copied < slot.copy_value || read < slot.read_value;
+    const bool needs_history = slot.run.BaseOnly() && !slot.model_prepared && !slot.model_cancelled && !slot.model_history_superseded;
+    if (gpu_live || slot.model_preparing || needs_history) {
+      // A retired policy B can still seed the latest complete color. It
+      // occupies its storage slot, but no longer occupies the physical queue.
+      if (gpu_live || !slot.run.BaseOnly()) ++outstanding;
+      continue;
+    }
     slot.model = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
     slot.base.from_retained = slot.gui.from_retained = false;
@@ -320,6 +332,7 @@ inline void AsyncWindow::Reclaim() noexcept {
     slot.read_value = 0;
     slot.state = State::FREE;
   }
+  return outstanding;
 }
 
 inline void AsyncWindow::DiscardStaged() noexcept {
@@ -542,10 +555,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   receipt->first_read_fence = copied_.Get();
   receipt->first_read_value = slot.copy_value;
   const auto capacity = [&] {
-    Reclaim();
-    const auto outstanding = std::ranges::count_if(slots_, [](const Slot& slot) {
-      return slot.state == State::QUEUED || slot.state == State::PRESENTING || slot.state == State::RETIRING;
-    });
+    const auto outstanding = Reclaim();
     // Retain room for one producer turn while the preceding frame is
     // handled by the physical owner, including its resource read retirement.
     return queued_ == nullptr && outstanding < 2;
@@ -612,6 +622,16 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.run = run;
   source_attempt_.reset();
   previous_run_ = run;
+  if (run.BaseOnly()) {
+    // Only the latest adjacent B can seed a future pair. A stalled model
+    // input thread must not retain every already delivered policy B.
+    for (auto& older : slots_) {
+      if (&older != &slot && older.run.BaseOnly() && !older.model_preparing && !older.model_prepared
+          && (older.state == State::RETIRING || older.state == State::PRESENTING)) {
+        older.model_history_superseded = true;
+      }
+    }
+  }
   const auto admission = ++intake_count_;
   slot.source_budget_due = deadline;
   slot.source_driver_clock = driver_clock;
@@ -621,6 +641,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.source_budget.Publish(source_budgeted ? admission : 0);
   slot.sync = sync;
   slot.flags = flags;
+  slot.model_history_superseded = false;
   slot.model_prepared.store(false, std::memory_order_relaxed);
   slot.model_cancelled.store(false, std::memory_order_relaxed);
   slot.queued_base = {.value = slot.copy_value, .epoch = slot.frame.source_epoch,
@@ -710,8 +731,19 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
   SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG Model Input");
   std::unique_lock lock(mutex_);
   const auto next = [&]() -> Slot* {
-    if (presenting_ != nullptr && !presenting_->model_prepared) return presenting_;
-    return queued_ != nullptr && !queued_->model_prepared ? queued_ : nullptr;
+    Slot* oldest = nullptr;
+    const auto consider = [&](Slot* slot) {
+      if (slot != nullptr && !slot->model_prepared && !slot->model_cancelled && !slot->model_history_superseded
+          && (oldest == nullptr || slot->copy_value < oldest->copy_value)) oldest = slot;
+    };
+    // A policy B may finish before the model thread gets its immutable color.
+    // Note that source before starting the next pair, without holding display.
+    for (auto& slot : slots_) {
+      if (slot.state == State::RETIRING && slot.run.BaseOnly()) consider(&slot);
+    }
+    consider(presenting_);
+    consider(queued_);
+    return oldest;
   };
   for (;;) {
     wake_.wait(lock, [&] { return stop_ || model_reset_requested_ || next() != nullptr; });
@@ -769,6 +801,9 @@ inline void AsyncWindow::CancelModelPreparation() noexcept {
   source_status_ = {};
   if (presenting_ != nullptr) presenting_->source_budget.Publish(0);
   if (queued_ != nullptr) queued_->source_budget.Publish(0);
+  for (auto& slot : slots_) {
+    if (slot.state == State::RETIRING && slot.run.BaseOnly()) slot.model_cancelled.store(true, std::memory_order_release);
+  }
   output_.CancelPreparedInterpolation(presenting_ != nullptr ? &presenting_->model_cancelled : nullptr,
                                       queued_ != nullptr ? &queued_->model_cancelled : nullptr);
   NotifySourceCadenceChange();
@@ -796,7 +831,9 @@ inline void AsyncWindow::Consume() noexcept {
     presenting_ = &slot;
     slot.state = State::PRESENTING;
     wake_.notify_all();
-    wake_.wait(lock, [&] { return slot.model_prepared || slot.model_cancelled.load(std::memory_order_acquire); });
+    if (!slot.run.BaseOnly()) {
+      wake_.wait(lock, [&] { return slot.model_prepared || slot.model_cancelled.load(std::memory_order_acquire); });
+    }
     auto frame = slot.frame;
     if (slot.model_cancelled.load(std::memory_order_acquire)) frame.enabled = false;
     const auto model = (slot.model_prepared ? slot.model : Window::PreparedModel{});

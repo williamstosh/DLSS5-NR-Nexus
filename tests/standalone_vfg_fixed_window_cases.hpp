@@ -131,6 +131,13 @@ struct WindowPacingFixture {
           "sources remain independently owned during disable");
   }
 
+  static std::unique_lock<std::mutex> HoldPolicyHistory(AsyncWindow& input, const WindowFrameDx12& frame, bool hold) {
+    std::scoped_lock lock(input.mutex_);
+    input.source_attempt_ = AsyncWindow::SourceAttempt{
+        frame.source_epoch, frame.source_sequence, frame.color_version, {.multiplier = 1, .dynamic = true}, 2};
+    return (hold ? std::unique_lock(input.output_.model_mutex_) : std::unique_lock<std::mutex>{});
+  }
+
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
     Window window(nullptr);
