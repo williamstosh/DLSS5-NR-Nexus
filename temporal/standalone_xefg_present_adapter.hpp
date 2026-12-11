@@ -195,7 +195,6 @@ struct Owner {
     sdk::DynamicOutput::Source source;
     std::shared_ptr<sdk::PhysicalGroup> physical;
     sdk::DisplayHints display;
-    UINT sync = 0, flags = 0;
     uint32_t nexus_fps = 0;
     bool rejected = false, attempted = false;
   };
@@ -239,24 +238,23 @@ struct Owner {
         for (uint32_t phase = 0; phase < delivered.accepted_ns.size(); ++phase) {
           delivered.accepted_ns[phase] = sdk::sdk_direct::internal::ToNs(actual.phases[phase].returned);
         }
-        const auto limits = (group.source.run.intent != 0
-            ? return_clock.Observe(group.display, actual, group.sync, group.flags, group.nexus_fps)
-            : dynamic_fg::Limits{.nexus_output = group.nexus_fps});
+        // A verified fixed-mode prefix remains useful after the player
+        // enables Auto on this output. No render or limiter is changed.
+        const auto limits = return_clock.Observe(group.display, actual, group.nexus_fps);
         dynamic.Observe(delivered, limits);
       }
       dynamic_groups.pop_front();
     }
   }
 
-  void AcceptSource(std::shared_ptr<sdk::PhysicalGroup> physical, UINT sync, UINT flags,
-                    bool rejected = false, bool attempted = false) noexcept {
+  void AcceptSource(std::shared_ptr<sdk::PhysicalGroup> physical, bool rejected = false, bool attempted = false) noexcept {
     if (physical == nullptr || source_attempt.sequence == 0 || physical->epoch != source_attempt.epoch
         || physical->sequence != source_attempt.sequence || physical->color != source_attempt.color) return;
-    const auto display = source_attempt.run.intent != 0 ? display_probe.Read() : sdk::DisplayHints{};
+    const auto display = display_probe.Read();
     DrainDynamic();
     // Observation is bounded by the existing physical in-flight capacity.
     try {
-      dynamic_groups.push_back({source_attempt, std::move(physical), display, sync, flags, output_fps, rejected, attempted});
+      dynamic_groups.push_back({source_attempt, std::move(physical), display, output_fps, rejected, attempted});
       if (dynamic_groups.size() > standalone_xefg_output::StagedOutput::SNAPSHOT_CAPACITY) dynamic_groups.pop_front();
     } catch (const std::bad_alloc&) {
       // The accepted B and its source budget stay owned by the original path.
@@ -1284,7 +1282,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         owner.receipt = {};
       }
       if (result == S_OK) {
-        owner.AcceptSource(physical, sync, flags);
+        owner.AcceptSource(physical);
         account_accepted(1, entered, std::move(physical));
       }
       return result;
@@ -1350,7 +1348,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         if (owner.receipt.generation_scheduled) {
           owner.status.generated_dispatches += native.sdk_present.framesPresented - 1;
         }
-        owner.AcceptSource(native.physical, sync, flags, native.sdk_result < 0,
+        owner.AcceptSource(native.physical, native.sdk_result < 0,
             native.planned_outputs == owner.source_attempt.run.multiplier && native.PresentIdBound()
                 && native.interpolation_enabled && native.resources_tagged && !native.reset_history);
         account_accepted(AcceptedGroupReservation(native), entered, native.physical);

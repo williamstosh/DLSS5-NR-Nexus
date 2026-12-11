@@ -623,9 +623,9 @@ void RunDynamicExternalLimit(Check check) {
         at += period;
         const auto hold = (phase == 1 ? 1'400'000ll : phase == 2 ? 5'100'000ll : 3'600'000ll);
         fresh.Accepted(phase, sdk::sdk_direct::internal::AsQpc(at), owner,
-                       sdk::sdk_direct::internal::AsQpc(at - hold), true);
+                       sdk::sdk_direct::internal::AsQpc(at - hold), true, 1, 0);
       }
-      limits = cadence.Observe(display, fresh.Read(), 1, 0, cap);
+      limits = cadence.Observe(display, fresh.Read(), cap);
     }
     return limits;
   };
@@ -642,6 +642,9 @@ void RunDynamicExternalLimit(Check check) {
   sdk::DynamicReturnClock only_meter;
   check(handoff(only_meter, 8'620'690, backend::PacingOwner::NVIDIA_DRIVER).external_output == 0,
         "a known NVAPI batch alone cannot teach an independent driver limiter");
+  sdk::DynamicReturnClock nexus_with_profile;
+  check(handoff(nexus_with_profile, 8'620'690, backend::PacingOwner::NEXUS, 116).external_output == 0,
+        "a Nexus-paced trace under its own equal cap cannot teach external FRL from a matching profile");
   sdk::DynamicReturnClock nexus;
   display.profile_limit = 0;
   const auto internal = handoff(nexus, 8'620'690, backend::PacingOwner::NVIDIA_DRIVER, 116);

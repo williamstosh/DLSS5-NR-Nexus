@@ -746,7 +746,8 @@ class Controller {
     batch_->pacing.reset_pending = reset_state_ != ResetState::COMPLETE;
   }
 
-  void After(const internal::Submission& submitted, int64_t returned, HRESULT result, int64_t entered = 0) noexcept {
+  void After(const internal::Submission& submitted, int64_t returned, HRESULT result,
+             int64_t entered, UINT sync, UINT flags) noexcept {
     using internal::Role;
     if (submitted.role == Role::UNKNOWN) return;
     std::unique_lock lock(mutex_);
@@ -756,7 +757,7 @@ class Controller {
           && application_source_.physical != nullptr && application_source_.base_only
           && submitted.source == RelaySource{.epoch = application_source_.epoch,
               .sequence = application_source_.sequence, .present_id = application_source_.sdk_present_id}) {
-        application_source_.physical->Accepted(0, returned, PacingOwner::UNCONFIRMED, entered, true);
+        application_source_.physical->Accepted(0, returned, PacingOwner::UNCONFIRMED, entered, true, sync, flags);
       }
       return;
     }
@@ -776,7 +777,7 @@ class Controller {
     }
     if (result == S_OK && batch_->physical != nullptr && submitted.source == batch_->source) {
       const auto phase = (submitted.role == Role::BASE ? 0u : submitted.position + 1);
-      batch_->physical->Accepted(phase, returned, batch_->accepted_owner, entered, true);
+      batch_->physical->Accepted(phase, returned, batch_->accepted_owner, entered, true, sync, flags);
     }
     if (result != S_OK) {
       RejectLocked();
@@ -1161,7 +1162,7 @@ __declspec(noinline) inline HRESULT HookPresent(void* presenter, UINT sync, UINT
   const auto outgoing_error = GetLastError();
   if (submitted.role != Role::UNKNOWN && !relay_scope.submitted_to_dxgi) {
     // A relay callback can return without copying or reaching physical DXGI.
-    owner->After(submitted, Qpc(), relay_owner == nullptr ? result : E_UNEXPECTED, entered);
+    owner->After(submitted, Qpc(), relay_owner == nullptr ? result : E_UNEXPECTED, entered, sync, flags);
   }
   SetLastError(outgoing_error);
   return result;
@@ -1263,7 +1264,7 @@ HRESULT PresentRelay(IDXGISwapChain4* receiver, UINT sync, UINT flags, Present&&
   const auto result = present();
   const auto outgoing_error = GetLastError();
   if (scope->owner != nullptr) {
-    scope->owner->After(scope->submission, Qpc(), result, entered);
+    scope->owner->After(scope->submission, Qpc(), result, entered, sync, flags);
   }
   SetLastError(outgoing_error);
   return result;

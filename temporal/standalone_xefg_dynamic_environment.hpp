@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 
 #include "fg_physical_return_cadence.hpp"
@@ -33,7 +34,10 @@ class DynamicDisplayProbe {
     }
   }
 
-  void Bind(HWND window) noexcept { window_ = window; }
+  void Bind(HWND window) noexcept {
+    window_ = window;
+    Read();
+  }
 
   DisplayHints Read() noexcept {
     const auto monitor = window_ != nullptr ? MonitorFromWindow(window_, MONITOR_DEFAULTTONULL) : nullptr;
@@ -97,15 +101,18 @@ class DynamicReturnClock {
     if (refresh_count == 0 || qpc <= 0) return;
     if (scan_qpc_ > 0 && qpc > scan_qpc_ && refresh_count > scans_) {
       const auto duration = sdk_direct::internal::ToNs(qpc - scan_qpc_);
-      if (duration > 0) measured_refresh_ = 1'000'000'000. * (refresh_count - scans_) / duration;
+      // QPC quantization and scanstat sampling jitter can change the last
+      // decimals on every frame without any actual mode change.
+      if (duration > 0) measured_refresh_ = std::round(10'000'000'000. * (refresh_count - scans_) / duration) / 10.;
     }
     scan_qpc_ = qpc;
     scans_ = refresh_count;
   }
 
-  dynamic_fg::Limits Observe(const DisplayHints& hints, const PhysicalGroup::Snapshot& pictures,
-                             UINT sync, UINT flags, uint32_t nexus) noexcept {
-    const bool tearing = (flags & DXGI_PRESENT_ALLOW_TEARING) != 0;
+  dynamic_fg::Limits Observe(const DisplayHints& hints, const PhysicalGroup::Snapshot& pictures, uint32_t nexus) noexcept {
+    const auto& base = pictures.phases[0];
+    const auto sync = base.sync;
+    const bool tearing = (base.flags & DXGI_PRESENT_ALLOW_TEARING) != 0;
     const bool changed_output = hints.monitor != monitor_;
     if (changed_output || hints.profile_limit != profile_ || sync_ != sync || tearing_ != tearing) {
       clock_ = {};
@@ -143,11 +150,13 @@ class DynamicReturnClock {
       return limits;
     }
 
-    const bool metered = pictures.phases[1].owner == PacingOwner::NVIDIA_DRIVER;
+    const auto first = pictures.phases[1].owner;
+    const bool timed_by_output = first == PacingOwner::NVIDIA_DRIVER || first == PacingOwner::NEXUS;
     const auto observe = [&](uint32_t phase) {
       if ((pictures.mask & (1u << phase)) == 0) return;
       const auto& picture = pictures.phases[phase];
-      if (picture.entered <= 0 || picture.returned < picture.entered) {
+      if (picture.entered <= 0 || picture.returned < picture.entered || picture.sync != sync
+          || ((picture.flags & DXGI_PRESENT_ALLOW_TEARING) != 0) != tearing) {
         last_ = {};
         return;
       }
@@ -156,9 +165,10 @@ class DynamicReturnClock {
       const auto returned = as_time(picture.returned);
       // A successful NVAPI batch may itself space the native returns.
       // It cannot establish an independent limiter, but can disconfirm one.
-      clock_.Observe(profile_, last_, as_time(picture.entered), returned, phase, !metered && !last_metered_, period);
+      clock_.Observe(profile_, last_, as_time(picture.entered), returned, phase,
+                     nexus == 0 && !timed_by_output && !last_metered_, period);
       last_ = returned;
-      last_metered_ = metered;
+      last_metered_ = timed_by_output;
     };
     for (uint32_t phase = 1; phase < pictures.phases.size(); ++phase) observe(phase);
     observe(0);

@@ -14,9 +14,11 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
 class PhysicalGroup {
  public:
   static constexpr uint32_t MAX_PICTURES = 8;
+  static constexpr uint32_t INVALID_SYNC = UINT32_MAX;
   struct Time {
     int64_t returned = 0, entered = 0;
     PacingOwner owner = PacingOwner::UNCONFIRMED;
+    uint32_t sync = INVALID_SYNC, flags = 0;
   };
   struct Snapshot {
     std::array<Time, MAX_PICTURES> phases;
@@ -31,12 +33,12 @@ class PhysicalGroup {
   // All calls belong to the single physical writer, possibly transferred to
   // the host for the final B. Index zero is B; it closes the accepted range.
   void Accepted(uint32_t phase, int64_t returned, PacingOwner owner = PacingOwner::UNCONFIRMED,
-                int64_t entered = 0, bool complete_range = false) noexcept {
+                int64_t entered = 0, bool complete_range = false, uint32_t sync = INVALID_SYNC, uint32_t flags = 0) noexcept {
     if (phase >= multiplier || phase >= MAX_PICTURES || returned <= 0) return;
     const auto previous = mask_.load(std::memory_order_relaxed);
     const auto bit = 1u << phase;
     if ((previous & (1u | bit)) != 0) return;
-    phases_[phase] = {.returned = returned, .entered = entered, .owner = owner};
+    phases_[phase] = {.returned = returned, .entered = entered, .owner = owner, .sync = sync, .flags = flags};
     mask_.store(previous | bit | ((phase == 0 && complete_range) ? COMPLETE_RANGE : 0u), std::memory_order_release);
   }
 

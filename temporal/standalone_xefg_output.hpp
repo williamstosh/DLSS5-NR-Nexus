@@ -1045,7 +1045,8 @@ class SwapChain final : public IDXGISwapChain4 {
       result = physical_->Present(base.interval, base.flags);
       if (result == S_OK) {
         if (base.physical != nullptr) {
-          base.physical->Accepted(0, OutputQpc(), PacingOwner::UNCONFIRMED, entered, base.physical_range_known);
+          base.physical->Accepted(0, OutputQpc(), PacingOwner::UNCONFIRMED, entered, base.physical_range_known,
+                                  base.interval, base.flags);
         }
         if (base.physical_acceptance != nullptr) base.physical_acceptance->store(true, std::memory_order_release);
       }
@@ -1615,7 +1616,7 @@ class SwapChain final : public IDXGISwapChain4 {
           if (receipt->base.physical != nullptr
               && (submitted->outputs == 1 || submitted->outputs == receipt->base.physical->multiplier)) {
             const auto phase = (submitted->role == Role::BASE ? 0u : submitted->position + 1);
-            receipt->base.physical->Accepted(phase, OutputQpc(), PacingOwner::UNCONFIRMED, observed_entry, true);
+            receipt->base.physical->Accepted(phase, OutputQpc(), PacingOwner::UNCONFIRMED, observed_entry, true, interval, flags);
           }
           if (submitted->role == Role::BASE) {
             receipt->base.physical_acceptance->store(true, std::memory_order_release);
@@ -1984,6 +1985,7 @@ class SwapChain final : public IDXGISwapChain4 {
       bool backpressured = false;
       bool rejected_host_base = false;
       int64_t observed_entry = 0, observed_return = 0;
+      UINT observed_flags = 0;
       if (result == S_OK && software_release) result = software_->RecoverFailedGate();
       if (result == S_OK) {
         const DXGI_PRESENT_PARAMETERS damage{
@@ -2030,7 +2032,10 @@ class SwapChain final : public IDXGISwapChain4 {
               issued = true;
               const bool observe = recovered.physical != nullptr || base_receipt.physical != nullptr
                   || confirmation.physical != nullptr || item.host_receipt != nullptr;
-              if (observe) observed_entry = OutputQpc();
+              if (observe) {
+                observed_entry = OutputQpc();
+                observed_flags = flags;
+              }
               result = (item.present1 ? physical_->Present1(item.interval, flags, item.parameters ? &damage : nullptr)
                                       : physical_->Present(item.interval, flags));
               if (observe && result == S_OK) observed_return = OutputQpc();
@@ -2114,14 +2119,17 @@ class SwapChain final : public IDXGISwapChain4 {
       }
       if (result == S_OK) {
         if (item.host_receipt != nullptr) {
-          item.host_receipt->Accepted(0, observed_return, PacingOwner::UNCONFIRMED, observed_entry, true);
+          item.host_receipt->Accepted(0, observed_return, PacingOwner::UNCONFIRMED, observed_entry, true, item.interval,
+                                      observed_flags);
         } else if (recovered.physical != nullptr) {
           recovered.physical->Accepted(0, observed_return, PacingOwner::UNCONFIRMED, observed_entry,
-                                       recovered.physical_range_known);
+                                       recovered.physical_range_known, item.interval, observed_flags);
         } else if (base_receipt.physical != nullptr) {
-          base_receipt.physical->Accepted(0, observed_return, owner, observed_entry, base_receipt.known_range);
+          base_receipt.physical->Accepted(0, observed_return, owner, observed_entry, base_receipt.known_range,
+                                          item.interval, observed_flags);
         } else if (confirmation.physical != nullptr && confirmed_batch.outputs == confirmation.physical->multiplier) {
-          confirmation.physical->Accepted(confirmed_position + 1, observed_return, owner, observed_entry);
+          confirmation.physical->Accepted(confirmed_position + 1, observed_return, owner, observed_entry, false,
+                                          item.interval, observed_flags);
         }
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
