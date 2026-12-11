@@ -113,8 +113,8 @@ class DynamicOutput {
     observed_refresh_ = 0.;
     pacing_mask_ = 0;
     scope_initialized_ = false;
-    change_start_ns_ = 0;
-    change_losses_ = 0;
+    last_base_ns_ = 0;
+    conversion_ = {};
   }
 
   DynamicStatus Read() const noexcept { return status_; }
@@ -125,7 +125,11 @@ class DynamicOutput {
     if (source.sequence == 0 || (latest_.epoch == source.epoch && latest_.sequence >= source.sequence)
         || latest_.epoch > source.epoch || !(accepted & 1u)) return;
     const bool confirmed = (accepted & 3u) == 3u && frame.multiplier == source.run.multiplier;
+    const auto base = frame.accepted_ns[0];
+    const bool consecutive = latest_.epoch == source.epoch && latest_.sequence + 1 == source.sequence;
+    const auto preceding_base = (consecutive ? last_base_ns_ : 0);
     latest_ = source;
+    last_base_ns_ = base;
     if ((accepted & 3u) == 3u && (confirmed || source.run.intent == 0)) status_.last_confirmed = frame.multiplier;
     if (source.run.intent == 0 || source.run.intent != status_.intent || source.run.multiplier != status_.desired) return;
     const auto& actual = frame.accepted_ns;
@@ -141,7 +145,6 @@ class DynamicOutput {
     status_.external_output = limits.external_output;
     status_.goal = dynamic_fg::ResolveGoal(options_, limits);
 
-    const auto base = actual[0];
     auto previous_limits = limits_;
     previous_limits.external_output = limits.external_output;
     previous_limits.display = limits.display;
@@ -169,8 +172,7 @@ class DynamicOutput {
         observed_display_ = dynamic_fg::DisplayMode::UNKNOWN;
         observed_refresh_ = 0.;
         costs_ = {};
-        change_start_ns_ = 0;
-        change_losses_ = 0;
+        conversion_ = {};
         // A new real constraint needs its own observations.
         policy_.Reset(status_.desired, status_.legal, true);
       } else {
@@ -207,11 +209,23 @@ class DynamicOutput {
       }
       comparison_goal = dynamic_fg::ResolveGoal(options_, comparable_limits);
     }
-    if (change_start_ns_ == 0) change_start_ns_ = source.source_ns;
-    if (source.nr_pending) {
-      if (!intent_confirmed_ && !confirmed) {
-        change_losses_ += source.run.multiplier - std::popcount(accepted);
+    if (!intent_confirmed_ && conversion_.baseline_fps > 0. && conversion_.known) {
+      const bool first = conversion_.start_ns == 0;
+      if (first) {
+        // A retained old B can already have covered part of the handoff.
+        conversion_.start_ns = std::max(source.source_ns, preceding_base);
       }
+      conversion_.known = consecutive && frame.complete_range
+          && source.source_ns > 0 && base > conversion_.start_ns;
+      if (conversion_.known) {
+        for (uint32_t phase = 0; phase < actual.size(); ++phase) {
+          if ((accepted & (1u << phase)) != 0 && actual[phase] > conversion_.start_ns && actual[phase] <= base) {
+            ++conversion_.accepted;
+          }
+        }
+      }
+    }
+    if (source.nr_pending) {
       window_.Reset();
       InvalidateRate();
       prior_ = {};
@@ -220,7 +234,6 @@ class DynamicOutput {
     }
     if (!confirmed) {
       if (!intent_confirmed_) {
-        change_losses_ += source.run.multiplier - std::popcount(accepted);
         const bool comparable_attempt = frame.attempted && frame.complete_range;
         if (!comparable_attempt || unapplied_.epoch != source.epoch
             || unapplied_.sequence + 1 != source.sequence || base <= unapplied_.base) {
@@ -240,9 +253,10 @@ class DynamicOutput {
       }
     } else if (!intent_confirmed_) {
       intent_confirmed_ = true;
-      if (from_ >= dynamic_fg::MIN_MULTIPLIER && from_ != status_.desired && change_start_ns_ > 0 && base >= change_start_ns_) {
-        auto& cost = costs_[from_][status_.desired];
-        cost = {.recovery_seconds = Milliseconds(base - change_start_ns_) / 1000., .changes_lost = change_losses_};
+      if (from_ >= dynamic_fg::MIN_MULTIPLIER && from_ != status_.desired && conversion_.known && conversion_.start_ns > 0) {
+        const auto seconds = Milliseconds(base - conversion_.start_ns) / 1000.;
+        costs_[from_][status_.desired] = {.recovery_seconds = seconds,
+            .changes_lost = std::max(0., conversion_.baseline_fps * seconds - conversion_.accepted)};
       }
     }
     if (!frame.complete_range) {
@@ -323,6 +337,7 @@ class DynamicOutput {
 
   void Issue(uint32_t multiplier, dynamic_fg::Action action) noexcept {
     from_ = status_.last_confirmed;
+    conversion_ = {.baseline_fps = (status_.applied == from_ && status_.window_serial != 0 ? status_.physical_fps : 0.)};
     status_.intent = ++serial_;
     status_.source_epoch = status_.source_sequence = 0;
     status_.desired = multiplier;
@@ -337,8 +352,6 @@ class DynamicOutput {
     prior_ = {};
     pacing_mask_ = 0;
     intent_confirmed_ = false;
-    change_start_ns_ = 0;
-    change_losses_ = 0.;
     unapplied_ = {};
   }
 
@@ -346,6 +359,12 @@ class DynamicOutput {
     uint64_t epoch = 0, sequence = 0;
     int64_t base = 0, start = 0;
   } unapplied_;
+  struct Conversion {
+    double baseline_fps = 0.;
+    int64_t start_ns = 0;
+    uint32_t accepted = 0;
+    bool known = true;
+  } conversion_;
 
   dynamic_fg::Options options_;
   dynamic_fg::Limits limits_;
@@ -360,8 +379,7 @@ class DynamicOutput {
   uint64_t serial_ = 0, source_epoch_ = 0, clock_scope_ = 0, workload_ = 0, window_serial_ = 0;
   uint32_t from_ = 0, possible_ = 0, refused_ = 0, confirmed_external_ = 0, pacing_mask_ = 0;
   bool intent_confirmed_ = false, scope_initialized_ = false;
-  int64_t change_start_ns_ = 0, window_begin_ns_ = 0;
-  double change_losses_ = 0.;
+  int64_t last_base_ns_ = 0, window_begin_ns_ = 0;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg

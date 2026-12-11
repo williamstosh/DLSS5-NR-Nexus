@@ -642,14 +642,16 @@ void RunDynamicStability(Check check) {
   namespace policy = backend::dynamic_fg;
   using Owner = backend::PacingOwner;
   using Group = sdk::DynamicOutput::Run;
-  enum class Scenario { OWNER, CLOCK, CLOCK_REFERENCE, CLOCK_UNRESOLVED, CLOCK_COST, SCAN_DRIFT, DISPLAY_HOLE, LEGACY_PAIR };
+  enum class Scenario {
+    OWNER, CLOCK, CLOCK_REFERENCE, CLOCK_UNRESOLVED, CLOCK_COST, SCAN_DRIFT, DISPLAY_HOLE, LEGACY_PAIR, PRICE_HIGH, PRICE_LOW
+  };
   for (const auto scenario : {Scenario::OWNER, Scenario::CLOCK, Scenario::CLOCK_REFERENCE,
                               Scenario::CLOCK_UNRESOLVED, Scenario::CLOCK_COST, Scenario::SCAN_DRIFT,
-                              Scenario::DISPLAY_HOLE, Scenario::LEGACY_PAIR}) {
+                              Scenario::DISPLAY_HOLE, Scenario::LEGACY_PAIR, Scenario::PRICE_HIGH, Scenario::PRICE_LOW}) {
     sdk::DynamicOutput output;
     const auto select = [&] {
       return output.Select({.enabled = true}, (scenario == Scenario::LEGACY_PAIR ? 2u : 3u),
-                           (scenario == Scenario::LEGACY_PAIR ? 0xcu : 0x18u));
+                           (scenario == Scenario::LEGACY_PAIR || scenario == Scenario::PRICE_LOW ? 0xcu : 0x18u));
     };
     const bool fixed_scan = scenario == Scenario::SCAN_DRIFT || scenario == Scenario::DISPLAY_HOLE;
     auto display = (fixed_scan ? policy::DisplayMode::FIXED_FULL_SCAN : policy::DisplayMode::VRR);
@@ -707,6 +709,33 @@ void RunDynamicStability(Check check) {
       check(recovered.desired == 3 && recovered.applied == 3 && recovered.decision == policy::Action::ACCEPT_TRIAL
                 && recovered.first_owner == Owner::INTEL_SDK,
             "same-intent 3x Intel output still wins after a genuine 2x Nexus delivery");
+      continue;
+    }
+
+    if (scenario == Scenario::PRICE_HIGH || scenario == Scenario::PRICE_LOW) {
+      constexpr int64_t three_at_110 = 27'272'728;
+      const bool up = scenario == Scenario::PRICE_HIGH;
+      const uint32_t mode = (up ? 4u : 2u);
+      const auto owner = (up ? Owner::NVIDIA_DRIVER : Owner::NEXUS);
+      const auto trial = observe(first, three_at_110, Owner::INTEL_SDK, 2);
+      check(trial.desired == mode && trial.decision == (up ? policy::Action::PROBE_UP : policy::Action::PROBE_DOWN),
+            "actual 110 FPS at 3x starts the bounded legal neighbor trial");
+      const auto candidate = select();
+      for (int n = 0; n < (up ? 8 : 12); ++n) {
+        group(candidate, (up ? 27'000'000 : 35'000'000), owner, external, false);
+      }
+      group(candidate, 40'000'000, owner, external);
+      check(output.Read().applied == mode, "the priced trial has its own first physical I and B");
+      const auto measured = observe(candidate, (up ? 34'482'760 : 17'241'380), owner, 1);
+      if (up) {
+        // .256s * 110 - (8B + 4 accepted) = 16.16, not 8 * (4 - 1) = 24.
+        check(measured.desired == 4 && measured.decision == policy::Action::ACCEPT_TRIAL,
+              "the 116 FPS high mode repays 16.16 lost changes measured from old actual output");
+      } else {
+        // .46s * 110 - (12B + 2 accepted) = 36.6, not 12 * (2 - 1) = 12.
+        check(measured.desired == 3 && measured.decision == policy::Action::RESTORE,
+              "the 116 FPS low mode cannot repay 36.6 lost changes measured from old actual output");
+      }
       continue;
     }
 
