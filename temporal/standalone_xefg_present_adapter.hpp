@@ -213,7 +213,7 @@ struct Owner {
 
   void SetSource(const WindowFrameDx12& frame) noexcept {
     source_attempt = {.run = selected_run, .epoch = frame.source_epoch, .sequence = frame.source_sequence,
-        .color = frame.color_version, .source_ns = frame.source_time_ns};
+        .color = frame.color_version, .source_ns = (frame.media.identified ? 0 : frame.source_time_ns)};
     host_receipt.reset();
   }
 
@@ -338,8 +338,13 @@ inline void ObserveBase(ID3D12GraphicsCommandList* commands, ID3D12Resource* col
 
 inline uint32_t AcceptedGroupReservation(const sdk::Receipt& receipt) noexcept {
   const auto possible = (receipt.interpolation_enabled ? (std::max)(1u, receipt.planned_outputs) : 1u);
-  if (receipt.physical != nullptr) return possible;
   const auto sdk_count = receipt.sdk_present.framesPresented;
+  // A positively bound history reset cannot interpolate against its old
+  // input, and the SDK explicitly reported the one queued seed picture.
+  if (receipt.seeded_history && receipt.PresentIdBound() && receipt.present_status_valid
+      && receipt.present_status_result == XEFG_SWAPCHAIN_RESULT_SUCCESS && sdk_count == 1
+      && receipt.sdk_present.frameGenResult == XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES) return 1;
+  if (receipt.physical != nullptr) return possible;
   // A bound SDK status can reduce a queue reservation, but cannot confirm
   // the actual B or any physical interpolation. A late, unsourced or
   // malformed count leaves the original maximum with this accepted source.

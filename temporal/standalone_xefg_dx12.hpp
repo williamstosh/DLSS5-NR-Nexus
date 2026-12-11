@@ -447,6 +447,7 @@ struct Receipt {
   bool recoverable_output_failure = false;
   std::shared_ptr<PhysicalGroup> physical;
   uint32_t planned_outputs = 1;
+  bool seeded_history = false;
 
   xefg_swapchain_result_t Record(xefg_swapchain_result_t result) {
     if ((sdk_result >= 0 && result < 0) || sdk_result == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
@@ -1670,6 +1671,7 @@ class Window {
       prepared.reset_history = constants.resetHistory != 0 || reset_history_
           || !accepted_history_.has_value() || !history.Follows(*accepted_history_);
       constants.resetHistory = prepared.reset_history;
+      prepared.seeded_history = prepared.reset_history;
       if (result >= 0) {
         prepared.constants_result = runtime_->xefgSwapChainTagFrameConstants(context_, frame.present_id, &constants);
         result = prepared.Record(*prepared.constants_result);
