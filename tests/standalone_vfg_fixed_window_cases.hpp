@@ -193,12 +193,19 @@ struct WindowPacingFixture {
         delivered.nr_edited = true;
         delivered.arrival += 30ms;
         delivered.completed += 30ms;
+        slot.queued_base.accepted = delivered.arrival + 1ms;
+        for (auto& picture : delivered.pictures) {
+          if (picture.ordinal != 0) {
+            picture.returned += 30ms;
+            picture.ordinal += 3;
+          }
+        }
         input.ObserveDynamic(slot, delivered, settings);
       };
-      deliver_nr(64u * 43u);
-      deliver_nr(64u * 43u);
+      for (unsigned n = 0; n < 75 && !input.dynamic_.last_window; ++n) deliver_nr(64u * 43u);
       const auto same_work = input.dynamic_.intent;
-      d3d12_test::Check(input.dynamic_.applied == 3 && input.dynamic_.scope->nr_workload == 64u * 43u,
+      d3d12_test::Check(input.dynamic_.applied == 3 && input.dynamic_.last_window
+                           && input.dynamic_.scope->nr_workload == 64u * 43u,
                        "actual NR geometry is comparable across consecutive groups");
       deliver_nr(32u * 21u);
       d3d12_test::Check(input.dynamic_.intent != same_work && !input.dynamic_.last_window
