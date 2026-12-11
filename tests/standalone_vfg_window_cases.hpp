@@ -709,10 +709,7 @@ struct ModelInputGate {
 
 enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE };
 
-using HoldPolicyHistory = std::unique_lock<std::mutex> (*)(vfg::AsyncWindow&, const backend::WindowFrameDx12&, bool);
-
-inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED,
-                                     HoldPolicyHistory hold_policy_history = nullptr) {
+inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED) {
   const bool disable = scenario == AsyncModelCase::DISABLED;
   const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER;
   const bool busy_base = scenario == AsyncModelCase::BUSY_BASE;
@@ -852,38 +849,12 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
       .frame_time_ms = (delayed || busy_base ? 80.f : 100.f), .color_space = SDR_SPACE,
       .ui = gui.Get(), .complete_base = base.Get()};
   backend::WindowReceiptDx12 receipt;
-  auto policy_history = (hold_policy_history != nullptr ? hold_policy_history(window, frame, true)
-                                                        : std::unique_lock<std::mutex>{});
   window.Prepare(frame, &receipt);
   if (delayed) {
     Check(gpu->queue->Wait(producer_gate.Get(), 1) == S_OK, "VFG warm-up B has outstanding producer work");
   }
   Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 1
             && (busy_base || present_entered.try_acquire_for(2s)), "VFG seed B reaches physical Present");
-  constexpr uint64_t POLICY_BASES = 4;
-  if (policy_history.owns_lock()) {
-    release_physical();
-    for (uint64_t count = 1; count <= POLICY_BASES; ++count) {
-      if (count > 1) {
-        ++frame.source_sequence;
-        ++frame.color_version;
-        hold_policy_history(window, frame, false);
-        window.Prepare(frame, &receipt);
-        const auto deadline = vfg::Clock::now() + 2s;
-        HRESULT result;
-        do {
-          result = window.Present(0, DXGI_PRESENT_DO_NOT_WAIT, &receipt);
-          if (result == DXGI_ERROR_WAS_STILL_DRAWING) std::this_thread::sleep_for(1ms);
-        } while (result == DXGI_ERROR_WAS_STILL_DRAWING && vfg::Clock::now() < deadline);
-        Check(result == S_OK && receipt.backend_sequence == count, "VFG can admit more policy Bs than intake slots");
-      }
-      const auto shown = wait_for_bases(count);
-      Check(shown.base_callbacks == count && shown.last_source_sequence == count && shown.generated_dispatches == 0
-                && shown.generated_callbacks == 0 && script->images->input_ready->GetCompletedValue() == 0,
-            "VFG policy 1x delivers B without waiting for model history, packing, or starting a batch");
-    }
-    policy_history.unlock();
-  }
   const auto preceding_source = frame.source_sequence;
   constexpr Pixel RETRY_BASE{74, 39, 164, 255};
   if (busy_base) {

@@ -16,7 +16,7 @@ inline void Check(bool ok, const char* message) {
 
 inline void Run() {
   using dyn::Action;
-  constexpr auto legal = 0x1eu;  // 1x through 4x.
+  constexpr auto legal = 0x1cu;  // 2x through 4x.
   constexpr dyn::Options custom{.enabled = true, .maximum = 4, .target_fps = 116};
   const auto output_limited = dyn::ResolveGoal(custom, {.external_output = 116});
   const auto capped = dyn::ResolveGoal(custom, {.nexus_output = 100});
@@ -102,7 +102,7 @@ inline void Run() {
       "a paid cap can hide a faster source; trial keeps the identical cap");
 
   dyn::Controller range;
-  range.Reset(4, 0x3eu);
+  range.Reset(4, 0x3cu);
   range.Observe(heavy, uncapped);
   Check(range.Observe(heavy, uncapped).multiplier == 5, "first offer can try the untested higher mode");
   Check(range.Observe(window(5, 95., 19., 46.), uncapped).action == Action::RESTORE, "higher observation was worse");
@@ -132,42 +132,34 @@ inline void Run() {
           "the unchanged rejected tie is not reconsidered as a known favorable mode");
   }
 
-  dyn::Controller base;
-  base.Reset(2, legal);
-  const auto too_many = window(2, 240., 120.);
-  base.Observe(too_many, uncapped);
-  Check(base.Observe(too_many, uncapped).multiplier == 1
-      && base.Observe(window(1, 120., 120., 30.), uncapped).action == Action::ACCEPT_TRIAL,
-      "strategy base-only is actionable and remains uncapped");
-  base.Observe(window(1, 58., 58., 30.), uncapped);
-  Check(base.Observe(window(1, 58., 58., 30.), uncapped).multiplier == 2
-      && base.Observe(window(2, 116., 58., 30.), uncapped).action == Action::ACCEPT_TRIAL,
-      "real B clock recovers 1x, without requiring an I first");
+  const auto low_goal = dyn::ResolveGoal({.enabled = true, .maximum = 3, .target_fps = 24}, {.nexus_output = 116});
+  dyn::Controller floor;
+  floor.Reset(1, 0x6u);  // Ignore an old 1x bit even when supplied as a legacy anchor.
+  const auto two = window(2, 72., 36., 29., 17.);
+  for (int n = 0; n < 5; ++n) {
+    Check(floor.Observe(two, low_goal).multiplier == 2, "low soft target never selects a multiplier below 2x");
+  }
+  Check(floor.Refused(2).multiplier == 2 && !floor.Changing(),
+        "refusal at an independent 2x request does not trigger an upward trial or a lower policy");
 
-  // The two real T24/C116 closed windows: B-only should not be rejected
-  // because spacing appropriate to its lower rate is longer.
-  const auto low_goal = dyn::ResolveGoal({.enabled = true, .maximum = 2, .target_fps = 24}, {.nexus_output = 116});
-  const auto check_low = [&](const dyn::Sample& two, const dyn::Sample& one, double loss) {
-    const auto compare = [&](dyn::Sample outcome) {
-      dyn::Controller trial;
-      trial.Reset(2, 0x6u);
-      Check(trial.Observe(two, low_goal).action == Action::HOLD
-          && trial.Observe(two, low_goal).action == Action::PROBE_DOWN, "low soft target starts a real one-time trial");
-      return trial.Observe(outcome, low_goal, {.changes_lost = loss}).action;
-    };
-    Check(compare(one) == Action::ACCEPT_TRIAL, "natural wider cadence is not an extra display hold");
-    auto stalled = one;
-    stalled.gap_p95 = 37.;
-    Check(compare(stalled) == Action::RESTORE, "a true excess hold still rejects the closer mode");
-    auto missing_base = one;
-    missing_base.missing_base = 1;
-    Check(compare(missing_base) == Action::RESTORE, "missing B still rejects the closer mode");
-    auto stale_base = one;
-    stale_base.base_age_p95 = 66.;
-    Check(compare(stale_base) == Action::RESTORE, "stale B still rejects the closer mode");
+  const auto compare_low_target = [&](dyn::Sample after) {
+    dyn::Controller trial;
+    trial.Reset(3, legal);
+    const auto before = window(3, 95., 95. / 3., 54., 16.);
+    Check(trial.Observe(before, low_goal).action == Action::HOLD
+        && trial.Observe(before, low_goal).action == Action::PROBE_DOWN, "a low target can test the legal lower mode");
+    return trial.Observe(after, low_goal, {.changes_lost = 5.}).action;
   };
-  check_low(window(2, 95.192345, 48.162360, 54., 15.), window(1, 55.921442, 54.782362, 3., 20.), 5.);
-  check_low(window(2, 86.004032, 44.717599, 44., 15.), window(1, 50.227229, 49.551303, 3., 21.), 3.);
+  Check(compare_low_target(two) == Action::ACCEPT_TRIAL, "the lower mode's nominal wider cadence is not an extra hold");
+  auto stalled = two;
+  stalled.gap_p95 = 37.;
+  Check(compare_low_target(stalled) == Action::RESTORE, "a true excess hold still rejects the closer mode");
+  auto missing_base = two;
+  missing_base.missing_base = 1;
+  Check(compare_low_target(missing_base) == Action::RESTORE, "missing B still rejects the closer mode");
+  auto stale_base = two;
+  stale_base.base_age_p95 = 66.;
+  Check(compare_low_target(stale_base) == Action::RESTORE, "stale B still rejects the closer mode");
 
   dyn::Controller failed_tail;
   failed_tail.Reset(4, legal);
@@ -188,12 +180,22 @@ inline void Run() {
   Check(failed_tail.Observe(not_applied, output_limited).action == Action::RESTORE && failed_tail.Desired() == 4,
       "an unresolved request is bounded by real newer attempts, not retired resources or old feeds");
   dyn::Controller fresh;
-  fresh.Reset(2, 0x6u);
-  Check(fresh.RecoverUnappliedInitial(3).action == Action::INITIAL_FALLBACK && fresh.Desired() == 1,
-        "a genuinely unapplied initial mode cannot restore a now-illegal higher mode");
-  fresh.Reset(2, 0x1eu);
-  Check(fresh.RecoverUnappliedInitial(3).action == Action::INITIAL_FALLBACK && fresh.Desired() == 3,
-        "a still legal previously confirmed mode is the preferred recovery");
+  fresh.Reset(2, legal);
+  for (int n = 0; n < 4; ++n) {
+    const dyn::Sample based{.multiplier = 2, .seconds = 4. + n, .request_unapplied = true};
+    Check(fresh.Observe(based, output_limited).action == Action::HOLD && fresh.Desired() == 2,
+          "elapsed B-only attempts never infer a successful or failed neighboring mode");
+  }
+  Check(fresh.Refused(2).multiplier == 2
+        && fresh.Observe(window(2, 60., 30.), output_limited).multiplier == 2,
+        "a real 2x refusal is not a new capability even if higher modes exist");
+  fresh.Reset(3, legal);
+  fresh.Observe(window(3, 116., 116. / 3.), output_limited);
+  Check(fresh.Observe(window(3, 116., 116. / 3.), output_limited).action == Action::PROBE_DOWN,
+        "confirmed 3x can still test its lower neighbor");
+  const dyn::Sample unavailable{.multiplier = 3, .seconds = 2.1, .request_unapplied = true};
+  Check(fresh.Observe(unavailable, output_limited).action == Action::RESTORE && fresh.Desired() == 3,
+        "inconclusive 2x trial returns to its own confirmed baseline, unlike an independent 2x request");
   failed_tail.Reset(8, legal);
   Check(failed_tail.Desired() == 4 && failed_tail.Refused(4).multiplier == 3, "entry clamps and a specific refusal is retained");
 }

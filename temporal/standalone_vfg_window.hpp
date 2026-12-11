@@ -81,7 +81,6 @@ struct SourceRun {
   uint32_t Multiplier(const Settings& settings) const noexcept {
     return (multiplier != 0 ? multiplier : settings.multiplier);
   }
-  bool BaseOnly() const noexcept { return dynamic && multiplier == 1; }
 };
 
 struct DynamicDelivery {
@@ -2547,7 +2546,7 @@ inline Window::PreparedModel Window::PrepareModel(
     model_history_.reset();
     return prepared;
   }
-  if (!surface_.SupportsInterpolation() || (!run.BaseOnly() && multiplier < vfg::MIN_MULTIPLIER)
+  if (!surface_.SupportsInterpolation() || multiplier < vfg::MIN_MULTIPLIER
       || multiplier > vfg::MAX_MULTIPLIER || textures == nullptr || textures->complete_base == nullptr
       || frame.source_epoch == 0 || frame.source_sequence == 0 || frame.color_version == 0
       || frame.color_space != surface_.space
@@ -2576,12 +2575,6 @@ inline Window::PreparedModel Window::PrepareModel(
       .scene_state = frame.color_state, .nr_edited = frame.nr_edited,
       .identified_media = frame.media.identified, .premultiplied_ui = frame.premultiplied_ui,
   });
-  if (run.BaseOnly()) {
-    // Preserve the real complete B and, if borrowed, its clean-color lease.
-    // The next multi-frame pair can pack it; there is no model work owed now.
-    prepared.result = WindowResult::READY;
-    return prepared;
-  }
   std::shared_ptr<Images> images;
   uint32_t borrowed_inputs = 0;
   {
@@ -2884,8 +2877,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   if (model.read_value != 0) {
     ++counters_.prepared_sources;
   }
-  receipt->result = (run.BaseOnly() && settings.enabled && frame.enabled
-                         ? WindowResult::READY : model.result);
+  receipt->result = model.result;
   if (pending.batch != nullptr) {
     pending.next_phase = pending.batch->FirstPhase();
     if (history_ && history_->sequence == pending.batch->reference_sequence && frame.enabled
@@ -3122,7 +3114,7 @@ inline HRESULT Window::PresentPhysical(
     }
     last_output_submit_begin_ = called;
     last_output_submitted_ = returned;
-    if (phase != 0 || pending.run.BaseOnly()) {
+    if (phase != 0) {
       last_dynamic_multiplier_ = pending.run.dynamic ? pending.run.multiplier : 0;
     }
     if (pending.run.dynamic) {

@@ -9,7 +9,7 @@
 
 namespace renodx::addons::dlss5::temporal_backend::dynamic_fg {
 
-inline constexpr uint32_t MIN_MULTIPLIER = 1;
+inline constexpr uint32_t MIN_MULTIPLIER = 2;
 inline constexpr uint32_t MAX_MULTIPLIER = 8;
 inline constexpr uint32_t DEFAULT_MAXIMUM = 4;
 
@@ -95,7 +95,7 @@ inline std::optional<double> ExcessHoldP95(std::optional<double> gap_p95, double
 
 // All values belong to one closed, attributable interval of the actual mode.
 struct Sample {
-  uint32_t multiplier = 1;
+  uint32_t multiplier = MIN_MULTIPLIER;
   Evidence evidence = Evidence::NONE;
   double seconds = 0., shown = 0., left_fps = 0., right_fps = 0., proxy_error = 0.;
   double source_fps = 0., possible_source_fps = 0.;
@@ -122,10 +122,10 @@ struct Cost {
   double changes_lost = 0.;
 };
 
-enum class Action { HOLD, INITIAL, ADAPT, PROBE_UP, PROBE_DOWN, RESTORE, ACCEPT_TRIAL, REFUSED, INITIAL_FALLBACK };
+enum class Action { HOLD, INITIAL, ADAPT, PROBE_UP, PROBE_DOWN, RESTORE, ACCEPT_TRIAL, REFUSED };
 
 struct Decision {
-  uint32_t multiplier = 1;
+  uint32_t multiplier = MIN_MULTIPLIER;
   Action action = Action::HOLD;
 };
 
@@ -133,9 +133,12 @@ class Controller {
  public:
   void Reset(uint32_t start, uint32_t legal) noexcept {
     *this = {};
-    legal_ = legal | (1u << MIN_MULTIPLIER);
-    active_ = std::clamp(start, MIN_MULTIPLIER, MAX_MULTIPLIER);
-    while (!(legal_ & (1u << active_))) --active_;
+    legal_ = legal & ((1u << (MAX_MULTIPLIER + 1)) - (1u << MIN_MULTIPLIER));
+    const auto anchor = std::clamp(start, MIN_MULTIPLIER, MAX_MULTIPLIER);
+    active_ = AtOrBelow(anchor);
+    if (!(legal_ & (1u << active_)) && legal_ != 0) {
+      active_ = Neighbors(anchor)[1];
+    }
     desired_ = active_;
   }
 
@@ -147,11 +150,10 @@ class Controller {
   // when the underlying capacity is actually different, not on the next B.
   Decision Refused(uint32_t multiplier) noexcept {
     const auto previous = desired_;
-    if (multiplier > MIN_MULTIPLIER && multiplier <= MAX_MULTIPLIER) {
+    if (multiplier >= MIN_MULTIPLIER && multiplier <= MAX_MULTIPLIER) {
       legal_ &= ~(1u << multiplier);
       if (desired_ == multiplier) {
-        desired_ = active_;
-        while (desired_ > MIN_MULTIPLIER && !(legal_ & (1u << desired_))) --desired_;
+        desired_ = AtOrBelow(active_);
       }
     }
     if (trial_.has_value() && trial_->candidate == multiplier) {
@@ -159,15 +161,6 @@ class Controller {
     }
     votes_ = 0;
     return {desired_, desired_ != previous ? Action::REFUSED : Action::HOLD};
-  }
-
-  Decision RecoverUnappliedInitial(uint32_t confirmed) noexcept {
-    if (trial_ || desired_ == MIN_MULTIPLIER || last_[desired_]) return {desired_, Action::HOLD};
-    const bool restore = (confirmed > MIN_MULTIPLIER && confirmed <= MAX_MULTIPLIER && confirmed != desired_
-                          && (legal_ & (1u << confirmed)) != 0);
-    active_ = desired_ = (restore ? confirmed : MIN_MULTIPLIER);
-    votes_ = 0;
-    return {desired_, Action::INITIAL_FALLBACK};
   }
 
   using NeighborCosts = std::array<Cost, MAX_MULTIPLIER + 1>;
@@ -365,8 +358,13 @@ class Controller {
     return result;
   }
 
-  uint32_t legal_ = 1u << MIN_MULTIPLIER;
-  uint32_t active_ = 1, desired_ = 1, voted_ = 1, votes_ = 0;
+  uint32_t AtOrBelow(uint32_t multiplier) const noexcept {
+    while (multiplier > MIN_MULTIPLIER && !(legal_ & (1u << multiplier))) --multiplier;
+    return multiplier;  // With no legal mode this is an unapplied request, not a capability.
+  }
+
+  uint32_t legal_ = 0;
+  uint32_t active_ = MIN_MULTIPLIER, desired_ = MIN_MULTIPLIER, voted_ = MIN_MULTIPLIER, votes_ = 0;
   bool restoring_ = false;
   std::optional<Trial> trial_;
   std::array<std::optional<Sample>, MAX_MULTIPLIER + 1> last_;

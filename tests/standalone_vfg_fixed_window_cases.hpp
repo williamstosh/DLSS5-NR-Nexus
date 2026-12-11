@@ -131,13 +131,6 @@ struct WindowPacingFixture {
           "sources remain independently owned during disable");
   }
 
-  static std::unique_lock<std::mutex> HoldPolicyHistory(AsyncWindow& input, const WindowFrameDx12& frame, bool hold) {
-    std::scoped_lock lock(input.mutex_);
-    input.source_attempt_ = AsyncWindow::SourceAttempt{
-        frame.source_epoch, frame.source_sequence, frame.color_version, {.multiplier = 1, .dynamic = true}, 2};
-    return (hold ? std::unique_lock(input.output_.model_mutex_) : std::unique_lock<std::mutex>{});
-  }
-
   static void CheckDynamicFeedback() {
     using namespace std::chrono_literals;
     {
@@ -295,17 +288,12 @@ struct WindowPacingFixture {
       for (int n = 0; n < 140; ++n) close(2, WindowResult::WARMING);
       d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.applied == 0,
                        "normal warming is not evidence for an initial fallback even after two seconds");
-      for (int n = 0; n < 118; ++n) close(2, WindowResult::READY);
-      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.applied == 0,
-                       "the sustained interval starts on the first genuinely prepared but unapplied group");
-      for (int n = 0; n < 8 && input.dynamic_.requested == 2; ++n) close(2, WindowResult::READY);
-      d3d12_test::Check(input.dynamic_.requested == 1 && input.dynamic_.applied == 0
-                           && input.dynamic_.decision.action == dynamic_fg::Action::INITIAL_FALLBACK
-                           && !input.dynamic_.last_window,
-                       "confirmed B-only delivery with repeated prepared 2x requests recovers without mislabeling them");
-      close(1, WindowResult::READY);
-      d3d12_test::Check(input.dynamic_.applied == 1 && input.dynamic_.scope->limits.external_output == 116,
-                       "only the new strategy's own B confirms 1x on the same external clock");
+      const auto initial = input.dynamic_.intent;
+      for (int n = 0; n < 150; ++n) close(2, WindowResult::READY);
+      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.applied == 0
+                           && input.dynamic_.intent == initial && !input.dynamic_.last_window
+                           && input.dynamic_.scope->limits.external_output == 116,
+                       "sustained missed interpolation preserves the 2x intent and original external clock");
     }
     for (const bool more_sources : {false, true}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });

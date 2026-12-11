@@ -67,7 +67,7 @@ class AsyncWindow {
     ComPtr<ID3D12GraphicsCommandList> commands;
     uint64_t copy_value = 0, early_scene_value = 0, read_value = 0;
     UINT sync = 0, flags = 0;
-    bool base_closed = false, model_preparing = false, model_history_superseded = false;
+    bool base_closed = false, model_preparing = false;
     std::atomic_bool model_prepared{false};
     std::atomic_bool model_cancelled{false};
   };
@@ -113,8 +113,8 @@ class AsyncWindow {
     std::array<std::array<dynamic_fg::Cost, dynamic_fg::MAX_MULTIPLIER + 1>, dynamic_fg::MAX_MULTIPLIER + 1> costs{};
     dynamic_fg::Cost conversion_cost;
     Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
-    Clock::time_point sample_begin, measured_begin, measured_at, unapplied_since;
-    uint64_t intent = 0, last_source = 0, window_serial = 0, unapplied_source = 0;
+    Clock::time_point sample_begin, measured_begin, measured_at;
+    uint64_t intent = 0, last_source = 0, window_serial = 0;
     uint32_t requested = 0, applied = 0, restart_anchor = 0, from = 0, transition_outputs = 0, refused = 0;
     dynamic_fg::Decision decision;
     dynamic_fg::Goal goal;
@@ -311,12 +311,8 @@ inline size_t AsyncWindow::Reclaim() noexcept {
       if (slot.state == State::QUEUED || slot.state == State::PRESENTING) ++outstanding;
       continue;
     }
-    const bool gpu_live = copied < slot.copy_value || read < slot.read_value;
-    const bool needs_history = slot.run.BaseOnly() && !slot.model_prepared && !slot.model_cancelled && !slot.model_history_superseded;
-    if (gpu_live || slot.model_preparing || needs_history) {
-      // A retired policy B can still seed the latest complete color. It
-      // occupies its storage slot, but no longer occupies the physical queue.
-      if (gpu_live || !slot.run.BaseOnly()) ++outstanding;
+    if (copied < slot.copy_value || read < slot.read_value || slot.model_preparing) {
+      ++outstanding;
       continue;
     }
     slot.model = {};
@@ -385,7 +381,6 @@ inline void AsyncWindow::UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexce
 
 inline bool AsyncWindow::SourceBudgetEligible(const Settings& settings, SourceRun run) const noexcept {
   if (stop_ || reset_requested_ || draining_.load(std::memory_order_relaxed) || FAILED(transfer_error_)) return false;
-  if (run.BaseOnly()) return true;
   if (source_status_.model != settings.model || (!run.dynamic && source_status_.multiplier != run.Multiplier(settings))) return true;
   // Warm-up is eligible. Only a reported unusable backend withdraws this budget.
   return source_status_.availability == VfgAvailability::DISABLED
@@ -394,7 +389,7 @@ inline bool AsyncWindow::SourceBudgetEligible(const Settings& settings, SourceRu
 }
 
 inline bool AsyncWindow::SourceBudgetAvailable(const Settings& settings, uint64_t epoch, SourceRun run) const noexcept {
-  if (!run.BaseOnly() && source_feedback_.suspended && source_feedback_.epoch == epoch
+  if (source_feedback_.suspended && source_feedback_.epoch == epoch
       && source_feedback_.run.Multiplier(source_feedback_.settings) == run.Multiplier(settings)
       && SameSourceBudget(source_feedback_.settings, settings, run.multiplier != 0)) return false;
   return SourceBudgetEligible(settings, run);
@@ -634,7 +629,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   const bool media_base_only = slot.frame.media.identified
       && (slot.frame.media.observed_timing || slot.frame.media.base_due_qpc <= 0);
   const bool budget_candidate = slot.frame.enabled && settings.enabled && output_fps != 0
-      && (run.BaseOnly() || multiplier >= vfg::MIN_MULTIPLIER) && multiplier <= vfg::MAX_MULTIPLIER
+      && multiplier >= vfg::MIN_MULTIPLIER && multiplier <= vfg::MAX_MULTIPLIER
       && source.epoch != 0 && source.sequence != 0 && !media_base_only
       && slot.frame.color_space == source_surface_.space && source_surface_.SupportsInterpolation();
   const bool limit_source = budget_candidate && SourceBudgetAvailable(settings, source.epoch, run);
@@ -672,16 +667,6 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.prior_source_wait = prior_source_wait_;
   source_attempt_.reset();
   previous_run_ = run;
-  if (run.BaseOnly()) {
-    // Only the latest adjacent B can seed a future pair. A stalled model
-    // input thread must not retain every already delivered policy B.
-    for (auto& older : slots_) {
-      if (&older != &slot && older.run.BaseOnly() && !older.model_preparing && !older.model_prepared
-          && (older.state == State::RETIRING || older.state == State::PRESENTING)) {
-        older.model_history_superseded = true;
-      }
-    }
-  }
   const auto admission = ++intake_count_;
   slot.run.admission = admission;
   slot.source_budget_due = deadline;
@@ -692,7 +677,6 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   slot.source_budget.Publish(source_budgeted ? admission : 0);
   slot.sync = sync;
   slot.flags = flags;
-  slot.model_history_superseded = false;
   slot.model_prepared.store(false, std::memory_order_relaxed);
   slot.model_cancelled.store(false, std::memory_order_relaxed);
   slot.queued_base = {.value = slot.copy_value, .epoch = slot.frame.source_epoch,
@@ -790,14 +774,9 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
   const auto next = [&]() -> Slot* {
     Slot* oldest = nullptr;
     const auto consider = [&](Slot* slot) {
-      if (slot != nullptr && !slot->model_prepared && !slot->model_cancelled && !slot->model_history_superseded
+      if (slot != nullptr && !slot->model_prepared && !slot->model_cancelled
           && (oldest == nullptr || slot->copy_value < oldest->copy_value)) oldest = slot;
     };
-    // A policy B may finish before the model thread gets its immutable color.
-    // Note that source before starting the next pair, without holding display.
-    for (auto& slot : slots_) {
-      if (slot.state == State::RETIRING && slot.run.BaseOnly()) consider(&slot);
-    }
     consider(presenting_);
     consider(queued_);
     return oldest;
@@ -894,8 +873,6 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
     state.intent = ++next_dynamic_intent_;
     state.transition_begin = {};
     state.transition_outputs = 0;
-    state.unapplied_since = {};
-    state.unapplied_source = 0;
     state.conversion_cost = {};
     state.window.Reset();
   };
@@ -932,29 +909,10 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
   if (state.applied != run.multiplier) {
     if (state.transition_begin == Clock::time_point{}) state.transition_begin = slot.queued_base.accepted;
     const auto elapsed = std::max(0., Milliseconds(returned - state.transition_begin)) / 1000.;
-    if (!base_accepted || (!run.BaseOnly() && (delivery.accepted & ~1u) == 0)) {
+    if (!base_accepted || (delivery.accepted & ~1u) == 0) {
       // These B-only turns belong to an attempted transition, not the
       // steady-state delivery of the requested multiplier.
       state.transition_outputs += count;
-      if (state.applied == 0 && base_accepted && delivery.preparation == WindowResult::READY) {
-        if (state.unapplied_since == Clock::time_point{} || state.unapplied_source + 1 != delivery.source_sequence) {
-          state.unapplied_since = returned;
-        }
-        state.unapplied_source = delivery.source_sequence;
-        // A newly selected mode has no prior comparable trial to roll back.
-        // Repeated prepared groups with only an accepted B are evidence that
-        // it did not apply, unlike model warmup or a missing/failed B.
-        if (returned - state.unapplied_since >= std::chrono::seconds(2)) {
-          const auto recovery = state.controller.RecoverUnappliedInitial(state.restart_anchor);
-          if (recovery.action == dynamic_fg::Action::INITIAL_FALLBACK) {
-            issued(recovery);
-            return;
-          }
-        }
-      } else {
-        state.unapplied_since = {};
-        state.unapplied_source = 0;
-      }
       issued(state.controller.Observe({.multiplier = state.applied != 0 ? state.applied : run.multiplier,
                                        .seconds = elapsed, .request_unapplied = true},
                                       state.goal, state.costs[state.from][run.multiplier]));
@@ -1073,9 +1031,6 @@ inline void AsyncWindow::CancelModelPreparation() noexcept {
   source_status_ = {};
   if (presenting_ != nullptr) presenting_->source_budget.Publish(0);
   if (queued_ != nullptr) queued_->source_budget.Publish(0);
-  for (auto& slot : slots_) {
-    if (slot.state == State::RETIRING && slot.run.BaseOnly()) slot.model_cancelled.store(true, std::memory_order_release);
-  }
   output_.CancelPreparedInterpolation(presenting_ != nullptr ? &presenting_->model_cancelled : nullptr,
                                       queued_ != nullptr ? &queued_->model_cancelled : nullptr);
   NotifySourceCadenceChange();
@@ -1104,9 +1059,7 @@ inline void AsyncWindow::Consume() noexcept {
     presenting_ = &slot;
     slot.state = State::PRESENTING;
     wake_.notify_all();
-    if (!slot.run.BaseOnly()) {
-      wake_.wait(lock, [&] { return slot.model_prepared || slot.model_cancelled.load(std::memory_order_acquire); });
-    }
+    wake_.wait(lock, [&] { return slot.model_prepared || slot.model_cancelled.load(std::memory_order_acquire); });
     auto frame = slot.frame;
     if (slot.model_cancelled.load(std::memory_order_acquire)) frame.enabled = false;
     const auto model = (slot.model_prepared ? slot.model : Window::PreparedModel{});
@@ -1225,7 +1178,7 @@ inline void AsyncWindow::Consume() noexcept {
     }
     // These counters belong to the physical consumer. Measure only the I
     // accepted during this B's turn, even when the B had to retry.
-    if (result != S_OK || FAILED(sealed) || !frame.enabled || !slot.source_settings.enabled || slot.run.BaseOnly()
+    if (result != S_OK || FAILED(sealed) || !frame.enabled || !slot.source_settings.enabled
         || slot.model_cancelled.load(std::memory_order_acquire) || draining_.load(std::memory_order_relaxed)
         || !SameSourceBudget(slot.source_settings, settings, slot.run.multiplier != 0)
         || status_.last_source_epoch != frame.source_epoch
