@@ -291,7 +291,7 @@ struct Batch {
   uint64_t input_value = 0;
   Clock::time_point queued_at;
   std::atomic<Clock::time_point> dispatch_at{};
-  bool queued_behind_model = false;
+  bool queued_behind_model = false, variable_timing = false;
   std::optional<MediaMidpoint> media;
   bool media_full_color = false;
   std::shared_ptr<const SourceTextures> overlay;
@@ -320,6 +320,13 @@ struct Batch {
   uint32_t submitted_at_close = 0, ready_at_close = 0, accepted_phases = 0, busy_phases = 0;
   bool finished_at_close = false;
 #endif
+  // Fixed mode keeps its old combined service history. Dynamic jobs also
+  // distinguish an idle model from one that still owes the preceding pair.
+  size_t TimingClass() const noexcept {
+    const auto offset = std::clamp(multiplier, vfg::MIN_MULTIPLIER, vfg::MAX_MULTIPLIER) - vfg::MIN_MULTIPLIER;
+    return 3 * offset + (variable_timing ? (queued_behind_model ? 2 : 1) : 0);
+  }
+
   uint32_t FirstPhase() const noexcept { return media && !media_full_color ? multiplier / 2 : 1; }
   uint32_t EndPhase() const noexcept { return media && !media_full_color ? multiplier / 2 + 1 : multiplier; }
 
@@ -368,12 +375,15 @@ struct Worker {
   std::shared_ptr<Batch> active_batch;
   VfgAvailability availability = VfgAvailability::DISABLED;
   int32_t runtime_result = 0;
-  std::array<std::array<pacing::SampleHistory, MODEL_STAGE_COUNT>, vfg::MAX_OUTPUT_SLOTS> phase_times;
-  std::array<pacing::SampleHistory, vfg::MAX_OUTPUT_SLOTS> playout_service_times;
-  std::array<PhasePublicationHistory, vfg::MAX_OUTPUT_SLOTS> phase_publication;
-  pacing::SampleHistory first_from_dispatch, first_from_busy_queue;
+  struct PhaseTiming {
+    std::array<std::array<pacing::SampleHistory, MODEL_STAGE_COUNT>, vfg::MAX_OUTPUT_SLOTS> phase_times;
+    std::array<pacing::SampleHistory, vfg::MAX_OUTPUT_SLOTS> playout_service_times;
+    std::array<PhasePublicationHistory, vfg::MAX_OUTPUT_SLOTS> phase_publication;
+    pacing::SampleHistory first_from_dispatch, first_from_busy_queue;
+    bool first_phase_timed = false;
+  };
+  std::array<PhaseTiming, 3 * vfg::MAX_OUTPUT_SLOTS> phase_timing;
   uint64_t timing_generation = 0;
-  bool first_phase_timed = false;
   std::optional<uint64_t> calibration_input;
   std::atomic_uint64_t output_revision{0};
   std::atomic_uint32_t driver_profile_fps{0};
@@ -381,29 +391,28 @@ struct Worker {
   int32_t output_allocation_result = 0;
   bool retrying_evaluation = false;
 
+  PhaseTiming& Timings(const Batch& batch) noexcept { return phase_timing[batch.TimingClass()]; }
+  const PhaseTiming& Timings(const Batch& batch) const noexcept { return phase_timing[batch.TimingClass()]; }
+
   void ResetPhaseTiming(uint64_t generation) noexcept {
-    phase_times = {};
-    playout_service_times = {};
-    phase_publication = {};
-    first_from_dispatch = {};
-    first_from_busy_queue = {};
+    phase_timing.fill({});
     timing_generation = generation;
-    first_phase_timed = false;
     calibration_input.reset();
   }
 
   bool CanTimeClosedPhase(const Batch& batch, uint64_t request_revision) const noexcept {
     return !stopping && request.revision == request_revision && timing_generation == batch.generation
-        && !first_phase_timed && batch.base_presented.load(std::memory_order_acquire)
+        && !Timings(batch).first_phase_timed && batch.base_presented.load(std::memory_order_acquire)
         && !(batch.first_phase_calibration.load(std::memory_order_acquire)
              && batch.cancelled.load(std::memory_order_acquire));
   }
 
   void RecordFirstService(const Batch& batch, Clock::time_point observed) noexcept {
     const auto dispatched = batch.dispatch_at.load(std::memory_order_acquire);
-    if (dispatched != Clock::time_point{}) first_from_dispatch.Record(Milliseconds(observed - dispatched));
+    auto& timing = Timings(batch);
+    if (dispatched != Clock::time_point{}) timing.first_from_dispatch.Record(Milliseconds(observed - dispatched));
     if (batch.queued_behind_model && batch.queued_at != Clock::time_point{}) {
-      first_from_busy_queue.Record(Milliseconds(observed - batch.queued_at));
+      timing.first_from_busy_queue.Record(Milliseconds(observed - batch.queued_at));
     }
   }
 
@@ -415,7 +424,7 @@ struct Worker {
     // These milestones already occurred, even if B overtook the Run. Learn
     // their durations without processing another image from a closed pair.
     const auto& progress = batch.phases[phase - 1].entered;
-    auto& samples = phase_times[phase - 1];
+    auto& samples = Timings(batch).phase_times[phase - 1];
     for (size_t stage = 0; stage < static_cast<size_t>(ModelStage::CUDA); ++stage) {
       const auto entered = progress[stage].load(std::memory_order_acquire);
       const auto advanced = progress[stage + 1].load(std::memory_order_acquire);
@@ -438,7 +447,7 @@ struct Worker {
     if (batch.queued_at != Clock::time_point{}
         && batch.phases[index].entered[static_cast<size_t>(ModelStage::PUBLISHING)].load(std::memory_order_acquire)
                == Clock::time_point{}) {
-      playout_service_times[index].Record(Milliseconds(observed - batch.queued_at));
+      Timings(batch).playout_service_times[index].Record(Milliseconds(observed - batch.queued_at));
       RecordFirstService(batch, observed);
     }
     return true;
@@ -485,7 +494,7 @@ struct Worker {
     // ordinary pair time its first real Run after B, without publishing it.
     // Explicit teardown still cancels the job and interrupts its fence wait.
     if (!stopping && availability == VfgAvailability::READY && timing_generation == batch.generation
-        && !first_phase_timed && !calibration_input && batch.input_value != 0
+        && !Timings(batch).first_phase_timed && !calibration_input && batch.input_value != 0
         && batch.base_presented.load(std::memory_order_acquire)
         && !batch.finished.load(std::memory_order_acquire) && !batch.cancelled.load(std::memory_order_acquire)) {
       calibration_input = batch.input_value;
@@ -1005,6 +1014,7 @@ class Window {
   std::array<pacing::SampleHistory, vfg::MAX_OUTPUT_SLOTS> playout_service_cache_;
   std::array<PhasePublicationHistory, vfg::MAX_OUTPUT_SLOTS> phase_publication_cache_;
   uint64_t playout_service_generation_ = 0;
+  size_t playout_service_timing_class_ = 0;
 };
 
 inline D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES from,
@@ -1114,8 +1124,9 @@ class PhasePublisher {
     if (!live && !measure_closed) return {.completed_phase = true};
     if (work.worker.timing_generation == batch.generation && work.worker.request.revision == work.request_revision) {
       const auto published = Clock::now();
-      work.worker.phase_publication[phase - 1].Observe(progress, published);
-      auto& samples = work.worker.phase_times[phase - 1];
+      auto& timing = work.worker.Timings(batch);
+      timing.phase_publication[phase - 1].Observe(progress, published);
+      auto& samples = timing.phase_times[phase - 1];
       const auto cuda = static_cast<size_t>(ModelStage::CUDA);
       const auto publishing = static_cast<size_t>(ModelStage::PUBLISHING);
       const auto submitted_at = progress.entered[cuda].load(std::memory_order_acquire);
@@ -1124,11 +1135,11 @@ class PhasePublisher {
       }
       samples[publishing].Record(Milliseconds(published - readable_at));
       if (batch.queued_at != Clock::time_point{}) {
-        work.worker.playout_service_times[phase - 1].Record(Milliseconds(published - batch.queued_at));
+        timing.playout_service_times[phase - 1].Record(Milliseconds(published - batch.queued_at));
         if (phase == batch.FirstPhase()) work.worker.RecordFirstService(batch, published);
       }
       if (phase == batch.FirstPhase() && !samples[cuda].Durations().empty()) {
-        work.worker.first_phase_timed = true;
+        timing.first_phase_timed = true;
       }
     }
     if (!live) return {.completed_phase = true};
@@ -1371,7 +1382,7 @@ inline void RunGeneratorWorker(Worker& worker) {
           bool time_after_base = false;
           if (phase == batch.FirstPhase()) {
             std::shared_lock timing_lock(worker.mutex);
-            time_after_base = !worker.first_phase_timed && worker.timing_generation == batch.generation;
+            time_after_base = !worker.Timings(batch).first_phase_timed && worker.timing_generation == batch.generation;
           }
           const auto submitted = generator->SubmitPhase(phase, bank_offset + phase - 1, run_trace);
           if (submitted) {
@@ -2701,6 +2712,7 @@ inline Window::PreparedModel Window::PrepareModel(
   batch->current = *current_input;
   batch->reference_sequence = previous->source.sequence;
   batch->multiplier = multiplier;
+  batch->variable_timing = run.dynamic;
   batch->model = settings.model;
   batch->input_value = input_value;
   batch->media = media;
@@ -3607,7 +3619,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       const playout::Source identity{generation_, pending.source.epoch, pending.source.sequence, batch->generation};
       if (!pending.playout) {
-        if (playout_service_generation_ != batch->generation) {
+        if (playout_service_generation_ != batch->generation || playout_service_timing_class_ != batch->TimingClass()) {
+          playout_service_timing_class_ = batch->TimingClass();
           playout_service_generation_ = batch->generation;
           playout_service_cache_ = {};
           phase_publication_cache_ = {};
@@ -3621,10 +3634,11 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         {
           std::shared_lock lock(worker_->mutex, std::try_to_lock);
           if (lock.owns_lock() && worker_->timing_generation == batch->generation) {
-            playout_service_cache_ = worker_->playout_service_times;
-            if (prepare_continuous) phase_publication_cache_ = worker_->phase_publication;
+            const auto& timing = worker_->Timings(*batch);
+            playout_service_cache_ = timing.playout_service_times;
+            if (prepare_continuous) phase_publication_cache_ = timing.phase_publication;
             if (!batch->media && (started || batch->queued_behind_model)) {
-              const auto& history = (started ? worker_->first_from_dispatch : worker_->first_from_busy_queue);
+              const auto& history = (started ? timing.first_from_dispatch : timing.first_from_busy_queue);
               const auto stage_at = (started ? Milliseconds(dispatched) : queued_at);
               measured_service = !history.Durations().empty();
               conditioned = history.ProjectUnfinished(std::max(0., stage_at - time_of_source),

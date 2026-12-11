@@ -410,7 +410,7 @@ struct WindowPacingFixture {
       // Seed a measured earlier pair so the first fixed opportunity is reachable
       // in the clock before this pair's image is verified on its own fence.
       window.worker_->timing_generation = batch->generation;
-      window.worker_->playout_service_times[0].Record(28.);
+      window.worker_->Timings(*batch).playout_service_times[0].Record(28.);
     }
 
     if (slow_copy) {
@@ -797,7 +797,7 @@ struct WindowPacingFixture {
             "VFG installs only the matching source and clock's real queued readiness");
 
       window.worker_->timing_generation = next_batch->generation;
-      window.worker_->playout_service_times[0].Record(17.);
+      window.worker_->Timings(*next_batch).playout_service_times[0].Record(17.);
       window.source_to_output_ = 86ms;
       window.source_to_output_sample_ = previous.source.sequence;
       window.source_to_output_from_scan_ = false;

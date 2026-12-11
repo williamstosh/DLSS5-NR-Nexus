@@ -157,7 +157,7 @@ inline void RunWorkerPairResults() {
   owner.now = 1035.;
   Check(playout::Choose(source, owner).action == playout::Action::BASE,
         "VFG an overrun phase with no credible opening leaves the frozen B available now");
-  const auto& samples = worker.phase_times[0];
+  const auto& samples = worker.Timings(measuring).phase_times[0];
   const auto& submitted = samples[static_cast<size_t>(vfg::ModelStage::SUBMITTING)];
   measuring.cancelled.store(true);
   Check(!worker.CanTimeClosedPhase(measuring, 9), "VFG does not sample a phase cancelled by invalidation");
@@ -166,7 +166,7 @@ inline void RunWorkerPairResults() {
   measuring.base_presented.store(true);
   Check(worker.CanTimeClosedPhase(measuring, 9) && !worker.CanTimeClosedPhase(measuring, 8),
         "VFG first phase timing can finish after actual B acceptance only in its own model request");
-  worker.first_phase_timed = true;
+  worker.Timings(measuring).first_phase_timed = true;
   Check(!worker.CanTimeClosedPhase(measuring, 9), "VFG does not repeatedly time phases after B");
   worker.RecordSubmittedPhase(measuring, 1, 8);
   Check(submitted.Durations().empty(), "VFG excludes SDK timings from an obsolete model revision");
@@ -178,7 +178,7 @@ inline void RunWorkerPairResults() {
   measuring.queued_at = queued;
   measuring.queued_behind_model = true;
   measuring.dispatch_at.store(queued + 14ms);
-  const auto& service = worker.playout_service_times[0];
+  const auto& service = worker.Timings(measuring).playout_service_times[0];
   Check(!worker.RecordOvertakenExport(measuring, 9, 10, 9, queued + 26ms)
             && !worker.RecordOvertakenExport(measuring, 9, 10, UINT64_MAX, queued + 26ms)
             && !worker.RecordOvertakenExport(measuring, 8, 10, 10, queued + 26ms)
@@ -189,9 +189,23 @@ inline void RunWorkerPairResults() {
   Check(late_export && worker.RecordOvertakenExport(measuring, 9, 10, 10, queued + 30ms)
             && service.Durations().size() == 1 && service.Durations().front() == 26. && measuring.ready_phases.load() == 0,
         "VFG learns the late, fence-confirmed first export without publishing twice or extending the closed pair");
-  Check(worker.first_from_dispatch.Durations().size() == 1 && worker.first_from_dispatch.Durations().front() == 12.
-            && worker.first_from_busy_queue.Durations().size() == 1 && worker.first_from_busy_queue.Durations().front() == 26.,
+  const auto& measured = worker.Timings(measuring);
+  Check(measured.first_from_dispatch.Durations().size() == 1 && measured.first_from_dispatch.Durations().front() == 12.
+            && measured.first_from_busy_queue.Durations().size() == 1 && measured.first_from_busy_queue.Durations().front() == 26.,
         "VFG separates actual model occupation from time the source spent behind its predecessor");
+
+  vfg::Batch four_busy{.generation = generation, .multiplier = 4, .queued_at = queued,
+                       .queued_behind_model = true, .variable_timing = true};
+  vfg::Batch four_idle{.generation = generation, .multiplier = 4, .variable_timing = true};
+  vfg::Batch three_busy{.generation = generation, .multiplier = 3, .queued_at = queued + 4ms,
+                        .queued_behind_model = true, .variable_timing = true};
+  four_busy.base_presented = three_busy.base_presented = true;
+  Check(worker.RecordOvertakenExport(three_busy, 9, 8, 8, queued + 15ms)
+            && worker.RecordOvertakenExport(four_busy, 9, 9, 9, queued + 27ms)
+            && worker.Timings(three_busy).playout_service_times[0].Durations().front() == 11.
+            && worker.Timings(four_busy).playout_service_times[0].Durations().front() == 27.
+            && worker.Timings(four_idle).playout_service_times[0].Durations().empty(),
+        "a late export trains its own multiplier and queue burden without replacing the new group's estimate");
   worker.RecordPairResult(generation, run_failed, true, false);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == -1 && worker.retrying_evaluation,
         "VFG keeps the worker ready for a fresh pair after a safely retired Run failure");
@@ -1278,7 +1292,8 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
       std::unique_lock lock(cadence->worker->mutex);
       // Seed the deterministic mock's service estimate before publication so
       // recovery does not depend on which worker wins the first admission race.
-      for (auto& samples : cadence->worker->playout_service_times) {
+      const vfg::Batch effective{.multiplier = test.settings.multiplier};
+      for (auto& samples : cadence->worker->Timings(effective).playout_service_times) {
         samples.Record(2.);
       }
       cadence->publish_continuous_phases.store(true, std::memory_order_release);
@@ -1976,7 +1991,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
             "VFG ordered-input mock certifies I1 after its real input and output fences and before the paired B");
       // The real publication worker times I1 after GPU export. This mock keeps the
       // pair active to exercise retirement, so provide that completed timing state.
-      script->worker->first_phase_timed = true;
+      script->worker->Timings(*old).first_phase_timed = true;
     }
     if (!queued_input) {
       release();
