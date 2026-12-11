@@ -237,17 +237,18 @@ struct Owner {
     }
     const auto state = dynamic.Read();
     const auto& run = group.source.run;
-    const bool current = run.intent == before.intent && (actual.mask & 1u) != 0;
+    const bool current = run.intent == before.intent && run.multiplier == before.desired && (actual.mask & 1u) != 0;
+    const bool applied = current && (actual.mask & 3u) == 3u && run.multiplier == group.physical->multiplier;
     const auto goal = (current ? state.goal : dynamic_fg::Goal{});
-    const auto decision = (current && (state.intent != before.intent || state.window_serial != before.window_serial)
-        ? state.decision : dynamic_fg::Action::HOLD);
+    const bool closed_window = state.window_serial != 0 && state.window_serial != before.window_serial;
+    const auto decision = (current && (state.intent != before.intent || closed_window) ? state.decision : dynamic_fg::Action::HOLD);
     TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGDynamicGroup", TraceLoggingLevel(5),
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Owner"),
         TraceLoggingUInt64(group.source.epoch, "SourceEpoch"), TraceLoggingUInt64(group.source.sequence, "SourceSequence"),
         TraceLoggingUInt64(group.source.color, "ColorVersion"), TraceLoggingUInt32(group.physical->present_id, "PresentId"),
         TraceLoggingUInt64(run.intent, "Intent"), TraceLoggingUInt32(run.multiplier, "Desired"),
         TraceLoggingUInt32(group.physical->multiplier, "Committed"),
-        TraceLoggingUInt32(current && state.intent == run.intent ? state.applied : 0, "Applied"),
+        TraceLoggingUInt32(applied ? run.multiplier : 0, "Applied"),
         TraceLoggingUInt32(actual.mask, "AcceptedMask"), TraceLoggingBool(actual.complete_range, "CompleteRange"),
         TraceLoggingBool(group.attempted, "SdkAttempt"), TraceLoggingBool(group.rejected, "SdkRejected"),
         TraceLoggingUInt32(static_cast<uint32_t>(actual.phases[1].owner), "FirstPacingOwner"),
