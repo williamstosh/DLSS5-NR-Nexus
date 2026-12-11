@@ -1733,6 +1733,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!items.contains(ImHashStr("##independent_fg_output_fps", 0, window->ID)) && items.contains(vfg_target_limit)
                 && runtime::kSetIndependentVfgTargetLimit.Get() == 0.f,
             "VFG Auto replaces the second FPS box with its own default-off Nexus link");
+      check(shows(ui::Tr("For NVIDIA VFG, turn off in-game VSync. To limit FPS in Nexus, use the target cap switch below "
+                         "instead of your graphics driver or RTSS."))
+                && shows(ui::Tr("Use target as Nexus cap")) && !shows(ui::Tr("FG output FPS limit")),
+            "dynamic Nexus pacing points to the visible target cap switch, not the old FPS input");
       const auto external_limit = std::string(ui::Tr("External output limit")) + ": 100 FPS";
       check(shows(ui::Tr("Base frames only")) && shows(ui::Tr("No interpolated frame was submitted."))
                 && shows(std::string(ui::Tr("Effective target FPS")) + ": 100.0 FPS")

@@ -36055,6 +36055,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
         ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
   };
+  const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
+      || (xefg_controls && kSetIndependentXeFGDynamic.Get() != 0.f);
   if (xefg_controls) {
     ImGui::TextWrapped("%s", text.Tr(
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
@@ -36062,11 +36064,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s", text.Tr(independent_vfg_prefer_driver.load(std::memory_order_relaxed)
         ? "For NVIDIA VFG driver pacing, turn off in-game VSync. To cap FPS, use the NVIDIA Control Panel "
           "and set the Nexus limit to 0."
-        : "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
-          "instead of limiting FPS in the graphics driver or RTSS."));
+        : dynamic_controls
+            ? "For NVIDIA VFG, turn off in-game VSync. To limit FPS in Nexus, use the target cap switch below "
+              "instead of your graphics driver or RTSS."
+            : "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
+              "instead of limiting FPS in the graphics driver or RTSS."));
   }
-  const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
-      || (xefg_controls && kSetIndependentXeFGDynamic.Get() != 0.f);
   const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
   const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG ? legacy_fps : 0u);
   const auto saved_cap = SavedIndependentFgOutputFps();
@@ -36114,7 +36117,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
   }
   const auto draw_target_limit = [&](const Setting& setting, uint32_t external_fps, bool driver_limit_configured) {
-    ToggleSetting(text, setting, "Also use the target as the Nexus FPS limit",
+    ToggleSetting(text, setting, "Use target as Nexus cap",
                   "Leave this off when using a driver or RTSS FPS limit.");
     if (setting.Get() == 0.f) return;
     if (external_fps != 0) {
