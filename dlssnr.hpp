@@ -35947,6 +35947,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> intel;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx;
   std::optional<temporal_backend::OutputLimitStatus> output_limit;
+  temporal_backend::VfgPacingDxgi vfg_pacing;
   const auto output = MatchRuntimeOutput(runtime);
   const bool vulkan_output = runtime != nullptr && runtime->get_device()->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_output && runtime->get_back_buffer_count() != 0) {
@@ -35993,6 +35994,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         }
         intel = entry->second.temporal_xefg_ui;
         ffx = entry->second.temporal_ffx_pacing;
+        vfg_pacing = entry->second.temporal_vfg_pacing;
         const auto external_at = entry->second.temporal_external_input_ns;
         if (now < external_at || now - external_at > output_framerate::PresenterCadence::STALE_NS) {
           actual.external_input_submitted = false;
@@ -36245,8 +36247,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (wants_dynamic && vfg_installed && actual.vfg_dynamic
         && actual.vfg_dynamic->applied == panel::kMinVfgMultiplier
         && (actual.vfg_dynamic->group_accepted_mask & 3u) == 3u) {
+      const bool nexus_paced = vfg_pacing.generation == actual.vfg_dynamic->generation
+          && vfg_pacing.owner == temporal_backend::PacingOwner::NEXUS;
       ui::RowLabel("Current pacing");
-      ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
+      ImGui::TextUnformatted(ui::Tr(nexus_paced ? "Nexus pacing" : "Unconfirmed"));
     }
     ChoiceSetting(text, kSetIndependentVfgModel, "NVIDIA VFG model", panel::kVfgModelNames, nullptr);
     const auto model_label = [](std::optional<uint32_t> model) {

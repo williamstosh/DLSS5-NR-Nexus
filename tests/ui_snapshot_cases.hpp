@@ -1221,6 +1221,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto multiplier_option_id = [](const ImGuiWindow* window, const runtime::Setting& setting, const char* label) {
       return ImHashStr(ui::Tr(label), 0, ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID)));
     };
+    const auto current_pacing_is = [&](const ImGuiWindow* window, const char* value) {
+      const auto label = std::ranges::find_if(rendered_text, [&](const auto& item) {
+        return item.window == window && item.text == ui::Tr("Current pacing");
+      });
+      return label != rendered_text.end() && std::next(label) != rendered_text.end()
+          && std::next(label)->window == window && std::next(label)->text == value;
+    };
     if (fg_panel_snapshot) {
       const auto& shows = shows_temporal_text;
       const auto* cap_guidance = ui::Tr(
@@ -1563,13 +1570,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       check(shows(ui::Tr("Pending confirmation")), "the old 2x receipt leaves the selected 3x multiplier pending");
       const auto* base_only = ui::Tr("The selected pacing provider is unavailable. Only base frames are displayed.");
-      const auto current_pacing_is = [&](const char* value) {
-        const auto label = std::ranges::find_if(rendered_text, [&](const auto& item) {
-          return item.window == fg_window && item.text == ui::Tr("Current pacing");
-        });
-        return label != rendered_text.end() && std::next(label) != rendered_text.end()
-            && std::next(label)->window == fg_window && std::next(label)->text == value;
-      };
       const auto set_pacing_receipt = [&](uint32_t interpolations, xefg::PacingMode mode, xefg::SettingState state,
                                           bool unavailable) {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
@@ -1583,24 +1583,24 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       high_multiplier_pacing.Store(2.f);
       set_pacing_receipt(3u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
       settle();
-      check(current_pacing_is(ui::Tr("Pending confirmation")), "a stale pacing receipt for another multiplier stays pending");
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "a stale pacing receipt for another multiplier stays pending");
       set_pacing_receipt(2u, xefg::PacingMode::INTEL_SDK, xefg::SettingState::APPLIED, true);
       settle();
-      check(current_pacing_is(ui::Tr("Pending confirmation")), "a stale pacing receipt for another choice stays pending");
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "a stale pacing receipt for another choice stays pending");
       set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
       settle();
-      check(current_pacing_is(base_only), "a matching base-only receipt replaces a previous pacing owner");
+      check(current_pacing_is(fg_window, base_only), "a matching base-only receipt replaces a previous pacing owner");
       set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::RECREATE_REQUIRED, false);
       settle();
       check(shows(ui::Tr("Frame generation needs to be rebuilt for this window.")) && !shows(base_only),
             "a matching rebuild-required receipt reports the window rebuild separately");
       choose_setting(find("open_fg_diagnostics").window, high_multiplier_pacing, "Nexus pacing");
       check(high_multiplier_pacing.Get() == 3.f && runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key) == "3"
-                && current_pacing_is(ui::Tr("Pending confirmation")),
+                && current_pacing_is(fg_window, ui::Tr("Pending confirmation")),
             "selecting Nexus at 3x saves the choice while actual pacing awaits a matching submission");
       set_pacing_receipt(2u, xefg::PacingMode::NEXUS_SOFTWARE, xefg::SettingState::APPLIED, false);
       settle();
-      check(current_pacing_is(ui::Tr("Nexus pacing")), "a matching Nexus submission supplies the short current pacing label");
+      check(current_pacing_is(fg_window, ui::Tr("Nexus pacing")), "a matching Nexus submission supplies the short current pacing label");
       const auto saved_dynamic = runtime::kSetIndependentXeFGDynamic.Get();
       runtime::kSetIndependentXeFGDynamic.Store(1.f);
       high_multiplier_pacing.Store(2.f);
@@ -1612,16 +1612,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, false);
       fit_settings_page();
-      check(current_pacing_is(ui::Tr("Pending confirmation")), "Auto with a warming base-only source has no pacing denial");
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "Auto with a warming base-only source has no pacing denial");
       set_pacing_receipt(3u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
       settle();
-      check(current_pacing_is(ui::Tr("Pending confirmation")), "Auto does not use a pacing refusal for another multiplier");
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "Auto does not use a pacing refusal for another multiplier");
       set_pacing_receipt(2u, xefg::PacingMode::INTEL_SDK, xefg::SettingState::APPLIED, true);
       settle();
-      check(current_pacing_is(ui::Tr("Pending confirmation")), "Auto does not use a pacing refusal for another provider");
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "Auto does not use a pacing refusal for another provider");
       set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
       settle();
-      check(current_pacing_is(base_only) && shows(current_prefix + ui::Tr("Base frames only")),
+      check(current_pacing_is(fg_window, base_only) && shows(current_prefix + ui::Tr("Base frames only")),
             "Auto shows the matching strict pacing refusal and the real base-only delivery");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
@@ -1632,7 +1632,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         receipt.dynamic.first_owner = renodx::addons::dlss5::temporal_backend::PacingOwner::NVIDIA_DRIVER;
       }
       settle();
-      check(current_pacing_is(ui::Tr("NVIDIA driver")) && !shows(base_only),
+      check(current_pacing_is(fg_window, ui::Tr("NVIDIA driver")) && !shows(base_only),
             "Auto restores its confirmed pacing owner on its own interpolated delivery");
       runtime::kSetIndependentXeFGDynamic.Store(saved_dynamic);
       high_multiplier_pacing.Store(3.f);
@@ -1795,6 +1795,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         using namespace renodx::addons::dlss5::temporal_backend;
         auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
         auto& dynamic = *actual.vfg_dynamic;
+        dynamic.generation = 7;
         actual.vfg_applied_multiplier = 2;
         actual.generated_submitted = true;
         dynamic.applied = dynamic.last_confirmed = 2;
@@ -1807,8 +1808,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         dynamic.target_source = static_cast<uint32_t>(GoalSource::EXTERNAL_LIMIT);
       }
       fit_settings_page();
-      check(shows(ui::Tr("Current pacing")) && shows(ui::Tr("Nexus pacing")),
-            "dynamic VFG reports confirmed 2x Nexus pacing separately from its saved higher multiplier choice");
+      check(current_pacing_is(window, ui::Tr("Unconfirmed")),
+            "a dynamic 2x pair does not confirm the VFG pacing provider on its own");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        using renodx::addons::dlss5::temporal_backend::PacingOwner;
+        auto& stream = runtime::present_streams.at(stream_key);
+        stream.temporal_vfg_pacing = {.generation = stream.temporal_fg_ui.vfg_dynamic->generation, .owner = PacingOwner::NEXUS};
+      }
+      fit_settings_page();
+      check(current_pacing_is(window, ui::Tr("Nexus pacing")),
+            "dynamic VFG shows 2x Nexus pacing after same-generation owner feedback");
       click(items.at(vfg_target_limit));
       fit_settings_page();
       check(runtime::kSetIndependentVfgTargetLimit.Get() == 1.f
