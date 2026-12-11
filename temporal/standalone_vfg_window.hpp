@@ -122,13 +122,6 @@ inline void MeasureDuration(Clock::duration sample, Clock::duration* estimate) n
   *estimate = (*estimate > Clock::duration::zero() ? (*estimate * 3 + sample) / 4 : sample);
 }
 
-inline std::optional<Clock::time_point> BusyImageRetryAt(
-    Clock::time_point now, std::optional<double> first_pair_recovery, bool native_rejected) noexcept {
-  const auto retry = now + std::chrono::milliseconds(1);
-  if (first_pair_recovery && (native_rejected || Milliseconds(retry) >= *first_pair_recovery)) return std::nullopt;
-  return retry;
-}
-
 class BaseDisplayTiming {
   enum class Observation { NO_BASE, AWAITING_RECEIPT, RECEIVED };
 
@@ -3022,18 +3015,13 @@ inline HRESULT Window::PresentPhysical(
       const auto accepted = external_fps ? Milliseconds(last_output_submitted_) + 1000. / external_fps : 0.;
       return FlipMeterDisplayAfterCall(Milliseconds(call), scan_tail, Milliseconds(submit_cost_), accepted);
     };
-    const auto before_recovery_limit = [&](Clock::time_point at) {
-      return !latest_meter_call || Milliseconds(at) <= *latest_meter_call;
-    };
     std::optional<FlipMeterPlan> started;
     if (candidate != nullptr) {
-      if (eligible && flip_target_ && before_recovery_limit(called)) {
+      if (eligible && flip_target_) {
         started = *candidate;
         if (started->ReanchorFirst(paint_at(called))) {
           meter_receipt = flip_meter_.Configure(meter_queue_.Get(), *flip_target_, candidate->outputs, candidate->batch_ms);
-          const auto configured_at = Clock::now();
-          if (!meter_receipt.accepted || !before_recovery_limit(configured_at)
-              || !started->ReanchorFirst(paint_at(configured_at))) {
+          if (!meter_receipt.accepted || !started->ReanchorFirst(paint_at(Clock::now()))) {
             started.reset();
           }
         } else {
@@ -3089,12 +3077,6 @@ inline HRESULT Window::PresentPhysical(
     if (metered) metered_external_clock = external_clock;
     // Do not count the display-target lookup or NVAPI call as DXGI/FRL waiting.
     if (candidate != nullptr || was_configured) called = Clock::now();
-    if (started && !before_recovery_limit(called)) {
-      ResetFlipMeterLocked();
-      pending.flip_meter_refused = true;
-      *source_deferred = true;
-      return S_FALSE;
-    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) begin = trace::Qpc();
 #endif
@@ -3960,18 +3942,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           phase.state = playout::PhaseState::UNAVAILABLE;
         }
       }
-      const auto native_flags = flags & ~DXGI_PRESENT_DO_NOT_WAIT;
-      const auto driver_probe = DriverProbeFps(sync, flags);
-      const bool flip_eligible = current_settings_.prefer_driver_pacing && flip_target_
-          && !pending.flip_meter_refused && !invalid && !batch->media
-          && (driver_output || (driver_fps == 0 && physical_return_clock_.ReadyForFlipMeter(driver_probe)))
-          && ((native_flags == 0 && sync <= 1) || (sync == 0 && native_flags == DXGI_PRESENT_ALLOW_TEARING));
-      auto flip_grants = driver_output;
-      if (external_tearing) {
-        flip_grants->image.after_receipt_ms = Milliseconds(post_meter_return_[1]);
-        flip_grants->base.after_receipt_ms = Milliseconds(post_meter_return_[0]);
-      }
-      const playout::Observation observation{.source = identity, .now = now,
+      choice = playout::Choose(group, {.source = identity, .now = now,
                                       .opportunities = {opportunities.data(), opportunity_count},
                                       .phases = {phases.data(), phase_count}, .last_phase = last_phase,
                                       .base_ready = base_slot_ready, .base_retry = retry_base, .invalidated = invalid,
@@ -3991,11 +3962,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                           ? std::optional(Milliseconds(last_output_submitted_)) : std::nullopt),
                                       .uncapped_base_start = (!fixed && cap == 0 && base_slot_ready && !base_staged && !batch->media
                                            ? std::optional(base_start) : std::nullopt),
-                                      .prepare_continuous = prepare_continuous, .source_credit = source_credit,
-                                      .driver_output = driver_output,
-                                      .first_pair_meter = (external_tearing && flip_eligible && !pending.flip_plan
-                                          ? &*flip_grants : nullptr)};
-      choice = playout::Choose(group, observation);
+                                       .prepare_continuous = prepare_continuous, .source_credit = source_credit,
+                                       .driver_output = driver_output});
       // Both source-group planners have already priced the following B
       // against the physical rolling write and the group's own meter.
       if (cap != 0 && !driver_output && !use_paid && !source_credit && choice.action == playout::Action::IMAGE && base_slot_ready) {
@@ -4027,8 +3995,19 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
       const auto minimum_step = std::max({full_scan_ms, cap_period, driver_period});
       const auto flip_due = successor_due ? std::min(image_limit, *successor_due - minimum_step) : image_limit;
+      const auto native_flags = flags & ~DXGI_PRESENT_DO_NOT_WAIT;
+      const auto driver_probe = DriverProbeFps(sync, flags);
+      const bool flip_eligible = current_settings_.prefer_driver_pacing && flip_target_
+          && !pending.flip_meter_refused && !invalid && !batch->media
+          && (driver_output || (driver_fps == 0 && physical_return_clock_.ReadyForFlipMeter(driver_probe)))
+          && ((native_flags == 0 && sync <= 1) || (sync == 0 && native_flags == DXGI_PRESENT_ALLOW_TEARING));
       const bool uncapped_tearing = cap == 0 && driver_fps == 0 && driver_probe == 0
           && !fixed && sync == 0 && allow_tearing;
+      auto flip_grants = driver_output;
+      if (external_tearing) {
+        flip_grants->image.after_receipt_ms = Milliseconds(post_meter_return_[1]);
+        flip_grants->base.after_receipt_ms = Milliseconds(post_meter_return_[0]);
+      }
       if (pending.flip_plan) {
         const bool uncapped_batch = pending.flip_plan->uncapped_tearing;
         const auto phase = pending.next_phase == pending.flip_plan->outputs ? 0u : pending.next_phase;
@@ -4171,11 +4150,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           choice.call_at = external_entry_floor;
           flip_candidate->external_clock = (driver_output ? driver_token : 0ull);
           flip_starts_at_physical_floor = true;
-          flip_latest_meter_call = choice.first_pair_meter_latest_call;
-        } else if (choice.first_pair_meter_latest_call) {
-          // A hardware-only option is not an ordinary I. Leave the same B
-          // to the software route if the full batch cannot be configured.
-          choice = playout::ChooseDriverGroup(group, observation, *driver_output);
         }
       }
       // The original B-only offset estimate never learns a discretionary
@@ -4371,13 +4345,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             }
             continue;
           }
-          const auto retry_at = BusyImageRetryAt(Clock::now(), choice.first_pair_meter_latest_call, false);
-          if (!retry_at) {
-            pending.flip_meter_refused = true;
-            continue;
-          }
           if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
-          WaitForTarget(*retry_at, backpressure);
+          WaitForTarget(Clock::now() + std::chrono::milliseconds(1), backpressure);
           continue;
         }
       }
@@ -4423,10 +4392,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
 #if defined(NR_NEXUS_DEV_CONTROL)
         batch->busy_phases |= 1u << phase;
 #endif
-        const auto retry_at = BusyImageRetryAt(Clock::now(), choice.first_pair_meter_latest_call, true);
-        if (!retry_at) continue;
         if (nonblocking) return DXGI_ERROR_WAS_STILL_DRAWING;
-        WaitForTarget(*retry_at, backpressure);
+        WaitForTarget(Clock::now() + std::chrono::milliseconds(1), backpressure);
       } else {
         pending.failed_phases |= 1u << phase;
         pending.retry_phase.reset();

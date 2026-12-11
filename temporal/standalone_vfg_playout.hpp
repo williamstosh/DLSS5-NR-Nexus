@@ -346,7 +346,6 @@ struct Observation {
   // accepted I still advances the shared meter before its own B can submit.
   std::optional<SourceGroupCredit> source_credit;
   std::optional<DriverReturnBudget> driver_output;
-  const DriverReturnBudget* first_pair_meter = nullptr;
 };
 
 struct Choice {
@@ -358,7 +357,6 @@ struct Choice {
   std::optional<double> call_at;
   // This decision uses only physical quota and keeps the incumbent B time.
   std::optional<double> retained_paid_base_at;
-  std::optional<double> first_pair_meter_latest_call;
 };
 
 // Called once at source admission. No displayed/accepted previous-B time enters
@@ -650,17 +648,13 @@ inline Choice ChoosePaidGroup(const Group& group, const Observation& input, cons
   return incumbent;
 }
 
-inline double DriverGroupDeadline(const Group& group, const Observation& in, const DriverReturnBudget& meter) noexcept {
-  const auto bound = in.base_retry && in.base_retry_recovery_until
-      ? std::max(group.base_at, *in.base_retry_recovery_until) : group.base_at;
-  return (in.successor_base_at ? std::min(bound, *in.successor_base_at - std::max(meter.period_ms, meter.full_scan_ms)) : bound);
-}
-
 // Compare the next two real driver admissions before occupying the buffer
 // with I. A later source can compete for the following grant, not this B's.
 inline Choice ChooseDriverGroup(const Group& group, const Observation& in, const DriverReturnBudget& meter) noexcept {
+  const auto bound = in.base_retry && in.base_retry_recovery_until
+      ? std::max(group.base_at, *in.base_retry_recovery_until) : group.base_at;
   const auto output_spacing = std::max(meter.period_ms, meter.full_scan_ms);
-  const auto due = DriverGroupDeadline(group, in, meter);
+  const auto due = std::min(bound, in.successor_base_at ? *in.successor_base_at - output_spacing : bound);
   const auto next = meter.last_return + meter.period_ms;
   // A source delivered ahead of its active driver-rate deadline already earns
   // one group at that cadence. Render-arrival jitter is not another output wait.
@@ -767,40 +761,7 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
   if (input.source != group.source || !std::isfinite(input.now)) return {};
   if (input.driver_output && !input.invalidated
       && input.output == Output::CONTINUOUS && !input.opportunities.empty()) {
-    const auto& ordinary = *input.driver_output;
-    const auto fallback = ChooseDriverGroup(group, input, ordinary);
-    if (fallback.action != Action::BASE || !input.first_pair_meter || group.multiplier != 2
-        || !input.base_ready || input.base_retry || input.last_phase != 0 || input.phases.size() != 1) return fallback;
-
-    // The ordinary compositor tail is not the price of a metered I+B.
-    // Keep the same physical grants, frozen B and ready-successor boundary.
-    const auto& meter = *input.first_pair_meter;
-    auto metered = ChooseDriverGroup(group, input, meter);
-    if (metered.action != Action::IMAGE && !metered.wake_at) return fallback;
-
-    // Configuring can fail only after I is recorded. The following ordinary
-    // B needs its own recopy, including any I copy still ahead on that queue.
-    const auto due = DriverGroupDeadline(group, input, ordinary);
-    const auto& first = input.phases.front();
-    const auto image = meter.image.WithCopyProgress(first.copy_enqueued, first.copy_retired);
-    const auto recorded = std::max({input.now, input.opportunities.front().writable_at, first.readable_at.value_or(input.now)})
-        + image.record_ms;
-    const auto offer = meter.EntryFloor(image, std::max(recorded, metered.call_at.value_or(meter.local_call_floor)), meter.last_return);
-    const auto base_tail = ordinary.base.record_ms + std::max(ordinary.base.gpu_copy_ms, ordinary.base.submit_ms)
-        + ordinary.base.after_receipt_ms;
-    const auto serial_copy_tail = image.gpu_copy_ms + ordinary.base.gpu_copy_ms
-        + std::max(ordinary.base.after_receipt_ms, meter.base.after_receipt_ms);
-    const auto latest = due - std::max(base_tail + ordinary.wake_tail_ms, serial_copy_tail);
-    const auto retry = ordinary.Project(ordinary.base, offer + ordinary.wake_tail_ms,
-                                        ordinary.local_call_floor, ordinary.last_return);
-    if (offer > latest || retry.display_at > due) return fallback;
-    if (metered.action == Action::IMAGE) {
-      metered.first_pair_meter_latest_call = latest;
-    } else {
-      metered.wake_at = std::min(*metered.wake_at, latest - image.record_ms);
-      if (*metered.wake_at <= input.now) return fallback;
-    }
-    return metered;
+    return ChooseDriverGroup(group, input, *input.driver_output);
   }
   if (input.paid_output && input.base_ready && !input.base_retry && !input.invalidated
       && input.output == Output::CONTINUOUS && !input.opportunities.empty()) {

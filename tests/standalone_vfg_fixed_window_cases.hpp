@@ -18,7 +18,7 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 struct WindowPacingFixture {
   enum class Scenario {
     LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY, PUBLISHED_DURING_BASE_COPY,
-    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE, REJECTED_METER_OPENING
+    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE
   };
 
   using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
@@ -661,14 +661,6 @@ struct WindowPacingFixture {
 
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
-    const auto busy = Clock::time_point{34ms};
-    const auto margin = Milliseconds(busy + 500us);
-    d3d12_test::Check(!BusyImageRetryAt(busy, margin, true) && !BusyImageRetryAt(busy, margin, false),
-                      "a newly metered I cannot retry past the remaining ordinary B window");
-    d3d12_test::Check(BusyImageRetryAt(busy, Milliseconds(busy + 2ms), false) == busy + 1ms
-                          && !BusyImageRetryAt(busy, Milliseconds(busy + 2ms), true)
-                          && BusyImageRetryAt(busy, {}, true) == busy + 1ms,
-                      "only a still viable copy or an ordinary I retains its existing busy retry");
     Window window(nullptr);
     window.source_knots_.push_back({.time = 10.4, .source = 1});
     window.RefineSourceToOutput(10400us, 1, false);
@@ -736,17 +728,15 @@ struct WindowPacingFixture {
     const UINT sync = (phase_reaches ? 0u : 1u);
     const bool slow_copy = scenario == Scenario::PENDING_BASE_COPY;
     const bool paid_retry = scenario == Scenario::PAID_VRR_BUSY_BASE;
-    const bool refused_opening = scenario == Scenario::REJECTED_METER_OPENING;
     const bool during_copy = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || scenario == Scenario::PUBLISHED_AFTER_DEADLINE;
-    const bool use_phase = phase_reaches || phase_misses || during_copy || refused_opening;
+    const bool use_phase = phase_reaches || phase_misses || during_copy;
     const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
     // Keep the synthetic source dates away from a refresh boundary so QPC
     // conversion differences do not move the reserved B into a different slot.
     const auto source_interval = (phase_reaches ? 110ms : phase_misses ? 95ms : 33ms);
 
     Case test{.gpu = gpu, .mock_physical_present = true};
-    if (during_copy || refused_opening) test.settings.multiplier = 2;
-    if (refused_opening) test.settings.prefer_driver_pacing = true;
+    if (during_copy) test.settings.multiplier = 2;
     if (paid_retry) test.settings.output_fps = 116;
     ComPtr<IDXGISwapChain1> chain;
     Check(active == nullptr
@@ -833,46 +823,6 @@ struct WindowPacingFixture {
     Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared) == WindowResult::READY
               && receipt.generation_scheduled && gpu->fence->GetCompletedValue() >= gpu->serial,
           "VFG fixed pacing has a readable B and an active pair");
-    if (refused_opening) {
-      constexpr UINT tearing = DXGI_PRESENT_ALLOW_TEARING;
-      window.pacing_tearing_ = true;
-      window.PublishDriverClock(116);
-      window.flip_target_.emplace();  // WARP has no meter queue or hardware driver call.
-      auto& pending = *window.pending_;
-      Check(window.PrepareBaseCopy(pending, false) == S_OK, "VFG stages the original B before a metered opening");
-      const auto staged_base = pending.last_read;
-      const auto destination = *pending.copied_to;
-      expect_pixels(base_pixels, "VFG initially staged B on the actual writable buffer");
-      Check(SUCCEEDED(images->image_ready->Signal(1)), "VFG publishes the available I on WARP");
-      batch->ready_phases.store(1u << 1, std::memory_order_release);
-      Window::GeneratedCopy image{.phase = 1};
-      Check(window.CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &batch->outputs[0], nullptr, false,
-                                   &image.destination, &image.read_done) == S_OK
-                && image.destination == destination && image.read_done > staged_base && !pending.copied_to,
-            "a genuine I copy displaces the staged B on the same physical buffer");
-      image.submitted = Clock::now();
-      pending.generated_copy = image;
-      expect_pixels(Pixels(WIDTH, Pixel{PHASE_BYTE, PHASE_BYTE, PHASE_BYTE, PHASE_BYTE}),
-                    "the same buffer actually contains I before the rejected opening");
-      const auto now = Milliseconds(Clock::now());
-      const FlipMeterPlan quote{.outputs = 2, .batch_ms = 18.f, .first_display = now, .base_due = now + 20.,
-          .external_clock = window.DriverClock(0, tearing), .external_tearing = true};
-      pending.playout = pacing::playout::Group{
-          .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
-          .base_at = now, .step_ms = 1000. / 116., .multiplier = 2};
-      pending.playout_clock_epoch = window.pacing_epoch_;
-      bool deferred = false, attempted = false;
-      Check(window.PresentPhysical(pending, 0, tearing | FLAGS, 1, image.destination, image.read_done, nullptr, {},
-                                   nullptr, false, &deferred, &quote, false, .2, now - 1.) == S_FALSE
-                && deferred && pending.flip_meter_refused && test.present_count == 0 && !pending.copied_to,
-            "the expired recovered opening must not submit the staged I");
-      Check(window.Present(0, tearing, &receipt, &attempted) == S_OK && attempted && !window.pending_
-                && test.present_count == 1 && receipt.first_read_value > image.read_done
-                && (test.presents[0].flags & FLAGS) == 0,
-            "ordinary fallback submits one B using a new real copy fence after the refused I");
-      expect_pixels(base_pixels, "the physical B has its original pixels after a rejected meter opening");
-      return;
-    }
     if (paid_retry) {
       // Only DXGI acceptance, ownership and VRR feedback are mocked. B's
       // retries exercise the real Window, copy fence and backbuffer.
