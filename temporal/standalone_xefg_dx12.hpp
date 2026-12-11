@@ -38,6 +38,7 @@
 #include "standalone_xefg_compatibility.hpp"
 #include "standalone_xefg_direct.hpp"
 #include "standalone_xefg_guides.hpp"
+#include "standalone_xefg_dynamic.hpp"
 #include "standalone_xefg_output.hpp"
 #include "standalone_xefg_output_factory.hpp"
 
@@ -244,6 +245,7 @@ struct Settings {
   uint32_t xell_minimum_interval_us = 0;
   PacingMode pacing_mode = PacingMode::DRIVER_PREFERRED;
   uint32_t output_fps = 0;
+  dynamic_fg::Options dynamic;
 };
 
 enum class SettingState : uint8_t {
@@ -443,6 +445,9 @@ struct Receipt {
   bool reset_history = false;
   bool base_already_queued = false;
   bool recoverable_output_failure = false;
+  std::shared_ptr<PhysicalGroup> physical;
+  uint32_t planned_outputs = 1;
+  bool seeded_history = false;
 
   xefg_swapchain_result_t Record(xefg_swapchain_result_t result) {
     if ((sdk_result >= 0 && result < 0) || sdk_result == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
@@ -1276,7 +1281,8 @@ class Window {
       settings_.status.pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
     }
     Receipt prepared{.present_id = frame.present_id, .source_epoch = frame.source_epoch,
-                     .source_sequence = frame.source_sequence, .color_version = frame.color_version};
+        .source_sequence = frame.source_sequence, .color_version = frame.color_version,
+        .planned_outputs = selection.applied_interpolations + 1};
     const auto finish = [&](HRESULT hr, xefg_swapchain_result_t result) {
       prepared.prepare_result = hr;
       prepared.Record(result);
@@ -1665,6 +1671,7 @@ class Window {
       prepared.reset_history = constants.resetHistory != 0 || reset_history_
           || !accepted_history_.has_value() || !history.Follows(*accepted_history_);
       constants.resetHistory = prepared.reset_history;
+      prepared.seeded_history = prepared.reset_history;
       if (result >= 0) {
         prepared.constants_result = runtime_->xefgSwapChainTagFrameConstants(context_, frame.present_id, &constants);
         result = prepared.Record(*prepared.constants_result);
@@ -1817,9 +1824,19 @@ class Window {
       }
     }
     if (result < 0) return finish(E_FAIL, result);
+    const auto* const relay = RelayPresenter();
+    if (frame.source_sequence != 0 && (presenter != nullptr || direct_controller_ != nullptr
+        || (relay != nullptr && relay->RequiresRelaySourceOwnership()))) {
+      try {
+        prepared.physical = std::make_shared<PhysicalGroup>(frame.source_epoch, frame.source_sequence,
+            frame.color_version, frame.present_id, prepared.planned_outputs);
+      } catch (const std::bad_alloc&) {
+        // A missing observation does not affect the existing writer or lease.
+      }
+    }
     if (presenter != nullptr) {
       pending_bases_.push_back({.image = slot.ingress_images.front(), .ready_fence = ingress_fence_,
-          .ready_value = slot.ingress_value, .source_sequence = frame.source_sequence});
+          .ready_value = slot.ingress_value, .source_sequence = frame.source_sequence, .physical = prepared.physical});
     }
     current_ = prepared;
     current_slot_ = index;
@@ -1901,7 +1918,7 @@ class Window {
       const auto admitted = relay->RegisterRelaySource(relay_source, {
           .image = slot.ingress_images.front(), .ready_fence = ingress_fence_, .ready_value = slot.ingress_value,
           .source_sequence = current_.source_sequence, .interval = interval, .flags = flags,
-          .color_version = current_.color_version});
+          .color_version = current_.color_version, .physical = current_.physical});
       if (admitted != S_OK) {
         // S_FALSE means that the original B already reached DXGI even
         // though its application Present has not yet been acknowledged.
@@ -1962,7 +1979,7 @@ class Window {
           && bound_source && applied_interpolations > 1 && settings_.status.xell_minimum_interval_us == 0);
       if (bound_source) {
         direct_controller_->BeginApplicationSource(current_.source_epoch, current_.source_sequence, current_.present_id,
-            relay != nullptr && (!current_.interpolation_enabled || current_.reset_history));
+            !current_.interpolation_enabled || current_.reset_history, current_.physical);
       }
     }
     if (relay == nullptr || current_.PresentIdBound()) {

@@ -45,6 +45,14 @@ constexpr std::optional<int> ResetTarget(Page page) {
 }
 
 inline constexpr char kVfgMultiplierKey[] = "NRIndependentVFGMultiplier";
+inline constexpr char kVfgDynamicKey[] = "NRIndependentVFGDynamic";
+inline constexpr char kVfgDynamicMaximumKey[] = "NRIndependentVFGDynamicMaxMultiplier";
+inline constexpr char kXeFGDynamicKey[] = "NRIndependentXeFGDynamic";
+inline constexpr char kXeFGDynamicMaximumKey[] = "NRIndependentXeFGDynamicMaxMultiplier";
+inline constexpr char kDynamicTargetFpsKey[] = "NRIndependentFGDynamicTargetFps";
+inline constexpr char kVfgTargetLimitKey[] = "NRIndependentVFGDynamicTargetLimit";
+inline constexpr char kXeFGTargetLimitKey[] = "NRIndependentXeFGDynamicTargetLimit";
+inline constexpr uint32_t kDefaultDynamicMaximum = 4;
 inline constexpr char kVfgModelKey[] = "NRIndependentVFGModel";
 inline constexpr char kVfgPreferDriverKey[] = "NRIndependentVFGPreferDriverPacing";
 inline constexpr char kOutputFpsKey[] = "NRIndependentFGOutputFps";
@@ -58,7 +66,10 @@ inline constexpr std::array kVfgModelNames{"Low", "Medium", "High"};
 constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
-      || key == kVfgPreferDriverKey || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeFGPresentPacing"
+      || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
+      || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey
+      || key == "NRIndependentXeFGFrames" || key == kXeFGDynamicKey || key == kXeFGDynamicMaximumKey
+      || key == "NRIndependentXeFGPresentPacing"
       || key == "NRIndependentXeFGHighMultiplierPacing"
       || key == "NRIndependentXeFGDx11CopyOrder"
       || key == "NRIndependentXeFGDisplayQueuePriority" || key == "NRIndependentXeLLOutputFps" || key == kOutputFpsKey
@@ -89,7 +100,9 @@ constexpr bool IsExternalOwner(Owner owner) {
 
 enum class Availability : uint8_t { UNKNOWN, NOT_ATTACHED, ATTACHED, MISSING_COMPONENTS, UNSUPPORTED, FAILED };
 enum class VfgFailure : uint8_t { MISSING_RUNTIME, UNSUPPORTED_DEVICE, UNSUPPORTED_COLOR, MODEL_LOAD_FAILED, EVALUATION_FAILED };
-enum class Progress : uint8_t { UNKNOWN, OFF, STOPPING, RESTART, PREPARING, FIRST_READ, SCHEDULED, SUBMITTED, DISPLAYED, UNAVAILABLE, EXTERNAL_INPUT };
+enum class Progress : uint8_t {
+  UNKNOWN, OFF, STOPPING, RESTART, PREPARING, FIRST_READ, SCHEDULED, SUBMITTED, DISPLAYED, UNAVAILABLE, EXTERNAL_INPUT, BASE_ONLY,
+};
 enum class RateBasis : uint8_t { NONE, APPLICATION, SUBMITTED, SDK_ESTIMATE, DISPLAYED, PHYSICALLY_ACCEPTED };
 
 struct SettingState {
@@ -153,6 +166,7 @@ struct Runtime {
   bool generated_displayed = false;
   std::optional<uint32_t> vfg_loaded_model;
   std::optional<uint32_t> vfg_applied_multiplier;
+  std::optional<temporal_backend::VfgDynamicStatusDxgi> vfg_dynamic;
   std::optional<VfgFailure> vfg_failure;
   std::optional<VfgOutputLimitObservation> vfg_output_limit;
 };
@@ -197,6 +211,12 @@ inline Projection Project(const Settings& settings, const Runtime& runtime, bool
     result.progress = Progress::UNAVAILABLE;
   } else if (external && runtime.external_input_submitted) {
     result.progress = Progress::EXTERNAL_INPUT;
+  } else if (runtime.owner == Owner::NEXUS_VFG && runtime.vfg_dynamic
+             && runtime.vfg_dynamic->delivery != temporal_backend::VfgDynamicDeliveryState::CONFIRMED) {
+    using State = temporal_backend::VfgDynamicDeliveryState;
+    const auto delivery = runtime.vfg_dynamic->delivery;
+    result.progress = (delivery == State::UNAVAILABLE ? Progress::UNAVAILABLE
+                       : delivery == State::BASE_ONLY ? Progress::BASE_ONLY : Progress::PREPARING);
   } else if (runtime.generated_displayed) {
     result.progress = Progress::DISPLAYED;
   } else if (runtime.generated_submitted) {
@@ -243,6 +263,7 @@ constexpr const char* ProgressLabel(Progress progress) {
     case Progress::STOPPING: return "Stopping frame generation";
     case Progress::RESTART: return "Restart the game to attach frame generation";
     case Progress::PREPARING: return "This window is attached; preparing frame generation";
+    case Progress::BASE_ONLY: return "Base frames only";
     case Progress::FIRST_READ: return "Frame input read submitted; output unconfirmed";
     case Progress::EXTERNAL_INPUT: return "External frame input submitted; consumption and display unconfirmed";
     case Progress::SCHEDULED: return "Generated frame scheduled";

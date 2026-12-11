@@ -12,7 +12,7 @@
 #include "standalone_xefg_sdk_relay_cases.hpp"
 #include "standalone_xefg_selection_cases.hpp"
 
-int main() {
+int main(int argc, char** argv) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::cout << "Standalone XeFG fixture mode: DEV\n";
 #else
@@ -35,6 +35,17 @@ int main() {
         "a different file cannot satisfy the locked XeFG fingerprint");
   if (failures == compatibility_begin) {
     std::cout << "PASS standalone XeFG locked image fingerprints evidence=CPU\n";
+  }
+  const auto physical_clock_begin = failures;
+  standalone_xefg_owner_cases::RunDynamicExternalLimit(check);
+  standalone_xefg_owner_cases::RunDynamicWorkload(check);
+  standalone_xefg_owner_cases::RunDynamicStability(check);
+  if (failures == physical_clock_begin) {
+    std::cout << "PASS XeFG Auto clock, workload and trial stability evidence=CPU\n";
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--dynamic-only") {
+    std::cout << "Standalone XeFG Auto contracts: " << checks << " checks, " << failures << " failures\n";
+    return (failures == 0 ? 0 : 1);
   }
   standalone_xefg_owner_cases::Run(check);
   standalone_xefg_owner_cases::RunOutputLimit(check);
@@ -61,6 +72,11 @@ int main() {
   }
   if (standalone_xefg_selection_cases::Run(check)) {
     std::cout << "PASS standalone XeFG five-state directed selections (20) evidence=WARP+MOCK\n";
+  }
+  const auto auto_selection_begin = failures;
+  standalone_xefg_selection_cases::RunDynamic(check);
+  if (failures == auto_selection_begin) {
+    std::cout << "PASS standalone XeFG Auto 2x physical apply, base-only and recovery evidence=WARP+MOCK\n";
   }
   const auto software_selection_begin = failures;
   standalone_xefg_selection_cases::RunSoftware(check);

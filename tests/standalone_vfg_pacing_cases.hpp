@@ -589,6 +589,20 @@ inline void CheckRollingPhysicalLimit() {
         "VFG distinguishes a bracket on the OS ordinal report from the scan clock or a skipped ordinal");
   brackets.SetDisplayEpoch(9);
   Check(!brackets.LatestExactReport(41), "VFG an ordinal report is not reused across clock generations");
+
+  {
+    vfg::PhysicalPresentHistory samples;
+    constexpr uint64_t external = (3ull << 32) | 116;
+    // Stray #1997: exact receipt looked like a 21.86-ms tail although the
+    // complete source was still in flight. It still owns a physical call.
+    samples.Record(start + 306us, 6031, 0, {}, 0, start + 497us, external, false, true);
+    samples.Record(start + 32ms, 6032, 0, {}, 0, start + 34ms, external);
+    const auto* waiting = samples.Match(6031, start + 22354us, start + 34ms);
+    const auto* ready = samples.Match(6032, start + 34596us, start + 35ms);
+    Check(waiting && ready && waiting->InDriverClock(external) && !waiting->OrdinaryDriverTail()
+              && ready->OrdinaryDriverTail() == 596us && samples.Earliest(2) == start + 1s + 306us,
+          "VFG external post-return timing excludes a source-pending B without skipping its physical budget");
+  }
   receipts.ObserveDisplayed(41, start + 11ms);
   Check(receipts.DisplayCallFloor(2, 500us) == start + 1s + 11ms,
         "VFG an earlier refresh timestamp cannot retire the rolling display quota before DXGI actually reported that ordinal");

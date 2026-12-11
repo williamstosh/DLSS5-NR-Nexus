@@ -29,6 +29,7 @@
 #include "standalone_xefg_direct_gate_pacing.hpp"
 #include "standalone_xefg_direct_meter.hpp"
 #include "standalone_xefg_direct_wait.hpp"
+#include "standalone_xefg_physical_group.hpp"
 #include "standalone_xefg_retrace_feedback.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -541,11 +542,11 @@ class Controller {
   }
 
   void BeginApplicationSource(uint64_t epoch, uint64_t sequence, uint32_t sdk_present_id,
-                              bool base_only = false) noexcept {
+                              bool base_only = false, std::shared_ptr<PhysicalGroup> physical = {}) noexcept {
     std::unique_lock lock(mutex_);
     if (retired_) return;
     application_source_ = {.epoch = epoch, .sequence = sequence, .sdk_present_id = sdk_present_id,
-                           .thread = GetCurrentThreadId(), .base_only = base_only};
+                           .thread = GetCurrentThreadId(), .base_only = base_only, .physical = std::move(physical)};
   }
 
   // An empty receipt leaves the output's most recent confirmed batch intact.
@@ -655,6 +656,9 @@ class Controller {
         if (!application_source_.base_only) {
           batch_->source = {.epoch = application_source_.epoch, .sequence = application_source_.sequence,
                             .present_id = application_source_.sdk_present_id};
+          if (application_source_.physical != nullptr && application_source_.physical->multiplier == batch_->count) {
+            batch_->physical = application_source_.physical;
+          }
         }
       }
       const auto admission = pacing_selection_.Admission(generated);
@@ -700,9 +704,10 @@ class Controller {
     // A standalone B is identifiable only in a bound, synchronous B-only
     // request. A queued generated batch keeps its own source through its tail.
     const bool is_base_only = !call.generated && (site == BASE_ONLY_RETURN || is_base);
-    if (is_base_only && !batch_ && relay_receiver_ != nullptr && application_source_.base_only
+    if (is_base_only && !batch_ && (relay_receiver_ != nullptr || application_source_.physical != nullptr)
+        && application_source_.base_only
         && !application_source_.claimed && application_source_.thread == GetCurrentThreadId()) {
-      application_source_.claimed = true;
+      if (relay_receiver_ != nullptr) application_source_.claimed = true;
       return {.generation = generation_, .role = Role::BASE,
               .source = {.epoch = application_source_.epoch, .sequence = application_source_.sequence,
                          .present_id = application_source_.sdk_present_id},
@@ -741,13 +746,25 @@ class Controller {
     batch_->pacing.reset_pending = reset_state_ != ResetState::COMPLETE;
   }
 
-  void After(const internal::Submission& submitted, int64_t returned, HRESULT result) noexcept {
+  void After(const internal::Submission& submitted, int64_t returned, HRESULT result,
+             int64_t entered, UINT sync, UINT flags) noexcept {
     using internal::Role;
     if (submitted.role == Role::UNKNOWN) return;
     std::unique_lock lock(mutex_);
-    if (!batch_ || submitted.generation != generation_ || submitted.batch != batch_->id) return;
+    if (submitted.generation != generation_) return;
+    if (!batch_) {
+      if (result == S_OK && submitted.role == Role::BASE && submitted.outputs == 1
+          && application_source_.physical != nullptr && application_source_.base_only
+          && submitted.source == RelaySource{.epoch = application_source_.epoch,
+              .sequence = application_source_.sequence, .present_id = application_source_.sdk_present_id}) {
+        application_source_.physical->Accepted(0, returned, PacingOwner::UNCONFIRMED, entered, true, sync, flags);
+      }
+      return;
+    }
+    if (submitted.batch != batch_->id) return;
     if (submitted.role == Role::FIRST) {
       const auto owner = batch_->pacing.OnFirstPresent(result == S_OK);
+      batch_->accepted_owner = owner.value_or(PacingOwner::UNCONFIRMED);
       if (owner && relay_receiver_ != nullptr) {
         relay_owner_ = *owner;
       }
@@ -757,6 +774,10 @@ class Controller {
           application_source_.attempt = PacingAttempt::DRIVER_CONFIRMED;
         }
       }
+    }
+    if (result == S_OK && batch_->physical != nullptr && submitted.source == batch_->source) {
+      const auto phase = (submitted.role == Role::BASE ? 0u : submitted.position + 1);
+      batch_->physical->Accepted(phase, returned, batch_->accepted_owner, entered, true, sync, flags);
     }
     if (result != S_OK) {
       RejectLocked();
@@ -823,6 +844,8 @@ class Controller {
     BatchPacing pacing{};
     std::optional<SourceHandoff> relay_meter;
     RelaySource source;
+    std::shared_ptr<PhysicalGroup> physical;
+    PacingOwner accepted_owner = PacingOwner::UNCONFIRMED;
   };
 
   struct ApplicationSource {
@@ -834,6 +857,7 @@ class Controller {
     bool claimed = false;
     std::optional<BatchPacingOwner> owner;
     PacingAttempt attempt = PacingAttempt::NOT_ATTEMPTED;
+    std::shared_ptr<PhysicalGroup> physical;
   };
 
   struct Metering {
@@ -1132,12 +1156,13 @@ __declspec(noinline) inline HRESULT HookPresent(void* presenter, UINT sync, UINT
   }
   auto* const relay_owner = (owned && owner->RelayReceiver() != nullptr ? owner.get() : nullptr);
   RelayPresentScope relay_scope(relay_owner, relay_owner != nullptr ? relay_owner->RelayReceiver() : nullptr, submitted);
+  const auto entered = (submitted.role != Role::UNKNOWN && relay_owner == nullptr ? Qpc() : 0);
   SetLastError(incoming_error);
   const auto result = original_present(presenter, sync, flags, frame, parameters, resource, generated);
   const auto outgoing_error = GetLastError();
   if (submitted.role != Role::UNKNOWN && !relay_scope.submitted_to_dxgi) {
     // A relay callback can return without copying or reaching physical DXGI.
-    owner->After(submitted, Qpc(), relay_owner == nullptr ? result : E_UNEXPECTED);
+    owner->After(submitted, Qpc(), relay_owner == nullptr ? result : E_UNEXPECTED, entered, sync, flags);
   }
   SetLastError(outgoing_error);
   return result;
@@ -1234,11 +1259,12 @@ HRESULT PresentRelay(IDXGISwapChain4* receiver, UINT sync, UINT flags, Present&&
   if (scope->owner != nullptr) {
     scope->owner->BeforeRelayPresent(scope->submission, sync, flags);
   }
+  const auto entered = (scope->owner != nullptr ? Qpc() : 0);
   SetLastError(incoming_error);
   const auto result = present();
   const auto outgoing_error = GetLastError();
   if (scope->owner != nullptr) {
-    scope->owner->After(scope->submission, Qpc(), result);
+    scope->owner->After(scope->submission, Qpc(), result, entered, sync, flags);
   }
   SetLastError(outgoing_error);
   return result;

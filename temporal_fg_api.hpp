@@ -124,6 +124,29 @@ inline constexpr UINT NVIDIA_VFG_RETRY_PACING_FLAGS = DXGI_PRESENT_DO_NOT_WAIT |
 inline constexpr GUID NVIDIA_VFG_STATUS_DXGI{0x0006afac, 0x4c8d, 0x4ee7, {0xaa, 0x2f, 0xb3, 0x8d, 0xbd, 0xa5, 0xdd, 0xb5}};
 inline constexpr GUID NVIDIA_VFG_OUTPUT_LIMIT_DXGI{0x3cf5e8af, 0x4efb, 0x46c5, {0x8a, 0xb6, 0x1a, 0xfa, 0xf8, 0x60, 0x9f, 0x81}};
 
+inline constexpr GUID NVIDIA_VFG_DYNAMIC_STATUS_DXGI{0x413066ba, 0xcd8b, 0x4d5d, {0xb3, 0xe8, 0x9f, 0x17, 0x09, 0xcb, 0x97, 0x58}};
+inline constexpr GUID NVIDIA_VFG_NR_WORKLOAD_DXGI{0x3c36747d, 0x3ffe, 0x4edc, {0x8f, 0x91, 0x9a, 0xc7, 0xac, 0x1f, 0xfc, 0xfb}};
+struct VfgNrWorkloadDxgi {
+  uint64_t source_epoch = 0, source_sequence = 0, color_version = 0, applied_size = 0;
+};
+enum class VfgDynamicDeliveryState : uint32_t { PREPARING, CONFIRMED, BASE_ONLY, UNAVAILABLE };
+
+struct VfgDynamicStatusDxgi {
+  uint64_t generation = 0, intent = 0, window_serial = 0;
+  int64_t begin_ns = 0, end_ns = 0;
+  uint32_t desired = 0, applied = 0, maximum = 0, target_fps = 0, nexus_limit = 0, driver_limit = 0;
+  double goal = 0., target = 0., accepted_fps = 0., source_fps = 0., accepted_multiplier = 0., proxy_error = 0.;
+  double split_fps[2]{};
+  double full_refresh_capacity = 0.;
+  uint32_t target_source = 0;  // dynamic_fg::GoalSource
+  uint32_t last_confirmed = 0, group_accepted_mask = 0;
+  VfgDynamicDeliveryState delivery = VfgDynamicDeliveryState::PREPARING;
+  WindowResult preparation = WindowResult::DISABLED;
+  bool rate_comparable = false, allocation_refused = false;
+  bool driver_limit_configured = false;
+  bool operator==(const VfgDynamicStatusDxgi&) const = default;
+};
+
 struct OutputLimitStatus {
   uint32_t target_fps = 0;
   PacingOwner owner = PacingOwner::UNCONFIRMED;

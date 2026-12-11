@@ -138,6 +138,7 @@
 #endif
 #include "host_gui_dx11.hpp"
 #include "host_gui_dx12.hpp"
+#include "temporal/dynamic_fg_policy.hpp"
 #include "temporal/standalone_vfg_async_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
 #include "temporal/standalone_xefg_virtual_camera.hpp"
@@ -1316,6 +1317,7 @@ struct PresentNrColorWrite {
   uint32_t pass_begin = 0;
   uint32_t pass_count = 0;
   std::optional<temporal_backend::MotionSourceDx12> motion_source;
+  uint64_t workload = 0;
 };
 
 // What the Present hook point changes in the after path (ProcessInline's
@@ -2612,13 +2614,20 @@ inline bool ExternalIndependentFgGuideFeedEnabled() {
 }
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
 inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
+inline std::atomic_uint32_t independent_vfg_dynamic{0};
+inline std::atomic_uint32_t independent_vfg_dynamic_maximum{ui::independent_fg_panel::kDefaultDynamicMaximum};
+inline std::atomic_uint32_t independent_xefg_dynamic{0};
+inline std::atomic_uint32_t independent_xefg_dynamic_maximum{ui::independent_fg_panel::kDefaultDynamicMaximum};
+inline std::atomic_uint32_t independent_fg_dynamic_target_fps{0};
+inline std::atomic_uint32_t independent_vfg_dynamic_target_limit{0};
+inline std::atomic_uint32_t independent_xefg_dynamic_target_limit{0};
 inline std::atomic_bool independent_vfg_prefer_driver{false};
 // These preferences are sampled when creating a standalone XeFG swap chain.
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr std::array<std::string_view, 29> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 36> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
@@ -2628,7 +2637,11 @@ inline constexpr std::array<std::string_view, 29> independent_temporal_parameter
     presets::XEFG_PRESENT_PACING_KEY, presets::XEFG_DX11_COPY_ORDER_KEY, presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY,
     presets::XEFG_HIGH_MULTIPLIER_PACING_KEY,
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
-    "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent", ui::independent_fg_panel::kVfgPreferDriverKey};
+    "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent", ui::independent_fg_panel::kVfgPreferDriverKey,
+    ui::independent_fg_panel::kVfgDynamicKey, ui::independent_fg_panel::kVfgDynamicMaximumKey,
+    ui::independent_fg_panel::kDynamicTargetFpsKey,
+    ui::independent_fg_panel::kXeFGDynamicKey, ui::independent_fg_panel::kXeFGDynamicMaximumKey,
+    ui::independent_fg_panel::kVfgTargetLimitKey, ui::independent_fg_panel::kXeFGTargetLimitKey};
 inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
@@ -14115,7 +14128,7 @@ inline adaptive_resolution::Frame FreezeAdaptiveFrame(
        .fps = output.fps, .mad = output.fps_mad, .observed_multiplier = output.observed_multiplier,
        .multiplier_variable = output.multiplier_variable, .split_available = output.split_available,
        .split_fps = output.split_fps, .owner = output_identity.generation, .rate_multiplier = output.rate_multiplier,
-       .rate_comparable = output.rate_comparable},
+       .rate_comparable = output.rate_comparable, .comparison_valid_until_ns = output.comparison_valid_until_ns},
        now_ns, eligible, frozen, layout_identity, work_identity,
        (observed_model_roles != 0 ? observed_model_roles : required_roles), {upper_edit_reuse, lower_edit_reuse},
        edit_cadence.confirm_on_delivery);
@@ -20193,8 +20206,13 @@ inline bool RecordInline(
   // write edits the FG input but cannot confirm the full monitor group.
   if (present != nullptr && present->nr_color_write != nullptr && !adaptive.preparing
       && (model_evaluated || edit_reused)) {
+    uint64_t workload = 14695981039346656037ull ^ group.begin;
+    for (int32_t pass = 0; pass <= executed; ++pass) {
+      workload = (workload ^ pass_widths[pass]) * 1099511628211ull;
+      workload = (workload ^ pass_heights[pass]) * 1099511628211ull;
+    }
     *present->nr_color_write = {.pass_begin = group.begin, .pass_count = static_cast<uint32_t>(executed + 1),
-        .motion_source = (model_evaluated ? present->nr_motion_source : std::nullopt)};
+        .motion_source = (model_evaluated ? present->nr_motion_source : std::nullopt), .workload = workload};
   }
   ++captured_guides;
   if (adaptive_recording != nullptr) {
@@ -33001,7 +33019,15 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY || key == ui::independent_fg_panel::kVfgPreferDriverKey) && number > 1) return {};
   if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
       && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)) return {};
-  if (key == ui::independent_fg_panel::kOutputFpsKey && number > ui::independent_fg_panel::kMaxOutputFps) return {};
+  if ((key == ui::independent_fg_panel::kVfgDynamicKey || key == ui::independent_fg_panel::kXeFGDynamicKey
+       || key == ui::independent_fg_panel::kVfgTargetLimitKey || key == ui::independent_fg_panel::kXeFGTargetLimitKey)
+      && number > 1) return {};
+  if (key == ui::independent_fg_panel::kXeFGDynamicMaximumKey
+      && (number < 2 || number > ui::independent_fg_panel::kMaxSelectableXeFGInterpolations + 1)) return {};
+  if (key == ui::independent_fg_panel::kVfgDynamicMaximumKey
+      && (number < ui::independent_fg_panel::kMinVfgMultiplier || number > ui::independent_fg_panel::kMaxVfgMultiplier)) return {};
+  if ((key == ui::independent_fg_panel::kOutputFpsKey || key == ui::independent_fg_panel::kDynamicTargetFpsKey)
+      && number > ui::independent_fg_panel::kMaxOutputFps) return {};
   return static_cast<double>(number);
 }
 
@@ -33360,7 +33386,8 @@ struct Setting {
              && std::floor(value) == value;
     }
     if (u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model
-        || u == &independent_fg_output_fps) {
+        || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum
+        || u == &independent_vfg_dynamic_target_limit || u == &independent_xefg_dynamic_target_limit) {
       const auto* rule = presets::FindRule(key);
       return rule != nullptr && value >= rule->minimum && value <= rule->maximum && std::floor(value) == value;
     }
@@ -33432,6 +33459,17 @@ inline constexpr Setting kSetIndependentDxgiBackend{
 inline constexpr Setting kSetIndependentVfgMultiplier{
     ui::independent_fg_panel::kVfgMultiplierKey, &independent_vfg_multiplier,
     ui::independent_fg_panel::kDefaultVfgMultiplier, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentVfgDynamic{
+    ui::independent_fg_panel::kVfgDynamicKey, &independent_vfg_dynamic, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentVfgDynamicMaximum{
+    ui::independent_fg_panel::kVfgDynamicMaximumKey, &independent_vfg_dynamic_maximum,
+    ui::independent_fg_panel::kDefaultDynamicMaximum, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentFgDynamicTarget{
+    ui::independent_fg_panel::kDynamicTargetFpsKey, &independent_fg_dynamic_target_fps, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentVfgTargetLimit{
+    ui::independent_fg_panel::kVfgTargetLimitKey, &independent_vfg_dynamic_target_limit, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentXeFGTargetLimit{
+    ui::independent_fg_panel::kXeFGTargetLimitKey, &independent_xefg_dynamic_target_limit, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentVfgModel{
     ui::independent_fg_panel::kVfgModelKey, &independent_vfg_model,
     ui::independent_fg_panel::kDefaultVfgModel, SettingEffect::kNone};
@@ -33456,6 +33494,11 @@ inline constexpr Setting kSetNvofPreset{
     "NRNvofPreset", &nvof_preset, defaults::kNvofPreset, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGInterpolations{
     "NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentXeFGDynamic{
+    ui::independent_fg_panel::kXeFGDynamicKey, &independent_xefg_dynamic, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentXeFGDynamicMaximum{
+    ui::independent_fg_panel::kXeFGDynamicMaximumKey, &independent_xefg_dynamic_maximum,
+    ui::independent_fg_panel::kDefaultDynamicMaximum, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
     presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGHighMultiplierPacing{
@@ -34083,6 +34126,9 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
+    &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
+    &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
+    &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
     &kSetXeFGHighMultiplierPacing, &kSetIndependentFgOutputFps,
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
@@ -35901,6 +35947,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> intel;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx;
   std::optional<temporal_backend::OutputLimitStatus> output_limit;
+  temporal_backend::VfgPacingDxgi vfg_pacing;
   const auto output = MatchRuntimeOutput(runtime);
   const bool vulkan_output = runtime != nullptr && runtime->get_device()->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_output && runtime->get_back_buffer_count() != 0) {
@@ -35947,6 +35994,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         }
         intel = entry->second.temporal_xefg_ui;
         ffx = entry->second.temporal_ffx_pacing;
+        vfg_pacing = entry->second.temporal_vfg_pacing;
         const auto external_at = entry->second.temporal_external_input_ns;
         if (now < external_at || now - external_at > output_framerate::PresenterCadence::STALE_NS) {
           actual.external_input_submitted = false;
@@ -36009,28 +36057,44 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
         ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
   };
+  const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
+      || (xefg_controls && kSetIndependentXeFGDynamic.Get() != 0.f);
+  const bool vfg_can_choose_pacing = vfg_controls
+      && (dynamic_controls ? kSetIndependentVfgDynamicMaximum.Get()
+                           : independent_vfg_multiplier.load(std::memory_order_relaxed)) > panel::kMinVfgMultiplier;
   if (xefg_controls) {
     ImGui::TextWrapped("%s", text.Tr(
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
   } else if (vfg_controls) {
-    ImGui::TextWrapped("%s", text.Tr(independent_vfg_prefer_driver.load(std::memory_order_relaxed)
+    ImGui::TextWrapped("%s", text.Tr(vfg_can_choose_pacing && independent_vfg_prefer_driver.load(std::memory_order_relaxed)
         ? "For NVIDIA VFG driver pacing, turn off in-game VSync. To cap FPS, use the NVIDIA Control Panel "
           "and set the Nexus limit to 0."
-        : "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
-          "instead of limiting FPS in the graphics driver or RTSS."));
+        : dynamic_controls
+            ? "For NVIDIA VFG, turn off in-game VSync. To limit FPS in Nexus, use the target cap switch below "
+              "instead of your graphics driver or RTSS."
+            : "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
+              "instead of limiting FPS in the graphics driver or RTSS."));
   }
-  ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
   const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
-  const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG
-                              ? legacy_fps : 0u);
-  EditTemporalIntegerSetting("##independent_fg_output_fps", kSetIndependentFgOutputFps, 0, panel::kMaxOutputFps,
-                             false, SavedIndependentFgOutputFps().value_or(inherited_fps));
-  if (const auto fps = SavedIndependentFgOutputFps()) {
-    ImGui::TextWrapped("%u FPS · %s", *fps, ui::Tr(*fps == 0 ? "No independent FG limit" : "Supported independent FG"));
-  } else if (legacy_fps != 0) {
-    ImGui::TextWrapped("%u FPS · %s", legacy_fps, ui::Tr("Legacy value, XeSS-FG only"));
-  } else {
-    ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+  const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG ? legacy_fps : 0u);
+  const auto saved_cap = SavedIndependentFgOutputFps();
+  const auto draw_fg_fps = [](const char* id, const Setting& setting, uint32_t shown) {
+    ImGui::SetNextItemWidth((std::min)(ImGui::CalcItemWidth(), 8.f * ImGui::GetFontSize()));
+    EditTemporalIntegerSetting(id, setting, 0, panel::kMaxOutputFps, false, shown);
+  };
+  if (!dynamic_controls) {
+    ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
+    draw_fg_fps("##independent_fg_output_fps", kSetIndependentFgOutputFps, saved_cap.value_or(inherited_fps));
+    if (saved_cap) {
+      ImGui::TextWrapped("%u FPS · %s", *saved_cap, ui::Tr(*saved_cap == 0 ? "No independent FG limit" : "Supported independent FG"));
+    } else if (legacy_fps != 0) {
+      ImGui::TextWrapped("%u FPS · %s", legacy_fps, ui::Tr("Legacy value, XeSS-FG only"));
+    } else {
+      ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+    }
+  } else if (saved_cap.value_or(inherited_fps) != 0) {
+    ImGui::TextWrapped("%s: %u FPS · %s", ui::Tr("Saved"), saved_cap.value_or(inherited_fps),
+                       ui::Tr(saved_cap ? "FG output FPS limit" : "Legacy value, XeSS-FG only"));
   }
   ui::RowLabel("Current output limit");
   if (external) {
@@ -36060,12 +36124,75 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else {
     ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
   }
+  const auto draw_target_limit = [&](const Setting& setting, uint32_t external_fps, bool driver_limit_configured) {
+    ToggleSetting(text, setting, "Use target as Nexus cap",
+                  "Leave this off when using a driver or RTSS FPS limit.");
+    if (setting.Get() == 0.f) return;
+    if (external_fps != 0) {
+      ImGui::TextWrapped("%s", ui::Tr("External driver limit active. No linked Nexus limit was added."));
+    } else if (driver_limit_configured) {
+      ImGui::TextWrapped("%s", ui::Tr("A driver FPS limit is configured. Nexus has not added a linked limit."));
+    } else if (!output_limit || output_limit->target_fps == 0) {
+      const bool automatic = kSetIndependentFgDynamicTarget.Get() == 0.f;
+      if (!automatic || saved_cap.value_or(inherited_fps) == 0) {
+        ImGui::TextWrapped("%s", ui::Tr(automatic ? "Waiting for a verified Auto target." : "Pending confirmation"));
+      }
+    }
+  };
   constexpr char kMultiplierLabel[] = "FG multiplier";
   constexpr const char* kMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
   if (vfg_controls) {
     constexpr uint32_t kVfgMultiplierValues[] = {panel::kMinVfgMultiplier, 3u, 4u, 5u, 6u, 7u, panel::kMaxVfgMultiplier};
     ImGui::TextWrapped("%s", ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."));
-    ChoiceSetting(text, kSetIndependentVfgMultiplier, kMultiplierLabel, kMultipliers, nullptr, {}, kVfgMultiplierValues);
+    const bool dynamic = kSetIndependentVfgDynamic.Get() != 0.f;
+    constexpr const char* choices[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x", "Dynamic"};
+    constexpr int dynamic_choice = static_cast<int>(std::size(choices)) - 1;
+    const auto fixed = independent_vfg_multiplier.load(std::memory_order_relaxed);
+    const int selected = (dynamic ? dynamic_choice : static_cast<int>(fixed - panel::kMinVfgMultiplier));
+    ImGui::PushID(kSetIndependentVfgMultiplier.key);
+    if (text.modern) ui::RowLabel(kMultiplierLabel);
+    else ui::ControlLabel(ui::Tr(kMultiplierLabel));
+    const int clicked = ui::Segmented("##value", choices, std::size(choices), selected, nullptr, nullptr, nullptr, !text.modern);
+    if (clicked >= 0 && clicked != selected) {
+      if (clicked != dynamic_choice) kSetIndependentVfgMultiplier.Commit(static_cast<float>(kVfgMultiplierValues[clicked]));
+      kSetIndependentVfgDynamic.Commit(clicked == dynamic_choice ? 1.f : 0.f);
+    }
+    if (text.modern && (dynamic || kSetIndependentVfgMultiplier.Modified()) && ui::ResetButton("reset", "2x")) {
+      kSetIndependentVfgMultiplier.Commit(kSetIndependentVfgMultiplier.fallback);
+      kSetIndependentVfgDynamic.Commit(0.f);
+    }
+    ImGui::PopID();
+    if (dynamic_controls) {
+      ChoiceSetting(text, kSetIndependentVfgDynamicMaximum, "Maximum FG multiplier", kMultipliers,
+                    nullptr, {}, kVfgMultiplierValues);
+      ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
+      draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget,
+                  static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
+      if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
+        if (actual.vfg_dynamic && actual.vfg_dynamic->target > 0.) {
+          using GoalSource = temporal_backend::dynamic_fg::GoalSource;
+          const auto& real = *actual.vfg_dynamic;
+          const char* basis = nullptr;
+          switch (static_cast<GoalSource>(real.target_source)) {
+            case GoalSource::NEXUS_LIMIT: basis = "FG output FPS limit"; break;
+            case GoalSource::EXTERNAL_LIMIT: basis = "External output limit"; break;
+            case GoalSource::FIXED_REFRESH: basis = "Full-refresh capacity"; break;
+            case GoalSource::VRR_HEADROOM: basis = "VRR headroom"; break;
+            case GoalSource::TEARING_REFERENCE: basis = "Display refresh rate"; break;
+            default: break;
+          }
+          if (basis != nullptr) {
+            ImGui::TextWrapped("%s: %.1f FPS · %s", ui::Tr("Auto"), real.target, ui::Tr(basis));
+          } else {
+            ImGui::TextUnformatted(ui::Tr("Auto"));
+          }
+        } else {
+          ImGui::TextUnformatted(ui::Tr("Auto"));
+        }
+      }
+      draw_target_limit(kSetIndependentVfgTargetLimit, actual.vfg_dynamic ? actual.vfg_dynamic->driver_limit : 0u,
+                        actual.vfg_dynamic && actual.vfg_dynamic->driver_limit_configured);
+    }
     const auto multiplier_label = [&](std::optional<uint32_t> multiplier) {
       if (!multiplier || *multiplier < panel::kMinVfgMultiplier || *multiplier > panel::kMaxVfgMultiplier) {
         return ui::Tr("Unconfirmed");
@@ -36075,9 +36202,56 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const bool vfg_installed = actual.installed_engine == panel::Engine::NVIDIA_VFG;
     const auto applied_multiplier = (vfg_installed ? actual.vfg_applied_multiplier : std::nullopt);
     const auto requested_multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed);
-    draw_setting_status(multiplier_label(requested_multiplier), multiplier_label(settings.vfg_multiplier.confirmed),
-                        multiplier_label(applied_multiplier));
-    ToggleSetting(text, kSetVfgPreferDriver, "Prefer NVIDIA driver", nullptr);
+    const bool wants_dynamic = kSetIndependentVfgDynamic.Get() != 0.f;
+    if (wants_dynamic) {
+      const bool only_base = actual.vfg_dynamic && actual.vfg_dynamic->group_accepted_mask == 1u;
+      ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
+                         only_base ? ui::Tr("Base frames only") : multiplier_label(applied_multiplier));
+      if (actual.vfg_dynamic) {
+        const auto& real = *actual.vfg_dynamic;
+        if (real.desired != real.applied) {
+          ImGui::TextWrapped("%s: %s", ui::Tr("Requested"), multiplier_label(real.desired));
+          if (real.last_confirmed >= panel::kMinVfgMultiplier) {
+            ImGui::TextWrapped("%s: %s", ui::Tr("Last confirmed multiplier"), multiplier_label(real.last_confirmed));
+          }
+        }
+        if (real.accepted_fps > 0.) {
+          ImGui::TextWrapped("%s: %.1f", ui::Tr(panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED)), real.accepted_fps);
+          if (real.applied == panel::kMinVfgMultiplier && real.rate_comparable && real.goal > 0.
+              && real.accepted_fps > real.goal + real.proxy_error) {
+            ImGui::TextWrapped("%s: %s", ui::Tr("Minimum dynamic multiplier"), multiplier_label(real.applied));
+          }
+        }
+        if (real.goal > 0.) {
+          ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Effective target FPS"), real.goal);
+        }
+        if (real.driver_limit > 0) {
+          ImGui::TextWrapped("%s: %u FPS", ui::Tr("External output limit"), real.driver_limit);
+        }
+        if (real.full_refresh_capacity > 0.) {
+          ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Full-refresh capacity"), real.full_refresh_capacity);
+        }
+      }
+    } else {
+      draw_setting_status(multiplier_label(requested_multiplier), multiplier_label(settings.vfg_multiplier.confirmed),
+                          multiplier_label(applied_multiplier));
+    }
+    if (vfg_can_choose_pacing) {
+      constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Nexus pacing"};
+      constexpr uint32_t kPacingModeValues[] = {1u, 0u};
+      ChoiceSetting(text, kSetVfgPreferDriver, "Frame pacing", kPacingModes, nullptr, {}, kPacingModeValues);
+    } else {
+      ui::RowLabel("Frame pacing");
+      ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
+    }
+    if (wants_dynamic && vfg_installed && actual.vfg_dynamic
+        && actual.vfg_dynamic->applied == panel::kMinVfgMultiplier
+        && (actual.vfg_dynamic->group_accepted_mask & 3u) == 3u) {
+      const bool nexus_paced = vfg_pacing.generation == actual.vfg_dynamic->generation
+          && vfg_pacing.owner == temporal_backend::PacingOwner::NEXUS;
+      ui::RowLabel("Current pacing");
+      ImGui::TextUnformatted(ui::Tr(nexus_paced ? "Nexus pacing" : "Unconfirmed"));
+    }
     ChoiceSetting(text, kSetIndependentVfgModel, "NVIDIA VFG model", panel::kVfgModelNames, nullptr);
     const auto model_label = [](std::optional<uint32_t> model) {
       return ui::Tr(model && *model < panel::kVfgModelNames.size() ? panel::kVfgModelNames[*model] : "Unconfirmed");
@@ -36086,38 +36260,120 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto requested_model = independent_vfg_model.load(std::memory_order_relaxed);
     draw_setting_status(model_label(requested_model), model_label(settings.vfg_model.confirmed), model_label(loaded_model));
     if (vfg_installed && settings.enabled.requested != 0 && status.progress != panel::Progress::UNAVAILABLE
-        && (applied_multiplier != requested_multiplier || loaded_model != requested_model)) {
+        && (wants_dynamic ? !actual.vfg_dynamic || actual.vfg_dynamic->applied != actual.vfg_dynamic->desired
+                          : applied_multiplier != requested_multiplier || loaded_model != requested_model)) {
       ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
     }
   } else if (xefg_controls) {
-    constexpr uint32_t kXeFGMultiplierValues[] = {1u, 2u, panel::kMaxSelectableXeFGInterpolations};
-    // A legal request can reload the compatibility profile and rebuild the receiver.
-    // The old context's capacity only describes the current output.
-    ChoiceSetting(text, kSetXeFGInterpolations, kMultiplierLabel,
-                  std::span(kMultipliers).first<std::size(kXeFGMultiplierValues)>(), nullptr, {}, kXeFGMultiplierValues);
-    const auto chosen = xefg_interpolations.load(std::memory_order_relaxed);
+    constexpr const char* choices[] = {"2x", "3x", "4x", "Dynamic"};
+    constexpr uint32_t maximum_values[] = {2u, 3u, 4u};
+    constexpr int dynamic_choice = static_cast<int>(std::size(choices)) - 1;
+    const bool was_dynamic = kSetIndependentXeFGDynamic.Get() != 0.f;
+    const auto fixed = xefg_interpolations.load(std::memory_order_relaxed);
+    const int selected = was_dynamic ? dynamic_choice
+        : panel::IsSelectableXeFGInterpolationCount(fixed) ? static_cast<int>(fixed) - 1 : -1;
+    ImGui::PushID(kSetXeFGInterpolations.key);
+    if (text.modern) ui::RowLabel(kMultiplierLabel);
+    else ui::ControlLabel(ui::Tr(kMultiplierLabel));
+    const int clicked = ui::Segmented("##value", choices, std::size(choices), selected, nullptr, nullptr, nullptr, !text.modern);
+    if (clicked >= 0 && clicked != selected) {
+      if (clicked != dynamic_choice) kSetXeFGInterpolations.Commit(static_cast<float>(clicked + 1));
+      kSetIndependentXeFGDynamic.Commit(clicked == dynamic_choice ? 1.f : 0.f);
+    }
+    if (text.modern && (was_dynamic || kSetXeFGInterpolations.Modified()) && ui::ResetButton("reset", "2x")) {
+      kSetXeFGInterpolations.Commit(kSetXeFGInterpolations.fallback);
+      kSetIndependentXeFGDynamic.Commit(0.f);
+    }
+    ImGui::PopID();
+    const bool wants_dynamic = kSetIndependentXeFGDynamic.Get() != 0.f;
+    const auto* dynamic = (wants_dynamic && intel && actual.owner == panel::Owner::NEXUS_XEFG && intel->dynamic.intent != 0
+        ? &intel->dynamic : nullptr);
+    const auto multiplier_label = [&](uint32_t multiplier) {
+      return multiplier >= 2 && multiplier <= std::size(kMultipliers) + 1
+          ? ui::Tr(kMultipliers[multiplier - 2]) : ui::Tr("Unconfirmed");
+    };
+    const auto chosen = wants_dynamic
+        ? (dynamic != nullptr && dynamic->desired >= 2 ? dynamic->desired - 1 : 0u)
+        : xefg_interpolations.load(std::memory_order_relaxed);
+    using temporal_backend::standalone_xefg::PacingMode;
+    const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
+    const bool dynamic_pacing_unavailable = dynamic != nullptr && dynamic->accepted_mask == 1u && chosen > 1
+        && pacing_mode == PacingMode::NVIDIA_DRIVER && intel->settings.requested.interpolations == chosen
+        && intel->settings.requested.pacing_mode == pacing_mode && intel->settings.pacing_unavailable;
+    if (wants_dynamic && dynamic_controls) {
+      ChoiceSetting(text, kSetIndependentXeFGDynamicMaximum, "Maximum FG multiplier",
+                    std::span(choices).first<3>(), nullptr, {}, maximum_values);
+      ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
+      draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget,
+                  static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
+      if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
+        using GoalSource = temporal_backend::dynamic_fg::GoalSource;
+        const char* basis = nullptr;
+        if (dynamic != nullptr) {
+          switch (dynamic->goal.source) {
+            case GoalSource::NEXUS_LIMIT: basis = "FG output FPS limit"; break;
+            case GoalSource::EXTERNAL_LIMIT: basis = "External output limit"; break;
+            case GoalSource::FIXED_REFRESH: basis = "Full-refresh capacity"; break;
+            case GoalSource::VRR_HEADROOM: basis = "VRR headroom"; break;
+            case GoalSource::TEARING_REFERENCE: basis = "Display refresh rate"; break;
+            default: break;
+          }
+        }
+        if (basis != nullptr) {
+          ImGui::TextWrapped("%s: %.1f FPS · %s", ui::Tr("Auto"), dynamic->goal.requested, ui::Tr(basis));
+        } else {
+          ImGui::TextUnformatted(ui::Tr("Auto"));
+        }
+      }
+      draw_target_limit(kSetIndependentXeFGTargetLimit, dynamic != nullptr ? dynamic->external_output : 0u,
+                        intel && intel->driver_limit_configured);
+      ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
+          dynamic == nullptr ? ui::Tr("Unconfirmed") : dynamic->accepted_mask == 1u
+              ? ui::Tr("Base frames only") : multiplier_label(dynamic->applied));
+      if (dynamic == nullptr || (dynamic->applied == 0 && !dynamic_pacing_unavailable)) {
+        ImGui::TextWrapped("%s", ui::Tr(dynamic != nullptr
+            && dynamic->delivery == temporal_backend::standalone_xefg::DynamicDelivery::UNAVAILABLE
+            ? "The selected multiplier could not be applied." : "Pending confirmation"));
+      }
+      if (dynamic != nullptr) {
+        if (dynamic->applied != dynamic->desired) {
+          ImGui::TextWrapped("%s: %s", ui::Tr("Requested"), multiplier_label(dynamic->desired));
+          if (dynamic->last_confirmed >= 2) {
+            ImGui::TextWrapped("%s: %s", ui::Tr("Last confirmed multiplier"), multiplier_label(dynamic->last_confirmed));
+          }
+        }
+        if (dynamic->physical_fps > 0.) {
+          ImGui::TextWrapped("%s: %.1f", ui::Tr(panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED)), dynamic->physical_fps);
+        }
+        if (dynamic->goal.effective > 0.) {
+          ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Effective target FPS"), dynamic->goal.effective);
+        }
+        if (dynamic->external_output > 0) {
+          ImGui::TextWrapped("%s: %u FPS", ui::Tr("External output limit"), dynamic->external_output);
+        }
+      }
+    }
     if (intel && actual.owner == panel::Owner::NEXUS_XEFG) {
       using IntelSetting = temporal_backend::standalone_xefg::SettingState;
       const auto& observed = intel->settings;
-      if (observed.requested.interpolations != chosen || observed.interpolation_state == IntelSetting::WAITING) {
+      if (!wants_dynamic && (observed.requested.interpolations != chosen || observed.interpolation_state == IntelSetting::WAITING)) {
         ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
-      } else if (observed.interpolation_state == IntelSetting::UNSUPPORTED) {
+      } else if (!wants_dynamic && observed.interpolation_state == IntelSetting::UNSUPPORTED) {
         ImGui::TextWrapped("%s", ui::Tr("The selected multiplier is unsupported on this device."));
-      } else if (observed.interpolation_state == IntelSetting::SDK_REJECTED) {
+      } else if (!wants_dynamic && observed.interpolation_state == IntelSetting::SDK_REJECTED) {
         ImGui::TextWrapped("%s", ui::Tr("The selected multiplier could not be applied."));
       }
       if (observed.last_sdk_count_valid) {
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);
       }
     }
-    using temporal_backend::standalone_xefg::PacingMode;
     constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Intel SDK", "NVIDIA driver", "Nexus pacing"};
     constexpr uint32_t kPacingModeValues[] = {
         static_cast<uint32_t>(PacingMode::DRIVER_PREFERRED),
         static_cast<uint32_t>(PacingMode::INTEL_SDK),
         static_cast<uint32_t>(PacingMode::NVIDIA_DRIVER),
         static_cast<uint32_t>(PacingMode::NEXUS_SOFTWARE)};
-    if (chosen == 1) {
+    if (!wants_dynamic && chosen == 1) {
       ui::RowLabel("Frame pacing");
       ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
     } else {
@@ -36125,27 +36381,33 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     ui::RowLabel("Current pacing");
     const char* current_pacing = ui::XeFGPacingOwnerLabel(temporal_backend::PacingOwner::UNCONFIRMED);
-    const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
-    if (intel && actual.owner == panel::Owner::NEXUS_XEFG && intel->settings.requested.interpolations == chosen
+    constexpr const char* unavailable_pacing = "The selected pacing provider is unavailable. Only base frames are displayed.";
+    if (wants_dynamic) {
+      if (dynamic_pacing_unavailable) {
+        current_pacing = unavailable_pacing;
+      } else if (dynamic != nullptr && dynamic->applied >= 2) {
+        current_pacing = ui::XeFGPacingOwnerLabel(dynamic->first_owner);
+      }
+    } else if (intel && actual.owner == panel::Owner::NEXUS_XEFG && intel->settings.requested.interpolations == chosen
         && (chosen == 1 || intel->settings.requested.pacing_mode == pacing_mode)) {
       const auto& observed = intel->settings;
       if (observed.interpolation_state == temporal_backend::standalone_xefg::SettingState::RECREATE_REQUIRED) {
         current_pacing = "Frame generation needs to be rebuilt for this window.";
       } else if (chosen > 1 && observed.pacing_unavailable) {
-        current_pacing = "The selected pacing provider is unavailable. Only base frames are displayed.";
+        current_pacing = unavailable_pacing;
       } else if (observed.applied_interpolations == chosen) {
         current_pacing = ui::XeFGPacingOwnerLabel(intel->pacing_owner);
       }
     }
     ImGui::TextWrapped("%s", ui::Tr(current_pacing));
-    if (chosen == 1) {
+    if (wants_dynamic || chosen == 1) {
       ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG 2x pacing (experimental)",
           "Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.");
       ImGui::TextWrapped("%s", ui::Tr(
           "If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game."));
     }
     const bool pacing_enabled = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
-    ImGui::BeginDisabled(!pacing_enabled || chosen != 1);
+    ImGui::BeginDisabled(!pacing_enabled || (!wants_dynamic && chosen != 1));
     ToggleSetting(text, kSetXeFGDx11CopyOrder, "DX11 copy ordering (experimental)", nullptr);
     ImGui::EndDisabled();
     ImGui::TextWrapped("%s", ui::Tr(
@@ -36242,6 +36504,20 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   restart(status.hook_restart, "Hook policy");
   if (!external && actual.vfg_failure && status.progress == panel::Progress::UNAVAILABLE) {
     ImGui::TextWrapped("%s", ui::Tr(panel::VfgFailureLabel(*actual.vfg_failure)));
+  } else if (actual.vfg_dynamic && actual.vfg_dynamic->allocation_refused && status.progress == panel::Progress::UNAVAILABLE) {
+    ImGui::TextWrapped("%s", ui::Tr("Could not allocate frames for this multiplier."));
+  } else if (actual.vfg_dynamic && status.progress == panel::Progress::BASE_ONLY) {
+    using temporal_backend::WindowResult;
+    switch (actual.vfg_dynamic->preparation) {
+      case WindowResult::MEDIA_BASE_ONLY:
+        ImGui::TextWrapped("%s", ui::Tr("Media: base frames only"));
+        break;
+      case WindowResult::READY:
+        ImGui::TextWrapped("%s", ui::Tr("No interpolated frame was submitted."));
+        break;
+      default:
+        break;
+    }
   } else if (status.progress == panel::Progress::UNAVAILABLE || status.enable_restart) {
     ImGui::TextWrapped("%s", ui::Tr(panel::RecoveryLabel(actual.availability)));
   }
@@ -36281,7 +36557,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       || actual.owner == panel::Owner::NEXUS_VFG) {
     rate_detail(panel::RateBasis::SUBMITTED, submitted_fps);
   }
-  if (output_limit) rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, output_limit->accepted_fps);
+  if (reported.available && reported.source == output_framerate::Source::INDEPENDENT_PHYSICAL) {
+    rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, reported.fps);
+  } else if (output_limit) {
+    rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, output_limit->accepted_fps);
+  }
   rate_detail(panel::RateBasis::DISPLAYED, displayed_fps);
   if (estimation && ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
     ui_menu_page = static_cast<int>(panel::Page::QUALITY);
@@ -41152,6 +41432,20 @@ inline void LoadConfiguration() {
       const auto parsed = ParseIndependentFgConfigurationValue(*IndependentFgConfigurationIndex(setting->key), *raw);
       if (parsed) {
         value = *parsed;
+      } else {
+        NoteIniIssue(setting->key, "Invalid frame generation setting");
+      }
+    }
+    setting->u->store(value, std::memory_order_relaxed);
+  }
+  for (const auto* setting : {&kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
+                              &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
+                              &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit}) {
+    auto value = static_cast<uint32_t>(setting->fallback);
+    if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
+      const auto parsed = ParseIndependentTemporalParameterValue(*IndependentTemporalParameterIndex(setting->key), *raw);
+      if (parsed) {
+        value = static_cast<uint32_t>(*parsed);
       } else {
         NoteIniIssue(setting->key, "Invalid frame generation setting");
       }

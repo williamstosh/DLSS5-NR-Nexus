@@ -18,7 +18,10 @@ inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
       kSetIndependentVfgMultiplier.key, kSetVfgPreferDriver.key, kSetIndependentFgOutputFps.key,
+      kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
       kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
+      kSetIndependentXeFGDynamic.key, kSetIndependentXeFGDynamicMaximum.key,
+      kSetIndependentVfgTargetLimit.key, kSetIndependentXeFGTargetLimit.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
       kSetFoveatedEnabled.key, kSetLookUpsample.key,
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
@@ -41,7 +44,10 @@ inline bool Allowed(std::string_view key) {
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
   if (key == kSetAmdFlowRefinement.key
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
-      || key == kSetIndependentVfgMultiplier.key
+      || key == kSetIndependentXeFGDynamic.key || key == kSetIndependentXeFGDynamicMaximum.key
+      || key == kSetIndependentVfgMultiplier.key || key == kSetIndependentVfgDynamic.key
+      || key == kSetIndependentVfgDynamicMaximum.key || key == kSetIndependentFgDynamicTarget.key
+      || key == kSetIndependentVfgTargetLimit.key || key == kSetIndependentXeFGTargetLimit.key
       || key == kSetFoveatedEnabled.key || key == kSetLookUpsample.key || IsFoveatedLayoutSetting(key)) return true;
   // A mode switch reports its applied value without expanding every FG
   // trace status and its cached receipt with all four passes' settings.
@@ -1463,7 +1469,11 @@ inline Json Execute(const Json& request) {
     }
     applied = preset_ui::ReadSetting(key) == value;
   } else if (is_foveated_layout || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
-             || setting == &kSetIndependentVfgMultiplier || setting == &kSetIndependentFgOutputFps) {
+             || setting == &kSetIndependentVfgMultiplier || setting == &kSetIndependentFgOutputFps
+             || setting == &kSetIndependentVfgDynamic || setting == &kSetIndependentVfgDynamicMaximum
+             || setting == &kSetIndependentFgDynamicTarget
+             || setting == &kSetIndependentVfgTargetLimit || setting == &kSetIndependentXeFGTargetLimit
+              || setting == &kSetIndependentXeFGDynamic || setting == &kSetIndependentXeFGDynamicMaximum) {
     if (!unchanged) {
       setting->Commit(value.get<float>());
     }

@@ -132,7 +132,8 @@ struct Fixture : handoff::Fixture {
           frame->color_version = source->application_attempt;
           frame->motion = state.motion_texture.Get();
           frame->depth = state.depth_texture.Get();
-          frame->enabled = true;
+          frame->enabled = state.dynamic_guides_available;
+          frame->source_time_ns = sdk::sdk_direct::internal::ToNs(sdk::sdk_direct::Qpc());
           frame->nr_edited = true;
           return true;
         }, .submitted = +[](const dxgi::Dx12SourceFrame*, const backend::WindowReceiptDx12* receipt,
@@ -290,6 +291,38 @@ bool Run(const Check& check) {
 }
 
 template <typename Check>
+void RunDynamic(const Check& check) {
+  Fixture fixture;
+  if (!fixture.Initialize(LEGACY) || !fixture.SubmitSource() || !fixture.SubmitSource()) {
+    check(false, "initialize and establish actual legacy fixed 2x on one physical writer");
+    return;
+  }
+  fixture.requested_dynamic = {.enabled = true, .maximum = 4, .target_fps = 116};
+  const auto status = [&] { return adapter::QueryDiagnostics(fixture.managed).dynamic; };
+  const auto step = [&] { return fixture.SubmitSource(); };
+  if (!step() || !handoff::Await([&] { return status().applied == 2; })) {
+    check(false, "an Auto 2x intent requires a new actual physical I1 and B");
+    return;
+  }
+  const auto enabled = status();
+  check(enabled.intent != 0 && enabled.desired == 2 && enabled.applied == 2 && enabled.accepted_mask == 3
+            && enabled.start == sdk::DynamicStart::CONFIRMED_OUTPUT,
+        "the real adapter uses its last confirmed fixed pair to start a fresh Auto 2x intent");
+  fixture.dynamic_guides_available = false;
+  check(step() && handoff::Await([&] { return status().delivery == sdk::DynamicDelivery::BASE_ONLY; })
+            && status().intent == enabled.intent && status().desired == 2 && status().applied == 0
+            && status().last_confirmed == 2 && status().accepted_mask == 1,
+        "a real base-only source does not advertise the preceding Auto 2x pair");
+  fixture.dynamic_guides_available = true;
+  check(step() && step() && handoff::Await([&] { return status().applied == 2; })
+            && status().intent == enabled.intent && status().accepted_mask == 3,
+        "the same intent recovers only after its own new physical I1 and B");
+  fixture.requested_dynamic.enabled = false;
+  check(step() && status().intent == 0 && fixture.requested == 1 && fixture.physical->Chain() == fixture.original_chain,
+        "disabling XeFG Auto restores the saved ordinary legacy mode on the original chain");
+}
+
+template <typename Check>
 void RunSoftware(const Check& check) {
   using backend::PacingOwner;
   using sdk::PacingMode;
@@ -323,7 +356,9 @@ void RunSoftware(const Check& check) {
     const auto accept = [&](const Gate::Image& image, const Gate::Decision& decision) {
       const auto entry = output::OutputQpc();
       if (fixture.AdmitTagged(Output::NEW_INTERPOLATION, image.sync, image.flags, fixture.original_chain) != S_OK) return false;
-      worker.PresentAccepted(image, decision, entry, output::OutputQpc(), false);
+      const auto returned = output::OutputQpc();
+      worker.PresentAccepted(image, decision, entry, returned, false);
+      if (image.physical != nullptr) image.physical->Accepted(image.position + 1, returned);
       return true;
     };
     const auto retire_copy = [&](uint64_t ready, uint64_t marker) {
@@ -380,16 +415,18 @@ void RunSoftware(const Check& check) {
     check(released_in_order, "three successive GPU waits pass when the real worker observes each copy fence");
     check(separate_proofs, "I1 opening and I2 acceptance cannot confirm pacing until I2's own gate opens");
 
+    const auto own_gate = std::make_shared<sdk::PhysicalGroup>(1, 4, 1, 4, 3);
     const Gate::Image next{.epoch = 1, .generation = current.batch.generation, .sequence = 10, .copy = 4,
-        .pacing_epoch = current.pacing_epoch, .source = 4, .outputs = 3, .sync = 1};
+        .pacing_epoch = current.pacing_epoch, .source = 4, .outputs = 3, .sync = 1, .physical = own_gate};
     const auto previous_opening = worker.LastOpening(next);
     const auto pending = worker.BeforePresent(next);
     const bool queued = pending.gate > previous_gate && pending.bypass == Gate::Bypass::NONE
         && SUCCEEDED(queue->Signal(passed, 5));
     check(separate_proofs && queued && accept(next, pending) && copy->GetCompletedValue() == 3
               && passed->GetCompletedValue() < 5 && worker.LastOpening(next) == previous_opening
-              && timing.ReadPacingOwner() == PacingOwner::NEXUS,
-          "an accepted I in the next batch keeps the last successful owner while its gate is still closed");
+              && timing.ReadPacingOwner() == PacingOwner::NEXUS && own_gate->Read().pending_gate
+              && own_gate->Read().phases[1].owner == PacingOwner::UNCONFIRMED,
+          "an accepted I cannot borrow the preceding batch's confirmed owner while its own gate is still closed");
     fixture.physical_capacity_known = false;
     const Gate::Image bypass{.epoch = 1, .generation = current.batch.generation, .sequence = 13, .copy = 4,
         .pacing_epoch = current.pacing_epoch, .source = 5, .outputs = 3, .sync = 1};
@@ -399,9 +436,13 @@ void RunSoftware(const Check& check) {
               && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED,
           "a known bypass clears the last owner only after that interpolation reaches the physical receiver");
     const bool next_retired = retire_copy(4, 5)
-        && handoff::Await([&] { return worker.LastOpening(next) > previous_opening; });
-    check(next_retired && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED,
-          "an older accepted interpolation opening later cannot overtake the confirmed bypass");
+        && handoff::Await([&] {
+          const auto receipt = own_gate->Read();
+          return worker.LastOpening(next) > previous_opening && !receipt.pending_gate && receipt.paced_gate;
+        });
+    check(next_retired && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED
+              && !own_gate->Read().pending_gate && own_gate->Read().phases[1].owner == PacingOwner::NEXUS,
+          "a late opening belongs to its original accepted source, not the newer confirmed bypass");
 
     fixture.physical_capacity_known = true;
     const Gate::Image recovered{.epoch = 1, .generation = current.batch.generation, .sequence = 16, .copy = 4,

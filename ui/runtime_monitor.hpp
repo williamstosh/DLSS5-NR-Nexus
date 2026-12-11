@@ -62,6 +62,8 @@ struct MonitorOutputRates {
   double sdk_estimate = 0.;
   double accepted_multiplier = 0.;
   std::optional<uint32_t> vfg_applied_multiplier;
+  std::optional<uint32_t> xefg_applied_multiplier;
+  bool xefg_base_only = false;
   bool independent_attached = false;
   std::optional<output_framerate::DisplayIntervals> displayed_intervals;
 };

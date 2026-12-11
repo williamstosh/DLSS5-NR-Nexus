@@ -157,7 +157,7 @@ inline void RunWorkerPairResults() {
   owner.now = 1035.;
   Check(playout::Choose(source, owner).action == playout::Action::BASE,
         "VFG an overrun phase with no credible opening leaves the frozen B available now");
-  const auto& samples = worker.phase_times[0];
+  const auto& samples = worker.Timings(measuring).phase_times[0];
   const auto& submitted = samples[static_cast<size_t>(vfg::ModelStage::SUBMITTING)];
   measuring.cancelled.store(true);
   Check(!worker.CanTimeClosedPhase(measuring, 9), "VFG does not sample a phase cancelled by invalidation");
@@ -166,7 +166,7 @@ inline void RunWorkerPairResults() {
   measuring.base_presented.store(true);
   Check(worker.CanTimeClosedPhase(measuring, 9) && !worker.CanTimeClosedPhase(measuring, 8),
         "VFG first phase timing can finish after actual B acceptance only in its own model request");
-  worker.first_phase_timed = true;
+  worker.Timings(measuring).first_phase_timed = true;
   Check(!worker.CanTimeClosedPhase(measuring, 9), "VFG does not repeatedly time phases after B");
   worker.RecordSubmittedPhase(measuring, 1, 8);
   Check(submitted.Durations().empty(), "VFG excludes SDK timings from an obsolete model revision");
@@ -178,7 +178,7 @@ inline void RunWorkerPairResults() {
   measuring.queued_at = queued;
   measuring.queued_behind_model = true;
   measuring.dispatch_at.store(queued + 14ms);
-  const auto& service = worker.playout_service_times[0];
+  const auto& service = worker.Timings(measuring).playout_service_times[0];
   Check(!worker.RecordOvertakenExport(measuring, 9, 10, 9, queued + 26ms)
             && !worker.RecordOvertakenExport(measuring, 9, 10, UINT64_MAX, queued + 26ms)
             && !worker.RecordOvertakenExport(measuring, 8, 10, 10, queued + 26ms)
@@ -189,9 +189,23 @@ inline void RunWorkerPairResults() {
   Check(late_export && worker.RecordOvertakenExport(measuring, 9, 10, 10, queued + 30ms)
             && service.Durations().size() == 1 && service.Durations().front() == 26. && measuring.ready_phases.load() == 0,
         "VFG learns the late, fence-confirmed first export without publishing twice or extending the closed pair");
-  Check(worker.first_from_dispatch.Durations().size() == 1 && worker.first_from_dispatch.Durations().front() == 12.
-            && worker.first_from_busy_queue.Durations().size() == 1 && worker.first_from_busy_queue.Durations().front() == 26.,
+  const auto& measured = worker.Timings(measuring);
+  Check(measured.first_from_dispatch.Durations().size() == 1 && measured.first_from_dispatch.Durations().front() == 12.
+            && measured.first_from_busy_queue.Durations().size() == 1 && measured.first_from_busy_queue.Durations().front() == 26.,
         "VFG separates actual model occupation from time the source spent behind its predecessor");
+
+  vfg::Batch four_busy{.generation = generation, .multiplier = 4, .queued_at = queued,
+                       .queued_behind_model = true, .variable_timing = true};
+  vfg::Batch four_idle{.generation = generation, .multiplier = 4, .variable_timing = true};
+  vfg::Batch three_busy{.generation = generation, .multiplier = 3, .queued_at = queued + 4ms,
+                        .queued_behind_model = true, .variable_timing = true};
+  four_busy.base_presented = three_busy.base_presented = true;
+  Check(worker.RecordOvertakenExport(three_busy, 9, 8, 8, queued + 15ms)
+            && worker.RecordOvertakenExport(four_busy, 9, 9, 9, queued + 27ms)
+            && worker.Timings(three_busy).playout_service_times[0].Durations().front() == 11.
+            && worker.Timings(four_busy).playout_service_times[0].Durations().front() == 27.
+            && worker.Timings(four_idle).playout_service_times[0].Durations().empty(),
+        "a late export trains its own multiplier and queue burden without replacing the new group's estimate");
   worker.RecordPairResult(generation, run_failed, true, false);
   Check(worker.availability == VfgAvailability::READY && worker.runtime_result == -1 && worker.retrying_evaluation,
         "VFG keeps the worker ready for a fresh pair after a safely retired Run failure");
@@ -225,6 +239,26 @@ inline void RunWorkerPairResults() {
             && !allocation_worker.retrying_evaluation && allocation_worker.output_allocation_failed_generation == generation
             && allocation_worker.output_allocation_result == E_OUTOFMEMORY,
         "VFG keeps output allocation failure scoped to the requesting generation");
+
+  vfg::Worker dynamic_worker{.availability = VfgAvailability::READY};
+  const auto next_four = std::make_shared<vfg::Batch>();
+  next_four->generation = generation;
+  next_four->multiplier = 4;
+  next_four->variable_timing = true;
+  const auto next_three = std::make_shared<vfg::Batch>();
+  next_three->generation = generation;
+  next_three->multiplier = 3;
+  next_three->variable_timing = true;
+  dynamic_worker.jobs.push_back(next_four);
+  dynamic_worker.jobs.push_back(next_three);
+  dynamic_worker.RecordPairResult(generation, {Status::OUTPUT_ALLOCATION_FAILED, "output slot", E_OUTOFMEMORY},
+                                  false, true, 4);
+  dynamic_worker.CancelQueued(true);
+  Check(dynamic_worker.availability == VfgAvailability::READY && dynamic_worker.AllocationRefused(generation, 4)
+            && !dynamic_worker.AllocationRefused(generation, 3) && !dynamic_worker.AllocationRefused(generation)
+            && dynamic_worker.jobs.size() == 1 && dynamic_worker.jobs.front() == next_three
+            && next_four->finished && !next_three->cancelled,
+        "a dynamic output refusal retires only queued work at the refused multiplier in the same generator");
 }
 
 template <typename PixelType>
@@ -653,13 +687,14 @@ struct ModelInputGate {
   ID3D12Fence* fence;
   ID3D12CommandQueue* snapshot_queue = nullptr;
   ID3D12Fence* gui_gate = nullptr;
+  uint64_t trigger_value = 2;
   std::atomic_bool hold_next_snapshot{false};
   D3D12_COMMAND_LIST_TYPE queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
   std::binary_semaphore entered{0}, release{0};
 
   static HRESULT STDMETHODCALLTYPE Invoke(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
     auto* gate = active;
-    if (gate != nullptr && gate->fence == fence && value == 2) {
+    if (gate != nullptr && gate->fence == fence && value == gate->trigger_value) {
       gate->queue_type = queue->GetDesc().Type;
       gate->entered.release();
       gate->release.acquire();
@@ -672,11 +707,12 @@ struct ModelInputGate {
   }
 };
 
-enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE };
+enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE, DYNAMIC_TWO };
 
 inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED) {
   const bool disable = scenario == AsyncModelCase::DISABLED;
-  const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER;
+  const bool dynamic_two = scenario == AsyncModelCase::DYNAMIC_TWO;
+  const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER || dynamic_two;
   const bool busy_base = scenario == AsyncModelCase::BUSY_BASE;
   const auto script = std::make_shared<WorkerScript>();
   script->withhold_phases = !delayed && !busy_base;
@@ -737,7 +773,8 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
   ComPtr<IDXGISwapChain1> swapchain;
-  Case test{.gpu = gpu, .settings = {.enabled = true, .multiplier = 2}, .mock_physical_present = true};
+  Case test{.gpu = gpu, .settings = {.enabled = true, .multiplier = 2,
+      .dynamic = {.enabled = dynamic_two, .maximum = 2}}, .mock_physical_present = true};
   Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
             && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
             && SUCCEEDED(swapchain.As(&test.physical)), "VFG async model physical chain");
@@ -752,7 +789,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   test.physical_release = &present_release;
   test.generated_entered = (delayed ? &generated_entered : nullptr);
   ModelInputGate gate{.fence = script->images->input_ready.Get(), .snapshot_queue = delayed ? gpu->queue.Get() : nullptr,
-                      .gui_gate = producer_gate.Get()};
+                      .gui_gate = producer_gate.Get(), .trigger_value = 2u};
   ModelInputGate::active = &gate;
   ModelInputGate::native = reinterpret_cast<ModelInputGate::Signal>((*reinterpret_cast<void***>(output.Get()))[14]);
   const detours::Hook signal_hook{"test VFG model-input Signal gate", reinterpret_cast<void**>(&ModelInputGate::native),
@@ -808,6 +845,15 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     } while (vfg::Clock::now() < deadline);
     return status;
   };
+  const auto dynamic_status = [&](uint32_t expected_mask, uint32_t applied) {
+    backend::VfgDynamicStatusDxgi status;
+    UINT size = sizeof(status);
+    Check(test.physical->GetPrivateData(backend::NVIDIA_VFG_DYNAMIC_STATUS_DXGI, &size, &status) == S_OK
+              && size == sizeof(status) && status.intent != 0 && status.desired == 2 && status.applied == applied
+              && status.group_accepted_mask == expected_mask,
+          "VFG dynamic 2x reports only the last closed source's physical evidence");
+    return status;
+  };
   backend::WindowFrameDx12 frame{.final_color = clean.Get(), .color_state = D3D12_RESOURCE_STATE_COMMON,
       .source_epoch = 1, .source_sequence = 1, .color_version = 1,
       .frame_time_ms = (delayed || busy_base ? 80.f : 100.f), .color_space = SDR_SPACE,
@@ -819,6 +865,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   }
   Check(window.Present(0, 0, &receipt) == S_OK && receipt.backend_sequence == 1
             && (busy_base || present_entered.try_acquire_for(2s)), "VFG seed B reaches physical Present");
+  const auto preceding_source = frame.source_sequence;
   constexpr Pixel RETRY_BASE{74, 39, 164, 255};
   if (busy_base) {
     Check(seed_entered.try_acquire_for(2s), "VFG reaches the held seed B physical call");
@@ -828,11 +875,15 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     Upload(gpu, base.Get(), Pixels(WIDTH, RETRY_BASE));
     gpu->Submit();
   }
+  uint64_t dynamic_intent = 0;
   if (delayed) {
     release_physical();
     Check(wait_for_bases(1).base_callbacks == 1 && receipt.first_read_fence != nullptr
               && receipt.first_read_fence->GetCompletedValue() < receipt.first_read_value,
           "VFG records seed B acceptance while its producer is still pending");
+    if (dynamic_two) {
+      dynamic_intent = dynamic_status(1, 0).intent;
+    }
     // The next turn can learn from this accepted B's pending-to-ready interval.
     std::this_thread::sleep_for(450ms);
     Check(producer_gate->Signal(1) == S_OK, "VFG completes the warm-up B producer");
@@ -865,7 +916,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     release_seed();
     release_model();
   }
-  Check(accepted.get() == S_OK && app_returned && pack_entered && receipt.backend_sequence == 2
+  Check(accepted.get() == S_OK && app_returned && pack_entered && receipt.backend_sequence == preceding_source + 1
             && receipt.result == backend::WindowResult::WARMING && !receipt.generation_scheduled
             && receipt.first_read_fence != nullptr && receipt.first_read_value != 0,
         "VFG accepts the next B while its private model pack is held, without a generation receipt");
@@ -909,11 +960,31 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
               && receipt.first_read_fence->GetCompletedValue() < prepare_read_value
               && receipt.first_read_fence->GetCompletedValue() < receipt.first_read_value,
           "VFG submits I1 from the clean source while this source's GUI and full B are still pending");
+    if (dynamic_two) {
+      Check(dynamic_status(1, 0).intent == dynamic_intent,
+            "accepted I1 alone does not yet close or confirm this dynamic intent");
+    }
     Check(producer_gate->Signal(3) == S_OK, "VFG completes the independent true B");
     const auto delivered = wait_for_bases(2);
     Check(delivered.base_callbacks == 2 && delivered.generated_callbacks == 1 && test.present_count == 3
               && test.presents[0].flags == 0 && test.presents[1].flags == DXGI_PRESENT_DO_NOT_WAIT && test.presents[2].flags == 0,
           "VFG delivers B0, I1 and B1 exactly once in physical order");
+    if (dynamic_two) {
+      const auto closed = dynamic_status(3, 2);
+      Check(closed.intent == dynamic_intent && closed.last_confirmed == 2
+                && closed.delivery == backend::VfgDynamicDeliveryState::CONFIRMED,
+            "the same dynamic 2x intent is confirmed only by its actual physical I1 and B");
+      ++frame.source_sequence;
+      ++frame.color_version;
+      frame.enabled = false;
+      window.Prepare(frame, &receipt);
+      Check(window.Present(0, 0, &receipt) == S_OK && wait_for_bases(3).base_callbacks == 3,
+            "VFG still delivers a real B when this source cannot be interpolated");
+      const auto fallback = dynamic_status(1, 0);
+      Check(fallback.intent == dynamic_intent && fallback.last_confirmed == 2
+                && fallback.delivery == backend::VfgDynamicDeliveryState::UNAVAILABLE,
+            "a subsequent ineligible B retires current 2x without erasing the last true pair");
+    }
   } else if (busy_base) {
     release_model();
     release_seed();
@@ -977,14 +1048,18 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
           "VFG restores the exact B1 pixels after I1 overwrites the physical buffer");
   } else {
     release_model();
-    Check(received_pair.wait_for(2s) == std::future_status::ready && received_pair.get()->reference_sequence == 1,
-          "VFG model worker receives the adjacent source pair before the preceding physical B returns");
+    Check(received_pair.wait_for(2s) == std::future_status::ready, "VFG worker receives the adjacent source pair");
+    const auto pair = received_pair.get();
+    Check(pair->reference_sequence == preceding_source && pair->multiplier == 2
+              && !pair->variable_timing,
+          "VFG pre-feeds model input while the previous B is in flight");
   }
   release_physical();
   window.BeginResize();
   backend::WindowStatusDx12 status;
   window.Query(&status);
-  Check(status.base_callbacks == 2, "VFG async preparation still delivers both accepted bases at drain");
+  Check(status.base_callbacks == preceding_source + 1 + dynamic_two,
+        "VFG async preparation delivers every accepted base at drain");
   if (disable) {
     Check(received_pair.wait_for(0s) != std::future_status::ready, "VFG cancelled model preparation cannot publish a pair");
   }
@@ -1278,7 +1353,8 @@ inline void RunAsyncIntake(d3d12_test::Gpu* gpu, HWND hwnd, bool change_attempt 
       std::unique_lock lock(cadence->worker->mutex);
       // Seed the deterministic mock's service estimate before publication so
       // recovery does not depend on which worker wins the first admission race.
-      for (auto& samples : cadence->worker->playout_service_times) {
+      const vfg::Batch effective{.multiplier = test.settings.multiplier};
+      for (auto& samples : cadence->worker->Timings(effective).playout_service_times) {
         samples.Record(2.);
       }
       cadence->publish_continuous_phases.store(true, std::memory_order_release);
@@ -1976,7 +2052,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
             "VFG ordered-input mock certifies I1 after its real input and output fences and before the paired B");
       // The real publication worker times I1 after GPU export. This mock keeps the
       // pair active to exercise retirement, so provide that completed timing state.
-      script->worker->first_phase_timed = true;
+      script->worker->Timings(*old).first_phase_timed = true;
     }
     if (!queued_input) {
       release();

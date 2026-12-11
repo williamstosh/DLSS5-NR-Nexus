@@ -9,6 +9,7 @@
 
 #define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
 #include "../temporal_dxgi.hpp"
+#include "dynamic_fg_policy_cases.hpp"
 #include "standalone_vfg_dx11_cases.hpp"
 #include "standalone_vfg_fixed_window_cases.hpp"
 #include "standalone_vfg_native_intake_cases.hpp"
@@ -70,10 +71,13 @@ int main(int argc, char** argv) {
     }
     if (!endpoints_only && !dx11_bridge_only && !ordered_input_only && !media_only && !fixed_window_only
         && !double_busy_only && !cold_clocks_only) {
+      dynamic_fg_policy_cases::Run();
       standalone_vfg_pacing_cases::Run();
       standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckSourceAnchor();
+      standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckDynamicFeedback();
       standalone_vfg_window_cases::RunGamePacing();
       standalone_vfg_window_cases::RunWorkerPairResults();
+      std::cout << "PASS standalone NVIDIA VFG dynamic same-source physical receipt replay evidence=CPU\n";
       std::cout << "PASS standalone NVIDIA VFG source-clock playout evidence=CPU\n";
     }
     if (pacing_only) return 0;
@@ -98,6 +102,8 @@ int main(int argc, char** argv) {
         vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::LATE_PHASE_REACHES);
         vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::LATE_PHASE_MISSES);
         vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::PAID_VRR_BUSY_BASE);
+        vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::FIXED_TWO_NEXUS);
+        vfg::WindowPacingFixture::Run(&gpu, hidden.get(), Scenario::AUTO_TWO_NEXUS);
         std::cout << "PASS standalone NVIDIA VFG fixed-slot liveness and late phase evidence=WARP+MOCK\n";
         if (fixed_window_only) return 0;
       }
@@ -105,7 +111,8 @@ int main(int argc, char** argv) {
         vfg::WindowPacingFixture::CheckReusableSourceSnapshots(&gpu);
         RunAsyncIntake(&gpu, hidden.get());
         RunAsyncIntake(&gpu, hidden.get(), true);
-        std::cout << "PASS standalone NVIDIA VFG async original-window intake evidence=WARP+MOCK\n";
+        RunAsyncModelPreparation(&gpu, hidden.get(), AsyncModelCase::DYNAMIC_TWO);
+        std::cout << "PASS standalone NVIDIA VFG async original-window intake and dynamic 2x evidence=WARP+MOCK\n";
       }
       if (!async_intake_only) {
         RunPhaseLifecycle(&gpu, hidden.get(), FORMAT, SDR_SPACE, FixtureCase::ORDERED_INPUT);

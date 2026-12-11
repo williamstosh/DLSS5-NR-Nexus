@@ -507,6 +507,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
                                      &runtime::kSetTemporalGuideEstimation,
                                      &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel,
+                                     &runtime::kSetIndependentVfgDynamic, &runtime::kSetIndependentVfgDynamicMaximum,
+                                     &runtime::kSetIndependentFgDynamicTarget,
+                                     &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
+                                     &runtime::kSetIndependentVfgTargetLimit, &runtime::kSetIndependentXeFGTargetLimit,
                                      &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
@@ -514,7 +518,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         : fg_vfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_VFG) : static_cast<float>(fg_panel::Engine::AMD_FSR));
     const std::array requested_fg_settings{1.f, fixture_engine, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
                                           (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
-                                          runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback, 0.f};
+                                          runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
+                                          0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
+                                          0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1215,6 +1221,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto multiplier_option_id = [](const ImGuiWindow* window, const runtime::Setting& setting, const char* label) {
       return ImHashStr(ui::Tr(label), 0, ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID)));
     };
+    const auto current_pacing_is = [&](const ImGuiWindow* window, const char* value) {
+      const auto label = std::ranges::find_if(rendered_text, [&](const auto& item) {
+        return item.window == window && item.text == ui::Tr("Current pacing");
+      });
+      return label != rendered_text.end() && std::next(label) != rendered_text.end()
+          && std::next(label)->window == window && std::next(label)->text == value;
+    };
     if (fg_panel_snapshot) {
       const auto& shows = shows_temporal_text;
       const auto* cap_guidance = ui::Tr(
@@ -1301,17 +1314,39 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "master Off shows the persistent dependency notice and disables the FG switch");
       {
         choose_engine(fg_panel::Engine::NVIDIA_VFG, "AMD FSR");
+        const auto& pacing = runtime::kSetVfgPreferDriver;
+        const auto& multiplier = runtime::kSetIndependentVfgMultiplier;
+        const auto driver_option = multiplier_option_id(fg_window, pacing, "Prefer NVIDIA driver");
         check(!items.at(toggle_id(runtime::kSetIndependentFg)).disabled && shows(restart_line)
                   && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_FSR)))
                   && shows(ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."))
                   && !shows(ui::Tr("Depth estimator")) && shows(ui::Tr("FG output FPS limit"))
-                  && shows(vfg_guidance) && !shows(cap_guidance) && shows(ui::Tr("Prefer NVIDIA driver")),
-              "VFG shows its pacing preference and advice even when AMD still owns the window");
-        click(items.at(toggle_id(runtime::kSetVfgPreferDriver)));
+                  && shows(vfg_guidance) && !shows(cap_guidance) && shows(ui::Tr("Frame pacing"))
+                  && shows(ui::Tr("Nexus pacing")) && !items.contains(driver_option) && !items.contains(toggle_id(pacing)),
+              "fixed VFG 2x shows its Nexus pacing and advice even when AMD still owns the window");
+        choose_setting(fg_window, multiplier, "4x");
         settle();
-        check(shows(vfg_driver_guidance) && !shows(vfg_guidance) && !shows(cap_guidance),
-              "VFG driver pacing shows driver cap advice instead of Nexus software advice");
-        click(items.at(toggle_id(runtime::kSetVfgPreferDriver)));
+        check(!items.contains(multiplier_option_id(fg_window, pacing, "Intel SDK")),
+              "VFG offers only its own pacing providers");
+        choose_setting(fg_window, pacing, "Prefer NVIDIA driver", "Nexus pacing");
+        settle();
+        check(shows(vfg_driver_guidance) && !shows(vfg_guidance) && !shows(cap_guidance)
+                  && runtime::ReadPresentRestoreRaw(pacing.key) == "1",
+              "VFG driver priority uses the original stored choice and driver cap advice");
+        choose_setting(fg_window, multiplier, "2x");
+        settle();
+        check(shows(vfg_guidance) && !shows(vfg_driver_guidance) && shows(ui::Tr("Nexus pacing"))
+                  && !items.contains(driver_option) && !items.contains(toggle_id(pacing))
+                  && runtime::ReadPresentRestoreRaw(pacing.key) == "1",
+              "fixed VFG 2x uses Nexus pacing without erasing the higher multiplier preference");
+        choose_setting(fg_window, multiplier, "4x");
+        settle();
+        check(shows(vfg_driver_guidance), "returning to a higher fixed VFG multiplier restores the driver preference");
+        choose_setting(fg_window, pacing, "Nexus pacing");
+        settle();
+        check(runtime::ReadPresentRestoreRaw(pacing.key) == "0" && shows(vfg_guidance),
+              "selecting Nexus pacing retains the original saved format and cap advice");
+        choose_setting(fg_window, multiplier, "2x");
         settle();
         toggle_fg(false);
         toggle_fg(true);
@@ -1417,6 +1452,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       check(!items.contains(pacing_value) && !items.contains(explicit_driver) && high_multiplier_pacing.Get() == 3.f,
             "2x retains its read-only pacing row and preserves the higher-multiplier Nexus preference");
+      const auto& dynamic = runtime::kSetIndependentXeFGDynamic;
+      const auto manual_cap_id = ImHashStr("##independent_fg_output_fps", 0, fg_window->ID);
+      const auto auto_target_id = ImHashStr("##independent_fg_dynamic_target", 0, fg_window->ID);
+      click(items.at(xefg_choice("Dynamic")));
+      settle();
+      check(dynamic.Get() == 1.f && multiplier.Get() == 1.f && shows(ui::Tr("Maximum FG multiplier"))
+                && shows(ui::Tr("Target output FPS")) && shows(ui::Tr("Pending confirmation"))
+                && items.contains(toggle_id(runtime::kSetXeFGPresentPacing)) && high_multiplier_pacing.Get() == 3.f,
+            "XeFG Auto displays its separate maximum and soft target without changing saved 2x or high-multiplier owner");
+      const auto xe_limit = toggle_id(runtime::kSetIndependentXeFGTargetLimit);
+      check(items.contains(auto_target_id) && !items.contains(manual_cap_id) && items.contains(xe_limit)
+                && runtime::kSetIndependentXeFGTargetLimit.Get() == 0.f,
+            "XeFG Auto offers one FPS input and the default-off Nexus link");
+      const auto auto_fps_width = items.at(auto_target_id).rect.GetWidth();
+      click(items.at(xe_limit));
+      settle();
+      check(runtime::kSetIndependentXeFGTargetLimit.Get() == 1.f && runtime::kSetIndependentVfgTargetLimit.Get() == 0.f,
+            "the production link is saved only for the selected backend");
+      click(items.at(xefg_choice("2x")));
+      settle();
+      check(dynamic.Get() == 0.f && !shows(ui::Tr("Maximum FG multiplier")) && multiplier.Get() == 1.f
+                && items.contains(manual_cap_id) && !items.contains(auto_target_id) && !items.contains(xe_limit),
+            "the existing fixed choice restores the original independent FPS input and hides the Auto link");
+      check(auto_fps_width <= 8.f * scenario.font + 1.f && std::abs(items.at(manual_cap_id).rect.GetWidth() - auto_fps_width) <= 1.f,
+            "the XeFG target and fixed limit have the same compact input width");
       const char* priority_combo = "##independent_xefg_display_queue_priority";
       const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
       const auto copy_order_id = ImHashStr("##value", 0, ImHashStr(copy_order.key, 0, find(priority_combo).window->ID));
@@ -1510,13 +1570,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       check(shows(ui::Tr("Pending confirmation")), "the old 2x receipt leaves the selected 3x multiplier pending");
       const auto* base_only = ui::Tr("The selected pacing provider is unavailable. Only base frames are displayed.");
-      const auto current_pacing_is = [&](const char* value) {
-        const auto label = std::ranges::find_if(rendered_text, [&](const auto& item) {
-          return item.window == fg_window && item.text == ui::Tr("Current pacing");
-        });
-        return label != rendered_text.end() && std::next(label) != rendered_text.end()
-            && std::next(label)->window == fg_window && std::next(label)->text == value;
-      };
       const auto set_pacing_receipt = [&](uint32_t interpolations, xefg::PacingMode mode, xefg::SettingState state,
                                           bool unavailable) {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
@@ -1530,24 +1583,59 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       high_multiplier_pacing.Store(2.f);
       set_pacing_receipt(3u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
       settle();
-      check(current_pacing_is(ui::Tr("Pending confirmation")), "a stale pacing receipt for another multiplier stays pending");
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "a stale pacing receipt for another multiplier stays pending");
       set_pacing_receipt(2u, xefg::PacingMode::INTEL_SDK, xefg::SettingState::APPLIED, true);
       settle();
-      check(current_pacing_is(ui::Tr("Pending confirmation")), "a stale pacing receipt for another choice stays pending");
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "a stale pacing receipt for another choice stays pending");
       set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
       settle();
-      check(current_pacing_is(base_only), "a matching base-only receipt replaces a previous pacing owner");
+      check(current_pacing_is(fg_window, base_only), "a matching base-only receipt replaces a previous pacing owner");
       set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::RECREATE_REQUIRED, false);
       settle();
       check(shows(ui::Tr("Frame generation needs to be rebuilt for this window.")) && !shows(base_only),
             "a matching rebuild-required receipt reports the window rebuild separately");
       choose_setting(find("open_fg_diagnostics").window, high_multiplier_pacing, "Nexus pacing");
       check(high_multiplier_pacing.Get() == 3.f && runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key) == "3"
-                && current_pacing_is(ui::Tr("Pending confirmation")),
+                && current_pacing_is(fg_window, ui::Tr("Pending confirmation")),
             "selecting Nexus at 3x saves the choice while actual pacing awaits a matching submission");
       set_pacing_receipt(2u, xefg::PacingMode::NEXUS_SOFTWARE, xefg::SettingState::APPLIED, false);
       settle();
-      check(current_pacing_is(ui::Tr("Nexus pacing")), "a matching Nexus submission supplies the short current pacing label");
+      check(current_pacing_is(fg_window, ui::Tr("Nexus pacing")), "a matching Nexus submission supplies the short current pacing label");
+      const auto saved_dynamic = runtime::kSetIndependentXeFGDynamic.Get();
+      runtime::kSetIndependentXeFGDynamic.Store(1.f);
+      high_multiplier_pacing.Store(2.f);
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& receipt = *runtime::present_streams.at(window).temporal_xefg_ui;
+        receipt.dynamic = {.intent = 3, .desired = 3, .last_confirmed = 2, .accepted_mask = 1u,
+                           .delivery = xefg::DynamicDelivery::BASE_ONLY};
+      }
+      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, false);
+      fit_settings_page();
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "Auto with a warming base-only source has no pacing denial");
+      set_pacing_receipt(3u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
+      settle();
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "Auto does not use a pacing refusal for another multiplier");
+      set_pacing_receipt(2u, xefg::PacingMode::INTEL_SDK, xefg::SettingState::APPLIED, true);
+      settle();
+      check(current_pacing_is(fg_window, ui::Tr("Pending confirmation")), "Auto does not use a pacing refusal for another provider");
+      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
+      settle();
+      check(current_pacing_is(fg_window, base_only) && shows(current_prefix + ui::Tr("Base frames only")),
+            "Auto shows the matching strict pacing refusal and the real base-only delivery");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& receipt = *runtime::present_streams.at(window).temporal_xefg_ui;
+        receipt.dynamic.applied = 3;
+        receipt.dynamic.accepted_mask = 7u;
+        receipt.dynamic.delivery = xefg::DynamicDelivery::CONFIRMED;
+        receipt.dynamic.first_owner = renodx::addons::dlss5::temporal_backend::PacingOwner::NVIDIA_DRIVER;
+      }
+      settle();
+      check(current_pacing_is(fg_window, ui::Tr("NVIDIA driver")) && !shows(base_only),
+            "Auto restores its confirmed pacing owner on its own interpolated delivery");
+      runtime::kSetIndependentXeFGDynamic.Store(saved_dynamic);
+      high_multiplier_pacing.Store(3.f);
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& stream = runtime::present_streams.at(window);
@@ -1561,6 +1649,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& shows = shows_temporal_text;
       fit_settings_page();
       const auto* window = find("open_fg_diagnostics").window;
+      const auto fixed_fps_width = items.at(ImHashStr("##independent_fg_output_fps", 0, window->ID)).rect.GetWidth();
       choose_setting(window, runtime::kSetIndependentVfgMultiplier, "4x");
       choose_setting(window, runtime::kSetIndependentVfgModel, "High");
       check(wait_for_fg_disk(4u, &fg_panel::Settings::vfg_multiplier)
@@ -1577,6 +1666,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows(setting_line("4x", "2x")) && shows(setting_line("High", "Medium"))
                 && shows(ui::Tr("Pending confirmation")),
             "a VFG window displays its last loaded values separately from the saved ones");
+      choose_setting(window, runtime::kSetIndependentVfgMultiplier, "Dynamic");
+      fit_settings_page();
+      check(runtime::kSetIndependentVfgDynamic.Get() == 1.f && runtime::kSetIndependentVfgMultiplier.Get() == 4.f
+                && shows(ui::Tr("Maximum FG multiplier")) && shows(ui::Tr("Target output FPS")),
+            "the shared multiplier row enters Dynamic without overwriting VFG's fixed choice");
+      const auto target_fps_width = items.at(ImHashStr("##independent_fg_dynamic_target", 0, window->ID)).rect.GetWidth();
+      check(target_fps_width <= 8.f * scenario.font + 1.f && std::abs(target_fps_width - fixed_fps_width) <= 1.f,
+            "the VFG target and fixed limit have the same compact input width");
+      choose_setting(window, runtime::kSetIndependentVfgMultiplier, "4x");
+      fit_settings_page();
+      check(runtime::kSetIndependentVfgDynamic.Get() == 0.f && !shows(ui::Tr("Maximum FG multiplier")),
+            "selecting the saved fixed choice leaves Dynamic and hides only its controls");
       const auto* stream_key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
       const auto fsr_pacing_id = ImHashStr("independent_ffx_pacing", 0, window->ID);
       fg_panel::Runtime loaded_window;
@@ -1641,8 +1742,101 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         runtime::present_streams.at(stream_key).temporal_fg_ui = loaded_window;
       }
+      choose_setting(window, runtime::kSetIndependentVfgMultiplier, "Dynamic");
+      using GoalSource = renodx::addons::dlss5::temporal_backend::dynamic_fg::GoalSource;
+      runtime::kSetIndependentFgDynamicTarget.Commit(120.f);
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
+        using namespace renodx::addons::dlss5::temporal_backend;
+        actual.vfg_applied_multiplier.reset();
+        actual.vfg_dynamic = VfgDynamicStatusDxgi{
+            .desired = 2, .maximum = 4, .target_fps = 120, .driver_limit = 100, .goal = 100., .target = 120.,
+            .target_source = static_cast<uint32_t>(GoalSource::CUSTOM), .last_confirmed = 3, .group_accepted_mask = 1,
+            .delivery = VfgDynamicDeliveryState::BASE_ONLY, .preparation = WindowResult::READY};
+        actual.generated_submitted = actual.generation_scheduled = actual.first_color_read_submitted = false;
+      }
       fit_settings_page();
-      interaction = "production multiplier and model edits, VFG/Intel/AMD switching in both directions, isolated INI readback; synthetic DX12 receipts";
+      const auto vfg_target_limit = ImHashStr("##value", 0,
+          ImHashStr(runtime::kSetIndependentVfgTargetLimit.key, 0, window->ID));
+      check(!items.contains(ImHashStr("##independent_fg_output_fps", 0, window->ID)) && items.contains(vfg_target_limit)
+                && runtime::kSetIndependentVfgTargetLimit.Get() == 0.f,
+            "VFG Auto replaces the second FPS box with its own default-off Nexus link");
+      check(shows(ui::Tr("For NVIDIA VFG, turn off in-game VSync. To limit FPS in Nexus, use the target cap switch below "
+                         "instead of your graphics driver or RTSS."))
+                && shows(ui::Tr("Use target as Nexus cap")) && !shows(ui::Tr("FG output FPS limit")),
+            "dynamic Nexus pacing points to the visible target cap switch, not the old FPS input");
+      const auto external_limit = std::string(ui::Tr("External output limit")) + ": 100 FPS";
+      check(shows(ui::Tr("Base frames only")) && shows(ui::Tr("No interpolated frame was submitted."))
+                && shows(std::string(ui::Tr("Effective target FPS")) + ": 100.0 FPS")
+                && shows(std::string(ui::Tr("Requested")) + ": " + ui::Tr("2x"))
+                && shows(std::string(ui::Tr("Last confirmed multiplier")) + ": " + ui::Tr("3x"))
+                && shows(external_limit) && runtime::kSetIndependentFgDynamicTarget.Get() == 120.f
+                && !shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
+            "a confirmed external limit caps the effective target without changing the entered target or pretending to warm up");
+      {
+        using namespace renodx::addons::dlss5::temporal_backend;
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& real = *runtime::present_streams.at(stream_key).temporal_fg_ui.vfg_dynamic;
+        real.delivery = VfgDynamicDeliveryState::UNAVAILABLE;
+        real.preparation = WindowResult::FAILED;
+        real.allocation_refused = true;
+      }
+      fit_settings_page();
+      check(shows(ui::Tr("Could not allocate frames for this multiplier."))
+                && shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::UNAVAILABLE))),
+            "a real multiplier allocation refusal has its own explanation even with the engine attached");
+      runtime::kSetIndependentFgDynamicTarget.Commit(0.f);
+      fit_settings_page();
+      check(shows(ui::Tr("Auto")) && !shows(std::string(ui::Tr("Auto")) + ": 120.0 FPS"),
+            "a previous custom target does not appear as an Auto result");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        using namespace renodx::addons::dlss5::temporal_backend;
+        auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
+        auto& dynamic = *actual.vfg_dynamic;
+        dynamic.generation = 7;
+        actual.vfg_applied_multiplier = 2;
+        actual.generated_submitted = true;
+        dynamic.applied = dynamic.last_confirmed = 2;
+        dynamic.group_accepted_mask = 3;
+        dynamic.delivery = VfgDynamicDeliveryState::CONFIRMED;
+        dynamic.allocation_refused = false;
+        dynamic.preparation = WindowResult::READY;
+        dynamic.target_fps = 0;
+        dynamic.target = 100.;
+        dynamic.target_source = static_cast<uint32_t>(GoalSource::EXTERNAL_LIMIT);
+      }
+      fit_settings_page();
+      check(current_pacing_is(window, ui::Tr("Unconfirmed")),
+            "a dynamic 2x pair does not confirm the VFG pacing provider on its own");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        using renodx::addons::dlss5::temporal_backend::PacingOwner;
+        auto& stream = runtime::present_streams.at(stream_key);
+        stream.temporal_vfg_pacing = {.generation = stream.temporal_fg_ui.vfg_dynamic->generation, .owner = PacingOwner::NEXUS};
+      }
+      fit_settings_page();
+      check(current_pacing_is(window, ui::Tr("Nexus pacing")),
+            "dynamic VFG shows 2x Nexus pacing after same-generation owner feedback");
+      click(items.at(vfg_target_limit));
+      fit_settings_page();
+      check(runtime::kSetIndependentVfgTargetLimit.Get() == 1.f
+                && shows(ui::Tr("External driver limit active. No linked Nexus limit was added.")),
+            "linked Auto with a confirmed external limiter explains that no second cap is added");
+      check(shows(std::string(ui::Tr("Auto")) + ": 100.0 FPS · " + ui::Tr("External output limit")) && shows(external_limit),
+            "Auto names the confirmed external limit when it selects the target");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& dynamic = *runtime::present_streams.at(stream_key).temporal_fg_ui.vfg_dynamic;
+        dynamic.driver_limit = 0;
+        dynamic.driver_limit_configured = true;
+      }
+      fit_settings_page();
+      check(shows(ui::Tr("A driver FPS limit is configured. Nexus has not added a linked limit."))
+                && !shows(ui::Tr("External driver limit active. No linked Nexus limit was added.")),
+            "a driver profile setting blocks linkage without showing a physically confirmed limiter");
+      interaction = "production VFG controls, confirmed 2x and distinct B-only state, engine switching and isolated INI; synthetic DX12 receipts";
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;
       const auto& estimator = runtime::kSetMotionEstimator;
@@ -2836,6 +3030,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto* saved_monitor_view = runtime::ui_monitor_view;
       const auto saved_fg_status = runtime::present_streams.at(owner_key).temporal_fg_status;
       const auto saved_fg_status_ns = runtime::present_streams.at(owner_key).temporal_fg_status_ns;
+      const auto saved_vfg_source = runtime::present_streams.at(owner_key).temporal_vfg_source;
+      const auto saved_vfg_pacing = runtime::present_streams.at(owner_key).temporal_vfg_pacing;
       const bool saved_monitor_requested = runtime::monitor_requested.exchange(false);
       const bool saved_hud_fixture = std::exchange(independent_hud_fixture, false);
       const auto publish_batch = [&](uint64_t source, UINT interpolations, bool have_sample = true) {
@@ -2973,6 +3169,42 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::NEXUS,
             "a matching Nexus submission supplies the 4x F11 pacing owner");
 
+      const auto set_dynamic_receipt = [&](backend::standalone_xefg::DynamicStatus receipt) {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& observed = *runtime::present_streams.at(owner_key).temporal_xefg_ui;
+        observed.pacing_owner = backend::PacingOwner::NVIDIA_DRIVER;
+        observed.dynamic = receipt;
+      };
+      const auto saved_dynamic_xefg = runtime::independent_xefg_dynamic.exchange(1);
+      set_dynamic_receipt({.intent = 5, .desired = 2, .last_confirmed = 4});
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation")
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
+            "F11 does not use the saved 4x or its retained global owner on a new Auto-2x intent");
+      set_dynamic_receipt({.intent = 5, .source_epoch = 1, .source_sequence = 8, .desired = 2,
+          .last_confirmed = 4, .multiplier_seen = 2, .accepted_mask = 1,
+          .delivery = backend::standalone_xefg::DynamicDelivery::BASE_ONLY});
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Base frames only")
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
+            "F11 reports the newly accepted B separately until its selected multiplier has its own I");
+      set_dynamic_receipt({.intent = 5, .source_epoch = 1, .source_sequence = 9, .desired = 2,
+          .applied = 2, .last_confirmed = 2, .multiplier_seen = 2, .accepted_mask = 3,
+          .delivery = backend::standalone_xefg::DynamicDelivery::CONFIRMED,
+          .first_owner = backend::PacingOwner::NEXUS});
+      std::this_thread::sleep_for(std::chrono::nanoseconds(runtime::kIndependentHeadlineRefreshNs));
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == "2x"
+                && runtime::monitor_snapshot.monitor.output_rates.accepted_multiplier == 0.
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::NEXUS,
+            "F11 uses the current paired physical receipt and matching pacing owner, not the older 4x rate");
+      runtime::independent_xefg_dynamic.store(saved_dynamic_xefg);
+      set_dynamic_receipt({});
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == "4x",
+            "returning to fixed XeFG restores its normal observed multiplier readout");
+      std::puts("PASS F11 XeFG Auto pending, base-only and physical confirmation");
+
       constexpr uintptr_t other_window = 0xF11203;
       constexpr uintptr_t other_native = 0xF11204;
       const std::array<uintptr_t, 1> primary_buffer{fg_runtime->buffers[0].handle};
@@ -3025,12 +3257,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
       }
       ++calls.generation;
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(owner_key).temporal_vfg_source.buffer_generation = calls.generation;
+      }
       calls.physical_rate = {};
       publish_groups(1);
       const backend::VfgStatusDxgi vfg{.availability = backend::VfgAvailability::READY, .multiplier = 3,
                                       .generation = 1, .generated_presents = 7};
+      const backend::VfgPacingDxgi vfg_pacing{.generation = vfg.generation, .owner = backend::PacingOwner::NEXUS};
       runtime::PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(calls.frontend), calls.generation,
-          {.result = backend::WindowResult::WARMING}, S_OK, {}, 0., -1, 0, nullptr, &vfg);
+          {.result = backend::WindowResult::WARMING}, S_OK, {}, 0., -1, 0, nullptr, &vfg, nullptr, nullptr, &vfg_pacing);
       settle();
       check_accepted(20.);
       check(runtime::monitor_snapshot.monitor.summary.fg == "3x"
@@ -3057,6 +3294,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_cadence.application_generation = saved_generation;
         stream.temporal_xefg_ui = std::move(saved_diagnostics);
         stream.temporal_vfg_status.reset();
+        stream.temporal_vfg_source = saved_vfg_source;
+        stream.temporal_vfg_pacing = saved_vfg_pacing;
         stream.temporal_fg_status = saved_fg_status;
         stream.temporal_fg_status_ns = saved_fg_status_ns;
       }

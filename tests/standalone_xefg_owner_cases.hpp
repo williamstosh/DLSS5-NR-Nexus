@@ -363,11 +363,12 @@ struct Mock {
   }
 
   xefg_swapchain_result_t Initialize(sdk::Window* window, const sdk::Settings& settings = {},
-                                   uint32_t maximum_interpolations = 0) {
+                                   uint32_t maximum_interpolations = 0, sdk::QuiesceXeLLGpu quiesce = nullptr) {
     return window->Initialize({.runtime = runtime, .queue = queue.As<ID3D12CommandQueue>(),
         .factory = proxy.As<IDXGIFactory2>(), .window = reinterpret_cast<HWND>(this),
         .description = {.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1},
-        .maximum_interpolations = maximum_interpolations, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO, .settings = settings});
+        .maximum_interpolations = maximum_interpolations, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO,
+        .settings = settings, .quiesce_xell_gpu = quiesce});
   }
 
   backend::WindowFrameDx12 Frame(uint64_t sequence) {
@@ -479,12 +480,54 @@ void CheckPhysicalOutputRebinding(Check check) {
 template <typename Check>
 void RunOutputLimit(Check check) {
   using Clock = backend::fg_limit::Clock;
+  {
+    adapter::Owner held;
+    held.SetOutputFps(116);
+    auto old = std::make_shared<sdk::PhysicalGroup>(1, 7, 1, 40, 4);
+    const auto at = Clock::now();
+    held.output_limit_clock.Accepted(116, 4, at, false);
+    held.last_group_frames = 4;
+    held.last_group_physical = old;
+    const auto full = held.output_limit_clock.Deadline(116, held.OutputBudgetFrames());
+    old->Accepted(1, 10);
+    check(held.OutputBudgetFrames() == 4 && held.output_limit_clock.Deadline(116, held.OutputBudgetFrames()) == full,
+          "an open source retains all possible slots even after one physical I");
+    old->Accepted(0, 20, backend::PacingOwner::UNCONFIRMED, 0, true);
+    old->Accepted(2, 30);
+    check(held.OutputBudgetFrames() == 2
+              && held.output_limit_clock.Deadline(116, held.OutputBudgetFrames()) == held.output_limit_clock.Deadline(116, 2),
+          "a late tagged B closes only its original source and cannot accept a following I");
+    auto legacy = std::make_shared<sdk::PhysicalGroup>(1, 8, 1, 41, 2);
+    legacy->Accepted(0, 40);
+    held.last_group_physical = legacy;
+    held.last_group_frames = 2;
+    check(held.OutputBudgetFrames() == 2 && legacy->Read().mask == 1,
+          "a known B does not discharge the earlier unidentified legacy range");
+    sdk::Receipt status{.interpolation_enabled = true, .planned_outputs = 4};
+    check(adapter::AcceptedGroupReservation(status) == 4, "missing SDK status does not buy the next turn for one B");
+    status.present_id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    status.present_status_valid = true;
+    status.sdk_present.framesPresented = 1;
+    check(adapter::AcceptedGroupReservation(status) == 1 && held.OutputBudgetFrames() == 2,
+          "a bound SDK queue report cannot alter the earlier physical group's confirmed phases");
+    status.sdk_present.frameGenResult = XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH;
+    check(adapter::AcceptedGroupReservation(status) == 4, "an ID mismatch retains the admitted range");
+    status.sdk_present.frameGenResult = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    status.present_status_result = XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES;
+    check(adapter::AcceptedGroupReservation(status) == 4 && status.present_status_valid,
+          "a warm SDK warning can preserve its reported fields but may not reduce an unresolved group budget");
+    held.SetOutputFps(0);
+    check(held.OutputBudgetFrames() == 1 && held.output_limit_clock.Deadline(0, 4) == Clock::time_point{},
+          "explicit unlimited retires the prior bound and adds no wait");
+  }
   Mock mock;
   mock.max_supported_interpolations = 3;
   mock.output_fps = 20;
   adapter::Owner owner;
   owner.options = {.resolve = &Mock::Resolve, .context = &mock,
-      .read_output_fps = +[](void* context) noexcept { return static_cast<Mock*>(context)->output_fps.load(); }};
+      .read_output_fps = +[](void* context, backend::dynamic_fg::OutputLinkReference, uint32_t) noexcept {
+        return backend::dynamic_fg::OutputLimitChoice{.fps = static_cast<Mock*>(context)->output_fps.load()};
+      }};
   const sdk::Settings settings{.interpolations = 3, .output_fps = mock.output_fps};
   const bool initialized = mock.Initialize(owner.window.get(), settings) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(initialized, "initialize the owner with a unified cap and a 4x request");
@@ -567,6 +610,328 @@ void RunOutputLimit(Check check) {
   adapter::Disable(&owner);
   check(!adapter::QueryDiagnostics(&owner).output_limit,
         "loss of independent ownership clears this output's limit state");
+}
+
+template <typename Check>
+void RunDynamicWorkload(Check check) {
+  sdk::DynamicOutput output;
+  const auto select = [&] { return output.Select({.enabled = true, .maximum = 2, .target_fps = 116}, 2, 0x1c); };
+  const auto mode = select();
+  const auto delivery = [&](uint64_t sequence, uint64_t work, bool pending) {
+    const auto at = static_cast<int64_t>(sequence) * 18'000'000;
+    output.Observe({.source = {.run = mode, .epoch = 1, .sequence = sequence, .source_ns = at, .nr_workload = work,
+                              .nr_pending = pending},
+        .accepted_mask = 3, .multiplier = 2, .accepted_ns = {at + 10'000'000, at + 2'000'000},
+        .first_owner = backend::PacingOwner::NEXUS}, {});
+  };
+  for (uint64_t n = 1; n <= 120; ++n) delivery(n, 42, false);
+  const auto first = output.Read();
+  check(first.applied == 2 && first.window_serial != 0 && first.multiplier_observed == 2.
+            && first.window_end_ns - first.window_begin_ns >= 2'000'000'000ll,
+        "the true paired receipts yield a current two-half physical interval for adaptive NR");
+  delivery(121, 0, true);
+  const auto unknown = output.Read();
+  check(unknown.applied == 2 && unknown.window_serial == 0 && unknown.physical_fps == 0.,
+        "an unassociated NR workload cannot use the preceding allocation as this source's rate scope");
+  for (uint64_t n = 122; n <= 241; ++n) delivery(n, 84, false);
+  const auto changed = output.Read();
+  check(changed.intent == first.intent && changed.applied == 2 && changed.window_serial > first.window_serial
+            && changed.window_begin_ns >= 122 * 18'000'000ll,
+        "the new actual size starts its own observation without forcing a multiplier change");
+}
+
+template <typename Check>
+void RunDynamicStability(Check check) {
+  {
+    Mock legacy;
+    adapter::Owner owner;
+    legacy.runtime->xellSleep = +[](xell_context_handle_t, uint32_t) { return XELL_RESULT_SUCCESS; };
+    const sdk::Settings old_settings{.xell_minimum_interval_us = 10'000};
+    const bool booted = legacy.Initialize(owner.window.get(), {}, 0, +[](void*) noexcept { return true; })
+        == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    check(booted, "initialize a legacy XeLL writer");
+    if (booted) {
+      owner.window->SleepBeforeInput(1);
+      const auto prior = owner.window->ApplySettings(old_settings);
+      owner.SetLiveOutputFps({.fps = 116, .linked = true});
+      check(prior.xell_mode_valid && prior.xell_minimum_interval_us == 10'000 && owner.output_fps == 0,
+            "the existing live source budget cannot stack with an active legacy XeLL interval");
+      owner.output_link_reference.store({.fps = 116, .fresh = true});
+      auto linked_auto = old_settings;
+      linked_auto.dynamic = {.enabled = true, .target_as_limit = true};
+      const auto retained = adapter::SelectSourceSettings(owner, linked_auto);
+      check(retained.xell_minimum_interval_us == 10'000 && owner.output_fps == 0,
+            "Auto with a fresh display reference must retain the existing legacy XeLL interval");
+      const auto released = owner.window->ApplySettings({});
+      owner.SetLiveOutputFps({.fps = 116, .linked = true});
+      check(released.xell_mode_valid && released.xell_minimum_interval_us == 0 && owner.output_fps == 116,
+            "the same live budget starts only after the SDK confirms the legacy interval is released");
+      adapter::SelectSourceSettings(owner, old_settings);
+      check(owner.output_fps == 0,
+            "restoring the legacy XeLL setting retires the temporary Nexus budget first");
+    }
+  }
+  namespace policy = backend::dynamic_fg;
+  using Owner = backend::PacingOwner;
+  using Group = sdk::DynamicOutput::Run;
+  enum class Scenario {
+    OWNER, CLOCK, CLOCK_REFERENCE, CLOCK_UNRESOLVED, CLOCK_COST, SCAN_DRIFT, DISPLAY_HOLE, LEGACY_PAIR, PRICE_HIGH, PRICE_LOW
+  };
+  for (const auto scenario : {Scenario::OWNER, Scenario::CLOCK, Scenario::CLOCK_REFERENCE,
+                              Scenario::CLOCK_UNRESOLVED, Scenario::CLOCK_COST, Scenario::SCAN_DRIFT,
+                              Scenario::DISPLAY_HOLE, Scenario::LEGACY_PAIR, Scenario::PRICE_HIGH, Scenario::PRICE_LOW}) {
+    sdk::DynamicOutput output;
+    const auto select = [&] {
+      return output.Select({.enabled = true}, (scenario == Scenario::LEGACY_PAIR ? 2u : 3u),
+                           (scenario == Scenario::LEGACY_PAIR || scenario == Scenario::PRICE_LOW ? 0xcu : 0x18u));
+    };
+    const bool fixed_scan = scenario == Scenario::SCAN_DRIFT || scenario == Scenario::DISPLAY_HOLE;
+    auto display = (fixed_scan ? policy::DisplayMode::FIXED_FULL_SCAN : policy::DisplayMode::VRR);
+    if (scenario == Scenario::CLOCK_REFERENCE) {
+      display = policy::DisplayMode::TEARING;
+    }
+    const policy::Limits external{.external_output = 116, .refresh_hz = 120., .display = display};
+    auto unobserved = external;
+    if (scenario == Scenario::SCAN_DRIFT) {
+      unobserved.refresh_hz = 119.9;
+    } else {
+      unobserved.external_output = 0;
+    }
+    if (scenario == Scenario::DISPLAY_HOLE) {
+      unobserved.refresh_hz = 0.;
+      unobserved.display = policy::DisplayMode::UNKNOWN;
+    }
+    int64_t base = 1'000'000'000;
+    uint64_t seq = 0;
+    constexpr int64_t three_at_114 = 26'315'790, four_at_114 = 35'087'720;
+    const auto group = [&](Group run, int64_t source_period, Owner pacing, const policy::Limits& environment,
+                           bool images = true) {
+      base += source_period;
+      sdk::DynamicOutput::Delivery picture{
+          .source = {.run = run, .epoch = 1, .sequence = ++seq, .color = seq, .source_ns = base - 40'000'000},
+          .accepted_mask = (images ? (1u << run.multiplier) - 1 : 1u), .multiplier = run.multiplier,
+          .accepted_ns = {base}, .first_owner = pacing, .attempted = true};
+      for (uint32_t phase = 1; images && phase < run.multiplier; ++phase) {
+        picture.accepted_ns[phase] = base - source_period * (run.multiplier - phase) / run.multiplier;
+      }
+      output.Observe(picture, environment);
+    };
+    const auto observe = [&](Group run, int64_t source_period, Owner pacing, int windows) {
+      auto window = output.Read().window_serial;
+      for (int n = 0; select().intent == run.intent && windows > 0 && n < 500; ++n) {
+        group(run, source_period, pacing, external);
+        const auto current = output.Read().window_serial;
+        if (current != 0 && current != window) {
+          --windows;
+          window = current;
+        }
+      }
+      return output.Read();
+    };
+    const auto first = select();
+    if (scenario == Scenario::LEGACY_PAIR) {
+      const auto next = observe(first, 20'000'000, Owner::NEXUS, 2);
+      check(next.desired == 3 && next.decision == policy::Action::PROBE_UP,
+            "a measured low legacy pair can still ask for the adjacent 3x receiver");
+      const auto higher = select();
+      group(first, 20'000'000, Owner::NEXUS, external);
+      check(output.Read().intent == higher.intent && output.Read().applied == 0,
+            "a late legacy I and B cannot confirm the next high receiver");
+      const auto recovered = observe(higher, 25'862'070, Owner::INTEL_SDK, 1);
+      check(recovered.desired == 3 && recovered.applied == 3 && recovered.decision == policy::Action::ACCEPT_TRIAL
+                && recovered.first_owner == Owner::INTEL_SDK,
+            "same-intent 3x Intel output still wins after a genuine 2x Nexus delivery");
+      continue;
+    }
+
+    if (scenario == Scenario::PRICE_HIGH || scenario == Scenario::PRICE_LOW) {
+      constexpr int64_t three_at_110 = 27'272'728;
+      const bool up = scenario == Scenario::PRICE_HIGH;
+      const uint32_t mode = (up ? 4u : 2u);
+      const auto owner = (up ? Owner::NVIDIA_DRIVER : Owner::NEXUS);
+      const auto trial = observe(first, three_at_110, Owner::INTEL_SDK, 2);
+      check(trial.desired == mode && trial.decision == (up ? policy::Action::PROBE_UP : policy::Action::PROBE_DOWN),
+            "actual 110 FPS at 3x starts the bounded legal neighbor trial");
+      const auto candidate = select();
+      for (int n = 0; n < (up ? 8 : 12); ++n) {
+        group(candidate, (up ? 27'000'000 : 35'000'000), owner, external, false);
+      }
+      group(candidate, 40'000'000, owner, external);
+      check(output.Read().applied == mode, "the priced trial has its own first physical I and B");
+      const auto measured = observe(candidate, (up ? 34'482'760 : 17'241'380), owner, 1);
+      if (up) {
+        // .256s * 110 - (8B + 4 accepted) = 16.16, not 8 * (4 - 1) = 24.
+        check(measured.desired == 4 && measured.decision == policy::Action::ACCEPT_TRIAL,
+              "the 116 FPS high mode repays 16.16 lost changes measured from old actual output");
+      } else {
+        // .46s * 110 - (12B + 2 accepted) = 36.6, not 12 * (2 - 1) = 12.
+        check(measured.desired == 3 && measured.decision == policy::Action::RESTORE,
+              "the 116 FPS low mode cannot repay 36.6 lost changes measured from old actual output");
+      }
+      continue;
+    }
+
+    const auto incumbent_period = (scenario == Scenario::CLOCK_COST ? 27'272'728 : three_at_114);
+    const auto initial = observe(first, incumbent_period, Owner::NVIDIA_DRIVER, 2);
+    check(initial.desired == 4 && initial.decision == policy::Action::PROBE_UP,
+          "an unresolved two FPS difference allows the first bounded 3x to 4x trial");
+    const auto candidate = select();
+    if (scenario != Scenario::OWNER) {
+      group(first, three_at_114, Owner::NVIDIA_DRIVER, external);
+      check(output.Read().intent == candidate.intent && output.Read().applied == 0,
+            "delayed receipts from the settled 3x do not confirm a fresh 4x intent");
+      if (scenario == Scenario::CLOCK_COST) {
+        // Twelve B-only turns lose 36 changes during handoff. A six-FPS
+        // improvement over the next four seconds cannot pay that cost.
+        for (int n = 0; n < 12; ++n) {
+          group(candidate, four_at_114, Owner::NVIDIA_DRIVER, n < 6 ? external : unobserved, false);
+        }
+      }
+      group(candidate, four_at_114, Owner::NVIDIA_DRIVER, unobserved);
+      const auto moment = output.Read();
+      const auto live_goal = (scenario == Scenario::DISPLAY_HOLE ? 0. : scenario == Scenario::CLOCK_REFERENCE ? 120. : 116.);
+      check(moment.applied == 4 && moment.external_output == unobserved.external_output && moment.goal.effective == live_goal,
+            "the real 4x, known external limit and live fallback target are still reported truthfully");
+      if (scenario == Scenario::CLOCK_UNRESOLVED) {
+        for (int n = 0; n < 80 && output.Read().intent == candidate.intent; ++n) {
+          group(candidate, four_at_114, Owner::NVIDIA_DRIVER, unobserved);
+        }
+        check(output.Read().desired == 3 && output.Read().decision == policy::Action::RESTORE,
+              "an entire interval without comparable external evidence takes the old bounded restore");
+        continue;
+      }
+    } else {
+      group(candidate, four_at_114, Owner::NVIDIA_DRIVER, external);
+    }
+    const auto declined = observe(candidate, scenario == Scenario::CLOCK_COST ? 34'482'760 : four_at_114,
+                                  Owner::NVIDIA_DRIVER, 2);
+    const auto restored_three = declined.desired == 3 && declined.decision == policy::Action::RESTORE;
+    switch (scenario) {
+      case Scenario::CLOCK_COST:
+        check(restored_three, "a clock observation gap does not erase the cost of B-only turns during handoff");
+        break;
+      case Scenario::SCAN_DRIFT:
+        check(restored_three, "same-mode fixed scan samples at 119.9 and 120.0 do not re-anchor the trial");
+        break;
+      case Scenario::DISPLAY_HOLE:
+        check(restored_three, "a temporary missing display result at the real first 4x does not re-anchor the trial");
+        break;
+      default:
+        check(restored_three, "observed 114 FPS at 4x restores 3x across a temporary clock observation");
+        break;
+    }
+    if (declined.desired != 3 || scenario != Scenario::OWNER) continue;
+    const auto restored = select();
+    observe(restored, three_at_114, Owner::NVIDIA_DRIVER, 1);
+    group(restored, three_at_114, Owner::INTEL_SDK, external);
+    check(output.Read().first_owner == Owner::INTEL_SDK && output.Read().applied == 3,
+          "one accepted Intel 3x group still reports its native owner");
+    const auto steady = observe(restored, three_at_114, Owner::NVIDIA_DRIVER, 3);
+    check(steady.intent == restored.intent && steady.desired == 3 && steady.window_serial != 0,
+          "one Intel group amid otherwise identical NVIDIA 3x output does not reopen the failed 4x");
+    if (steady.desired != 3) continue;
+    const auto supply_changed = observe(restored, 30'000'000, Owner::NVIDIA_DRIVER, 4);
+    check(supply_changed.desired == 4 && supply_changed.decision == policy::Action::PROBE_UP,
+          "a real sustained 3x loss still permits a fresh neighboring trial");
+    const auto benefited = observe(select(), 34'482'760, Owner::NVIDIA_DRIVER, 1);
+    check(benefited.desired == 4 && benefited.applied == 4 && benefited.decision == policy::Action::ACCEPT_TRIAL,
+          "fresh actual 116 FPS still wins under the existing comparison policy");
+  }
+}
+
+template <typename Check>
+void RunDynamicExternalLimit(Check check) {
+  sdk::DisplayHints display{.monitor = reinterpret_cast<HMONITOR>(uintptr_t{1}), .profile_limit = 116,
+      .nominal_refresh = 120., .vrr = {.status = backend::standalone_vfg::DisplayVrrStatus::OK,
+                                     .enabled = true, .requested = true, .in_vrr_mode = true}};
+  const auto handoff = [&](sdk::DynamicReturnClock& cadence, int64_t period, backend::PacingOwner owner, uint32_t cap = 0,
+                          std::optional<uint32_t> bypassed_gate = std::nullopt, bool software_waited = false,
+                          int64_t at = 1'000'000'000) {
+    backend::dynamic_fg::Limits limits;
+    const auto multiplier = (owner == backend::PacingOwner::NEXUS ? 2u : 3u);
+    for (uint32_t source = 1; source <= 8; ++source) {
+      sdk::PhysicalGroup fresh(1, source, 1, source, multiplier);
+      for (const auto phase : {1u, 2u, 0u}) {
+        if (phase >= multiplier) continue;
+        at += period;
+        const auto hold = (phase == 1 ? 1'400'000ll : phase == 2 ? 5'100'000ll : 3'600'000ll);
+        fresh.Accepted(phase, sdk::sdk_direct::internal::AsQpc(at), owner,
+                       sdk::sdk_direct::internal::AsQpc(at - hold), true, 1, 0);
+      }
+      if (bypassed_gate) {
+        fresh.ExpectGate(*bypassed_gate);
+        if (*bypassed_gate != 0) fresh.ResolveGate(*bypassed_gate, false);
+      }
+      if (software_waited) fresh.RecordSoftwareWait();
+      limits = cadence.Observe(display, fresh.Read(), cap);
+    }
+    return limits;
+  };
+  sdk::DynamicReturnClock verified;
+  const auto proven = handoff(verified, 8'620'690, backend::PacingOwner::INTEL_SDK);
+  const auto automatic = backend::dynamic_fg::ResolveGoal({}, proven);
+  check(proven.external_output == 116 && proven.nexus_output == 0 && automatic.effective == 116
+            && automatic.source == backend::dynamic_fg::GoalSource::EXTERNAL_LIMIT,
+        "physical B and I blocked by the same external 116 grant drive Auto without adding Nexus limit");
+  const auto verified_scope = verified.ScopeEpoch();
+  const auto incomplete_return = 1'300'000'000ll;
+  sdk::PhysicalGroup incomplete(1, 9, 1, 9, 3);
+  incomplete.Accepted(0, sdk::sdk_direct::internal::AsQpc(incomplete_return), backend::PacingOwner::UNCONFIRMED,
+      sdk::sdk_direct::internal::AsQpc(incomplete_return - 2'000'000), false, 1, 0);
+  check(verified.Observe(display, incomplete.Read(), 0).external_output == 116 && verified.ScopeEpoch() == verified_scope,
+        "an incomplete physical group does not revoke a previously verified external limiter");
+  check(handoff(verified, 8'000'000, backend::PacingOwner::INTEL_SDK, 0, std::nullopt, false,
+                incomplete_return).external_output == 0 && verified.ScopeEpoch() != verified_scope,
+        "actual early returns rather than an unknown group still disconfirm external 116");
+  sdk::DynamicReturnClock fixed_clock;
+  auto fixed = display;
+  fixed.vrr.requested = false;
+  fixed.vrr.in_vrr_mode = false;
+  const auto as_qpc = sdk::sdk_direct::internal::AsQpc;
+  fixed_clock.Observe(fixed, incomplete.Read(), 0);
+  fixed_clock.ObserveScan(101, as_qpc(1'400'000'000));
+  fixed_clock.ObserveScan(102, as_qpc(1'408'333'333));
+  const auto fixed_nominal = fixed_clock.Observe(fixed, incomplete.Read(), 0);
+  const auto fixed_epoch = fixed_clock.ScopeEpoch();
+  fixed_clock.ObserveScan(103, as_qpc(1'416'673'617));
+  const auto fixed_resample = fixed_clock.Observe(fixed, incomplete.Read(), 0);
+  check(fixed_nominal.display == backend::dynamic_fg::DisplayMode::FIXED_FULL_SCAN && fixed_nominal.refresh_hz == 120.
+            && fixed_resample.refresh_hz == 119.9 && fixed_clock.ScopeEpoch() == fixed_epoch,
+        "a real fixed scan resample reports the measured rate without inventing a new hardware mode");
+  auto missing_display = fixed;
+  missing_display.nominal_refresh = 0.;
+  missing_display.vrr = {};
+  const auto unavailable = fixed_clock.Observe(missing_display, incomplete.Read(), 0);
+  check(unavailable.display == backend::dynamic_fg::DisplayMode::UNKNOWN && fixed_clock.ScopeEpoch() == fixed_epoch,
+        "a failed display observation cannot on its own close the physical mode");
+  fixed.nominal_refresh = 60.;
+  const auto switched = fixed_clock.Observe(fixed, incomplete.Read(), 0);
+  check(fixed_clock.ScopeEpoch() != fixed_epoch && switched.display == backend::dynamic_fg::DisplayMode::UNKNOWN,
+        "a confirmed nominal 120-to-60 change starts a new hardware scope, discarding the preceding scan measurement");
+  sdk::DynamicReturnClock refresh_only;
+  const auto no_frl = handoff(refresh_only, 8'333'333, backend::PacingOwner::INTEL_SDK);
+  check(no_frl.external_output == 0 && backend::dynamic_fg::ResolveGoal({}, no_frl).source == backend::dynamic_fg::GoalSource::VRR_HEADROOM,
+        "the same DRS hint and a 120Hz return do not masquerade as an external output cap");
+  sdk::DynamicReturnClock only_meter;
+  check(handoff(only_meter, 8'620'690, backend::PacingOwner::NVIDIA_DRIVER).external_output == 0,
+        "a known NVAPI batch alone cannot teach an independent driver limiter");
+  sdk::DynamicReturnClock unpaced_legacy;
+  check(handoff(unpaced_legacy, 8'620'690, backend::PacingOwner::NEXUS).external_output == 116,
+        "a managed legacy writer with no timer can separately confirm a real external 116 limit");
+  sdk::DynamicReturnClock nexus_with_profile;
+  check(handoff(nexus_with_profile, 8'620'690, backend::PacingOwner::NEXUS, 116).external_output == 0,
+        "a Nexus-paced trace under its own equal cap cannot teach external FRL from a matching profile");
+  sdk::DynamicReturnClock expedited, gated_base, serial;
+  check(handoff(expedited, 8'620'690, backend::PacingOwner::UNCONFIRMED, 0, 2).external_output == 0
+            && handoff(gated_base, 8'620'690, backend::PacingOwner::UNCONFIRMED, 0, 0).external_output == 0
+            && handoff(serial, 8'620'690, backend::PacingOwner::UNCONFIRMED, 0, std::nullopt, true).external_output == 0,
+        "a writer's gate or completed software wait cannot establish an independent FRL");
+  sdk::DynamicReturnClock nexus;
+  display.profile_limit = 0;
+  const auto internal = handoff(nexus, 8'620'690, backend::PacingOwner::NVIDIA_DRIVER, 116);
+  check(internal.nexus_output == 116 && internal.external_output == 0
+            && backend::dynamic_fg::ResolveGoal({}, internal).source == backend::dynamic_fg::GoalSource::NEXUS_LIMIT,
+        "only the existing Nexus budget is named when the external limiter is disabled");
 }
 
 template <typename Check>

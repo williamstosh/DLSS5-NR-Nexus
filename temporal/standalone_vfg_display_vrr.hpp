@@ -7,6 +7,7 @@
 #include <bit>
 #include <iterator>
 #include <cstdint>
+#include <optional>
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
@@ -108,22 +109,22 @@ class DisplayVrrProbe {
 
   // Read-only, on VFG model initialization, never on a Present call. A
   // profile is an upper bound to confirm against actual B and I receipts.
-  [[nodiscard]] uint32_t ReadProcessFrameRateLimit() const noexcept {
-    if (!query_) return 0;
+  [[nodiscard]] std::optional<uint32_t> ReadProcessFrameRateLimit() const noexcept {
+    if (!query_) return {};
     const auto create = reinterpret_cast<int32_t(__cdecl*)(void**)>(query_(0x0694D52E));
     const auto destroy = reinterpret_cast<int32_t(__cdecl*)(void*)>(query_(0xDAD9CFF8));
     const auto load = reinterpret_cast<int32_t(__cdecl*)(void*)>(query_(0x375DBD6B));
     const auto find = reinterpret_cast<int32_t(__cdecl*)(void*, wchar_t*, void**, DrsApplication*)>(query_(0xEEE566B2));
     const auto global = reinterpret_cast<int32_t(__cdecl*)(void*, void**)>(query_(0x617BFF9F));
     const auto read = reinterpret_cast<int32_t(__cdecl*)(void*, void*, uint32_t, DrsSetting*)>(query_(0x73BF8338));
-    if (!create || !destroy || !load || !find || !global || !read) return 0;
+    if (!create || !destroy || !load || !find || !global || !read) return {};
     wchar_t path[2048]{};
     const auto length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
-    if (!length || length >= std::size(path)) return 0;
+    if (!length || length >= std::size(path)) return {};
     std::replace(path, path + length, L'\\', L'/');
     void* session = nullptr;
-    if (create(&session) != 0) return 0;
-    uint32_t fps = 0;
+    if (create(&session) != 0) return {};
+    std::optional<uint32_t> fps;
     if (load(session) == 0) {
       void* profile = nullptr;
       DrsApplication app{.version = sizeof(DrsApplication) | (4u << 16)};

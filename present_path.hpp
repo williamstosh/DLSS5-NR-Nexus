@@ -668,6 +668,7 @@ struct PresentStream {
   fg::xefg::ExternalSourceFrame external_source_frame;
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> temporal_xefg_ui;
   std::optional<temporal_backend::VfgStatusDxgi> temporal_vfg_status;
+  bool temporal_fg_variable = false;
   temporal_backend::VfgPacingDxgi temporal_vfg_pacing;
   temporal_backend::StandaloneSourceFrame temporal_vfg_source;
   std::optional<temporal_backend::ffx_pacing::Receipt> temporal_ffx_pacing;
@@ -5296,6 +5297,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.depth_policy = recorded_depth_policy;
     }
     published.edited = frame_ordered && written_color.pass_count != 0;
+    published.nr_workload = published.edited ? written_color.workload : 0;
     if (slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
       published.nr_used_estimated_guides = bound_motion || bound_depth;
       if (slot->temporal_guide_read) {
@@ -8053,6 +8055,7 @@ inline void RunPresentPath(
 #endif
     if (target.temporal_delivery != nullptr) {
       target.temporal_delivery->edited = written_color.pass_count != 0;
+      target.temporal_delivery->nr_workload = written_color.workload;
       if (target.temporal_native_current && target.temporal_native_motion && target.temporal_native_depth
           && target.temporal_native_jitter_uv) {
         target.temporal_delivery->StampDx11NativePair(serial, dx11_camera_motion, dx11_camera_depth,

@@ -120,6 +120,8 @@ struct Fixture : cases::Mock {
   std::atomic_bool old_wait_enqueued{false};
   std::atomic_uint32_t presented{0}, creations{0}, initializations{0}, requested{1};
   sdk::PacingMode requested_pacing = sdk::PacingMode::DRIVER_PREFERRED;
+  backend::dynamic_fg::Options requested_dynamic;
+  bool dynamic_guides_available = true;
   bool managed_dx11_bridge = false;
   std::optional<UINT> readback_max_interpolations;
   std::atomic_uint32_t context_creations{0};
@@ -633,11 +635,13 @@ struct Fixture : cases::Mock {
     return fixture.proxy.Give(reinterpret_cast<void**>(out));
   }
   static bool Select(void* context) noexcept {
-    return adapter::SelectBase(context, {.interpolations = active->requested.load(), .pacing_mode = active->requested_pacing});
+    return adapter::SelectBase(context, {.interpolations = active->requested.load(), .pacing_mode = active->requested_pacing,
+                                         .dynamic = active->requested_dynamic});
   }
   static bool SelectWithFlags(void* context, UINT flags) noexcept {
     auto& fixture = *active;
-    const sdk::Settings requested{.interpolations = fixture.requested.load(), .pacing_mode = fixture.requested_pacing};
+    const sdk::Settings requested{.interpolations = fixture.requested.load(), .pacing_mode = fixture.requested_pacing,
+                                  .dynamic = fixture.requested_dynamic};
     if (!fixture.watch_tail_boundary.exchange(false)) return adapter::SelectBase(context, requested, flags);
     const auto entry = std::chrono::steady_clock::now();
     fixture.tail_boundary_flags = flags;
@@ -653,7 +657,7 @@ struct Fixture : cases::Mock {
           inputs->camera.available = true;
           inputs->motion.state = D3D12_RESOURCE_STATE_COMMON;
           inputs->depth.state = D3D12_RESOURCE_STATE_COMMON;
-         }, .settings = {.interpolations = requested, .pacing_mode = active->requested_pacing},
+         }, .settings = {.interpolations = requested, .pacing_mode = active->requested_pacing, .dynamic = active->requested_dynamic},
          .native_application_queue = +[](ID3D12CommandQueue* queue) noexcept {
            ++active->native_queue_requests;
            return queue;

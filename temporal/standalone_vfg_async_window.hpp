@@ -2,12 +2,14 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <ratio>
 
+#include "dynamic_fg_feedback.hpp"
 #include "standalone_vfg_window.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
@@ -16,7 +18,7 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 // one consumer owns the physical chain, its history and all generated phases.
 class AsyncWindow {
  public:
-  explicit AsyncWindow(Window::ReadSettings settings) : output_(settings), settings_(settings) {}
+  explicit AsyncWindow(Window::ReadSettings settings) : output_(settings) {}
   ~AsyncWindow();
 
   HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
@@ -47,11 +49,12 @@ class AsyncWindow {
     State state = State::FREE;
     WindowFrameDx12 frame;
     Settings source_settings;
+    SourceRun run;
     bool received_uncapped = false;
     pacing::playout::SourceBudgetLease source_budget;
     Clock::time_point source_budget_due, arrival;
     uint64_t source_driver_clock = 0;
-    Clock::duration intake_wait{};
+    Clock::duration intake_wait{}, prior_source_wait{};
     uint64_t arrival_qpc = 0;
     Snapshot base, scene, gui, media;
     ComPtr<IUnknown> clean_borrow;
@@ -76,21 +79,56 @@ class AsyncWindow {
   };
   struct SourceCadence {
     Settings settings;
+    SourceRun run;
     uint64_t driver_clock = 0;
     uint64_t epoch = 0, sequence = 0;
     Clock::time_point anchor;
   };
+  struct SourceAttempt {
+    uint64_t epoch = 0, sequence = 0, color_version = 0;
+    SourceRun run;
+    uint32_t fixed_multiplier = 0;
+  };
   struct SourceFeedback {
     Settings settings;
+    SourceRun run;
     uint64_t epoch = 0, sequence = 0;
     uint32_t empty_pairs = 0, productive_pairs = 0;
     bool suspended = false;
   };
 
+  struct DynamicScope {
+    uint64_t generation = 0, clock_epoch = 0, external_clock = 0, driver_limit_epoch = 0, source_epoch = 0, nr_workload = 0;
+    uintptr_t display_monitor = 0;
+    uint32_t model = 0, sync_interval = 0;
+    bool allow_tearing = false, nr_edited = false, prefer_driver = false;
+    dynamic_fg::Limits limits;
+    bool operator==(const DynamicScope&) const = default;
+  };
+  struct DynamicState {
+    dynamic_fg::Options options;
+    std::optional<DynamicScope> scope;
+    dynamic_fg::Controller controller;
+    dynamic_fg::FeedbackWindow window;
+    std::optional<dynamic_fg::Sample> last_window;
+    std::array<std::array<dynamic_fg::Cost, dynamic_fg::MAX_MULTIPLIER + 1>, dynamic_fg::MAX_MULTIPLIER + 1> costs{};
+    dynamic_fg::Cost conversion_cost;
+    double transition_baseline_fps = 0.;
+    Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
+    Clock::time_point sample_begin, measured_begin, measured_at;
+    uint64_t intent = 0, applied_intent = 0, last_source = 0, window_serial = 0;
+    uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0, refused = 0, refused_model = 0;
+    uint32_t group_accepted_mask = 0, confirmed_external_limit = 0;
+    VfgDynamicDeliveryState delivery = VfgDynamicDeliveryState::PREPARING;
+    WindowResult preparation = WindowResult::DISABLED;
+    dynamic_fg::Decision decision;
+    dynamic_fg::Goal goal;
+  };
+
   static HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value) noexcept;
   HRESULT Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state, Slot& slot) noexcept;
   HRESULT Execute(Slot& slot) noexcept;
-  void Reclaim() noexcept;
+  size_t Reclaim() noexcept;
   void DiscardStaged() noexcept;
   void UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexcept;
   uint64_t SourceDriverClock(const Settings& settings, UINT sync, UINT flags) const noexcept {
@@ -98,8 +136,12 @@ class AsyncWindow {
     const auto fps = static_cast<uint32_t>(token);
     return fps && (!settings.output_fps || fps < settings.output_fps) ? token : 0;
   }
-  bool SourceBudgetEligible(const Settings& settings) const noexcept;
-  bool SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept;
+  bool SourceBudgetEligible(const Settings& settings, SourceRun run = {}) const noexcept;
+  bool SourceBudgetAvailable(const Settings& settings, uint64_t epoch, SourceRun run = {}) const noexcept;
+  SourceRun SelectSourceRun(const WindowFrameDx12& frame, const Settings& settings) noexcept;
+  void StartDynamic(const dynamic_fg::Options& options, uint32_t start, uint32_t refused = 0, uint32_t model = 0) noexcept;
+  void ObserveDynamic(const Slot& slot, const DynamicDelivery& delivery, const Settings& settings) noexcept;
+  void PublishDynamicStatus(const Settings& settings) noexcept;
   void NotifySourceCadenceChange() noexcept {
     if (source_waiting_) {
       SetEvent(source_changed_.get());
@@ -112,7 +154,7 @@ class AsyncWindow {
   HRESULT Drain() noexcept;
 
   Window output_;
-  Window::ReadSettings settings_;
+
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> producer_, physical_;
   IDXGISwapChain4* chain_ = nullptr;
@@ -134,7 +176,15 @@ class AsyncWindow {
   mutable std::mutex mutex_;
   std::condition_variable wake_;
   SourceCadence source_cadence_;
+  Clock::duration prior_source_wait_{};
   SourceFeedback source_feedback_;
+  std::optional<SourceAttempt> source_attempt_;
+  SourceRun previous_run_;
+  // A physical receipt on this output can seed a new intent, not confirm it.
+  Window::ClosedMode confirmed_mode_;
+  DynamicState dynamic_;
+  uint64_t next_dynamic_intent_ = 0, next_dynamic_window_ = 0;
+  VfgDynamicStatusDxgi dynamic_status_;
   Surface source_surface_;
   VfgStatusDxgi source_status_;
   std::unique_ptr<void, decltype(&CloseHandle)> source_timer_{nullptr, &CloseHandle};
@@ -259,11 +309,19 @@ inline HRESULT AsyncWindow::Execute(Slot& slot) noexcept {
   return result;
 }
 
-inline void AsyncWindow::Reclaim() noexcept {
+inline size_t AsyncWindow::Reclaim() noexcept {
   const auto copied = copied_->GetCompletedValue();
   const auto read = displayed_reads_->GetCompletedValue();
+  size_t outstanding = 0;
   for (auto& slot : slots_) {
-    if (slot.state != State::RETIRING || slot.model_preparing || copied < slot.copy_value || read < slot.read_value) continue;
+    if (slot.state != State::RETIRING) {
+      if (slot.state == State::QUEUED || slot.state == State::PRESENTING) ++outstanding;
+      continue;
+    }
+    if (copied < slot.copy_value || read < slot.read_value || slot.model_preparing) {
+      ++outstanding;
+      continue;
+    }
     slot.model = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
     slot.base.from_retained = slot.gui.from_retained = false;
@@ -309,6 +367,7 @@ inline void AsyncWindow::Reclaim() noexcept {
     slot.read_value = 0;
     slot.state = State::FREE;
   }
+  return outstanding;
 }
 
 inline void AsyncWindow::DiscardStaged() noexcept {
@@ -327,18 +386,60 @@ inline void AsyncWindow::UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexce
   }
 }
 
-inline bool AsyncWindow::SourceBudgetEligible(const Settings& settings) const noexcept {
+inline bool AsyncWindow::SourceBudgetEligible(const Settings& settings, SourceRun run) const noexcept {
   if (stop_ || reset_requested_ || draining_.load(std::memory_order_relaxed) || FAILED(transfer_error_)) return false;
-  if (source_status_.model != settings.model || source_status_.multiplier != settings.multiplier) return true;
+  if (source_status_.model != settings.model || (!run.dynamic && source_status_.multiplier != run.Multiplier(settings))) return true;
   // Warm-up is eligible. Only a reported unusable backend withdraws this budget.
   return source_status_.availability == VfgAvailability::DISABLED
       || source_status_.availability == VfgAvailability::WARMING
       || source_status_.availability == VfgAvailability::READY;
 }
 
-inline bool AsyncWindow::SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept {
-  if (source_feedback_.suspended && source_feedback_.epoch == epoch && source_feedback_.settings == settings) return false;
-  return SourceBudgetEligible(settings);
+inline bool AsyncWindow::SourceBudgetAvailable(const Settings& settings, uint64_t epoch, SourceRun run) const noexcept {
+  if (source_feedback_.suspended && source_feedback_.epoch == epoch
+      && source_feedback_.run.Multiplier(source_feedback_.settings) == run.Multiplier(settings)
+      && SameSourceBudget(source_feedback_.settings, settings, run.multiplier != 0)) return false;
+  return SourceBudgetEligible(settings, run);
+}
+
+inline SourceRun AsyncWindow::SelectSourceRun(const WindowFrameDx12& frame, const Settings& settings) noexcept {
+  if (source_attempt_ && source_attempt_->epoch == frame.source_epoch && source_attempt_->sequence == frame.source_sequence
+      && source_attempt_->color_version == frame.color_version) {
+    // An attempt begun on the fixed path still belongs to that path when
+    // the player selects Dynamic before its nonblocking retry succeeds.
+    if (source_attempt_->run.multiplier == 0
+        && (settings.dynamic.enabled || source_attempt_->fixed_multiplier != settings.multiplier)) {
+      source_attempt_->run.multiplier = source_attempt_->fixed_multiplier;
+    }
+    return source_attempt_->run;
+  }
+  SourceRun run;
+  if (settings.enabled && settings.dynamic.enabled && frame.enabled) {
+    if (dynamic_.intent == 0 || dynamic_.options != settings.dynamic) {
+      const auto start = (confirmed_mode_.model == settings.model && confirmed_mode_.multiplier != 0
+                              ? confirmed_mode_.multiplier : settings.multiplier);
+      // Changing T or Mmax does not restore resource-capability bits.
+      const auto refused = (dynamic_.refused_model == settings.model ? dynamic_.refused : 0u);
+      StartDynamic(settings.dynamic, start, refused, settings.model);
+    }
+    run = {.multiplier = dynamic_.requested, .dynamic = true, .intent = dynamic_.intent};
+    if (frame.nr_edited && chain_ != nullptr) {
+      VfgNrWorkloadDxgi nr;
+      UINT size = sizeof(nr);
+      if (chain_->GetPrivateData(NVIDIA_VFG_NR_WORKLOAD_DXGI, &size, &nr) == S_OK && size == sizeof(nr)
+          && nr.source_epoch == frame.source_epoch && nr.source_sequence == frame.source_sequence
+          && nr.color_version == frame.color_version) {
+        run.nr_workload = nr.applied_size;
+        run.nr_size_pending = nr.applied_size == 0;
+      }
+    }
+  } else if (!settings.enabled || !settings.dynamic.enabled) {
+    if (!settings.enabled) confirmed_mode_ = {};
+    if (previous_run_.dynamic) run.multiplier = settings.multiplier;
+    if (dynamic_.intent != 0) dynamic_ = {};
+  }
+  source_attempt_ = SourceAttempt{frame.source_epoch, frame.source_sequence, frame.color_version, run, settings.multiplier};
+  return run;
 }
 
 inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt) {
@@ -459,6 +560,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   std::unique_lock lock(mutex_);
   if (FAILED(transfer_error_)) return transfer_error_;
   if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+  if (staged_ == nullptr && unstaged_) SelectSourceRun(unstaged_->frame, output_.OutputSettings());
   while (staged_ == nullptr && unstaged_) {
     Reclaim();
     const auto available = std::ranges::find(slots_, State::FREE, &Slot::state);
@@ -483,6 +585,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   }
   if (staged_ == nullptr) return DXGI_ERROR_INVALID_CALL;
   auto& slot = *staged_;
+  const auto run = SelectSourceRun(slot.frame, output_.OutputSettings());
   if (!slot.base_closed) {
     lock.unlock();
     // Bridge has now enqueued B's dependency even when the clean scene was
@@ -505,10 +608,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   receipt->first_read_fence = copied_.Get();
   receipt->first_read_value = slot.copy_value;
   const auto capacity = [&] {
-    Reclaim();
-    const auto outstanding = std::ranges::count_if(slots_, [](const Slot& slot) {
-      return slot.state == State::QUEUED || slot.state == State::PRESENTING || slot.state == State::RETIRING;
-    });
+    const auto outstanding = Reclaim();
     // Retain room for one producer turn while the preceding frame is
     // handled by the physical owner, including its resource read retirement.
     return queued_ == nullptr && outstanding < 2;
@@ -528,27 +628,29 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     DiscardStaged();
     return transfer_error_;
   }
-  const auto settings = settings_();
+  const auto settings = output_.OutputSettings();
   const auto driver_clock = SourceDriverClock(settings, sync, flags);
   const auto output_fps = driver_clock ? static_cast<uint32_t>(driver_clock) : settings.output_fps;
-  const auto source = SourceCadence{.settings = settings, .driver_clock = driver_clock, .epoch = slot.frame.source_epoch,
+  const auto multiplier = run.Multiplier(settings);
+  const auto source = SourceCadence{.settings = settings, .run = run, .driver_clock = driver_clock, .epoch = slot.frame.source_epoch,
                                     .sequence = slot.frame.source_sequence};
   // Without a usable media due time the existing media path only outputs B.
   const bool media_base_only = slot.frame.media.identified
       && (slot.frame.media.observed_timing || slot.frame.media.base_due_qpc <= 0);
   const bool budget_candidate = slot.frame.enabled && settings.enabled && output_fps != 0
-      && settings.multiplier >= vfg::MIN_MULTIPLIER && settings.multiplier <= vfg::MAX_MULTIPLIER
+      && multiplier >= vfg::MIN_MULTIPLIER && multiplier <= vfg::MAX_MULTIPLIER
       && source.epoch != 0 && source.sequence != 0 && !media_base_only
       && slot.frame.color_space == source_surface_.space && source_surface_.SupportsInterpolation();
-  const bool limit_source = budget_candidate && SourceBudgetAvailable(settings, source.epoch);
+  const bool limit_source = budget_candidate && SourceBudgetAvailable(settings, source.epoch, run);
   Clock::time_point deadline;
   Clock::duration period{};
-  if (budget_candidate && SourceBudgetEligible(settings) && !slot.frame.discontinuity
+  if (budget_candidate && SourceBudgetEligible(settings, run) && !slot.frame.discontinuity
       && source_cadence_.anchor != Clock::time_point{}
-      && source_cadence_.settings == settings && source_cadence_.driver_clock == driver_clock && source_cadence_.epoch == source.epoch
+      && SameSourceBudget(source_cadence_.settings, settings, run.multiplier != 0 || source_cadence_.run.multiplier != 0)
+      && source_cadence_.driver_clock == driver_clock && source_cadence_.epoch == source.epoch
       && source_cadence_.sequence == source.sequence - 1) {
     period = std::chrono::ceil<Clock::duration>(
-        std::chrono::duration<double>(static_cast<double>(settings.multiplier) / output_fps));
+        std::chrono::duration<double>(static_cast<double>(multiplier) / output_fps));
     deadline = source_cadence_.anchor + period;
   }
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
@@ -570,7 +672,12 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   }
   slot.received_uncapped = output_fps == 0;
   slot.source_settings = (budget_candidate ? settings : Settings{});
+  slot.run = run;
+  slot.prior_source_wait = prior_source_wait_;
+  source_attempt_.reset();
+  previous_run_ = run;
   const auto admission = ++intake_count_;
+  slot.run.admission = admission;
   slot.source_budget_due = deadline;
   slot.source_driver_clock = driver_clock;
   // Withdrawal stops imposing a source wait. A source that already spent
@@ -616,22 +723,25 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                                          "BorrowedCleanProducerFence"),
                       TraceLoggingUInt64(borrowed_clean ? slot.clean_producer_value : 0, "BorrowedCleanProducerValue"),
                       TraceLoggingUInt32(source_budgeted ? output_fps : 0u, "SourceBudgetOutputFps"),
-                      TraceLoggingUInt32(source_budgeted ? settings.multiplier : 0u, "SourceBudgetMultiplier"));
+                      TraceLoggingUInt32(source_budgeted ? multiplier : 0u, "SourceBudgetMultiplier"),
+                      TraceLoggingUInt32(multiplier, "PlanMultiplier"), TraceLoggingBool(run.dynamic, "Dynamic"),
+                      TraceLoggingUInt64(admission, "AdmissionId"));
   }
 #endif
   source_cadence_ = (budget_candidate ? source : SourceCadence{});
   wake_.notify_all();
-  bool waited_for_source = false;
+  Clock::time_point source_wait_began;
   if (!nonblocking && limit_source && deadline != Clock::time_point{}) {
     // The B is already owned by the backend. Time since the previous return
     // includes rendering and any intake backpressure, while physical playout
     // can use the remainder of this period concurrently.
-    while (SourceBudgetAvailable(settings, source.epoch)
+    while (SourceBudgetAvailable(settings, source.epoch, run)
            && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence
-           && SourceDriverClock(settings, sync, flags) == driver_clock && settings_() == settings) {
+           && SourceDriverClock(settings, sync, flags) == driver_clock
+           && SameSourceBudget(settings, output_.OutputSettings(), run.multiplier != 0)) {
       const auto now = Clock::now();
       if (now >= deadline) break;
-      waited_for_source = true;
+      if (source_wait_began == Clock::time_point{}) source_wait_began = now;
       // Settings are read from atomics and have no event of their own.
       const auto recheck = std::min(deadline, now + std::chrono::milliseconds(16));
       const auto ticks = std::chrono::ceil<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(recheck - now);
@@ -649,12 +759,20 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       wake_.wait_until(lock, recheck);
     }
   }
-  if (source_budgeted && (Clock::now() < deadline || !SourceBudgetEligible(settings) || SourceDriverClock(settings, sync, flags) != driver_clock
-      || source_cadence_.epoch != source.epoch || source_cadence_.sequence != source.sequence || settings_() != settings)) {
+  if (source_budgeted && (Clock::now() < deadline || !SourceBudgetEligible(settings, run)
+      || SourceDriverClock(settings, sync, flags) != driver_clock
+      || source_cadence_.epoch != source.epoch || source_cadence_.sequence != source.sequence
+      || !SameSourceBudget(settings, output_.OutputSettings(), run.multiplier != 0))) {
     if (slot.source_budget.Revoke(admission)) output_.NotifySourceAccepted();
   }
   if (budget_candidate && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence) {
-    source_cadence_.anchor = SourcePeriodAnchor(deadline, Clock::now(), period, waited_for_source);
+    source_cadence_.anchor = SourcePeriodAnchor(deadline, Clock::now(), period, source_wait_began != Clock::time_point{});
+  }
+  if (run.dynamic) {
+    // The following source can bound the observed wait within its interval;
+    // outstanding GPU work may still overlap it.
+    prior_source_wait_ = slot.intake_wait;
+    if (source_wait_began != Clock::time_point{}) prior_source_wait_ += Clock::now() - source_wait_began;
   }
   return S_OK;
 }
@@ -663,8 +781,14 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
   SetThreadDescription(GetCurrentThread(), L"" NR_NEXUS_NAME L" NVIDIA VFG Model Input");
   std::unique_lock lock(mutex_);
   const auto next = [&]() -> Slot* {
-    if (presenting_ != nullptr && !presenting_->model_prepared) return presenting_;
-    return queued_ != nullptr && !queued_->model_prepared ? queued_ : nullptr;
+    Slot* oldest = nullptr;
+    const auto consider = [&](Slot* slot) {
+      if (slot != nullptr && !slot->model_prepared && !slot->model_cancelled
+          && (oldest == nullptr || slot->copy_value < oldest->copy_value)) oldest = slot;
+    };
+    consider(presenting_);
+    consider(queued_);
+    return oldest;
   };
   for (;;) {
     wake_.wait(lock, [&] { return stop_ || model_reset_requested_ || next() != nullptr; });
@@ -697,7 +821,7 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
               .clean_producer = slot.clean_producer,
           });
         }
-        model = output_.PrepareModel(slot.frame, textures, &slot.model_cancelled, std::move(clean_borrow));
+        model = output_.PrepareModel(slot.frame, textures, &slot.model_cancelled, std::move(clean_borrow), slot.run);
       }
     } catch (...) {
       model.result = WindowResult::FAILED;
@@ -713,8 +837,307 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
   }
 }
 
+inline void AsyncWindow::StartDynamic(const dynamic_fg::Options& options, uint32_t start, uint32_t refused, uint32_t model) noexcept {
+  const bool retain_two = dynamic_.requested == vfg::MIN_MULTIPLIER
+      && dynamic_.controller.Active() == vfg::MIN_MULTIPLIER && (refused & (1u << vfg::MIN_MULTIPLIER)) != 0;
+  dynamic_ = {};
+  dynamic_.options = options;
+  dynamic_.refused = refused;
+  dynamic_.refused_model = model;
+  prior_source_wait_ = {};
+  const auto highest = std::clamp(options.maximum, vfg::MIN_MULTIPLIER, vfg::MAX_MULTIPLIER);
+  const auto range = (1u << (highest + 1)) - (1u << dynamic_fg::MIN_MULTIPLIER);
+  dynamic_.controller.Reset(retain_two ? vfg::MIN_MULTIPLIER : start, range & ~refused, retain_two);
+  dynamic_.intent = ++next_dynamic_intent_;
+  dynamic_.requested = dynamic_.controller.Desired();
+  dynamic_.decision = {dynamic_.requested, dynamic_fg::Action::INITIAL};
+}
+
+inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery& delivery, const Settings& settings) noexcept {
+  auto& state = dynamic_;
+  const auto& run = delivery.run;
+  if (!delivery.usable || !settings.dynamic.enabled || state.options != settings.dynamic || !run.dynamic
+      || run.intent == 0 || run.intent != state.intent || run.admission == 0 || run.admission != slot.run.admission
+      || run.multiplier != state.requested || run.multiplier < vfg::MIN_MULTIPLIER
+      || delivery.source_epoch != slot.frame.source_epoch || delivery.source_sequence != slot.frame.source_sequence) return;
+
+  DynamicScope scope{.generation = delivery.generation, .clock_epoch = delivery.clock_epoch,
+      .external_clock = delivery.external_clock, .driver_limit_epoch = delivery.driver_limit_epoch,
+      .source_epoch = delivery.source_epoch,
+      .nr_workload = (run.nr_workload != 0 ? run.nr_workload
+                      : delivery.nr_edited && state.scope ? state.scope->nr_workload : 0),
+      .display_monitor = delivery.display_monitor, .model = delivery.model, .sync_interval = delivery.sync_interval,
+      .allow_tearing = delivery.allow_tearing, .nr_edited = delivery.nr_edited, .prefer_driver = delivery.prefer_driver,
+      .limits = delivery.limits};
+  const auto returned = delivery.completed;
+  if (returned == Clock::time_point{} || returned <= state.last_closed) return;
+  const bool base_accepted = (delivery.accepted & 1u) != 0;
+  const bool mode_delivered = base_accepted && (run.multiplier == 2
+      ? (delivery.accepted & 2u) != 0 : (delivery.accepted & ~1u) != 0);
+  if (mode_delivered) {
+    confirmed_mode_ = {.multiplier = run.multiplier, .model = delivery.model};
+  }
+  const auto goal = dynamic_fg::ResolveGoal(state.options, delivery.limits);
+  const bool missing_vrr = delivery.display_observation_missing && state.scope && scope.display_monitor != 0
+      && state.scope->display_monitor == scope.display_monitor && state.scope->generation == scope.generation
+      && state.scope->source_epoch == scope.source_epoch && state.scope->sync_interval == scope.sync_interval
+      && state.scope->allow_tearing == scope.allow_tearing && state.scope->limits.refresh_hz == scope.limits.refresh_hz
+      && state.scope->limits.display == dynamic_fg::DisplayMode::VRR
+      && (scope.limits.display == dynamic_fg::DisplayMode::TEARING || scope.limits.display == dynamic_fg::DisplayMode::UNKNOWN);
+  // A failed query on the same foreground route is not a confirmed VRR exit.
+  // Keep its identity for the trial, while publishing the current fallback target.
+  if (missing_vrr) {
+    scope.limits.display = dynamic_fg::DisplayMode::VRR;
+  }
+  if (state.scope && *state.scope != scope) {
+    auto with_new_clock = *state.scope;
+    with_new_clock.clock_epoch = scope.clock_epoch;
+    with_new_clock.external_clock = scope.external_clock;
+    with_new_clock.limits.external_output = scope.limits.external_output;
+    // A zero profile hint can also mean the profile could not be read.
+    const bool same_external_limit = (scope.limits.external_output != 0
+        ? scope.limits.external_output == state.confirmed_external_limit
+        : state.confirmed_external_limit == 0 || delivery.driver_limit_hint == 0
+            || delivery.driver_limit_hint == state.confirmed_external_limit);
+    if (scope.display_monitor != 0 && with_new_clock == scope && same_external_limit) {
+      // The public target can temporarily come from the display reference.
+      // That fallback is not a new hard constraint or proof the trial won.
+      state.window.Reset();
+      state.last_window.reset();
+      state.last_source = 0;
+      state.controller.InvalidateSamples();
+    } else {
+      const bool same_generation = state.scope->generation == scope.generation && state.scope->source_epoch == scope.source_epoch;
+      const auto prior_intent = state.intent;
+      const auto start = (mode_delivered || state.applied == 0 ? run.multiplier : state.applied);
+      StartDynamic(settings.dynamic, start, delivery.refused_multipliers, delivery.model);
+      if (!same_generation || state.requested != run.multiplier) {
+        state.scope = scope;
+        state.confirmed_external_limit = scope.limits.external_output;
+        return;
+      }
+      // A sizing or timing change invalidates comparisons, not the actual
+      // I and B that just closed under the unchanged source intent.
+      state.intent = prior_intent;
+    }
+  }
+  state.scope = scope;
+  if (scope.limits.external_output != 0) {
+    state.confirmed_external_limit = scope.limits.external_output;
+  }
+  state.goal = goal;
+  const bool external_unknown = scope.limits.external_output == 0 && state.confirmed_external_limit != 0;
+  auto comparison_goal = goal;
+  if (external_unknown || missing_vrr) {
+    auto previous_limits = scope.limits;
+    if (external_unknown) {
+      previous_limits.external_output = state.confirmed_external_limit;
+    }
+    comparison_goal = dynamic_fg::ResolveGoal(state.options, previous_limits);
+  }
+  state.group_accepted_mask = delivery.accepted;
+  state.preparation = delivery.preparation;
+  if (mode_delivered) {
+    state.delivery = VfgDynamicDeliveryState::CONFIRMED;
+  } else if (!base_accepted || (delivery.refused_multipliers & (1u << run.multiplier)) != 0
+             || delivery.preparation == WindowResult::FAILED || delivery.preparation == WindowResult::INVALID_INPUT
+             || delivery.preparation == WindowResult::HOST_GUI_FAILED) {
+    state.delivery = VfgDynamicDeliveryState::UNAVAILABLE;
+  } else if (delivery.preparation == WindowResult::WARMING || delivery.preparation == WindowResult::EXTERNAL_PENDING) {
+    state.delivery = VfgDynamicDeliveryState::PREPARING;
+  } else {
+    state.delivery = VfgDynamicDeliveryState::BASE_ONLY;
+  }
+  const auto issued = [&](dynamic_fg::Decision decision) {
+    state.decision = decision;
+    if (decision.multiplier == state.requested) return;
+    state.from = state.applied;
+    state.transition_baseline_fps = (state.last_window && state.last_window->Valid()
+                                         && state.last_window->multiplier == state.from ? state.last_window->Fps() : 0.);
+    state.requested = decision.multiplier;
+    state.intent = ++next_dynamic_intent_;
+    state.group_accepted_mask = 0;
+    state.delivery = VfgDynamicDeliveryState::PREPARING;
+    state.preparation = WindowResult::DISABLED;
+    state.transition_begin = {};
+    state.transition_outputs = 0;
+    state.conversion_cost = {};
+    state.window.Reset();
+  };
+  const auto new_refusals = delivery.refused_multipliers & ~state.refused;
+  if (new_refusals != 0) {
+    state.refused |= new_refusals;
+    state.refused_model = delivery.model;
+    for (uint32_t mode = vfg::MIN_MULTIPLIER; mode <= vfg::MAX_MULTIPLIER; ++mode) {
+      if ((new_refusals & (1u << mode)) != 0) state.controller.Refused(mode);
+    }
+    if (state.controller.Desired() != state.requested) {
+      // The failed mode may already have delivered a real I. A B-only failure
+      // instead leaves the last confirmed multiplier alone until a new turn.
+      if (mode_delivered) {
+        state.applied = run.multiplier;
+        state.applied_intent = run.intent;
+      }
+      issued({state.controller.Desired(), dynamic_fg::Action::REFUSED});
+      return;
+    }
+  }
+  const auto count = static_cast<uint32_t>(std::popcount(delivery.accepted));
+  if (state.applied_intent != run.intent || state.applied != run.multiplier) {
+    if (state.transition_begin == Clock::time_point{}) state.transition_begin = slot.queued_base.accepted;
+    const auto elapsed = std::max(0., Milliseconds(returned - state.transition_begin)) / 1000.;
+    if (!mode_delivered) {
+      // These B-only turns belong to an attempted transition, not the
+      // steady-state delivery of the requested multiplier.
+      state.transition_outputs += count;
+      issued(state.controller.Observe({.multiplier = state.applied != 0 ? state.applied : run.multiplier,
+                                       .seconds = elapsed, .request_unapplied = true},
+                                      comparison_goal, state.costs[state.from][run.multiplier]));
+      return;
+    }
+    if (state.from != 0 && state.from != run.multiplier && state.transition_baseline_fps > 0.) {
+      state.conversion_cost = {.recovery_seconds = elapsed,
+          .changes_lost = std::max(0., state.transition_baseline_fps * elapsed - state.transition_outputs - count)};
+      state.costs[state.from][run.multiplier] = state.conversion_cost;
+    }
+    state.applied = run.multiplier;
+    state.applied_intent = run.intent;
+    state.last_window.reset();
+    state.window.Reset();
+    state.last_closed = state.last_physical = returned;
+    state.last_arrival = delivery.arrival;
+    state.last_source = delivery.source_sequence;
+    return;
+  }
+  // Mixed clock epochs and an unknown current NR size are not comparable.
+  // Neither invalidates the physical application receipt above.
+  bool comparable = !run.nr_size_pending;
+  for (uint32_t phase = 1; phase < run.multiplier; ++phase) {
+    if ((delivery.accepted & (1u << phase)) != 0
+        && (delivery.pictures[phase].clock_epoch != scope.clock_epoch
+            || delivery.pictures[phase].external_clock != scope.external_clock)) {
+      comparable = false;
+      break;
+    }
+  }
+  if (!comparable) {
+    state.window.Reset();
+    state.last_window.reset();
+    state.last_source = 0;
+    return;
+  }
+
+  const auto previous = state.last_closed;
+  const auto previous_arrival = state.last_arrival;
+  const auto previous_source = state.last_source;
+  state.last_closed = returned;
+  state.last_arrival = delivery.arrival;
+  state.last_source = delivery.source_sequence;
+  if (previous_source + 1 != delivery.source_sequence || delivery.arrival <= previous_arrival) {
+    state.window.Reset();
+    if (base_accepted) state.last_physical = returned;
+    return;
+  }
+  std::array<double, vfg::MAX_MULTIPLIER> gaps{};
+  size_t gaps_count = 0;
+  auto before = state.last_physical;
+  const auto add = [&](Clock::time_point after) {
+    if (after >= before) gaps[gaps_count++] = Milliseconds(after - before);
+    before = after;
+  };
+  uint32_t pacing = 0;
+  for (uint32_t phase = 1; phase < run.multiplier; ++phase) {
+    if ((delivery.accepted & (1u << phase)) == 0) continue;
+    const auto& picture = delivery.pictures[phase];
+    add(picture.returned);
+    pacing |= 1u << static_cast<unsigned>(picture.pacing);
+  }
+  if (base_accepted) add(delivery.pictures[0].returned);
+  state.last_physical = before;
+  if (state.window.Empty()) state.sample_begin = previous;
+  if (auto feedback = state.window.Record(
+          {.elapsed_ms = Milliseconds(returned - previous), .source_interval_ms = Milliseconds(delivery.arrival - previous_arrival),
+           .source_wait_ms = Milliseconds(slot.prior_source_wait),
+           .base_age_ms = Milliseconds(returned - delivery.arrival), .gaps_ms = {gaps.data(), gaps_count},
+           .accepted_mask = delivery.accepted, .readable_mask = delivery.gpu_readable, .missing_base = base_accepted ? 0u : 1u,
+           .pacing_mask = pacing},
+          run.multiplier, dynamic_fg::Evidence::PHYSICAL)) {
+    if (external_unknown || missing_vrr) {
+      // A whole interval without this display or bound can close a trial
+      // without evidence, but cannot score it or train a new move.
+      feedback->comparable = false;
+      state.last_window.reset();
+      issued(state.controller.Observe(*feedback, comparison_goal, state.conversion_cost, &state.costs[run.multiplier]));
+      return;
+    }
+    // Mixed ownership changes which scores can be compared, not which
+    // changes already failed at this target and workload.
+    if (state.last_window && state.last_window->multiplier == run.multiplier && feedback->pacing_mask != 0
+        && state.last_window->pacing_mask != 0 && state.last_window->pacing_mask != feedback->pacing_mask) {
+      state.controller.InvalidateSamples();
+    }
+    state.last_window = feedback;
+    state.measured_begin = state.sample_begin;
+    state.measured_at = returned;
+    state.window_serial = ++next_dynamic_window_;
+    // The pure controller keeps the trial state. Use the measured switch
+    // cost for its first comparable result, then price new neighbor moves.
+    issued(state.controller.Observe(*feedback, state.goal, state.conversion_cost, &state.costs[run.multiplier]));
+    state.conversion_cost = {};
+  }
+}
+
+inline void AsyncWindow::PublishDynamicStatus(const Settings& settings) noexcept {
+  VfgDynamicStatusDxgi status;
+  const auto& state = dynamic_;
+  if (settings.dynamic.enabled && settings.enabled && state.intent != 0) {
+    status = {.generation = state.scope ? state.scope->generation : 0, .intent = state.intent,
+              .desired = state.requested,
+              .applied = (state.applied_intent == state.intent && state.delivery == VfgDynamicDeliveryState::CONFIRMED
+                                  && state.applied == state.requested
+                              ? state.applied : 0),
+              .maximum = state.options.maximum,
+              .target_fps = state.options.target_fps, .nexus_limit = state.scope ? state.scope->limits.nexus_output : 0,
+              .driver_limit = state.scope ? state.scope->limits.external_output : 0,
+              .goal = state.goal.effective, .target = state.goal.requested,
+              .target_source = static_cast<uint32_t>(state.goal.source),
+              .last_confirmed = (confirmed_mode_.model == settings.model ? confirmed_mode_.multiplier : 0),
+              .group_accepted_mask = state.group_accepted_mask,
+              .delivery = state.delivery, .preparation = state.preparation,
+              .allocation_refused = (state.refused & (1u << state.requested)) != 0,
+              .driver_limit_configured = output_.OutputLinkEvidence().driver_configured};
+    if (state.scope && state.scope->limits.display == dynamic_fg::DisplayMode::FIXED_FULL_SCAN) {
+      status.full_refresh_capacity = state.scope->limits.refresh_hz;
+    }
+    if (state.applied_intent == state.intent && state.last_window
+        && state.last_window->multiplier == state.applied && state.applied == state.requested) {
+      const auto& sample = *state.last_window;
+      status.window_serial = state.window_serial;
+      status.end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(state.measured_at.time_since_epoch()).count();
+      status.begin_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(state.measured_begin.time_since_epoch()).count();
+      status.split_fps[0] = sample.left_fps;
+      status.split_fps[1] = sample.right_fps;
+      status.accepted_fps = sample.Fps();
+      status.source_fps = sample.source_fps;
+      if (sample.accepted_phases[0] > 0 && sample.missing_base == 0) {
+        status.accepted_multiplier = sample.shown / sample.accepted_phases[0];
+      }
+      status.proxy_error = sample.Error();
+      status.rate_comparable = sample.Valid();
+    }
+  }
+  if (status != dynamic_status_ && SUCCEEDED(chain_->SetPrivateData(NVIDIA_VFG_DYNAMIC_STATUS_DXGI, sizeof(status), &status))) {
+    dynamic_status_ = status;
+  }
+}
+
 inline void AsyncWindow::CancelModelPreparation() noexcept {
   model_reset_requested_ = true;
+  source_attempt_.reset();
+  previous_run_ = {};
+  prior_source_wait_ = {};
+  if (dynamic_.intent != 0) dynamic_ = {};
+  if (dynamic_status_.intent != 0) PublishDynamicStatus(output_.OutputSettings());
   source_cadence_ = {};
   source_feedback_ = {};
   source_status_ = {};
@@ -736,12 +1159,14 @@ inline void AsyncWindow::Consume() noexcept {
       // Discard the source attempt while the same window still owns the
       // physical chain. BeginResize and destruction release the output.
       output_.Disable(Window::ResetScope::SOURCE);
+      if (dynamic_status_.intent != 0) PublishDynamicStatus(output_.OutputSettings());
     }
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
     const Window::Backpressure backpressure{copied_.Get(), queued_base_, draining_, slot.model_cancelled,
                                            slot.source_settings, slot.source_budget, slot.source_budget.Current(),
-                                           slot.source_driver_clock, slot.queued_base.accepted < slot.source_budget_due};
+                                           slot.source_driver_clock, slot.queued_base.accepted < slot.source_budget_due,
+                                           slot.run, slot.frame.source_epoch, slot.frame.source_sequence};
     queued_base_.store(nullptr, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;
@@ -763,7 +1188,7 @@ inline void AsyncWindow::Consume() noexcept {
       try {
         if (!prepared) {
           output_.Prepare(frame, &receipt, slot.arrival, slot.arrival_qpc, copied_.Get(), slot.copy_value,
-                          &model, slot.intake_wait, slot.received_uncapped);
+                          &model, slot.intake_wait, slot.received_uncapped, slot.run);
           prepared = true;
         }
         if (prepared) {
@@ -782,6 +1207,7 @@ inline void AsyncWindow::Consume() noexcept {
     output_.CloseModelOutput(model);
     uint64_t value = 0;
     const auto sealed = output_.SignalDisplayTail(&value);
+    auto delivery = output_.TakeDynamicDelivery();
     lock.lock();
     read_value_ = value;
     slot.read_value = value;
@@ -790,7 +1216,82 @@ inline void AsyncWindow::Consume() noexcept {
     if (FAILED(sealed)) transfer_error_ = sealed;
     output_.Query(&status_);
     status_.last_present_result = result;
-    const auto settings = settings_();
+    const auto settings = output_.OutputSettings();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto prior_intent = dynamic_.intent;
+    const auto prior_window = dynamic_.window_serial;
+#endif
+    if (SUCCEEDED(sealed) && !slot.model_cancelled.load(std::memory_order_acquire)
+        && !draining_.load(std::memory_order_relaxed)) {
+      if (delivery && delivery->usable) {
+        ObserveDynamic(slot, *delivery, settings);
+      } else if (result == S_OK && slot.run.admission != 0
+                 && status_.last_source_epoch == frame.source_epoch && status_.last_source_sequence == frame.source_sequence) {
+        const auto closed = output_.LastClosedMode();
+        if (!slot.run.dynamic && frame.enabled && closed.multiplier != 0) {
+          confirmed_mode_ = closed;
+        } else if (closed.multiplier == 0 && settings.enabled && settings.dynamic.enabled && dynamic_.intent != 0
+                   && dynamic_.options == settings.dynamic && dynamic_.scope
+                   && dynamic_.scope->source_epoch == frame.source_epoch
+                   && (!frame.enabled || (delivery && delivery->run.intent == dynamic_.intent))) {
+          // This writer still accepted B although its source was ineligible for generation.
+          // Discard the comparable sample, not the last physically confirmed mode.
+          dynamic_.group_accepted_mask = 1;
+          dynamic_.delivery = VfgDynamicDeliveryState::UNAVAILABLE;
+          dynamic_.preparation = receipt.result;
+          dynamic_.window.Reset();
+          dynamic_.last_window.reset();
+          dynamic_.last_source = 0;
+        }
+      }
+    }
+    if (settings.dynamic.enabled || dynamic_status_.intent != 0) PublishDynamicStatus(settings);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = xefg_stage_timing;
+    if (delivery && slot.arrival_qpc != 0 && trace::Enabled()) {
+      uint32_t metered = 0;
+      for (uint32_t phase = 0; phase < delivery->run.multiplier; ++phase) {
+        if (delivery->pictures[phase].pacing == PacingOwner::NVIDIA_DRIVER) metered |= 1u << phase;
+      }
+      TraceLoggingWrite(trace::Provider(), "StandaloneVfgDynamicGroup", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_), "PhysicalSwapChain"),
+          TraceLoggingUInt64(delivery->generation, "WindowGeneration"),
+          TraceLoggingUInt64(delivery->source_epoch, "SourceEpoch"), TraceLoggingUInt64(delivery->source_sequence, "SourceSequence"),
+          TraceLoggingUInt64(slot.arrival_qpc, "SourceArrivalQpc"), TraceLoggingUInt64(delivery->run.admission, "Admission"),
+          TraceLoggingUInt64(delivery->run.intent, "GroupIntent"), TraceLoggingUInt64(dynamic_.intent, "IntentAfterGroup"),
+          TraceLoggingUInt64(delivery->clock_epoch, "PacingEpoch"), TraceLoggingUInt64(delivery->external_clock, "ExternalClock"),
+          TraceLoggingUInt64(delivery->run.nr_workload, "NrWorkload"), TraceLoggingUInt32(delivery->run.multiplier, "Committed"),
+          TraceLoggingUInt32(dynamic_.requested, "Desired"), TraceLoggingUInt32(dynamic_status_.applied, "Applied"),
+          TraceLoggingUInt32(dynamic_status_.last_confirmed, "LastConfirmed"),
+          TraceLoggingUInt32(static_cast<uint32_t>(dynamic_status_.delivery), "DeliveryState"),
+          TraceLoggingUInt32(delivery->limits.nexus_output, "NexusLimit"),
+          TraceLoggingUInt32(static_cast<uint32_t>(delivery->limits.display), "DisplayMode"),
+          TraceLoggingUInt32(delivery->accepted, "AcceptedMask"), TraceLoggingUInt32(delivery->gpu_readable, "GpuReadableMask"),
+          TraceLoggingUInt32(metered, "NvidiaMeteredMask"), TraceLoggingUInt32(delivery->pictures[0].ordinal, "BasePresentOrdinal"),
+          TraceLoggingUInt32(delivery->refused_multipliers, "RefusedModes"),
+          TraceLoggingUInt32(static_cast<uint32_t>(delivery->preparation), "Preparation"),
+          TraceLoggingUInt32(static_cast<uint32_t>(prior_intent != dynamic_.intent || prior_window != dynamic_.window_serial
+                       ? dynamic_.decision.action : dynamic_fg::Action::HOLD), "Decision"),
+          TraceLoggingHResult(result, "BaseResult"), TraceLoggingBool(delivery->usable, "EligibleOutput"));
+      if (dynamic_.window_serial != prior_window && dynamic_.last_window) {
+        const auto& sample = *dynamic_.last_window;
+        TraceLoggingWrite(trace::Provider(), "StandaloneVfgDynamicWindow", TraceLoggingLevel(5),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_), "PhysicalSwapChain"),
+            TraceLoggingUInt64(delivery->generation, "WindowGeneration"),
+            TraceLoggingUInt64(delivery->run.intent, "GroupIntent"), TraceLoggingUInt64(dynamic_.window_serial, "WindowSerial"),
+            TraceLoggingUInt32(sample.multiplier, "Applied"), TraceLoggingFloat64(sample.seconds, "Seconds"),
+            TraceLoggingBool(sample.Valid(), "Comparable"),
+            TraceLoggingFloat64(sample.Fps(), "AcceptedFps"), TraceLoggingFloat64(sample.source_fps, "SourceFps"),
+            TraceLoggingFloat64(sample.left_fps, "LeftFps"), TraceLoggingFloat64(sample.right_fps, "RightFps"),
+            TraceLoggingFloat64(dynamic_.goal.requested, "SoftTarget"), TraceLoggingFloat64(dynamic_.goal.effective, "EffectiveTarget"),
+            TraceLoggingFloat64(sample.base_age_p95.value_or(-1.), "BaseAcceptanceAgeP95Ms"),
+            TraceLoggingFloat64(sample.gap_p95.value_or(-1.), "AcceptanceGapP95Ms"),
+            TraceLoggingFloat64(dynamic_fg::ExcessHoldP95(sample.gap_p95, sample.Fps()).value_or(-1.), "AcceptanceExcessHoldP95Ms"),
+            TraceLoggingUInt32(sample.late_phase_mask, "MissingPhaseMask"), TraceLoggingUInt32(sample.missing_base, "MissingBases"));
+      }
+    }
+#endif
+    const auto multiplier = slot.run.Multiplier(settings);
     bool backend_became_ready = false;
     if (frame.enabled && (settings.output_fps != 0 || SourceDriverClock(settings, slot.sync, slot.flags)) && !slot.model_cancelled.load(std::memory_order_acquire)) {
       VfgStatusDxgi vfg_status{};
@@ -798,7 +1299,7 @@ inline void AsyncWindow::Consume() noexcept {
       if (SUCCEEDED(chain_->GetPrivateData(NVIDIA_VFG_STATUS_DXGI, &status_size, &vfg_status))
           && status_size == sizeof(vfg_status)) {
         backend_became_ready = vfg_status.availability == VfgAvailability::READY
-            && vfg_status.model == settings.model && vfg_status.multiplier == settings.multiplier
+            && vfg_status.model == settings.model && vfg_status.multiplier == multiplier
             && source_status_.model == vfg_status.model && source_status_.multiplier == vfg_status.multiplier
             && source_status_.availability != VfgAvailability::DISABLED
             && source_status_.availability != VfgAvailability::READY;
@@ -814,13 +1315,15 @@ inline void AsyncWindow::Consume() noexcept {
     // accepted during this B's turn, even when the B had to retry.
     if (result != S_OK || FAILED(sealed) || !frame.enabled || !slot.source_settings.enabled
         || slot.model_cancelled.load(std::memory_order_acquire) || draining_.load(std::memory_order_relaxed)
-        || settings != slot.source_settings || status_.last_source_epoch != frame.source_epoch
+        || !SameSourceBudget(slot.source_settings, settings, slot.run.multiplier != 0)
+        || status_.last_source_epoch != frame.source_epoch
         || status_.last_source_sequence != frame.source_sequence || status_.generated_callbacks < generated_before) {
       source_feedback_ = {};
-    } else if (backend_became_ready || source_feedback_.settings != settings || source_feedback_.epoch != frame.source_epoch
-               || source_feedback_.sequence != frame.source_sequence - 1) {
+    } else if (backend_became_ready || !SameSourceBudget(source_feedback_.settings, settings, slot.run.multiplier != 0)
+               || source_feedback_.run.Multiplier(source_feedback_.settings) != multiplier
+               || source_feedback_.epoch != frame.source_epoch || source_feedback_.sequence != frame.source_sequence - 1) {
       // A loaded or recovered backend gets one new chance at the full source cadence.
-      source_feedback_ = {.settings = settings, .epoch = frame.source_epoch, .sequence = frame.source_sequence};
+      source_feedback_ = {.settings = settings, .run = slot.run, .epoch = frame.source_epoch, .sequence = frame.source_sequence};
     } else {
       constexpr uint32_t EMPTY_PAIRS_BEFORE_SUSPEND = 4;
       constexpr uint32_t PRODUCTIVE_PAIRS_BEFORE_RESUME = 2;
@@ -829,7 +1332,7 @@ inline void AsyncWindow::Consume() noexcept {
       const auto generated = status_.generated_callbacks - generated_before;
       if (feedback.suspended) {
         feedback.productive_pairs = (generated != 0 ? feedback.productive_pairs + 1 : 0);
-        if (generated >= settings.multiplier - 1 || feedback.productive_pairs >= PRODUCTIVE_PAIRS_BEFORE_RESUME) {
+        if (generated >= multiplier - 1 || feedback.productive_pairs >= PRODUCTIVE_PAIRS_BEFORE_RESUME) {
           feedback.suspended = false;
           feedback.empty_pairs = 0;
           feedback.productive_pairs = 0;
@@ -842,9 +1345,9 @@ inline void AsyncWindow::Consume() noexcept {
     }
     // The preceding result can withdraw the offer while this B is already
     // queued and its application's source wait has not returned yet.
-    if (queued_ != nullptr && (!SourceBudgetEligible(queued_->source_settings)
+    if (queued_ != nullptr && (!SourceBudgetEligible(queued_->source_settings, queued_->run)
         || !SourceBudgetOffer(Clock::now(), queued_->source_budget_due,
-                              SourceBudgetAvailable(queued_->source_settings, queued_->frame.source_epoch))
+                              SourceBudgetAvailable(queued_->source_settings, queued_->frame.source_epoch, queued_->run))
         || source_cadence_.epoch != queued_->frame.source_epoch || source_cadence_.sequence != queued_->frame.source_sequence)) {
       queued_->source_budget.Publish(0);
     }
@@ -857,6 +1360,7 @@ inline void AsyncWindow::Disable() noexcept {
   DiscardStaged();
   reuse_source_storage_ = false;
   retained_storage_ = {};
+  confirmed_mode_ = {};
   reset_requested_ = true;
   CancelModelPreparation();
 }

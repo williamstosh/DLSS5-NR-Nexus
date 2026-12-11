@@ -49,7 +49,7 @@ Nexus uses game depth when available and a fixed plane otherwise. The **Optical 
 | Feature | What you can use it for |
 | --- | --- |
 | **Estimate missing motion** | Turn on **Optical flow estimation** to use NVIDIA Optical Flow or AMD Optical Flow when game motion is unavailable. Present NR, Nexus DLAA and independent FG prefer valid game depth and use a fixed plane when depth is missing. Optical flow estimation is off by default. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
-| **Independent frame generation** | Enable independent FG in a compatible game without active FG, even with NR off. NVIDIA VFG uses color frames, needs no optical flow and can use NVIDIA driver pacing; enable estimation for paths that require it. Compatible DX11 Bridge/DX12 windows default to Intel XeSS-FG; Vulkan uses AMD FSR. Nexus-estimated guides are the general route. Selected DirectX paths can instead use game guides that pass their checks; native motion and depth are not a general independent FG capability. Compatible DX11 and DX12 windows can use 3× or 4× XeSS-FG with selectable pacing. With estimated optical flow, independent FG worked in menus and pre-rendered cutscenes in Mafia: Definitive Edition. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
+| **Independent frame generation** | Enable independent FG in a compatible game without active FG, even with NR off. NVIDIA VFG uses color frames, needs no optical flow and can use NVIDIA driver pacing at 3× and above; enable estimation for paths that require it. Compatible DX11 Bridge/DX12 windows default to Intel XeSS-FG; Vulkan uses AMD FSR. Nexus-estimated guides are the general route. Selected DirectX paths can instead use game guides that pass their checks; native motion and depth are not a general independent FG capability. Compatible DX11 and DX12 windows can use 3× or 4× XeSS-FG with selectable pacing. VFG and XeSS-FG also offer Dynamic multiplier selection for a target FPS. With estimated optical flow, independent FG worked in menus and pre-rendered cutscenes in Mafia: Definitive Edition. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
 | **Foveated NR and optical-flow accumulation** | Prioritize detail in an adjustable area, and use motion to stabilize NR edits across frames. Both work with the other quality controls on compatible paths. [Quality controls](docs/USER_GUIDE.md#en-quality) |
 | **Nexus optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. Use it on a compatible path with the game's and other add-ons' temporal upscaling and DLAA disabled. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
 | **Set a target FPS and adjust NR resolution automatically** | Set a target output FPS including generated frames, a minimum scale and Default or 2–15 levels. Choose Prepare all levels or experimental On-demand preparation. NR lowers its resolution one level at a time while FPS stays below target, holds at the exact target and tries a higher level only with sustained FPS headroom. [Adaptive resolution and supported paths](docs/USER_GUIDE.md#en-adaptive-resolution) |
@@ -76,16 +76,16 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 <a id="en-install"></a>
 ### Download, install and use
 
-**[Download v1.2.0 (Windows x64 ZIP)](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.2.0#release-assets)** · **[View latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
+**[Download v1.3.0 (Windows x64 ZIP)](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.3.0#release-assets)** · **[View latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
 
 Choose the Windows x64 installation ZIP under **Assets** on the release page.
 
-**Requirements.** Use Windows x64. The v1.2.0 ZIP includes `dxgi.dll`, an x64 full Add-on build of ReShade 6.8.0 from upstream source, and `nvngx_dlss.dll` (NVIDIA DLSS SR) for Nexus DLAA. The `nexus-temporal/` folder includes the AMD FidelityFX, Intel XeSS-FG/XeLL and NVIDIA VFG (runtime and model). VFG does not require a separate SDK or manual path.
+**Requirements.** Use Windows x64. The v1.3.0 ZIP includes `dxgi.dll`, an x64 full Add-on build of ReShade 6.8.0 from upstream source, and `nvngx_dlss.dll` (NVIDIA DLSS SR) for Nexus DLAA. The `nexus-temporal/` folder includes the AMD FidelityFX, Intel XeSS-FG/XeLL and NVIDIA VFG (runtime and model). VFG does not require a separate SDK or manual path.
 
 1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
 2. For a fresh **DX11 or DX12** installation with no conflicting proxy, place the bundled **`dxgi.dll`** beside the actual game EXE. Keep its filename as supplied. If you already use ReShade or OptiScaler, or there is already a `dxgi.dll` there, keep those files and use your existing setup. For **Vulkan**, use the supported ReShade installation for that API. Renaming `dxgi.dll` does not install the Vulkan layer. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
 3. Copy **`renodx-dlss5.addon64`** and the entire **`nexus-temporal/`** folder to the active ReShade Add-on directory. Follow `AddonPath` if configured.
-4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.2.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Put `nvngx_dlssnr.dll` beside the add-on or game EXE without renaming it. This community build targets GeForce RTX 20–50 series.
+4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.3.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Put `nvngx_dlssnr.dll` beside the add-on or game EXE without renaming it. This community build targets GeForce RTX 20–50 series.
 5. **For Nexus optical-flow DLAA:** Put the bundled `nvngx_dlss.dll` beside the add-on only if there is no compatible SR DLL there. Keep the game's own SR files.
 6. Start the game and open ReShade, usually with **Home**. Under **Add-ons → NR Nexus**, enable **Optical flow estimation** only for features that need it; NVIDIA VFG works with it off. Press **F11** to check NR and frame-generation status. [Installation troubleshooting](docs/USER_GUIDE.md#en-status)
 
@@ -310,7 +310,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 | 能力 | 玩家用途 |
 | --- | --- |
 | **补足缺失的运动矢量** | 开启**光流估算**后，缺少游戏运动矢量时可用 NVIDIA 光流或 AMD 光流。Present NR、Nexus DLAA 和独立补帧优先使用有效的游戏深度，缺少深度时使用固定平面。光流估算默认关闭。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
-| **独立补帧** | 未启用其他补帧的兼容游戏可使用独立补帧，关闭 NR 时也能使用。NVIDIA VFG 直接用颜色帧，不需要光流，可选 NVIDIA 驱动排帧；其他需要估算运动的路径按需开启光流。兼容 DX11 Bridge／DX12 窗口默认用 Intel XeSS-FG；Vulkan 使用 AMD FSR。独立补帧通常使用 Nexus 估算引导；部分 DirectX 路径可采用通过检查的原生引导，不是所有后端都支持原生运动和深度。兼容的 DX11／DX12 窗口可采用 3×／4× XeSS-FG，并选择排帧方案。使用估算光流时，《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
+| **独立补帧** | 未启用其他补帧的兼容游戏可使用独立补帧，关闭 NR 时也能使用。NVIDIA VFG 直接用颜色帧，不需要光流，3× 及更高倍率可选 NVIDIA 驱动排帧；其他需要估算运动的路径按需开启光流。兼容 DX11 Bridge／DX12 窗口默认用 Intel XeSS-FG；Vulkan 使用 AMD FSR。独立补帧通常使用 Nexus 估算引导；部分 DirectX 路径可采用通过检查的原生引导，不是所有后端都支持原生运动和深度。兼容的 DX11／DX12 窗口可采用 3×／4× XeSS-FG，并选择排帧方案。VFG 和 XeSS-FG 也可按目标输出帧率自动选档。使用估算光流时，《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
 | **中心画质优先与光流累积** | 在可调区域优先保留细节，并利用运动信息稳定连续帧的 NR 编辑。兼容路径下可以与其他画质控件搭配。[画质设置](docs/USER_GUIDE.md#zh-quality) |
 | **Nexus 光流 DLAA** | 在游戏输出分辨率平滑边缘，无需放大画面。适用于兼容路径，使用前关闭游戏及其他插件的时域超分和 DLAA。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
 | **设定目标帧率，自动调整 NR 分辨率** | 设置含生成帧的目标输出 FPS、最低比例和默认或 2–15 档，选择全档预备或按需备档（实验）。持续欠帧时逐档降低 NR 分辨率，恰好达标即保持，持续有帧率余量才试升。[自适应分辨率与支持范围](docs/USER_GUIDE.md#zh-adaptive-resolution) |
@@ -337,16 +337,16 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-install"></a>
 ### 下载、安装与使用
 
-**[下载 v1.2.0（Windows x64 ZIP）](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.2.0#release-assets)** · **[查看最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
+**[下载 v1.3.0（Windows x64 ZIP）](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.3.0#release-assets)** · **[查看最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
 
 在版本页面的 **Assets** 列表选择 Windows x64 安装 ZIP。
 
-**运行条件。** 需要 Windows x64。v1.2.0 安装包的 `dxgi.dll` 是从上游源码构建的 x64 ReShade 6.8.0 完整 Add-on 版。包内的 `nvngx_dlss.dll`（NVIDIA DLSS SR）供 Nexus DLAA 使用。`nexus-temporal/` 内有 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。VFG 无需另装 SDK 或手填路径。
+**运行条件。** 需要 Windows x64。v1.3.0 安装包的 `dxgi.dll` 是从上游源码构建的 x64 ReShade 6.8.0 完整 Add-on 版。包内的 `nvngx_dlss.dll`（NVIDIA DLSS SR）供 Nexus DLAA 使用。`nexus-temporal/` 内有 AMD FidelityFX、Intel XeSS-FG／XeLL 及 NVIDIA VFG 运行库和模型。VFG 无需另装 SDK 或手填路径。
 
 1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
 2. **DX11 或 DX12** 首次安装且没有代理 DLL 冲突时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法。**Vulkan** 请沿用适用于该 API 的 ReShade 安装方式，改 `dxgi.dll` 文件名无法安装 Vulkan 层。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)
 3. 将 **`renodx-dlss5.addon64`** 和整个 **`nexus-temporal/`** 放到 ReShade 实际加载的 Add-on 目录；已配置 `AddonPath` 时使用该路径。
-4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.2.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原文件名，放到插件旁或游戏 EXE 旁。这个社区版本面向 GeForce RTX 20–50 系列。
+4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.3.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原文件名，放到插件旁或游戏 EXE 旁。这个社区版本面向 GeForce RTX 20–50 系列。
 5. **用于 Nexus 光流 DLAA：** 插件旁缺少兼容 SR DLL 时，放入包内的 `nvngx_dlss.dll`。保留游戏自带 SR 文件。
 6. 启动游戏并打开 ReShade（通常按 **Home**），在 **Add-ons → NR Nexus** 只在功能需要估算运动时开启**光流估算**；NVIDIA VFG 可关闭光流使用。按 **F11** 查看 NR 与补帧状态。[安装排查](docs/USER_GUIDE.md#zh-status)
 

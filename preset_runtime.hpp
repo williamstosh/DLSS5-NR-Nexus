@@ -288,10 +288,20 @@ inline presets::Document DefaultsDocument(int target) {
   return document;
 }
 
-inline std::vector<Difference> Preview(const presets::Document& document, bool compatibility, bool builtin_reset = false) {
+inline std::vector<Difference> Preview(const presets::Document& document, bool compatibility,
+                                       bool builtin_reset = false, bool restore_missing = false) {
   RuntimeLock lock(runtime_mutex);
   std::vector<Difference> differences;
   Json settings = document.settings;
+  if (!restore_missing) {
+    // An old multiplier key represented fixed mode. Undo only restores the
+    // values that actually changed; it is not an old preset to migrate.
+    const auto restore_fixed_mode = [&](const Setting& multiplier, const Setting& dynamic) {
+      if (settings.contains(multiplier.key) && !settings.contains(dynamic.key)) settings[dynamic.key] = 0u;
+    };
+    restore_fixed_mode(kSetIndependentVfgMultiplier, kSetIndependentVfgDynamic);
+    restore_fixed_mode(kSetXeFGInterpolations, kSetIndependentXeFGDynamic);
+  }
   const auto keep_legacy_mode = look::MigrateAccumulationSettings(
       &settings, look::accumulation_migration::Input::PARTIAL);
   for (uint32_t pass = 0; pass < kMaxNrPasses; ++pass) {
@@ -408,7 +418,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
                   bool restore_missing = false, const ScopeSnapshot* restore_scope = nullptr, bool builtin_reset = false,
                   const Json* expected = nullptr) {
   SettleSlider(true);
-  auto differences = Preview(document, compatibility, builtin_reset);
+  auto differences = Preview(document, compatibility, builtin_reset, restore_missing);
   if (!restore_missing && !document.settings.contains("UiHudAnchor")
       && (document.settings.contains("UiHudX") || document.settings.contains("UiHudY"))) {
     // Old full profiles own percentage placement; a current anchor must not mask it.

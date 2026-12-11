@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <thread>
+#include <utility>
 
 #include "standalone_vfg_window_cases.hpp"
 
@@ -16,7 +18,7 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 struct WindowPacingFixture {
   enum class Scenario {
     LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY, PUBLISHED_DURING_BASE_COPY,
-    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE
+    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE, FIXED_TWO_NEXUS, AUTO_TWO_NEXUS
   };
 
   using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
@@ -39,7 +41,7 @@ struct WindowPacingFixture {
   static void CheckReusableSourceSnapshots(d3d12_test::Gpu* gpu) {
     using d3d12_test::Check;
     using standalone_vfg_window_cases::Upload;
-    AsyncWindow window(nullptr);
+    AsyncWindow window(+[]() noexcept { return Settings{}; });
     window.reuse_source_storage_ = true;
     Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&window.copied_)))
               && SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&window.displayed_reads_))),
@@ -131,6 +133,532 @@ struct WindowPacingFixture {
           "sources remain independently owned during disable");
   }
 
+  static void CheckDynamicFeedback() {
+    using namespace std::chrono_literals;
+    {
+      static Settings raw;
+      raw = {.enabled = true, .output_fps = 105, .dynamic = {.enabled = true, .target_fps = 116}};
+      AsyncWindow window(+[]() noexcept { return raw; });
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 105,
+                       "unlinked VFG source and physical settings share the saved independent cap");
+      raw.dynamic.target_as_limit = true;
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 116 && raw.output_fps == 105,
+                       "VFG's physical and source settings read the linked manual target without overwriting the old cap");
+      raw.dynamic.enabled = false;
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 105,
+                       "the original VFG cap returns when the player selects a fixed mode");
+      raw.output_fps = 0;
+      raw.dynamic.target_fps = 100;
+      window.output_.pacing_sync_ = 0;
+      window.output_.PublishDriverClock(116);
+      const auto clock = window.output_.DriverClock(0, DXGI_PRESENT_ALLOW_TEARING);
+      raw.dynamic.enabled = true;
+      d3d12_test::Check(static_cast<uint32_t>(clock) == 116 && window.output_.OutputSettings().output_fps == 0
+                            && window.output_.DriverClock(0, DXGI_PRESENT_ALLOW_TEARING) == clock,
+                       "the fixed output's actual driver clock displaces a new linked cap before Auto starts");
+
+      window.output_.PublishDriverClock(0);
+      const auto display = dynamic_fg::Limits{.refresh_hz = 120., .display = dynamic_fg::DisplayMode::VRR};
+      auto& reference = window.output_.auto_output_reference_;
+      reference.Observe(display, 0, true, true);
+      window.output_.output_link_reference_.store(reference.value);
+      raw.dynamic.target_fps = 0;
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 116,
+                        "the display reference can start a linked Auto cap while freshly verified");
+      raw.dynamic.enabled = false;
+      window.output_.display_foreground_ = true;
+      window.output_.RefreshDisplayVrr();
+      raw.dynamic.enabled = true;
+      d3d12_test::Check(window.output_.OutputSettings().output_fps == 0,
+                        "a missing fixed-mode observation cannot start a new linked cap from a stale Auto reference");
+    }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const Settings settings{.enabled = true, .multiplier = 4,
+                              .dynamic = {.enabled = true, .maximum = 4, .target_fps = 116}};
+      input.StartDynamic(settings.dynamic, settings.multiplier);
+      AsyncWindow::Slot slot;
+      slot.frame.source_epoch = 7;
+      slot.frame.source_sequence = 1;
+      slot.run = {.multiplier = 4, .dynamic = true, .intent = input.dynamic_.intent, .admission = 1};
+      slot.queued_base.accepted = Clock::time_point{100ms};
+      DynamicDelivery delivered{.limits = {.nexus_output = 116}, .run = slot.run, .generation = 1,
+          .clock_epoch = 1, .source_epoch = 7, .source_sequence = 1, .model = settings.model,
+          .arrival = Clock::time_point{90ms}, .completed = Clock::time_point{133ms},
+          .accepted = 1, .usable = true, .preparation = WindowResult::WARMING};
+      input.ObserveDynamic(slot, delivered, settings);
+      d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.applied == 0,
+                       "a warmed or partial base is not an applied multiplier or a capability failure");
+      slot.frame.source_sequence = 2;
+      slot.run.admission = 2;
+      delivered.run = slot.run;
+      delivered.source_sequence = 2;
+      delivered.arrival = Clock::time_point{124ms};
+      delivered.completed = Clock::time_point{167ms};
+      delivered.refused_multipliers = 1u << 4;
+      delivered.preparation = WindowResult::FAILED;
+      input.ObserveDynamic(slot, delivered, settings);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.applied == 0
+                           && input.dynamic_.decision.action == dynamic_fg::Action::REFUSED,
+                       "a real first-mode refusal selects a legal neighbor without labeling the fault as a policy base");
+      slot.frame.source_sequence = 3;
+      slot.run = {.multiplier = 3, .dynamic = true, .intent = input.dynamic_.intent, .admission = 3};
+      delivered.run = slot.run;
+      delivered.source_sequence = 3;
+      delivered.arrival = Clock::time_point{158ms};
+      delivered.completed = Clock::time_point{193ms};
+      delivered.accepted = 7;
+      delivered.pictures[0] = {.returned = Clock::time_point{193ms}, .ordinal = 5, .clock_epoch = 1};
+      delivered.pictures[1] = {.returned = Clock::time_point{175ms}, .ordinal = 3, .clock_epoch = 1};
+      delivered.pictures[2] = {.returned = Clock::time_point{184ms}, .ordinal = 4, .clock_epoch = 1};
+      delivered.preparation = WindowResult::READY;
+      input.ObserveDynamic(slot, delivered, settings);
+      d3d12_test::Check(input.dynamic_.applied == 3 && input.dynamic_.refused == (1u << 4),
+                       "the lower choice becomes applied only from its own physical interpolation");
+      const auto deliver_nr = [&](uint64_t actual_workload) {
+        ++slot.frame.source_sequence;
+        slot.run.admission = slot.frame.source_sequence;
+        slot.run.intent = input.dynamic_.intent;
+        slot.run.nr_workload = actual_workload;
+        delivered.run = slot.run;
+        delivered.source_sequence = slot.frame.source_sequence;
+        delivered.nr_edited = true;
+        delivered.arrival += 30ms;
+        delivered.completed += 30ms;
+        slot.queued_base.accepted = delivered.arrival + 1ms;
+        for (auto& picture : delivered.pictures) {
+          if (picture.ordinal != 0) {
+            picture.returned += 30ms;
+            picture.ordinal += 3;
+          }
+        }
+        input.ObserveDynamic(slot, delivered, settings);
+      };
+      for (unsigned n = 0; n < 75 && !input.dynamic_.last_window; ++n) deliver_nr(64u * 43u);
+      const auto same_work = input.dynamic_.intent;
+      d3d12_test::Check(input.dynamic_.applied == 3 && input.dynamic_.last_window
+                           && input.dynamic_.scope->nr_workload == 64u * 43u,
+                       "actual NR geometry is comparable across consecutive groups");
+      deliver_nr(32u * 21u);
+      d3d12_test::Check(input.dynamic_.intent == same_work && input.dynamic_.applied == 3
+                           && !input.dynamic_.last_window && input.dynamic_.scope->nr_workload == 32u * 21u
+                           && input.dynamic_.scope->limits.nexus_output == 116,
+                       "new real NR geometry retires predictions without changing the hard output limit");
+    }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      Settings settings{.enabled = true, .multiplier = 4, .output_fps = 116,
+                        .dynamic = {.enabled = true, .maximum = 2, .target_fps = 24}};
+      WindowFrameDx12 frame{.source_epoch = 7, .source_sequence = 1885, .color_version = 3, .enabled = true};
+      AsyncWindow::Slot slot;
+      slot.frame = frame;
+      slot.run = input.SelectSourceRun(frame, settings);
+      slot.run.admission = frame.source_sequence;
+      slot.queued_base.accepted = Clock::time_point{125ms};
+      DynamicDelivery accepted{.limits = {.nexus_output = 116},
+          .run = slot.run, .generation = 6, .clock_epoch = 17,
+          .source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence, .model = settings.model,
+          .arrival = Clock::time_point{100ms}, .completed = Clock::time_point{144ms},
+          .accepted = 3, .usable = true, .preparation = WindowResult::READY};
+      accepted.pictures[1] = {.returned = Clock::time_point{135ms}, .ordinal = 6207, .clock_epoch = 17};
+      accepted.pictures[0] = {.returned = Clock::time_point{144ms}, .ordinal = 6208, .clock_epoch = 17};
+      input.ObserveDynamic(slot, accepted, settings);
+      d3d12_test::Check(input.dynamic_.applied == 2, "initial two-times is confirmed by its own I and B");
+
+      frame.source_sequence = 1887;
+      settings.dynamic.maximum = 4;
+      const auto first = input.SelectSourceRun(frame, settings);
+      d3d12_test::Check(first.multiplier == 2 && first.intent != slot.run.intent,
+                       "raising the maximum starts with the actually applied mode");
+      settings.dynamic.target_fps = 116;
+      const auto retry = input.SelectSourceRun(frame, settings);
+      d3d12_test::Check(retry.intent == first.intent && retry.multiplier == 2,
+                       "a return-busy attempt keeps its original dynamic decision");
+      frame.source_sequence = 1889;
+      const auto second = input.SelectSourceRun(frame, settings);
+      d3d12_test::Check(second.multiplier == 2 && second.intent != first.intent && input.dynamic_.applied == 0
+                           && !input.dynamic_.last_window && !input.dynamic_.scope,
+                       "adjacent soft edits keep the confirmed mode as a starting point");
+
+      slot.frame = frame;
+      slot.run = second;
+      slot.run.admission = frame.source_sequence;
+      slot.queued_base.accepted = Clock::time_point{215ms};
+      accepted.run = slot.run;
+      accepted.source_sequence = frame.source_sequence;
+      accepted.arrival = Clock::time_point{211ms};
+      accepted.completed = Clock::time_point{230ms};
+      accepted.accepted = 1;
+      accepted.pictures[0] = {.returned = accepted.completed, .ordinal = 6212, .clock_epoch = 17};
+      accepted.pictures[1] = {};
+      accepted.preparation = WindowResult::WARMING;
+      input.ObserveDynamic(slot, accepted, settings);
+      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.applied == 0 && input.dynamic_.window.Empty(),
+                       "the carried starting point never confirms or trains a warmed new intent");
+
+      ++frame.source_sequence;
+      settings.dynamic.enabled = false;
+      d3d12_test::Check(input.SelectSourceRun(frame, settings).Multiplier(settings) == 4,
+                       "leaving dynamic still restores the saved fixed setting");
+      ++frame.source_sequence;
+      settings.dynamic.enabled = true;
+      d3d12_test::Check(input.SelectSourceRun(frame, settings).multiplier == 2 && input.dynamic_.applied == 0,
+                       "reentry without a newly delivered fixed group starts from this output's last real mode");
+      ++frame.source_sequence;
+      settings.dynamic.enabled = false;
+      settings.multiplier = 8;
+      input.confirmed_mode_ = {.multiplier = 8, .model = settings.model};
+      const auto fixed = input.SelectSourceRun(frame, settings);
+      settings.dynamic.enabled = true;
+      const auto pending_fixed = input.SelectSourceRun(frame, settings);
+      d3d12_test::Check(!fixed.dynamic && !pending_fixed.dynamic && pending_fixed.multiplier == 8,
+                       "a retried fixed B's original plan is not replaced by dynamic admission");
+      ++frame.source_sequence;
+      d3d12_test::Check(input.SelectSourceRun(frame, settings).multiplier == 4 && input.dynamic_.applied == 0,
+                       "a real fixed 8x is clipped to the dynamic maximum without applying the new intent");
+      settings.dynamic.enabled = false;
+      settings.multiplier = 4;
+      ++frame.source_sequence;
+      input.SelectSourceRun(frame, settings);
+      input.confirmed_mode_ = {.multiplier = 3, .model = settings.model};
+      settings.dynamic.enabled = true;
+      ++frame.source_sequence;
+      d3d12_test::Check(input.SelectSourceRun(frame, settings).multiplier == 3 && input.dynamic_.applied == 0,
+                       "a same-output real 3x is a better starting point than unexecuted fixed 4x");
+      AsyncWindow another(+[]() noexcept { return Settings{}; });
+      d3d12_test::Check(another.SelectSourceRun(frame, settings).multiplier == 4 && another.dynamic_.applied == 0,
+                       "another output starts from its saved mode rather than this output's confirmation");
+    }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const Settings settings{.enabled = true, .multiplier = 4, .output_fps = 0,
+                              .dynamic = {.enabled = true, .maximum = 2, .target_fps = 24}};
+      input.StartDynamic(settings.dynamic, settings.multiplier);
+      AsyncWindow::Slot slot;
+      const auto close = [&](uint32_t mode, WindowResult preparation, uint32_t accepted_mask = 1) {
+        const auto source = ++slot.frame.source_sequence;
+        slot.frame.source_epoch = 7;
+        slot.run = {.multiplier = mode, .dynamic = true, .intent = input.dynamic_.intent, .admission = source};
+        const auto arrival = Clock::time_point{source * 17ms};
+        slot.queued_base.accepted = arrival + 1ms;
+        DynamicDelivery observed{.limits = {.external_output = 116}, .run = slot.run,
+            .generation = 6, .clock_epoch = 17, .external_clock = (3ull << 32) | 116,
+            .source_epoch = 7, .source_sequence = source, .arrival = arrival, .completed = arrival + 4ms,
+            .accepted = accepted_mask, .usable = true, .preparation = preparation};
+        const auto ordinal = static_cast<uint32_t>(2 * source);
+        observed.pictures[0] = {.returned = observed.completed, .ordinal = ordinal, .clock_epoch = 17,
+            .external_clock = observed.external_clock};
+        observed.pictures[1] = {.returned = arrival + 2ms, .ordinal = ordinal - 1, .clock_epoch = 17,
+            .external_clock = observed.external_clock};
+        input.ObserveDynamic(slot, observed, settings);
+      };
+      for (int n = 0; n < 140; ++n) close(2, WindowResult::WARMING);
+      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.applied == 0,
+                       "normal warming is not evidence for an initial fallback even after two seconds");
+      const auto initial = input.dynamic_.intent;
+      for (int n = 0; n < 150; ++n) close(2, WindowResult::READY);
+      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.applied == 0
+                           && input.dynamic_.intent == initial && !input.dynamic_.last_window
+                           && input.dynamic_.scope->limits.external_output == 116,
+                       "sustained missed interpolation preserves the 2x intent and original external clock");
+      d3d12_test::Check(input.dynamic_.delivery == VfgDynamicDeliveryState::BASE_ONLY && input.dynamic_.group_accepted_mask == 1
+                           && input.dynamic_.transition_outputs == 290,
+                       "real B-only attempts contribute their accepted count, not a multiplier");
+      close(2, WindowResult::READY, 2);
+      d3d12_test::Check(input.dynamic_.applied == 0 && input.dynamic_.delivery == VfgDynamicDeliveryState::UNAVAILABLE,
+                       "a successful I with no successful B does not apply 2x");
+      close(2, WindowResult::READY, 3);
+      d3d12_test::Check(input.dynamic_.applied == 2 && input.dynamic_.delivery == VfgDynamicDeliveryState::CONFIRMED,
+                       "I1 and B of the same attempt confirm 2x");
+      for (int n = 0; n < 122; ++n) close(2, WindowResult::READY);
+      d3d12_test::Check(input.dynamic_.delivery == VfgDynamicDeliveryState::BASE_ONLY
+                           && input.dynamic_.last_window && !input.dynamic_.last_window->Valid()
+                           && input.dynamic_.last_window->shown == input.dynamic_.last_window->groups
+                           && input.dynamic_.last_window->accepted_phases[1] == 0
+                           && input.dynamic_.last_window->late_phase_mask == 2
+                           && input.dynamic_.intent == initial,
+                       "a closed raw B-only window keeps measured output and missing I, never trains successful 2x");
+      close(2, WindowResult::READY, 3);
+      d3d12_test::Check(input.dynamic_.delivery == VfgDynamicDeliveryState::CONFIRMED
+                           && input.dynamic_.intent == initial,
+                       "the same 2x request resumes only on its new real I1 and B");
+    }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      Settings settings{.enabled = true, .multiplier = 2,
+                        .dynamic = {.enabled = true, .maximum = 4, .target_fps = 116}};
+      AsyncWindow::Slot slot;
+      slot.frame = {.source_epoch = 4, .source_sequence = 1, .color_version = 4, .enabled = true};
+      slot.run = input.SelectSourceRun(slot.frame, settings);
+      slot.run.admission = 1;
+      input.ObserveDynamic(slot, {.run = slot.run, .generation = 1, .clock_epoch = 1,
+          .source_epoch = 4, .source_sequence = 1, .model = settings.model,
+          .arrival = Clock::time_point{8ms}, .completed = Clock::time_point{22ms}, .accepted = 1,
+          .refused_multipliers = (1u << 2), .usable = true, .preparation = WindowResult::FAILED}, settings);
+      ++slot.frame.source_sequence;
+      settings.dynamic.maximum = 2;
+      const auto limited = input.SelectSourceRun(slot.frame, settings);
+      ++slot.frame.source_sequence;
+      input.confirmed_mode_ = {.multiplier = 3, .model = settings.model};
+      settings.dynamic.maximum = 4;
+      const auto lifted = input.SelectSourceRun(slot.frame, settings);
+      d3d12_test::Check(limited.multiplier == 2 && lifted.multiplier == 2 && !input.dynamic_.scope,
+                       "editing the maximum alone does not install a previously failed 2x or skip it");
+      ++slot.frame.source_sequence;
+      settings.dynamic.target_fps = 100;
+      const auto retry = input.SelectSourceRun(slot.frame, settings);
+      d3d12_test::Check(retry.multiplier == 2 && retry.intent != slot.run.intent && input.dynamic_.applied == 0
+                           && input.dynamic_.refused == (1u << 2),
+                       "a soft target edit cannot turn an independent refused 2x into a request for untried 3x");
+    }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const Settings settings{.enabled = true, .multiplier = 3,
+                              .dynamic = {.enabled = true, .maximum = 3, .target_fps = 116}};
+      input.StartDynamic(settings.dynamic, settings.multiplier);
+      AsyncWindow::Slot slot;
+      slot.frame.source_epoch = 2;
+      auto arrival = Clock::time_point{100ms};
+      uint32_t ordinal = 0;
+      const auto close = [&](uint32_t mask, Clock::duration interval) {
+        const auto source = ++slot.frame.source_sequence;
+        slot.run = {.multiplier = input.dynamic_.requested, .dynamic = true, .intent = input.dynamic_.intent, .admission = source};
+        arrival += interval;
+        slot.queued_base.accepted = arrival + 1ms;
+        DynamicDelivery observed{.limits = {.external_output = 116}, .run = slot.run,
+            .generation = 7, .clock_epoch = 5, .external_clock = (5ull << 32) | 116,
+            .source_epoch = 2, .source_sequence = source, .model = settings.model,
+            .arrival = arrival, .completed = arrival + 34ms, .accepted = mask, .usable = true,
+            .preparation = WindowResult::READY};
+        for (uint32_t phase = 1; phase < slot.run.multiplier; ++phase) {
+          if ((mask & (1u << phase)) != 0) {
+            observed.pictures[phase] = {.returned = arrival + (8 + 8 * phase) * 1ms, .ordinal = ++ordinal,
+                .clock_epoch = observed.clock_epoch, .external_clock = observed.external_clock};
+          }
+        }
+        observed.pictures[0] = {.returned = observed.completed, .ordinal = ++ordinal,
+            .clock_epoch = observed.clock_epoch, .external_clock = observed.external_clock};
+        input.ObserveDynamic(slot, observed, settings);
+      };
+      for (int n = 0; n < 190 && input.dynamic_.requested == 3; ++n) close(7, 25863us);
+      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.decision.action == dynamic_fg::Action::PROBE_DOWN,
+                       "an actually working 3x starts a real lower trial");
+      for (int n = 0; n < 120 && input.dynamic_.requested == 2; ++n) close(1, 18ms);
+      const auto restore = input.dynamic_.intent;
+      const auto old_serial = input.dynamic_.window_serial;
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE
+                           && input.dynamic_.applied == 3 && input.dynamic_.applied_intent != restore,
+                       "the inconclusive trial restores the last real 3x as a request, not as current delivery");
+      for (int n = 0; n < 360; ++n) close(1, 18ms);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.intent == restore
+                           && input.dynamic_.applied_intent != restore && input.dynamic_.window_serial == old_serial,
+                       "the restored intent cannot learn from B-only sources or repeat the failed lower trial");
+      close(7, 25863us);
+      d3d12_test::Check(input.dynamic_.applied_intent == restore && input.dynamic_.delivery == VfgDynamicDeliveryState::CONFIRMED
+                           && !input.dynamic_.last_window,
+                       "only a new same-source physical pair confirms restored 3x and starts its fresh window");
+    }
+    for (const bool more_sources : {false, true}) {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const Settings settings{.enabled = true, .multiplier = 4,
+                              .dynamic = {.enabled = true, .maximum = 4, .target_fps = 116}};
+      input.StartDynamic(settings.dynamic, settings.multiplier);
+      AsyncWindow::Slot slot;
+      auto at = Clock::time_point{1s};
+      const auto deliver = [&](uint32_t multiplier, Clock::duration cycle, uint64_t intent = 0) {
+        const auto source = ++slot.frame.source_sequence;
+        slot.frame.source_epoch = 7;
+        slot.run = {.multiplier = multiplier, .dynamic = true,
+                    .intent = intent != 0 ? intent : input.dynamic_.intent, .admission = source};
+        at += cycle;
+        slot.queued_base.accepted = at - (more_sources && multiplier == 3 ? 28ms : 33ms);
+        DynamicDelivery delivery{.limits = {.external_output = 116},
+            .run = slot.run, .generation = 1, .clock_epoch = 3, .external_clock = (3ull << 32) | 116,
+            .source_epoch = 7, .source_sequence = source, .model = settings.model,
+            .arrival = at - (more_sources && multiplier == 3 ? 30ms : 35ms), .completed = at,
+            .accepted = (1u << multiplier) - 1, .gpu_readable = ((1u << multiplier) - 1) & ~1u,
+            .usable = true, .preparation = WindowResult::READY};
+        for (uint32_t phase = 1; phase < multiplier; ++phase) {
+          delivery.pictures[phase] = {.returned = at - cycle + cycle * phase / multiplier,
+                                      .ordinal = static_cast<uint32_t>(source * 8 + phase), .clock_epoch = 3, .external_clock = delivery.external_clock};
+        }
+        delivery.pictures[0] = {.returned = at, .ordinal = static_cast<uint32_t>(source * 8 + 7), .clock_epoch = 3};
+        input.ObserveDynamic(slot, delivery, settings);
+      };
+      const auto old = input.dynamic_.intent;
+      for (unsigned n = 0; n < 130 && input.dynamic_.requested == 4; ++n) deliver(4, 34482us);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.applied == 4 && input.dynamic_.intent != old,
+                       "both observed external 116 prefixes try the same adjacent mode");
+      deliver(4, 34482us, old);
+      d3d12_test::Check(input.dynamic_.applied == 4 && input.dynamic_.requested == 3,
+                       "a closed old source is not a success receipt for a new intent");
+      for (unsigned n = 0; n < 100 && input.dynamic_.requested == 3; ++n) {
+        deliver(3, more_sources ? 25862us : 34482us);
+        if (more_sources && input.dynamic_.decision.action == dynamic_fg::Action::ACCEPT_TRIAL) break;
+      }
+      d3d12_test::Check(input.dynamic_.requested == (more_sources ? 3u : 4u)
+                           && input.dynamic_.decision.action == (more_sources ? dynamic_fg::Action::ACCEPT_TRIAL
+                                                                            : dynamic_fg::Action::RESTORE),
+                       "the same physical clock accepts or rejects a probe only from its measured delivery");
+    }
+    enum class TrialChange {
+      OWNER, CLOCK, UNKNOWN_PROFILE, FALLBACK_REFERENCE, UNOBSERVABLE, SWITCH_COST, VRR_MISSING, VRR_DISABLED, LIMIT, REVOKED, MONITOR
+    };
+    for (const auto change : {TrialChange::OWNER, TrialChange::CLOCK, TrialChange::UNKNOWN_PROFILE,
+                              TrialChange::FALLBACK_REFERENCE, TrialChange::UNOBSERVABLE, TrialChange::SWITCH_COST,
+                              TrialChange::VRR_MISSING, TrialChange::VRR_DISABLED,
+                              TrialChange::LIMIT, TrialChange::REVOKED, TrialChange::MONITOR}) {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const bool new_constraint = change == TrialChange::LIMIT || change == TrialChange::REVOKED
+          || change == TrialChange::MONITOR || change == TrialChange::VRR_DISABLED;
+      const bool reacquire = change != TrialChange::OWNER && !new_constraint;
+      const bool tearing_reference = change == TrialChange::FALLBACK_REFERENCE;
+      auto output_mode = (tearing_reference ? dynamic_fg::DisplayMode::TEARING : dynamic_fg::DisplayMode::VRR);
+      bool display_missing = false;
+      const Settings settings{.enabled = true, .multiplier = 3, .prefer_driver_pacing = true,
+                              .dynamic = {.enabled = true, .maximum = 4, .target_fps = (reacquire ? 0u : 116u)}};
+      // Isolate the upper neighbor; this simulated runtime has refused 2x.
+      input.StartDynamic(settings.dynamic, settings.multiplier, 1u << 2, settings.model);
+      AsyncWindow::Slot slot;
+      auto at = Clock::time_point{1s};
+      uint32_t ordinal = 0, profile_cap = 116;
+      uintptr_t monitor = 1;
+      uint64_t epoch = 3, external = (3ull << 32) | 116, driver_limit_epoch = 0;
+      const auto close = [&](Clock::duration step, bool nexus_first, std::optional<uint64_t> first_clock = {},
+                             bool images = true) {
+        const auto source = ++slot.frame.source_sequence;
+        slot.frame.source_epoch = 7;
+        const auto mode = input.dynamic_.requested;
+        slot.run = {.multiplier = mode, .dynamic = true, .intent = input.dynamic_.intent, .admission = source};
+        at += mode * step;
+        const auto arrival = at - 35ms;
+        slot.queued_base.accepted = arrival + 1ms;
+
+        DynamicDelivery delivery{.limits = {.external_output = static_cast<uint32_t>(external), .refresh_hz = 120.,
+                                           .display = output_mode},
+            .run = slot.run, .generation = 1, .clock_epoch = epoch, .external_clock = external,
+            .driver_limit_epoch = driver_limit_epoch, .source_epoch = 7, .source_sequence = source, .display_monitor = monitor, .model = settings.model,
+            .driver_limit_hint = profile_cap, .allow_tearing = true, .display_observation_missing = display_missing,
+            .arrival = arrival, .completed = at, .accepted = (images ? (1u << mode) - 1 : 1u),
+            .gpu_readable = (images ? ((1u << mode) - 1) & ~1u : 0u),
+            .usable = true, .prefer_driver = true, .preparation = WindowResult::READY};
+        for (uint32_t phase = 1; images && phase < mode; ++phase) {
+          delivery.pictures[phase] = {.returned = at - (mode - phase) * step, .ordinal = ++ordinal,
+              .clock_epoch = delivery.clock_epoch,
+              .external_clock = (phase == 1 ? first_clock.value_or(external) : external),
+              .pacing = (phase == 1 && nexus_first ? PacingOwner::NEXUS : PacingOwner::NVIDIA_DRIVER)};
+        }
+        delivery.pictures[0] = {.returned = at, .ordinal = ++ordinal, .clock_epoch = delivery.clock_epoch,
+            .external_clock = delivery.external_clock};
+        input.ObserveDynamic(slot, delivery, settings);
+      };
+      const auto score = [&](Clock::duration step, bool one_nexus = false) {
+        const auto serial = input.dynamic_.window_serial;
+        for (unsigned n = 0; n < 120 && input.dynamic_.window_serial == serial; ++n) close(step, one_nexus && n == 0);
+        d3d12_test::Check(input.dynamic_.window_serial > serial && input.dynamic_.last_window,
+                         "each replay supplies a full physical-count window");
+      };
+      const auto incumbent_step = (change == TrialChange::SWITCH_COST ? 9091us : 8772us);
+      score(incumbent_step);
+      score(incumbent_step);
+      d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.decision.action == dynamic_fg::Action::PROBE_UP,
+                       "a measured deficit at 3x starts a trial of the legal higher mode");
+      if (reacquire) {
+        const auto trial = input.dynamic_.intent;
+        if (change == TrialChange::SWITCH_COST) {
+          for (int n = 0; n < 12; ++n) {
+            close(8772us, false, {}, false);
+          }
+        }
+        const auto old_clock = std::exchange(external, 0);
+        if (change == TrialChange::VRR_MISSING) {
+          ++epoch;
+          display_missing = true;
+          output_mode = dynamic_fg::DisplayMode::TEARING;
+        }
+        if (change == TrialChange::UNKNOWN_PROFILE) {
+          profile_cap = 0;
+        }
+        close(8772us, false, old_clock);
+        d3d12_test::Check(input.dynamic_.intent == trial && input.dynamic_.applied == 4
+                             && input.confirmed_mode_.multiplier == 4 && input.dynamic_.controller.Active() == 3
+                             && input.dynamic_.controller.Changing()
+                             && input.dynamic_.goal.effective
+                                 == (output_mode == dynamic_fg::DisplayMode::TEARING ? 120. : 116.),
+                         "a temporary fallback reference is live, but real 4x does not replace its 3x trial incumbent");
+        if (change == TrialChange::SWITCH_COST) {
+          d3d12_test::Check(input.dynamic_.conversion_cost.changes_lost > 20.,
+                           "the frozen 110-FPS baseline still prices a switch across a lost-clock first 4x receipt");
+        }
+        if (change == TrialChange::UNOBSERVABLE) {
+          for (int n = 0; n < 100 && input.dynamic_.requested == 4; ++n) {
+            close(8621us, false);
+          }
+          d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE
+                               && !input.dynamic_.last_window,
+                           "an entire 116-FPS interval on an unobserved external clock bounds the old trial without a score");
+          continue;
+        }
+        // The returning clock changes identity, not the cap or the goal.
+        profile_cap = 116;
+        external = (5ull << 32) | 116;
+        if (change == TrialChange::VRR_MISSING) {
+          display_missing = false;
+          output_mode = dynamic_fg::DisplayMode::VRR;
+        }
+        ++epoch;
+        close(8772us, false, 0);
+        d3d12_test::Check(!input.dynamic_.last_window && input.dynamic_.window.Empty()
+                             && input.dynamic_.intent == trial && input.dynamic_.controller.Active() == 3,
+                         "mixed clocks cannot finish a trial or pollute its next complete window");
+        score(change == TrialChange::SWITCH_COST ? 8621us : 8772us);
+        d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE,
+                         "the first comparable 4x window still restores when throughput fails to repay the trial");
+        continue;
+      }
+      if (new_constraint) {
+        if (change == TrialChange::LIMIT) {
+          profile_cap = 118;
+          external = (5ull << 32) | profile_cap;
+        } else if (change == TrialChange::REVOKED) {
+          external = 0;
+          ++driver_limit_epoch;
+        } else if (change == TrialChange::VRR_DISABLED) {
+          external = 0;
+          output_mode = dynamic_fg::DisplayMode::TEARING;
+        } else {
+          monitor = 2;
+        }
+        ++epoch;
+        close(8772us, false);
+        d3d12_test::Check(input.dynamic_.applied == 4 && input.dynamic_.controller.Active() == 4
+                             && !input.dynamic_.controller.Changing() && input.dynamic_.goal.effective == 116.,
+                         "an actual new limit or monitor starts a distinct comparison even at the same goal");
+        continue;
+      }
+      score(8772us);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE,
+                       "equal 4x delivery fails its own measured trial");
+      score(8772us);
+      score(8772us, true);
+      d3d12_test::Check(input.dynamic_.last_window->pacing_mask == ((1u << static_cast<unsigned>(PacingOwner::NEXUS))
+                            | (1u << static_cast<unsigned>(PacingOwner::NVIDIA_DRIVER))),
+                       "one physically accepted software I contributes to the mixed owner window");
+      score(8772us);
+      score(8772us);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.applied == 3,
+                       "one software I must not erase a measured rejection and provoke another 4x trial");
+
+      score(10ms);
+      score(10ms);
+      d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.decision.action == dynamic_fg::Action::PROBE_UP,
+                       "a real sustained source slowdown can reopen the higher trial");
+      score(8620us);
+      d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.decision.action == dynamic_fg::Action::ACCEPT_TRIAL,
+                       "genuinely higher physical delivery can still keep 4x");
+    }
+  }
+
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
     Window window(nullptr);
@@ -156,6 +684,36 @@ struct WindowPacingFixture {
                          && clock.ExactTimeOf(3) == pacing::exact::Rational(499999, 10000)
                          && clock.ExactTimeOf(4) == exact + pacing::exact::Rational(50, 3),
                       "DXGI QPC and fixed opportunities keep their actual anchor on the source clock");
+
+    AsyncWindow input(+[]() noexcept { return Settings{}; });
+    Settings selected{.enabled = true, .multiplier = 3, .output_fps = 116,
+                      .dynamic = {.enabled = true, .maximum = 4}};
+    WindowFrameDx12 frame{.source_epoch = 5, .source_sequence = 7, .color_version = 7, .enabled = true};
+    const auto old = input.SelectSourceRun(frame, selected);
+    input.dynamic_.requested = 4;
+    input.dynamic_.intent = ++input.next_dynamic_intent_;
+    d3d12_test::Check(old.dynamic && old.multiplier == 3 && input.SelectSourceRun(frame, selected).multiplier == 3,
+                      "busy retry retains the same source plan despite a newer selection");
+    auto next = frame;
+    ++next.source_sequence;
+    ++next.color_version;
+    const auto newer = input.SelectSourceRun(next, selected);
+    pacing::playout::SourceBudgetLease lease;
+    lease.Publish(10);
+    std::atomic<const Window::QueuedBase*> queued{nullptr};
+    std::atomic_bool retiring{false}, cancelled{false};
+    const Window::Backpressure grant{nullptr, queued, retiring, cancelled, selected, lease, 10, 0, true,
+                                    old, frame.source_epoch, frame.source_sequence};
+    d3d12_test::Check(newer.dynamic && newer.multiplier == 4
+                         && grant.SourceBudgetMatches(selected, frame.source_epoch, frame.source_sequence)
+                         && !grant.SourceBudgetMatches(selected, next.source_epoch, next.source_sequence),
+                      "the new rate leaves the old lease live but cannot consume its admission");
+    auto manual = selected;
+    manual.dynamic.enabled = false;
+    auto inactive = manual;
+    inactive.dynamic.maximum = 7;
+    d3d12_test::Check(SameSourceBudget(manual, inactive, false),
+                      "editing an inactive maximum leaves the original fixed clock in place");
   }
 
   static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {
@@ -170,15 +728,19 @@ struct WindowPacingFixture {
     const UINT sync = (phase_reaches ? 0u : 1u);
     const bool slow_copy = scenario == Scenario::PENDING_BASE_COPY;
     const bool paid_retry = scenario == Scenario::PAID_VRR_BUSY_BASE;
+    const bool auto_two = scenario == Scenario::AUTO_TWO_NEXUS;
+    const bool nexus_two = auto_two || scenario == Scenario::FIXED_TWO_NEXUS;
     const bool during_copy = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || scenario == Scenario::PUBLISHED_AFTER_DEADLINE;
-    const bool use_phase = phase_reaches || phase_misses || during_copy;
+    const bool use_phase = phase_reaches || phase_misses || during_copy || nexus_two;
     const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
     // Keep the synthetic source dates away from a refresh boundary so QPC
     // conversion differences do not move the reserved B into a different slot.
     const auto source_interval = (phase_reaches ? 110ms : phase_misses ? 95ms : 33ms);
 
     Case test{.gpu = gpu, .mock_physical_present = true};
-    if (during_copy) test.settings.multiplier = 2;
+    if (during_copy || (nexus_two && !auto_two)) test.settings.multiplier = 2;
+    if (nexus_two) test.settings.prefer_driver_pacing = true;
+    test.settings.dynamic.enabled = auto_two;
     if (paid_retry) test.settings.output_fps = 116;
     ComPtr<IDXGISwapChain1> chain;
     Check(active == nullptr
@@ -220,7 +782,7 @@ struct WindowPacingFixture {
     const auto batch = std::make_shared<Batch>();
     batch->generation = window.model_generation_;
     batch->reference_sequence = 1;
-    batch->multiplier = test.settings.multiplier;
+    batch->multiplier = (nexus_two ? 2u : test.settings.multiplier);
     Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&images->image_ready))),
           "VFG fixed pacing uses a WARP output fence");
     if (use_phase) {
@@ -262,9 +824,32 @@ struct WindowPacingFixture {
                                          .generation = batch->generation};
     const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = 2, .color_version = 2, .complete_base = base.Get()};
     WindowReceiptDx12 receipt;
-    Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared) == WindowResult::READY
+    const auto run = (auto_two ? SourceRun{.multiplier = 2, .dynamic = true, .intent = 1} : SourceRun{});
+    Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared, {}, false, run) == WindowResult::READY
               && receipt.generation_scheduled && gpu->fence->GetCompletedValue() >= gpu->serial,
           "VFG fixed pacing has a readable B and an active pair");
+    if (nexus_two) {
+      Check(SUCCEEDED(images->image_ready->Signal(1)), "VFG 2x has a real WARP I1 fence");
+      batch->ready_phases.store(1u << 1, std::memory_order_release);
+      const auto now = Milliseconds(Clock::now());
+      auto& pending = *window.pending_;
+      pending.playout = pacing::playout::Group{
+          .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
+          .base_at = now + 500., .step_ms = 15., .multiplier = 2, .first_image_at = now, .natural_base_at = now};
+      pending.playout_clock_epoch = window.pacing_epoch_;
+      // A ready, otherwise viable old meter exposes the actual route on I1
+      // without requiring an NVIDIA driver on the WARP device.
+      window.flip_target_.emplace();
+      pending.flip_plan = FlipMeterPlan{.outputs = 2, .batch_ms = 32.f, .first_display = now + 200., .base_due = now + 500.};
+      bool attempted = false;
+      Check(window.Present(0, 0, &receipt, &attempted) == S_OK && attempted
+                && test.present_count == 2 && (test.presents[0].flags & FLAGS) != 0
+                && (test.presents[1].flags & FLAGS) == 0 && window.pacing_owner_ == PacingOwner::NEXUS
+                && !window.last_output_metered_ && window.current_settings_.prefer_driver_pacing,
+            "the actual 2x group uses Nexus for I1 and B without clearing the saved NVIDIA preference");
+      expect_pixels(base_pixels, "VFG Nexus 2x preserves the true B pixels");
+      return;
+    }
     if (paid_retry) {
       // Only DXGI acceptance, ownership and VRR feedback are mocked. B's
       // retries exercise the real Window, copy fence and backbuffer.
@@ -381,7 +966,7 @@ struct WindowPacingFixture {
       // Seed a measured earlier pair so the first fixed opportunity is reachable
       // in the clock before this pair's image is verified on its own fence.
       window.worker_->timing_generation = batch->generation;
-      window.worker_->playout_service_times[0].Record(28.);
+      window.worker_->Timings(*batch).playout_service_times[0].Record(28.);
     }
 
     if (slow_copy) {
@@ -422,6 +1007,9 @@ struct WindowPacingFixture {
     };
     if (phase_misses) {
       window.timer_latency_ = 6ms;
+      // The playout calculation may already have moved B for an opportunity
+      // that ultimately did not produce any physical I.
+      window.pending_->used_optional_slot = true;
       publish();
     }
     if (phase_reaches) {
@@ -488,6 +1076,8 @@ struct WindowPacingFixture {
                 << " timer_ms=" << Milliseconds(window.timer_latency_) << '\n';
     }
     Check(delivered, "VFG stages and accepts one B on the fixed grid via bounded nonblocking retries");
+    Check(window.LastClosedMode().multiplier == (generated != 0 ? batch->multiplier : 0),
+          "a fixed-mode anchor requires this B's own physical I, not a planned optional slot");
     if (phase_misses) {
       if (window.last_fixed_slot_ != ANCHOR_REFRESH + 1 || test.presents[0].entered >= anchor + 100ms) {
         std::cerr << "fixed missed I chose slot=" << window.last_fixed_slot_.value_or(-1)
@@ -562,7 +1152,7 @@ struct WindowPacingFixture {
     const auto calls_before_revoke = test.present_count;
     const auto copied = window.pending_->last_read;
     const auto prior_return = window.last_output_submitted_;
-    Check(driver_clock != 0 && driver_source.SourceBudgetMatches(test.settings) && driver_lease.Revoke(5),
+    Check(driver_clock != 0 && driver_source.SourceBudgetMatches(test.settings, frame.source_epoch, frame.source_sequence) && driver_lease.Revoke(5),
           "VFG revokes the same confirmed source grant after choosing the physical output");
     for (const auto phase : {0u, 1u}) {
       bool deferred = false;
@@ -768,7 +1358,7 @@ struct WindowPacingFixture {
             "VFG installs only the matching source and clock's real queued readiness");
 
       window.worker_->timing_generation = next_batch->generation;
-      window.worker_->playout_service_times[0].Record(17.);
+      window.worker_->Timings(*next_batch).playout_service_times[0].Record(17.);
       window.source_to_output_ = 86ms;
       window.source_to_output_sample_ = previous.source.sequence;
       window.source_to_output_from_scan_ = false;

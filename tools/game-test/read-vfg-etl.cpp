@@ -41,7 +41,8 @@ bool IsVfgTask(std::wstring_view name) {
       || name == L"StandaloneVfgRemainingHandoff" || name == L"StandaloneVfgOrdinalObservation"
       || name == L"StandaloneVfgBaseCopyAtPresent" || name == L"StandaloneVfgOutputPrepare"
       || name == L"StandaloneVfgOutputChoice" || name == L"FrameGpuStages"
-      || name == L"StandaloneVfgFlipMeterRequest" || name == L"StandaloneVfgFlipMeter";
+      || name == L"StandaloneVfgFlipMeterRequest" || name == L"StandaloneVfgFlipMeter"
+      || name == L"StandaloneVfgDynamicGroup" || name == L"StandaloneVfgDynamicWindow";
 }
 
 void AppendXml(std::string& xml, std::wstring_view value) {
