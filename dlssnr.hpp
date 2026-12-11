@@ -36235,6 +36235,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto chosen = wants_dynamic
         ? (dynamic != nullptr && dynamic->desired >= 2 ? dynamic->desired - 1 : 0u)
         : xefg_interpolations.load(std::memory_order_relaxed);
+    using temporal_backend::standalone_xefg::PacingMode;
+    const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
+    const bool dynamic_pacing_unavailable = dynamic != nullptr && dynamic->accepted_mask == 1u && chosen > 1
+        && pacing_mode == PacingMode::NVIDIA_DRIVER && intel->settings.requested.interpolations == chosen
+        && intel->settings.requested.pacing_mode == pacing_mode && intel->settings.pacing_unavailable;
     if (wants_dynamic) {
       ChoiceSetting(text, kSetIndependentXeFGDynamicMaximum, "Maximum FG multiplier",
                     std::span(choices).first<3>(), nullptr, {}, maximum_values);
@@ -36263,7 +36268,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
           dynamic == nullptr ? ui::Tr("Unconfirmed") : dynamic->accepted_mask == 1u
               ? ui::Tr("Base frames only") : multiplier_label(dynamic->applied));
-      if (dynamic == nullptr || dynamic->applied == 0) {
+      if (dynamic == nullptr || (dynamic->applied == 0 && !dynamic_pacing_unavailable)) {
         ImGui::TextWrapped("%s", ui::Tr(dynamic != nullptr
             && dynamic->delivery == temporal_backend::standalone_xefg::DynamicDelivery::UNAVAILABLE
             ? "The selected multiplier could not be applied." : "Pending confirmation"));
@@ -36300,7 +36305,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);
       }
     }
-    using temporal_backend::standalone_xefg::PacingMode;
     constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Intel SDK", "NVIDIA driver", "Nexus pacing"};
     constexpr uint32_t kPacingModeValues[] = {
         static_cast<uint32_t>(PacingMode::DRIVER_PREFERRED),
@@ -36315,16 +36319,20 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     ui::RowLabel("Current pacing");
     const char* current_pacing = ui::XeFGPacingOwnerLabel(temporal_backend::PacingOwner::UNCONFIRMED);
-    const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
+    constexpr const char* unavailable_pacing = "The selected pacing provider is unavailable. Only base frames are displayed.";
     if (wants_dynamic) {
-      if (dynamic != nullptr && dynamic->applied >= 2) current_pacing = ui::XeFGPacingOwnerLabel(dynamic->first_owner);
+      if (dynamic_pacing_unavailable) {
+        current_pacing = unavailable_pacing;
+      } else if (dynamic != nullptr && dynamic->applied >= 2) {
+        current_pacing = ui::XeFGPacingOwnerLabel(dynamic->first_owner);
+      }
     } else if (intel && actual.owner == panel::Owner::NEXUS_XEFG && intel->settings.requested.interpolations == chosen
         && (chosen == 1 || intel->settings.requested.pacing_mode == pacing_mode)) {
       const auto& observed = intel->settings;
       if (observed.interpolation_state == temporal_backend::standalone_xefg::SettingState::RECREATE_REQUIRED) {
         current_pacing = "Frame generation needs to be rebuilt for this window.";
       } else if (chosen > 1 && observed.pacing_unavailable) {
-        current_pacing = "The selected pacing provider is unavailable. Only base frames are displayed.";
+        current_pacing = unavailable_pacing;
       } else if (observed.applied_interpolations == chosen) {
         current_pacing = ui::XeFGPacingOwnerLabel(intel->pacing_owner);
       }

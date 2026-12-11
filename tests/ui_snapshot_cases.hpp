@@ -1564,6 +1564,41 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       set_pacing_receipt(2u, xefg::PacingMode::NEXUS_SOFTWARE, xefg::SettingState::APPLIED, false);
       settle();
       check(current_pacing_is(ui::Tr("Nexus pacing")), "a matching Nexus submission supplies the short current pacing label");
+      const auto saved_dynamic = runtime::kSetIndependentXeFGDynamic.Get();
+      runtime::kSetIndependentXeFGDynamic.Store(1.f);
+      high_multiplier_pacing.Store(2.f);
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& receipt = *runtime::present_streams.at(window).temporal_xefg_ui;
+        receipt.dynamic = {.intent = 3, .desired = 3, .last_confirmed = 2, .accepted_mask = 1u,
+                           .delivery = xefg::DynamicDelivery::BASE_ONLY};
+      }
+      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, false);
+      fit_settings_page();
+      check(current_pacing_is(ui::Tr("Pending confirmation")), "Auto with a warming base-only source has no pacing denial");
+      set_pacing_receipt(3u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
+      settle();
+      check(current_pacing_is(ui::Tr("Pending confirmation")), "Auto does not use a pacing refusal for another multiplier");
+      set_pacing_receipt(2u, xefg::PacingMode::INTEL_SDK, xefg::SettingState::APPLIED, true);
+      settle();
+      check(current_pacing_is(ui::Tr("Pending confirmation")), "Auto does not use a pacing refusal for another provider");
+      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
+      settle();
+      check(current_pacing_is(base_only) && shows(current_prefix + ui::Tr("Base frames only")),
+            "Auto shows the matching strict pacing refusal and the real base-only delivery");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& receipt = *runtime::present_streams.at(window).temporal_xefg_ui;
+        receipt.dynamic.applied = 3;
+        receipt.dynamic.accepted_mask = 7u;
+        receipt.dynamic.delivery = xefg::DynamicDelivery::CONFIRMED;
+        receipt.dynamic.first_owner = renodx::addons::dlss5::temporal_backend::PacingOwner::NVIDIA_DRIVER;
+      }
+      settle();
+      check(current_pacing_is(ui::Tr("NVIDIA driver")) && !shows(base_only),
+            "Auto restores its confirmed pacing owner on its own interpolated delivery");
+      runtime::kSetIndependentXeFGDynamic.Store(saved_dynamic);
+      high_multiplier_pacing.Store(3.f);
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& stream = runtime::present_streams.at(window);
