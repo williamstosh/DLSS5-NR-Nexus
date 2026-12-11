@@ -1013,16 +1013,11 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
            .accepted_mask = delivery.accepted, .readable_mask = delivery.gpu_readable, .missing_base = base_accepted ? 0u : 1u,
            .pacing_mask = pacing},
           run.multiplier, dynamic_fg::Evidence::PHYSICAL)) {
-    // Relearn when the same rate is served by a different pacing path.
-    // Mixed batches belong to the measured window; they don't force a
-    // control reset for every S_OK. A neighbor may use a different route.
+    // Mixed ownership changes which scores can be compared, not which
+    // changes already failed at this target and workload.
     if (state.last_window && state.last_window->multiplier == run.multiplier && feedback->pacing_mask != 0
         && state.last_window->pacing_mask != 0 && state.last_window->pacing_mask != feedback->pacing_mask) {
-      const auto highest = std::clamp(state.options.maximum, vfg::MIN_MULTIPLIER, vfg::MAX_MULTIPLIER);
-      const auto legal = ((1u << (highest + 1)) - (1u << dynamic_fg::MIN_MULTIPLIER)) & ~state.refused;
-      state.controller.Reset(run.multiplier, legal);
-      state.costs = {};
-      state.conversion_cost = {};
+      state.controller.InvalidateSamples();
     }
     state.last_window = feedback;
     state.measured_begin = state.sample_begin;

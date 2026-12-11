@@ -462,6 +462,68 @@ struct WindowPacingFixture {
                                                                             : dynamic_fg::Action::RESTORE),
                        "the same physical clock accepts or rejects a probe only from its measured delivery");
     }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const Settings settings{.enabled = true, .multiplier = 3, .prefer_driver_pacing = true,
+                              .dynamic = {.enabled = true, .maximum = 4, .target_fps = 116}};
+      // Isolate the upper neighbor; this simulated runtime has refused 2x.
+      input.StartDynamic(settings.dynamic, settings.multiplier, 1u << 2, settings.model);
+      AsyncWindow::Slot slot;
+      auto at = Clock::time_point{1s};
+      uint32_t ordinal = 0;
+      const auto close = [&](Clock::duration step, bool nexus_first) {
+        const auto source = ++slot.frame.source_sequence;
+        slot.frame.source_epoch = 7;
+        const auto mode = input.dynamic_.requested;
+        slot.run = {.multiplier = mode, .dynamic = true, .intent = input.dynamic_.intent, .admission = source};
+        at += mode * step;
+        const auto arrival = at - 35ms;
+        slot.queued_base.accepted = arrival + 1ms;
+        DynamicDelivery delivery{.limits = {.external_output = 116, .refresh_hz = 120., .display = dynamic_fg::DisplayMode::VRR},
+            .run = slot.run, .generation = 1, .clock_epoch = 3, .external_clock = (3ull << 32) | 116,
+            .source_epoch = 7, .source_sequence = source, .model = settings.model,
+            .arrival = arrival, .completed = at, .accepted = (1u << mode) - 1, .gpu_readable = ((1u << mode) - 1) & ~1u,
+            .usable = true, .prefer_driver = true, .preparation = WindowResult::READY};
+        for (uint32_t phase = 1; phase < mode; ++phase) {
+          delivery.pictures[phase] = {.returned = at - (mode - phase) * step, .ordinal = ++ordinal,
+              .clock_epoch = delivery.clock_epoch, .external_clock = delivery.external_clock,
+              .pacing = (phase == 1 && nexus_first ? PacingOwner::NEXUS : PacingOwner::NVIDIA_DRIVER)};
+        }
+        delivery.pictures[0] = {.returned = at, .ordinal = ++ordinal, .clock_epoch = delivery.clock_epoch,
+            .external_clock = delivery.external_clock};
+        input.ObserveDynamic(slot, delivery, settings);
+      };
+      const auto score = [&](Clock::duration step, bool one_nexus = false) {
+        const auto serial = input.dynamic_.window_serial;
+        for (unsigned n = 0; n < 120 && input.dynamic_.window_serial == serial; ++n) close(step, one_nexus && n == 0);
+        d3d12_test::Check(input.dynamic_.window_serial > serial && input.dynamic_.last_window,
+                         "each replay supplies a full physical-count window");
+      };
+      score(8772us);
+      score(8772us);
+      d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.decision.action == dynamic_fg::Action::PROBE_UP,
+                       "a measured deficit at 3x starts a trial of the legal higher mode");
+      score(8772us);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE,
+                       "equal 4x delivery fails its own measured trial");
+      score(8772us);
+      score(8772us, true);
+      d3d12_test::Check(input.dynamic_.last_window->pacing_mask == ((1u << static_cast<unsigned>(PacingOwner::NEXUS))
+                            | (1u << static_cast<unsigned>(PacingOwner::NVIDIA_DRIVER))),
+                       "one physically accepted software I contributes to the mixed owner window");
+      score(8772us);
+      score(8772us);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.applied == 3,
+                       "one software I must not erase a measured rejection and provoke another 4x trial");
+
+      score(10ms);
+      score(10ms);
+      d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.decision.action == dynamic_fg::Action::PROBE_UP,
+                       "a real sustained source slowdown can reopen the higher trial");
+      score(8620us);
+      d3d12_test::Check(input.dynamic_.requested == 4 && input.dynamic_.decision.action == dynamic_fg::Action::ACCEPT_TRIAL,
+                       "genuinely higher physical delivery can still keep 4x");
+    }
   }
 
   static void CheckSourceAnchor() {

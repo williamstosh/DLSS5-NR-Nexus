@@ -146,6 +146,12 @@ class Controller {
   [[nodiscard]] uint32_t Active() const noexcept { return active_; }
   [[nodiscard]] bool Changing() const noexcept { return desired_ != active_; }
 
+  // Comparison samples can expire without reopening a rejected move.
+  void InvalidateSamples() noexcept {
+    last_ = {};
+    votes_ = 0;
+  }
+
   // A refusal belongs to this output and capability version. The caller resets
   // when the underlying capacity is actually different, not on the next B.
   Decision Refused(uint32_t multiplier) noexcept {
@@ -213,8 +219,7 @@ class Controller {
         prior && std::abs(prior->source_fps - actual.source_fps) > prior->Error() + actual.Error()) {
       // A supply change measured at the same multiplier invalidates cross-mode
       // predictions. The other mode's old FPS is not this workload's ceiling.
-      last_ = {};
-      votes_ = 0;
+      InvalidateSamples();
     }
     last_[multiplier] = actual;
     for (auto& rejection : rejected_) {
