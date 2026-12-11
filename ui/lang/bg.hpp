@@ -2494,6 +2494,8 @@ inline constexpr Translation kBg[] = {
     {"Requested %ux", "Поискано %ux"},
     {"Declared %ux", "Декларирано %ux"},
     {"Up to %ux", "До %ux"},
+    {"Maximum FG multiplier", "Максимален множител на генерирането"},
+    {"0 uses Auto. This target does not limit FPS.", "0 избира автоматична цел. Целта не ограничава FPS."},
     {"Dynamic", "Динамично"},
     {"Application Present submission estimate", "Оценка на честотата на Present от приложението"},
     {"XeFG SDK output estimate", "Оценка на изхода от XeFG SDK"},

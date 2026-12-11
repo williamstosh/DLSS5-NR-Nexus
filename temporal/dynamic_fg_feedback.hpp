@@ -24,6 +24,7 @@ class FeedbackWindow {
   };
 
   void Reset() noexcept { *this = {}; }
+  [[nodiscard]] bool Empty() const noexcept { return halves_[0].sources == 0; }
 
   std::optional<Sample> Record(const Group& group, uint32_t multiplier, Evidence evidence) noexcept {
     if (!(group.elapsed_ms > 0.) || !(group.source_interval_ms > 0.) || evidence == Evidence::NONE) return std::nullopt;

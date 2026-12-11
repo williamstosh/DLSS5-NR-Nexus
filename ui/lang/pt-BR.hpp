@@ -2494,6 +2494,8 @@ inline constexpr Translation kPtBr[] = {
     {"Requested %ux", "Solicitado %ux"},
     {"Declared %ux", "Declarado %ux"},
     {"Up to %ux", "Até %ux"},
+    {"Maximum FG multiplier", "Multiplicador máximo de FG"},
+    {"0 uses Auto. This target does not limit FPS.", "0 usa o modo automático. Essa meta não limita o FPS."},
     {"Dynamic", "Dinâmico"},
     {"Application Present submission estimate", "Estimativa do ritmo de envio de Present"},
     {"XeFG SDK output estimate", "Estimativa de saída do SDK XeFG"},

@@ -2494,6 +2494,8 @@ inline constexpr Translation kIt[] = {
     {"Requested %ux", "Richiesto %ux"},
     {"Declared %ux", "Dichiarato %ux"},
     {"Up to %ux", "Fino a %ux"},
+    {"Maximum FG multiplier", "Moltiplicatore FG massimo"},
+    {"0 uses Auto. This target does not limit FPS.", "0 usa la modalità automatica. Questo obiettivo non limita gli FPS."},
     {"Dynamic", "Dinamico"},
     {"Application Present submission estimate", "Stima della frequenza di invio Present"},
     {"XeFG SDK output estimate", "Stima dell'uscita SDK XeFG"},

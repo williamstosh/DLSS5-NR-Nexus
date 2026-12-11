@@ -20,7 +20,7 @@
 
 namespace renodx::addons::dlss5::output_framerate {
 
-enum class Source { NONE, PRESENT, XEFG_STATUS, NATIVE_STATE, NATIVE_FIXED };
+enum class Source { NONE, PRESENT, XEFG_STATUS, NATIVE_STATE, NATIVE_FIXED, INDEPENDENT_PHYSICAL };
 enum class Reason { kWARMUP, kREADY, kSTALE, kFAILED, kTEST_PRESENT, kDUPLICATE, kUNKNOWN_FG, kAMBIGUOUS };
 
 inline const char* SourceText(Source source) {
@@ -29,6 +29,7 @@ inline const char* SourceText(Source source) {
     case Source::XEFG_STATUS: return "XeFG SDK output estimate";
     case Source::NATIVE_STATE: return "DLSS FG SDK output estimate";
     case Source::NATIVE_FIXED: return "Fixed FG multiplier estimate";
+    case Source::INDEPENDENT_PHYSICAL: return "Physically accepted FPS";
     default: return "Output FPS unavailable";
   }
 }
@@ -375,6 +376,7 @@ struct Snapshot {
   double rate_multiplier = 0.;
   bool rate_comparable = true;
   std::optional<uint32_t> native_mode;
+  int64_t comparison_valid_until_ns = 0;
 };
 
 #if defined(NR_NEXUS_TEST_NATIVE_SDK_CLOCK)
@@ -615,6 +617,8 @@ struct Output {
   uint32_t xefg_maximum = 0;
   uint64_t xefg_serial = 0;
   OutputIdentity linked_present;
+  std::optional<Snapshot> independent_variable;
+  int64_t independent_variable_ns = 0;
 };
 
 struct NativeOptions {
@@ -720,6 +724,23 @@ inline void BindNativeFeature(Output* output, uintptr_t feature) {
 }
 
 inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
+  if (!output.native.routed && output.independent_variable) {
+    auto snapshot = *output.independent_variable;
+    const bool active = Fresh(output.independent_variable_ns, now_ns, PresenterCadence::STALE_NS);
+    if (snapshot.available) {
+      // A two-part observation may take longer than two seconds. Keep it until
+      // the next comparable group window, while its actual owner is active.
+      const auto span = snapshot.window_end_ns - snapshot.window_begin_ns;
+      snapshot.comparison_valid_until_ns = snapshot.window_end_ns + span + PresenterCadence::STALE_NS;
+      if (span <= 0 || now_ns < snapshot.window_end_ns || now_ns > snapshot.comparison_valid_until_ns
+          || !active) {
+        snapshot.available = false;
+        snapshot.rate_comparable = false;
+        snapshot.reason = Reason::kSTALE;
+      }
+    }
+    return snapshot;
+  }
   auto snapshot = output.stream.Read(now_ns);
   snapshot.output = output.identity;
   if (output.identity.view != 0) {
@@ -1048,6 +1069,17 @@ inline void Invalidate(const OutputIdentity& identity, Reason reason = Reason::k
   if (auto* output = internal::FindOutput(identity); output != nullptr) {
     output->stream.Reset(reason);
   }
+}
+
+inline void PublishIndependentVariable(const OutputIdentity& identity, int64_t now_ns,
+                                       std::optional<Snapshot> scope = {}) noexcept {
+  if (!identity || identity.view != 0) return;
+  std::unique_lock lock(internal::state.mutex);
+  auto* output = internal::FindOutput(identity);
+  if (output == nullptr || internal::ResolvePresentOutput(*output) != identity) return;
+  if (scope) scope->output = identity;
+  output->independent_variable = scope;
+  output->independent_variable_ns = scope ? now_ns : 0;
 }
 
 inline Snapshot Read(const OutputIdentity& identity, int64_t now_ns) {

@@ -90,6 +90,7 @@ struct Output {
   uint64_t owner = 0;
   double rate_multiplier = 0.;
   bool rate_comparable = true;
+  int64_t comparison_valid_until_ns = 0;
 };
 struct Ladder {
   std::array<Sizes, MAX_LEVELS> sizes{};
@@ -852,7 +853,8 @@ struct Session {
         || (output_multiplier > 0. && multiplier > 0. && !ComparableMultiplier(output_multiplier, multiplier));
     const bool reliable_output = output.available && std::isfinite(output.fps) && output.fps >= 0.
         && std::isfinite(output.mad) && output.mad >= 0. && output.begin_ns > 0 && output.end_ns > output.begin_ns
-        && output.end_ns <= now_ns && now_ns - output.end_ns <= SAMPLE_MAX_AGE_NS
+        && output.end_ns <= now_ns && (output.comparison_valid_until_ns != 0
+            ? now_ns <= output.comparison_valid_until_ns : now_ns - output.end_ns <= SAMPLE_MAX_AGE_NS)
         && output.rate_comparable
         && (!output.multiplier_variable || (std::isfinite(output.observed_multiplier) && output.observed_multiplier > 0.));
     if (output_changed || rate_changed || !reliable_output) {

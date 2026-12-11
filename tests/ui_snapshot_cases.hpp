@@ -507,14 +507,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
                                      &runtime::kSetTemporalGuideEstimation,
                                      &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel,
-                                     &runtime::kSetAmdFlowRefinement};
+                                     &runtime::kSetIndependentVfgDynamic, &runtime::kSetIndependentVfgDynamicMaximum,
+                                     &runtime::kSetIndependentFgDynamicTarget, &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
     const float fixture_engine = (fg_monitor_snapshot ? static_cast<float>(fg_panel::Engine::INTEL_XEFG)
         : fg_vfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_VFG) : static_cast<float>(fg_panel::Engine::AMD_FSR));
     const std::array requested_fg_settings{1.f, fixture_engine, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
                                           (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
-                                          runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback, 0.f};
+                                          runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
+                                          0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1577,6 +1579,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows(setting_line("4x", "2x")) && shows(setting_line("High", "Medium"))
                 && shows(ui::Tr("Pending confirmation")),
             "a VFG window displays its last loaded values separately from the saved ones");
+      choose_setting(window, runtime::kSetIndependentVfgMultiplier, "Dynamic");
+      fit_settings_page();
+      check(runtime::kSetIndependentVfgDynamic.Get() == 1.f && runtime::kSetIndependentVfgMultiplier.Get() == 4.f
+                && shows(ui::Tr("Maximum FG multiplier")) && shows(ui::Tr("Target output FPS")),
+            "the shared multiplier row enters Dynamic without overwriting VFG's fixed choice");
+      choose_setting(window, runtime::kSetIndependentVfgMultiplier, "4x");
+      fit_settings_page();
+      check(runtime::kSetIndependentVfgDynamic.Get() == 0.f && !shows(ui::Tr("Maximum FG multiplier")),
+            "selecting the saved fixed choice leaves Dynamic and hides only its controls");
       const auto* stream_key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
       const auto fsr_pacing_id = ImHashStr("independent_ffx_pacing", 0, window->ID);
       fg_panel::Runtime loaded_window;
@@ -1641,8 +1652,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         runtime::present_streams.at(stream_key).temporal_fg_ui = loaded_window;
       }
+      choose_setting(window, runtime::kSetIndependentVfgMultiplier, "Dynamic");
       fit_settings_page();
-      interaction = "production multiplier and model edits, VFG/Intel/AMD switching in both directions, isolated INI readback; synthetic DX12 receipts";
+      interaction = "production fixed and dynamic VFG multiplier controls, engine switching and isolated INI; synthetic DX12 receipts";
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;
       const auto& estimator = runtime::kSetMotionEstimator;

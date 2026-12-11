@@ -473,6 +473,7 @@ struct Delivery {
   uint64_t value = 0;
   // True after actual NR color was submitted, including a partial group.
   bool edited = false;
+  uint64_t nr_workload = 0;
   bool nr_used_estimated_guides = false;
   bool native_depth = false;
   bool native_depth_inverted = true;

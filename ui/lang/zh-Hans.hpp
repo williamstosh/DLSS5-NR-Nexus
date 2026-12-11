@@ -2505,6 +2505,8 @@ inline constexpr Translation kZhHans[] = {
     {"Requested %ux", "请求 %u 倍"},
     {"Declared %ux", "声明 %u 倍"},
     {"Up to %ux", "至多 %u 倍"},
+    {"Maximum FG multiplier", "补帧最高倍率"},
+    {"0 uses Auto. This target does not limit FPS.", "0 为自动。目标帧率不会限制实际输出。"},
     {"Dynamic", "动态"},
     {"Application Present submission estimate", "应用 Present 提交节奏估算"},
     {"XeFG SDK output estimate", "XeFG SDK 输出估算"},

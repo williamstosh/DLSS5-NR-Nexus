@@ -573,6 +573,62 @@ int main() {
         driver.Commit(0.f);
         runtime::LoadConfiguration();
         check(driver.Get() == 0.f, "disabling driver preference restores the saved Nexus choice");
+        const auto& mode = runtime::kSetIndependentVfgDynamic;
+        const auto& maximum = runtime::kSetIndependentVfgDynamicMaximum;
+        const auto& goal = runtime::kSetIndependentFgDynamicTarget;
+        const auto cap = runtime::SavedIndependentFgOutputFps();
+        check(mode.Get() == 0.f && maximum.Get() == 4.f && goal.Get() == 0.f,
+              "old INIs keep fixed VFG at its saved multiplier; the independent target defaults to Auto");
+        vfg_multiplier.Commit(3.f);
+        mode.Commit(1.f);
+        maximum.Commit(5.f);
+        goal.Commit(116.f);
+        runtime::LoadConfiguration();
+        const auto dynamic = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
+        check(mode.Get() == 1.f && maximum.Get() == 5.f && goal.Get() == 116.f
+                  && dynamic.settings.at(mode.key) == 1u && dynamic.settings.at(maximum.key) == 5u
+                  && dynamic.settings.at(goal.key) == 116u && vfg_multiplier.Get() == 3.f
+                  && runtime::SavedIndependentFgOutputFps() == cap,
+              "dynamic mode, maximum and soft target round-trip without overwriting the saved fixed choice or the hard cap");
+        const presets::Document old{.scope = presets::Scope::FULL,
+            .settings = {{vfg_multiplier.key, 7u}}};
+        std::string reason;
+        check(runtime::preset_ui::Apply(old, true, false, &reason) && mode.Get() == 0.f
+                  && vfg_multiplier.Get() == 7.f && maximum.Get() == 5.f && goal.Get() == 116.f,
+              "an older VFG preset explicitly selecting a fixed multiplier stays fixed");
+        mode.Commit(1.f);
+        const presets::Document current{.scope = presets::Scope::FULL,
+            .settings = {{vfg_multiplier.key, 6u}, {mode.key, 1u}}};
+        check(runtime::preset_ui::Apply(current, true, true, &reason) && vfg_multiplier.Get() == 6.f
+                  && runtime::preset_ui::Undo(&reason) && vfg_multiplier.Get() == 7.f && mode.Get() == 1.f,
+              "undo restores only the changed saved fixed value; it is not a legacy preset");
+        namespace rate = renodx::addons::dlss5::output_framerate;
+        constexpr uintptr_t chain = 0x38861, buffer = 0x38862;
+        rate::RegisterPresentOutput(chain, 1, 0, std::array{buffer});
+        const auto owner = rate::MatchPresentOutput(chain, buffer);
+        constexpr int64_t clock = 3000000000ll;
+        rate::PublishIndependentVariable(owner, clock, rate::Snapshot{.source = rate::Source::INDEPENDENT_PHYSICAL,
+                                     .dynamic = true, .multiplier_variable = true, .rate_comparable = false});
+        check(!rate::Read(owner, clock).available && rate::Read(owner, clock).multiplier_variable,
+              "pending dynamic output never inherits a fixed multiplier");
+        rate::PublishIndependentVariable(owner, clock, rate::Snapshot{.available = true,
+            .source = rate::Source::INDEPENDENT_PHYSICAL, .configuration_generation = 7, .window_serial = 8,
+            .window_begin_ns = clock - 2017241378ll, .window_end_ns = clock, .fps = 116.,
+            .observed_multiplier = 1., .dynamic = true, .multiplier_variable = true, .split_available = true,
+            .split_fps = {116., 116.}, .rate_multiplier = 1.});
+        const auto actual = rate::Read(owner, clock);
+        check(actual.available && actual.multiplier_variable && actual.observed_multiplier == 1.
+                  && actual.configuration_generation == 7 && actual.window_serial == 8,
+              "NR sees an actual 1x physical sample and opens a new variable output interval");
+        const auto next = clock + 2017241378ll;
+        check(!rate::Read(owner, next).available && rate::Read(owner, next).multiplier_variable,
+              "an inactive physical owner expires without inventing a fixed result");
+        rate::PublishIndependentVariable(owner, next, actual);
+        const auto still_active = rate::Read(owner, next);
+        check(still_active.available && still_active.comparison_valid_until_ns > next && still_active.split_available,
+              "an active owner keeps a 2.017-second split sample until the next interval without resetting NR");
+        rate::DestroyPresentOutput(chain);
+        check(!rate::Read(owner, next).available, "the retired output cannot retain its dynamic measurement");
         std::puts("PASS production NVIDIA VFG configuration and preset ranges");
       }
       {

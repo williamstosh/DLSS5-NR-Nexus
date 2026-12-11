@@ -75,7 +75,8 @@ struct Settings {
 struct SourceRun {
   uint32_t multiplier = 0;
   bool dynamic = false;
-  uint64_t intent = 0, admission = 0;
+  uint64_t intent = 0, admission = 0, nr_workload = 0;
+  bool nr_size_pending = false;
 
   uint32_t Multiplier(const Settings& settings) const noexcept {
     return (multiplier != 0 ? multiplier : settings.multiplier);

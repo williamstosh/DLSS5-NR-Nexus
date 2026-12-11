@@ -2494,6 +2494,8 @@ inline constexpr Translation kTr[] = {
     {"Requested %ux", "İstenen %ux"},
     {"Declared %ux", "Bildirilen %ux"},
     {"Up to %ux", "En fazla %ux"},
+    {"Maximum FG multiplier", "Maksimum kare oluşturma çarpanı"},
+    {"0 uses Auto. This target does not limit FPS.", "0 otomatik hedefi kullanır. Bu hedef FPS'yi sınırlamaz."},
     {"Dynamic", "Dinamik"},
     {"Application Present submission estimate", "Uygulama Present gönderim hızı tahmini"},
     {"XeFG SDK output estimate", "XeFG SDK çıkış tahmini"},

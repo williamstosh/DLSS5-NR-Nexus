@@ -106,6 +106,17 @@
       check(prefer_driver.Get() == (requested ? 1.f : 0.f),
             "the ordinary configuration loader restores the VFG preference just written through DEV");
     }
+    const auto& dynamic = runtime::kSetIndependentVfgDynamic;
+    const auto& maximum = runtime::kSetIndependentVfgDynamicMaximum;
+    const auto& target = runtime::kSetIndependentFgDynamicTarget;
+    check(set(dynamic.key, 1u)["ok"] && set(maximum.key, 4u)["ok"] && set(target.key, 116u)["ok"],
+          "DEV changes VFG mode, maximum and target through the real setters");
+    runtime::LoadConfiguration();
+    check(dynamic.Get() == 1.f && maximum.Get() == 4.f && target.Get() == 116.f
+              && multiplier.Get() == static_cast<float>(previous) && runtime::SavedIndependentFgOutputFps() == 0u,
+          "the soft target and the applied mode reload independently from fixed settings and explicit zero cap");
+    check(set(maximum.key, 1u)["reason"] == "invalid_value" && set(dynamic.key, 0u)["ok"],
+          "DEV rejects an invalid maximum and restores the player's fixed choice");
     configuration_fixture::use_cache = false;
     configuration_fixture::cache.clear();
     std::puts("PASS VFG development control setting");

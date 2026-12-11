@@ -2494,6 +2494,8 @@ inline constexpr Translation kEs[] = {
     {"Requested %ux", "Solicitado %ux"},
     {"Declared %ux", "Declarado %ux"},
     {"Up to %ux", "Hasta %ux"},
+    {"Maximum FG multiplier", "Multiplicador máximo de FG"},
+    {"0 uses Auto. This target does not limit FPS.", "0 usa el modo automático. Este objetivo no limita los FPS."},
     {"Dynamic", "Dinámico"},
     {"Application Present submission estimate", "Estimación de envíos Present de la aplicación"},
     {"XeFG SDK output estimate", "Estimación de salida del SDK XeFG"},

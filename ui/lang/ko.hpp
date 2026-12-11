@@ -2494,6 +2494,8 @@ inline constexpr Translation kKo[] = {
     {"Requested %ux", "요청 %u배"},
     {"Declared %ux", "선언 %u배"},
     {"Up to %ux", "최대 %u배"},
+    {"Maximum FG multiplier", "최대 프레임 생성 배수"},
+    {"0 uses Auto. This target does not limit FPS.", "0은 자동입니다. 이 목표값은 FPS를 제한하지 않습니다."},
     {"Dynamic", "동적"},
     {"Application Present submission estimate", "앱의 Present 제출 주기 추정"},
     {"XeFG SDK output estimate", "XeFG SDK 출력 추정"},

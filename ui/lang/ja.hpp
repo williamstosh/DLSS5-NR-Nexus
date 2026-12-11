@@ -2494,6 +2494,8 @@ inline constexpr Translation kJa[] = {
     {"Requested %ux", "要求 %u 倍"},
     {"Declared %ux", "宣言値 %u 倍"},
     {"Up to %ux", "最大 %u 倍"},
+    {"Maximum FG multiplier", "フレーム生成の最大倍率"},
+    {"0 uses Auto. This target does not limit FPS.", "0 は自動です。この目標値は FPS を制限しません。"},
     {"Dynamic", "動的"},
     {"Application Present submission estimate", "アプリの Present 送信頻度の推定"},
     {"XeFG SDK output estimate", "XeFG SDK の出力推定"},

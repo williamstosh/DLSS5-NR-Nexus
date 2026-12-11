@@ -587,7 +587,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const bool dlaa_requested = need_monitor && EffectiveNativeDlaaEnabled();
   const auto vfg_confirmed = [&] {
     const auto& vfg = cadence.vfg;
-    return vfg.multiplier > 1 && vfg.observed_ns > 0 && now >= vfg.observed_ns
+    return vfg.multiplier > 0 && vfg.observed_ns > 0 && now >= vfg.observed_ns
         && now - vfg.observed_ns <= output_framerate::PresenterCadence::STALE_NS;
   };
   const auto independent_registration = (output.view == 0 ? output : cadence.output_registration);
@@ -627,8 +627,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             if (cadence.vfg.generation != vfg_generation) {
               cadence.headline_rate.reset();
             }
-            const auto multiplier = (vfg_generation != 0 && vfg->availability == temporal_backend::VfgAvailability::READY
-                && vfg->generated_presents != 0 ? vfg->multiplier : 0);
+            const auto& actual = stream->second.temporal_fg_ui;
+            const bool dynamic_vfg = cadence.independent_vfg && independent_vfg_dynamic.load(std::memory_order_relaxed) != 0;
+            const auto multiplier = (dynamic_vfg ? actual.vfg_applied_multiplier.value_or(0)
+                : vfg_generation != 0 && vfg->availability == temporal_backend::VfgAvailability::READY
+                    && vfg->generated_presents != 0 ? vfg->multiplier : 0);
             cadence.vfg = {vfg_generation, stream->second.temporal_fg_status_ns, multiplier};
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
               const auto& facts = stream->second.temporal_xefg_ui;
@@ -638,7 +641,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             } else if (need_monitor && fg_requested && cadence.independent_vfg && cadence.independent_frontend != 0) {
               cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
                   stream->second.temporal_fg_pacing_reset,
-                  vfg_confirmed() && stream->second.temporal_vfg_pacing.generation == vfg_generation
+                  vfg_confirmed() && cadence.vfg.multiplier > 1 && stream->second.temporal_vfg_pacing.generation == vfg_generation
                       ? stream->second.temporal_vfg_pacing.owner : temporal_backend::PacingOwner::UNCONFIRMED, now);
             }
           } else {

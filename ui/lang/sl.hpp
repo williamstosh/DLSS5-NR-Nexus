@@ -2494,6 +2494,8 @@ inline constexpr Translation kSl[] = {
     {"Requested %ux", "Zahtevano %ux"},
     {"Declared %ux", "Deklarirano %ux"},
     {"Up to %ux", "Do %ux"},
+    {"Maximum FG multiplier", "Največji množitelj ustvarjanja sličic"},
+    {"0 uses Auto. This target does not limit FPS.", "0 izbere samodejni cilj. Cilj ne omejuje FPS."},
     {"Dynamic", "Dinamično"},
     {"Application Present submission estimate", "Ocena pogostosti klicev Present aplikacije"},
     {"XeFG SDK output estimate", "Ocena izhoda SDK XeFG"},

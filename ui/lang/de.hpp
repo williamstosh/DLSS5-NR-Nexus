@@ -2494,6 +2494,8 @@ inline constexpr Translation kDe[] = {
     {"Requested %ux", "Angefordert %ux"},
     {"Declared %ux", "Gemeldet %ux"},
     {"Up to %ux", "Bis zu %ux"},
+    {"Maximum FG multiplier", "Maximaler Frame-Generation-Faktor"},
+    {"0 uses Auto. This target does not limit FPS.", "0 wählt das Ziel automatisch. Das Ziel begrenzt die FPS nicht."},
     {"Dynamic", "Dynamisch"},
     {"Application Present submission estimate", "Geschätzte Present-Abgaberate der Anwendung"},
     {"XeFG SDK output estimate", "XeFG-SDK-Ausgabeschätzung"},

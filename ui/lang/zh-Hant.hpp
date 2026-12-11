@@ -2495,6 +2495,8 @@ inline constexpr Translation kZhHant[] = {
     {"Requested %ux", "要求 %u 倍"},
     {"Declared %ux", "宣告 %u 倍"},
     {"Up to %ux", "最多 %u 倍"},
+    {"Maximum FG multiplier", "補幀最高倍率"},
+    {"0 uses Auto. This target does not limit FPS.", "0 為自動。目標幀率不會限制實際輸出。"},
     {"Dynamic", "動態"},
     {"Application Present submission estimate", "應用程式 Present 提交節奏估算"},
     {"XeFG SDK output estimate", "XeFG SDK 輸出估算"},

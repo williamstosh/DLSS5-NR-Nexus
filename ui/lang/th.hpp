@@ -2494,6 +2494,8 @@ inline constexpr Translation kTh[] = {
     {"Requested %ux", "ร้องขอ %ux"},
     {"Declared %ux", "ประกาศ %ux"},
     {"Up to %ux", "สูงสุด %ux"},
+    {"Maximum FG multiplier", "ตัวคูณการสร้างเฟรมสูงสุด"},
+    {"0 uses Auto. This target does not limit FPS.", "0 ใช้เป้าหมายอัตโนมัติ เป้าหมายนี้ไม่จำกัด FPS"},
     {"Dynamic", "ไดนามิก"},
     {"Application Present submission estimate", "ค่าประมาณอัตราการส่ง Present ของแอป"},
     {"XeFG SDK output estimate", "ค่าประมาณเอาต์พุตจาก XeFG SDK"},

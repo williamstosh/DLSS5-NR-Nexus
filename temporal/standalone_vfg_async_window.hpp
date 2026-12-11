@@ -98,7 +98,7 @@ class AsyncWindow {
   };
 
   struct DynamicScope {
-    uint64_t generation = 0, clock_epoch = 0, external_clock = 0, source_epoch = 0;
+    uint64_t generation = 0, clock_epoch = 0, external_clock = 0, source_epoch = 0, nr_workload = 0;
     uint32_t model = 0;
     bool nr_edited = false, prefer_driver = false;
     dynamic_fg::Limits limits;
@@ -113,7 +113,8 @@ class AsyncWindow {
     std::array<std::array<dynamic_fg::Cost, dynamic_fg::MAX_MULTIPLIER + 1>, dynamic_fg::MAX_MULTIPLIER + 1> costs{};
     dynamic_fg::Cost conversion_cost;
     Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
-    uint64_t intent = 0, last_source = 0;
+    Clock::time_point sample_begin, measured_begin, measured_at;
+    uint64_t intent = 0, last_source = 0, window_serial = 0;
     uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0;
     dynamic_fg::Decision decision;
     dynamic_fg::Goal goal;
@@ -135,6 +136,7 @@ class AsyncWindow {
   SourceRun SelectSourceRun(const WindowFrameDx12& frame, const Settings& settings) noexcept;
   void StartDynamic(const dynamic_fg::Options& options, uint32_t start) noexcept;
   void ObserveDynamic(const Slot& slot, const DynamicDelivery& delivery, const Settings& settings) noexcept;
+  void PublishDynamicStatus(const Settings& settings) noexcept;
   void NotifySourceCadenceChange() noexcept {
     if (source_waiting_) {
       SetEvent(source_changed_.get());
@@ -174,7 +176,8 @@ class AsyncWindow {
   std::optional<SourceAttempt> source_attempt_;
   SourceRun previous_run_;
   DynamicState dynamic_;
-  uint64_t next_dynamic_intent_ = 0;
+  uint64_t next_dynamic_intent_ = 0, next_dynamic_window_ = 0;
+  VfgDynamicStatusDxgi dynamic_status_;
   Surface source_surface_;
   VfgStatusDxgi source_status_;
   std::unique_ptr<void, decltype(&CloseHandle)> source_timer_{nullptr, &CloseHandle};
@@ -413,6 +416,16 @@ inline SourceRun AsyncWindow::SelectSourceRun(const WindowFrameDx12& frame, cons
       StartDynamic(settings.dynamic, dynamic_.applied != 0 ? dynamic_.applied : settings.multiplier);
     }
     run = {.multiplier = dynamic_.requested, .dynamic = true, .intent = dynamic_.intent};
+    if (frame.nr_edited && chain_ != nullptr) {
+      VfgNrWorkloadDxgi nr;
+      UINT size = sizeof(nr);
+      if (chain_->GetPrivateData(NVIDIA_VFG_NR_WORKLOAD_DXGI, &size, &nr) == S_OK && size == sizeof(nr)
+          && nr.source_epoch == frame.source_epoch && nr.source_sequence == frame.source_sequence
+          && nr.color_version == frame.color_version) {
+        run.nr_workload = nr.applied_size;
+        run.nr_size_pending = nr.applied_size == 0;
+      }
+    }
   } else if (!settings.enabled || !settings.dynamic.enabled) {
     if (previous_run_.dynamic) run.multiplier = settings.multiplier;
     if (dynamic_.intent != 0) dynamic_ = {};
@@ -851,7 +864,10 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       || delivery.source_epoch != slot.frame.source_epoch || delivery.source_sequence != slot.frame.source_sequence) return;
 
   const DynamicScope scope{.generation = delivery.generation, .clock_epoch = delivery.clock_epoch,
-      .external_clock = delivery.external_clock, .source_epoch = delivery.source_epoch, .model = delivery.model,
+      .external_clock = delivery.external_clock, .source_epoch = delivery.source_epoch,
+      .nr_workload = (run.nr_workload != 0 ? run.nr_workload
+                      : delivery.nr_edited && state.scope ? state.scope->nr_workload : 0),
+      .model = delivery.model,
       .nr_edited = delivery.nr_edited, .prefer_driver = delivery.prefer_driver, .limits = delivery.limits};
   if (state.scope && *state.scope != scope) {
     // Keep the actual current choice as the starting point, but never
@@ -866,6 +882,12 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
 
   const auto returned = delivery.completed;
   const bool base_accepted = (delivery.accepted & 1u) != 0;
+  if (run.nr_size_pending) {
+    state.window.Reset();
+    state.last_window.reset();
+    state.last_source = 0;
+    return;
+  }
   if (returned == Clock::time_point{} || returned <= state.last_closed) return;
   // A clock can be revoked by the physical Present that closes this B.
   // The group still exists, but its different clock epochs are not comparable.
@@ -937,6 +959,7 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
   }
   if (base_accepted) add(delivery.pictures[0].returned);
   state.last_physical = before;
+  if (state.window.Empty()) state.sample_begin = previous;
   if (const auto feedback = state.window.Record(
           {.elapsed_ms = Milliseconds(returned - previous), .source_interval_ms = Milliseconds(delivery.arrival - previous_arrival),
            .source_wait_ms = Milliseconds(slot.prior_source_wait),
@@ -955,10 +978,42 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       state.conversion_cost = {};
     }
     state.last_window = feedback;
+    state.measured_begin = state.sample_begin;
+    state.measured_at = returned;
+    state.window_serial = ++next_dynamic_window_;
     // The pure controller keeps the trial state. Use the measured switch
     // cost for its first comparable result, then price new neighbor moves.
     issued(state.controller.Observe(*feedback, state.goal, state.conversion_cost, &state.costs[run.multiplier]));
     state.conversion_cost = {};
+  }
+}
+
+inline void AsyncWindow::PublishDynamicStatus(const Settings& settings) noexcept {
+  VfgDynamicStatusDxgi status;
+  const auto& state = dynamic_;
+  if (settings.dynamic.enabled && settings.enabled && state.intent != 0) {
+    status = {.generation = state.scope ? state.scope->generation : 0, .intent = state.intent,
+              .desired = state.requested, .applied = state.applied, .maximum = state.options.maximum,
+              .target_fps = state.options.target_fps, .nexus_limit = state.scope ? state.scope->limits.nexus_output : 0,
+              .driver_limit = state.scope ? state.scope->limits.external_output : 0,
+              .goal = state.goal.effective, .target = state.goal.requested};
+    if (state.last_window && state.last_window->multiplier == state.applied && state.applied == state.requested) {
+      const auto& sample = *state.last_window;
+      status.window_serial = state.window_serial;
+      status.end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(state.measured_at.time_since_epoch()).count();
+      status.begin_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(state.measured_begin.time_since_epoch()).count();
+      status.split_fps[0] = sample.left_fps;
+      status.split_fps[1] = sample.right_fps;
+      status.accepted_fps = sample.Fps();
+      status.source_fps = sample.source_fps;
+      if (sample.accepted_phases[0] > 0 && sample.missing_base == 0) {
+        status.accepted_multiplier = sample.shown / sample.accepted_phases[0];
+      }
+      status.proxy_error = sample.Error();
+    }
+  }
+  if (status != dynamic_status_ && SUCCEEDED(chain_->SetPrivateData(NVIDIA_VFG_DYNAMIC_STATUS_DXGI, sizeof(status), &status))) {
+    dynamic_status_ = status;
   }
 }
 
@@ -968,6 +1023,7 @@ inline void AsyncWindow::CancelModelPreparation() noexcept {
   previous_run_ = {};
   prior_source_wait_ = {};
   if (dynamic_.intent != 0) dynamic_ = {};
+  if (dynamic_status_.intent != 0) PublishDynamicStatus(settings_());
   source_cadence_ = {};
   source_feedback_ = {};
   source_status_ = {};
@@ -992,6 +1048,7 @@ inline void AsyncWindow::Consume() noexcept {
       // Discard the source attempt while the same window still owns the
       // physical chain. BeginResize and destruction release the output.
       output_.Disable(Window::ResetScope::SOURCE);
+      if (dynamic_status_.intent != 0) PublishDynamicStatus(settings_());
     }
     if (queued_ == nullptr) continue;
     auto& slot = *std::exchange(queued_, nullptr);
@@ -1055,6 +1112,7 @@ inline void AsyncWindow::Consume() noexcept {
         && !draining_.load(std::memory_order_relaxed)) {
       ObserveDynamic(slot, *delivery, settings);
     }
+    if (settings.dynamic.enabled || dynamic_status_.intent != 0) PublishDynamicStatus(settings);
     const auto multiplier = slot.run.Multiplier(settings);
     bool backend_became_ready = false;
     if (frame.enabled && (settings.output_fps != 0 || SourceDriverClock(settings, slot.sync, slot.flags)) && !slot.model_cancelled.load(std::memory_order_acquire)) {

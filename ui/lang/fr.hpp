@@ -2494,6 +2494,8 @@ inline constexpr Translation kFr[] = {
     {"Requested %ux", "Demandé %ux"},
     {"Declared %ux", "Déclaré %ux"},
     {"Up to %ux", "Jusqu'à %ux"},
+    {"Maximum FG multiplier", "Multiplicateur FG maximal"},
+    {"0 uses Auto. This target does not limit FPS.", "0 utilise le mode automatique. Cette cible ne limite pas les FPS."},
     {"Dynamic", "Dynamique"},
     {"Application Present submission estimate", "Estimation du rythme des appels Present"},
     {"XeFG SDK output estimate", "Estimation de sortie du SDK XeFG"},

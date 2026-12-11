@@ -2494,6 +2494,8 @@ inline constexpr Translation kRu[] = {
     {"Requested %ux", "Запрошено %ux"},
     {"Declared %ux", "Заявлено %ux"},
     {"Up to %ux", "До %ux"},
+    {"Maximum FG multiplier", "Максимальный множитель генерации кадров"},
+    {"0 uses Auto. This target does not limit FPS.", "0 выбирает цель автоматически. Цель не ограничивает FPS."},
     {"Dynamic", "Динамический"},
     {"Application Present submission estimate", "Оценка частоты вызовов Present приложением"},
     {"XeFG SDK output estimate", "Оценка вывода SDK XeFG"},
