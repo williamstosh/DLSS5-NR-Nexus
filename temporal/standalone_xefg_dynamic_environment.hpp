@@ -100,6 +100,7 @@ class DynamicReturnClock {
   using Clock = fg_limit::Clock;
 
   void Reset() noexcept { *this = {}; }
+  [[nodiscard]] uint64_t ScopeEpoch() const noexcept { return scope_epoch_; }
 
   void ObserveScan(uint32_t refresh_count, int64_t qpc) noexcept {
     if (refresh_count == 0 || qpc <= 0) return;
@@ -118,7 +119,17 @@ class DynamicReturnClock {
     const auto sync = base.sync;
     const bool tearing = (base.flags & DXGI_PRESENT_ALLOW_TEARING) != 0;
     const bool changed_output = hints.monitor != monitor_;
-    if (changed_output || hints.profile_limit != profile_ || sync_ != sync || tearing_ != tearing) {
+    const bool native_mode_changed = sync_ != sync || tearing_ != tearing;
+    // The background read's zero can mean no value was available. Keep
+    // testing the last known profile on the same physical route, but don't
+    // publish it when this read is ambiguous.
+    const auto profile = (hints.profile_limit == 0 && !changed_output && !native_mode_changed ? profile_ : hints.profile_limit);
+    if (changed_output || profile != profile_ || native_mode_changed) {
+      if ((changed_output && monitor_ != nullptr && hints.monitor != nullptr)
+          || (native_mode_changed && sync_ != PhysicalGroup::INVALID_SYNC && sync != PhysicalGroup::INVALID_SYNC)
+          || (profile != profile_ && profile != 0 && clock_.OutputFps() != 0)) {
+        ++scope_epoch_;
+      }
       clock_ = {};
       last_ = {};
       last_metered_ = false;
@@ -128,7 +139,7 @@ class DynamicReturnClock {
         scans_ = 0;
       }
       monitor_ = hints.monitor;
-      profile_ = hints.profile_limit;
+      profile_ = profile;
       sync_ = sync;
       tearing_ = tearing;
     }
@@ -148,9 +159,15 @@ class DynamicReturnClock {
     const bool supported = fg_limit::SupportsDriverReturnClock(sync, tearing)
         && (sync == 0 || period > Clock::duration{});
     if (!supported || profile_ == 0 || !pictures.complete_range) {
-      clock_ = {};
+      if (!supported || profile_ == 0 || clock_.OutputFps() == 0) {
+        clock_ = {};
+      }
+      // Don't join native intervals on either side of a missing range.
       last_ = {};
       last_metered_ = false;
+      if (supported && hints.profile_limit != 0) {
+        limits.external_output = clock_.OutputFps();
+      }
       return limits;
     }
 
@@ -171,14 +188,20 @@ class DynamicReturnClock {
       const auto returned = as_time(picture.returned);
       // A successful NVAPI batch may itself space the native returns.
       // It cannot establish an independent limiter, but can disconfirm one.
+      const bool confirmed = clock_.OutputFps() != 0;
       clock_.Observe(profile_, last_, as_time(picture.entered), returned, phase,
                      nexus == 0 && !timed_by_output && !last_metered_, period);
+      if (confirmed && clock_.OutputFps() == 0) {
+        ++scope_epoch_;
+      }
       last_ = returned;
       last_metered_ = timed_by_output;
     };
     for (uint32_t phase = 1; phase < pictures.phases.size(); ++phase) observe(phase);
     observe(0);
-    limits.external_output = clock_.OutputFps();
+    if (hints.profile_limit != 0) {
+      limits.external_output = clock_.OutputFps();
+    }
     return limits;
   }
 
@@ -187,8 +210,9 @@ class DynamicReturnClock {
   Clock::time_point last_{};
   HMONITOR monitor_ = nullptr;
   int64_t scan_qpc_ = 0;
+  uint64_t scope_epoch_ = 0;
   double measured_refresh_ = 0.;
-  uint32_t profile_ = 0, scans_ = 0, sync_ = 0;
+  uint32_t profile_ = 0, scans_ = 0, sync_ = PhysicalGroup::INVALID_SYNC;
   bool tearing_ = false, last_metered_ = false;
 };
 

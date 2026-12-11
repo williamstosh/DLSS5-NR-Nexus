@@ -12,7 +12,7 @@
 #include "standalone_xefg_sdk_relay_cases.hpp"
 #include "standalone_xefg_selection_cases.hpp"
 
-int main() {
+int main(int argc, char** argv) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::cout << "Standalone XeFG fixture mode: DEV\n";
 #else
@@ -36,14 +36,19 @@ int main() {
   if (failures == compatibility_begin) {
     std::cout << "PASS standalone XeFG locked image fingerprints evidence=CPU\n";
   }
-  standalone_xefg_owner_cases::Run(check);
-  standalone_xefg_owner_cases::RunOutputLimit(check);
   const auto physical_clock_begin = failures;
   standalone_xefg_owner_cases::RunDynamicExternalLimit(check);
   standalone_xefg_owner_cases::RunDynamicWorkload(check);
+  standalone_xefg_owner_cases::RunDynamicStability(check);
   if (failures == physical_clock_begin) {
-    std::cout << "PASS XeFG Auto distinguishes external output grants and refresh evidence=CPU\n";
+    std::cout << "PASS XeFG Auto clock, workload and trial stability evidence=CPU\n";
   }
+  if (argc == 2 && std::string_view(argv[1]) == "--dynamic-only") {
+    std::cout << "Standalone XeFG Auto contracts: " << checks << " checks, " << failures << " failures\n";
+    return (failures == 0 ? 0 : 1);
+  }
+  standalone_xefg_owner_cases::Run(check);
+  standalone_xefg_owner_cases::RunOutputLimit(check);
   standalone_xefg_relay_lifetime_cases::Run(check);
   const auto pacing_begin = failures;
   standalone_xefg_pacing_cases::Run(check);

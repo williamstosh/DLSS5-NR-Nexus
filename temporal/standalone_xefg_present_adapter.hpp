@@ -299,7 +299,7 @@ struct Owner {
         const bool traced = group.source.run.intent != 0 && xefg_stage_timing::Enabled();
         const auto before = (traced ? dynamic.Read() : sdk::DynamicStatus{});
 #endif
-        dynamic.Observe(delivered, limits);
+        dynamic.Observe(delivered, limits, return_clock.ScopeEpoch());
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (traced) TraceDynamicGroup(group, actual, limits, before);
 #endif

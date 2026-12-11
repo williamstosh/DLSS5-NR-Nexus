@@ -108,6 +108,8 @@ class DynamicOutput {
     options_ = {};
     possible_ = 0;
     refused_ = 0;
+    confirmed_external_ = 0;
+    pacing_mask_ = 0;
     scope_initialized_ = false;
     change_start_ns_ = 0;
     change_losses_ = 0;
@@ -115,7 +117,7 @@ class DynamicOutput {
 
   DynamicStatus Read() const noexcept { return status_; }
 
-  void Observe(const Delivery& frame, const dynamic_fg::Limits& limits) noexcept {
+  void Observe(const Delivery& frame, const dynamic_fg::Limits& limits, uint64_t clock_scope = 0) noexcept {
     const auto& source = frame.source;
     const auto accepted = frame.accepted_mask;
     if (source.sequence == 0 || (latest_.epoch == source.epoch && latest_.sequence >= source.sequence)
@@ -138,26 +140,49 @@ class DynamicOutput {
     status_.goal = dynamic_fg::ResolveGoal(options_, limits);
 
     const auto base = actual[0];
-    const bool epoch_changed = prior_.source.sequence != 0 && prior_.source.epoch != source.epoch;
-    const bool changed_owner = confirmed && prior_.source.run.multiplier == frame.multiplier
-        && (prior_.accepted_mask & 2u) != 0 && prior_.first_owner != PacingOwner::UNCONFIRMED
-        && frame.first_owner != PacingOwner::UNCONFIRMED && prior_.first_owner != frame.first_owner;
-    const bool work_changed = scope_initialized_ && (limits != limits_
-        || (!source.nr_pending && source.nr_workload != workload_) || epoch_changed || changed_owner);
-    if (work_changed) {
+    auto previous_limits = limits_;
+    previous_limits.external_output = limits.external_output;
+    const bool external_changed = limits_.external_output != limits.external_output;
+    const bool scope_changed = scope_initialized_ && (limits != previous_limits
+        || (!source.nr_pending && source.nr_workload != workload_) || source.epoch != source_epoch_
+        || clock_scope != clock_scope_ || (external_changed && limits.external_output != 0
+            && limits.external_output != confirmed_external_));
+    if (scope_changed || (scope_initialized_ && external_changed)) {
       window_.Reset();
       InvalidateRate();
       prior_ = {};
-      costs_ = {};
-      change_start_ns_ = 0;
-      change_losses_ = 0;
-      // Keep this already-issued mode. Neither an environmental change nor
-      // a stale trial can choose a different mode without fresh observations.
-      policy_.Reset(status_.desired, status_.legal, true);
+      unapplied_ = {};
+      pacing_mask_ = 0;
+      if (scope_changed) {
+        confirmed_external_ = 0;
+        costs_ = {};
+        change_start_ns_ = 0;
+        change_losses_ = 0;
+        // A new real constraint needs its own observations.
+        policy_.Reset(status_.desired, status_.legal, true);
+      } else {
+        policy_.InvalidateSamples();
+      }
     }
     scope_initialized_ = !source.nr_pending || scope_initialized_;
     limits_ = limits;
-    if (!source.nr_pending) workload_ = source.nr_workload;
+    source_epoch_ = source.epoch;
+    clock_scope_ = clock_scope;
+    if (limits.external_output != 0) {
+      confirmed_external_ = limits.external_output;
+    }
+    if (!source.nr_pending) {
+      workload_ = source.nr_workload;
+    }
+    const bool external_unknown = limits.external_output == 0 && confirmed_external_ != 0;
+    auto comparison_goal = status_.goal;
+    if (external_unknown) {
+      // This is only the previous trial's bound. Publish the live target
+      // above, but do not score a different or unknown external regime.
+      auto comparable_limits = limits;
+      comparable_limits.external_output = confirmed_external_;
+      comparison_goal = dynamic_fg::ResolveGoal(options_, comparable_limits);
+    }
     if (change_start_ns_ == 0) change_start_ns_ = source.source_ns;
     if (source.nr_pending) {
       if (!intent_confirmed_ && !confirmed) {
@@ -184,7 +209,7 @@ class DynamicOutput {
         const auto duration = Milliseconds(base - unapplied_.start) / 1000.;
         if (duration >= 2.) {
           const auto decision = policy_.Observe({.multiplier = source.run.multiplier, .seconds = duration, .request_unapplied = true},
-              status_.goal, CurrentCost());
+              comparison_goal, CurrentCost());
           if (decision.multiplier != status_.desired) Issue(decision.multiplier, decision.action);
         }
         return;
@@ -225,16 +250,26 @@ class DynamicOutput {
     }
     gaps[used++] = Milliseconds(base - preceding);
     if (window_.Empty()) window_begin_ns_ = previous.accepted_ns[0];
-    const auto evidence = window_.Record({.elapsed_ms = Milliseconds(base - previous.accepted_ns[0]),
+    auto evidence = window_.Record({.elapsed_ms = Milliseconds(base - previous.accepted_ns[0]),
         .source_interval_ms = Milliseconds(source.source_ns - previous.source.source_ns),
         // A wait after the preceding source entered can affect this interval,
         // but its overlap with game work is unknown. Never subtract it from observed supply.
         .source_wait_ms = previous.source.wait_ms, .base_age_ms = Milliseconds(base - source.source_ns),
         .gaps_ms = std::span(gaps).first(used), .accepted_mask = accepted,
-        .pacing_mask = (accepted & 2u) != 0 ? 1u << static_cast<uint32_t>(frame.first_owner) : 0u},
+        .pacing_mask = (accepted & 2u) != 0 && frame.first_owner != PacingOwner::UNCONFIRMED
+            ? 1u << static_cast<uint32_t>(frame.first_owner) : 0u},
         source.run.multiplier, dynamic_fg::Evidence::PHYSICAL);
     if (!evidence) return;
+    if (external_unknown) {
+      evidence->comparable = false;
+    }
     if (evidence->Valid()) {
+      if (evidence->pacing_mask != 0) {
+        if (pacing_mask_ != 0 && pacing_mask_ != evidence->pacing_mask) {
+          policy_.InvalidateSamples();
+        }
+        pacing_mask_ = evidence->pacing_mask;
+      }
       status_.physical_fps = evidence->Fps();
       status_.multiplier_observed = evidence->shown / evidence->groups;
       status_.proxy_error = evidence->Error();
@@ -245,7 +280,7 @@ class DynamicOutput {
     } else {
       InvalidateRate();
     }
-    const auto decision = policy_.Observe(*evidence, status_.goal, CurrentCost(), &costs_[source.run.multiplier]);
+    const auto decision = policy_.Observe(*evidence, comparison_goal, CurrentCost(), &costs_[source.run.multiplier]);
     status_.decision = decision.action;
     if (decision.multiplier != status_.desired) Issue(decision.multiplier, decision.action);
   }
@@ -276,6 +311,7 @@ class DynamicOutput {
     status_.decision = action;
     window_.Reset();
     prior_ = {};
+    pacing_mask_ = 0;
     intent_confirmed_ = false;
     change_start_ns_ = 0;
     change_losses_ = 0.;
@@ -295,8 +331,8 @@ class DynamicOutput {
   DynamicStatus status_;
   Delivery prior_;
   Source latest_;
-  uint64_t serial_ = 0, workload_ = 0, window_serial_ = 0;
-  uint32_t from_ = 0, possible_ = 0, refused_ = 0;
+  uint64_t serial_ = 0, source_epoch_ = 0, clock_scope_ = 0, workload_ = 0, window_serial_ = 0;
+  uint32_t from_ = 0, possible_ = 0, refused_ = 0, confirmed_external_ = 0, pacing_mask_ = 0;
   bool intent_confirmed_ = false, scope_initialized_ = false;
   int64_t change_start_ns_ = 0, window_begin_ns_ = 0;
   double change_losses_ = 0.;
