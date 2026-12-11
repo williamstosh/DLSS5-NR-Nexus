@@ -3057,7 +3057,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
 
       const auto set_dynamic_receipt = [&](backend::standalone_xefg::DynamicStatus receipt) {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
-        runtime::present_streams.at(owner_key).temporal_xefg_ui->dynamic = receipt;
+        auto& observed = *runtime::present_streams.at(owner_key).temporal_xefg_ui;
+        observed.pacing_owner = backend::PacingOwner::NVIDIA_DRIVER;
+        observed.dynamic = receipt;
       };
       const auto saved_dynamic_xefg = runtime::independent_xefg_dynamic.exchange(1);
       set_dynamic_receipt({.intent = 5, .desired = 2, .last_confirmed = 4});
@@ -3075,11 +3077,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       set_dynamic_receipt({.intent = 5, .source_epoch = 1, .source_sequence = 9, .desired = 2,
           .applied = 2, .last_confirmed = 2, .multiplier_seen = 2, .accepted_mask = 3,
           .delivery = backend::standalone_xefg::DynamicDelivery::CONFIRMED,
-          .first_owner = backend::PacingOwner::INTEL_SDK});
+          .first_owner = backend::PacingOwner::NEXUS});
       settle();
       check(runtime::monitor_snapshot.monitor.summary.fg == "2x"
                 && runtime::monitor_snapshot.monitor.output_rates.accepted_multiplier == 0.
-                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::INTEL_SDK,
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::NEXUS,
             "F11 uses the current paired physical receipt and matching pacing owner, not the older 4x rate");
       runtime::independent_xefg_dynamic.store(saved_dynamic_xefg);
       set_dynamic_receipt({});
