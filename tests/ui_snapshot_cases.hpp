@@ -1307,17 +1307,39 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "master Off shows the persistent dependency notice and disables the FG switch");
       {
         choose_engine(fg_panel::Engine::NVIDIA_VFG, "AMD FSR");
+        const auto& pacing = runtime::kSetVfgPreferDriver;
+        const auto& multiplier = runtime::kSetIndependentVfgMultiplier;
+        const auto driver_option = multiplier_option_id(fg_window, pacing, "Prefer NVIDIA driver");
         check(!items.at(toggle_id(runtime::kSetIndependentFg)).disabled && shows(restart_line)
                   && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_FSR)))
                   && shows(ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."))
                   && !shows(ui::Tr("Depth estimator")) && shows(ui::Tr("FG output FPS limit"))
-                  && shows(vfg_guidance) && !shows(cap_guidance) && shows(ui::Tr("Prefer NVIDIA driver")),
-              "VFG shows its pacing preference and advice even when AMD still owns the window");
-        click(items.at(toggle_id(runtime::kSetVfgPreferDriver)));
+                  && shows(vfg_guidance) && !shows(cap_guidance) && shows(ui::Tr("Frame pacing"))
+                  && shows(ui::Tr("Nexus pacing")) && !items.contains(driver_option) && !items.contains(toggle_id(pacing)),
+              "fixed VFG 2x shows its Nexus pacing and advice even when AMD still owns the window");
+        choose_setting(fg_window, multiplier, "4x");
         settle();
-        check(shows(vfg_driver_guidance) && !shows(vfg_guidance) && !shows(cap_guidance),
-              "VFG driver pacing shows driver cap advice instead of Nexus software advice");
-        click(items.at(toggle_id(runtime::kSetVfgPreferDriver)));
+        check(!items.contains(multiplier_option_id(fg_window, pacing, "Intel SDK")),
+              "VFG offers only its own pacing providers");
+        choose_setting(fg_window, pacing, "Prefer NVIDIA driver", "Nexus pacing");
+        settle();
+        check(shows(vfg_driver_guidance) && !shows(vfg_guidance) && !shows(cap_guidance)
+                  && runtime::ReadPresentRestoreRaw(pacing.key) == "1",
+              "VFG driver priority uses the original stored choice and driver cap advice");
+        choose_setting(fg_window, multiplier, "2x");
+        settle();
+        check(shows(vfg_guidance) && !shows(vfg_driver_guidance) && shows(ui::Tr("Nexus pacing"))
+                  && !items.contains(driver_option) && !items.contains(toggle_id(pacing))
+                  && runtime::ReadPresentRestoreRaw(pacing.key) == "1",
+              "fixed VFG 2x uses Nexus pacing without erasing the higher multiplier preference");
+        choose_setting(fg_window, multiplier, "4x");
+        settle();
+        check(shows(vfg_driver_guidance), "returning to a higher fixed VFG multiplier restores the driver preference");
+        choose_setting(fg_window, pacing, "Nexus pacing");
+        settle();
+        check(runtime::ReadPresentRestoreRaw(pacing.key) == "0" && shows(vfg_guidance),
+              "selecting Nexus pacing retains the original saved format and cap advice");
+        choose_setting(fg_window, multiplier, "2x");
         settle();
         toggle_fg(false);
         toggle_fg(true);
@@ -1785,6 +1807,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         dynamic.target_source = static_cast<uint32_t>(GoalSource::EXTERNAL_LIMIT);
       }
       fit_settings_page();
+      check(shows(ui::Tr("Current pacing")) && shows(ui::Tr("Nexus pacing")),
+            "dynamic VFG reports confirmed 2x Nexus pacing separately from its saved higher multiplier choice");
       click(items.at(vfg_target_limit));
       fit_settings_page();
       check(runtime::kSetIndependentVfgTargetLimit.Get() == 1.f

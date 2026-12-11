@@ -36057,11 +36057,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
       || (xefg_controls && kSetIndependentXeFGDynamic.Get() != 0.f);
+  const bool vfg_can_choose_pacing = vfg_controls
+      && (dynamic_controls ? kSetIndependentVfgDynamicMaximum.Get()
+                           : independent_vfg_multiplier.load(std::memory_order_relaxed)) > panel::kMinVfgMultiplier;
   if (xefg_controls) {
     ImGui::TextWrapped("%s", text.Tr(
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
   } else if (vfg_controls) {
-    ImGui::TextWrapped("%s", text.Tr(independent_vfg_prefer_driver.load(std::memory_order_relaxed)
+    ImGui::TextWrapped("%s", text.Tr(vfg_can_choose_pacing && independent_vfg_prefer_driver.load(std::memory_order_relaxed)
         ? "For NVIDIA VFG driver pacing, turn off in-game VSync. To cap FPS, use the NVIDIA Control Panel "
           "and set the Nexus limit to 0."
         : dynamic_controls
@@ -36231,7 +36234,20 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       draw_setting_status(multiplier_label(requested_multiplier), multiplier_label(settings.vfg_multiplier.confirmed),
                           multiplier_label(applied_multiplier));
     }
-    ToggleSetting(text, kSetVfgPreferDriver, "Prefer NVIDIA driver", nullptr);
+    if (vfg_can_choose_pacing) {
+      constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Nexus pacing"};
+      constexpr uint32_t kPacingModeValues[] = {1u, 0u};
+      ChoiceSetting(text, kSetVfgPreferDriver, "Frame pacing", kPacingModes, nullptr, {}, kPacingModeValues);
+    } else {
+      ui::RowLabel("Frame pacing");
+      ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
+    }
+    if (wants_dynamic && vfg_installed && actual.vfg_dynamic
+        && actual.vfg_dynamic->applied == panel::kMinVfgMultiplier
+        && (actual.vfg_dynamic->group_accepted_mask & 3u) == 3u) {
+      ui::RowLabel("Current pacing");
+      ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
+    }
     ChoiceSetting(text, kSetIndependentVfgModel, "NVIDIA VFG model", panel::kVfgModelNames, nullptr);
     const auto model_label = [](std::optional<uint32_t> model) {
       return ui::Tr(model && *model < panel::kVfgModelNames.size() ? panel::kVfgModelNames[*model] : "Unconfirmed");

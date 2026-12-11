@@ -121,7 +121,7 @@ Since v1.0.0, you can also select **Nexus pacing** at 3× and 4×. Intel generat
 
 For **XeSS-FG**, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
 
-For **NVIDIA VFG**, turn off in-game VSync. With **Prefer NVIDIA driver** off, use Nexus’s **FG output FPS limit** instead of a driver or RTSS cap. With it on, use NVIDIA Control Panel’s **Max Frame Rate** if you want a cap, and set the Nexus limit to 0. The Nexus limit counts base and generated frames together; 0 adds no Nexus cap.
+For **NVIDIA VFG**, turn off in-game VSync. With the default **Nexus pacing**, use Nexus’s **FG output FPS limit** instead of a driver or RTSS cap. If you enable **Prefer NVIDIA driver**, use NVIDIA Control Panel’s **Max Frame Rate** if you want a cap, and set the Nexus limit to 0. The Nexus limit counts base and generated frames together; 0 adds no Nexus cap.
 
 In **F11**, the FG cell shows the XeSS-FG multiplier and its latest confirmed pacing owner. For VFG, it shows the mode once the current output has accepted a generated frame in that mode. **Pending confirmation** appears while a new mode is awaiting its first attributable submission.
 
@@ -148,7 +148,7 @@ NVIDIA VFG uses two consecutive color frames to generate intermediate frames in 
 
 **Dynamic multiplier (development builds; not in v1.2.0).** Select **Dynamic** in the VFG or XeSS-FG multiplier row. Each backend remembers its own maximum and fixed choice; neither automatically chooses below **2×**. Leave **Target output FPS** at **Auto** or enter a value. The target guides multiplier selection unless you turn on **Use target as Nexus cap**, which defaults to off for each backend. Auto links only to a verified output reference. If a driver limit is already configured or confirmed in use, Nexus does not add a linked limit. The original independent limit is saved and returns when you turn off linkage or select a fixed multiplier. Leave linkage off when limiting FPS in the driver or RTSS. **This window** shows the confirmed multiplier or reports when only game frames are being delivered. XeSS-FG uses its existing 2× route at 2× and the chosen high-multiplier pacing at higher settings. Select a fixed multiplier to exit.
 
-**Prefer NVIDIA driver** is an opt-in pacing option and is off by default. NVIDIA VFG still generates the frames. When the driver accepts a group, it spaces its flips; Nexus keeps the selected output limit and falls back to Nexus pacing when needed. Check the **FG** row in the detailed F11 monitor for the latest confirmed pacing provider. This option does not set the NVIDIA Control Panel’s Max Frame Rate.
+By default, Nexus paces the frames. **Prefer NVIDIA driver** lets the driver handle pacing when available. NVIDIA VFG generates the frames with either option. When the driver accepts a group, it spaces its flips; Nexus keeps the selected output limit and falls back to Nexus pacing when needed. Check the **FG** row in the detailed F11 monitor for the latest confirmed pacing provider. This option does not set the NVIDIA Control Panel’s Max Frame Rate.
 
 VFG interpolates HDR frames in 10-bit PQ. For scRGB, Nexus converts the inputs to PQ and converts the generated frames back to FP16 scRGB for presentation. The game's base frames retain their original HDR signal and continue to display if VFG components are missing or a frame cannot be generated. HDR10 interpolation has been observed in games on both DirectX 12 and DX11 Bridge. scRGB has been verified in a DirectX 12 test window.
 
@@ -828,7 +828,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 使用 **XeSS-FG** 时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。按 F11 可查看最近一批已确认的插帧实际由谁排帧。
 
-使用 **NVIDIA VFG** 时，建议关闭游戏内垂直同步。关闭 **NVIDIA 驱动优先** 时，用 Nexus 的 **补帧输出上限（FPS）** 限帧，不用驱动或 RTSS 限帧；开启时，如需限帧，用 NVIDIA 控制面板的「最大帧率」，Nexus 上限填 0。Nexus 上限按基础帧和插帧合计，填 0 表示 Nexus 不限帧。
+使用 **NVIDIA VFG** 时，建议关闭游戏内垂直同步。默认使用 **Nexus 排帧**，用 Nexus 的 **补帧输出上限（FPS）** 限帧，不用驱动或 RTSS 限帧。开启 **NVIDIA 驱动优先** 时，如需限帧，用 NVIDIA 控制面板的「最大帧率」，Nexus 上限填 0。Nexus 上限按基础帧和插帧合计，填 0 表示 Nexus 不限帧。
 
 **F11** 的补帧栏显示 XeSS-FG 倍率和最近确认的排帧方。使用 VFG 时，当前窗口成功接纳该档第一张插帧后显示生效倍率。新档仍在等待可归属的插帧时显示**待确认**。
 
@@ -855,7 +855,7 @@ NVIDIA VFG 用相邻两张颜色帧生成中间画面，并在游戏原窗口呈
 
 **动态倍率（开发版，v1.2.0 尚未提供）。** 在 VFG 或 XeSS-FG 的**补帧倍率**中选择**动态**。两个后端各自记住最高倍率和固定档，最低自动选择 **2×**。**目标输出帧率**可手填，也可留为**自动**。它只影响选档，开启**同时用作 Nexus 限帧**才会联动限帧。各后端的开关默认关闭。自动只采用已确认的输出参考。驱动已配置或确认正在限帧时，Nexus 不会叠加联动限帧。原独立上限会保留，关掉联动或返回固定倍率后继续使用。用驱动或 RTSS 限帧时，请关闭联动。**本局**显示已确认的倍率，也会提示暂时只交付基础帧。XeSS-FG 在 2× 沿用原 2× 路径，更高倍率沿用所选高倍排帧方案。选择固定档即可退出动态。
 
-**NVIDIA 驱动优先** 排帧选项默认关闭。插帧仍由 NVIDIA VFG 生成。驱动接管时由驱动安排同组画面的送显间距；Nexus 仍遵循所设输出上限，驱动无法接管时恢复自身排帧。F11 详细模式的**帧生成**栏显示最近一次插帧由谁负责排帧。该选项不会改变 NVIDIA 控制面板里的「最大帧率」。
+默认由 Nexus 排帧。选择 **NVIDIA 驱动优先** 后，条件允许时由驱动接管排帧。两种方式都由 NVIDIA VFG 生成插帧。驱动接管时由驱动安排同组画面的送显间距；Nexus 仍遵循所设输出上限，驱动无法接管时恢复自身排帧。F11 详细模式的**帧生成**栏显示最近一次插帧由谁负责排帧。该选项不会改变 NVIDIA 控制面板里的「最大帧率」。
 
 VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输入转换为 PQ，再将生成帧转换回 FP16 scRGB 呈现。游戏基础帧保留原始 HDR 信号，缺少 VFG 组件或某一帧无法生成时仍继续显示。HDR10 插帧已在 DirectX 12 和 DX11 Bridge 游戏中观察到实际出屏。scRGB 已在 DirectX 12 测试窗口验证。
 
