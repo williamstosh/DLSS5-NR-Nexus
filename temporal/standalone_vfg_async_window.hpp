@@ -114,7 +114,7 @@ class AsyncWindow {
     dynamic_fg::Cost conversion_cost;
     Clock::time_point last_closed, last_physical, last_arrival, transition_begin;
     Clock::time_point sample_begin, measured_begin, measured_at;
-    uint64_t intent = 0, last_source = 0, window_serial = 0;
+    uint64_t intent = 0, applied_intent = 0, last_source = 0, window_serial = 0;
     uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0, refused = 0, refused_model = 0;
     uint32_t group_accepted_mask = 0;
     VfgDynamicDeliveryState delivery = VfgDynamicDeliveryState::PREPARING;
@@ -927,13 +927,14 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       // instead leaves the last confirmed multiplier alone until a new turn.
       if (mode_delivered) {
         state.applied = run.multiplier;
+        state.applied_intent = run.intent;
       }
       issued({state.controller.Desired(), dynamic_fg::Action::REFUSED});
       return;
     }
   }
   const auto count = static_cast<uint32_t>(std::popcount(delivery.accepted));
-  if (state.applied != run.multiplier) {
+  if (state.applied_intent != run.intent || state.applied != run.multiplier) {
     if (state.transition_begin == Clock::time_point{}) state.transition_begin = slot.queued_base.accepted;
     const auto elapsed = std::max(0., Milliseconds(returned - state.transition_begin)) / 1000.;
     if (!mode_delivered) {
@@ -945,12 +946,15 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
                                       state.goal, state.costs[state.from][run.multiplier]));
       return;
     }
-    if (state.from != 0 && state.last_window) {
+    if (state.from != 0 && state.from != run.multiplier && state.last_window) {
       state.conversion_cost = {.recovery_seconds = elapsed,
           .changes_lost = std::max(0., state.last_window->Fps() * elapsed - state.transition_outputs - count)};
       state.costs[state.from][run.multiplier] = state.conversion_cost;
     }
     state.applied = run.multiplier;
+    state.applied_intent = run.intent;
+    state.last_window.reset();
+    state.window.Reset();
     state.last_closed = state.last_physical = returned;
     state.last_arrival = delivery.arrival;
     state.last_source = delivery.source_sequence;
@@ -1037,7 +1041,8 @@ inline void AsyncWindow::PublishDynamicStatus(const Settings& settings) noexcept
   if (settings.dynamic.enabled && settings.enabled && state.intent != 0) {
     status = {.generation = state.scope ? state.scope->generation : 0, .intent = state.intent,
               .desired = state.requested,
-              .applied = (state.delivery == VfgDynamicDeliveryState::CONFIRMED && state.applied == state.requested
+              .applied = (state.applied_intent == state.intent && state.delivery == VfgDynamicDeliveryState::CONFIRMED
+                                  && state.applied == state.requested
                               ? state.applied : 0),
               .maximum = state.options.maximum,
               .target_fps = state.options.target_fps, .nexus_limit = state.scope ? state.scope->limits.nexus_output : 0,
@@ -1051,7 +1056,8 @@ inline void AsyncWindow::PublishDynamicStatus(const Settings& settings) noexcept
     if (state.scope && state.scope->limits.display == dynamic_fg::DisplayMode::FIXED_FULL_SCAN) {
       status.full_refresh_capacity = state.scope->limits.refresh_hz;
     }
-    if (state.last_window && state.last_window->multiplier == state.applied && state.applied == state.requested) {
+    if (state.applied_intent == state.intent && state.last_window
+        && state.last_window->multiplier == state.applied && state.applied == state.requested) {
       const auto& sample = *state.last_window;
       status.window_serial = state.window_serial;
       status.end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(state.measured_at.time_since_epoch()).count();

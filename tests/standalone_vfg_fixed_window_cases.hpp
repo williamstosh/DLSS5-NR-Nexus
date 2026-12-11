@@ -372,6 +372,49 @@ struct WindowPacingFixture {
                            && input.dynamic_.refused == (1u << 2),
                        "a soft target edit cannot turn an independent refused 2x into a request for untried 3x");
     }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      const Settings settings{.enabled = true, .multiplier = 3,
+                              .dynamic = {.enabled = true, .maximum = 3, .target_fps = 116}};
+      input.StartDynamic(settings.dynamic, settings.multiplier);
+      AsyncWindow::Slot slot;
+      slot.frame.source_epoch = 2;
+      auto arrival = Clock::time_point{100ms};
+      const auto close = [&](uint32_t mask, Clock::duration interval) {
+        const auto source = ++slot.frame.source_sequence;
+        slot.run = {.multiplier = input.dynamic_.requested, .dynamic = true, .intent = input.dynamic_.intent, .admission = source};
+        arrival += interval;
+        slot.queued_base.accepted = arrival + 1ms;
+        DynamicDelivery observed{.limits = {.external_output = 116}, .run = slot.run,
+            .generation = 7, .clock_epoch = 5, .external_clock = (5ull << 32) | 116,
+            .source_epoch = 2, .source_sequence = source, .model = settings.model,
+            .arrival = arrival, .completed = arrival + 34ms, .accepted = mask, .usable = true,
+            .preparation = WindowResult::READY};
+        for (uint32_t phase = 0; phase < slot.run.multiplier; ++phase) {
+          observed.pictures[phase] = {.returned = (phase == 0 ? observed.completed : arrival + (8 + 8 * phase) * 1ms),
+              .ordinal = static_cast<uint32_t>(3 * source + phase), .clock_epoch = observed.clock_epoch,
+              .external_clock = observed.external_clock};
+        }
+        input.ObserveDynamic(slot, observed, settings);
+      };
+      for (int n = 0; n < 190 && input.dynamic_.requested == 3; ++n) close(7, 25863us);
+      d3d12_test::Check(input.dynamic_.requested == 2 && input.dynamic_.decision.action == dynamic_fg::Action::PROBE_DOWN,
+                       "an actually working 3x starts a real lower trial");
+      for (int n = 0; n < 120 && input.dynamic_.requested == 2; ++n) close(1, 18ms);
+      const auto restore = input.dynamic_.intent;
+      const auto old_serial = input.dynamic_.window_serial;
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.decision.action == dynamic_fg::Action::RESTORE
+                           && input.dynamic_.applied == 3 && input.dynamic_.applied_intent != restore,
+                       "the inconclusive trial restores the last real 3x as a request, not as current delivery");
+      for (int n = 0; n < 360; ++n) close(1, 18ms);
+      d3d12_test::Check(input.dynamic_.requested == 3 && input.dynamic_.intent == restore
+                           && input.dynamic_.applied_intent != restore && input.dynamic_.window_serial == old_serial,
+                       "the restored intent cannot learn from B-only sources or repeat the failed lower trial");
+      close(7, 25863us);
+      d3d12_test::Check(input.dynamic_.applied_intent == restore && input.dynamic_.delivery == VfgDynamicDeliveryState::CONFIRMED
+                           && !input.dynamic_.last_window,
+                       "only a new same-source physical pair confirms restored 3x and starts its fresh window");
+    }
     for (const bool more_sources : {false, true}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
       const Settings settings{.enabled = true, .multiplier = 4,
