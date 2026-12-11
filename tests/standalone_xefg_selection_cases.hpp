@@ -436,7 +436,10 @@ void RunSoftware(const Check& check) {
               && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED,
           "a known bypass clears the last owner only after that interpolation reaches the physical receiver");
     const bool next_retired = retire_copy(4, 5)
-        && handoff::Await([&] { return worker.LastOpening(next) > previous_opening && own_gate->Read().paced_gate; });
+        && handoff::Await([&] {
+          const auto receipt = own_gate->Read();
+          return worker.LastOpening(next) > previous_opening && !receipt.pending_gate && receipt.paced_gate;
+        });
     check(next_retired && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED
               && !own_gate->Read().pending_gate && own_gate->Read().phases[1].owner == PacingOwner::NEXUS,
           "a late opening belongs to its original accepted source, not the newer confirmed bypass");

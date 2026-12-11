@@ -642,7 +642,8 @@ void RunDynamicExternalLimit(Check check) {
   sdk::DisplayHints display{.monitor = reinterpret_cast<HMONITOR>(uintptr_t{1}), .profile_limit = 116,
       .nominal_refresh = 120., .vrr = {.status = backend::standalone_vfg::DisplayVrrStatus::OK,
                                      .enabled = true, .requested = true, .in_vrr_mode = true}};
-  const auto handoff = [&](sdk::DynamicReturnClock& cadence, int64_t period, backend::PacingOwner owner, uint32_t cap = 0) {
+  const auto handoff = [&](sdk::DynamicReturnClock& cadence, int64_t period, backend::PacingOwner owner, uint32_t cap = 0,
+                          std::optional<uint32_t> bypassed_gate = std::nullopt) {
     backend::dynamic_fg::Limits limits;
     int64_t at = 1'000'000'000;
     for (uint32_t source = 1; source <= 8; ++source) {
@@ -652,6 +653,10 @@ void RunDynamicExternalLimit(Check check) {
         const auto hold = (phase == 1 ? 1'400'000ll : phase == 2 ? 5'100'000ll : 3'600'000ll);
         fresh.Accepted(phase, sdk::sdk_direct::internal::AsQpc(at), owner,
                        sdk::sdk_direct::internal::AsQpc(at - hold), true, 1, 0);
+      }
+      if (bypassed_gate) {
+        fresh.ExpectGate(*bypassed_gate);
+        if (*bypassed_gate != 0) fresh.ResolveGate(*bypassed_gate, false);
       }
       limits = cadence.Observe(display, fresh.Read(), cap);
     }
@@ -673,6 +678,10 @@ void RunDynamicExternalLimit(Check check) {
   sdk::DynamicReturnClock nexus_with_profile;
   check(handoff(nexus_with_profile, 8'620'690, backend::PacingOwner::NEXUS, 116).external_output == 0,
         "a Nexus-paced trace under its own equal cap cannot teach external FRL from a matching profile");
+  sdk::DynamicReturnClock expedited, gated_base;
+  check(handoff(expedited, 8'620'690, backend::PacingOwner::UNCONFIRMED, 0, 2).external_output == 0
+            && handoff(gated_base, 8'620'690, backend::PacingOwner::UNCONFIRMED, 0, 0).external_output == 0,
+        "a paced writer's expedited interpolation or installed base gate cannot establish an independent FRL");
   sdk::DynamicReturnClock nexus;
   display.profile_limit = 0;
   const auto internal = handoff(nexus, 8'620'690, backend::PacingOwner::NVIDIA_DRIVER, 116);

@@ -155,7 +155,8 @@ class DynamicReturnClock {
     }
 
     const auto first = pictures.phases[1].owner;
-    const bool timed_by_output = pictures.pending_gate || pictures.paced_gate
+    // Even a gate that was expedited after installation can have held real work.
+    const bool timed_by_output = pictures.gate_installed
         || first == PacingOwner::NVIDIA_DRIVER || first == PacingOwner::NEXUS;
     const auto observe = [&](uint32_t phase) {
       if ((pictures.mask & (1u << phase)) == 0) return;

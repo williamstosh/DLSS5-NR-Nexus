@@ -354,8 +354,10 @@ class SoftwareFlipQueue {
                        bool reanchor) noexcept {
     std::lock_guard lock(mutex_);
     const bool current = image.epoch == last_epoch_ && image.generation == last_generation_;
+    if (current && image.source && image.physical != nullptr && decision.gate != 0) {
+      image.physical->ExpectGate(image.position + 1 < image.outputs ? image.position + 1 : 0u);
+    }
     if (current && image.source && image.position + 1 < image.outputs) {
-      if (image.physical != nullptr && decision.gate != 0) image.physical->ExpectGate(image.position + 1);
       if (!decision.gate && (!decision.serial || decision.serial == serial_.load())) {
         // A physical bypass can succeed without ever calling BeforePresent.
         if (image.sequence > owner_sequence_) SelectOwnerScope(image);

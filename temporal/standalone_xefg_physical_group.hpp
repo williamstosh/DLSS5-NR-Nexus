@@ -23,7 +23,7 @@ class PhysicalGroup {
   struct Snapshot {
     std::array<Time, MAX_PICTURES> phases;
     uint32_t mask = 0;
-    bool complete_range = false, pending_gate = false, paced_gate = false;
+    bool complete_range = false, gate_installed = false, pending_gate = false, paced_gate = false;
   };
 
   PhysicalGroup(uint64_t epoch, uint64_t sequence, uint64_t color, uint32_t present_id,
@@ -63,7 +63,10 @@ class PhysicalGroup {
       if ((result.mask & (1u << phase)) != 0) result.phases[phase] = phases_[phase];
     }
     const auto resolved = gates_resolved_.load(std::memory_order_acquire);
-    result.pending_gate = (gates_expected_.load(std::memory_order_acquire) & ~resolved) != 0;
+    const auto expected = gates_expected_.load(std::memory_order_acquire);
+    result.gate_installed = expected != 0;
+    // The B gate can influence the external-clock observation, but only I gates attribute the pacing owner.
+    result.pending_gate = (expected & ~resolved & ~1u) != 0;
     result.paced_gate = gates_paced_.load(std::memory_order_acquire) != 0;
     if ((result.mask & 2u) != 0) {
       const auto asynchronous = first_owner_.load(std::memory_order_acquire);
