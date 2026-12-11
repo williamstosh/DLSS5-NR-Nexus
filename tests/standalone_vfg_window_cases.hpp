@@ -789,7 +789,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   test.physical_release = &present_release;
   test.generated_entered = (delayed ? &generated_entered : nullptr);
   ModelInputGate gate{.fence = script->images->input_ready.Get(), .snapshot_queue = delayed ? gpu->queue.Get() : nullptr,
-                      .gui_gate = producer_gate.Get(), .trigger_value = hold_policy_history != nullptr ? 1u : 2u};
+                      .gui_gate = producer_gate.Get(), .trigger_value = 2u};
   ModelInputGate::active = &gate;
   ModelInputGate::native = reinterpret_cast<ModelInputGate::Signal>((*reinterpret_cast<void***>(output.Get()))[14]);
   const detours::Hook signal_hook{"test VFG model-input Signal gate", reinterpret_cast<void**>(&ModelInputGate::native),
@@ -1042,8 +1042,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     const auto pair = received_pair.get();
     Check(pair->reference_sequence == preceding_source && pair->multiplier == 2
               && !pair->variable_timing,
-          hold_policy_history == nullptr ? "VFG pre-feeds model input while the previous B is in flight"
-                                         : "VFG recovers to 2x using the valid preceding policy B");
+          "VFG pre-feeds model input while the previous B is in flight");
   }
   release_physical();
   window.BeginResize();
