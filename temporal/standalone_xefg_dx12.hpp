@@ -2026,9 +2026,7 @@ class Window {
       current_.present_status_result = runtime_->xefgSwapChainGetLastPresentStatus(context_, &current_.sdk_present);
       current_.Record(*current_.present_status_result);
       current_.present_status_valid = *current_.present_status_result >= 0
-          && *current_.present_status_result != XEFG_SWAPCHAIN_RESULT_WARNING_MISSING_PRESENT_STATUS
-          && *current_.present_status_result != XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH
-          && *current_.present_status_result != XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES;
+          && *current_.present_status_result != XEFG_SWAPCHAIN_RESULT_WARNING_MISSING_PRESENT_STATUS;
     }
     if (current_.present_status_valid) {
       current_.Record(current_.sdk_present.frameGenResult);

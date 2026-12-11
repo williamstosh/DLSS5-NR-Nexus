@@ -505,6 +505,10 @@ void RunOutputLimit(Check check) {
           "a bound SDK queue report cannot alter the earlier physical group's confirmed phases");
     status.sdk_present.frameGenResult = XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH;
     check(adapter::AcceptedGroupReservation(status) == 4, "an ID mismatch retains the admitted range");
+    status.sdk_present.frameGenResult = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    status.present_status_result = XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES;
+    check(adapter::AcceptedGroupReservation(status) == 4 && status.present_status_valid,
+          "a warm SDK warning can preserve its reported fields but may not reduce an unresolved group budget");
     held.SetOutputFps(0);
     check(held.OutputBudgetFrames() == 1 && held.output_limit_clock.Deadline(0, 4) == Clock::time_point{},
           "explicit unlimited retires the prior bound and adds no wait");

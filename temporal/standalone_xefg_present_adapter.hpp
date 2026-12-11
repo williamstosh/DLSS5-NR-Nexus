@@ -237,8 +237,13 @@ inline uint32_t AcceptedGroupReservation(const sdk::Receipt& receipt) noexcept {
   // A bound SDK status can reduce a queue reservation, but cannot confirm
   // the actual B or any physical interpolation. A late, unsourced or
   // malformed count leaves the original maximum with this accepted source.
+  const auto ambiguous = [](xefg_swapchain_result_t result) {
+    return result == XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH
+        || result == XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES;
+  };
   if (receipt.PresentIdBound() && receipt.present_status_valid && sdk_count > 0 && sdk_count <= possible
-      && receipt.sdk_present.frameGenResult != XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH) {
+      && !ambiguous(receipt.present_status_result.value_or(XEFG_SWAPCHAIN_RESULT_SUCCESS))
+      && !ambiguous(receipt.sdk_present.frameGenResult)) {
     return sdk_count;
   }
   return possible;
