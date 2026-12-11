@@ -974,6 +974,16 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
       Check(closed.intent == dynamic_intent && closed.last_confirmed == 2
                 && closed.delivery == backend::VfgDynamicDeliveryState::CONFIRMED,
             "the same dynamic 2x intent is confirmed only by its actual physical I1 and B");
+      ++frame.source_sequence;
+      ++frame.color_version;
+      frame.enabled = false;
+      window.Prepare(frame, &receipt);
+      Check(window.Present(0, 0, &receipt) == S_OK && wait_for_bases(3).base_callbacks == 3,
+            "VFG still delivers a real B when this source cannot be interpolated");
+      const auto fallback = dynamic_status(1, 0);
+      Check(fallback.intent == dynamic_intent && fallback.last_confirmed == 2
+                && fallback.delivery == backend::VfgDynamicDeliveryState::UNAVAILABLE,
+            "a subsequent ineligible B retires current 2x without erasing the last true pair");
     }
   } else if (busy_base) {
     release_model();
@@ -1048,7 +1058,8 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   window.BeginResize();
   backend::WindowStatusDx12 status;
   window.Query(&status);
-  Check(status.base_callbacks == preceding_source + 1, "VFG async preparation delivers every accepted base at drain");
+  Check(status.base_callbacks == preceding_source + 1 + dynamic_two,
+        "VFG async preparation delivers every accepted base at drain");
   if (disable) {
     Check(received_pair.wait_for(0s) != std::future_status::ready, "VFG cancelled model preparation cannot publish a pair");
   }

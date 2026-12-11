@@ -1164,12 +1164,25 @@ inline void AsyncWindow::Consume() noexcept {
 #endif
     if (SUCCEEDED(sealed) && !slot.model_cancelled.load(std::memory_order_acquire)
         && !draining_.load(std::memory_order_relaxed)) {
-      if (delivery) {
+      if (delivery && delivery->usable) {
         ObserveDynamic(slot, *delivery, settings);
-      } else if (result == S_OK && !slot.run.dynamic && frame.enabled && slot.run.admission != 0
+      } else if (result == S_OK && slot.run.admission != 0
                  && status_.last_source_epoch == frame.source_epoch && status_.last_source_sequence == frame.source_sequence) {
-        if (const auto closed = output_.LastClosedMode(); closed.multiplier != 0) {
+        const auto closed = output_.LastClosedMode();
+        if (!slot.run.dynamic && frame.enabled && closed.multiplier != 0) {
           confirmed_mode_ = closed;
+        } else if (closed.multiplier == 0 && settings.enabled && settings.dynamic.enabled && dynamic_.intent != 0
+                   && dynamic_.options == settings.dynamic && dynamic_.scope
+                   && dynamic_.scope->source_epoch == frame.source_epoch
+                   && (!frame.enabled || (delivery && delivery->run.intent == dynamic_.intent))) {
+          // This writer still accepted B although its source was ineligible for generation.
+          // Discard the comparable sample, not the last physically confirmed mode.
+          dynamic_.group_accepted_mask = 1;
+          dynamic_.delivery = VfgDynamicDeliveryState::UNAVAILABLE;
+          dynamic_.preparation = receipt.result;
+          dynamic_.window.Reset();
+          dynamic_.last_window.reset();
+          dynamic_.last_source = 0;
         }
       }
     }
