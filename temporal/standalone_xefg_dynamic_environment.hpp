@@ -155,9 +155,9 @@ class DynamicReturnClock {
     }
 
     const auto first = pictures.phases[1].owner;
-    // Even a gate that was expedited after installation can have held real work.
-    const bool timed_by_output = pictures.gate_installed || pictures.software_waited
-        || first == PacingOwner::NVIDIA_DRIVER || first == PacingOwner::NEXUS;
+    // The managed legacy 2x writer is Nexus even with its timer off. Only actual software
+    // pacing or an accepted NVIDIA batch makes the native return unsuitable for FRL learning.
+    const bool timed_by_output = pictures.gate_installed || pictures.software_waited || first == PacingOwner::NVIDIA_DRIVER;
     const auto observe = [&](uint32_t phase) {
       if ((pictures.mask & (1u << phase)) == 0) return;
       const auto& picture = pictures.phases[phase];

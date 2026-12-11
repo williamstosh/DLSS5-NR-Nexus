@@ -646,9 +646,11 @@ void RunDynamicExternalLimit(Check check) {
                           std::optional<uint32_t> bypassed_gate = std::nullopt, bool software_waited = false) {
     backend::dynamic_fg::Limits limits;
     int64_t at = 1'000'000'000;
+    const auto multiplier = (owner == backend::PacingOwner::NEXUS ? 2u : 3u);
     for (uint32_t source = 1; source <= 8; ++source) {
-      sdk::PhysicalGroup fresh(1, source, 1, source, 3);
+      sdk::PhysicalGroup fresh(1, source, 1, source, multiplier);
       for (const auto phase : {1u, 2u, 0u}) {
+        if (phase >= multiplier) continue;
         at += period;
         const auto hold = (phase == 1 ? 1'400'000ll : phase == 2 ? 5'100'000ll : 3'600'000ll);
         fresh.Accepted(phase, sdk::sdk_direct::internal::AsQpc(at), owner,
@@ -676,6 +678,9 @@ void RunDynamicExternalLimit(Check check) {
   sdk::DynamicReturnClock only_meter;
   check(handoff(only_meter, 8'620'690, backend::PacingOwner::NVIDIA_DRIVER).external_output == 0,
         "a known NVAPI batch alone cannot teach an independent driver limiter");
+  sdk::DynamicReturnClock unpaced_legacy;
+  check(handoff(unpaced_legacy, 8'620'690, backend::PacingOwner::NEXUS).external_output == 116,
+        "a managed legacy writer with no timer can separately confirm a real external 116 limit");
   sdk::DynamicReturnClock nexus_with_profile;
   check(handoff(nexus_with_profile, 8'620'690, backend::PacingOwner::NEXUS, 116).external_output == 0,
         "a Nexus-paced trace under its own equal cap cannot teach external FRL from a matching profile");
