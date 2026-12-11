@@ -221,7 +221,8 @@ class Controller {
     auto next = multiplier;
     Action action = Action::HOLD;
     for (const auto neighbor : moves) {
-      if (neighbor == 0 || !last_[neighbor].has_value() || !Better(actual, *last_[neighbor], goal.effective, price(neighbor), false)) continue;
+      if (neighbor == 0 || rejected_[neighbor].attempts != 0 || !last_[neighbor].has_value()
+          || !Better(actual, *last_[neighbor], goal.effective, price(neighbor), false)) continue;
       if (next == multiplier || Better(*last_[next], *last_[neighbor], goal.effective, {}, false)) {
         next = neighbor;
         action = Action::ADAPT;

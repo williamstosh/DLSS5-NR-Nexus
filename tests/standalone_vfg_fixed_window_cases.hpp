@@ -153,11 +153,11 @@ struct WindowPacingFixture {
         slot.run = {.multiplier = multiplier, .dynamic = true,
                     .intent = intent != 0 ? intent : input.dynamic_.intent, .admission = source};
         at += cycle;
-        slot.queued_base.accepted = at - 12ms;
+        slot.queued_base.accepted = at - (more_sources && multiplier == 3 ? 28ms : 33ms);
         DynamicDelivery delivery{.limits = {.external_output = 116},
             .run = slot.run, .generation = 1, .clock_epoch = 3, .external_clock = (3ull << 32) | 116,
             .source_epoch = 7, .source_sequence = source, .model = settings.model,
-            .arrival = at - (more_sources && multiplier == 3 ? 10ms : 15ms), .completed = at,
+            .arrival = at - (more_sources && multiplier == 3 ? 30ms : 35ms), .completed = at,
             .accepted = (1u << multiplier) - 1, .gpu_readable = ((1u << multiplier) - 1) & ~1u,
             .usable = true, .preparation = WindowResult::READY};
         for (uint32_t phase = 1; phase < multiplier; ++phase) {

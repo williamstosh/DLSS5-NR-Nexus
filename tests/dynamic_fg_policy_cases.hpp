@@ -121,6 +121,16 @@ inline void Run() {
   Check(same_rate.Observe(window(3, 116., 116. / 3., 34.), output_limited, {.changes_lost = 60.}).action == Action::RESTORE,
       "an equal-output trial still has to repay a measured transition cost");
 
+  same_rate.Reset(4, legal);
+  same_rate.Observe(identical, output_limited);
+  same_rate.Observe(identical, output_limited);
+  Check(same_rate.Observe(window(3, 116., 116. / 3.), output_limited).action == Action::RESTORE,
+      "an exact tie did not earn a lower-mode trial");
+  for (int n = 0; n < 6; ++n) {
+    Check(same_rate.Observe(identical, output_limited).multiplier == 4,
+          "the unchanged rejected tie is not reconsidered as a known favorable mode");
+  }
+
   dyn::Controller base;
   base.Reset(2, legal);
   const auto too_many = window(2, 240., 120.);
