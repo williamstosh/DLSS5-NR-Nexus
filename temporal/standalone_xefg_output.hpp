@@ -1979,7 +1979,7 @@ class SwapChain final : public IDXGISwapChain4 {
           .source_period = confirmed_batch.period, .stage_ready = head, .physical = confirmation.physical};
       SoftwareFlipQueue::Decision decision;
       bool considered = false;
-      bool serial_ready = false;
+      bool serial_ready = false, serial_timed = false;
       int64_t first_attempt = 0;
       bool issued = false;
       bool backpressured = false;
@@ -2064,7 +2064,7 @@ class SwapChain final : public IDXGISwapChain4 {
             const auto anchor = (std::max)(previous, software_->LastOpening(image));
             const auto now = OutputQpc();
             if (anchor && interval > 0 && interval <= software_->StallTicks() / 2 && anchor + interval > now) {
-              timing_->WaitUntil(anchor + interval);
+              serial_timed = timing_->WaitUntil(anchor + interval);
             }
             serial_ready = true;
             continue;
@@ -2118,6 +2118,12 @@ class SwapChain final : public IDXGISwapChain4 {
         }
       }
       if (result == S_OK) {
+        if (serial_timed || (plan.scheduled && waited && entry >= plan.target)) {
+          const auto* physical = (item.host_receipt != nullptr ? &item.host_receipt
+              : recovered.physical != nullptr ? &recovered.physical
+              : base_receipt.physical != nullptr ? &base_receipt.physical : &confirmation.physical);
+          if (*physical != nullptr) (*physical)->RecordSoftwareWait();
+        }
         if (item.host_receipt != nullptr) {
           item.host_receipt->Accepted(0, observed_return, PacingOwner::UNCONFIRMED, observed_entry, true, item.interval,
                                       observed_flags);

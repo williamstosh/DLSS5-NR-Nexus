@@ -23,7 +23,7 @@ class PhysicalGroup {
   struct Snapshot {
     std::array<Time, MAX_PICTURES> phases;
     uint32_t mask = 0;
-    bool complete_range = false, gate_installed = false, pending_gate = false, paced_gate = false;
+    bool complete_range = false, gate_installed = false, pending_gate = false, paced_gate = false, software_waited = false;
   };
 
   PhysicalGroup(uint64_t epoch, uint64_t sequence, uint64_t color, uint32_t present_id,
@@ -56,6 +56,8 @@ class PhysicalGroup {
     gates_resolved_.fetch_or(bit, std::memory_order_release);
   }
 
+  void RecordSoftwareWait() noexcept { software_waited_.store(true, std::memory_order_release); }
+
   Snapshot Read() const noexcept {
     const auto accepted = mask_.load(std::memory_order_acquire);
     Snapshot result{.mask = accepted & (COMPLETE_RANGE - 1u), .complete_range = (accepted & COMPLETE_RANGE) != 0};
@@ -68,6 +70,7 @@ class PhysicalGroup {
     // The B gate can influence the external-clock observation, but only I gates attribute the pacing owner.
     result.pending_gate = (expected & ~resolved & ~1u) != 0;
     result.paced_gate = gates_paced_.load(std::memory_order_acquire) != 0;
+    result.software_waited = software_waited_.load(std::memory_order_acquire);
     if ((result.mask & 2u) != 0) {
       const auto asynchronous = first_owner_.load(std::memory_order_acquire);
       if (asynchronous != PacingOwner::UNCONFIRMED) result.phases[1].owner = asynchronous;
@@ -85,6 +88,7 @@ class PhysicalGroup {
   std::atomic_uint32_t mask_{0};
   std::atomic<PacingOwner> first_owner_{PacingOwner::UNCONFIRMED};
   std::atomic_uint32_t gates_expected_{0}, gates_resolved_{0}, gates_paced_{0};
+  std::atomic_bool software_waited_{false};
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg
