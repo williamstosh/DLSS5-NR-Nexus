@@ -380,6 +380,7 @@ struct WindowPacingFixture {
       AsyncWindow::Slot slot;
       slot.frame.source_epoch = 2;
       auto arrival = Clock::time_point{100ms};
+      uint32_t ordinal = 0;
       const auto close = [&](uint32_t mask, Clock::duration interval) {
         const auto source = ++slot.frame.source_sequence;
         slot.run = {.multiplier = input.dynamic_.requested, .dynamic = true, .intent = input.dynamic_.intent, .admission = source};
@@ -390,11 +391,14 @@ struct WindowPacingFixture {
             .source_epoch = 2, .source_sequence = source, .model = settings.model,
             .arrival = arrival, .completed = arrival + 34ms, .accepted = mask, .usable = true,
             .preparation = WindowResult::READY};
-        for (uint32_t phase = 0; phase < slot.run.multiplier; ++phase) {
-          observed.pictures[phase] = {.returned = (phase == 0 ? observed.completed : arrival + (8 + 8 * phase) * 1ms),
-              .ordinal = static_cast<uint32_t>(3 * source + phase), .clock_epoch = observed.clock_epoch,
-              .external_clock = observed.external_clock};
+        for (uint32_t phase = 1; phase < slot.run.multiplier; ++phase) {
+          if ((mask & (1u << phase)) != 0) {
+            observed.pictures[phase] = {.returned = arrival + (8 + 8 * phase) * 1ms, .ordinal = ++ordinal,
+                .clock_epoch = observed.clock_epoch, .external_clock = observed.external_clock};
+          }
         }
+        observed.pictures[0] = {.returned = observed.completed, .ordinal = ++ordinal,
+            .clock_epoch = observed.clock_epoch, .external_clock = observed.external_clock};
         input.ObserveDynamic(slot, observed, settings);
       };
       for (int n = 0; n < 190 && input.dynamic_.requested == 3; ++n) close(7, 25863us);
