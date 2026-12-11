@@ -1172,6 +1172,7 @@ inline void AsyncWindow::Consume() noexcept {
             TraceLoggingFloat64(dynamic_.goal.requested, "SoftTarget"), TraceLoggingFloat64(dynamic_.goal.effective, "EffectiveTarget"),
             TraceLoggingFloat64(sample.base_age_p95.value_or(-1.), "BaseAcceptanceAgeP95Ms"),
             TraceLoggingFloat64(sample.gap_p95.value_or(-1.), "AcceptanceGapP95Ms"),
+            TraceLoggingFloat64(dynamic_fg::ExcessHoldP95(sample.gap_p95, sample.Fps()).value_or(-1.), "AcceptanceExcessHoldP95Ms"),
             TraceLoggingUInt32(sample.late_phase_mask, "MissingPhaseMask"), TraceLoggingUInt32(sample.missing_base, "MissingBases"));
       }
     }

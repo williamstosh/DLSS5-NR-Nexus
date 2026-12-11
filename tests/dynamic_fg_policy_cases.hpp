@@ -43,10 +43,11 @@ inline void Run() {
   Check(dyn::EstimateSource(40., 8., 35.).possible == 31.25 && dyn::EstimateSource(40., 8., -5.).possible == 25.,
       "exclusive interval cannot exceed the attributed wait or reverse time");
 
-  const auto window = [](uint32_t m, double rate, double source, double age = 40., double gap = 10.) {
+  const auto window = [](uint32_t m, double rate, double source, double age = 40., double gap = 0.) {
     return dyn::Sample{.multiplier = m, .evidence = dyn::Evidence::PHYSICAL, .seconds = 2., .shown = rate * 2.,
                        .left_fps = rate, .right_fps = rate, .source_fps = source,
-                       .base_age_p95 = age, .gap_p95 = gap, .age_error = 0.5, .gap_error = 0.5, .comparable = true};
+                       .base_age_p95 = age, .gap_p95 = (gap > 0. ? gap : 1000. / rate + 1.),
+                       .age_error = 0.5, .hold_error = 0.5, .comparable = true};
   };
   dyn::Controller slow, fast;
   slow.Reset(4, legal);
@@ -142,6 +143,31 @@ inline void Run() {
   Check(base.Observe(window(1, 58., 58., 30.), uncapped).multiplier == 2
       && base.Observe(window(2, 116., 58., 30.), uncapped).action == Action::ACCEPT_TRIAL,
       "real B clock recovers 1x, without requiring an I first");
+
+  // The two real T24/C116 closed windows: B-only should not be rejected
+  // because spacing appropriate to its lower rate is longer.
+  const auto low_goal = dyn::ResolveGoal({.enabled = true, .maximum = 2, .target_fps = 24}, {.nexus_output = 116});
+  const auto check_low = [&](const dyn::Sample& two, const dyn::Sample& one, double loss) {
+    const auto compare = [&](dyn::Sample outcome) {
+      dyn::Controller trial;
+      trial.Reset(2, 0x6u);
+      Check(trial.Observe(two, low_goal).action == Action::HOLD
+          && trial.Observe(two, low_goal).action == Action::PROBE_DOWN, "low soft target starts a real one-time trial");
+      return trial.Observe(outcome, low_goal, {.changes_lost = loss}).action;
+    };
+    Check(compare(one) == Action::ACCEPT_TRIAL, "natural wider cadence is not an extra display hold");
+    auto stalled = one;
+    stalled.gap_p95 = 37.;
+    Check(compare(stalled) == Action::RESTORE, "a true excess hold still rejects the closer mode");
+    auto missing_base = one;
+    missing_base.missing_base = 1;
+    Check(compare(missing_base) == Action::RESTORE, "missing B still rejects the closer mode");
+    auto stale_base = one;
+    stale_base.base_age_p95 = 66.;
+    Check(compare(stale_base) == Action::RESTORE, "stale B still rejects the closer mode");
+  };
+  check_low(window(2, 95.192345, 48.162360, 54., 15.), window(1, 55.921442, 54.782362, 3., 20.), 5.);
+  check_low(window(2, 86.004032, 44.717599, 44., 15.), window(1, 50.227229, 49.551303, 3., 21.), 3.);
 
   dyn::Controller failed_tail;
   failed_tail.Reset(4, legal);

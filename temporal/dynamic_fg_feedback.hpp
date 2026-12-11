@@ -58,13 +58,16 @@ class FeedbackWindow {
     const double sources = left.sources + right.sources;
     const auto supply = EstimateSource((left.source_ms + right.source_ms) / sources,
                                        (left.wait_ms + right.wait_ms) / sources);
+    const double left_fps = 1000. * left.accepted / left.elapsed_ms;
+    const double right_fps = 1000. * right.accepted / right.elapsed_ms;
     Sample sample{.multiplier = multiplier_, .evidence = evidence_,
         .seconds = (left.elapsed_ms + right.elapsed_ms) / 1000.,
         .shown = static_cast<double>(left.accepted + right.accepted),
-        .left_fps = 1000. * left.accepted / left.elapsed_ms, .right_fps = 1000. * right.accepted / right.elapsed_ms,
+        .left_fps = left_fps, .right_fps = right_fps,
         .source_fps = supply.observed, .possible_source_fps = supply.possible,
         .base_age_p95 = left.ages.P95(&right.ages), .gap_p95 = left.gaps.P95(&right.gaps),
-        .age_error = err(left.ages.P95(), right.ages.P95()), .gap_error = err(left.gaps.P95(), right.gaps.P95()),
+        .age_error = err(left.ages.P95(), right.ages.P95()),
+        .hold_error = err(ExcessHoldP95(left.gaps.P95(), left_fps), ExcessHoldP95(right.gaps.P95(), right_fps)),
         .missing_base = left.missing_base + right.missing_base, .groups = left.sources + right.sources,
         .pacing_mask = left.pacing_mask | right.pacing_mask,
         .comparable = true};

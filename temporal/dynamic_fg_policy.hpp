@@ -86,6 +86,13 @@ inline SourceSupply EstimateSource(double interval_ms, double waiting_ms,
 
 enum class Evidence { NONE, SDK_CALIBRATED, PHYSICAL, SCAN };
 
+// The target comparison already accounts for the nominal spacing of each
+// mode. Penalize additional holds, not the regular cadence at a lower rate.
+inline std::optional<double> ExcessHoldP95(std::optional<double> gap_p95, double fps) noexcept {
+  if (!gap_p95 || !(fps > 0.) || !std::isfinite(fps)) return std::nullopt;
+  return std::max(0., *gap_p95 - 1000. / fps);
+}
+
 // All values belong to one closed, attributable interval of the actual mode.
 struct Sample {
   uint32_t multiplier = 1;
@@ -94,7 +101,7 @@ struct Sample {
   double source_fps = 0., possible_source_fps = 0.;
   std::array<double, MAX_MULTIPLIER + 1> candidate_source_ceiling{};
   std::optional<double> base_age_p95, gap_p95;
-  double age_error = 0., gap_error = 0.;
+  double age_error = 0., hold_error = 0.;
   uint32_t missing_base = 0, late_phase_mask = 0, groups = 0, pacing_mask = 0;
   std::array<uint32_t, MAX_MULTIPLIER> accepted_phases{}, readable_phases{};
   bool comparable = false;
@@ -312,12 +319,13 @@ class Controller {
       return (a && b ? (*a > *b + band ? 1 : (*b > *a + band ? -1 : 0)) : 0);
     };
     const auto age = different(after.base_age_p95, before.base_age_p95, after.age_error + before.age_error);
-    const auto gap = different(after.gap_p95, before.gap_p95, after.gap_error + before.gap_error);
-    const bool worse = age > 0 || gap > 0 || after.missing_base > before.missing_base;
-    if (worse) return false;
+    const auto before_hold = ExcessHoldP95(before.gap_p95, before.Fps());
+    const auto after_hold = ExcessHoldP95(after.gap_p95, after.Fps());
+    const auto hold = different(after_hold, before_hold, after.hold_error + before.hold_error);
+    if (age > 0 || hold > 0 || after.missing_base > before.missing_base) return false;
     if (horizon * (improvement - band) > cost.changes_lost) return true;
     if (std::abs(improvement) > band || after.multiplier >= before.multiplier) return false;
-    if (age < 0 || gap < 0 || after.missing_base < before.missing_base) {
+    if (age < 0 || hold < 0 || after.missing_base < before.missing_base) {
       // At the same output rate only the demonstrated increase in fresh Bs
       // can repay a measured output loss. Timing improvements with no lost
       // output still break the tie; prediction error is not a benefit.
@@ -327,7 +335,7 @@ class Controller {
     // A probe at the same throughput needs an observed experience gain.
     // Among known candidates, prefer the smaller neutral mode at zero cost.
     return !already_changed && cost.changes_lost == 0.
-        && before.base_age_p95 && after.base_age_p95 && before.gap_p95 && after.gap_p95;
+        && before.base_age_p95 && after.base_age_p95 && before_hold && after_hold;
   }
 
   std::array<uint32_t, 2> Neighbors(uint32_t multiplier) const noexcept {
