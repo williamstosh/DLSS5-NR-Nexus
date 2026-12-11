@@ -464,14 +464,20 @@ struct WindowPacingFixture {
                                                                             : dynamic_fg::Action::RESTORE),
                        "the same physical clock accepts or rejects a probe only from its measured delivery");
     }
-    enum class TrialChange { OWNER, CLOCK, UNKNOWN_PROFILE, FALLBACK_REFERENCE, UNOBSERVABLE, SWITCH_COST, LIMIT, REVOKED, MONITOR };
+    enum class TrialChange {
+      OWNER, CLOCK, UNKNOWN_PROFILE, FALLBACK_REFERENCE, UNOBSERVABLE, SWITCH_COST, VRR_MISSING, VRR_DISABLED, LIMIT, REVOKED, MONITOR
+    };
     for (const auto change : {TrialChange::OWNER, TrialChange::CLOCK, TrialChange::UNKNOWN_PROFILE,
                               TrialChange::FALLBACK_REFERENCE, TrialChange::UNOBSERVABLE, TrialChange::SWITCH_COST,
+                              TrialChange::VRR_MISSING, TrialChange::VRR_DISABLED,
                               TrialChange::LIMIT, TrialChange::REVOKED, TrialChange::MONITOR}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
-      const bool new_constraint = change == TrialChange::LIMIT || change == TrialChange::REVOKED || change == TrialChange::MONITOR;
+      const bool new_constraint = change == TrialChange::LIMIT || change == TrialChange::REVOKED
+          || change == TrialChange::MONITOR || change == TrialChange::VRR_DISABLED;
       const bool reacquire = change != TrialChange::OWNER && !new_constraint;
       const bool tearing_reference = change == TrialChange::FALLBACK_REFERENCE;
+      auto output_mode = (tearing_reference ? dynamic_fg::DisplayMode::TEARING : dynamic_fg::DisplayMode::VRR);
+      bool display_missing = false;
       const Settings settings{.enabled = true, .multiplier = 3, .prefer_driver_pacing = true,
                               .dynamic = {.enabled = true, .maximum = 4, .target_fps = (reacquire ? 0u : 116u)}};
       // Isolate the upper neighbor; this simulated runtime has refused 2x.
@@ -490,12 +496,12 @@ struct WindowPacingFixture {
         at += mode * step;
         const auto arrival = at - 35ms;
         slot.queued_base.accepted = arrival + 1ms;
-        const auto output_mode = (tearing_reference ? dynamic_fg::DisplayMode::TEARING : dynamic_fg::DisplayMode::VRR);
+
         DynamicDelivery delivery{.limits = {.external_output = static_cast<uint32_t>(external), .refresh_hz = 120.,
                                            .display = output_mode},
             .run = slot.run, .generation = 1, .clock_epoch = epoch, .external_clock = external,
             .driver_limit_epoch = driver_limit_epoch, .source_epoch = 7, .source_sequence = source, .display_monitor = monitor, .model = settings.model,
-            .driver_limit_hint = profile_cap, .allow_tearing = true,
+            .driver_limit_hint = profile_cap, .allow_tearing = true, .display_observation_missing = display_missing,
             .arrival = arrival, .completed = at, .accepted = (images ? (1u << mode) - 1 : 1u),
             .gpu_readable = (images ? ((1u << mode) - 1) & ~1u : 0u),
             .usable = true, .prefer_driver = true, .preparation = WindowResult::READY};
@@ -528,6 +534,11 @@ struct WindowPacingFixture {
           }
         }
         const auto old_clock = std::exchange(external, 0);
+        if (change == TrialChange::VRR_MISSING) {
+          ++epoch;
+          display_missing = true;
+          output_mode = dynamic_fg::DisplayMode::TEARING;
+        }
         if (change == TrialChange::UNKNOWN_PROFILE) {
           profile_cap = 0;
         }
@@ -535,7 +546,8 @@ struct WindowPacingFixture {
         d3d12_test::Check(input.dynamic_.intent == trial && input.dynamic_.applied == 4
                              && input.confirmed_mode_.multiplier == 4 && input.dynamic_.controller.Active() == 3
                              && input.dynamic_.controller.Changing()
-                             && input.dynamic_.goal.effective == (tearing_reference ? 120. : 116.),
+                             && input.dynamic_.goal.effective
+                                 == (output_mode == dynamic_fg::DisplayMode::TEARING ? 120. : 116.),
                          "a temporary fallback reference is live, but real 4x does not replace its 3x trial incumbent");
         if (change == TrialChange::SWITCH_COST) {
           d3d12_test::Check(input.dynamic_.conversion_cost.changes_lost > 20.,
@@ -553,6 +565,10 @@ struct WindowPacingFixture {
         // The returning clock changes identity, not the cap or the goal.
         profile_cap = 116;
         external = (5ull << 32) | 116;
+        if (change == TrialChange::VRR_MISSING) {
+          display_missing = false;
+          output_mode = dynamic_fg::DisplayMode::VRR;
+        }
         ++epoch;
         close(8772us, false, 0);
         d3d12_test::Check(!input.dynamic_.last_window && input.dynamic_.window.Empty()
@@ -570,6 +586,9 @@ struct WindowPacingFixture {
         } else if (change == TrialChange::REVOKED) {
           external = 0;
           ++driver_limit_epoch;
+        } else if (change == TrialChange::VRR_DISABLED) {
+          external = 0;
+          output_mode = dynamic_fg::DisplayMode::TEARING;
         } else {
           monitor = 2;
         }

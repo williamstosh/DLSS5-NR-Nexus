@@ -861,7 +861,7 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       || run.multiplier != state.requested || run.multiplier < vfg::MIN_MULTIPLIER
       || delivery.source_epoch != slot.frame.source_epoch || delivery.source_sequence != slot.frame.source_sequence) return;
 
-  const DynamicScope scope{.generation = delivery.generation, .clock_epoch = delivery.clock_epoch,
+  DynamicScope scope{.generation = delivery.generation, .clock_epoch = delivery.clock_epoch,
       .external_clock = delivery.external_clock, .driver_limit_epoch = delivery.driver_limit_epoch,
       .source_epoch = delivery.source_epoch,
       .nr_workload = (run.nr_workload != 0 ? run.nr_workload
@@ -877,7 +877,18 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
   if (mode_delivered) {
     confirmed_mode_ = {.multiplier = run.multiplier, .model = delivery.model};
   }
-  const auto goal = dynamic_fg::ResolveGoal(state.options, scope.limits);
+  const auto goal = dynamic_fg::ResolveGoal(state.options, delivery.limits);
+  const bool missing_vrr = delivery.display_observation_missing && state.scope && scope.display_monitor != 0
+      && state.scope->display_monitor == scope.display_monitor && state.scope->generation == scope.generation
+      && state.scope->source_epoch == scope.source_epoch && state.scope->sync_interval == scope.sync_interval
+      && state.scope->allow_tearing == scope.allow_tearing && state.scope->limits.refresh_hz == scope.limits.refresh_hz
+      && state.scope->limits.display == dynamic_fg::DisplayMode::VRR
+      && (scope.limits.display == dynamic_fg::DisplayMode::TEARING || scope.limits.display == dynamic_fg::DisplayMode::UNKNOWN);
+  // A failed query on the same foreground route is not a confirmed VRR exit.
+  // Keep its identity for the trial, while publishing the current fallback target.
+  if (missing_vrr) {
+    scope.limits.display = dynamic_fg::DisplayMode::VRR;
+  }
   if (state.scope && *state.scope != scope) {
     auto with_new_clock = *state.scope;
     with_new_clock.clock_epoch = scope.clock_epoch;
@@ -917,9 +928,11 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
   state.goal = goal;
   const bool external_unknown = scope.limits.external_output == 0 && state.confirmed_external_limit != 0;
   auto comparison_goal = goal;
-  if (external_unknown) {
+  if (external_unknown || missing_vrr) {
     auto previous_limits = scope.limits;
-    previous_limits.external_output = state.confirmed_external_limit;
+    if (external_unknown) {
+      previous_limits.external_output = state.confirmed_external_limit;
+    }
     comparison_goal = dynamic_fg::ResolveGoal(state.options, previous_limits);
   }
   state.group_accepted_mask = delivery.accepted;
@@ -1049,9 +1062,9 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
            .accepted_mask = delivery.accepted, .readable_mask = delivery.gpu_readable, .missing_base = base_accepted ? 0u : 1u,
            .pacing_mask = pacing},
           run.multiplier, dynamic_fg::Evidence::PHYSICAL)) {
-    if (external_unknown) {
-      // A whole interval with an unobserved external bound can close a
-      // trial without evidence, but cannot score it or train a new move.
+    if (external_unknown || missing_vrr) {
+      // A whole interval without this display or bound can close a trial
+      // without evidence, but cannot score it or train a new move.
       feedback->comparable = false;
       state.last_window.reset();
       issued(state.controller.Observe(*feedback, comparison_goal, state.conversion_cost, &state.costs[run.multiplier]));

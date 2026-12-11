@@ -98,7 +98,7 @@ struct DynamicDelivery {
   uint64_t source_epoch = 0, source_sequence = 0;
   uintptr_t display_monitor = 0;
   uint32_t model = 0, sync_interval = 0, driver_limit_hint = 0;
-  bool allow_tearing = false;
+  bool allow_tearing = false, display_observation_missing = false;
   Clock::time_point arrival, completed;
   std::array<Picture, vfg::MAX_MULTIPLIER> pictures;
   uint32_t accepted = 0, gpu_readable = 0, refused_multipliers = 0;
@@ -4424,6 +4424,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       delivery.sync_interval = sync;
       delivery.driver_limit_hint = worker_->driver_profile_fps.load(std::memory_order_acquire);
       delivery.allow_tearing = allow_tearing;
+      delivery.display_observation_missing = display_foreground_ && display_vrr_.status != DisplayVrrStatus::OK;
       delivery.arrival = pending.source.arrival;
       delivery.completed = (result == S_OK ? last_output_submitted_ : Clock::now());
       delivery.prefer_driver = current_settings_.prefer_driver_pacing;
