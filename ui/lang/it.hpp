@@ -2497,6 +2497,8 @@ inline constexpr Translation kIt[] = {
     {"Maximum FG multiplier", "Moltiplicatore FG massimo"},
     {"0 uses Auto. This target does not limit FPS.", "0 usa la modalità automatica. Questo obiettivo non limita gli FPS."},
     {"Base frames only", "Solo fotogrammi base"},
+    {"Last confirmed multiplier", "Ultimo moltiplicatore confermato"},
+    {"Minimum dynamic multiplier", "Moltiplicatore dinamico minimo"},
     {"Effective target FPS", "FPS obiettivo effettivi"},
     {"Full-refresh capacity", "Capacità di aggiornamento completo"},
     {"External output limit", "Limite FPS esterno"},

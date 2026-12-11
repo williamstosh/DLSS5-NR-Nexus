@@ -2508,6 +2508,8 @@ inline constexpr Translation kZhHans[] = {
     {"Maximum FG multiplier", "补帧最高倍率"},
     {"0 uses Auto. This target does not limit FPS.", "0 为自动。目标帧率不会限制实际输出。"},
     {"Base frames only", "仅基础帧"},
+    {"Last confirmed multiplier", "上次确认的倍率"},
+    {"Minimum dynamic multiplier", "动态倍率下限"},
     {"Effective target FPS", "实际选档目标帧率"},
     {"Full-refresh capacity", "全幅刷新容量"},
     {"External output limit", "外部输出上限"},

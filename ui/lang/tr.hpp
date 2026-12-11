@@ -2497,6 +2497,8 @@ inline constexpr Translation kTr[] = {
     {"Maximum FG multiplier", "Maksimum kare oluşturma çarpanı"},
     {"0 uses Auto. This target does not limit FPS.", "0 otomatik hedefi kullanır. Bu hedef FPS'yi sınırlamaz."},
     {"Base frames only", "Yalnızca temel kareler"},
+    {"Last confirmed multiplier", "Son doğrulanan çarpan"},
+    {"Minimum dynamic multiplier", "En düşük dinamik çarpan"},
     {"Effective target FPS", "Geçerli hedef FPS"},
     {"Full-refresh capacity", "Tam yenileme kapasitesi"},
     {"External output limit", "Harici FPS sınırı"},

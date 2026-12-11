@@ -2497,6 +2497,8 @@ inline constexpr Translation kPtBr[] = {
     {"Maximum FG multiplier", "Multiplicador máximo de FG"},
     {"0 uses Auto. This target does not limit FPS.", "0 usa o modo automático. Essa meta não limita o FPS."},
     {"Base frames only", "Apenas quadros base"},
+    {"Last confirmed multiplier", "Último multiplicador confirmado"},
+    {"Minimum dynamic multiplier", "Multiplicador dinâmico mínimo"},
     {"Effective target FPS", "FPS alvo efetivo"},
     {"Full-refresh capacity", "Capacidade de atualização completa"},
     {"External output limit", "Limite externo de FPS"},

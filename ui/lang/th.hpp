@@ -2497,6 +2497,8 @@ inline constexpr Translation kTh[] = {
     {"Maximum FG multiplier", "ตัวคูณการสร้างเฟรมสูงสุด"},
     {"0 uses Auto. This target does not limit FPS.", "0 ใช้เป้าหมายอัตโนมัติ เป้าหมายนี้ไม่จำกัด FPS"},
     {"Base frames only", "เฉพาะเฟรมพื้นฐาน"},
+    {"Last confirmed multiplier", "ตัวคูณที่ยืนยันล่าสุด"},
+    {"Minimum dynamic multiplier", "ตัวคูณไดนามิกขั้นต่ำ"},
     {"Effective target FPS", "FPS เป้าหมายที่ใช้จริง"},
     {"Full-refresh capacity", "ขีดจำกัดการรีเฟรชเต็มเฟรม"},
     {"External output limit", "ขีดจำกัด FPS ภายนอก"},

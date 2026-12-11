@@ -2497,6 +2497,8 @@ inline constexpr Translation kEs[] = {
     {"Maximum FG multiplier", "Multiplicador máximo de FG"},
     {"0 uses Auto. This target does not limit FPS.", "0 usa el modo automático. Este objetivo no limita los FPS."},
     {"Base frames only", "Solo fotogramas base"},
+    {"Last confirmed multiplier", "Último multiplicador confirmado"},
+    {"Minimum dynamic multiplier", "Multiplicador dinámico mínimo"},
     {"Effective target FPS", "FPS objetivo efectivos"},
     {"Full-refresh capacity", "Capacidad de refresco completo"},
     {"External output limit", "Límite de FPS externo"},

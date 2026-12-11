@@ -36137,7 +36137,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       }
     }
     const auto multiplier_label = [&](std::optional<uint32_t> multiplier) {
-      if (multiplier == 1u) return ui::Tr("1x");
       if (!multiplier || *multiplier < panel::kMinVfgMultiplier || *multiplier > panel::kMaxVfgMultiplier) {
         return ui::Tr("Unconfirmed");
       }
@@ -36148,11 +36147,23 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto requested_multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed);
     const bool wants_dynamic = kSetIndependentVfgDynamic.Get() != 0.f;
     if (wants_dynamic) {
-      ImGui::TextWrapped("%s: %s", ui::Tr("This window"), multiplier_label(applied_multiplier));
+      const bool only_base = actual.vfg_dynamic && actual.vfg_dynamic->group_accepted_mask == 1u;
+      ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
+                         only_base ? ui::Tr("Base frames only") : multiplier_label(applied_multiplier));
       if (actual.vfg_dynamic) {
         const auto& real = *actual.vfg_dynamic;
         if (real.desired != real.applied) {
           ImGui::TextWrapped("%s: %s", ui::Tr("Requested"), multiplier_label(real.desired));
+          if (real.last_confirmed >= panel::kMinVfgMultiplier) {
+            ImGui::TextWrapped("%s: %s", ui::Tr("Last confirmed multiplier"), multiplier_label(real.last_confirmed));
+          }
+        }
+        if (real.accepted_fps > 0.) {
+          ImGui::TextWrapped("%s: %.1f", ui::Tr(panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED)), real.accepted_fps);
+          if (real.applied == panel::kMinVfgMultiplier && real.rate_comparable && real.goal > 0.
+              && real.accepted_fps > real.goal + real.proxy_error) {
+            ImGui::TextWrapped("%s: %s", ui::Tr("Minimum dynamic multiplier"), multiplier_label(real.applied));
+          }
         }
         if (real.goal > 0.) {
           ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Effective target FPS"), real.goal);

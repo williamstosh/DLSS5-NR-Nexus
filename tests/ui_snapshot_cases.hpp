@@ -1658,15 +1658,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
-        actual.vfg_applied_multiplier = 1;
-        actual.vfg_dynamic = renodx::addons::dlss5::temporal_backend::VfgDynamicStatusDxgi{
-            .desired = 1, .applied = 1, .maximum = 4, .target_fps = 120, .driver_limit = 100, .goal = 100., .target = 120.,
-            .target_source = static_cast<uint32_t>(GoalSource::CUSTOM)};
+        using namespace renodx::addons::dlss5::temporal_backend;
+        actual.vfg_applied_multiplier.reset();
+        actual.vfg_dynamic = VfgDynamicStatusDxgi{
+            .desired = 2, .maximum = 4, .target_fps = 120, .driver_limit = 100, .goal = 100., .target = 120.,
+            .target_source = static_cast<uint32_t>(GoalSource::CUSTOM), .last_confirmed = 3, .group_accepted_mask = 1,
+            .delivery = VfgDynamicDeliveryState::BASE_ONLY, .preparation = WindowResult::READY};
         actual.generated_submitted = actual.generation_scheduled = actual.first_color_read_submitted = false;
       }
       fit_settings_page();
       const auto external_limit = std::string(ui::Tr("External output limit")) + ": 100 FPS";
       check(shows(ui::Tr("Base frames only")) && shows(std::string(ui::Tr("Effective target FPS")) + ": 100.0 FPS")
+                && shows(std::string(ui::Tr("Requested")) + ": " + ui::Tr("2x"))
+                && shows(std::string(ui::Tr("Last confirmed multiplier")) + ": " + ui::Tr("3x"))
                 && shows(external_limit) && runtime::kSetIndependentFgDynamicTarget.Get() == 120.f
                 && !shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
             "a confirmed external limit caps the effective target without changing the entered target or pretending to warm up");
@@ -1676,7 +1680,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "a previous custom target does not appear as an Auto result");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
-        auto& dynamic = *runtime::present_streams.at(stream_key).temporal_fg_ui.vfg_dynamic;
+        using namespace renodx::addons::dlss5::temporal_backend;
+        auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
+        auto& dynamic = *actual.vfg_dynamic;
+        actual.vfg_applied_multiplier = 2;
+        actual.generated_submitted = true;
+        dynamic.applied = dynamic.last_confirmed = 2;
+        dynamic.group_accepted_mask = 3;
+        dynamic.delivery = VfgDynamicDeliveryState::CONFIRMED;
         dynamic.target_fps = 0;
         dynamic.target = 100.;
         dynamic.target_source = static_cast<uint32_t>(GoalSource::EXTERNAL_LIMIT);
@@ -1684,7 +1695,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fit_settings_page();
       check(shows(std::string(ui::Tr("Auto")) + ": 100.0 FPS · " + ui::Tr("External output limit")) && shows(external_limit),
             "Auto names the confirmed external limit when it selects the target");
-      interaction = "production fixed and dynamic VFG controls, intentional 1x, engine switching and isolated INI; synthetic DX12 receipts";
+      interaction = "production VFG controls, confirmed 2x and distinct B-only state, engine switching and isolated INI; synthetic DX12 receipts";
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;
       const auto& estimator = runtime::kSetMotionEstimator;

@@ -2497,6 +2497,8 @@ inline constexpr Translation kJa[] = {
     {"Maximum FG multiplier", "フレーム生成の最大倍率"},
     {"0 uses Auto. This target does not limit FPS.", "0 は自動です。この目標値は FPS を制限しません。"},
     {"Base frames only", "ベースフレームのみ"},
+    {"Last confirmed multiplier", "最後に確認した倍率"},
+    {"Minimum dynamic multiplier", "動的倍率の下限"},
     {"Effective target FPS", "実効目標 FPS"},
     {"Full-refresh capacity", "全画面更新の上限"},
     {"External output limit", "外部の出力 FPS 上限"},

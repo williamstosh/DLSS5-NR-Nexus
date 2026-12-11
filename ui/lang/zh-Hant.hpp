@@ -2498,6 +2498,8 @@ inline constexpr Translation kZhHant[] = {
     {"Maximum FG multiplier", "補幀最高倍率"},
     {"0 uses Auto. This target does not limit FPS.", "0 為自動。目標幀率不會限制實際輸出。"},
     {"Base frames only", "僅基礎影格"},
+    {"Last confirmed multiplier", "上次確認的倍率"},
+    {"Minimum dynamic multiplier", "動態倍率下限"},
     {"Effective target FPS", "實際選檔目標影格率"},
     {"Full-refresh capacity", "全幅更新容量"},
     {"External output limit", "外部輸出上限"},

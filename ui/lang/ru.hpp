@@ -2497,6 +2497,8 @@ inline constexpr Translation kRu[] = {
     {"Maximum FG multiplier", "Максимальный множитель генерации кадров"},
     {"0 uses Auto. This target does not limit FPS.", "0 выбирает цель автоматически. Цель не ограничивает FPS."},
     {"Base frames only", "Только базовые кадры"},
+    {"Last confirmed multiplier", "Последний подтверждённый множитель"},
+    {"Minimum dynamic multiplier", "Минимальный динамический множитель"},
     {"Effective target FPS", "Эффективная цель FPS"},
     {"Full-refresh capacity", "Предел полного обновления"},
     {"External output limit", "Внешний лимит FPS"},

@@ -296,7 +296,7 @@ struct WindowPacingFixture {
                               .dynamic = {.enabled = true, .maximum = 2, .target_fps = 24}};
       input.StartDynamic(settings.dynamic, settings.multiplier);
       AsyncWindow::Slot slot;
-      const auto close = [&](uint32_t mode, WindowResult preparation) {
+      const auto close = [&](uint32_t mode, WindowResult preparation, uint32_t accepted_mask = 1) {
         const auto source = ++slot.frame.source_sequence;
         slot.frame.source_epoch = 7;
         slot.run = {.multiplier = mode, .dynamic = true, .intent = input.dynamic_.intent, .admission = source};
@@ -305,8 +305,12 @@ struct WindowPacingFixture {
         DynamicDelivery observed{.limits = {.external_output = 116}, .run = slot.run,
             .generation = 6, .clock_epoch = 17, .external_clock = (3ull << 32) | 116,
             .source_epoch = 7, .source_sequence = source, .arrival = arrival, .completed = arrival + 4ms,
-            .accepted = 1, .usable = true, .preparation = preparation};
-        observed.pictures[0] = {.returned = observed.completed, .ordinal = static_cast<uint32_t>(source), .clock_epoch = 17};
+            .accepted = accepted_mask, .usable = true, .preparation = preparation};
+        const auto ordinal = static_cast<uint32_t>(2 * source);
+        observed.pictures[0] = {.returned = observed.completed, .ordinal = ordinal, .clock_epoch = 17,
+            .external_clock = observed.external_clock};
+        observed.pictures[1] = {.returned = arrival + 2ms, .ordinal = ordinal - 1, .clock_epoch = 17,
+            .external_clock = observed.external_clock};
         input.ObserveDynamic(slot, observed, settings);
       };
       for (int n = 0; n < 140; ++n) close(2, WindowResult::WARMING);
@@ -318,6 +322,27 @@ struct WindowPacingFixture {
                            && input.dynamic_.intent == initial && !input.dynamic_.last_window
                            && input.dynamic_.scope->limits.external_output == 116,
                        "sustained missed interpolation preserves the 2x intent and original external clock");
+      d3d12_test::Check(input.dynamic_.delivery == VfgDynamicDeliveryState::BASE_ONLY && input.dynamic_.group_accepted_mask == 1
+                           && input.dynamic_.transition_outputs == 290,
+                       "real B-only attempts contribute their accepted count, not a multiplier");
+      close(2, WindowResult::READY, 2);
+      d3d12_test::Check(input.dynamic_.applied == 0 && input.dynamic_.delivery == VfgDynamicDeliveryState::UNAVAILABLE,
+                       "a successful I with no successful B does not apply 2x");
+      close(2, WindowResult::READY, 3);
+      d3d12_test::Check(input.dynamic_.applied == 2 && input.dynamic_.delivery == VfgDynamicDeliveryState::CONFIRMED,
+                       "I1 and B of the same attempt confirm 2x");
+      for (int n = 0; n < 122; ++n) close(2, WindowResult::READY);
+      d3d12_test::Check(input.dynamic_.delivery == VfgDynamicDeliveryState::BASE_ONLY
+                           && input.dynamic_.last_window && !input.dynamic_.last_window->Valid()
+                           && input.dynamic_.last_window->shown == input.dynamic_.last_window->groups
+                           && input.dynamic_.last_window->accepted_phases[1] == 0
+                           && input.dynamic_.last_window->late_phase_mask == 2
+                           && input.dynamic_.intent == initial,
+                       "a closed raw B-only window keeps measured output and missing I, never trains successful 2x");
+      close(2, WindowResult::READY, 3);
+      d3d12_test::Check(input.dynamic_.delivery == VfgDynamicDeliveryState::CONFIRMED
+                           && input.dynamic_.intent == initial,
+                       "the same 2x request resumes only on its new real I1 and B");
     }
     {
       AsyncWindow input(+[]() noexcept { return Settings{}; });

@@ -2497,6 +2497,8 @@ inline constexpr Translation kDe[] = {
     {"Maximum FG multiplier", "Maximaler Frame-Generation-Faktor"},
     {"0 uses Auto. This target does not limit FPS.", "0 wählt das Ziel automatisch. Das Ziel begrenzt die FPS nicht."},
     {"Base frames only", "Nur Basisbilder"},
+    {"Last confirmed multiplier", "Zuletzt bestätigter Multiplikator"},
+    {"Minimum dynamic multiplier", "Kleinster dynamischer Multiplikator"},
     {"Effective target FPS", "Effektive Zielbildrate"},
     {"Full-refresh capacity", "Kapazität bei voller Bildwiederholung"},
     {"External output limit", "Externes FPS-Limit"},

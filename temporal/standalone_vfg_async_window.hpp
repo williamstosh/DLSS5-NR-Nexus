@@ -116,6 +116,9 @@ class AsyncWindow {
     Clock::time_point sample_begin, measured_begin, measured_at;
     uint64_t intent = 0, last_source = 0, window_serial = 0;
     uint32_t requested = 0, applied = 0, from = 0, transition_outputs = 0, refused = 0, refused_model = 0;
+    uint32_t group_accepted_mask = 0;
+    VfgDynamicDeliveryState delivery = VfgDynamicDeliveryState::PREPARING;
+    WindowResult preparation = WindowResult::DISABLED;
     dynamic_fg::Decision decision;
     dynamic_fg::Goal goal;
   };
@@ -885,12 +888,28 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
   }
   state.scope = scope;
   state.goal = dynamic_fg::ResolveGoal(state.options, scope.limits);
+  state.group_accepted_mask = delivery.accepted;
+  state.preparation = delivery.preparation;
+  if (mode_delivered) {
+    state.delivery = VfgDynamicDeliveryState::CONFIRMED;
+  } else if (!base_accepted || (delivery.refused_multipliers & (1u << run.multiplier)) != 0
+             || delivery.preparation == WindowResult::FAILED || delivery.preparation == WindowResult::INVALID_INPUT
+             || delivery.preparation == WindowResult::HOST_GUI_FAILED) {
+    state.delivery = VfgDynamicDeliveryState::UNAVAILABLE;
+  } else if (delivery.preparation == WindowResult::WARMING || delivery.preparation == WindowResult::EXTERNAL_PENDING) {
+    state.delivery = VfgDynamicDeliveryState::PREPARING;
+  } else {
+    state.delivery = VfgDynamicDeliveryState::BASE_ONLY;
+  }
   const auto issued = [&](dynamic_fg::Decision decision) {
     state.decision = decision;
     if (decision.multiplier == state.requested) return;
     state.from = state.applied;
     state.requested = decision.multiplier;
     state.intent = ++next_dynamic_intent_;
+    state.group_accepted_mask = 0;
+    state.delivery = VfgDynamicDeliveryState::PREPARING;
+    state.preparation = WindowResult::DISABLED;
     state.transition_begin = {};
     state.transition_outputs = 0;
     state.conversion_cost = {};
@@ -1017,11 +1036,17 @@ inline void AsyncWindow::PublishDynamicStatus(const Settings& settings) noexcept
   const auto& state = dynamic_;
   if (settings.dynamic.enabled && settings.enabled && state.intent != 0) {
     status = {.generation = state.scope ? state.scope->generation : 0, .intent = state.intent,
-              .desired = state.requested, .applied = state.applied, .maximum = state.options.maximum,
+              .desired = state.requested,
+              .applied = (state.delivery == VfgDynamicDeliveryState::CONFIRMED && state.applied == state.requested
+                              ? state.applied : 0),
+              .maximum = state.options.maximum,
               .target_fps = state.options.target_fps, .nexus_limit = state.scope ? state.scope->limits.nexus_output : 0,
               .driver_limit = state.scope ? state.scope->limits.external_output : 0,
               .goal = state.goal.effective, .target = state.goal.requested,
-              .target_source = static_cast<uint32_t>(state.goal.source)};
+              .target_source = static_cast<uint32_t>(state.goal.source),
+              .last_confirmed = (confirmed_mode_.model == settings.model ? confirmed_mode_.multiplier : 0),
+              .group_accepted_mask = state.group_accepted_mask,
+              .delivery = state.delivery, .preparation = state.preparation};
     if (state.scope && state.scope->limits.display == dynamic_fg::DisplayMode::FIXED_FULL_SCAN) {
       status.full_refresh_capacity = state.scope->limits.refresh_hz;
     }
@@ -1038,6 +1063,7 @@ inline void AsyncWindow::PublishDynamicStatus(const Settings& settings) noexcept
         status.accepted_multiplier = sample.shown / sample.accepted_phases[0];
       }
       status.proxy_error = sample.Error();
+      status.rate_comparable = sample.Valid();
     }
   }
   if (status != dynamic_status_ && SUCCEEDED(chain_->SetPrivateData(NVIDIA_VFG_DYNAMIC_STATUS_DXGI, sizeof(status), &status))) {
@@ -1162,7 +1188,9 @@ inline void AsyncWindow::Consume() noexcept {
           TraceLoggingUInt64(delivery->run.intent, "GroupIntent"), TraceLoggingUInt64(dynamic_.intent, "IntentAfterGroup"),
           TraceLoggingUInt64(delivery->clock_epoch, "PacingEpoch"), TraceLoggingUInt64(delivery->external_clock, "ExternalClock"),
           TraceLoggingUInt64(delivery->run.nr_workload, "NrWorkload"), TraceLoggingUInt32(delivery->run.multiplier, "Committed"),
-          TraceLoggingUInt32(dynamic_.requested, "Desired"), TraceLoggingUInt32(dynamic_.applied, "Applied"),
+          TraceLoggingUInt32(dynamic_.requested, "Desired"), TraceLoggingUInt32(dynamic_status_.applied, "Applied"),
+          TraceLoggingUInt32(dynamic_status_.last_confirmed, "LastConfirmed"),
+          TraceLoggingUInt32(static_cast<uint32_t>(dynamic_status_.delivery), "DeliveryState"),
           TraceLoggingUInt32(delivery->limits.nexus_output, "NexusLimit"),
           TraceLoggingUInt32(static_cast<uint32_t>(delivery->limits.display), "DisplayMode"),
           TraceLoggingUInt32(delivery->accepted, "AcceptedMask"), TraceLoggingUInt32(delivery->gpu_readable, "GpuReadableMask"),
@@ -1179,6 +1207,7 @@ inline void AsyncWindow::Consume() noexcept {
             TraceLoggingUInt64(delivery->generation, "WindowGeneration"),
             TraceLoggingUInt64(delivery->run.intent, "GroupIntent"), TraceLoggingUInt64(dynamic_.window_serial, "WindowSerial"),
             TraceLoggingUInt32(sample.multiplier, "Applied"), TraceLoggingFloat64(sample.seconds, "Seconds"),
+            TraceLoggingBool(sample.Valid(), "Comparable"),
             TraceLoggingFloat64(sample.Fps(), "AcceptedFps"), TraceLoggingFloat64(sample.source_fps, "SourceFps"),
             TraceLoggingFloat64(sample.left_fps, "LeftFps"), TraceLoggingFloat64(sample.right_fps, "RightFps"),
             TraceLoggingFloat64(dynamic_.goal.requested, "SoftTarget"), TraceLoggingFloat64(dynamic_.goal.effective, "EffectiveTarget"),

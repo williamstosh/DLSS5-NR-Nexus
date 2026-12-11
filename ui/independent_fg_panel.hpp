@@ -205,8 +205,12 @@ inline Projection Project(const Settings& settings, const Runtime& runtime, bool
     result.progress = Progress::UNAVAILABLE;
   } else if (external && runtime.external_input_submitted) {
     result.progress = Progress::EXTERNAL_INPUT;
-  } else if (runtime.owner == Owner::NEXUS_VFG && runtime.vfg_dynamic && runtime.vfg_dynamic->applied == 1) {
-    result.progress = Progress::BASE_ONLY;
+  } else if (runtime.owner == Owner::NEXUS_VFG && runtime.vfg_dynamic
+             && runtime.vfg_dynamic->delivery != temporal_backend::VfgDynamicDeliveryState::CONFIRMED) {
+    using State = temporal_backend::VfgDynamicDeliveryState;
+    const auto delivery = runtime.vfg_dynamic->delivery;
+    result.progress = (delivery == State::UNAVAILABLE ? Progress::UNAVAILABLE
+                       : delivery == State::BASE_ONLY ? Progress::BASE_ONLY : Progress::PREPARING);
   } else if (runtime.generated_displayed) {
     result.progress = Progress::DISPLAYED;
   } else if (runtime.generated_submitted) {

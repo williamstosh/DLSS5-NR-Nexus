@@ -40,6 +40,9 @@ class FeedbackWindow {
     ++half.sources;
     half.accepted += std::popcount(group.accepted_mask);
     half.missing_base += group.missing_base;
+    if ((group.accepted_mask & 3u) == 3u) {
+      ++half.paired_first;
+    }
     half.pacing_mask |= group.pacing_mask;
     for (uint32_t phase = 0; phase < multiplier_; ++phase) {
       half.accepted_phases[phase] += (group.accepted_mask >> phase) & 1u;
@@ -70,7 +73,7 @@ class FeedbackWindow {
         .hold_error = err(ExcessHoldP95(left.gaps.P95(), left_fps), ExcessHoldP95(right.gaps.P95(), right_fps)),
         .missing_base = left.missing_base + right.missing_base, .groups = left.sources + right.sources,
         .pacing_mask = left.pacing_mask | right.pacing_mask,
-        .comparable = true};
+        .comparable = (multiplier_ != MIN_MULTIPLIER || left.paired_first + right.paired_first != 0)};
     for (uint32_t phase = 0; phase < multiplier_; ++phase) {
       sample.accepted_phases[phase] = left.accepted_phases[phase] + right.accepted_phases[phase];
       sample.readable_phases[phase] = left.readable_phases[phase] + right.readable_phases[phase];
@@ -113,7 +116,7 @@ class FeedbackWindow {
   struct Half {
     Hist ages, gaps;
     double elapsed_ms = 0., source_ms = 0., wait_ms = 0.;
-    uint32_t sources = 0, accepted = 0, missing_base = 0, pacing_mask = 0;
+    uint32_t sources = 0, accepted = 0, missing_base = 0, pacing_mask = 0, paired_first = 0;
     std::array<uint32_t, MAX_MULTIPLIER> accepted_phases{}, readable_phases{};
   };
 

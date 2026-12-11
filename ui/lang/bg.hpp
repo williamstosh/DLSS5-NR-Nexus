@@ -2497,6 +2497,8 @@ inline constexpr Translation kBg[] = {
     {"Maximum FG multiplier", "Максимален множител на генерирането"},
     {"0 uses Auto. This target does not limit FPS.", "0 избира автоматична цел. Целта не ограничава FPS."},
     {"Base frames only", "Само базови кадри"},
+    {"Last confirmed multiplier", "Последен потвърден множител"},
+    {"Minimum dynamic multiplier", "Минимален динамичен множител"},
     {"Effective target FPS", "Ефективна цел (FPS)"},
     {"Full-refresh capacity", "Капацитет при пълно опресняване"},
     {"External output limit", "Външен лимит на кадрите"},

@@ -2497,6 +2497,8 @@ inline constexpr Translation kFr[] = {
     {"Maximum FG multiplier", "Multiplicateur FG maximal"},
     {"0 uses Auto. This target does not limit FPS.", "0 utilise le mode automatique. Cette cible ne limite pas les FPS."},
     {"Base frames only", "Images de base uniquement"},
+    {"Last confirmed multiplier", "Dernier multiplicateur confirmé"},
+    {"Minimum dynamic multiplier", "Multiplicateur dynamique minimal"},
     {"Effective target FPS", "FPS cibles effectifs"},
     {"Full-refresh capacity", "Capacité de rafraîchissement complet"},
     {"External output limit", "Limite d’images/s externe"},

@@ -2371,10 +2371,9 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
         actual.vfg_applied_multiplier = (actual.vfg_dynamic && actual.vfg_dynamic->applied
             ? std::optional(actual.vfg_dynamic->applied) : std::nullopt);
         actual.generated_submitted = actual.vfg_applied_multiplier.value_or(0) > 1 && ready;
-        if (actual.vfg_applied_multiplier == 1u) actual.vfg_failure.reset();
 
         const auto measured = actual.vfg_dynamic.value_or(temporal_backend::VfgDynamicStatusDxgi{});
-        const bool available = measured.accepted_fps > 0. && measured.accepted_multiplier >= 1.
+        const bool available = measured.rate_comparable && measured.accepted_fps > 0. && measured.accepted_multiplier >= 1.
             && measured.begin_ns > 0 && measured.end_ns > measured.begin_ns && measured.end_ns <= now;
         output_framerate::PublishIndependentVariable(entry->second.application_output, now, output_framerate::Snapshot{
             .available = available, .reason = (available ? output_framerate::Reason::kREADY : output_framerate::Reason::kWARMUP),
@@ -2389,8 +2388,7 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       } else {
         if (was_dynamic) output_framerate::PublishIndependentVariable(entry->second.application_output, 0);
         actual.generated_submitted = ready && vfg->generated_presents != 0 && vfg->multiplier > 1;
-        actual.vfg_applied_multiplier = (actual.generated_submitted || (ready && vfg->multiplier == 1)
-            ? std::optional(vfg->multiplier) : std::nullopt);
+        actual.vfg_applied_multiplier = (actual.generated_submitted ? std::optional(vfg->multiplier) : std::nullopt);
       }
       if (result == DXGI_ERROR_WAS_STILL_DRAWING && actual.generated_submitted) {
         entry->second.temporal_fg_status_ns = now;

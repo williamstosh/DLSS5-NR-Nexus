@@ -2497,6 +2497,8 @@ inline constexpr Translation kKo[] = {
     {"Maximum FG multiplier", "최대 프레임 생성 배수"},
     {"0 uses Auto. This target does not limit FPS.", "0은 자동입니다. 이 목표값은 FPS를 제한하지 않습니다."},
     {"Base frames only", "기본 프레임만"},
+    {"Last confirmed multiplier", "마지막으로 확인된 배율"},
+    {"Minimum dynamic multiplier", "최소 동적 배율"},
     {"Effective target FPS", "유효 목표 FPS"},
     {"Full-refresh capacity", "전체 새로 고침 용량"},
     {"External output limit", "외부 출력 FPS 제한"},

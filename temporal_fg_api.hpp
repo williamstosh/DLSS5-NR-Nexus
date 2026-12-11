@@ -129,6 +129,8 @@ inline constexpr GUID NVIDIA_VFG_NR_WORKLOAD_DXGI{0x3c36747d, 0x3ffe, 0x4edc, {0
 struct VfgNrWorkloadDxgi {
   uint64_t source_epoch = 0, source_sequence = 0, color_version = 0, applied_size = 0;
 };
+enum class VfgDynamicDeliveryState : uint32_t { PREPARING, CONFIRMED, BASE_ONLY, UNAVAILABLE };
+
 struct VfgDynamicStatusDxgi {
   uint64_t generation = 0, intent = 0, window_serial = 0;
   int64_t begin_ns = 0, end_ns = 0;
@@ -137,6 +139,10 @@ struct VfgDynamicStatusDxgi {
   double split_fps[2]{};
   double full_refresh_capacity = 0.;
   uint32_t target_source = 0;  // dynamic_fg::GoalSource
+  uint32_t last_confirmed = 0, group_accepted_mask = 0;
+  VfgDynamicDeliveryState delivery = VfgDynamicDeliveryState::PREPARING;
+  WindowResult preparation = WindowResult::DISABLED;
+  bool rate_comparable = false;
   bool operator==(const VfgDynamicStatusDxgi&) const = default;
 };
 

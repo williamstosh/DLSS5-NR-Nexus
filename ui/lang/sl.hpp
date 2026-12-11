@@ -2497,6 +2497,8 @@ inline constexpr Translation kSl[] = {
     {"Maximum FG multiplier", "Največji množitelj ustvarjanja sličic"},
     {"0 uses Auto. This target does not limit FPS.", "0 izbere samodejni cilj. Cilj ne omejuje FPS."},
     {"Base frames only", "Samo osnovne slike"},
+    {"Last confirmed multiplier", "Zadnji potrjeni množitelj"},
+    {"Minimum dynamic multiplier", "Najmanjši dinamični množitelj"},
     {"Effective target FPS", "Dejanski cilj FPS"},
     {"Full-refresh capacity", "Zmogljivost polnega osveževanja"},
     {"External output limit", "Zunanja omejitev FPS"},
