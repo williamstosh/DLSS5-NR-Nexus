@@ -201,7 +201,9 @@ class DynamicOutput {
     gaps[used++] = Milliseconds(base - preceding);
     const auto evidence = window_.Record({.elapsed_ms = Milliseconds(base - previous.accepted_ns[0]),
         .source_interval_ms = Milliseconds(source.source_ns - previous.source.source_ns),
-        .source_wait_ms = source.wait_ms, .base_age_ms = Milliseconds(base - source.source_ns),
+        // A wait after the preceding source entered can affect this interval,
+        // but its overlap with game work is unknown. Never subtract it from observed supply.
+        .source_wait_ms = previous.source.wait_ms, .base_age_ms = Milliseconds(base - source.source_ns),
         .gaps_ms = std::span(gaps).first(used), .accepted_mask = accepted,
         .pacing_mask = (accepted & 2u) != 0 ? 1u << static_cast<uint32_t>(frame.first_owner) : 0u},
         source.run.multiplier, dynamic_fg::Evidence::PHYSICAL);
