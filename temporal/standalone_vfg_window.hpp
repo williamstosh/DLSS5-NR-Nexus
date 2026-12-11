@@ -3406,6 +3406,9 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                          && history_ && pending.source.epoch == history_->epoch
                          && pending.source.sequence == history_->sequence + 1 && batch->reference_sequence == history_->sequence);
     const auto multiplier = (paired ? batch->multiplier : pending.run.Multiplier(current_settings_));
+    // At 2x Nexus paces the pair. Keep the player's preference for a later
+    // higher-multiplier group, and leave the independent external cap alone.
+    const bool prefer_driver_pacing = current_settings_.prefer_driver_pacing && multiplier > vfg::MIN_MULTIPLIER;
     const auto exact_cycle = (history_ ? Milliseconds(pending.source.source_clock - history_->source_clock) : 0.);
     const auto time_of_source = Milliseconds(pending.source.source_clock);
     const double source_step = Milliseconds(source_period_) / std::max(multiplier, 1u);
@@ -3514,7 +3517,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           .full_scan_ms = full_scan_ms, .first_scan_at = earliest_distinct_scan});
     }
     const bool external_tearing = driver_output && cap == 0 && sync == 0 && allow_tearing;
-    const bool observe_early_snapshot = external_tearing && current_settings_.prefer_driver_pacing && flip_target_;
+    const bool observe_early_snapshot = external_tearing && prefer_driver_pacing && flip_target_;
     // This snapshot was confirmed ready while an older group owned the output.
     // Its B-only clock includes work on this picture, not the older batch's grants.
     std::optional<double> metered_natural;
@@ -3997,7 +4000,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto flip_due = successor_due ? std::min(image_limit, *successor_due - minimum_step) : image_limit;
       const auto native_flags = flags & ~DXGI_PRESENT_DO_NOT_WAIT;
       const auto driver_probe = DriverProbeFps(sync, flags);
-      const bool flip_eligible = current_settings_.prefer_driver_pacing && flip_target_
+      const bool flip_eligible = prefer_driver_pacing && flip_target_
           && !pending.flip_meter_refused && !invalid && !batch->media
           && (driver_output || (driver_fps == 0 && physical_return_clock_.ReadyForFlipMeter(driver_probe)))
           && ((native_flags == 0 && sync <= 1) || (sync == 0 && native_flags == DXGI_PRESENT_ALLOW_TEARING));

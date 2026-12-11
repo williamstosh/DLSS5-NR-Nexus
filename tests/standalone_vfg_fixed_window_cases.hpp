@@ -18,7 +18,7 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 struct WindowPacingFixture {
   enum class Scenario {
     LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY, PUBLISHED_DURING_BASE_COPY,
-    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE
+    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE, FIXED_TWO_NEXUS, AUTO_TWO_NEXUS
   };
 
   using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
@@ -728,15 +728,19 @@ struct WindowPacingFixture {
     const UINT sync = (phase_reaches ? 0u : 1u);
     const bool slow_copy = scenario == Scenario::PENDING_BASE_COPY;
     const bool paid_retry = scenario == Scenario::PAID_VRR_BUSY_BASE;
+    const bool auto_two = scenario == Scenario::AUTO_TWO_NEXUS;
+    const bool nexus_two = auto_two || scenario == Scenario::FIXED_TWO_NEXUS;
     const bool during_copy = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || scenario == Scenario::PUBLISHED_AFTER_DEADLINE;
-    const bool use_phase = phase_reaches || phase_misses || during_copy;
+    const bool use_phase = phase_reaches || phase_misses || during_copy || nexus_two;
     const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
     // Keep the synthetic source dates away from a refresh boundary so QPC
     // conversion differences do not move the reserved B into a different slot.
     const auto source_interval = (phase_reaches ? 110ms : phase_misses ? 95ms : 33ms);
 
     Case test{.gpu = gpu, .mock_physical_present = true};
-    if (during_copy) test.settings.multiplier = 2;
+    if (during_copy || (nexus_two && !auto_two)) test.settings.multiplier = 2;
+    if (nexus_two) test.settings.prefer_driver_pacing = true;
+    test.settings.dynamic.enabled = auto_two;
     if (paid_retry) test.settings.output_fps = 116;
     ComPtr<IDXGISwapChain1> chain;
     Check(active == nullptr
@@ -778,7 +782,7 @@ struct WindowPacingFixture {
     const auto batch = std::make_shared<Batch>();
     batch->generation = window.model_generation_;
     batch->reference_sequence = 1;
-    batch->multiplier = test.settings.multiplier;
+    batch->multiplier = (nexus_two ? 2u : test.settings.multiplier);
     Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&images->image_ready))),
           "VFG fixed pacing uses a WARP output fence");
     if (use_phase) {
@@ -820,9 +824,32 @@ struct WindowPacingFixture {
                                          .generation = batch->generation};
     const WindowFrameDx12 frame{.source_epoch = 1, .source_sequence = 2, .color_version = 2, .complete_base = base.Get()};
     WindowReceiptDx12 receipt;
-    Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared) == WindowResult::READY
+    const auto run = (auto_two ? SourceRun{.multiplier = 2, .dynamic = true, .intent = 1} : SourceRun{});
+    Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared, {}, false, run) == WindowResult::READY
               && receipt.generation_scheduled && gpu->fence->GetCompletedValue() >= gpu->serial,
           "VFG fixed pacing has a readable B and an active pair");
+    if (nexus_two) {
+      Check(SUCCEEDED(images->image_ready->Signal(1)), "VFG 2x has a real WARP I1 fence");
+      batch->ready_phases.store(1u << 1, std::memory_order_release);
+      const auto now = Milliseconds(Clock::now());
+      auto& pending = *window.pending_;
+      pending.playout = pacing::playout::Group{
+          .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
+          .base_at = now + 500., .step_ms = 15., .multiplier = 2, .first_image_at = now, .natural_base_at = now};
+      pending.playout_clock_epoch = window.pacing_epoch_;
+      // A ready, otherwise viable old meter exposes the actual route on I1
+      // without requiring an NVIDIA driver on the WARP device.
+      window.flip_target_.emplace();
+      pending.flip_plan = FlipMeterPlan{.outputs = 2, .batch_ms = 32.f, .first_display = now + 200., .base_due = now + 500.};
+      bool attempted = false;
+      Check(window.Present(0, 0, &receipt, &attempted) == S_OK && attempted
+                && test.present_count == 2 && (test.presents[0].flags & FLAGS) != 0
+                && (test.presents[1].flags & FLAGS) == 0 && window.pacing_owner_ == PacingOwner::NEXUS
+                && !window.last_output_metered_ && window.current_settings_.prefer_driver_pacing,
+            "the actual 2x group uses Nexus for I1 and B without clearing the saved NVIDIA preference");
+      expect_pixels(base_pixels, "VFG Nexus 2x preserves the true B pixels");
+      return;
+    }
     if (paid_retry) {
       // Only DXGI acceptance, ownership and VRR feedback are mocked. B's
       // retries exercise the real Window, copy fence and backbuffer.
