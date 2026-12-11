@@ -61,7 +61,10 @@ class DynamicOutput {
       const auto old_requested = status_.desired;
       const auto actual = status_.last_confirmed;
       const bool reconfigure = options_.enabled && status_.intent != 0;
-      const auto anchor = (reconfigure && old_requested != 0 ? old_requested : actual != 0 ? actual : fixed);
+      // An independent 2x request still needs to recover its own pair. In
+      // other modes a soft edit starts where this output actually succeeded.
+      const bool keep_own_two = reconfigure && old_requested == 2 && status_.applied == 0;
+      const auto anchor = (keep_own_two ? 2u : actual != 0 ? actual : reconfigure ? old_requested : fixed);
       status_.start = (actual != 0 ? DynamicStart::CONFIRMED_OUTPUT
                                     : fixed != 0 ? DynamicStart::FIXED_SETTING : DynamicStart::DEFAULT);
       if (possible_ != possible) refused_ &= possible;
@@ -122,13 +125,19 @@ class DynamicOutput {
     status_.multiplier_seen = frame.multiplier;
     status_.first_owner = ((accepted & 2u) != 0 ? frame.first_owner : PacingOwner::UNCONFIRMED);
     status_.applied = confirmed ? frame.multiplier : 0;
-    status_.delivery = confirmed ? DynamicDelivery::CONFIRMED : frame.rejected ? DynamicDelivery::UNAVAILABLE : DynamicDelivery::BASE_ONLY;
+    const bool refused = (refused_ & (1u << source.run.multiplier)) != 0;
+    status_.delivery = confirmed ? DynamicDelivery::CONFIRMED
+        : frame.rejected || refused ? DynamicDelivery::UNAVAILABLE : DynamicDelivery::BASE_ONLY;
     status_.external_output = limits.external_output;
     status_.goal = dynamic_fg::ResolveGoal(options_, limits);
 
     const auto base = actual[0];
     const bool epoch_changed = prior_.source.sequence != 0 && prior_.source.epoch != source.epoch;
-    const bool work_changed = scope_initialized_ && (limits != limits_ || source.nr_workload != workload_ || epoch_changed);
+    const bool changed_owner = confirmed && prior_.source.run.multiplier == frame.multiplier
+        && (prior_.accepted_mask & 2u) != 0 && prior_.first_owner != PacingOwner::UNCONFIRMED
+        && frame.first_owner != PacingOwner::UNCONFIRMED && prior_.first_owner != frame.first_owner;
+    const bool work_changed = scope_initialized_ && (limits != limits_ || source.nr_workload != workload_
+        || epoch_changed || changed_owner);
     if (work_changed) {
       window_.Reset();
       status_.physical_fps = 0.;

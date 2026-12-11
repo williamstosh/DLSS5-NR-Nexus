@@ -304,6 +304,11 @@ inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested)
     return requested;
   }
   owner.DrainDynamic();
+  if (owner.selected.dynamic.enabled && requested.dynamic.enabled && owner.selected.pacing_mode != requested.pacing_mode) {
+    // Unavailability of the strict driver is not a refusal by the Intel
+    // route, and its old wait/age samples are not its replacement's either.
+    owner.dynamic.Invalidate();
+  }
   uint32_t maximum = requested.interpolations + 1;
   if (owner.window != nullptr) {
     const auto actual = owner.window->ReadSettings();
