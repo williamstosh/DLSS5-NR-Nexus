@@ -3055,6 +3055,39 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::NEXUS,
             "a matching Nexus submission supplies the 4x F11 pacing owner");
 
+      const auto set_dynamic_receipt = [&](backend::standalone_xefg::DynamicStatus receipt) {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(owner_key).temporal_xefg_ui->dynamic = receipt;
+      };
+      const auto saved_dynamic_xefg = runtime::independent_xefg_dynamic.exchange(1);
+      set_dynamic_receipt({.intent = 5, .desired = 2, .last_confirmed = 4});
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation")
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
+            "F11 does not use the saved 4x or its retained global owner on a new Auto-2x intent");
+      set_dynamic_receipt({.intent = 5, .source_epoch = 1, .source_sequence = 8, .desired = 2,
+          .last_confirmed = 4, .multiplier_seen = 2, .accepted_mask = 1,
+          .delivery = backend::standalone_xefg::DynamicDelivery::BASE_ONLY});
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Base frames only")
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
+            "F11 reports the newly accepted B separately until its selected multiplier has its own I");
+      set_dynamic_receipt({.intent = 5, .source_epoch = 1, .source_sequence = 9, .desired = 2,
+          .applied = 2, .last_confirmed = 2, .multiplier_seen = 2, .accepted_mask = 3,
+          .delivery = backend::standalone_xefg::DynamicDelivery::CONFIRMED,
+          .first_owner = backend::PacingOwner::INTEL_SDK});
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == "2x"
+                && runtime::monitor_snapshot.monitor.output_rates.accepted_multiplier == 0.
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::INTEL_SDK,
+            "F11 uses the current paired physical receipt and matching pacing owner, not the older 4x rate");
+      runtime::independent_xefg_dynamic.store(saved_dynamic_xefg);
+      set_dynamic_receipt({});
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == "4x",
+            "returning to fixed XeFG restores its normal observed multiplier readout");
+      std::puts("PASS F11 XeFG Auto pending, base-only and physical confirmation");
+
       constexpr uintptr_t other_window = 0xF11203;
       constexpr uintptr_t other_native = 0xF11204;
       const std::array<uintptr_t, 1> primary_buffer{fg_runtime->buffers[0].handle};
