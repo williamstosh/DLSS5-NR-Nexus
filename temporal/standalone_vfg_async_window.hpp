@@ -833,13 +833,15 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
 }
 
 inline void AsyncWindow::StartDynamic(const dynamic_fg::Options& options, uint32_t start, uint32_t refused) noexcept {
+  const bool retain_two = dynamic_.requested == vfg::MIN_MULTIPLIER
+      && dynamic_.controller.Active() == vfg::MIN_MULTIPLIER && (refused & (1u << vfg::MIN_MULTIPLIER)) != 0;
   dynamic_ = {};
   dynamic_.options = options;
   dynamic_.refused = refused;
   prior_source_wait_ = {};
   const auto highest = std::clamp(options.maximum, vfg::MIN_MULTIPLIER, vfg::MAX_MULTIPLIER);
   const auto range = (1u << (highest + 1)) - (1u << dynamic_fg::MIN_MULTIPLIER);
-  dynamic_.controller.Reset(start, range & ~refused);
+  dynamic_.controller.Reset(retain_two ? vfg::MIN_MULTIPLIER : start, range & ~refused, retain_two);
   dynamic_.intent = ++next_dynamic_intent_;
   dynamic_.requested = dynamic_.controller.Desired();
   dynamic_.decision = {dynamic_.requested, dynamic_fg::Action::INITIAL};

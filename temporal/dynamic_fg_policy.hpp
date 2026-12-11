@@ -131,12 +131,12 @@ struct Decision {
 
 class Controller {
  public:
-  void Reset(uint32_t start, uint32_t legal) noexcept {
+  void Reset(uint32_t start, uint32_t legal, bool retain_unavailable = false) noexcept {
     *this = {};
     legal_ = legal & ((1u << (MAX_MULTIPLIER + 1)) - (1u << MIN_MULTIPLIER));
     const auto anchor = std::clamp(start, MIN_MULTIPLIER, MAX_MULTIPLIER);
     active_ = AtOrBelow(anchor);
-    if (!(legal_ & (1u << active_)) && legal_ != 0) {
+    if (!retain_unavailable && !(legal_ & (1u << active_)) && legal_ != 0) {
       active_ = Neighbors(anchor)[1];
     }
     desired_ = active_;

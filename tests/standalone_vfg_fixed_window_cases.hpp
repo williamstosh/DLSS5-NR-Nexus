@@ -319,6 +319,25 @@ struct WindowPacingFixture {
                            && input.dynamic_.scope->limits.external_output == 116,
                        "sustained missed interpolation preserves the 2x intent and original external clock");
     }
+    {
+      AsyncWindow input(+[]() noexcept { return Settings{}; });
+      Settings settings{.enabled = true, .multiplier = 2,
+                        .dynamic = {.enabled = true, .maximum = 4, .target_fps = 116}};
+      AsyncWindow::Slot slot;
+      slot.frame = {.source_epoch = 4, .source_sequence = 1, .color_version = 4, .enabled = true};
+      slot.run = input.SelectSourceRun(slot.frame, settings);
+      slot.run.admission = 1;
+      input.ObserveDynamic(slot, {.run = slot.run, .generation = 1, .clock_epoch = 1,
+          .source_epoch = 4, .source_sequence = 1, .model = settings.model,
+          .arrival = Clock::time_point{8ms}, .completed = Clock::time_point{22ms}, .accepted = 1,
+          .refused_multipliers = (1u << 2), .usable = true, .preparation = WindowResult::FAILED}, settings);
+      ++slot.frame.source_sequence;
+      settings.dynamic.target_fps = 100;
+      const auto retry = input.SelectSourceRun(slot.frame, settings);
+      d3d12_test::Check(retry.multiplier == 2 && retry.intent != slot.run.intent && input.dynamic_.applied == 0
+                           && input.dynamic_.refused == (1u << 2),
+                       "a soft target edit cannot turn an independent refused 2x into a request for untried 3x");
+    }
     for (const bool more_sources : {false, true}) {
       AsyncWindow input(+[]() noexcept { return Settings{}; });
       const Settings settings{.enabled = true, .multiplier = 4,
