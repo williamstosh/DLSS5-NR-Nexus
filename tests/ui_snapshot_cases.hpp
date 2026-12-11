@@ -3078,6 +3078,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           .applied = 2, .last_confirmed = 2, .multiplier_seen = 2, .accepted_mask = 3,
           .delivery = backend::standalone_xefg::DynamicDelivery::CONFIRMED,
           .first_owner = backend::PacingOwner::NEXUS});
+      std::this_thread::sleep_for(std::chrono::nanoseconds(runtime::kIndependentHeadlineRefreshNs));
       settle();
       check(runtime::monitor_snapshot.monitor.summary.fg == "2x"
                 && runtime::monitor_snapshot.monitor.output_rates.accepted_multiplier == 0.
