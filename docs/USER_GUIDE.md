@@ -146,7 +146,7 @@ NVIDIA VFG uses two consecutive color frames to generate intermediate frames in 
 2. In **NR Nexus → Frame generation**, select **NVIDIA VFG** as the engine (`NRIndependentFGBackend=2`), enable **Independent frame generation**, and restart the game.
 3. Choose **FG multiplier** (`NRIndependentVFGMultiplier`, default **2×**) and **NVIDIA VFG model** (`NRIndependentVFGModel`), with **Low (0)**, **Medium (1, default)** or **High (2)**. Initial runtime validation covers 2×–4×. Check **This window** for the active settings.
 
-**Dynamic multiplier (development builds; not in v1.2.0).** Select **Dynamic** in the VFG multiplier row, then set the highest multiplier and leave **Target output FPS** at **Auto** or enter your own target. **Auto** shows which limit or refresh rate it follows. A confirmed external output limit is shown separately. The target only guides multiplier selection; it never changes the **FG output FPS limit**. Dynamic can use **1×** to show only game frames. **This window** shows the confirmed multiplier; select a fixed multiplier to return to fixed mode.
+**Dynamic multiplier (development builds; not in v1.2.0).** Select **Dynamic** in the VFG or XeSS-FG multiplier row. Each backend remembers its own maximum and fixed choice; neither automatically chooses below **2×**. Leave **Target output FPS** at **Auto** to see the confirmed limit or refresh-rate reference, or enter a soft target. This does not change the **FG output FPS limit**. **This window** shows the confirmed multiplier or reports when only game frames are being delivered. XeSS-FG uses its existing 2× route at 2× and the chosen high-multiplier pacing at higher settings. Select a fixed multiplier to exit.
 
 **Prefer NVIDIA driver** is an opt-in pacing option and is off by default. NVIDIA VFG still generates the frames. When the driver accepts a group, it spaces its flips; Nexus keeps the selected output limit and falls back to Nexus pacing when needed. Check the **FG** row in the detailed F11 monitor for the latest confirmed pacing provider. This option does not set the NVIDIA Control Panel’s Max Frame Rate.
 
@@ -853,7 +853,7 @@ NVIDIA VFG 用相邻两张颜色帧生成中间画面，并在游戏原窗口呈
 2. 在 **NR Nexus → 补帧**选择 **NVIDIA VFG** 引擎（`NRIndependentFGBackend=2`），开启**独立帧生成**，然后重启游戏。
 3. 设置**补帧倍率**（`NRIndependentVFGMultiplier`，默认 **2×**）和 **NVIDIA VFG 模型**（`NRIndependentVFGModel`）。模型可选**低（0）**、**中（1，默认）**或**高（2）**。首轮运行验证覆盖 2×–4×。在**本局**查看实际生效的设置。
 
-**动态倍率（开发版，v1.2.0 尚未提供）。** 在 VFG 的**补帧倍率**中选择**动态**，再设**补帧最高倍率**。**目标输出帧率**可留为**自动**，也可手填。**自动**会标明依据的上限或刷新率，已确认的外部输出上限也会单独显示。目标只用于选择倍率，**补帧输出上限**不变。动态可以降至 **1×**，只显示游戏基础帧。**本局**显示已生效的倍率；选择固定倍率即可退出动态。
+**动态倍率（开发版，v1.2.0 尚未提供）。** 在 VFG 或 XeSS-FG 的**补帧倍率**中选择**动态**。两个后端各自记住最高倍率和固定档，最低自动选择 **2×**。**目标输出帧率**可手填，也可留为**自动**，查看采用的已确认限帧或刷新率参考；它不会改动**补帧输出上限**。**本局**显示已确认的倍率，也会提示暂时只交付基础帧。XeSS-FG 在 2× 沿用原 2× 路径，更高倍率沿用所选高倍排帧方案。选择固定档即可退出动态。
 
 **NVIDIA 驱动优先** 排帧选项默认关闭。插帧仍由 NVIDIA VFG 生成。驱动接管时由驱动安排同组画面的送显间距；Nexus 仍遵循所设输出上限，驱动无法接管时恢复自身排帧。F11 详细模式的**帧生成**栏显示最近一次插帧由谁负责排帧。该选项不会改变 NVIDIA 控制面板里的「最大帧率」。
 

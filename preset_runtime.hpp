@@ -293,10 +293,14 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
   RuntimeLock lock(runtime_mutex);
   std::vector<Difference> differences;
   Json settings = document.settings;
-  if (!restore_missing && settings.contains(kSetIndependentVfgMultiplier.key) && !settings.contains(kSetIndependentVfgDynamic.key)) {
-    // The old multiplier key represented fixed mode. A partial preset with
-    // neither key leaves the player's existing mode alone.
-    settings[kSetIndependentVfgDynamic.key] = 0u;
+  if (!restore_missing) {
+    // An old multiplier key represented fixed mode. Undo only restores the
+    // values that actually changed; it is not an old preset to migrate.
+    const auto restore_fixed_mode = [&](const Setting& multiplier, const Setting& dynamic) {
+      if (settings.contains(multiplier.key) && !settings.contains(dynamic.key)) settings[dynamic.key] = 0u;
+    };
+    restore_fixed_mode(kSetIndependentVfgMultiplier, kSetIndependentVfgDynamic);
+    restore_fixed_mode(kSetXeFGInterpolations, kSetIndependentXeFGDynamic);
   }
   const auto keep_legacy_mode = look::MigrateAccumulationSettings(
       &settings, look::accumulation_migration::Input::PARTIAL);

@@ -508,7 +508,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetTemporalGuideEstimation,
                                      &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel,
                                      &runtime::kSetIndependentVfgDynamic, &runtime::kSetIndependentVfgDynamicMaximum,
-                                     &runtime::kSetIndependentFgDynamicTarget, &runtime::kSetAmdFlowRefinement};
+                                     &runtime::kSetIndependentFgDynamicTarget,
+                                     &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
+                                     &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
     const float fixture_engine = (fg_monitor_snapshot ? static_cast<float>(fg_panel::Engine::INTEL_XEFG)
@@ -516,7 +518,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const std::array requested_fg_settings{1.f, fixture_engine, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
                                           (fg_panel_snapshot || fg_vfg_snapshot ? 0.f : 1.f),
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
-                                          0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f, 0.f};
+                                          0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
+                                          0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1419,6 +1422,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       check(!items.contains(pacing_value) && !items.contains(explicit_driver) && high_multiplier_pacing.Get() == 3.f,
             "2x retains its read-only pacing row and preserves the higher-multiplier Nexus preference");
+      const auto& dynamic = runtime::kSetIndependentXeFGDynamic;
+      click(items.at(xefg_choice("Dynamic")));
+      settle();
+      check(dynamic.Get() == 1.f && multiplier.Get() == 1.f && shows(ui::Tr("Maximum FG multiplier"))
+                && shows(ui::Tr("Target output FPS")) && shows(ui::Tr("Pending confirmation"))
+                && items.contains(toggle_id(runtime::kSetXeFGPresentPacing)) && high_multiplier_pacing.Get() == 3.f,
+            "XeFG Auto displays its separate maximum and soft target without changing saved 2x or high-multiplier owner");
+      click(items.at(xefg_choice("2x")));
+      settle();
+      check(dynamic.Get() == 0.f && !shows(ui::Tr("Maximum FG multiplier")) && multiplier.Get() == 1.f,
+            "the existing fixed choice exits XeFG Auto and removes its controls");
       const char* priority_combo = "##independent_xefg_display_queue_priority";
       const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
       const auto copy_order_id = ImHashStr("##value", 0, ImHashStr(copy_order.key, 0, find(priority_combo).window->ID));

@@ -117,6 +117,17 @@
           "the soft target and the applied mode reload independently from fixed settings and explicit zero cap");
     check(set(maximum.key, 1u)["reason"] == "invalid_value" && set(dynamic.key, 0u)["ok"],
           "DEV rejects an invalid maximum and restores the player's fixed choice");
+    const auto& xe_mode = runtime::kSetIndependentXeFGDynamic;
+    const auto& xe_max = runtime::kSetIndependentXeFGDynamicMaximum;
+    const auto& xe_fixed = runtime::kSetXeFGInterpolations;
+    check(set(xe_mode.key, 1u)["ok"] && set(xe_max.key, 3u)["state"]["settings"][xe_max.key] == 3u
+              && set(xe_max.key, 1u)["reason"] == "invalid_value" && set(xe_max.key, 5u)["reason"] == "invalid_value",
+          "DEV applies the XeFG Auto controls using the production range and receipt");
+    runtime::LoadConfiguration();
+    check(xe_mode.Get() == 1.f && xe_max.Get() == 3.f && xe_fixed.Get() == 1.f && dynamic.Get() == 0.f
+              && target.Get() == 116.f && runtime::SavedIndependentFgOutputFps() == 0u
+              && set(xe_mode.key, 0u)["ok"],
+          "XeFG Auto reloads separately from VFG and neither changes the hard cap nor the saved 2x");
     configuration_fixture::use_cache = false;
     configuration_fixture::cache.clear();
     std::puts("PASS VFG development control setting");

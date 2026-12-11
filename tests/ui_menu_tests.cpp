@@ -602,6 +602,33 @@ int main() {
         check(runtime::preset_ui::Apply(current, true, true, &reason) && vfg_multiplier.Get() == 6.f
                   && runtime::preset_ui::Undo(&reason) && vfg_multiplier.Get() == 7.f && mode.Get() == 1.f,
               "undo restores only the changed saved fixed value; it is not a legacy preset");
+        const auto& xe_mode = runtime::kSetIndependentXeFGDynamic;
+        const auto& xe_max = runtime::kSetIndependentXeFGDynamicMaximum;
+        const auto& xe_fixed = runtime::kSetXeFGInterpolations;
+        const auto xe_index = runtime::IndependentTemporalParameterIndex(xe_max.key);
+        check(xe_mode.Get() == 0.f && xe_max.Get() == 4.f && xe_index
+                  && ui::independent_fg_panel::OwnsSetting(xe_mode.key)
+                  && !runtime::ParseIndependentTemporalParameterValue(*xe_index, "1")
+                  && !runtime::ParseIndependentTemporalParameterValue(*xe_index, "5"),
+              "old INIs keep fixed XeFG and the separate Auto maximum accepts only its public 2x to 4x range");
+        xe_fixed.Commit(2.f);
+        xe_mode.Commit(1.f);
+        xe_max.Commit(3.f);
+        runtime::LoadConfiguration();
+        const auto xe_dynamic = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
+        check(xe_dynamic.settings.at(xe_mode.key) == 1u && xe_dynamic.settings.at(xe_max.key) == 3u
+                  && xe_fixed.Get() == 2.f && mode.Get() == 1.f && maximum.Get() == 5.f && goal.Get() == 116.f
+                  && runtime::SavedIndependentFgOutputFps() == cap,
+              "XeFG changes its own Auto mode and maximum while preserving the saved fixed value, VFG, shared soft goal and cap");
+        const presets::Document old_xe{.scope = presets::Scope::FULL, .settings = {{xe_fixed.key, 1u}}};
+        check(runtime::preset_ui::Apply(old_xe, true, false, &reason) && xe_fixed.Get() == 1.f && xe_mode.Get() == 0.f
+                  && mode.Get() == 1.f && xe_max.Get() == 3.f,
+              "an old XeFG-only preset selects fixed XeFG without disabling VFG Auto");
+        xe_mode.Commit(1.f);
+        const presets::Document new_xe{.scope = presets::Scope::FULL, .settings = {{xe_fixed.key, 3u}, {xe_mode.key, 1u}}};
+        check(runtime::preset_ui::Apply(new_xe, true, true, &reason)
+                  && runtime::preset_ui::Undo(&reason) && xe_fixed.Get() == 1.f && xe_mode.Get() == 1.f,
+              "undo does not migrate a current XeFG preset's unchanged Auto mode");
         namespace rate = renodx::addons::dlss5::output_framerate;
         constexpr uintptr_t chain = 0x38861, buffer = 0x38862;
         rate::RegisterPresentOutput(chain, 1, 0, std::array{buffer});

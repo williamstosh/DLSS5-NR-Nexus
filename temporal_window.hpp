@@ -2913,7 +2913,10 @@ inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettin
               xefg_interpolations.load(std::memory_order_relaxed)),
           .xell_minimum_interval_us = (output_fps == 0 ? 0u : std::max(1u, 1'000'000u / output_fps)),
           .pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed)),
-          .output_fps = ConfiguredIndependentFgOutputFps()};
+          .output_fps = ConfiguredIndependentFgOutputFps(),
+          .dynamic = {.enabled = independent_xefg_dynamic.load(std::memory_order_relaxed) != 0,
+                      .maximum = independent_xefg_dynamic_maximum.load(std::memory_order_relaxed),
+                      .target_fps = independent_fg_dynamic_target_fps.load(std::memory_order_relaxed)}};
 }
 
 inline void RememberStandaloneXeFGSettings(void* context) noexcept {
