@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -184,11 +185,22 @@ struct Owner {
   fg_limit::OutputLimitWake output_limit_wake;
   uint32_t output_fps = 0;
   uint32_t last_group_frames = 1;
+  std::shared_ptr<sdk::PhysicalGroup> last_group_physical;
   uint64_t output_limit_revision = 0;
+
+  uint32_t OutputBudgetFrames() const noexcept {
+    if (last_group_physical == nullptr) return last_group_frames;
+    const auto mask = last_group_physical->Read().mask;
+    const auto accepted = static_cast<uint32_t>(std::popcount(mask));
+    // Past B no I can legally be inserted into this source. Before B, an
+    // observed I is a lower bound, not permission to release the balance.
+    return ((mask & 1u) != 0 ? accepted : (std::max)(last_group_frames, accepted));
+  }
 
   void ResetOutputLimit() noexcept {
     output_limit_clock.Reset();
     last_group_frames = 1;
+    last_group_physical.reset();
     ++output_limit_revision;
     diagnostics.output_limit.reset();
     output_limit_wake.Notify();
@@ -217,6 +229,26 @@ inline void ObserveBase(ID3D12GraphicsCommandList* commands, ID3D12Resource* col
     owner.observer(&observation, owner.observer_context);
     ++owner.status.base_callbacks;
   }
+}
+
+inline uint32_t AcceptedGroupReservation(const sdk::Receipt& receipt) noexcept {
+  const auto possible = (receipt.interpolation_enabled ? (std::max)(1u, receipt.planned_outputs) : 1u);
+  const auto sdk_count = receipt.sdk_present.framesPresented;
+  // A bound SDK status can reduce a queue reservation, but cannot confirm
+  // the actual B or any physical interpolation. A late, unsourced or
+  // malformed count leaves the original maximum with this accepted source.
+  if (receipt.PresentIdBound() && receipt.present_status_valid && sdk_count > 0 && sdk_count <= possible
+      && receipt.sdk_present.frameGenResult != XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH) {
+    return sdk_count;
+  }
+  return possible;
+}
+
+inline fg_limit::Clock::time_point PhysicalEntry(int64_t qpc, fg_limit::Clock::time_point fallback) noexcept {
+  if (qpc <= 0) return fallback;
+  const auto now = fg_limit::Clock::now();
+  const auto elapsed_ns = sdk::sdk_direct::internal::ToNs(sdk::sdk_direct::Qpc() - qpc);
+  return elapsed_ns > 0 ? now - std::chrono::nanoseconds(elapsed_ns) : fallback;
 }
 
 inline void TranslateReceipt(Owner* owner, const sdk::Receipt& native) {
@@ -1006,8 +1038,8 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
     bool limit_waited = false;
     const auto wait_for_turn = [&] {
       for (;;) {
-        // The last accepted group's cost is known before entering this one.
-        const auto due = owner.output_limit_clock.Deadline(owner.output_fps, owner.last_group_frames);
+        // The preceding accepted group owns this reservation even while its tail is unknown.
+        const auto due = owner.output_limit_clock.Deadline(owner.output_fps, owner.OutputBudgetFrames());
         const auto now = fg_limit::Clock::now();
         if (due <= now) return true;
         if (nonblocking) return false;
@@ -1037,12 +1069,14 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       }
       return DXGI_ERROR_WAS_STILL_DRAWING;
     };
-    const auto account_accepted = [&](uint32_t frames, fg_limit::Clock::time_point entered) {
+    const auto account_accepted = [&](uint32_t frames, fg_limit::Clock::time_point entered,
+                                       std::shared_ptr<sdk::PhysicalGroup> physical = {}) {
       const auto cap = owner.output_fps;
       if (cap == 0) return;
       // Include time spent entering and returning from the real SDK call.
       owner.output_limit_clock.Accepted(cap, frames, entered, limit_waited);
       owner.last_group_frames = frames;
+      owner.last_group_physical = std::move(physical);
       owner.diagnostics.output_limit = OutputLimitStatus{.target_fps = cap, .owner = PacingOwner::NEXUS,
           .software_waits = owner.output_limit_clock.Waits()};
     };
@@ -1062,7 +1096,11 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       HRESULT result;
       const bool accepted_retry = retrying && handoff.retry_base.PhysicallyAccepted();
       if (!accepted_retry && !wait_for_turn()) return report_limit_busy();
-      const auto entered = (owner.output_fps == 0 ? fg_limit::Clock::time_point{} : fg_limit::Clock::now());
+      auto entered = (owner.output_fps == 0 ? fg_limit::Clock::time_point{} : fg_limit::Clock::now());
+      auto physical = (retrying ? handoff.retry_base.physical : nullptr);
+      if (accepted_retry && physical != nullptr && owner.output_fps != 0) {
+        entered = PhysicalEntry(physical->Read().phases[0].entered, entered);
+      }
       if (retrying) {
         // The SDK can return WAS_STILL_DRAWING after a synchronous relay
         // already got S_OK for this B. This retry only owes the app receipt.
@@ -1094,7 +1132,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         owner.receipt = {};
       }
       if (result == S_OK) {
-        account_accepted(1, entered);
+        account_accepted(1, entered, std::move(physical));
       }
       return result;
     };
@@ -1159,7 +1197,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         if (owner.receipt.generation_scheduled) {
           owner.status.generated_dispatches += native.sdk_present.framesPresented - 1;
         }
-        account_accepted(owner.receipt.generation_scheduled ? native.sdk_present.framesPresented : 1, entered);
+        account_accepted(AcceptedGroupReservation(native), entered, native.physical);
       }
     }
     owner.status.last_present_result = result;

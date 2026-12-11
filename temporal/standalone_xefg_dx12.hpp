@@ -444,6 +444,7 @@ struct Receipt {
   bool base_already_queued = false;
   bool recoverable_output_failure = false;
   std::shared_ptr<PhysicalGroup> physical;
+  uint32_t planned_outputs = 1;
 
   xefg_swapchain_result_t Record(xefg_swapchain_result_t result) {
     if ((sdk_result >= 0 && result < 0) || sdk_result == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
@@ -1277,7 +1278,8 @@ class Window {
       settings_.status.pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
     }
     Receipt prepared{.present_id = frame.present_id, .source_epoch = frame.source_epoch,
-                     .source_sequence = frame.source_sequence, .color_version = frame.color_version};
+        .source_sequence = frame.source_sequence, .color_version = frame.color_version,
+        .planned_outputs = selection.applied_interpolations + 1};
     const auto finish = [&](HRESULT hr, xefg_swapchain_result_t result) {
       prepared.prepare_result = hr;
       prepared.Record(result);
@@ -1823,7 +1825,7 @@ class Window {
         || (relay != nullptr && relay->RequiresRelaySourceOwnership()))) {
       try {
         prepared.physical = std::make_shared<PhysicalGroup>(frame.source_epoch, frame.source_sequence,
-            frame.color_version, frame.present_id, settings_.status.applied_interpolations + 1);
+            frame.color_version, frame.present_id, prepared.planned_outputs);
       } catch (const std::bad_alloc&) {
         // A missing observation does not affect the existing writer or lease.
       }
@@ -2024,7 +2026,9 @@ class Window {
       current_.present_status_result = runtime_->xefgSwapChainGetLastPresentStatus(context_, &current_.sdk_present);
       current_.Record(*current_.present_status_result);
       current_.present_status_valid = *current_.present_status_result >= 0
-          && *current_.present_status_result != XEFG_SWAPCHAIN_RESULT_WARNING_MISSING_PRESENT_STATUS;
+          && *current_.present_status_result != XEFG_SWAPCHAIN_RESULT_WARNING_MISSING_PRESENT_STATUS
+          && *current_.present_status_result != XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH
+          && *current_.present_status_result != XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES;
     }
     if (current_.present_status_valid) {
       current_.Record(current_.sdk_present.frameGenResult);

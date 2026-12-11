@@ -479,6 +479,36 @@ void CheckPhysicalOutputRebinding(Check check) {
 template <typename Check>
 void RunOutputLimit(Check check) {
   using Clock = backend::fg_limit::Clock;
+  {
+    adapter::Owner held;
+    held.SetOutputFps(116);
+    auto old = std::make_shared<sdk::PhysicalGroup>(1, 7, 1, 40, 4);
+    const auto at = Clock::now();
+    held.output_limit_clock.Accepted(116, 4, at, false);
+    held.last_group_frames = 4;
+    held.last_group_physical = old;
+    const auto full = held.output_limit_clock.Deadline(116, held.OutputBudgetFrames());
+    old->Accepted(1, 10);
+    check(held.OutputBudgetFrames() == 4 && held.output_limit_clock.Deadline(116, held.OutputBudgetFrames()) == full,
+          "an open source retains all possible slots even after one physical I");
+    old->Accepted(0, 20);
+    old->Accepted(2, 30);
+    check(held.OutputBudgetFrames() == 2
+              && held.output_limit_clock.Deadline(116, held.OutputBudgetFrames()) == held.output_limit_clock.Deadline(116, 2),
+          "a late tagged B closes only its original source and cannot accept a following I");
+    sdk::Receipt status{.interpolation_enabled = true, .planned_outputs = 4};
+    check(adapter::AcceptedGroupReservation(status) == 4, "missing SDK status does not buy the next turn for one B");
+    status.present_id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    status.present_status_valid = true;
+    status.sdk_present.framesPresented = 1;
+    check(adapter::AcceptedGroupReservation(status) == 1 && held.OutputBudgetFrames() == 2,
+          "a bound SDK queue report cannot alter the earlier physical group's confirmed phases");
+    status.sdk_present.frameGenResult = XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH;
+    check(adapter::AcceptedGroupReservation(status) == 4, "an ID mismatch retains the admitted range");
+    held.SetOutputFps(0);
+    check(held.OutputBudgetFrames() == 1 && held.output_limit_clock.Deadline(0, 4) == Clock::time_point{},
+          "explicit unlimited retires the prior bound and adds no wait");
+  }
   Mock mock;
   mock.max_supported_interpolations = 3;
   mock.output_fps = 20;
