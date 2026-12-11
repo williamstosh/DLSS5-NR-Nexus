@@ -39,7 +39,7 @@ struct WindowPacingFixture {
   static void CheckReusableSourceSnapshots(d3d12_test::Gpu* gpu) {
     using d3d12_test::Check;
     using standalone_vfg_window_cases::Upload;
-    AsyncWindow window(nullptr);
+    AsyncWindow window(+[]() noexcept { return Settings{}; });
     window.reuse_source_storage_ = true;
     Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&window.copied_)))
               && SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&window.displayed_reads_))),
@@ -156,6 +156,35 @@ struct WindowPacingFixture {
                          && clock.ExactTimeOf(3) == pacing::exact::Rational(499999, 10000)
                          && clock.ExactTimeOf(4) == exact + pacing::exact::Rational(50, 3),
                       "DXGI QPC and fixed opportunities keep their actual anchor on the source clock");
+
+    AsyncWindow input(+[]() noexcept { return Settings{}; });
+    Settings selected{.enabled = true, .multiplier = 3, .output_fps = 116,
+                      .dynamic = {.enabled = true, .maximum = 4}};
+    WindowFrameDx12 frame{.source_epoch = 5, .source_sequence = 7, .color_version = 7, .enabled = true};
+    const auto old = input.SelectSourceRun(frame, selected);
+    selected.multiplier = 4;
+    d3d12_test::Check(old.dynamic && old.multiplier == 3 && input.SelectSourceRun(frame, selected).multiplier == 3,
+                      "busy retry retains the same source plan despite a newer selection");
+    auto next = frame;
+    ++next.source_sequence;
+    ++next.color_version;
+    const auto newer = input.SelectSourceRun(next, selected);
+    pacing::playout::SourceBudgetLease lease;
+    lease.Publish(10);
+    std::atomic<const Window::QueuedBase*> queued{nullptr};
+    std::atomic_bool retiring{false}, cancelled{false};
+    const Window::Backpressure grant{nullptr, queued, retiring, cancelled, selected, lease, 10, 0, true,
+                                    old, frame.source_epoch, frame.source_sequence};
+    d3d12_test::Check(newer.dynamic && newer.multiplier == 4
+                         && grant.SourceBudgetMatches(selected, frame.source_epoch, frame.source_sequence)
+                         && !grant.SourceBudgetMatches(selected, next.source_epoch, next.source_sequence),
+                      "the new rate leaves the old lease live but cannot consume its admission");
+    auto manual = selected;
+    manual.dynamic.enabled = false;
+    auto inactive = manual;
+    inactive.dynamic.maximum = 7;
+    d3d12_test::Check(SameSourceBudget(manual, inactive, false),
+                      "editing an inactive maximum leaves the original fixed clock in place");
   }
 
   static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {
@@ -562,7 +591,7 @@ struct WindowPacingFixture {
     const auto calls_before_revoke = test.present_count;
     const auto copied = window.pending_->last_read;
     const auto prior_return = window.last_output_submitted_;
-    Check(driver_clock != 0 && driver_source.SourceBudgetMatches(test.settings) && driver_lease.Revoke(5),
+    Check(driver_clock != 0 && driver_source.SourceBudgetMatches(test.settings, frame.source_epoch, frame.source_sequence) && driver_lease.Revoke(5),
           "VFG revokes the same confirmed source grant after choosing the physical output");
     for (const auto phase : {0u, 1u}) {
       bool deferred = false;

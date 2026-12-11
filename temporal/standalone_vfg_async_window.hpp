@@ -47,6 +47,7 @@ class AsyncWindow {
     State state = State::FREE;
     WindowFrameDx12 frame;
     Settings source_settings;
+    SourceRun run;
     bool received_uncapped = false;
     pacing::playout::SourceBudgetLease source_budget;
     Clock::time_point source_budget_due, arrival;
@@ -76,12 +77,19 @@ class AsyncWindow {
   };
   struct SourceCadence {
     Settings settings;
+    SourceRun run;
     uint64_t driver_clock = 0;
     uint64_t epoch = 0, sequence = 0;
     Clock::time_point anchor;
   };
+  struct SourceAttempt {
+    uint64_t epoch = 0, sequence = 0, color_version = 0;
+    SourceRun run;
+    uint32_t fixed_multiplier = 0;
+  };
   struct SourceFeedback {
     Settings settings;
+    SourceRun run;
     uint64_t epoch = 0, sequence = 0;
     uint32_t empty_pairs = 0, productive_pairs = 0;
     bool suspended = false;
@@ -98,8 +106,9 @@ class AsyncWindow {
     const auto fps = static_cast<uint32_t>(token);
     return fps && (!settings.output_fps || fps < settings.output_fps) ? token : 0;
   }
-  bool SourceBudgetEligible(const Settings& settings) const noexcept;
-  bool SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept;
+  bool SourceBudgetEligible(const Settings& settings, SourceRun run = {}) const noexcept;
+  bool SourceBudgetAvailable(const Settings& settings, uint64_t epoch, SourceRun run = {}) const noexcept;
+  SourceRun SelectSourceRun(const WindowFrameDx12& frame, const Settings& settings) noexcept;
   void NotifySourceCadenceChange() noexcept {
     if (source_waiting_) {
       SetEvent(source_changed_.get());
@@ -135,6 +144,8 @@ class AsyncWindow {
   std::condition_variable wake_;
   SourceCadence source_cadence_;
   SourceFeedback source_feedback_;
+  std::optional<SourceAttempt> source_attempt_;
+  SourceRun previous_run_;
   Surface source_surface_;
   VfgStatusDxgi source_status_;
   std::unique_ptr<void, decltype(&CloseHandle)> source_timer_{nullptr, &CloseHandle};
@@ -327,18 +338,42 @@ inline void AsyncWindow::UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexce
   }
 }
 
-inline bool AsyncWindow::SourceBudgetEligible(const Settings& settings) const noexcept {
+inline bool AsyncWindow::SourceBudgetEligible(const Settings& settings, SourceRun run) const noexcept {
   if (stop_ || reset_requested_ || draining_.load(std::memory_order_relaxed) || FAILED(transfer_error_)) return false;
-  if (source_status_.model != settings.model || source_status_.multiplier != settings.multiplier) return true;
+  if (run.BaseOnly()) return true;
+  if (source_status_.model != settings.model || (!run.dynamic && source_status_.multiplier != run.Multiplier(settings))) return true;
   // Warm-up is eligible. Only a reported unusable backend withdraws this budget.
   return source_status_.availability == VfgAvailability::DISABLED
       || source_status_.availability == VfgAvailability::WARMING
       || source_status_.availability == VfgAvailability::READY;
 }
 
-inline bool AsyncWindow::SourceBudgetAvailable(const Settings& settings, uint64_t epoch) const noexcept {
-  if (source_feedback_.suspended && source_feedback_.epoch == epoch && source_feedback_.settings == settings) return false;
-  return SourceBudgetEligible(settings);
+inline bool AsyncWindow::SourceBudgetAvailable(const Settings& settings, uint64_t epoch, SourceRun run) const noexcept {
+  if (!run.BaseOnly() && source_feedback_.suspended && source_feedback_.epoch == epoch
+      && source_feedback_.run.Multiplier(source_feedback_.settings) == run.Multiplier(settings)
+      && SameSourceBudget(source_feedback_.settings, settings, run.multiplier != 0)) return false;
+  return SourceBudgetEligible(settings, run);
+}
+
+inline SourceRun AsyncWindow::SelectSourceRun(const WindowFrameDx12& frame, const Settings& settings) noexcept {
+  if (source_attempt_ && source_attempt_->epoch == frame.source_epoch && source_attempt_->sequence == frame.source_sequence
+      && source_attempt_->color_version == frame.color_version) {
+    // An attempt begun on the fixed path still belongs to that path when
+    // the player selects Dynamic before its nonblocking retry succeeds.
+    if (settings.dynamic.enabled && source_attempt_->run.multiplier == 0) {
+      source_attempt_->run.multiplier = source_attempt_->fixed_multiplier;
+    }
+    return source_attempt_->run;
+  }
+  SourceRun run;
+  if (settings.enabled && settings.dynamic.enabled && frame.enabled) {
+    const auto maximum = std::clamp(settings.dynamic.maximum, vfg::MIN_MULTIPLIER, vfg::MAX_MULTIPLIER);
+    run = {.multiplier = std::clamp(settings.multiplier, vfg::MIN_MULTIPLIER, maximum), .dynamic = true};
+  } else if (previous_run_.dynamic) {
+    run.multiplier = settings.multiplier;
+  }
+  source_attempt_ = SourceAttempt{frame.source_epoch, frame.source_sequence, frame.color_version, run, settings.multiplier};
+  return run;
 }
 
 inline WindowResult AsyncWindow::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt) {
@@ -459,6 +494,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   std::unique_lock lock(mutex_);
   if (FAILED(transfer_error_)) return transfer_error_;
   if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+  if (staged_ == nullptr && unstaged_) SelectSourceRun(unstaged_->frame, settings_());
   while (staged_ == nullptr && unstaged_) {
     Reclaim();
     const auto available = std::ranges::find(slots_, State::FREE, &Slot::state);
@@ -483,6 +519,7 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   }
   if (staged_ == nullptr) return DXGI_ERROR_INVALID_CALL;
   auto& slot = *staged_;
+  const auto run = SelectSourceRun(slot.frame, settings_());
   if (!slot.base_closed) {
     lock.unlock();
     // Bridge has now enqueued B's dependency even when the clean scene was
@@ -531,24 +568,26 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   const auto settings = settings_();
   const auto driver_clock = SourceDriverClock(settings, sync, flags);
   const auto output_fps = driver_clock ? static_cast<uint32_t>(driver_clock) : settings.output_fps;
-  const auto source = SourceCadence{.settings = settings, .driver_clock = driver_clock, .epoch = slot.frame.source_epoch,
+  const auto multiplier = run.Multiplier(settings);
+  const auto source = SourceCadence{.settings = settings, .run = run, .driver_clock = driver_clock, .epoch = slot.frame.source_epoch,
                                     .sequence = slot.frame.source_sequence};
   // Without a usable media due time the existing media path only outputs B.
   const bool media_base_only = slot.frame.media.identified
       && (slot.frame.media.observed_timing || slot.frame.media.base_due_qpc <= 0);
   const bool budget_candidate = slot.frame.enabled && settings.enabled && output_fps != 0
-      && settings.multiplier >= vfg::MIN_MULTIPLIER && settings.multiplier <= vfg::MAX_MULTIPLIER
+      && (run.BaseOnly() || multiplier >= vfg::MIN_MULTIPLIER) && multiplier <= vfg::MAX_MULTIPLIER
       && source.epoch != 0 && source.sequence != 0 && !media_base_only
       && slot.frame.color_space == source_surface_.space && source_surface_.SupportsInterpolation();
-  const bool limit_source = budget_candidate && SourceBudgetAvailable(settings, source.epoch);
+  const bool limit_source = budget_candidate && SourceBudgetAvailable(settings, source.epoch, run);
   Clock::time_point deadline;
   Clock::duration period{};
-  if (budget_candidate && SourceBudgetEligible(settings) && !slot.frame.discontinuity
+  if (budget_candidate && SourceBudgetEligible(settings, run) && !slot.frame.discontinuity
       && source_cadence_.anchor != Clock::time_point{}
-      && source_cadence_.settings == settings && source_cadence_.driver_clock == driver_clock && source_cadence_.epoch == source.epoch
+      && SameSourceBudget(source_cadence_.settings, settings, run.multiplier != 0 || source_cadence_.run.multiplier != 0)
+      && source_cadence_.driver_clock == driver_clock && source_cadence_.epoch == source.epoch
       && source_cadence_.sequence == source.sequence - 1) {
     period = std::chrono::ceil<Clock::duration>(
-        std::chrono::duration<double>(static_cast<double>(settings.multiplier) / output_fps));
+        std::chrono::duration<double>(static_cast<double>(multiplier) / output_fps));
     deadline = source_cadence_.anchor + period;
   }
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
@@ -570,6 +609,9 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   }
   slot.received_uncapped = output_fps == 0;
   slot.source_settings = (budget_candidate ? settings : Settings{});
+  slot.run = run;
+  source_attempt_.reset();
+  previous_run_ = run;
   const auto admission = ++intake_count_;
   slot.source_budget_due = deadline;
   slot.source_driver_clock = driver_clock;
@@ -616,7 +658,9 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
                                          "BorrowedCleanProducerFence"),
                       TraceLoggingUInt64(borrowed_clean ? slot.clean_producer_value : 0, "BorrowedCleanProducerValue"),
                       TraceLoggingUInt32(source_budgeted ? output_fps : 0u, "SourceBudgetOutputFps"),
-                      TraceLoggingUInt32(source_budgeted ? settings.multiplier : 0u, "SourceBudgetMultiplier"));
+                      TraceLoggingUInt32(source_budgeted ? multiplier : 0u, "SourceBudgetMultiplier"),
+                      TraceLoggingUInt32(multiplier, "PlanMultiplier"), TraceLoggingBool(run.dynamic, "Dynamic"),
+                      TraceLoggingUInt64(admission, "AdmissionId"));
   }
 #endif
   source_cadence_ = (budget_candidate ? source : SourceCadence{});
@@ -626,9 +670,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
     // The B is already owned by the backend. Time since the previous return
     // includes rendering and any intake backpressure, while physical playout
     // can use the remainder of this period concurrently.
-    while (SourceBudgetAvailable(settings, source.epoch)
+    while (SourceBudgetAvailable(settings, source.epoch, run)
            && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence
-           && SourceDriverClock(settings, sync, flags) == driver_clock && settings_() == settings) {
+           && SourceDriverClock(settings, sync, flags) == driver_clock
+           && SameSourceBudget(settings, settings_(), run.multiplier != 0)) {
       const auto now = Clock::now();
       if (now >= deadline) break;
       waited_for_source = true;
@@ -649,8 +694,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
       wake_.wait_until(lock, recheck);
     }
   }
-  if (source_budgeted && (Clock::now() < deadline || !SourceBudgetEligible(settings) || SourceDriverClock(settings, sync, flags) != driver_clock
-      || source_cadence_.epoch != source.epoch || source_cadence_.sequence != source.sequence || settings_() != settings)) {
+  if (source_budgeted && (Clock::now() < deadline || !SourceBudgetEligible(settings, run)
+      || SourceDriverClock(settings, sync, flags) != driver_clock
+      || source_cadence_.epoch != source.epoch || source_cadence_.sequence != source.sequence
+      || !SameSourceBudget(settings, settings_(), run.multiplier != 0))) {
     if (slot.source_budget.Revoke(admission)) output_.NotifySourceAccepted();
   }
   if (budget_candidate && source_cadence_.epoch == source.epoch && source_cadence_.sequence == source.sequence) {
@@ -697,7 +744,7 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
               .clean_producer = slot.clean_producer,
           });
         }
-        model = output_.PrepareModel(slot.frame, textures, &slot.model_cancelled, std::move(clean_borrow));
+        model = output_.PrepareModel(slot.frame, textures, &slot.model_cancelled, std::move(clean_borrow), slot.run);
       }
     } catch (...) {
       model.result = WindowResult::FAILED;
@@ -715,6 +762,8 @@ inline void AsyncWindow::PrepareQueuedModels() noexcept {
 
 inline void AsyncWindow::CancelModelPreparation() noexcept {
   model_reset_requested_ = true;
+  source_attempt_.reset();
+  previous_run_ = {};
   source_cadence_ = {};
   source_feedback_ = {};
   source_status_ = {};
@@ -741,7 +790,8 @@ inline void AsyncWindow::Consume() noexcept {
     auto& slot = *std::exchange(queued_, nullptr);
     const Window::Backpressure backpressure{copied_.Get(), queued_base_, draining_, slot.model_cancelled,
                                            slot.source_settings, slot.source_budget, slot.source_budget.Current(),
-                                           slot.source_driver_clock, slot.queued_base.accepted < slot.source_budget_due};
+                                           slot.source_driver_clock, slot.queued_base.accepted < slot.source_budget_due,
+                                           slot.run, slot.frame.source_epoch, slot.frame.source_sequence};
     queued_base_.store(nullptr, std::memory_order_release);
     presenting_ = &slot;
     slot.state = State::PRESENTING;
@@ -763,7 +813,7 @@ inline void AsyncWindow::Consume() noexcept {
       try {
         if (!prepared) {
           output_.Prepare(frame, &receipt, slot.arrival, slot.arrival_qpc, copied_.Get(), slot.copy_value,
-                          &model, slot.intake_wait, slot.received_uncapped);
+                          &model, slot.intake_wait, slot.received_uncapped, slot.run);
           prepared = true;
         }
         if (prepared) {
@@ -791,6 +841,7 @@ inline void AsyncWindow::Consume() noexcept {
     output_.Query(&status_);
     status_.last_present_result = result;
     const auto settings = settings_();
+    const auto multiplier = slot.run.Multiplier(settings);
     bool backend_became_ready = false;
     if (frame.enabled && (settings.output_fps != 0 || SourceDriverClock(settings, slot.sync, slot.flags)) && !slot.model_cancelled.load(std::memory_order_acquire)) {
       VfgStatusDxgi vfg_status{};
@@ -798,7 +849,7 @@ inline void AsyncWindow::Consume() noexcept {
       if (SUCCEEDED(chain_->GetPrivateData(NVIDIA_VFG_STATUS_DXGI, &status_size, &vfg_status))
           && status_size == sizeof(vfg_status)) {
         backend_became_ready = vfg_status.availability == VfgAvailability::READY
-            && vfg_status.model == settings.model && vfg_status.multiplier == settings.multiplier
+            && vfg_status.model == settings.model && vfg_status.multiplier == multiplier
             && source_status_.model == vfg_status.model && source_status_.multiplier == vfg_status.multiplier
             && source_status_.availability != VfgAvailability::DISABLED
             && source_status_.availability != VfgAvailability::READY;
@@ -812,15 +863,17 @@ inline void AsyncWindow::Consume() noexcept {
     }
     // These counters belong to the physical consumer. Measure only the I
     // accepted during this B's turn, even when the B had to retry.
-    if (result != S_OK || FAILED(sealed) || !frame.enabled || !slot.source_settings.enabled
+    if (result != S_OK || FAILED(sealed) || !frame.enabled || !slot.source_settings.enabled || slot.run.BaseOnly()
         || slot.model_cancelled.load(std::memory_order_acquire) || draining_.load(std::memory_order_relaxed)
-        || settings != slot.source_settings || status_.last_source_epoch != frame.source_epoch
+        || !SameSourceBudget(slot.source_settings, settings, slot.run.multiplier != 0)
+        || status_.last_source_epoch != frame.source_epoch
         || status_.last_source_sequence != frame.source_sequence || status_.generated_callbacks < generated_before) {
       source_feedback_ = {};
-    } else if (backend_became_ready || source_feedback_.settings != settings || source_feedback_.epoch != frame.source_epoch
-               || source_feedback_.sequence != frame.source_sequence - 1) {
+    } else if (backend_became_ready || !SameSourceBudget(source_feedback_.settings, settings, slot.run.multiplier != 0)
+               || source_feedback_.run.Multiplier(source_feedback_.settings) != multiplier
+               || source_feedback_.epoch != frame.source_epoch || source_feedback_.sequence != frame.source_sequence - 1) {
       // A loaded or recovered backend gets one new chance at the full source cadence.
-      source_feedback_ = {.settings = settings, .epoch = frame.source_epoch, .sequence = frame.source_sequence};
+      source_feedback_ = {.settings = settings, .run = slot.run, .epoch = frame.source_epoch, .sequence = frame.source_sequence};
     } else {
       constexpr uint32_t EMPTY_PAIRS_BEFORE_SUSPEND = 4;
       constexpr uint32_t PRODUCTIVE_PAIRS_BEFORE_RESUME = 2;
@@ -829,7 +882,7 @@ inline void AsyncWindow::Consume() noexcept {
       const auto generated = status_.generated_callbacks - generated_before;
       if (feedback.suspended) {
         feedback.productive_pairs = (generated != 0 ? feedback.productive_pairs + 1 : 0);
-        if (generated >= settings.multiplier - 1 || feedback.productive_pairs >= PRODUCTIVE_PAIRS_BEFORE_RESUME) {
+        if (generated >= multiplier - 1 || feedback.productive_pairs >= PRODUCTIVE_PAIRS_BEFORE_RESUME) {
           feedback.suspended = false;
           feedback.empty_pairs = 0;
           feedback.productive_pairs = 0;
@@ -842,9 +895,9 @@ inline void AsyncWindow::Consume() noexcept {
     }
     // The preceding result can withdraw the offer while this B is already
     // queued and its application's source wait has not returned yet.
-    if (queued_ != nullptr && (!SourceBudgetEligible(queued_->source_settings)
+    if (queued_ != nullptr && (!SourceBudgetEligible(queued_->source_settings, queued_->run)
         || !SourceBudgetOffer(Clock::now(), queued_->source_budget_due,
-                              SourceBudgetAvailable(queued_->source_settings, queued_->frame.source_epoch))
+                              SourceBudgetAvailable(queued_->source_settings, queued_->frame.source_epoch, queued_->run))
         || source_cadence_.epoch != queued_->frame.source_epoch || source_cadence_.sequence != queued_->frame.source_sequence)) {
       queued_->source_budget.Publish(0);
     }

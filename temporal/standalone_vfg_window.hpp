@@ -34,6 +34,7 @@
 #include "driver_nvapi_meter.hpp"
 #include "fg_ui_composition_dx12.hpp"
 #include "standalone_vfg_display_vrr.hpp"
+#include "dynamic_fg_policy.hpp"
 #include "standalone_vfg_flip_meter.hpp"
 #include "standalone_vfg_pacing.hpp"
 #include "standalone_vfg_forecast.hpp"
@@ -64,8 +65,29 @@ struct Settings {
   uint32_t multiplier = vfg::DEFAULT_MULTIPLIER;
   uint32_t output_fps = 0;
   bool prefer_driver_pacing = false;
+  dynamic_fg::Options dynamic;
   bool operator==(const Settings&) const = default;
 };
+
+// An admitted asynchronous source carries its effective multiplier. Zero
+// delegates to the legacy fixed path. A fixed source can also carry an explicit
+// value while it follows a dynamic source that still owns part of the window.
+struct SourceRun {
+  uint32_t multiplier = 0;
+  bool dynamic = false;
+  uint64_t intent = 0;
+
+  uint32_t Multiplier(const Settings& settings) const noexcept {
+    return (multiplier != 0 ? multiplier : settings.multiplier);
+  }
+  bool BaseOnly() const noexcept { return dynamic && multiplier == 1; }
+};
+
+inline bool SameSourceBudget(const Settings& before, const Settings& after, bool ordered_run) noexcept {
+  return before.enabled == after.enabled && before.model == after.model && before.output_fps == after.output_fps
+      && (ordered_run || (before.multiplier == after.multiplier
+                          && before.prefer_driver_pacing == after.prefer_driver_pacing));
+}
 
 inline void MeasureDuration(Clock::duration sample, Clock::duration* estimate) noexcept {
   if (sample <= Clock::duration::zero()) return;
@@ -641,9 +663,13 @@ class Window {
     uint64_t source_admission;
     uint64_t driver_clock = 0;
     bool accepted_before_source_due = false;
+    SourceRun run;
+    uint64_t source_epoch = 0, source_sequence = 0;
 
-    bool SourceBudgetMatches(const Settings& settings) const noexcept {
-      return source_settings == settings && source_budget.Active(source_admission);
+    bool SourceBudgetMatches(const Settings& settings, uint64_t epoch, uint64_t sequence) const noexcept {
+      return SameSourceBudget(source_settings, settings, run.multiplier != 0)
+          && (run.multiplier == 0 || (source_epoch == epoch && source_sequence == sequence))
+          && source_budget.Active(source_admission);
     }
 
     bool Cancelled() const noexcept {
@@ -667,7 +693,8 @@ class Window {
   ~Window();
 
   PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
-                             const std::atomic_bool* cancelled = nullptr, ComPtr<IUnknown> clean_borrow = {});
+                             const std::atomic_bool* cancelled = nullptr, ComPtr<IUnknown> clean_borrow = {},
+                             SourceRun run = {});
   bool HasCopyPackQueue() const noexcept { return packed_model_recordings_.has_value(); }
   void ReclaimModelCopies() noexcept {
     std::scoped_lock lock(model_mutex_);
@@ -683,7 +710,8 @@ class Window {
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,
                        Clock::time_point arrival = Clock::now(), uint64_t arrival_qpc = 0,
                        ID3D12Fence* base_ready = nullptr, uint64_t base_ready_value = 0,
-                       const PreparedModel* prepared_model = nullptr, Clock::duration intake_wait = {}, bool received_uncapped = false);
+                       const PreparedModel* prepared_model = nullptr, Clock::duration intake_wait = {},
+                       bool received_uncapped = false, SourceRun run = {});
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt, bool* base_attempted = nullptr,
                   const Backpressure* backpressure = nullptr) noexcept;
   HRESULT Test(UINT sync, UINT flags) noexcept {
@@ -772,6 +800,7 @@ class Window {
 
   struct Pending {
     Source source;
+    SourceRun run;
     ComPtr<ID3D12Resource> base;
     BaseReadiness base_readiness;
     bool base_dependency_queued = false;
@@ -823,8 +852,8 @@ class Window {
   };
 
   void ResetHistory() noexcept;
-  void ApplySettings(Settings settings) noexcept;
-  void ApplyModelSettings(Settings settings) noexcept;
+  void ApplySettings(Settings settings, bool ordered_run = false) noexcept;
+  void ApplyModelSettings(Settings settings, bool ordered_run = false) noexcept;
   void PublishStatus() noexcept;
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
   void WaitForTarget(Clock::time_point target, const Backpressure* backpressure) noexcept;
@@ -1883,9 +1912,9 @@ inline void Window::ResetHistory() noexcept {
   ++counters_.reset_dispatches;
 }
 
-inline void Window::ApplySettings(Settings settings) noexcept {
+inline void Window::ApplySettings(Settings settings, bool ordered_run) noexcept {
   if (current_settings_.enabled != settings.enabled || current_settings_.model != settings.model
-      || current_settings_.multiplier != settings.multiplier) {
+      || (!ordered_run && current_settings_.multiplier != settings.multiplier)) {
     ResetHistory();
   }
   if (current_settings_.output_fps != settings.output_fps) {
@@ -1901,10 +1930,12 @@ inline void Window::ApplySettings(Settings settings) noexcept {
   current_settings_ = settings;
 }
 
-inline void Window::ApplyModelSettings(Settings settings) noexcept {
+inline void Window::ApplyModelSettings(Settings settings, bool ordered_run) noexcept {
   settings.output_fps = 0;
   settings.prefer_driver_pacing = false;
-  const bool changed = model_settings_ != settings;
+  settings.dynamic = {};
+  const bool changed = model_settings_.enabled != settings.enabled || model_settings_.model != settings.model
+      || (!ordered_run && model_settings_.multiplier != settings.multiplier);
   const bool admit = settings.enabled && surface_.SupportsInterpolation();
   std::unique_lock lock(worker_->mutex);
   const bool request_changed = (worker_->request.enabled != admit || (admit && (worker_->request.surface != surface_
@@ -1913,8 +1944,8 @@ inline void Window::ApplyModelSettings(Settings settings) noexcept {
     worker_->CancelBatches();
     model_history_.reset();
     ++model_generation_;
-    model_settings_ = settings;
   }
+  model_settings_ = settings;
   if (changed || request_changed) {
     worker_->ResetPhaseTiming(model_generation_);
   }
@@ -2444,18 +2475,19 @@ inline void Window::ObserveOutput() noexcept {
 
 inline Window::PreparedModel Window::PrepareModel(
     const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
-    const std::atomic_bool* cancelled, ComPtr<IUnknown> clean_borrow) {
+    const std::atomic_bool* cancelled, ComPtr<IUnknown> clean_borrow, SourceRun run) {
   std::scoped_lock admission(model_mutex_);
   if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return {};
   const auto settings = settings_();
-  ApplyModelSettings(settings);
+  const auto multiplier = run.Multiplier(settings);
+  ApplyModelSettings(settings, run.multiplier != 0);
   PreparedModel prepared{.generation = model_generation_};
   if (!settings.enabled || !frame.enabled) {
     model_history_.reset();
     return prepared;
   }
-  if (!surface_.SupportsInterpolation() || settings.multiplier < vfg::MIN_MULTIPLIER
-      || settings.multiplier > vfg::MAX_MULTIPLIER || textures == nullptr || textures->complete_base == nullptr
+  if (!surface_.SupportsInterpolation() || (!run.BaseOnly() && multiplier < vfg::MIN_MULTIPLIER)
+      || multiplier > vfg::MAX_MULTIPLIER || textures == nullptr || textures->complete_base == nullptr
       || frame.source_epoch == 0 || frame.source_sequence == 0 || frame.color_version == 0
       || frame.color_space != surface_.space
       || textures->producer == nullptr || textures->full_value == 0
@@ -2489,7 +2521,8 @@ inline Window::PreparedModel Window::PrepareModel(
     std::shared_lock lock(worker_->mutex);
     if (worker_->availability != VfgAvailability::READY || worker_->images == nullptr
         || worker_->output_allocation_failed_generation == model_generation_) {
-      prepared.result = (worker_->availability == VfgAvailability::WARMING ? WindowResult::WARMING : WindowResult::FAILED);
+      prepared.result = (run.BaseOnly() ? WindowResult::READY
+          : worker_->availability == VfgAvailability::WARMING ? WindowResult::WARMING : WindowResult::FAILED);
       return prepared;
     }
     images = worker_->images;
@@ -2522,7 +2555,7 @@ inline Window::PreparedModel Window::PrepareModel(
   bool media_full_color = false;
   bool media_clean = false;
   if (previous && frame.media.identified && previous->source.media_clock == frame.media.clock) {
-    media_clean = settings.multiplier % 2 == 0 && frame.media.interpolation_ui_known
+    media_clean = multiplier % 2 == 0 && frame.media.interpolation_ui_known
         && has_scene(current) && has_scene(*previous)
         && (current.textures->media_ui == nullptr || valid_layer(current.textures->media_ui.Get()));
     // Both sources have their complete color from the same stage. An extra
@@ -2637,7 +2670,7 @@ inline Window::PreparedModel Window::PrepareModel(
     return result;
   };
 
-  if (previous && !previous_input) {
+  if (!run.BaseOnly() && previous && !previous_input) {
     if (const auto slot = claim_input(); slot && pack(*previous, *slot) == S_OK) {
       previous_input = slot;
     }
@@ -2656,8 +2689,10 @@ inline Window::PreparedModel Window::PrepareModel(
     prepared.result = WindowResult::FAILED;
     return prepared;
   }
-  if (!previous_input || !previous) {
-    prepared.result = WindowResult::WARMING;
+  if (run.BaseOnly() || !previous_input || !previous) {
+    // Keep the last actual source and its clean input for a future pair,
+    // without opening a generation batch or issuing a multiplier of one.
+    prepared.result = (run.BaseOnly() ? WindowResult::READY : WindowResult::WARMING);
     return prepared;
   }
   auto batch = std::make_shared<Batch>();
@@ -2665,7 +2700,7 @@ inline Window::PreparedModel Window::PrepareModel(
   batch->previous = *previous_input;
   batch->current = *current_input;
   batch->reference_sequence = previous->source.sequence;
-  batch->multiplier = settings.multiplier;
+  batch->multiplier = multiplier;
   batch->model = settings.model;
   batch->input_value = input_value;
   batch->media = media;
@@ -2711,14 +2746,15 @@ inline Window::PreparedModel Window::PrepareModel(
 inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,
                                     Clock::time_point now, [[maybe_unused]] uint64_t arrival_qpc,
                                     ID3D12Fence* base_ready, uint64_t base_ready_value,
-                                    const PreparedModel* prepared_model, Clock::duration intake_wait, bool received_uncapped) {
+                                    const PreparedModel* prepared_model, Clock::duration intake_wait,
+                                    bool received_uncapped, SourceRun run) {
   *receipt = {.result = WindowResult::DISABLED, .source_epoch = frame.source_epoch,
               .source_sequence = frame.source_sequence, .color_version = frame.color_version};
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (arrival_qpc == 0 && xefg_stage_timing::Enabled()) arrival_qpc = xefg_stage_timing::Qpc();
 #endif
   const auto settings = settings_();
-  ApplySettings(settings);
+  ApplySettings(settings, run.multiplier != 0);
   if (pending_ || frame.discontinuity || (history_ && (history_->epoch != frame.source_epoch
       || history_->sequence + 1 != frame.source_sequence || history_->color_version >= frame.color_version))) {
     ResetHistory();
@@ -2739,7 +2775,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
         .complete_base = frame.complete_base, .clean = frame.final_color, .ui = frame.ui,
         .media_ui = frame.media.interpolation_ui, .producer = frame.producer_fence,
         .full_value = frame.producer_value, .clean_value = frame.producer_value,
-    }));
+    }), nullptr, {}, run);
     if (direct.read_value != 0) {
       receipt->first_read_fence = direct.read_fence;
       receipt->first_read_value = direct.read_value;
@@ -2749,6 +2785,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   const auto& model = (prepared_model != nullptr ? *prepared_model : direct);
   presented_model_generation_ = model.generation;
   auto& pending = pending_.emplace();
+  pending.run = run;
   pending.base = frame.complete_base;
   pending.base_readiness = {.fence = base_ready, .value = base_ready_value, .arrival = now};
   if (const auto ready = std::exchange(queued_snapshot_ready_, std::nullopt);
@@ -2783,7 +2820,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   if (pending.batch != nullptr) {
     pending.next_phase = pending.batch->FirstPhase();
     if (history_ && history_->sequence == pending.batch->reference_sequence && frame.enabled
-        && settings.enabled && settings.multiplier == pending.batch->multiplier && settings.model == pending.batch->model
+        && settings.enabled && run.Multiplier(settings) == pending.batch->multiplier && settings.model == pending.batch->model
         && !pending.batch->cancelled.load(std::memory_order_acquire)) {
       ++counters_.generated_dispatches;
       receipt->generation_scheduled = true;
@@ -2850,7 +2887,7 @@ inline HRESULT Window::PresentPhysical(
         || (budget != nullptr && budget->mode == pacing::playout::SubmitBudget::Mode::SOURCE_GROUP);
     const auto lease_revoked = [&] {
       return uses_source_grant && source_grant != nullptr && (source_grant->Cancelled()
-          || !source_grant->SourceBudgetMatches(current_settings_)
+          || !source_grant->SourceBudgetMatches(current_settings_, pending.source.epoch, pending.source.sequence)
           || (source_grant->driver_clock && source_grant->driver_clock != DriverClock(sync, flags)));
     };
     if (called < budget_target || lease_revoked()) {
@@ -3062,7 +3099,7 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(pending.source.color_version, "ColorVersion"),
         TraceLoggingUInt64(generated ? history_->sequence : 0, "ReferenceSequence"),
         TraceLoggingUInt32(phase, "Phase"),
-        TraceLoggingUInt32(batch != nullptr ? batch->multiplier : current_settings_.multiplier, "Multiplier"),
+        TraceLoggingUInt32(batch != nullptr ? batch->multiplier : pending.run.Multiplier(current_settings_), "Multiplier"),
         TraceLoggingUInt32(buffer_index, "PhysicalBufferIndex"),
         TraceLoggingUInt32(ordinal, "PresentOrdinal"),
         TraceLoggingUInt32(sync, "SyncInterval"),
@@ -3176,7 +3213,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         || (pending.batch != nullptr && pending.batch->cancelled.load(std::memory_order_acquire));
   };
   const auto source_budget_active = [&] {
-    return backpressure != nullptr && backpressure->SourceBudgetMatches(current_settings_)
+    return backpressure != nullptr
+        && backpressure->SourceBudgetMatches(current_settings_, pending.source.epoch, pending.source.sequence)
         && (!backpressure->driver_clock || backpressure->driver_clock == DriverClock(sync, flags));
   };
   const auto retiring_output = [&] {
@@ -3200,7 +3238,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   RefreshDisplayVrr();
 
   for (;;) {
-    ApplySettings(settings_());
+    ApplySettings(settings_(), pending.run.multiplier != 0);
     const bool cancel_output = cancelled();
     const bool retire_output = retiring_output();
     // An actual resize/close drains accepted B and retires the clock.
@@ -3246,7 +3284,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const bool paired = (batch != nullptr && pending.images != nullptr && !pending.interpolation_closed && !cancel_output
                          && history_ && pending.source.epoch == history_->epoch
                          && pending.source.sequence == history_->sequence + 1 && batch->reference_sequence == history_->sequence);
-    const auto multiplier = (paired ? batch->multiplier : current_settings_.multiplier);
+    const auto multiplier = (paired ? batch->multiplier : pending.run.Multiplier(current_settings_));
     const auto exact_cycle = (history_ ? Milliseconds(pending.source.source_clock - history_->source_clock) : 0.);
     const auto time_of_source = Milliseconds(pending.source.source_clock);
     const double source_step = Milliseconds(source_period_) / std::max(multiplier, 1u);

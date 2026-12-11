@@ -515,10 +515,10 @@
         ["temporal/vfg_generator_dx12.hpp", "resources.cuda.synchronize_event"],
         ["temporal/standalone_vfg_window.hpp", "batch.ready_phases.fetch_or(1u << phase"],
         ["temporal/vfg_generator_dx12.hpp", "resources.cuda.wait(&resources.input_semaphore"],
-        ["temporal/standalone_vfg_async_window.hpp", "output_.PrepareModel(slot.frame, textures, &slot.model_cancelled, std::move(clean_borrow))"],
+        ["temporal/standalone_vfg_async_window.hpp", "output_.PrepareModel(slot.frame, textures, &slot.model_cancelled, std::move(clean_borrow), slot.run)"],
         ["temporal/standalone_vfg_async_window.hpp", "source_cadence_.anchor = SourcePeriodAnchor("],
         ["temporal/standalone_vfg_window.hpp", "frame.media.identified && previous->source.media_clock == frame.media.clock"],
-        ["temporal/standalone_vfg_window.hpp", "media_clean = settings.multiplier % 2 == 0 && frame.media.interpolation_ui_known"]
+        ["temporal/standalone_vfg_window.hpp", "media_clean = multiplier % 2 == 0 && frame.media.interpolation_ui_known"]
       ],
       "cases": [
         {
