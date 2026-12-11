@@ -61,7 +61,7 @@ class DynamicDisplayProbe {
       }
     }
     std::lock_guard lock(mutex_);
-    return hints_.monitor == monitor ? hints_ : DisplayHints{};
+    return (hints_.monitor == monitor ? hints_ : DisplayHints{.monitor = monitor});
   }
 
  private:
@@ -120,12 +120,15 @@ class DynamicReturnClock {
     const bool tearing = (base.flags & DXGI_PRESENT_ALLOW_TEARING) != 0;
     const bool changed_output = hints.monitor != monitor_;
     const bool native_mode_changed = sync_ != sync || tearing_ != tearing;
+    const bool nominal_mode_changed = !changed_output && hints.monitor != nullptr && hints.nominal_refresh > 0.
+        && nominal_refresh_ > 0. && hints.nominal_refresh != nominal_refresh_;
     // The background read's zero can mean no value was available. Keep
     // testing the last known profile on the same physical route, but don't
     // publish it when this read is ambiguous.
-    const auto profile = (hints.profile_limit == 0 && !changed_output && !native_mode_changed ? profile_ : hints.profile_limit);
-    if (changed_output || profile != profile_ || native_mode_changed) {
-      if ((changed_output && monitor_ != nullptr && hints.monitor != nullptr)
+    const auto profile = (hints.profile_limit == 0 && !changed_output && !native_mode_changed
+                              && !nominal_mode_changed ? profile_ : hints.profile_limit);
+    if (changed_output || profile != profile_ || native_mode_changed || nominal_mode_changed) {
+      if ((changed_output && monitor_ != nullptr && hints.monitor != nullptr) || nominal_mode_changed
           || (native_mode_changed && sync_ != PhysicalGroup::INVALID_SYNC && sync != PhysicalGroup::INVALID_SYNC)
           || (profile != profile_ && profile != 0 && clock_.OutputFps() != 0)) {
         ++scope_epoch_;
@@ -133,7 +136,7 @@ class DynamicReturnClock {
       clock_ = {};
       last_ = {};
       last_metered_ = false;
-      if (changed_output) {
+      if (changed_output || nominal_mode_changed) {
         measured_refresh_ = 0.;
         scan_qpc_ = 0;
         scans_ = 0;
@@ -142,6 +145,9 @@ class DynamicReturnClock {
       profile_ = profile;
       sync_ = sync;
       tearing_ = tearing;
+    }
+    if (changed_output || hints.nominal_refresh > 0.) {
+      nominal_refresh_ = hints.nominal_refresh;
     }
     dynamic_fg::Limits limits{.nexus_output = nexus, .refresh_hz = hints.nominal_refresh};
     if (hints.vrr.status == standalone_vfg::DisplayVrrStatus::OK && hints.vrr.in_vrr_mode) {
@@ -211,7 +217,7 @@ class DynamicReturnClock {
   HMONITOR monitor_ = nullptr;
   int64_t scan_qpc_ = 0;
   uint64_t scope_epoch_ = 0;
-  double measured_refresh_ = 0.;
+  double measured_refresh_ = 0., nominal_refresh_ = 0.;
   uint32_t profile_ = 0, scans_ = 0, sync_ = PhysicalGroup::INVALID_SYNC;
   bool tearing_ = false, last_metered_ = false;
 };

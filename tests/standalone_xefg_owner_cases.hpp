@@ -642,18 +642,31 @@ void RunDynamicStability(Check check) {
   namespace policy = backend::dynamic_fg;
   using Owner = backend::PacingOwner;
   using Group = sdk::DynamicOutput::Run;
-  enum class Scenario { OWNER, CLOCK, CLOCK_REFERENCE, CLOCK_UNRESOLVED, CLOCK_COST, LEGACY_PAIR };
+  enum class Scenario { OWNER, CLOCK, CLOCK_REFERENCE, CLOCK_UNRESOLVED, CLOCK_COST, SCAN_DRIFT, DISPLAY_HOLE, LEGACY_PAIR };
   for (const auto scenario : {Scenario::OWNER, Scenario::CLOCK, Scenario::CLOCK_REFERENCE,
-                              Scenario::CLOCK_UNRESOLVED, Scenario::CLOCK_COST, Scenario::LEGACY_PAIR}) {
+                              Scenario::CLOCK_UNRESOLVED, Scenario::CLOCK_COST, Scenario::SCAN_DRIFT,
+                              Scenario::DISPLAY_HOLE, Scenario::LEGACY_PAIR}) {
     sdk::DynamicOutput output;
     const auto select = [&] {
       return output.Select({.enabled = true}, (scenario == Scenario::LEGACY_PAIR ? 2u : 3u),
                            (scenario == Scenario::LEGACY_PAIR ? 0xcu : 0x18u));
     };
-    const policy::Limits external{.external_output = 116, .refresh_hz = 120.,
-        .display = (scenario == Scenario::CLOCK_REFERENCE ? policy::DisplayMode::TEARING : policy::DisplayMode::VRR)};
+    const bool fixed_scan = scenario == Scenario::SCAN_DRIFT || scenario == Scenario::DISPLAY_HOLE;
+    auto display = (fixed_scan ? policy::DisplayMode::FIXED_FULL_SCAN : policy::DisplayMode::VRR);
+    if (scenario == Scenario::CLOCK_REFERENCE) {
+      display = policy::DisplayMode::TEARING;
+    }
+    const policy::Limits external{.external_output = 116, .refresh_hz = 120., .display = display};
     auto unobserved = external;
-    unobserved.external_output = 0;
+    if (scenario == Scenario::SCAN_DRIFT) {
+      unobserved.refresh_hz = 119.9;
+    } else {
+      unobserved.external_output = 0;
+    }
+    if (scenario == Scenario::DISPLAY_HOLE) {
+      unobserved.refresh_hz = 0.;
+      unobserved.display = policy::DisplayMode::UNKNOWN;
+    }
     int64_t base = 1'000'000'000;
     uint64_t seq = 0;
     constexpr int64_t three_at_114 = 26'315'790, four_at_114 = 35'087'720;
@@ -715,9 +728,9 @@ void RunDynamicStability(Check check) {
       }
       group(candidate, four_at_114, Owner::NVIDIA_DRIVER, unobserved);
       const auto moment = output.Read();
-      check(moment.applied == 4 && moment.external_output == 0
-                && moment.goal.effective == (scenario == Scenario::CLOCK_REFERENCE ? 120. : 116.),
-            "the real 4x and live fallback target are reported without inventing E");
+      const auto live_goal = (scenario == Scenario::DISPLAY_HOLE ? 0. : scenario == Scenario::CLOCK_REFERENCE ? 120. : 116.);
+      check(moment.applied == 4 && moment.external_output == unobserved.external_output && moment.goal.effective == live_goal,
+            "the real 4x, known external limit and live fallback target are still reported truthfully");
       if (scenario == Scenario::CLOCK_UNRESOLVED) {
         for (int n = 0; n < 80 && output.Read().intent == candidate.intent; ++n) {
           group(candidate, four_at_114, Owner::NVIDIA_DRIVER, unobserved);
@@ -731,10 +744,21 @@ void RunDynamicStability(Check check) {
     }
     const auto declined = observe(candidate, scenario == Scenario::CLOCK_COST ? 34'482'760 : four_at_114,
                                   Owner::NVIDIA_DRIVER, 2);
-    check(declined.desired == 3 && declined.decision == policy::Action::RESTORE,
-          scenario == Scenario::CLOCK_COST
-              ? "a clock observation gap does not erase the cost of B-only turns during the 3x to 4x transition"
-              : "observed 114 FPS at 4x restores 3x even across a temporary external-clock observation");
+    const auto restored_three = declined.desired == 3 && declined.decision == policy::Action::RESTORE;
+    switch (scenario) {
+      case Scenario::CLOCK_COST:
+        check(restored_three, "a clock observation gap does not erase the cost of B-only turns during handoff");
+        break;
+      case Scenario::SCAN_DRIFT:
+        check(restored_three, "same-mode fixed scan samples at 119.9 and 120.0 do not re-anchor the trial");
+        break;
+      case Scenario::DISPLAY_HOLE:
+        check(restored_three, "a temporary missing display result at the real first 4x does not re-anchor the trial");
+        break;
+      default:
+        check(restored_three, "observed 114 FPS at 4x restores 3x across a temporary clock observation");
+        break;
+    }
     if (declined.desired != 3 || scenario != Scenario::OWNER) continue;
     const auto restored = select();
     observe(restored, three_at_114, Owner::NVIDIA_DRIVER, 1);
@@ -798,6 +822,31 @@ void RunDynamicExternalLimit(Check check) {
   check(handoff(verified, 8'000'000, backend::PacingOwner::INTEL_SDK, 0, std::nullopt, false,
                 incomplete_return).external_output == 0 && verified.ScopeEpoch() != verified_scope,
         "actual early returns rather than an unknown group still disconfirm external 116");
+  sdk::DynamicReturnClock fixed_clock;
+  auto fixed = display;
+  fixed.vrr.requested = false;
+  fixed.vrr.in_vrr_mode = false;
+  const auto as_qpc = sdk::sdk_direct::internal::AsQpc;
+  fixed_clock.Observe(fixed, incomplete.Read(), 0);
+  fixed_clock.ObserveScan(101, as_qpc(1'400'000'000));
+  fixed_clock.ObserveScan(102, as_qpc(1'408'333'333));
+  const auto fixed_nominal = fixed_clock.Observe(fixed, incomplete.Read(), 0);
+  const auto fixed_epoch = fixed_clock.ScopeEpoch();
+  fixed_clock.ObserveScan(103, as_qpc(1'416'673'617));
+  const auto fixed_resample = fixed_clock.Observe(fixed, incomplete.Read(), 0);
+  check(fixed_nominal.display == backend::dynamic_fg::DisplayMode::FIXED_FULL_SCAN && fixed_nominal.refresh_hz == 120.
+            && fixed_resample.refresh_hz == 119.9 && fixed_clock.ScopeEpoch() == fixed_epoch,
+        "a real fixed scan resample reports the measured rate without inventing a new hardware mode");
+  auto missing_display = fixed;
+  missing_display.nominal_refresh = 0.;
+  missing_display.vrr = {};
+  const auto unavailable = fixed_clock.Observe(missing_display, incomplete.Read(), 0);
+  check(unavailable.display == backend::dynamic_fg::DisplayMode::UNKNOWN && fixed_clock.ScopeEpoch() == fixed_epoch,
+        "a failed display observation cannot on its own close the physical mode");
+  fixed.nominal_refresh = 60.;
+  const auto switched = fixed_clock.Observe(fixed, incomplete.Read(), 0);
+  check(fixed_clock.ScopeEpoch() != fixed_epoch && switched.display == backend::dynamic_fg::DisplayMode::UNKNOWN,
+        "a confirmed nominal 120-to-60 change starts a new hardware scope, discarding the preceding scan measurement");
   sdk::DynamicReturnClock refresh_only;
   const auto no_frl = handoff(refresh_only, 8'333'333, backend::PacingOwner::INTEL_SDK);
   check(no_frl.external_output == 0 && backend::dynamic_fg::ResolveGoal({}, no_frl).source == backend::dynamic_fg::GoalSource::VRR_HEADROOM,

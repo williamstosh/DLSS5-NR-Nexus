@@ -109,6 +109,8 @@ class DynamicOutput {
     possible_ = 0;
     refused_ = 0;
     confirmed_external_ = 0;
+    observed_display_ = dynamic_fg::DisplayMode::UNKNOWN;
+    observed_refresh_ = 0.;
     pacing_mask_ = 0;
     scope_initialized_ = false;
     change_start_ns_ = 0;
@@ -142,12 +144,21 @@ class DynamicOutput {
     const auto base = actual[0];
     auto previous_limits = limits_;
     previous_limits.external_output = limits.external_output;
+    previous_limits.display = limits.display;
+    previous_limits.refresh_hz = limits.refresh_hz;
     const bool external_changed = limits_.external_output != limits.external_output;
-    const bool scope_changed = scope_initialized_ && (limits != previous_limits
+    const bool display_observed = limits.display != dynamic_fg::DisplayMode::UNKNOWN;
+    const bool display_was_observed = limits_.display != dynamic_fg::DisplayMode::UNKNOWN;
+    const bool have_display = observed_display_ != dynamic_fg::DisplayMode::UNKNOWN;
+    // Fixed scan statistics are resamples of the same mode. The actual
+    // nominal mode and native Sync changes are carried by clock_scope.
+    const bool display_changed = display_observed && (limits.display != observed_display_
+        || (limits.display != dynamic_fg::DisplayMode::FIXED_FULL_SCAN && limits.refresh_hz != observed_refresh_));
+    const bool scope_changed = scope_initialized_ && (limits != previous_limits || display_changed
         || (!source.nr_pending && source.nr_workload != workload_) || source.epoch != source_epoch_
         || clock_scope != clock_scope_ || (external_changed && limits.external_output != 0
             && limits.external_output != confirmed_external_));
-    if (scope_changed || (scope_initialized_ && external_changed)) {
+    if (scope_changed || (scope_initialized_ && (external_changed || (have_display && display_observed != display_was_observed)))) {
       window_.Reset();
       InvalidateRate();
       prior_ = {};
@@ -155,6 +166,8 @@ class DynamicOutput {
       pacing_mask_ = 0;
       if (scope_changed) {
         confirmed_external_ = 0;
+        observed_display_ = dynamic_fg::DisplayMode::UNKNOWN;
+        observed_refresh_ = 0.;
         costs_ = {};
         change_start_ns_ = 0;
         change_losses_ = 0;
@@ -174,13 +187,24 @@ class DynamicOutput {
     if (!source.nr_pending) {
       workload_ = source.nr_workload;
     }
+    if (display_observed) {
+      observed_display_ = limits.display;
+      observed_refresh_ = limits.refresh_hz;
+    }
     const bool external_unknown = limits.external_output == 0 && confirmed_external_ != 0;
+    const bool display_unknown = !display_observed && observed_display_ != dynamic_fg::DisplayMode::UNKNOWN;
     auto comparison_goal = status_.goal;
-    if (external_unknown) {
-      // This is only the previous trial's bound. Publish the live target
-      // above, but do not score a different or unknown external regime.
+    if (external_unknown || display_unknown) {
+      // Keep the previous trial's bound for its unresolved observation.
+      // The status above still reflects what the latest source can prove.
       auto comparable_limits = limits;
-      comparable_limits.external_output = confirmed_external_;
+      if (external_unknown) {
+        comparable_limits.external_output = confirmed_external_;
+      }
+      if (display_unknown) {
+        comparable_limits.display = observed_display_;
+        comparable_limits.refresh_hz = observed_refresh_;
+      }
       comparison_goal = dynamic_fg::ResolveGoal(options_, comparable_limits);
     }
     if (change_start_ns_ == 0) change_start_ns_ = source.source_ns;
@@ -260,7 +284,7 @@ class DynamicOutput {
             ? 1u << static_cast<uint32_t>(frame.first_owner) : 0u},
         source.run.multiplier, dynamic_fg::Evidence::PHYSICAL);
     if (!evidence) return;
-    if (external_unknown) {
+    if (external_unknown || display_unknown) {
       evidence->comparable = false;
     }
     if (evidence->Valid()) {
@@ -325,6 +349,8 @@ class DynamicOutput {
 
   dynamic_fg::Options options_;
   dynamic_fg::Limits limits_;
+  dynamic_fg::DisplayMode observed_display_ = dynamic_fg::DisplayMode::UNKNOWN;
+  double observed_refresh_ = 0.;
   dynamic_fg::Controller policy_;
   dynamic_fg::FeedbackWindow window_;
   std::array<dynamic_fg::Controller::NeighborCosts, dynamic_fg::MAX_MULTIPLIER + 1> costs_{};
