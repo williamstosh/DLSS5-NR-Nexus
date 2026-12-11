@@ -31,7 +31,7 @@ struct Limits {
   bool operator==(const Limits&) const = default;
 };
 
-enum class GoalSource { UNAVAILABLE, CUSTOM, NEXUS_LIMIT, EXTERNAL_LIMIT, FIXED_REFRESH, VRR_HEADROOM, TEARING_REFERENCE };
+enum class GoalSource : uint32_t { UNAVAILABLE, CUSTOM, NEXUS_LIMIT, EXTERNAL_LIMIT, FIXED_REFRESH, VRR_HEADROOM, TEARING_REFERENCE };
 
 struct Goal {
   double requested = 0.;

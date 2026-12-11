@@ -136,6 +136,7 @@ struct VfgDynamicStatusDxgi {
   double goal = 0., target = 0., accepted_fps = 0., source_fps = 0., accepted_multiplier = 0., proxy_error = 0.;
   double split_fps[2]{};
   double full_refresh_capacity = 0.;
+  uint32_t target_source = 0;  // dynamic_fg::GoalSource
   bool operator==(const VfgDynamicStatusDxgi&) const = default;
 };
 

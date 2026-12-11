@@ -138,6 +138,7 @@
 #endif
 #include "host_gui_dx11.hpp"
 #include "host_gui_dx12.hpp"
+#include "temporal/dynamic_fg_policy.hpp"
 #include "temporal/standalone_vfg_async_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
 #include "temporal/standalone_xefg_virtual_camera.hpp"
@@ -36114,7 +36115,22 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
                                  false, static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
       if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
         if (actual.vfg_dynamic && actual.vfg_dynamic->target > 0.) {
-          ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Auto"), actual.vfg_dynamic->target);
+          using GoalSource = temporal_backend::dynamic_fg::GoalSource;
+          const auto& real = *actual.vfg_dynamic;
+          const char* basis = nullptr;
+          switch (static_cast<GoalSource>(real.target_source)) {
+            case GoalSource::NEXUS_LIMIT: basis = "FG output FPS limit"; break;
+            case GoalSource::EXTERNAL_LIMIT: basis = "External output limit"; break;
+            case GoalSource::FIXED_REFRESH: basis = "Full-refresh capacity"; break;
+            case GoalSource::VRR_HEADROOM: basis = "VRR headroom"; break;
+            case GoalSource::TEARING_REFERENCE: basis = "Display refresh rate"; break;
+            default: break;
+          }
+          if (basis != nullptr) {
+            ImGui::TextWrapped("%s: %.1f FPS · %s", ui::Tr("Auto"), real.target, ui::Tr(basis));
+          } else {
+            ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Auto"), real.target);
+          }
         } else {
           ImGui::TextUnformatted(ui::Tr("Auto"));
         }
@@ -36140,6 +36156,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         }
         if (real.goal > 0.) {
           ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Effective target FPS"), real.goal);
+        }
+        if (real.driver_limit > 0) {
+          ImGui::TextWrapped("%s: %u FPS", ui::Tr("External output limit"), real.driver_limit);
         }
         if (real.full_refresh_capacity > 0.) {
           ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Full-refresh capacity"), real.full_refresh_capacity);
