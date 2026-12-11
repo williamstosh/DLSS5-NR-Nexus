@@ -218,7 +218,7 @@ struct WindowPacingFixture {
       slot.queued_base.accepted = Clock::time_point{125ms};
       DynamicDelivery accepted{.limits = {.nexus_output = 116},
           .run = slot.run, .generation = 6, .clock_epoch = 17,
-          .source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,
+          .source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence, .model = settings.model,
           .arrival = Clock::time_point{100ms}, .completed = Clock::time_point{144ms},
           .accepted = 3, .usable = true, .preparation = WindowResult::READY};
       accepted.pictures[1] = {.returned = Clock::time_point{135ms}, .ordinal = 6207, .clock_epoch = 17};
