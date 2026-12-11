@@ -358,7 +358,7 @@ struct Choice {
   std::optional<double> call_at;
   // This decision uses only physical quota and keeps the incumbent B time.
   std::optional<double> retained_paid_base_at;
-  bool requires_first_pair_meter = false;
+  std::optional<double> first_pair_meter_latest_call;
 };
 
 // Called once at source admission. No displayed/accepted previous-B time enters
@@ -774,22 +774,30 @@ inline Choice Choose(const Group& group, const Observation& input) noexcept {
 
     // The ordinary compositor tail is not the price of a metered I+B.
     // Keep the same physical grants, frozen B and ready-successor boundary.
-    auto metered = ChooseDriverGroup(group, input, *input.first_pair_meter);
+    const auto& meter = *input.first_pair_meter;
+    auto metered = ChooseDriverGroup(group, input, meter);
     if (metered.action != Action::IMAGE && !metered.wake_at) return fallback;
 
-    // Configuring a new batch can still fail. Preserve time to recopy and
-    // submit the original ordinary B, even if I takes its staged buffer.
+    // Configuring can fail only after I is recorded. The following ordinary
+    // B needs its own recopy, including any I copy still ahead on that queue.
     const auto due = DriverGroupDeadline(group, input, ordinary);
-    const auto offer = std::max({input.now, input.opportunities.front().writable_at,
-                                metered.call_at.value_or(input.phases.front().readable_at.value_or(input.now))});
+    const auto& first = input.phases.front();
+    const auto image = meter.image.WithCopyProgress(first.copy_enqueued, first.copy_retired);
+    const auto recorded = std::max({input.now, input.opportunities.front().writable_at, first.readable_at.value_or(input.now)})
+        + image.record_ms;
+    const auto offer = meter.EntryFloor(image, std::max(recorded, metered.call_at.value_or(meter.local_call_floor)), meter.last_return);
+    const auto base_tail = ordinary.base.record_ms + std::max(ordinary.base.gpu_copy_ms, ordinary.base.submit_ms)
+        + ordinary.base.after_receipt_ms;
+    const auto serial_copy_tail = image.gpu_copy_ms + ordinary.base.gpu_copy_ms
+        + std::max(ordinary.base.after_receipt_ms, meter.base.after_receipt_ms);
+    const auto latest = due - std::max(base_tail + ordinary.wake_tail_ms, serial_copy_tail);
     const auto retry = ordinary.Project(ordinary.base, offer + ordinary.wake_tail_ms,
                                         ordinary.local_call_floor, ordinary.last_return);
-    if (retry.display_at > due) return fallback;
+    if (offer > latest || retry.display_at > due) return fallback;
     if (metered.action == Action::IMAGE) {
-      metered.requires_first_pair_meter = true;
+      metered.first_pair_meter_latest_call = latest;
     } else {
-      const auto latest = due - ordinary.base.Project(0., 0.).display_at - ordinary.wake_tail_ms;
-      metered.wake_at = std::min(*metered.wake_at, latest);
+      metered.wake_at = std::min(*metered.wake_at, latest - image.record_ms);
       if (*metered.wake_at <= input.now) return fallback;
     }
     return metered;

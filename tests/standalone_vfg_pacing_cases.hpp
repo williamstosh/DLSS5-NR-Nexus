@@ -1246,7 +1246,7 @@ inline void CheckDriverGrants() {
     const std::array physical{i.display_at, b.display_at};
     const auto quote = renodx::addons::dlss5::temporal_backend::standalone_vfg::PlanFlipMeter(
         2, *old.display_at, pair.step_ms, p, pair.base_at, input.phases, physical, {}, i.display_at, true);
-    Check(ready.action == Action::IMAGE && ready.phase == 1 && ready.requires_first_pair_meter
+    Check(ready.action == Action::IMAGE && ready.phase == 1 && ready.first_pair_meter_latest_call
               && quote && quote->DisplayAt(0) <= pair.base_at && b.accepted_at >= i.accepted_at + p,
           "a ready I1 can be offered only as a real two-grant hardware quote under the same B deadline");
     input.successor_base_at = 47.;
@@ -1255,13 +1255,30 @@ inline void CheckDriverGrants() {
     input.base_retry = true;
     Check(Choose(pair, input).action == Action::RETRY_BASE, "a busy B is not held for a new hardware batch");
     input.base_retry = false;
+
+    // The driver can only reject after the first copy records. The same
+    // hardware feasibility cannot spend the ordinary B recopy margin.
+    pair.base_at = 43.1;
+    pair.step_ms = p;
+    input.driver_output->base.after_receipt_ms = 10.5647;
+    Check(Choose(pair, input).action == Action::BASE, "an unrecorded I consumes the ordinary B recovery margin");
+    first.copy_enqueued = first.copy_retired = true;
+    Check(Choose(pair, input).first_pair_meter_latest_call.has_value(), "an already prepared I must not pay its recording twice");
+    first.copy_enqueued = first.copy_retired = false;
+    input.driver_output->base.after_receipt_ms = 7.8;
+    first.state = PhaseState::IN_FLIGHT;
+    const auto bounded_wait = Choose(pair, input);
+    Check(bounded_wait.action == Action::WAIT && bounded_wait.wake_at && *bounded_wait.wake_at <= 30.471,
+          "a slipped forecast cannot consume either B's normal grant or its serial copy recovery");
+    first.state = PhaseState::READABLE;
+    input.driver_output = ordinary;
     input.now = open.writable_at = 30.2216;
     first.readable_at = input.now;
     pair.base_at = 45.981;
     pair.step_ms = 21.612 / 2.;
     hardware.last_return = input.driver_output->last_return = 10.0724;
     const auto healthy = Choose(pair, input);
-    Check(healthy.action == Action::IMAGE && !healthy.requires_first_pair_meter,
+    Check(healthy.action == Action::IMAGE && !healthy.first_pair_meter_latest_call,
           "an already qualified #1379-shaped group keeps its existing first-I route");
   }
   {

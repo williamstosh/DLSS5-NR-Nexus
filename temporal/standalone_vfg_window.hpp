@@ -3017,11 +3017,16 @@ inline HRESULT Window::PresentPhysical(
     };
     std::optional<FlipMeterPlan> started;
     if (candidate != nullptr) {
-      if (eligible && flip_target_) {
+      const auto before_recovery_limit = [&](Clock::time_point at) {
+        return !latest_meter_call || Milliseconds(at) <= *latest_meter_call;
+      };
+      if (eligible && flip_target_ && before_recovery_limit(called)) {
         started = *candidate;
         if (started->ReanchorFirst(paint_at(called))) {
           meter_receipt = flip_meter_.Configure(meter_queue_.Get(), *flip_target_, candidate->outputs, candidate->batch_ms);
-          if (!meter_receipt.accepted || !started->ReanchorFirst(paint_at(Clock::now()))) {
+          const auto configured_at = Clock::now();
+          if (!meter_receipt.accepted || !before_recovery_limit(configured_at)
+              || !started->ReanchorFirst(paint_at(configured_at))) {
             started.reset();
           }
         } else {
@@ -4153,7 +4158,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           choice.call_at = external_entry_floor;
           flip_candidate->external_clock = (driver_output ? driver_token : 0ull);
           flip_starts_at_physical_floor = true;
-        } else if (choice.requires_first_pair_meter) {
+          flip_latest_meter_call = choice.first_pair_meter_latest_call;
+        } else if (choice.first_pair_meter_latest_call) {
           // A hardware-only option is not an ordinary I. Leave the same B
           // to the software route if the full batch cannot be configured.
           choice = playout::ChooseDriverGroup(group, observation, *driver_output);
