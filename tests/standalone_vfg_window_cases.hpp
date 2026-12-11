@@ -707,11 +707,12 @@ struct ModelInputGate {
   }
 };
 
-enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE };
+enum class AsyncModelCase { PREFEED, DISABLED, DELAYED_PRODUCER, BUSY_BASE, DYNAMIC_TWO };
 
 inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModelCase scenario = AsyncModelCase::PREFEED) {
   const bool disable = scenario == AsyncModelCase::DISABLED;
-  const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER;
+  const bool dynamic_two = scenario == AsyncModelCase::DYNAMIC_TWO;
+  const bool delayed = scenario == AsyncModelCase::DELAYED_PRODUCER || dynamic_two;
   const bool busy_base = scenario == AsyncModelCase::BUSY_BASE;
   const auto script = std::make_shared<WorkerScript>();
   script->withhold_phases = !delayed && !busy_base;
@@ -773,7 +774,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
   ComPtr<ID3D12CommandQueue> output;
   ComPtr<IDXGISwapChain1> swapchain;
   Case test{.gpu = gpu, .settings = {.enabled = true, .multiplier = 2,
-      .dynamic = {.enabled = hold_policy_history != nullptr}}, .mock_physical_present = true};
+      .dynamic = {.enabled = dynamic_two, .maximum = 2}}, .mock_physical_present = true};
   Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&output)) == S_OK
             && gpu->factory->CreateSwapChainForHwnd(output.Get(), hwnd, &DESCRIPTION, nullptr, nullptr, &swapchain) == S_OK
             && SUCCEEDED(swapchain.As(&test.physical)), "VFG async model physical chain");
@@ -844,6 +845,15 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     } while (vfg::Clock::now() < deadline);
     return status;
   };
+  const auto dynamic_status = [&](uint32_t expected_mask, uint32_t applied) {
+    backend::VfgDynamicStatusDxgi status;
+    UINT size = sizeof(status);
+    Check(test.physical->GetPrivateData(backend::NVIDIA_VFG_DYNAMIC_STATUS_DXGI, &size, &status) == S_OK
+              && size == sizeof(status) && status.intent != 0 && status.desired == 2 && status.applied == applied
+              && status.group_accepted_mask == expected_mask,
+          "VFG dynamic 2x reports only the last closed source's physical evidence");
+    return status;
+  };
   backend::WindowFrameDx12 frame{.final_color = clean.Get(), .color_state = D3D12_RESOURCE_STATE_COMMON,
       .source_epoch = 1, .source_sequence = 1, .color_version = 1,
       .frame_time_ms = (delayed || busy_base ? 80.f : 100.f), .color_space = SDR_SPACE,
@@ -865,11 +875,15 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     Upload(gpu, base.Get(), Pixels(WIDTH, RETRY_BASE));
     gpu->Submit();
   }
+  uint64_t dynamic_intent = 0;
   if (delayed) {
     release_physical();
     Check(wait_for_bases(1).base_callbacks == 1 && receipt.first_read_fence != nullptr
               && receipt.first_read_fence->GetCompletedValue() < receipt.first_read_value,
           "VFG records seed B acceptance while its producer is still pending");
+    if (dynamic_two) {
+      dynamic_intent = dynamic_status(1, 0).intent;
+    }
     // The next turn can learn from this accepted B's pending-to-ready interval.
     std::this_thread::sleep_for(450ms);
     Check(producer_gate->Signal(1) == S_OK, "VFG completes the warm-up B producer");
@@ -946,11 +960,21 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
               && receipt.first_read_fence->GetCompletedValue() < prepare_read_value
               && receipt.first_read_fence->GetCompletedValue() < receipt.first_read_value,
           "VFG submits I1 from the clean source while this source's GUI and full B are still pending");
+    if (dynamic_two) {
+      Check(dynamic_status(1, 0).intent == dynamic_intent,
+            "accepted I1 alone does not yet close or confirm this dynamic intent");
+    }
     Check(producer_gate->Signal(3) == S_OK, "VFG completes the independent true B");
     const auto delivered = wait_for_bases(2);
     Check(delivered.base_callbacks == 2 && delivered.generated_callbacks == 1 && test.present_count == 3
               && test.presents[0].flags == 0 && test.presents[1].flags == DXGI_PRESENT_DO_NOT_WAIT && test.presents[2].flags == 0,
           "VFG delivers B0, I1 and B1 exactly once in physical order");
+    if (dynamic_two) {
+      const auto closed = dynamic_status(3, 2);
+      Check(closed.intent == dynamic_intent && closed.last_confirmed == 2
+                && closed.delivery == backend::VfgDynamicDeliveryState::CONFIRMED,
+            "the same dynamic 2x intent is confirmed only by its actual physical I1 and B");
+    }
   } else if (busy_base) {
     release_model();
     release_seed();
@@ -1017,7 +1041,7 @@ inline void RunAsyncModelPreparation(d3d12_test::Gpu* gpu, HWND hwnd, AsyncModel
     Check(received_pair.wait_for(2s) == std::future_status::ready, "VFG worker receives the adjacent source pair");
     const auto pair = received_pair.get();
     Check(pair->reference_sequence == preceding_source && pair->multiplier == 2
-              && (hold_policy_history == nullptr || pair->variable_timing),
+              && !pair->variable_timing,
           hold_policy_history == nullptr ? "VFG pre-feeds model input while the previous B is in flight"
                                          : "VFG recovers to 2x using the valid preceding policy B");
   }
