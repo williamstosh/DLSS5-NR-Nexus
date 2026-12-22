@@ -150,6 +150,7 @@
 #include "temporal_xefg_pacing_api.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dev_xefg_stage_timing.hpp"
+#include "dev_native_mfg_disable_probe.hpp"
 #endif
 #include "host_gui_dx11.hpp"
 #include "host_gui_dx12.hpp"
@@ -23378,17 +23379,21 @@ inline ID3D12Resource* PreFgResource(const NVSDK_NGX_Parameter* parameters, cons
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
-// Snapshot inputs to the original DLSS-G call. The disable resource is
-// GPU-written, so this CPU probe records only whether it was bound.
+template <typename Work>
+inline void GuardHook(Work&& work) noexcept;
+
+// Snapshot the inputs to the original DLSS-G call. Byte observations belong to the actual readback.
 struct NativeGameMfgEvaluateProbe {
   uint64_t begin = 0;
   unsigned long long frame = 0;
   int32_t count = -1, phase = -1, reset = -1, automatic_reset = -1, no_game = -1, enable = -1;
-  bool has_frame = false, disable_buffer_bound = false;
+  bool has_frame = false;
+  ID3D12Resource* disable_buffer = nullptr;
+  ID3D12GraphicsCommandList* evaluate_list = nullptr;
   uint32_t camera_read = 0, camera_valid = 0;
   std::array<float, 9> camera{};
 
-  void Begin(const NVSDK_NGX_Parameter* parameters) noexcept {
+  void Begin(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters) noexcept {
     namespace timing = temporal_backend::xefg_stage_timing;
     if (parameters == nullptr || !timing::Enabled()) return;
     const auto number = [parameters](const char* key) -> int32_t {
@@ -23403,7 +23408,9 @@ struct NativeGameMfgEvaluateProbe {
     int flag = -1;
     enable = NVSDK_NGX_SUCCEED(parameters->Get("DLSSG.EnableInterp", &flag)) ? flag : number("DLSSG.EnableInterp");
     has_frame = NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame));
-    disable_buffer_bound = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation) != nullptr;
+    disable_buffer = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
+    evaluate_list = list;
+    GuardHook([&] { native_mfg_disable_probe::Bind(disable_buffer); });
     if (phase == 1) {
       constexpr std::array keys{
           NVSDK_NGX_DLSSG_Parameter_CameraUpX, NVSDK_NGX_DLSSG_Parameter_CameraUpY, NVSDK_NGX_DLSSG_Parameter_CameraUpZ,
@@ -23432,7 +23439,8 @@ struct NativeGameMfgEvaluateProbe {
         TraceLoggingInt32(count, "MultiFrameCount"), TraceLoggingInt32(phase, "MultiFrameIndex"),
         TraceLoggingInt32(reset, "Reset"), TraceLoggingInt32(automatic_reset, "AutomodeOverrideReset"),
         TraceLoggingInt32(no_game, "NotRenderingGameFrames"), TraceLoggingInt32(enable, "EnableInterp"),
-        TraceLoggingBool(disable_buffer_bound, "DisableBufferBound"),
+        TraceLoggingBool(disable_buffer != nullptr, "DisableBufferBound"),
+        TraceLoggingPointer(disable_buffer, "DisableBuffer"), TraceLoggingPointer(evaluate_list, "EvaluateList"),
         TraceLoggingUInt32(camera_read, "CameraReadMask"), TraceLoggingUInt32(camera_valid, "CameraValidMask"),
         TraceLoggingFloat32(camera[0], "CameraUpX"), TraceLoggingFloat32(camera[1], "CameraUpY"),
         TraceLoggingFloat32(camera[2], "CameraUpZ"), TraceLoggingFloat32(camera[3], "CameraRightX"),
@@ -25915,6 +25923,10 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   // must not happen either way is the game's submit not being made.
   bool tracking = false;
   std::vector<submission::PendingSubmission> pending_submissions;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::vector<native_mfg_disable_probe::SubmitCopy> disable_copies;
+  GuardHook([&] { disable_copies = native_mfg_disable_probe::BeforeSubmit(count, command_lists); });
+#endif
   uint64_t ordered_guide_capture = 0;
   native_guide_queue::SubmissionOrder guide_order;
   std::shared_ptr<native_renderer::Snapshot> renderer_pair;
@@ -26166,6 +26178,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     bool guide_receipt = false;
     bool retirement_only = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
+    Microsoft::WRL::ComPtr<ID3D12Fence> disable_copy_fence;
     uintptr_t edit_fg_signal_fence = 0;
     uint64_t edit_fg_signal_value = 0;
 #endif
@@ -26198,6 +26211,9 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
           result = queue->Signal(tracker->fence, value);
         }
         if (SUCCEEDED(result)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (!disable_copies.empty() && healthy_native_forward && !retirement_only) disable_copy_fence = tracker->fence;
+#endif
           if (!pending_submissions.empty()) {
             completion_fence = FenceRef(tracker->fence);
           }
@@ -26216,6 +26232,10 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
         retirement_only = true;
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    native_mfg_disable_probe::AfterSubmit(disable_copies, queue, disable_copy_fence.Get(),
+        (disable_copy_fence ? completion_value : 0));
+#endif
     // Phase 2: attach the exact proof. A failed signal can retire on observed
     // device removal, while a missing fence leaves the work unproven.
     submission::CompleteSubmission(
@@ -27213,7 +27233,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
 #if defined(NR_NEXUS_DEV_CONTROL)
     NativeGameMfgEvaluateProbe fg_evaluate;
     if (frame_generation && source_scope.owner && !direct && !InsideDirectCall()) {
-      fg_evaluate.Begin(parameters);
+      fg_evaluate.Begin(command_list, parameters);
     }
 #endif
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
@@ -27612,7 +27632,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
 #if defined(NR_NEXUS_DEV_CONTROL)
     NativeGameMfgEvaluateProbe fg_evaluate;
     if (frame_generation && source_scope.owner && !direct && !InsideDirectCall()) {
-      fg_evaluate.Begin(parameters);
+      fg_evaluate.Begin(command_list, parameters);
     }
 #endif
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
@@ -44629,6 +44649,22 @@ inline void RegisterReShadeCallbacks() {
   reshade::register_event<reshade::addon_event::destroy_command_list>(internal::OnDestroyCommandListEvent);
 #if defined(NR_NEXUS_DEV_CONTROL)
   reshade::register_event<reshade::addon_event::destroy_resource>(internal::OnPremiseResourceDestroyed);
+  reshade::register_event<reshade::addon_event::copy_buffer_region>(
+      +[](reshade::api::command_list* cmd, reshade::api::resource src, uint64_t so, reshade::api::resource dst,
+          uint64_t off, uint64_t n) {
+        internal::GuardHook([&] { native_mfg_disable_probe::OnCopy(cmd, src, so, dst, off, n); });
+        return false;
+      });
+  reshade::register_event<reshade::addon_event::copy_resource>(
+      +[](reshade::api::command_list* cmd, reshade::api::resource src, reshade::api::resource dst) {
+        internal::GuardHook([&] { native_mfg_disable_probe::OnCopy(cmd, src, 0, dst, 0, UINT64_MAX); });
+        return false;
+      });
+  reshade::register_event<reshade::addon_event::map_buffer_region>(native_mfg_disable_probe::OnMap);
+  reshade::register_event<reshade::addon_event::reset_command_list>(native_mfg_disable_probe::ForgetRecording);
+  reshade::register_event<reshade::addon_event::destroy_command_list>(native_mfg_disable_probe::ForgetRecording);
+  reshade::register_event<reshade::addon_event::destroy_resource>(native_mfg_disable_probe::OnDestroy);
+  reshade::register_event<reshade::addon_event::destroy_device>(native_mfg_disable_probe::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::set_fullscreen_state>(internal::dx11_lifetime::OnFullscreen);
 #endif
   reshade::register_event<reshade::addon_event::destroy_command_queue>(internal::OnDestroyCommandQueueEvent);
