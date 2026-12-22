@@ -577,7 +577,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetIndependentVfgTargetLimit, &runtime::kSetIndependentXeFGTargetLimit,
                                      &runtime::kSetXeFGTensorCore, &runtime::kSetXeFGStreamline,
                                      &runtime::kSetFgInput, &runtime::kSetNativeReflexToXeLL,
-                                     &runtime::kSetDlssMfgModel, &runtime::kSetDlssMfgMultiplier, &runtime::kSetAmdFlowRefinement};
+                                     &runtime::kSetDlssMfgModel, &runtime::kSetDlssMfgMultiplier,
+                                     &runtime::kSetDlssMfgDynamic, &runtime::kSetDlssMfgDynamicTarget,
+                                     &runtime::kSetDlssMfgDynamicMaximum, &runtime::kSetStreamlineLimiter,
+                                     &runtime::kSetStreamlineLimitFps, &runtime::kSetAmdFlowRefinement};
     const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
     const float fixture_engine = (fg_monitor_snapshot ? static_cast<float>(fg_panel::Engine::INTEL_XEFG)
@@ -588,7 +591,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                           runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
                                           0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
-                                          0.f, 0.f, 0.f, 0.f, 0.f, 3.f, 0.f};
+                                          0.f, 0.f, 0.f, 0.f, 0.f, 3.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
@@ -1495,25 +1498,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       return label != rendered_text.end() && std::next(label) != rendered_text.end()
           && std::next(label)->window == window && std::next(label)->text == value;
     };
+    const auto wait_for_driver = [&](bool draw_page = true) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      do {
+        runtime::CompleteDriverSettings();
+        if (draw_page) { frame(); }
+        std::this_thread::yield();
+      } while (ui::driver_settings::state.Busy() && std::chrono::steady_clock::now() < deadline);
+      check(!ui::driver_settings::state.Busy(), "the mocked driver profile worker publishes its result");
+      if (draw_page) { fit_settings_page(); }
+    };
     if (fg_vfg_snapshot || fg_dlss_mfg_snapshot) {
-      const auto wait_for_driver = [&]() {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        do {
-          frame();
-          std::this_thread::yield();
-        } while (ui::driver_settings::state.Busy() && std::chrono::steady_clock::now() < deadline);
-        check(!ui::driver_settings::state.Busy(), "the mocked driver profile worker publishes its result");
-        fit_settings_page();
-      };
       fit_settings_page();
       wait_for_driver();
       check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID))
                 && items.contains(ImHashStr("##driver_fps", 0, settings->ID))
                 && items.contains(ImHashStr("##driver_gsync", 0, settings->ID)),
             "every FG backend exposes all three per-game driver controls");
-      check(shows_temporal_text(ui::Tr("For smoother frame pacing, enable G-SYNC and driver V-Sync, then set a driver FPS limit here."))
-                == fg_dlss_mfg_snapshot,
-            "the DLSS MFG recommendation is visible only for the DLSS MFG backend");
+      check(!shows_temporal_text(ui::Tr("NVIDIA DLSS MFG requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.")),
+            "V-Sync guidance stays in the tooltip instead of taking up a permanent row");
       if (fg_dlss_mfg_snapshot && !fg_mfg_vfg_snapshot) {
         const auto original_cap = runtime::kSetIndependentFgOutputFps.Get();
         const auto original_xefg_cap = runtime::kSetIndependentXeFGTargetLimit.Get();
@@ -1535,27 +1538,67 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         select_driver("##driver_vsync", "Force on");
         check(driver_fixture.vsync.value == driver::kVsyncOn && !driver_fixture.vsync.inherited,
               "the production V-Sync combo explicitly forces on and reads back the game profile");
+        check(runtime::kSetStreamlineLimiter.Get() == 0.f && runtime::kSetStreamlineLimitFps.Get() == 0.f,
+              "Streamline defaults to Reflex with no additional cap");
+        select_driver("##driver_fps", "116 FPS (120 Hz)");
+        check(runtime::kSetStreamlineLimitFps.Get() == 116.f && driver_fixture.fps.inherited
+                  && driver_fixture_writes == prior_writes + 3,
+              "the Reflex VRR preset changes only the Nexus limit");
+        choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA driver");
+        wait_for_driver();
         select_driver("##driver_fps", "116 FPS (120 Hz)");
         check(driver_fixture.fps.value == 116 && !driver_fixture.fps.inherited,
               "the production FPS combo writes the 120 Hz VRR cap and reads it back");
         select_driver("##driver_fps", "Custom");
-        const auto custom_id = ImHashStr("##driver_custom_fps", 0, settings->ID);
-        check(items.contains(custom_id), "selecting Custom opens the real numeric FPS field");
-        click(items.at(custom_id));
-        io.AddKeyEvent(ImGuiMod_Ctrl, true);
-        io.AddKeyEvent(ImGuiKey_A, true);
-        frame();
-        io.AddKeyEvent(ImGuiKey_A, false);
-        io.AddKeyEvent(ImGuiMod_Ctrl, false);
-        frame();
-        io.AddInputCharactersUTF8("111");
-        frame();
-        frame();
+        click(find("driver_cancel"));
+        wait_for_driver();
+        check(!ui::driver_settings::state.limit.editing && driver_fixture.fps.value == 116
+                  && driver_fixture_writes == prior_writes + 4,
+              "cancel preserves the selected preset and writes nothing");
+        select_driver("##driver_fps", "Custom");
+        const auto type_limit = [&](const char* value) {
+          const auto custom_id = ImHashStr("##driver_custom_fps", 0, settings->ID);
+          check(items.contains(custom_id), "selecting Custom opens the real numeric FPS field");
+          click(items.at(custom_id));
+          io.AddKeyEvent(ImGuiMod_Ctrl, true);
+          io.AddKeyEvent(ImGuiKey_A, true);
+          frame();
+          io.AddKeyEvent(ImGuiKey_A, false);
+          io.AddKeyEvent(ImGuiMod_Ctrl, false);
+          frame();
+          io.AddInputCharactersUTF8(value);
+          frame();
+          frame();
+        };
+        type_limit("111");
         click(find("driver_apply"));
         wait_for_driver();
         check(driver_fixture.fps.value == 111 && !driver_fixture.fps.inherited,
               "custom FPS is written through the actual input and Apply button");
+        click(items.at(ImHashStr("##driver_fps", 0, settings->ID)));
+        check(find(std::format("{} ({})", ui::Tr("Global"), ui::Tr("Off"))).id != 0,
+              "Global previews the inherited value even with a per-game override");
+        click(find(std::format("111 FPS ({})", ui::Tr("Custom"))));
+        wait_for_driver();
+        check(driver_fixture_writes == prior_writes + 5 && !ui::driver_settings::state.limit.editing,
+              "reselecting the saved custom value does not open the editor or rewrite the profile");
+        choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA Reflex");
+        wait_for_driver();
+        reject_driver_reset = true;
         select_driver("##driver_fps", "Global");
+        reject_driver_reset = false;
+        check(runtime::kSetStreamlineLimiter.Get() == 0.f && driver_fixture.fps.value == 111
+                  && runtime::kSetStreamlineLimitFps.Get() == 116.f,
+              "a failed Global reset keeps the previous Reflex owner and its limit");
+        click(items.at(ImHashStr("##driver_fps", 0, settings->ID)));
+        click(find(ui::Tr("Global")));
+        check(runtime::kSetStreamlineLimiter.Get() == 0.f && ui::driver_settings::state.RestoringGlobal(),
+              "Global leaves Reflex in control until the confirmed profile reset is consumed");
+        wait_for_driver(false);
+        check(runtime::kSetStreamlineLimiter.Get() == 1.f && driver_fixture.fps.inherited
+                  && runtime::ReadPresentRestoreRaw(runtime::kSetStreamlineLimiter.key) == "1",
+              "Global changes and saves the owner without drawing the FG page");
+        fit_settings_page();
         select_driver("##driver_vsync", "Global");
         check(driver_fixture.vsync.inherited && driver_fixture.fps.inherited && driver_fixture.gsync.inherited
                   && driver_fixture_writes == prior_writes + 7
@@ -1563,6 +1606,69 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::kSetIndependentXeFGTargetLimit.Get() == original_xefg_cap
                   && runtime::kSetIndependentVfgTargetLimit.Get() == original_vfg_cap,
               "Global restores inheritance without modifying the independent FG limit or target linkage");
+        choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA Reflex");
+        wait_for_driver();
+        check(runtime::kSetStreamlineLimitFps.Get() == 116.f && driver_fixture_writes == prior_writes + 7
+                  && !ui::driver_settings::state.write_status,
+              "returning to Reflex restores the cap without another driver write or a stale restart prompt");
+        ui::driver_settings::state.write_status = 0;
+        select_driver("##driver_fps", "Custom");
+        type_limit("113");
+        io.AddKeyEvent(ImGuiKey_Enter, true);
+        frame();
+        io.AddKeyEvent(ImGuiKey_Enter, false);
+        wait_for_driver();
+        check(!ui::driver_settings::state.limit.editing && runtime::kSetStreamlineLimitFps.Get() == 113.f
+                  && driver_fixture_writes == prior_writes + 7 && !ui::driver_settings::state.write_status,
+              "Enter commits a custom Reflex cap without touching the driver or retaining its restart prompt");
+        select_driver("##driver_fps", "116 FPS (120 Hz)");
+        driver_fixture.fps.value = 97;
+        click(find("driver_refresh"));
+        wait_for_driver();
+        check(driver::saved_limit.load() == 97 && runtime::kSetStreamlineLimitFps.Get() == 116.f,
+              "Refresh updates the driver value independently of the saved Reflex limit");
+        driver_fixture.fps.value = 0;
+        click(find("driver_refresh"));
+        wait_for_driver();
+
+        select_driver("##driver_vsync", "Force off");
+        check(driver_fixture.vsync.value == driver::kVsyncOff && !driver_fixture.vsync.inherited,
+              "Force off overrides automatic V-Sync in the current game profile");
+        select_driver("##driver_vsync", "On by default");
+        check(driver_fixture.vsync.value == driver::kVsyncApp && !driver_fixture.vsync.inherited,
+              "the DLSS MFG default keeps the driver application controlled");
+        select_driver("##driver_vsync", "Global");
+        check(driver_fixture.vsync.inherited && driver_fixture.vsync.value == driver::kVsyncApp,
+              "restoring Global preserves the inherited application-controlled mode");
+        const auto before_external_edits = driver_fixture_writes;
+        driver_fixture.fps = {.value = 111, .inherited = false, .status = 0};
+        select_driver("##driver_fps", "Global");
+        check(runtime::kSetStreamlineLimiter.Get() == 1.f && driver_fixture.fps.inherited
+                  && driver_fixture_writes == before_external_edits + 1,
+              "Global rechecks a cached inherited setting before switching away from Reflex");
+        select_driver("##driver_fps", "116 FPS (120 Hz)");
+        const auto before_reselect = driver_fixture_writes;
+        driver_fixture.fps.value = 111;
+        select_driver("##driver_fps", "116 FPS (120 Hz)");
+        check(driver_fixture.fps.value == 116 && !driver_fixture.fps.inherited
+                  && driver_fixture_writes == before_reselect + 1,
+              "reselecting a displayed driver cap reapplies it after an external change");
+        driver_fixture.fps.value = 15;
+        click(find("driver_refresh"));
+        wait_for_driver();
+        driver_fixture.fps.value = 116;
+        click(items.at(ImHashStr("##driver_fps", 0, settings->ID)));
+        check(find(std::format("15 FPS ({})", ui::Tr("Custom")).c_str()).disabled,
+              "an out-of-range cached driver cap is visible but cannot be written back");
+        click(find(ui::Tr("Global")));
+        wait_for_driver();
+        const auto before_reselect_global = driver_fixture_writes;
+        driver_fixture.fps = {.value = 111, .inherited = false, .status = 0};
+        select_driver("##driver_fps", "Global");
+        check(driver_fixture.fps.inherited && driver_fixture_writes == before_reselect_global + 1,
+              "reselecting the displayed Global clears an unseen external override in driver mode");
+        choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA Reflex");
+        wait_for_driver();
       }
     }
 
@@ -1629,7 +1735,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
 
       select_page(fg_panel::Page::FRAME_GENERATION);
       check(shows(ui::Tr("Driver V-Sync")) && shows(ui::Tr("Driver FPS limit")) && shows(ui::Tr("Driver G-SYNC"))
-                && !shows(ui::Tr("For smoother frame pacing, enable G-SYNC and driver V-Sync, then set a driver FPS limit here.")),
+                && !shows(ui::Tr("NVIDIA DLSS MFG requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.")),
             "the initial AMD FSR page has all three driver controls without the DLSS recommendation");
       check(wait_for_fg_disk(0u), "the worker has seen the initial AMD engine in the isolated INI");
       settle();
@@ -2165,6 +2271,85 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(fg_native && fg_native->live_rate_reads != 0,
             "the private DLSS MFG window queries an actual DXGI interface with no live-rate provider");
       const auto* window = find("open_fg_diagnostics").window;
+      const auto output_limit_is = [&](std::string_view value) {
+        const auto label = std::ranges::find_if(rendered_text, [&](const auto& item) {
+          return item.window == window && item.text == ui::Tr("Current limit setting");
+        });
+        return label != rendered_text.end() && std::next(label) != rendered_text.end()
+            && std::next(label)->window == window && std::next(label)->text == value;
+      };
+      using renodx::addons::dlss5::temporal_backend::dlss_mfg::LiveRateStatus;
+      fg_native->rate = LiveRateStatus{.reflex_limit_us = 6944};
+      const auto previous_startup = runtime::streamline_startup_cap.exchange(UINT32_MAX);
+      fit_settings_page();
+      check(output_limit_is(ui::Tr("Unconfirmed")),
+            "an accepted Reflex limit cannot confirm the effective limit when the startup driver read failed");
+      runtime::streamline_startup_cap.store(116);
+      fit_settings_page();
+      check(output_limit_is(std::string("116 FPS · ") + ui::Tr("Driver limit at startup")),
+            "the known stricter driver cap remains the displayed limit");
+      runtime::streamline_startup_cap.store(0);
+      fit_settings_page();
+      check(output_limit_is("144 FPS · NVIDIA Reflex"),
+            "a confirmed startup Off value allows the accepted Reflex cap to be displayed");
+      fg_native->rate = LiveRateStatus{.delivered = 1, .driver_dynamic = true, .native_vrr_fps = 116};
+      fit_settings_page();
+      check(output_limit_is(ui::Tr("Automatic VRR limit")),
+            "the native VRR ceiling is shown without claiming an extra Reflex limit");
+
+      const auto previous_fps = driver_fixture.fps;
+      const auto before_off = driver_fixture_writes;
+      driver_fixture.fps = {.value = 116, .inherited = false, .status = 0};
+      click(find("driver_refresh"));
+      wait_for_driver();
+      check(output_limit_is(ui::Tr("Automatic VRR limit"))
+                && shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."))
+                && find("driver_limit_off").id,
+            "the saved driver cap can be removed before it takes effect on restart");
+      runtime::streamline_startup_cap.store(116);
+      fit_settings_page();
+      const auto startup_limit = std::string("116 FPS · ") + ui::Tr("Driver limit at startup");
+      check(output_limit_is(startup_limit)
+                && shows_temporal_text(ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.")),
+            "a matching startup driver cap takes precedence and explains the 1x risk");
+      const auto off = find("driver_limit_off");
+      click(off);
+      wait_for_driver();
+      check(driver_fixture_writes == before_off + 1 && !driver_fixture.fps.inherited && driver_fixture.fps.value == 0
+                && driver::saved_limit.load() == 0 && runtime::kSetStreamlineLimiter.Get() == 0.f
+                && runtime::kSetStreamlineLimitFps.Get() == 116.f,
+            "turning off the driver cap writes explicit Off once and preserves the Reflex preset");
+      check(!items.contains(off.id) && output_limit_is(startup_limit)
+                && !shows_temporal_text(ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."))
+                && shows_temporal_text(ui::Tr("Reflex applies immediately. A lower driver limit stays in effect until you restart the game.")),
+            "the saved change hides the action but keeps the loaded driver cap visible until restart");
+      driver_fixture.fps = previous_fps;
+      click(find("driver_refresh"));
+      wait_for_driver();
+      runtime::streamline_startup_cap.store(previous_startup);
+      fg_native->rate.reset();
+
+      const auto prior_engine = runtime::kSetIndependentDxgiBackend.Get();
+      runtime::kSetIndependentDxgiBackend.Store(static_cast<float>(fg_panel::Engine::AMD_FSR));
+      fit_settings_page();
+      check(items.contains(setting_value_id(settings, runtime::kSetStreamlineLimiter)) && shows_temporal_text(ui::Tr("Streamline FPS limit"))
+                && !shows_temporal_text(ui::Tr("Driver FPS limit")) && !shows_temporal_text(ui::Tr("FG output FPS limit")),
+            "a pending FSR selection keeps the active Streamline limit controls available");
+      const auto* output_key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(output_key).temporal_fg_ui.enabled = false;
+      }
+      fit_settings_page();
+      check(!items.contains(setting_value_id(settings, runtime::kSetStreamlineLimiter))
+                && !shows_temporal_text(ui::Tr("Streamline FPS limit")) && shows_temporal_text(ui::Tr("Driver FPS limit")),
+            "a disabled Streamline output leaves the ordinary driver limit available for FSR");
+      runtime::kSetIndependentDxgiBackend.Store(prior_engine);
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(output_key).temporal_fg_ui.enabled = true;
+      }
+      fit_settings_page();
       choose_setting(window, runtime::kSetDlssMfgMultiplier, "6x");
       check(wait_for_fg_disk(6u, &fg_panel::Settings::dlss_multiplier), "DLSS-G can request 6x");
       choose_setting(window, runtime::kSetDlssMfgModel, "XeSS-FG");
@@ -2175,8 +2360,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(wait_for_fg_disk(5u, &fg_panel::Settings::dlss_multiplier), "MFG XeSS-FG can request 5x");
       choose_setting(window, runtime::kSetDlssMfgMultiplier, "6x");
       check(wait_for_fg_disk(6u, &fg_panel::Settings::dlss_multiplier), "MFG XeSS-FG can request 6x");
+      choose_setting(window, runtime::kSetDlssMfgMultiplier, "Dynamic");
+      fit_settings_page();
+      check(runtime::kSetDlssMfgDynamic.Get() == 1.f && runtime::kSetDlssMfgMultiplier.Get() == 6.f
+                && shows_temporal_text(ui::Tr("Dynamic MFG maximum"))
+                && !shows_temporal_text(ui::Tr("Dynamic MFG target (FPS)")),
+            "Dynamic MFG keeps the last fixed selection");
+      choose_setting(window, runtime::kSetDlssMfgDynamicMaximum, "4x");
+      fit_settings_page();
+      const auto target_id = ImHashStr("##driver_fps", 0, ImHashStr(runtime::kSetDlssMfgDynamicTarget.key, 0, window->ID));
+      check(!items.contains(target_id) && runtime::kSetDlssMfgDynamicMaximum.Get() == 4.f
+                && runtime::kSetDlssMfgDynamicTarget.Get() == 0.f && runtime::kSetStreamlineLimitFps.Get() == 116.f,
+            "the sole FPS editor limits Reflex and leaves the dynamic target on Auto");
+      choose_setting(window, runtime::kSetDlssMfgMultiplier, "6x");
+      fit_settings_page();
+      check(runtime::kSetDlssMfgDynamic.Get() == 0.f && !shows_temporal_text(ui::Tr("Dynamic MFG maximum")),
+            "reselecting 6x exits Dynamic");
+      choose_setting(window, runtime::kSetDlssMfgMultiplier, "Dynamic");
       settle();
-      interaction = "DLSS MFG: XeSS-FG 6x saved, synthetic DLSS-G 3x window";
+      interaction = "DLSS MFG with XeSS-FG and Reflex, dynamic target and maximum, synthetic DLSS-G window";
     } else if (fg_vfg_snapshot) {
       const auto& shows = shows_temporal_text;
       fit_settings_page();

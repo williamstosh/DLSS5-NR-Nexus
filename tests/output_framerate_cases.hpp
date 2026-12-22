@@ -319,6 +319,94 @@ void RunOutputFramerateCases(const Check& check) {
     rate::ObserveNativePresent(native_output, true, now, false, std::nullopt,
         rate::NativeApplicationFrame{.generation = 1, .index = frame});
   };
+  {
+    constexpr uint32_t viewport = 701;
+    rate::BindNativeOutput(native_output, viewport);
+    rate::ObserveNativeOptions(viewport, 5, 3, 0);
+    observe_application(0, start);
+    observe_state(viewport, 6, start + 1);
+    check(rate::Read(native_output, start + 1).sdk_group_multiplier == 0,
+        "the first SDK read has no interval and cannot confirm a mode");
+    uint32_t index = 0;
+    for (const uint32_t count : {4u, 1u, 2u, 6u}) {
+      const auto now = start + ++index * step;
+      observe_application(index, now);
+      observe_application(index, now + 1);
+      observe_state(viewport, count, now + 2);
+      const auto group = rate::Read(native_output, now + 2);
+      check(!group.available && group.sdk_group_multiplier == count && group.observed_multiplier == 0.,
+          "an exact group including base-only can change before the first complete FPS window");
+    }
+    const auto end = start + index * step + 2;
+    check(rate::Read(native_output, end + rate::PresenterCadence::STALE_NS + 1).sdk_group_multiplier == 0,
+        "a group expires independently of the SDK FPS window");
+    observe_application(5, start + 5 * step);
+    observe_application(6, start + 6 * step);
+    observe_state(viewport, 5, start + 6 * step + 1);
+    check(rate::Read(native_output, start + 6 * step + 1).sdk_group_multiplier == 0,
+        "five SDK frames over two bases are not a single 5x group");
+    observe_application(7, start + 7 * step);
+    observe_state(viewport, 3, start + 7 * step + 1);
+    rate::ObserveNativeOptions(viewport, 5, 1, 4);
+    check(rate::Read(native_output, start + 7 * step + 1).sdk_group_multiplier == 0,
+        "a mode change clears prior evidence without confirming its requested count");
+    observe_application(8, start + 8 * step);
+    observe_state(viewport, 2, start + 8 * step + 1);
+    check(rate::Read(native_output, start + 8 * step + 1).sdk_group_multiplier == 2,
+        "the real SDK count can disagree with a fixed request");
+    rate::ObserveNativeState(rate::BeginNativeState(viewport), false, 4, start + 8 * step + 2);
+    check(rate::Read(native_output, start + 8 * step + 2).sdk_group_multiplier == 0,
+        "a failed state read withdraws the group's confirmation");
+    rate::ReleaseNativeViewport(viewport);
+  }
+  {
+    constexpr uint32_t viewport = 702;
+    rate::BindNativeOutput(native_output, viewport);
+    rate::ObserveNativeOptions(viewport, 5, 1, 3, native_output);
+    for (uint32_t i = 0; i < 200; ++i) {
+      observe_application(i, start + i * step);
+      observe_state(viewport, 3, start + i * step + 1);
+    }
+    const auto at = start + 200 * step;
+    observe_application(200, at);
+    const auto target = [&](float fps) { rate::ObserveNativeOptions(viewport, 5, 3, 0, native_output, fps); };
+    target(120.f);
+    observe_state(viewport, 3, at + 1);
+    const auto interval = rate::Read(native_output, at + 1);
+    check(interval.available && std::abs(interval.fps - 300.) < .001 && interval.sdk_group_multiplier == 0,
+        "a late fixed group contributes to SDK FPS without confirming the new dynamic setting");
+
+    const auto group = [&](int64_t now) { return rate::Read(native_output, now).sdk_group_multiplier; };
+    observe_application(201, at + step);
+    target(120.f);
+    observe_state(viewport, 1, at + step + 1);
+    target(120.f);
+    check(group(at + step + 1) == 1, "identical game options preserve pending and confirmed dynamic groups");
+    target(144.f);
+    check(group(at + step + 1) == 0, "a new target clears the last confirmed group");
+    observe_application(202, at + 2 * step);
+    target(165.f);
+    observe_state(viewport, 4, at + 2 * step + 1);
+    check(group(at + 2 * step + 1) == 0, "a delayed SDK read cannot carry the previous target into the next one");
+
+    const auto present = [&](uint32_t index, int64_t now, uint32_t maximum) {
+      const auto call = rate::BeginNativeOutputPresent(native_output, 1, now);
+      rate::ObserveNativePresent(native_output, true, now, true, call.binding,
+          rate::NativeApplicationFrame{.generation = 1, .index = index},
+          {.call = call.serial, .sdk_thread = 1, .registered_scope = true, .physical_call = call.physical_serial,
+           .driver_maximum = maximum, .driver_target_fps = 165});
+    };
+    present(203, at + 3 * step, 4);
+    observe_state(viewport, 3, at + 3 * step + 1);
+    present(203, at + 3 * step + 2, 4);
+    check(group(at + 3 * step + 2) == 3, "a repeated accepted driver ceiling preserves its group");
+    present(203, at + 3 * step + 3, 2);
+    check(group(at + 3 * step + 3) == 0, "a changed accepted ceiling cannot reuse the previous application's count");
+    present(204, at + 4 * step, 2);
+    observe_state(viewport, 2, at + 4 * step + 1);
+    check(group(at + 4 * step + 1) == 2, "the next accepted base can confirm the new ceiling");
+    rate::ReleaseNativeViewport(viewport);
+  }
   rate::BindNativeOutput(native_output, 7);
   rate::ObserveNativeOptions(7, 5, 1, 2);
   constexpr int64_t fixed_step = 25'000'000;

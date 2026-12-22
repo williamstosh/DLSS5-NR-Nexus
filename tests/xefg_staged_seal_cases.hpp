@@ -761,11 +761,60 @@ void Run(const Check& check) {
   // policy only after creating both receivers on the regular staged path.
   struct Session final : sdk::streamline::Session {
     using sdk::streamline::Session::CompleteProvider;
+    using sdk::streamline::Session::EndProvider;
     HRESULT Create(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
                    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) noexcept override {
       return E_NOTIMPL;
     }
   };
+  {
+    Session retry;
+    const sdk::streamline::ProviderBatch batch{.sequence = 8, .interpolations = 2, .reset = true};
+    if (!require(retry.provider.Initialize(fixture.graphics_device.Get()) && retry.provider.Begin(batch),
+                 "open an external batch for a rejected physical flip")) return;
+    sdk::streamline::Receipt busy{.tagged = true, .enabled = true, .state_valid = true};
+    const auto empty = retry.EndProvider(busy, DXGI_ERROR_WAS_STILL_DRAWING);
+    retry.CompleteProvider(true, true, empty, busy, DXGI_ERROR_WAS_STILL_DRAWING);
+    if (!require(!empty.incomplete && !retry.Unavailable() && retry.provider.Begin(batch),
+                 "a clean busy zero leaves the same source available without suspending the session")) return;
+    busy.presented = 1;
+    check(!busy.EmptyRetry(DXGI_ERROR_WAS_STILL_DRAWING) && !retry.EndProvider(busy, S_OK).incomplete,
+          "the retry can consume just B without reporting another empty attempt");
+    busy.presented = 0;
+    check(!busy.EmptyRetry(S_OK), "a successful flip with a zero delta is still ambiguous");
+    busy.state_valid = false;
+    if (!require(retry.provider.Begin(batch), "open the next zero-work check")) return;
+    check(retry.EndProvider(busy, DXGI_ERROR_WAS_STILL_DRAWING).incomplete,
+          "a missing state cannot certify zero callbacks even on a busy flip");
+  }
+  {
+    Session delivery;
+    backend::dlss_mfg::LiveRateStatus status;
+    sdk::streamline::Submission group;
+    group.host = {.presented = 1, .tagged = true, .enabled = true, .state_valid = true,
+                  .dynamic = {.enabled = true, .target_fps = 116}};
+    const auto rate = [&](HRESULT hr) {
+      delivery.UpdateRate(&status, group, hr);
+      return status.delivered;
+    };
+    check(rate(S_OK) == 1 && rate(DXGI_ERROR_WAS_STILL_DRAWING) == 0 && rate(E_FAIL) == 0
+              && rate(DXGI_STATUS_OCCLUDED) == 0, "only an accepted physical B can confirm dynamic 1x");
+    group.provider.rejected = 1;
+    check(rate(S_OK) == 0, "a rejected callback prevents base-only confirmation");
+    group.provider = {.incomplete = true};
+    check(rate(S_OK) == 0, "an incomplete provider cannot confirm 1x");
+    group.provider = {};
+    group.host.result = sl::Result::eErrorInvalidState;
+    group.host.stage = "PresentEnd";
+    check(rate(S_OK) == 0, "a failed PCL marker cannot certify an otherwise empty 1x receipt");
+    group.host.presented = 3;
+    group.provider = {.evaluations = 2, .recorded_mask = 3, .feature_bound = true, .requested_phases = 2};
+    group.interpolated = group.ConfirmedInterpolation(S_OK);
+    check(group.interpolated && rate(S_OK) == 3 && !group.ConfirmedInterpolation(DXGI_ERROR_WAS_STILL_DRAWING),
+          "a late marker failure cannot retract an accepted and independently verified 3x group");
+    group.host.stage = "slDLSSGGetState";
+    check(!group.ConfirmedInterpolation(S_OK), "failed SL accounting cannot authorize a generated group");
+  }
   for (const auto failure : {sl::Result::eErrorNGXFailed, sl::Result::eErrorFeatureNotSupported}) {
     Session activation;
     activation.CompleteProvider(true, true, {}, {.presented = 1, .tagged = true, .enabled = true,

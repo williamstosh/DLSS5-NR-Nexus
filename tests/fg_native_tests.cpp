@@ -987,22 +987,16 @@ int main(int argc, char** argv) {
         reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
         // Check live-rate policy for the output owners supplied by the full add-on host.
         {
-          namespace adapter = renodx::addons::dlss5::temporal_backend::standalone_xefg_present;
-          namespace sdk = renodx::addons::dlss5::temporal_backend::standalone_xefg;
           namespace runtime = renodx::addons::dlss5::internal;
-          adapter::Owner writer;
-          writer.options.require_streamline = true;
-          writer.options.settings = {.interpolations = 2, .pacing_mode = sdk::PacingMode::STREAMLINE};
+          const auto intel = runtime::RequestedStandaloneXeFGSettings();
           const auto saved = runtime::dlss_mfg_multiplier.exchange(5);
-          const auto fixed = runtime::RequestedStandaloneXeFGSettings(&writer);
-          writer.options.live_multiplier = true;
-          const auto raised = runtime::RequestedStandaloneXeFGSettings(&writer);
+          const auto raised = runtime::RequestedStandaloneXeFGSettings();
           runtime::dlss_mfg_multiplier.store(2);
-          const auto lowered = runtime::RequestedStandaloneXeFGSettings(&writer);
+          const auto lowered = runtime::RequestedStandaloneXeFGSettings();
           runtime::dlss_mfg_multiplier.store(saved);
-          Check(fixed.interpolations == 2 && raised.interpolations == 4 && lowered.interpolations == 1
-                    && raised.pacing_mode == sdk::PacingMode::STREAMLINE && lowered.pacing_mode == sdk::PacingMode::STREAMLINE,
-                "the managed Streamline writer receives live changes while a fixed API keeps its startup value");
+          Check(raised.interpolations == intel.interpolations && lowered.interpolations == intel.interpolations
+                    && raised.pacing_mode == intel.pacing_mode && lowered.pacing_mode == intel.pacing_mode,
+                "NVIDIA multiplier hot switches leave the independent Intel engine's selection intact");
         }
         {
           namespace native_mfg = renodx::addons::dlss5::temporal_backend::dlss_mfg;
@@ -1025,6 +1019,85 @@ int main(int argc, char** argv) {
                 "the runtime maximum keeps the last actually delivered private rate");
           Check(selection.Select(2, 3, 4) == 2 && selection.status.refused == 0,
                 "private NVIDIA downshifts without resetting the delivery owner");
+
+          native_mfg::LiveRate stepped;
+          Check(native_mfg::RequestVsync(true, 0, 0)
+                    && native_mfg::RequestVsync(true, 0, DXGI_PRESENT_ALLOW_TEARING)
+                    && !native_mfg::RequestVsync(false, 0, DXGI_PRESENT_ALLOW_TEARING)
+                    && !native_mfg::RequestVsync(true, 2, 0)
+                    && !native_mfg::RequestVsync(true, 0, DXGI_PRESENT_TEST)
+                    && !native_mfg::RequestVsync(true, 0, DXGI_PRESENT_DO_NOT_WAIT | DXGI_PRESENT_ALLOW_TEARING)
+                    && !native_mfg::RequestVsync(true, 0, DXGI_PRESENT_RESTART),
+                "automatic V-Sync changes only ordinary unsynchronized Streamline presents");
+          static constexpr auto capped = +[]() noexcept -> std::optional<uint32_t> { return native_mfg::FrameLimitUs(116); };
+          const auto select = [&](uint32_t target) { return stepped.Select(target, 2, 5, {}, capped); };
+          const auto confirm = [&](uint32_t multiplier) {
+            stepped.status.delivered = multiplier;
+            stepped.status.reflex_limit_us = native_mfg::FrameLimitUs(116);
+            stepped.RecordFixed(true);
+          };
+          Check(select(2) == 2 && select(6) == 6, "an unconfirmed startup rate cannot seed a fixed transition");
+          confirm(2);
+          for (uint32_t next = 3; next <= 6; ++next) {
+            Check(select(6) == next && select(6) == next && stepped.requested == 6,
+                  "a capped upshift advances only after the preceding fixed group");
+            confirm(next);
+          }
+          for (uint32_t next = 5; next >= 2; --next) {
+            Check(select(2) == next && select(2) == next, "a capped downshift retains its selected pair on retry");
+            confirm(next);
+          }
+          Check(select(6) == 3, "the first intermediate rate follows the last completed group");
+          stepped.Refuse(3);
+          Check(!stepped.status.refused && select(6) == 6, "a refused intermediate rate cannot trap the target");
+          stepped.Refuse(6);
+          Check(select(6) == 2 && stepped.status.refused == 6, "a refused target still uses the last confirmed fallback");
+          select(2);
+          confirm(2);
+          Check(select(6) == 3, "a new fixed request recovers after a refusal");
+          stepped.RecordFixed(false);
+          Check(select(6) == 6 && stepped.status.delivered == 2, "B or failed allocation invalidates only the transition");
+          confirm(2);
+          Check(stepped.Select(6, 2, 5, {.enabled = true}, capped) == 6, "dynamic admission keeps its full fallback");
+          stepped.RecordFixed(true);
+          Check(select(6) == 6, "a late fixed receipt cannot rearm a transition across dynamic admission");
+          confirm(2);
+          Check(stepped.Select(6, 2, 5, {}, +[]() noexcept -> std::optional<uint32_t> { return std::nullopt; }) == 6,
+                "removing the cap with a rate edit switches directly");
+          confirm(2);
+          Check(stepped.Select(6, 2, 5) == 6, "driver-controlled output has no manual fixed transition");
+          stepped.status.driver_override = true;
+          confirm(2);
+          Check(select(6) == 6, "an external override cannot seed a manual step");
+          stepped.status.driver_override = false;
+          stepped.status.reflex_limit_refused = true;
+          confirm(2);
+          Check(select(6) == 6, "a refused cap never arms a fixed transition");
+          static constexpr auto automatic = +[]() noexcept -> std::optional<uint32_t> { return std::nullopt; };
+          stepped.status.reflex_limit_refused = false;
+          stepped.status.reflex_limit_us = 0;
+          stepped.RecordFixed(true);
+          Check(stepped.Select(6, 2, 5, {}, automatic) == 6, "uncapped output retains the direct switch");
+          stepped.status.native_vrr_fps = 116;
+          stepped.RecordFixed(true);
+          Check(stepped.Select(6, 2, 5, {}, automatic) == 3 && select(6) == 6,
+                "only an unchanged automatic VRR limit smooths fixed group transitions");
+
+          native_mfg::LiveRate denied;
+          denied.Select(3, 3, 4);
+          denied.Refuse(3);
+          native_mfg::DynamicOptions options{.enabled = true, .target_fps = 116};
+          Check(denied.Select(3, 3, 4, options) == 3 && !denied.status.refused,
+                "Dynamic can activate over a denied fixed startup without changing its saved multiplier");
+          denied.Refuse(3);
+          options.maximum = 2;
+          Check(denied.Select(3, 3, 4, options) == 0, "a ceiling-only edit cannot retry the same rejected mode");
+          options.target_fps = 144;
+          Check(denied.Select(3, 3, 4, options) == 3, "a new native target can recover at the same saved multiplier");
+          denied.status.delivered = 3;
+          denied.Refuse(3);
+          Check(denied.Select(3, 3, 4, options) == 0 && denied.Select(3, 3, 4) == 3,
+                "a previous dynamic group cannot reissue its refused count or block a return to fixed");
         }
         output_framerate_sdk_cases::Run();
         return 0;
@@ -8637,6 +8710,17 @@ int RunNativePresentDecisionTest() {
           "the fixture's two ABI signatures cannot share an ICF-folded entry");
     const void* const sdk_present = slGetPluginFunction("slHookPresent");
     const auto sdk_present1 = slGetPluginFunction("slHookPresent1");
+    Check(options::internal::StartupGenerationState(feature) == sdk_state
+              && !options::internal::StartupGenerationState(wrapped_options),
+          "the startup ceiling identifies a renamed DLSS-G caller by its own state function");
+    const auto common = options::ReferenceOptionsImage(wrapped_options);
+    const void* delegated[]{feature, wrapped_options, wrapped_options, sdk_state};
+    const void* intervening[]{wrapped_options, &not_an_image, sdk_options};
+    Check(common && options::internal::CommonGenerationCaller(common, wrapped_options, delegated) == sdk_state
+              && !options::internal::CommonGenerationCaller(common, sdk_options, delegated)
+              && !options::internal::CommonGenerationCaller(common, wrapped_options, intervening),
+          "only a direct parent of the DRS helper can supply the plugin identity");
+    if (common) FreeLibrary(common);
     // The test executable is a real plugin gateway without the conventional DLL name.
     const void* factory_stack[]{wrapped_options, feature, sdk_present};
     Check(options::GameHasMfgProvider(feature, {}) && options::GameHasMfgProvider(wrapped_options, factory_stack),
@@ -8644,6 +8728,7 @@ int RunNativePresentDecisionTest() {
     Check(!options::GameHasMfgProvider(wrapped_options, {factory_stack, 1}),
           "a loaded but unrelated gateway does not identify a DXGI caller");
     wrap_native_sdk_controls_fixture = true;
+    Check(!options::internal::StartupGenerationState(feature), "a wrapper is not a private DLSS-G state provider");
     Check(!options::GameHasMfgProvider(feature, factory_stack),
           "a forwarded SetOptions cannot authenticate the calling image as the game's MFG provider");
     wrap_native_sdk_controls_fixture = false;

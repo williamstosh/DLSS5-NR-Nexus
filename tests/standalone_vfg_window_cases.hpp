@@ -132,6 +132,19 @@ inline void RunStreamlinePhaseWait() {
   Check(!run(false, expire) && calls == 1 && now == deadline, "VFG Streamline extended an unsubmitted last phase");
   tail.Enter(vfg::ModelStage::CUDA, deadline + 1us);
   Check(!run(false, expire) && calls == 1 && now == deadline, "VFG Streamline granted time to a late CUDA submission");
+  constexpr auto recovery = start + 21ms;
+  tail.Enter(vfg::ModelStage::SUBMITTING, recovery + 1us);
+  Check(vfg::StreamlinePhaseDeadline(batch, 2, start, recovery, 8621) == recovery,
+        "a pending 3x recovery must not wait longer for a late submission");
+  tail.Enter(vfg::ModelStage::SUBMITTING, start + 12ms);
+  Check(vfg::StreamlinePhaseDeadline(batch, 2, start, recovery, 8621) == start + 25863us
+            && vfg::StreamlinePhaseDeadline(batch, 2, start, recovery) == recovery,
+        "only a limited recovery can span a slow SubmitPhase call");
+  tail.Enter(vfg::ModelStage::CUDA, start + 19ms);
+  Check(vfg::StreamlinePhaseDeadline(batch, 2, start, recovery) == start + 22ms
+            && vfg::StreamlinePhaseDeadline(batch, 2, start, recovery, 8621) == start + 25863us
+            && vfg::StreamlinePhaseDeadline(batch, 2, start, recovery, 50000) == start + 67ms,
+        "only an in-flight recovery tail can finish within a single bounded 3x Reflex period");
   tail.Enter(vfg::ModelStage::CUDA, deadline);
   Check(!run(true, expire) && calls == 0, "VFG Streamline blocked a DO_NOT_WAIT group on CUDA");
   Check(!run(false, expire) && calls == 2 && now == deadline + 1ms,
@@ -367,6 +380,8 @@ struct WorkerScript {
   bool continuous = false, restore_surface = false;
   size_t bank_count = 0;
   std::array<std::shared_ptr<vfg::Batch>, backend::vfg::OUTPUT_BANK_COUNT> banks;
+  std::vector<uint32_t> requested_multipliers;
+  std::atomic_uint32_t held_multiplier{0};
   std::atomic_bool publish_continuous_phases{false};
   HRESULT retirement_result = E_PENDING;
 
@@ -401,7 +416,9 @@ inline void RunWorker(vfg::Worker& worker) {
     uint64_t registered_input = 0, ready_value = 0;
     while (true) {
       worker.wake.wait(lock, [&] {
-        return worker.stopping || !worker.jobs.empty() || (script->restore_surface && worker.request.enabled
+        return worker.stopping || (!worker.jobs.empty() && ((!worker.jobs.front()->WaitingForRequest()
+            && worker.jobs.front()->multiplier != script->held_multiplier.load())
+            || worker.jobs.front()->cancelled.load())) || (script->restore_surface && worker.request.enabled
             && worker.images == nullptr && worker.request.surface == original_surface);
       });
       if (worker.stopping) break;
@@ -412,7 +429,8 @@ inline void RunWorker(vfg::Worker& worker) {
         worker.wake.notify_all();
         continue;
       }
-      if (script->bank_count != 0 && worker.jobs.front()->output_closed.load()) {
+      if (worker.jobs.front()->cancelled.load()
+          || ((script->bank_count != 0 || worker.jobs.front()->on_demand) && worker.jobs.front()->output_closed.load())) {
         worker.jobs.front()->Finish(true);
         worker.jobs.pop_front();
         worker.wake.notify_all();
@@ -426,6 +444,7 @@ inline void RunWorker(vfg::Worker& worker) {
       const auto batch = std::move(worker.jobs.front());
       worker.jobs.pop_front();
       worker.active_batch = batch;
+      if (batch->on_demand) script->requested_multipliers.push_back(batch->multiplier);
       if (script->bank_count != 0) {
         script->banks[bank] = batch;
       }
@@ -536,6 +555,7 @@ struct Submission {
 struct Case {
   d3d12_test::Gpu* gpu = nullptr;
   ComPtr<IDXGISwapChain4> physical;
+  ComPtr<ID3D12CommandQueue> model_queue;
   vfg::Window* window_owner = nullptr;
   DXGI_FORMAT format = FORMAT;
   DXGI_COLOR_SPACE_TYPE window_color_space = SDR_SPACE;
@@ -547,7 +567,7 @@ struct Case {
   vfg::Clock::time_point application_present_begin;
   std::optional<vfg::Clock::time_point> source_time;
   std::array<PhysicalPresent, 32> presents;
-  std::array<Submission, 12> submissions;
+  std::array<Submission, 16> submissions;
   Submission last_accepted_submission;
   size_t present_count = 0, submission_count = 0, preparations = 0, physical_tests = 0;
   size_t busy_physical_calls = 0;
@@ -561,6 +581,9 @@ struct Case {
   std::binary_semaphore* seed_release = nullptr;
   std::binary_semaphore* generated_entered = nullptr;
   std::future<std::shared_ptr<vfg::Batch>>* phase_before_present = nullptr;
+  uint32_t fixed_before_present = 0;
+  bool inspect_expired = false;
+  std::shared_ptr<vfg::Batch> expired_before_present;
   std::exception_ptr capture_error;
   std::shared_ptr<StreamlineSession> streamline;
 };
@@ -605,6 +628,11 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
   }
   auto* gpu = test.gpu;
   try {
+    if (test.inspect_expired) {
+      const auto& batch = test.expired_before_present;
+      Check(batch && batch->cancelled.load() && !batch->ready_phases.load(),
+            "VFG must cancel an expired fixed prequeue before entering physical B");
+    }
     Check(test.present_count < test.presents.size(), "VFG physical Present trace capacity");
     auto& observed = test.presents[test.present_count++];
     observed.entered = vfg::Clock::now();
@@ -1656,7 +1684,7 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
               active->physical_bound = true;
               const auto initialized = (active->fake_worker
                   ? window_owner->Initialize(info->queue, physical.Get(), info->color_space, nullptr, &RunWorker,
-                                             nullptr, nullptr, nullptr, nullptr, active->streamline)
+                                             active->model_queue.Get(), nullptr, nullptr, nullptr, active->streamline)
                   : window_owner->Initialize(info->queue, physical.Get(), info->color_space, info->library_path));
               if (FAILED(initialized)) {
                 return backend::WindowResult::FAILED;
@@ -1701,17 +1729,22 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
                 publication != nullptr) {
               // Prime the mock after Prepare closes the input, before entering the nonblocking owner call.
               if (publication->wait_for(1s) != std::future_status::ready) return E_FAIL;
-            } else if (active != nullptr && active->streamline != nullptr && receipt->generation_scheduled) {
-              // Keep the complete-group case independent of WARP's scheduling latency.
+            } else if (active != nullptr && active->streamline != nullptr
+                       && (receipt->generation_scheduled || active->streamline->early > 1)) {
+              // Keep dispatched and still-queued early corrections deterministic on WARP.
               const auto script = worker_script.load();
               auto& worker = *script->worker;
               std::unique_lock lock(worker.mutex);
-              if (!worker.wake.wait_for(lock, 1s, [&] {
+              if (active->inspect_expired && !worker.jobs.empty()) active->expired_before_present = worker.jobs.back();
+              if (script->held_multiplier.load() == 0 && !worker.wake.wait_for(lock, 1s, [&] {
                     return worker.active_batch == nullptr && (worker.jobs.empty()
                         || (script->bank_count != 0 && script->NextBank() == script->bank_count));
                   })) {
                 return E_FAIL;
               }
+            }
+            if (active && active->fixed_before_present) {
+              active->settings.multiplier = std::exchange(active->fixed_before_present, 0u);
             }
             return static_cast<vfg::Window*>(owner)->Present(sync, flags, receipt);
           }},
@@ -1777,7 +1810,8 @@ enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, MEDIA_FULL_COLOR,
                          NONBLOCKING, DBL_BUSY, ORDERED_INPUT, QUEUED_INPUT, FINISHED_INPUT_PENDING,
                          LATE_FIRST_PHASE_PROJECTED_CLOCK, STREAMLINE_2X, STREAMLINE_3X, STREAMLINE_PARTIAL, STREAMLINE_RATE,
                          STREAMLINE_PARTIAL_BUSY, STREAMLINE_DIRECT_2X, STREAMLINE_DIRECT_3X,
-                         STREAMLINE_RETIRE, STREAMLINE_RETIRE_PRIVATE };
+                         STREAMLINE_RETIRE, STREAMLINE_RETIRE_PRIVATE, STREAMLINE_DYNAMIC, STREAMLINE_DYNAMIC_DIRECT,
+                         STREAMLINE_MODE_SWITCH };
 
 inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const std::vector<uint8_t>& pixels, UINT flags = 0,
                        HRESULT expected = S_OK) {
@@ -2114,12 +2148,17 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     return result;
   };
   for (auto& input : images.inputs) input = allocate();
-  for (size_t phase = 0; phase < GENERATED_COLORS.size(); ++phase) {
+  constexpr std::array phase_colors{GENERATED_COLORS[0], GENERATED_COLORS[1], GENERATED_COLORS[2],
+                                    Pixel{54, 72, 29, 255}, Pixel{121, 38, 82, 255}};
+  const bool direct_dynamic = scenario == FixtureCase::STREAMLINE_DYNAMIC_DIRECT;
+  const bool mode_switch = scenario == FixtureCase::STREAMLINE_MODE_SWITCH;
+  const size_t phase_count = (direct_dynamic || mode_switch ? phase_colors.size() : GENERATED_COLORS.size());
+  for (size_t phase = 0; phase < phase_count; ++phase) {
     auto& output = script->outputs[phase];
     output = allocate();
     const auto upload = gpu->Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
     const auto pixels = (scenario == FixtureCase::MEDIA_FULL_COLOR ? MediaTile(static_cast<uint32_t>(phase + 1))
-                                                                   : frame_pixels(WIDTH, GENERATED_COLORS[phase]));
+                                                                   : frame_pixels(WIDTH, phase_colors[phase]));
     const D3D12_RANGE no_reads{};
     uint8_t* mapped = nullptr;
     Check(SUCCEEDED(upload->Map(0, &no_reads, reinterpret_cast<void**>(&mapped))), "VFG fake image upload");
@@ -2148,15 +2187,34 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   const bool live_rate = scenario == FixtureCase::STREAMLINE_RATE;
   const bool fixed_two = scenario == FixtureCase::STREAMLINE_2X || scenario == FixtureCase::STREAMLINE_DIRECT_2X;
   const bool fixed_three = scenario == FixtureCase::STREAMLINE_3X || scenario == FixtureCase::STREAMLINE_DIRECT_3X;
-  if (fixed_two || fixed_three || partial || live_rate) {
+  const bool on_demand = scenario == FixtureCase::STREAMLINE_DYNAMIC || direct_dynamic;
+  if (fixed_two || fixed_three || partial || live_rate || on_demand || mode_switch) {
     test.streamline = std::make_shared<StreamlineSession>(gpu);
     test.streamline->surface = texture;
     test.streamline->space = color_space;
-    test.streamline->EnableLiveMultiplier(true);
+    test.streamline->EnableLiveMultiplier(true, {}, +[]() noexcept -> std::optional<uint32_t> {
+      const auto us = active->streamline->reflex_limit_us;
+      return us ? std::optional(us) : std::nullopt;
+    });
+    if (mode_switch) {
+      test.streamline->SetDynamicControl(+[]() noexcept {
+        auto& session = *active->streamline;
+        ++session.option_reads;
+        return session.live_options;
+      }, false);
+    } else if (direct_dynamic) {
+      test.streamline->SetDynamicControl(nullptr, true);
+    } else if (on_demand) {
+      test.streamline->SetDynamicControl(+[]() noexcept { return backend::dlss_mfg::DynamicOptions{.enabled = true}; }, false);
+      const auto desc = gpu->queue->GetDesc();
+      Check(gpu->device->CreateCommandQueue(&desc, IID_PPV_ARGS(&test.model_queue)) == S_OK,
+            "VFG uses an independent composition queue inside a private Streamline request");
+    }
     test.settings.multiplier = (fixed_two || live_rate) ? 2 : 3;
     script->continuous = !partial;
     script->restore_surface = fixed_two;
-    if (scenario == FixtureCase::STREAMLINE_DIRECT_2X || scenario == FixtureCase::STREAMLINE_DIRECT_3X) {
+    if (scenario == FixtureCase::STREAMLINE_DIRECT_2X || scenario == FixtureCase::STREAMLINE_DIRECT_3X
+        || direct_dynamic || mode_switch) {
       script->bank_count = fixed_two ? 2 : 1;
       test.streamline->buffers = script->outputs;
     }
@@ -2436,6 +2494,8 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   constexpr Pixel GUI_0{30, 220, 73, 255}, GUI_1{209, 46, 64, 255}, GUI_2{172, 98, 24, 255};
   if (test.streamline != nullptr) {
     auto& session = *test.streamline;
+    session.worker = script->worker;
+    session.external_dynamic = direct_dynamic;
     const bool direct_buffers = script->bank_count != 0;
     const bool two_banks = script->bank_count == 2;
     const auto output_pixels = [&](const Pixel& scene, const Pixel& gui) {
@@ -2470,6 +2530,191 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     Check(session.phases.empty() && !test.submissions[0].receipt.generation_scheduled,
           "VFG Streamline seeds history with the first B alone");
     auto& worker = *script->worker;
+    if (mode_switch) {
+      using Options = StreamlineSession::DynamicOptions;
+      constexpr Options dynamic{.enabled = true, .target_fps = 240, .maximum = 6};
+      session.option_reads = 0;
+      session.requested = 5;
+      session.switch_at_present = dynamic;
+      submit(BASE_1, GUI_1, S_OK);
+      Check(session.option_reads == 1 && session.live_options == dynamic && session.submitted_options == Options{}
+                && session.phases.size() == 2 && Status(frontend.Get()).generated_presents == 2,
+            "a fixed 3x pair stays fixed when the user enables dynamic mode between model admission and Present");
+      session.early = 6;
+      session.switch_at_present = Options{};
+      submit(BASE_2, GUI_2, S_OK);
+      Check(session.option_reads == 2 && session.live_options == Options{} && session.early_options == dynamic
+                && session.submitted_options == dynamic && session.phases.size() == 5
+                && Status(frontend.Get()).generated_presents == 7,
+            "the next 6x pair retains one dynamic target and ceiling even if fixed mode is selected before submission");
+      session.early = 0;
+      submit(BASE_0, GUI_0, S_OK);
+      Check(session.option_reads == 3 && session.submitted_options == Options{} && session.phases.size() == 2
+                && Status(frontend.Get()).generated_presents == 9,
+            "the following source returns to the saved 3x rate without an empty group");
+      sl_fg::Inputs live;
+      live.frame.dynamic = dynamic;
+      Check(session.FrameForPresent(&live).dynamic == Options{} && session.option_reads == 4,
+            "other producers without a VFG snapshot keep reading the live mode at submission");
+
+      // Reproduce a 1x source whose successor's CUDA input is still
+      // pending when the writer switches back to fixed 3x.
+      session.live_options = dynamic;
+      session.early = 1;
+      session.requested = 0;
+      session.switch_at_present = Options{};
+      submit(BASE_1, GUI_1, S_OK);
+      Check(session.phases.empty() && Status(frontend.Get()).generated_presents == 9,
+            "a dynamic 1x interval issued an unwanted fixed phase");
+      session.early = 0;
+      session.requested = 2;
+      script->held_multiplier.store(3);
+      session.resume_fixed = &script->held_multiplier;
+      session.reset = true;
+      submit(BASE_0, GUI_0, S_OK);
+      Check(!session.resume_fixed && session.phases.empty() && Status(frontend.Get()).generated_presents == 9,
+            "NGX reset of the first fixed request used an unwanted generated image");
+      session.reset = false;
+      session.resume_fixed = &script->held_multiplier;
+      submit(BASE_2, GUI_2, S_OK);
+      Check(!session.resume_fixed && session.phases.size() == 2 && Status(frontend.Get()).generated_presents == 11,
+            "a delayed fixed group after dynamic 1x lost its first pair or ran it twice");
+      session.requested = 5;
+      submit(BASE_0, GUI_0, S_OK);
+      Check(session.phases.size() == 2 && Status(frontend.Get()).generated_presents == 13,
+            "the next steady fixed group did not use the saved 3x rate");
+
+      // The last dynamic pair itself can be the NGX reset. Its fixed
+      // successor must enter Present before waiting on the CUDA input.
+      session.live_options = dynamic;
+      session.switch_at_present = Options{};
+      session.requested = 1;
+      session.reset = true;
+      submit(BASE_1, GUI_1, S_OK);
+      Check(session.phases.empty() && Status(frontend.Get()).generated_presents == 13,
+            "a reset on the last dynamic pair published an image");
+      script->held_multiplier.store(3);
+      session.resume_fixed = &script->held_multiplier;
+      session.reset = false;
+      session.requested = 2;
+      submit(BASE_0, GUI_0, S_OK);
+      Check(!session.resume_fixed && session.phases.size() == 2 && Status(frontend.Get()).generated_presents == 15,
+            "the first fixed pair after a dynamic reset waited for CUDA before entering Present");
+
+      session.live_options = dynamic;
+      session.requested = 5;
+      session.early = 6;
+      session.switch_at_present = Options{};
+      test.fixed_before_present = 2;
+      submit(BASE_1, GUI_1, S_OK);
+      Check(session.option_reads == 11 && session.submitted_options == dynamic && session.phases.size() == 5
+                && test.settings.multiplier == 2 && Status(frontend.Get()).generated_presents == 20,
+            "editing the saved fixed rate after Prepare cancelled the in-flight dynamic group");
+      session.early = 0;
+      submit(BASE_2, GUI_2, S_OK);
+      Check(session.phases.size() == 1 && Status(frontend.Get()).generated_presents == 1,
+            "the first fixed 2x group lost its preceding dynamic source");
+      submit(BASE_0, GUI_0, S_OK);
+      Check(session.option_reads == 13 && session.submitted_options == Options{} && session.phases.size() == 1
+                && Status(frontend.Get()).generated_presents == 2,
+            "the following fixed group failed to use the new rate");
+      const auto prequeued = session.prequeued;
+      test.settings.multiplier = session.fixed_rate = 4;
+      submit(BASE_1, GUI_1, S_OK);
+      Check(session.prequeued == prequeued + 1 && session.phases.size() == 3
+                && session.phases[2] == output_pixels(GENERATED_COLORS[2], GUI_0)
+                && Status(frontend.Get()).generated_presents == 3,
+            "fixed 4x supplies the complete prequeued group with its original phase order");
+
+      // Keep the next prequeue undispatched across the entire blocking I1
+      // budget. The physical B hook observes cancellation before Present returns.
+      script->held_multiplier.store(4);
+      test.inspect_expired = true;
+      submit(BASE_2, GUI_2, S_OK);
+      test.inspect_expired = false;
+      Check(test.expired_before_present && test.expired_before_present->output_closed.load()
+                && !test.expired_before_present->first_phase_calibration.load() && session.phases.empty()
+                && Status(frontend.Get()).generated_presents == 3,
+            "a discarded fixed group cannot reserve calibration or count a generated frame");
+      script->held_multiplier.store(0);
+      submit(BASE_0, GUI_0, S_OK);
+      Check(session.phases.size() == 3 && Status(frontend.Get()).generated_presents == 6,
+            "the next fixed 4x source recovers after the prequeue timeout");
+      return;
+    }
+    if (on_demand) {
+      const auto cycle = [&](const Pixel& base, const Pixel& overlay, uint32_t requested, uint32_t delivered) {
+        session.requested = requested;
+        const auto before = Status(frontend.Get()).generated_presents;
+        submit(base, overlay, S_OK);
+        const auto status = Status(frontend.Get());
+        vfg::Window::StreamlineStatus group;
+        backend::WindowStatusDx12 counts;
+        test.window_owner->Query(&counts, &group);
+        const auto expected = (requested == 0 ? 1u : delivered == 0 ? 0u : delivered + 1);
+        Check(test.last_accepted_submission.receipt.generation_scheduled == (delivered != 0)
+                  && status.generated_presents == before + delivered && status.multiplier == expected
+                  && group.rate.delivered == expected && group.rate.requested_phases == requested
+                  && group.rate.driver_override == direct_dynamic && group.rate.dynamic.enabled == !direct_dynamic,
+              "VFG monitors confirmed phases instead of the fixed setting or the host report alone");
+      };
+      const auto first_count = static_cast<uint32_t>(phase_count);
+      session.early = first_count + 1;
+      cycle(BASE_1, GUI_1, first_count, first_count);
+      Check(session.phases.size() == phase_count, "VFG supplies the entire first dynamic group");
+      for (size_t i = 0; i < phase_count; ++i) {
+        Check(session.phases[i] == output_pixels(phase_colors[i], GUI_0),
+              "VFG maps each 4x or 6x request to the corresponding phase of the same pair");
+      }
+      session.early = 3;
+      script->held_multiplier.store(session.early);
+      cycle(BASE_2, GUI_2, 1, 1);
+      script->held_multiplier.store(0);
+      Check(session.phases.size() == 1 && session.phases[0] == output_pixels(GENERATED_COLORS[0], GUI_1),
+            "an undispatched job switches to the real 2x request and preserves its prior UI");
+      session.early = 0;
+      session.reset = true;
+      cycle(BASE_0, GUI_0, 2, 0);
+      Check(session.phases.empty(), "VFG reset cannot trigger a phase");
+      session.reset = false;
+      session.early = 1;
+      cycle(BASE_1, GUI_1, 0, 0);
+      Check(session.phases.empty(), "VFG receives a base-only frame without a speculative Run");
+      session.early = 0;
+      script->publish_continuous_phases.store(false);
+      cycle(BASE_2, GUI_2, 2, 0);
+      Check(session.phases.empty(), "VFG rejects an unpublished CUDA phase without losing the next group");
+      script->publish_continuous_phases.store(true);
+      session.confirm = false;
+      cycle(BASE_0, GUI_0, 2, 0);
+      Check(session.phases.size() == 2, "VFG prepared both phases despite missing provider confirmation");
+      session.confirm = true;
+      test.busy_next_base = true;
+      session.requested = 1;
+      submit(BASE_1, GUI_1, DXGI_ERROR_WAS_STILL_DRAWING);
+      Check(session.phases.size() == 1 && frontend->Present(0, 0) == S_OK && session.phases.empty()
+                && test.preparations == 8 && Status(frontend.Get()).generated_presents == first_count + 1,
+            "VFG busy retry submits B alone and never repeats an accepted phase");
+      if (session.error != nullptr) std::rethrow_exception(session.error);
+      cycle(BASE_2, GUI_2, 2, 2);
+      session.early = first_count + 1;
+      cycle(BASE_0, GUI_0, 1, 0);
+      Check(session.phases.empty(), "a dispatched early mismatch supplies B without reusing an incorrect ordinal");
+      session.early = 2;
+      cycle(BASE_1, GUI_1, 1, 1);
+      Check(session.phases.size() == 1 && session.phases[0] == output_pixels(GENERATED_COLORS[0], GUI_0),
+            "the next matching early interval recovers without a feature or model restart");
+      std::shared_lock lock(worker.mutex);
+      const std::vector<uint32_t> expected_rates{first_count + 1, 2, 3, 3, 2, 3, first_count + 1, 2};
+      if (script->requested_multipliers != expected_rates) {
+        std::cerr << "VFG dynamic model rates:";
+        for (const auto rate : script->requested_multipliers) std::cerr << ' ' << rate;
+        std::cerr << '\n';
+      }
+      Check(script->requested_multipliers == expected_rates,
+            "VFG dispatches once per accepted interval, never twice for a correction or a busy retry");
+      return;
+    }
     const auto check_pending_bank = [&](size_t index, size_t source) {
       ComPtr<ID3D12Fence> progress;
       Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&progress)) == S_OK
@@ -2517,6 +2762,12 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
       release();
       return;
     }
+    if (direct_buffers && fixed_three) {
+      std::shared_lock lock(worker.mutex);
+      Check(session.prequeued == 1 && script->banks[0] && !script->banks[0]->on_demand
+                && script->requested_multipliers.empty() && worker.jobs.empty(),
+            "one prequeued packed 3x group supplies both phases without an on-demand rerun");
+    }
     const auto interpolations = test.settings.multiplier - 1;
     backend::VfgPacingDxgi pacing;
     UINT size = sizeof(pacing);
@@ -2530,33 +2781,43 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
             "VFG Streamline supplies each ordered phase with only the applicable previous GUI");
     }
     if (live_rate) {
+      auto prior_gui = GUI_1;
       const auto switch_rate = [&](uint32_t requested, uint32_t submitted, backend::dlss_mfg::LiveRateStatus expected) {
         test.settings.multiplier = requested;
-        submit(BASE_2, GUI_2, S_OK);
-        Check(session.phases.empty(), "VFG Streamline seeds a fresh history after a rate change");
-        backend::WindowStatusDx12 seeded;
-        test.window_owner->Query(&seeded);
-        submit(BASE_0, GUI_0, S_OK);
+        const auto generation = Status(frontend.Get()).generation;
+        backend::WindowStatusDx12 before;
+        test.window_owner->Query(&before);
+        const bool use_second = prior_gui == GUI_1;
+        const auto gui = use_second ? GUI_2 : GUI_1;
+        submit(use_second ? BASE_2 : BASE_1, gui, S_OK);
         backend::dlss_mfg::LiveRateStatus actual;
         UINT bytes = sizeof(actual);
         backend::WindowStatusDx12 counts;
         vfg::Window::StreamlineStatus group;
         test.window_owner->Query(&counts, &group);
-        // DXGI status starts a new generation at each seed. The driver's
-        // callback counts span the entire window, including older rates.
-        const auto generated = session.refuse_rate ? 0u : submitted - 1;
+        // The successful first group belongs to the new rate's statistics
+        // while physical callback counts span all rates on this chain.
+        const auto generated = (session.refuse_rate || !session.confirm ? 0u : submitted - 1);
         Check(group.rate == expected && group.model == Status(frontend.Get())
-                  && counts.generated_callbacks == seeded.generated_callbacks + generated
+                  && counts.generated_callbacks == before.generated_callbacks + generated
+                  && counts.reset_dispatches == before.reset_dispatches && group.model.generation == generation + 1
                   && group.model.generated_presents == generated
                   && group.pacing.generation == group.model.generation
-                  && group.pacing.owner == (session.refuse_rate ? backend::PacingOwner::UNCONFIRMED : backend::PacingOwner::STREAMLINE),
+                  && group.pacing.owner == (generated ? backend::PacingOwner::STREAMLINE : backend::PacingOwner::UNCONFIRMED),
               "VFG exposes one completed Streamline group to the Vulkan observer");
-        Check(session.phases.size() == submitted - 1 && session.phases[0] == frame_pixels(WIDTH, GENERATED_COLORS[0], &GUI_2)
+        Check(session.phases.size() == submitted - 1
                   && frontend->GetPrivateData(backend::dlss_mfg::LIVE_RATE_DXGI, &bytes, &actual) == S_OK
                   && bytes == sizeof(actual) && actual == expected && Status(frontend.Get()).multiplier == expected.delivered,
               "VFG Streamline distinguishes requested, submitted, refused and delivered rates on one live session");
+        for (size_t i = 0; i < session.phases.size(); ++i) {
+          Check(session.phases[i] == frame_pixels(WIDTH, GENERATED_COLORS[i], &prior_gui),
+                "the first group at a new rate used an old phase or the wrong source GUI");
+        }
+        prior_gui = gui;
       };
       switch_rate(3, 3, {.delivered = 3});
+      switch_rate(2, 2, {.delivered = 2});
+      switch_rate(4, 4, {.delivered = 4});
       switch_rate(2, 2, {.delivered = 2});
       session.refuse_rate = true;
       switch_rate(3, 3, {.delivered = 2, .refused = 3});
@@ -2565,6 +2826,20 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
       session.refuse_rate = false;
       switch_rate(3, 2, {.delivered = 2, .refused = 3});
       Check(Status(frontend.Get()).generated_presents == 1, "VFG Streamline returns to the prior confirmed multiplier");
+
+      constexpr auto cap = backend::dlss_mfg::FrameLimitUs(116);
+      session.reflex_limit_us = cap;
+      switch_rate(4, 4, {.delivered = 4, .reflex_limit_us = cap});
+      switch_rate(2, 3, {.delivered = 3, .reflex_limit_us = cap});
+      switch_rate(2, 2, {.delivered = 2, .reflex_limit_us = cap});
+      session.refuse_rate = true;
+      switch_rate(4, 3, {.delivered = 2});
+      session.refuse_rate = false;
+      switch_rate(4, 4, {.delivered = 4, .reflex_limit_us = cap});
+      session.confirm = false;
+      switch_rate(2, 3, {.delivered = 4, .reflex_limit_us = cap});
+      session.confirm = true;
+      switch_rate(2, 2, {.delivered = 2, .reflex_limit_us = cap});
 
       return;
     }
@@ -3127,6 +3402,9 @@ inline void Run(d3d12_test::Gpu* gpu, HWND window) {
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_PARTIAL);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_PARTIAL_BUSY);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_RATE);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::STREAMLINE_DYNAMIC);
+  RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE, FixtureCase::STREAMLINE_DYNAMIC_DIRECT);
+  RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE, FixtureCase::STREAMLINE_MODE_SWITCH);
   RunMedia(gpu, window);
   RunColdSourceClocks(gpu, window);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::GENERATED_RETRY);

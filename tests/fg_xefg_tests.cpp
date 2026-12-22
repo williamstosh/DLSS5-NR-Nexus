@@ -1863,8 +1863,12 @@ int main(int argc, char** argv) {
                     && adapter::BridgeSourcePresent::current == nullptr
                     && adapter::D3D12ProxyPresentObservation::current == nullptr && adapter::proxy_entry_depth == 0,
               "an exceptional reverse outer return revokes proof and restores all observation TLS");
+          Check(context->presents_in_flight == 0 && context->present_colors.empty() && adapter::proxy_depth == 0,
+              "a thrown SDK Present retires the failed application call");
           sdk_proxy->present_callback = reverse_present;
+          receipt_during_present_status = +[] {};
           accept_reverse();
+          Check(receipt_during_present_status == nullptr, "the next SDK status read recovers after an exception");
           sdk_proxy->present_callback = leaf_present;
           Check(run_proxy() == S_OK && !xefg::QueryBridgeOff(receipt_source).available
                     && context->bridge_source_swapchain == 0,
@@ -1887,8 +1891,82 @@ int main(int argc, char** argv) {
           accept_link();
           std::cout << "PASS CPU MOCK reverse D3D12 Present: deferred commit, public Disable, failure, ambiguity, generation and TLS; GPU=NotRun\n";
         }
-        receipt_sdk_status = -19;
-        Hooks::Init(context_handle, nullptr, nullptr);
+        {
+          namespace input = renodx::addons::dlss5::fg::input;
+          constexpr std::array<uintptr_t, 3> buffers{0x1200, 0x1201, 0x1202};
+          const auto frontend = adapter::Identity(source_swapchain.Get());
+          const auto device = reinterpret_cast<uintptr_t>(context->device_identity.Get());
+          const auto receiver = reinterpret_cast<uintptr_t>(context_handle);
+          const auto window = reinterpret_cast<HWND>(uintptr_t{0xE004});
+          const auto previous_window = std::exchange(context->game_input_window, window);
+          const xefg::GameInput callbacks{};
+          const auto* previous_input = xefg::game_input.exchange(&callbacks);
+          input::route.Configure(input::Source::XESS_FG);
+          input::route.Attach(frontend, reinterpret_cast<uintptr_t>(window));
+          rate::RegisterPresentOutput(SOURCE_OWNER, device, frontend, buffers);
+          const auto physical = rate::MatchPresentOutput(SOURCE_OWNER, buffers[0]);
+          const auto view = context->output_identity;
+          Check(physical && !physical.view && view && view.view, "distinct application registration and XeFG view");
+          receipt_present_status = {.frames_presented = 1};
+          Check(run_source() == S_OK && rate::MatchPresentOutput(SOURCE_OWNER, buffers[1]) == view,
+              "input selection alone cannot replace the SDK view");
+          receipt_sdk_status = -19;
+          Check(Hooks::Enable(context_handle, 1) == -19 && !input::route.Current()
+                    && rate::MatchPresentOutput(SOURCE_OWNER, buffers[1]) == view,
+              "rejected yield leaves the SDK attribution in place");
+          receipt_sdk_status = 0;
+          const auto yield_input = [&] {
+            Check(Hooks::Enable(context_handle, 1) == 0 && !context->enabled
+                      && input::route.Current().context == receiver && input::route.Current().frontend == frontend,
+                "only the exact disabled receiver supplies game inputs");
+          };
+          yield_input();
+          for (size_t index = 0; index < 9; ++index) {
+            receipt_device12_matches = (index % 3 == 2 ? 1 : 2);
+            Check(run_source() == S_OK && rate::MatchPresentOutput(SOURCE_OWNER, buffers[index % 3]) == physical
+                      && rate::IsCurrentOutput(physical) && rate::IsCurrentOutput(view),
+                "rotating buffers and loss or recovery of the SR source link keep one application owner");
+          }
+          Check(context->bridge_source_swapchain == SOURCE_OWNER, "SDK source evidence survives the input-only route");
+          receipt_sdk_status = -19;
+          Check(Hooks::Enable(context_handle, 1) == -19 && !input::route.Current()
+                    && rate::MatchPresentOutput(SOURCE_OWNER, buffers[0]) == view,
+              "a rejected re-enable withdraws the previous yield");
+          receipt_sdk_status = 0;
+          yield_input();
+          const auto lease = input::route.Current();
+          input::route.Detach(frontend, true);
+          Check(input::route.Current().generation != lease.generation
+                    && rate::MatchPresentOutput(SOURCE_OWNER, buffers[0]) == physical,
+              "resize preserves the active input only for its original frontend");
+          input::route.Forget(input::Source::XESS_FG, receiver);
+          Check(rate::MatchPresentOutput(SOURCE_OWNER, buffers[0]) == view, "forget restores SDK routing immediately");
+          input::route.Complete(input::route.Begin(input::Source::XESS_FG, receiver + 1), true, true);
+          Check(rate::MatchPresentOutput(SOURCE_OWNER, buffers[0]) == view, "another context cannot hide the SDK view");
+          input::route.Detach(frontend);
+          input::route.Attach(frontend + 1);
+          input::route.Complete(input::route.Begin(input::Source::XESS_FG, receiver), true, true);
+          Check(rate::MatchPresentOutput(SOURCE_OWNER, buffers[0]) == view, "another frontend cannot hide this SDK view");
+          input::route.Detach(frontend + 1);
+          input::route.Attach(frontend, reinterpret_cast<uintptr_t>(window));
+          yield_input();
+          receipt_present_status = {.frames_presented = 1, .frame_gen_result = -19, .enabled = 1};
+          receipt_present_status_result = -19;
+          Check(run_source() == S_OK && input::route.Current() && rate::MatchPresentOutput(SOURCE_OWNER, buffers[0]) == physical,
+              "failed status query cannot assert an SDK takeover");
+          receipt_present_status_result = 0;
+          Check(run_source() == S_OK && !input::route.Current() && rate::MatchPresentOutput(SOURCE_OWNER, buffers[0]) == view,
+              "a confirmed SDK On revokes the yield even if frame generation failed");
+          receipt_present_status = {.frames_presented = 1};
+          yield_input();
+          receipt_sdk_status = -19;
+          Hooks::Init(context_handle, nullptr, nullptr);
+          Check(!input::route.Current(), "reinitialization cannot carry the previous receiver lease through failure");
+          input::route.Configure(input::Source::NEXUS);
+          xefg::game_input.store(previous_input);
+          context->game_input_window = previous_window;
+          rate::DestroyPresentOutput(SOURCE_OWNER);
+        }
         Check(!xefg::QueryBridgeOff(receipt_source).available && !context->bridge_context_ready,
             "D3D12 failed reinitialization revokes Off before the real SDK call");
         receipt_sdk_status = 0;

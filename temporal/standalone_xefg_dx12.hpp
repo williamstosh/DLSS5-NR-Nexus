@@ -822,7 +822,10 @@ inline bool RecordGuideDepth(ID3D12Device* device, camera::D3D12DeviceDepth* pro
     const auto allocation = (slot->calibrated_depth != nullptr ? slot->calibrated_depth->GetDesc() : D3D12_RESOURCE_DESC{});
     if (source_depth.Width != allocation.Width || source_depth.Height != allocation.Height) {
       slot->calibrated_depth.Reset();
-      *state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      // The replacement starts in UAV even if a later guide fails and
+      // the recorded transitions never reach the queue.
+      slot->depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      *state = slot->depth_state;
       const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
       auto desc = source_depth;
       desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;

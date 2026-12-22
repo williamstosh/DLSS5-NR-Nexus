@@ -22,6 +22,30 @@
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline {
 
+// The native evaluator owns the number and timing of the phases. A request
+// and its command list live only for the duration of the matching callback.
+struct PhaseRequest {
+  ID3D12GraphicsCommandList* list = nullptr;
+  ID3D12Resource* base = nullptr;
+  ID3D12Resource* output = nullptr;
+  uint32_t count = 0;
+  uint32_t index = 0;
+  bool reset = false;
+};
+
+struct PhaseOutput {
+  // Null declines interpolation. Returning the requested output itself means
+  // the model recorded it on the supplied list and restored its UAV state.
+  ID3D12Resource* image = nullptr;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  std::optional<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprint{};
+};
+
+struct PhaseSource {
+  void* context = nullptr;
+  PhaseOutput (*acquire)(void*, const PhaseRequest&) noexcept = nullptr;
+};
+
 // The producer orders these textures before SL's work and keeps them alive
 // through the GPU read, independently of the CPU return from Present.
 struct ProviderBatch {
@@ -33,6 +57,7 @@ struct ProviderBatch {
   // When supplied, images are already packed CUDA output buffers. The
   // footprint metadata stays live through End; GPU reads retire separately.
   std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints{};
+  PhaseSource phases{};
 };
 
 struct ProviderReceipt {
@@ -45,6 +70,9 @@ struct ProviderReceipt {
   uint32_t rejected = 0;
   bool feature_bound = false;
   bool incomplete = false;
+  uint32_t requested_phases = 0;
+  bool rate_changed = false;
+  bool packed_output = false;
 };
 
 class Provider {
@@ -106,8 +134,9 @@ class Provider {
   bool Begin(const ProviderBatch& batch) noexcept {
     if (device_ == nullptr || recording_ != nullptr || batch.sequence == 0
         || batch.interpolations > batch.images.size()
+        || (batch.phases.acquire && (native_inference_ || !batch.footprints.empty()))
         || (!batch.footprints.empty() && (native_inference_ || batch.footprints.size() != batch.interpolations))) return false;
-    if (!batch.reset && !native_inference_) {
+    if (!batch.reset && !native_inference_ && !batch.phases.acquire) {
       for (uint32_t i = 0; i < batch.interpolations; ++i) {
         if (!SameDevice(batch.images[i])) return false;
       }
@@ -123,8 +152,8 @@ class Provider {
   }
 
   // SL can return from Present before *any* Evaluate. Its reported frame
-  // count includes B even when it has suspended interpolation. Wait only
-  // for recording the requested phases, never for their GPU execution.
+  // count includes B even when it has suspended interpolation. It bounds
+  // callback retirement, while each Evaluate specifies its own phase.
   ProviderReceipt End(uint32_t presented) noexcept {
     if (recording_ != this) return {};
     std::unique_lock lock(binding_.mutex);
@@ -136,8 +165,11 @@ class Provider {
         return receipt_.evaluations >= expected || binding_.owner != this;
       });
       receipt_.incomplete = receipt_.evaluations != expected || received_mask_ != ((1u << expected) - 1u)
-                            || (expected != 0 && batch_.interpolations != 0 && expected != batch_.interpolations);
+                            || (expected != 0 && receipt_.requested_phases != expected);
     }
+    // A bounded producer may still be returning its borrowed phase. Do not
+    // invalidate the caller's context or reuse a CUDA bank during that call.
+    binding_.changed.wait(lock, [this] { return !acquiring_; });
     // BackbufferFrameID is optional and absent on some SL versions. On
     // timeout only a real Release can rule out a stale callback arriving
     // in the middle of the next Present for this handle.
@@ -155,6 +187,7 @@ class Provider {
     }
     {
       std::unique_lock lock(binding_.mutex);
+      binding_.changed.wait(lock, [this] { return !acquiring_; });
       if (binding_.owner == this) {
         binding_.owner = nullptr;
         binding_.handle = nullptr;
@@ -174,6 +207,7 @@ class Provider {
     if (binding_.owner != nullptr) return binding_.owner == recording_ && binding_.handle == handle;
     binding_.owner = recording_;
     binding_.incomplete = false;
+    ++binding_.generation;
     binding_.handle = handle;
     return true;
   }
@@ -195,6 +229,17 @@ class Provider {
     std::unique_lock lock(binding_.mutex);
     if (binding_.handle != handle || binding_.owner->core_slot_ != slot) return std::nullopt;
     auto& provider = *binding_.owner;
+    const auto generation = binding_.generation;
+    if (provider.acquiring_) {
+      const auto sequence = provider.batch_.sequence;
+      binding_.changed.wait(lock, [&] {
+        return binding_.owner != &provider || binding_.handle != handle || !provider.acquiring_;
+      });
+      if (binding_.owner != &provider || binding_.handle != handle || binding_.generation != generation
+          || provider.batch_.sequence != sequence) {
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
+      }
+    }
     // A native model never substitutes images or edits the game's parameters.
     // Do not hold the binding lock while entering NGX: Release and Present can
     // execute on other threads. A late result belongs only to its original batch.
@@ -205,13 +250,13 @@ class Provider {
       lock.unlock();
       native = evaluate();
       lock.lock();
-      if (binding_.handle != handle || binding_.owner != &provider || sequence == 0
+      if (binding_.handle != handle || binding_.owner != &provider || binding_.generation != generation || sequence == 0
           || provider.batch_.sequence != sequence) return native;
     }
     if (provider.batch_.sequence == 0) return NVSDK_NGX_Result_FAIL_InvalidParameter;
-    const auto result = provider.Record(list, parameters, native);
+    const auto result = provider.Record(list, parameters, native, &lock);
     lock.unlock();
-    binding_.changed.notify_one();
+    binding_.changed.notify_all();
     return native.value_or(result);
   }
 
@@ -245,7 +290,7 @@ class Provider {
   }
 
   NVSDK_NGX_Result Record(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters,
-                          std::optional<NVSDK_NGX_Result> native) noexcept {
+                          std::optional<NVSDK_NGX_Result> native, std::unique_lock<std::mutex>* lock) noexcept {
     auto& receipt = receipt_;
     ++receipt.evaluations;
     const auto reject = [&] {
@@ -264,7 +309,11 @@ class Provider {
     const auto& batch = batch_;
     const uint32_t count = number(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 1);
     const uint32_t index = number(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, (count == 1 ? 1 : 0));
-    if (count > batch.images.size() || index == 0 || index > count) return reject();
+    if (count > batch.images.size() || index == 0 || index > count
+        || (receipt.requested_phases != 0 && receipt.requested_phases != count)
+        || (received_mask_ & (1u << (index - 1))) != 0) return reject();
+    receipt.requested_phases = count;
+    receipt.rate_changed = batch.interpolations != 0 && count != batch.interpolations;
     received_mask_ |= 1u << (index - 1);
     unsigned long long frame_id = 0;
     if (NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame_id))) {
@@ -272,11 +321,12 @@ class Provider {
       frame_id_ = frame_id;
       receipt.backbuffer_frame_id = frame_id;
     }
-    const bool disabled = batch.reset || batch.interpolations == 0
-                          || number(NVSDK_NGX_DLSSG_Parameter_Reset) != 0
-                          || number(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) != 0
-                          || number("DLSSG.EnableInterp", 1) == 0;
-    if (!disabled && count != batch.interpolations) return reject();
+    bool disabled = receipt.disabled != 0
+                    || batch.reset
+                    || batch.interpolations == 0
+                    || number(NVSDK_NGX_DLSSG_Parameter_Reset) != 0
+                    || number(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) != 0
+                    || number("DLSSG.EnableInterp", 1) == 0;
     if (native) {
       if (NVSDK_NGX_FAILED(*native)) return reject();
       if (disabled) {
@@ -290,9 +340,7 @@ class Provider {
     auto* const output = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
     auto* const real = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal);
     auto* const disable = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
-    auto* const image = (disabled ? base : batch.images[index - 1]);
-    if (base == nullptr || output == nullptr || output == image || output == base || output == real
-        || (!disabled && (image == real || image == base))) return reject();
+    if (base == nullptr || output == nullptr || output == base || output == real) return reject();
 
     // Nexus owns a full-window swap chain. An unexpected cropped request
     // cannot use full-frame output without modifying the other pixels.
@@ -310,27 +358,9 @@ class Provider {
       return number(x) == 0 && number(y) == 0
              && ((width == 0 && height == 0) || (width == desc.Width && height == desc.Height));
     };
-    const auto* packed = !disabled && !batch.footprints.empty() ? &batch.footprints[index - 1] : nullptr;
-    const auto valid_generated = [&] {
-      if (disabled) return true;
-      if (packed == nullptr) return full_image(image);
-      const auto buffer = image->GetDesc();
-      const auto& layout = packed->Footprint;
-      // Only the 32-bit display formats can come straight from VFG. A
-      // scRGB output first needs the color conversion on the writer's queue.
-      if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || packed->Offset > buffer.Width
-          || packed->Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0
-          || layout.Width != desc.Width || layout.Height != desc.Height || layout.Depth != 1
-          || (layout.Format != DXGI_FORMAT_R8G8B8A8_UNORM && layout.Format != DXGI_FORMAT_B8G8R8A8_UNORM
-              && layout.Format != DXGI_FORMAT_R10G10B10A2_UNORM)
-          || fg_ui_composition::FormatFamily(layout.Format) != family) return false;
-      const auto row_bytes = desc.Width * 4;
-      return layout.RowPitch >= row_bytes && layout.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0
-          && uint64_t{layout.RowPitch} * (layout.Height - 1) + row_bytes <= buffer.Width - packed->Offset;
-    };
     const bool copy_real = real != nullptr && real != base;
     if (family == DXGI_FORMAT_UNKNOWN || !full_image(base) || !full_image(output)
-        || !valid_generated() || (copy_real && !full_image(real))
+        || (copy_real && !full_image(real))
         || !full_rect(NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,
                      NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY,
                      NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,
@@ -353,6 +383,53 @@ class Provider {
       }
     }
 
+    PhaseOutput generated;
+    if (batch.phases.acquire) {
+      if (!disabled || receipt.evaluations == 1) {
+        const auto source = batch.phases;
+        const auto generation = binding_.generation;
+        acquiring_ = true;
+        lock->unlock();
+        generated = source.acquire(source.context, {.list = list, .base = base, .output = output,
+                                                    .count = count, .index = index, .reset = disabled});
+        lock->lock();
+        acquiring_ = false;
+        if (binding_.owner != this || binding_.generation != generation) return reject();
+      }
+      if (!generated.image && !disabled) disabled = true;
+    } else if (receipt.rate_changed) {
+      // A new driver override can arrive before its profile is observable.
+      // A staged ordinal from a different multiplier is the wrong instant.
+      disabled = true;
+    } else if (!disabled) {
+      generated.image = batch.images[index - 1];
+      generated.state = batch.state;
+      if (!batch.footprints.empty()) generated.footprint = batch.footprints[index - 1];
+    }
+    auto* const image = (disabled ? base : generated.image);
+    const bool direct = image == output && batch.phases.acquire && !generated.footprint;
+    if (!disabled && (image == real || image == base || image == disable
+        || (image == output && !direct) || (batch.phases.acquire && !SameDevice(image)))) return reject();
+    const auto* packed = (!disabled && generated.footprint ? &*generated.footprint : nullptr);
+    const auto valid_generated = [&] {
+      if (disabled) return true;
+      if (packed == nullptr) return full_image(image);
+      const auto buffer = image->GetDesc();
+      const auto& layout = packed->Footprint;
+      // Only the 32-bit display formats can come straight from VFG. A
+      // scRGB output first needs the color conversion on the writer's queue.
+      if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || packed->Offset > buffer.Width
+          || packed->Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0
+          || layout.Width != desc.Width || layout.Height != desc.Height || layout.Depth != 1
+          || (layout.Format != DXGI_FORMAT_R8G8B8A8_UNORM && layout.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+              && layout.Format != DXGI_FORMAT_R10G10B10A2_UNORM)
+          || fg_ui_composition::FormatFamily(layout.Format) != family) return false;
+      const auto row_bytes = desc.Width * 4;
+      return layout.RowPitch >= row_bytes && layout.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0
+          && uint64_t{layout.RowPitch} * (layout.Height - 1) + row_bytes <= buffer.Width - packed->Offset;
+    };
+    if (!valid_generated()) return reject();
+
     std::array<D3D12_RESOURCE_BARRIER, 4> barriers{};
     UINT used = 0;
     const auto transition = [&](ID3D12Resource* texture, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
@@ -367,21 +444,22 @@ class Provider {
     if (copy_real || disabled) {
       transition(base, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
-    if (!disabled) {
-      transition(image, batch.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (!direct) {
+      if (!disabled) transition(image, generated.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
     }
-    transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
     if (copy_real) {
       transition(real, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
     }
-    list->ResourceBarrier(used, barriers.data());
+    if (used != 0) list->ResourceBarrier(used, barriers.data());
     if (packed != nullptr) {
+      receipt.packed_output = true;
       const D3D12_TEXTURE_COPY_LOCATION source{.pResource = image, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                                 .PlacedFootprint = *packed};
       const D3D12_TEXTURE_COPY_LOCATION target{.pResource = output, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                                 .SubresourceIndex = 0};
       list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
-    } else {
+    } else if (!direct) {
       list->CopyResource(output, image);
     }
     if (copy_real) {
@@ -395,7 +473,7 @@ class Provider {
     for (UINT i = 0; i < used; ++i) {
       std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
     }
-    list->ResourceBarrier(used, barriers.data());
+    if (used != 0) list->ResourceBarrier(used, barriers.data());
     if (disabled) {
       ++receipt.disabled;
     } else {
@@ -422,6 +500,7 @@ class Provider {
     std::mutex mutex;
     std::condition_variable changed;
     Provider* owner = nullptr;
+    uint64_t generation = 0;  // Release/Create can reuse the same NGX handle address.
     bool incomplete = false;
     // An unrelated NGX evaluation need not acquire the ownership lock.
     std::atomic<const NVSDK_NGX_Handle*> handle{nullptr};
@@ -433,6 +512,7 @@ class Provider {
   Microsoft::WRL::ComPtr<ID3D12Resource> disable_flags_;
   const void* (*identify_)(IUnknown*) noexcept = nullptr;
   bool native_inference_ = false;
+  bool acquiring_ = false;
   int core_slot_ = -1;
   ProviderBatch batch_;
   ProviderReceipt receipt_;

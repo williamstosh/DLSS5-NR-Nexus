@@ -96,8 +96,8 @@ class View : public Interface {
 class DECLSPEC_UUID("e2d0ddf0-b3d8-4054-9abb-b37e088563c7") List final : public View<ID3D12GraphicsCommandList, List> {
  public:
   List(ID3D12GraphicsCommandList* list, const std::shared_ptr<Execution>& execution,
-       ID3D12PipelineState* initial) noexcept
-      : View(list), execution_(execution), launch_list_(execution->Resolve(list)) {
+       ID3D12PipelineState* initial, bool borrowed = false) noexcept
+      : View(list), execution_(execution), launch_list_(execution->Resolve(list)), borrowed_(borrowed) {
     bindings_.layer = Layer(initial);
   }
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** output) override {
@@ -147,11 +147,13 @@ class DECLSPEC_UUID("e2d0ddf0-b3d8-4054-9abb-b37e088563c7") List final : public 
     original_->ClearState(initial);
   }
   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList* bundle) override {
+    BindPendingTables();
     bindings_ = {};
     original_->ExecuteBundle(bundle);
   }
   void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature* signature, UINT count, ID3D12Resource* arguments,
                                          UINT64 offset, ID3D12Resource* count_buffer, UINT64 count_offset) override {
+    BindPendingTables();
     bindings_ = {};
     original_->ExecuteIndirect(signature, count, arguments, offset, count_buffer, count_offset);
   }
@@ -168,18 +170,31 @@ class DECLSPEC_UUID("e2d0ddf0-b3d8-4054-9abb-b37e088563c7") List final : public 
     }
     if (bindings_.heap != heap) {
       bindings_.tables = {};
+      bindings_.pending_tables = 0;
       bindings_.heap = heap;
     }
     original_->SetDescriptorHeaps(count, heaps);
   }
   void STDMETHODCALLTYPE SetComputeRootSignature(ID3D12RootSignature* signature) override {
-    bindings_.tables = {};
+    if (!bindings_.pending_tables || bindings_.signature != signature) {
+      bindings_.tables = {};
+      bindings_.pending_tables = 0;
+    }
+    bindings_.signature = signature;
     bindings_.mask = 0;
     original_->SetComputeRootSignature(signature);
   }
   void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle) override {
     if (index < bindings_.tables.size()) {
       bindings_.tables[index] = handle;
+      // CUDA texture/surface conversion can update these descriptors.
+      // Binding them as STATIC before conversion invalidates the borrowed
+      // recording. Only the D3D12 fallback actually needs the root tables.
+      if (borrowed_ && bindings_.layer) {
+        bindings_.pending_tables |= 1u << index;
+        return;
+      }
+      bindings_.pending_tables &= ~(1u << index);
     }
     original_->SetComputeRootDescriptorTable(index, handle);
   }
@@ -209,6 +224,7 @@ class DECLSPEC_UUID("e2d0ddf0-b3d8-4054-9abb-b37e088563c7") List final : public 
       }
       ++counts_.fallbacks;
     }
+    BindPendingTables();
     original_->Dispatch(x, y, z);
   }
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppv_device) override {
@@ -379,6 +395,13 @@ class DECLSPEC_UUID("e2d0ddf0-b3d8-4054-9abb-b37e088563c7") List final : public 
   void STDMETHODCALLTYPE EndEvent() override { original_->EndEvent(); }
 
  private:
+  void BindPendingTables() noexcept {
+    if (!bindings_.pending_tables) return;
+    for (UINT i = 0; i < bindings_.tables.size(); ++i) {
+      if (bindings_.pending_tables & (1u << i)) original_->SetComputeRootDescriptorTable(i, bindings_.tables[i]);
+    }
+    bindings_.pending_tables = 0;
+  }
   static uint8_t Layer(ID3D12PipelineState* state) noexcept {
     uint8_t layer = 0;
     UINT size = sizeof(layer);
@@ -388,11 +411,14 @@ class DECLSPEC_UUID("e2d0ddf0-b3d8-4054-9abb-b37e088563c7") List final : public 
   }
   std::shared_ptr<Execution> execution_;
   ID3D12GraphicsCommandList* launch_list_;
+  bool borrowed_;
   uint32_t closed_launches_ = 0;
   struct Bindings {
     uint8_t layer = 0;
     ID3D12DescriptorHeap* heap = nullptr;
+    ID3D12RootSignature* signature = nullptr;
     std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 2> tables{};
+    uint32_t pending_tables = 0;
     std::array<uint32_t, 12> constants{};
     uint32_t mask = 0;
   } bindings_;
@@ -717,7 +743,7 @@ class Adapter {
   bool RecordOnBorrowedList(ID3D12GraphicsCommandList* list, Record&& record, uint64_t* launched) noexcept {
     Microsoft::WRL::ComPtr<internal::List> view;
     if (execution_ && list) {
-      view.Attach(new (std::nothrow) internal::List(list, execution_, nullptr));
+      view.Attach(new (std::nothrow) internal::List(list, execution_, nullptr, true));
     }
     const bool recorded = record(view ? view.Get() : list);
     if (recorded && view && launched) {

@@ -1156,6 +1156,7 @@ inline uint64_t InvalidateBridgeOff(void* handle, const char* reason, ReceiverOp
       context.completed_receiver_read = 0;
       context.receiver_changing = true;
       if (operation == ReceiverOperation::INITIALIZE) {
+        input::route.Forget(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle));
         context.observed_receiver_identity = 0;
         context.observed_receiver_window = nullptr;
         context.observed_receiver_lifetime.reset();
@@ -1223,11 +1224,11 @@ inline void ReleaseFrames(Context* context, std::map<uint32_t, std::shared_ptr<F
 #endif
 }
 
-inline void RegisterOutput(Context* context) {
+inline void RegisterOutput(Context* context, const void* receiver = nullptr) {
   if (output_framerate::IsCurrentOutput(context->output_identity)) return;
   const auto output = output_framerate::RegisterXeFGOutput(context->proxy_identity,
       reinterpret_cast<uintptr_t>(context->device_identity.Get()), reinterpret_cast<uintptr_t>(context),
-      context->application_swapchain_identity);
+      context->application_swapchain_identity, reinterpret_cast<uintptr_t>(receiver));
   if (context->output_identity != output) {
     context->status = {};
     context->output_identity = output;
@@ -2296,6 +2297,7 @@ struct PresentFrame {
   ComPtr<IDXGISwapChain3> swapchain;
   ComPtr<ID3D12Resource> backbuffer;
   FrameInput input;
+  fg::input::Lease game_input_lease;
   uintptr_t proxy_identity = 0;
   uint64_t serial = 0;
   uint64_t declaration = 0;
@@ -2456,7 +2458,13 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
         --context->handoff_frames_left;
         present.trace_handoff = true;
       }
-      RegisterOutput(context.get());
+      RegisterOutput(context.get(), handle);
+      if (input::route.Selected() == input::Source::XESS_FG) {
+        const auto lease = input::route.Current();
+        if (lease.source == input::Source::XESS_FG && lease.context == reinterpret_cast<uintptr_t>(handle)) {
+          present.game_input_lease = lease;
+        }
+      }
       if (context->bridge_enable_inflight == 0) {
         present.bridge_link = BridgeLinkVersionLocked(*context);
       }
@@ -2724,7 +2732,7 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
 }
 
 inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
-                       int64_t presented_ns = output_framerate::NowNs()) {
+                       int64_t presented_ns = output_framerate::NowNs(), bool sdk_returned = true) {
   if (present->context == nullptr || std::exchange(present->completed, true)) return;
   auto& context = *present->context;
   if (present->test_present) {
@@ -2748,7 +2756,7 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
   // Intel permits tagged input reuse after matching proxy Present. This
   // marker orders our copies behind that public consumption boundary.
   const bool signaled = !needs_consumer_fence
-      || SUCCEEDED(context.queue->Signal(context.fence.Get(), value));
+      || (sdk_returned && SUCCEEDED(context.queue->Signal(context.fence.Get(), value)));
   abi::PresentStatus status{};
   const int32_t status_result = (status_queried
       ? context.get_status(reinterpret_cast<void*>(present->input.context), &status) : 0);
@@ -2789,6 +2797,11 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
         && BridgeLinkVersionLocked(context) == present->bridge_link;
     if (((status_current && status.enabled != 0) || fg_consumed) && receiver_current) {
       // SDK enable state is independent of interpolation success or the FPS window.
+      // A positive SDK On receipt contradicts an earlier yield, even if
+      // interpolation failed. Never withdraw a newer lease after a resize.
+      if (status_current && status.enabled != 0 && present->game_input_lease) {
+        input::route.Complete(present->game_input_lease, true, false);
+      }
       if (!context.bridge_present_fg_on) ++context.bridge_write_epoch;
       context.bridge_present_fg_on = true;
       context.bridge_off_observed = false;
@@ -2846,7 +2859,7 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
       .game_reset_edge = present->game_reset_edge,
       .color_executed = present->color_executed, .ordinary_executed = colors.ordinary_committed,
       .owner_current_at_return = same_output, .status_queried = status_queried, .status_current = status_current,
-      .sdk_result_available = true, .service_submission = present->service_submission,
+      .sdk_result_available = sdk_returned, .service_submission = present->service_submission,
       .ordinary_submission = colors.ordinary_submission,
       .ordinary_claim = present->ordinary_claim, .ordinary_receipt = present->ordinary_receipt};
   // Stock Off is now an ordinary steady-state route. Keep its first receipt
@@ -2967,9 +2980,13 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
     }
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
-  edit_fg_observation::RecordResult(present->edit_fg_ticket, present_result, present->edit_fg_return_ns,
-      {.queried = status_queried, .api_result = status_result, .frames_presented = status.frames_presented,
-          .frame_gen_result = status.frame_gen_result, .enabled = status.enabled});
+  if (sdk_returned) {
+    edit_fg_observation::RecordResult(present->edit_fg_ticket, present_result, present->edit_fg_return_ns,
+        {.queried = status_queried, .api_result = status_result, .frames_presented = status.frames_presented,
+            .frame_gen_result = status.frame_gen_result, .enabled = status.enabled});
+  } else if (present->edit_fg_ticket.call_id != 0) {
+    edit_fg_observation::Stop("sdk_present_exception");
+  }
 #endif
   if (submitted || present->color_executed) {
     if (failed_delivery && present->on_service_failure != nullptr) {
@@ -3023,6 +3040,24 @@ inline HRESULT PresentWithOrdinaryOffTurn(PresentFrame* frame, Present&& present
   return std::forward<Present>(present)();
 }
 
+// An exception crossing the SDK boundary must not leave all later status
+// reads ambiguous. There is no public return or proven input consumption.
+template <typename Present>
+inline HRESULT ForwardProxyPresent(PresentFrame* frame, Present&& present) {
+  if (frame->service_owned) ++proxy_depth;
+  HRESULT result;
+  try {
+    result = PresentWithOrdinaryOffTurn(frame, std::forward<Present>(present));
+  } catch (...) {
+    if (frame->service_owned) --proxy_depth;
+    frame->handoff_reason = "sdk_present_exception";
+    try { EndPresent(frame, E_FAIL, 0, false); } catch (...) { PublishResult(Result::FAILED); }
+    throw;
+  }
+  if (frame->service_owned) --proxy_depth;
+  return result;
+}
+
 template <size_t Index>
 struct ProxyHooks {
   static HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* swapchain, UINT interval, UINT flags) {
@@ -3042,8 +3077,7 @@ struct ProxyHooks {
     try { ObserveEditPresent(&present, swapchain, 1, interval, flags); }
     catch (...) { edit_fg_observation::Stop("observation_failed"); }
 #endif
-    if (present.service_owned) ++proxy_depth;
-    const HRESULT status = PresentWithOrdinaryOffTurn(&present, [&] {
+    const HRESULT status = ForwardProxyPresent(&present, [&] {
       return reinterpret_cast<PresentFn>(proxies[Index].real[0])(swapchain, interval, flags);
     });
     const int64_t presented_ns = output_framerate::NowNs();
@@ -3052,7 +3086,6 @@ struct ProxyHooks {
       present.edit_fg_return_ns = edit_fg_observation::NowNs();
     }
 #endif
-    if (present.service_owned) --proxy_depth;
     try { EndPresent(&present, status, presented_ns); } catch (...) { PublishResult(Result::FAILED); }
     bridge_present.Finish(status);
     return status;
@@ -3075,8 +3108,7 @@ struct ProxyHooks {
     try { ObserveEditPresent(&present, swapchain, 2, interval, flags); }
     catch (...) { edit_fg_observation::Stop("observation_failed"); }
 #endif
-    if (present.service_owned) ++proxy_depth;
-    const HRESULT status = PresentWithOrdinaryOffTurn(&present, [&] {
+    const HRESULT status = ForwardProxyPresent(&present, [&] {
       return reinterpret_cast<Present1Fn>(proxies[Index].real[1])(swapchain, interval, flags, parameters);
     });
     const int64_t presented_ns = output_framerate::NowNs();
@@ -3085,7 +3117,6 @@ struct ProxyHooks {
       present.edit_fg_return_ns = edit_fg_observation::NowNs();
     }
 #endif
-    if (present.service_owned) --proxy_depth;
     try { EndPresent(&present, status, presented_ns); } catch (...) { PublishResult(Result::FAILED); }
     bridge_present.Finish(status);
     return status;
@@ -3500,7 +3531,7 @@ struct SdkHooks {
               if (backbuffer_identity != 0 && backbuffer_index < it->second->backbuffers.size()) {
                 it->second->backbuffers[backbuffer_index] = backbuffer_identity;
               }
-              RegisterOutput(it->second.get());
+              RegisterOutput(it->second.get(), handle);
               retired_device11 = std::move(it->second->bridge_proxy_device11);
               it->second->bridge_proxy_device11 = std::move(device11);
               it->second->bridge_proxy_observation = device_observation;
@@ -3996,7 +4027,7 @@ struct SdkHooks {
           // This output's successful SDK Disable is independent of any SR source.
           attempt->ordinary_off_epoch = attempt->epoch;
         }
-        RegisterOutput(attempt.get());
+        RegisterOutput(attempt.get(), handle);
         if (ordered && changed && service_requested) {
           attempt->handoff_frames_left = 32;
           last_write = std::exchange(attempt->last_handoff_write, {});

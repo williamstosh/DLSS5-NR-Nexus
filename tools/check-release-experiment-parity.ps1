@@ -369,7 +369,7 @@ function Get-ReleaseParityCatalogHash([string[]]$Keys) {
 function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPending) {
     $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release-experiment-parity.json') -Raw | ConvertFrom-Json -AsHashtable
     $requiredRows = @('bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
-        'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation')
+        'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $settings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $globalSettings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)

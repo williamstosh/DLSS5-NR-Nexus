@@ -16,6 +16,29 @@ static_assert(settings::ValidValue(settings::Kind::GSYNC, settings::kGsyncDisabl
 static_assert(settings::ValidValue(settings::Kind::GSYNC, settings::kGsyncEnabled));
 static_assert(!settings::ValidValue(settings::Kind::GSYNC, 2));
 
+namespace {
+
+constexpr settings::MfgProfile dynamic_profile{
+    .status = 0, .mode = {4, true, 0}, .fixed_count = {0, false, 0},
+    .max_count = {5, true, 0}, .target = {0x01000000, false, 0}};
+static_assert(dynamic_profile.Dynamic() && dynamic_profile.HasOverride());
+static_assert(dynamic_profile.FixedMultiplier() == 0 && dynamic_profile.MaxMultiplier() == 6);
+static_assert(dynamic_profile.AutoTarget() && dynamic_profile.TargetFps() == 0);
+constexpr settings::MfgProfile fixed_profile{
+    .status = 0, .mode = {0, false, 0}, .fixed_count = {1, true, 0},
+    .max_count = {0, false, 0}, .target = {116, true, 0}};
+static_assert(!fixed_profile.Dynamic() && fixed_profile.HasOverride());
+static_assert(fixed_profile.FixedMultiplier() == 2 && fixed_profile.MaxMultiplier() == 0);
+static_assert(!fixed_profile.AutoTarget() && fixed_profile.TargetFps() == 116);
+constexpr settings::MfgProfile invalid_profile{
+    .status = 0, .mode = {4, true, settings::internal::kSettingNotFound}, .fixed_count = {16, false, 0},
+    .max_count = {0x01000000, true, 0}, .target = {0x01000001, false, 0}};
+static_assert(!invalid_profile.Dynamic() && !invalid_profile.HasOverride());
+static_assert(invalid_profile.MaxMultiplier() == 0 && invalid_profile.FixedMultiplier() == 0);
+static_assert(!invalid_profile.AutoTarget() && invalid_profile.TargetFps() == 0);
+
+}  // namespace
+
 namespace renodx::addons::dlss5::driver_game_settings::internal {
 
 struct TestAccess {
@@ -102,6 +125,8 @@ bool Exercise(settings::Snapshot baseline) {
   Print("116", capped);
   if (!Match(capped.fps, 116, false) || !Match(capped.vsync, settings::kVsyncOn, false)) return false;
 
+  if (!CheckWrite(settings::Kind::FPS_LIMIT, 116, "fps-116-reselected")
+      || !Match(settings::Read().fps, 116, false)) return false;
   if (!CheckWrite(settings::Kind::FPS_LIMIT, 137, "fps-custom-137")) return false;
   const auto custom = settings::Read();
   Print("137", custom);
@@ -128,6 +153,7 @@ bool Exercise(settings::Snapshot baseline) {
   Print("inherited-vsync", inherited_vsync);
   if (!Match(inherited_vsync.vsync, baseline.vsync.value, true) || !Match(inherited_vsync.fps, 137, false)) return false;
   if (!CheckWrite(settings::Kind::FPS_LIMIT, std::nullopt, "restore-fps")) return false;
+  if (!CheckWrite(settings::Kind::FPS_LIMIT, std::nullopt, "restore-fps-reselected")) return false;
   const auto restored = settings::Read();
   Print("restored", restored);
   return Match(restored.vsync, baseline.vsync.value, true) && Match(restored.fps, baseline.fps.value, true);
@@ -141,6 +167,14 @@ int main(int argc, char**) {
       || settings::Write(settings::Kind::GSYNC, 2) != -5) return 1;
   const auto baseline = settings::Read();
   Print("baseline", baseline);
+  const auto& mfg = baseline.mfg;
+  std::printf("MFG status=%d dynamic=%d fixed=%u max=%u auto_target=%d fps=%u\n", mfg.status, mfg.Dynamic(),
+              mfg.FixedMultiplier(), mfg.MaxMultiplier(), mfg.AutoTarget(), mfg.TargetFps());
+  for (const auto field : {mfg.mode, mfg.fixed_count, mfg.max_count, mfg.target}) {
+    std::printf("DRS status=%d value=0x%08x inherited=%d\n", field.status, field.value, field.inherited);
+    if (baseline.status == 0 && baseline.app_count == 0 && field.status == 0 && !field.inherited) return 5;
+  }
+  if (baseline.status != mfg.status) return 6;
   if (argc == 1) return 0;  // Default test is read-only on all CI hosts.
 
   // The runner assigns a fresh GUID executable name for every native write test.

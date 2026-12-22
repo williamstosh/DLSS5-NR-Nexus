@@ -10,6 +10,7 @@
 #include "../temporal/reflex_motion.hpp"
 #include "../temporal/standalone_xefg_present_adapter.hpp"
 #include "d3d12_test_gpu.hpp"
+#include "dlss_mfg_xefg_cases.hpp"
 #include "standalone_xefg_owner_cases.hpp"
 #include "standalone_xefg_pacing_cases.hpp"
 #include "standalone_xefg_handoff_cases.hpp"
@@ -68,9 +69,25 @@ int main(int argc, char** argv) {
               && serial.PollBudget(10ms, 7ms, Schedule::REFLEX) == 14ms
               && serial.PollBudget(1ms, 7ms, Schedule::REFLEX) == 6ms,
           "input-triggered measurement always leaves dispatch time in the current interval");
-    serial.Measure(10);
+    serial.Measure(10, 12ms);
     serial.ObserveInput();
     check(serial.lead == Lead::SERIAL, "a genuinely serialized game cannot be probed again on every input");
+    serial.motion.votes = 2;
+    serial.ObservePing();
+    const auto pending_ping = serial.ping;
+    serial.ObserveSleep(12, Schedule::REFLEX, 14ms, 22ms);
+    serial.ObserveSleep(13, Schedule::REFLEX, 12ms, 22ms);
+    serial.ObserveSleep(14, Schedule::REFLEX, 22ms, 1ms);
+    serial.ObserveSleep(15, Schedule::NATIVE_HANDOFF, 14ms, 22ms);
+    serial.ObserveSleep(16, Schedule::SOURCE_LIMITER, 14ms, 22ms);
+    check(serial.lead == Lead::SERIAL, "only sustained longer private Sleeps after the trial permit a new measurement");
+    serial.ObserveSleep(17, Schedule::REFLEX, 14ms, 22ms);
+    check(serial.lead == Lead::UNKNOWN && serial.motion.votes == 2 && serial.ping == pending_ping,
+          "a slower private cadence permits a new overlap measurement without retargeting input");
+    serial.Measure(17, 26ms);
+    serial.ObserveSleep(20, Schedule::REFLEX, 30ms, 31ms);
+    serial.ObserveInput();
+    check(serial.lead == Lead::SERIAL, "repeated slowdowns cannot rearm a failed trial in the same input epoch");
     InputProgress split{.started = 5, .completed = 4, .submitted = 4};
     split.Measure(4);
     check(split.lead == Lead::OVERLAP, "a long Sleep proves overlap without repeating a full trial or assuming a queued source");
@@ -88,6 +105,20 @@ int main(int argc, char** argv) {
               && split.PollBudget(14ms, 1ms, Schedule::REFLEX, 14ms, 15ms) == 2ms
               && split.PollBudget(14ms, 1ms, Schedule::REFLEX, 9ms, 0ms) == 2ms,
           "only a measured submit boundary inside a split private Reflex interval can extend the poll");
+    InputProgress early{.lead = Lead::OVERLAP};
+    const auto reserve = [&](uint32_t limit, auto work, auto idle, auto prior, auto wait) {
+      return early.CappedReserve(limit, work, idle, prior, wait);
+    };
+    check(reserve(8621, 4ms, 22ms, 25ms, 21ms) == 0ms
+              && reserve(8621, 4ms, 22ms, 26ms, 23ms) == 0ms
+              && reserve(8621, 20ms, 1ms, 26ms, 22ms) == 0ms
+              && reserve(8621, 20ms, 1ms, 21ms, 1ms) == 4ms
+              && early.PollBudget(20ms, 1ms, Schedule::REFLEX, 50us, 21ms, 4ms) == 17ms,
+          "capped split producer can poll late when render work replaces its established Sleep");
+    check(reserve(11111, 20ms, 1ms, 21ms, 1ms) == 0ms
+              && reserve(11111, 20ms, 1ms, 21ms, 1ms) == 0ms
+              && early.PollBudget(20ms, 1ms, Schedule::SOURCE_LIMITER, 50us, 21ms, 4ms) == 1ms,
+          "another cap or pacing owner cannot borrow the split reservation");
     InputProgress retry_clock{.completed = 10};
     const auto start = InputProgress::Clock::time_point{} + 2ms;
     retry_clock.Submit(10, start);
@@ -409,7 +440,10 @@ int main(int argc, char** argv) {
   const bool provider_only = provider_native || (argc == 2 && std::string_view(argv[1]) == "--streamline-provider");
   const auto provider_begin = failures;
   xefg_streamline_provider_cases::Run(check, provider_native, provider_only);
+  dlss_mfg_xefg_cases::Run(check, provider_native);
   if (failures == provider_begin) {
+    std::cout << "PASS XeFG Dynamic MFG evidence=" << (provider_native ? "NATIVE_GPU" : "WARP")
+              << "+MOCK variable phases duplicate rejection recovery\n";
     std::cout << "PASS XeFG Streamline phase outputs evidence=" << (provider_native ? "NATIVE_GPU" : "WARP") << "+MOCK\n";
   }
   if (provider_only) return (failures == 0 ? 0 : 1);

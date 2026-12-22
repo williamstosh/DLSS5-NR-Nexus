@@ -108,13 +108,60 @@ class VulkanMfg {
   bool UsesSharedColor() const noexcept { return shared_retired_ != nullptr; }
   bool UsesVfg() const noexcept { return vfg_ != nullptr; }
 
-  struct VfgDelivery {
-    temporal_backend::standalone_vfg::Window::StreamlineStatus writer;
-    vulkan_backend::SdkPresentCounts counts;
+  struct Delivery {
+    temporal_backend::standalone_vfg::Window::StreamlineStatus writer{};
+    vulkan_backend::SdkPresentCounts counts{};
+    int64_t accepted_ns = 0;
+    bool vfg = false, generated = false, retired = false;
+
+    void ObserveWriter(const temporal_backend::WindowStatusDx12& status, int64_t now) noexcept {
+      vfg = true;
+      // Only a new accepted base closes a group. Neither intake nor polling
+      // the same asynchronous writer receipt advances its lifetime.
+      if (status.last_present_result != S_OK || status.base_callbacks < counts.base
+          || status.generated_callbacks < counts.generated) {
+        accepted_ns = 0;
+        generated = false;
+      } else if (status.base_callbacks > counts.base) {
+        accepted_ns = now;
+        generated = writer.rate.delivered > 1
+            && status.generated_callbacks - counts.generated >= writer.rate.delivered - 1;
+      }
+      counts = {.base = status.base_callbacks, .generated = status.generated_callbacks,
+                .native_result = PresentResult(status.last_present_result)};
+    }
+
+    void Apply(PresentOutputReceipt& receipt, bool current_group, int64_t bound_ns, int64_t now) const noexcept {
+      if (retired) {
+        receipt = {};
+        return;
+      }
+      if (vfg) {
+        receipt.vfg_status = writer.model;
+        receipt.vfg_pacing = writer.pacing;
+        receipt.mfg_rate = writer.rate;
+        receipt.mfg_rejected_rate = writer.rate.refused;
+        if (counts.base || counts.generated || counts.native_result < VK_SUCCESS) receipt.driver = counts;
+        current_group = receipt.accepted_output_owner && accepted_ns > 0 && accepted_ns >= bound_ns
+            && now >= accepted_ns && now - accepted_ns <= output_framerate::PresenterCadence::STALE_NS;
+        receipt.generated_submitted = current_group && generated && writer.rate.delivered > 1
+            && writer.model.multiplier == writer.rate.delivered && writer.pacing.generation == writer.model.generation
+            && writer.pacing.owner == temporal_backend::PacingOwner::STREAMLINE;
+        receipt.mfg_rate.MatchSource(current_group, receipt.generated_submitted);
+        receipt.mfg_submitted_rate = receipt.mfg_rate.delivered;
+      } else if (receipt.mfg_live_rate) {
+        receipt.generated_submitted &= receipt.mfg_rate.delivered > 1;
+      }
+      if (!current_group || (receipt.driver && receipt.driver->native_result < VK_SUCCESS)) {
+        receipt.mfg_rate.MatchSource(false, false);
+        receipt.mfg_submitted_rate = 0;
+        receipt.generated_submitted = false;
+      }
+    }
   };
-  std::optional<VfgDelivery> LastVfgDelivery() noexcept {
+  Delivery LastDelivery() noexcept {
     std::lock_guard lock(counters_);
-    return vfg_delivery_;
+    return delivery_;
   }
 
   static bool Supported(const VkSwapchainCreateInfoKHR& info, const NativeWsiDevice& owner) {
@@ -237,7 +284,8 @@ class VulkanMfg {
               nullptr, IID_PPV_ARGS(&slot.commands))) || FAILED(slot.commands->Close())) return Startup::FAILED;
     }
     if (identity_.Create(interop_.native, window_, info, false) != VK_SUCCESS) return Startup::UNSUPPORTED;
-    VfgStreamlineCreate streamline{.directory = module.assets / L"streamline"};
+    VfgStreamlineCreate streamline{.directory = module.assets / L"streamline",
+        .startup_maximum = dlss_mfg_dynamic_maximum.load(std::memory_order_relaxed)};
     if (request.fg && !std::filesystem::exists(streamline.directory / L"sl.interposer.dll")) return Startup::MISSING_COMPONENTS;
     temporal_dxgi::InternalCreationScope creation;
     ComPtr<IDXGIFactory4> factory;
@@ -268,25 +316,18 @@ class VulkanMfg {
       create.window.observer_context = video_output->Direct();
     } else {
       switch (choice.model) {
+        case 1:
+          if (!std::filesystem::exists(module.assets / INDEPENDENT_XEFG_DX12_DLL)
+              || !std::filesystem::exists(module.assets / INDEPENDENT_XELL_DX12_DLL)) {
+            return Startup::MISSING_COMPONENTS;
+          }
+          [[fallthrough]];
         case 0:
           library = std::move(streamline.directory);
           create.functions = kDlssMfgFunctions;
           create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;
-          // The DLSS-G reader seals its list on the export queue itself.
+          // Both guided models seal their source reads on the export queue.
           create.callbacks.submitted = Submitted<false>;
-          break;
-        case 1:
-          library = module.assets / INDEPENDENT_XEFG_DX12_DLL;
-          if (!std::filesystem::exists(library) || !std::filesystem::exists(module.assets / INDEPENDENT_XELL_DX12_DLL)) {
-            return Startup::MISSING_COMPONENTS;
-          }
-          create.functions = kStandaloneXeFGWindowFunctions;
-          create.callbacks.submitted = Submitted<true>;
-          create.functions.create = +[](const CreateWindowDx12* window, void** owner, IDXGISwapChain4** chain) noexcept {
-            const auto& bridge = *static_cast<const VulkanMfgBindings*>(window->observer_context);
-            return CreateStandaloneXeFG(window, owner, chain, StandaloneXeFGHandoff::DX12, true,
-                                        nullptr, Resolve, false, true, bridge.evidence, bridge.resolve_context);
-          };
           break;
         case ui::independent_fg_panel::kDlssMfgVfgModel:
           library = VfgSdkDirectory(module.assets);
@@ -332,6 +373,12 @@ class VulkanMfg {
 
   void Retire() noexcept {
     if (!frontend_) return;
+    {
+      // The old WSI identity survives replacement until vkDestroySwapchainKHR.
+      // Readers take a snapshot, never the borrowed writer or the drain lock.
+      std::lock_guard lock(counters_);
+      delivery_.retired = true;
+    }
     Drain();
     vfg_ = nullptr;
     frontend_.Reset();
@@ -514,11 +561,8 @@ class VulkanMfg {
   }
 
   bool LiveRateEnabled() const noexcept { return bindings_.evidence != nullptr || vfg_ != nullptr; }
-  uint32_t SubmittedRate() const noexcept {
-    return (bindings_.evidence != nullptr ? bindings_.evidence->Multiplier() : 0u);
-  }
-  uint32_t RejectedRate() const noexcept {
-    return (bindings_.evidence != nullptr ? bindings_.evidence->RejectedMultiplier() : 0u);
+  temporal_backend::dlss_mfg::LiveRateStatus GuidedRate() const noexcept {
+    return bindings_.evidence ? bindings_.evidence->Rate() : temporal_backend::dlss_mfg::LiveRateStatus{};
   }
 
   static constexpr DXGI_HDR_METADATA_HDR10 EncodeHdr10(const VkHdrMetadataEXT& metadata) noexcept {
@@ -715,12 +759,9 @@ class VulkanMfg {
 
   void ReadWriterCounts() noexcept {
     temporal_backend::WindowStatusDx12 status;
-    auto& delivery = vfg_delivery_.emplace();
-    vfg_->Query(&status, &delivery.writer);
-    delivered_.base = status.base_callbacks;
-    delivered_.generated = status.generated_callbacks;
-    delivered_.native_result = PresentResult(status.last_present_result);
-    delivery.counts = delivered_;
+    vfg_->Query(&status, &delivery_.writer);
+    delivery_.ObserveWriter(status, SteadyNowNs());
+    delivered_ = delivery_.counts;
   }
 
   Interop interop_;
@@ -752,7 +793,7 @@ class VulkanMfg {
   HANDLE event_ = nullptr;
   std::mutex acquire_, counters_;
   vulkan_backend::SdkPresentCounts delivered_;
-  std::optional<VfgDelivery> vfg_delivery_;
+  Delivery delivery_;
   VulkanMfgBindings bindings_;
   uint64_t sequence_ = 0;
   UINT sync_ = 0;

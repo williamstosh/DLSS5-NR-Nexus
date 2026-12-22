@@ -73,6 +73,12 @@ struct Settings {
   bool operator==(const Settings&) const = default;
 };
 
+// Private Streamline also owns a D3D12 device on DX11 and Vulkan bridges.
+// The generator checks the adapter and creates a separate compute queue.
+inline ID3D12Device* GraphicsContextCandidate(ID3D12Device* device, bool native_dx12, bool private_streamline) noexcept {
+  return (native_dx12 || private_streamline) ? device : nullptr;
+}
+
 // An admitted asynchronous source carries its effective multiplier. Zero
 // delegates to the legacy fixed path. A fixed source can also carry an explicit
 // value while it follows a dynamic source that still owns part of the window.
@@ -189,6 +195,7 @@ struct Source {
   uint64_t epoch = 0, sequence = 0, color_version = 0;
   std::optional<uint32_t> input_slot;
   bool layered = false;
+  bool defer_fixed = false;
   int64_t media_due_qpc = 0;
   uintptr_t media_clock = 0;
   Clock::time_point arrival;
@@ -321,9 +328,13 @@ struct Batch {
   uint32_t previous = 0, current = 0, multiplier = vfg::DEFAULT_MULTIPLIER, model = 1;
   uint64_t reference_sequence = 0;
   uint64_t input_value = 0;
-  Clock::time_point queued_at;
+  Clock::time_point queued_at{};
   std::atomic<Clock::time_point> dispatch_at{};
   bool queued_behind_model = false, variable_timing = false;
+  // The viewport's configured rate remains independent of the model rate
+  // selected for this source interval. Only Evaluate can accept a phase.
+  bool on_demand = false;
+  uint32_t streamline_multiplier = 0;
   std::optional<MediaMidpoint> media;
   bool media_full_color = false;
   std::shared_ptr<const SourceTextures> overlay;
@@ -335,8 +346,8 @@ struct Batch {
   std::atomic_bool base_presented{false};
   std::atomic_bool first_phase_calibration{false};
   std::atomic_uint64_t last_display_read{0};
-  // Published by the physical writer before output_closed. The SL input
-  // fence is independent of the queue tail that protects this group's B.
+  // Published by the physical writer before output_closed. A direct SL
+  // read or an independent composition reads this bank outside B's queue.
   ComPtr<ID3D12Fence> provider_input;
   uint64_t provider_value = 0;
   bool ProviderReadComplete() const noexcept {
@@ -369,6 +380,19 @@ struct Batch {
   uint32_t FirstPhase() const noexcept { return media && !media_full_color ? multiplier / 2 : 1; }
   uint32_t EndPhase() const noexcept { return media && !media_full_color ? multiplier / 2 + 1 : multiplier; }
 
+  uint32_t ConfiguredMultiplier() const noexcept { return streamline_multiplier ? streamline_multiplier : multiplier; }
+  bool WaitingForRequest() const noexcept { return on_demand && queued_at == Clock::time_point{}; }
+
+  // Called before publication or with the worker lock held. The worker
+  // owns one ordered VFX effect and consumes this count for the whole pair.
+  void QueuePhases(uint32_t requested) noexcept {
+    multiplier = requested;
+    queued_at = Clock::now();
+    for (auto phase = FirstPhase(); phase < EndPhase(); ++phase) {
+      phases[phase - 1].Enter(ModelStage::QUEUED, queued_at);
+    }
+  }
+
   void Finish(bool retired) noexcept {
     inputs_retired.store(retired, std::memory_order_release);
     finished.store(true, std::memory_order_release);
@@ -381,10 +405,11 @@ struct Batch {
 
 inline constexpr auto STREAMLINE_PHASE_WAIT_MAX = std::chrono::milliseconds(67);
 
-// Only a final CUDA submission already in flight at the original deadline
-// can finish the group. At 2x that phase is also the first one.
+// Only an in-flight final phase may finish beyond the observed source
+// budget. At 2x that phase is also the first one.
 inline Clock::time_point StreamlinePhaseDeadline(const Batch& batch, uint32_t phase,
-                                                  Clock::time_point start, Clock::time_point deadline) noexcept {
+                                                  Clock::time_point start, Clock::time_point deadline,
+                                                  uint32_t resume_limit_us = 0) noexcept {
   if (batch.multiplier < vfg::MIN_MULTIPLIER || batch.multiplier > vfg::MAX_MULTIPLIER
       || phase != batch.multiplier - 1 || batch.FirstPhase() != 1 || batch.EndPhase() != batch.multiplier
       || batch.cancelled.load(std::memory_order_acquire) || batch.finished.load(std::memory_order_acquire)
@@ -392,13 +417,25 @@ inline Clock::time_point StreamlinePhaseDeadline(const Batch& batch, uint32_t ph
   const auto prior = (1u << phase) - 2u;
   if ((batch.ready_phases.load(std::memory_order_acquire) & prior) != prior
       || (batch.unavailable_phases.load(std::memory_order_acquire) & (prior | (1u << phase))) != 0) return deadline;
-  const auto submitted = batch.phases[phase - 1].entered[static_cast<size_t>(ModelStage::CUDA)].load(std::memory_order_acquire);
-  if (submitted == Clock::time_point{} || submitted > deadline) return deadline;
-  return std::min(deadline + std::chrono::milliseconds(1), start + STREAMLINE_PHASE_WAIT_MAX);
+  const auto started = [&](ModelStage stage) {
+    const auto at = batch.phases[phase - 1].entered[static_cast<size_t>(stage)].load(std::memory_order_acquire);
+    return at != Clock::time_point{} && at <= deadline;
+  };
+  auto limit = deadline;
+  if (started(ModelStage::CUDA)) limit += std::chrono::milliseconds(1);
+  // Immediately after a 1x/reset interval the measured period still
+  // describes 1x. SubmitPhase itself can straddle that deadline. Allow
+  // this tail the fixed group's applied Reflex period, measured once.
+  if (resume_limit_us && started(ModelStage::SUBMITTING)) {
+    const auto period = std::chrono::microseconds(resume_limit_us) * batch.multiplier;
+    limit = std::max(limit, start + period);
+  }
+  return std::min(limit, start + STREAMLINE_PHASE_WAIT_MAX);
 }
 
 inline bool WaitForStreamlinePhase(const Batch& batch, uint32_t phase, Clock::time_point start, Clock::time_point deadline,
-                                   bool nonblocking, auto&& cancelled, auto&& now, auto&& wait) noexcept {
+                                   bool nonblocking, auto&& cancelled, auto&& now, auto&& wait,
+                                   uint32_t resume_limit_us = 0) noexcept {
   const auto required = (1u << batch.multiplier) - 2u;
   auto limit = deadline;
   bool checked_tail = false;
@@ -412,7 +449,7 @@ inline bool WaitForStreamlinePhase(const Batch& batch, uint32_t phase, Clock::ti
     if (at >= limit) {
       if (checked_tail) return false;
       checked_tail = true;
-      limit = StreamlinePhaseDeadline(batch, phase, start, deadline);
+      limit = StreamlinePhaseDeadline(batch, phase, start, deadline, resume_limit_us);
       // Finish could have published the last bit while checking eligibility.
       continue;
     }
@@ -571,7 +608,8 @@ struct Worker {
 
   void CancelQueued(bool allocation_only = false) noexcept {
     std::erase_if(jobs, [&](const auto& job) {
-      if (allocation_only && !AllocationRefused(job->generation, job->variable_timing ? job->multiplier : 0)) return false;
+      if (allocation_only && (job->WaitingForRequest()
+          || !AllocationRefused(job->generation, job->variable_timing ? job->multiplier : 0))) return false;
       Cancel(*job);
       if (timing_generation == job->generation && calibration_input == job->input_value) {
         calibration_input.reset();
@@ -595,7 +633,7 @@ struct Worker {
     // B may be accepted before even the input fence is ready. Let one
     // ordinary pair time its first real Run after B, without publishing it.
     // Explicit teardown still cancels the job and interrupts its fence wait.
-    if (!stopping && availability == VfgAvailability::READY && timing_generation == batch.generation
+    if (!batch.on_demand && !stopping && availability == VfgAvailability::READY && timing_generation == batch.generation
         && !Timings(batch).first_phase_timed && !calibration_input && batch.input_value != 0
         && batch.base_presented.load(std::memory_order_acquire)
         && !batch.finished.load(std::memory_order_acquire) && !batch.cancelled.load(std::memory_order_acquire)) {
@@ -770,6 +808,12 @@ class Window {
  public:
   using ReadSettings = Settings (*)() noexcept;
 
+  struct StreamlineControl {
+    sl_output::DynamicControl mode{};
+    std::optional<uint32_t> multiplier;
+    uint32_t target = 0;
+  };
+
   struct PreparedModel {
     std::shared_ptr<Batch> batch;
     std::shared_ptr<Images> images;
@@ -777,6 +821,7 @@ class Window {
     ID3D12Fence* read_fence = nullptr;
     uint64_t read_value = 0, generation = 0, generator_revision = 0;
     bool layered = false;
+    StreamlineControl control{};
   };
 
   struct QueuedBase {
@@ -826,12 +871,25 @@ class Window {
     return reference;
   }
 
-  [[nodiscard]] Settings OutputSettings() const noexcept {
+  [[nodiscard]] Settings OutputSettings(StreamlineControl* control = nullptr) const noexcept {
     auto settings = settings_();
     if (streamline_) {
       auto& output = *streamline_;
-      std::scoped_lock lock(output.rate_mutex);
-      const auto selected = output.rate.Select(settings.multiplier, output.startup, output.maximum);
+      // A UI edit can change both the saved fixed rate and Dynamic while
+      // this pair is in flight. Keep the selected fallback with its mode,
+      // but still observe a disabled writer or a different model immediately.
+      StreamlineControl live;
+      auto& pair = control ? *control : live;
+      if (!pair.multiplier) {
+        pair.mode = output.session->CaptureDynamicControl();
+        std::scoped_lock lock(output.rate_mutex);
+        // Intake and budget probes must not replace a pending pair's intent.
+        auto preview = output.rate;
+        auto& rate = control ? output.rate : preview;
+        pair.multiplier = output.session->SelectMultiplier(rate, settings.multiplier, output.startup, output.maximum, pair.mode);
+        pair.target = rate.requested;
+      }
+      const auto selected = *pair.multiplier;
       settings.multiplier = selected != 0 ? selected : output.startup;
       settings.enabled = settings.enabled && output.surface_supported && selected != 0 && !output.session->Unavailable();
       settings.output_fps = 0;
@@ -872,7 +930,7 @@ class Window {
 
   PreparedModel PrepareModel(const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
                              const std::atomic_bool* cancelled = nullptr, ComPtr<IUnknown> clean_borrow = {},
-                             SourceRun run = {});
+                             SourceRun run = {}, const StreamlineControl* control = nullptr);
   bool HasCopyPackQueue() const noexcept { return packed_model_recordings_.has_value(); }
   void ReclaimModelCopies() noexcept {
     std::scoped_lock lock(model_mutex_);
@@ -1001,6 +1059,7 @@ class Window {
   struct Pending {
     Source source;
     SourceRun run;
+    StreamlineControl control{};
     DynamicDelivery delivery;
     uint64_t generator_revision = 0;
     ComPtr<ID3D12Resource> base;
@@ -1116,6 +1175,7 @@ class Window {
     std::array<std::shared_ptr<Batch>, vfg::OUTPUT_BANK_COUNT> direct_reads;
     ComPtr<ID3D12Device> retirement_device;
     bool surface_supported = false, pending_reads = false, display_drained = false, owns_session = false;
+    bool separate_compositor = false;
     uint32_t present_id = 0, startup = 0, maximum = 0;
     mutable std::mutex rate_mutex;
     mutable dlss_mfg::LiveRate rate;
@@ -1485,7 +1545,8 @@ inline void RunGeneratorWorker(Worker& worker) {
         worker.jobs.front()->Finish(true);
         worker.jobs.pop_front();
       }
-      if (generator == nullptr || worker.availability != VfgAvailability::READY || worker.jobs.empty()) {
+      if (generator == nullptr || worker.availability != VfgAvailability::READY || worker.jobs.empty()
+          || worker.jobs.front()->WaitingForRequest()) {
         worker.wake.wait(lock);
       } else if ((bank = available_bank()).has_value()) {
         break;
@@ -1590,6 +1651,24 @@ inline void RunGeneratorWorker(Worker& worker) {
 #else
     constexpr const vfg::RunTraceContext* run_trace = nullptr;
 #endif
+    const uint32_t bank_offset = *bank * vfg::MAX_OUTPUT_SLOTS;
+    if (batch.streamline_multiplier && batch.FirstPhase() == 1) {
+      // The worker already owns the bank and the requested denominator.
+      // Match SubmitPhase's allocation order: first, scratch, then the rest.
+      const auto count = batch.EndPhase() - 1;
+      for (uint32_t index = 0; index < count; ++index) {
+        const auto slot = bank_offset + (index == 0 ? 0u : (index == 1 ? count - 1 : index - 1));
+        if (generator->OutputSlot(slot).resource != nullptr) continue;
+        if (batch.cancelled.load(std::memory_order_acquire) || batch.output_closed.load(std::memory_order_acquire)
+            || images->input_ready->GetCompletedValue() >= batch.input_value) break;
+        const auto prepared = generator->PrepareOutputSlot(slot);
+        if (!prepared.Ok()) {
+          // Retain normal lazy allocation and direct export on memory pressure.
+          if (prepared.status != vfg::Status::OUTPUT_ALLOCATION_FAILED) error = prepared;
+          break;
+        }
+      }
+    }
     const auto input_status = worker.WaitForInput(images->input_ready.Get(), batch, &registered_input);
     if (FAILED(input_status)) {
       error = {input_status == DXGI_ERROR_DEVICE_REMOVED ? vfg::Status::DEVICE_REMOVED : vfg::Status::D3D12_FAILED,
@@ -1602,11 +1681,10 @@ inline void RunGeneratorWorker(Worker& worker) {
       }
       worker.NotifyOutput();
     }
-    if (input_status == S_OK && !batch.cancelled.load(std::memory_order_acquire)) {
+    if (input_status == S_OK && error.Ok() && !batch.cancelled.load(std::memory_order_acquire)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       observe_input();
 #endif
-      const uint32_t bank_offset = *bank * vfg::MAX_OUTPUT_SLOTS;
       std::optional<uint32_t> last_output_slot;
       if (batch.EndPhase() - batch.FirstPhase() > 1) {
         last_output_slot = bank_offset + batch.EndPhase() - 2;
@@ -1794,6 +1872,7 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
     streamline_ = std::make_unique<StreamlineOutput>();
     auto& output = *streamline_;
     output.session = std::move(session);
+    output.separate_compositor = input_queue_ != queue_ && input_queue_->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT;
     output.startup = settings_().multiplier;
     const auto maximum = output.session->host.MaximumInterpolations();
     output.maximum = maximum == 0 ? static_cast<uint32_t>(output.images.size())
@@ -2077,7 +2156,11 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
 #endif
   if (texture != nullptr && !MatchesSurface(texture->GetDesc(), surface_)) return E_INVALIDARG;
   const bool async_base = image == nullptr && pending_->async_intake;
-  auto* recording = display_recordings_.Start(nonblocking, &result, async_base);
+  const bool separate = staged != nullptr && pending_->batch->on_demand;
+  std::unique_lock model_lock(model_mutex_, std::defer_lock);
+  if (separate && (!streamline_->separate_compositor || !model_lock.try_lock())) return DXGI_ERROR_WAS_STILL_DRAWING;
+  auto& recordings = (separate ? model_recordings_ : display_recordings_);
+  auto* recording = recordings.Start(nonblocking, &result, async_base);
   if (recording == nullptr) return result;
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto slot_qpc = stamp();
@@ -2088,7 +2171,7 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
   }
   auto* gpu = (tracing ? &recording->output_sample : nullptr);
   if (gpu != nullptr) {
-    gpu->Start(worker_->device.Get(), queue_.Get(),
+    gpu->Start(worker_->device.Get(), (separate ? input_queue_.Get() : queue_.Get()),
                {.group = xefg_stage_timing::VFG_OUTPUT_COPY_GROUP, .epoch = pending_->source.epoch,
                 .sequence = pending_->source.sequence, .color_version = pending_->source.color_version}, 3);
     gpu->Mark(recording->commands.Get(), 0);
@@ -2099,8 +2182,10 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
   if (image != nullptr) {
     recording->images = pending_->images;
     recording->batch = pending_->batch;
-    recording->last_use = &recording->images->last_d3d_use;
-    recording->last_image_read = &recording->batch->last_display_read;
+    if (!separate) {
+      recording->last_use = &recording->images->last_d3d_use;
+      recording->last_image_read = &recording->batch->last_display_read;
+    }
     recording->source = image->buffer;
   } else {
     recording->source = texture;
@@ -2166,7 +2251,13 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
   }
   const auto close_qpc = stamp();
 #endif
-  result = display_recordings_.Submit(recording, deadline);
+  result = recordings.Submit(recording, deadline);
+  if (separate && recording->submitted) {
+    // The SDK reads the composited texture; only this earlier queue
+    // accesses the CUDA bank. A failed Signal still leaves a real read.
+    recording->batch->provider_input = worker_->model_done;
+    recording->batch->provider_value = recording->value;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (tracing) {
     const auto sealed_qpc = stamp();
@@ -2195,13 +2286,17 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
     // queue. The async owner publishes their independent tail after Present.
     if (async_base && FAILED(result)) return S_OK;
   }
-  if (result == S_OK && recording->completion == display_recordings_.Fence()) {
+  if (result == S_OK && recording->completion == recordings.Fence()) {
     *last_read = recording->value;
   }
   return result;
 }
 
 inline void Window::ResetHistory() noexcept {
+  if (streamline_) {
+    std::scoped_lock lock(streamline_->rate_mutex);
+    streamline_->rate.RecordFixed(false);
+  }
   if (pending_.has_value()) {
     CloseInterpolation(*pending_, InterpolationEnd::NO_SLOT);
   }
@@ -2234,9 +2329,15 @@ inline void Window::ResetHistory() noexcept {
 }
 
 inline void Window::ApplySettings(Settings settings, bool ordered_run) noexcept {
+  const bool rate_changed = !ordered_run && current_settings_.multiplier != settings.multiplier;
   if (current_settings_.enabled != settings.enabled || current_settings_.model != settings.model
-      || (!ordered_run && current_settings_.multiplier != settings.multiplier)) {
+      || (rate_changed && !streamline_)) {
     ResetHistory();
+  } else if (rate_changed) {
+    // Start the new rate's DXGI counters without breaking the physical B
+    // history that Streamline needs to keep interpolation active.
+    ++generation_;
+    generated_presents_ = 0;
   }
   if (current_settings_.output_fps != settings.output_fps) {
     AdvancePacingEpoch();
@@ -2257,11 +2358,13 @@ inline bool Window::ApplyModelSettings(Settings settings, const SourceRun& run) 
   settings.output_fps = 0;
   settings.prefer_driver_pacing = false;
   settings.dynamic = {};
-  const bool changed = model_settings_.enabled != settings.enabled || model_settings_.model != settings.model
-      || (run.multiplier == 0 && model_settings_.multiplier != settings.multiplier);
+  const bool model_changed = model_settings_.enabled != settings.enabled || model_settings_.model != settings.model;
+  const bool changed = model_changed || (run.multiplier == 0 && model_settings_.multiplier != settings.multiplier);
   const bool admit = settings.enabled && surface_.SupportsInterpolation();
   std::unique_lock lock(worker_->mutex);
-  const bool graphics_context = admit && fixed_two && worker_->graphics_context_device != nullptr
+  // Streamline can change its phase count every pair. Keep one scheduling
+  // context across those changes, including switches to and from fixed rates.
+  const bool graphics_context = admit && (fixed_two || streamline_ != nullptr) && worker_->graphics_context_device != nullptr
       && !worker_->graphics_context_unavailable;
   const bool same_model = (admit && worker_->request.enabled && worker_->request.surface == surface_
                            && worker_->request.model == settings.model);
@@ -2278,8 +2381,12 @@ inline bool Window::ApplyModelSettings(Settings settings, const SourceRun& run) 
   }
   const bool request_changed = (worker_->request.enabled != admit || (admit && (!same_model || context_change)));
   if (changed) {
-    worker_->CancelBatches();
-    model_history_.reset();
+    // A private SL rate edit changes timing and allocation accounting.
+    // BindPair chooses the new phase count on the same two source images.
+    if (!streamline_ || model_changed) {
+      worker_->CancelBatches();
+      model_history_.reset();
+    }
     ++model_generation_;
   }
   model_settings_ = settings;
@@ -2315,7 +2422,9 @@ inline void Window::PublishStatus() noexcept {
       std::scoped_lock lock(output.rate_mutex);
       rate = output.rate.status;
     }
-    if (rate.delivered != 0) status.multiplier = rate.delivered;
+    if (rate.delivered != 0 || rate.dynamic.enabled || rate.driver_override) {
+      status.multiplier = rate.delivered;
+    }
     output.status.rate = rate;
     if (output.published_rate != rate
         && SUCCEEDED(chain_->SetPrivateData(dlss_mfg::LIVE_RATE_DXGI, sizeof(rate), &rate))) {
@@ -2851,13 +2960,16 @@ inline void Window::ObserveOutput() noexcept {
 
 inline Window::PreparedModel Window::PrepareModel(
     const WindowFrameDx12& frame, std::shared_ptr<const SourceTextures> textures,
-    const std::atomic_bool* cancelled, ComPtr<IUnknown> clean_borrow, SourceRun run) {
+    const std::atomic_bool* cancelled, ComPtr<IUnknown> clean_borrow, SourceRun run,
+    const StreamlineControl* control) {
   std::scoped_lock admission(model_mutex_);
   if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return {};
-  const auto settings = OutputSettings();
+  auto selected = (control ? *control : StreamlineControl{});
+  const auto settings = OutputSettings(&selected);
   const auto multiplier = run.Multiplier(settings);
+  const bool on_demand = selected.mode.on_demand;
   const bool model_configured = ApplyModelSettings(settings, run);
-  PreparedModel prepared{.generation = model_generation_};
+  PreparedModel prepared{.generation = model_generation_, .control = selected};
   if (!settings.enabled || !frame.enabled) {
     model_history_.reset();
     return prepared;
@@ -2901,7 +3013,7 @@ inline Window::PreparedModel Window::PrepareModel(
     std::shared_lock lock(worker_->mutex);
     prepared.generator_revision = worker_->request.revision;
     if (worker_->availability != VfgAvailability::READY || worker_->images == nullptr
-        || worker_->AllocationRefused(model_generation_, run.dynamic ? multiplier : 0)) {
+        || (!on_demand && worker_->AllocationRefused(model_generation_, run.dynamic ? multiplier : 0))) {
       prepared.result = (worker_->availability == VfgAvailability::WARMING ? WindowResult::WARMING : WindowResult::FAILED);
       return prepared;
     }
@@ -2935,7 +3047,7 @@ inline Window::PreparedModel Window::PrepareModel(
   bool media_full_color = false;
   bool media_clean = false;
   if (previous && frame.media.identified && previous->source.media_clock == frame.media.clock) {
-    media_clean = multiplier % 2 == 0 && frame.media.interpolation_ui_known
+    media_clean = !on_demand && multiplier % 2 == 0 && frame.media.interpolation_ui_known
         && has_scene(current) && has_scene(*previous)
         && (current.textures->media_ui == nullptr || valid_layer(current.textures->media_ui.Get()));
     // Both sources have their complete color from the same stage. An extra
@@ -2948,7 +3060,10 @@ inline Window::PreparedModel Window::PrepareModel(
     prepared.result = WindowResult::MEDIA_BASE_ONLY;
     return prepared;
   }
-  const bool ordinary_layer = !frame.media.identified && current.premultiplied_ui && has_scene(current)
+  // Inside a proxy Present its own queue can already be waiting for the
+  // callback. With no independent compositor use both complete colors.
+  const bool ordinary_layer = (!on_demand || streamline_->separate_compositor)
+      && !frame.media.identified && current.premultiplied_ui && has_scene(current)
       && valid_layer(current.textures->ui.Get()) && (!previous || (previous->premultiplied_ui && has_scene(*previous)
           && valid_layer(previous->textures->ui.Get())));
   const bool clean = ordinary_layer || media_clean;
@@ -3079,16 +3194,19 @@ inline Window::PreparedModel Window::PrepareModel(
   batch->current = *current_input;
   batch->reference_sequence = previous->source.sequence;
   batch->multiplier = multiplier;
-  batch->variable_timing = run.dynamic;
+  batch->on_demand = on_demand;
+  batch->streamline_multiplier = streamline_ ? multiplier : 0;
+  batch->variable_timing = run.dynamic || on_demand;
   batch->model = settings.model;
   batch->input_value = input_value;
   batch->media = media;
   batch->media_full_color = media_full_color;
-  const auto queued = Clock::now();
-  batch->queued_at = queued;
-  for (auto phase = batch->FirstPhase(); phase < batch->EndPhase(); ++phase) {
-    batch->phases[phase - 1].Enter(ModelStage::QUEUED, queued);
-  }
+  // Only the matching SimulationStart can authorize work before Evaluate.
+  // A missing interval or a 1x decision keeps the pair available but idle.
+  const auto early = (on_demand ? streamline_->session->EarlyMultiplier(frame.source_epoch, frame.source_sequence,
+                                                                         multiplier, selected.mode.options)
+                                 : 0u);
+  if (!on_demand) batch->QueuePhases(multiplier);
 #if defined(NR_NEXUS_DEV_CONTROL)
   batch->run_trace = {.physical_swapchain = reinterpret_cast<uintptr_t>(chain_.Get()),
       .model_generation = batch->generation, .source_epoch = frame.source_epoch,
@@ -3106,9 +3224,14 @@ inline Window::PreparedModel Window::PrepareModel(
     // published. A delayed pack may retire, but must not register a new Run.
     if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) return prepared;
     if (worker_->images != images || worker_->availability != VfgAvailability::READY
-        || worker_->AllocationRefused(model_generation_, run.dynamic ? multiplier : 0)) {
+        || (!on_demand && worker_->AllocationRefused(model_generation_, run.dynamic ? multiplier : 0))) {
       prepared.result = WindowResult::FAILED;
       return prepared;
+    }
+    if (early >= vfg::MIN_MULTIPLIER && early <= vfg::MAX_MULTIPLIER && early - 1 <= streamline_->maximum
+        && (streamline_->separate_compositor || (!batch->overlay && surface_.format == surface_.GeneratorFormat()))
+        && !worker_->AllocationRefused(model_generation_, early)) {
+      batch->QueuePhases(early);
     }
     batch->queued_behind_model = !worker_->jobs.empty()
         || (worker_->active_batch != nullptr && !worker_->active_batch->finished.load(std::memory_order_acquire));
@@ -3132,7 +3255,10 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (arrival_qpc == 0 && xefg_stage_timing::Enabled()) arrival_qpc = xefg_stage_timing::Qpc();
 #endif
-  const auto settings = OutputSettings();
+  // The asynchronous model may have been admitted before a live mode switch.
+  // Keep its options through the corresponding B, including a busy retry.
+  auto control = (prepared_model ? prepared_model->control : StreamlineControl{});
+  const auto settings = OutputSettings(&control);
   ApplySettings(settings, run.multiplier != 0);
   if (pending_ || frame.discontinuity || (history_ && (history_->epoch != frame.source_epoch
       || history_->sequence + 1 != frame.source_sequence || history_->color_version >= frame.color_version))) {
@@ -3154,7 +3280,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
         .complete_base = frame.complete_base, .clean = frame.final_color, .ui = frame.ui,
         .media_ui = frame.media.interpolation_ui, .producer = frame.producer_fence,
         .full_value = frame.producer_value, .clean_value = frame.producer_value,
-    }), nullptr, {}, run);
+    }), nullptr, {}, run, &control);
     if (direct.read_value != 0) {
       receipt->first_read_fence = direct.read_fence;
       receipt->first_read_value = direct.read_value;
@@ -3165,6 +3291,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   presented_model_generation_ = model.generation;
   auto& pending = pending_.emplace();
   pending.run = run;
+  pending.control = control;
   pending.generator_revision = model.generator_revision;
   pending.delivery.nr_edited = frame.nr_edited;
   pending.base = frame.complete_base;
@@ -3201,10 +3328,13 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   if (pending.batch != nullptr) {
     pending.next_phase = pending.batch->FirstPhase();
     if (history_ && history_->sequence == pending.batch->reference_sequence && frame.enabled
-        && settings.enabled && run.Multiplier(settings) == pending.batch->multiplier && settings.model == pending.batch->model
+        && settings.enabled && run.Multiplier(settings) == pending.batch->ConfiguredMultiplier()
+        && settings.model == pending.batch->model
         && !pending.batch->cancelled.load(std::memory_order_acquire)) {
-      ++counters_.generated_dispatches;
-      receipt->generation_scheduled = true;
+      if (!pending.batch->on_demand) {
+        ++counters_.generated_dispatches;
+        receipt->generation_scheduled = true;
+      }
     } else {
       CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
       receipt->result = WindowResult::WARMING;
@@ -3622,7 +3752,7 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
     return SUCCEEDED(static_cast<HRESULT>(counters_.sdk_return_code)) && counters_.enabled && current_settings_.enabled
         && pending.source.epoch != 0 && pending.source.sequence != 0
         && (backpressure == nullptr || !backpressure->Cancelled())
-        && SamePhysicalSettings(OutputSettings(), current_settings_, pending.run);
+        && SamePhysicalSettings(OutputSettings(&pending.control), current_settings_, pending.run);
   };
   const auto cancelled = [&] {
     return batch->cancelled.load(std::memory_order_acquire) || !active();
@@ -3632,21 +3762,46 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
   auto* gui = (batch == nullptr || !batch->overlay ? nullptr
                : batch->media ? batch->overlay->media_ui.Get() : batch->overlay->ui.Get());
   const bool packed = gui == nullptr && surface_.format == surface_.GeneratorFormat();
-  // VFG publishes individual CUDA completions. SL accepts exactly one ordered
-  // group. Only GUI composition or conversion needs intermediate textures.
-  // The watchdog bounds a stalled model's hold on B.
+  const bool on_demand = batch && batch->on_demand;
+  const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+  // Enter the proxy as soon as the first packed phase is ready. Waiting
+  // for the last one here can bunch consecutive groups at the pacing input.
+  // Following 1x, NGX can reset its first request before any CUDA work is ready.
+  const bool prequeued = batch && !on_demand && !nonblocking && packed && history_;
+  const bool stage_first = prequeued && !history_->defer_fixed && batch->multiplier > 2;
+  const bool deferred = on_demand || stage_first || (prequeued && history_->defer_fixed);
+  sl_output::Submission submission;
+  bool provider_reset = false;
   bool blocking_wait_failed = false;
-  const auto stage = [&] {
-    if (free_read == output.direct_reads.end() || batch == nullptr || pending.interpolation_closed
-        || !pending.images || !history_ || batch->reference_sequence != history_->sequence
-        || batch->multiplier < vfg::MIN_MULTIPLIER
-        || batch->multiplier - 1 > output.maximum || batch->FirstPhase() != 1
-        || batch->EndPhase() != batch->multiplier || cancelled()) return false;
-    const auto budget = source_period_ > Clock::duration{}
-        ? std::clamp<Clock::duration>(source_period_ * 2, std::chrono::milliseconds(17), STREAMLINE_PHASE_WAIT_MAX)
-        : std::chrono::milliseconds(33);
-    const auto start = Clock::now();
-    const auto deadline = start + budget;
+  Clock::time_point start{}, deadline{};
+  const auto textures_available = [&] {
+    return output.input_value == 0
+        || SUCCEEDED(WaitForStreamlineRead(output.input_fence.Get(), output.input_value, true));
+  };
+  // Staging and Evaluate share one budget, including any separate GUI composition.
+  auto acquire = [&](const sl_output::PhaseRequest& request) noexcept -> sl_output::PhaseOutput {
+    const auto phase = request.index;
+    if (request.reset || request.count > images.size() || phase == 0 || phase > request.count || cancelled()) return {};
+    if (start == Clock::time_point{}) {
+      start = Clock::now();
+      deadline = start + (source_period_ > Clock::duration{}
+          ? std::clamp<Clock::duration>(source_period_ * 2, std::chrono::milliseconds(17), STREAMLINE_PHASE_WAIT_MAX)
+          : std::chrono::milliseconds(33));
+      if (on_demand) {
+        std::unique_lock lock(worker_->mutex);
+        if (batch->cancelled.load(std::memory_order_acquire) || worker_->images != pending.images
+            || worker_->availability != VfgAvailability::READY
+            || worker_->AllocationRefused(batch->generation, request.count + 1)) return {};
+        if (batch->WaitingForRequest() || batch->multiplier != request.count + 1) {
+          // Once dispatched, the SDK owns one immutable denominator. Never
+          // reinterpret its ordinals or launch a second Run for the same B.
+          if (std::ranges::find(worker_->jobs, pending.batch) == worker_->jobs.end()) return {};
+          batch->QueuePhases(request.count + 1);
+          worker_->wake.notify_all();
+        }
+      }
+    }
+    if (request.count + 1 != batch->multiplier) return {};
     const auto wait = [&](Clock::time_point at, Clock::time_point limit) noexcept -> DWORD {
       auto* changed = worker_->output_changed.get();
       const auto remaining = limit - at;
@@ -3667,58 +3822,116 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
       const auto result = WaitForMultipleObjects(2, events, FALSE, 1);
       return result == WAIT_OBJECT_0 + 1 ? WAIT_TIMEOUT : result;
     };
-    const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+    // Host freezes the applied interval before dispatching Evaluate. No
+    // live setting or previous group's reported multiplier can supply it.
+    const auto& interval = submission.host;
+    const auto resume_limit = prequeued && history_->defer_fixed && !interval.reflex_limit_refused
+        ? interval.reflex_limit_us : 0u;
+    if (!WaitForStreamlinePhase(*batch, phase, start, deadline, nonblocking,
+                                [&] { return !active(); }, Clock::now, wait, resume_limit)) {
+      blocking_wait_failed = !nonblocking;
+      return {};
+    }
+    const auto index = phase - 1;
+    const auto ready = batch->ready_values[index];
+    const auto completed = pending.images->image_ready->GetCompletedValue();
+    if (ready == 0 || completed == UINT64_MAX || completed < ready) return {};
+    const auto& source = batch->outputs[index];
+    if (packed) return {.image = source.buffer.Get(), .footprint = source.footprint};
+    if (output.input_value != 0) {
+      if (!textures_available()) return {};
+      output.input_fence.Reset();
+      output.input_value = 0;
+    }
+    auto& image = output.images[index];
+    if (image == nullptr) {
+      constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+          .Width = surface_.width, .Height = surface_.height, .DepthOrArraySize = 1, .MipLevels = 1,
+          .Format = surface_.format, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+      if (FAILED(worker_->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+              D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&image)))) return {};
+    }
+    uint64_t read = 0;
+    const auto copied = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &source, gui, nonblocking || on_demand,
+                                         nullptr, &read, (on_demand ? deadline : Clock::time_point{}), image.Get());
+    if (on_demand) {
+      // The SL list belongs to a different queue. On a timeout the recording
+      // retains this texture and the next group must use a fresh destination.
+      auto* fence = worker_->model_done.Get();
+      if (copied == S_OK && read != 0 && fence->GetCompletedValue() < read
+          && SUCCEEDED(fence->SetEventOnCompletion(read, worker_->output_changed.get()))) {
+        while (fence->GetCompletedValue() < read && !cancelled()) {
+          const auto now = Clock::now();
+          if (now >= deadline || wait(now, deadline) == WAIT_FAILED) break;
+        }
+      }
+      const auto done = fence->GetCompletedValue();
+      if (copied != S_OK || read == 0 || done == UINT64_MAX || done < read) {
+        image.Reset();
+        return {};
+      }
+    }
+    if (copied != S_OK || cancelled()) return {};
+    return {.image = image.Get()};
+  };
+  const auto stage = [&] {
+    if (free_read == output.direct_reads.end() || batch == nullptr || pending.interpolation_closed
+        || !pending.images || !history_ || batch->reference_sequence != history_->sequence
+        || batch->multiplier < vfg::MIN_MULTIPLIER
+        || batch->multiplier - 1 > output.maximum || batch->FirstPhase() != 1
+        || batch->EndPhase() != batch->multiplier || cancelled()) return false;
+    if (stage_first) {
+      return acquire({.count = batch->multiplier - 1, .index = 1}).image != nullptr;
+    }
+    if (deferred) {
+      return !nonblocking && (packed || (output.separate_compositor && textures_available()));
+    }
     for (uint32_t phase = 1; phase < batch->multiplier; ++phase) {
-      if (!WaitForStreamlinePhase(*batch, phase, start, deadline, nonblocking,
-                                  [&] { return !active(); }, Clock::now, wait)) {
-        blocking_wait_failed = !nonblocking;
-        return false;
-      }
-      const auto index = phase - 1;
-      const auto ready = batch->ready_values[index];
-      const auto completed = pending.images->image_ready->GetCompletedValue();
-      if (ready == 0 || completed == UINT64_MAX || completed < ready) return false;
-      const auto& source = batch->outputs[index];
-      if (packed) {
-        images[index] = source.buffer.Get();
-        footprints[index] = source.footprint;
-        continue;
-      }
-      // Check as late as possible, when I1 can actually overwrite the
-      // composited textures. A busy texture drops only this optional group.
-      if (index == 0 && output.input_value != 0) {
-        if (!output.input_fence || output.input_fence->GetCompletedValue() < output.input_value) return false;
-        output.input_fence.Reset();
-        output.input_value = 0;
-      }
-      auto& image = output.images[index];
-      if (image == nullptr) {
-        constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-        const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            .Width = surface_.width, .Height = surface_.height, .DepthOrArraySize = 1, .MipLevels = 1,
-            .Format = surface_.format, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-        if (FAILED(worker_->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&image)))) return false;
-      }
-      uint64_t read = 0;
-      if (CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &source, gui, nonblocking,
-                           nullptr, &read, {}, image.Get()) != S_OK) return false;
-      images[index] = image.Get();
+      const auto result = acquire({.count = batch->multiplier - 1, .index = phase});
+      if (!result.image) return false;
+      images[phase - 1] = result.image;
+      if (result.footprint) footprints[phase - 1] = *result.footprint;
     }
     return !cancelled();
   };
   const bool staged = stage();
+  // An expired blocking wait leaves only B, even on a busy retry. Close
+  // before Present so late input cannot start an unused calibration Run.
+  if (!staged && blocking_wait_failed) CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
   const bool paced = active();
-  const auto count = staged && paced ? batch->multiplier - 1 : 0u;
+  const auto count = staged && paced ? batch->ConfiguredMultiplier() - 1 : 0u;
+  bool supplied = count != 0 && !deferred;
   if (++output.present_id == 0) ++output.present_id;
   sl_output::Inputs inputs;
   inputs.frame = {.base = {.texture = pending.base.Get(), .state = pending.base_state},
                   .source_epoch = pending.source.epoch, .source_sequence = pending.source.sequence,
                   .color_version = pending.source.color_version, .present_id = output.present_id,
-                  .interpolations = count, .color_space = surface_.space, .enabled = count != 0, .color_only = true};
+                  .interpolations = count, .color_space = surface_.space, .enabled = count != 0, .color_only = true,
+                  .dynamic = pending.control.mode.options};
+  inputs.dynamic_snapshot = true;
   inputs.frame.constants.resetHistory = history_ ? 0u : 1u;
-  if (packed && count != 0) inputs.footprints = std::span(footprints).first(count);
-  sl_output::Submission submission;
+  auto provide = [&](const sl_output::PhaseRequest& request) noexcept {
+    if (request.reset) provider_reset = true;
+    const auto phase = acquire(request);
+    if (phase.image) {
+      supplied = true;
+    } else {
+      // A declined group cannot consume later phases. Stop the worker now,
+      // even if Streamline spends more time in the remaining callbacks.
+      std::unique_lock lock(worker_->mutex);
+      worker_->Cancel(*batch);
+      worker_->wake.notify_all();
+    }
+    return phase;
+  };
+  if (deferred && count != 0) {
+    inputs.phases = {.context = &provide, .acquire = [](void* context, const sl_output::PhaseRequest& request) noexcept {
+      return (*static_cast<decltype(provide)*>(context))(request);
+    }};
+  } else if (packed && count != 0) {
+    inputs.footprints = std::span(footprints).first(count);
+  }
   HRESULT result = S_OK;
   // Passing no source releases SL's resources. A previous busy or rejected
   // Present can still have a GPU input read even if it delivered no image.
@@ -3737,39 +3950,55 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
     std::scoped_lock lock(flip_mutex_);
     if (base_attempted != nullptr) *base_attempted = true;
     result = output.session->Present(chain_.Get(), sync, flags, paced ? &inputs : nullptr,
-                                     std::span(images).first(count), &submission);
+                                     std::span(images).first(deferred ? 0u : count), &submission);
     if (count != 0) output.pending_reads = true;
+    if (on_demand && count != 0 && !batch->WaitingForRequest()) ++counters_.generated_dispatches;
   }
   HRESULT retirement = S_OK;
-  if (packed && count != 0) {
-    batch->provider_input = std::move(submission.host.input_fence);
-    batch->provider_value = submission.host.input_value;
-    *free_read = pending.batch;
-    retirement = display_recordings_.SealProviderRead(*batch, *pending.images);
-    if (FAILED(retirement)) counters_.sdk_return_code = static_cast<uint32_t>(retirement);
-  } else if (count != 0 && submission.host.input_value != 0) {
-    output.input_fence = std::move(submission.host.input_fence);
-    output.input_value = submission.host.input_value;
+  if (count != 0 && supplied) {
+    if (packed || submission.host.input_value == 0) {
+      retirement = display_recordings_.SealProviderRead(*batch, *pending.images);
+      if (FAILED(retirement)) counters_.sdk_return_code = static_cast<uint32_t>(retirement);
+    }
+    if (packed) {
+      batch->provider_input = std::move(submission.host.input_fence);
+      batch->provider_value = submission.host.input_value;
+      *free_read = pending.batch;
+    } else if (submission.host.input_value != 0) {
+      output.input_fence = std::move(submission.host.input_fence);
+      output.input_value = submission.host.input_value;
+    } else {
+      // SL's default queue mode orders the presenting queue after the
+      // proxy. A different queue must observe that tail before reusing I.
+      output.input_fence = (worker_->display_tail ? worker_->display_tail : worker_->d3d_done);
+      output.input_value = batch->last_display_read.load(std::memory_order_acquire);
+    }
   }
-  // Busy owes only B after provider submission or a failed blocking wait.
-  // Never replay recorded reads or restart the watchdog on a retry.
-  if (result == DXGI_ERROR_WAS_STILL_DRAWING && (count != 0 || blocking_wait_failed)) {
+  // A busy B after provider submission must not replay recorded reads.
+  if (result == DXGI_ERROR_WAS_STILL_DRAWING && count != 0) {
     CloseInterpolation(pending, InterpolationEnd::NO_SLOT);
   }
   const bool confirmed = result == S_OK && SUCCEEDED(retirement) && count != 0 && submission.interpolated
-      && submission.host.presented == count + 1;
+      && supplied && submission.host.presented == batch->multiplier;
   {
     std::scoped_lock lock(output.rate_mutex);
-    if (confirmed) output.rate.status.delivered = count + 1;
+    submission.interpolated = confirmed;
+    output.session->UpdateRate(&output.rate.status, submission, result);
+    // Only AcceptBase publishes this to the immediately following pair.
+    const auto& rate = output.rate.status;
+    pending.source.defer_fixed = (rate.dynamic.enabled && rate.delivered == 1)
+        || (provider_reset && submission.host.enabled && submission.host.state_valid && submission.host.status == 0
+            && submission.host.result == sl::Result::eOk && !submission.provider.incomplete && !submission.provider.rejected);
+    output.rate.RecordFixed(confirmed && !pending.control.mode.on_demand && submission.host.result == sl::Result::eOk);
     const auto rejected = output.session->TakeRejectedInterpolations();
-    if (rejected != 0) output.rate.Refuse(rejected + 1);
+    if (rejected != 0 && pending.control.target == rejected + 1) output.rate.Refuse(rejected + 1);
   }
   pacing_owner_ = confirmed ? PacingOwner::STREAMLINE : PacingOwner::UNCONFIRMED;
   counters_.last_present_result = result;
   receipt->generation_scheduled = confirmed;
   if (confirmed) {
-    generated_presents_ += count;
-    counters_.generated_callbacks += count;
+    generated_presents_ += submission.host.presented - 1;
+    counters_.generated_callbacks += submission.host.presented - 1;
     pending.next_phase = batch->EndPhase();
     receipt->result = WindowResult::READY;
   } else if (receipt->result == WindowResult::READY) {
@@ -3778,7 +4007,7 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
   if (result != DXGI_ERROR_WAS_STILL_DRAWING) {
     CloseInterpolation(pending, result == S_OK ? InterpolationEnd::BASE_PRESENTED : InterpolationEnd::BASE_FAILED);
     if (result == S_OK) {
-      closed_mode_ = confirmed ? ClosedMode{.multiplier = count + 1, .model = batch->model} : ClosedMode{};
+      closed_mode_ = confirmed ? ClosedMode{.multiplier = submission.host.presented, .model = batch->model} : ClosedMode{};
       AcceptBase(pending, receipt);
     } else {
       ResetHistory();
@@ -3830,7 +4059,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     }
   };
   if (streamline_) {
-    ApplySettings(OutputSettings(), pending.run.multiplier != 0);
+    ApplySettings(OutputSettings(&pending.control), pending.run.multiplier != 0);
     if (pending.copied_to != chain_->GetCurrentBackBufferIndex()) {
       const auto copied = PrepareBaseCopy(pending, nonblocking);
       if (copied != S_OK) return base_copy_failed(copied);

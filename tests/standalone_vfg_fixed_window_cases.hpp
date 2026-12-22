@@ -48,9 +48,10 @@ struct WindowPacingFixture {
                        .space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020};
     const auto& request = window.worker_->request;
     Settings chosen{.enabled = true, .multiplier = 2, .output_fps = 116};
+    window.worker_->graphics_context_device = GraphicsContextCandidate(gpu->device.Get(), false, false);
     window.ApplyModelSettings(chosen);
-    Check(request.enabled && !request.graphics_context, "DX11 Bridge kept independent CUDA");
-    window.worker_->graphics_context_device = gpu->device;
+    Check(request.enabled && !request.graphics_context, "standalone bridge requested a graphics context");
+    window.worker_->graphics_context_device = GraphicsContextCandidate(gpu->device.Get(), true, false);
     window.ApplyModelSettings(chosen);
     Check(request.graphics_context, "native DX12 fixed2 requested the graphics-context route");
     const auto native_revision = request.revision;
@@ -103,6 +104,91 @@ struct WindowPacingFixture {
     window.ApplyModelSettings(chosen);
     Check(!request.graphics_context && request.revision == fallback_revision,
           "a driver or SDK fallback restarted the independent context");
+
+    window.streamline_ = std::make_unique<Window::StreamlineOutput>();
+    chosen.multiplier = 6;
+    Check(window.ApplyModelSettings(chosen) && !request.graphics_context && request.revision == fallback_revision,
+          "a private Streamline rate edit retried an unavailable graphics context");
+    window.worker_->graphics_context_unavailable = false;
+    window.worker_->graphics_context_device = GraphicsContextCandidate(nullptr, false, true);
+    Check(window.ApplyModelSettings(chosen) && !request.graphics_context,
+          "a private Streamline bridge requested a graphics context without a native device");
+    window.worker_->graphics_context_device = GraphicsContextCandidate(gpu->device.Get(), false, true);
+    Check(window.ApplyModelSettings(chosen) && request.graphics_context,
+          "private Streamline fixed6 ignored its bridge device");
+    const auto private_revision = request.revision;
+    window.worker_->input_cancelled.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    Check(window.worker_->input_cancelled != nullptr, "VFG cancellation event");
+    auto active_pair = std::make_shared<Batch>();
+    auto queued_pair = std::make_shared<Batch>();
+    window.worker_->active_batch = active_pair;
+    window.worker_->jobs.push_back(queued_pair);
+    chosen.multiplier = 2;
+    Check(window.ApplyModelSettings(chosen, admitted_fixed) && request.graphics_context
+              && request.revision == private_revision,
+          "switching private Streamline to fixed2 rebuilt the generator context");
+    Check(!active_pair->cancelled.load() && !queued_pair->cancelled.load() && window.worker_->jobs.size() == 1,
+          "preparing a new private Streamline rate invalidated the preceding pair");
+    chosen.multiplier = 6;
+    Check(window.ApplyModelSettings(chosen, {.multiplier = 6, .admission = 19}) && request.graphics_context
+              && request.revision == private_revision,
+          "a private Streamline pair depending on native phase requests rebuilt the generator context");
+    chosen.enabled = false;
+    Check(window.ApplyModelSettings(chosen) && active_pair->cancelled.load() && queued_pair->cancelled.load()
+              && window.worker_->jobs.empty(),
+          "disabling private Streamline failed to cancel previously admitted work");
+  }
+
+  static void CheckStreamlineMotion() {
+    using d3d12_test::Check;
+    standalone_vfg_window_cases::StreamlineSession session(nullptr);
+    AsyncWindow window(+[]() noexcept { return Settings{}; });
+    window.session_ = &session;
+    auto& slot = window.slots_[0];
+    slot.motion_pair = 10;
+    slot.frame.source_epoch = 2;
+    slot.frame.source_sequence = 11;
+    window.status_ = {.backend_sequence = 3, .generated_callbacks = 4, .last_source_epoch = 2, .last_source_sequence = 11};
+    WindowReceiptDx12 receipt{.backend_sequence = 3};
+    sl_output::Submission submission;
+    auto& host = submission.host;
+    host.enabled = host.state_valid = host.dynamic.enabled = true;
+    host.presented = 1;
+    const auto accepted = [&](HRESULT result = S_OK, HRESULT sealed = S_OK) {
+      session.UpdateRate(&window.writer_status_.rate, submission, result);
+      return window.AcceptMotion(slot, receipt, result, sealed, 4);
+    };
+    Check(accepted(), "a confirmed dynamic 1x B lost its measured motion");
+    Check(!accepted(DXGI_ERROR_WAS_STILL_DRAWING) && !accepted(S_OK, E_FAIL), "an uncommitted B contributed motion");
+    receipt.backend_sequence = 2;
+    Check(!accepted(), "an earlier physical B supplied a motion receipt");
+    receipt.backend_sequence = 3;
+    ++slot.frame.source_epoch;
+    Check(!accepted(), "motion crossed an epoch");
+    --slot.frame.source_epoch;
+    ++slot.frame.source_sequence;
+    Check(!accepted(), "motion crossed a source");
+    --slot.frame.source_sequence;
+    slot.motion_pair = 0;
+    Check(!accepted(), "a missing motion sample was accepted");
+    slot.motion_pair = 10;
+    host.state_valid = false;
+    Check(!accepted(), "missing SL state was treated as native 1x");
+    host.state_valid = true;
+    submission.provider.evaluations = submission.provider.disabled = 1;
+    Check(!accepted(), "a disabled NGX request was treated as native 1x");
+    submission.provider = {};
+    host.dynamic.enabled = false;
+    session.SetDynamicControl(nullptr, true);
+    Check(!accepted(), "a driver profile hint was treated as an observed dynamic decision");
+    host.driver.dynamic = true;
+    Check(!accepted(), "a failed sleep query cannot confirm the driver decision");
+    host.driver.result = 0;
+    Check(accepted(), "a confirmed driver 1x B lost its measured motion");
+    window.session_ = nullptr;
+    Check(!accepted(), "a non-SL B reused a previous writer's motion decision");
+    ++window.status_.generated_callbacks;
+    Check(accepted(), "a generated group lost its measured motion");
   }
 
   static void CheckReusableSourceSnapshots(d3d12_test::Gpu* gpu) {

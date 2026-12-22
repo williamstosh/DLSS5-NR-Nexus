@@ -8,8 +8,10 @@
 #include <format>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "../driver_game_settings.hpp"
+#include "../temporal/dlss_mfg_live_rate.hpp"
 #include "widgets.hpp"
 
 namespace renodx::addons::dlss5::ui::driver_settings {
@@ -20,10 +22,26 @@ struct Operation {
   decltype(&drs::Write) write;
   std::optional<drs::Kind> kind;
   std::optional<uint32_t> value;
+  bool select_global = false;
   HMODULE module = nullptr;
   std::atomic_bool done = false;
   std::optional<int32_t> write_status;
   drs::Snapshot snapshot;
+
+  void ConfirmFpsReadback() noexcept {
+    const bool confirmed = drs::HasFpsValue(snapshot);
+    const auto& fps = snapshot.fps;
+    if (kind == drs::Kind::FPS_LIMIT && write_status == 0) {
+      const bool missing = snapshot.status == 0 && drs::IsMissing(fps);
+      const bool matches = value ? (confirmed && !fps.inherited && *value == fps.value)
+                                 : (missing || (confirmed && fps.inherited));
+      if (!matches) write_status = -1;
+    }
+    // The Global preview cannot confirm the effective application setting.
+    if (!confirmed || !write_status || write_status == 0) {
+      drs::saved_limit.store(confirmed ? fps.value : UINT32_MAX, std::memory_order_release);
+    }
+  }
 
   static void CALLBACK Run(PTP_CALLBACK_INSTANCE instance, void* context) noexcept {
     std::unique_ptr<std::shared_ptr<Operation>> reference(static_cast<std::shared_ptr<Operation>*>(context));
@@ -37,9 +55,19 @@ struct Operation {
       op.snapshot.status = -1;
       if (op.kind) op.write_status = -1;
     }
+    op.ConfirmFpsReadback();
     op.done.store(true, std::memory_order_release);
   }
 };
+
+struct CapEditor {
+  bool editing = false;
+  int custom = 120;
+};
+
+constexpr uint32_t DriverIntervalUs(uint32_t fps) noexcept {
+  return fps != 0 && fps <= drs::kMaxFps ? (1'000'000u + fps / 2) / fps : 0;
+}
 
 struct State {
   decltype(&drs::Read) read = drs::Read;
@@ -47,19 +75,21 @@ struct State {
   drs::Snapshot snapshot;
   int last_frame = -1;
   std::optional<int32_t> write_status;
-  bool editing = false;
-  int custom = 120;
+  CapEditor limit;
+  bool reflex = false;
   std::shared_ptr<Operation> pending;
 
   bool Busy() const { return pending != nullptr; }
+  bool RestoringGlobal() const { return pending && pending->select_global; }
 
-  void Start(std::optional<drs::Kind> kind = {}, std::optional<uint32_t> value = {}) {
+  void Start(std::optional<drs::Kind> kind = {}, std::optional<uint32_t> value = {}, bool select_global = false) {
     if (pending) return;
     auto next = std::make_shared<Operation>();
     next->read = read;
     next->write = write;
     next->kind = kind;
     next->value = value;
+    next->select_global = select_global;
     auto reference = std::make_unique<std::shared_ptr<Operation>>(next);
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&Operation::Run), &next->module)) {
       if (TrySubmitThreadpoolCallback(Operation::Run, reference.get(), nullptr)) {
@@ -73,35 +103,114 @@ struct State {
     else snapshot.status = -1;
   }
 
-  void Poll() {
-    if (!pending || !pending->done.load(std::memory_order_acquire)) return;
+  bool Poll() {
+    if (!pending || !pending->done.load(std::memory_order_acquire)) return false;
     snapshot = pending->snapshot;
     write_status = pending->write_status;
-    if (pending->kind == drs::Kind::FPS_LIMIT && write_status == 0) editing = false;
+    if (pending->kind == drs::Kind::FPS_LIMIT && write_status == 0) limit.editing = false;
+    const bool restored_global = pending->select_global && write_status == 0;
     pending.reset();
+    return restored_global;
   }
 };
 inline State state;
 
-inline void Draw(bool dlss) {
-  constexpr std::array modes{"App controlled", "Force off", "Force on", "Fast Sync"};
-  struct Cap { int fps, hz; };
-  constexpr Cap caps[]{{59, 60}, {73, 75}, {97, 100}, {116, 120}, {138, 144}, {157, 165}, {171, 180},
-                       {189, 200}, {224, 240}, {258, 280}, {275, 300}, {324, 360}, {416, 480}};
-  state.Poll();
+template <typename Commit>
+inline void DrawCap(CapEditor* editor, const drs::Setting& setting, bool reflex, Commit commit) {
+  using Cap = temporal_backend::dlss_mfg::VrrPreset;
+  constexpr auto& caps = temporal_backend::dlss_mfg::VRR_PRESETS;
+  const auto cap_label = [](Cap cap) { return std::format("{} FPS ({} Hz)", cap.fps, cap.hz); };
+  const auto fps = setting.value;
+  std::string fps_label = (fps == 0 ? Tr("Off") : std::format("{} FPS ({})", fps, Tr("Custom")));
+  bool custom = !setting.inherited && fps != 0;
+  for (const auto cap : caps) {
+    if (fps == static_cast<uint32_t>(cap.fps)) {
+      fps_label = cap_label(cap);
+      custom = false;
+    }
+  }
+  const auto global_label = [](const drs::Setting& global) {
+    if (global.status != 0) return std::string(Tr("Global"));
+    return std::format("{} ({})", Tr("Global"), global.value ? std::format("{} FPS", global.value) : Tr("Off"));
+  };
+  if (setting.inherited) fps_label = global_label(setting);
+  const bool known = setting.status == 0 || drs::IsMissing(setting);
+  const bool driver_cap = !reflex;
+  if (ImGui::BeginCombo("##driver_fps", known ? fps_label.c_str() : Tr("Unknown"), ImGuiComboFlags_HeightLarge)) {
+    ImGui::BeginDisabled(reflex && (state.Busy() || !drs::CanEditFps(state.snapshot)));
+    if (ImGui::Selectable(global_label(state.snapshot.global_fps).c_str(), setting.inherited)) {
+      editor->editing = false;
+      commit(std::nullopt);
+    }
+    if (reflex) ItemTooltip("%s", Tr("Global restores the NVIDIA driver setting and switches to driver limiting."));
+    ImGui::EndDisabled();
+    const bool off = !setting.inherited && fps == 0;
+    if (ImGui::Selectable(Tr("Off"), off)) {
+      editor->editing = false;
+      if (!off || driver_cap) commit(0);
+    }
+    ImGui::TextDisabled("%s", Tr("VRR cap"));
+    for (const auto cap : caps) {
+      const bool selected = !setting.inherited && static_cast<uint32_t>(cap.fps) == fps;
+      if (ImGui::Selectable(cap_label(cap).c_str(), selected)) {
+        editor->editing = false;
+        if (!selected || driver_cap) commit(static_cast<uint32_t>(cap.fps));
+      }
+    }
+    // A profile can contain an out-of-range value set by another tool.
+    // Show the actual cap without offering to write that cached value back.
+    const bool editable = temporal_backend::dlss_mfg::SupportsFps(fps);
+    if (custom) {
+      ImGui::BeginDisabled(!editable);
+      if (ImGui::Selectable(fps_label.c_str(), true)) {
+        editor->editing = false;
+        if (driver_cap && editable) commit(fps);
+      }
+      ImGui::EndDisabled();
+    }
+    if (ImGui::Selectable(Tr("Custom"), editor->editing)) {
+      editor->custom = (editable ? static_cast<int>(fps) : 120);
+      editor->editing = true;
+    }
+    ImGui::EndCombo();
+  }
+  if (editor->editing) {
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
+    ImGui::InputInt("##driver_custom_fps", &editor->custom, 0, 0);
+    const bool enter = ImGui::IsItemDeactivated()
+        && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+    ImGui::SameLine();
+    const bool valid = temporal_backend::dlss_mfg::SupportsFps(static_cast<uint32_t>(editor->custom));
+    ImGui::BeginDisabled(!valid);
+    const bool apply = ImGui::Button(std::format("{}###driver_apply", Tr("Apply")).c_str());
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    const bool cancel = ImGui::Button(std::format("{}###driver_cancel", Tr("Cancel")).c_str());
+    ImGui::TextDisabled("20-1000 FPS");
+    if (cancel) {
+      editor->editing = false;
+    } else if (valid && (apply || enter)) {
+      editor->editing = false;
+      commit(static_cast<uint32_t>(editor->custom));
+    }
+  }
+}
+
+template <typename DrawMethod>
+inline void Draw(bool streamline, std::optional<uint32_t> reflex, DrawMethod draw_method, void (*commit_reflex)(uint32_t)) {
+  const std::array modes{streamline ? "On by default" : "App controlled", "Force off", "Force on", "Fast Sync"};
   const int frame = ImGui::GetFrameCount();
   // DRS loads the driver database. Only query on entry, explicit refresh or after an edit.
   if (state.last_frame < 0 || frame < state.last_frame || frame > state.last_frame + 1) {
     state.Start();
-    state.editing = false;
+    state.limit.editing = false;
     state.write_status.reset();
   }
   state.last_frame = frame;
-  if (dlss) ImGui::TextWrapped("%s", Tr("For smoother frame pacing, enable G-SYNC and driver V-Sync, then set a driver FPS limit here."));
   const auto& snapshot = state.snapshot;
   const bool gsync_ok = snapshot.status == 0 && snapshot.gsync.status == 0;
   const bool vsync_ok = snapshot.status == 0 && snapshot.vsync.status == 0;
-  const bool fps_ok = snapshot.status == 0 && snapshot.fps.status == 0;
+  const bool fps_ok = drs::CanEditFps(snapshot);
   const auto preview = [](const drs::Setting& setting, const std::string& effective) {
     return setting.inherited ? std::format("{} ({})", Tr("Global"), effective) : effective;
   };
@@ -127,7 +236,10 @@ inline void Draw(bool dlss) {
     ImGui::EndCombo();
   }
   ImGui::EndDisabled();
-  RowLabel("Driver V-Sync");
+  const bool app_controlled = vsync_ok && snapshot.vsync.value == drs::kVsyncApp;
+  RowLabel("Driver V-Sync", streamline && app_controlled
+      ? "NVIDIA DLSS MFG requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate."
+      : nullptr);
   ImGui::BeginDisabled(!vsync_ok || state.Busy());
   if (ImGui::BeginCombo("##driver_vsync", vsync_ok ? preview(snapshot.vsync, sync).c_str() : Tr("Unknown"))) {
     if (ImGui::Selectable(Tr("Global"), snapshot.vsync.inherited) && !snapshot.vsync.inherited) {
@@ -141,51 +253,46 @@ inline void Draw(bool dlss) {
   }
   ImGui::EndDisabled();
 
-  const auto cap_label = [](Cap cap) { return std::format("{} FPS ({} Hz)", cap.fps, cap.hz); };
-  const auto fps = snapshot.fps.value;
-  std::string fps_label = (fps == 0 ? Tr("Off") : std::format("{} FPS ({})", fps, Tr("Custom")));
-  for (const auto cap : caps) {
-    if (fps == static_cast<uint32_t>(cap.fps)) fps_label = cap_label(cap);
+  const bool apply_reflex = reflex.has_value();
+  if (std::exchange(state.reflex, apply_reflex) != apply_reflex) {
+    state.limit.editing = false;
+    // An earlier driver-save confirmation next to the Reflex value would
+    // incorrectly suggest that changing this cap requires a restart.
+    if (apply_reflex && state.write_status == 0) state.write_status.reset();
   }
-  RowLabel("Driver FPS limit");
-  ImGui::BeginDisabled(!fps_ok || state.Busy());
-  if (ImGui::BeginCombo("##driver_fps", fps_ok ? preview(snapshot.fps, fps_label).c_str() : Tr("Unknown"),
-                        ImGuiComboFlags_HeightLarge)) {
-    if (ImGui::Selectable(Tr("Global"), snapshot.fps.inherited)) {
-      state.editing = false;
-      if (!snapshot.fps.inherited) state.Start(drs::Kind::FPS_LIMIT, {});
-    }
-    const bool off = !snapshot.fps.inherited && fps == 0;
-    if (ImGui::Selectable(Tr("Off"), off)) {
-      state.editing = false;
-      if (!off) state.Start(drs::Kind::FPS_LIMIT, 0);
-    }
-    ImGui::TextDisabled("%s", Tr("VRR cap"));
-    for (const auto cap : caps) {
-      const bool selected = !snapshot.fps.inherited && static_cast<uint32_t>(cap.fps) == fps;
-      if (ImGui::Selectable(cap_label(cap).c_str(), selected)) {
-        state.editing = false;
-        if (!selected) state.Start(drs::Kind::FPS_LIMIT, static_cast<uint32_t>(cap.fps));
-      }
-    }
-    if (ImGui::Selectable(Tr("Custom"), state.editing)) {
-      state.custom = (fps >= 20 && fps <= 1000 ? static_cast<int>(fps) : 120);
-      state.editing = true;
-    }
-    ImGui::EndCombo();
-  }
-  if (state.editing) {
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
-    ImGui::InputInt("##driver_custom_fps", &state.custom, 0, 0);
-    ImGui::SameLine();
-    const bool valid = state.custom >= 20 && state.custom <= 1000;
-    ImGui::BeginDisabled(!valid);
-    const bool apply = ImGui::Button(std::format("{}###driver_apply", Tr("Apply")).c_str());
+  RowLabel(streamline ? "Streamline FPS limit" : "Driver FPS limit");
+  if (streamline) {
+    const auto width = ImGui::CalcItemWidth();
+    const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+    const auto method_width = (std::max)(ImGui::CalcTextSize(Tr("NVIDIA Reflex")).x,
+                                        ImGui::CalcTextSize(Tr("NVIDIA driver")).x)
+        + ImGui::GetFrameHeight() + 2.f * ImGui::GetStyle().FramePadding.x;
+    const bool fits = width >= method_width + spacing + 9.f * ImGui::GetFontSize();
+    ImGui::SetNextItemWidth(fits ? method_width : width);
+    ImGui::BeginDisabled(state.RestoringGlobal());
+    draw_method();
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::TextDisabled("20-1000 FPS");
-    if (valid && apply) state.Start(drs::Kind::FPS_LIMIT, static_cast<uint32_t>(state.custom));
+    if (fits) {
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(width - method_width - spacing);
+    } else {
+      RowLabel("");
+    }
   }
+  const auto effective = (reflex ? drs::Setting{.value = *reflex, .inherited = false, .status = 0} : snapshot.fps);
+  ImGui::BeginDisabled((!apply_reflex && (!fps_ok || state.Busy())) || state.RestoringGlobal());
+  DrawCap(&state.limit, effective, apply_reflex, [&](std::optional<uint32_t> fps) {
+    if (apply_reflex) {
+      if (fps) {
+        if (state.write_status == 0) state.write_status.reset();
+        commit_reflex(*fps);
+        return;
+      }
+      state.Start(drs::Kind::FPS_LIMIT, {}, true);
+      return;
+    }
+    state.Start(drs::Kind::FPS_LIMIT, fps);
+  });
   ImGui::EndDisabled();
   if (state.Busy()) {
     ImGui::TextDisabled("%s", Tr("Working..."));
@@ -203,7 +310,7 @@ inline void Draw(bool dlss) {
   if (ImGui::SmallButton(std::format("{}###driver_refresh", Tr("Refresh")).c_str())) {
     state.Start();
     state.write_status.reset();
-    state.editing = false;
+    state.limit.editing = false;
   }
   ImGui::EndDisabled();
 }

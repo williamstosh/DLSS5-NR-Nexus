@@ -3,6 +3,29 @@
  * SPDX-License-Identifier: MIT
  */
 
+struct MonitorStreamlineGroup {
+  uint32_t delivered = 0;
+  bool dynamic = false;
+  bool disabled = false;
+  uint32_t submitted = 0;
+  bool operator==(const MonitorStreamlineGroup&) const = default;
+
+  static MonitorStreamlineGroup FromRate(const temporal_backend::dlss_mfg::LiveRateStatus& rate) noexcept {
+    return {.delivered = rate.delivered, .dynamic = rate.dynamic.enabled || rate.driver_dynamic, .submitted = rate.submitted};
+  }
+
+  static std::optional<MonitorStreamlineGroup> FromIndependent(
+      const ui::independent_fg_panel::Runtime& actual, bool disabled) noexcept {
+    if (actual.owner != ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG) return std::nullopt;
+    auto group = FromRate(actual.dlss_rate.value_or(temporal_backend::dlss_mfg::LiveRateStatus{}));
+    group.disabled = disabled;
+    const bool submitted = actual.UsesVfgStreamline() ? actual.generated_submitted
+        : actual.first_color_read_submitted && actual.generation_scheduled;
+    if (!submitted && group.delivered > 1) group.delivered = 0;
+    return group;
+  }
+};
+
 // Composed after the configuration adapters. Only the selected GUI runtime
 // owns this cache and ImGui geometry; other callbacks publish atomic intent.
 struct MonitorSnapshot {
@@ -13,6 +36,7 @@ struct MonitorSnapshot {
   ui::StatusSummaryFields summary;
   ui::frame_metrics::Sample frame;
   output_framerate::OutputIdentity output;
+  std::optional<MonitorStreamlineGroup> streamline;
   std::optional<fg::xefg::StatusSnapshot> xefg_status;
   std::array<uint64_t, 3> adaptive_sources{};
   std::string execution;
@@ -77,6 +101,8 @@ struct MonitorCadence {
   uintptr_t independent_frontend = 0;
   bool independent_xefg = false;
   bool independent_vfg = false;
+  std::optional<MonitorStreamlineGroup> streamline;
+  int64_t streamline_ns = 0;
   struct VfgSample {
     uint64_t generation = 0;
     int64_t observed_ns = 0;
@@ -109,6 +135,8 @@ struct MonitorCadence {
     independent_frontend = 0;
     independent_xefg = false;
     independent_vfg = false;
+    streamline.reset();
+    streamline_ns = 0;
     vfg = {};
     xefg = {};
     pacing = {};
@@ -595,7 +623,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   cached.frame.valid = frame_current;
   const auto matched_output = (cadence.owner == owner && cadence.epoch == epoch
       ? cadence.output : output_framerate::OutputIdentity{});
-  const auto output_rate = output_framerate::Read(matched_output, now);
+  auto output_rate = output_framerate::Read(matched_output, now);
   const auto& output = output_rate.output;
   const bool adaptive_sizing = nr_adaptive_enabled.load();
   std::array<uint64_t, 3> adaptive_sources{};
@@ -606,6 +634,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     }
   }
   ui::MonitorOutputRates output_rates{.sdk_estimate = MonitorSdkOutputEstimate(output_rate)};
+  std::optional<MonitorStreamlineGroup> streamline;
+  bool sdk_headline = false;
   std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
   output_framerate::OutputIdentity headline_output;
   uint64_t headline_generation = 0;
@@ -626,9 +656,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && owner->get_back_buffer_count() != 0) {
       const auto observation = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
           reinterpret_cast<VkImage>(owner->get_current_back_buffer().handle));
-      if (observation.independent_attached && (observation.mfg ? EffectiveIndependentFgEnabled() : EstimatedIndependentFgEnabled())) {
+      if (observation.independent_attached && (observation.mfg ? vk::VulkanFgRequested() : EstimatedIndependentFgEnabled())) {
         output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
                         .independent_attached = true};
+        if (observation.mfg && observation.mfg_live_rate) {
+          streamline = MonitorStreamlineGroup::FromRate(observation.mfg_rate);
+          sdk_headline = true;
+        }
       }
       output_rates.accepted_output_owner = observation.accepted_output_owner;
       output_rates.accepted_output_fps = observation.accepted_output_fps;
@@ -647,8 +681,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             }
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
             const auto& actual = stream->second.temporal_fg_ui;
-            const bool dlss_mfg = actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG;
+            cadence.streamline = MonitorStreamlineGroup::FromIndependent(
+                actual, stream->second.temporal_fg_status == temporal_backend::WindowResult::DISABLED);
+            const bool dlss_mfg = cadence.streamline.has_value();
             const bool vfg_streamline = actual.UsesVfgStreamline();
+            if (dlss_mfg) cadence.streamline_ns = stream->second.temporal_fg_status_ns;
             cadence.independent_xefg = (dlss_mfg && !vfg_streamline) || actual.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
             cadence.independent_vfg = vfg_streamline || actual.owner == ui::independent_fg_panel::Owner::NEXUS_VFG;
             const auto& vfg = stream->second.temporal_vfg_status;
@@ -661,6 +698,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 : vfg_generation != 0 && vfg->availability == temporal_backend::VfgAvailability::READY
                     && vfg->generated_presents != 0 ? vfg->multiplier : 0);
             cadence.vfg = {vfg_generation, stream->second.temporal_fg_status_ns, multiplier};
+            // A VFG writer can publish its current group before the optional
+            // live-rate interface is available. ObserveVfg already checked
+            // the pacing owner and generation. Never replace a newer 1x or
+            // unresolved SDK group with the cumulative generated count.
+            if (vfg_streamline && !actual.dlss_rate && actual.generated_submitted && vfg_confirmed()) {
+              cadence.streamline->delivered = multiplier;
+            }
             const bool dynamic_xefg = fg_requested && cadence.independent_xefg && !dlss_mfg
                 && independent_xefg_dynamic.load(std::memory_order_relaxed) != 0;
             const auto& facts = stream->second.temporal_xefg_ui;
@@ -671,7 +715,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 .base_only = confirms_groups ? facts->delivered_multiplier == 1 : (dynamic_xefg && facts && facts->dynamic.BaseOnly()),
                 .streamline_hosted = dlss_mfg || (cadence.independent_xefg && facts && facts->streamline_hosted)};
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
-              const auto actual_owner = (dlss_mfg && actual.dlss && actual.dlss->model == 0
+              const auto actual_owner = (dlss_mfg
                   ? actual.generation_scheduled ? temporal_backend::PacingOwner::STREAMLINE : temporal_backend::PacingOwner::UNCONFIRMED
                   : dynamic_xefg
                   ? facts && cadence.xefg.multiplier >= 2 ? facts->dynamic.first_owner : temporal_backend::PacingOwner::UNCONFIRMED
@@ -684,6 +728,18 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                   vfg_confirmed() && cadence.vfg.multiplier > 1 && stream->second.temporal_vfg_pacing.generation == vfg_generation
                       ? stream->second.temporal_vfg_pacing.owner : temporal_backend::PacingOwner::UNCONFIRMED, now);
             }
+          } else if (stream != present_streams.end() && stream->second.application_output == output
+                     && stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG
+                     && stream->second.temporal_fg_ui.dlss_game_streamline) {
+            // The game owns its swapchain and clock. Its model observation
+            // must agree with the current output's passive SDK receipt.
+            cadence.ClearIndependentOutput();
+            cadence.independent_registration = independent_registration;
+            cadence.independent_rates.output = output;
+            const auto& actual = stream->second.temporal_fg_ui;
+            cadence.streamline = MonitorStreamlineGroup::FromRate(actual.dlss_rate.value_or(
+                temporal_backend::dlss_mfg::LiveRateStatus{}));
+            cadence.streamline_ns = stream->second.application_time_ns;
           } else {
             cadence.ClearIndependentOutput();
           }
@@ -691,8 +747,18 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       // A busy runtime is not a transfer of ownership. The frontend publication
       // independently expires its measurement; retain the selected identity only.
-      if ((cadence.independent_vfg || cadence.xefg.dynamic || cadence.xefg.confirms_groups) && !fg_requested) {
+      if ((cadence.streamline || cadence.independent_vfg || cadence.xefg.dynamic || cadence.xefg.confirms_groups) && !fg_requested) {
         cadence.ClearIndependentOutput();
+      }
+      if (cadence.streamline) {
+        streamline = cadence.streamline;
+        if (cadence.streamline_ns <= 0 || now < cadence.streamline_ns
+            || now - cadence.streamline_ns > output_framerate::PresenterCadence::STALE_NS) {
+          streamline->submitted = 0;
+          streamline->delivered = 0;
+        } else if (!cadence.independent_frontend && streamline->delivered != output_rate.sdk_group_multiplier) {
+          streamline->delivered = 0;
+        }
       }
       if (cadence.independent_frontend != 0 && cadence.independent_rates.output == output) {
         const auto* native = &cadence.independent_rates.cadence;
@@ -701,7 +767,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
           // Async intake and physical submission advance independently. The configured
           // mode is confirmed by the presenter's first successful I in this generation.
           output_rates.accepted_multiplier = 0.;
-          if (vfg_confirmed()) {
+          if (vfg_confirmed() && (!streamline || streamline->delivered == cadence.vfg.multiplier)) {
             output_rates.vfg_applied_multiplier = cadence.vfg.multiplier;
           }
         } else if (cadence.xefg.dynamic || cadence.xefg.confirms_groups) {
@@ -739,6 +805,17 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
     }
   }
+  // Outside a Nexus writer a fixed game's SDK may only offer a window
+  // average. Keep that estimate and its source label until a group is known.
+  if (!output_rates.independent_attached && !streamline
+      && (output_rate.dynamic || output_rate.sdk_group_multiplier != 0)) {
+    streamline = MonitorStreamlineGroup{output_rate.sdk_group_multiplier, output_rate.dynamic};
+  }
+  // Intake and SDK acknowledgements can cover different groups.
+  if (streamline && output_rates.independent_attached) output_rates.accepted_multiplier = 0.;
+  if (streamline && !output_rates.independent_attached && output_rate.sdk_group_multiplier != streamline->delivered) {
+    output_rate.sdk_group_multiplier = 0;
+  }
   if (!need_monitor || !fg_requested || (!cadence.independent_xefg && !cadence.independent_vfg)
       || cadence.independent_frontend == 0) {
     cadence.pacing = {};
@@ -749,6 +826,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   monitor_cadence.FormatHeadlineRate(output_rate, cached.frame, output_rates.accepted_output_fps,
       output_rates.accepted_output_owner, headline_output, headline_generation, now);
+  if (sdk_headline && output_rates.accepted_output_owner) {
+    monitor_cadence.fps_tip = output_framerate::SourceText(output_framerate::Source::INDEPENDENT_STREAMLINE);
+  }
   if (!frame_current && monitor_history.active && monitor_requested.load()) {
     monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, 0.f, false);
     if (!MonitorCadence::HasGameBaseRate(output_rate)) {
@@ -756,7 +836,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     }
   }
   const auto& previous_rates = cached.monitor.output_rates;
-  const bool display_measurement_changed = previous_rates.accepted_output_fps.has_value() != output_rates.accepted_output_fps.has_value()
+  const bool group_changed = cached.streamline != streamline;
+  const bool display_measurement_changed = cached.streamline.has_value() != streamline.has_value()
+      || previous_rates.accepted_output_fps.has_value() != output_rates.accepted_output_fps.has_value()
       || previous_rates.accepted_output_owner != output_rates.accepted_output_owner
       || previous_rates.independent_attached != output_rates.independent_attached
       || previous_rates.vfg_applied_multiplier != output_rates.vfg_applied_multiplier
@@ -768,7 +850,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     cached.summary.fps_label = cached.monitor.summary.fps_label = monitor_cadence.fps_label;
     cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;
     cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
+    if (group_changed && cached.card.present_before_fg && cached.card.frame_gen_multiplier != output_rate.sdk_group_multiplier) {
+      // A cached delivery must not advertise the previous group's count
+      // while a fresh card is awaiting its own matching frame identity.
+      cached.card.frame_gen_multiplier = cached.monitor.card.frame_gen_multiplier = 0;
+    }
     cached.monitor.output_rates = output_rates;
+    cached.streamline = streamline;
     cached.monitor.fg_pacing_owner = pacing_owner;
   };
   const auto summarize_fg = [&](ui::StatusSummaryFields* summary,
@@ -781,6 +869,22 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const double observed_multiplier = (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier);
     if (native_off || (independent && independent_fg == temporal_backend::WindowResult::DISABLED)) {
       summary->fg = ui::Tr("Not enabled");
+    } else if (streamline) {
+      summary->fg_tip = ui::Tr("FG multiplier");
+      if (streamline->disabled) {
+        summary->fg = ui::Tr("Not enabled");
+      } else if (streamline->submitted || streamline->delivered) {
+        const auto count = streamline->submitted ? streamline->submitted : streamline->delivered;
+        std::snprintf(multiplier, sizeof(multiplier), "%ux", count);
+        summary->fg = multiplier;
+        summary->fg_tip += std::string("\n") + ui::Tr(streamline->submitted
+            ? "Submitted FG multiplier" : "Streamline multiplier");
+        if (count == 1 && streamline->delivered == 1) summary->fg_tip += std::string("\n") + ui::Tr("Base frames only");
+      } else {
+        summary->fg = ui::Tr(streamline->dynamic ? "Dynamic" : "Pending confirmation");
+        summary->fg_tip += std::string("\n") + ui::Tr("FG output rate is unknown");
+      }
+      return;
     } else if (output_rates.vfg_applied_multiplier || output_rates.xefg_applied_multiplier) {
       const auto applied = output_rates.vfg_applied_multiplier.value_or(output_rates.xefg_applied_multiplier.value_or(0u));
       std::snprintf(multiplier, sizeof(multiplier), "%ux", applied);
@@ -837,7 +941,14 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       != present_edit_reuse_monitor_revision.load(std::memory_order_acquire);
   if (!changed && !display_measurement_changed && !edit_reuse_changed && (!need_monitor || cached.complete)
       && now <= cached.valid_until_ns && now >= cached.attempted_ns
-      && now - cached.attempted_ns < kMonitorRefreshNs) return cached;
+      && now - cached.attempted_ns < kMonitorRefreshNs) {
+    if (group_changed && streamline) {
+      summarize_fg(&cached.summary, std::nullopt);
+      cached.monitor.summary.fg = cached.summary.fg;
+      cached.monitor.summary.fg_tip = cached.summary.fg_tip;
+    }
+    return cached;
+  }
   if (changed || now > cached.valid_until_ns
       || (cached.sampled_ns != 0 && now - cached.sampled_ns > ui::RecentHealthWindow::kStaleNs)) {
     InvalidateMonitorDisplay(xefg);
@@ -863,7 +974,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
 #endif
   RuntimeTryLock lock(runtime_mutex);
   if (!lock.owns_lock()) {
-    if (!output_rates.independent_attached || cadence.independent_vfg) {
+    if (streamline || !output_rates.independent_attached || cadence.independent_vfg) {
       // Scoped SDK status or the sampled VFG receipt is available without this lock.
       summarize_fg(&cached.summary, std::nullopt);
       cached.monitor.summary.fg = cached.summary.fg;

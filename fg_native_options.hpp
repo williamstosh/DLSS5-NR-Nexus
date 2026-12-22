@@ -6,20 +6,25 @@
 #pragma once
 
 #include <windows.h>
+#include <d3d12.h>
 #include <dxgi1_4.h>
+#include <intrin.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -29,14 +34,17 @@
 
 #include "../../utils/directx.hpp"
 #include "detour_guard.hpp"
+#include "driver_game_settings.hpp"
 #include "fg_frame.hpp"
 #include "fg_input.hpp"
 #include "fg_native_delivery.hpp"
 #include "fg_native_reflex.hpp"
+#include "temporal/dlss_mfg_live_rate.hpp"
+#include "temporal/dlss_mfg_reflex_sync.hpp"
+#include "temporal/standalone_vfg_display_vrr.hpp"
 #include "temporal/streamline_game.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dev_xefg_stage_timing.hpp"
-#include "temporal/standalone_vfg_display_vrr.hpp"
 #endif
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
@@ -57,6 +65,8 @@ using GameMfgPresent = std::optional<uint32_t> (*)(IDXGISwapChain*,
     const output_framerate::OutputIdentity&, GameMfgPresentPhase) noexcept;
 
 namespace internal {
+namespace reflex_sync = temporal_backend::dlss_mfg::reflex_sync;
+namespace driver_present = temporal_backend::dlss_mfg::present;
 using OptionsChanged = void (*)(bool enabled) noexcept;
 using PresentObserved = void (*)(IDXGISwapChain*, UINT, PresentPhase) noexcept;
 using Present = HRESULT (*)(IDXGISwapChain*, UINT, UINT, bool&);
@@ -65,23 +75,118 @@ static std::atomic<OptionsChanged> options_changed{nullptr};
 static std::atomic<PresentObserved> present_observed{nullptr};
 static std::atomic<GameMfgMultiplier> game_mfg_multiplier{nullptr};
 static std::atomic<GameMfgPresent> game_mfg_present{nullptr};
+static std::atomic<temporal_backend::dlss_mfg::ReadDynamic> game_mfg_dynamic{nullptr};
+static std::atomic<temporal_backend::dlss_mfg::ReadReflexLimit> game_mfg_limit{nullptr};
+
+struct GameMfgRequest {
+  uint32_t multiplier = 0;
+  temporal_backend::dlss_mfg::DynamicOptions dynamic{};
+
+  bool SameMode(const GameMfgRequest& other) const noexcept {
+    // A ceiling changes the next driver request, not the Streamline mode.
+    return dynamic.enabled == other.dynamic.enabled
+        && (dynamic.enabled ? dynamic.target_fps == other.dynamic.target_fps : multiplier == other.multiplier);
+  }
+};
 
 struct GameMfgViewport {
   sl::DLSSGOptions requested;
   output_framerate::OutputIdentity output;
-  uint32_t forwarded_mode = 0, forwarded_frames = 0;
+  uint32_t forwarded_mode = 0;
   uint64_t history_epoch = 0;
-  std::optional<uint32_t> controlled;
+  std::optional<GameMfgRequest> controlled;
   output_framerate::OutputIdentity refused_output;
-  uint32_t refused_multiplier = 0;
+  GameMfgRequest refused;
+  output_framerate::OutputIdentity support_output;
+  std::optional<bool> dynamic_supported;
+  bool vsync_supported = false;
   bool submitted = false;
+  bool owns_pacing = false;
+  uint64_t sync_serial = 0;
+  reflex_sync::Accepted driver{};
+  struct {
+    driver_present::Ticket pending;
+    uint64_t binding = 0;
+    uint8_t submitted = 0;
+  } presentation;
+
+  std::optional<bool> DynamicSupport(const output_framerate::OutputIdentity& owner, size_t version) const noexcept {
+    if (version < sl::kStructVersion5) return false;
+    return (owner && support_output == owner ? dynamic_supported : std::nullopt);
+  }
+
+  std::optional<GameMfgRequest> Select(const output_framerate::OutputIdentity& owner,
+                                       const sl::DLSSGOptions& original, uint32_t multiplier,
+                                       temporal_backend::dlss_mfg::DynamicOptions dynamic) noexcept {
+    GameMfgRequest next{.multiplier = (original.mode == sl::DLSSGMode::eOff ? 0u : multiplier)};
+    const bool supported = DynamicSupport(owner, original.structVersion).value_or(false);
+    if (next.multiplier > 1 && dynamic.enabled && supported) {
+      next.dynamic = dynamic;
+    }
+    if (refused.multiplier != 0 && refused_output == owner && refused.SameMode(next)) {
+      if (output == owner && controlled && controlled->multiplier > 1
+          && (!controlled->dynamic.enabled || supported)) {
+        auto retained = *controlled;
+        if (retained.dynamic.enabled) retained.dynamic.maximum = dynamic.enabled ? dynamic.maximum : 0u;
+        return retained;
+      }
+      if (!next.dynamic.enabled) return std::nullopt;
+      next.dynamic = {};
+    } else {
+      refused = {};
+    }
+    return next;
+  }
 };
 struct GameMfgOptions {
   std::shared_mutex mutex;
   std::unordered_map<uint32_t, GameMfgViewport> viewports;
   uint64_t next_history_epoch = 0;
+  uint64_t next_sync_serial = 0;
+  // Sleep must not wait for a game's SetOptions/Present call or hold its
+  // viewport lock across the Reflex SDK. Reflex itself has no viewport ID.
+  std::atomic<output_framerate::OutputIdentity> reflex_output{};
 };
 static GameMfgOptions game_mfg_options;
+
+// Only the current game's accepted Present can publish this observation.
+// Keep Sleep independent of the viewport lock and of display/driver queries.
+struct GameVrr {
+  struct Sample {
+    uint64_t generation = 0, binding = 0;
+    int64_t sampled_ns = 0;
+    uint32_t preset_fps = 0;
+    bool synchronized = false, sl_dynamic = false;
+    temporal_backend::standalone_vfg::DriverSleepStatus driver{};
+  };
+  std::atomic<Sample> sample{};
+  bool app_vsync = false;
+#if defined(NR_NEXUS_TEST_NATIVE_SDK_CLOCK)
+  uint32_t test_hz = 0;
+  temporal_backend::standalone_vfg::DriverSleepStatus test_driver{};
+#else
+  std::once_flag initialize;
+  std::optional<temporal_backend::standalone_vfg::DisplayVrrProbe> probe;
+#endif
+};
+static std::atomic<std::shared_ptr<GameVrr>> game_vrr;
+
+inline void PublishGameReflexOutputLocked() {
+  output_framerate::OutputIdentity output;
+  for (const auto& [_, options] : game_mfg_options.viewports) {
+    if (!options.owns_pacing || !output_framerate::IsCurrentOutput(options.output)) continue;
+    if (output && output != options.output) {
+      output = {};
+      break;
+    }
+    output = options.output;
+  }
+  if (game_mfg_options.reflex_output.exchange(output, std::memory_order_acq_rel) != output) {
+    if (const auto cache = game_vrr.load(std::memory_order_acquire)) {
+      cache->sample.store({}, std::memory_order_release);
+    }
+  }
+}
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 struct DriverSleepRead {
@@ -94,19 +199,34 @@ static std::optional<DriverSleepRead> pending_driver_sleep_read;
 #endif
 
 // Called under the options lock, only after the original SDK accepts the options.
-inline void SaveAppliedGameMfgOptions(GameMfgViewport& saved, const output_framerate::OutputIdentity& output,
-                                      std::optional<uint32_t> controlled, const sl::DLSSGOptions& forwarded) {
+inline void SaveAppliedGameMfgOptions(GameMfgViewport* saved, const output_framerate::OutputIdentity& output,
+                                      std::optional<GameMfgRequest> controlled, const sl::DLSSGOptions& forwarded,
+                                      bool receipt_pending = false) {
   const auto mode = static_cast<uint32_t>(forwarded.mode);
   const auto off = static_cast<uint32_t>(sl::DLSSGMode::eOff);
-  if (!saved.submitted || saved.output != output || saved.controlled.has_value() != controlled.has_value()
-      || (saved.forwarded_mode == off) != (mode == off)) {
-    saved.history_epoch = ++game_mfg_options.next_history_epoch;
+  if (!saved->submitted || saved->output != output || saved->controlled.has_value() != controlled.has_value()
+      || (saved->forwarded_mode == off) != (mode == off)) {
+    saved->history_epoch = ++game_mfg_options.next_history_epoch;
   }
-  saved.output = output;
-  saved.controlled = controlled;
-  saved.forwarded_mode = mode;
-  saved.forwarded_frames = forwarded.numFramesToGenerate;
-  saved.submitted = true;
+  const bool pacing = output && !receipt_pending && controlled && controlled->multiplier > 1 && mode != off;
+  const bool changed = saved->owns_pacing != pacing || saved->output != output;
+  if (!changed && pacing && saved->forwarded_mode != mode) {
+    if (const auto cache = game_vrr.load(std::memory_order_acquire)) {
+      cache->sample.store({}, std::memory_order_release);
+    }
+  }
+  saved->sync_serial = 0;
+  if (changed || !pacing || !saved->controlled || saved->controlled->dynamic != controlled->dynamic
+      || saved->controlled->multiplier != controlled->multiplier) {
+    saved->driver = {};
+    saved->presentation = {};
+  }
+  saved->output = output;
+  saved->controlled = controlled;
+  saved->forwarded_mode = mode;
+  saved->submitted = true;
+  saved->owns_pacing = pacing;
+  if (changed) PublishGameReflexOutputLocked();
 }
 static std::atomic_bool stopped{false};
 static std::atomic_bool decisions_ready{false};
@@ -124,6 +244,19 @@ inline int64_t NowNs() {
   return output_framerate::NowNs();
 }
 
+inline uint32_t GameVrrPreset(const output_framerate::OutputIdentity& output, uint64_t binding,
+                              bool dynamic_only = false) noexcept {
+  const auto cache = game_vrr.load(std::memory_order_acquire);
+  if (!cache || !output || game_mfg_options.reflex_output.load(std::memory_order_acquire) != output
+      || temporal_backend::sl_game::output_reflex.load(std::memory_order_acquire)) return 0;
+  const auto sample = cache->sample.load(std::memory_order_acquire);
+  if (sample.generation != output.generation || sample.binding != binding
+      || (dynamic_only && !sample.sl_dynamic && !sample.driver.dynamic)
+      || !sample.driver.ReflexVrr(cache->app_vsync && sample.synchronized)) return 0;
+  const auto age = NowNs() - sample.sampled_ns;
+  return (age >= 0 && age < 750'000'000 ? sample.preset_fps : 0u);
+}
+
 struct State {
   std::shared_mutex mutex;
   PFun_slDLSSGSetOptions* real = nullptr;
@@ -139,6 +272,61 @@ struct State {
   bool installed = false;
 };
 static State state;
+
+static reflex_sync::Set set_reflex_sync = nullptr;
+static detour_guard::Record sync_record;
+static std::atomic_bool sync_attached{false};
+static int64_t next_sync_probe_ns = 0;
+
+static int32_t __cdecl HookedSetReflexSync(IUnknown* device, reflex_sync::Parameters* parameters) noexcept {
+  if (stopped.load(std::memory_order_acquire)) return set_reflex_sync(device, parameters);
+  return reflex_sync::Scope::Forward(set_reflex_sync, device, parameters, renodx::utils::directx::NativeIdentity);
+}
+
+static const detour_guard::Hook SYNC_HOOK{
+    "NvAPI_D3D_SetReflexSync", reinterpret_cast<void**>(&set_reflex_sync),
+    reinterpret_cast<void*>(&HookedSetReflexSync), &sync_record};
+
+using AsyncMarker = int32_t(__cdecl*)(ID3D12CommandQueue*, driver_present::Marker*);
+static AsyncMarker async_marker = nullptr;
+static detour_guard::Record async_marker_record;
+static std::atomic_bool async_marker_attached{false};
+
+static int32_t __cdecl HookedAsyncMarker(ID3D12CommandQueue* queue, driver_present::Marker* marker) noexcept {
+  const auto result = async_marker(queue, marker);
+  if (stopped.load(std::memory_order_acquire)) return result;
+  static thread_local driver_present::Worker worker;
+  if (!marker || marker->version != driver_present::VERSION) {
+    worker = {};
+    return result;
+  }
+  const auto source = reinterpret_cast<uintptr_t>(queue);
+  const auto queue_device = [queue]() noexcept -> uintptr_t {
+    Microsoft::WRL::ComPtr<IUnknown> owner;
+    if (!queue || FAILED(queue->GetDevice(IID_PPV_ARGS(&owner)))) return 0;
+    return reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(owner.Get()));
+  };
+  if (marker->type == driver_present::START || marker->type == driver_present::END) {
+    reflex_sync::Scope::ObserveApplication(source, *marker, result == 0, renodx::utils::directx::NativeIdentity, queue_device);
+  } else if (marker->type >= driver_present::RENDER_START && marker->type <= driver_present::PRESENT_END) {
+    uintptr_t device = 0;
+    if (marker->type == driver_present::RENDER_START && result == 0 && driver_present::Ticket::Pending(marker->frame)) {
+      device = queue_device();
+    }
+    worker.Observe(source, *marker, device, result == 0);
+  }
+  return result;
+}
+
+static const detour_guard::Hook ASYNC_MARKER_HOOK{
+    "NvAPI_D3D12_SetAsyncFrameMarker", reinterpret_cast<void**>(&async_marker),
+    reinterpret_cast<void*>(&HookedAsyncMarker), &async_marker_record};
+
+inline void DisableDriverHook(const detour_guard::Hook& hook, std::atomic_bool& attached) noexcept {
+  if (attached.exchange(false, std::memory_order_acq_rel)) {
+    detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
+  }
+}
 
 // Installation facts are separate from observed calls. These bits never grant
 // a frame; the existing bounded source log uses them to explain a missing scope.
@@ -236,13 +424,33 @@ static const detour_guard::Hook REFLEX_MARKER_HOOK[] = {{
     .detour = reinterpret_cast<void*>(&HookedReflexMarker), .record = &reflex_marker.record,
 }};
 
+struct ReflexLimitStatus {
+  uint32_t limit_us = 0;
+  bool known = false;
+  bool refused = false;
+};
+
 struct ReflexSleepHook {
   std::mutex mutex;
   PFun_slReflexSetOptions* options = nullptr;
   PFun_slReflexSleep* sleep = nullptr;
   detour_guard::Record options_record, sleep_record;
+  // Retain the latest replayable game contract even when a nonzero cap
+  // disqualifies the frame from the separate XeLL handoff.
   std::optional<sl::ReflexOptions> requested;
+  std::optional<uint32_t> refused_limit;
+  std::atomic<ReflexLimitStatus> applied_limit{};
   bool yielded = false;
+
+  sl::Result Apply(const sl::ReflexOptions& value) const noexcept {
+    return temporal_backend::sl_game::SleepOptionsUpdate(options).Apply(value);
+  }
+
+  bool CanHandOff(bool game_sleep_active) const noexcept {
+    // SleepStatus reports a measured interval, not the requested cap. Never
+    // silence an existing game wait whose configuration was missed.
+    return options && sleep && (!game_sleep_active || applied_limit.load(std::memory_order_acquire).known);
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::atomic_bool observation_only{false};
 #endif
@@ -250,27 +458,93 @@ struct ReflexSleepHook {
 };
 static ReflexSleepHook reflex_sleep;
 
+inline bool ReplayableReflex(const sl::ReflexOptions& options) noexcept {
+  return options.structVersion == sl::kStructVersion1 && options.next == nullptr;
+}
+
 inline bool CanTranslateReflex(const sl::ReflexOptions& options) noexcept {
   // A game's explicit Reflex limiter is a separate player choice. Keep it
   // with Reflex rather than introducing a second wait or dropping the cap.
-  return options.structVersion == sl::kStructVersion1 && options.next == nullptr && options.frameLimitUs == 0
+  return ReplayableReflex(options) && options.frameLimitUs == 0
       && (options.mode == sl::ReflexMode::eLowLatency || options.mode == sl::ReflexMode::eLowLatencyWithBoost);
+}
+
+inline std::optional<uint32_t> RequestedGameReflexLimit() noexcept {
+  const auto read = game_mfg_limit.load(std::memory_order_acquire);
+  if (!read || !game_mfg_multiplier.load(std::memory_order_acquire) || stopped.load(std::memory_order_acquire)
+      || !reflex_sleep.sleep || reflex_sleep.yielded || temporal_backend::sl_game::output_reflex.load(std::memory_order_acquire)) {
+    return std::nullopt;
+  }
+  const auto limit = read();
+  if (!limit || input::route.Current()) return std::nullopt;
+  const auto output = game_mfg_options.reflex_output.load(std::memory_order_acquire);
+  if (!output) return std::nullopt;
+  const auto binding = output_framerate::CurrentNativeBindingGeneration(output);
+  if (!binding || temporal_backend::dlss_mfg::PreferNativeVrr(limit, GameVrrPreset(output, *binding, true))) {
+    return std::nullopt;
+  }
+  return limit;
+}
+
+// The game setter and our hot changes share the same non-thread-safe SDK
+// entry point. Call only under reflex_sleep.mutex, before the game's wait.
+inline void ApplyGameReflexLimit(std::optional<uint32_t> limit, bool force_restore = false) noexcept {
+  namespace clock = temporal_backend::sl_game;
+  if (!reflex_sleep.requested || reflex_sleep.yielded || !reflex_sleep.options) return;
+  const clock::SleepOptionsUpdate update(reflex_sleep.options);
+  if (clock::output_reflex.load(std::memory_order_acquire)) return;
+  auto status = reflex_sleep.applied_limit.load(std::memory_order_acquire);
+  if (!status.known) return;
+  const auto original = reflex_sleep.requested->frameLimitUs;
+  const auto target = temporal_backend::dlss_mfg::AdditionalLimit(original, limit).value_or(original);
+  auto options = *reflex_sleep.requested;
+  options.frameLimitUs = status.limit_us;
+  const bool overwritten = clock::device_sleep.load(std::memory_order_acquire) != clock::DeviceSleepMode::From(options);
+  if (status.limit_us == target && !overwritten) {
+    if (!status.refused) return;
+    status.refused = false;
+  } else if (!force_restore && reflex_sleep.refused_limit == target && target != original) {
+    // Keep a refused Nexus cap suppressed, but restore the last accepted
+    // contract if private off has since cleared the shared device.
+    if (overwritten) update.Apply(options);
+    return;
+  } else {
+    options.frameLimitUs = target;
+    status.refused = update.Apply(options) != sl::Result::eOk;
+    if (!status.refused) status.limit_us = target;
+    else if (overwritten && target != original && update.Apply(*reflex_sleep.requested) == sl::Result::eOk) {
+      status.limit_us = original;
+    }
+  }
+  reflex_sleep.refused_limit = status.refused ? std::optional(target) : std::nullopt;
+  reflex_sleep.applied_limit.store(status, std::memory_order_release);
+}
+
+inline void ReleaseInactiveGameReflexLimit() noexcept {
+  if (!game_mfg_limit.load(std::memory_order_acquire) || game_mfg_options.reflex_output.load(std::memory_order_acquire)) return;
+  // Off may also end the game's Sleep loop. Restore immediately if idle,
+  // without blocking Present behind an in-flight game wait.
+  std::unique_lock lock(reflex_sleep.mutex, std::try_to_lock);
+  if (lock.owns_lock() && !game_mfg_options.reflex_output.load(std::memory_order_acquire)) {
+    ApplyGameReflexLimit(std::nullopt);
+  }
 }
 
 inline bool YieldReflexSleep() noexcept {
   if (reflex_sleep.yielded) return true;
   auto statistics_only = *reflex_sleep.requested;
   statistics_only.mode = sl::ReflexMode::eOff;
-  reflex_sleep.yielded = reflex_sleep.options(statistics_only) == sl::Result::eOk;
+  reflex_sleep.yielded = reflex_sleep.Apply(statistics_only) == sl::Result::eOk;
   return reflex_sleep.yielded;
 }
 
 inline void RestoreReflexSleep() noexcept {
   if (reflex_sleep.yielded && reflex_sleep.requested
-      && reflex_sleep.options(*reflex_sleep.requested) == sl::Result::eOk) reflex_sleep.yielded = false;
+      && reflex_sleep.Apply(*reflex_sleep.requested) == sl::Result::eOk) reflex_sleep.yielded = false;
 }
 
 static sl::Result HookedGameReflexOptions(const sl::ReflexOptions& options) {
+  if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
   std::lock_guard lock(reflex_sleep.mutex);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (reflex_sleep.observation_only.load(std::memory_order_acquire)) {
@@ -284,24 +558,48 @@ static sl::Result HookedGameReflexOptions(const sl::ReflexOptions& options) {
     return result;
   }
 #endif
+  const bool known = ReplayableReflex(options);
   const bool transferable = !stopped.load(std::memory_order_acquire) && CanTranslateReflex(options);
+  namespace clock = temporal_backend::sl_game;
+  const auto requested = known ? RequestedGameReflexLimit() : std::nullopt;
+  const clock::SleepOptionsUpdate update(reflex_sleep.options);
+  const bool private_wait = clock::output_reflex.load(std::memory_order_acquire);
+  const auto contribution = private_wait ? std::optional{update.OutputLimit()} : requested;
+  const auto limit = known ? temporal_backend::dlss_mfg::AdditionalLimit(options.frameLimitUs, contribution)
+                           : std::nullopt;
+  bool refused = false;
   sl::Result result;
-  if (transferable && reflex_sleep.yielded) {
+  if (transferable && reflex_sleep.yielded && !private_wait) {
     auto statistics_only = options;
     statistics_only.mode = sl::ReflexMode::eOff;
-    result = reflex_sleep.options(statistics_only);
+    result = update.Apply(statistics_only);
+  } else if (limit && *limit != options.frameLimitUs) {
+    // A title may refresh mode and PCL fields every frame. Forward it once
+    // with only the limit changed, falling back to the real game call.
+    // A mode change gives a refused interval a fresh try. A new PCL
+    // receiver by itself does not change the device contract.
+    refused = reflex_sleep.refused_limit == limit && reflex_sleep.requested
+        && reflex_sleep.requested->mode == options.mode
+        && reflex_sleep.requested->useMarkersToOptimize == options.useMarkersToOptimize;
+    auto forwarded = options;
+    forwarded.frameLimitUs = *limit;
+    result = update.Apply(refused ? options : forwarded);
+    if (!refused && result != sl::Result::eOk) {
+      refused = true;
+      result = update.Apply(options);
+    }
   } else {
-    result = reflex_sleep.options(options);
+    result = update.Apply(options);
   }
   if (result == sl::Result::eOk) {
     temporal_backend::sl_game::game_limit_us.store(options.frameLimitUs, std::memory_order_release);
     temporal_backend::sl_game::game_boost.store(options.mode == sl::ReflexMode::eLowLatencyWithBoost, std::memory_order_release);
-    if (transferable) {
-      reflex_sleep.requested = options;
-    } else {
-      reflex_sleep.requested.reset();
-      reflex_sleep.yielded = false;
-    }
+    if (known) reflex_sleep.requested = options;
+    else reflex_sleep.requested.reset();
+    if (!transferable || private_wait) reflex_sleep.yielded = false;
+    reflex_sleep.refused_limit = refused ? limit : std::nullopt;
+    reflex_sleep.applied_limit.store({.limit_us = refused ? options.frameLimitUs : limit.value_or(options.frameLimitUs),
+        .known = known, .refused = refused}, std::memory_order_release);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
@@ -316,6 +614,7 @@ static sl::Result HookedGameReflexOptions(const sl::ReflexOptions& options) {
 
 static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
   using native_reflex::WaitResult;
+  if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
   std::lock_guard lock(reflex_sleep.mutex);
   const auto token = static_cast<uint32_t>(frame);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -336,6 +635,9 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
     return result;
   }
 #endif
+  if (reflex_sleep.requested && !temporal_backend::sl_game::output_reflex.load(std::memory_order_acquire)) {
+    ApplyGameReflexLimit(RequestedGameReflexLimit());
+  }
   if (temporal_backend::sl_game::output_reflex.load(std::memory_order_acquire)) {
     // The physical writer starts the next interval before returning from
     // Present. The game's own PCL markers continue to identify its input.
@@ -349,6 +651,8 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
     return sl::Result::eOk;
   }
   const auto wait = !stopped.load(std::memory_order_acquire) && reflex_sleep.options != nullptr && reflex_sleep.requested
+                        && CanTranslateReflex(*reflex_sleep.requested)
+                        && reflex_sleep.applied_limit.load(std::memory_order_acquire).limit_us == 0
                       ? native_reflex::target.Sleep(token, &YieldReflexSleep) : WaitResult::ORIGINAL;
   if (wait == WaitResult::ORIGINAL) RestoreReflexSleep();
   // SL still receives Sleep and the original PCL markers for statistics.
@@ -469,7 +773,7 @@ struct PresentDecisionScope {
     active = (!outermost && observing && previous != nullptr && previous->native_swapchain == native_swapchain
         ? previous : this);
   }
-  void Publish(HRESULT result, bool skip) const {
+  void Publish(HRESULT result, bool skip, reflex_sync::Accepted driver = {}) const {
     active = previous;
     if (output_identity && !stopped.load(std::memory_order_acquire)) {
       if (SUCCEEDED(result)) {
@@ -478,7 +782,8 @@ struct PresentDecisionScope {
       output_framerate::ObserveNativePresent(output_identity, SUCCEEDED(result), NowNs(),
           skip, binding_generation, application_frame,
           {.call = present_call, .first_backbuffer = sdk_back_buffer, .sdk_thread = GetCurrentThreadId(),
-           .registered_scope = physical_call != 0, .physical_call = physical_call});
+           .registered_scope = physical_call != 0, .physical_call = physical_call,
+           .driver_maximum = driver.maximum, .driver_target_fps = driver.target_fps});
     }
     if (callback != nullptr) {
       const auto* outer = std::exchange(publishing, this);
@@ -627,13 +932,16 @@ struct OptionObservation {
 static OptionObservation sl_options;
 #endif
 
-inline sl::DLSSGOptions ControlledGameMfgOptions(const sl::DLSSGOptions& original, uint32_t multiplier) noexcept {
+inline sl::DLSSGOptions ControlledGameMfgOptions(const sl::DLSSGOptions& original, const GameMfgRequest& request) noexcept {
   auto options = original;
-  if (multiplier == 0 || original.mode == sl::DLSSGMode::eOff) {
+  if (request.multiplier == 0 || original.mode == sl::DLSSGMode::eOff) {
     options.mode = sl::DLSSGMode::eOff;
+  } else if (request.dynamic.enabled) {
+    options.mode = sl::DLSSGMode::eDynamic;
+    options.dynamicTargetFrameRate = static_cast<float>(request.dynamic.target_fps);
   } else {
     options.mode = sl::DLSSGMode::eOn;
-    options.numFramesToGenerate = multiplier - 1;
+    options.numFramesToGenerate = request.multiplier - 1;
   }
   return options;
 }
@@ -644,8 +952,10 @@ inline bool RejectedGameMfgRate(sl::Result result) noexcept {
 
 inline void PublishNativeMfgOptions(uint32_t view, const sl::DLSSGOptions& options,
                                     const output_framerate::OutputIdentity& entered_output) {
+  const bool dynamic = options.mode == sl::DLSSGMode::eDynamic;
   output_framerate::ObserveNativeOptions(view, options.structVersion, static_cast<uint32_t>(options.mode),
-      options.numFramesToGenerate < UINT32_MAX ? options.numFramesToGenerate + 1 : 0, entered_output);
+      !dynamic && options.numFramesToGenerate < UINT32_MAX ? options.numFramesToGenerate + 1 : 0, entered_output,
+      dynamic && options.structVersion >= sl::kStructVersion5 ? options.dynamicTargetFrameRate : 0.f);
   if (const auto callback = options_changed.load(std::memory_order_acquire);
       callback != nullptr && output_framerate::NativeViewportOutput(view) == entered_output) {
     const auto previous_output = std::exchange(options_output, entered_output);
@@ -665,6 +975,8 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
                           ? input::Lease{}
                           : input::route.Begin(input::Source::DLSS_G, view, 0, native_output);
   const auto control = (observing ? game_mfg_multiplier.load(std::memory_order_acquire) : nullptr);
+  const auto read_dynamic = (control ? game_mfg_dynamic.load(std::memory_order_acquire) : nullptr);
+  const auto dynamic = (read_dynamic ? read_dynamic() : temporal_backend::dlss_mfg::DynamicOptions{});
   std::unique_lock cache(game_mfg_options.mutex, std::defer_lock);
   const bool keep_options = observing
       && (control || game_mfg_present.load(std::memory_order_acquire) != nullptr);
@@ -677,23 +989,12 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
     }
   }
   Microsoft::WRL::ComPtr<IDXGISwapChain> native_chain;
-  auto requested = (control && native_output != 0
+  const auto requested = (control && native_output != 0
       && SUCCEEDED(reinterpret_cast<IUnknown*>(native_output)->QueryInterface(IID_PPV_ARGS(&native_chain)))
           ? control(native_chain.Get()) : std::nullopt);
   const auto bytes = (keep_options || ticket ? ProbeOptionsBytes(options.structVersion) : 0);
   // A game may submit its options before the first output can be adopted.
   const bool cacheable = keep_options && !ticket && bytes != 0 && options.next == nullptr;
-  if (requested && cacheable) {
-    if (const auto previous = game_mfg_options.viewports.find(view); previous != game_mfg_options.viewports.end()) {
-      auto& saved = previous->second;
-      if (saved.refused_multiplier != 0 && saved.refused_output == controlled_output && saved.refused_multiplier == *requested
-          && options.mode != sl::DLSSGMode::eOff) {
-        requested = (saved.output == controlled_output ? saved.controlled : std::nullopt);
-      } else {
-        saved.refused_multiplier = 0;
-      }
-    }
-  }
   sl::DLSSGOptions copy;
   if (bytes != 0) {
     std::memcpy(&copy, &options, bytes);
@@ -703,34 +1004,55 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
     copy.mode = sl::DLSSGMode::eOff;
     forwarded = &copy;
   }
+  std::optional<GameMfgRequest> selected;
   if (requested && cacheable) {
-    copy = ControlledGameMfgOptions(copy, *requested);
-    forwarded = &copy;
+    selected = game_mfg_options.viewports[view].Select(controlled_output, copy, *requested, dynamic);
+    if (selected) {
+      copy = ControlledGameMfgOptions(copy, *selected);
+      forwarded = &copy;
+    }
   }
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
   auto result = ProbeSetOptions(state.real, viewport, *forwarded, !observing);
 #else
   auto result = state.real(viewport, *forwarded);
 #endif
-  if (requested && cacheable && result != sl::Result::eOk) {
-    if (*requested > 1 && forwarded->mode == sl::DLSSGMode::eOn && controlled_output && RejectedGameMfgRate(result)) {
+  if (selected && result != sl::Result::eOk) {
+    if (selected->multiplier > 1 && controlled_output && RejectedGameMfgRate(result)) {
       auto& saved = game_mfg_options.viewports[view];
       saved.refused_output = controlled_output;
-      saved.refused_multiplier = *requested;
+      saved.refused = *selected;
+      if (selected->dynamic.enabled && selected->dynamic == dynamic) {
+        // A game can call SetOptions every frame. Keep its current flags and
+        // resource descriptions even when retaining the previous rate.
+        std::memcpy(&copy, &options, bytes);
+        selected = saved.Select(controlled_output, copy, *requested, dynamic);
+        if (selected && !selected->SameMode(saved.refused)) {
+          copy = ControlledGameMfgOptions(copy, *selected);
+          result = state.real(viewport, copy);
+        }
+      }
     }
-    // Unsupported requests must not disable the game's existing feature.
-    result = state.real(viewport, options);
-    forwarded = &options;
+    if (result != sl::Result::eOk) {
+      // Unsupported requests must not disable the game's existing feature.
+      result = state.real(viewport, options);
+      forwarded = &options;
+      selected.reset();
+    }
   }
   if (cacheable && result == sl::Result::eOk) {
     auto& saved = game_mfg_options.viewports[view];
+    saved.requested = {};
     std::memcpy(&saved.requested, &options, bytes);
-    SaveAppliedGameMfgOptions(saved, native_output != 0 ? controlled_output : output_framerate::OutputIdentity{},
-                              forwarded != &options ? requested : std::nullopt, *forwarded);
+    SaveAppliedGameMfgOptions(&saved, native_output != 0 ? controlled_output : output_framerate::OutputIdentity{},
+                              selected, *forwarded);
   } else if (cache.owns_lock()) {
-    game_mfg_options.viewports.erase(view);
+    if (game_mfg_options.viewports.erase(view) != 0) PublishGameReflexOutputLocked();
   }
-  if (cache.owns_lock()) cache.unlock();
+  if (cache.owns_lock()) {
+    cache.unlock();
+    if (!selected || !selected->multiplier) ReleaseInactiveGameReflexLimit();
+  }
   input::route.Complete(ticket, bytes != 0 && options.mode != sl::DLSSGMode::eOff,
                         bytes != 0 && result == sl::Result::eOk);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -750,7 +1072,116 @@ static sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl:
   return result;
 }
 
-inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) noexcept {
+struct GameMfgSync {
+  output_framerate::OutputIdentity output;
+  uint32_t view = 0, maximum = 0;
+  uint64_t serial = 0;
+  reflex_sync::Accepted previous, accepted;
+  bool vsync_supported = false, sl_dynamic = false;
+
+  // Reuse the exact viewport and accepted options selected for this call.
+  // No viewport lock or reference into the map crosses the SDK Present.
+  void Bind(GameMfgViewport& saved, uint32_t viewport, bool dynamic) noexcept {
+    if (!saved.owns_pacing || !saved.controlled || !saved.output.device || present_depth != 0) return;
+    output = saved.output;
+    vsync_supported = saved.support_output == output && saved.vsync_supported;
+    view = viewport;
+    serial = saved.sync_serial = ++game_mfg_options.next_sync_serial;
+    previous = saved.driver;
+    const auto last = std::exchange(saved.presentation.pending, {});
+    saved.presentation.submitted = static_cast<uint8_t>(last.Read());
+    sl_dynamic = saved.controlled->dynamic.enabled
+        && saved.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eDynamic);
+    if (dynamic && sl_dynamic) maximum = saved.controlled->dynamic.maximum;
+  }
+
+  template <typename Call>
+  HRESULT Present(const PresentDecisionScope& decision, UINT interval, const bool& skip, Call call, bool partial) {
+    const auto binding = serial && (!decision.output_identity || decision.output_identity == output)
+        && game_mfg_dynamic.load(std::memory_order_acquire)
+        && !temporal_backend::sl_game::output_reflex.load(std::memory_order_acquire)
+        && game_mfg_options.reflex_output.load(std::memory_order_acquire) == output
+        ? output_framerate::CurrentNativeBindingGeneration(output) : std::nullopt;
+    const auto cache = (binding ? game_vrr.load(std::memory_order_acquire) : nullptr);
+    const bool request_vsync = temporal_backend::dlss_mfg::RequestVsync(
+        cache && cache->app_vsync && vsync_supported && !partial && decision.output_identity == output
+            && !skip && !stopped.load(std::memory_order_acquire),
+        interval, decision.flags);
+    const reflex_sync::Scope scope(binding ? output.device : uintptr_t{}, maximum, previous);
+    const HRESULT result = call(request_vsync ? 1u : interval,
+                                request_vsync ? (decision.flags & ~DXGI_PRESENT_ALLOW_TEARING) : decision.flags);
+    const auto ticket = scope.PresentTicket();
+    std::optional<GameVrr::Sample> observation;
+    if (cache) {
+      // If the plugin forwards, the interposer calls its base with the
+      // original arguments. Only a handled Present consumes our override.
+      const bool synchronized = interval == 1 || (request_vsync && skip);
+      auto sample = cache->sample.load(std::memory_order_acquire);
+      const auto now = NowNs();
+      if (result != S_OK) {
+        if (sample.generation == output.generation) {
+          observation.emplace();
+        }
+      } else if (sample.generation != output.generation || sample.binding != *binding
+                 || now < sample.sampled_ns || now - sample.sampled_ns >= 250'000'000) {
+        sample = {.generation = output.generation, .binding = *binding,
+                  .sampled_ns = now, .synchronized = synchronized, .sl_dynamic = sl_dynamic};
+#if defined(NR_NEXUS_TEST_NATIVE_SDK_CLOCK)
+        sample.driver = cache->test_driver;
+        sample.preset_fps = temporal_backend::dlss_mfg::VrrPresetFps(cache->test_hz);
+#else
+        DXGI_SWAP_CHAIN_DESC desc{};
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        if (SUCCEEDED(decision.swapchain->GetDesc(&desc)) && desc.OutputWindow && GetForegroundWindow() == desc.OutputWindow
+            && SUCCEEDED(decision.swapchain->GetDevice(IID_PPV_ARGS(&device)))) {
+          auto* identity = renodx::utils::directx::NativeIdentity(device.Get());
+          Microsoft::WRL::ComPtr<ID3D12Device> native;
+          if (identity && reinterpret_cast<uintptr_t>(identity) == output.device
+              && SUCCEEDED(identity->QueryInterface(IID_PPV_ARGS(&native)))) {
+            std::call_once(cache->initialize, [&] { cache->probe.emplace(); });
+            sample.driver = cache->probe->ReadSleepStatus(native.Get());
+            // The fixed-rate UI needs the same VRR evidence, even though
+            // only Dynamic may relinquish an explicit matching preset.
+            if (sample.driver.result == 0 && sample.driver.interval_us
+                && sample.driver.low_latency && sample.driver.fullscreen_vrr) {
+              const auto hz = temporal_backend::standalone_vfg::NominalRefreshHz(desc.OutputWindow);
+              sample.preset_fps = temporal_backend::dlss_mfg::VrrPresetFps(hz);
+            }
+          }
+        }
+#endif
+        observation = sample;
+      } else if (sample.synchronized != synchronized) {
+        sample.synchronized = synchronized;
+        observation = sample;
+      }
+    }
+    const bool update_sync = scope.Result() != previous || (ticket.generation && result == S_OK);
+    if (serial && (observation || update_sync)) {
+      std::unique_lock lock(game_mfg_options.mutex, std::defer_lock);
+      if (scope.Result() != previous) lock.lock();
+      else if (!lock.try_lock()) return result;
+      const auto entry = game_mfg_options.viewports.find(view);
+      if (entry != game_mfg_options.viewports.end() && entry->second.sync_serial == serial) {
+        if (observation && game_mfg_options.reflex_output.load(std::memory_order_acquire) == output) {
+          cache->sample.store(*observation, std::memory_order_release);
+        }
+        if (!update_sync) return result;
+        entry->second.driver = scope.Result();
+        if (result == S_OK) accepted = scope.Result();
+        if (binding && ticket.generation && result == S_OK) {
+          auto& group = entry->second.presentation;
+          if (group.binding != *binding || accepted.RateChanged(previous)) group.submitted = 0;
+          group.binding = *binding;
+          group.pending = ticket;
+        }
+      }
+    }
+    return result;
+  }
+};
+
+inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags, GameMfgSync* sync = nullptr) noexcept {
   const auto control = game_mfg_multiplier.load(std::memory_order_acquire);
   const auto late = game_mfg_present.load(std::memory_order_acquire);
   if ((!control && !late) || stopped.load(std::memory_order_acquire) || (flags & DXGI_PRESENT_TEST) != 0) return;
@@ -762,6 +1193,8 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
     output = output_framerate::FindPresentOutput(0, CurrentNativeBackbuffer(swapchain));
   }
   if (!output || (!desired && !late)) return;
+  const auto read_dynamic = game_mfg_dynamic.load(std::memory_order_acquire);
+  const auto dynamic = (read_dynamic ? read_dynamic() : temporal_backend::dlss_mfg::DynamicOptions{});
   const auto official_view = output_framerate::NativeViewport(output);
   uint32_t selected_view = 0;
   sl::DLSSGOptions applied;
@@ -804,30 +1237,58 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
     }
     auto& saved = entry->second;
     if (saved.output && (saved.output.swapchain != output.swapchain || saved.output.device != output.device)) return;
-    if (saved.refused_multiplier != 0) {
-      if (saved.refused_output == output && saved.refused_multiplier == *desired) return;
-      saved.refused_multiplier = 0;
+    if (saved.requested.mode == sl::DLSSGMode::eOff) return;
+    // The driver ceiling is independent of whether SL accepts a new target.
+    if (saved.output == output && saved.controlled && saved.controlled->dynamic.enabled) {
+      const auto maximum = *desired > 1 && dynamic.enabled ? dynamic.maximum : 0u;
+      if (saved.controlled->dynamic.maximum != maximum) {
+        saved.controlled->dynamic.maximum = maximum;
+        saved.driver = {};
+        saved.presentation = {};
+        saved.sync_serial = 0;
+      }
     }
+    const auto selected = saved.Select(output, saved.requested, *desired, dynamic);
+    if (!selected) return;
     // An app may set its mode before the first tag establishes the viewport
     // binding. Apply that preserved request on its first known Present.
-    applied = ControlledGameMfgOptions(saved.requested, *desired);
-    if (saved.output == output && saved.controlled == desired && saved.submitted) {
+    applied = ControlledGameMfgOptions(saved.requested, *selected);
+    if (saved.output == output && saved.controlled && saved.controlled->SameMode(*selected) && saved.submitted) {
       // Options may have been applied while the swapchain receipt was not.
       // Retry only the missing receipt; don't reset the game SDK's state.
-      if (!adopted) return;
+      if (!adopted) {
+        if (sync) sync->Bind(saved, selected_view, dynamic.enabled);
+        return;
+      }
     } else {
       const auto result = state.real(sl::ViewportHandle(selected_view), applied);
       if (result != sl::Result::eOk) {
-        if (*desired > 1 && applied.mode == sl::DLSSGMode::eOn && RejectedGameMfgRate(result)) {
+        if (selected->multiplier > 1 && RejectedGameMfgRate(result)) {
           saved.refused_output = output;
-          saved.refused_multiplier = *desired;
+          saved.refused = *selected;
+        }
+        if (sync && !adopted && saved.output == output && *desired > 1) {
+          sync->Bind(saved, selected_view, dynamic.enabled);
+          sync->vsync_supported = false;
         }
         return;
       }
-      SaveAppliedGameMfgOptions(saved, output, desired, applied);
+      SaveAppliedGameMfgOptions(&saved, output, selected, applied, adopted);
+      if (sync && !adopted) sync->Bind(saved, selected_view, dynamic.enabled);
     }
   }
-  if (adopted && !late(swapchain, output, GameMfgPresentPhase::ACCEPTED)) return;
+  if (adopted) {
+    if (!late(swapchain, output, GameMfgPresentPhase::ACCEPTED)) return;
+    std::unique_lock lock(game_mfg_options.mutex);
+    const auto entry = game_mfg_options.viewports.find(selected_view);
+    if (entry == game_mfg_options.viewports.end()) return;
+    auto& saved = entry->second;
+    if (saved.output != output || !saved.controlled || saved.controlled->multiplier < 2) return;
+    saved.owns_pacing = true;
+    PublishGameReflexOutputLocked();
+    if (sync) sync->Bind(saved, selected_view, dynamic.enabled);
+  }
+  if (applied.mode == sl::DLSSGMode::eOff) ReleaseInactiveGameReflexLimit();
   // The game's Present proves which swapchain may receive options, not
   // which resources its viewport tagged. Use the saved control association
   // for the UI, without enrolling unbound HUDless tags in NR ownership.
@@ -847,8 +1308,10 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags) no
 static sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGState& output,
                                  const sl::DLSSGOptions* options) {
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
+  const auto view = static_cast<uint32_t>(viewport);
+  const auto version = output.structVersion;
   const auto query = (!stopped.load(std::memory_order_acquire)
-      ? output_framerate::BeginNativeState(static_cast<uint32_t>(viewport)) : output_framerate::NativeStateQuery{});
+      ? output_framerate::BeginNativeState(view) : output_framerate::NativeStateQuery{});
   const auto result = state.get_state(viewport, output, options);
   // Observe the application's existing call. An extra call would consume the
   // SDK's since-last-call counter and violate its non-thread-safe contract.
@@ -858,28 +1321,66 @@ static sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGSt
     if (usable) {
       NoteFrameHookFacts(GET_STATE_OBSERVED);
     }
+    if (game_mfg_dynamic.load(std::memory_order_acquire)) {
+      // A game can present an untagged viewport. Its confirmed owner can
+      // supply capability attribution, but cannot authorize frame counts.
+      std::unique_lock lock(game_mfg_options.mutex, std::try_to_lock);
+      if (lock.owns_lock()) {
+        if (auto it = game_mfg_options.viewports.find(view); it != game_mfg_options.viewports.end()) {
+          auto& saved = it->second;
+          const auto owner = (query.output ? query.output : saved.output);
+          if (owner && output_framerate::IsCurrentOutput(owner)) {
+            if (saved.support_output != owner) {
+              saved.support_output = owner;
+              saved.dynamic_supported.reset();
+            }
+            saved.vsync_supported = usable && version >= sl::kStructVersion2 && output.structVersion >= sl::kStructVersion2
+                && output.bIsVsyncSupportAvailable == sl::eTrue;
+            if (usable && version >= sl::kStructVersion4 && output.structVersion >= sl::kStructVersion4
+                && (output.bIsDynamicMFGSupported == sl::eTrue || output.bIsDynamicMFGSupported == sl::eFalse)) {
+              saved.dynamic_supported = output.bIsDynamicMFGSupported == sl::eTrue;
+            }
+          }
+        }
+      }
+    }
     output_framerate::ObserveNativeState(query, usable, valid ? output.numFramesActuallyPresented : 0, NowNs());
   }
   return result;
 }
 
-static HRESULT HookedPresent(IDXGISwapChain* swapchain, UINT interval, UINT flags, bool& skip) {
+template <typename Call>
+static HRESULT InvokeGamePresent(IDXGISwapChain* swapchain, UINT interval, UINT flags, bool& skip, Call call,
+                                 const DXGI_PRESENT_PARAMETERS* parameters = nullptr) {
+  // A plugin may implement one Present entry point through the other.
+  // Keep the outer request and its receipt for that same physical call.
+  const auto* parent = PresentDecisionScope::active;
+  if (parent && parent->native_swapchain && !(flags & DXGI_PRESENT_TEST)
+      && (parent->swapchain == swapchain
+          || parent->native_swapchain == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(swapchain)))) {
+    const PresentDecisionScope nested(swapchain, flags);
+    return call(interval, flags);
+  }
+  const reflex_sync::Scope inactive;
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
-  UpdateGameMfgBeforePresent(swapchain, flags);
+  GameMfgSync sync;
+  UpdateGameMfgBeforePresent(swapchain, flags, &sync);
   const PresentDecisionScope scope(swapchain, flags);
-  const HRESULT result = state.present(swapchain, interval, flags, skip);
-  scope.Publish(result, skip);
+  const bool partial = parameters && (parameters->DirtyRectsCount || parameters->pScrollRect || parameters->pScrollOffset);
+  const HRESULT result = sync.Present(scope, interval, skip, call, partial);
+  scope.Publish(result, skip, sync.accepted);
   return result;
+}
+
+static HRESULT HookedPresent(IDXGISwapChain* swapchain, UINT interval, UINT flags, bool& skip) {
+  return InvokeGamePresent(swapchain, interval, flags, skip,
+      [&](UINT sync, UINT options) { return state.present(swapchain, sync, options, skip); });
 }
 
 static HRESULT HookedPresent1(IDXGISwapChain* swapchain, UINT interval, UINT flags,
                               const DXGI_PRESENT_PARAMETERS* parameters, bool& skip) {
-  if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
-  UpdateGameMfgBeforePresent(swapchain, flags);
-  const PresentDecisionScope scope(swapchain, flags);
-  const HRESULT result = state.present1(swapchain, interval, flags, parameters, skip);
-  scope.Publish(result, skip);
-  return result;
+  return InvokeGamePresent(swapchain, interval, flags, skip,
+      [&](UINT sync, UINT options) { return state.present1(swapchain, sync, options, parameters, skip); }, parameters);
 }
 
 static const detour_guard::Hook PRESENT_HOOKS[] = {
@@ -888,21 +1389,61 @@ static const detour_guard::Hook PRESENT_HOOKS[] = {
     {"slHookPresent1", reinterpret_cast<void**>(&state.present1),
         reinterpret_cast<void*>(&HookedPresent1), &state.present1_record},
 };
+inline void PollReflexTranslation(bool output = false);
 }  // namespace internal
 
-inline void ConfigureGameMfg(GameMfgMultiplier control, GameMfgPresent present = nullptr) noexcept {
+inline void ConfigureGameMfg(GameMfgMultiplier control, GameMfgPresent present = nullptr,
+                             temporal_backend::dlss_mfg::ReadDynamic read_dynamic = nullptr,
+                             temporal_backend::dlss_mfg::ReadReflexLimit read_limit = nullptr,
+                             bool app_vsync = false) noexcept {
+  if (control && read_dynamic && read_limit) {
+    const auto current = internal::game_vrr.load(std::memory_order_acquire);
+    if (!current || current->app_vsync != app_vsync) {
+      try {
+        auto cache = std::make_shared<internal::GameVrr>();
+        cache->app_vsync = app_vsync;
+        internal::game_vrr.store(std::move(cache), std::memory_order_release);
+      } catch (const std::bad_alloc&) {
+        internal::game_vrr.store(nullptr, std::memory_order_release);
+      }
+    }
+  } else {
+    internal::game_vrr.store(nullptr, std::memory_order_release);
+  }
+  internal::game_mfg_dynamic.store(read_dynamic, std::memory_order_release);
   internal::game_mfg_present.store(present, std::memory_order_release);
   internal::game_mfg_multiplier.store(control, std::memory_order_release);
+  const auto previous = internal::game_mfg_limit.exchange(control ? read_limit : nullptr, std::memory_order_acq_rel);
+  if (control && read_limit) {
+    // A game can set Reflex once between creating its swapchain and the
+    // first Present. Keep polling later if the plugin is not loaded yet.
+    std::unique_lock lock(internal::state.mutex, std::try_to_lock);
+    if (lock.owns_lock()) internal::PollReflexTranslation();
+  } else if (previous) {
+    std::lock_guard lock(internal::reflex_sleep.mutex);
+    internal::ApplyGameReflexLimit(std::nullopt, true);
+  }
 }
 
 struct AppliedGameMfgOptions {
+  // In dynamic mode this is the fixed fallback, never an observed output.
   uint32_t multiplier;
   uint64_t history_epoch;
   uint32_t refused_multiplier = 0;
+  temporal_backend::dlss_mfg::DynamicOptions dynamic{};
+  std::optional<bool> dynamic_supported;
+  bool dynamic_refused = false;
+  uint32_t driver_maximum = 0;
+  uint32_t driver_target_fps = 0;
+  std::optional<uint32_t> reflex_limit_us;
+  bool reflex_limit_refused = false;
+  uint32_t native_vrr_fps = 0;
+  uint8_t submitted = 0;
 };
 
 inline std::optional<AppliedGameMfgOptions> ReadGameMfgAppliedOptions(const output_framerate::OutputIdentity& output) {
-  if (!output_framerate::IsCurrentOutput(output)) return std::nullopt;
+  const auto binding = output ? output_framerate::CurrentNativeBindingGeneration(output) : std::nullopt;
+  if (!binding) return std::nullopt;
   const auto view = output_framerate::NativeViewport(output);
   std::shared_lock lock(internal::game_mfg_options.mutex);
   const auto& viewports = internal::game_mfg_options.viewports;
@@ -911,10 +1452,21 @@ inline std::optional<AppliedGameMfgOptions> ReadGameMfgAppliedOptions(const outp
   }));
   if (entry == viewports.end() || entry->second.output != output || !entry->second.controlled) return std::nullopt;
   const auto& saved = entry->second;
+  const auto reflex = internal::game_mfg_options.reflex_output.load(std::memory_order_acquire) == output
+      ? internal::reflex_sleep.applied_limit.load(std::memory_order_acquire) : internal::ReflexLimitStatus{};
   return AppliedGameMfgOptions{
-    .multiplier = (saved.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff) ? 0u : saved.forwarded_frames + 1),
+    .multiplier = saved.controlled->multiplier,
     .history_epoch = saved.history_epoch,
-    .refused_multiplier = (saved.refused_output == output ? saved.refused_multiplier : 0u),
+    .refused_multiplier = (saved.refused_output == output && !saved.refused.dynamic.enabled ? saved.refused.multiplier : 0u),
+    .dynamic = saved.controlled->dynamic,
+    .dynamic_supported = saved.DynamicSupport(output, saved.requested.structVersion),
+    .dynamic_refused = saved.refused_output == output && saved.refused.dynamic.enabled,
+    .driver_maximum = saved.driver.maximum,
+    .driver_target_fps = saved.driver.target_fps,
+    .reflex_limit_us = reflex.known ? std::optional(reflex.limit_us) : std::nullopt,
+    .reflex_limit_refused = reflex.refused,
+    .native_vrr_fps = internal::GameVrrPreset(output, *binding),
+    .submitted = saved.presentation.binding == *binding ? saved.presentation.submitted : uint8_t{},
   };
 }
 
@@ -924,9 +1476,10 @@ inline uint32_t GameMfgRejectedMultiplier(const output_framerate::OutputIdentity
   std::shared_lock lock(internal::game_mfg_options.mutex);
   const auto& viewports = internal::game_mfg_options.viewports;
   const auto entry = (view ? viewports.find(*view) : std::ranges::find_if(viewports, [&](const auto& pair) {
-    return pair.second.refused_output == output && pair.second.refused_multiplier != 0;
+    return pair.second.refused_output == output && pair.second.refused.multiplier != 0 && !pair.second.refused.dynamic.enabled;
   }));
-  return (entry != viewports.end() && entry->second.refused_output == output ? entry->second.refused_multiplier : 0u);
+  return (entry != viewports.end() && entry->second.refused_output == output && !entry->second.refused.dynamic.enabled
+              ? entry->second.refused.multiplier : 0u);
 }
 
 inline std::optional<uint32_t> GameMfgAppliedMultiplier(const output_framerate::OutputIdentity& output) {
@@ -983,7 +1536,7 @@ inline output_framerate::OutputIdentity UniqueControlledGameMfgOutput(uintptr_t 
   std::shared_lock lock(internal::game_mfg_options.mutex);
   output_framerate::OutputIdentity output;
   for (const auto& [_, options] : internal::game_mfg_options.viewports) {
-    if (!options.submitted || !options.controlled || !*options.controlled
+    if (!options.submitted || !options.controlled || !options.controlled->multiplier
         || options.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eOff)
         || options.output.device != device || !output_framerate::IsCurrentOutput(options.output)) continue;
     if (output && output != options.output) return {};
@@ -1133,65 +1686,6 @@ inline uint32_t FrameHookFacts() {
   return internal::frame_hooks.load(std::memory_order_relaxed);
 }
 
-// Terminal logical disable; it does not drain an already executing callback.
-// Both images remain pinned and the installed hook continues to pass through.
-inline void Stop() noexcept {
-#if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
-  fg_output_probe::StopNative();
-#endif
-  internal::stopped.store(true, std::memory_order_release);
-  // A pending driver read holds only an identity and scalars. Detach must
-  // abandon it without taking the observation mutex under the loader lock.
-  input::Expose(input::Source::DLSS_G, false);
-  output_framerate::ReleaseNative();
-  frame_source::Stop();
-  internal::options_changed.store(nullptr, std::memory_order_release);
-  internal::present_observed.store(nullptr, std::memory_order_release);
-  ConfigureGameMfg(nullptr);
-  {
-    std::unique_lock lock(internal::game_mfg_options.mutex);
-    internal::game_mfg_options.viewports.clear();
-  }
-  internal::decisions_ready.store(false, std::memory_order_release);
-  internal::chi_delivery.ready.store(false, std::memory_order_release);
-  for (const auto& hook : internal::CHI_HOOKS) {
-    if (hook.record->target != nullptr) {
-      detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
-    }
-  }
-  if (internal::state.installed) {
-    detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::state.real),
-        reinterpret_cast<void*>(&internal::HookedSetOptions), internal::state.record);
-    if (internal::state.get_state != nullptr) {
-      detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::state.get_state),
-          reinterpret_cast<void*>(&internal::HookedGetState), internal::state.get_state_record);
-    }
-    if (internal::state.present != nullptr) {
-      detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::state.present),
-          reinterpret_cast<void*>(&internal::HookedPresent), internal::state.present_record);
-    }
-    if (internal::state.present1 != nullptr) {
-      detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::state.present1),
-          reinterpret_cast<void*>(&internal::HookedPresent1), internal::state.present1_record);
-    }
-  }
-  {
-    std::lock_guard lock(internal::reflex_sleep.mutex);
-    internal::RestoreReflexSleep();
-  }
-  for (const auto& hook : internal::REFLEX_SLEEP_HOOKS) {
-    if (hook.record->target != nullptr) detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
-  }
-  if (internal::pcl_marker.installed) {
-    const auto& hook = internal::PCL_MARKER_HOOK[0];
-    detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
-  }
-  if (internal::reflex_marker.installed) {
-    detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::reflex_marker.real),
-        reinterpret_cast<void*>(&internal::HookedReflexMarker), internal::reflex_marker.record);
-  }
-}
-
 struct ActiveOptions {
   const void* function = nullptr;
   const void* present = nullptr;
@@ -1215,6 +1709,72 @@ inline bool InPluginImage(HMODULE module, uint64_t size, const void* address) {
   return address != nullptr && reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module) < size;
 }
 
+// Newer drivers split the System32 NVAPI dispatcher from the implementation
+// in the NVIDIA display driver's package. Do not accept a name-only match.
+inline bool IsDriverStoreNvapi(HMODULE module, std::wstring_view system) noexcept {
+  wchar_t path[MAX_PATH]{};
+  const auto length = GetModuleFileNameW(module, path, MAX_PATH);
+  if (!length || length >= MAX_PATH) return false;
+  std::wstring_view remaining(path, length);
+  const auto consume = [&](std::wstring_view prefix) {
+    const auto count = static_cast<int>(prefix.size());
+    if (remaining.size() < prefix.size()
+        || CompareStringOrdinal(remaining.data(), count, prefix.data(), count, TRUE) != CSTR_EQUAL) return false;
+    remaining.remove_prefix(prefix.size());
+    return true;
+  };
+  if (!consume(system) || !consume(L"\\DriverStore\\FileRepository\\") || !consume(L"nv")) return false;
+  const auto separator = remaining.find(L'\\');
+  if (separator == std::wstring_view::npos || separator == 0) return false;
+  remaining.remove_prefix(separator);
+  return consume(L"\\nvapi64_impl.dll") && remaining.empty();
+}
+
+// Streamline owns NVAPI initialization. Resolve only the loaded system
+// runtime and leave an entry redirected into another plugin alone.
+inline void AttachDriverHook(const detour_guard::Hook& hook, std::atomic_bool& attached, uint32_t function) {
+  if (attached.load(std::memory_order_acquire) || stopped.load(std::memory_order_acquire)) return;
+  wchar_t path[MAX_PATH]{};
+  constexpr wchar_t dll[] = L"\\nvapi64.dll";
+  const auto length = GetSystemDirectoryW(path, MAX_PATH);
+  if (!length || length > std::size(path) - std::size(dll)) return;
+  std::copy_n(dll, std::size(dll), path + length);
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(0, path, &module)) return;
+  const ImageReference reference(module, FreeLibrary);
+  const auto size = detour_guard::ImageIdentity(module) & 0xFFFFFFFFu;
+  using Query = void*(__cdecl*)(uint32_t);
+  const auto query = std::bit_cast<Query>(GetProcAddress(module, "nvapi_QueryInterface"));
+  if (!InPluginImage(module, size, reinterpret_cast<const void*>(query))
+      || !InPluginImage(module, size, DetourCodeFromPointer(reinterpret_cast<void*>(query), nullptr))) return;
+  auto* entry = query(function);
+  const ImageReference implementation(ReferenceOptionsImage(entry), FreeLibrary);
+  const auto owner = implementation.get();
+  if (!owner || (owner != module && !IsDriverStoreNvapi(owner, {path, length}))) return;
+  const auto owner_size = detour_guard::ImageIdentity(owner) & 0xFFFFFFFFu;
+  if (!InPluginImage(owner, owner_size, entry)
+      || !InPluginImage(owner, owner_size, DetourCodeFromPointer(entry, nullptr))) return;
+  HMODULE pinned = nullptr;
+  if (!PinRuntimeCallback() || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+          reinterpret_cast<LPCWSTR>(entry), &pinned) || pinned != owner) return;
+  *hook.real = entry;
+  size_t failed = 0;
+  if (detour_guard::AttachAll({&hook, 1}, &failed) == 1) {
+    attached.store(true, std::memory_order_release);
+    if (stopped.load(std::memory_order_acquire)) DisableDriverHook(hook, attached);
+  }
+}
+
+inline void PollDynamicMfgLimit(bool private_host = false) {
+  if (stopped.load(std::memory_order_acquire)
+      || (sync_attached.load(std::memory_order_acquire) && async_marker_attached.load(std::memory_order_acquire))) return;
+  const auto now = NowNs();
+  if (!private_host && now < next_sync_probe_ns) return;
+  next_sync_probe_ns = now + 1'000'000'000;
+  AttachDriverHook(SYNC_HOOK, sync_attached, reflex_sync::SET_REFLEX_SYNC);
+  AttachDriverHook(ASYNC_MARKER_HOOK, async_marker_attached, driver_present::SET_ASYNC_FRAME_MARKER);
+}
+
 inline void* ResolvePluginFunction(PluginGateway gateway, const char* name) {
   // Keep SEH in a scope without C++ objects requiring unwinding (MSVC C2712).
   ++lastgasp::expected_fault_depth;
@@ -1231,7 +1791,7 @@ inline void* ResolvePluginFunction(PluginGateway gateway, const char* name) {
   }
 }
 
-inline void* FindLatencyEntry(HMODULE plugin, const char* name) {
+inline void* FindPluginEntry(HMODULE plugin, const char* name) {
   if (plugin == nullptr) return nullptr;
   const auto size = detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu;
   const auto gateway = reinterpret_cast<PluginGateway>(GetProcAddress(plugin, "slGetPluginFunction"));
@@ -1240,19 +1800,20 @@ inline void* FindLatencyEntry(HMODULE plugin, const char* name) {
   return InPluginImage(plugin, size, entry) ? entry : nullptr;
 }
 
-inline void PollReflexTranslation(bool output = false) {
+inline void PollReflexTranslation(bool output) {
   if (stopped.load(std::memory_order_acquire)) return;
   const bool native_translation = native_reflex::active.load(std::memory_order_acquire)
                                   && input::route.Selected() == input::Source::DLSS_G;
+  const bool game_limit = game_mfg_limit.load(std::memory_order_acquire) != nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
   const bool observe_sleep = temporal_backend::xefg_stage_timing::Enabled()
                              && temporal_backend::xefg_stage_timing::GameReflexObservationEnabled();
 #else
   constexpr bool observe_sleep = false;
 #endif
-  if (!output && !native_translation && !observe_sleep) return;
+  if (!output && !native_translation && !game_limit && !observe_sleep) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (output || native_translation) {
+  if (output || native_translation || game_limit) {
     reflex_sleep.observation_only.store(false, std::memory_order_release);
   }
 #endif
@@ -1264,18 +1825,18 @@ inline void PollReflexTranslation(bool output = false) {
   if (reflex_sleep.options == nullptr && reflex_sleep.sleep == nullptr) {
     HMODULE module = nullptr;
     if (temporal_backend::sl_game::Reference(temporal_backend::sl_game::REFLEX, GET_MODULE_HANDLE_EX_FLAG_PIN, &module)) {
-      const auto options = FindLatencyEntry(module, "slReflexSetOptions");
-      const auto sleep = FindLatencyEntry(module, "slReflexSleep");
+      const auto options = FindPluginEntry(module, "slReflexSetOptions");
+      const auto sleep = FindPluginEntry(module, "slReflexSleep");
       if (options != nullptr && sleep != nullptr) {
         reflex_sleep.options = reinterpret_cast<PFun_slReflexSetOptions*>(options);
         reflex_sleep.sleep = reinterpret_cast<PFun_slReflexSleep*>(sleep);
 #if defined(NR_NEXUS_DEV_CONTROL)
-        reflex_sleep.observation_only.store(!output && !native_translation, std::memory_order_release);
+        reflex_sleep.observation_only.store(!output && !native_translation && !game_limit, std::memory_order_release);
 #endif
         size_t failed = 0;
         [[maybe_unused]] const auto attached = detour_guard::AttachAll(REFLEX_SLEEP_HOOKS, &failed);
 #if defined(NR_NEXUS_DEV_CONTROL)
-        if (observe_sleep && !output && !native_translation) {
+        if (observe_sleep && !output && !native_translation && !game_limit) {
           namespace trace = temporal_backend::xefg_stage_timing;
           TraceLoggingWrite(trace::Provider(), "NativeFgReflexObservationAttached", TraceLoggingLevel(5),
               TraceLoggingUInt32(static_cast<uint32_t>(attached), "HooksAttached"),
@@ -1289,7 +1850,7 @@ inline void PollReflexTranslation(bool output = false) {
   if ((output || native_translation) && !pcl_marker.installed) {
     HMODULE module = nullptr;
     if (temporal_backend::sl_game::Reference(temporal_backend::sl_game::PCL, GET_MODULE_HANDLE_EX_FLAG_PIN, &module)) {
-      if (auto* entry = FindLatencyEntry(module, "slPCLSetMarker")) {
+      if (auto* entry = FindPluginEntry(module, "slPCLSetMarker")) {
         pcl_marker.real = reinterpret_cast<frame_source::SetMarker>(entry);
         size_t failed = 0;
         pcl_marker.installed = detour_guard::AttachAll(PCL_MARKER_HOOK, &failed) == 1;
@@ -1333,6 +1894,51 @@ inline OptionsImage ReadOptionsImage(ImageReference module) {
   if (image.options == nullptr && (!image.exposes_dlssg_options || !image.HasPresentPair())) return {};
   return image;
 }
+
+// OTA plugins use opaque filenames. Before slGetFeatureFunction is ready,
+// authenticate the caller by its own state, options and Present endpoints.
+inline const void* GenerationState(ImageReference module) noexcept {
+  if (!module || module.get() == temporal_backend::sl_game::Lookup(temporal_backend::sl_game::GENERATION)) return nullptr;
+  const auto image = ReadOptionsImage(std::move(module));
+  return image.options && image.HasPresentPair() ? image.state : nullptr;
+}
+
+inline const void* CommonGenerationCaller(HMODULE common, const void* caller, std::span<const void* const> stack) noexcept {
+  auto frame = std::ranges::find(stack, caller);
+  if (frame == stack.end()) return nullptr;
+  // Only cross contiguous frames in sl.common. A deeper DLSS-G frame
+  // cannot authorize a read by an intervening plugin or wrapper.
+  while (++frame != stack.end()) {
+    ImageReference owner(ReferenceOptionsImage(*frame), FreeLibrary);
+    if (owner.get() != common) return GenerationState(std::move(owner));
+  }
+  return nullptr;
+}
+
+inline const void* StartupGenerationState(const void* caller) noexcept {
+  ImageReference module(ReferenceOptionsImage(caller), FreeLibrary);
+  if (!module || module.get() == temporal_backend::sl_game::Lookup(temporal_backend::sl_game::COMMON)) return nullptr;
+  if (!FindPluginEntry(module.get(), "slEvaluateFeature")) return GenerationState(std::move(module));
+  // SL 2.14 delegates its DRS queries to sl.common during slSetD3DDevice.
+  std::array<void*, 16> stack{};
+  const auto count = CaptureStackBackTrace(0, static_cast<DWORD>(stack.size()), stack.data(), nullptr);
+  return CommonGenerationCaller(module.get(), caller, {stack.data(), count});
+}
+
+using StartupSettings = driver_game_settings::StreamlineStartupScope;
+static StartupSettings::Entry get_drs_setting = nullptr;
+static detour_guard::Record drs_record;
+static std::atomic_bool drs_attached{false};
+
+static int32_t __cdecl HookedGetDrsSetting(void* session, void* profile, uint32_t id,
+                                          StartupSettings::Data* setting) noexcept {
+  if (stopped.load(std::memory_order_acquire)) return get_drs_setting(session, profile, id, setting);
+  return StartupSettings::Forward(get_drs_setting, _ReturnAddress(), StartupGenerationState, session, profile, id, setting);
+}
+
+static const detour_guard::Hook DRS_HOOK{
+    "NvAPI_DRS_GetSetting", reinterpret_cast<void**>(&get_drs_setting),
+    reinterpret_cast<void*>(&HookedGetDrsSetting), &drs_record};
 
 inline OptionsImage ResolveOptionsImage(ActiveOptions active) {
   // The host's actual Present pair owns physical delivery. An options
@@ -1394,6 +2000,69 @@ inline OptionsImage FindCreateProvider(uint64_t generation) {
 }
 }  // namespace internal
 
+// Terminal logical disable; it does not drain an already executing callback.
+// Both images remain pinned and the installed hook continues to pass through.
+inline void Stop() noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
+  fg_output_probe::StopNative();
+#endif
+  internal::stopped.store(true, std::memory_order_release);
+  // A pending driver read holds only an identity and scalars. Detach must
+  // abandon it without taking the observation mutex under the loader lock.
+  input::Expose(input::Source::DLSS_G, false);
+  output_framerate::ReleaseNative();
+  frame_source::Stop();
+  internal::options_changed.store(nullptr, std::memory_order_release);
+  internal::present_observed.store(nullptr, std::memory_order_release);
+  ConfigureGameMfg(nullptr);
+  {
+    std::unique_lock lock(internal::game_mfg_options.mutex);
+    internal::game_mfg_options.viewports.clear();
+    internal::game_mfg_options.reflex_output.store({}, std::memory_order_release);
+  }
+  internal::decisions_ready.store(false, std::memory_order_release);
+  internal::chi_delivery.ready.store(false, std::memory_order_release);
+  internal::DisableDriverHook(internal::SYNC_HOOK, internal::sync_attached);
+  internal::DisableDriverHook(internal::ASYNC_MARKER_HOOK, internal::async_marker_attached);
+  internal::DisableDriverHook(internal::DRS_HOOK, internal::drs_attached);
+  for (const auto& hook : internal::CHI_HOOKS) {
+    if (hook.record->target != nullptr) {
+      detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
+    }
+  }
+  if (internal::state.installed) {
+    detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::state.real),
+        reinterpret_cast<void*>(&internal::HookedSetOptions), internal::state.record);
+    if (internal::state.get_state != nullptr) {
+      detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::state.get_state),
+          reinterpret_cast<void*>(&internal::HookedGetState), internal::state.get_state_record);
+    }
+    if (internal::state.present != nullptr) {
+      detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::state.present),
+          reinterpret_cast<void*>(&internal::HookedPresent), internal::state.present_record);
+    }
+    if (internal::state.present1 != nullptr) {
+      detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::state.present1),
+          reinterpret_cast<void*>(&internal::HookedPresent1), internal::state.present1_record);
+    }
+  }
+  {
+    std::lock_guard lock(internal::reflex_sleep.mutex);
+    internal::RestoreReflexSleep();
+  }
+  for (const auto& hook : internal::REFLEX_SLEEP_HOOKS) {
+    if (hook.record->target != nullptr) detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
+  }
+  if (internal::pcl_marker.installed) {
+    const auto& hook = internal::PCL_MARKER_HOOK[0];
+    detour_guard::Neutralize(hook.real, hook.detour, *hook.record);
+  }
+  if (internal::reflex_marker.installed) {
+    detour_guard::Neutralize(reinterpret_cast<void* const*>(&internal::reflex_marker.real),
+        reinterpret_cast<void*>(&internal::HookedReflexMarker), internal::reflex_marker.record);
+  }
+}
+
 inline bool GameHasMfgProvider(const void* origin, std::span<const void* const> stack) noexcept {
   // A driver update can load several Streamline plugins under the same
   // opaque filename. Authenticate the actual DXGI caller by its own gateway.
@@ -1410,11 +2079,30 @@ inline bool GameHasMfgProvider(const void* origin, std::span<const void* const> 
   return game.options != nullptr && game.HasPresentPair();
 }
 
-inline bool PrepareOutputReflex() {
+inline bool PrepareOutputReflex(bool game_sleep_active) {
   if (!temporal_backend::sl_game::Lookup(temporal_backend::sl_game::REFLEX)) return true;
   std::lock_guard lock(internal::state.mutex);
   internal::PollReflexTranslation(true);
-  return internal::reflex_sleep.sleep != nullptr && internal::reflex_sleep.options != nullptr;
+  return internal::reflex_sleep.CanHandOff(game_sleep_active);
+}
+
+inline bool PrepareStreamlineSettings() noexcept {
+  try {
+    std::lock_guard lock(internal::state.mutex);
+    internal::AttachDriverHook(internal::DRS_HOOK, internal::drs_attached, driver_game_settings::kGetSetting);
+    return internal::drs_attached.load(std::memory_order_acquire);
+  } catch (...) {
+    return false;
+  }
+}
+
+inline void PrepareDynamicMfgLimit() noexcept {
+  try {
+    std::lock_guard lock(internal::state.mutex);
+    internal::PollDynamicMfgLimit(true);
+  } catch (...) {
+    // The driver's original selection is still available without a ceiling.
+  }
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1478,6 +2166,9 @@ inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   std::unique_lock lock(internal::state.mutex, std::try_to_lock);
   if (!lock.owns_lock() || internal::stopped.load(std::memory_order_acquire)) return;
   internal::PollReflexTranslation();
+  if (internal::state.installed && internal::game_mfg_dynamic.load(std::memory_order_acquire)) {
+    internal::PollDynamicMfgLimit();
+  }
   if (internal::state.installed && internal::reflex_marker.installed) return;
 
   if (!internal::state.installed && active_options_lookup != nullptr) {

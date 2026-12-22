@@ -29,9 +29,13 @@
 #include <utility>
 #include <vector>
 
+#include "../driver_game_settings.hpp"
 #include "../version.h"
+#include "dlss_mfg_live_rate.hpp"
+#include "dlss_mfg_reflex_sync.hpp"
 #include "reflex_input.hpp"
 #include "standalone_camera_geometry.hpp"
+#include "standalone_vfg_display_vrr.hpp"
 #include "standalone_xefg_virtual_camera.hpp"
 #include "streamline_game.hpp"
 #include "standalone_xefg_compatibility.hpp"
@@ -65,8 +69,9 @@ struct Frame {
   bool motion_jittered = false;
   bool motion_dilated = false;
   bool enabled = false;
-  // Only an external provider with a complete set of generated images can opt in.
+  // Only an external provider which owns all generation can opt in.
   bool color_only = false;
+  dlss_mfg::DynamicOptions dynamic{};
 };
 
 struct Receipt {
@@ -78,9 +83,24 @@ struct Receipt {
   sl::Result activation_result = sl::Result::eOk;
   const char* stage = "inactive";
   int64_t present_begin_qpc = 0, present_end_qpc = 0;
+  dlss_mfg::DynamicOptions dynamic{};
+  bool dynamic_refused = false;
+  uint8_t submitted = 0;
+  uint32_t driver_maximum = 0, driver_target_fps = 0;
+  uint32_t reflex_limit_us = 0;
+  bool reflex_limit_refused = false;
+  uint32_t native_vrr_fps = 0;
+  standalone_vfg::DriverSleepStatus driver;
 #if defined(NR_NEXUS_DEV_CONTROL)
   int64_t sleep_begin_qpc = 0, sleep_end_qpc = 0, submit_start_qpc = 0;
 #endif
+
+  // Only a rejected physical flip with an explicit clean zero delta
+  // leaves the same token and phase source available for another attempt.
+  bool EmptyRetry(HRESULT hr) const noexcept {
+    return hr == DXGI_ERROR_WAS_STILL_DRAWING && enabled && state_valid && presented == 0
+        && status == 0 && result == sl::Result::eOk;
+  }
 };
 
 // Reserve a single Nexus-owned Streamline instance. The window owner
@@ -105,6 +125,32 @@ class Host {
   const char* LastStage() const noexcept { return stage_; }
   sl::Result LastResult() const noexcept { return result_; }
   uint32_t MaximumInterpolations() const noexcept { return maximum_; }
+  bool SupportsDynamic() const noexcept { return supports_dynamic_; }
+  uint32_t StartupMaximum() const noexcept { return startup_maximum_; }
+  void SetReflexLimitSource(dlss_mfg::ReadReflexLimit read, bool app_vsync = false,
+                            dlss_mfg::ReadDynamic next_dynamic = nullptr) noexcept {
+    read_limit_ = read;
+    next_dynamic_ = next_dynamic;
+    app_vsync_ = app_vsync;
+  }
+
+  // This is the driver's observation for the *same* simulation token.
+  // A mode switch can replace its decision at Present, before Evaluate.
+  uint32_t EarlyMultiplier(uint64_t epoch, uint64_t sequence, uint32_t configured,
+                           dlss_mfg::DynamicOptions dynamic) noexcept {
+    std::lock_guard lock(intervals_mutex_);
+    for (const auto& pending : intervals_) {
+      if (pending.epoch != epoch || pending.sequence != sequence || pending.busy
+          || pending.simulation_start != sl::Result::eOk || pending.rejected_color) continue;
+      const auto& driver = pending.driver;
+      if (driver.result != 0 || !driver.dynamic || driver.multiplier > maximum_ + 1
+          || (dynamic.enabled && dynamic.maximum && driver.multiplier > dynamic.maximum)
+          || pending.mode != Mode::For(configured, dynamic)
+          || pending.mode != applied_mode_.load(std::memory_order_acquire)) return 0;
+      return driver.multiplier;
+    }
+    return 0;
+  }
 
   InputMotion::Request InputMotionRequest(uint64_t epoch, uint64_t sequence) const noexcept {
     return ping_message_ && !game_reflex_ ? input_.MotionRequest(epoch, sequence) : InputMotion::Request{};
@@ -139,10 +185,11 @@ class Host {
   HRESULT Create(const std::filesystem::path& directory, IDXGIFactory2* factory, IUnknown* queue, HWND window,
                  const DXGI_SWAP_CHAIN_DESC1* description, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                  IDXGIOutput* restrict_output, IDXGISwapChain1** output,
-                 sl::PFun_LogMessageCallback* logger = nullptr, bool allow_game = false,
+                 sl::PFun_LogMessageCallback* logger = nullptr, std::shared_ptr<const sl_game::Bindings> game = {},
                  ID3D12Device* game_recording_device = nullptr,
-                 bool (*prepare_game_reflex)() = nullptr,
-                 const std::filesystem::path& ngx_directory = {}) noexcept {
+                 bool (*prepare_game_reflex)(bool) = nullptr,
+                 const std::filesystem::path& ngx_directory = {}, uint32_t startup_maximum = 0,
+                 bool (*prepare_settings)() noexcept = nullptr) noexcept {
     if (output == nullptr) return E_POINTER;
     *output = nullptr;
     if (!directory.is_absolute() || factory == nullptr || queue == nullptr || window == nullptr || description == nullptr
@@ -156,7 +203,8 @@ class Host {
     };
     reserved_ = true;
     try {
-      const auto game = std::make_shared<sl_game::Bindings>(directory);
+      const bool allow_game = game != nullptr;
+      if (!game) game = std::make_shared<sl_game::Bindings>(directory);
       const auto interposer = game->images[sl_game::INTERPOSER];
       // A game can load just its interposer (or an unrelated SL plugin)
       // after the first swapchain. Resolve the active feature images by
@@ -165,8 +213,6 @@ class Host {
           && (!allow_game || interposer == nullptr
               || !GetProcAddress(interposer, "slGetFeatureFunction"))) return fail(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
       sl_game::game.store(game, std::memory_order_release);
-      stage_ = "game_reflex";
-      if (prepare_game_reflex && !prepare_game_reflex()) return fail(DXGI_ERROR_UNSUPPORTED);
       game_reflex_ = game->images[sl_game::REFLEX] != nullptr;
       game_interposer_.store(interposer != nullptr, std::memory_order_release);
       stage_ = "queue_device";
@@ -174,6 +220,11 @@ class Host {
       if (FAILED(queue->QueryInterface(IID_PPV_ARGS(&present_queue)))
           || present_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
           || FAILED(present_queue->GetDevice(IID_PPV_ARGS(&device_)))) return fail(E_INVALIDARG);
+      if (game_reflex_ && prepare_game_reflex) {
+        stage_ = "game_reflex";
+        const auto sleep = driver_probe_.emplace().ReadSleepStatus(device_.Get());
+        if (!prepare_game_reflex(sleep.result == 0 && sleep.game_sleep)) return fail(DXGI_ERROR_UNSUPPORTED);
+      }
       // NGX retains the first device's descriptor-heap ABI. A game that
       // initialized its core on a wrapped D3D12 device needs SL to create
       // its internal lists on that same face, including the async worker.
@@ -224,9 +275,30 @@ class Host {
       preferences.logMessageCallback = logger;
       preferences.flags = sl::PreferenceFlags::eUseManualHooking | sl::PreferenceFlags::eUseFrameBasedResourceTagging
           | sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseDXGIFactoryProxy;
-      if (!Check("slInit", init(preferences, sl::kSDKVersion))) return fail(E_FAIL);
+      // SL can force the same OTA image into both interposers even when
+      // eLoadDownloadedPlugins is clear. Keep the game's plugin table intact.
+      if ((interposer || startup_maximum) && prepare_settings && !prepare_settings()
+          && interposer && driver_game_settings::StreamlineOverrideEnabled()) {
+        stage_ = "shared_streamline_override";
+        return fail(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+      }
+      {
+        const driver_game_settings::StreamlineStartupScope plugins(0, interposer ? module_ : nullptr);
+        const auto result = init(preferences, sl::kSDKVersion);
+        if (plugins.Isolated() && logger) logger(sl::LogType::eInfo, "Using local Streamline plugins alongside game Streamline");
+        if (!Check("slInit", result)) return fail(E_FAIL);
+      }
       initialized_ = true;
-      if (!Check("slSetD3DDevice", set_device(device_.Get()))) return fail(E_FAIL);
+      // slInit maps the requested plugins. Only the private DLSS-G image
+      // may consume this startup ceiling while its device is being bound.
+      sl::Result device_result{};
+      const void* consumer = nullptr;
+      {
+        const driver_game_settings::StreamlineStartupScope startup(startup_maximum);
+        device_result = set_device(device_.Get());
+        consumer = startup.Consumer();
+      }
+      if (!Check("slSetD3DDevice", device_result)) return fail(E_FAIL);
       ngx_device_.store(device_.Get(), std::memory_order_release);
       for (const auto feature : features) {
         bool active = false;
@@ -249,9 +321,14 @@ class Host {
           || !feature(sl::kFeatureReflex, &reflex_options_, "slReflexSetOptions")
           || !feature(sl::kFeatureReflex, &sleep_, "slReflexSleep")
           || !feature(sl::kFeaturePCL, &marker_, "slPCLSetMarker")) return fail(DXGI_ERROR_UNSUPPORTED);
+      if (consumer == reinterpret_cast<const void*>(get_state_)) startup_maximum_ = startup_maximum;
       sl::DLSSGState state{};
       if (!Check("slDLSSGGetState", get_state_(viewport_, state, nullptr))) return fail(DXGI_ERROR_UNSUPPORTED);
       maximum_ = state.numFramesToGenerateMax;
+      vsync_supported_ = SupportsVsync(state);
+      supports_dynamic_ = state.structVersion >= sl::kStructVersion4 && state.bIsDynamicMFGSupported == sl::eTrue;
+      if (supports_dynamic_ && !driver_probe_) driver_probe_.emplace();
+      if (!supports_dynamic_) driver_probe_.reset();
       queried_limit_.store({device_->GetAdapterLuid(), maximum_, true}, std::memory_order_release);
       minimum_size_ = state.minWidthOrHeight;
       if (!Check("slReflexSetOptions", SetReflex(true))) return fail(DXGI_ERROR_UNSUPPORTED);
@@ -301,6 +378,7 @@ class Host {
     }
     tag_motion_ = std::move(motion);
     tag_depth_ = std::move(depth);
+    color_only_pacing_ = true;
     return S_OK;
   }
 
@@ -328,12 +406,15 @@ class Host {
     if (epoch == 0 || sequence == 0) return E_INVALIDARG;
     std::shared_lock lifetime(lifetime_, std::try_to_lock);
     if (!lifetime || !initialized_) return S_FALSE;
+    const auto source = ReflexSource{epoch, sequence};
     Interval* interval = nullptr;
     {
       std::lock_guard lock(intervals_mutex_);
+      if (UseGameReflexFor(source, before_input)) return S_FALSE;
       // A speculative start left over from the previous writer cannot
       // reclaim Reflex. A confirmed source can start its own interval.
-      if (before_input && !reflex_enabled_) return S_FALSE;
+      if (before_input && reflex_state_ != ReflexState::ACTIVE
+          && !(reflex_state_ == ReflexState::OFF && game_reflex_yielded_)) return S_FALSE;
       if (presented_epoch_ == epoch && presented_sequence_ == sequence) return S_FALSE;
       for (const auto& pending : intervals_) {
         if (pending.epoch != epoch || pending.sequence != sequence) continue;
@@ -341,8 +422,21 @@ class Host {
         return S_FALSE;
       }
       if (intervals_[next_slot_].busy) return S_FALSE;
-      if (SetReflex(true) != sl::Result::eOk) return E_FAIL;
-      if (ReserveInterval(epoch, sequence, &interval) != sl::Result::eOk) return E_FAIL;
+      // A fully failed start yielded the device. Retry the selected cap once
+      // when this newer source can acquire it before the game waits.
+      if (game_reflex_yielded_) refused_limit_.reset();
+      if (OpenInterval(source, before_input, &interval) != sl::Result::eOk) {
+        YieldFailedReflex(source);
+        return E_FAIL;
+      }
+      if (!interval) return S_FALSE;
+      if (game_reflex_yielded_) {
+        game_reflex_yielded_ = false;
+        // Older frames may still arrive on the physical writer after the
+        // producer has successfully pre-opened this newer source.
+        RememberGameReflexThrough({epoch, sequence - 1});
+        sl_game::output_reflex.store(true, std::memory_order_release);
+      }
       interval->before_input = before_input;
     }
     const auto result = StartInterval(interval);
@@ -350,8 +444,29 @@ class Host {
     interval->busy = false;
     // Only a failed Sleep can be retried. Once paced, keep even a rejected
     // SimulationStart for the confirmed source and its physical writer.
-    if (!interval->simulation_start.has_value()) *interval = {};
+    if (!interval->simulation_start.has_value()) {
+      YieldFailedReflex(source);
+      *interval = {};
+    }
     return (result == sl::Result::eOk ? S_OK : E_FAIL);
+  }
+
+  // A DO_NOT_WAIT producer cannot open the next interval itself. On a
+  // successful admission only, hand the next wait to the physical writer.
+  // The current source and any older queued sources still belong to the game.
+  bool TryResumeAfterNonblockingAdmission(uint64_t epoch, uint64_t sequence) noexcept {
+    if (!epoch || !sequence || sequence == UINT64_MAX || !game_reflex_yielded_.load(std::memory_order_relaxed)) return false;
+    std::shared_lock lifetime(lifetime_, std::try_to_lock);
+    if (!lifetime || !initialized_ || !game_reflex_ || !color_only_pacing_) return false;
+    std::unique_lock lock(intervals_mutex_, std::try_to_lock);
+    const auto source = ReflexSource{epoch, sequence};
+    if (!lock || !game_reflex_yielded_ || reflex_state_ != ReflexState::ACTIVE
+        || UseGameReflexFor(source, true)) return false;
+    RememberGameReflexThrough(source);
+    refused_limit_.reset();
+    game_reflex_yielded_ = false;
+    sl_game::output_reflex.store(true, std::memory_order_release);
+    return true;
   }
 
   // Only a previously started source owns an interval here. Publish both
@@ -386,16 +501,45 @@ class Host {
     if (receipt == nullptr) return E_INVALIDARG;
     *receipt = {};
     if (chain == nullptr || !initialized_) return E_INVALIDARG;
-    if ((flags & DXGI_PRESENT_TEST) != 0) return chain->Present(sync, flags);
+    if ((flags & DXGI_PRESENT_TEST) != 0) {
+      const dlss_mfg::reflex_sync::Scope inactive;
+      return chain->Present(sync, flags);
+    }
     // Bound just the proxy call. Reflex, tagging and state queries belong to
     // the surrounding submission, not to the physical Present interval.
+    dlss_mfg::present::Ticket ticket;
+    const auto proxy_vsync = [&]() noexcept {
+      return dlss_mfg::RequestVsync(receipt->enabled && app_vsync_ && vsync_supported_, sync, flags);
+    };
     const auto present = [&]() noexcept {
+      const dlss_mfg::reflex_sync::Scope driver(receipt->enabled ? device_.Get() : nullptr,
+          receipt->dynamic.enabled && frame.dynamic.enabled ? frame.dynamic.maximum : 0u, previous_sync_);
+      // Only the SL proxy takes this request. Preserve the source flags
+      // for nonblocking retries, other writers and the original swapchain.
+      const auto request = proxy_vsync();
+      const auto interval = request ? 1u : sync;
+      const auto options = request ? flags & ~DXGI_PRESENT_ALLOW_TEARING : flags;
       LARGE_INTEGER begin{}, end{};
       QueryPerformanceCounter(&begin);
-      const auto result = chain->Present(sync, flags);
+      const auto result = chain->Present(interval, options);
       QueryPerformanceCounter(&end);
       receipt->present_begin_qpc = begin.QuadPart;
       receipt->present_end_qpc = end.QuadPart;
+      receipt->driver_maximum = driver.Result().maximum;
+      receipt->driver_target_fps = driver.Result().target_fps;
+      previous_sync_ = driver.Result();
+      ticket = driver.PresentTicket();
+      if (receipt->enabled && result == S_OK) {
+        applied_mode_.store(Mode::For(active_ + 1, receipt->dynamic), std::memory_order_release);
+        // bCplVsyncOn only describes Force On. Present(1) under application
+        // control can activate the same native VRR limit.
+        const bool native = receipt->driver.ReflexVrr(app_vsync_ && interval == 1);
+        receipt->native_vrr_fps = native ? DisplayPreset() : 0u;
+        vrr_.store({.preset_fps = receipt->native_vrr_fps,
+                    .dynamic = receipt->dynamic.enabled || receipt->driver.dynamic,
+                    .can_enter = supports_dynamic_ && !receipt->dynamic_refused},
+                   std::memory_order_release);
+      }
       return result;
     };
     if (!frame.enabled && !frame.color_only && frame.source_epoch == 0 && frame.source_sequence == 0) {
@@ -421,7 +565,9 @@ class Host {
       }
       return false;
     };
+    const auto source = ReflexSource{frame.source_epoch, frame.source_sequence};
     Interval* interval = nullptr;
+    bool game_reflex_fallback = false;
     {
       std::lock_guard lock(intervals_mutex_);
       for (auto& pending : intervals_) {
@@ -442,13 +588,16 @@ class Host {
         break;
       }
       if (!interval && receipt->result == sl::Result::eOk) {
-        if (check("slReflexSetOptions", SetReflex(true))) {
-          check("slGetNewFrameToken", ReserveInterval(frame.source_epoch, frame.source_sequence, &interval));
+        game_reflex_fallback = UseGameReflexFor(source, false);
+        if (!game_reflex_fallback) {
+          const char* stage = nullptr;
+          const auto opened = OpenInterval(source, false, &interval, &stage);
+          game_reflex_fallback = check(stage, opened) ? !interval : YieldFailedReflex(source);
         }
       }
     }
     HRESULT hr = E_FAIL;
-    const auto release = [this, &hr, &frame](Interval* used) {
+    const auto release = [this, &hr, &frame, receipt](Interval* used) {
       std::lock_guard lock(intervals_mutex_);
       // Publish acceptance and retire the reservation together. A repeated
       // BeginFrame must see one or the other, including after a base fallback.
@@ -457,6 +606,8 @@ class Host {
         presented_sequence_ = used->sequence;
       } else if (hr == DXGI_ERROR_WAS_STILL_DRAWING && used->simulation_start.has_value()) {
         used->rejected_color = frame.color_version;
+        // A retry after possible provider work owes only the physical B.
+        if (receipt->enabled && !receipt->EmptyRetry(hr)) used->retry_base_only = true;
         used->busy = false;
         return;
       } else if (used->simulation_start.has_value() && used->simulation_start != sl::Result::eOk) {
@@ -469,7 +620,14 @@ class Host {
     if (interval) {
       const auto result = StartInterval(interval);
       check((interval->simulation_start.has_value() ? "SimulationStart" : "reflex_start"), result);
+      if (!interval->simulation_start.has_value()) {
+        std::lock_guard lock(intervals_mutex_);
+        game_reflex_fallback = YieldFailedReflex(source);
+      }
       receipt->token = static_cast<uint32_t>(*interval->token);
+      receipt->reflex_limit_us = interval->limit_us;
+      receipt->reflex_limit_refused = interval->limit_refused;
+      receipt->driver = interval->driver;
 #if defined(NR_NEXUS_DEV_CONTROL)
       receipt->sleep_begin_qpc = interval->sleep_begin_qpc;
       receipt->sleep_end_qpc = interval->sleep_end_qpc;
@@ -479,7 +637,8 @@ class Host {
       // A marker failure is local to this token. Keep the next source's
       // independent early Sleep intact while sending only this base.
       const bool paced = interval && interval->simulation_start.has_value();
-      if (FAILED((paced || frame.color_only) ? DisableInterpolation() : Disable())) return E_FAIL;
+      if (FAILED((paced || frame.color_only || game_reflex_fallback) ? DisableInterpolation() : Disable())) return E_FAIL;
+      if (game_reflex_fallback && receipt->result == sl::Result::eOk) receipt->stage = "game_reflex_fallback";
       hr = present();
       return hr;
     }
@@ -612,7 +771,7 @@ class Host {
       return check("slSetConstants", set_constants_(constants, token, viewport_))
           && check("slSetTagForFrame", set_tags_(token, viewport_, tags, static_cast<uint32_t>(std::size(tags)), nullptr));
     };
-    receipt->tagged = markers && frame.enabled && tag();
+    receipt->tagged = markers && frame.enabled && !interval->retry_base_only && tag();
     if (!receipt->tagged) {
       // The transition to base-only can still consume this token. Clear all
       // optional guides and retain an explicit raster extent for that present.
@@ -627,24 +786,48 @@ class Host {
         check("slSetTagForFrame(clear)", set_tags_(token, viewport_, cleared, static_cast<uint32_t>(std::size(cleared)), nullptr));
       }
     }
-    if (receipt->tagged && receipt->result == sl::Result::eOk && active_ != frame.interpolations) {
+    // The maximum belongs to the existing per-present driver sync call.
+    // Changing it alone must not drain or reconfigure the SL viewport.
+    const dlss_mfg::DynamicOptions requested{.enabled = frame.dynamic.enabled, .target_fps = frame.dynamic.target_fps};
+    if (requested != refused_dynamic_) refused_dynamic_ = {};
+    auto dynamic = (requested.enabled && supports_dynamic_ && !refused_dynamic_.enabled
+                        ? requested : dlss_mfg::DynamicOptions{});
+    // The current token can already have slept before the user changed mode.
+    // Keep this pair on its accepted rate until the existing Reflex producer
+    // has removed our VRR preset. Never wait for it on the Present thread.
+    if (dynamic.enabled && !active_dynamic_.enabled && PendingVrrRelease(frame.interpolations)) dynamic = {};
+    const bool change = active_ == 0 || dynamic != active_dynamic_
+        || (!dynamic.enabled && active_ != frame.interpolations);
+    if (receipt->tagged && receipt->result == sl::Result::eOk && change) {
       // This is a delta since the last successful query, not the result of
       // one specific token. Discard counts accrued by another base writer
       // while disabled or left over from a failed query before rebinding.
       sl::DLSSGState prior{};
       receipt->activation_result = get_state_(viewport_, prior, nullptr);
-      check("slDLSSGGetState(drain)", receipt->activation_result);
+      if (check("slDLSSGGetState(drain)", receipt->activation_result)) vsync_supported_ = SupportsVsync(prior);
     }
-    if (receipt->tagged && receipt->result == sl::Result::eOk && active_ != frame.interpolations) {
+    if (receipt->tagged && receipt->result == sl::Result::eOk && change) {
       // The private viewport has no other options writer. Apply a settings
       // transition, not a new SDK request for every identical source frame.
       sl::DLSSGOptions options{};
-      options.mode = sl::DLSSGMode::eOn;
+      options.mode = (dynamic.enabled ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn);
       options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
       options.numFramesToGenerate = frame.interpolations;
+      options.dynamicTargetFrameRate = static_cast<float>(dynamic.target_fps);
       receipt->activation_result = set_options_(viewport_, options);
+      if (dynamic.enabled && (receipt->activation_result == sl::Result::eErrorInvalidParameter
+                              || receipt->activation_result == sl::Result::eErrorFeatureNotSupported)) {
+        // A rejected change must not consume the base or reissue the same
+        // unsupported request every frame. Retry when the intent changes.
+        refused_dynamic_ = dynamic;
+        dynamic = {};
+        options.mode = sl::DLSSGMode::eOn;
+        options.dynamicTargetFrameRate = 0.f;
+        receipt->activation_result = set_options_(viewport_, options);
+      }
       if (check("slDLSSGSetOptions", receipt->activation_result)) {
         active_ = frame.interpolations;
+        active_dynamic_ = dynamic;
         resources_in_use_ = true;
       }
     }
@@ -663,10 +846,16 @@ class Host {
     }
     receipt->enabled = active_ != 0;
     receipt->interpolations = active_;
+    receipt->dynamic = active_dynamic_;
+    if (receipt->dynamic.enabled) receipt->dynamic.maximum = frame.dynamic.maximum;
+    receipt->dynamic_refused = refused_dynamic_.enabled;
+    const auto prior_mode = applied_mode_.load(std::memory_order_acquire);
+    const auto prior_sync = previous_sync_;
     hr = present();
     mark(sl::PCLMarker::ePresentEnd, "PresentEnd");
     sl::DLSSGState state{};
     if (check("slDLSSGGetState", get_state_(viewport_, state, nullptr))) {
+      vsync_supported_ = SupportsVsync(state);
       receipt->state_valid = true;
       receipt->presented = state.numFramesActuallyPresented;
       receipt->status = static_cast<uint32_t>(state.status);
@@ -676,11 +865,21 @@ class Host {
       }
     }
     if (hr == S_OK && receipt->enabled && receipt->status == 0 && receipt->result == sl::Result::eOk) {
+      // Never make the game wait for the asynchronous presentation queue.
+      // Read the preceding, accepted token only across contiguous sources.
+      if (!change && !receipt->reset && ticket.generation && ticket.frame == receipt->token
+          && prior_mode == Mode::For(active_ + 1, receipt->dynamic) && !previous_sync_.RateChanged(prior_sync)) {
+        receipt->submitted = static_cast<uint8_t>(previous_ticket_.Read());
+      }
+      previous_ticket_ = ticket.frame == receipt->token ? ticket : dlss_mfg::present::Ticket{};
       previous_world_ = camera_world;
       previous_projection_ = constants.cameraViewToClip;
       previous_color_space_ = frame.color_space;
       previous_sequence_ = frame.source_sequence;
-    } else {
+    } else if (!receipt->EmptyRetry(hr)) {
+      vrr_.store({}, std::memory_order_release);
+      receipt->native_vrr_fps = 0;
+      previous_ticket_ = {};
       previous_sequence_ = 0;
       if (receipt->enabled && (!receipt->state_valid || receipt->status != 0)) {
         if (FAILED(frame.color_only ? DisableInterpolation() : Disable())) check(stage_, result_);
@@ -695,8 +894,7 @@ class Host {
     std::unique_lock lifetime(lifetime_);
     if (!reserved_) return S_OK;
     input_.Detach();
-    auto hr = ReleasePacing();
-    if (game_reflex_) sl_game::output_reflex.store(false, std::memory_order_release);
+    const auto hr = ReleasePacing();
     factory_.Reset();
     if (initialized_) {
       const auto result = shutdown_();
@@ -715,8 +913,21 @@ class Host {
     tag_depth_.Reset();
     device_.Reset();
     if (module_ != nullptr) FreeLibrary(std::exchange(module_, nullptr));
-    active_ = maximum_ = minimum_size_ = 0;
-    reflex_enabled_ = resources_in_use_ = false;
+    active_ = maximum_ = minimum_size_ = startup_maximum_ = 0;
+    active_dynamic_ = refused_dynamic_ = {};
+    previous_sync_ = {};
+    previous_ticket_ = {};
+    applied_mode_.store({}, std::memory_order_release);
+    vrr_.store({}, std::memory_order_release);
+    driver_probe_.reset();
+    refused_limit_.reset();
+    supports_dynamic_ = false;
+    reflex_state_ = ReflexState::OFF;
+    color_only_pacing_ = false;
+    game_reflex_yielded_ = false;
+    game_reflex_through_ = {};
+    previous_game_reflex_through_ = {};
+    resources_in_use_ = false;
     index_ = next_slot_ = 0;
     intervals_ = {};
     presented_epoch_ = presented_sequence_ = 0;
@@ -728,6 +939,10 @@ class Host {
   }
 
  private:
+  friend struct PacingRetirementTest;
+  enum class ReflexState { OFF, ACTIVE, RETIRING };
+  using ReflexSource = std::pair<uint64_t, uint64_t>;
+
   HRESULT CreateOutput(IDXGIFactory2* factory, IUnknown* queue, HWND window,
                        const DXGI_SWAP_CHAIN_DESC1* description, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                        IDXGIOutput* restrict_output, IDXGISwapChain1** output) noexcept {
@@ -744,30 +959,97 @@ class Host {
     const auto hr = factory_->CreateSwapChainForHwnd(queue, window, description, fullscreen, restrict_output, output);
     if (FAILED(hr) || *output == nullptr) return FAILED(hr) ? hr : E_UNEXPECTED;
     // The writer owns Sleep even when the game still owns its PCL markers.
+    output_window_ = window;
+    next_refresh_ms_ = 0;
+    vrr_.store({}, std::memory_order_release);
     input_.Attach(window, ping_message_, game_reflex_ ? WindowInput::Schedule::NATIVE_HANDOFF : WindowInput::Schedule::REFLEX);
     stage_ = "ready";
     return S_OK;
   }
 
+  static bool SupportsVsync(const sl::DLSSGState& state) noexcept {
+    return state.structVersion >= sl::kStructVersion2 && state.bIsVsyncSupportAvailable == sl::eTrue;
+  }
+
+  // Moving a window or changing refresh rate need not recreate the chain.
+  // Only the presentation thread queries the display, never the input wait.
+  uint32_t DisplayPreset() noexcept {
+    const auto now = GetTickCount64();
+    if (now >= next_refresh_ms_) {
+      display_preset_fps_ = dlss_mfg::VrrPresetFps(standalone_vfg::NominalRefreshHz(output_window_));
+      next_refresh_ms_ = now + 500;
+    }
+    return display_preset_fps_;
+  }
+
+  bool PendingVrrRelease(uint32_t interpolations) const noexcept {
+    if (!active_ || active_ != interpolations || !next_dynamic_) return false;
+    const auto vrr = vrr_.load(std::memory_order_acquire);
+    return vrr.can_enter && !vrr.dynamic
+        && dlss_mfg::PreferNativeVrr(applied_extra_us_.load(std::memory_order_acquire), vrr.preset_fps)
+        && next_dynamic_().enabled;
+  }
+
   sl::Result SetReflex(bool enabled) noexcept {
-    const auto limit = enabled && game_reflex_ ? sl_game::game_limit_us.load(std::memory_order_acquire) : 0u;
+    auto configured = enabled && read_limit_ ? read_limit_() : std::nullopt;
+    const auto vrr = vrr_.load(std::memory_order_acquire);
+    // VFG can already be sleeping for N+1 before N reaches the proxy.
+    // Let that one existing wait use the last confirmed VRR configuration.
+    // A request changes only our matching cap, never the reported multiplier.
+    if (dlss_mfg::PreferNativeVrr(configured, vrr.preset_fps)
+        && (vrr.dynamic || (vrr.can_enter && next_dynamic_ && next_dynamic_().enabled))) {
+      configured.reset();
+    }
+    // A game setter can run during the policy lookup. Read the game cap and
+    // Boost under the same lock as the write, including a refused-cap retry.
+    std::optional<sl_game::SleepOptionsUpdate> update;
+    if (game_reflex_) update.emplace(reflex_options_);
+    const auto original = (enabled && game_reflex_ ? sl_game::game_limit_us.load(std::memory_order_acquire) : 0u);
+    const auto requested = dlss_mfg::AdditionalLimit(original, configured);
     const auto boost = enabled && game_reflex_ && sl_game::game_boost.load(std::memory_order_acquire);
-    if (reflex_enabled_ == enabled && limit == limit_us_ && boost == boost_) {
+    if (requested != refused_limit_ || boost != boost_) refused_limit_.reset();
+    const auto limit = (refused_limit_ ? original : requested.value_or(original));
+    const auto state = (enabled ? ReflexState::ACTIVE : ReflexState::OFF);
+    sl::ReflexOptions options{};
+    options.mode = enabled ? (boost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency) : sl::ReflexMode::eOff;
+    options.frameLimitUs = limit;
+    const auto extra_us = [&]() { return refused_limit_ ? 0u : configured.value_or(0); };
+    const auto publish = [&]() {
+      // The game can assume the same interval without changing the SDK value.
+      applied_extra_us_.store(refused_limit_ ? 0u : requested.value_or(0), std::memory_order_release);
+    };
+    if (reflex_state_ == state && limit == limit_us_ && boost == boost_
+        && (!game_reflex_ || (sl_game::SleepOptionsUpdate::OutputLimit() == extra_us()
+            && sl_game::device_sleep.load(std::memory_order_acquire) == sl_game::DeviceSleepMode::From(options)))) {
+      publish();
+      update.reset();
       if (pcl_options_) {
         const auto target = input_.AttachedReceiver();
         if (target != attempted_receiver_) RoutePings(target);
       }
       return sl::Result::eOk;
     }
-    sl::ReflexOptions options{};
-    options.mode = enabled ? (boost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency) : sl::ReflexMode::eOff;
-    options.frameLimitUs = limit;
-    const auto result = reflex_options_(options);
+    const auto apply = [&]() {
+      return update ? update->ApplyOutput(options, extra_us()) : reflex_options_(options);
+    };
+    auto result = apply();
+    if (result != sl::Result::eOk && requested && limit != original) {
+      // A rejected cap must not disable simulation markers or generation.
+      refused_limit_ = requested;
+      options.frameLimitUs = original;
+      result = apply();
+    }
     if (result == sl::Result::eOk) {
-      reflex_enabled_ = enabled;
+      reflex_state_ = state;
       boost_ = boost;
-      limit_us_ = limit;
-      if (game_reflex_) sl_game::output_reflex.store(enabled, std::memory_order_release);
+      limit_us_ = options.frameLimitUs;
+      publish();
+      // Reconfiguring a yielded device on a late source cannot take a
+      // game wait back. Only the producer knows which source comes next.
+      if (enabled && game_reflex_ && !game_reflex_yielded_) {
+        sl_game::output_reflex.store(true, std::memory_order_release);
+      }
+      update.reset();
       // Setting Reflex options also resets the private PCL options.
       if (pcl_options_) RoutePings(input_.AttachedReceiver());
     }
@@ -789,6 +1071,7 @@ class Host {
 
   HRESULT DisableInterpolation() noexcept {
     previous_sequence_ = 0;
+    previous_ticket_ = {};
     if (!initialized_ || active_ == 0) return S_OK;
     // Intel can return only B during a cut. Reallocating DLSS-G for the
     // following I…B can itself trigger another low-rate B-only interval.
@@ -796,44 +1079,129 @@ class Host {
     off.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
     if (!Check("slDLSSGSetOptions(off)", set_options_(viewport_, off))) return E_FAIL;
     active_ = 0;
+    active_dynamic_ = {};
+    previous_sync_ = {};
+    applied_mode_.store({}, std::memory_order_release);
+    vrr_.store({}, std::memory_order_release);
     return S_OK;
   }
 
   // Called with exclusive lifetime ownership, including during shutdown.
   HRESULT ReleasePacing() noexcept {
     input_.Cancel();
-    if (FAILED(DisableInterpolation())) return E_FAIL;
-    // An explicit writer handoff (or shutdown) ends the suspension. The
-    // last Present has submitted its work and no new interval can start.
-    if (resources_in_use_) {
-      if (!Check("slFreeResources", free_resources_(sl::kFeatureDLSS_G, viewport_))) return E_FAIL;
-      resources_in_use_ = false;
+    auto result = DisableInterpolation();
+    // DLSS-G requires Reflex while enabled. Only a confirmed Off permits
+    // releasing its resources and turning off its private Reflex instance.
+    if (SUCCEEDED(result) && resources_in_use_) {
+      if (Check("slFreeResources", free_resources_(sl::kFeatureDLSS_G, viewport_))) {
+        resources_in_use_ = false;
+      } else {
+        result = E_FAIL;
+      }
     }
-    if (!reflex_enabled_) return S_OK;
     std::lock_guard lock(intervals_mutex_);
+    game_reflex_yielded_ = false;
+    if (reflex_state_ == ReflexState::OFF) return result;
     for (auto& interval : intervals_) {
       if (!interval.busy) interval = {};
     }
-    const auto result = SetReflex(false);
-    if (result == sl::Result::eOk) return S_OK;
-    Check("slReflexSetOptions(off)", result);
-    return E_FAIL;
+    // This writer has stopped calling Sleep even when SDK cleanup needs a
+    // retry. A retry must not revoke a later writer's claim or start a wait.
+    const bool return_sleep = game_reflex_ && reflex_state_ == ReflexState::ACTIVE;
+    reflex_state_ = ReflexState::RETIRING;
+    if (active_ == 0) {
+      const auto off = SetReflex(false);
+      if (off != sl::Result::eOk && SUCCEEDED(result)) {
+        Check("slReflexSetOptions(off)", off);
+        result = E_FAIL;
+      }
+    }
+    if (return_sleep) {
+      sl_game::output_reflex.store(false, std::memory_order_release);
+    }
+    return result;
   }
+
+  struct Mode {
+    uint32_t multiplier = 0, target = 0;
+    bool operator==(const Mode&) const = default;
+    static Mode For(uint32_t multiplier, dlss_mfg::DynamicOptions dynamic) noexcept {
+      return (dynamic.enabled ? Mode{dynamic.maximum, dynamic.target_fps + 1} : Mode{multiplier, 0});
+    }
+  };
 
   struct Interval {
     uint64_t epoch = 0, sequence = 0;
     sl::FrameToken* token = nullptr;
     bool busy = false;
+    uint32_t limit_us = 0;
+    bool limit_refused = false;
+    Mode mode;
+    standalone_vfg::DriverSleepStatus driver;
     bool before_input = false;
     std::optional<sl::Result> simulation_start;
     bool simulation_ended = false;
     sl::Result submit_result = sl::Result::eOk;
     std::optional<sl::Result> submit_end;
     std::optional<uint64_t> rejected_color;
+    bool retry_base_only = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     int64_t sleep_begin_qpc = 0, sleep_end_qpc = 0, submit_start_qpc = 0;
 #endif
   };
+
+  void RememberGameReflexThrough(ReflexSource source) noexcept {
+    if (game_reflex_through_.first == source.first) {
+      game_reflex_through_.second = (std::max)(game_reflex_through_.second, source.second);
+    } else if (previous_game_reflex_through_.first == source.first) {
+      previous_game_reflex_through_.second = (std::max)(previous_game_reflex_through_.second, source.second);
+    } else {
+      previous_game_reflex_through_ = std::exchange(game_reflex_through_, source);
+    }
+  }
+
+  // VFG can have the preceding epoch on its physical writer while the
+  // producer enters a new epoch. Epoch numbers themselves are not ordered.
+  bool UseGameReflexFor(ReflexSource source, bool before_input) noexcept {
+    if ((source.first == game_reflex_through_.first && source.second <= game_reflex_through_.second)
+        || (source.first == previous_game_reflex_through_.first && source.second <= previous_game_reflex_through_.second)) {
+      return source.first != 0;
+    }
+    // A failed late restart still needs to apply options on the writer.
+    // OpenInterval keeps that source game-paced while the device is Off.
+    if (!game_reflex_yielded_ || before_input || reflex_state_ == ReflexState::OFF) return false;
+    if (source.first != 0) RememberGameReflexThrough(source);
+    return true;
+  }
+
+  bool YieldFailedReflex(ReflexSource source) noexcept {
+    if (!color_only_pacing_ || !game_reflex_ || !source.first || !source.second) return false;
+    RememberGameReflexThrough(source);
+    // Keep an already started wait for another, not necessarily numerically
+    // newer, epoch as well as newer waits in the current epoch.
+    if (std::ranges::any_of(intervals_, [source](const Interval& pending) {
+          return (pending.epoch != source.first || pending.sequence > source.second)
+              && (pending.busy || pending.simulation_start.has_value());
+        })) return true;
+    game_reflex_yielded_ = true;
+    sl_game::output_reflex.store(false, std::memory_order_release);
+    return true;
+  }
+
+  sl::Result OpenInterval(ReflexSource source, bool before_input, Interval** out, const char** stage = nullptr) noexcept {
+    // After an explicit stop the game still owned this source at input
+    // time. Re-enable private pacing for the next source, without issuing
+    // a second Sleep or fabricating private markers for this one.
+    const bool game_owned = !before_input && color_only_pacing_ && game_reflex_ && reflex_state_ == ReflexState::OFF;
+    if (stage) *stage = "slReflexSetOptions";
+    if (const auto enabled = SetReflex(true); enabled != sl::Result::eOk) return enabled;
+    if (game_owned) {
+      RememberGameReflexThrough(source);
+      return sl::Result::eOk;
+    }
+    if (stage) *stage = "slGetNewFrameToken";
+    return ReserveInterval(source.first, source.second, out);
+  }
 
   // SL owns a finite ring of FrameToken objects. Each successful request
   // advances exactly one slot. A skipped game frame may be superseded but
@@ -847,7 +1215,8 @@ class Host {
     const auto result = new_token_(token, &index_);
     if (result != sl::Result::eOk) return result;
     if (token == nullptr) return sl::Result::eErrorInvalidState;
-    slot = {epoch, sequence, token, true};
+    slot = {.epoch = epoch, .sequence = sequence, .token = token, .busy = true,
+            .limit_us = limit_us_, .limit_refused = refused_limit_.has_value()};
     next_slot_ = (next_slot_ + 1) % sl::MAX_FRAMES_IN_FLIGHT;
     *out = &slot;
     return sl::Result::eOk;
@@ -866,9 +1235,14 @@ class Host {
 #endif
     if (result != sl::Result::eOk) return result;
     const auto after = WindowInput::Clock::now();
+    interval->mode = applied_mode_.load(std::memory_order_acquire);
     interval->simulation_start = marker_(sl::PCLMarker::eSimulationStart, *interval->token);
+    if (driver_probe_ && interval->simulation_start == sl::Result::eOk) {
+      interval->driver = driver_probe_->ReadSleepStatus(device_.Get());
+    }
     if (interval->before_input && interval->simulation_start == sl::Result::eOk) {
-      if (input_.OnWake(interval->epoch, interval->sequence, static_cast<uint32_t>(*interval->token), before, after)) {
+      if (input_.OnWake(interval->epoch, interval->sequence, static_cast<uint32_t>(*interval->token),
+                        before, after, interval->limit_us)) {
         EchoPing(*interval);
       }
     }
@@ -928,18 +1302,44 @@ class Host {
   DWORD attempted_receiver_ = 0;
   PFun_slPCLSetOptions* pcl_options_ = nullptr;
   uint32_t limit_us_ = 0;
+  std::atomic<uint32_t> applied_extra_us_{};
+  std::optional<uint32_t> refused_limit_;
+  std::optional<standalone_vfg::DisplayVrrProbe> driver_probe_;
+  std::atomic<Mode> applied_mode_{};
+  dlss_mfg::reflex_sync::Accepted previous_sync_{};
+  dlss_mfg::present::Ticket previous_ticket_{};
+  dlss_mfg::ReadReflexLimit read_limit_ = nullptr;
+  bool app_vsync_ = false;
+  dlss_mfg::ReadDynamic next_dynamic_ = nullptr;
+  HWND output_window_ = nullptr;
+  uint64_t next_refresh_ms_ = 0;
+  uint32_t display_preset_fps_ = 0;
+  struct VrrPolicy {
+    uint32_t preset_fps = 0;
+    bool dynamic = false, can_enter = false;
+  };
+  std::atomic<VrrPolicy> vrr_{};
   static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12Resource> tag_motion_, tag_depth_;
   ColorOnlyTags color_tags_;
   ComPtr<IDXGIFactory2> factory_;
-  bool reserved_ = false, initialized_ = false, reflex_enabled_ = false;
+  uint32_t startup_maximum_ = 0;
+  bool reserved_ = false, initialized_ = false;
+  ReflexState reflex_state_ = ReflexState::OFF;
+  bool color_only_pacing_ = false;
+  std::atomic_bool game_reflex_yielded_{false};
+  ReflexSource game_reflex_through_{};
+  ReflexSource previous_game_reflex_through_{};
   bool resources_in_use_ = false;
   const char* stage_ = "idle";
   sl::Result result_ = sl::Result::eOk;
   const sl::ViewportHandle viewport_{0};
   uint32_t maximum_ = 0, minimum_size_ = 0, active_ = 0, index_ = 0;
+  dlss_mfg::DynamicOptions active_dynamic_{}, refused_dynamic_{};
+  bool supports_dynamic_ = false;
+  bool vsync_supported_ = false;
   uint64_t presented_epoch_ = 0, presented_sequence_ = 0, previous_sequence_ = 0;
   DXGI_COLOR_SPACE_TYPE previous_color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   std::shared_mutex lifetime_;

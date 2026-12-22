@@ -3,11 +3,13 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <iostream>
 #include <optional>
+#include <semaphore>
 #include <thread>
 #include <vector>
 
@@ -23,6 +25,9 @@ template <typename Check>
 void Run(const Check& check, bool hardware, bool debug_layer) {
   namespace sl_provider = renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline;
   using Microsoft::WRL::ComPtr;
+  using sl_provider::PhaseOutput;
+  using sl_provider::PhaseRequest;
+  using sl_provider::PhaseSource;
   using sl_provider::Provider;
   using sl_provider::ProviderBatch;
   using sl_provider::ProviderReceipt;
@@ -68,11 +73,12 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
     auto base = gpu.Texture(8, 8, format);
     gpu.Write(base.Get(), 220);
     gpu.Transition(base.Get(), D3D12_RESOURCE_STATE_COMMON, input);
-    std::array<ComPtr<ID3D12Resource>, 3> generated;
+    constexpr std::array<uint8_t, 5> phase_values{40, 100, 160, 73, 193};
+    std::array<ComPtr<ID3D12Resource>, phase_values.size()> generated;
     ProviderBatch batch{.sequence = 1, .interpolations = 3, .state = D3D12_RESOURCE_STATE_COMMON};
     for (uint32_t i = 0; i < generated.size(); ++i) {
       generated[i] = gpu.Texture(8, 8, format);
-      gpu.Write(generated[i].Get(), static_cast<uint8_t>(40 + i * 60));
+      gpu.Write(generated[i].Get(), phase_values[i]);
       batch.images[i] = generated[i].Get();
     }
     auto output = make_output();
@@ -88,6 +94,11 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation, disable.Get());
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 3u);
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, 71ull);
+    const auto phase_source = [](auto* acquire) {
+      return PhaseSource{.context = acquire, .acquire = [](void* context, const PhaseRequest& request) noexcept {
+        return (*static_cast<decltype(acquire)>(context))(request);
+      }};
+    };
     const auto inspect = [&](uint32_t phase, uint8_t expected, uint32_t expected_disable,
                              ProviderReceipt* async = nullptr, int slot = -1) {
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, phase);
@@ -208,6 +219,19 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
                 && delivered.evaluations == 2 && delivered.base_copies == 1 && !delivered.disabled && !delivered.rejected,
             "both packed phases and the real frame are recorded without disabling interpolation");
 
+      auto packed_phase = [&](const PhaseRequest& request) noexcept -> PhaseOutput {
+        if (request.count != 2 || request.index < 1 || request.index > 2 || request.reset) return {};
+        return {.image = packed.images[request.index - 1], .footprint = layouts[request.index - 1]};
+      };
+      d3d12_test::Check(provider.Begin({.sequence = ++batch.sequence, .interpolations = 1,
+                                        .phases = phase_source(&packed_phase)}), "bind a dynamic packed source");
+      inspect(1, 67, 0);
+      inspect(2, 139, 0);
+      const auto dynamic_packed = provider.End(3);
+      check(dynamic_packed.packed_output && dynamic_packed.rate_changed && dynamic_packed.requested_phases == 2
+                && !dynamic_packed.incomplete && dynamic_packed.recorded_mask == 3 && !dynamic_packed.rejected,
+            "each dynamic VFG phase supplies its own pitched buffer and placement");
+
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 1u);
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
       const auto reject_layout = [&](const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& layout, const char* reason) {
@@ -230,8 +254,152 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 3u);
     }
 
+    {
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 1u);
+      ++batch.sequence;
+      d3d12_test::Check(provider.Begin(batch), "override an already staged 4x group with 2x");
+      inspect(1, 220, 1);
+      const auto changed = provider.End(2);
+      check(changed.feature_bound && changed.rate_changed && changed.requested_phases == 1
+                && !changed.incomplete && changed.disabled == 1 && !changed.recorded_mask && !changed.rejected,
+            "the first override supplies B instead of reusing a quarter-phase as the midpoint");
+
+      uint32_t expected_count = 0;
+      uint32_t calls = 0;
+      uint32_t resets = 0;
+      bool decline = false;
+      auto acquire = [&](const PhaseRequest& request) noexcept -> PhaseOutput {
+        ++calls;
+        if (request.list != list || request.base != base.Get() || request.output != output.Get()
+            || request.count != expected_count || !request.index || request.index > request.count) return {};
+        if (request.reset) {
+          ++resets;
+          return {};
+        }
+        if (decline) return {};
+        // One texture per sixth of the pair distinguishes the same ordinal at 2x, 6x and 3x.
+        const auto sixth = request.index * 6 / (request.count + 1);
+        auto* image = generated[sixth - 1].Get();
+        if (request.count != 1) return {.image = image};
+        // A producer recording directly on SL's list owns the UAV round trip.
+        gpu.Transition(image, D3D12_RESOURCE_STATE_COMMON, source);
+        gpu.Transition(request.output, uav, destination);
+        request.list->CopyResource(request.output, image);
+        gpu.Transition(request.output, destination, uav);
+        gpu.Transition(image, source, D3D12_RESOURCE_STATE_COMMON);
+        return {.image = request.output};
+      };
+      const auto begin_dynamic = [&](uint32_t count) {
+        expected_count = count;
+        calls = resets = 0;
+        parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, count);
+        d3d12_test::Check(provider.Begin({.sequence = ++batch.sequence, .interpolations = 3,
+                                          .phases = phase_source(&acquire)}), "stage a source without precomputed images");
+      };
+      const auto finish_dynamic = [&] {
+        const auto receipt = provider.End(expected_count + 1);
+        check(receipt.feature_bound && !receipt.incomplete && receipt.rate_changed && !receipt.rejected
+                  && !receipt.disabled && receipt.requested_phases == expected_count
+                  && receipt.evaluations == expected_count && receipt.recorded_mask == ((1u << expected_count) - 1)
+                  && receipt.base_copies == 1 && calls == expected_count && !resets,
+              "the same feature records each actual phase exactly once across rate changes");
+      };
+      begin_dynamic(1);
+      inspect(1, 160, 0);
+      finish_dynamic();
+      begin_dynamic(5);
+      for (uint32_t phase : {1u, 3u, 2u, 5u, 4u}) inspect(phase, phase_values[phase - 1], 0);
+      finish_dynamic();
+      begin_dynamic(2);
+      inspect(1, 100, 0);
+      inspect(2, 73, 0);
+      finish_dynamic();
+      begin_dynamic(0);
+      const auto base_only = provider.End(1);
+      check(!base_only.incomplete && !base_only.evaluations && !base_only.requested_phases
+                && !base_only.recorded_mask && !calls, "a 1x presentation never enters the model");
+
+      for (bool disabled : {true, false}) {
+        begin_dynamic(2);
+        decline = !disabled;
+        parameters.Set("DLSSG.EnableInterp", disabled ? 0 : 1);
+        inspect(1, 220, 1);
+        parameters.Set("DLSSG.EnableInterp", 1);
+        inspect(2, 220, 1);
+        const auto stopped = provider.End(3);
+        check(!stopped.incomplete && !stopped.rejected && !stopped.recorded_mask && stopped.disabled == 2
+                  && calls == 1 && resets == (disabled ? 1u : 0u),
+              "disabled or declined groups update the producer once and suppress remaining model work");
+      }
+      decline = false;
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 3u);
+      ++batch.sequence;
+      d3d12_test::Check(provider.Begin(batch), "switch back to staged fixed generation");
+      inspect(1, 40, 0);
+      inspect(2, 100, 0);
+      inspect(3, 160, 0);
+      const auto fixed = provider.End(4);
+      check(fixed.recorded_mask == 7 && !fixed.incomplete && !fixed.rate_changed && calls == 1,
+            "fixed generation after a decline does not retain the previous phase source");
+
+      begin_dynamic(2);
+      inspect(1, 100, 0);
+      check(Provider::TryEvaluate(list, handle, &parameters) == NVSDK_NGX_Result_FAIL_InvalidParameter,
+            "a duplicate phase is rejected before entering the producer again");
+      const auto duplicate = provider.End(3);
+      check(duplicate.incomplete && duplicate.evaluations == 2 && duplicate.rejected == 1
+                && duplicate.recorded_mask == 1 && calls == 1 && !provider.Begin(batch),
+            "two evaluations cannot stand in for two distinct phases");
+      d3d12_test::Check(Provider::OnRelease(handle), "retire the duplicate callback binding");
+      begin_dynamic(2);
+      d3d12_test::Check(Provider::OnCreate(list, fg, NVSDK_NGX_Result_Success, handle), "replace the invalid feature");
+      inspect(1, 100, 0);
+      const auto short_group = provider.End(2);
+      check(short_group.incomplete && short_group.requested_phases == 2 && short_group.evaluations == 1
+                && !short_group.rejected && short_group.recorded_mask == 1 && !provider.Begin(batch),
+            "a complete mask for the presentation count still fails if NGX requested more phases");
+      d3d12_test::Check(Provider::OnRelease(handle), "retire the short group binding");
+    }
+
+    for (bool reuse_handle : {false, true}) {
+      std::binary_semaphore entered{0}, released{0}, ended{0};
+      bool held = false;
+      auto delayed = [&](const PhaseRequest&) noexcept -> PhaseOutput {
+        entered.release();
+        if (released.try_acquire_for(std::chrono::seconds(2))) {
+          held = !ended.try_acquire_for(std::chrono::milliseconds(20));
+        }
+        return {.image = generated[0].Get()};
+      };
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 1u);
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
+      d3d12_test::Check(provider.Begin({.sequence = ++batch.sequence, .interpolations = 1,
+                                        .phases = phase_source(&delayed)})
+                           && Provider::OnCreate(list, fg, NVSDK_NGX_Result_Success, handle),
+                       "bind a delayed phase source");
+      std::optional<NVSDK_NGX_Result> result;
+      std::thread worker([&] { result = Provider::TryEvaluate(list, handle, &parameters); });
+      const bool active = entered.try_acquire_for(std::chrono::seconds(2));
+      const bool detached = Provider::OnRelease(handle);
+      // The allocator can reuse a feature's address while its old worker is still returning.
+      const bool recreated = reuse_handle && Provider::OnCreate(list, fg, NVSDK_NGX_Result_Success, handle);
+      released.release();
+      const auto retired = provider.End(2);
+      ended.release();
+      worker.join();
+      check(active && detached && held && recreated == reuse_handle && retired.feature_bound == reuse_handle
+                && result == NVSDK_NGX_Result_FAIL_InvalidParameter && retired.rejected == 1
+                && !retired.recorded_mask && !retired.base_copies,
+            "End retires the old source without admitting its output even if a new feature reused the address");
+      if (reuse_handle) {
+        d3d12_test::Check(Provider::OnRelease(handle), "retire the replacement feature separately");
+      }
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 3u);
+    }
+
     ++batch.sequence;
-    d3d12_test::Check(provider.Begin(batch), "resume after reset");
+    d3d12_test::Check(provider.Begin(batch) && Provider::OnCreate(list, fg, NVSDK_NGX_Result_Success, handle),
+                     "resume after delayed release");
     parameters.Set("DLSSG.EnableInterp", 0);
     inspect(1, 220, 1);
     parameters.Set("DLSSG.EnableInterp", 1);
@@ -371,6 +539,25 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
     ++batch.sequence;
     d3d12_test::Check(provider.Begin(batch) && Provider::OnCreate(list, fg, NVSDK_NGX_Result_Success, handle),
                       "bind the private native inference list");
+    parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 2u);
+    uint32_t native_calls = 0;
+    for (uint32_t phase : {1u, 2u}) {
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, phase);
+      const auto result = Provider::TryEvaluate(list, handle, &parameters, -1, [&] {
+        ++native_calls;
+        return NVSDK_NGX_Result_Success;
+      });
+      check(result == NVSDK_NGX_Result_Success, "native NGX keeps its own rate and inference result");
+    }
+    const auto native = provider.End(3);
+    check(native.feature_bound && native.rate_changed && native.requested_phases == 2 && !native.incomplete
+              && native.evaluations == 2 && native_calls == 2 && native.recorded_mask == 3
+              && !native.disabled && !native.rejected && !native.base_copies,
+          "native DLSS-G counts actual 3x callbacks even when Nexus staged 2x");
+    parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 1u);
+    parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
+    ++batch.sequence;
+    d3d12_test::Check(provider.Begin(batch), "restore native 2x after an override");
     bool called = false;
     const auto mismatched = Provider::TryEvaluate(nullptr, handle, &parameters, -1, [&] {
       called = true;

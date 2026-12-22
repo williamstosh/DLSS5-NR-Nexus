@@ -141,6 +141,50 @@
           "XeFG Auto reloads separately from VFG and neither changes the hard cap nor the saved 2x");
     const auto& fg_engine = runtime::kSetIndependentDxgiBackend;
     const auto mfg = runtime::kDlssMfgEngine;
+    const auto& mfg_dynamic = runtime::kSetDlssMfgDynamic;
+    const auto& mfg_max = runtime::kSetDlssMfgDynamicMaximum;
+    const auto& mfg_target = runtime::kSetDlssMfgDynamicTarget;
+    const auto& limiter = runtime::kSetStreamlineLimiter;
+    const auto& limit_fps = runtime::kSetStreamlineLimitFps;
+    check(mfg_max.Get() == 0.f && set(mfg_max.key, 2u)["ok"]
+              && set(mfg_max.key, 6u)["state"]["settings"][mfg_max.key] == 6u
+              && set(mfg_max.key, 1u)["reason"] == "invalid_value"
+              && set(mfg_max.key, 7u)["reason"] == "invalid_value"
+              && set(mfg_max.key, 3.5)["reason"] == "invalid_value" && mfg_max.Get() == 6.f,
+          "Dynamic MFG maximum defaults to Auto and accepts only Auto or integer multipliers from 2x to 6x");
+    for (const auto* option : {&mfg_dynamic, &limiter}) {
+      check(option->Get() == 0.f && set(option->key, true)["reason"] == "invalid_value"
+                && set(option->key, 2u)["reason"] == "invalid_value"
+                && set(option->key, 1u)["state"]["settings"][option->key] == 1u,
+            "Streamline mode selectors accept only numeric 0 or 1 via the player setting");
+    }
+    for (const auto* option : {&mfg_target, &limit_fps}) {
+      check(option->Get() == 0.f && set(option->key, 20u)["ok"] && set(option->key, 1000u)["ok"],
+            "Streamline FPS entries start at zero and accept both custom endpoints");
+      for (unsigned fps = 1; fps < 20; ++fps) {
+        check(set(option->key, fps)["reason"] == "invalid_value" && option->Get() == 1000.f,
+              "Streamline FPS rejects the reserved range without changing the persisted selection");
+      }
+      check(set(option->key, 1001u)["reason"] == "invalid_value"
+                && set(option->key, 20.0000001)["reason"] == "invalid_value" && set(option->key, 0u)["ok"],
+            "Streamline FPS rejects overflow and fractional values before float conversion and accepts zero");
+    }
+    check(set(mfg_target.key, 144u)["ok"] && set(limit_fps.key, 138u)["ok"], "independent target and limiter");
+    runtime::LoadConfiguration();
+    check(mfg_dynamic.Get() == 1.f && mfg_max.Get() == 6.f && mfg_target.Get() == 144.f
+              && limiter.Get() == 1.f && limit_fps.Get() == 138.f
+              && target.Get() == 116.f && runtime::SavedIndependentFgOutputFps() == 0u,
+          "Streamline options reload without touching the independent XeFG and VFG controls");
+    namespace presets = renodx::addons::dlss5::presets;
+    const presets::Document fixed_only{.scope = presets::Scope::FULL,
+                                       .settings = {{runtime::kSetDlssMfgMultiplier.key, 4u}}};
+    check(runtime::preset_ui::Apply(fixed_only, true, false, &error) && mfg_dynamic.Get() == 0.f
+              && runtime::kSetDlssMfgMultiplier.Get() == 4.f && mfg_max.Get() == 6.f
+              && mfg_target.Get() == 144.f && limit_fps.Get() == 138.f,
+          "an older fixed DLSS MFG preset leaves the saved maximum, target and limiter intact");
+    check(set(limiter.key, 0u)["ok"] && set(limit_fps.key, 0u)["ok"] && set(mfg_target.key, 0u)["ok"]
+              && set(mfg_max.key, 0u)["ok"],
+          "restore the default Streamline controls through the same setting path");
     check(set(fg_engine.key, mfg)["ok"] && set(fg_engine.key, 4u)["reason"] == "invalid_value",
           "FG engine uses the same persisted selection and range as the menu");
     runtime::LoadConfiguration();

@@ -71,6 +71,7 @@ struct PhaseProbe {
   SdkCall binding;
   std::array<SdkCall, PHASE_STAMPS.size()> calls;
   std::atomic_uint entered_phase{0}, returned_phase{0}, exported{0};
+  std::atomic_uint output_imports{0};
   std::atomic_bool inject_export_failure{false};
   std::atomic_uint export_failures{0};
   std::atomic_uint d3d_lag_reads{0}, d3d_registration_failures{0};
@@ -83,6 +84,7 @@ inline decltype(abi::VfxApi::set_u32) real_set_u32 = nullptr;
 inline decltype(abi::VfxApi::set_image) real_set_image = nullptr;
 inline decltype(abi::VfxApi::run) real_run = nullptr;
 inline decltype(abi::CudaApi::copy_device_to_device) real_copy = nullptr;
+inline decltype(abi::CudaApi::import_memory) real_import = nullptr;
 inline decltype(abi::CudaApi::wait) real_wait = nullptr;
 inline decltype(abi::CudaApi::signal) real_signal = nullptr;
 inline decltype(abi::CudaApi::record_event) real_record_event = nullptr;
@@ -97,6 +99,12 @@ inline PhaseProbe* OnWorker() noexcept {
   auto* probe = active.load(std::memory_order_acquire);
   return (probe != nullptr && probe->worker_thread.load(std::memory_order_acquire) == GetCurrentThreadId()
               ? probe : nullptr);
+}
+
+inline int WINAPI RecordImport(abi::CudaMemory* memory, const abi::MemoryImport* desc) {
+  const auto result = real_import(memory, desc);
+  if (auto* probe = OnWorker(); probe != nullptr && result == 0) probe->output_imports.fetch_add(1, std::memory_order_release);
+  return result;
 }
 
 inline int __cdecl RecordPhase(abi::Effect effect, const char* selector, unsigned int value) {
@@ -276,6 +284,8 @@ inline void Run(const std::filesystem::path& sdk_root, Scenario scenario) {
   pair->reference_sequence = 1;
   pair->input_value = 1;
   pair->multiplier = 4;
+  pair->on_demand = scenario == Scenario::NORMAL;
+  if (scenario != Scenario::CUDA_EXPORT_FAILURE) pair->streamline_multiplier = pair->multiplier;
 
   vfg::Worker worker;
   worker.device = gpu.device;
@@ -302,7 +312,7 @@ inline void Run(const std::filesystem::path& sdk_root, Scenario scenario) {
       detours::Hook{"VFG fixture D3D fence wait registration", reinterpret_cast<void**>(&real_register_wait),
                     reinterpret_cast<void*>(&FailFirstD3DRegistration), &d3d_records[1]},
   };
-  std::array<detours::Record, 8> records;
+  std::array<detours::Record, 9> records;
   const std::array hooks{
       detours::Hook{"VFG fixture phase index", reinterpret_cast<void**>(&real_set_u32), reinterpret_cast<void*>(&RecordPhase), &records[0]},
       detours::Hook{"VFG fixture image", reinterpret_cast<void**>(&real_set_image), reinterpret_cast<void*>(&RecordImage), &records[1]},
@@ -313,6 +323,7 @@ inline void Run(const std::filesystem::path& sdk_root, Scenario scenario) {
       detours::Hook{"VFG fixture output copy", reinterpret_cast<void**>(&real_copy), reinterpret_cast<void*>(&RecordExportCopy), &records[6]},
       detours::Hook{"VFG fixture export observation", reinterpret_cast<void**>(&real_sync_event),
                     reinterpret_cast<void*>(&ObserveExportCompletion), &records[7]},
+      detours::Hook{"VFG fixture output import", reinterpret_cast<void**>(&real_import), reinterpret_cast<void*>(&RecordImport), &records[8]},
   };
   std::promise<void> stopped;
   auto worker_stopped = stopped.get_future();
@@ -369,6 +380,7 @@ inline void Run(const std::filesystem::path& sdk_root, Scenario scenario) {
   resolve(core.handle, "NvVFX_SetImage", &real_set_image);
   resolve(core.handle, "NvVFX_Run", &real_run);
   resolve(driver.handle, "cuMemcpyDtoDAsync_v2", &real_copy);
+  resolve(driver.handle, "cuImportExternalMemory", &real_import);
   resolve(driver.handle, "cuWaitExternalSemaphoresAsync", &real_wait);
   resolve(driver.handle, "cuSignalExternalSemaphoresAsync", &real_signal);
   resolve(driver.handle, "cuEventRecord", &real_record_event);
@@ -400,12 +412,22 @@ inline void Run(const std::filesystem::path& sdk_root, Scenario scenario) {
     gpu.Transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
   }
   gpu.Submit();
-  Check(gpu.queue->Signal(images->input_ready.Get(), pair->input_value) == S_OK, "VFG same-pair ordered input fence");
+  const auto release_input = [&] {
+    Check(gpu.queue->Signal(images->input_ready.Get(), pair->input_value) == S_OK, "VFG same-pair ordered input fence");
+  };
+  if (!pair->streamline_multiplier) release_input();
   {
     std::unique_lock lock(worker.mutex);
     pair->queued_at = vfg::Clock::now();
     worker.jobs.push_back(pair);
     worker.wake.notify_all();
+  }
+  if (pair->streamline_multiplier) {
+    Check(native::PumpUntil(8s, [&] { return probe.output_imports.load(std::memory_order_acquire) == PHASE_STAMPS.size(); })
+              && probe.entered_phase.load(std::memory_order_acquire) == 0
+              && images->input_ready->GetCompletedValue() < pair->input_value,
+          "VFG imported three requested outputs without running ahead of the input fence");
+    release_input();
   }
 
   const auto submitted = [&](uint32_t phase) {

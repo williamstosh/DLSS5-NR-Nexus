@@ -1376,7 +1376,8 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     b_execution.height = 1080;
     b_execution.passes[0].width = 1280;
     b_execution.passes[0].height = 720;
-    addon::output_framerate::Snapshot rate{.available = true, .observed_multiplier = 3., .output = output_b};
+    addon::output_framerate::Snapshot rate{.available = true, .source = addon::output_framerate::Source::NATIVE_STATE,
+        .observed_multiplier = 3., .sdk_group_multiplier = 3, .output = output_b};
     const auto render = [&](const addon::output_framerate::OutputIdentity& selected, uint64_t config,
         const r::present_frame_policy::Frame& identity, const timers::Stats* execution) {
       const auto matched = (r::CurrentMonitorDelivery(receipt, selected, config, reset, identity, now)
@@ -1401,8 +1402,20 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     check(native.id == ui::CardId::kActive && native.present_before_fg && native.fg_submitted_frames == 1
               && native.frame_gen_multiplier == 3 && std::string_view(native.title) == "NR submitted before FG",
           "matching native return retains the real before-FG title and selected output multiplier");
+    rate.dynamic = true;
+    rate.sdk_group_multiplier = 0;
+    rate.observed_multiplier = 2.6;
+    check(render(output_b, configuration, frame_b, &b_execution).frame_gen_multiplier == 0,
+          "the card never rounds a variable SDK average into a model count");
+    rate.sdk_group_multiplier = 4;
+    check(render(output_b, configuration, frame_b, &b_execution).frame_gen_multiplier == 4,
+          "the matching single application interval supersedes the longer average");
     r::AcceptMonitorDelivery(&receipt, {.output = output_b, .configuration = configuration,
         .reset_epoch = reset, .frame = frame_b, .consumer = r::MonitorConsumer::XE_FG}, now);
+    check(render(output_b, configuration, frame_b, &b_execution).frame_gen_multiplier == 0,
+          "an Intel delivery cannot inherit a Streamline count from the same output");
+    rate = {.available = true, .source = addon::output_framerate::Source::XEFG_STATUS,
+            .observed_multiplier = 3., .output = output_b};
     const auto xefg = render(output_b, configuration, frame_b, &b_execution);
     check(xefg.id == ui::CardId::kActive && xefg.present_before_fg && xefg.fg_submitted_frames == 1
               && xefg.frame_gen_multiplier == 3 && std::string_view(xefg.title) == "NR submitted before FG",
@@ -1549,6 +1562,52 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     r::independent_fg_enabled.store(0);
     check(!r::RefreshMonitorSnapshot(true).monitor.output_rates.vfg_applied_multiplier,
           "turning off FG hides the mode even before a new presenter receipt");
+    r::independent_fg_enabled.store(1);
+    const auto publish_mfg = [&](uint32_t model, uint32_t delivered, bool stale = false, uint8_t submitted = 0) {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      auto& stream = r::present_streams.at(key);
+      auto& actual = stream.temporal_fg_ui;
+      actual.owner = panel::Owner::NEXUS_DLSS_MFG;
+      actual.installed_engine = panel::Engine::NVIDIA_DLSS_MFG;
+      actual.dlss = panel::DlssMfgChoice{.model = model, .multiplier = 6};
+      actual.dlss_rate = backend::dlss_mfg::LiveRateStatus{.delivered = delivered,
+          .dynamic = {.enabled = model == 0}, .driver_override = model != 0, .driver_dynamic = model != 0,
+          .submitted = submitted};
+      actual.first_color_read_submitted = true;
+      actual.generated_submitted = actual.generation_scheduled = delivered > 1;
+      stream.temporal_fg_status = backend::WindowResult::READY;
+      stream.temporal_fg_status_ns = r::SteadyNowNs() - (stale ? addon::output_framerate::PresenterCadence::STALE_NS + 1 : 0);
+      stream.temporal_fg_cadence.accepted.multiplier = 3.5;
+      stream.temporal_fg_cadence.accepted.measured_ns = r::SteadyNowNs();
+    };
+    for (const uint32_t model : {0u, 1u, panel::kDlssMfgVfgModel}) {
+      publish_mfg(model, 4);
+      check(r::RefreshMonitorSnapshot(true).summary.fg == "4x",
+            "Streamline uses the current group rather than the selected setting or the rolling intake ratio");
+      publish_mfg(model, 3, false, 1);
+      const auto& shorter = r::RefreshMonitorSnapshot(true);
+      check(shorter.summary.fg == "1x" && shorter.summary.fg_tip.find(ui::Tr("Submitted FG multiplier")) != std::string::npos
+                && shorter.summary.fg_tip.find(ui::Tr("Base frames only")) == std::string::npos,
+            "one driver submission takes precedence without asserting which picture survived");
+      publish_mfg(model, 3, true, 2);
+      check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Dynamic"),
+            "a stale driver sample and a stale SDK delta expire together");
+      publish_mfg(model, 1);
+      const auto& base_only = r::RefreshMonitorSnapshot(true);
+      check(base_only.summary.fg == "1x" && base_only.summary.fg_tip.find(ui::Tr("Base frames only")) != std::string::npos
+                && base_only.monitor.output_rates.accepted_multiplier == 0.,
+            "an SDK base-only group immediately withdraws the previous multiplier");
+      publish_mfg(model, 2);
+      check(r::RefreshMonitorSnapshot(true).monitor.summary.fg == "2x",
+            "the monitor follows a new phase count without waiting for the full card refresh");
+      publish_mfg(model, 0);
+      check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Dynamic"),
+            "unconfirmed dynamic groups do not fall back to the startup multiplier");
+      publish_mfg(model, 4, true);
+      check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Dynamic"),
+            "a stale Streamline receipt cannot confirm the active multiplier");
+    }
+    std::puts("PASS F11 Streamline groups evidence=MOCK dynamic driver-override base-only unknown stale");
     {
       const addon::RuntimeLock lock(r::runtime_mutex);
       r::present_streams.erase(key);

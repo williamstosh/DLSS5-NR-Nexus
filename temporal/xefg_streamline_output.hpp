@@ -14,6 +14,7 @@
 #include <string_view>
 #include <utility>
 
+#include "dlss_mfg_live_rate.hpp"
 #include "standalone_xefg_output_factory.hpp"
 #include "standalone_xefg_staged_output.hpp"
 #include "xefg_streamline_host.hpp"
@@ -25,6 +26,11 @@
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline {
 
+struct DynamicControl {
+  dlss_mfg::DynamicOptions options{};
+  bool on_demand = false;
+};
+
 // Intel consumes the tagged guides immediately. SL consumes the same values
 // later on the presentation queue, when the matching I...B group is complete.
 struct Inputs {
@@ -32,6 +38,8 @@ struct Inputs {
   std::array<ComPtr<ID3D12Resource>, 2> guides;
   standalone_xefg_output::BaseFrame retained_base;
   std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints{};
+  PhaseSource phases{};
+  bool dynamic_snapshot = false;
 
   bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* commands, const Frame& source) noexcept {
     frame = source;
@@ -79,6 +87,16 @@ struct Submission {
   Receipt host;
   ProviderReceipt provider;
   bool interpolated = false;
+
+  bool ConfirmedInterpolation(HRESULT result) const noexcept {
+    // PresentEnd runs after the physical flip. A marker failure is still
+    // reported, but cannot retract a complete, independently counted group.
+    return result == S_OK && host.enabled && host.status == 0 && host.state_valid
+        && (host.result == sl::Result::eOk || std::string_view(host.stage) == "PresentEnd")
+        && host.presented == provider.requested_phases + 1 && provider.feature_bound && !provider.incomplete
+        && provider.rejected == 0 && provider.disabled == 0 && provider.evaluations != 0
+        && provider.recorded_mask == ((1u << provider.requested_phases) - 1u);
+  }
 };
 
 // One physical writer serializes all submissions and disables the proxy
@@ -98,6 +116,17 @@ class Session : public standalone_xefg_output::PresentationProxy {
     uint32_t RejectedMultiplier() const noexcept { return rejected_.load(std::memory_order_relaxed); }
     void SetRejectedMultiplier(uint32_t multiplier) noexcept { rejected_.store(multiplier, std::memory_order_relaxed); }
 
+    void SetRate(const dlss_mfg::LiveRateStatus& status) noexcept {
+      std::lock_guard lock(rate_mutex_);
+      rate_ = status;
+    }
+
+    dlss_mfg::LiveRateStatus Rate() const noexcept {
+      std::lock_guard lock(rate_mutex_);
+      if (rate_) return *rate_;
+      return {.delivered = Multiplier(), .refused = RejectedMultiplier()};
+    }
+
     void Confirm(uint32_t multiplier) noexcept {
       auto old = submitted_.load(std::memory_order_relaxed);
       // A Vulkan window retains the same evidence across physical writer
@@ -112,13 +141,89 @@ class Session : public standalone_xefg_output::PresentationProxy {
    private:
     std::atomic_uint64_t submitted_{0};
     std::atomic_uint32_t rejected_{0};
+    mutable std::mutex rate_mutex_;
+    std::optional<dlss_mfg::LiveRateStatus> rate_;
   };
 
-  void EnableLiveMultiplier(bool allowed, std::shared_ptr<OutputEvidence> evidence = {}) noexcept {
+  void EnableLiveMultiplier(bool allowed, std::shared_ptr<OutputEvidence> evidence = {},
+                            dlss_mfg::ReadReflexLimit fixed_limit = nullptr) noexcept {
     output_evidence_ = std::move(evidence);
+    fixed_limit_ = allowed ? fixed_limit : nullptr;
     live_multiplier_.store(allowed, std::memory_order_relaxed);
     rejected_interpolations_.store(0, std::memory_order_relaxed);
   }
+  // Installed before the writer starts. A DRS setting is a staging hint,
+  // never a substitute for the call issued by the NVIDIA runtime.
+  void SetDynamicControl(dlss_mfg::ReadDynamic read, bool driver_override) noexcept {
+    read_dynamic_ = read;
+    driver_override_.store(driver_override, std::memory_order_relaxed);
+  }
+
+  DynamicControl CaptureDynamicControl() const noexcept {
+    const auto options = (read_dynamic_ ? read_dynamic_() : dlss_mfg::DynamicOptions{});
+    return {.options = options, .on_demand = options.enabled || driver_override_.load(std::memory_order_relaxed)};
+  }
+
+  bool OnDemand() const noexcept { return CaptureDynamicControl().on_demand; }
+
+  uint32_t ConfiguredMultiplier(uint32_t saved, uint32_t maximum_interpolations,
+                                const DynamicControl* control = nullptr) const noexcept {
+    // A driver Dynamic Max override also reduces the reported device limit.
+    // Do not reject the writer because a dormant fixed fallback is higher.
+    if (!maximum_interpolations || saved <= maximum_interpolations + 1) return saved;
+    const bool on_demand = (control ? control->on_demand : OnDemand());
+    return (on_demand ? maximum_interpolations + 1 : saved);
+  }
+
+  uint32_t SelectMultiplier(dlss_mfg::LiveRate& rate, uint32_t saved, uint32_t startup,
+                            uint32_t maximum, const DynamicControl& control) const noexcept {
+    return rate.Select(ConfiguredMultiplier(saved, maximum, &control), startup, maximum, control.options,
+                       control.on_demand ? nullptr : fixed_limit_);
+  }
+
+  virtual uint32_t EarlyMultiplier(uint64_t epoch, uint64_t sequence, uint32_t configured_multiplier,
+                                   dlss_mfg::DynamicOptions dynamic) noexcept {
+    return host.EarlyMultiplier(epoch, sequence, configured_multiplier, dynamic);
+  }
+
+  Frame FrameForPresent(const Inputs* inputs) const noexcept {
+    Frame frame = inputs ? inputs->frame : Frame{};
+    // A prepared source keeps the same mode through admission, Present
+    // and a busy retry. Producers without a snapshot still read live options.
+    if (read_dynamic_ && !(inputs && inputs->dynamic_snapshot)) frame.dynamic = read_dynamic_();
+    return frame;
+  }
+
+  void UpdateRate(dlss_mfg::LiveRateStatus* rate, const Submission& submission, HRESULT result) const noexcept {
+    const auto& presentation = submission.host;
+    const bool was_dynamic = rate->dynamic.enabled || rate->driver_override;
+    rate->dynamic_supported = host.SupportsDynamic();
+    rate->dynamic = presentation.dynamic;
+    rate->dynamic_refused = presentation.dynamic_refused;
+    rate->driver_override = driver_override_.load(std::memory_order_relaxed);
+    rate->requested_phases = submission.provider.requested_phases;
+    rate->reflex_limit_us = presentation.reflex_limit_us;
+    rate->reflex_limit_refused = presentation.reflex_limit_refused;
+    rate->native_vrr_fps = presentation.native_vrr_fps;
+    rate->driver_status_valid = presentation.driver.result == 0;
+    rate->driver_dynamic = rate->driver_status_valid && presentation.driver.dynamic;
+    rate->driver_maximum = presentation.driver_maximum;
+    rate->driver_target_fps = presentation.driver_target_fps;
+    rate->submitted = presentation.submitted;
+    rate->startup_maximum = host.StartupMaximum();
+    if (result == S_OK && submission.interpolated) {
+      rate->delivered = presentation.presented;
+    } else if (rate->dynamic.enabled || rate->driver_override) {
+      const auto& recorded = submission.provider;
+      const bool base = result == S_OK && presentation.enabled && presentation.state_valid && presentation.presented == 1
+          && presentation.status == 0 && presentation.result == sl::Result::eOk && !host.ColorOnlyRejected()
+          && recorded.evaluations == 0 && !recorded.incomplete && recorded.rejected == 0;
+      rate->delivered = base ? 1u : 0u;
+    } else if (was_dynamic) {
+      rate->delivered = 0;
+    }
+  }
+
   uint32_t TakeRejectedInterpolations() noexcept { return rejected_interpolations_.exchange(0); }
   void PublishRejectedMultiplier(uint32_t multiplier) noexcept {
     if (output_evidence_ != nullptr) output_evidence_->SetRejectedMultiplier(multiplier);
@@ -146,12 +251,15 @@ class Session : public standalone_xefg_output::PresentationProxy {
   virtual HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags, const Inputs* inputs,
                           std::span<ID3D12Resource* const> images, Submission* submission) noexcept {
     *submission = {};
-    Frame frame = inputs ? inputs->frame : Frame{};
+    auto frame = FrameForPresent(inputs);
     const bool unavailable = Unavailable();
     ProviderBatch batch{.sequence = frame.source_sequence, .interpolations = frame.interpolations,
                         .state = D3D12_RESOURCE_STATE_COMMON, .reset = frame.constants.resetHistory != 0};
     if (provider.NativeInference()) {
-      if (!images.empty() || frame.color_only) frame.enabled = false;
+      if (!images.empty() || frame.color_only || (inputs && inputs->phases.acquire)) frame.enabled = false;
+    } else if (inputs && inputs->phases.acquire) {
+      if (!images.empty() || !inputs->footprints.empty()) frame.enabled = false;
+      batch.phases = inputs->phases;
     } else if (images.size() != batch.interpolations || images.size() > batch.images.size()) {
       frame.enabled = false;
     } else {
@@ -168,20 +276,22 @@ class Session : public standalone_xefg_output::PresentationProxy {
     }
     auto& receipt = submission->host;
     const auto result = host.Present(chain, interval, flags, frame, &receipt);
-    if (bound) submission->provider = provider.End(!receipt.enabled ? 1 : receipt.state_valid ? receipt.presented : 0);
+    if (bound) submission->provider = EndProvider(receipt, result);
     const auto& recorded = submission->provider;
+    if ((recorded.rate_changed || receipt.driver_maximum) && !receipt.dynamic.enabled) {
+      driver_override_.store(true, std::memory_order_relaxed);
+    }
     // The native model has no staged external images to protect from a late
     // callback. A missing phase invalidates this report, not future inference.
     if (!provider.NativeInference()) {
       CompleteProvider(requested, bound, recorded, receipt, result, batch.interpolations, frame.color_only);
     }
-    submission->interpolated = result == S_OK && receipt.enabled && receipt.status == 0 && !host.ColorOnlyRejected()
-        && receipt.result == sl::Result::eOk && receipt.state_valid && receipt.presented == batch.interpolations + 1
-        && recorded.feature_bound && !recorded.incomplete
-        && recorded.rejected == 0 && recorded.disabled == 0 && recorded.evaluations != 0
-        && recorded.recorded_mask == ((1u << batch.interpolations) - 1u);
-    if (submission->interpolated && output_evidence_ != nullptr) {
-      output_evidence_->Confirm(receipt.presented);
+    submission->interpolated = !host.ColorOnlyRejected() && submission->ConfirmedInterpolation(result);
+    if (output_evidence_ != nullptr) {
+      if (submission->interpolated) output_evidence_->Confirm(receipt.presented);
+      auto rate = output_evidence_->Rate();
+      UpdateRate(&rate, *submission, result);
+      output_evidence_->SetRate(rate);
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
@@ -200,7 +310,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
           TraceLoggingInt32(static_cast<int32_t>(receipt.result), "SlResult"), TraceLoggingString(receipt.stage, "Stage"),
           TraceLoggingBool(provider.NativeInference(), "NativeDLSSG"),
           TraceLoggingBool(frame.color_only, "ColorOnly"),
-          TraceLoggingBool(!batch.footprints.empty(), "PackedOutput"),
+          TraceLoggingBool(recorded.packed_output, "PackedOutput"),
           TraceLoggingBool(recorded.feature_bound, "FeatureBound"), TraceLoggingUInt64(recorded.backbuffer_frame_id, "FrameId"),
           TraceLoggingBool(recorded.incomplete, "Incomplete"), TraceLoggingBool(submission->interpolated, "Confirmed"),
           TraceLoggingUInt32(recorded.evaluations, "Evaluations"), TraceLoggingUInt32(recorded.recorded_mask, "RecordedMask"),
@@ -215,6 +325,13 @@ class Session : public standalone_xefg_output::PresentationProxy {
   Host host;
 
  protected:
+  ProviderReceipt EndProvider(const Receipt& receipt, HRESULT result) noexcept {
+    // End(1) expects zero Evaluate calls. Unexpected work still quarantines
+    // the binding. Never turn a missing state or a successful zero into B.
+    if (!receipt.enabled || receipt.EmptyRetry(result)) return provider.End(1);
+    return provider.End(receipt.state_valid ? receipt.presented : 0);
+  }
+
   // An incomplete binding can receive late Evaluate callbacks until its
   // real NGX Release. Stop generating on this session, but never replay an
   // accepted base or classify an ordinary reset / base-only group as a fault.
@@ -246,6 +363,9 @@ class Session : public standalone_xefg_output::PresentationProxy {
 
  private:
   const bool ordered_snapshot_queue_;
+  dlss_mfg::ReadDynamic read_dynamic_ = nullptr;
+  dlss_mfg::ReadReflexLimit fixed_limit_ = nullptr;
+  std::atomic_bool driver_override_{false};
   std::atomic_bool unavailable_{false};
   std::atomic_bool live_multiplier_{false};
   std::atomic_uint32_t rejected_interpolations_{0};

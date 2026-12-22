@@ -38,7 +38,7 @@ VSR 的 Quick 场景 `video-sr-en` 演示从 1920×1080 放大到 3840×2160，`
 
 补帧页的 Quick 场景为 `frame-generation-en` 和 `frame-generation-zh`；被动 F11 场景为 `frame-generation-f11-en` 和 `frame-generation-f11-zh`。夹具通过生产控件修改保存选择、往返页面及改回，并用独立 HUD 回调验证无实显回执时不估填输出。运行状态是隔离的合成输入，不是游戏实显。
 
-`frame-generation-dlss-mfg-en` 和 `frame-generation-dlss-mfg-zh` 通过补帧页确认从 DLSS-G 切到 XeSS-FG 时保留 6×，核对切换 5×／6× 的写盘与本局 DLSS-G 3× 的区分。当前窗口为合成状态。
+`frame-generation-dlss-mfg-en` 和 `frame-generation-dlss-mfg-zh` 通过补帧页确认从 DLSS-G 切到 XeSS-FG 时保留 6×，核对固定档、动态倍率上限、退出动态后的写盘与本局 DLSS-G 3× 回执，并确认没有独立的动态目标输入。交互用例还检查驱动垂直同步的强制关闭、默认开启和继承全局，Reflex 和驱动共用的 VRR 档、自定义、取消、继承全局的成功与失败，以及已生效和待重启的驱动上限。当前窗口为合成状态。
 
 `frame-generation-dlss-mfg-vfg-en` 和 `frame-generation-dlss-mfg-vfg-zh` 在估算关闭时选择 NVIDIA VFG，核对画质和固定倍率的保存、独立 VFG 控件的隐藏，以及合成 Streamline 回执确认 4×、拒绝 6× 时的显示。F11 场景另核对过期的排帧回执不会被算作当前成功组。
 

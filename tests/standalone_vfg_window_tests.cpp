@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
       dynamic_fg_policy_cases::Run();
       standalone_vfg_pacing_cases::Run();
       standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckSourceAnchor();
+      standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckStreamlineMotion();
       standalone_vfg_window_cases::vfg::WindowPacingFixture::CheckDynamicFeedback();
       standalone_vfg_window_cases::RunGamePacing();
       standalone_vfg_window_cases::RunStreamlinePhaseWait();
@@ -159,6 +160,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     standalone_vfg_window_cases::Run(&gpu, window.get());
+    std::cout << "PASS VFG Dynamic MFG evidence=WARP+MOCK on-demand phases fixed-dynamic-fixed\n";
     std::cout << "PASS standalone NVIDIA VFG Streamline evidence=WARP+MOCK color-only complete-group base-only retirement\n";
 #if defined(NR_NEXUS_DEV_CONTROL)
     constexpr int dev = 1;

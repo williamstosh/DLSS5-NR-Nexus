@@ -227,6 +227,7 @@ struct Session {
   bool invalid = false;
   uint64_t frame_id = 0;
   uint64_t history_epoch = 0;
+  int64_t recorded_ns = 0;
   output_framerate::OutputIdentity group_output;
   const void* base_identity = nullptr;
   temporal_guides::Rect base_window;
@@ -240,10 +241,30 @@ struct CreatedFeature {
 inline std::unordered_map<const NVSDK_NGX_Handle*, CreatedFeature> created_features;
 // A disconnected owner may leave a replayable recording pinned at unload.
 inline auto& retiring = *new std::vector<std::unique_ptr<Session>>;
-inline output_framerate::OutputIdentity recorded_output;
-inline uint64_t recorded_ns = 0;
-inline uint32_t recorded_multiplier = 0;
 
+inline void BeginGroup(const NVSDK_NGX_Handle* handle, const output_framerate::OutputIdentity& output) {
+  if (!output || output.view != 0) return;
+  const auto stream = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
+  if (stream == present_streams.end() || stream->second.application_output != output) return;
+  stream->second.game_xefg_feature = handle;
+  // This is earlier than admission. A declined phase one or a disabled
+  // group still supersedes the last group's model evidence on this output.
+  if (const auto previous = sessions.find(handle); previous != sessions.end() && previous->second->group_output == output) {
+    previous->second->recorded_ns = 0;
+  }
+}
+
+inline std::optional<uint32_t> RecordedMultiplier(const PresentStream& stream, uint64_t history_epoch,
+                                                  uint32_t sdk_group, int64_t now) {
+  if (!stream.game_xefg_feature || !history_epoch) return {};
+  const auto found = sessions.find(stream.game_xefg_feature);
+  if (found == sessions.end()) return {};
+  const auto& group = *found->second;
+  if (group.group_output != stream.application_output || group.history_epoch != history_epoch
+      || !group.recorded_ns || now < group.recorded_ns || now - group.recorded_ns >= 750'000'000
+      || group.skip_generation || group.expected != group.total + 1 || (sdk_group && sdk_group != group.total + 1)) return {};
+  return group.total + 1;
+}
 
 inline void Collect() {
   std::erase_if(retiring, [](const auto& value) {
@@ -1133,9 +1154,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   ++s.phases_recorded;
   if (phase == count) {
     ++s.groups_recorded;
-    recorded_output = owner;
-    recorded_ns = SteadyNowNs();
-    recorded_multiplier = count + 1;
+    s.recorded_ns = SteadyNowNs();
   }
   static std::atomic_bool seen{false};
   if (!seen.exchange(true)) LogPresent(reshade::log::level::info,

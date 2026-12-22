@@ -501,7 +501,9 @@ try {
         $stdout = Join-Path $directory 'test.stdout.log'
         $receipt = Get-CoreCaseReceipt $case $stdout $independentCases[$case]
         $caseResult = @{name=$case;status='Passed';receipt=$receipt;logs=$directory;reused=[bool]$reused
-            evidence=$(if ($case -in @('adaptive-status','output-framerate-sdk')) { 'MOCK' } else { 'WARP+MOCK' })
+            evidence=$(if ($case -eq 'private-streamline-retirement') { 'CPU+MOCK' }
+                       elseif ($case -in @('adaptive-status','output-framerate-sdk')) { 'MOCK' }
+                       else { 'WARP+MOCK' })
             executableSha256=$executableHash}
         if ($adaptiveContractReceipts.ContainsKey($case)) {
             $caseResult.adaptiveContractReceipts = @(foreach ($pattern in $adaptiveContractReceipts[$case]) {

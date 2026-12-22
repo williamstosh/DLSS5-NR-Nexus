@@ -164,7 +164,8 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   if (key == "ForeignNr") {
     return value == "yield" || value == "observe";
   }
-  if (const auto* setting = FindSetting(key); setting != nullptr && setting->b != nullptr) {
+  const auto* setting = FindSetting(key);
+  if (setting != nullptr && setting->b != nullptr) {
     return value.is_boolean();
   }
   if (!value.is_number() || value.is_boolean()) {
@@ -174,6 +175,9 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   if ((key == "NRMonitorKey" || key == "NRMonitorModeKey") && number != 0.0 && number < 0x08) return false;
   if (!std::isfinite(number) || number < rule.minimum || number > rule.maximum) {
     return false;
+  }
+  if (key == kSetDlssMfgDynamicMaximum.key || key == kSetDlssMfgDynamicTarget.key || key == kSetStreamlineLimitFps.key) {
+    return setting != nullptr && std::floor(number) == number && setting->AcceptsValue(static_cast<float>(number));
   }
   if (key == kSetDlssSrPreset.key) {
     return std::floor(number) == number && sr::ValidPreset(static_cast<uint32_t>(number));
@@ -187,7 +191,6 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
     if (key == "NRNvofOutputGrid") return temporal_backend::ValidNvofOutputGrid(value);
     return temporal_backend::ValidFixedAnalysisWidth(value, key == "NRAmdAnalysisWidth");
   }
-  const auto* setting = FindSetting(key);
   return (setting != nullptr && setting->f != nullptr)
       || key == "UiHudOffsetX" || key == "UiHudOffsetY" || std::floor(number) == number;
 }
@@ -310,6 +313,7 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
     };
     restore_fixed_mode(kSetIndependentVfgMultiplier, kSetIndependentVfgDynamic);
     restore_fixed_mode(kSetXeFGInterpolations, kSetIndependentXeFGDynamic);
+    restore_fixed_mode(kSetDlssMfgMultiplier, kSetDlssMfgDynamic);
   }
   const auto keep_legacy_mode = look::MigrateAccumulationSettings(
       &settings, look::accumulation_migration::Input::PARTIAL);

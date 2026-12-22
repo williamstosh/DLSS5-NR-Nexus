@@ -8,14 +8,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <optional>
 #include <iterator>
+#include <utility>
 
 namespace renodx::addons::dlss5::driver_game_settings {
 
 enum class Kind { VSYNC, FPS_LIMIT, GSYNC };
+inline std::atomic_uint32_t saved_limit{UINT32_MAX};
 inline constexpr uint32_t kGsyncDisabled = 0;
 inline constexpr uint32_t kGsyncEnabled = 1;
 inline constexpr uint32_t kVsyncApp = 0x60925292;
@@ -24,11 +27,47 @@ inline constexpr uint32_t kVsyncOn = 0x47814940;
 inline constexpr uint32_t kVsyncFast = 0x18888888;
 inline constexpr std::array kVsyncValues{kVsyncApp, kVsyncOff, kVsyncOn, kVsyncFast};
 inline constexpr uint32_t kMaxFps = 1023;
+inline constexpr uint32_t kDynamicMaxCount = 0x10562D0F;
+inline constexpr uint32_t kStreamlineOverride = 0x10E41E06;
+inline constexpr uint32_t kGetSetting = 0x73BF8338;
 
 struct Setting {
   uint32_t value = 0;
   bool inherited = true;  // No user override in the application profile.
   int32_t status = -3;
+};
+
+// NVAPI NvApiDriverSettings.h, NGX_DLSSG_* overrides. DRS modes have
+// different numeric values from sl::DLSSGMode. A profile describes intent;
+// only the runtime knows the number of phases requested for a particular pair.
+struct MfgProfile {
+  int32_t status = -3;
+  Setting mode;
+  Setting fixed_count;
+  Setting max_count;
+  Setting target;
+
+  constexpr bool Dynamic() const { return status == 0 && mode.status == 0 && mode.value == 4; }
+
+  constexpr uint32_t FixedMultiplier() const {
+    return (status == 0 && fixed_count.status == 0 && fixed_count.value >= 1 && fixed_count.value <= 15
+                ? fixed_count.value + 1 : 0);
+  }
+
+  constexpr uint32_t MaxMultiplier() const {
+    return (status == 0 && max_count.status == 0 && max_count.value >= 1 && max_count.value <= 0x00FFFFFF
+                ? max_count.value + 1 : 0);
+  }
+
+  constexpr bool HasOverride() const {
+    return (status == 0 && mode.status == 0 && mode.value >= 1 && mode.value <= 4) || FixedMultiplier() != 0;
+  }
+
+  constexpr bool AutoTarget() const { return status == 0 && target.status == 0 && target.value == 0x01000000; }
+
+  constexpr uint32_t TargetFps() const {
+    return (status == 0 && target.status == 0 && target.value <= 0x00FFFFFF ? target.value : 0);
+  }
 };
 
 struct Snapshot {
@@ -37,6 +76,8 @@ struct Snapshot {
   Setting fps;
   uint32_t app_count = 0;
   Setting gsync;
+  MfgProfile mfg;
+  Setting global_fps;
 };
 
 constexpr bool ValidValue(Kind kind, uint32_t value) {
@@ -172,7 +213,7 @@ class Session {
   }
 
   Setting ReadRaw(uint32_t id, bool global = false) {
-    const auto read = Get<int32_t(__cdecl*)(void*, void*, uint32_t, DrsSetting*)>(0x73BF8338);
+    const auto read = Get<int32_t(__cdecl*)(void*, void*, uint32_t, DrsSetting*)>(kGetSetting);
     if (!read) return {};
     DrsSetting setting{.version = sizeof(DrsSetting) | (1u << 16)};
     const auto result = read(session_, profile_, id, &setting);
@@ -271,24 +312,129 @@ class Session {
 
 }  // namespace internal
 
-// Read-only. Call on opening settings or explicit refresh, not per frame.
+constexpr bool IsMissing(const Setting& setting) noexcept {
+  return setting.status == internal::kSettingNotFound;
+}
+
+constexpr bool HasFpsValue(const Snapshot& snapshot) noexcept {
+  return snapshot.status == 0 && snapshot.fps.status == 0 && snapshot.fps.value <= kMaxFps;
+}
+
+// Scope two independent reads to their owning initialization call. slInit
+// selects plugin images. slSetD3DDevice reads the generated-frame ceiling
+// for Streamline's fallback selector. Neither writes a DRS session or profile.
+class StreamlineStartupScope {
+ public:
+  using Data = internal::DrsSetting;
+  using Entry = int32_t(__cdecl*)(void*, void*, uint32_t, Data*);
+
+  static constexpr uint32_t Request(const Snapshot& profile, bool reflex_limit, uint32_t maximum) noexcept {
+    // A working driver controller already accepts the live ceiling. Do not
+    // pin it below future hot edits, or replace an external startup choice.
+    const auto& mfg = profile.mfg;
+    if (!HasFpsValue(profile) || profile.fps.value || reflex_limit || mfg.status != 0
+        || mfg.mode.status != 0 || mfg.mode.value || mfg.fixed_count.status != 0 || mfg.fixed_count.value
+        || mfg.max_count.status != 0 || mfg.max_count.value) return 0;
+    return maximum >= 2 && maximum < 6 ? maximum : 0;
+  }
+
+  explicit StreamlineStartupScope(uint32_t maximum, HMODULE interposer = nullptr) noexcept
+      : maximum_(maximum), interposer_(interposer),
+        previous_(std::exchange(current_, interposer || (maximum >= 2 && maximum < 6) ? this : nullptr)) {}
+  StreamlineStartupScope(const StreamlineStartupScope&) = delete;
+  StreamlineStartupScope& operator=(const StreamlineStartupScope&) = delete;
+  ~StreamlineStartupScope() { current_ = previous_; }
+
+  const void* Consumer() const noexcept { return consumer_; }
+  bool Isolated() const noexcept { return isolated_; }
+
+  using ResolveState = const void* (*)(const void*) noexcept;
+  static int32_t Forward(Entry original, const void* caller, ResolveState resolve, void* session,
+                         void* profile, uint32_t id, Data* setting) noexcept {
+    auto* scope = current_;
+    if (!scope || id != (scope->interposer_ ? kStreamlineOverride : kDynamicMaxCount)) {
+      return original(session, profile, id, setting);
+    }
+    const StreamlineStartupScope suspend(0);
+    const auto result = original(session, profile, id, setting);
+    if (result != 0 || !setting || setting->version != (sizeof(*setting) | (1u << 16))
+        || setting->id != id || setting->type != 0) return result;
+    if (scope->interposer_) {
+      // An OTA plugin shared with the game keeps the first interposer's
+      // parameter table. Replacing the local sl.common then unloads callbacks
+      // still referenced by the second interposer. Honor its local plugin path.
+      MEMORY_BASIC_INFORMATION mapping{};
+      if (setting->current[0] == 1 && caller && VirtualQuery(caller, &mapping, sizeof(mapping))
+          && mapping.AllocationBase == scope->interposer_) {
+        setting->current[0] = 0;
+        scope->isolated_ = true;
+      }
+    } else if (setting->current[0] == 0) {
+      const auto* state = resolve(caller);
+      if (state && (!scope->consumer_ || scope->consumer_ == state)) {
+        setting->current[0] = scope->maximum_ - 1;
+        scope->consumer_ = state;
+      }
+    }
+    return result;
+  }
+
+ private:
+  static inline thread_local StreamlineStartupScope* current_ = nullptr;
+  const uint32_t maximum_;
+  const HMODULE interposer_;
+  StreamlineStartupScope* const previous_;
+  const void* consumer_ = nullptr;
+  bool isolated_ = false;
+};
+
+// Only needed when the scoped read could not be installed. Match sl.ota's
+// application lookup and fallback before declining a conflicting startup.
+inline bool StreamlineOverrideEnabled() {
+  internal::Session session;
+  if (session.status != 0) return false;
+  if (session.Find() == 0) {
+    const auto application = session.ReadRaw(kStreamlineOverride, false);
+    if (application.status == 0) return application.value == 1;
+  }
+  if (session.Global() != 0) return false;
+  const auto global = session.ReadRaw(kStreamlineOverride, true);
+  return global.status == 0 && global.value == 1;
+}
+
+constexpr bool CanEditFps(const Snapshot& snapshot) noexcept {
+  return HasFpsValue(snapshot) || (snapshot.status == 0 && IsMissing(snapshot.fps));
+}
+
+// Read-only. Query on output setup or settings refresh, never per frame.
 inline Snapshot Read() {
   internal::Session session;
-  if (session.status != 0) return {.status = session.status};
+  if (session.status != 0) return {.status = session.status, .mfg = {.status = session.status}};
   auto result = session.Find();
   const bool unregistered = result == internal::kNotFound;
   if (unregistered) {
     result = session.Global();
   }
-  if (result != 0) return {.status = result};
+  if (result != 0) return {.status = result, .mfg = {.status = result}};
   internal::Profile profile{};
   if (!unregistered) {
     result = session.ProfileInfo(&profile);
-    if (result != 0) return {.status = result};
+    if (result != 0) return {.status = result, .mfg = {.status = result}};
   }
-  return {.status = 0, .vsync = session.Read(Kind::VSYNC, unregistered),
+  // Preserve missing fields and explicit zeros. Neither should be replaced by
+  // another lookup of the global profile.
+  Snapshot snapshot{.status = 0, .vsync = session.Read(Kind::VSYNC, unregistered),
           .fps = session.Read(Kind::FPS_LIMIT, unregistered), .app_count = profile.app_count,
-          .gsync = session.Read(Kind::GSYNC, unregistered)};
+          .gsync = session.Read(Kind::GSYNC, unregistered),
+          .mfg = {.status = 0,
+                  .mode = session.ReadRaw(0x10308298, unregistered),
+                  .fixed_count = session.ReadRaw(0x104D6667, unregistered),
+                  .max_count = session.ReadRaw(kDynamicMaxCount, unregistered),
+                  .target = session.ReadRaw(0x10CF4125, unregistered)}};
+  // The dropdown previews what clearing the application override would select.
+  // A missing global value cannot replace the application's actual reading.
+  if (unregistered || session.Global() == 0) snapshot.global_fps = session.Read(Kind::FPS_LIMIT, true);
+  return snapshot;
 }
 
 inline int32_t Write(Kind kind, std::optional<uint32_t> value) {
@@ -306,6 +452,9 @@ inline int32_t Write(Kind kind, std::optional<uint32_t> value) {
       const auto current = session.Read(kind);
       if (current.status == internal::kSettingNotFound || (current.status == 0 && current.inherited)) return 0;
       if (current.status != 0) return current.status;
+    } else if (value && kind == Kind::FPS_LIMIT) {
+      const auto current = session.Read(kind);
+      if (current.status == 0 && !current.inherited && current.value == *value) return 0;
     }
     result = session.Set(kind, value);
     if (result != 0) return result;

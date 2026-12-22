@@ -16,6 +16,7 @@
 #include "../temporal_fg_api.hpp"
 #include "../temporal_xefg_pacing_api.hpp"
 #include "../temporal/vfg_configuration.hpp"
+#include "../temporal/dlss_mfg_live_rate.hpp"
 
 namespace renodx::addons::dlss5::ui::independent_fg_panel {
 
@@ -48,6 +49,11 @@ constexpr std::optional<int> ResetTarget(Page page) {
 
 inline constexpr char kDlssMfgModelKey[] = "NRDLSSMFGModel";
 inline constexpr char kDlssMfgMultiplierKey[] = "NRDLSSMFGMultiplier";
+inline constexpr char kDlssMfgDynamicKey[] = "NRDLSSMFGDynamic";
+inline constexpr char kDlssMfgDynamicTargetKey[] = "NRDLSSMFGDynamicTarget";
+inline constexpr char kDlssMfgDynamicMaximumKey[] = "NRDLSSMFGDynamicMaximum";
+inline constexpr char kStreamlineLimiterKey[] = "NRStreamlineLimiter";
+inline constexpr char kStreamlineLimitFpsKey[] = "NRStreamlineLimitFps";
 inline constexpr uint32_t kDlssMfgVfgModel = 2u;
 inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG", "NVIDIA VFG"};
 inline constexpr std::array kDlssMfgModelDisplayOrder{1u, 0u, kDlssMfgVfgModel};
@@ -86,6 +92,8 @@ constexpr bool OwnsSetting(std::string_view key) {
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
       || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
       || key == kDlssMfgModelKey || key == kDlssMfgMultiplierKey
+      || key == kDlssMfgDynamicKey || key == kDlssMfgDynamicTargetKey || key == kDlssMfgDynamicMaximumKey
+      || key == kStreamlineLimiterKey || key == kStreamlineLimitFpsKey
       || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey
       || key == "NRIndependentXeFGFrames" || key == kXeFGDynamicKey || key == kXeFGDynamicMaximumKey
       || key == kXeFGTensorCoreKey || key == kXeFGStreamlineKey
@@ -185,6 +193,7 @@ struct Runtime {
   bool generated_submitted = false;
   bool generated_displayed = false;
   std::optional<DlssMfgChoice> dlss;
+  std::optional<temporal_backend::dlss_mfg::LiveRateStatus> dlss_rate;
   std::optional<uint32_t> dlss_game_multiplier_accepted;
   uint32_t dlss_game_multiplier_refused = 0;
   bool dlss_game_streamline = false;

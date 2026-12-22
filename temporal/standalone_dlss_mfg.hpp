@@ -8,31 +8,33 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
 
 #include "dlss_mfg_live_rate.hpp"
+#include "dlss_mfg_xefg.hpp"
 #include "standalone_xefg_present_adapter.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dlss_mfg {
 
-using Microsoft::WRL::ComPtr;
-namespace sdk = standalone_xefg;
-namespace sl_output = standalone_xefg::streamline;
 namespace guides = standalone_xefg_present;
 
 // The DXGI frontend already copies each completed base into the current
-// physical buffer. Unlike the Intel provider, the NVIDIA model does not need
-// a second swap chain, a generated image ring, or a second Present worker.
+// physical buffer. Both models consume the same pair on Streamline's worker.
 class Window {
  public:
   Window(std::shared_ptr<sl_output::Session> session, guides::ResolveInputs resolve, uint32_t interpolations,
          uint32_t (*read_rate)() noexcept,
-         std::shared_ptr<sl_output::Session::OutputEvidence> evidence = {}, void* resolve_context = nullptr)
+         std::shared_ptr<sl_output::Session::OutputEvidence> evidence = {}, void* resolve_context = nullptr,
+         std::shared_ptr<sdk::Runtime> xefg = {}, sdk::tensor::NativeInterface native = nullptr,
+         bool tensor_requested = false)
       : session_(std::move(session)), resolve_(resolve), resolve_context_(resolve_context), startup_multiplier_(interpolations + 1),
-        read_rate_(read_rate), output_evidence_(std::move(evidence)) {}
+        read_rate_(read_rate), output_evidence_(std::move(evidence)), xefg_(std::move(xefg)), native_(native) {
+    live_rate_.status.tensor_requested = xefg_ && tensor_requested;
+  }
 
   Window(const Window&) = delete;
   Window& operator=(const Window&) = delete;
@@ -54,13 +56,15 @@ class Window {
     if (info.queue == nullptr || info.factory == nullptr || info.description == nullptr || resolve_ == nullptr
         || output == nullptr || info.abi_version != WINDOW_ABI_VERSION) return WindowResult::INVALID_INPUT;
     *output = nullptr;
+    if (xefg_ && xefg_->image_state != sdk::compatibility::State::ENABLED
+        && xefg_->image_state != sdk::compatibility::State::EDIT_REJECTED) return WindowResult::INVALID_INPUT;
     queue_ = info.queue;
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(queue_->GetDevice(IID_PPV_ARGS(&device_))) || FAILED(info.factory->QueryInterface(IID_PPV_ARGS(&factory)))
         || FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))
         || !buffers_->processor.Initialize(device_.Get(), shader)) return WindowResult::FAILED;
     for (auto& slot : buffers_->slots) {
-      slot.inputs.reserve(6);
+      slot.inputs.reserve(7);
       if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
           || FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
                                                IID_PPV_ARGS(&slot.commands)))
@@ -70,7 +74,11 @@ class Window {
     const auto hr = session_->Create(factory.Get(), queue_.Get(), info.window, info.description, info.fullscreen,
                                      restrict_output, &proxy);
     if (FAILED(hr) || FAILED(proxy.As(&chain_))) return WindowResult::FAILED;
-    if (!session_->provider.NativeInference() || !session_->host.Supports(*info.description, info.color_space, startup_multiplier_ - 1)) {
+    maximum_ = session_->host.MaximumInterpolations();
+    if (xefg_) maximum_ = std::min(maximum_, XeFgModel::Capacity(*xefg_));
+    startup_multiplier_ = session_->ConfiguredMultiplier(startup_multiplier_, maximum_);
+    if (session_->provider.NativeInference() == static_cast<bool>(xefg_) || startup_multiplier_ - 1 > maximum_
+        || !session_->host.Supports(*info.description, info.color_space, startup_multiplier_ - 1)) {
       return WindowResult::INVALID_INPUT;
     }
     PublishLiveRate();
@@ -84,12 +92,17 @@ class Window {
                 .source_epoch = source->source_epoch, .source_sequence = source->source_sequence,
                 .color_version = source->color_version};
     if (!source->enabled || source->media.identified || source->motion == nullptr || source->depth == nullptr
-        || source->source_epoch == 0 || source->source_sequence == 0 || FAILED(static_cast<HRESULT>(status_.sdk_return_code))) {
+        || source->source_epoch == 0 || source->source_sequence == 0 || session_->Unavailable()
+        || FAILED(static_cast<HRESULT>(status_.sdk_return_code))) {
+      live_rate_.RecordFixed(false);
       return receipt->result = WindowResult::DISABLED;
     }
+    const auto control = session_->CaptureDynamicControl();
     const auto multiplier = (read_rate_ != nullptr
-        ? live_rate_.Select(read_rate_(), startup_multiplier_, session_->host.MaximumInterpolations())
+        ? session_->SelectMultiplier(live_rate_, read_rate_(), startup_multiplier_, maximum_, control)
         : startup_multiplier_);
+    // Only the matching successful Present may arm a subsequent step.
+    live_rate_.RecordFixed(false);
     PublishLiveRate();
     // A denied startup rate has no accepted generated-output fallback yet.
     // The frontend presents B normally until the player selects another rate.
@@ -106,7 +119,8 @@ class Window {
     resolve_(source, chain_.Get(), &resolved, resolve_context_);
     if (!resolved.camera.available || !resolved.complete_base_known) return receipt->result;
     if (source->ui && !resolved.hudless.texture && source->final_color != source->complete_base) {
-      resolved.hudless = {.texture = source->final_color, .state = source->color_state};
+      resolved.hudless = {.texture = source->final_color, .state = source->color_state,
+                          .offset = resolved.complete_base.offset, .extent = resolved.complete_base.extent};
     }
     if (++present_id_ == 0) ++present_id_;
     const auto frame = guides::BuildGuidedFrame(source, resolved, {}, present_id_, status_, true);
@@ -117,6 +131,7 @@ class Window {
     if (!base.x || !base.y || !motion.x || !motion.y || motion.x != depth.x || motion.y != depth.y) {
       return receipt->result = WindowResult::INVALID_INPUT;
     }
+    if (xefg_ && frame.do_not_wait && fence_->GetCompletedValue() < slot.fence_value) return receipt->result;
     if (FAILED(Wait(slot.fence_value)) || FAILED(slot.allocator->Reset())
         || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return receipt->result = WindowResult::FAILED;
     slot.input_motion.Retire(session_->host, &buffers_->previous_motion);
@@ -139,7 +154,24 @@ class Window {
       adapted_motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       valid = adapted_motion.texture != nullptr;
     }
-    if (valid && slot.input_motion.RecordDirect(session_->host, device_.Get(), slot.commands.Get(), frame, motion)) {
+    if (valid && xefg_) {
+      const recording::Configuration config{
+          .width = base.x, .height = base.y, .format = frame.base.texture->GetDesc().Format,
+          .flags = (source->inverted_depth ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : 0u)
+                 | (source->premultiplied_ui ? 0u : XEFG_SWAPCHAIN_INIT_FLAG_UITEXTURE_NOT_PREMUL_ALPHA),
+          .interpolations = XeFgModel::Capacity(*xefg_)};
+      auto& model = buffers_->model;
+      if (!model || model->failed || model->recorder.Format() != config) {
+        try {
+          model = XeFgModel::Create(device_.Get(), xefg_, native_, config);
+        } catch (const std::bad_alloc&) {
+          model.reset();
+        }
+      }
+      slot.model = model;
+      valid = model && slot.Snapshot(device_.Get(), frame, adapted_depth, adapted_motion, previous_);
+    }
+    if (valid && (slot.input_motion.RecordDirect(session_->host, device_.Get(), slot.commands.Get(), frame, motion) || xefg_)) {
       slot.inputs.emplace_back(frame.base.texture);
     }
     if (FAILED(slot.commands->Close()) || !valid) return receipt->result = WindowResult::INVALID_INPUT;
@@ -148,7 +180,11 @@ class Window {
     };
     if (!depend(frame.producer_fence, frame.producer_value) || !depend(frame.guides_fence, frame.guides_value)
         || !depend(frame.depth.producer_fence, frame.depth.producer_value)
-        || !depend(frame.motion.producer_fence, frame.motion.producer_value)) return receipt->result = WindowResult::FAILED;
+        || !depend(frame.motion.producer_fence, frame.motion.producer_value)
+        || (frame.hudless.texture && !depend(frame.hudless.producer_fence, frame.hudless.producer_value))
+        || (frame.ui.texture && !depend(frame.ui.producer_fence, frame.ui.producer_value))) {
+      return receipt->result = WindowResult::FAILED;
+    }
 
     session_->BeginFrame(frame.source_epoch, frame.source_sequence, false);
     session_->BeginSubmit(frame.source_epoch, frame.source_sequence);
@@ -163,7 +199,19 @@ class Window {
                       .source_epoch = frame.source_epoch, .source_sequence = frame.source_sequence,
                       .color_version = frame.color_version, .present_id = frame.present_id,
                       .interpolations = multiplier - 1, .color_space = source->color_space,
-                      .camera_valid = true, .inverted_depth = source->inverted_depth, .motion_dilated = dilate, .enabled = true};
+                      .camera_valid = true, .inverted_depth = source->inverted_depth, .motion_dilated = dilate, .enabled = true,
+                      .dynamic = control.options};
+    pending_.dynamic_snapshot = true;
+    if (xefg_) {
+      pending_.phases = {.context = &slot, .acquire = &GuideSlot::Acquire};
+      // The provider returns a full raster with the Intel UI already
+      // composed. Let SL schedule it using the exact same retained guides.
+      pending_.frame.base = pending_.frame.hudless = pending_.frame.ui = {};
+      pending_.frame.motion.texture = slot.source.motion.resource;
+      pending_.frame.depth.texture = slot.source.depth.resource;
+      pending_.frame.motion.state = pending_.frame.depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      if (!slot.previous) pending_.frame.constants.resetHistory = 1;
+    }
     ++status_.prepared_sources;
     // Establish a read point even if the frontend cancels this source before
     // Present. Extend it below through the actual SL input-consumption fence.
@@ -182,6 +230,7 @@ class Window {
     sl_output::Submission submission;
     const auto result = session_->Present(chain_.Get(), sync, flags, frame.enabled ? &pending_ : nullptr, {}, &submission);
     const auto& actual = submission.host;
+    session_->UpdateRate(&live_rate_.status, submission, result);
     if (frame.enabled) {
       // This is the SDK's presenting queue, also used for all reads and
       // rewrites of these slots. D3D12 DLSS-G orders that client queue; the
@@ -189,33 +238,51 @@ class Window {
       // Seal the same queue tail before releasing or reusing inputs on CPU.
       auto& slot = buffers_->slots[next_slot_];
       const auto sealed = Seal(&slot, receipt);
+      if (xefg_ && slot.previous && slot.requested && SUCCEEDED(sealed)) {
+        // The same queue tail protects both inputs. The earlier source's
+        // original signal precedes the reads from this interpolation pair.
+        slot.previous->fence_value = slot.fence_value;
+      }
       if (result == DXGI_ERROR_WAS_STILL_DRAWING) return result;
       receipt->first_color_read_submitted = result == S_OK && actual.tagged && actual.enabled;
       if (receipt->first_color_read_submitted && SUCCEEDED(sealed)) {
         slot.input_motion.Accept();
       }
+      if (xefg_) {
+        previous_ = (receipt->first_color_read_submitted && SUCCEEDED(sealed) && actual.state_valid
+            && actual.status == 0 && actual.result == sl::Result::eOk && !slot.model->failed ? &slot : nullptr);
+      }
       next_slot_ = (next_slot_ + 1) % buffers_->slots.size();
-      receipt->generation_scheduled = submission.interpolated && SUCCEEDED(sealed);
+      // A failed tail signal prevents reuse until Drain. It cannot undo
+      // the already accepted group or authorize the caller to present it again.
+      receipt->generation_scheduled = submission.interpolated;
       receipt->result = (receipt->generation_scheduled ? WindowResult::READY : WindowResult::WARMING);
       status_.enabled = receipt->generation_scheduled;
+      live_rate_.RecordFixed(status_.enabled && SUCCEEDED(sealed) && !frame.dynamic.enabled
+                             && actual.result == sl::Result::eOk && actual.presented == frame.interpolations + 1);
+      // Publish Tensor activity only with the current group's receipt.
+      live_rate_.status.tensor_active = status_.enabled && xefg_ && slot.tensor_launches;
       if (status_.enabled) {
         status_.generated_dispatches += actual.presented - 1;
         status_.generated_callbacks += actual.presented - 1;
-        live_rate_.status.delivered = actual.presented;
         if (output_evidence_ != nullptr) output_evidence_->Confirm(actual.presented);
       } else if (result == S_OK && std::string_view(actual.stage) == "slDLSSGSetOptions"
                  && (actual.activation_result == sl::Result::eErrorInvalidParameter
                      || actual.activation_result == sl::Result::eErrorFeatureNotSupported)) {
         live_rate_.Refuse(frame.interpolations + 1);
       }
-      PublishLiveRate();
       if (result == S_OK) {
         status_.last_source_epoch = frame.source_epoch;
         status_.last_source_sequence = frame.source_sequence;
-        if (actual.enabled) session_->BeginFrame(frame.source_epoch, frame.source_sequence + 1);
+        if (actual.enabled && SUCCEEDED(sealed)) session_->BeginFrame(frame.source_epoch, frame.source_sequence + 1);
       }
       pending_ = {};
+    } else {
+      previous_ = nullptr;
+      live_rate_.RecordFixed(false);
+      live_rate_.status.tensor_active = false;
     }
+    PublishLiveRate();
     return result;
   }
 
@@ -230,6 +297,11 @@ class Window {
 
   void Disable() noexcept {
     pending_ = {};
+    previous_ = nullptr;
+    live_rate_.RecordFixed(false);
+    live_rate_.status.MatchSource(false, false);
+    live_rate_.status.requested_phases = 0;
+    PublishLiveRate();
     buffers_->previous_motion.Discard();
     for (auto& slot : buffers_->slots) {
       slot.input_motion.Discard();
@@ -246,7 +318,12 @@ class Window {
     const auto drained = FAILED(sealed) ? sealed : Wait(fence_value_);
     status_.sdk_return_code = FAILED(stopped) ? stopped : drained;
     if (SUCCEEDED(drained)) {
-      for (auto& slot : buffers_->slots) slot.inputs.clear();
+      for (auto& slot : buffers_->slots) {
+        slot.inputs.clear();
+        slot.model.reset();
+        slot.snapshots = {};
+      }
+      buffers_->model.reset();
     }
     return drained;
   }
@@ -277,10 +354,10 @@ class Window {
   }
 
   void PublishLiveRate() noexcept {
-    if (read_rate_ == nullptr) return;
+    if (read_rate_ == nullptr || !chain_) return;
     const auto status = live_rate_.status;
     if (published_rate_ && *published_rate_ == status) return;
-    if (output_evidence_ != nullptr) output_evidence_->SetRejectedMultiplier(status.refused);
+    if (output_evidence_ != nullptr) output_evidence_->SetRate(status);
     if (chain_->SetPrivateData(LIVE_RATE_DXGI, sizeof(status), &status) == S_OK) published_rate_ = status;
   }
 
@@ -290,6 +367,9 @@ class Window {
   uint32_t startup_multiplier_;
   uint32_t (*read_rate_)() noexcept;
   std::shared_ptr<sl_output::Session::OutputEvidence> output_evidence_;
+  std::shared_ptr<sdk::Runtime> xefg_;
+  sdk::tensor::NativeInterface native_;
+  uint32_t maximum_ = 0;
   LiveRate live_rate_;
   std::optional<LiveRateStatus> published_rate_;
   uint32_t present_id_ = 0;
@@ -300,11 +380,13 @@ class Window {
   uint64_t fence_value_ = 0;
   size_t next_slot_ = 0;
   struct GuideBuffers {
-    std::array<sdk::GuideSlot, 3> slots;
+    std::array<GuideSlot, 3> slots;
+    std::shared_ptr<XeFgModel> model;
     sdk::GuideInputMotion previous_motion;
     standalone_xefg_camera::D3D12DeviceDepth processor;
   };
   std::unique_ptr<GuideBuffers> buffers_ = std::make_unique<GuideBuffers>();
+  GuideSlot* previous_ = nullptr;
   sdk::GuideSlot* unfenced_ = nullptr;
   sl_output::Inputs pending_;
   WindowStatusDx12 status_;

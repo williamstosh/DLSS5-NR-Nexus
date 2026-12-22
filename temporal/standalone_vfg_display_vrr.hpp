@@ -31,13 +31,29 @@ struct DisplayVrrSample {
   bool in_vrr_mode = false;
 };
 
-#if defined(NR_NEXUS_DEV_CONTROL)
+inline uint32_t NominalRefreshHz(HWND window) noexcept {
+  if (!window) return 0;
+  const auto display = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+  MONITORINFOEXW monitor{};
+  monitor.cbSize = sizeof(monitor);
+  DEVMODEW mode{};
+  mode.dmSize = sizeof(mode);
+  if (!display || !GetMonitorInfoW(display, reinterpret_cast<MONITORINFO*>(&monitor))
+      || !EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode)) return 0;
+  return (mode.dmDisplayFrequency > 1 ? mode.dmDisplayFrequency : 0u);
+}
+
 struct DriverSleepStatus {
-  int32_t result;
-  bool low_latency, game_sleep, driver_vsync;
-  uint32_t interval_us;
+  int32_t result = -3;
+  bool low_latency = false, game_sleep = false, driver_vsync = false;
+  uint32_t interval_us = 0;
+  bool fullscreen_vrr = false, independent_flip = false, dynamic = false;
+  uint32_t multiplier = 0, target_us = 0;
+
+  bool ReflexVrr(bool synchronized_present) const noexcept {
+    return result == 0 && interval_us && low_latency && fullscreen_vrr && (driver_vsync || synchronized_present);
+  }
 };
-#endif
 
 class DisplayVrrProbe {
  public:
@@ -68,6 +84,7 @@ class DisplayVrrProbe {
     unload_ = unload;
     get_display_id_ = display_id;
     get_vrr_info_ = get_vrr_info;
+    get_sleep_status_ = reinterpret_cast<GetSleepStatus>(query(0xAEF96CA1));
   }
 
   ~DisplayVrrProbe() {
@@ -163,28 +180,28 @@ class DisplayVrrProbe {
     return Read(info.szDevice);
   }
 
-#if defined(NR_NEXUS_DEV_CONTROL)
   [[nodiscard]] DriverSleepStatus ReadSleepStatus(IUnknown* device) const noexcept {
-    // Public NV_GET_SLEEP_STATUS_PARAMS_V1. The remainder of V1 is not
-    // needed here; newer drivers write additional fields there.
+    // R620 NV_GET_SLEEP_STATUS_PARAMS_V1. Older drivers can leave the FG
+    // fields at zero. Never infer that an unavailable result means 1x.
     struct SleepStatusV1 {
       uint32_t version;
       uint8_t low_latency, fullscreen_vrr, driver_vsync;
       uint32_t interval_us;
-      uint8_t game_sleep, reserved[121];
+      uint8_t game_sleep, fullscreen_iflip, multiplier, dynamic;
+      uint32_t target_us;
+      uint8_t reserved[114];
     };
     static_assert(sizeof(SleepStatusV1) == 136 && alignof(SleepStatusV1) == 4);
     if (!query_) return {.result = load_status_};
-    using GetSleepStatus = int32_t(__cdecl*)(IUnknown*, SleepStatusV1*);
-    const auto read = reinterpret_cast<GetSleepStatus>(query_(0xAEF96CA1));
-    if (!read) return {.result = -3};  // NVAPI_NO_IMPLEMENTATION
+    if (!get_sleep_status_) return {.result = -3};  // NVAPI_NO_IMPLEMENTATION
     SleepStatusV1 state{.version = sizeof(SleepStatusV1) | (1u << 16)};
-    const auto result = read(device, &state);
-    return {.result = result, .low_latency = result == 0 && state.low_latency != 0,
-            .game_sleep = result == 0 && state.game_sleep != 0, .driver_vsync = result == 0 && state.driver_vsync != 0,
-            .interval_us = result == 0 ? state.interval_us : 0};
+    const auto result = get_sleep_status_(device, &state);
+    if (result != 0) return {.result = result};
+    return {.result = 0, .low_latency = state.low_latency != 0, .game_sleep = state.game_sleep != 0,
+            .driver_vsync = state.driver_vsync != 0, .interval_us = state.interval_us,
+            .fullscreen_vrr = state.fullscreen_vrr != 0, .independent_flip = state.fullscreen_iflip != 0,
+            .dynamic = state.dynamic != 0, .multiplier = state.multiplier, .target_us = state.target_us};
   }
-#endif
 
  private:
   // NV_GET_VRR_INFO_V1 wire layout from NVIDIA's public nvapi.h.
@@ -217,6 +234,8 @@ class DisplayVrrProbe {
 
   HMODULE module_ = nullptr;
   QueryInterface query_ = nullptr;
+  using GetSleepStatus = int32_t(__cdecl*)(IUnknown*, void*);
+  GetSleepStatus get_sleep_status_ = nullptr;
   LibraryCall unload_ = nullptr;
   GetDisplayIdCall get_display_id_ = nullptr;
   GetVrrInfoCall get_vrr_info_ = nullptr;

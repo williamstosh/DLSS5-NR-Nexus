@@ -86,9 +86,14 @@ inline ui::CardInputs ProjectSelectedCardInputs(ui::CardInputs in, bool has_pres
     in.present_before_fg = true;
     in.fg_continuing_submission = true;
     if (receipt.accepted_outputs != 0) in.fg_submitted_frames = receipt.accepted_outputs;
-    if (rate.output == receipt.output && rate.available && std::isfinite(rate.observed_multiplier)
-        && rate.observed_multiplier > 1. && rate.observed_multiplier < UINT32_MAX) {
-      in.frame_gen_multiplier = static_cast<uint32_t>(std::lround(rate.observed_multiplier));
+    if (rate.output == receipt.output && receipt.consumer == MonitorConsumer::NATIVE_FG
+        && rate.source == output_framerate::Source::NATIVE_STATE) {
+      if (rate.sdk_group_multiplier > 1) in.frame_gen_multiplier = rate.sdk_group_multiplier;
+    } else if (rate.output == receipt.output && receipt.consumer == MonitorConsumer::XE_FG
+               && rate.source == output_framerate::Source::XEFG_STATUS && rate.available && !rate.dynamic && !rate.multiplier_variable
+               && rate.observed_multiplier > 1. && rate.observed_multiplier < UINT32_MAX
+               && std::floor(rate.observed_multiplier) == rate.observed_multiplier) {
+      in.frame_gen_multiplier = static_cast<uint32_t>(rate.observed_multiplier);
     }
   }
   return in;

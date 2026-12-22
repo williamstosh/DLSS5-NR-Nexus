@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "fg_input.hpp"
+
 namespace renodx::addons::dlss5::output_framerate {
 
 enum class Source { NONE, PRESENT, XEFG_STATUS, NATIVE_STATE, NATIVE_FIXED, INDEPENDENT_PHYSICAL, INDEPENDENT_STREAMLINE };
@@ -365,6 +367,9 @@ struct Snapshot {
   double fps_mad = 0;
   uint32_t requested_multiplier = 0;
   double observed_multiplier = 0;
+  // One complete SDK counter interval with exactly one known application
+  // frame. Zero means unknown, independent of the longer FPS window.
+  uint32_t sdk_group_multiplier = 0;
   bool dynamic = false;
   uint32_t maximum_multiplier = 0;
   uint32_t declared_multiplier = 0;
@@ -610,6 +615,9 @@ struct NativeBinding {
   uint64_t coverage = 0;
   int64_t state_ns = 0;
   uint64_t state_applications = 0;
+  uint32_t state_group_multiplier = 0;
+  uint64_t state_group_after = 0;
+  uint32_t driver_maximum = 0, driver_target_fps = 0;
   std::optional<uint64_t> state_coverage;
   uint64_t state_query = 0;
   uintptr_t tagged_source = 0;
@@ -617,6 +625,13 @@ struct NativeBinding {
   std::optional<uint32_t> tagged_source_frame;
   std::unordered_map<uintptr_t, NativeApplicationTag> application_tags;
   std::optional<SourceIdentity> legacy_source_binding;
+
+  void InvalidateStateGroup() noexcept {
+    // The next GetState can still count a base accepted before the change.
+    // Keep that interval for FPS, but never attribute it to the new setting.
+    state_group_after = applications;
+    state_group_multiplier = 0;
+  }
 };
 
 struct Output {
@@ -632,6 +647,7 @@ struct Output {
   uint32_t xefg_requested = 0;
   uint32_t xefg_maximum = 0;
   uint64_t xefg_serial = 0;
+  uintptr_t xefg_receiver = 0;  // SDK handle, distinct from the adapter object in identity.view.
   OutputIdentity linked_present;
   std::optional<Snapshot> independent_variable;
   int64_t independent_variable_ns = 0;
@@ -641,6 +657,7 @@ struct NativeOptions {
   OutputIdentity output;
   uint32_t mode = 0;
   uint32_t multiplier = 0;
+  float dynamic_target_fps = 0.f;
   bool known = false;
   NativeLegacySourceTag legacy_source;
 };
@@ -667,12 +684,21 @@ inline bool OwnsBackBuffer(const Output& output, uintptr_t back_buffer) {
   return back_buffer != 0 && std::ranges::find(output.back_buffers, back_buffer) != output.back_buffers.end();
 }
 
+// A yielded game receiver can keep reporting SDK status through its proxy.
+// Its optional SR link must not change the owner of the Nexus frontend.
+inline bool ProvidesXeFGInput(uintptr_t receiver, uintptr_t frontend) {
+  if (receiver == 0 || frontend == 0 || fg::input::route.Selected() != fg::input::Source::XESS_FG) return false;
+  const auto lease = fg::input::route.Current();
+  return lease.source == fg::input::Source::XESS_FG && lease.context == receiver && lease.frontend == frontend;
+}
+
 inline OutputIdentity ResolvePresentOutput(const Output& output, bool* ambiguous = nullptr) {
   if (output.native_swapchain == 0) return output.identity;
   OutputIdentity proxy;
   for (const auto& [context, candidate] : state.xefg) {
     if (candidate.linked_present != output.identity && candidate.identity.swapchain != output.native_swapchain
         && candidate.native_swapchain != output.native_swapchain) continue;
+    if (ProvidesXeFGInput(candidate.xefg_receiver, output.native_swapchain)) continue;
     if (proxy) {
       if (ambiguous != nullptr) {
         *ambiguous = true;
@@ -775,6 +801,10 @@ inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
     snapshot.reason = Reason::kUNKNOWN_FG;
   }
   if (snapshot.source == Source::NATIVE_STATE) {
+    if (Fresh(native.state_ns, now_ns, PresenterCadence::STALE_NS)
+        && native.state_coverage == native.coverage && native.state_applications == native.applications) {
+      snapshot.sdk_group_multiplier = native.state_group_multiplier;
+    }
     snapshot.multiplier_variable = !fixed_for_window;
     if (fixed_for_window) {
       snapshot.rate_comparable = true;
@@ -1349,6 +1379,7 @@ struct NativePresentHandoff {
   uint32_t sdk_thread = 0;
   bool registered_scope = false;
   uint64_t physical_call = 0;
+  uint32_t driver_maximum = 0, driver_target_fps = 0;
 };
 
 inline NativePresentCall BeginNativeOutputPresent(const OutputIdentity& identity,
@@ -1495,6 +1526,7 @@ inline void WithdrawNativeFixedness(const OutputIdentity& identity) {
   if (output == nullptr) return;
   auto& native = output->native;
   native.fixed_since_ns = 0;
+  native.state_group_multiplier = 0;
   if (native.viewport.has_value()) internal::state.native_options.at(*native.viewport).known = false;
   if (output->stream.snapshot.source == Source::NATIVE_FIXED) {
     output->stream.Reset(Reason::kUNKNOWN_FG);
@@ -1538,19 +1570,23 @@ inline void ReleaseNativeFeature(uintptr_t feature) {
 }
 
 inline void ObserveNativeOptions(uint32_t viewport, uint64_t version, uint32_t mode, uint32_t multiplier,
-                                 std::optional<OutputIdentity> entered_output = std::nullopt) {
+                                 std::optional<OutputIdentity> entered_output = std::nullopt, float dynamic_target_fps = 0.f) {
   if (version == 0 || mode > 3) return;
   std::unique_lock lock(internal::state.mutex);
   auto& options = internal::state.native_options[viewport];
   if (entered_output.has_value() && options.output != *entered_output) return;
   const bool changed = !options.known || options.mode != mode || options.multiplier != multiplier;
+  const bool retargeted = options.dynamic_target_fps != dynamic_target_fps;
   options.known = true;
   options.mode = mode;
   options.multiplier = multiplier;
-  if (!changed) return;
+  options.dynamic_target_fps = dynamic_target_fps;
+  if (!changed && !retargeted) return;
   auto* output = internal::FindOutput(options.output);
   if (output == nullptr) return;
   auto& native = output->native;
+  native.InvalidateStateGroup();
+  if (!changed) return;
   native.fixed_since_ns = 0;
   ++native.present_call;
   native.present_request = {};
@@ -1661,6 +1697,10 @@ inline void ObserveNativeState(const NativeStateQuery& query, bool success, uint
   if (native.state_ns != 0 && native.state_coverage == native.coverage && application_coverage) {
     applications = native.applications - native.state_applications;
   }
+  // numFramesActuallyPresented is a since-last-read count. Multiple or
+  // unidentified bases can contribute to FPS but cannot name a single group.
+  native.state_group_multiplier = applications == 1 && native.applications > native.state_group_after
+      && internal::Fresh(native.state_ns, now_ns, PresenterCadence::STALE_NS) ? frames : 0u;
   native.state_ns = now_ns;
   native.state_applications = native.applications;
   native.state_coverage = (application_coverage ? std::optional(native.coverage) : std::nullopt);
@@ -1717,6 +1757,14 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
     output->stream.Reset(Reason::kUNKNOWN_FG);
   }
   if (!native.routed && !native.viewport.has_value()) return;
+  // SetReflexSync was accepted inside this Present. Place the boundary
+  // before counting its base, independent of a requested or refused cap.
+  if (handoff.driver_maximum && handoff.driver_target_fps
+      && (native.driver_maximum != handoff.driver_maximum || native.driver_target_fps != handoff.driver_target_fps)) {
+    native.driver_maximum = handoff.driver_maximum;
+    native.driver_target_fps = handoff.driver_target_fps;
+    native.InvalidateStateGroup();
+  }
   const auto invalidate_application_coverage = [&] {
     ++native.coverage;
     native.application_ns = 0;
@@ -1753,19 +1801,19 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
 }
 
 inline OutputIdentity RegisterXeFGOutput(uintptr_t proxy, uintptr_t device, uintptr_t context,
-                                         uintptr_t application_swapchain) {
+                                         uintptr_t application_swapchain, uintptr_t receiver = 0) {
   if (proxy == 0 || device == 0 || context == 0) return {};
   std::unique_lock lock(internal::state.mutex);
   auto& state = internal::state;
   for (auto& [swapchain, output] : state.present) {
     if (output.native_swapchain == proxy || (application_swapchain != 0
         && output.native_swapchain == application_swapchain)) {
-      output.stream.Reset(Reason::kUNKNOWN_FG);
+      if (!internal::ProvidesXeFGInput(receiver, output.native_swapchain)) output.stream.Reset(Reason::kUNKNOWN_FG);
     }
   }
   auto& output = state.xefg[context];
   output = {.identity = {.swapchain = proxy, .device = device, .view = context, .generation = ++state.generation},
-      .native_swapchain = application_swapchain};
+      .native_swapchain = application_swapchain, .xefg_receiver = receiver};
   return output.identity;
 }
 
@@ -1786,7 +1834,9 @@ inline void ObserveXeFGOutputLink(const OutputIdentity& identity, uintptr_t swap
   const auto it = outputs.find(swapchain);
   if (it != outputs.end() && it->second.native_swapchain == native_swapchain && native_swapchain != 0) {
     if (proxy->linked_present != it->second.identity) {
-      it->second.stream.Reset(Reason::kUNKNOWN_FG);
+      if (!internal::ProvidesXeFGInput(proxy->xefg_receiver, native_swapchain)) {
+        it->second.stream.Reset(Reason::kUNKNOWN_FG);
+      }
       proxy->linked_present = it->second.identity;
     }
   } else {

@@ -170,6 +170,20 @@ class AsyncWindow {
   HRESULT Copy(Snapshot& destination, ID3D12Resource* source, D3D12_RESOURCE_STATES state, Slot& slot) noexcept;
   HRESULT Execute(Slot& slot) noexcept;
   Slot* FreeSlot() noexcept;
+  bool AcceptMotion(const Slot& slot, const WindowReceiptDx12& receipt, HRESULT result, HRESULT sealed,
+                    uint64_t generated_before) const noexcept {
+    if (!slot.motion_pair || result != S_OK || FAILED(sealed)
+        || status_.last_source_epoch != slot.frame.source_epoch
+        || status_.last_source_sequence != slot.frame.source_sequence) return false;
+    if (status_.generated_callbacks > generated_before) return true;
+    // A native 1x decision presents the measured color without an I. Match
+    // this writer's B receipt, never an intake count or an unfulfilled request.
+    const auto& rate = writer_status_.rate;
+    return session_ && receipt.backend_sequence != 0 && receipt.backend_sequence == status_.backend_sequence
+        && rate.delivered == 1 && rate.requested_phases == 0
+        && (rate.dynamic.enabled || (rate.driver_override && rate.driver_dynamic));
+  }
+
   size_t Reclaim() noexcept;
   void DiscardStaged() noexcept;
   void UpdateSourceSurface(DXGI_COLOR_SPACE_TYPE space) noexcept;
@@ -835,6 +849,10 @@ inline HRESULT AsyncWindow::Present(UINT sync, UINT flags, WindowReceiptDx12* re
   }
 #endif
   source_cadence_ = (budget_candidate ? source : SourceCadence{});
+  if (nonblocking && session_ && slot.frame.enabled && settings.enabled
+      && (!presenting_ || (presenting_->frame.source_epoch == source.epoch && presenting_->frame.source_sequence < source.sequence))) {
+    session_->host.TryResumeAfterNonblockingAdmission(source.epoch, source.sequence);
+  }
   wake_.notify_all();
   if (session != nullptr) {
     // Start the next simulation before the application samples input. The
@@ -1363,9 +1381,7 @@ inline void AsyncWindow::Consume() noexcept {
     if (FAILED(sealed)) transfer_error_ = sealed;
     output_.Query(&status_, session_ ? &writer_status_ : nullptr);
     status_.last_present_result = result;
-    slot.motion_accepted = slot.motion_pair && result == S_OK && SUCCEEDED(sealed)
-        && status_.last_source_epoch == frame.source_epoch && status_.last_source_sequence == frame.source_sequence
-        && status_.generated_callbacks > generated_before;
+    slot.motion_accepted = AcceptMotion(slot, receipt, result, sealed, generated_before);
     const auto settings = output_.OutputSettings();
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto prior_intent = dynamic_.intent;

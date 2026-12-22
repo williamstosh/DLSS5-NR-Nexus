@@ -131,7 +131,10 @@ struct InputProgress {
   uint64_t started = 0, completed = 0, submitted = 0;
   Clock::time_point submit_start{};
   uint64_t ping = 0, trial = 0;
-  bool observed_ping = false, retried_on_input = false;
+  bool observed_ping = false, retried_on_input = false, retried_on_sleep = false;
+  Clock::duration trial_period{};
+  uint32_t previous_limit_us = 0;
+  Clock::duration capped_work{};
   InputMotion motion;
 
   uint64_t Earliest() const noexcept { return (std::max)(completed, submitted) + 1; }
@@ -177,7 +180,7 @@ struct InputProgress {
     return true;
   }
 
-  void Measure(uint64_t source) noexcept {
+  void Measure(uint64_t source, Clock::duration period = {}) noexcept {
     trial = source;
     if (submitted > source) {
       lead = Lead::NEXT;
@@ -191,11 +194,40 @@ struct InputProgress {
       // No producer progressed during the poll. Do not put the two
       // waits in series again while the same cadence continues.
       lead = Lead::SERIAL;
+      trial_period = period;
     }
   }
 
+  // A failed short poll says little about a new cadence where Sleep alone
+  // spans the whole old cycle. Require two such waits and retry only once
+  // per input epoch, even if the multiplier keeps oscillating.
+  void ObserveSleep(uint64_t sequence, Schedule schedule, Clock::duration previous_idle, Clock::duration idle) noexcept {
+    if (schedule != Schedule::REFLEX || lead != Lead::SERIAL || retried_on_sleep || sequence <= trial + 2
+        || trial_period <= Clock::duration::zero() || (std::min)(previous_idle, idle) <= trial_period) return;
+    retried_on_sleep = true;
+    lead = Lead::UNKNOWN;
+  }
+
+  // When the GPU saturates, time previously spent in Sleep can move into
+  // the game's render thread. Retain its observed work reservation across
+  // that transition, only for an independently progressing Reflex producer.
+  Clock::duration CappedReserve(uint32_t limit_us, Clock::duration work, Clock::duration idle,
+                                Clock::duration prior, Clock::duration previous_idle) noexcept {
+    const auto prior_work = prior - previous_idle;
+    if (std::exchange(previous_limit_us, limit_us) != limit_us || !limit_us
+        || lead != Lead::OVERLAP || prior_work <= Clock::duration::zero()) {
+      capped_work = {};
+    } else if (work <= idle && prior_work <= previous_idle) {
+      capped_work = (std::max)(work, prior_work);
+    } else if (work > idle && prior_work > previous_idle) {
+      return capped_work;
+    }
+    return {};
+  }
+
   Clock::duration PollBudget(Clock::duration work, Clock::duration idle, Schedule schedule,
-                             Clock::duration post_submit = {}, Clock::duration prior = {}) const noexcept {
+                             Clock::duration post_submit = {}, Clock::duration prior = {},
+                             Clock::duration reserve = {}) const noexcept {
     // Reserve dispatch time even during the first measurement.
     const auto limit = [](Clock::duration period) {
       return period - (std::min)(period / 4, Clock::duration(std::chrono::milliseconds(3)));
@@ -216,6 +248,10 @@ struct InputProgress {
       const auto adjusted = overlap(work - post_submit, idle + post_submit);
       budget = (std::max)(budget, (std::min)(adjusted, limit(prior)));
     }
+    if (split && reserve > Clock::duration::zero()) {
+      const auto late = (std::min)(work + idle, prior) - reserve;
+      budget = (std::max)(budget, (std::min)(late, limit(prior)));
+    }
     return (std::min)(budget, cap);
   }
 
@@ -228,6 +264,7 @@ struct InputProgress {
     if (work <= prior * 2 && period * 2 >= prior) return false;
     lead = Lead::UNKNOWN;
     motion = {.since = sequence};
+    capped_work = {};
     return true;
   }
 };
@@ -379,26 +416,28 @@ class WindowInput {
     return s.Submit(sequence, start);
   }
 
-  bool OnWake(uint64_t epoch, uint64_t sequence, uint32_t token, Clock::time_point begin, Clock::time_point end) noexcept {
+  bool OnWake(uint64_t epoch, uint64_t sequence, uint32_t token, Clock::time_point begin, Clock::time_point end,
+              uint32_t limit_us = 0) noexcept {
     std::lock_guard lock(mutex_);
     auto& s = state_;
     if (active_ != this || s.epoch != epoch || s.started != sequence || GetCurrentThreadId() == thread_) return false;
     const auto previous = std::exchange(s.previous, end);
     s.completed = (std::max)(s.completed, sequence);
     if (previous != Clock::time_point{} && previous < begin) {
-      SchedulePoll(sequence, token, previous, begin, end);
+      SchedulePoll(sequence, token, previous, begin, end, limit_us);
     }
     return s.TakeStartedPing(sequence, schedule_);
   }
 
  private:
   void SchedulePoll(uint64_t sequence, uint32_t token, Clock::time_point previous,
-                    Clock::time_point begin, Clock::time_point end) noexcept {
+                    Clock::time_point begin, Clock::time_point end, uint32_t limit_us) noexcept {
     auto& s = state_;
     const auto period = end - previous;
     const auto prior = std::exchange(s.period, period);
     const auto work = begin - previous;
     const auto idle = end - begin;
+    const auto previous_idle = std::exchange(s.previous_idle, idle);
     if (!s.measuring && s.Restart(sequence, work, period, prior)) {
       s.ticket = 0;
       wake_.notify_one();
@@ -409,13 +448,16 @@ class WindowInput {
       return;
     }
     if (prior <= Clock::duration::zero() || idle <= Clock::duration::zero()) return;
+    s.ObserveSleep(sequence, schedule_, previous_idle, idle);
     if (s.lead == Lead::SERIAL || GetForegroundWindow() != window_) return;
     // A short startup Sleep alone is not evidence of independent progress.
     if (s.lead == Lead::UNKNOWN && (idle * 2 <= work || work >= prior)) return;
     s.measuring = s.lead == Lead::UNKNOWN;
     const auto post_submit = s.submitted + 1 == sequence && s.submit_start > previous && s.submit_start < begin
                                  ? begin - s.submit_start : Clock::duration{};
-    const auto budget = s.PollBudget(work, idle, schedule_, post_submit, prior);
+    const auto cap = schedule_ == Schedule::REFLEX && post_submit > Clock::duration{} ? limit_us : 0u;
+    const auto reserve = s.CappedReserve(cap, work, idle, prior, previous_idle);
+    const auto budget = s.PollBudget(work, idle, schedule_, post_submit, prior, reserve);
     // A loading stall must not turn into a long uninterruptible window stall.
     s.due = end + (std::min)(budget, Clock::duration(std::chrono::milliseconds(50)));
     s.source = sequence;
@@ -433,7 +475,7 @@ class WindowInput {
     uint64_t source = 0, ticket = 0, reply = 0;
     uint32_t token = 0;
     Clock::time_point previous{}, due{};
-    Clock::duration period{};
+    Clock::duration period{}, previous_idle{};
     bool measuring = false;
   };
 
@@ -531,7 +573,7 @@ class WindowInput {
             }
             if (active_ == owner && s.ticket == ticket) {
               if (on_time && s.measuring) {
-                s.Measure(s.source);
+                s.Measure(s.source, s.period);
               }
               s.ticket = 0;
               s.measuring = false;

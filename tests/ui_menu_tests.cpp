@@ -550,6 +550,93 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       }
       std::puts("PASS DLSS MFG engine, model and multiplier load independently");
       {
+        using Group = temporal::WindowResult;
+        ui::independent_fg_panel::Runtime actual;
+        runtime::vk::PresentOutputReceipt guided{.mfg = true, .registered = true, .independent_attached = true,
+            .mfg_live_rate = true, .driver = temporal::vulkan::SdkPresentCounts{.base = 2, .generated = 2}};
+        const temporal::dlss_mfg::LiveRateStatus previous{.delivered = 3, .tensor_active = true};
+        guided.mfg_rate = previous;
+        guided.mfg_rate.MatchSource(true, false);
+        check(!guided.mfg_rate.delivered && !guided.mfg_rate.tensor_active
+                  && runtime::ObserveVulkanFg(guided, actual) == Group::WARMING,
+              "a fixed Vulkan base cannot reuse the last generated group or its Tensor activity");
+        guided.mfg_rate = {.delivered = 1, .dynamic = {.enabled = true}};
+        guided.mfg_rate.MatchSource(true, false);
+        check(guided.mfg_rate.delivered == 1 && runtime::ObserveVulkanFg(guided, actual) == Group::WARMING,
+              "an explicit dynamic 1x is a valid base without generated output");
+        guided.mfg_rate.MatchSource(false, false);
+        check(guided.mfg_rate.delivered == 0, "an unmatched source cannot report 1x");
+        guided.mfg_rate = previous;
+        guided.generated_submitted = true;
+        guided.mfg_rate.MatchSource(true, true);
+        check(guided.mfg_rate == previous && runtime::ObserveVulkanFg(guided, actual) == Group::READY,
+              "the next confirmed 3x group replaces the base-only receipt");
+      }
+      {
+        namespace mfg = temporal::dlss_mfg;
+        check(!runtime::ReadDlssMfgDynamic().enabled && runtime::kSetStreamlineLimiter.Get() == 0.f
+                  && runtime::kSetStreamlineLimitFps.Get() == 0.f,
+              "legacy profiles stay fixed and default to uncapped Reflex");
+        load_theme_case((section + "UiTheme=cyber_neon\nNRDLSSMFGDynamic=1\nNRDLSSMFGDynamicMaximum=4\n"
+            "NRDLSSMFGDynamicTarget=120\nNRStreamlineLimiter=1\nNRStreamlineLimitFps=116\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::ReadDlssMfgDynamic() == mfg::DynamicOptions{true, 120, 4}
+                  && runtime::kSetStreamlineLimiter.Get() == 1.f && runtime::kSetStreamlineLimitFps.Get() == 116.f,
+              "the soft target, ceiling, method and saved Reflex interval load separately");
+        load_theme_case((section + "UiTheme=cyber_neon\nNRDLSSMFGDynamic=2\nNRDLSSMFGDynamicMaximum=1\n"
+            "NRDLSSMFGDynamicTarget=1001\nNRStreamlineLimiter=2\nNRStreamlineLimitFps=19\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(!runtime::ReadDlssMfgDynamic().enabled && runtime::kSetDlssMfgDynamicMaximum.Get() == 0.f
+                  && runtime::kSetDlssMfgDynamicTarget.Get() == 0.f && runtime::kSetStreamlineLimiter.Get() == 0.f
+                  && runtime::kSetStreamlineLimitFps.Get() == 0.f,
+              "invalid hand-edited limiter and multiplier values cannot reach the driver");
+        check(mfg::FrameLimitUs(19) == 0 && mfg::FrameLimitUs(20) == 50000 && mfg::FrameLimitUs(116) == 8621
+                  && mfg::FrameLimitUs(1000) == 1000 && mfg::FrameLimitUs(1001) == 0
+                  && !mfg::ReflexLimit(false, 0, 0, {}) && !mfg::ReflexLimit(true, 90, 0, {})
+                  && mfg::ReflexLimit(false, 90, 116, {}) == 11111 && !mfg::ReflexLimit(true, 90, 116, {})
+                  && !mfg::ReflexLimit(false, 120, 116, {}) && mfg::ReflexLimit(true, 120, 116, 90) == 11111
+                  && !mfg::ReflexLimit(true, 90, 116, 0) && !mfg::ReflexLimit(false, 0, 116, {})
+                  && !mfg::AdditionalLimit(12000, 6944) && mfg::AdditionalLimit(0, 6944) == 6944,
+              "one Reflex interval for a stricter live limit, none on top of the active driver limit");
+        check(ui::driver_settings::DriverIntervalUs(15) == 66667
+                  && ui::driver_settings::DriverIntervalUs(15) > mfg::FrameLimitUs(90)
+                  && mfg::FrameLimitUs(15) == 0
+                  && ui::driver_settings::DriverIntervalUs(0) == 0
+                  && ui::driver_settings::DriverIntervalUs(UINT32_MAX) == 0,
+              "driver limits below the Custom range still participate in the live label");
+        namespace driver = renodx::addons::dlss5::driver_game_settings;
+        ui::driver_settings::Operation clear{};
+        clear.kind = driver::Kind::FPS_LIMIT;
+        clear.write_status = 0;
+        clear.snapshot.status = 0;
+        clear.snapshot.fps.status = driver::internal::kSettingNotFound;
+        clear.snapshot.global_fps = {97, true, 0};
+        const auto previous_saved = driver::saved_limit.exchange(111);
+        clear.ConfirmFpsReadback();
+        check(clear.write_status == 0 && driver::CanEditFps(clear.snapshot) && !driver::HasFpsValue(clear.snapshot)
+                  && driver::saved_limit.load() == UINT32_MAX,
+              "a missing application cap confirms Global without promoting the Global preview");
+        clear.write_status = 0;
+        clear.snapshot.fps.status = -3;
+        driver::saved_limit.store(111);
+        clear.ConfirmFpsReadback();
+        check(clear.write_status == -1 && !driver::CanEditFps(clear.snapshot) && driver::saved_limit.load() == UINT32_MAX,
+              "an actual read failure cannot confirm Global or retain a stale saved cap");
+        clear.write_status = 0;
+        clear.snapshot.fps = {0, true, 0};
+        clear.ConfirmFpsReadback();
+        check(clear.write_status == 0 && driver::saved_limit.load() == 0,
+              "a confirmed inherited Off value remains a valid saved cap");
+        driver::saved_limit.store(previous_saved);
+
+        check(mfg::VrrPresetFps(60) == 59 && mfg::VrrPresetFps(120) == 116 && mfg::VrrPresetFps(144) == 138
+                  && mfg::VrrPresetFps(480) == 416 && mfg::VrrPresetFps(500) == 0 && mfg::VrrPresetFps(0) == 0
+                  && mfg::PreferNativeVrr(mfg::FrameLimitUs(116), mfg::VrrPresetFps(120))
+                  && !mfg::PreferNativeVrr(mfg::FrameLimitUs(115), mfg::VrrPresetFps(120))
+                  && !mfg::PreferNativeVrr(mfg::FrameLimitUs(116), mfg::VrrPresetFps(144))
+                  && !mfg::PreferNativeVrr(std::nullopt, 116) && !mfg::PreferNativeVrr(0, 0),
+              "only the current display's matching Reflex preset can yield to native dynamic VRR");
+        std::puts("PASS Streamline limits evidence=CPU startup bounds interval driver-handoff");
+      }
+      {
         namespace panel = ui::independent_fg_panel;
         const auto config = section + "UiTheme=cyber_neon\nNRIndependentFG=1\nNRIndependentFGBackend=3\n"
             "NRDLSSMFGModel=2\nNRDLSSMFGMultiplier=5\nNRIndependentVFGMultiplier=7\nNRIndependentVFGModel=2\n"
@@ -586,6 +673,58 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         temporal::VfgPacingDxgi pacing{.generation = 7, .owner = temporal::PacingOwner::STREAMLINE};
         using Group = temporal::WindowResult;
         using Writer = runtime::vk::VulkanMfg;
+        {
+          using Receipt = runtime::vk::PresentOutputReceipt;
+          constexpr auto stale = renodx::addons::dlss5::output_framerate::PresenterCadence::STALE_NS;
+          Writer::Delivery delivery;
+          delivery.writer = {.model = status, .pacing = pacing, .rate = {.delivered = 5, .dynamic = {.enabled = true}}};
+          const auto read = [&](int64_t now, int64_t bound = 1) {
+            Receipt receipt{.mfg = true, .registered = true, .independent_attached = true,
+                            .mfg_live_rate = true, .accepted_output_owner = true};
+            // No synchronous group: the sampler closes the last intake.
+            delivery.Apply(receipt, false, bound, now);
+            return receipt;
+          };
+          temporal::WindowStatusDx12 counts{.accepted_app_presents = 1};
+          delivery.ObserveWriter(counts, 10);
+          check(!read(10).mfg_submitted_rate, "a Vulkan intake alone cannot confirm a VFG group");
+          counts.base_callbacks = 1;
+          counts.generated_callbacks = 4;
+          delivery.ObserveWriter(counts, 20);
+          check(runtime::ObserveVulkanFg(read(21), actual) == Group::READY && actual.vfg_applied_multiplier == 5,
+                "a late Vulkan writer can close the final group without another game Present");
+          check(!read(22, 21).mfg_submitted_rate, "a new output binding excludes a prior delivery");
+          delivery.ObserveWriter(counts, 20 + stale);
+          check(!read(21 + stale).mfg_submitted_rate, "unchanged Vulkan callback counts cannot refresh an old group");
+          delivery.writer.pacing.owner = temporal::PacingOwner::UNCONFIRMED;
+          delivery.writer.rate = {.delivered = 1, .dynamic = {.enabled = true}};
+          ++counts.base_callbacks;
+          delivery.ObserveWriter(counts, 30 + stale);
+          check(read(31 + stale).mfg_submitted_rate == 1 && !read(31 + stale).generated_submitted,
+                "a late dynamic Vulkan base supersedes interpolation");
+          delivery.writer.rate = {.delivered = 5};
+          ++counts.base_callbacks;
+          delivery.ObserveWriter(counts, 40 + stale);
+          check(!read(41 + stale).mfg_submitted_rate, "a fixed base cannot inherit the last VFG multiplier");
+          counts.last_present_result = DXGI_ERROR_DEVICE_RESET;
+          delivery.ObserveWriter(counts, 50 + stale);
+          check(runtime::ObserveVulkanFg(read(51 + stale), actual) == Group::FAILED,
+                "a failed writer is observable without a following game Present");
+          delivery.retired = true;
+          check(!read(52 + stale).registered && !read(52 + stale).driver,
+                "the old WSI identity exposes no delivery after retirement");
+          delivery = {.retired = true};
+          check(!read(53 + stale).registered, "retirement also invalidates the guided MFG receipt");
+          delivery = {};
+          for (const bool failed : {false, true}) {
+            Receipt guided{.mfg_live_rate = true, .mfg_submitted_rate = 2};
+            guided.mfg_rate = {.delivered = 2, .tensor_active = true, .submitted = 4};
+            if (failed) guided.driver = temporal::vulkan::SdkPresentCounts{.native_result = VK_ERROR_DEVICE_LOST};
+            delivery.Apply(guided, failed, 1, 2);
+            check(!guided.mfg_submitted_rate && !guided.mfg_rate.delivered && !guided.mfg_rate.submitted
+                      && !guided.mfg_rate.tensor_active, "stale or failed Vulkan output clears both group counts");
+          }
+        }
         runtime::vk::PresentOutputReceipt writer{.mfg = true, .registered = true, .independent_attached = true,
             .generated_submitted = true, .mfg_live_rate = true, .mfg_submitted_rate = 5,
             .vfg_status = status, .vfg_pacing = pacing, .accepted_output_owner = true,
@@ -1233,10 +1372,13 @@ int main() {
   static driver::Snapshot driver_fixture{.status = 0,
       .vsync = {.value = driver::kVsyncApp, .inherited = true, .status = 0},
       .fps = {.value = 0, .inherited = true, .status = 0},
-      .gsync = {.value = driver::kGsyncEnabled, .inherited = true, .status = 0}};
+      .gsync = {.value = driver::kGsyncEnabled, .inherited = true, .status = 0},
+      .global_fps = {.value = 0, .inherited = true, .status = 0}};
   static unsigned driver_fixture_writes = 0;
+  static bool reject_driver_reset = false;
   ui::driver_settings::state.read = []() { return driver_fixture; };
   ui::driver_settings::state.write = [](driver::Kind kind, std::optional<uint32_t> value) -> int32_t {
+    if (reject_driver_reset && kind == driver::Kind::FPS_LIMIT && !value) return -5;
     driver::Setting* setting = nullptr;
     uint32_t inherited_value = 0;
     switch (kind) {
@@ -1246,6 +1388,7 @@ int main() {
         break;
       case driver::Kind::FPS_LIMIT:
         setting = &driver_fixture.fps;
+        if (setting->status == 0 && (value ? !setting->inherited && setting->value == *value : setting->inherited)) return 0;
         break;
       case driver::Kind::GSYNC:
         setting = &driver_fixture.gsync;

@@ -222,8 +222,7 @@ struct PresentWindow {
   int64_t fg_accepted_output_bound_ns = 0;
   vulkan_backend::SdkPresentCounts fg_driver_counts{};
   bool mfg_live_rate = false;
-  uint32_t mfg_submitted_rate = 0;
-  uint32_t mfg_rejected_rate = 0;
+  temporal_backend::dlss_mfg::LiveRateStatus mfg_rate{};
   std::mutex fg_sampler_stop_mutex;
   std::mutex fg_sampler_wait_mutex;
   std::condition_variable_any fg_sampler_wait;
@@ -354,6 +353,7 @@ struct PresentOutputReceipt {
   bool mfg_live_rate = false;
   uint32_t mfg_submitted_rate = 0;
   uint32_t mfg_rejected_rate = 0;
+  temporal_backend::dlss_mfg::LiveRateStatus mfg_rate{};
   temporal_backend::VfgStatusDxgi vfg_status;
   temporal_backend::VfgPacingDxgi vfg_pacing;
   PresentDlaaReceipt dlaa;
@@ -376,7 +376,7 @@ struct PresentOutputReceipt {
   // The optional diagnostic reason is owned by the active companion.
   std::shared_ptr<temporal_backend::client::Module> nvof_module;
 
-  void ReadVfgDelivery(VulkanMfg& output) noexcept;
+  void ReadMfgDelivery(VulkanMfg& output, bool current_group, int64_t bound_ns) noexcept;
 };
 
 inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage image) {
@@ -387,6 +387,8 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
     const auto output = window->Output();
     PresentOutputReceipt receipt{.mfg = output.dxgi && output.fg, .registered = true, .independent_attached = output.fg,
         .companion_available = window->module != nullptr, .fg_startup = window->fg_startup};
+    bool current_group = false;
+    int64_t bound_ns = 0;
     if (const auto ns = window->nr_last_submitted_ns.load(std::memory_order_relaxed); ns != 0) {
       receipt.last_nr_submission_ns = ns;
     }
@@ -416,10 +418,12 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
       }
       receipt.ffx_pacing = window->ffx_pacing;
       receipt.mfg_live_rate = window->mfg_live_rate;
-      receipt.mfg_submitted_rate = window->mfg_submitted_rate;
-      receipt.mfg_rejected_rate = window->mfg_rejected_rate;
+      receipt.mfg_rate = window->mfg_rate;
+      receipt.mfg_submitted_rate = receipt.mfg_rate.delivered;
+      receipt.mfg_rejected_rate = receipt.mfg_rate.refused;
       receipt.submitted_fps = window->fg_submitted.Read(now);
       receipt.accepted_output_owner = window->fg_accepted_output_owner;
+      bound_ns = window->fg_accepted_output_bound_ns;
       if (receipt.accepted_output_owner) {
         receipt.accepted_output_fps = window->fg_accepted_output.Read(now);
         receipt.accepted_output_identity = {.swapchain = reinterpret_cast<uintptr_t>(window->identity.native),
@@ -434,6 +438,9 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
         receipt.driver = window->fg_driver_counts;
       }
       receipt.accepted_multiplier = window->fg_accepted.Read(now);
+      const auto last_group = window->fg_accepted.latest_ns;
+      current_group = receipt.accepted_output_owner && last_group > 0 && now >= last_group
+          && now - last_group <= output_framerate::PresenterCadence::STALE_NS;
       receipt.generated_submitted = window->last_driver_interpolation_ns > 0
           && now >= window->last_driver_interpolation_ns
           && now - window->last_driver_interpolation_ns <= output_framerate::PresenterCadence::STALE_NS;
@@ -446,9 +453,7 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
         receipt.nvof_module = window->module;
       }
     }
-    if (receipt.mfg) {
-      receipt.ReadVfgDelivery(*window->mfg);
-    }
+    if (receipt.mfg) receipt.ReadMfgDelivery(*window->mfg, current_group, bound_ns);
     return receipt;
   }
   return {};
@@ -782,18 +787,9 @@ inline VulkanOutput PresentWindow::Output() const noexcept {
   return (mfg != nullptr ? mfg->Output() : VulkanOutput{.fg = proxy != nullptr});
 }
 
-inline void PresentOutputReceipt::ReadVfgDelivery(VulkanMfg& output) noexcept {
-  // Present and the optional FPS sampler both refresh this receipt. The
-  // writer can finish after intake, even on the last frame.
-  if (const auto delivery = output.LastVfgDelivery()) {
-    vfg_status = delivery->writer.model;
-    vfg_pacing = delivery->writer.pacing;
-    mfg_submitted_rate = delivery->writer.rate.delivered;
-    mfg_rejected_rate = delivery->writer.rate.refused;
-    if (delivery->counts.base || delivery->counts.generated || delivery->counts.native_result < VK_SUCCESS) {
-      driver = delivery->counts;
-    }
-  }
+inline void PresentOutputReceipt::ReadMfgDelivery(VulkanMfg& output, bool current_group, int64_t bound_ns) noexcept {
+  const auto delivery = output.LastDelivery();
+  delivery.Apply(*this, current_group, bound_ns, SteadyNowNs());
 }
 
 inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
@@ -1027,7 +1023,8 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
       window->identity = {.device = device->device, .native = *swapchain, .generation = ++present_windows.next_generation};
       if (window->Output().fg && temporal_callbacks_active.load(std::memory_order_acquire)) {
         try {
-          window->fg_sampler = std::jthread([owner = window.get()](std::stop_token done) {
+          const bool guided_writer = window->mfg_live_rate && !window->mfg->UsesVfg();
+          window->fg_sampler = std::jthread([owner = window.get(), guided_writer](std::stop_token done) {
             while (!done.stop_requested()) {
               // The SDK adapter returns only software counters maintained by
               // matching, successful native presents. No Vulkan calls/readback.
@@ -1036,7 +1033,9 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
               owner->sdk.counts(owner->proxy, &counts);
               {
                 std::unique_lock lock(owner->native_guides_mutex);
-                owner->fg_driver_counts = counts;
+                // Guided MFG publishes these alongside its synchronous
+                // Present result. An earlier sample must not overwrite it.
+                if (!guided_writer) owner->fg_driver_counts = counts;
                 if (owner->fg_accepted_output_owner && now > owner->fg_accepted_output_bound_ns) {
                   owner->fg_accepted_output.Observe(counts.base + counts.generated, now);
                 }
@@ -1847,6 +1846,8 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     temporal_backend::OutputLimitStatus limit;
     const bool limit_bound = window->set_output_limit != nullptr
         && window->set_output_limit(window->proxy, cap, &limit);
+    // An asynchronous writer can finish before its first intake returns.
+    const auto vfg_start = window->mfg && window->mfg->UsesVfg() ? SteadyNowNs() : 0;
     const auto result = window->sdk.present(window->proxy, native_queue, &request, &config);
     if (!window->Output().fg) return accept_look(result, bridge.base_accepted);
     if (window->mfg) {
@@ -1861,15 +1862,18 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       if (pacing.supported_fields != 0) window->ffx_pacing = pacing;
       window->output_limit = (limit_bound ? std::optional{limit} : std::nullopt);
       if (window->mfg_live_rate && !window->mfg->UsesVfg()) {
-        window->mfg_submitted_rate = window->mfg->SubmittedRate();
-        window->mfg_rejected_rate = window->mfg->RejectedRate();
+        window->fg_driver_counts = counts;
+        window->fg_driver_counts.native_result = result;
+        window->mfg_rate = window->mfg->GuidedRate();
+        window->mfg_rate.MatchSource(bridge.base_accepted, bridge.generated);
       }
       const auto submitted = counts.base + counts.generated;
       if (window->fg_accepted_output_owner != fg) {
         window->fg_accepted_output_owner = fg;
-        window->fg_accepted_output_bound_ns = now;
+        window->fg_accepted_output_bound_ns = vfg_start ? vfg_start : now;
         window->fg_accepted_output = {};
       }
+      if (vfg_start && !bridge.base_accepted) window->fg_accepted_output_bound_ns = now;
       using MotionSource = temporal_backend::MotionSourceDx12;
       if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) && submitted > 0) {
         if (ready && generated.ready_value != 0 && receipt.completion_value != 0

@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "../adaptive_resolution.hpp"
+#include "dlss_mfg_reflex_sync_cases.hpp"
 
 namespace output_framerate_sdk_cases {
 namespace adaptive = renodx::addons::dlss5::adaptive_resolution;
@@ -30,6 +31,7 @@ inline void Run() {
   device.Attach(new ReceiptDeviceIdentity());
   buffer_face->native_identity.Attach(new ReceiptDeviceIdentity());
   source_face->native_identity.Attach(new ReceiptDeviceIdentity());
+  dlss_mfg_reflex_sync_cases::Run(buffer_face.Get(), buffer_face->native_identity.Get(), device.Get());
   const auto buffer = reinterpret_cast<uintptr_t>(buffer_face->native_identity.Get());
   const auto source = reinterpret_cast<uintptr_t>(source_face->native_identity.Get());
   const uintptr_t buffers[] = {buffer};
@@ -39,16 +41,64 @@ inline void Run() {
   rate::RegisterPresentOutput(owner, reinterpret_cast<uintptr_t>(device.Get()), native_identity, buffers);
   auto output = rate::MatchPresentOutput(owner, buffer);
   {
+    namespace clock = renodx::addons::dlss5::temporal_backend::sl_game;
+    auto& reflex = native_adapter::reflex_sleep;
+    const auto original_set_reflex = reflex.options;
+    const auto original_sleep = reflex.sleep;
+    const auto original_request = std::exchange(reflex.requested, std::nullopt);
+    const auto original_refused = std::exchange(reflex.refused_limit, std::nullopt);
+    const auto original_status = reflex.applied_limit.exchange({});
+    const auto original_limit = clock::game_limit_us.load();
+    const auto original_boost = clock::game_boost.load();
+    const auto original_private = clock::output_reflex.exchange(false);
+    const auto original_device_sleep = clock::device_sleep.exchange({});
+    static std::optional<uint32_t> requested_limit, rejected_limit;
+    static uint32_t reflex_calls, game_sleeps;
+    static sl::ReflexOptions accepted_reflex;
+    requested_limit = 16667;
+    rejected_limit.reset();
+    reflex_calls = game_sleeps = 0;
+    reflex.options = +[](const sl::ReflexOptions& options) {
+      ++reflex_calls;
+      if (rejected_limit == options.frameLimitUs) return sl::Result::eErrorInvalidParameter;
+      accepted_reflex = options;
+      return sl::Result::eOk;
+    };
+    reflex.sleep = +[](const sl::FrameToken&) {
+      ++game_sleeps;
+      return sl::Result::eOk;
+    };
+    ReflexFrameToken token;
+    const auto sleep = [&] {
+      ++token.index;
+      Check(native_adapter::HookedGameReflexSleep(token) == sl::Result::eOk, "original game Sleep succeeds");
+    };
     const auto original = native_adapter::state.real;
+    const auto original_get_state = native_adapter::state.get_state;
+    static renodx::addons::dlss5::temporal_backend::dlss_mfg::DynamicOptions requested_dynamic;
+    static sl::DLSSGOptions received;
+    static uint32_t sdk_state_calls = 0;
+    static float rejected_target = -1.f;
     static uint32_t requested_game_multiplier = 4;
     static uint32_t sdk_options_calls = 0;
     static uint32_t last_sdk_frames = 0;
     static bool sdk_reject = false;
     requested_game_multiplier = 4;
+    requested_dynamic = {};
     sdk_options_calls = 0;
+    sdk_state_calls = 0;
+    native_adapter::state.get_state = +[](const sl::ViewportHandle&, sl::DLSSGState& state, const sl::DLSSGOptions*) {
+      ++sdk_state_calls;
+      state.numFramesActuallyPresented = 7;
+      return sl::Result::eOk;
+    };
     native_adapter::state.real = +[](const sl::ViewportHandle&, const sl::DLSSGOptions& options) {
       ++sdk_options_calls;
       last_sdk_frames = options.numFramesToGenerate;
+      received = options;
+      if (options.mode == sl::DLSSGMode::eDynamic && options.dynamicTargetFrameRate == rejected_target) {
+        return sl::Result::eErrorFeatureNotSupported;
+      }
       return sdk_reject ? sl::Result::eErrorInvalidParameter : sl::Result::eOk;
     };
     static bool accepted_late_present = false;
@@ -64,7 +114,7 @@ inline void Run() {
         accepted_late_present = true;
       }
       return requested_game_multiplier;
-    });
+    }, +[]() noexcept { return requested_dynamic; }, +[]() noexcept { return requested_limit; });
     constexpr uint32_t untagged_view = 77;
     sl::DLSSGOptions requested;
     requested.mode = sl::DLSSGMode::eOn;
@@ -97,6 +147,20 @@ inline void Run() {
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     Check(!accepted_late_present && fg::native_options::GameMfgAppliedMultiplier(output) == 4,
           "a missing startup receipt does not undo options already accepted by the SDK");
+    sleep();
+    Check(!reflex_calls && game_sleeps == 1, "a missed game Reflex contract is never synthesized");
+    Check(reflex.CanHandOff(false) && !reflex.CanHandOff(true),
+          "an active game wait requires the original cap before a private output can take over");
+    sl::ReflexOptions game_reflex;
+    game_reflex.mode = sl::ReflexMode::eLowLatencyWithBoost;
+    game_reflex.frameLimitUs = 12000;
+    game_reflex.idThread = 44;
+    game_reflex.virtualKey = VK_F14;
+    game_reflex.useMarkersToOptimize = true;
+    Check(native_adapter::HookedGameReflexOptions(game_reflex) == sl::Result::eOk
+              && accepted_reflex.frameLimitUs == 12000, "an unconfirmed writer leaves the game cap untouched");
+    Check(reflex.CanHandOff(true) && clock::game_limit_us.load() == 12000,
+          "a one-shot setter can precede the private output without losing its cap");
     requested_game_multiplier = 0;
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     Check(!accepted_late_present && fg::native_options::GameMfgAppliedMultiplier(output) == 0,
@@ -112,6 +176,13 @@ inline void Run() {
           "the game writer accepts 4x without binding an untagged viewport to NR");
     const auto initial = fg::native_options::ReadGameMfgAppliedOptions(output);
     Check(initial && initial->history_epoch != 0, "accepted game options have an output history epoch");
+    sleep();
+    sleep();
+    Check(reflex_calls == 2 && game_sleeps == 3 && accepted_reflex.frameLimitUs == 16667
+              && accepted_reflex.mode == game_reflex.mode && accepted_reflex.idThread == 44
+              && accepted_reflex.virtualKey == VK_F14 && accepted_reflex.useMarkersToOptimize
+              && clock::game_limit_us.load() == 12000 && clock::game_boost.load(),
+          "the game writer changes only the cap once without adding a second Sleep");
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     const auto steady = fg::native_options::ReadGameMfgAppliedOptions(output);
     Check(steady && steady->history_epoch == initial->history_epoch,
@@ -148,6 +219,8 @@ inline void Run() {
     Check(fg::native_options::GameMfgAppliedMultiplier(output) == 0
               && !rate::NativeViewportOutput(untagged_view) && rate::NativeBindingGeneration(output) == binding,
           "the game writer accepts Off without invalidating an unrelated NR tag lifetime");
+    sleep();
+    Check(accepted_reflex.frameLimitUs == 12000, "FG Off restores the original game cap");
     requested_game_multiplier = 4;
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     const auto resumed = fg::native_options::ReadGameMfgAppliedOptions(output);
@@ -157,6 +230,314 @@ inline void Run() {
     const auto device_identity = reinterpret_cast<uintptr_t>(device.Get());
     Check(fg::native_options::UniqueControlledGameMfgOutput(device_identity) == output,
           "the worker can use the current controlled output without a backbuffer tag");
+
+    const sl::ViewportHandle game_view(untagged_view);
+    const auto read_applied = [&] {
+      const auto applied = fg::native_options::ReadGameMfgAppliedOptions(output);
+      Check(applied.has_value(), "the game has an accepted rate on the current output");
+      return *applied;
+    };
+    const auto present = [&] { native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0); };
+    requested_limit = 0;
+    sleep();
+    Check(read_applied().reflex_limit_us == 12000 && accepted_reflex.frameLimitUs == 12000,
+          "driver pacing relinquishes the Nexus cap without clearing the game's own interval");
+    const auto held = reflex_calls;
+    requested_limit = 6944;
+    sleep();
+    Check(reflex_calls == held && accepted_reflex.frameLimitUs == 12000,
+          "a higher Nexus FPS choice cannot raise the game's stricter limit");
+    rejected_limit = requested_limit = 20000;
+    const auto before_rejection = reflex_calls;
+    sleep();
+    sleep();
+    Check(reflex_calls == before_rejection + 1 && read_applied().reflex_limit_refused
+              && read_applied().reflex_limit_us == 12000, "a denied hot change keeps the accepted cap and stops retrying");
+    requested_limit = 22222;
+    game_reflex.idThread = 55;
+    game_reflex.frameLimitUs = 16000;
+    game_reflex.mode = sl::ReflexMode::eOff;
+    Check(native_adapter::HookedGameReflexOptions(game_reflex) == sl::Result::eOk
+              && accepted_reflex.frameLimitUs == 22222 && accepted_reflex.mode == sl::ReflexMode::eOff
+              && game_reflex.frameLimitUs == 16000 && !read_applied().reflex_limit_refused,
+          "a new game contract preserves its mode and caller storage while overriding only the cap");
+    requested_limit.reset();
+    sleep();
+    Check(read_applied().reflex_limit_us == 16000 && accepted_reflex.idThread == 55,
+          "following the game replays its latest successful options");
+    requested_limit = 6944;
+    Check(native_adapter::HookedGameReflexOptions(game_reflex) == sl::Result::eOk
+              && accepted_reflex.frameLimitUs == 16000 && read_applied().reflex_limit_us == 16000,
+          "refreshing game options preserves a tighter game cap");
+    requested_limit = rejected_limit;
+    const auto before_setter = reflex_calls;
+    Check(native_adapter::HookedGameReflexOptions(game_reflex) == sl::Result::eOk
+              && reflex_calls == before_setter + 2 && read_applied().reflex_limit_refused
+              && read_applied().reflex_limit_us == 16000, "a rejected interception returns the genuine fallback result");
+    rejected_limit.reset();
+    auto refreshed = game_reflex;
+    ++refreshed.idThread;
+    Check(native_adapter::HookedGameReflexOptions(refreshed) == sl::Result::eOk
+              && accepted_reflex.frameLimitUs == 16000 && read_applied().reflex_limit_refused,
+          "a statistics-only change does not retry a refused device setting");
+    refreshed.mode = sl::ReflexMode::eLowLatency;
+    Check(native_adapter::HookedGameReflexOptions(refreshed) == sl::Result::eOk
+              && accepted_reflex.frameLimitUs == *requested_limit && !read_applied().reflex_limit_refused,
+          "the same interval can be accepted when the game enables low latency");
+    requested_limit.reset();
+    Check(native_adapter::HookedGameReflexOptions(game_reflex) == sl::Result::eOk && accepted_reflex.frameLimitUs == 16000,
+          "clearing the extra limit restores the game's next contract");
+    requested_limit = 18000;
+    const auto before_private = game_sleeps;
+    clock::output_reflex.store(true);
+    sleep();
+    Check(game_sleeps == before_private && accepted_reflex.frameLimitUs == 16000,
+          "the private host owns the wait and the game hook does not apply a second cap");
+    clock::output_reflex.store(false);
+    auto extended = game_reflex;
+    extended.next = &game_reflex;
+    Check(native_adapter::HookedGameReflexOptions(extended) == sl::Result::eOk && accepted_reflex.next == &game_reflex,
+          "an extended option chain passes through without being copied for replay");
+    const auto after_extension = reflex_calls;
+    sleep();
+    Check(reflex_calls == after_extension && !read_applied().reflex_limit_us, "an unsupported contract stays unknown");
+    Check(native_adapter::HookedGameReflexOptions(game_reflex) == sl::Result::eOk
+              && read_applied().reflex_limit_us == 18000, "a fresh game request permits control again");
+    requested_dynamic = {.enabled = true};
+    const auto before_dynamic = sdk_options_calls;
+    present();
+    sl::DLSSGState capability;
+    capability.bIsDynamicMFGSupported = sl::eTrue;
+    capability.structVersion = sl::kStructVersion3;
+    native_adapter::HookedGetState(game_view, capability, nullptr);
+    capability.structVersion = sl::kStructVersion4;
+    native_adapter::HookedGetState(sl::ViewportHandle(other_view), capability, nullptr);
+    capability.status = sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime;
+    native_adapter::HookedGetState(game_view, capability, nullptr);
+    present();
+    Check(sdk_options_calls == before_dynamic && !read_applied().dynamic_supported.has_value()
+              && !read_applied().dynamic.enabled && read_applied().multiplier == 4,
+          "unknown support, a short state, another viewport and failed status preserve the fixed game rate");
+    capability.status = sl::DLSSGStatus::eOk;
+    capability.bIsDynamicMFGSupported = sl::eFalse;
+    native_adapter::HookedGetState(game_view, capability, nullptr);
+    present();
+    Check(sdk_options_calls == before_dynamic && read_applied().dynamic_supported == false,
+          "a real negative capability remains distinguishable from unknown");
+    capability.bIsDynamicMFGSupported = sl::eTrue;
+    native_adapter::HookedGetState(game_view, capability, nullptr);
+    native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), DXGI_PRESENT_TEST);
+    Check(sdk_options_calls == before_dynamic && sdk_state_calls == 5 && capability.numFramesActuallyPresented == 7,
+          "the application owns every GetState call and retains its full counter");
+    present();
+    present();
+    Check(sdk_options_calls == before_dynamic + 1 && received.mode == sl::DLSSGMode::eDynamic
+              && received.dynamicTargetFrameRate == 0.f && read_applied().dynamic == requested_dynamic
+              && read_applied().history_epoch == resumed->history_epoch,
+          "one supported auto-target transition preserves the existing guide pair");
+    requested_dynamic.target_fps = 144;
+    present();
+    requested_game_multiplier = 5;
+    present();
+    Check(sdk_options_calls == before_dynamic + 2 && received.dynamicTargetFrameRate == 144.f
+              && read_applied().dynamic == requested_dynamic,
+          "a new target changes the mode once and dormant fixed-rate edits do not reset it");
+    dlss_mfg_reflex_sync_cases::RunGame(proxy.Get(), device.Get(), output, &requested_dynamic);
+    Check(sdk_options_calls == before_dynamic + 2, "ceiling changes do not reconfigure the Streamline mode or target");
+    requested_game_multiplier = 4;
+    requested_dynamic.target_fps = 240;
+    rejected_target = 240.f;
+    present();
+    present();
+    Check(sdk_options_calls == before_dynamic + 3 && read_applied().dynamic_refused
+              && read_applied().dynamic.target_fps == 144 && read_applied().refused_multiplier == 0,
+          "a rejected dynamic target retains its last accepted target without retrying each Present");
+    requested.mvecDepthWidth = 1920;
+    requested.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+    Check(native_adapter::HookedSetOptions(game_view, requested) == sl::Result::eOk
+              && sdk_options_calls == before_dynamic + 4 && received.mode == sl::DLSSGMode::eDynamic
+              && received.dynamicTargetFrameRate == 144.f && received.mvecDepthWidth == requested.mvecDepthWidth
+              && received.flags == requested.flags && requested.mode == sl::DLSSGMode::eOn,
+          "per-frame game options retain their unrelated fields without repeating the denied target");
+    requested_dynamic.target_fps = 120;
+    rejected_target = 120.f;
+    Check(native_adapter::HookedSetOptions(game_view, requested) == sl::Result::eOk
+              && sdk_options_calls == before_dynamic + 6 && received.dynamicTargetFrameRate == 144.f
+              && read_applied().dynamic_refused && read_applied().dynamic.target_fps == 144,
+          "a refusal inside the game setter forwards the previously accepted mode and current descriptions");
+    rejected_target = -1.f;
+    requested_dynamic.target_fps = 116;
+    present();
+    Check(read_applied().dynamic == requested_dynamic && !read_applied().dynamic_refused,
+          "a changed target clears the rejected request");
+    namespace mfg = renodx::addons::dlss5::temporal_backend::dlss_mfg;
+    static UINT game_present_interval, game_present_flags;
+    static bool plugin_handles_present;
+    plugin_handles_present = true;
+    const auto original_present = std::exchange(native_adapter::state.present,
+        +[](IDXGISwapChain*, UINT interval, UINT flags, bool& skip) -> HRESULT {
+          game_present_interval = interval;
+          game_present_flags = flags;
+          skip = plugin_handles_present;
+          return S_OK;
+        });
+    const auto original_present1 = std::exchange(native_adapter::state.present1,
+        +[](IDXGISwapChain* chain, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS*, bool& skip) {
+          return native_adapter::HookedPresent(chain, interval, flags, skip);
+        });
+    const auto submit_vrr = [&](UINT interval, UINT flags = 0, bool nested = false) {
+      bool skip = false;
+      const auto result = (nested ? native_adapter::HookedPresent1(proxy.Get(), interval, flags, nullptr, skip)
+                                  : native_adapter::HookedPresent(proxy.Get(), interval, flags, skip));
+      Check(result == S_OK && skip == plugin_handles_present, "game VRR Present preserves the plugin decision");
+      sleep();
+    };
+    auto vrr = native_adapter::game_vrr.load();
+    Check(vrr != nullptr, "only the configured game limiter owns VRR observations");
+    const auto saved_limit = requested_limit;
+    auto uncapped = game_reflex;
+    uncapped.mode = sl::ReflexMode::eLowLatency;
+    uncapped.frameLimitUs = 0;
+    requested_limit = mfg::FrameLimitUs(116);
+    Check(native_adapter::HookedGameReflexOptions(uncapped) == sl::Result::eOk
+              && accepted_reflex.frameLimitUs == *requested_limit, "no unobserved automatic cap");
+    vrr->test_hz = 120;
+    vrr->test_driver = {.result = 0, .low_latency = true, .interval_us = 17230, .fullscreen_vrr = true, .dynamic = true};
+    now_ns += 300'000'000;
+    capability.bIsVsyncSupportAvailable = sl::eTrue;
+    native_adapter::HookedGetState(game_view, capability, nullptr);
+    submit_vrr(0, DXGI_PRESENT_ALLOW_TEARING);
+    Check(!game_present_interval && game_present_flags == DXGI_PRESENT_ALLOW_TEARING,
+          "an unknown or forced-off profile preserves the game Present");
+    submit_vrr(1);
+    Check(!read_applied().native_vrr_fps && accepted_reflex.frameLimitUs == *requested_limit,
+          "interval one cannot override an unknown or forced-off profile");
+    fg::native_options::ConfigureGameMfg(native_adapter::game_mfg_multiplier.load(), native_adapter::game_mfg_present.load(),
+        native_adapter::game_mfg_dynamic.load(), native_adapter::game_mfg_limit.load(), true);
+    vrr = native_adapter::game_vrr.load();
+    vrr->test_hz = 120;
+    vrr->test_driver = {.result = 0, .low_latency = true, .interval_us = 17230, .fullscreen_vrr = true, .dynamic = true};
+    capability.structVersion = sl::kStructVersion1;
+    native_adapter::HookedGetState(game_view, capability, nullptr);
+    submit_vrr(0, DXGI_PRESENT_ALLOW_TEARING);
+    Check(!game_present_interval && game_present_flags == DXGI_PRESENT_ALLOW_TEARING && !read_applied().native_vrr_fps,
+          "a short state cannot grant V-Sync support");
+    capability.structVersion = sl::kStructVersion2;
+    native_adapter::HookedGetState(game_view, capability, nullptr);
+    submit_vrr(0, DXGI_PRESENT_ALLOW_TEARING, true);
+    Check(game_present_interval == 1 && !game_present_flags && read_applied().dynamic_supported == true,
+          "a v2 receipt enables V-Sync across nested Present1 without replacing v4 dynamic support");
+    Check(read_applied().native_vrr_fps == 116 && !accepted_reflex.frameLimitUs && received.dynamicTargetFrameRate == 116.f,
+          "the exact 120 Hz preset relinquishes only the additional limit, not the dynamic target");
+    requested_dynamic.target_fps = 240;
+    rejected_target = 240.f;
+    submit_vrr(0, DXGI_PRESENT_ALLOW_TEARING);
+    Check(!game_present_interval && read_applied().dynamic_refused, "a failed mode change preserves the game Present");
+    submit_vrr(0, DXGI_PRESENT_ALLOW_TEARING);
+    Check(game_present_interval == 1 && !game_present_flags && read_applied().dynamic.target_fps == 116,
+          "the retained mode still owns V-Sync after a target refusal");
+    rejected_target = -1.f;
+    requested_dynamic.target_fps = 116;
+    vrr->test_driver.dynamic = false;
+    now_ns += 300'000'000;
+    submit_vrr(1);
+    Check(read_applied().native_vrr_fps == 116 && !accepted_reflex.frameLimitUs,
+          "a one-group delay in driver mode after accepted Dynamic does not restore the extra cap");
+    vrr->test_driver.dynamic = true;
+    RECT region{0, 0, 32, 32};
+    const DXGI_PRESENT_PARAMETERS partial{.DirtyRectsCount = 1, .pDirtyRects = &region};
+    bool handled = false;
+    Check(native_adapter::HookedPresent1(proxy.Get(), 0, 0, &partial, handled) == S_OK
+              && handled && !game_present_interval && !game_present_flags,
+          "partial Present1 updates retain the original interval across a nested Present");
+    submit_vrr(1);
+    const auto before_repeat = reflex_calls;
+    submit_vrr(1);
+    Check(reflex_calls == before_repeat, "an unchanged automatic cap does not repeat the setter");
+    requested_limit = mfg::FrameLimitUs(115);
+    sleep();
+    Check(accepted_reflex.frameLimitUs == *requested_limit, "a stricter limit remains in force");
+    requested_limit = mfg::FrameLimitUs(116);
+    auto own_cap = uncapped;
+    own_cap.frameLimitUs = 7000;
+    Check(native_adapter::HookedGameReflexOptions(own_cap) == sl::Result::eOk && accepted_reflex.frameLimitUs == 7000,
+          "the game setter retains its own nonzero contract under automatic pacing");
+    plugin_handles_present = false;
+    submit_vrr(0, DXGI_PRESENT_ALLOW_TEARING);
+    Check(game_present_interval == 1 && !game_present_flags && !read_applied().native_vrr_fps && accepted_reflex.frameLimitUs == *requested_limit,
+          "a forwarded Present retains the game's original interval when deciding the Reflex limit");
+    plugin_handles_present = true;
+    vrr->test_driver.driver_vsync = true;
+    now_ns += 300'000'000;
+    submit_vrr(0);
+    Check(read_applied().native_vrr_fps == 116 && accepted_reflex.frameLimitUs == 7000,
+          "driver-forced V-Sync also qualifies with interval zero");
+    requested_dynamic.enabled = false;
+    present();
+    sleep();
+    Check(!read_applied().native_vrr_fps && accepted_reflex.frameLimitUs == *requested_limit,
+          "the fixed transition discards the prior dynamic receipt");
+    vrr->test_driver.dynamic = false;
+    submit_vrr(0, DXGI_PRESENT_ALLOW_TEARING);
+    Check(game_present_interval == 1 && !game_present_flags && read_applied().native_vrr_fps == 116
+              && accepted_reflex.frameLimitUs == *requested_limit,
+          "fixed mode reports VRR without releasing its explicit limit");
+    vrr->test_driver.interval_us = 0;
+    now_ns += 300'000'000;
+    submit_vrr(0);
+    Check(!read_applied().native_vrr_fps && accepted_reflex.frameLimitUs == *requested_limit,
+          "no automatic pacing claim without an active driver interval");
+    vrr->test_driver.interval_us = 17230;
+    vrr->test_driver.dynamic = true;
+    now_ns += 300'000'000;
+    submit_vrr(0);
+    Check(read_applied().native_vrr_fps == 116 && accepted_reflex.frameLimitUs == 7000,
+          "a confirmed external DFG override also qualifies without a Nexus dynamic request");
+    vrr->test_driver.fullscreen_vrr = false;
+    now_ns += 300'000'000;
+    submit_vrr(0);
+    Check(!read_applied().native_vrr_fps && accepted_reflex.frameLimitUs == *requested_limit,
+          "loss of fullscreen VRR restores the limit on the next game wait");
+    vrr->test_driver.fullscreen_vrr = true;
+    vrr->test_hz = 144;
+    now_ns += 300'000'000;
+    submit_vrr(0);
+    Check(read_applied().native_vrr_fps == 138 && accepted_reflex.frameLimitUs == *requested_limit,
+          "a different display cannot borrow the previous display's preset");
+    requested_limit = mfg::FrameLimitUs(138);
+    sleep();
+    Check(accepted_reflex.frameLimitUs == 7000, "a new preset takes effect on the next wait");
+    now_ns += 1'000'000'000;
+    sleep();
+    Check(!read_applied().native_vrr_fps && accepted_reflex.frameLimitUs == *requested_limit,
+          "a stalled game owner cannot keep the additional limit suppressed indefinitely");
+    requested_limit = saved_limit;
+    native_adapter::state.present = original_present;
+    native_adapter::state.present1 = original_present1;
+    Check(native_adapter::HookedGameReflexOptions(game_reflex) == sl::Result::eOk,
+          "restore the previous game settings for the remaining ownership checks");
+    Check(received.mode == sl::DLSSGMode::eOn && received.numFramesToGenerate == 3 && !read_applied().dynamic.enabled
+              && read_applied().history_epoch == resumed->history_epoch,
+          "the saved fixed rate resumes without invalidating the game XeSS source pair");
+    requested_dynamic.enabled = true;
+    auto legacy = requested;
+    legacy.structVersion = sl::kStructVersion4;
+    Check(native_adapter::HookedSetOptions(game_view, legacy) == sl::Result::eOk
+              && received.structVersion == sl::kStructVersion4 && received.mode == sl::DLSSGMode::eOn
+              && read_applied().dynamic_supported == false,
+          "an old game options layout never receives a synthetic v5 control");
+    Check(native_adapter::HookedSetOptions(game_view, inactive) == sl::Result::eOk,
+          "the game can turn off an adopted viewport");
+    const auto after_game_off = sdk_options_calls;
+    present();
+    Check(sdk_options_calls == after_game_off && received.mode == sl::DLSSGMode::eOff && !read_applied().multiplier,
+          "a dynamic request cannot turn a game-disabled feature back on");
+    sleep();
+    Check(accepted_reflex.frameLimitUs == 16000, "the game's own FG Off relinquishes the cap");
+    Check(native_adapter::HookedSetOptions(game_view, requested) == sl::Result::eOk
+              && received.mode == sl::DLSSGMode::eDynamic && read_applied().dynamic == requested_dynamic
+              && read_applied().history_epoch != resumed->history_epoch && sdk_state_calls == 8,
+          "only a new enabled game request resumes integration with a fresh guide history");
 
     const auto retired = output;
     rate::RegisterPresentOutput(owner, device_identity, native_identity, buffers);
@@ -169,16 +550,34 @@ inline void Run() {
           "cached options cannot authorize a retired output on a worker");
     native_adapter::UpdateGameMfgBeforePresent(proxy.Get(), 0);
     Check(fg::native_options::UniqueControlledGameMfgOutput(device_identity) == output
-              && fg::native_options::GameMfgAppliedMultiplier(output) == 4,
-          "the next accepted Present authorizes the new generation");
+              && fg::native_options::GameMfgAppliedMultiplier(output) == 4 && !read_applied().dynamic.enabled
+              && !read_applied().dynamic_supported.has_value() && received.mode == sl::DLSSGMode::eOn,
+          "the next accepted Present authorizes the new generation without inheriting the old capability");
+    std::cout << "PASS game Streamline Dynamic MFG evidence=MOCK passive-state hot-switch fallback game-off\n";
+    sleep();
+    Check(accepted_reflex.frameLimitUs == 18000, "the new writer may own the cap after adoption");
     fg::native_options::ConfigureGameMfg(nullptr);
+    Check(accepted_reflex.frameLimitUs == 16000 && accepted_reflex.idThread == 55,
+          "disconnect restores the latest game request without depending on another Sleep");
+    std::cout << "PASS game Streamline Reflex limit evidence=MOCK ownership hot-switch fallback restore\n";
+    reflex.options = original_set_reflex;
+    reflex.sleep = original_sleep;
+    reflex.requested = original_request;
+    reflex.refused_limit = original_refused;
+    reflex.applied_limit.store(original_status);
+    clock::game_limit_us.store(original_limit);
+    clock::game_boost.store(original_boost);
+    clock::output_reflex.store(original_private);
+    clock::device_sleep.store(original_device_sleep);
     {
       std::unique_lock lock(native_adapter::game_mfg_options.mutex);
       native_adapter::game_mfg_options.viewports.erase(untagged_view);
       native_adapter::game_mfg_options.viewports.erase(other_view);
+      native_adapter::PublishGameReflexOutputLocked();
     }
     rate::ReleaseNativeViewport(untagged_view);
     native_adapter::state.real = original;
+    native_adapter::state.get_state = original_get_state;
   }
   sl::Resource back_buffer(sl::ResourceType::eTex2d, buffer_face.Get());
   sl::Resource source_texture(sl::ResourceType::eTex2d, source_face.Get());

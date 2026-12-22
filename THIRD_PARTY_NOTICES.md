@@ -359,6 +359,15 @@ headers at commit `51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e`:
 [`nvapi_lite_common.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_lite_common.h),
 [`NvApiDriverSettings.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/NvApiDriverSettings.h)
 and [`nvapi_interface.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_interface.h).
+`driver_game_settings.hpp` uses the DRS profile structures and DLSS-G and
+Streamline setting identifiers. During private initialization, Nexus can limit
+the dynamic maximum and select local plugins when the game also uses Streamline.
+These scoped reads do not change the saved driver profile.
+`temporal/dlss_mfg_reflex_sync.hpp` adapts the V1 Reflex Sync parameter
+layout and interface ID to limit the maximum multiplier on Streamline's
+existing presentation call.
+`temporal/dlss_mfg_present.hpp` adapts the D3D12 asynchronous frame marker
+layout and interface ID to count completed groups of Present calls.
 `temporal/xefg_tensor_kernels.hpp` also uses the D3D12 texture and surface
 descriptor ABI from these headers. `sr/driver.hpp` adapts the read-only
 NGX override query and its per-process feedback structures to report DLSS

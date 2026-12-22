@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <exception>
+#include <optional>
+#include <shared_mutex>
 #include <span>
 #include <vector>
 
@@ -30,6 +32,8 @@ inline std::vector<uint8_t> ReadTexture(d3d12_test::Gpu* gpu, ID3D12Resource* re
 // Inspect both the packed model output and composited texture contracts before
 // returning the input fence, and let the existing DXGI observer capture B.
 struct StreamlineSession final : sl_fg::Session {
+  using DynamicOptions = renodx::addons::dlss5::temporal_backend::dlss_mfg::DynamicOptions;
+
   explicit StreamlineSession(d3d12_test::Gpu* device) : gpu(device) {}
 
   HRESULT Create(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
@@ -40,12 +44,19 @@ struct StreamlineSession final : sl_fg::Session {
   bool Supports(const DXGI_SWAP_CHAIN_DESC1& description, DXGI_COLOR_SPACE_TYPE color_space,
                 uint32_t interpolations) const noexcept override {
     return supported && description.Width == surface.Width && description.Height == surface.Height
-        && description.Format == surface.Format && color_space == space && interpolations != 0 && interpolations <= 2;
+        && description.Format == surface.Format && color_space == space && interpolations != 0 && interpolations <= 3;
   }
 
   HRESULT Close() noexcept override {
     ++closes;
     return sl_fg::Session::Close();
+  }
+
+  uint32_t EarlyMultiplier(uint64_t epoch, uint64_t sequence, uint32_t configured_multiplier,
+                           DynamicOptions dynamic) noexcept override {
+    early_options = dynamic;
+    if (epoch != source.buffer_generation || sequence != source.application_attempt || configured_multiplier != 3) return 0;
+    return early;
   }
 
   HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags, const sl_fg::Inputs* inputs,
@@ -61,7 +72,12 @@ struct StreamlineSession final : sl_fg::Session {
         return chain->Present(interval, flags);
       }
       Check(inputs != nullptr, "VFG Streamline carries the source identity even on a base-only submission");
-      const auto& frame = inputs->frame;
+      if (switch_at_present) {
+        live_options = *switch_at_present;
+        switch_at_present.reset();
+      }
+      const auto frame = FrameForPresent(inputs);
+      submitted_options = frame.dynamic;
       Check(frame.present_id != 0 && frame.present_id != last_present_id
                 && frame.source_epoch == source.buffer_generation && frame.source_sequence == source.application_attempt
                 && frame.color_version == source.application_attempt && frame.color_space == space,
@@ -71,21 +87,68 @@ struct StreamlineSession final : sl_fg::Session {
                 && frame.hudless.texture == nullptr && frame.ui.texture == nullptr
                 && inputs->guides[0] == nullptr && inputs->guides[1] == nullptr,
             "VFG Streamline receives color without auxiliary guides");
-      Check(frame.enabled == !images.empty() && frame.interpolations == images.size()
-                && frame.base.texture != nullptr && frame.base.state == D3D12_RESOURCE_STATE_COMMON,
-            "VFG Streamline has exactly the requested phase count and a readable base");
+      const bool deferred = inputs->phases.acquire != nullptr;
+      Check(frame.enabled == (deferred || !images.empty()) && frame.base.texture != nullptr
+                && frame.base.state == D3D12_RESOURCE_STATE_COMMON,
+            "VFG Streamline offers a source or a complete group with a readable base");
       base = ReadTexture(gpu, frame.base.texture);
-      Check(buffers.empty() ? inputs->footprints.empty()
-                            : inputs->footprints.size() == images.size() && images.size() <= buffers.size(),
-            "VFG Streamline identifies packed inputs only for complete direct groups");
-      for (size_t i = 0; i < images.size(); ++i) {
-        auto* image = images[i];
+      const bool dynamic_request = frame.dynamic.enabled || external_dynamic;
+      if (deferred) {
+        Check(images.empty() && inputs->footprints.empty() && worker != nullptr
+                  && (dynamic_request ? frame.interpolations == 2 : frame.interpolations + 1 == fixed_rate),
+              "the model's early decision neither sets SL's configured rate nor publishes speculative images");
+        std::shared_lock lock(worker->mutex);
+        if (resume_fixed != nullptr) {
+          Check(!frame.dynamic.enabled && !worker->jobs.empty() && !worker->jobs.back()->on_demand
+                    && worker->jobs.back()->multiplier == frame.interpolations + 1,
+                "VFG queued the fixed group before entering the first post-1x Present");
+          auto* gate = std::exchange(resume_fixed, nullptr);
+          if (!reset) {
+            gate->store(0);
+            worker->wake.notify_all();
+          }
+        } else if (!dynamic_request) {
+          Check(!buffers.empty() && (worker->jobs.empty() || (!worker->jobs.back()->on_demand
+                    && worker->jobs.back()->multiplier == frame.interpolations + 1)),
+                "a fixed packed group must already be running at its configured rate");
+          ++prequeued;
+        } else if (early <= 1) {
+          Check(!worker->jobs.empty() && worker->jobs.back()->WaitingForRequest()
+                    && !worker->jobs.back()->finished.load() && worker->jobs.back()->ready_phases.load() == 0,
+                "VFG keeps unknown and 1x intervals idle until an actual Evaluate");
+        } else if (!worker->jobs.empty()) {
+          Check(!worker->jobs.back()->WaitingForRequest() && worker->jobs.back()->multiplier == early,
+                "VFG queues only the rate observed for this source before Evaluate");
+        }
+      } else {
+        Check(frame.interpolations == images.size() && (buffers.empty() ? inputs->footprints.empty()
+                  : inputs->footprints.size() == images.size() && images.size() <= buffers.size()),
+              "VFG Streamline identifies packed inputs only for complete direct groups");
+      }
+      const auto count = (deferred && dynamic_request ? requested : frame.interpolations);
+      if (deferred) {
+        submission->provider.requested_phases = count;
+        submission->host.dynamic = frame.dynamic;
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+        sl_fg::PhaseOutput provided;
+        if (deferred) {
+          ++submission->provider.evaluations;
+          provided = inputs->phases.acquire(inputs->phases.context,
+              {.base = frame.base.texture, .count = count, .index = i + 1, .reset = reset});
+          if (provided.image == nullptr) break;
+          Check(!reset && provided.state == D3D12_RESOURCE_STATE_COMMON
+                    && provided.footprint.has_value() == !buffers.empty(),
+                "VFG returns the requested CUDA phase or a separately composed texture");
+        }
+        auto* image = (deferred ? provided.image : images[i]);
         Check(image != nullptr && image != frame.base.texture, "VFG Streamline separates generated images from B");
         if (buffers.empty()) {
           phases.push_back(ReadTexture(gpu, image));
           continue;
         }
-        const auto& location = inputs->footprints[i];
+        Check(i < buffers.size(), "VFG provider requested a test phase beyond the supplied bank");
+        const auto& location = (deferred ? *provided.footprint : inputs->footprints[i]);
         const auto& layout = location.Footprint;
         auto transfer = gpu->CreateTextureTransfer(frame.base.texture);
         Check(image == buffers[i].buffer.Get() && image->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
@@ -104,8 +167,9 @@ struct StreamlineSession final : sl_fg::Session {
       const auto result = chain->Present(interval, flags);
       auto& receipt = submission->host;
       receipt.enabled = frame.enabled;
+      receipt.reflex_limit_us = reflex_limit_us;
       receipt.state_valid = result == S_OK;
-      receipt.presented = result == S_OK ? frame.interpolations + 1 : 0;
+      receipt.presented = (result == S_OK ? count + 1 : 0);
       receipt.input_fence = held_input != nullptr ? held_input : gpu->fence;
       receipt.input_value = held_input != nullptr ? 1 : gpu->serial;
       if (refuse_rate && frame.enabled && result == S_OK) {
@@ -115,7 +179,7 @@ struct StreamlineSession final : sl_fg::Session {
         return result;
       }
       // Host success without provider confirmation must not count as delivered I.
-      submission->interpolated = result == S_OK && frame.enabled && confirm;
+      submission->interpolated = result == S_OK && frame.enabled && confirm && count != 0 && phases.size() == count;
       return result;
     } catch (...) {
       error = std::current_exception();
@@ -124,11 +188,19 @@ struct StreamlineSession final : sl_fg::Session {
   }
 
   d3d12_test::Gpu* gpu;
+  renodx::addons::dlss5::temporal_backend::standalone_vfg::Worker* worker = nullptr;
   renodx::addons::dlss5::temporal_backend::ApplicationFrameIdentityDxgi source;
   std::span<const renodx::addons::dlss5::temporal_backend::standalone_vfg::SharedImage> buffers;
   D3D12_RESOURCE_DESC surface{};
   DXGI_COLOR_SPACE_TYPE space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   uint32_t calls = 0, last_present_id = 0, closes = 0;
+  uint32_t requested = 0, early = 0, option_reads = 0;
+  DynamicOptions live_options{}, early_options{}, submitted_options{};
+  std::optional<DynamicOptions> switch_at_present;
+  std::atomic_uint32_t* resume_fixed = nullptr;
+  bool external_dynamic = false;
+  uint32_t prequeued = 0, fixed_rate = 3, reflex_limit_us = 0;
+  bool reset = false;
   bool confirm = true, refuse_rate = false, supported = true, disabled_retry = false;
   Microsoft::WRL::ComPtr<ID3D12Fence> held_input;
   std::vector<uint8_t> base;

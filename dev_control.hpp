@@ -18,7 +18,8 @@ inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
       kSetIndependentDxgiBackend.key, kSetIndependentVfgMultiplier.key, kSetVfgPreferDriver.key, kSetIndependentFgOutputFps.key,
-      kSetDlssMfgMultiplier.key,
+      kSetDlssMfgMultiplier.key, kSetDlssMfgDynamic.key, kSetDlssMfgDynamicMaximum.key, kSetDlssMfgDynamicTarget.key,
+      kSetStreamlineLimiter.key, kSetStreamlineLimitFps.key,
       kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
       kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       kSetIndependentXeFGDynamic.key, kSetIndependentXeFGDynamicMaximum.key,
@@ -1719,7 +1720,9 @@ inline Json Execute(const Json& request) {
     }
     applied = preset_ui::ReadSetting(key) == value;
   } else if (is_foveated_layout || setting == &kSetIndependentDxgiBackend || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
-             || setting == &kSetDlssMfgMultiplier
+             || setting == &kSetDlssMfgMultiplier || setting == &kSetDlssMfgDynamic
+             || setting == &kSetDlssMfgDynamicMaximum || setting == &kSetDlssMfgDynamicTarget
+             || setting == &kSetStreamlineLimiter || setting == &kSetStreamlineLimitFps
              || setting == &kSetIndependentVfgMultiplier || setting == &kSetIndependentFgOutputFps
              || setting == &kSetIndependentVfgDynamic || setting == &kSetIndependentVfgDynamicMaximum
              || setting == &kSetIndependentFgDynamicTarget

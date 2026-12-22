@@ -873,6 +873,7 @@ struct PresentStream {
   temporal_backend::client::Delivery temporal_body_delivery;
   temporal_backend::client::GuideSubmission temporal_body_submission;
   ui::independent_fg_panel::Runtime temporal_fg_ui;
+  const NVSDK_NGX_Handle* game_xefg_feature = nullptr;  // Session key only.
   output_framerate::PresenterCadence temporal_fg_cadence;
   temporal_backend::client::MotionUseReceipt temporal_fg_motion;
   struct PreparedFgMotion {
@@ -4988,6 +4989,9 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
     if (output && (output.device != device || (bound && bound != output))) return decline();
     if (output) feature->second.output = output;
   }
+  // Only the outer game Evaluate reaches this adapter. The first phase
+  // selects the recorder even if this group then falls back to native NGX.
+  if (phase == 1) native_game_xefg::BeginGroup(handle, output);
   if (phase == 1 && (!IndependentFgEnabledForEngine(kDlssMfgEngine)
       || fg::input::route.Selected() != fg::input::Source::DLSS_G || fg::xefg::OwnsStream())) return decline();
   if (!InstallCommandListStateHooks(list)) return decline();

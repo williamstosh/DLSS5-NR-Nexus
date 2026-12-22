@@ -137,7 +137,7 @@ class Recorder {
   }
 
   bool Record(ID3D12GraphicsCommandList* list, const Source& previous, const Source& next,
-              std::span<ID3D12Resource* const> outputs, uint32_t index) noexcept {
+              std::span<ID3D12Resource* const> outputs, uint32_t index, uint32_t ui_mode = 0) noexcept {
     if (!ready_ || !list || !previous.color.resource || !next.color.resource || !previous.depth.resource
         || !next.depth.resource || !previous.motion.resource || !next.motion.resource || outputs.empty()
         || outputs.size() > format_.interpolations || index >= outputs.size()
@@ -147,7 +147,7 @@ class Recorder {
     std::array<uint32_t, compatibility::MAX_INTERPOLATIONS * 2u> offsets{};
     internal::Execute execute{
         .previous = previous, .next = next, .outputs = outputs.data(), .offsets = offsets.data(),
-        .output_count = static_cast<uint8_t>(outputs.size()), .first = index, .count = 1,
+        .output_count = static_cast<uint8_t>(outputs.size()), .ui_mode = ui_mode, .first = index, .count = 1,
     };
     last_result_ = internal::Call(image_ + internal::EXECUTE, context_, list, &execute);
     return last_result_ == 0;

@@ -778,7 +778,7 @@
         ["temporal/standalone_xefg_present_adapter.hpp", "account_accepted(AcceptedGroupReservation(native), entered, native.physical)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "SelectSourceSettings(owner, settings)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "diagnostics.delivered_multiplier = (complete ? planned"],
-        ["temporal_window.hpp", ".live_multiplier = live_output_rate"],
+        ["temporal_window.hpp", ".live_multiplier = managed_handoff"],
         ["temporal/standalone_xefg_dynamic.hpp", "dynamic_fg::Evidence::PHYSICAL"],
         ["temporal_xefg_pacing_api.hpp", "outputs >= 3 && outputs <= MAX_OUTPUT_INTERPOLATIONS + 1"],
         ["temporal/standalone_xefg_present_adapter.hpp", "owner.handoff->compatible_interpolations + 1"],
@@ -786,13 +786,13 @@
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options->paths, capacity)"],
         [
           "temporal_window.hpp",
-          "inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings(void* context = nullptr)"
+          "inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings()"
         ],
         [
           "temporal_window.hpp",
           "const auto& functions = (direct_video ? video::kDirectWindowFunctions"
         ],
-        ["temporal_window.hpp", ": native_dlss ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions"],
+        ["temporal_window.hpp", ": guided_mfg ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions"],
         [
           "temporal/standalone_xefg_dx12.hpp",
           "runtime.xefgSwapChainSetNumInterpolatedFrames"
@@ -881,7 +881,7 @@
         ["temporal/vfg_generator_dx12.hpp", "resources.cuda.copy_device_to_device("],
         ["temporal/vfg_generator_dx12.hpp", "bind(driver, \"cuCtxCreate_v4\", &cuda.create_graphics_context)"],
         ["temporal_window.hpp", "return CreateStandaloneVfg(info, configured, chain, true);"],
-        ["temporal/standalone_vfg_window.hpp", "const bool graphics_context = admit && fixed_two"],
+        ["temporal/standalone_vfg_window.hpp", "const bool graphics_context = admit && (fixed_two || streamline_ != nullptr)"],
         ["temporal/standalone_vfg_window.hpp", "pending.playout = playout::Admit({"],
         ["temporal/standalone_vfg_window.hpp", "choice = playout::Choose(group, {"],
         ["temporal/standalone_vfg_window.hpp", "playout::StaleDriverBaseCost(group, choice,"],
@@ -905,7 +905,7 @@
         ["temporal/standalone_vfg_async_window.hpp", "state.delivery = VfgDynamicDeliveryState::BASE_ONLY;"],
         ["temporal_window.hpp", "output_framerate::PublishIndependentVariable(entry->second.application_output, now"],
         ["temporal/standalone_vfg_window.hpp", "frame.media.identified && previous->source.media_clock == frame.media.clock"],
-        ["temporal/standalone_vfg_window.hpp", "media_clean = multiplier % 2 == 0 && frame.media.interpolation_ui_known"]
+        ["temporal/standalone_vfg_window.hpp", "media_clean = !on_demand && multiplier % 2 == 0 && frame.media.interpolation_ui_known"]
       ],
       "cases": [
         {
@@ -1040,15 +1040,49 @@
     {
       "id": "temporal-dlss-mfg",
       "state": "ready",
-      "intent": ["NRIndependentFGBackend", "NRDLSSMFGModel", "NRDLSSMFGMultiplier", "NRIndependentVFGModel"],
+      "intent": ["NRIndependentFGBackend", "NRDLSSMFGModel", "NRDLSSMFGMultiplier", "NRIndependentVFGModel", "NRDLSSMFGDynamic", "NRDLSSMFGDynamicTarget", "NRDLSSMFGDynamicMaximum", "NRStreamlineLimiter", "NRStreamlineLimitFps"],
       "commands": [],
       "producer": "NVIDIA and XeFG use the edited base and corresponding camera, depth and motion from Nexus or the game. VFG uses consecutive Nexus colors without motion or depth estimation. The host supplies 1x1 placeholder motion and depth tags to Streamline.",
-      "consumer": "One Streamline owner consumes each base with NVIDIA inference or matching XeFG or VFG phases. VFG uses the private session at a fixed multiplier. The provider copies packed VFG buffers by footprint when formats match and no GUI composition is needed. Otherwise it receives staged textures. When the DX12 game owns Streamline, only its verified FG input can use the Nexus XeSS recorder on the game's own lists.",
-      "success": "The bound provider records every requested phase. For the game-owned recorder, only the matching source and an ordered producer recording may supply the pair. Compatible live rates use the installed writer and are confirmed by actual groups, including the game-owned NVIDIA model and the private NVIDIA model with Nexus FG or a supported DX12 game input. Physical cadence is checked separately.",
+      "consumer": "One Streamline owner consumes each base with NVIDIA inference or matching XeFG or VFG phases. VFG snapshots the selected mode when accepting a pair and can start work from the same simulation token. On supported D3D12 output devices, including DX11 and Vulkan bridges, it keeps one CUDA-in-Graphics context across rate changes, with an independent CUDA context as fallback. The provider copies packed VFG buffers by footprint when formats match and no GUI composition is needed. Otherwise it receives staged textures. When the DX12 game owns Streamline, only its verified FG input can use the Nexus XeSS recorder on the game's own lists.",
+      "success": "One native Sleep owner applies the effective cap. The bound provider records each final requested phase once and confirms the group against the SDK count. For the game-owned recorder, only the matching source and an ordered producer recording may supply the pair. Compatible live rates use the installed writer and are confirmed by actual groups, including the game-owned NVIDIA model and the private NVIDIA model with Nexus FG or a supported DX12 game input. Physical cadence is checked separately.",
       "refusal": "No supported proxy, input pair or complete group means no inferred success. Only Nexus FG is admitted on the DX11 and Vulkan bridges. VFG requires Nexus FG and a DXGI output, including the bridged Vulkan output. An unbound evaluation with VFG placeholder tags is rejected. A failed provider read retirement prevents group confirmation.",
       "fallback": "The game retains its original output on startup failure. A missing frame input leaves the base in place. An incomplete VFG group submits only the base. A busy proxy retries the base without resubmitting generated phases and protects packed buffers until the provider finishes reading them.",
       "sources": [
         ["dlssnr.hpp", "inline constexpr Setting kSetDlssMfgModel{"],
+        ["dlssnr.hpp", "inline temporal_backend::dlss_mfg::DynamicOptions ReadDlssMfgDynamic()"],
+        ["temporal/dlss_mfg_live_rate.hpp", "constexpr std::optional<uint32_t> ReflexLimit("],
+        ["temporal_window.hpp", "host.SetReflexLimitSource(&ReadStreamlineReflexLimit,"],
+        ["temporal_window.hpp", "profile.vsync.status == 0 && profile.vsync.value == driver_game_settings::kVsyncApp,"],
+        ["temporal_window.hpp", "overridden ? nullptr : dynamic_source_);"],
+        ["temporal/xefg_streamline_host.hpp", "if (dynamic.enabled && !active_dynamic_.enabled && PendingVrrRelease(frame.interpolations)) dynamic = {};"],
+        ["temporal/xefg_streamline_host.hpp", "return dlss_mfg::RequestVsync(receipt->enabled && app_vsync_ && vsync_supported_, sync, flags);"],
+        ["fg_native_options.hpp", "temporal_backend::dlss_mfg::PreferNativeVrr(limit, GameVrrPreset(output, *binding, true))"],
+        ["temporal/xefg_streamline_host.hpp", "sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn"],
+        ["temporal/xefg_streamline_host.hpp", "options.frameLimitUs = limit;"],
+        ["temporal/xefg_streamline_provider.hpp", "receipt.requested_phases = count;"],
+        ["temporal/dlss_mfg_xefg.hpp", "static sl_output::PhaseOutput Acquire("],
+        ["temporal/dlss_mfg_reflex_sync.hpp", "copy.maximum = static_cast<uint8_t>(scope->maximum_);"],
+        ["fg_native_options.hpp", "const PresentDecisionScope nested(swapchain, flags);"],
+        ["fg_native_options.hpp", "worker.Observe(source, *marker, device, result == 0);"],
+        ["temporal/dlss_mfg_present.hpp", "ticket.Complete(pairs);"],
+        ["temporal/xefg_streamline_host.hpp", "previous_ticket_.Read()"],
+        ["temporal/standalone_vfg_window.hpp", "streamline_->session->EarlyMultiplier(frame.source_epoch, frame.source_sequence,"],
+        ["temporal/standalone_vfg_window.hpp", "generator->PrepareOutputSlot(slot)"],
+        ["temporal/vfg_generator_dx12.hpp", "const auto allocated = EnsureOutput(resources_->outputs[slot]);"],
+        ["fg_native_options.hpp", "ApplyGameReflexLimit(RequestedGameReflexLimit());"],
+        ["temporal/streamline_game.hpp", "sl::Result ApplyOutput(const sl::ReflexOptions& options, uint32_t extra_us)"],
+        ["temporal/xefg_streamline_host.hpp", "update->ApplyOutput(options, extra_us())"],
+        ["fg_native_options.hpp", "const clock::SleepOptionsUpdate update(reflex_sleep.options);"],
+        ["temporal/xefg_streamline_host.hpp", "bool YieldFailedReflex(ReflexSource source)"],
+        ["temporal/standalone_vfg_async_window.hpp", "session_->host.TryResumeAfterNonblockingAdmission("],
+        ["temporal/standalone_vfg_async_window.hpp", "slot.motion_accepted = AcceptMotion("],
+        ["temporal/standalone_vfg_window.hpp", "pending.source.defer_fixed = ("],
+        ["temporal/vk_window.hpp", "window->mfg_rate.MatchSource(bridge.base_accepted, bridge.generated);"],
+        ["fg_xefg.hpp", "inline HRESULT ForwardProxyPresent("],
+        ["dlssnr.hpp", "CompleteDriverSettings();"],
+        ["output_framerate.hpp", "native.state_group_multiplier = applications == 1"],
+        ["monitor_runtime.hpp", "const auto count = streamline->submitted ? streamline->submitted : streamline->delivered;"],
+        ["monitor_runtime.hpp", "if (count == 1 && streamline->delivered == 1)"],
         ["ui/independent_fg_panel.hpp", "inline constexpr uint32_t kDlssMfgVfgModel = 2u;"],
         ["dlssnr.hpp", "dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgVfgModel"],
         ["dlssnr.hpp", "dlss_mfg_startup.store("],
@@ -1056,27 +1090,43 @@
         ["temporal_window.hpp", "const bool use_vfg = independent && UsesVfgGenerator(engine);"],
         ["temporal_window.hpp", "session = NexusStreamlineSession::Acquire(streamline->directory, output_queue,"],
         ["temporal/vk_dlss_mfg.hpp", "create.functions = kStandaloneVfgWindowFunctions;"],
-        ["temporal/vk_dlss_mfg.hpp", "delivered_.base = status.base_callbacks;"],
+        ["temporal/vk_dlss_mfg.hpp", "delivery_.ObserveWriter(status, SteadyNowNs());"],
+        ["temporal/vk_dlss_mfg.hpp", "delivery_.retired = true;"],
+        ["temporal/vk_window.hpp", "delivery.Apply(*this, current_group, bound_ns, SteadyNowNs());"],
         ["temporal/vk_window.hpp", "const bool fg_guides = fg && (!window->mfg || !window->mfg->UsesVfg());"],
-        ["temporal/vk_window.hpp", "mfg_submitted_rate = delivery->writer.rate.delivered;"],
+        ["temporal/vk_dlss_mfg.hpp", "receipt.mfg_submitted_rate = receipt.mfg_rate.delivered;"],
+        ["temporal/vk_dlss_mfg.hpp", "receipt.mfg_rate.MatchSource(current_group, receipt.generated_submitted);"],
+        ["temporal/vk_dlss_mfg.hpp", "if (!current_group || (receipt.driver && receipt.driver->native_result < VK_SUCCESS)) {"],
+        ["temporal/vk_dlss_mfg.hpp", "receipt.mfg_rate.MatchSource(false, false);"],
+        ["temporal/vk_dlss_mfg.hpp", "receipt.mfg_submitted_rate = 0;"],
+        ["temporal/dlss_mfg_live_rate.hpp", "if (!accepted) submitted = 0;"],
+        ["temporal/dlss_mfg_live_rate.hpp", "if (!accepted || (!generated && delivered > 1)) delivered = 0;"],
         ["temporal/standalone_vfg_async_window.hpp", "session->BeginFrame(source.epoch, source.sequence + 1);"],
         ["temporal/standalone_vfg_window.hpp", ".color_only = true"],
         ["temporal/standalone_vfg_window.hpp", "if (!WaitForStreamlinePhase(*batch, phase, start, deadline, nonblocking,"],
-        ["temporal/standalone_vfg_window.hpp", "limit = StreamlinePhaseDeadline(batch, phase, start, deadline);"],
-        ["temporal/standalone_vfg_window.hpp", "const auto count = staged && paced ? batch->multiplier - 1 : 0u;"],
-        ["temporal/standalone_vfg_window.hpp", "if (packed && count != 0) inputs.footprints = std::span(footprints).first(count);"],
+        ["temporal/standalone_vfg_window.hpp", "limit = StreamlinePhaseDeadline(batch, phase, start, deadline, resume_limit_us);"],
+        ["temporal/standalone_vfg_window.hpp", "const auto count = staged && paced ? batch->ConfiguredMultiplier() - 1 : 0u;"],
+        ["temporal/standalone_vfg_window.hpp", "inputs.footprints = std::span(footprints).first(count);"],
         ["temporal/standalone_vfg_window.hpp", "output.session->Present(chain_.Get(),"],
         ["temporal/standalone_vfg_window.hpp", "retirement = display_recordings_.SealProviderRead(*batch, *pending.images);"],
-        ["temporal/standalone_vfg_window.hpp", "if (result == DXGI_ERROR_WAS_STILL_DRAWING && (count != 0 || blocking_wait_failed)) {"],
+        ["temporal/standalone_vfg_window.hpp", "if (!staged && blocking_wait_failed) CloseInterpolation(pending, InterpolationEnd::NO_SLOT);"],
+        ["temporal/standalone_vfg_window.hpp", "if (result == DXGI_ERROR_WAS_STILL_DRAWING && count != 0) {"],
         ["temporal/standalone_vfg_window.hpp", "const bool confirmed = result == S_OK && SUCCEEDED(retirement) && count != 0 && submission.interpolated"],
         ["temporal/standalone_vfg_window.hpp", "pacing_owner_ = confirmed ? PacingOwner::STREAMLINE"],
         ["temporal/xefg_streamline_host.hpp", "const auto motion_input = frame.color_only ? Texture{tag_motion_.Get(), read} : frame.motion;"],
         ["temporal/xefg_streamline_output.hpp", "if (frame.color_only) batch.footprints = inputs->footprints;"],
-        ["temporal/xefg_streamline_output.hpp", "receipt.status == 0 && !host.ColorOnlyRejected()"],
+        ["temporal/xefg_streamline_output.hpp", "!host.ColorOnlyRejected() && submission->ConfirmedInterpolation(result)"],
+        ["temporal/xefg_streamline_output.hpp", "receipt.EmptyRetry(result)"],
+        ["temporal/xefg_streamline_host.hpp", "reflex_state_ = ReflexState::RETIRING;"],
+        ["fg_native_options.hpp", "return internal::reflex_sleep.CanHandOff(game_sleep_active);"],
+        ["temporal/dlss_mfg_xefg.hpp", "model.RecordingList(request.list)"],
         ["temporal/xefg_streamline_provider.hpp", "if (parameters && ColorOnlyTags::RejectUnbound("],
         ["temporal/xefg_streamline_provider.hpp", "list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);"],
         ["temporal_window.hpp", "inline temporal_backend::WindowResult CreateStandaloneDlssMfg("],
-        ["temporal_window.hpp", "if (!dlss_mfg && created == WindowResult::FAILED"],
+        ["temporal_window.hpp", "if (dlss_mfg_startup.load(std::memory_order_acquire).model == 1)"],
+        ["temporal_window.hpp", "const auto& profile = StreamlineStartupProfile();"],
+        ["temporal_window.hpp", "const bool overridden = profile.mfg.HasOverride();"],
+        ["temporal_window.hpp", "SetDynamicControl(dynamic_source_, overridden);"],
         ["temporal/standalone_dlss_mfg.hpp", "session_->Present(chain_.Get(), sync, flags,"],
         ["temporal/standalone_dlss_mfg.hpp", "receipt->generation_scheduled = submission.interpolated"],
         ["temporal/xefg_streamline_output.hpp", "if (provider.NativeInference()) {"],
@@ -1091,18 +1141,46 @@
         {
           "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
           "receipt": "^PASS DLSS MFG engine, model and multiplier load independently$",
-          "scenarios": ["separate-engine-model-and-multiplier", "vfg-model-preserves-standalone-settings", "vulkan-vfg-color-only"],
+          "scenarios": ["separate-engine-model-and-multiplier", "vfg-model-preserves-standalone-settings", "vulkan-vfg-color-only", "streamline-hot-limits", "f11-delivered-groups"],
           "expect": {
             "separate-engine-model-and-multiplier": "^PASS DLSS MFG engine, model and multiplier load independently$",
             "vfg-model-preserves-standalone-settings": "^PASS DLSS MFG VFG model preserves standalone settings$",
+            "streamline-hot-limits": "^PASS Streamline limits evidence=CPU startup bounds interval driver-handoff$",
+            "f11-delivered-groups": "^PASS F11 Streamline groups evidence=MOCK dynamic driver-override base-only unknown stale$",
             "vulkan-vfg-color-only": "^PASS Vulkan DLSS MFG VFG color-only routing and Streamline receipt selection$"
+          }
+        },
+        {
+          "suite": "fg-native", "name": "private-streamline-retirement", "log": "private-streamline-retirement", "existingTrace": true,
+          "receipt": "^PASS case=private-streamline-retirement evidence=CPU\\+MOCK dev={dev}$",
+          "scenarios": ["shared-reflex-device"],
+          "expect": {
+            "shared-reflex-device": "^PASS Streamline shared Reflex evidence=MOCK game-refresh handoff restore-retry delayed-off failed-start$"
+          }
+        },
+        {
+          "suite": "fg-native", "name": "output-framerate-sdk", "log": "output-framerate-sdk", "existingTrace": true,
+          "receipt": "^PASS case=output-framerate-sdk evidence=MOCK dev={dev}$",
+          "scenarios": ["game-dynamic-hot-switch", "game-reflex-limit"],
+          "expect": {
+            "game-reflex-limit": "^PASS game Streamline Reflex limit evidence=MOCK ownership hot-switch fallback restore$",
+            "game-dynamic-hot-switch": "^PASS game Streamline Dynamic MFG evidence=MOCK passive-state hot-switch fallback game-off$"
+          }
+        },
+        {
+          "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS XeFG Dynamic MFG evidence=WARP\\+MOCK variable phases duplicate rejection recovery$",
+          "scenarios": ["requested-phases"],
+          "expect": {
+            "requested-phases": "^PASS XeFG Dynamic MFG evidence=WARP\\+MOCK variable phases duplicate rejection recovery$"
           }
         },
         {
           "suite": "standalone-vfg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS standalone NVIDIA VFG Streamline evidence=WARP\\+MOCK color-only complete-group base-only retirement$",
-          "scenarios": ["vfg-streamline-color-only"],
+          "scenarios": ["vfg-streamline-color-only", "dynamic-pair-snapshot"],
           "expect": {
+            "dynamic-pair-snapshot": "^PASS VFG Dynamic MFG evidence=WARP\\+MOCK on-demand phases fixed-dynamic-fixed$",
             "vfg-streamline-color-only": "^PASS standalone NVIDIA VFG Streamline evidence=WARP\\+MOCK color-only complete-group base-only retirement$"
           }
         }
@@ -1131,6 +1209,7 @@
         ["temporal/reflex_input.hpp", "code == HC_ACTION && action == PM_REMOVE"],
         ["temporal/reflex_input.hpp", "wake_.wait_until(lock, due,"],
         ["temporal/reflex_input.hpp", "s.ObserveInput();"],
+        ["temporal/reflex_input.hpp", "s.ObserveSleep(sequence, schedule_, previous_idle, idle);"],
         ["temporal/standalone_dlss_mfg.hpp", "slot.input_motion.RecordDirect(session_->host,"],
         ["temporal/standalone_xefg_dx12.hpp", "slot.input_motion.RecordColor(output_timing_->streamline->host,"],
         ["temporal/standalone_xefg_dx12.hpp", "host.ObserveInputMotion("],
@@ -1169,7 +1248,9 @@
         ["temporal/standalone_xefg_dx12.hpp", "inputs->Record("],
         ["temporal/standalone_xefg_output.hpp", "streamline->Present("],
         ["temporal/xefg_streamline_host.hpp", "HRESULT BeginFrame("],
-        ["temporal/xefg_streamline_host.hpp", "= chain->Present(sync, flags);"],
+        ["temporal/xefg_streamline_host.hpp", "const auto interval = request ? 1u : sync;"],
+        ["temporal/xefg_streamline_host.hpp", "const auto options = request ? flags & ~DXGI_PRESENT_ALLOW_TEARING : flags;"],
+        ["temporal/xefg_streamline_host.hpp", "const auto result = chain->Present(interval, options);"],
         ["temporal/xefg_streamline_host.hpp", "off.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;"],
         ["temporal/standalone_xefg_output.hpp", "group.use_ingress_base = true;"],
         ["temporal/standalone_xefg_staged_output.hpp", "HRESULT RetireSnapshotWrite("],

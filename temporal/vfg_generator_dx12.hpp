@@ -677,6 +677,26 @@ class Generator {
     return (resources_ ? resources_->output_fence.Get() : nullptr);
   }
 
+  // A reserved output can be mapped while the input fence is pending.
+  // No stream wait, effect binding or model call belongs to this step.
+  [[nodiscard]] Error PrepareOutputSlot(uint32_t slot) noexcept {
+    if (!resources_ || GetCurrentThreadId() != worker_ || multiplier_ != 0 || slot >= OUTPUT_SLOT_COUNT) {
+      return {Status::INVALID_STATE, "PrepareOutputSlot"};
+    }
+    if (!failure_.Ok()) return failure_;
+    internal::CurrentContext context(resources_->cuda, resources_->context);
+    if (context.status != 0) {
+      failure_ = {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
+      return failure_;
+    }
+    const auto allocated = EnsureOutput(resources_->outputs[slot]);
+    if (const auto result = context.Pop(); result != 0) {
+      failure_ = {Status::CUDA_FAILED, "cuCtxPopCurrent_v2", result};
+      return failure_;
+    }
+    return allocated;
+  }
+
   // The caller has queued an ordered D3D signal covering both input copies
   // in COMMON. The CUDA stream waits on that signal before running the effect.
   // The caller holds both inputs through EndPair and reserves each output
@@ -766,25 +786,13 @@ class Generator {
       failure_ = {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
       return {.error = failure_};
     }
-    // Allocate phases on first use so a low multiplier keeps its smaller GPU working set.
-    const auto ensure_allocated = [&](Slot* slot) -> Error {
-      if (slot->buffer != nullptr) return {};
-      if (const auto allocated = resources.AllocateSlot(*slot); !allocated.Ok()) {
-        if (const auto released = resources.FreeSlot(*slot); !released.Ok()) {
-          failure_ = released;
-          return released;
-        }
-        return {Status::OUTPUT_ALLOCATION_FAILED, allocated.operation, allocated.native_code};
-      }
-      return {};
-    };
     auto& output = resources.outputs[output_slot];
-    if (const auto error = ensure_allocated(&output); !error.Ok()) return {.error = error};
+    if (const auto error = EnsureOutput(output); !error.Ok()) return {.error = error};
     if (last_phase_ == 0 && last_output_slot_ && resources.cuda.copy_device_to_device != nullptr) {
       // Give the current phase first claim on memory. If the reserved slot
       // cannot be allocated, keep direct outputs for the rest of this pair.
       auto& work = resources.outputs[*last_output_slot_];
-      if (const auto error = ensure_allocated(&work); error.Ok()) {
+      if (const auto error = EnsureOutput(work); error.Ok()) {
         work_output_ = &work;
       } else if (!failure_.Ok()) {
         return {.error = error};
@@ -1046,6 +1054,18 @@ class Generator {
 
  private:
   Generator() : resources_(std::make_unique<internal::Resources>()) {}
+
+  [[nodiscard]] Error EnsureOutput(internal::Slot& slot) noexcept {
+    if (slot.buffer != nullptr) return {};
+    if (const auto allocated = resources_->AllocateSlot(slot); !allocated.Ok()) {
+      if (const auto released = resources_->FreeSlot(slot); !released.Ok()) {
+        failure_ = released;
+        return failure_;
+      }
+      return {Status::OUTPUT_ALLOCATION_FAILED, allocated.operation, allocated.native_code};
+    }
+    return {};
+  }
 
   std::unique_ptr<internal::Resources> resources_;
   DWORD worker_ = GetCurrentThreadId();
