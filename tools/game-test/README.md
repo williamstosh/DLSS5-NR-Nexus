@@ -323,7 +323,9 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 
 游戏原生 DLSS-G 在 DEV 跟踪中用 `NativeGameMfgEvaluate` 记录每相 NGX 调用。按同一输出线程的 PCL 9/10 区间关联 `BeginQpc/EndQpc`、`MultiFrameCount/Index` 与 `NgxResult/Success`，用 PCL 11/12 和实际送显检查交付。仅首相读取相机 Up、Right、Fwd 的 XYZ，`CameraReadMask/CameraValidMask` 均为 511 才有完整有效值。开关读不到记为 −1。`DisableBufferBound` 只表示已绑定禁插缓冲，未回读 GPU 内容。
 
-可选 DEV 字节观测：在同一 ETW 会话另外启用级别 5 的控制提供者 `{D8EF271F-103E-49D7-9242-6EAF3D38ABC0}`，记录仍在 `NRNexusXeFGGpu`。从 Evaluate 的 `DisableBuffer` 核对 `NativeMfgDisableCopy` 的源、目的、命令表和 `CopySerial`，后者标识原始复制的录制；`NativeMfgDisableSubmit` 只复用本来已发出的队列信号。`NativeMfgDisableMap.MappedByte` 在公开 Map 回调到达时读取原有映射的首字节，不创建 GPU 命令或等待。若仅凭读回对象的调试名命中，`LastRecordedCopy=0`；没有同次提交和有效完成值时，保留来源未知。即使字节可见，Map 时观察也不等同于证明 SL 实际消费了哪个值；按实际线程和输出组核对最终提交，缺回调保留缺测。
+可选 DEV 字节观测：在同一 ETW 会话另外启用级别 5 的控制提供者 `{D8EF271F-103E-49D7-9242-6EAF3D38ABC0}`，记录仍在 `NRNexusXeFGGpu`。从 Evaluate 的 `DisableBuffer` 核对 `NativeMfgDisableCopy` 的源、目的、命令表和 `CopySerial`，后者标识原始复制的录制；`NativeMfgDisableSubmit` 只复用本来已发出的队列信号。`NativeMfgDisableMap.MappedByte` 在公开 Map 回调到达时读取原有映射的首字节，不在此处等待 GPU。若仅凭读回对象的调试名命中，`LastRecordedCopy=0`；没有同次提交和有效完成值时，保留来源未知。即使字节可见，Map 时观察也不等同于证明 SL 实际消费了哪个值；按实际线程和输出组核对最终提交，缺回调保留缺测。
+
+启用上述专用提供者时，`SnapshotRecorded=true` 表示同一张原始命令表在正式单字节复制前，将相同源首字节另外复制到探针专用槽。`NativeMfgDisableSnapshot.GpuByte` 只在该录制已重置或销毁、仅见一次真实提交且其原队列 fence 已完成时读取，以 `CopySerial` 与 Map 对照。槽在源资源生存期内单调分配且不重用（每源 65,536 次）；无有效 fence、录制重放、设备移除、槽耗尽或采集结束前未完成均保留缺测。探针不改游戏的源、读回或禁插值，不新增队列提交、Signal、Wait 或 CPU 等待。
 
 `Dx12ApplicationPresent` 用同一计时提供者记录各 DX12 独立前端的游戏 Present。以 `SourceEpoch/SourceSequence` 关联输出，`SlotBeginQpc→SlotReadyQpc` 包含颜色和 GUI 槽位的读者等待，`ClosedColorQpc→GuideResolvedQpc` 是应用源帧处理回调，`GuideResolvedQpc→OwnerEnterQpc` 是输出后端准备；`OwnerEnterQpc→OwnerReturnQpc` 则是后端 Present 调用。重试复用旧输入时准备字段为零。
 

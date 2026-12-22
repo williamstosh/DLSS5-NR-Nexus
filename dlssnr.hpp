@@ -26152,6 +26152,9 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   // never the frame.
   GuardHook([&] {
     if (!tracking && !submission::HasEverTrackedUses()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      native_mfg_disable_probe::AfterSubmit(disable_copies, queue, nullptr, 0);
+#endif
       queue_detour_inert_submits.fetch_add(1, std::memory_order_relaxed);
       return;
     }
