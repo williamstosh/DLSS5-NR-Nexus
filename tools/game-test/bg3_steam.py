@@ -42,7 +42,20 @@ def messages(data):
             if line.startswith("[") and "] " in line]
 
 
-def read_receipt(console, process, steam, launcher):
+class LauncherBinding:
+    """Retain the exact Steam launcher before it can exit while the leaf is being queried."""
+    def __init__(self, handles):
+        self.handles = handles
+        self.pid = None
+        self.lifetime = None
+
+    def observe(self, pid, path):
+        if self.lifetime is None:
+            self.pid = pid
+            self.lifetime = desktop.retain_process_lifetime(self.handles, pid, path)
+
+
+def read_receipt(console, process, steam, launcher, binding=None):
     """An exact request, one Steam action and two logs must describe the same leaf."""
     rows = messages(console)
     cli_pattern = re.compile(r'^ExecCommandLine:\s+"?"?' + re.escape(str(steam))
@@ -60,10 +73,14 @@ def read_receipt(console, process, steam, launcher):
     completed = [i for i, _, event in events if event == 'changed task to Completed with ""']
     records = [(i, m[1], Path(m[2]), int(m[3])) for i, row in enumerate(rows) if (m := PROCESS_ROW.match(row))]
     added = [(i, pid) for i, action, path, pid in records if action == "added" and path == launcher]
-    if not all(len(part) == 1 for part in (creating, accepted, completed, added)):
+    if not all(len(part) == 1 for part in (creating, accepted, added)):
         return None
     at, parent = added[0]
-    if not command < creating[0] < accepted[0] < at < completed[0]:
+    if not command < creating[0] < accepted[0] < at:
+        return None
+    if binding is not None:
+        binding.observe(parent, launcher)
+    if len(completed) != 1 or at >= completed[0]:
         return None
     leaf = {pid for i, action, path, pid in records
             if i > completed[0] and action == "updated" and path == launcher and pid != parent}
@@ -73,26 +90,25 @@ def read_receipt(console, process, steam, launcher):
     return dict(steam_action=int(next(iter(ids))), launcher_pid=parent, leaf_pid=next(iter(leaf)))
 
 
-def find_owned(cfg, launch):
+def find_owned(cfg, launch, binding):
     launcher_path, exe = Path(cfg["bg3_launcher"]), Path(cfg["executable"])
     markers = launch["bg3_broker"]
     chain = read_receipt(log_delta(markers["console_log.txt"]), log_delta(markers["gameprocess_log.txt"]),
-                         Path(cfg["steam"]), launcher_path)
+                         Path(cfg["steam"]), launcher_path, binding)
     if not chain:
         return None
     parent_pid, pid = chain["launcher_pid"], chain["leaf_pid"]
-    launcher, launch_info = runner.steam_launch_parent(parent_pid)
+    if not binding or not binding.lifetime or binding.pid != parent_pid:
+        return None
     leaf, leaf_info = runner.steam_launch_parent(pid)
-    if not launcher or not launch_info or not leaf or not leaf_info:
+    if (not leaf or not leaf_info or Path(leaf.get("ExecutablePath") or "") != exe
+            or leaf.get("ParentProcessId") != parent_pid):
         return None
-    if (Path(launcher.get("ExecutablePath") or "") != launcher_path
-            or Path(leaf.get("ExecutablePath") or "") != exe
-            or not launch["after"] <= launch_info["created"] < leaf_info["created"]):
+    created, exited = binding.lifetime()
+    if not launch["after"] <= created < leaf_info["created"] or (exited and exited < leaf_info["created"]):
         return None
-    parent = dict(pid=parent_pid, created=launch_info["created"])
+    parent = dict(pid=parent_pid, created=created)
     if not runner.steam_candidate_proven(leaf, leaf_info, parent, runner.steam_launch_parent):
-        return None
-    if not desktop.same_process(parent | {"path": str(launcher_path)}):
         return None
     owner = dict(pid=pid, created=leaf_info["created"], path=str(exe), hwnd=0, termination_authorized=True,
                  steam_action=chain["steam_action"], launcher_pid=parent_pid, launcher_created=parent["created"])

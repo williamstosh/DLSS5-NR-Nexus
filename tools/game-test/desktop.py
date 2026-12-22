@@ -66,16 +66,31 @@ def _running(handle):
         return False
     raise C.WinError(C.get_last_error())
 
-def _metrics(handle):
-    if not _running(handle):
-        return None
+def _process_times(handle):
     created, exited, kernel, user = (W.FILETIME() for _ in range(4))
     if not k.GetProcessTimes(handle, C.byref(created), C.byref(exited), C.byref(kernel), C.byref(user)):
         raise C.WinError(C.get_last_error())
     value = lambda f: (f.dwHighDateTime << 32) | f.dwLowDateTime
-    if value(exited) or not _running(handle):
+    return value(created), value(exited), value(kernel), value(user)
+
+def _metrics(handle):
+    if not _running(handle):
         return None
-    return dict(created=value(created), cpu_seconds=(value(kernel)+value(user))/1e7)
+    created, exited, kernel, user = _process_times(handle)
+    if exited or not _running(handle):
+        return None
+    return dict(created=created, cpu_seconds=(kernel+user)/1e7)
+
+def retain_process_lifetime(stack, pid, path):
+    """Keep the original launcher's creation and exit times across a short-lived handoff."""
+    handle = k.OpenProcess(QUERY_SYNC, False, pid)
+    if not handle:
+        return None
+    if _path(handle) != str(path):
+        k.CloseHandle(handle)
+        return None
+    stack.callback(k.CloseHandle, handle)
+    return lambda: _process_times(handle)[:2]
 
 def _path(handle):
     buf, size = C.create_unicode_buffer(32768), W.DWORD(32768)

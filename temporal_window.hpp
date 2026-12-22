@@ -1567,8 +1567,14 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     if (trace::Enabled()) {
       const auto color = swapchain->get_current_back_buffer().handle;
       const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color);
+      const auto physical = output_framerate::MatchPresentColorOwner(output, color);
+      const auto active_input = fg::input::route.Current();
+      const auto input_owner = output_framerate::MatchNativeSwapchain(active_input.frontend);
       TraceLoggingWrite(trace::Provider(), "NativeFgPresentOwner", TraceLoggingLevel(5),
           TraceLoggingUInt64(stream.temporal_frontend, "Frontend"), TraceLoggingUInt64(color, "Buffer"),
+          TraceLoggingUInt64(output.view, "OutputView"), TraceLoggingUInt64(physical.generation, "PhysicalGeneration"),
+          TraceLoggingUInt64(physical.swapchain, "PhysicalSwapchain"), TraceLoggingUInt64(input_owner.generation, "InputOwner"),
+          TraceLoggingUInt64(active_input.frontend, "InputFrontend"), TraceLoggingUInt64(active_input.generation, "InputGeneration"),
           TraceLoggingUInt64(output.generation, "Output"), TraceLoggingUInt64(stream.application_output.generation, "Observed"),
           TraceLoggingUInt64(stream.application_sequence, "Sequence"), TraceLoggingUInt32(stream.temporal_fg_owner, "Own"),
           TraceLoggingUInt64(application_attempt.serial, "Attempt"),
@@ -3647,6 +3653,10 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       if (!provider.Initialize(recording ? recording.Get() : device.Get(), +[](IUnknown* object) noexcept -> const void* {
                return renodx::utils::directx::NativeIdentity(object);
              }, native_inference_)) return DXGI_ERROR_UNSUPPORTED;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      provider.capturing = &dlss_mfg_phase_probe::Capturing;
+      provider.phase_probe = &dlss_mfg_phase_probe::Record;
+#endif
       if (dynamic_source_) {
         const auto& profile = StreamlineStartupProfile();
         const bool overridden = profile.mfg.HasOverride();
@@ -3765,6 +3775,9 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     if (FAILED(result)) {
       Log(reshade::log::level::error, "Streamline output pacing retirement failed");
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    dlss_mfg_phase_probe::Shutdown();
+#endif
     // Retaining NGX for a live game feature must not reserve the retired
     // window's input hook. A later writer may use a different presenter.
     host.DetachOutput();

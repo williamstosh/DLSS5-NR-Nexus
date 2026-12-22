@@ -58,6 +58,9 @@ struct ProviderBatch {
   // footprint metadata stays live through End; GPU reads retire separately.
   std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints{};
   PhaseSource phases{};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t epoch = 0;
+#endif
 };
 
 struct ProviderReceipt {
@@ -73,6 +76,9 @@ struct ProviderReceipt {
   uint32_t requested_phases = 0;
   bool rate_changed = false;
   bool packed_output = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const char* disabled_by = "";
+#endif
 };
 
 class Provider {
@@ -81,6 +87,12 @@ class Provider {
   Provider(const Provider&) = delete;
   Provider& operator=(const Provider&) = delete;
   ~Provider() { Close(); }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool (*capturing)() noexcept = nullptr;
+  void (*phase_probe)(uint64_t, uint64_t, uint32_t, uint32_t, ID3D12GraphicsCommandList*,
+                      ID3D12Resource*, ID3D12Resource*) noexcept = nullptr;
+#endif
 
   // Set once before publishing the host. An isolated executable with a
   // single NGX entry point uses the default slot throughout its lifetime.
@@ -315,24 +327,43 @@ class Provider {
     receipt.requested_phases = count;
     receipt.rate_changed = batch.interpolations != 0 && count != batch.interpolations;
     received_mask_ |= 1u << (index - 1);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto capture = [&] {
+      if (capturing && capturing() && phase_probe) {
+        auto* base = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer);
+        auto* output = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
+        phase_probe(batch.epoch, batch.sequence, count, index, list, SameDevice(base) ? base : nullptr,
+                    SameDevice(output) ? output : nullptr);
+      }
+    };
+#endif
     unsigned long long frame_id = 0;
     if (NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame_id))) {
       if (frame_id_ && *frame_id_ != frame_id) return reject();
       frame_id_ = frame_id;
       receipt.backbuffer_frame_id = frame_id;
     }
+    const auto disable_group = [&]([[maybe_unused]] const char* reason) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (!*receipt.disabled_by) receipt.disabled_by = reason;
+#endif
+      return true;
+    };
     bool disabled = receipt.disabled != 0
-                    || batch.reset
-                    || batch.interpolations == 0
-                    || number(NVSDK_NGX_DLSSG_Parameter_Reset) != 0
-                    || number(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) != 0
-                    || number("DLSSG.EnableInterp", 1) == 0;
+                    || (batch.reset && disable_group("SourceReset"))
+                    || (batch.interpolations == 0 && disable_group("BaseOnly"))
+                    || (number(NVSDK_NGX_DLSSG_Parameter_Reset) != 0 && disable_group("NgxReset"))
+                    || (number(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) != 0 && disable_group("NotRendering"))
+                    || (number("DLSSG.EnableInterp", 1) == 0 && disable_group("EnableInterp"));
     if (native) {
       if (NVSDK_NGX_FAILED(*native)) return reject();
       if (disabled) {
         ++receipt.disabled;
       } else {
         receipt.recorded_mask |= 1u << (index - 1);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        capture();
+#endif
       }
       return *native;
     }
@@ -396,11 +427,11 @@ class Provider {
         acquiring_ = false;
         if (binding_.owner != this || binding_.generation != generation) return reject();
       }
-      if (!generated.image && !disabled) disabled = true;
+      if (!generated.image && !disabled) disabled = disable_group("PhaseUnavailable");
     } else if (receipt.rate_changed) {
       // A new driver override can arrive before its profile is observable.
       // A staged ordinal from a different multiplier is the wrong instant.
-      disabled = true;
+      disabled = disable_group("StagedRate");
     } else if (!disabled) {
       generated.image = batch.images[index - 1];
       generated.state = batch.state;
@@ -478,6 +509,9 @@ class Provider {
       ++receipt.disabled;
     } else {
       receipt.recorded_mask |= 1u << (index - 1);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      capture();
+#endif
     }
     return NVSDK_NGX_Result_Success;
   }

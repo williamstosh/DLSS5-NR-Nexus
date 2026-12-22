@@ -783,6 +783,50 @@ class NativeTransportMockTests(unittest.TestCase):
         self.assertEqual(pause.call_count, 2)
         self.assertTrue(all(0 < call.args[0] <= .01 for call in pause.call_args_list))
 
+    def test_closing_instance_before_open_or_during_wait_sends_exactly_one_frame(self):
+        for stage in ('open', 'wait'):
+            with self.subTest(stage=stage):
+                native = FakeKernel()
+                def open_instance(*args):
+                    if native.CreateFileW.call_count == 1:
+                        C.set_last_error(231 if stage == 'wait' else 232)
+                        return C.c_void_p(-1).value
+                    return 7
+                def closing(*args):
+                    C.set_last_error(232)
+                    return False
+                native.CreateFileW = mock.Mock(side_effect=open_instance)
+                native.WaitNamedPipeW = mock.Mock(side_effect=closing)
+                with mock.patch.object(dev, '_kernel', return_value=native), mock.patch.object(dev.time, 'sleep') as pause:
+                    reply = dev.NamedPipeTransport(42).exchange(b'{"op":"set"}', time.monotonic() + 1)
+                self.assertEqual(reply, b'{}')
+                self.assertEqual(native.CreateFileW.call_count, 2)
+                self.assertEqual(native.WaitNamedPipeW.call_count, int(stage == 'wait'))
+                self.assertEqual(native.output, struct.pack('<I', 12) + b'{"op":"set"}')
+                pause.assert_called_once()
+
+    def test_closing_instance_after_open_never_replays_transfer(self):
+        for stage in ('partial_write', 'read'):
+            with self.subTest(stage=stage):
+                native = FakeKernel()
+                native.CreateFileW = mock.Mock(wraps=native.CreateFileW)
+                write = native.WriteFile
+                def closing(*args):
+                    if stage == 'partial_write' and not native.output:
+                        return write(*args)
+                    C.set_last_error(232)
+                    return False
+                if stage == 'read':
+                    native.ReadFile = closing
+                else:
+                    native.WriteFile = closing
+                with mock.patch.object(dev, '_kernel', return_value=native), self.assertRaises(OSError) as error:
+                    dev.NamedPipeTransport(42).exchange(b'{"op":"set"}', time.monotonic() + 1)
+                self.assertEqual(error.exception.winerror, 232)
+                native.CreateFileW.assert_called_once()
+                frame = struct.pack('<I', 12) + b'{"op":"set"}'
+                self.assertEqual(native.output, frame if stage == 'read' else frame[:3])
+
     def test_missing_endpoint_stops_at_original_deadline_without_sending(self):
         native = FakeKernel()
         clock = [10.0]

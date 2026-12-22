@@ -92,6 +92,9 @@ struct Receipt {
   uint32_t native_vrr_fps = 0;
   standalone_vfg::DriverSleepStatus driver;
 #if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t submitted_token = 0;
+  bool vsync_supported = false;
+  UINT proxy_interval = 0, proxy_flags = 0;
   int64_t sleep_begin_qpc = 0, sleep_end_qpc = 0, submit_start_qpc = 0;
 #endif
 
@@ -519,6 +522,11 @@ class Host {
       const auto request = proxy_vsync();
       const auto interval = request ? 1u : sync;
       const auto options = request ? flags & ~DXGI_PRESENT_ALLOW_TEARING : flags;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      receipt->vsync_supported = vsync_supported_;
+      receipt->proxy_interval = interval;
+      receipt->proxy_flags = options;
+#endif
       LARGE_INTEGER begin{}, end{};
       QueryPerformanceCounter(&begin);
       const auto result = chain->Present(interval, options);
@@ -870,6 +878,9 @@ class Host {
       if (!change && !receipt->reset && ticket.generation && ticket.frame == receipt->token
           && prior_mode == Mode::For(active_ + 1, receipt->dynamic) && !previous_sync_.RateChanged(prior_sync)) {
         receipt->submitted = static_cast<uint8_t>(previous_ticket_.Read());
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (receipt->submitted) receipt->submitted_token = previous_ticket_.frame;
+#endif
       }
       previous_ticket_ = ticket.frame == receipt->token ? ticket : dlss_mfg::present::Ticket{};
       previous_world_ = camera_world;

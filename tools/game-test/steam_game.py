@@ -121,14 +121,14 @@ def has_flag(command, flag):
                           command or "")) == 1
 
 
-def find_owned(cfg, launch):
+def find_owned(cfg, launch, bg3_parent=None):
     """The launch nonce, real Windows creation time and executable identify the child."""
     if cfg.get("luto_launcher"):
         import luto_steam
         return luto_steam.find_owned(cfg, launch)
     if launch.get("bg3_broker"):
         import bg3_steam
-        return bg3_steam.find_owned(cfg, launch)
+        return bg3_steam.find_owned(cfg, launch, bg3_parent)
     exe = Path(cfg["executable"])
     candidates = []
     nonce = launch.get("nonce")
@@ -192,13 +192,22 @@ def preparation_seconds(out, now):
 
 def wait_for_launch_process(cfg, out, launch, *, recovery=False):
     """Worker and watchdog share the same startup and Steam handoff deadlines."""
+    with ExitStack() as handles:
+        parent = None
+        if launch.get("bg3_broker"):
+            import bg3_steam
+            parent = bg3_steam.LauncherBinding(handles)
+        return _wait_for_launch_process(cfg, out, launch, recovery, parent)
+
+
+def _wait_for_launch_process(cfg, out, launch, recovery, bg3_parent):
     deadline = launch["deadline"]
     marker = launch.get("steam_console")
     preparation = launch.get("steam_preparation")
     intervention = False
     while True:
         try:
-            owner = find_owned(cfg, launch)
+            owner = find_owned(cfg, launch, bg3_parent) if bg3_parent else find_owned(cfg, launch)
             now = time.monotonic()
             if owner is None and now < deadline:
                 time.sleep(min(.35, deadline - now))

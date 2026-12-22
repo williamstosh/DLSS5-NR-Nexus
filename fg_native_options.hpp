@@ -604,8 +604,11 @@ static sl::Result HookedGameReflexOptions(const sl::ReflexOptions& options) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
   if (trace::Enabled()) {
+    const auto applied = reflex_sleep.applied_limit.load(std::memory_order_acquire);
     TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameOptions", TraceLoggingLevel(5),
         TraceLoggingUInt32(static_cast<uint32_t>(options.mode), "Mode"), TraceLoggingUInt32(options.frameLimitUs, "CapUs"),
+        TraceLoggingBool(result == sl::Result::eOk && applied.known && !reflex_sleep.yielded, "LimitKnown"),
+        TraceLoggingUInt32(applied.limit_us, "AppliedLimitUs"), TraceLoggingBool(refused, "LimitRefused"),
         TraceLoggingBool(transferable, "Transferable"), TraceLoggingInt32(static_cast<int32_t>(result), "Result"));
   }
 #endif
@@ -662,8 +665,11 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
   if (trace::Enabled()) {
+    const auto applied = reflex_sleep.applied_limit.load(std::memory_order_acquire);
     TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameSleep", TraceLoggingLevel(5),
         TraceLoggingUInt32(token, "FrameToken"), TraceLoggingBool(reflex_sleep.requested.has_value(), "OptionsKnown"),
+        TraceLoggingBool(applied.known && !reflex_sleep.yielded, "LimitKnown"),
+        TraceLoggingUInt32(applied.limit_us, "AppliedLimitUs"), TraceLoggingBool(applied.refused, "LimitRefused"),
         TraceLoggingBool(reflex_sleep.yielded, "NativeYielded"), TraceLoggingUInt8(static_cast<uint8_t>(wait), "Owner"),
         TraceLoggingInt32(static_cast<int32_t>(result), "ReflexResult"));
   }
@@ -1090,6 +1096,14 @@ struct GameMfgSync {
     previous = saved.driver;
     const auto last = std::exchange(saved.presentation.pending, {});
     saved.presentation.submitted = static_cast<uint8_t>(last.Read());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (last.generation && trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "NativeGameMfgSubmission", TraceLoggingLevel(5),
+          TraceLoggingUInt64(output.generation, "OutputGeneration"), TraceLoggingUInt32(view, "Viewport"),
+          TraceLoggingUInt64(last.frame, "SubmittedToken"), TraceLoggingUInt8(saved.presentation.submitted, "SubmittedMultiplier"));
+    }
+#endif
     sl_dynamic = saved.controlled->dynamic.enabled
         && saved.forwarded_mode == static_cast<uint32_t>(sl::DLSSGMode::eDynamic);
     if (dynamic && sl_dynamic) maximum = saved.controlled->dynamic.maximum;
@@ -1156,6 +1170,23 @@ struct GameMfgSync {
         observation = sample;
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (observation && trace::Enabled()) {
+      const auto& value = *observation;
+      const auto applied = reflex_sleep.applied_limit.load(std::memory_order_acquire);
+      TraceLoggingWrite(trace::Provider(), "NativeGameMfgVSync", TraceLoggingLevel(5),
+          TraceLoggingUInt64(output.generation, "OutputGeneration"), TraceLoggingUInt32(view, "Viewport"),
+          TraceLoggingBool(vsync_supported, "VSyncSupported"), TraceLoggingBool(cache->app_vsync, "AppVSync"),
+          TraceLoggingUInt32(interval, "SourceSync"), TraceLoggingUInt32(decision.flags, "SourceFlags"),
+          TraceLoggingBool(request_vsync, "RequestVSync"), TraceLoggingBool(skip, "Handled"),
+          TraceLoggingInt32(result, "PresentResult"), TraceLoggingBool(value.synchronized, "Synchronized"),
+          TraceLoggingInt32(value.driver.result, "DriverStatus"), TraceLoggingBool(value.driver.dynamic, "DriverDynamic"),
+          TraceLoggingBool(value.driver.driver_vsync, "DriverVSync"), TraceLoggingBool(value.driver.fullscreen_vrr, "DriverVRR"),
+          TraceLoggingUInt32(value.driver.interval_us, "DriverIntervalUs"), TraceLoggingUInt32(value.preset_fps, "PresetFps"),
+          TraceLoggingBool(applied.known, "LimitKnown"), TraceLoggingUInt32(applied.limit_us, "ReflexLimitUs"));
+    }
+#endif
     const bool update_sync = scope.Result() != previous || (ticket.generation && result == S_OK);
     if (serial && (observation || update_sync)) {
       std::unique_lock lock(game_mfg_options.mutex, std::defer_lock);
@@ -1300,6 +1331,7 @@ inline void UpdateGameMfgBeforePresent(IDXGISwapChain* swapchain, UINT flags, Ga
         TraceLoggingUInt64(output.swapchain, "SwapChain"), TraceLoggingUInt64(output.generation, "OutputGeneration"),
         TraceLoggingUInt32(selected_view, "Viewport"), TraceLoggingUInt32(*desired, "Requested"),
         TraceLoggingUInt32(static_cast<uint32_t>(applied.mode), "Mode"),
+        TraceLoggingFloat32(applied.mode == sl::DLSSGMode::eDynamic ? applied.dynamicTargetFrameRate : 0.f, "DynamicTargetFps"),
         TraceLoggingUInt32(applied.numFramesToGenerate, "Interpolations"), TraceLoggingBool(official_view.has_value(), "TaggedViewport"));
   }
 #endif

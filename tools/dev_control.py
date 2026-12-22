@@ -107,7 +107,7 @@ class NamedPipeTransport:
                     break
                 error = C.get_last_error()
                 handle = None
-                if error not in (2, 231):  # Missing instance during worker handover, or PIPE_BUSY.
+                if error not in (2, 231, 232):  # Missing, busy or closing instance during worker handover.
                     raise C.WinError(error)
                 if error == 231:
                     if k.WaitNamedPipeW(self.path, _remaining_ms(deadline)):
@@ -115,7 +115,7 @@ class NamedPipeTransport:
                     error = C.get_last_error()
                     if error == 121:
                         raise TimeoutError('Development pipe connection deadline expired')
-                    if error not in (2, 231):
+                    if error not in (2, 231, 232):
                         raise C.WinError(error)
                 # The previous worker may have closed its sole instance before the
                 # next creates one. No request bytes have been sent, so retry only

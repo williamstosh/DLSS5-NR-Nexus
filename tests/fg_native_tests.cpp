@@ -932,6 +932,7 @@ void PublishOriginalFgRuntimeMock() {
 #include "adaptive_status_cases.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "inline_restore_roi_cases.hpp"
+#include "dlss_mfg_phase_probe_cases.hpp"
 #include "native_fg_frame_cases.hpp"
 #endif
 #include "nr_edit_reuse_native_cases.hpp"
@@ -1113,6 +1114,15 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--xefg-present-probe") == 0) return nr_xefg_present_probe_cases::Run();
 #endif
 #if defined(NR_NEXUS_DEV_CONTROL)
+  if (argc == 2 && std::strcmp(argv[1], "--dlss-mfg-phase-probe") == 0) {
+    try {
+      RunDlssMfgPhaseProbeCases();
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << "FAIL dlss-mfg-phase-probe: " << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc == 2 && std::strcmp(argv[1], "--nr-fg-output-marker") == 0) return nr_fg_output_marker_gpu_cases::Run();
   if (argc == 2 && std::strcmp(argv[1], "--fg-consumer-capture") == 0) return fg_consumer_capture_cases::Run();
 #endif

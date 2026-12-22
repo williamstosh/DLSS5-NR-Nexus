@@ -1482,6 +1482,17 @@ class ScriptBackendTests(unittest.TestCase):
             self.assertFalse(runner.supports_upscaler_probe(cfg))
             engine.write_text(engine.read_text() + 'import final function GetFSRVersion();')
             self.assertTrue(runner.supports_upscaler_probe(cfg))
+            base = (runner.HERE / 'mods/NRNXTestUpscaler.ws').read_bytes()
+            self.assertEqual(runner.upscaler_probe_source(cfg), base)
+            declaration = 'import final function GetDLSSGEnabledDynamic() : bool;'
+            engine.write_text(engine.read_text() + '\n// ' + declaration + '\n/*\n' + declaration + '\n*/\n'
+                              + declaration.replace('bool', 'int') + declaration.replace('()', '(n : int)'))
+            self.assertEqual(runner.upscaler_probe_source(cfg), base)
+            engine.write_text(engine.read_text() + '\n' + declaration)
+            self.assertEqual(runner.upscaler_probe_source(cfg),
+                             base.replace(b'theGame.GetRTEnabled()',
+                                          b'theGame.GetRTEnabled() + "|" + theGame.GetDLSSGEnabledDynamic()'))
+            self.assertEqual((runner.HERE / 'mods/NRNXTestUpscaler.ws').read_bytes(), base)
             for change in (dict(scenario='menu'), dict(control_backend='desktop'), dict(game='stray')):
                 self.assertFalse(runner.supports_upscaler_probe({**cfg, **change}))
             (root / 'Mods/modNRNexusTestBridge').mkdir(parents=True)
@@ -1511,6 +1522,27 @@ class ScriptBackendTests(unittest.TestCase):
                 session.cfg['witcher_upscaler_probe'] = False
                 session.smoke()
                 call.assert_called_once()
+
+    def test_upscaler_dynamic_request_is_optional_and_keeps_the_graphics_fields(self):
+        with project_temporary_directory() as directory:
+            root = Path(directory)
+            session = runner.Session(dict(executable=str(root / 'game.exe'), logs=[], control_backend='script',
+                                          witcher_upscaler_probe=True, witcher_dlss_fg_dynamic_probe=True), root)
+            session.window = dict(pid=27)
+            session.script_bridge_endpoint_recorded = True
+            for method in ('main_menu', 'check_mod', 'load_save', 'wait_scene', 'scene_health', 'capture_hold', 'request_exit'):
+                setattr(session, method, mock.Mock())
+            for field, value in (('TRUE|', True), ('0|', False), ('unknown|', None), ('', None)):
+                with self.subTest(field=field), mock.patch.object(session.debugger, 'exec_bridge',
+                        side_effect=lambda _, token: 'NRNX|' + token + '|upscaler|1|0|0|0|0|1|0|0|0|1|' + field + '3|3.1'):
+                    session.smoke()
+                    observed = json.loads((root / 'game-upscaler.json').read_text())
+                    self.assertEqual((observed['graphics_aa_mode'], observed['fsr_version']), ('3', '3.1'))
+                    self.assertTrue(observed['enabled']['dlss_fg'])
+                    if value is None:
+                        self.assertNotIn('dlss_fg_dynamic', observed['enabled'])
+                    else:
+                        self.assertIs(observed['enabled']['dlss_fg_dynamic'], value)
 
     def test_manual_ime_uses_legacy_backend_without_script_mod_staging(self):
         with mock.patch.object(runner.temporary_mod, 'TemporaryScriptMod') as mod:

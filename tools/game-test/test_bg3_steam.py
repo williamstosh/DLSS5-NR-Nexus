@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from pathlib import Path
 import sys
 import unittest
@@ -42,22 +43,40 @@ class SteamBg3ReceiptTests(unittest.TestCase):
     def test_win32_native_parentage_is_independent_of_the_steam_text(self):
         cfg = {"steam": str(STEAM), "executable": str(VULKAN), "bg3_launcher": str(LAUNCHER)}
         start = {"after": 100, "bg3_broker": {name: name for name in bg.LOGS}}
-        parent = dict(ProcessId=49, ExecutablePath=str(LAUNCHER), ParentProcessId=22)
         leaf = dict(ProcessId=14, ExecutablePath=str(VULKAN), ParentProcessId=49)
-        env = {49: (parent, {"created": 101}), 14: (leaf, {"created": 102})}
+        env = {14: (leaf, {"created": 104})}
+        times = [101, 0]
         with (
             patch.object(bg, "log_delta", side_effect=lambda value: CONSOLE if value==bg.LOGS[0] else PROCESS),
             patch.object(bg.runner, "steam_launch_parent", side_effect=lambda pid: env.get(pid,(None, None))),
-            patch.object(bg.desktop, "same_process", return_value=True),
+            patch.object(bg.desktop, "same_process", return_value=True) as check,
+            patch.object(bg.desktop, "retain_process_lifetime", return_value=lambda: times) as retain,
+            ExitStack() as handles,
         ):
-            result = bg.find_owned(cfg, start)
+            binding = bg.LauncherBinding(handles)
+            # The launcher may be gone by the time Steam logs the leaf or CIM returns.
+            self.assertIsNone(bg.read_receipt(CONSOLE.split("Completed")[0], "", STEAM, LAUNCHER, binding))
+            retain.assert_called_once_with(handles, 49, LAUNCHER)
+            result = bg.find_owned(cfg, start, binding)
             self.assertEqual((result["pid"], result["launcher_pid"], result["steam_action"]), (14,49,99))
             self.assertTrue(result["termination_authorized"])
+            times[1] = 105
+            self.assertEqual(result, bg.find_owned(cfg, start, binding))
+            retain.assert_called_once()
+            check.return_value = False
+            self.assertIsNone(bg.find_owned(cfg, start, binding))
+            check.return_value = True
             leaf["ParentProcessId"] = 50
-            self.assertIsNone(bg.find_owned(cfg, start))
+            self.assertIsNone(bg.find_owned(cfg, start, binding))
             leaf["ParentProcessId"] = 49
-            env[49] = (parent, {"created": 99})
-            self.assertIsNone(bg.find_owned(cfg, start))
+            for lifetime in ([99, 105], [101, 103], [104, 0]):
+                times[:] = lifetime
+                self.assertIsNone(bg.find_owned(cfg, start, binding))
+            times[:] = [101, 105]
+            binding.pid = 51
+            self.assertIsNone(bg.find_owned(cfg, start, binding))
+            retain.return_value = None
+            self.assertIsNone(bg.find_owned(cfg, start, bg.LauncherBinding(handles)))
 
     def test_log_checks_identity_and_discards_partial_last_line(self):
         with project_temporary_directory() as temporary:

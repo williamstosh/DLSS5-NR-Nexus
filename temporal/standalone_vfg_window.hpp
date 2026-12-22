@@ -361,6 +361,7 @@ struct Batch {
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_values{};
 #if defined(NR_NEXUS_DEV_CONTROL)
   vfg::RunTraceContext run_trace;
+  uint32_t early_multiplier = 0;
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_qpc{};
   std::atomic_uint64_t input_ready_qpc{0};
   std::atomic_uint32_t submitted_phases{0};
@@ -1779,6 +1780,9 @@ inline void RunGeneratorWorker(Worker& worker) {
         if (phase != batch.FirstPhase() && work.submit_begin == 0) break;
         TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgDx12Work", TraceLoggingLevel(5),
             TraceLoggingUInt64(batch.generation, "WindowGeneration"), TraceLoggingUInt64(fence, "InputFence"),
+            TraceLoggingUInt64(batch.run_trace.source_epoch, "SourceEpoch"),
+            TraceLoggingUInt64(batch.run_trace.source_sequence, "SourceSequence"),
+            TraceLoggingUInt32(batch.early_multiplier, "EarlyMultiplier"), TraceLoggingUInt32(batch.multiplier, "ModelMultiplier"),
             TraceLoggingBool(batch.first_phase_calibration.load(std::memory_order_acquire), "FirstPhaseCalibration"),
             TraceLoggingBool(images->packed_on_copy_queue, "InputPackedOnCopyQueue"),
             TraceLoggingUInt64(batch.input_value, "InputFenceValue"), TraceLoggingUInt32(phase, "Phase"),
@@ -3208,6 +3212,7 @@ inline Window::PreparedModel Window::PrepareModel(
                                  : 0u);
   if (!on_demand) batch->QueuePhases(multiplier);
 #if defined(NR_NEXUS_DEV_CONTROL)
+  batch->early_multiplier = early;
   batch->run_trace = {.physical_swapchain = reinterpret_cast<uintptr_t>(chain_.Get()),
       .model_generation = batch->generation, .source_epoch = frame.source_epoch,
       .reference_sequence = previous->source.sequence, .reference_color_version = previous->source.color_version,

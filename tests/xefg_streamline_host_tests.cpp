@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../temporal/xefg_streamline_host.hpp"
+#include "../temporal/standalone_vfg_display_vrr.hpp"
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
 #include "xefg_streamline_provider_hooks.hpp"
 #endif
@@ -34,7 +35,7 @@ constexpr UINT HEIGHT = 720;
 constexpr UINT BUF_COUNT = 3;
 std::atomic_uint32_t sdk_errors{0};
 
-int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, bool color_only) {
+int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, bool color_only, bool rate_sweep) {
   const auto check = [](HRESULT hr, const char* name) {
     if (FAILED(hr)) {
       std::fprintf(stderr, "%s HRESULT=%08X\n", name, static_cast<unsigned>(hr));
@@ -140,7 +141,7 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
     check(device->GetDeviceRemovedReason(), "GetDeviceRemovedReason");
   };
   ComPtr<ID3D12DescriptorHeap> heap;
-  constexpr D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 6};
+  constexpr D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 8};
   check(device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&heap)), "CreateDescriptorHeap");
   const auto clear = [&](ID3D12Resource* image, UINT slot, const std::array<float, 4>& color,
                          D3D12_RESOURCE_STATES after) {
@@ -186,10 +187,104 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
   const std::array phases{
       texture(desc.Format, 3, {1.f, 0.f, 0.f, 1.f}, D3D12_RESOURCE_STATE_COPY_SOURCE),
       texture(desc.Format, 4, {0.f, 1.f, 0.f, 1.f}, D3D12_RESOURCE_STATE_COPY_SOURCE),
-      texture(desc.Format, 5, {0.f, 0.f, 1.f, 1.f}, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+      texture(desc.Format, 5, {0.f, 0.f, 1.f, 1.f}, D3D12_RESOURCE_STATE_COPY_SOURCE),
+      texture(desc.Format, 6, {0.f, 1.f, 1.f, 1.f}, D3D12_RESOURCE_STATE_COPY_SOURCE),
+      texture(desc.Format, 7, {1.f, 0.f, 1.f, 1.f}, D3D12_RESOURCE_STATE_COPY_SOURCE)};
 #endif
   frame.constants.frameRenderTime = 16.f;
   host::Receipt receipt;
+#if defined(XEFG_STREAMLINE_TEST_PROVIDER)
+  if (rate_sweep) {
+    // Sample exactly the same device and frame at simulation start and after
+    // Present. The driver can report the previous multiplier during a switch.
+    struct Step {
+      uint32_t fixed, target, cap, work_ms;
+      bool dynamic;
+    };
+    constexpr Step steps[]{{2, 0, 90, 3, false}, {4, 0, 116, 3, false}, {3, 240, 0, 17, true},
+                           {3, 90, 0, 17, true}, {3, 0, 116, 28, true}, {3, 0, 116, 8, true},
+                           {3, 0, 0, 8, false}};
+    static uint32_t cap_us;
+    source.SetReflexLimitSource(+[]() noexcept { return std::optional(cap_us); });
+    standalone_vfg::DisplayVrrProbe driver;
+    constexpr uint32_t samples = 100;
+    uint32_t completed = 0, declined = 0;
+    bool valid = source.SupportsDynamic();
+    LARGE_INTEGER hz{};
+    QueryPerformanceFrequency(&hz);
+    std::printf("host sweep supported=%d hz=%lld\n", valid, hz.QuadPart);
+    for (uint32_t i = 1; valid && i <= std::size(steps) * samples; ++i) {
+      MSG message{};
+      while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+      }
+      if (GetForegroundWindow() != window.get()) return 10;
+      const auto stage = (i - 1) / samples;
+      const auto& step = steps[stage];
+      cap_us = dlss_mfg::FrameLimitUs(step.cap);
+      frame.interpolations = step.fixed - 1;
+      frame.dynamic = {.enabled = step.dynamic, .target_fps = step.target};
+      frame.source_sequence = frame.present_id = i;
+      frame.constants.resetHistory = (i == 1);
+      if (source.BeginFrame(1, i) != S_OK) return 11;
+      const auto start = driver.ReadSleepStatus(device.Get());
+      Sleep(step.work_ms);
+      if (i > 1) {
+        check(allocator->Reset(), "allocator Reset");
+        check(list->Reset(allocator.Get(), nullptr), "list Reset");
+      }
+      ComPtr<ID3D12Resource> base;
+      check(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&base)), "GetBuffer");
+      clear(base.Get(), 0, {.1f + .001f * i, .25f, .5f, 1.f}, D3D12_RESOURCE_STATE_PRESENT);
+      check(list->Close(), "Close");
+      if (source.BeginSubmit(1, i) != S_OK) return 11;
+      ID3D12CommandList* work[]{list.Get()};
+      queue->ExecuteCommandLists(1, work);
+      host::ProviderBatch batch{.sequence = i, .interpolations = frame.interpolations, .reset = i == 1};
+      if (!native_inference) {
+        batch.phases = {.context = const_cast<void*>(static_cast<const void*>(phases.data())),
+            .acquire = +[](void* data, const host::PhaseRequest& request) noexcept {
+              const auto* images = static_cast<const ComPtr<ID3D12Resource>*>(data);
+              return host::PhaseOutput{.image = (request.reset ? nullptr : images[request.index - 1].Get()),
+                                       .state = D3D12_RESOURCE_STATE_COPY_SOURCE};
+            }};
+      }
+      if (!provider.Begin(batch)) return 6;
+      const auto hr = source.Present(chain.Get(), 0, DXGI_PRESENT_ALLOW_TEARING, frame, &receipt);
+      const auto dispatch = provider.End(receipt.state_valid ? receipt.presented : 0);
+      const auto end = driver.ReadSleepStatus(device.Get());
+      check(hr, "Present");
+      check(queue->Signal(finished.Get(), i), "Signal");
+      wait(finished.Get(), i);
+      wait(receipt.input_fence.Get(), receipt.input_value);
+      const auto count = dispatch.requested_phases;
+      const bool full = count > 0 && dispatch.recorded_mask == (1u << count) - 1u && !dispatch.disabled;
+      completed += full;
+      declined += dispatch.disabled != 0;
+      valid &= hr == S_OK && receipt.enabled && receipt.tagged && receipt.state_valid && receipt.status == 0
+          && receipt.result == sl::Result::eOk && receipt.dynamic == frame.dynamic && receipt.reflex_limit_us == cap_us
+          && !dispatch.incomplete && !dispatch.rejected && dispatch.evaluations == count
+          && receipt.presented == count + 1 && (!count || full || dispatch.disabled == count);
+      std::printf("sweep stage=%u frame=%u qpc=%lld cap=%u dynamic=%u target=%u start_result=%d start=%u dfg=%d "
+                  "target_us=%u sleep_us=%u vsync=%d vrr=%d iflip=%d end=%u count=%u mask=%u disabled=%u "
+                  "reported=%u rejected=%u incomplete=%d valid=%d\n",
+          stage, i, receipt.present_begin_qpc, receipt.reflex_limit_us, receipt.dynamic.enabled, receipt.dynamic.target_fps,
+          start.result, start.multiplier, start.dynamic, start.target_us, start.interval_us, start.driver_vsync,
+          start.fullscreen_vrr, start.independent_flip, end.multiplier, count, dispatch.recorded_mask, dispatch.disabled,
+          receipt.presented, dispatch.rejected, dispatch.incomplete, valid);
+    }
+    receipt = {};
+    check(source.Disable(), "Disable");
+    chain.Reset();
+    source.DetachOutput();
+    check(source.Close(), "Host shutdown");
+    provider.Close();
+    valid &= hooks.Detach() && !host::Host::Owned() && sdk_errors == 0 && completed != 0;
+    std::printf("mode=sweep confirmed=%u declined=%u sdk_errors=%u valid=%d\n", completed, declined, sdk_errors.load(), valid);
+    return valid ? 0 : 8;
+  }
+#endif
   uint32_t generated = 0, observed_phases = 0;
   std::array<uint32_t, 3> complete_groups{};
   uint32_t expected_token = 1;
@@ -458,13 +553,17 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
 
 int wmain(int argc, wchar_t** argv) {
   if (argc < 2) return 1;
-  bool visible = false, debug = false, color_only = false;
+  bool visible = false, debug = false, color_only = false, rate_sweep = false;
   for (int i = 2; i < argc; ++i) {
     const std::wstring_view option(argv[i]);
     if (option == L"--foreground") {
       visible = true;
     } else if (option == L"--debug") {
       debug = true;
+#if defined(XEFG_STREAMLINE_TEST_PROVIDER)
+    } else if (option == L"--rate-sweep") {
+      rate_sweep = true;
+#endif
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER) && !defined(NEXUS_STREAMLINE_TEST_NATIVE_INFERENCE)
     } else if (option == L"--color-only") {
       color_only = true;
@@ -476,7 +575,7 @@ int wmain(int argc, wchar_t** argv) {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   try {
-    return Run(std::filesystem::absolute(argv[1]), visible, debug, color_only);
+    return Run(std::filesystem::absolute(argv[1]), visible, debug, color_only, rate_sweep);
   } catch (HRESULT) {
     return 9;
   }

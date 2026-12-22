@@ -255,6 +255,9 @@ class Session : public standalone_xefg_output::PresentationProxy {
     const bool unavailable = Unavailable();
     ProviderBatch batch{.sequence = frame.source_sequence, .interpolations = frame.interpolations,
                         .state = D3D12_RESOURCE_STATE_COMMON, .reset = frame.constants.resetHistory != 0};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    batch.epoch = frame.source_epoch;
+#endif
     if (provider.NativeInference()) {
       if (!images.empty() || frame.color_only || (inputs && inputs->phases.acquire)) frame.enabled = false;
     } else if (inputs && inputs->phases.acquire) {
@@ -311,10 +314,37 @@ class Session : public standalone_xefg_output::PresentationProxy {
           TraceLoggingBool(provider.NativeInference(), "NativeDLSSG"),
           TraceLoggingBool(frame.color_only, "ColorOnly"),
           TraceLoggingBool(recorded.packed_output, "PackedOutput"),
+          TraceLoggingUInt32(receipt.reflex_limit_us, "ReflexLimitUs"),
+          TraceLoggingBool(receipt.reflex_limit_refused, "ReflexLimitRefused"),
+          TraceLoggingInt32(receipt.driver.result, "DriverStatus"),
+          TraceLoggingUInt32(receipt.driver.multiplier, "DriverMultiplier"),
+          TraceLoggingUInt32(receipt.driver_maximum, "DriverMaximum"),
+          TraceLoggingUInt32(host.StartupMaximum(), "StartupMaximum"),
+          TraceLoggingUInt32(receipt.driver_target_fps, "DriverTargetFps"),
+          TraceLoggingUInt64(receipt.submitted_token, "SubmittedToken"),
+          TraceLoggingUInt8(receipt.submitted, "SubmittedMultiplier"),
+          TraceLoggingBool(receipt.driver.dynamic, "DriverDynamic"),
+          TraceLoggingUInt32(receipt.driver.interval_us, "DriverIntervalUs"),
+          TraceLoggingUInt32(receipt.driver.target_us, "DriverTargetUs"),
+          TraceLoggingBool(receipt.driver.driver_vsync, "DriverVSync"),
+          TraceLoggingBool(receipt.vsync_supported, "VSyncSupported"),
+          TraceLoggingUInt32(interval, "SourceSync"), TraceLoggingUInt32(flags, "SourceFlags"),
+          TraceLoggingUInt32(receipt.proxy_interval, "ProxySync"), TraceLoggingUInt32(receipt.proxy_flags, "ProxyFlags"),
+          TraceLoggingBool(receipt.driver.fullscreen_vrr, "DriverVRR"),
+          TraceLoggingBool(receipt.driver.independent_flip, "DriverIFlip"),
+          TraceLoggingBool(receipt.dynamic.enabled, "Dynamic"),
+          TraceLoggingBool(receipt.dynamic_refused, "DynamicRefused"),
+          TraceLoggingUInt32(receipt.dynamic.target_fps, "DynamicTarget"),
+          TraceLoggingBool(host.SupportsDynamic(), "DynamicSupported"),
+          TraceLoggingBool(driver_override_.load(std::memory_order_relaxed), "DriverOverride"),
+          TraceLoggingUInt32(batch.interpolations, "ConfiguredPhases"),
+          TraceLoggingBool(batch.phases.acquire != nullptr, "OnDemand"),
+          TraceLoggingUInt32(recorded.requested_phases, "RequestedPhases"),
           TraceLoggingBool(recorded.feature_bound, "FeatureBound"), TraceLoggingUInt64(recorded.backbuffer_frame_id, "FrameId"),
           TraceLoggingBool(recorded.incomplete, "Incomplete"), TraceLoggingBool(submission->interpolated, "Confirmed"),
           TraceLoggingUInt32(recorded.evaluations, "Evaluations"), TraceLoggingUInt32(recorded.recorded_mask, "RecordedMask"),
           TraceLoggingUInt32(recorded.rejected, "Rejected"), TraceLoggingUInt32(recorded.disabled, "Disabled"),
+          TraceLoggingString(recorded.disabled_by, "DisabledBy"),
           TraceLoggingUInt64(receipt.input_value, "InputFenceValue"), TraceLoggingHResult(result, "Result"));
     }
 #endif

@@ -139,6 +139,9 @@
 #include "ui/driver_settings.hpp"
 #include "ui/update.hpp"
 #include "submission_tracker.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "temporal/dlss_mfg_phase_probe.hpp"
+#endif
 #include "edit_reuse.hpp"
 #include "edit_reuse_policy.hpp"
 #include "present_frame_policy.hpp"
@@ -23375,6 +23378,71 @@ inline ID3D12Resource* PreFgResource(const NVSDK_NGX_Parameter* parameters, cons
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+// Snapshot inputs to the original DLSS-G call. The disable resource is
+// GPU-written, so this CPU probe records only whether it was bound.
+struct NativeGameMfgEvaluateProbe {
+  uint64_t begin = 0;
+  unsigned long long frame = 0;
+  int32_t count = -1, phase = -1, reset = -1, automatic_reset = -1, no_game = -1, enable = -1;
+  bool has_frame = false, disable_buffer_bound = false;
+  uint32_t camera_read = 0, camera_valid = 0;
+  std::array<float, 9> camera{};
+
+  void Begin(const NVSDK_NGX_Parameter* parameters) noexcept {
+    namespace timing = temporal_backend::xefg_stage_timing;
+    if (parameters == nullptr || !timing::Enabled()) return;
+    const auto number = [parameters](const char* key) -> int32_t {
+      uint32_t value = 0;
+      return GetUIntIfPresent(parameters, key, &value) ? static_cast<int32_t>(value) : -1;
+    };
+    count = number(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount);
+    phase = number(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex);
+    reset = number(NVSDK_NGX_DLSSG_Parameter_Reset);
+    automatic_reset = number(NVSDK_NGX_DLSSG_Parameter_AutomodeOverrideReset);
+    no_game = number(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames);
+    int flag = -1;
+    enable = NVSDK_NGX_SUCCEED(parameters->Get("DLSSG.EnableInterp", &flag)) ? flag : number("DLSSG.EnableInterp");
+    has_frame = NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame));
+    disable_buffer_bound = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation) != nullptr;
+    if (phase == 1) {
+      constexpr std::array keys{
+          NVSDK_NGX_DLSSG_Parameter_CameraUpX, NVSDK_NGX_DLSSG_Parameter_CameraUpY, NVSDK_NGX_DLSSG_Parameter_CameraUpZ,
+          NVSDK_NGX_DLSSG_Parameter_CameraRightX, NVSDK_NGX_DLSSG_Parameter_CameraRightY, NVSDK_NGX_DLSSG_Parameter_CameraRightZ,
+          NVSDK_NGX_DLSSG_Parameter_CameraFwdX, NVSDK_NGX_DLSSG_Parameter_CameraFwdY, NVSDK_NGX_DLSSG_Parameter_CameraFwdZ};
+      for (uint32_t i = 0; i < keys.size(); ++i) {
+        float value = 0.f;
+        if (!GetFloatIfPresent(parameters, keys[i], value)) continue;
+        camera_read |= 1u << i;
+        if (!std::isfinite(value) || value == sl::INVALID_FLOAT) continue;
+        camera_valid |= 1u << i;
+        camera[i] = value;
+      }
+    }
+    begin = timing::Qpc();
+  }
+
+  void Finish(const NVSDK_NGX_Handle* handle, NVSDK_NGX_Result result) const noexcept {
+    if (!begin) return;
+    namespace timing = temporal_backend::xefg_stage_timing;
+    const auto end = timing::Qpc();
+    TraceLoggingWrite(timing::Provider(), "NativeGameMfgEvaluate", TraceLoggingLevel(5),
+        TraceLoggingPointer(handle, "Feature"),
+        TraceLoggingUInt64(begin, "BeginQpc"), TraceLoggingUInt64(end, "EndQpc"),
+        TraceLoggingBool(has_frame, "HasBackbufferFrameId"), TraceLoggingUInt64(frame, "BackbufferFrameId"),
+        TraceLoggingInt32(count, "MultiFrameCount"), TraceLoggingInt32(phase, "MultiFrameIndex"),
+        TraceLoggingInt32(reset, "Reset"), TraceLoggingInt32(automatic_reset, "AutomodeOverrideReset"),
+        TraceLoggingInt32(no_game, "NotRenderingGameFrames"), TraceLoggingInt32(enable, "EnableInterp"),
+        TraceLoggingBool(disable_buffer_bound, "DisableBufferBound"),
+        TraceLoggingUInt32(camera_read, "CameraReadMask"), TraceLoggingUInt32(camera_valid, "CameraValidMask"),
+        TraceLoggingFloat32(camera[0], "CameraUpX"), TraceLoggingFloat32(camera[1], "CameraUpY"),
+        TraceLoggingFloat32(camera[2], "CameraUpZ"), TraceLoggingFloat32(camera[3], "CameraRightX"),
+        TraceLoggingFloat32(camera[4], "CameraRightY"), TraceLoggingFloat32(camera[5], "CameraRightZ"),
+        TraceLoggingFloat32(camera[6], "CameraFwdX"), TraceLoggingFloat32(camera[7], "CameraFwdY"),
+        TraceLoggingFloat32(camera[8], "CameraFwdZ"),
+        TraceLoggingUInt32(static_cast<uint32_t>(result), "NgxResult"), TraceLoggingBool(NVSDK_NGX_SUCCEED(result), "Success"));
+  }
+};
+
 inline uint64_t BeginNativeFgConsumerCapture(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, uint32_t slot) {
   if (!screenshot::WantsFgConsumerCapture()) return 0;
@@ -27142,7 +27210,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
 #endif
     const auto direct = (frame_generation && source_scope.owner && !InsideDirectCall()
         ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_source_identity, native_output) : std::nullopt);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    NativeGameMfgEvaluateProbe fg_evaluate;
+    if (frame_generation && source_scope.owner && !direct && !InsideDirectCall()) {
+      fg_evaluate.Begin(parameters);
+    }
+#endif
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
+#if defined(NR_NEXUS_DEV_CONTROL)
+    fg_evaluate.Finish(handle, result);
+#endif
     sr_observation.Finish(result);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (source_scope.owner ? sr_benchmark.has_value() : control_mask_capture::benchmark::current_scope != nullptr) {
@@ -27532,7 +27609,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
 #endif
     const auto direct = (frame_generation && source_scope.owner && !InsideDirectCall()
         ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_source_identity, native_output) : std::nullopt);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    NativeGameMfgEvaluateProbe fg_evaluate;
+    if (frame_generation && source_scope.owner && !direct && !InsideDirectCall()) {
+      fg_evaluate.Begin(parameters);
+    }
+#endif
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
+#if defined(NR_NEXUS_DEV_CONTROL)
+    fg_evaluate.Finish(handle, result);
+#endif
     sr_observation.Finish(result);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (source_scope.owner ? sr_benchmark.has_value() : control_mask_capture::benchmark::current_scope != nullptr) {
@@ -32982,6 +33068,7 @@ inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
     gpu_timers::Poll(queue_tracking_active.load(), gpu_timers_enabled.load());
     if (control_mask_capture::CapturePending()) control_mask_capture::Tick(gpu_timers::NowNs());
 #if defined(NR_NEXUS_DEV_CONTROL)
+    dlss_mfg_phase_probe::Poll();
     if (control_mask_capture::benchmark::active.load() || control_mask_capture::benchmark::draining.load()) {
       control_mask_capture::benchmark::Tick(gpu_timers::NowNs());
     }
@@ -44352,6 +44439,9 @@ inline bool Shutdown(bool proof_gated) {
     ReleaseCodecPipeline();
     control_mask_capture::Stop("device_shutdown");
     gpu_timers::ReleaseAll();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    dlss_mfg_phase_probe::Shutdown();
+#endif
     norm_trace::ReleaseAll();
     edit_trace::ReleaseAll();
     telemetry::ReleaseAdapter();

@@ -2125,6 +2125,7 @@
     "sr_benchmark": "Bounded SR benchmark capture.",
     "inline_restore_roi": "Instrumentation readback.",
     "fg_consumer_capture": "FG consumer capture.",
+    "dlss_mfg_phase_probe": "Bounded readback of recorded Streamline output phases for image and cadence diagnostics.",
     "present_handoff_capture": "Bounded original and final BB ROI readback for an owned protected run.",
     "upscaled_replay_capture": "Bounded readback of accepted native Upscaled source planes for matched offline replay.",
     "fg_execution_observation": "Bounded SR, submission and FG SDK CPU observations.",

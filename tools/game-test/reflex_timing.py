@@ -88,6 +88,78 @@ def _outputs(frames, batches, oob, multiplier, rejected):
     return groups
 
 
+def _unbatched_outputs(tokens, bounds, oob, hosts, presents, frames):
+    """Audit a missing 22 without assigning B/I roles or inventing a batch."""
+    if not tokens:
+        return []
+    chains = {f["swapchain"] for f in frames if f.get("swapchain")}
+    native = defaultdict(list)
+    for f in frames:
+        native[f["tid"], f.get("dxgi_start"), f.get("dxgi_end"), f.get("swapchain")].append(f)
+    # One physical call cannot belong to two FrameIDs, even if one has a 22.
+    starts, ends = defaultdict(list), defaultdict(list)
+    for markers in oob.values():
+        for a, b in zip(markers[::2], markers[1::2]):
+            starts[a["tid"]].append(a["qpc"])
+            ends[a["tid"]].append(b["qpc"])
+    for tid in starts:
+        starts[tid].sort()
+        ends[tid].sort()
+    for calls in presents.values():
+        calls.sort(key=lambda e: e["qpc"])
+    times = {tid: [e["qpc"] for e in calls] for tid, calls in presents.items()}
+    records = []
+    for token in tokens:
+        markers = oob[token]
+        edges = bounds[token]
+        rows = sorted(edges + markers, key=lambda e: e["qpc"])
+        tid, first, last = rows[0]["tid"], rows[0]["qpc"], rows[-1]["qpc"]
+        host = hosts[token][0] if len(hosts[token]) == 1 else {}
+        reported = host.get("Reported")
+        if host.get("Result") != 0 or not isinstance(reported, int) or reported < 1:
+            reported = None
+        record = dict(token=token, tid=tid, start_qpc=first, end_qpc=last, reported=reported,
+                      status="incomplete", submitted=None, short=None, screens=None)
+        records.append(record)
+        if (not tid or len(edges) != 2 or edges[0]["properties"]["Marker"] != 9 or edges[1]["properties"]["Marker"] != 10
+                or len(markers) % 2 or edges[0]["qpc"] > markers[0]["qpc"]
+                or markers[-1]["qpc"] > edges[1]["qpc"] or any(e["tid"] != tid for e in rows)
+                or any(e["properties"]["Marker"] != 11 + i % 2 for i, e in enumerate(markers))):
+            continue
+        record["status"] = "unmatched"
+        # Count all 11/12 intervals intersecting this 9/10 envelope, including
+        # enclosing intervals whose own markers lie outside its boundaries.
+        pairs = len(markers) // 2
+        if bisect_right(starts[tid], last) - bisect_left(ends[tid], first) != pairs:
+            continue
+        stamps = times.get(tid, [])
+        calls = presents[tid][bisect_left(stamps, first):bisect_right(stamps, last)]
+        if len(calls) != len(markers):
+            continue
+        scans, chain = [], None
+        for i in range(0, len(markers), 2):
+            begin, end = calls[i:i + 2]
+            swapchain = begin["properties"].get("pIDXGISwapChain")
+            if (begin["id"] != 42 or end["id"] != 43 or end["properties"].get("Result") != 0
+                    or begin["properties"].get("Flags", 0) & 1  # DXGI_PRESENT_TEST
+                    or not swapchain or (chain and chain != swapchain) or (chains and swapchain not in chains)
+                    or not markers[i]["qpc"] <= begin["qpc"] <= end["qpc"] <= markers[i + 1]["qpc"]):
+                break
+            chain = swapchain
+            linked = native[tid, begin["qpc"], end["qpc"], chain]
+            scan = None
+            if len(linked) == 1 and begin["qpc"] <= linked[0]["native"] <= end["qpc"]:
+                scan = _screen(linked[0])
+            scans.append(scan)
+        else:
+            # A successful DXGI call need not have changed the displayed image.
+            record.update(status="submitted", submitted=pairs, swapchain=chain,
+                          short=pairs < reported if reported is not None else None)
+            if all(scans) and all(a < b for a, b in zip(scans, scans[1:])):
+                record.update(status="displayed", screens=scans)
+    return sorted(records, key=lambda row: row["start_qpc"])
+
+
 _STAGES = ("simulation", "simulation_end", "submit", "submit_end", "present", "present_end")
 _HOST = ("SleepBeginQpc", "SleepEndQpc", "SubmitStartQpc", "ProxyPresentBeginQpc", "ProxyPresentEndQpc")
 _SPANS = (
@@ -209,6 +281,7 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
     frames = sorted(frames, key=lambda row: row["native"])
     inputs, pings, route, game_posts = [], [], [], []
     batches, oob, hosts = defaultdict(list), defaultdict(list), defaultdict(list)
+    bounds, presents = defaultdict(list), defaultdict(list)
     stages = defaultdict(lambda: defaultdict(list))
     pids, senders = set(), set()
     for e in sorted(pcl, key=lambda row: row["qpc"]):
@@ -230,6 +303,10 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
             oob[p["FrameID"]].append(e)
         elif marker in (0, 1, 2, 3, 4, 5, 9, 10):
             stages[p["FrameID"]][marker].append(e["qpc"])
+            if marker in (9, 10):
+                bounds[p["FrameID"]].append(e)
+    unbatched = oob.keys() - batches.keys()
+    threads = {row["tid"] for token in unbatched for row in oob[token]}
     for e in events:
         if e["name"] == "StandaloneXeFGStreamline":
             pids.add(e["pid"])
@@ -238,11 +315,15 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
               or (e["name"] == "StreamlineWindowInput" and e["properties"].get("PingThread"))):
             pids.add(e["pid"])
             route.append(e)
+        elif e.get("provider") == "DXGI" and e.get("id") in (42, 43) and e["tid"] in threads:
+            pids.add(e["pid"])
+            presents[e["tid"]].append(e)
     if len(pids) > 1:
         raise ValueError("Mixed PCL or Streamline processes")
 
     rejected = Counter()
     groups = _outputs(frames, batches, oob, multiplier, rejected)
+    gaps = _unbatched_outputs(unbatched, bounds, oob, hosts, presents, frames)
     for token, group in groups.items():
         _timeline(group, stages[token], hosts[token], scale, rejected)
 
@@ -286,15 +367,20 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
             raise ValueError("Periods require unique names and increasing bounds")
         active = [e for rows in batches.values() for e in rows if lo <= e["qpc"] < hi]
         matched = [g for g in groups.values() if lo <= g["batch_qpc"] < hi]
+        missing = [g["token"] for g in gaps if lo <= g["start_qpc"] < hi]
         linked = [s for s in samples if lo <= s["ping_qpc"] < hi]
         base = [groups[t]["screens"][-1] if t in groups else None
                 for t in (e["properties"]["FrameID"] for e in active)]
+        # There is no timestamp for B in an unbatched interval. Do not bridge
+        # its neighbors to estimate base FPS or reuse any of its latency data.
         window = dict(batches=len(active), groups=len(matched), linked=len(linked),
+                      unbatched_oob_tokens=missing,
+                      group_coverage_complete=bool(active) and not missing and len(active) == len(matched),
                       multipliers=dict(Counter(str(len(g["screens"])) for g in matched)),
                       inputs=bisect_left(inputs, hi) - bisect_left(inputs, lo),
                       pings=sum(lo <= q < hi for q, _, _ in pings),
                       display=_cadence([_screen(f) for f in frames if lo <= f["native"] < hi], scale),
-                      base=_cadence(base, scale))
+                      base=_cadence([None] * len(base) if missing else base, scale))
         for key, _, _ in _SPANS:
             window[key] = _distribution(g["ms"][key] for g in matched if key in g["ms"])
         for key in ("input_to_ping", "input_to_base", "ping_to_base"):
@@ -305,6 +391,6 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
             for size in sorted({len(s["input_to_outputs"]) for s in linked})}
         windows[name] = window
     counts = dict(inputs=len(inputs), pings=len(pings), linked=len(samples), groups=len(groups),
-                  batches=sum(map(len, batches.values())), unbatched_oob_tokens=len(oob.keys() - batches.keys()))
+                  batches=sum(map(len, batches.values())), unbatched_oob_tokens=len(unbatched))
     return dict(qpc_frequency=hz, counts=counts, rejected=dict(rejected), periods=windows,
-                groups=list(groups.values()), samples=samples)
+                groups=list(groups.values()), samples=samples, unbatched_oob=gaps)

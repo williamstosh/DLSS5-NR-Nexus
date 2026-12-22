@@ -330,6 +330,10 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
         check(!stopped.incomplete && !stopped.rejected && !stopped.recorded_mask && stopped.disabled == 2
                   && calls == 1 && resets == (disabled ? 1u : 0u),
               "disabled or declined groups update the producer once and suppress remaining model work");
+#if defined(NR_NEXUS_DEV_CONTROL)
+        check(std::string_view(stopped.disabled_by) == (disabled ? "EnableInterp" : "PhaseUnavailable"),
+              "group retains the first disable reason");
+#endif
       }
       decline = false;
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 3u);

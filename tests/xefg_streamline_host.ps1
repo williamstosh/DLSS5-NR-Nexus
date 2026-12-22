@@ -6,6 +6,7 @@ param(
     [switch]$NativeBaseline,
     [switch]$NativeInference,
     [switch]$ColorOnly,
+    [switch]$RateSweep,
     [switch]$DebugLayer,
     [switch]$BuildOnly,
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
@@ -14,6 +15,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($RateSweep -and ($NativeBaseline -or !$Foreground)) {
+    throw 'RateSweep requires -Foreground and provider observation.'
+}
 if ($ColorOnly -and ($NativeBaseline -or $NativeInference)) {
     throw 'ColorOnly requires the external frame provider and cannot run native DLSS-G inference.'
 }
@@ -70,6 +74,7 @@ try {
         if ($Foreground) { $options += '--foreground' }
         if ($DebugLayer) { $options += '--debug' }
         if ($ColorOnly) { $options += '--color-only' }
+        if ($RateSweep) { $options += '--rate-sweep' }
         Invoke-TestProcess -Executable $exe -Directory $output -Name 'host' -Arguments $options |
             Where-Object { $_ -match '^(host |adapter |ngx_loaded |mode=|D3D12 messages=)' }
     }

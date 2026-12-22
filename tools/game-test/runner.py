@@ -596,23 +596,36 @@ def stage_script_mod(cfg, source_root):
     return lease, lease.install()
 
 
-def supports_upscaler_probe(cfg):
+def upscaler_probe_source(cfg):
     if (cfg.get('game') != 'witcher3' or cfg.get('scenario') != 'smoke'
             or cfg.get('control_backend') != 'script'):
-        return False
+        return None
     install = Path(cfg['install'])
     if (install / 'Mods/modNRNexusTestBridge').exists():
         # An already-installed base bridge must remain byte-identical and reusable.
-        return False
+        return None
     scripts = install / 'content/content0/scripts'
     try:
-        api = b'\n'.join((scripts / path).read_bytes() for path in
-                         ('engine/game.ws', 'game/commonGame.ws', 'game/inGameConfigWrapper.ws'))
+        engine = (scripts / 'engine/game.ws').read_bytes()
+        api = b'\n'.join((engine, (scripts / 'game/commonGame.ws').read_bytes(),
+                          (scripts / 'game/inGameConfigWrapper.ws').read_bytes()))
     except OSError:
-        return False
+        return None
     probe = (HERE / 'mods/NRNXTestUpscaler.ws').read_bytes()
     declared = set(re.findall(rb'\bimport\s+final\s+function\s+(\w+)\s*\(', api))
-    return set(re.findall(rb'\.(Get\w+)\(', probe)) <= declared
+    if not set(re.findall(rb'\.(Get\w+)\(', probe)) <= declared:
+        return None
+    # Older games have the original getters but cannot compile the dynamic getter.
+    engine = re.sub(rb'//[^\r\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', b' ', engine, flags=re.DOTALL)
+    if re.search(rb'\bimport\s+final\s+function\s+GetDLSSGEnabledDynamic\s*\(\s*\)\s*:\s*bool\s*;', engine):
+        last_flag = b'theGame.GetRTEnabled()'
+        if probe.count(last_flag) == 1:
+            probe = probe.replace(last_flag, last_flag + b' + "|" + theGame.GetDLSSGEnabledDynamic()')
+    return probe
+
+
+def supports_upscaler_probe(cfg):
+    return upscaler_probe_source(cfg) is not None
 
 
 class Session:
@@ -1221,13 +1234,19 @@ class Session:
             fields = self.bridge_call('NRNX_TestBridgeUpscaler')
             names = ('dlss', 'fsr', 'xess', 'taa', 'rr', 'dlss_fg', 'fsr_fg', 'xess_fg', 'pt', 'rt')
             flags = {'true': True, 'false': False, '1': True, '0': False}
+            dynamic = None
+            if self.cfg.get('witcher_dlss_fg_dynamic_probe') and len(fields) == len(names) + 4:
+                dynamic = flags.get(fields[-3].lower())
+                fields = fields[:-3] + fields[-2:]
             if (len(fields) != len(names) + 3 or fields[0] != 'upscaler'
                     or any(value.lower() not in flags for value in fields[1:-2])):
                 raise RuntimeError('script_upscaler_receipt_invalid:' + repr(fields))
+            enabled = {key: flags[value.lower()] for key, value in zip(names, fields[1:-2])}
+            if dynamic is not None:
+                enabled['dlss_fg_dynamic'] = dynamic
             dump(self.out / 'game-upscaler.json', dict(
                 time=stamp(), pid=self.window['pid'], request_id=self.last_script_bridge_request['request_id'],
-                enabled={key: flags[value.lower()] for key, value in zip(names, fields[1:-2])},
-                graphics_aa_mode=fields[-2], fsr_version=fields[-1]))
+                enabled=enabled, graphics_aa_mode=fields[-2], fsr_version=fields[-1]))
         self.capture_hold()
         if self.control_backend == 'script':
             self.status['functionality'] = 'script_bridge_save_load_and_exit_confirmed_mod_features_not_tested'
@@ -1850,7 +1869,9 @@ def finish_artifacts(out, final, *, collectors_stopped, game_exited, originals_r
 def run_attempt(cfg, out):
     acceptance_parent = acceptance_capture_parent(out)
     out = output_lifecycle.open_game_capture(ROOT, out, outer_owner=acceptance_parent[1] if acceptance_parent else None)
-    cfg = dict(cfg, witcher_upscaler_probe=supports_upscaler_probe(cfg))
+    probe = upscaler_probe_source(cfg)
+    cfg = dict(cfg, witcher_upscaler_probe=probe is not None,
+               witcher_dlss_fg_dynamic_probe=probe is not None and b'.GetDLSSGEnabledDynamic()' in probe)
     dump(out / 'target.json', dict(cfg, capture_outputs=output_lifecycle.game_capture_layout()))
     source = out / 'source'
     source.mkdir()
@@ -1873,9 +1894,8 @@ def run_attempt(cfg, out):
         sources.append(dict(name=name, sha256=sha(source / name)))
     bridge_source = HERE / 'mods' / 'modNRNexusTestBridge'
     shutil.copytree(bridge_source, source / 'mods' / bridge_source.name)
-    if cfg['witcher_upscaler_probe']:
-        shutil.copyfile(HERE / 'mods/NRNXTestUpscaler.ws',
-                        source / 'mods' / bridge_source.name / 'content/scripts/local/NRNXTestUpscaler.ws')
+    if probe is not None:
+        (source / 'mods' / bridge_source.name / 'content/scripts/local/NRNXTestUpscaler.ws').write_bytes(probe)
     for bridge_file in sorted((source / 'mods' / bridge_source.name).rglob('*.ws')):
         sources.append(dict(name=str(bridge_file.relative_to(source)), sha256=sha(bridge_file)))
     shutil.copyfile(Path(output_lifecycle.__file__), source / 'output_lifecycle.py')

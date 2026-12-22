@@ -1,6 +1,7 @@
 """Mock-only desktop boundary tests; no game or window operations are issued."""
 import ctypes as C
 from ctypes import wintypes as W
+from contextlib import ExitStack
 import unittest
 from unittest import mock
 
@@ -40,6 +41,27 @@ class DesktopTests(unittest.TestCase):
         if pid is not None:
             pid._obj.value = self.window['pid']
         return 7
+
+    def test_retained_launcher_uses_one_handle_through_exit_and_closes_it(self):
+        with ExitStack() as stack:
+            lifetime = desktop.retain_process_lifetime(stack, 42, self.window['path'])
+            self.assertEqual(lifetime(), (100, 0))
+
+            def ended(handle, created, exited, kernel, user):
+                exited._obj.dwLowDateTime = 111
+                return self.times(handle, created, exited, kernel, user)
+
+            self.k.GetProcessTimes.side_effect = ended
+            self.assertEqual(lifetime(), (100, 111))
+            self.k.OpenProcess.assert_called_once_with(desktop.QUERY_SYNC, False, 42)
+            self.k.CloseHandle.assert_not_called()
+        self.k.CloseHandle.assert_called_once_with(900)
+
+    def test_launcher_mismatch_closes_handle_without_binding(self):
+        with ExitStack() as stack:
+            self.assertIsNone(desktop.retain_process_lifetime(stack, 42, 'other.exe'))
+            self.k.CloseHandle.assert_called_once_with(900)
+        self.k.CloseHandle.assert_called_once()
 
     def test_input_language_for_window_reads_owning_thread_layout(self):
         self.u.GetKeyboardLayout.return_value = 0x4090409

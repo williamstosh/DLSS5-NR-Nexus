@@ -124,6 +124,8 @@ python -B tools/game-test/nvidia_pc_latency.py <运行目录> --ocr <本地 OCR.
 
 [reflex_timing.py](reflex_timing.py) 在离线分析时调用 `analyze(frames, events, pcl, periods, hz, multiplier=3)`，省略倍率可按每组实际张数统计。先按采集回执核对同一 ETL、PID、HWND、QPC 频率与无丢事件。传入按目标窗口和提交序号唯一关联的 `frames`（`tid/native/dxgi_start/dxgi_end/swapchain/screen_corrected/screen_basis`），Nexus 和 NVIDIA PCL 完整解码的 `events`、`pcl`（`pid/tid/qpc/name/properties`），以及 `name/start/end` 表示的左闭右开 QPC 窗口。校正依据为 `sync_dpc` 或 `nvidia_flip_request`，不以原始 MMIO 时间代替缺失值。运行 `python -B tools/game-test/test_reflex_timing.py` 验证合成样本。
 
+`unbatched_oob` 单列有 11/12 却缺 Marker 22 的 FrameID。按最早可见 OOB 记录归窗，完整组从 Marker 9 开始。`incomplete` 表示 9→11/12→10 边界或线程不完整，`unmatched` 表示无法唯一核对物理提交。传入同 PID 的原始 DXGI Present 42/43 事件后，逐对确认同线程、同交换链及 S_OK 后记为 `submitted`，所有提交均匹配校正送显才记为 `displayed`。仅有唯一成功主机回执时才比较 `submitted` 和 `reported`，前者较少则 `short=true`。此类组不推断 B/I，不进入 `groups` 或 `samples`。窗口 `unbatched_oob_tokens` 列出 ID，并令 `base` 节奏留空。`group_coverage_complete` 要求存在 Marker 22、每批完整匹配且无缺口。
+
 `periods` 按窗口名给出统计。每个 Marker 22 批次须有同线程同 FrameID 的 11/12 对，各自夹住唯一 DXGI 提交并逐相确认校正显示时间。按 Marker 8 划窗。单发送者下，前次回传至本次之间只有一个 PCLStatsInput 且能关联同帧后续批次时计入 `linked`。按实际倍率查看 `input_to_outputs`，`input_to_base` 以 Streamline 组末为基础帧位置。`groups/samples/rejected` 分别保留帧组、有效样本和排除原因。输入事件是 PCL 软件探针，标记区间反映调用点，是否包含实际游戏模拟需独立验证。帧组时序不能确认像素内容、面板发光或鼠标响应。
 
 游戏和 Nexus 同时运行 PCL 时，`inputs` 和 `pings` 包括双方。只有一方按窗口消息 `MsgId` 发送、另一方按线程 `IdThread` 发送，且 DEV 记录能逐次确认私有通知取走、同代同源回送和主机成功交付，才将私有样本计入 `linked`。这类 `samples` 另有目标线程 `ping_thread` 和窗口取走时刻 `removed_qpc`。游戏回送、缺少回执或无法区分来源的探针不计入。两个时钟各有自己的模拟起点，跨来源比较需先核清帧归属。
@@ -137,6 +139,25 @@ DEV 的 `NRNexusXeFGGpu` 提供者还可核对下列输入事件。采集方式�
 - `StreamlineWindowInput` 记录窗口线程已取走的消息。`Message=0` 时，非零 `Token` 标识调度唤醒，非零 `PingThread` 标识窗口已取走从私有 PCL 线程转来的通知。`PollBeginQpc` 是这次处理在锁内检查等待条件前的 QPC，事件时间是处理结束时刻，差值包含等待与少量记账开销。`SubmittedOnRemove` 和 `Submitted` 分别是进入和离开这次处理时已开始提交的最大源序号。255 和 256 分别是原始输入通知和按键按下消息，不记录键值或鼠标数据。直接由窗口接收时，`Message` 非零且等于 `PingId` 才是 PCL 探针。`Started / Completed / Submitted` 是生产者的源序号，分别对应提前开始等待、分离线程成功唤醒并标记、开始提交。`Trial` 是最近探测的源，`Lead` 为 0 未定、1 独立完成等待、2 独立提交、3 未见进展或 4 仅观察到下一次等待开始。`MotionVotes` 的 +2／−2 表示两次动作的运动矢量或相邻基础画面的颜色变化分别支持后一帧／首个可用帧，单次或无结论时沿用生产者的进度判断。
 - `StreamlineInputMotion` 记录已完成回读的运动幅度，按 `Epoch`、输入源 `Pair` 和源序号 `Sequence` 区分两张候选画面。单次输入比较 `Pair`、`Pair+1`。连续输入结束后，以末次输入为 `Pair`，比较 `Pair+1`、`Pair+2`。`LastInput` 表示最近输入可对应的最早源，`Metric=0` 时 `Magnitude` 是半精度归一化运动幅度的原始位，`Metric=1` 时是统一到 10 位范围的 RGB 差值，均为采样区域的中位数。`GuideValid` 表示同一源是否另有可用的运动矢量，`GuideMagnitude` 使用与 `Metric=0` 相同的单位。直接模型在两次 RGB 差值均小于 16 且同源引导均有效时才改用这一对引导，`Metric` 仍描述主采样。`MotionVotes` 为处理该次回读后的值。该事件不包含原始图像或输入载荷。
 - 以相同 `Epoch` 及 `PingSource` 对应 `StreamlineLatencyPing.Sequence`，确认 `Result=0` 后，再按 `Token` 核对 PCL 的 Marker 8 和呈现批次。不要从窗口通知或运动采样推断哪些像素已经响应输入。
+
+### Streamline 分相画面取证（DEV）
+
+DEV `status.state.streamline` 仅报告当前独立 DXGI 输出的新鲜回执，`submitted_multiplier` 为最近完整的驱动异步提交组倍率，`sdk_group_multiplier` 为 SDK 当组回报（1 为仅基础帧，未确认为 null）。F11 优先显示提交组，在提示中区分来源。DEV 事件 `StandaloneXeFGStreamline` 的 `SubmittedToken` 和 `SubmittedMultiplier` 指向前一组，游戏原生输出用 `NativeGameMfgSubmission` 的同名字段。计数为 0 表示本次无可用样本。`dynamic` 包括驱动动态模式，`driver_dynamic` 来自设备的动态控制状态（查询不可用时为 null），`startup_maximum` 记录私有插件启动时读取的 Nexus 上限（0 表示未提供），`reflex_limit_us` 为应用的 Reflex 间隔（可能沿用游戏设置），`reflex_limit_refused` 标明附加限制被拒绝。`tensor_requested` 表示请求 XeSS-FG 的 Tensor Core 加速，`tensor_active` 仅在同组记录到内核启动且 SDK 确认生成输出时为真。游戏侧的 `state.output_framerate.sdk_group_multiplier` 单独来自当前输出的 Streamline 状态，只有一次查询间隔覆盖单个已知基础帧时才显示组倍率。两者均不替代帧率窗口内的 `observed_multiplier`，实际送显仍须核对 ETW。
+
+[phase_capture.py](phase_capture.py) 供受保护的 CaptureScript 在独立画质时段调用。先按上文核实 DEV 候选、场景、前台窗口及设置，在封存目标前写入 `phase_capture.sha256`（该模块的 SHA-256）和 `phase_capture.steps`。每步指定唯一的 `name`、`phase_frames`（1–12 个源帧组），可同时指定 `phase_x`、`phase_y`，默认截取中心 192×96 区域。`continuous=true` 为连续慢转，省略或为 `false` 时急转。仅限《女鬼桥》DX11／DX12 和《迷失》已验证进档的 3840×2160 客户区。采集会转镜、增加 GPU 拷贝和管道传输，避开性能和延迟对比时段。
+
+在已有 `vfg_capture.trace` 范围内创建受管理的 `capture-review/`，每步由外层脚本设置并稳定后执行下列调用。`out` 为本次 runner 输出目录，`settings` 为需逐项匹配 DEV 当前值的非空设置字典。外层继续负责跟踪、采集完成回执、退出和恢复。
+
+```python
+periods.append(phase_capture.capture_phases(out, __file__, step, settings))
+runner.dump(out / "periods.json", periods)
+```
+
+客户端通过 `dlss_mfg_phase_probe` 发送同一 `capture_id` 的 `arm`、`status`、`read` 和 `cancel`。从 `recording` 到 `draining` 后，只有每次相关命令录制均有一次有效提交并完成，才进入 `ready`。按平面编号和 24 KiB 对齐的字节偏移读取，结束后确认释放。失焦、超时、未退役或身份变化按采集失败处理。不要启用管道原文日志。每步的 `<name>_phases.json` 保存身份、时序、输入、阶段和哈希，像素只写入 `capture-review/<name>_phases/planes.raw`，随本次复核收尾。
+
+保护恢复完成后、释放原图前调用 [phase_report.py](phase_report.py) 的 `analyze(out, events, timing, etl_sha256=..., periods_sha256=...)`。传入已核对无丢事件、同一 PID 和目标交换链的上文 `events`、不限制倍率的 `reflex_timing.analyze` 返回值，以及解码时记录的 ETL 和 `periods.json` 哈希。依赖 NumPy，可选 `preview(name, image)` 回调接收 Pillow 内存拼图。ETW 开始与停止可能超出采集时间。报告用 `excluded_events`、`excluded_groups` 记录时间窗外的同进程事件和不完整落在窗口内的显示组。按同代连续源序号比较前一基础帧、各插帧、当前基础帧。`repeats_previous` 和 `repeats_current` 列出区域 RGB 完全重复的时相，忽略 Alpha。静止区域本身可能相同。`exact_group` 核对唯一的源、Token、请求、记录掩码和实际送显张数，不能证明合成前 ROI 等于面板最终像素。
+
+原型已在《女鬼桥》DX12 的 DLSS-G、XeSS-FG、NVIDIA VFG 固定及动态倍率下完成慢转和急转实机采集。公共脚本已在同一 DX12 场景用双 Pass NVIDIA VFG 复核固定 3× 和动态 4×，其他入口仍待实机核对。运行 `python -B tools/game-test/test_phase_probe.py` 检查替身采集、异常退出和分组归约。
 
 ## 通用大转镜采集
 
@@ -160,6 +181,7 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 
 《巫师 3》脚本 smoke 在进档稳定后、采集前查询一次游戏当前的超分和补帧状态。仅当游戏公开脚本包含所需查询函数且未预装同名桥时，runner 才把只读 [查询脚本](mods/NRNXTestUpscaler.ws) 加入本次临时桥，随桥一起校验和移除。`target.json` 中 `witcher_upscaler_probe` 表示是否启用查询。
 `game-upscaler.json` 的 `enabled` 记录游戏报告的 DLSS、FSR、XeSS、TAA、RR、各自的补帧和 PT／RT 开关，`fsr_version` 保留游戏报告的版本或空串，`graphics_aa_mode` 为 Graphics 菜单返回值。用 `request_id` 关联 `events.jsonl` 中的桥接回执。游戏所选的入口和 Nexus 接管后实际执行的超分分别核对。
+若游戏的 `engine/game.ws` 提供无参布尔查询 `GetDLSSGEnabledDynamic()`，本轮临时脚本会一并查询，`target.json` 的 `witcher_dlss_fg_dynamic_probe` 记录是否加入查询。`enabled.dlss_fg_dynamic` 只表示游戏请求动态倍率的开关状态。字段缺失表示未知，驱动覆盖及实际送显倍率需另行核实。
 
 片头跳过只使用实际识别到的“跳过”提示及现有 Space 输入；没有提示时继续在原预算内等待，不安装或依赖强制跳过片头的 Mod。
 
@@ -175,7 +197,7 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
     --exit-reserve-seconds 60 --stage-timeout-seconds 60
 ```
 
-新准备的目标默认使用开发脚本接口，`--development-control` 保留兼容。ReShade／NR Nexus 界面的功能操作和参数切换调用与生产 UI 相同的业务入口，不通过 OCR／Computer Use 点按钮；缺少命令或开发接口时报告不可执行，不回退 UI。仅验收该界面的玩家点击流程时使用 `--ui-validation`，目标同时记录 `static_capture.ui_validation=true` 和 `dev_control=false`。游戏界面和启动过场沿用各自已验证流程。接口客户端 `tools/dev_control.py` 只依赖 Python 标准库，连接 `\\.\pipe\nr-nexus-dev-<pid>`；每帧为 4 字节小端长度和最多 64 KiB 的 UTF-8 JSON。连接等待、OVERLAPPED 读写、部分帧和确认往返共用有界 deadline。客户端核对管道服务 PID，并在请求前后核对 `owned-process.json.created` 的原始 Windows FILETIME；`--process-created` 使用该整数的十进制字符串，不转换成 Unix 时间。接口需由开发候选显式启用；本说明不授予安装或游戏启动权限。
+新准备的目标默认使用开发脚本接口，`--development-control` 保留兼容。ReShade／NR Nexus 界面的功能操作和参数切换调用与生产 UI 相同的业务入口，不通过 OCR／Computer Use 点按钮；缺少命令或开发接口时报告不可执行，不回退 UI。仅验收该界面的玩家点击流程时使用 `--ui-validation`，目标同时记录 `static_capture.ui_validation=true` 和 `dev_control=false`。游戏界面和启动过场沿用各自已验证流程。接口客户端 `tools/dev_control.py` 只依赖 Python 标准库，连接 `\\.\pipe\nr-nexus-dev-<pid>`；每帧为 4 字节小端长度和最多 64 KiB 的 UTF-8 JSON。连接等待、OVERLAPPED 读写、部分帧和确认往返共用有界 deadline。尚未打开管道时，遇到实例正在关闭（WinError 232）可在原时限内重新连接。进入传输后不重发变更，结果未知时只按原请求 ID 查询回执。客户端核对管道服务 PID，并在请求前后核对 `owned-process.json.created` 的原始 Windows FILETIME；`--process-created` 使用该整数的十进制字符串，不转换成 Unix 时间。接口需由开发候选显式启用；本说明不授予安装或游戏启动权限。
 
 对重建／重启验收，使用 DEV `set NRIndependentFGBackend` 走补帧引擎菜单的持久化入口（0 AMD FSR、1 Intel XeSS-FG、2 NVIDIA VFG、3 NVIDIA DLSS MFG）。回执 `state.settings` 是已保存的下次选择，当前输出须看已安装的引擎和交付。受保护实机结束前恢复原设置。
 
@@ -291,13 +313,15 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 
 `NRGpuTimers=1` 也发布 DX12 独立 XeFG 的 `Dx12NrPresentGpuStages`。用 `SourceGeneration / SourceSequence` 关联 `StandaloneXeFGDx12NrWrite.Epoch / Sequence`；GPU Begin/End 及 `TotalUs / EvaluateUs / EvaluationMask` 来自同一已完成的 NR 列表。GPU 时钟跨度含期间调度，并非所有 kernel 的独占 GPU 时间。
 
-如果专门调查原游戏 Reflex API，可在未接管 Reflex 时（包括保留游戏原生补帧且 Nexus 选择自身输入的对照）同时开启 DEV 提供者 `NRNexusXeFGGpu` 和 `NRNexusGameReflexObservationControl`（`{170EC09D-DE31-4F42-85F1-8B8579381706}`，级别 5）后观察 `slReflexSleep`。`NativeFgReflexObservationAttached` 记录实际钩子安装数和时间；安装前的调用不可观察。用 `NativeFgReflexGameSleep.FrameToken` 关联游戏标记；仅出现 `OriginalSleepBeginQpc / OriginalSleepEndQpc` 的记录才代表本次直接透传，返回结果及 CPU 调用耗时与物理基础帧扫描分别计算。`NativeFgReflexGameOptions` 只记录观察后实际经过的设置。 对实际 pre-FG 链另有最多两次 `NativeFgReflexDriverSleepStatus`，从同一游戏命令列表的 D3D12 设备只读当前 NVAPI sleep 状态；只在 `NvapiResult=0` 时解释返回字段，与游戏 Ping8 和实际扫描各自独立。既有低延迟转接行为保持原流向。被动观察会使 Sleep 与 SetOptions 竞争同一把锁；常规 GPU/出屏性能采集不要开启这个观察提供者。专门对照请分别重启两臂，避免同一已安装 detour 的进程混用。
+如果专门调查原游戏 Reflex API，可在未接管 Reflex 时（包括保留游戏原生补帧且 Nexus 选择自身输入的对照）同时开启 DEV 提供者 `NRNexusXeFGGpu` 和 `NRNexusGameReflexObservationControl`（`{170EC09D-DE31-4F42-85F1-8B8579381706}`，级别 5）后观察 `slReflexSleep`。`NativeFgReflexObservationAttached` 记录实际钩子安装数和时间；安装前的调用不可观察。用 `NativeFgReflexGameSleep.FrameToken` 关联游戏标记；仅出现 `OriginalSleepBeginQpc / OriginalSleepEndQpc` 的记录才代表本次直接透传，返回结果及 CPU 调用耗时与物理基础帧扫描分别计算。`NativeFgReflexGameOptions.CapUs` 是游戏送入的原始上限。常规路径的 `NativeFgReflexGameOptions` 和 `NativeFgReflexGameSleep` 在 `LimitKnown=1` 时提供最后成功配置的间隔 `AppliedLimitUs`，零为该设置未额外限帧。`LimitRefused` 记录请求被拒，仍应对照游戏原值和实际显示。被动观察、另一路输出器负责等待或已转交时均不能据此推断当前驱动上限。 对实际 pre-FG 链另有最多两次 `NativeFgReflexDriverSleepStatus`，从同一游戏命令列表的 D3D12 设备只读当前 NVAPI sleep 状态；只在 `NvapiResult=0` 时解释返回字段，与游戏 Ping8 和实际扫描各自独立。既有低延迟转接行为保持原流向。被动观察会使 Sleep 与 SetOptions 竞争同一把锁；常规 GPU/出屏性能采集不要开启这个观察提供者。专门对照请分别重启两臂，避免同一已安装 detour 的进程混用。
 
 排查启动期的 `DXGI_ERROR_INVALID_CALL` 时，从首次 Present 前开启同一提供者。对同一 `Receiver`，用 `StandaloneXeFGRelayStatus` 的 `Generation / Attempt` 关联 `Dx11ApplicationPresent`，用 `Epoch / Sequence / PresentId` 关联导引和 Intel 回执。若出现 `StandaloneXeFGRelaySourceRejected`，对照同名的 `Previous` 字段核对倒序、重复或切换时钟。新前端按缓冲代次和应用尝试号核序，旧前端两项均为零时仍按逻辑源号核序。此事件只覆盖应用源顺序检查。
 
 在 DEV 版采集同一提供者的 `StandaloneXeFG*` 事件时，按同进程、同窗口、`Epoch / Sequence` 和非零 `SrCapture` 关联本次 SR 的运动与深度。用 `NrEvaluate` 的 `Accepted / NativeMotion / NativeDepth` 和 `BoundMotion / BoundDepth` 核对各遍 NGX 调用的实际绑定。DX11 另核 `NrCopy11` 的 `TwinMotion / TwinDepth`、`BridgeFence / BridgeValue`、`ApplicationColor` 和桥 GPU 完成记录。DX12 用 `Dx12Source` 的 `SrCapture`、`SnapshotMotion / SnapshotDepth` 对照私有快照与实际 NR 绑定。`SrQueue / PresentQueue` 不同须核对 `GameWaited`（游戏已有 Signal / Wait）与 `PrivateOrdered`（消费前私有快照已完成或已安排队列同步）。`OrderedAssociation` 表示同窗有序关联。`SrOutput` 与 `FinalCopySource` 不同还要看 `SrReadTransition`，它只证明读状态转换，不能判定后处理的逐像素来源。用 `GuideSource` 的 `SrMotion / SrDepth` 追溯原始输入，并用 `ColorVersion`、`InputMotion / InputDepth` 和导引围栏与 `GuideAccepted` 对齐。后者记录 Intel 接纳的资源、运动比例、有效尺寸、抖动、深度方向和重置。前者的 `NativeOnly=1` 表示使用原生专用适配器，`EstimationAllowedSources` 为该上下文重置后允许估算的源累计数，不能换算成估算调用次数。`CameraDecision` 中仅在 `CameraValid` 时解读 `CameraDomain`，0 为场景相机，1 为原生 SR 输入配近似相机，2 为估算输入配虚拟相机。`ReadStage / FitCode` 保留相机读取结果。按 `PresentId` 继续核对 Intel 回执和实际显示事件，资源接纳本身不计上屏。
 
 启用游戏原生补帧输入时，用同一 DEV 提供者在应用 Present 观察 `NativeFgGuideInput`（已选输入、最近一次 Streamline 模式请求／转发、当前实际前端）、`NativeFgGuidePacket`（交付前的同帧资源与参数；无 token 用 UINT64_MAX）、`NativeFgGuideSubmit`（本帧是否重置、读取提交与各自预热完成情况）及 `NativeFgGuideDelivery`（已提交的 M/D 和读取栅栏）。以 `Frontend / Epoch / Sequence` 关联后续 `StandaloneXeFGNrEvaluate` 和 `StandaloneXeFGDx12Source`，再核对插帧与实际扫描。仅有输入请求或抓取事件不计交付。FFX 路径的 `NativeFgFfxConfigure` 记录游戏意图、转发与实际返回，`NativeFgFfxPrepare` 和 `NativeFgFfxState` 对照 API 实例、帧 ID、资源声明、列表追踪及创建上限。旧 FSR 3.0 的 `NativeFgFsr30State` 对照实际 DX12 后端、创建／接管的上下文、开关与同帧 Upscale 已交付资源。游戏原生 XeSS-FG 入口的 `NativeFgXeState` 记录开关请求与转发、SDK 返回、原生资源标记、常量及 Present ID 回调累计值。`StandaloneXeFGIngressPrepare` 对照提交时的补帧资格、基础帧与可选层格式、无 HUD 和 UI 实际来源。`NativeFgNrAdmission` 记录游戏原生 DLSS-G 的 Present NR 首个准入或拒绝结果、显示输出归属和已记录 Pass，无需打开改变处理路径的实验选项。ETW 同线程的 NativeFgNrInputFrame 区分 NGX 和 SDK 观察到的帧标识，NativeFgTagConflict 列出冲突项的有效性和各实际资源匹配。ReShade 日志的 `XeFG input bind / receiver / destroy` 关联游戏上下文及其交换链交接与销毁返回。`NativeFgExplicitQueues` 记录最近一次 DXGI ResizeBuffers1 的队列、节点和返回码，`NativeFgPresentOwner` 用于对照该窗口当前背缓注册、源帧序号、独占送显资格和有效 Present。
+
+游戏原生 DLSS-G 在 DEV 跟踪中用 `NativeGameMfgEvaluate` 记录每相 NGX 调用。按同一输出线程的 PCL 9/10 区间关联 `BeginQpc/EndQpc`、`MultiFrameCount/Index` 与 `NgxResult/Success`，用 PCL 11/12 和实际送显检查交付。仅首相读取相机 Up、Right、Fwd 的 XYZ，`CameraReadMask/CameraValidMask` 均为 511 才有完整有效值。开关读不到记为 −1。`DisableBufferBound` 只表示已绑定禁插缓冲，未回读 GPU 内容。
 
 `Dx12ApplicationPresent` 用同一计时提供者记录各 DX12 独立前端的游戏 Present。以 `SourceEpoch/SourceSequence` 关联输出，`SlotBeginQpc→SlotReadyQpc` 包含颜色和 GUI 槽位的读者等待，`ClosedColorQpc→GuideResolvedQpc` 是应用源帧处理回调，`GuideResolvedQpc→OwnerEnterQpc` 是输出后端准备；`OwnerEnterQpc→OwnerReturnQpc` 则是后端 Present 调用。重试复用旧输入时准备字段为零。
 
@@ -334,6 +358,7 @@ XeFG Auto 使用同一 `NRNexusXeFGGpu` 提供者的 `StandaloneXeFGDynamicGroup
 
 - `StandaloneXeFGTensor` 的 `Launches` 和 `SubmittedLaunches` 分别在命令列表正常关闭、底层队列接收返回后累计。按同一上下文计算增量，遇到重建须分段。结合 `Fallbacks`、真实围栏和输出像素判断，提交数不能替代 GPU 完成时间。
 - `StandaloneXeFGOutputPresent.IngressBase` 为真时，2× 的 I 已进入快照，完整组已确认，实际基础帧使用同源入站颜色。`HandoffQpc` 取这次 I 的回调，`Sequence` 仍为组尾 B 的序号。用 Intel `ProxyPresent` 和 `DxgiPresent` 的 `PresentMonFrameId` 独立核对迟到的 B，不能再把它计作一次物理送显。
+- 通过 DEV 的 `StandaloneXeFGStreamline` 比较进入私有代理前后的 `SourceSync / SourceFlags` 与 `ProxySync / ProxyFlags`，`VSyncSupported` 是 SL 返回的能力。游戏自带 SL 的 `NativeGameMfgVSync` 只在 VRR 样本更新时发出。`RequestVSync` 表示本次提升请求，`Handled` 表示插件接管，`DriverIntervalUs` 为驱动的基础帧周期，`ReflexLimitUs` 按输出帧计。应用控制时 `DriverVSync` 可以为 0。对照实际刷新率、FrameView 送显与丢弃记录，勿按这些请求或下层 DXGI 参数推定同步生效。
 - Streamline 的 `StandaloneXeFGOutputPresent.PresentEnterQpc / PresentReturnQpc` 包含会话提交和输入退役。要测 NVIDIA 代理本次真实调用，使用 `StandaloneXeFGStreamline.ProxyPresentBeginQpc / ProxyPresentEndQpc`。没有实际调用时两值均为零。
 - `StandaloneXeFGSdkPaceSpan` 在 DEV 版的已验证 Intel 运行库接入中记录未安装独立驱动控制器时，Intel 内部排帧调用自身的 `BeginQpc / EndQpc`。按生产线程与生成相位关联虚拟接收者的回调，区分 SDK 的同步等待、快照准备和 Streamline 的物理送显。此事件不修改排帧，不记录玩家输入。
 - `StandaloneXeFGStagedSourceUnavailable` 记录暂缓接收下一源的原因。按 `Output` 对齐已有快照／输出事件，用 `Confirmed / Enqueued / Submitted` 区分 SDK 回调未齐与已入队；`Pending` 是仍在软件输出队列或送显调用中的图像数。它不表示物理画面已上屏。

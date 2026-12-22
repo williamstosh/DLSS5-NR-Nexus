@@ -47,10 +47,84 @@ def dual_trace():
     return frames, [host, receipt, removed], pcl
 
 
+def unbatched(count=1, reported=2, token=42, offset=0):
+    frames, events, pcl = trace(count, token, offset)
+    events[0]["properties"].update(Confirmed=1, Reported=reported, Result=0, Stage="present")
+    for frame in frames:
+        for code, qpc, fields in ((42, frame["dxgi_start"], dict(pIDXGISwapChain=24, Flags=512)),
+                                  (43, frame["dxgi_end"], dict(Result=0))):
+            events.append(dict(pid=123, tid=7, provider="DXGI", name="Present", id=code,
+                               qpc=qpc, properties=fields))
+    return frames, events, [e for e in pcl if e["properties"].get("Marker") != 22]
+
+
 PERIODS = [dict(name="turn", start=1, end=100)]
 
 
 class TimingTests(unittest.TestCase):
+    def test_unbatched_short_output_does_not_bridge_neighboring_batches(self):
+        for actual, reported in ((1, 2), (2, 3), (1, 3)):
+            with self.subTest(actual=actual, reported=reported):
+                rows = [a + b + c for a, b, c in zip(trace(), unbatched(actual, reported, offset=50),
+                                                      trace(token=43, offset=100))]
+                periods = [dict(name="all", start=0, end=180), dict(name="before", start=0, end=60),
+                           dict(name="middle", start=60, end=61), dict(name="after", start=61, end=180)]
+                result = analyze(*(x[::-1] for x in rows), periods, 1000)
+                json.dumps(result, allow_nan=False)
+                self.assertEqual(result["counts"]["unbatched_oob_tokens"], 1)
+                self.assertEqual([g["token"] for g in result["groups"]], [41, 43])
+                self.assertEqual([s["token"] for s in result["samples"]], [41, 43])
+                gap, = result["unbatched_oob"]
+                self.assertEqual((gap["token"], gap["tid"], gap["start_qpc"], gap["status"]), (42, 7, 60, "displayed"))
+                self.assertEqual((gap["reported"], gap["submitted"], gap["short"]), (reported, actual, True))
+                self.assertEqual(gap["screens"], [74 + i * 10 for i in range(actual)])
+                windows = result["periods"]
+                for name in ("all", "middle"):
+                    self.assertEqual(windows[name]["unbatched_oob_tokens"], [42])
+                    self.assertFalse(windows[name]["group_coverage_complete"])
+                    self.assertIsNone(windows[name]["base"]["fps"])
+                    self.assertIsNone(windows[name]["base"]["one_percent_low"])
+                for name in ("before", "after"):
+                    self.assertEqual(windows[name]["unbatched_oob_tokens"], [])
+                    self.assertTrue(windows[name]["group_coverage_complete"])
+                self.assertEqual((windows["all"]["batches"], windows["all"]["groups"]), (2, 2))
+                self.assertIsNotNone(windows["all"]["display"]["fps"])
+
+    def test_unbatched_physical_submission_and_display_are_separate(self):
+        frames, events, pcl = unbatched(2, 3)
+        for evidence in (frames[:1], [frames[0], dict(frames[1], screen_corrected=21)],
+                         [frames[0], dict(frames[1], screen_basis="unknown")]):
+            gap, = analyze(evidence, events, pcl, PERIODS, 1000)["unbatched_oob"]
+            self.assertEqual((gap["status"], gap["submitted"], gap["short"]), ("submitted", 2, True))
+            self.assertIsNone(gap["screens"])
+        for hosts in (events[1:], events + [events[0]]):
+            gap, = analyze(frames, hosts, pcl, PERIODS, 1000)["unbatched_oob"]
+            self.assertEqual((gap["status"], gap["submitted"]), ("displayed", 2))
+            self.assertIsNone(gap["reported"])
+            self.assertIsNone(gap["short"])
+
+    def test_unbatched_rejects_capture_edges_foreign_or_reused_presents(self):
+        frames, events, pcl = unbatched()
+        for bad in (pcl[:-1], [e for e in pcl if e["properties"].get("Marker") != 9], pcl[:-2] + pcl[-1:],
+                    pcl + [pcl[-1]], pcl[:-1] + [dict(pcl[-1], tid=4)]):
+            gap, = analyze(frames, events, bad, PERIODS, 1000)["unbatched_oob"]
+            self.assertEqual(gap["status"], "incomplete")
+            self.assertIsNone(gap["submitted"])
+        for bad in (events[:1], events + events[1:], events[:-1], [events[0], dict(events[1], tid=6), events[2]],
+                    [events[0], dict(events[1], qpc=12), events[2]],
+                    [events[0], dict(events[1], properties=dict(pIDXGISwapChain=24, Flags=1)), events[2]],
+                    [events[0], dict(events[1], properties=dict(pIDXGISwapChain=25)), events[2]],
+                    events[:-1] + [dict(events[-1], properties=dict(Result=1))]):
+            gap, = analyze(frames, bad, pcl, PERIODS, 1000)["unbatched_oob"]
+            self.assertEqual(gap["status"], "unmatched")
+            self.assertIsNone(gap["short"])
+        other = trace(1)[2]
+        mixed = analyze(frames, events, pcl + other, PERIODS, 1000)
+        self.assertEqual([g["token"] for g in mixed["groups"]], [41])
+        self.assertEqual(mixed["unbatched_oob"][0]["status"], "unmatched")
+        with self.assertRaises(ValueError):
+            analyze(frames, [events[0], dict(events[1], pid=456), events[2]], pcl, PERIODS, 1000)
+
     def test_multiple_rates_and_threads_with_overlapping_present(self):
         for count in range(2, 7):
             with self.subTest(count=count):

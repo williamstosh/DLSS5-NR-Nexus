@@ -451,8 +451,56 @@
   status = control::Snapshot();
   check(!status["output_framerate"]["available"].get<bool>() && status["output_framerate"]["fps"].is_null()
           && status["output_framerate"]["fps_mad"].is_null() && status["output_framerate"]["observed_multiplier"].is_null()
+          && status.at("output_framerate").at("sdk_group_multiplier").is_null()
           && status["output_framerate"]["identity"] == 0 && !status["output_framerate"]["fg_off"].get<bool>(),
       "an unavailable output source cannot publish valid frame rate or observed multiplier values");
+  {
+    namespace panel = renodx::addons::dlss5::ui::independent_fg_panel;
+    namespace backend = renodx::addons::dlss5::temporal_backend;
+    const auto previous = runtime::independent_fg_enabled.exchange(2);
+    const auto key = reinterpret_cast<const void*>(output_runtime.output.swapchain);
+    const auto [entry, inserted] = runtime::present_streams.try_emplace(key);
+    check(inserted, "phase status owns its isolated application stream");
+    auto& stream = entry->second;
+    stream.application_output = output_runtime.output;
+    stream.temporal_fg_owner = true;
+    stream.temporal_registered_frontend = output_runtime.output.swapchain;
+    stream.temporal_fg_status = backend::WindowResult::WARMING;
+    stream.temporal_fg_status_ns = runtime::SteadyNowNs();
+    auto& actual = stream.temporal_fg_ui;
+    actual.owner = panel::Owner::NEXUS_DLSS_MFG;
+    actual.first_color_read_submitted = actual.generation_scheduled = true;
+    actual.dlss_rate = backend::dlss_mfg::LiveRateStatus{
+        .delivered = 3, .driver_status_valid = true, .driver_dynamic = true, .reflex_limit_us = 10204,
+        .tensor_requested = true, .tensor_active = true, .submitted = 2};
+    const auto snapshot = control::Snapshot();
+    check(snapshot.at("streamline").at("sdk_group_multiplier") == 3
+            && snapshot.at("streamline").at("submitted_multiplier") == 2
+            && snapshot.at("streamline").at("dynamic") == true && snapshot.at("streamline").at("driver_dynamic") == true
+            && snapshot.at("streamline").at("reflex_limit_us") == 10204
+            && snapshot.at("streamline").at("tensor_requested") == true
+            && snapshot.at("streamline").at("tensor_active") == true
+            && snapshot.at("output_framerate").at("observed_multiplier").is_null(),
+        "SDK groups and Reflex configuration remain independent of measured FPS");
+    actual.generation_scheduled = false;
+    actual.dlss_rate->submitted = 0;
+    actual.dlss_rate->driver_status_valid = actual.dlss_rate->driver_dynamic = false;
+    actual.dlss_rate->reflex_limit_refused = true;
+    const auto pending = control::Snapshot().at("streamline");
+    check(pending.at("sdk_group_multiplier").is_null() && pending.at("submitted_multiplier").is_null()
+            && pending.at("driver_dynamic").is_null()
+            && pending.at("reflex_limit_refused") == true && pending.at("tensor_active") == false,
+        "an unconfirmed group retains the separate limit refusal");
+    actual.dlss_rate->delivered = 1;
+    check(control::Snapshot()["streamline"]["sdk_group_multiplier"] == 1, "a confirmed base-only group is explicit");
+    ++stream.application_output.generation;
+    check(control::Snapshot()["streamline"].is_null(), "a different output generation is not a fallback");
+    stream.application_output = output_runtime.output;
+    stream.temporal_fg_status_ns = runtime::SteadyNowNs() - rate::PresenterCadence::STALE_NS - 1;
+    check(control::Snapshot()["streamline"].is_null(), "a stale group does not survive in the DEV receipt");
+    runtime::present_streams.erase(key);
+    runtime::independent_fg_enabled = previous;
+  }
   const auto sampled_ns = runtime::SteadyNowNs();
   constexpr uint64_t output_context = 0xCEF0;
   const auto sdk_output = rate::RegisterXeFGOutput(0xCEF1, output_runtime.device.get_native(), output_context,
@@ -496,6 +544,7 @@
           && status["output_framerate"]["identity"] == output_context && !status["output_framerate"]["fg_off"].get<bool>()
           && status["output_framerate"]["window_serial"] == 4 && status["output_framerate"]["window_end_ns"] == sampled_ns
           && status["output_framerate"]["fps"] == 144. && status["output_framerate"]["fps_mad"] == 2.
+          && status.at("output_framerate").at("sdk_group_multiplier").is_null()
           && status["output_framerate"]["requested_multiplier"] == 4 && status["output_framerate"]["observed_multiplier"] == 3.6,
       "status carries the synthetic SDK observation identity, complete window and separate multiplier values");
   check(status["adaptive"]["output_fps"] == 144. && status["adaptive"]["gpu_ms"] == 2.

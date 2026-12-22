@@ -6,7 +6,7 @@
 ./tools/game-test/run-steam-game.ps1 -Game bg3-vulkan -Scene continue-save
 ```
 
-- 沿用现有 Steam `--skip-launcher` 启动配置，不写 Steam 设置，也不直启 `bg3.exe`。实际退出前仍核对本轮 Steam 请求、唯一 Steam Action、`LariLauncher`→Vulkan 的 Win32 父链、PID 和创建时间。
+- 沿用现有 Steam `--skip-launcher` 启动配置，不写 Steam 设置，也不直启 `bg3.exe`。实际退出前仍核对本轮 Steam 请求、唯一 Steam Action、`LariLauncher`→Vulkan 的 Win32 父链、PID 和创建时间。遇到启动器快速退出时，用本轮已持有的只读句柄确认父子进程的存活时间重叠。无法验证时停止自动操作。
 - `continue-save` 从本地 `.local/game-test/bg3-vulkan.json` 读取 `save_name`（Story 下完整存档目录名）和 `save_sha256`，或由 `-SaveName` 明确指定最新的存档目录名。原档须是唯一最新的剧情存档；已存在的图形配置和实际存档受保护。
 - 菜单按原实机：只在实际提示上按一次 Enter，同一「继续」控件连续两次稳定识别后点击一次。随后只看该局点击后新增日志，指定档进入 LoadLevel 再到服务端和客户端 Running。等到真场景才放行 `-CaptureScript`。
 - 已在独立帧生成测试中实测 Steam 绑定、Vulkan 菜单、指定存档进场、自动采集和恢复。启动时可能在同一窗口上重建交换链。首次读屏前会在原超时内确认窗口连续 6 秒未挂起，激活后仍逐次核对前台。不会在 DX11、启动参数弹框或未知菜单上发送替代输入。

@@ -219,6 +219,36 @@ inline Json Snapshot(bool include_spatial = false) {
   }
   const auto selected_output = MatchRuntimeOutput(monitor_runtime.load());
   const auto output = output_framerate::Read(selected_output, now);
+  // A routed SDK view can differ from the registered application swapchain.
+  // Never substitute a submission rate or a different output for a missing group.
+  Json streamline = nullptr;
+  if (selected_output && output.output == selected_output && independent_fg_enabled.load(std::memory_order_relaxed)) {
+    const auto registration = selected_output.view == 0 ? selected_output
+        : output_framerate::FindPresentColorOwnerForRoute(selected_output);
+    const auto entry = present_streams.find(reinterpret_cast<const void*>(registration.swapchain));
+    if (registration && entry != present_streams.end()) {
+      const auto& stream = entry->second;
+      const auto& actual = stream.temporal_fg_ui;
+      if (stream.application_output == selected_output && stream.temporal_fg_owner && stream.temporal_registered_frontend
+          && !actual.dlss_game_streamline && actual.dlss_rate
+          && output_framerate::internal::Fresh(stream.temporal_fg_status_ns, now, output_framerate::PresenterCadence::STALE_NS)) {
+        const auto group = MonitorStreamlineGroup::FromIndependent(
+            actual, stream.temporal_fg_status == temporal_backend::WindowResult::DISABLED);
+        if (group && !group->disabled) {
+          const auto& rate = *actual.dlss_rate;
+          streamline = {{"output_generation", selected_output.generation}, {"sampled_ns", stream.temporal_fg_status_ns},
+              {"sdk_group_multiplier", group->delivered ? Json(group->delivered) : Json(nullptr)},
+              {"submitted_multiplier", group->submitted ? Json(group->submitted) : Json(nullptr)},
+              {"dynamic", group->dynamic}, {"driver_dynamic", rate.driver_status_valid ? Json(rate.driver_dynamic) : Json(nullptr)},
+              {"startup_maximum", rate.startup_maximum}, {"dynamic_refused", rate.dynamic_refused},
+              {"tensor_requested", rate.tensor_requested},
+              {"tensor_active", group->delivered > 1 && rate.tensor_active},
+              {"reflex_limit_us", rate.reflex_limit_us}, {"reflex_limit_refused", rate.reflex_limit_refused},
+              {"native_vrr_preset_fps", rate.native_vrr_fps}};
+        }
+      }
+    }
+  }
   Json nvidia_vfg = nullptr;
   if (const auto selected = present_streams.find(reinterpret_cast<const void*>(selected_output.swapchain));
       selected_output && selected != present_streams.end() && selected->second.application_output == selected_output
@@ -540,6 +570,7 @@ inline Json Snapshot(bool include_spatial = false) {
           {"evidence", "requested_mode_not_activation"}}},
       {"adaptive_caches", std::move(caches)},
       {"nvidia_vfg", std::move(nvidia_vfg)},
+      {"streamline", std::move(streamline)},
       {"output_framerate", {{"available", output.available}, {"reason", output_framerate::ReasonText(output.reason)},
           {"source", output_framerate::SourceText(output.source)}, {"source_generation", output.source_generation},
           {"identity", output.identity}, {"fg_off", output.fg_off},
@@ -548,6 +579,7 @@ inline Json Snapshot(bool include_spatial = false) {
           {"fps", output.available ? Json(output.fps) : Json(nullptr)},
           {"fps_mad", output.available ? Json(output.fps_mad) : Json(nullptr)},
           {"requested_multiplier", output.requested_multiplier != 0 ? Json(output.requested_multiplier) : Json(nullptr)},
+          {"sdk_group_multiplier", output.sdk_group_multiplier != 0 ? Json(output.sdk_group_multiplier) : Json(nullptr)},
           {"observed_multiplier", output.available && output.observed_multiplier > 0. ? Json(output.observed_multiplier) : Json(nullptr)}}},
       {"disabled_resources_released", disabled_resources_released.load()}, {"overlay_open", hud_overlay_open.load()},
       {"plan", {{"valid", plan.valid}, {"reason", stage_plan::ReasonText(plan.reason)}, {"passes", std::move(passes)}}},
@@ -628,6 +660,9 @@ inline Json Execute(const Json& request) {
   const auto operation = request.find("op");
   if (operation == request.end() || !operation->is_string()) {
     return {{"id", *id}, {"ok", false}, {"status", "rejected"}, {"reason", "invalid_operation"}};
+  }
+  if (*operation == "dlss_mfg_phase_probe") {
+    return dlss_mfg_phase_probe::Execute(request, ProcessIdentityState(), queue_tracking_active.load());
   }
   if (*operation == "online_update") {
     if (last_request.is_object() && last_request["id"] == *id) {
