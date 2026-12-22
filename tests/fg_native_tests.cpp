@@ -965,6 +965,51 @@ namespace present_original_handoff_cases { inline int Run(const char* project_id
 #endif
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--lifecycle-log-routing") == 0) {
+    namespace nr = renodx::addons::dlss5;
+    using Level = reshade::log::level;
+    reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
+    nr::frame_contract_log::DeferredWrite writer;
+    const auto verdict = nr::ComputeNrVerdict({});
+    const auto card = nr::ui::ComputeStatusCard({.verdict = verdict});
+    native::emitted_any_verdict = false;
+    native::last_emitted_card = 0xff;
+    {
+      native::LifecycleBatch legacy(writer, true);
+      if (!native::LogLifecycle(&legacy, Level::warning, "legacy verdict")) return 2;
+      nr::gpu_timers::SafeLog(&legacy, Level::info, "legacy timer");
+      if (captured_logs.size() != 2 || captured_logs[0].first != static_cast<int>(Level::warning)
+          || captured_logs[0].second != NR_NEXUS_NAME ": legacy verdict"
+          || captured_logs[1].second != NR_NEXUS_NAME ": legacy timer") return 3;
+    }
+    writer.Stop();
+    {
+      native::LifecycleBatch stopped(writer, true);
+      if (native::EmitNrVerdict("teardown", verdict, false, &stopped)
+          || native::EmitStatusCard(card, "shutdown", &stopped)) return 4;
+      nr::gpu_timers::SafeLog(&stopped, Level::info, "rejected timer");
+      if (native::emitted_any_verdict.load() || native::last_emitted_card.load() != 0xff
+          || writer.Rejected() != 3 || captured_logs.size() != 2) return 5;
+    }
+    nr::frame_contract_log::DeferredWrite failed;
+    if (failed.Start(nullptr)) return 6;
+    {
+      native::LifecycleBatch unavailable(failed);
+      native::EmitHealthSummary(&unavailable);
+      if (failed.Rejected() != 1 || captured_logs.size() != 2) return 7;
+    }
+    // A separate legacy owner can still report the same verdict and card.
+    nr::frame_contract_log::DeferredWrite other;
+    native::LifecycleBatch retry(other, true);
+    if (!native::EmitNrVerdict("shutdown", verdict, false, &retry)
+        || !native::EmitStatusCard(card, "shutdown", &retry)
+        || captured_logs.size() != 4 || !native::emitted_any_verdict.load()
+        || native::last_emitted_card.load() != static_cast<uint8_t>(card.id)) return 8;
+    if (captured_logs[2].second.find("trigger=shutdown") == std::string::npos
+        || captured_logs[3].second.find("NR-CARD v1 ") == std::string::npos) return 9;
+    std::cout << "PASS case=lifecycle-log-routing evidence=CPU+MOCK\n";
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--core-parameter-family") == 0) return core_parameter_family_cases::Run();
   if (argc == 2 && std::strcmp(argv[1], "--adaptive-status") == 0) return adaptive_status_cases::Run();
   const auto run_edit_reuse_case = [argv](auto run, const char* evidence = "WARP+MOCK") {

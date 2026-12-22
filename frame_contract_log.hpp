@@ -6,27 +6,97 @@
 
 #include <windows.h>
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "runtime_lock.hpp"
 
 namespace renodx::addons::dlss5::frame_contract_log {
 
 // The ReShade host starts and stops the lane outside a rendering callback.
-// At most one diagnostic may be queued or inside ReShadeLogMessage.
+// Frame contracts keep their single slot, including time inside the host.
+// Lifecycle diagnostics share the worker but reserve a separate FIFO slot
+// per tick. A terminal snapshot follows earlier ticks in that same FIFO.
 class DeferredWrite {
+  struct Line {
+    int level;
+    std::string message;
+  };
+
+  struct Pending {
+    // Up to two lines per health row (64 rows), plus timers, telemetry and cards.
+    static constexpr std::size_t kMaxLines = 160;
+    static constexpr std::size_t kMaxBytes = 128 * 1024;
+    std::size_t bytes = 0;
+    std::vector<Line> lines;
+    std::atomic_bool ready = false;
+  };
+
  public:
+  class Batch {
+   public:
+    explicit Batch(DeferredWrite& owner, bool terminal = false) noexcept
+        : owner_(owner), epoch_(owner.stop_epoch_.load(std::memory_order_acquire)), terminal_(terminal) {}
+    Batch(const Batch&) = delete;
+    Batch& operator=(const Batch&) = delete;
+
+    ~Batch() {
+      if (!pending_) return;
+      pending_->ready.store(true, std::memory_order_release);
+      if (!SetEvent(owner_.wake_.load(std::memory_order_acquire))) {
+        owner_.failures_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+
+    // DllMain-only hosts never announce a writer lifecycle. Once a host
+    // does so, no rejection (including after Stop) may switch back to it.
+    bool LegacyHost() const noexcept {
+      return !owner_.managed_.load(std::memory_order_acquire);
+    }
+
+    // Only the first line of a tick touches the queue. Reserve before
+    // recording deduplication state, never while calling the host.
+    bool Post(int level, std::string message) noexcept {
+      try {
+        if (!std::exchange(attempted_, true)) pending_ = owner_.Reserve(epoch_, terminal_);
+        if (pending_ && pending_->lines.size() < Pending::kMaxLines
+            && message.size() <= Pending::kMaxBytes - pending_->bytes) {
+          pending_->lines.push_back({level, std::move(message)});
+          pending_->bytes += pending_->lines.back().message.size();
+          return true;
+        }
+      } catch (...) {
+        // Allocation failure has the same reporting contract as a full queue.
+      }
+      owner_.rejected_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+
+   private:
+    DeferredWrite& owner_;
+    std::shared_ptr<Pending> pending_;
+    std::uint64_t epoch_;
+    bool terminal_;
+    bool attempted_ = false;
+  };
+
+  std::uint64_t Rejected() const noexcept { return rejected_.load(std::memory_order_relaxed); }
+  std::uint64_t Failures() const noexcept { return failures_.load(std::memory_order_relaxed); }
+
   ~DeferredWrite() {
     if (const auto wake = wake_.load(std::memory_order_relaxed)) CloseHandle(wake);
   }
 
   bool Start(HMODULE host) {
+    managed_.store(true, std::memory_order_release);
     if (host == nullptr || HoldingRuntimeLock() || InsideDllMain()) return false;
 
     const auto epoch = stop_epoch_.load(std::memory_order_acquire);
@@ -85,6 +155,7 @@ class DeferredWrite {
   }
 
   void Stop() noexcept {
+    managed_.store(true, std::memory_order_release);
     // The manager may notify only once. Publish even under a caller's lock
     // and never wait on Start, the queue, or a host log write.
     stop_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -102,6 +173,9 @@ class DeferredWrite {
     std::string message;
     std::uint64_t epoch = 0;
     bool busy = false;
+    std::array<std::shared_ptr<Pending>, 10> batches{};
+    std::size_t first = 0;
+    std::size_t count = 0;
 
     ~Work() {
       if (host != nullptr) {
@@ -115,34 +189,65 @@ class DeferredWrite {
     }
   };
 
+  std::shared_ptr<Pending> Reserve(std::uint64_t epoch, bool terminal) {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !work_ || work_->epoch != epoch
+        || stop_epoch_.load(std::memory_order_acquire) != epoch) return {};
+    // Reserve space for both device teardown and a final shutdown snapshot.
+    if (work_->count >= work_->batches.size() - (terminal ? 0u : 2u)) return {};
+    auto pending = std::make_shared<Pending>();
+    work_->batches[(work_->first + work_->count) % work_->batches.size()] = pending;
+    ++work_->count;
+    return pending;
+  }
+
   static DWORD WINAPI Write(void* data) {
     std::unique_ptr<Work> work(static_cast<Work*>(data));
     auto* const owner = work->owner;
+    const auto write = [&](int level, const std::string& message) {
+      try {
+        // Null module: use the public log without the add-on registration entry.
+        work->write(nullptr, level, message.c_str());
+      } catch (...) {
+        owner->failures_.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+    bool wait = true;
+    bool last_contract = false;
     for (;;) {
-      const bool woke = WaitForSingleObject(work->wake, INFINITE) == WAIT_OBJECT_0;
+      const bool woke = !wait || WaitForSingleObject(work->wake, INFINITE) == WAIT_OBJECT_0;
+      std::shared_ptr<Pending> batch;
       std::string message;
       {
         std::unique_lock lock(owner->mutex_);
-        if (!woke || (!work->busy && work->epoch != owner->stop_epoch_.load(std::memory_order_acquire))) {
+        auto& front = work->batches[work->first];
+        const bool ready = front && front->ready.load(std::memory_order_acquire);
+        if (!woke || (!work->busy && !work->count && work->epoch != owner->stop_epoch_.load(std::memory_order_acquire))) {
+          if (!woke) owner->failures_.fetch_add(1, std::memory_order_relaxed);
           owner->work_ = nullptr;
           break;
         }
-        if (!work->busy) continue;
-        message.swap(work->message);
+        if (ready && (!work->busy || last_contract)) {
+          batch = std::move(front);
+          work->first = (work->first + 1) % work->batches.size();
+          --work->count;
+        } else if (work->busy) {
+          message.swap(work->message);
+        } else {
+          // An open batch publishes its own wake, including after Stop.
+          wait = true;
+          continue;
+        }
       }
-      try {
-        // Null module: use the public log without the add-on registration entry.
-        work->write(nullptr, 3, message.c_str());
-      } catch (...) {
-        // A diagnostic failure never transfers reporting back to rendering.
-      }
-      {
+      // Auto-reset events coalesce. Drain all ready work before waiting again.
+      wait = false;
+      last_contract = !batch;
+      if (batch) {
+        for (const auto& line : batch->lines) write(line.level, line.message);
+      } else {
+        write(3, message);
         std::unique_lock lock(owner->mutex_);
         work->busy = false;
-        if (work->epoch != owner->stop_epoch_.load(std::memory_order_acquire)) {
-          owner->work_ = nullptr;
-          break;
-        }
       }
     }
     const auto self = std::exchange(work->self, nullptr);
@@ -155,6 +260,9 @@ class DeferredWrite {
   // or signals a recycled HANDLE when the host starts another generation.
   std::atomic<HANDLE> wake_ = nullptr;
   std::atomic_uint64_t stop_epoch_ = 0;
+  std::atomic_bool managed_ = false;
+  std::atomic_uint64_t rejected_ = 0;
+  std::atomic_uint64_t failures_ = 0;
   std::mutex mutex_;
   Work* work_ = nullptr;
 };

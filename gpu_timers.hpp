@@ -52,6 +52,7 @@
 #include <include/reshade.hpp>
 
 #include "../../utils/directx.hpp"
+#include "frame_contract_log.hpp"
 #include "gpu_lease.hpp"
 #include "gpu_comparison.hpp"
 #include "submission_tracker.hpp"
@@ -112,9 +113,14 @@ constexpr uint32_t PassResolveEnd(uint32_t pass) { return PassEncodeStart(pass) 
 constexpr uint32_t PassLookEnd(uint32_t pass) { return PassEncodeStart(pass) + 5; }
 static_assert(kSlotCount <= kSlotsPerEval);
 
-inline void SafeLog(reshade::log::level level, const std::string& message) {
-  reshade::log::message(
-      level, (std::string(kLogPrefix) + ": " + message).c_str());
+using DiagnosticBatch = frame_contract_log::DeferredWrite::Batch;
+
+inline void SafeLog(DiagnosticBatch* batch, reshade::log::level level, const std::string& message) {
+  if (batch && !batch->LegacyHost()) {
+    batch->Post(static_cast<int>(level), "[" NR_NEXUS_ADDON_NAME "] " NR_NEXUS_NAME ": " + message);
+  } else {
+    reshade::log::message(level, (std::string(kLogPrefix) + ": " + message).c_str());
+  }
 }
 
 enum class SampleState : uint8_t {
@@ -562,7 +568,7 @@ inline void TraceBridgeStages(const Segment& s, const Stats& stats, const uint64
 
 // `log` enables NRGpuTimers' rate-limited lines. Raw diagnostics still see
 // successful GPU execution when the output consumer rejects the result.
-inline bool Publish(const Segment& s, bool log, const void* queue) {
+inline bool Publish(const Segment& s, bool log, const void* queue, DiagnosticBatch* batch = nullptr) {
   const auto& previous_stage = stage_stats[StageIndex(s.path)];
   // Recording a newer pending sample does not supersede a completed result.
   // Present-owned lists can be reused before the next lifecycle poll.
@@ -887,8 +893,7 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
       || !log_time.compare_exchange_strong(last, now_ns, std::memory_order_relaxed)) {
     return true;
   }
-  SafeLog(
-      reshade::log::level::info,
+  SafeLog(batch, reshade::log::level::info,
       "NR gpu timers [" + std::string(s.path) + " " + std::to_string(s.width)
           + "x" + std::to_string(s.height)
           + "]: total " + std::to_string(next.total_us / 1000.0)
@@ -910,14 +915,13 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
       detail += " pass" + std::to_string(s.passes[pass].id + 1)
           + "_model_us=" + std::to_string(next.passes[pass].eval_us);
     }
-    SafeLog(reshade::log::level::info, detail + " scope=one_color_chain_single_submission");
+    SafeLog(batch, reshade::log::level::info, detail + " scope=one_color_chain_single_submission");
   }
   // The look stage on its own line, so the line above keeps its shape for
   // every reader (analyze_longrun.py, the e2e lanes); its span is inside
   // "resolve" there.
   if (next.look_us != 0) {
-    SafeLog(
-        reshade::log::level::info,
+    SafeLog(batch, reshade::log::level::info,
         "NR gpu timers look [" + std::string(s.path) + " " + std::to_string(s.width) + "x"
             + std::to_string(s.height) + "]: look stage "
             + std::to_string(next.look_us / 1000.0) + "ms, inside resolve "
@@ -1207,7 +1211,7 @@ inline void PreserveSubmissionProof(
 // Lifecycle-tick side (runtime_mutex held), after DrainRetiredResources
 // preserved closed-recording receipts. Expiry rejects a measurement without
 // releasing slots a parked recording can still reference. `log`: as Publish's.
-inline void Poll(bool exact_proofs, bool log) {
+inline void Poll(bool exact_proofs, bool log, DiagnosticBatch* batch = nullptr) {
   if (ComparisonActive()) {
     comparison.Tick(NowNs());
     if (!ComparisonActive()) comparison_result = comparison.Results();
@@ -1322,7 +1326,7 @@ inline void Poll(bool exact_proofs, bool log) {
           }
         }
         if (internal::frequency > 0) {
-          if (internal::Publish(s, log, measured_queue) && QueryGpuLease(s.lease) == GpuLeaseState::kPending) {
+          if (internal::Publish(s, log, measured_queue, batch) && QueryGpuLease(s.lease) == GpuLeaseState::kPending) {
             ++lease_starved_segments;
           }
         } else {

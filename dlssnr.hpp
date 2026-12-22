@@ -30615,6 +30615,18 @@ inline FunnelInputs CollectFunnelInputs(const std::optional<fg::xefg::StatusSnap
   return in;
 }
 
+using LifecycleBatch = frame_contract_log::DeferredWrite::Batch;
+
+// Lifecycle callers supply their ordered batch. Explicit diagnostics outside
+// a lifecycle tick retain their synchronous reply.
+inline bool LogLifecycle(LifecycleBatch* batch, reshade::log::level level, const std::string& message) {
+  if (batch && !batch->LegacyHost()) {
+    return batch->Post(static_cast<int>(level), "[" NR_NEXUS_ADDON_NAME "] " NR_NEXUS_NAME ": " + message);
+  }
+  Log(level, message);
+  return true;
+}
+
 // The last verdict emitted, so a change can be reported the moment it
 // happens rather than at the next interval.  Stage and reason are part of
 // "changed", not just state: a session that never engages holds one state
@@ -30633,7 +30645,7 @@ inline std::atomic_bool emitted_any_verdict = false;
 // inside Shutdown(), which a crashing or Alt-F4'd game never reaches - so
 // the sessions that most needed explaining were the ones that explained
 // nothing.
-inline void EmitNrVerdict(const char* trigger, const NrVerdict& verdict, bool observed_fg) {
+inline bool EmitNrVerdict(const char* trigger, const NrVerdict& verdict, bool observed_fg, LifecycleBatch* batch = nullptr) {
   char line[512];
   FormatNrVerdictLine(
       line, sizeof(line), verdict,
@@ -30649,22 +30661,24 @@ inline void EmitNrVerdict(const char* trigger, const NrVerdict& verdict, bool ob
   const bool had_its_chance =
       intercepted_creates.load(std::memory_order_relaxed) > 0
       && verdict.seen > 0;
-  Log(
+  if (!LogLifecycle(batch,
       verdict.state == NrState::kNotEngaged && had_its_chance && !verdict.IsFgPreparing() && !verdict.IsFgPending()
           ? reshade::log::level::warning
           : reshade::log::level::info,
-      line);
+      line)) return false;
   last_emitted_state.store(verdict.state, std::memory_order_relaxed);
   last_emitted_stage.store(verdict.stage, std::memory_order_relaxed);
   last_emitted_reason.store(verdict.reason, std::memory_order_relaxed);
   last_emitted_fg_progress.store(observed_fg && verdict.IsFgHandoffProgress(), std::memory_order_relaxed);
   emitted_any_verdict.store(true, std::memory_order_relaxed);
+  return true;
 }
 
 inline void EmitNrVerdict(const char* trigger,
-                          const std::optional<fg::xefg::StatusSnapshot>& xefg = ReadSelectedXefgStatus()) {
+                          const std::optional<fg::xefg::StatusSnapshot>& xefg = ReadSelectedXefgStatus(),
+                          LifecycleBatch* batch = nullptr) {
   EmitNrVerdict(trigger, ComputeNrVerdict(CollectFunnelInputs(xefg)),
-                (xefg ? xefg->owned : NativeFgStatusActive()));
+                (xefg ? xefg->owned : NativeFgStatusActive()), batch);
 }
 
 // Called from the lifecycle tick: emits on a state change, and otherwise on
@@ -30680,7 +30694,8 @@ inline bool emitted_settled_verdict = false;
 inline constexpr int64_t kVerdictSettleNs = 30LL * 1'000'000'000LL;
 
 // Returns the verdict it computed, so the status card reads the same one.
-inline NrVerdict MaybeEmitNrVerdict(const std::optional<fg::xefg::StatusSnapshot>& xefg = ReadSelectedXefgStatus()) {
+inline NrVerdict MaybeEmitNrVerdict(const std::optional<fg::xefg::StatusSnapshot>& xefg = ReadSelectedXefgStatus(),
+                                    LifecycleBatch* batch = nullptr) {
   const NrVerdict verdict = ComputeNrVerdict(CollectFunnelInputs(xefg));
   const bool observed_fg = (xefg ? xefg->owned : NativeFgStatusActive());
   // Recording and queue submission are phases of one healthy handoff. Only
@@ -30697,7 +30712,7 @@ inline NrVerdict MaybeEmitNrVerdict(const std::optional<fg::xefg::StatusSnapshot
           && (verdict.state != last_emitted_state.load(std::memory_order_relaxed)
               || verdict.stage != last_emitted_stage.load(std::memory_order_relaxed)
               || verdict.reason != last_emitted_reason.load(std::memory_order_relaxed)))) {
-    EmitNrVerdict("change", verdict, observed_fg);
+    EmitNrVerdict("change", verdict, observed_fg, batch);
     return verdict;
   }
   // One guaranteed line per enable, 30 s in.  Without it a session that
@@ -30716,8 +30731,7 @@ inline NrVerdict MaybeEmitNrVerdict(const std::optional<fg::xefg::StatusSnapshot
   }
   if (!emitted_settled_verdict
       && now_ns - nr_enabled_since_ns >= kVerdictSettleNs) {
-    emitted_settled_verdict = true;
-    EmitNrVerdict("settled", verdict, observed_fg);
+    emitted_settled_verdict = EmitNrVerdict("settled", verdict, observed_fg, batch);
   }
   return verdict;
 }
@@ -31062,18 +31076,18 @@ inline health::Sample CollectHealthSample(int64_t now_ns = SteadyNowNs()) {
   return sample;
 }
 
-inline void EmitHealthSummary() {
+inline void EmitHealthSummary(LifecycleBatch* batch = nullptr) {
   char line[1280];
   health::FormatSummaryLine(line, sizeof(line),
                             health_active_mask.load(std::memory_order_relaxed),
                             health_entered.load(std::memory_order_relaxed));
-  Log(reshade::log::level::info, line);
+  LogLifecycle(batch, reshade::log::level::info, line);
 }
 
 
 // Lifecycle tick (runtime_mutex).  `frame`: a real present; synthetic ticks
 // advance time only, so a starved stretch closes windows at 4 s, not per tick.
-inline void TickHealth(int64_t now_ns, bool frame) {
+inline void TickHealth(int64_t now_ns, bool frame, LifecycleBatch* batch = nullptr) {
   static int64_t peers_read_ns = 0;
   if (now_ns - peers_read_ns >= 2'000'000'000LL) {
     peers_read_ns = now_ns;
@@ -31099,18 +31113,18 @@ inline void TickHealth(int64_t now_ns, bool frame) {
     char line[320];
     if (event.transition == health::Transition::kExit) {
       health::FormatExitLine(line, sizeof(line), event, state);
-      Log(reshade::log::level::info, line);
+      LogLifecycle(batch, reshade::log::level::info, line);
       continue;
     }
     health::FormatEnterLine(line, sizeof(line), event, state);
     const auto level = row.tone == health::Tone::kWarn ? reshade::log::level::warning
                                                         : reshade::log::level::info;
-    Log(level, line);
+    LogLifecycle(batch, level, line);
     if (row.tone == health::Tone::kLog) continue;
     // The same words the overlay shows, in English, for whoever reads the log.
     char measure[128] = {};
     std::snprintf(measure, sizeof(measure), row.measure, state.value * row.measure_scale);
-    Log(level, std::string("NR issue: ") + row.title + " (" + measure + ")."
+    LogLifecycle(batch, level, std::string("NR issue: ") + row.title + " (" + measure + ")."
                    + (row.fix != nullptr ? std::string(" ") + row.fix : std::string()));
     if (health::Counted(row)) {
       warned = true;
@@ -31495,11 +31509,12 @@ inline int64_t card_line_refill_ns = 0;
 inline constexpr double kCardLineBurst = 8.0;
 inline constexpr int64_t kCardLineRefillNs = 5LL * 1'000'000'000LL;
 
-inline void EmitStatusCard(const ui::StatusCard& card, const char* trigger) {
+inline bool EmitStatusCard(const ui::StatusCard& card, const char* trigger, LifecycleBatch* batch = nullptr) {
   char line[128];
   ui::FormatCardLine(line, sizeof(line), card, trigger);
-  Log(reshade::log::level::info, line);
+  if (!LogLifecycle(batch, reshade::log::level::info, line)) return false;
   last_emitted_card.store(static_cast<uint8_t>(card.id), std::memory_order_relaxed);
+  return true;
 }
 
 // U4, the HUD (PLAN_UI_V7.md 4): a pill while NR is
@@ -31556,7 +31571,8 @@ inline void PersistHudPosition() {
 }
 
 inline void MaybeEmitStatusCard(const NrVerdict& verdict, int64_t now_ns,
-                                const std::optional<fg::xefg::StatusSnapshot>& xefg = {}) {
+                                const std::optional<fg::xefg::StatusSnapshot>& xefg = {},
+                                LifecycleBatch* batch = nullptr) {
   std::optional<RuntimeLock> status_lock;
   if (xefg && !runtime_lock::State::HeldByThisThread()) {
     status_lock.emplace(runtime_mutex);
@@ -31616,8 +31632,8 @@ inline void MaybeEmitStatusCard(const NrVerdict& verdict, int64_t now_ns,
     return;
   }
   if (card_line_tokens < 1.0) return;
+  if (!EmitStatusCard(card, "change", batch)) return;
   card_line_tokens -= 1.0;
-  EmitStatusCard(card, "change");
   const auto age_ms = [&](int64_t candidate_ns) {
     return (candidate_ns > 0 && candidate_ns <= now_ns
         ? std::to_string((now_ns - candidate_ns) / 1'000'000LL) : std::string("unavailable"));
@@ -31634,7 +31650,7 @@ inline void MaybeEmitStatusCard(const NrVerdict& verdict, int64_t now_ns,
   }
   evidence << " gpu_candidate_recorded_age_ms=" << age_ms(inputs.gpu_candidate_recorded_ns)
            << " gpu_candidate_completed_age_ms=" << age_ms(inputs.gpu_candidate_completed_ns);
-  Log(reshade::log::level::info, evidence.str());
+  LogLifecycle(batch, reshade::log::level::info, evidence.str());
 }
 
 // ReShade does not tell an add-on about an open it asked for itself; the
@@ -31978,7 +31994,8 @@ inline std::mutex last_telemetry_mutex;
 inline std::string last_telemetry_line;
 
 inline void EmitTelemetry(int64_t now_ns, bool force = false,
-                          const std::optional<fg::xefg::StatusSnapshot>& xefg = ReadSelectedXefgStatus()) {
+                          const std::optional<fg::xefg::StatusSnapshot>& xefg = ReadSelectedXefgStatus(),
+                          LifecycleBatch* batch = nullptr) {
   const uint32_t interval_s = telemetry_seconds.load(std::memory_order_relaxed);
   if (interval_s == 0) return;
   const uint64_t evals = successful_evaluations.load(std::memory_order_relaxed)
@@ -32811,7 +32828,11 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
        << " reuse_admitted=" << control_mask_reuse_stats.admitted << ']';
   line << " control_mask_order[failures=" << control_mask_order_failures.load(std::memory_order_relaxed)
        << " history_changes=" << control_mask_history_order_changes.load(std::memory_order_relaxed) << ']';
-  Log(reshade::log::level::info, line.str());
+  if (frame_contract_writer.Rejected() || frame_contract_writer.Failures()) {
+    line << " diagnostic_log[rejected=" << frame_contract_writer.Rejected()
+         << " failures=" << frame_contract_writer.Failures() << ']';
+  }
+  LogLifecycle(batch, reshade::log::level::info, line.str());
   // The settings that decide what NR does, on their own line whenever they
   // differ from the last one logged (section 7): a support log then says
   // what ran without the reader replaying every slider change.
@@ -32851,9 +32872,9 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
                << " present_fg_source=" << present_fg_source.load();
     }
     static std::string logged_settings;
-    if (settings.str() != logged_settings) {
-      logged_settings = settings.str();
-      Log(reshade::log::level::info, logged_settings);
+    auto current_settings = std::move(settings).str();
+    if (current_settings != logged_settings && LogLifecycle(batch, reshade::log::level::info, current_settings)) {
+      logged_settings = std::move(current_settings);
     }
   }
   // Keep measured group work separate from callback pacing and frame savings.
@@ -32866,7 +32887,7 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
     std::snprintf(cost, sizeof(cost),
                   "NR cost: gpu_ms=%.2f frame_ms=%.2f share=%.3f present_ms=%.2f share_available=0 no_nr_fps_available=0 | %s", gpu_ms,
                   frame_ms, 0.0, present_ms, text);
-    Log(reshade::log::level::info, cost);
+    LogLifecycle(batch, reshade::log::level::info, cost);
   }
   {
     std::lock_guard<std::mutex> lock(last_telemetry_mutex);
@@ -32875,8 +32896,8 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
   // One verdict beside every telemetry line, so a log opened at any point in
   // a session answers "is NR running" without the reader deriving it from
   // fifteen counters.
-  EmitNrVerdict("interval", xefg);
-  EmitHealthSummary();
+  EmitNrVerdict("interval", xefg, batch);
+  EmitHealthSummary(batch);
 
   telemetry_pacing = {};
   game_window = {};
@@ -33065,7 +33086,8 @@ inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
         gpu_timers::comparison_result = engine.Results();
       }
     }
-    gpu_timers::Poll(queue_tracking_active.load(), gpu_timers_enabled.load());
+    LifecycleBatch diagnostics(frame_contract_writer);
+    gpu_timers::Poll(queue_tracking_active.load(), gpu_timers_enabled.load(), &diagnostics);
     if (control_mask_capture::CapturePending()) control_mask_capture::Tick(gpu_timers::NowNs());
 #if defined(NR_NEXUS_DEV_CONTROL)
     dlss_mfg_phase_probe::Poll();
@@ -33101,13 +33123,13 @@ inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
     // A tick can be driven by a different swapchain. Its cadence doesn't
     // select the status shown in the verdict, card, HUD, or report.
     const auto xefg = ReadSelectedXefgStatus();
-    EmitTelemetry((present_ns != 0 ? present_ns : SteadyNowNs()), false, xefg);
+    EmitTelemetry((present_ns != 0 ? present_ns : SteadyNowNs()), false, xefg, &diagnostics);
     // The verdict is emitted the moment engagement changes, not only on the
     // telemetry interval: the session that needs explaining is usually the
     // one that stopped working part way through, and waiting out an interval
     // (or Shutdown, which a crash never reaches) is how that went unrecorded
     // for six releases.  A present-rate check of ~20 relaxed loads.
-    const NrVerdict verdict = MaybeEmitNrVerdict(xefg);
+    const NrVerdict verdict = MaybeEmitNrVerdict(xefg, &diagnostics);
     const int64_t tick_ns = SteadyNowNs();
     if (!enabled.load(std::memory_order_relaxed)) {
       nr_on_since_ns.store(0, std::memory_order_relaxed);
@@ -33115,8 +33137,8 @@ inline void RunLifecycleTick(int64_t present_ns, bool from_present) {
       nr_on_since_ns.store(tick_ns, std::memory_order_relaxed);
     }
     // Before the card, which counts the issues it publishes.
-    TickHealth(tick_ns, present_ns != 0);
-    MaybeEmitStatusCard(verdict, tick_ns, xefg);
+    TickHealth(tick_ns, present_ns != 0, &diagnostics);
+    MaybeEmitStatusCard(verdict, tick_ns, xefg, &diagnostics);
   }
   retirement_turn.reset();
   retirement_device_lock.reset();
@@ -43859,11 +43881,12 @@ inline void OnDestroyDevice(reshade::api::device* device) {
       // by stating its own `interval` verdict and the log's last verdict
       // has to be the final one.
       const auto xefg = ReadSelectedXefgStatus();
+      LifecycleBatch diagnostics(frame_contract_writer, /*terminal=*/true);
       {
         RuntimeLock lock(runtime_mutex);
-        EmitTelemetry(SteadyNowNs(), /*force=*/true, xefg);
+        EmitTelemetry(SteadyNowNs(), /*force=*/true, xefg, &diagnostics);
       }
-      EmitNrVerdict("teardown", xefg);
+      EmitNrVerdict("teardown", xefg, &diagnostics);
     }
     return;
   }
@@ -44369,22 +44392,25 @@ inline bool Shutdown(bool proof_gated) {
   // to be the final one.
   const auto xefg_status = ReadSelectedXefgStatus();
   {
-    RuntimeLock lock(runtime_mutex);
-    EmitTelemetry(SteadyNowNs(), /*force=*/true, xefg_status);
+    LifecycleBatch diagnostics(frame_contract_writer, /*terminal=*/true);
+    {
+      RuntimeLock lock(runtime_mutex);
+      EmitTelemetry(SteadyNowNs(), /*force=*/true, xefg_status, &diagnostics);
+    }
+    // The session's LAST word, before anything is torn down.  The periodic
+    // verdict covers the sessions that never reach here (a crash, an Alt-F4),
+    // but where the addon does shut down cleanly the log used to end on a
+    // line up to NRTelemetrySeconds old, and a reader had no way to tell a
+    // stale sample from a final total.  Measured 2026-09-20 on the T2
+    // `late_ngx` lane: the host ran 240 evaluates and the last line in the
+    // log said seen=197, because the run ended mid-interval - 43 frames that
+    // no reader, and no test, could account for.
+    const auto status_inputs = CollectCardInputs(xefg_status);
+    EmitNrVerdict("shutdown", xefg_status, &diagnostics);
+    EmitHealthSummary(&diagnostics);
+    // The final card uses exactly the verdict written alongside it.
+    EmitStatusCard(ui::ComputeStatusCard(status_inputs), "shutdown", &diagnostics);
   }
-  // The session's LAST word, before anything is torn down.  The periodic
-  // verdict covers the sessions that never reach here (a crash, an Alt-F4),
-  // but where the addon does shut down cleanly the log used to end on a
-  // line up to NRTelemetrySeconds old, and a reader had no way to tell a
-  // stale sample from a final total.  Measured 2026-09-20 on the T2
-  // `late_ngx` lane: the host ran 240 evaluates and the last line in the
-  // log said seen=197, because the run ended mid-interval - 43 frames that
-  // no reader, and no test, could account for.
-  const auto status_inputs = CollectCardInputs(xefg_status);
-  EmitNrVerdict("shutdown", xefg_status);
-  EmitHealthSummary();
-  // The final card uses exactly the verdict written alongside it.
-  EmitStatusCard(ui::ComputeStatusCard(status_inputs), "shutdown");
   const uint64_t session_bypassed =
       bypassed_evaluations.load(std::memory_order_relaxed);
   if (session_bypassed != 0) {
