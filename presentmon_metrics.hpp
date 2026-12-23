@@ -20,6 +20,12 @@ namespace renodx::addons::dlss5::presentmon {
 
 enum class SourceState { WAITING, READY, LOST, DENIED, FAILED, ENDED };
 
+struct CollectorTiming {
+  uint64_t callback_now_qpc = 0, event_watermark_qpc = 0, latest_emitted_display_qpc = 0;
+  uint64_t oldest_blocked_start_qpc = 0, flush_count = 0;
+  uint32_t flush_last_error = 0;
+};
+
 struct Metrics {
   SourceState state = SourceState::WAITING;
   uint32_t status_code = 0;
@@ -38,6 +44,8 @@ struct Metrics {
   // Displayed pictures in the most recent exact SDK-token or explicitly typed single-PresentEvent FG group.
   // Neither a requested multiplier nor a grouping inferred between different Present calls.
   std::optional<uint32_t> latest_complete_multiplier;
+  // Collector-wide diagnostics, independent of target attribution and display freshness.
+  CollectorTiming collector_timing;
 };
 
 namespace internal {
@@ -81,6 +89,7 @@ class Aggregator {
     frequency_ = 0;
     state_ = SourceState::WAITING;
     code_ = 0;
+    timing_ = {};
     Retarget(chain, hwnd);
   }
 
@@ -120,6 +129,7 @@ class Aggregator {
           || !frequency || frequency > UINT32_MAX) return failed();
       Discontinue(SourceState::WAITING, 0);
       frequency_ = frequency;
+      timing_ = {};
       return true;
     }
     if (type == "STATUS") {
@@ -142,6 +152,18 @@ class Aggregator {
       return true;
     }
     if (!frequency_ || (state_ != SourceState::READY && state_ != SourceState::LOST)) return failed();
+
+    if (type == "TIMING") {
+      CollectorTiming timing{};
+      if (n != 8 || !Decimal(fields[2], &timing.callback_now_qpc)
+          || !Decimal(fields[3], &timing.event_watermark_qpc)
+          || !Decimal(fields[4], &timing.latest_emitted_display_qpc)
+          || !Decimal(fields[5], &timing.oldest_blocked_start_qpc)
+          || !Decimal(fields[6], &timing.flush_count)
+          || !Decimal(fields[7], &timing.flush_last_error)) return failed();
+      timing_ = timing;
+      return true;
+    }
 
     if (type == "P") {
       uint32_t mode = 0;
@@ -246,6 +268,7 @@ class Aggregator {
   }
   Metrics Snapshot(uint64_t now_qpc, bool detailed = true) const {
     Metrics result{.state = state_, .status_code = code_};
+    result.collector_timing = timing_;
     if (state_ != SourceState::READY || !frequency_ || !now_qpc) return result;
     const auto window = frequency_ * WINDOW_SECONDS;
     const auto cutoff = (now_qpc > window ? now_qpc - window : 0);
@@ -494,6 +517,7 @@ class Aggregator {
   uint32_t pid_ = 0, code_ = 0;
   uint64_t chain_ = 0, hwnd_ = 0, frequency_ = 0;
   SourceState state_ = SourceState::WAITING;
+  CollectorTiming timing_;
   std::deque<internal::Packet> history_;
   size_t rows_ = 0;
   internal::Packet pending_;

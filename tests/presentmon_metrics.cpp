@@ -315,6 +315,33 @@ int main() {
             && a.Snapshot(225).status_code == 5 && !a.Snapshot(225).submitted, "access denied invalidates old readings");
 
   Start(&a);
+  Check(a.SubmitLine("NPM1 TIMING 1000 900 800 700 22 5"), "collector timing diagnostics parsed");
+  m = a.Snapshot(1000);
+  Check(m.collector_timing.callback_now_qpc == 1000 && m.collector_timing.event_watermark_qpc == 900
+            && m.collector_timing.latest_emitted_display_qpc == 800 && m.collector_timing.oldest_blocked_start_qpc == 700
+            && m.collector_timing.flush_count == 22 && m.collector_timing.flush_last_error == 5
+            && !m.attributed && !m.last_display_qpc && !m.fresh && !m.fps,
+        "collector watermark diagnostics cannot establish a displayed frame or alter source state");
+  Present(&a, 100, 'S', 1);
+  Display(&a, 100, 150, 'B');
+  Present(&a, 200, 'S', 1);
+  Display(&a, 200, 250, 'B');
+  Check(a.SubmitLine("NPM1 TIMING 2000000 1900000 1800000 0 100 0"), "new diagnostic time independent of samples");
+  m = a.Snapshot(2'000'000);
+  Check(m.last_display_qpc == 250 && !m.fresh && !m.fps && m.collector_timing.latest_emitted_display_qpc == 1800000,
+        "TIMING does not manufacture freshness or resample stale displays");
+  Check(a.SubmitLine("NPM1 STATUS lost 2") && a.SubmitLine("NPM1 TIMING 2100000 2000000 0 0 101 0"),
+        "timing is accepted while recovering a lost source");
+  m = a.Snapshot(2'100'000);
+  Check(m.state == pm::SourceState::LOST && m.status_code == 2 && !m.fps && m.collector_timing.flush_count == 101,
+        "diagnostics do not recover a lost session or clear its error code");
+  a.Retarget(11, 700);
+  Check(a.Snapshot(2'100'001).collector_timing.flush_count == 101, "collector timing survives retarget, separately from output evidence");
+  Start(&a);
+  Check(!a.Snapshot(200).collector_timing.callback_now_qpc, "new session clears old collector timing");
+  Check(!a.SubmitLine("NPM1 TIMING 200 190 180 0 101 bad"), "malformed diagnostic is not an accepted protocol receipt");
+
+  Start(&a);
   uint64_t stamp = 1000;
   for (int i = 0; i < 101; ++i) {
     if (i) stamp += (i == 99 ? 9000 : 1000);
