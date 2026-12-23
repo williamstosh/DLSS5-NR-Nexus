@@ -413,6 +413,10 @@ int wmain(int argc, wchar_t** argv) {
           .proxy = Filled(23, 13, DXGI_FORMAT_R16G16B16A16_FLOAT, proxy),
           .neural = Filled(23, 13, DXGI_FORMAT_R16G16B16A16_FLOAT, neural), .roi = {0, 0, 35, 19}};
     };
+    const Pixel gray64{64.f / 255.f, 64.f / 255.f, 64.f / 255.f, 1.f};
+    const Pixel black{0.f, 0.f, 0.f, 1.f};
+    scenes.push_back(constant_scene("sdr_gray_to_black", false, gray64, gray64, black));
+    scenes.push_back(constant_scene("sdr_black_identity", false, black, black, black));
     scenes.push_back(constant_scene("supported_chromatic_edit", false, code, code, edited));
     auto identity = code;
     identity[3] = edited[3];
@@ -488,6 +492,16 @@ int wmain(int argc, wchar_t** argv) {
       if (scene.id == "no_supported_tap") {
         Check(legacy ? red_peak > 0.99f : std::abs(red_peak - 0.6f) < kTolerance,
               "unsupported SDR edit must preserve the original only in the fixed path");
+      }
+      if (scene.id == "sdr_gray_to_black" || scene.id == "sdr_black_identity") {
+        // At reduced resolution the log-ratio floor encodes a dark edit to
+        // gray as UNORM8 code 3, but an originally black input stays zero.
+        const int expected = (scene.id == "sdr_gray_to_black" ? 3 : 0);
+        for (const auto& pixel : output[1]) {
+          for (size_t channel = 0; channel < 3; ++channel) {
+            Check(std::lround(pixel[channel] * 255.f) == expected, "reduced SDR black edit and black point");
+          }
+        }
       }
       if (scene.id == "supported_chromatic_edit") {
         const auto& sample = output[1][0];

@@ -2216,6 +2216,9 @@ int main(int argc, char** argv) {
     };
 
     seed();
+    // This handoff fixture compares the unscaled model output byte-for-byte;
+    // reduced-resolution SDR transports edits rather than copying model pixels.
+    native::nr_resolution_scale.store(1.f);
     const auto submitted_before_warmup = native::native_fg_submitted_frames.load();
     Check(native::RunNativePreFg(gpu.list.Get(), &parameters) == nullptr, "first model creation has no output");
     auto& stream = native::fg_service::streams.at({true, reinterpret_cast<uintptr_t>(&parameters)});
