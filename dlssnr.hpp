@@ -38243,12 +38243,16 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     const auto caps = ReadFgRouteCapabilities(actual, algorithm);
     const auto demand = ReadFgRouteDemand(algorithm);
-    const auto best = routes::Recommend(algorithm, caps, demand);
     if (storage->GetInt(pending_id, -1) >= 0) {
+      const auto eligible = [&] {
+        const std::shared_lock lock(fg_route_state.mutex);
+        return fg_route_demand::RecommendationCapabilities(fg_route_state.raw, intent.route, algorithm, caps);
+      }();
+      const auto best = routes::Recommend(algorithm, eligible, demand);
       requested_method = best.method;
       const bool selecting = select_algorithm && (algorithm != selected_algorithm || select_legacy_fsr);
       const bool remembered = intent.pending_algorithm == static_cast<uint32_t>(algorithm);
-      if ((best.support == routes::Support::SUPPORTED || (selecting && routes::AlgorithmClickSelects(algorithm, caps, demand, best)))
+      if ((best.support == routes::Support::SUPPORTED || (selecting && routes::AlgorithmClickSelects(algorithm, eligible, demand, best)))
           && (remembered && !selecting ? CompletePendingFgRoute(intent.revision, algorithm, best.method)
                                        : apply(algorithm, best.method, true, storage->GetBool(restoring_id))))
         storage->SetInt(pending_id, -1);

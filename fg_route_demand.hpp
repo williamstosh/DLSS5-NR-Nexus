@@ -66,4 +66,26 @@ inline bool Matches(const fg_route_config::Raw& raw, fg_route_config::Route prio
   return wanted.demand.multiplier == (current_max_generated == 1 ? 2u : 3u);
 }
 
+// The ordinary selector may recommend only a method that can keep both saved rate groups intact.
+inline fg_route_recommendation::RouteCapabilities RecommendationCapabilities(
+    const fg_route_config::Raw& raw, fg_route_config::Route prior, fg_route_recommendation::Algorithm algorithm,
+    fg_route_recommendation::RouteCapabilities caps) {
+  using namespace fg_route_recommendation;
+  if (algorithm != Algorithm::XESS && algorithm != Algorithm::VFG) return caps;
+  const auto limit = caps.streamline.max_generated;
+  const auto check = [&](Method method, Capability& cell) {
+    if (!Offers(algorithm, method) || cell.support == Support::UNSUPPORTED) return;
+    if (!Matches(raw, prior, algorithm, method, limit)) {
+      cell = {Support::UNSUPPORTED, Reason::MULTIPLIER};
+      return;
+    }
+    const auto target = Check(algorithm, method, caps, ForMethod(raw, algorithm, method));
+    if (target.support != Support::SUPPORTED) cell = {target.support, target.reason};
+  };
+  check(Method::STREAMLINE, caps.streamline);
+  check(Method::INTEL_SDK, caps.intel_sdk);
+  check(Method::NEXUS, caps.nexus);
+  return caps;
+}
+
 }  // namespace renodx::addons::dlss5::fg_route_demand

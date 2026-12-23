@@ -2,12 +2,27 @@
 #pragma once
 
 #include "../fg_route_disk.hpp"
+#include "../fg_route_demand.hpp"
 
 namespace fg_route_tests {
 
 template <class Check>
 void CheckRawCompatibility(Check check) {
   using namespace renodx::addons::dlss5::fg_route_config;
+  {
+    namespace routes = renodx::addons::dlss5::fg_route_recommendation;
+    namespace demand = renodx::addons::dlss5::fg_route_demand;
+    const Raw raw{{"NRIndependentVFGMultiplier", "4"}, {"NRDLSSMFGMultiplier", "2"}};
+    const routes::Capability yes{routes::Support::SUPPORTED, routes::Reason::NONE, 5, routes::Support::SUPPORTED};
+    const routes::RouteCapabilities actual{.streamline = yes, .nexus = yes};
+    const auto algorithm = routes::Algorithm::VFG;
+    const Route prior{.backend = 3, .model = 1};
+    const auto wanted = demand::Read(raw, prior, algorithm).demand;
+    const auto compatible = demand::RecommendationCapabilities(raw, prior, algorithm, actual);
+    check(routes::Recommend(algorithm, compatible, wanted).method == routes::Method::NEXUS
+              && routes::Check(algorithm, routes::Method::STREAMLINE, actual, demand::ForMethod(raw, algorithm, routes::Method::STREAMLINE)).support == routes::Support::SUPPORTED,
+          "recommendation keeps the saved VFG 4x and SL 2x groups separate; explicit Streamline remains available");
+  }
   {
     Raw source{{"NRIndependentFGBackend", "0"}, {"NRIndependentVFGMultiplier", "8"}};
     source[PENDING_EDIT] = PendingEdit(source, 2, "current-game");
