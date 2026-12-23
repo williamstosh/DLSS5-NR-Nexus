@@ -1176,11 +1176,15 @@ struct WindowPacingFixture {
       auto& pending = *window.pending_;
       pending.playout = pacing::playout::Group{
           .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
-          .base_at = now + 1000., .step_ms = 50., .multiplier = multiplier,
-          .first_image_at = now, .natural_base_at = now + 1000.};
+          .base_at = now + multiplier * 60., .step_ms = 60., .multiplier = multiplier,
+          .timing = pacing::playout::Timing::MEASURED, .first_image_at = now, .natural_base_at = now};
       pending.playout_clock_epoch = window.pacing_epoch_;
       bool attempted = false;
       const auto result = window.Present(0, 0, &receipt, &attempted);
+      if (test.present_count != multiplier) {
+        std::cerr << "complete group " << multiplier << "x: accepted=" << test.present_count
+                  << " result=" << result << " generated=" << window.generated_presents_ << '\n';
+      }
       Check(result == S_OK && attempted && !window.pending_ && test.present_count == multiplier
                 && window.pacing_owner_ == PacingOwner::NEXUS, "VFG software released one complete group");
       uint32_t accepted = 0;
