@@ -532,7 +532,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::RequestedAmdAnalysisSettings() == temporal::AmdAnalysisSettings{},
               "the default NVOF request keeps the existing compatible AMD fallback");
         check(runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetXeFGPresentPacing.Get() == 0.f
-                  && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f && runtime::kSetXeFGTensorCore.Get() == 0.f
+                  && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f && runtime::kSetXeFGTensorCore.Get() == 1.f
+                  && runtime::kSetXeFGTensorCore.fallback == 1.f
                   && !runtime::ReadFgRouteIntent().legacy_xefg_streamline,
               "backend preferences leave independent frame generation, pacing and copy ordering Off by default");
         check(runtime::kSetXeFGInterpolations.Get() == 1.f && runtime::kSetXeFGInterpolations.fallback == 1.f
@@ -1432,18 +1433,49 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         const auto& tensor = runtime::kSetXeFGTensorCore;
         check(runtime::preset_ui::FindSetting("NRIndependentXeFGStreamline") == nullptr,
               "the legacy Streamline key is not a control");
+        namespace route = renodx::addons::dlss5::fg_route_config;
+        const auto source = section + "UiTheme=cyber_neon\nConfigVersion=9\nNRIndependentFGBackend=2\n"
+                                      "NRIndependentVFGMultiplier=8\n";
+        for (const char* previous : {"", "NRIndependentXeFGTensorCore=0\n", "NRIndependentXeFGTensorCore=1\n"}) {
+          load_theme_case((source + previous).c_str(), ui::ThemeId::CYBER_NEON);
+          const auto disk = route::ReadDisk(std::filesystem::absolute("ReShade.ini"), runtime::kConfigSection);
+          check(tensor.Get() == 1.f && disk && route::Value(disk->raw, tensor.key) == "1"
+                    && route::Value(disk->raw, route::XESS_TENSOR_VERSION) == "1"
+                    && runtime::ReadFgRouteIntent().route.backend == 2 && runtime::kSetIndependentVfgMultiplier.Get() == 8.f,
+                "upgrade missing and explicit old Tensor settings without changing the saved VFG route or rate");
+          tensor.Commit(0.f);
+          runtime::LoadConfiguration();
+          check(tensor.Get() == 0.f && runtime::ReadPresentRestoreRaw(tensor.key) == "0",
+                "the player's later Tensor Off choice survives a fresh production load");
+        }
+        const auto old_off = section + "UiTheme=cyber_neon\nNRIndependentXeFGTensorCore=0\n";
+        for (const char* later : {"ConfigVersion=99\n", "NRXeFGTensorCoreConfigVersion=2\n",
+                                  "NRXeFGTensorCoreConfigVersion=invalid\n"}) {
+          load_theme_case((old_off + later).c_str(), ui::ThemeId::CYBER_NEON);
+          check(tensor.Get() == 0.f && runtime::ReadPresentRestoreRaw(route::XESS_TENSOR_VERSION) != "1",
+                "a future global schema or unknown Tensor migration marker preserves the saved preference");
+        }
+        std::ofstream("ReShade.ini", std::ios::trunc | std::ios::binary) << old_off;
+        const auto attrs = GetFileAttributesW(L".\\ReShade.ini");
+        check(attrs != INVALID_FILE_ATTRIBUTES && SetFileAttributesW(L".\\ReShade.ini", attrs | FILE_ATTRIBUTE_READONLY),
+              "protect the legacy Tensor preference");
+        runtime::LoadConfiguration();
+        const bool protected_off = tensor.Get() == 0.f && !runtime::ReadPresentRestoreRaw(route::XESS_TENSOR_VERSION);
+        check(SetFileAttributesW(L".\\ReShade.ini", attrs) && protected_off, "a read-only profile stays Off and unmarked");
+        runtime::LoadConfiguration();
+        check(tensor.Get() == 1.f, "the writable profile retries its unfinished upgrade");
         for (const bool accelerate : {true, false}) {
           tensor.Commit(accelerate ? 1.f : 0.f);
           runtime::LoadConfiguration();
           const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
           check(tensor.Get() == (accelerate ? 1.f : 0.f) && captured.settings.at(tensor.key) == accelerate
-                    && !captured.settings.contains("NRIndependentXeFGStreamline"),
+                    && !captured.settings.contains("NRIndependentXeFGStreamline") && !captured.settings.contains(route::XESS_TENSOR_VERSION),
                 "shared Tensor preference round-trips without exporting an independent SL switch");
         }
         load_theme_case((section + controls + "NRIndependentXeFGTensorCore=2\nNRIndependentXeFGStreamline=-1\n").c_str(),
                         ui::ThemeId::CYBER_NEON);
-        check(tensor.Get() == 0.f && !runtime::ReadFgRouteIntent().legacy_xefg_streamline,
-              "invalid XeFG values cannot enable Tensor or migrate a route");
+        check(tensor.Get() == 1.f && !runtime::ReadFgRouteIntent().legacy_xefg_streamline,
+              "invalid XeFG values use the Tensor default without migrating a route");
         std::puts("PASS shared XeFG Tensor preference and legacy route isolation");
       }
       const auto& xefg_queue_priority = runtime::kSetXeFGDisplayQueuePriority;

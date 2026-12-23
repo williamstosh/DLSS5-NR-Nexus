@@ -2342,7 +2342,7 @@ inline constexpr uint32_t kAmdAnalysisDetail = static_cast<uint32_t>(temporal_ba
 inline constexpr uint32_t kAmdAnalysisSize = static_cast<uint32_t>(temporal_backend::AmdAnalysisSize::ORIGINAL_SOURCE);
 inline constexpr uint32_t kNvofPreset = static_cast<uint32_t>(temporal_backend::NvofQuality::QUALITY);
 inline constexpr bool kStandaloneXeFGPresentPacing = false;
-inline constexpr bool kStandaloneXeFGTensorCore = false;
+inline constexpr bool kStandaloneXeFGTensorCore = true;
 inline constexpr uint32_t kStandaloneXeFGHighMultiplierPacing =
     static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::AUTO);
 inline constexpr bool kStandaloneXeFGDx11CopyOrder = false;
@@ -43187,6 +43187,22 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetNvofPreset, &saved_nvof_preset);
   read_temporal_setting(kSetXeFGInterpolations, &saved_xefg_interpolations);
   read_temporal_setting(kSetXeFGPresentPacing, &saved_xefg_present_pacing);
+  // Upgrade this per-game preference once, independently of global schema migrations.
+  const auto tensor_version = fg_route_config::Value(fg_raw, fg_route_config::XESS_TENSOR_VERSION);
+  if (!future_config && section_known && (!tensor_version || *tensor_version == "0")) {
+    fg_route_config::Changes upgrade{{kSetXeFGTensorCore.key, "1"}, {fg_route_config::XESS_TENSOR_VERSION, "1"}};
+    if (fg_raw.contains(fg_route_config::PENDING_EDIT)) {
+      const auto owner = profiles::ExecutableOwner();
+      if (const auto pending = fg_route_config::Decode(fg_raw, owner).pending_algorithm) {
+        auto upgraded = fg_raw;
+        fg_route_config::Overlay(&upgraded, upgrade);
+        upgrade[fg_route_config::PENDING_EDIT] = fg_route_config::PendingEdit(upgraded, *pending, owner);
+      }
+    }
+    if (WriteFgRouteGroup(upgrade, 0, {}, nullptr, nullptr, false, &fg_raw)) {
+      fg_route_config::Overlay(&fg_raw, upgrade);
+    }
+  }
   read_temporal_setting(kSetXeFGTensorCore, &saved_xefg_tensor_core);
   read_temporal_setting(kSetXeFGHighMultiplierPacing, &saved_xefg_high_multiplier_pacing);
   read_temporal_setting(kSetXeFGDx11CopyOrder, &saved_xefg_dx11_copy_order);
