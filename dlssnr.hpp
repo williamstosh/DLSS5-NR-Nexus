@@ -38213,27 +38213,44 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     auto* storage = ImGui::GetStateStorage();
     ImGui::PushID(runtime);
     const auto pending_id = ImGui::GetID("pending_fg_algorithm");
+    const auto revision_lo = ImGui::GetID("pending_fg_revision_lo");
+    const auto revision_hi = ImGui::GetID("pending_fg_revision_hi");
     ImGui::PopID();
+    const auto pending_revision = static_cast<uint32_t>(storage->GetInt(revision_lo))
+        | (static_cast<uint64_t>(static_cast<uint32_t>(storage->GetInt(revision_hi))) << 32);
+    if (intent.revision != pending_revision) storage->SetInt(pending_id, -1);
+    const auto remember_pending = [&](int value) {
+      storage->SetInt(revision_lo, static_cast<int>(static_cast<uint32_t>(intent.revision)));
+      storage->SetInt(revision_hi, static_cast<int>(intent.revision >> 32));
+      storage->SetInt(pending_id, value);
+    };
     const int pending = storage->GetInt(pending_id, -1);
     if (pending >= 0 && pending < 4) algorithm = static_cast<panel::Algorithm>(pending);
     ui::RowLabel("FG algorithm");
     const int clicked = ui::Segmented("##fg_algorithm", panel::kAlgorithmLabels.data(), 4,
         static_cast<int>(algorithm), nullptr, nullptr, nullptr, !text.modern);
-    if (clicked >= 0 && clicked != static_cast<int>(algorithm)) {
+    // On Vulkan a legacy B=1 looks like FSR, but explicitly selecting FSR saves B=0.
+    const bool select_legacy_fsr = clicked == static_cast<int>(panel::Algorithm::FSR)
+        && vulkan_output && intent.route.backend == 1;
+    const bool select_algorithm = clicked >= 0 && (clicked != static_cast<int>(algorithm) || select_legacy_fsr);
+    if (select_algorithm) {
       algorithm = static_cast<panel::Algorithm>(clicked);
-      storage->SetInt(pending_id, clicked);
+      remember_pending(algorithm == selected_algorithm && !select_legacy_fsr ? -1 : clicked);
     }
     const auto caps = ReadFgRouteCapabilities(actual, algorithm);
     const auto demand = ReadFgRouteDemand(algorithm);
     const auto best = routes::Recommend(algorithm, caps, demand);
     if (storage->GetInt(pending_id, -1) >= 0) {
       requested_method = best.method;
-      if (best.support == routes::Support::SUPPORTED && apply(algorithm, best.method, true))
+      const bool selecting = select_algorithm && (algorithm != selected_algorithm || select_legacy_fsr);
+      if ((best.support == routes::Support::SUPPORTED || (selecting && routes::AlgorithmClickSelects(algorithm, caps, demand, best)))
+          && apply(algorithm, best.method, true))
         storage->SetInt(pending_id, -1);
       else {
         ImGui::TextWrapped("%s · %s", ui::Tr(best.support == routes::Support::UNKNOWN ? "Pending confirmation" : "Unsupported"),
                            ui::Tr("Output method"));
-        if (clicked >= 0) ImGui::SetNextItemOpen(true);
+        if (ui::ActionButton(ui::Tr("Cancel"), "cancel_fg_algorithm")) storage->SetInt(pending_id, -1);
+        else if (clicked >= 0) ImGui::SetNextItemOpen(true);
       }
     }
     if (ui::TreeNode("fg_method_group", ui::Tr("Output method"))) {
@@ -38242,16 +38259,17 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         std::array<const char*, 3> labels{};
         size_t count = 0;
         int current = -1;
+        const bool awaiting_choice = storage->GetInt(pending_id, -1) >= 0;
         for (auto method : {routes::Method::STREAMLINE, routes::Method::INTEL_SDK, routes::Method::NEXUS}) {
           if (!routes::Offers(algorithm, method)) continue;
-          if (method == requested_method) current = static_cast<int>(count);
+          if (!awaiting_choice && method == requested_method) current = static_cast<int>(count);
           methods[count] = method;
           labels[count++] = name(method);
         }
         const int chosen = ui::Segmented("##fg_method", labels.data(), static_cast<int>(count), current,
             "The change takes effect after restarting the game.", nullptr, nullptr, !text.modern);
         if (chosen >= 0 && apply(algorithm, methods[chosen], false)) storage->SetInt(pending_id, -1);
-        if (ui::ActionButton(ui::Tr("Restore recommended output"), "restore_fg_output")) storage->SetInt(pending_id, static_cast<int>(algorithm));
+        if (ui::ActionButton(ui::Tr("Restore recommended output"), "restore_fg_output")) remember_pending(static_cast<int>(algorithm));
       } else {
         const auto only = algorithm == panel::Algorithm::FSR ? routes::Method::FSR : routes::Method::STREAMLINE;
         if (storage->GetInt(pending_id, -1) < 0) ImGui::TextUnformatted(ui::Tr(name(only)));

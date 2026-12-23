@@ -1594,10 +1594,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           settle();
         }
         click_segment(method_scope, "##fg_method", method);
-      } else if (runtime::ReadFgRouteIntent().route.backend != (algorithm == fg_panel::Algorithm::FSR ? 0u : 3u)) {
-        const auto button = ImHashStr(ui::Tr(method), 0, method_scope);
-        if (!items.contains(button)) { click(items.at(method_scope)); settle(); }
-        click(items.at(button));
+      } else {
+        const auto intent = runtime::ReadFgRouteIntent();
+        check(algorithm == fg_panel::Algorithm::FSR ? intent.route.backend == 0
+                  : intent.route.backend == 3 && intent.route.model == 0,
+              "selecting a single-method algorithm saves it without a second click on the output method");
       }
       fit_settings_page();
     };

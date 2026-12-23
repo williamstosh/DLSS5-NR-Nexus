@@ -573,6 +573,14 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         constexpr rec::Capability low{rec::Support::SUPPORTED, rec::Reason::NONE, 1, rec::Support::UNSUPPORTED};
         constexpr rec::Capability soft{rec::Support::SUPPORTED, rec::Reason::NONE, 7, rec::Support::SUPPORTED};
         constexpr rec::RouteCapabilities vfg{low, {}, soft, {}};
+        constexpr rec::RouteCapabilities unknown{}, vulkan{.nexus = {rec::Support::UNSUPPORTED, rec::Reason::WINDOW}};
+        constexpr auto can_click = [](rec::Algorithm a, rec::RouteCapabilities caps, rec::Demand demand = {}) {
+          return rec::AlgorithmClickSelects(a, caps, demand, rec::Recommend(a, caps, demand));
+        };
+        static_assert(can_click(rec::Algorithm::FSR, unknown) && can_click(rec::Algorithm::DLSS, unknown));
+        static_assert(!can_click(rec::Algorithm::VFG, unknown) && !can_click(rec::Algorithm::XESS, unknown));
+        static_assert(can_click(rec::Algorithm::VFG, vulkan) && can_click(rec::Algorithm::VFG, unknown, {8}));
+        static_assert(rec::Recommend(rec::Algorithm::VFG, unknown, {8}).method == rec::Method::NEXUS);
         static_assert(rec::Recommend(rec::Algorithm::VFG, vfg, {}).multiplier == 2);
         static_assert(rec::Recommend(rec::Algorithm::VFG, vfg, {8}).method == rec::Method::NEXUS);
         static_assert(rec::Recommend(rec::Algorithm::VFG, vfg, {0, true}).method == rec::Method::NEXUS);

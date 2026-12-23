@@ -76,4 +76,16 @@ constexpr Recommendation Recommend(Algorithm algorithm, const RouteCapabilities&
   return result;
 }
 
+// An explicit algorithm click may identify an unambiguous route even before
+// that route owns a window. Saving that intent is not a capability receipt.
+constexpr bool AlgorithmClickSelects(Algorithm algorithm, const RouteCapabilities& caps, Demand demand,
+                                     Recommendation best) {
+  if (algorithm == Algorithm::FSR || algorithm == Algorithm::DLSS || best.support == Support::SUPPORTED) return true;
+  if (best.support != Support::UNKNOWN) return false;
+  unsigned candidates = 0;
+  for (auto method : {Method::STREAMLINE, Method::INTEL_SDK, Method::NEXUS})
+    if (Check(algorithm, method, caps, demand).support != Support::UNSUPPORTED) ++candidates;
+  return candidates == 1;
+}
+
 }  // namespace renodx::addons::dlss5::fg_route_recommendation
