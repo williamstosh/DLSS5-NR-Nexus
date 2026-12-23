@@ -4358,21 +4358,18 @@ inline temporal_backend::WindowResult CreateStandaloneVfg(const temporal_backend
           .model = independent_vfg_model.load(std::memory_order_relaxed),
           .multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed),
           .output_fps = ConfiguredIndependentFgOutputFps(),
-          .prefer_driver_pacing = independent_vfg_prefer_driver.load(std::memory_order_relaxed),
           .dynamic = {.enabled = independent_vfg_dynamic.load(std::memory_order_relaxed) != 0,
                       .maximum = independent_vfg_dynamic_maximum.load(std::memory_order_relaxed),
                       .target_fps = independent_fg_dynamic_target_fps.load(std::memory_order_relaxed),
                       .target_as_limit = independent_vfg_dynamic_target_limit.load(std::memory_order_relaxed) != 0}};
     };
     auto window = std::make_unique<standalone_vfg::AsyncWindow>(settings);
-    auto* meter_queue = (streamline != nullptr ? nullptr : output_queue);
-    if (meter_queue != nullptr) renodx::utils::directx::NativeFromReShadeProxy(&meter_queue);
     auto* graphics_context_device = standalone_vfg::GraphicsContextCandidate(device.Get(), native_dx12, streamline != nullptr);
     if (graphics_context_device != nullptr) {
       renodx::utils::directx::NativeFromReShadeProxy(&graphics_context_device);
     }
     if (FAILED(window->Initialize(info->queue, output_queue, chain.Get(), info->color_space, info->library_path,
-                                  nullptr, meter_queue, graphics_context_device, pending.session))) return WindowResult::FAILED;
+                                  nullptr, graphics_context_device, pending.session))) return WindowResult::FAILED;
     pending.session.reset();
     if (streamline != nullptr) {
       streamline->writer = window.get();
