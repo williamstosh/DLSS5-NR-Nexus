@@ -197,7 +197,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Checking HDR brightness.** Use **Lilium's HDR analysis** (`lilium__hdr_and_sdr_analysis.fx`, in RHI's **Lilium HDR Shaders** pack). Put it after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. The reading describes the image at that point in the effects list, before later overlays or generated frames.
 
-**Development build (unreleased).** New profiles start with frame generation off, Nexus FG input and XeSS-FG selected. The **Enable frame generation** switch at the top shows your current shortcut. Choose an algorithm to use the recommended output, or select a different **Output method** directly below it. **Pending confirmation** means Nexus remembers the algorithm for this game across restarts while it checks which output method can run. After restarting, open **View this window's FG diagnostics** to see the active method and its measured frame rates. The settings page shows any restart or refusal message directly. Nexus prefers compatible Streamline output and keeps a method you choose explicitly, even if it’s unavailable.
+**Development build (unreleased).** New profiles start with frame generation off, Nexus FG input and XeSS-FG selected. The **Enable frame generation** switch at the top shows your current shortcut. Choose an algorithm to use the recommended output, or select a different **Output method** directly below it. Nexus keeps your algorithm choice while it checks the available output methods. After restarting, open **View this window's FG diagnostics** to see the active method and measured frame rates. The frame generation page keeps its settings and shows action-related feedback, such as a required restart or an unsupported choice. Open the top-level **Diagnostics** page for the current Streamline group multiplier, pending status, 1× limit warnings and Reflex limit refusal. Nexus prefers compatible Streamline output and keeps a method you choose explicitly, even if it’s unavailable.
 
 | FG algorithm | Output method | When to choose it |
 | --- | --- | --- |
@@ -216,10 +216,10 @@ Optical flow and depth estimation can remain off for VFG. The quality control ap
 
 - **Dynamic MFG** targets the current display’s refresh rate by default. You can set a different target in the NVIDIA app or RHI. With V-Sync active, Streamline ignores a custom target and aims near the refresh rate. The FPS limit controls the output ceiling separately.
 - **Dynamic MFG maximum** can request a lower ceiling where supported. The driver may deliver base frames alone. When you switch, a few groups can exceed the new maximum. Some Vulkan games read the maximum only at startup. Restart the game if the new value does not take effect.
-- The runtime monitor shows the last complete group submitted by the driver when available. The tooltip identifies the source when it falls back to Streamline. **This window** can show both counts. The driver finishes asynchronously, so the counts can refer to adjacent groups. **Base frame only** means 1×. The display can still drop frames.
+- The runtime monitor shows the last complete group submitted by the driver when available. The tooltip identifies the source when it falls back to Streamline. **View this window's FG diagnostics** can show both counts; the top-level **Diagnostics** page shows the current group's model and pending status. The driver finishes asynchronously, so the counts can refer to adjacent groups. **Base frame only** means 1×. The display can still drop frames.
 - A driver override from NVIDIA App or RHI can remain active over a fixed choice. Clear that override and restart to return control to Nexus. If native dynamic mode is unavailable, Nexus uses the saved fixed rate.
 
-With G-SYNC and V-Sync active, Reflex can keep output just below the refresh rate, about 116 FPS on a 120 Hz display. Start with the extra limit **Off**. In Dynamic MFG, Nexus defers to automatic VRR limiting when you select the matching Reflex preset. A lower limit or a startup driver cap can hold the multiplier at **1×** below your target. Check **Current limit setting**. To remove a saved driver cap, choose **Turn off the driver limit** and restart the game.
+With G-SYNC and V-Sync active, Reflex can keep output just below the refresh rate, about 116 FPS on a 120 Hz display. Start with the extra limit **Off**. In Dynamic MFG, Nexus defers to automatic VRR limiting when you select the matching Reflex preset. A lower limit or a startup driver cap can hold the multiplier at **1×** below your target. Check the top-level **Diagnostics** page for a 1× limit warning or Reflex limit refusal, and check **Current limit setting** on the frame generation page. To remove a saved driver cap, choose **Turn off the driver limit** there and restart the game.
 
 With V-Sync on and VRR off, displayed FPS can follow the refresh rate even with a lower Reflex limit. Compare **Current limit setting** with **Displayed output FPS**.
 
@@ -1080,7 +1080,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **核对 HDR 亮度。** 使用 **Lilium's HDR analysis**（`lilium__hdr_and_sdr_analysis.fx`，属于 RHI 的 **Lilium HDR Shaders** 特效包）。把它放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。读数对应列表中该位置的画面，后续叠层和生成帧不在测量范围内。
 
-**开发版（尚未发布）。** 新配置默认关闭补帧，输入为 Nexus FG，首选 XeSS-FG。页首「帧生成」开关旁会显示当前绑定的快捷键。选好算法即可使用推荐的输出方式，也可以直接在算法下方改选。「待确认」表示 Nexus 会为这款游戏保留你选的算法，重启也不会丢失；可用的送显方式还在检测中。重启后展开「查看本窗补帧诊断」，即可看到实际输出方式和实测帧率。需要重启或设置被拒绝时，补帧页会直接提示。兼容时优先推荐 Streamline；手动指定的方式即使暂不可用也会保留。
+**开发版（尚未发布）。** 新配置默认关闭补帧，输入为 Nexus FG，首选 XeSS-FG。页首「帧生成」开关旁会显示当前绑定的快捷键。选好算法即可使用推荐的输出方式，也可以直接在算法下方改选。Nexus 会保留所选算法，同时检测可用的输出方式。重启后展开「查看本窗补帧诊断」，即可看到实际输出方式和实测帧率。补帧页保留设置，并直接提示需要重启、所选设置不受支持等操作反馈。要查看当前 Streamline 帧组倍率、待确认状态、1× 限帧警告或 Reflex 限帧被拒绝，请打开顶级「诊断」页。兼容时优先推荐 Streamline；手动指定的方式即使暂不可用也会保留。
 
 | 补帧算法 | 输出方式 | 适用场景 |
 | --- | --- | --- |
@@ -1099,10 +1099,10 @@ VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项�
 
 - **动态多帧生成**默认以当前显示器刷新率为目标。可在 NVIDIA App 或 RHI 中另设目标。垂直同步生效时，Streamline 会忽略自定义动态目标，改用接近刷新率的目标。帧率上限单独限制输出。
 - **动态多帧生成倍率上限**可在支持时收紧最高倍率。驱动可以只送出基础帧。切换时，少数组可能短暂超过新上限。部分 Vulkan 游戏只在启动时读取上限，调整后若未生效，请重启游戏。
-- 运行监视器优先显示驱动最近完整提交的一组。缺少提交记录时，提示会标明读数来自 Streamline。**本局**可同时显示两种读数。驱动异步提交，两者可能相隔一组。**仅基础帧**即 1×。提交后，显示环节仍可能丢帧。
+- 运行监视器优先显示驱动最近完整提交的一组。缺少提交记录时，提示会标明读数来自 Streamline。**查看本窗补帧诊断**可同时显示两种读数；顶级**诊断**页显示当前帧组的模型及待确认状态。驱动异步提交，两者可能相隔一组。**仅基础帧**即 1×。提交后，显示环节仍可能丢帧。
 - NVIDIA App 或 RHI 的驱动覆盖在选回固定档后仍可能生效。要交回 Nexus 控制，请清除该覆盖并重启游戏。原生动态不可用时沿用已保存的固定档。
 
-G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷新率的位置，例如 120 Hz 屏幕约为 116 FPS。建议先**关闭**额外限帧。使用动态倍率时，若选择了匹配当前屏幕的 Reflex 预设，Nexus 会交给 VRR 自动限帧。更低的上限或启动时已有的驱动限帧可能使倍率停在 **1×**，达不到目标帧率。请查看**本局限帧设置**。如需移除已有的驱动上限，选**关闭驱动限帧**并重启游戏。
+G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷新率的位置，例如 120 Hz 屏幕约为 116 FPS。建议先**关闭**额外限帧。使用动态倍率时，若选择了匹配当前屏幕的 Reflex 预设，Nexus 会交给 VRR 自动限帧。更低的上限或启动时已有的驱动限帧可能使倍率停在 **1×**，达不到目标帧率。请在顶级**诊断**页查看 1× 限帧警告或 Reflex 限帧被拒绝的提示，并在补帧页查看**本局限帧设置**。如需移除已有的驱动上限，在补帧页选**关闭驱动限帧**并重启游戏。
 
 开启垂直同步但未启用 VRR 时，即使 Reflex 设了更低的上限，实际帧率仍可能跟随刷新率。请对照**本局限帧设置**和**输出实显帧率**。
 
