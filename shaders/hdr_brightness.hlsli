@@ -48,12 +48,14 @@ bool FiniteHdr(float3 rgb) {
   return all((asuint(rgb) & 0x7f800000u) != 0x7f800000u);
 }
 
-// Pure hue changes can contain large signed channel edits with almost no
-// change in light. Keep their existing protection, blending into the shadow
-// darkening rule continuously over one black-anchor interval.
-float HdrDarkEditMix(float3 source, float dy, float white, float divisor) {
+// Apply the shadow anchor to darkening, not to pure hue changes. The share
+// varies continuously with the change in light relative to its chroma; true
+// neutral ramps keep their full darkening response even for tiny edits.
+float HdrDarkEditMix(float3 source, float3 delta, float dy, float white, float divisor) {
   const float knee = (white > 0.0 ? white : divisor) / 2048.0;
-  return Luminance(source) < 40.0 * knee ? smoothstep(0.0, knee, -dy) : 0.0;
+  const float3 chroma = abs(delta - dy);
+  const float peak_chroma = max(max(chroma.r, chroma.g), chroma.b);
+  return Luminance(source) < 40.0 * knee ? smoothstep(0.0, max(peak_chroma, 1e-20), -dy) : 0.0;
 }
 
 float3 ApplyHdrEditRange(float3 source, float3 current, float3 edited, float current_y,
@@ -80,46 +82,60 @@ float3 ApplyHdrEditRange(float3 source, float3 current, float3 edited, float cur
 // earlier result, and edits in the opposite direction regain room.
 float3 ProtectHdrBrightness(float3 source, float3 current, float3 edited,
                             float white, float divisor, float strength) {
-  if (strength <= 0.0 || !FiniteHdr(source) || !FiniteHdr(current)) return edited;
-  if (!FiniteHdr(edited)) return source;
-  const float current_y = Luminance(current);
-  const float edited_y = Luminance(edited);
-  const float mix = HdrDarkEditMix(source, edited_y - current_y, white, divisor);
-  const HdrEditRange limits = HdrRange(source, white, divisor, strength, mix > 0.0);
-  const float3 result = ApplyHdrEditRange(source, current, edited, current_y, edited_y, limits, mix > 0.0);
-  if (mix > 0.0 && mix < 1.0) {
-    const HdrEditRange color = HdrRange(source, white, divisor, strength, false);
-    return lerp(ApplyHdrEditRange(source, current, edited, current_y, edited_y, color, false), result, mix);
+  float3 result = edited;
+  if (strength > 0.0 && FiniteHdr(source) && FiniteHdr(current)) {
+    if (!FiniteHdr(edited)) {
+      result = source;
+    } else {
+      const float current_y = Luminance(current);
+      const float edited_y = Luminance(edited);
+      const float mix = HdrDarkEditMix(source, edited - current, edited_y - current_y, white, divisor);
+      const HdrEditRange limits = HdrRange(source, white, divisor, strength, mix > 0.0);
+      result = ApplyHdrEditRange(source, current, edited, current_y, edited_y, limits, mix > 0.0);
+      if (mix > 0.0 && mix < 1.0) {
+        const HdrEditRange color = HdrRange(source, white, divisor, strength, false);
+        result = lerp(ApplyHdrEditRange(source, current, edited, current_y, edited_y, color, false), result, mix);
+      }
+    }
   }
   return result;
 }
 
 float3 BoundHdrHistory(float3 source, float3 edited, float y, float applied, HdrEditRange limits, bool anchor) {
-  if (limits.weight <= 0.0) return source;
-  const float minimum = limits.black_anchor + min(applied, 0.0) * (1.0 - limits.shadow_strength);
-  if (limits.weight < 1.0 || (anchor && applied < minimum)) {
-    const float lower = anchor ? max(limits.lower, minimum) : limits.lower;
-    const float bounded = clamp(applied, lower, limits.upper);
-    if (bounded != applied && applied != y) {
-      return lerp(source, edited, saturate((bounded - y) / (applied - y)));
+  float3 result = edited;
+  if (limits.weight <= 0.0) {
+    result = source;
+  } else {
+    const float minimum = limits.black_anchor + min(applied, 0.0) * (1.0 - limits.shadow_strength);
+    if (limits.weight < 1.0 || (anchor && applied < minimum)) {
+      const float lower = anchor ? max(limits.lower, minimum) : limits.lower;
+      const float bounded = clamp(applied, lower, limits.upper);
+      if (bounded != applied && applied != y) {
+        result = lerp(source, edited, saturate((bounded - y) / (applied - y)));
+      }
     }
   }
-  return edited;
+  return result;
 }
 
 // History already carries a protected edit. Only shorten it if the new
 // reference requires it, so a static scene does not lose contrast on reuse.
 float3 LimitTransportedHdrEdit(float3 source, float3 edited, float white, float divisor, float strength) {
-  if (strength <= 0.0 || !FiniteHdr(source)) return edited;
-  if (!FiniteHdr(edited)) return source;
-  const float y = Luminance(source);
-  const float applied = Luminance(edited);
-  const float mix = HdrDarkEditMix(source, applied - y, white, divisor);
-  const HdrEditRange limits = HdrRange(source, white, divisor, strength, mix > 0.0);
-  const float3 result = BoundHdrHistory(source, edited, y, applied, limits, mix > 0.0);
-  if (mix > 0.0 && mix < 1.0) {
-    const HdrEditRange color = HdrRange(source, white, divisor, strength, false);
-    return lerp(BoundHdrHistory(source, edited, y, applied, color, false), result, mix);
+  float3 result = edited;
+  if (strength > 0.0 && FiniteHdr(source)) {
+    if (!FiniteHdr(edited)) {
+      result = source;
+    } else {
+      const float y = Luminance(source);
+      const float applied = Luminance(edited);
+      const float mix = HdrDarkEditMix(source, edited - source, applied - y, white, divisor);
+      const HdrEditRange limits = HdrRange(source, white, divisor, strength, mix > 0.0);
+      result = BoundHdrHistory(source, edited, y, applied, limits, mix > 0.0);
+      if (mix > 0.0 && mix < 1.0) {
+        const HdrEditRange color = HdrRange(source, white, divisor, strength, false);
+        result = lerp(BoundHdrHistory(source, edited, y, applied, color, false), result, mix);
+      }
+    }
   }
   return result;
 }
