@@ -417,8 +417,14 @@ int wmain(int argc, wchar_t** argv) {
       "download did not publish the entire ZIP as the sole output");
 
   if (cold_load) {
-    Check(GetModuleHandleW(dll.filename().c_str()) == nullptr && PhysicalUnloads(lastgasp) == 1,
-        "old worker did not release the final reference before cold load");
+    // The host registration is already retired. A deferred log writer may
+    // still hold this image until its last accepted batch is written.
+    Check(!host.external && host.module == nullptr && host.registered == 1 && host.unregistered == 1
+              && host.events.empty() && host.overlays.empty(),
+        "old SDK registration remained or was reactivated before cold load");
+    WaitUntil([&] {
+      return GetModuleHandleW(dll.filename().c_str()) == nullptr && PhysicalUnloads(lastgasp) == 1;
+    }, "old image did not physically unload before cold load");
     new_module = LoadAddon(dll);
     const AddonApi new_addon(new_module);
     Check(Transfer(new_addon) == "idle", "cold image inherited the previous in-memory update service");
@@ -446,10 +452,15 @@ int wmain(int argc, wchar_t** argv) {
   Dispatch<Event::destroy_effect_runtime>(nullptr);
   Dispatch<Event::destroy_device>(&new_device);
   UnloadWithinBound(new_module);
-  Check(GetModuleHandleW(dll.filename().c_str()) == nullptr && PhysicalUnloads(lastgasp) == (cold_load ? 2u : 1u)
-          && host.registered == 2 && host.unregistered == 2 && host.module == nullptr
+  Check(!host.external && host.registered == 2 && host.unregistered == 2 && host.module == nullptr
           && host.events.empty() && host.overlays.empty(),
-      "final host unload did not detach the image and retire the second SDK registration");
+      "final host unload did not immediately retire the second SDK registration");
+  const auto drain_start = Clock::now();
+  WaitUntil([&] {
+    return GetModuleHandleW(dll.filename().c_str()) == nullptr && PhysicalUnloads(lastgasp) == (cold_load ? 2u : 1u);
+  }, "final image did not physically unload after asynchronous retirement");
+  const auto drain_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - drain_start).count();
+  std::printf("physical unload confirmed in %lld ms after host return\n", static_cast<long long>(drain_elapsed));
   std::printf("PASS %s: sdk_generations=2 physical_unloads=%u zip_bytes=%llu\n", route.c_str(),
       cold_load ? 2u : 1u, static_cast<unsigned long long>(expected));
 }
