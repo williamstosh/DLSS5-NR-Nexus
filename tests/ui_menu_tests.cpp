@@ -850,20 +850,42 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                     && configuration_writes == count_before_queue && runtime::ReadFgRouteIntent().route.backend == 2,
                 "a render-thread route edit only queues work and does not publish a new route");
         }
-        runtime::ObserveIndependentFgConfigurationFile(runtime::SteadyNowNs());
-        const auto deadline = GetTickCount64() + 6000;
-        bool idle = false;
-        do {
-          std::shared_lock lock(runtime::independent_fg_saved.mutex);
-          idle = !runtime::independent_fg_saved.disk_check_running;
-          if (idle) break;
-          lock.unlock();
-          Sleep(5);
-        } while (GetTickCount64() < deadline);
-        check(idle && runtime::ReadFgRouteIntent().route.backend == 3
+        const auto run_fg_worker = [] {
+          runtime::ObserveIndependentFgConfigurationFile(runtime::SteadyNowNs());
+          const auto deadline = GetTickCount64() + 6000;
+          do {
+            std::shared_lock lock(runtime::independent_fg_saved.mutex);
+            if (!runtime::independent_fg_saved.disk_check_running) return true;
+            lock.unlock();
+            Sleep(5);
+          } while (GetTickCount64() < deadline);
+          return false;
+        };
+        check(run_fg_worker() && runtime::ReadFgRouteIntent().route.backend == 3
                   && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "3"
                   && runtime::ReadPresentRestoreRaw("NRDLSSMFGModel") == "2",
               "the disk worker confirms the complete route before publishing it");
+        load_fg("NRIndependentFGBackend=1\nNRIndependentXeFGStreamline=1\nNRIndependentXeFGFrames=3\n"
+                "NRIndependentXeFGDynamic=1\nNRIndependentXeFGDynamicMaxMultiplier=5\n");
+        const auto eligible = runtime::ReadFgRouteIntent();
+        auto window = std::make_shared<std::atomic_bool>(true);
+        check(runtime::ConfirmLegacyFgRoute(eligible.revision, eligible.candidate, window)
+                  && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "1",
+              "a verified delivery is enqueued without touching the render thread's configuration");
+        window->store(false);
+        check(run_fg_worker() && !runtime::LegacyFgRoutePromoted(eligible.revision)
+                  && runtime::ReadPresentRestoreRaw("NRIndependentXeFGStreamline") == "1",
+              "invalidating a queued window before the worker writes retains the original request");
+        window = std::make_shared<std::atomic_bool>(true);
+        check(runtime::ConfirmLegacyFgRoute(eligible.revision, eligible.candidate, window) && run_fg_worker()
+                  && runtime::LegacyFgRoutePromoted(eligible.revision)
+                  && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "3"
+                  && runtime::ReadPresentRestoreRaw("NRDLSSMFGModel") == "1"
+                  && runtime::ReadPresentRestoreRaw("NRDLSSMFGMultiplier") == "4"
+                  && runtime::ReadPresentRestoreRaw("NRDLSSMFGDynamicMaximum") == "5"
+                  && !runtime::ReadPresentRestoreRaw("NRIndependentXeFGStreamline")
+                  && !runtime::ReadPresentRestoreRaw("NRStreamlineLimiter") && !runtime::ReadPresentRestoreRaw("NRStreamlineLimitFps"),
+              "confirmed per-window migration publishes only a complete physical 3/1 group without inventing limits");
         load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
         namespace presets = renodx::addons::dlss5::presets;
         const presets::Document partial_vfg{.scope = presets::Scope::FULL, .settings = {{"NRIndependentVFGMultiplier", 8u}}};
