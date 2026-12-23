@@ -38138,31 +38138,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto requested_dlss_model = dlss_mfg_model.load(std::memory_order_relaxed);
   settings.input.creation_locked = true;
   settings.input.adopted = static_cast<uint32_t>(fg::input::route.Selected());
-  const auto available = fg::input::available.load(std::memory_order_acquire);
-  {
-    std::array<const char*, fg::input::kLastSource + 1> names{};
-    std::array<uint32_t, fg::input::kLastSource + 1> ids{};
-    size_t count = 0;
-    for (uint32_t i = 0; i <= fg::input::kLastSource; ++i) {
-      const auto source = static_cast<Input>(i);
-      if (!AllowsFgInput(source)
-          || !panel::SupportsInput(source, dx12_output, static_cast<panel::Engine>(settings.engine.requested),
-                                   available, requested_dlss_model)) {
-        continue;
-      }
-      names[count] = panel::InputLabel(source);
-      ids[count++] = i;
-    }
-    ChoiceSetting(text, kSetFgInput, "FG input", std::span(names).first(count),
-        RequestedVfgGenerator() ? kVfgHelp
-            : "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
-        {}, std::span(ids).first(count));
-  }
   settings.input.requested = requested_fg_input.load(std::memory_order_relaxed);
   const bool game_input = settings.input.requested != 0;
   const bool game_sl = settings.input.requested == static_cast<uint32_t>(Input::DLSS_G);
   const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
-  if (!game_input) DrawTemporalGuideEstimationToggle(text);
   const bool estimation = TemporalGuideEstimationEnabled();
   namespace routes = fg_route_recommendation;
   const auto intent = ReadFgRouteIntent();
@@ -38186,6 +38165,48 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto mfg_modes = window_sl.support == routes::Support::SUPPORTED
       ? (std::min)(panel::kDlssMfgMultipliers.size(), static_cast<size_t>(window_sl.max_generated))
       : window_sl.support == routes::Support::UNSUPPORTED ? size_t{0} : panel::kDlssMfgMultipliers.size();
+  settings.engine.requested = shown_backend;
+  if (vulkan_output) {
+    constexpr auto legacy = static_cast<uint32_t>(panel::Engine::INTEL_XEFG);
+    if (settings.engine.requested == legacy) settings.engine.requested = static_cast<uint32_t>(panel::Engine::AMD_FSR);
+    if (settings.engine.confirmed == legacy) settings.engine.confirmed = static_cast<uint32_t>(panel::Engine::AMD_FSR);
+  }
+  const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
+  const auto [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
+              vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, fg_toggle_available, fg_toggle_disabled]
+      = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
+  ImGui::BeginDisabled(fg_toggle_disabled);
+  ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
+      : external ? "Provide inputs to external FG" : "Independent frame generation",
+      vfg_controls || vfg_mfg_requested ? kVfgHelp
+          : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
+      false, native_only ? panel::kNativeFgRequest : 1u);
+  ImGui::EndDisabled();
+  if (!external) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", VirtualKeyName(fg_toggle_hotkey.load()).c_str());
+  }
+  const auto available = fg::input::available.load(std::memory_order_acquire);
+  {
+    std::array<const char*, fg::input::kLastSource + 1> names{};
+    std::array<uint32_t, fg::input::kLastSource + 1> ids{};
+    size_t count = 0;
+    for (uint32_t i = 0; i <= fg::input::kLastSource; ++i) {
+      const auto source = static_cast<Input>(i);
+      if (!AllowsFgInput(source)
+          || !panel::SupportsInput(source, dx12_output, static_cast<panel::Engine>(settings.engine.requested),
+                                   available, requested_dlss_model)) {
+        continue;
+      }
+      names[count] = panel::InputLabel(source);
+      ids[count++] = i;
+    }
+    ChoiceSetting(text, kSetFgInput, "FG input", std::span(names).first(count),
+        RequestedVfgGenerator() ? kVfgHelp
+            : "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
+        {}, std::span(ids).first(count));
+  }
+  if (!game_input) DrawTemporalGuideEstimationToggle(text);
   auto algorithm = selected_algorithm;
   auto requested_method = actual.SelectedMethod(algorithm, shown_backend, intent.legacy_xefg_streamline,
       game_sl, standalone_xefg_high_multiplier_pacing.load());
@@ -38302,16 +38323,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::TreePop();
     }
   }
-  settings.engine.requested = menu_backend(ReadFgRouteIntent());
-  if (vulkan_output) {
-    constexpr auto legacy = static_cast<uint32_t>(panel::Engine::INTEL_XEFG);
-    if (settings.engine.requested == legacy) settings.engine.requested = static_cast<uint32_t>(panel::Engine::AMD_FSR);
-    if (settings.engine.confirmed == legacy) settings.engine.confirmed = static_cast<uint32_t>(panel::Engine::AMD_FSR);
-  }
-  const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
-  const auto [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
-              vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, fg_toggle_available, fg_toggle_disabled]
-      = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
   const bool active_streamline = actual.enabled.value_or(false) && actual.owner == panel::Owner::NEXUS_DLSS_MFG;
   const bool streamline_controls = active_streamline || dlss_controls;
   const auto draw_limiter = [&]() {
@@ -38328,13 +38339,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   const auto reflex = (streamline_controls && kSetStreamlineLimiter.Get() == 0.f
       ? std::optional(streamline_limit_fps.load(std::memory_order_relaxed)) : std::nullopt);
-  ImGui::BeginDisabled(fg_toggle_disabled);
-  ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
-      : external ? "Provide inputs to external FG" : "Independent frame generation",
-      vfg_controls || vfg_mfg_requested ? kVfgHelp
-          : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
-      false, native_only ? panel::kNativeFgRequest : 1u);
-  ImGui::EndDisabled();
   if (incompatible_vfg) {
     ImGui::TextWrapped("%s", text.Tr("The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window."));
   } else if (!fg_toggle_available && !game_input) {

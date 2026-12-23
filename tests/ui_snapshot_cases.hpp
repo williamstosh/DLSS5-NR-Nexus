@@ -1866,6 +1866,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       toggle_window_details(true);
       const auto* fg_window = find("open_fg_diagnostics").window;
+      const auto previous_hotkey = runtime::fg_toggle_hotkey.exchange(VK_F2);
+      settle();
+      const auto top_switch = ImHashStr("##value", 0, ImHashStr(runtime::kSetIndependentFg.key, 0, fg_window->ID));
+      const auto input_label = std::ranges::find_if(rendered_text, [&](const auto& item) {
+        return item.window == fg_window && item.text == ui::Tr("FG input");
+      });
+      check(input_label != rendered_text.end() && items.at(top_switch).rect.Min.y < input_label->rect.Min.y
+                && shows(runtime::VirtualKeyName(VK_F2)), "FG switch precedes input and shows the live rebound key");
+      runtime::fg_toggle_hotkey = previous_hotkey;
+      settle();
       const auto toggle_id = [&](const runtime::Setting& setting) {
         return ImHashStr("##value", 0, ImHashStr(setting.key, 0, fg_window->ID));
       };
