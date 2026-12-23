@@ -1277,11 +1277,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const float desired = std::ceil(panel_height - settings->InnerRect.GetHeight()
                                        + settings->ContentSize.y + settings->WindowPadding.y * 2.f + font_size);
         check(desired < 24000.f, "snapshot content exceeds bounded virtual viewport");
-        if (std::abs(panel_height - desired) < 2.f && settings->ScrollMax.y <= 1.f) {
+        // A vertical scrollbar changes the available width and line wrapping. After the
+        // first measurement, accept the fitted side of that layout rather than oscillating.
+        if (attempt > 0 && panel_height + 1.f >= desired && settings->ScrollMax.y <= 1.f
+            && settings->Scroll.y <= 1.f) {
           fitted = true;
           break;
         }
-        panel_height = desired;
+        panel_height = (attempt == 0) ? desired : std::max(panel_height, desired);
         io.DisplaySize = ImVec2(panel_width, panel_height);
         ImGui::SetScrollY(settings, 0.f);
       }
