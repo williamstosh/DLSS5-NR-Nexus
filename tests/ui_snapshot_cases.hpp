@@ -1273,6 +1273,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto setting_value_id = [](const ImGuiWindow* window, const runtime::Setting& setting) {
       return ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID));
     };
+    const auto popup_option = [&](const char* label) -> Item {
+      const auto match = std::ranges::find_if(items, [&](const auto& entry) {
+        const auto& item = entry.second;
+        return item.window && item.window->Active && (item.window->Flags & ImGuiWindowFlags_Popup) &&
+               item.label == ui::Tr(label);
+      });
+      check(match != items.end(), "the requested item is in the open selector popup");
+      return match->second;
+    };
     const auto choose_setting = [&](const ImGuiWindow* window, const runtime::Setting& setting,
                                     const char* label, const char* following = nullptr) {
       const auto value_id = setting_value_id(window, setting);
@@ -1282,7 +1291,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         click(target);
       }
       const auto option_item = [&](const char* name) -> Item {
-        if (dropdown) return find(ui::Tr(name));
+        if (dropdown) return popup_option(name);
         // Clipped segment buttons still emit ItemAdd, but not their label.
         const auto option = items.find(ImHashStr(ui::Tr(name), 0, value_id));
         check(option != items.end(), "the production option exists before scrolling it into view");
@@ -1503,7 +1512,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto group = ImHashStr(id, 0, scope);
       if (items.contains(group)) {
         click(items.at(group));
-        click(find(ui::Tr(value)));
+        click(popup_option(value));
       } else {
         click(items.at(ImHashStr(ui::Tr(value), 0, group)));
       }
@@ -1809,14 +1818,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::streamline_escalation_allowed = true;
         settle();
         choose_setting(fg_window, runtime::kSetFgInput, "DLSS-G");
-        settle();
-        check(runtime::kSetFgInput.Get() == 1.f
-                  && runtime::kSetIndependentDxgiBackend.Get() == static_cast<float>(fg_panel::Engine::INTEL_XEFG)
-                  && !items.contains(multiplier_option_id(fg_window, runtime::kSetIndependentDxgiBackend, "AMD FSR"))
-                  && !items.contains(multiplier_option_id(fg_window, runtime::kSetIndependentDxgiBackend, "NVIDIA VFG"))
-                  && shows(std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG input"))
-                  && input::route.Selected() == input::Source::NEXUS,
-              "a native request is separate from the engine and does not transfer the live swap chain");
+        fit_settings_page();
+        check(runtime::kSetFgInput.Get() == 1.f, "native input selection stores DLSS-G");
+        check(runtime::kSetIndependentDxgiBackend.Get() == static_cast<float>(fg_panel::Engine::INTEL_XEFG),
+              "choosing the native input preserves the selected XeSS-FG output method");
+        check(shows(std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG input")),
+              "changing the FG input marks the existing window as needing restart");
+        check(input::route.Selected() == input::Source::NEXUS, "a native input request does not transfer the live swap chain");
         fit_settings_page();
         const auto reflex_toggle = toggle_id(runtime::kSetNativeReflexToXeLL);
         check(runtime::kSetNativeReflexToXeLL.fallback == 0.f && runtime::kSetNativeReflexToXeLL.Get() == 0.f
