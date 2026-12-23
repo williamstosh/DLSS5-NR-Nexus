@@ -176,6 +176,15 @@ inline std::string PendingEdit(const Raw& raw, uint32_t algorithm, std::string_v
   return stamp;
 }
 
+inline bool SupersededPendingEdit(const Raw& raw, std::string_view owner) {
+  const auto it = raw.find(PENDING_EDIT);
+  if (it == raw.end() || owner.empty()) return false;
+  const std::string_view stamp = it->second;
+  if (stamp.size() <= owner.size() + 2 || (stamp[0] != '0' && stamp[0] != '2') || stamp[1] != ':'
+      || stamp.substr(2, owner.size()) != owner || stamp[owner.size() + 2] != '|') return false;
+  return stamp != PendingEdit(raw, static_cast<uint32_t>(stamp.front() - '0'), owner);
+}
+
 inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
   Intent intent;
   const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);

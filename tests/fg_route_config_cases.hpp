@@ -19,7 +19,8 @@ void CheckRawCompatibility(Check check) {
                               "NRIndependentVFGMultiplier"}) {
       auto changed = source;
       changed[field] = "1";
-      check(!Decode(changed, "current-game").pending_algorithm, "an external edit invalidates old menu intent");
+      check(!Decode(changed, "current-game").pending_algorithm && SupersededPendingEdit(changed, "current-game")
+                && !SupersededPendingEdit(changed, "other-game"), "only the owning executable retires an externally superseded edit");
     }
     source.erase(PENDING_EDIT);
     check(!Decode(source, "current-game").pending_algorithm, "canceling pending selection preserves the last committed method");

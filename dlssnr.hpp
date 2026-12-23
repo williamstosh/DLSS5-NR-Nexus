@@ -42801,6 +42801,12 @@ inline void LoadConfiguration() {
     fg_route_state.delivery.reset();
     fg_route_state.promoted_revision.store(0, std::memory_order_release);
   }
+  // Once an external edit has superseded our pending transaction, retire it.
+  // Otherwise reverting that field later would revive a canceled selection.
+  if (fg_disk && fg_disk->writable && fg_raw.contains(fg_route_config::PENDING_EDIT)
+      && fg_route_config::SupersededPendingEdit(fg_raw, profiles::ExecutableOwner())) {
+    QueueFgEdit({{fg_route_config::PENDING_EDIT, std::nullopt}}, {}, fg_raw);
+  }
   // Config schema marker (kConfigVersion at the top of this file).  v5.3
   // replaces the wholesale stale-config reset - the v5 failure mode that
   // silently erased user tuning - with TARGETED key-wise migration: reads are
