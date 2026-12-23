@@ -4067,6 +4067,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
       };
       check_factory_keys(false);
+      float previous_bottom = find(settings[0]->key).rect.Max.y;
+      for (const auto* setting : {settings[6], settings[4], settings[5], settings[2], settings[3], settings[1]}) {
+        const Item row = find(setting->key);
+        check(row.rect.Min.y >= previous_bottom, "shortcut rows follow the player-facing order with their original IDs");
+        previous_bottom = row.rect.Max.y;
+      }
       click(find("NRToggleKey"));
       modifiers(true);
       check(runtime::hotkey_capture_target.load() == 1 && settings[0]->Get() == original[0],

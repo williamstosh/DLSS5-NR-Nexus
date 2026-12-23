@@ -41136,15 +41136,15 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     draw_capture_hint();
   };
   hotkey_button(text.Pick("NR Toggle Key", "Toggle NR"), kSetToggleKey, 1);
-  hotkey_button(text.Pick("Screenshot Key", "Screenshot"), kSetScreenshotKey, 2);
+  hotkey_button("Toggle frame generation", kSetFgToggleKey, 7);
+  hotkey_button("Show / hide runtime monitor", kSetMonitorKey, 5);
+  hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6,
+                CurrentShortcutTip(text, "Shortcut: %s. Cycle through monitor modes.", kSetMonitorModeKey).c_str());
   hotkey_button("Cycle official profiles", kSetOfficialCycleKey, 3,
                 CurrentShortcutTip(text, "Shortcut: %s. Cycle through the Lite, Balanced and Max profiles.", kSetOfficialCycleKey).c_str());
   hotkey_button("Cycle custom profiles", kSetCustomCycleKey, 4,
                 CurrentShortcutTip(text, "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", kSetCustomCycleKey).c_str());
-  hotkey_button("Show / hide runtime monitor", kSetMonitorKey, 5);
-  hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6,
-                CurrentShortcutTip(text, "Shortcut: %s. Cycle through monitor modes.", kSetMonitorModeKey).c_str());
-  hotkey_button("Toggle frame generation", kSetFgToggleKey, 7);
+  hotkey_button(text.Pick("Screenshot Key", "Screenshot"), kSetScreenshotKey, 2);
   if (MonitorKeyConflict(monitor_hotkey.load())) {
     ImGui::TextWrapped("%s", ui::Tr("Monitor key conflicts with another shortcut. Choose a different key."));
   }
