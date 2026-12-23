@@ -32687,7 +32687,17 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
     if (current == nullptr) {
       line << " independent_vfg[window=unconfirmed]";
     } else {
-      line << " independent_vfg[window=installed owns_output=" << current->temporal_fg_owner;
+      const auto& actual = current->temporal_fg_ui;
+      line << " independent_vfg[window=installed owns_output=" << current->temporal_fg_owner
+           << " route=" << (actual.UsesVfgStreamline() ? "streamline" : "nexus")
+           << " owner=" << static_cast<unsigned>(actual.owner);
+      if (const auto& rate = actual.dlss_rate; actual.UsesVfgStreamline() && rate) {
+        line << " sl_confirmed_group=" << rate->delivered << " sl_submitted_group=" << static_cast<unsigned>(rate->submitted)
+             << " sl_dynamic=" << rate->dynamic.enabled << " driver_dynamic=" << rate->driver_dynamic
+             << " driver_status_valid=" << rate->driver_status_valid << " driver_maximum=" << rate->driver_maximum
+             << " driver_target_fps=" << rate->driver_target_fps << " reflex_limit_us=" << rate->reflex_limit_us
+             << " native_vrr_fps=" << rate->native_vrr_fps;
+      }
       if (const auto& status = current->temporal_vfg_status) {
         line << " generation=" << status->generation << " availability=" << static_cast<unsigned>(status->availability)
              << " runtime_result=" << status->runtime_result;
