@@ -4684,11 +4684,19 @@ int main(int argc, char** argv) {
     const bool saved_d3d11_swapchain_seen = native::d3d11_swapchain_seen.exchange(true);
     const uint8_t saved_dx11_route = native::dx11_route.exchange(native::kDx11RouteNative);
     native::direct_runtime_requirements.file_version = "310.9.16.0";
+    native::nr_follow_input_res.store(false);
+    native::nr_resolution_scale.store(1.f);
     for (bool pre : {false, true}) {
       if (dlaa_only) break;
-      for (int variant = 0; variant < 3; ++variant) {
+      for (int variant = 0; variant < 4; ++variant) {
         const bool convert = variant != 2;
         const bool depth_convert = variant == 1;
+        const bool reduced = variant == 3;
+        // Exercise all original full-resolution conversions and one reduced
+        // conversion per stage: ControlMask addresses the model input, not the game surface.
+        native::nr_resolution_scale.store(reduced ? .67f : 1.f);
+        const UINT expected_width = reduced ? (pre ? 9u : 11u) : (pre ? width : 17u);
+        const UINT expected_height = reduced ? (pre ? 6u : 7u) : (pre ? height : 11u);
         native::hook_point.store(pre ? native::kHookRender : native::kHookUpscaled);
         context->UpdateSubresource(color.Get(), 0, nullptr, color_pixels.data(), width * 8, 0);
         context->UpdateSubresource(output.Get(), 0, nullptr, output_pixels.data(), 17 * 8, 0);
@@ -4761,13 +4769,16 @@ int main(int argc, char** argv) {
             "D3D11 Bridge queue submission completed in ControlMask history order");
         const auto mask_desc = mask_workset.control_mask->GetDesc();
         const auto mask_pixels = Read12(mask_workset.control_mask, 4, mask_workset.control_mask_state);
-        const auto expected_mask_desc = (pre ? set.color12 : set.output12)->GetDesc();
-        bool near_depth_mask = mask_desc.Width == expected_mask_desc.Width
-            && mask_desc.Height == expected_mask_desc.Height
-            && mask_pixels.size() == mask_desc.Width * mask_desc.Height * 4;
-        for (const auto pixel : mask_pixels) near_depth_mask &= pixel == 255;
-        Check(near_depth_mask,
-            "D3D11 Bridge depth-far mask readback is full-size and white for near depth");
+        Check(observed.width == expected_width && observed.height == expected_height,
+            "Bridge model consumes the requested working resolution");
+        Check(mask_desc.Width == expected_width && mask_desc.Height == expected_height
+                  && mask_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                  && mask_pixels.size() == size_t(expected_width) * expected_height * 4,
+            "D3D11 Bridge depth-far mask spans the actual model input");
+        Check(std::all_of(mask_pixels.begin(), mask_pixels.end(), [](auto pixel) { return pixel == 255; }),
+            "D3D11 Bridge depth-far mask is white for near depth at every model texel");
+        std::printf("PASS ControlMask depth mode=%s model=%ux%u bytes=%zu all=255\n",
+            pre ? "Render" : "Upscaled", expected_width, expected_height, mask_pixels.size());
         Check(set.usable && set.motion_convert == convert && set.depth_convert == depth_convert, "selected conversion paths");
         Check(pre ? (set.color11 && !set.output11) : (!set.color11 && set.output11), "Render/Upscaled twin selection");
         Check(set.color12->GetDesc().Width == width && set.output12->GetDesc().Width == 17, "distinct input/output geometry");
@@ -4853,7 +4864,7 @@ int main(int argc, char** argv) {
           context->UpdateSubresource(convert ? motion.Get() : rg16.Get(), 0, nullptr,
               convert ? static_cast<const void*>(moving32.data()) : static_cast<const void*>(moving16.data()),
               width * (convert ? 8 : 4), 0);
-          const float scale_x = 4.f * width / (pre ? width : 17.f);
+          const float scale_x = 4.f * width / expected_width;
           parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, scale_x);
           parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, -2.f);
           const auto motion_calls_before = model_calls;
@@ -4871,6 +4882,8 @@ int main(int argc, char** argv) {
           Check(model_observations[motion_calls_before].control_mask == mask_workset.control_mask,
               "moving frame binds the generated mask to the model consumer");
           const auto moving_mask = Read12(mask_workset.control_mask, 4, mask_workset.control_mask_state);
+          Check(moving_mask.size() == size_t(expected_width) * expected_height * 4,
+              "Bridge moving mask covers every model texel");
           for (size_t i = 0; i < moving_mask.size(); i += 4) {
             Check(std::abs(int(moving_mask[i]) - 102) <= 1
                       && std::abs(int(moving_mask[i + 1]) - 128) <= 1
@@ -4956,6 +4969,7 @@ int main(int argc, char** argv) {
             pre ? "Render" : "Upscaled", convert ? "RG32 fallback" : "RG16 direct", depth_convert ? "converted" : "direct");
       }
     }
+    native::nr_resolution_scale.store(1.f);
     native::control_mask_mode.store(saved_control_mask_mode);
     native::control_mask_enabled.store(saved_control_mask_enabled);
     native::direct_runtime_requirements.file_version = saved_control_mask_runtime_version;
