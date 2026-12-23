@@ -22,6 +22,9 @@ void CheckRawCompatibility(Check check) {
       check(!Decode(changed, "current-game").pending_algorithm && SupersededPendingEdit(changed, "current-game")
                 && !SupersededPendingEdit(changed, "other-game"), "only the owning executable retires an externally superseded edit");
     }
+    source["NRIndependentFG"] = "1";
+    check(Decode(source, "current-game").pending_algorithm == 2 && !SupersededPendingEdit(source, "current-game"),
+          "enabling FG preserves the algorithm selected before enabling");
     source.erase(PENDING_EDIT);
     check(!Decode(source, "current-game").pending_algorithm, "canceling pending selection preserves the last committed method");
   }

@@ -2364,6 +2364,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto request = runtime::ReadFgRouteIntent();
         check(request.pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG) && request.route.backend == 0,
               "one ordinary VFG selection remembers the algorithm without selecting an unconfirmed output");
+        const float previous_enable = runtime::kSetIndependentFg.Get();
+        runtime::kSetIndependentFg.Commit(previous_enable == 0.f ? 1.f : 0.f);
+        settle();
+        check(runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG),
+              "the ordinary settings transaction can switch FG on or off without canceling its pending algorithm");
+        runtime::kSetIndependentFg.Commit(previous_enable);
+        settle();
         runtime::LoadConfiguration();
         fit_settings_page();
         check(runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG),

@@ -15,7 +15,11 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   // while the edit waits in the worker's queue.
   if (changes.contains(PENDING_EDIT) && (changes.at(PENDING_EDIT) || expected))
     groups |= ROUTE | INTEL | VFG | MFG | SOFTWARE | FSR;
-  if (!changes.contains(PENDING_EDIT) && disk && disk->raw.contains(PENDING_EDIT)) changes[PENDING_EDIT] = std::nullopt;
+  if (!changes.contains(PENDING_EDIT) && disk && disk->raw.contains(PENDING_EDIT)) {
+    auto after = disk->raw;
+    Overlay(&after, changes);
+    if (SupersededPendingEdit(after, profiles::ExecutableOwner())) changes[PENDING_EDIT] = std::nullopt;
+  }
   for (const auto& [key, value] : changes) groups |= Groups(key);
   groups |= ROUTE;
   std::unique_lock lock(fg_route_state.mutex);

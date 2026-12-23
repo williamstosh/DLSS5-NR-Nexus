@@ -165,7 +165,8 @@ inline std::string PendingEdit(const Raw& raw, uint32_t algorithm, std::string_v
   if ((algorithm != 0 && algorithm != 2) || owner.empty()) return {};
   std::string stamp = std::to_string(algorithm) + ":" + std::string(owner);
   for (const auto& key : keys) {
-    if (std::string_view(key.name) == PENDING_EDIT) continue;
+    const std::string_view field(key.name);
+    if (field == PENDING_EDIT || field == "NRIndependentFG") continue;
     const auto it = raw.find(key.name);
     if (it == raw.end()) { stamp += "|-"; continue; }
     // All route fields are numeric. Reject malformed scalar encodings rather
