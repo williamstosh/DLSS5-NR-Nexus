@@ -2409,6 +2409,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         select_route(fg_panel::Algorithm::VFG, "Streamline");
         check(runtime::ReadFgRouteIntent().route.backend == 3 && runtime::ReadFgRouteIntent().route.model == 2
                   && rate_groups() == before_rates, "switching back to VFG Streamline leaves both saved rate groups unchanged");
+        namespace cfg = renodx::addons::dlss5::fg_route_config;
+        namespace rec = renodx::addons::dlss5::fg_route_recommendation;
+        constexpr auto preference = "NRIndependentXeFGHighMultiplierPacing";
+        const auto original = runtime::ReadFgRouteRaw();
+        const auto pump = [&] {
+          const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+          do { runtime::PumpFgConfiguration(); std::this_thread::yield(); }
+          while (runtime::FgConfigurationPending() && std::chrono::steady_clock::now() < until);
+          check(!runtime::FgConfigurationPending(), "pending XeSS transaction completed without another overlay action");
+        };
+        for (auto saved : std::array<std::optional<std::string>,3>{"1", "0", std::nullopt}) {
+          runtime::QueueFgEdit({{"NRIndependentFGBackend","0"}, {preference,saved},
+              {"NRIndependentXeFGFrames","1"}, {"NRIndependentXeFGDynamic",saved == "0" ? "1" : "0"}});
+          pump();
+          check(runtime::RememberPendingFgAlgorithm(static_cast<uint32_t>(rec::Algorithm::XESS)), "queue XeSS algorithm only");
+          pump();
+          check(runtime::CompletePendingFgRoute(runtime::ReadFgRouteIntent().revision, rec::Algorithm::XESS, rec::Method::NEXUS),
+                "confirm the independently paced 2x window without assuming its high-rate preference");
+          pump();
+          check(runtime::ReadFgRouteIntent().route.backend == 1 && runtime::ReadPresentRestoreRaw(preference) == saved,
+                "fixed or Auto at 2x preserves explicit Intel, automatic and originally missing high-rate preferences");
+        }
+        runtime::QueueFgEdit({{preference,cfg::Value(original,preference)}, {"NRIndependentXeFGFrames",cfg::Value(original,"NRIndependentXeFGFrames")},
+            {"NRIndependentXeFGDynamic",cfg::Value(original,"NRIndependentXeFGDynamic")}});
+        pump();
         select_route(fg_panel::Algorithm::FSR, "AMD FSR");
       }
       fit_settings_page();

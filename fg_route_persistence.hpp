@@ -222,11 +222,10 @@ inline bool CompletePendingFgRoute(uint64_t revision, fg_route_recommendation::A
     route = intent.route;
     raw = fg_route_state.raw;
   }
-  std::optional<uint32_t> pacing;
   if (method == rec::Method::STREAMLINE) route = {3, algorithm == rec::Algorithm::VFG ? 2u : 1u};
-  else if (algorithm == rec::Algorithm::VFG) route.backend = 2;
-  else { route.backend = 1; pacing = method == rec::Method::NEXUS ? 3u : 0u; }
-  return QueueFgEdit(FgRouteSelectionChanges(route, pacing), {}, std::move(raw), {}, revision);
+  else route.backend = algorithm == rec::Algorithm::VFG ? 2u : 1u;
+  // A 2x group is always paced by Nexus; its writer cannot select a 3x+ preference.
+  return QueueFgEdit(FgRouteSelectionChanges(route, std::nullopt), {}, std::move(raw), {}, revision);
 }
 
 inline bool SaveFgRouteSelection(fg_route_config::Route route, std::optional<uint32_t> intel_pacing = {}) {
