@@ -5,7 +5,7 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
                               std::optional<uint64_t> expected_revision = {},
                               const fg_route_config::LegacyMfgCandidate* promoted = nullptr,
                               const std::atomic_bool* window_valid = nullptr, bool require_disk = false,
-                              const fg_route_config::Raw* expected = nullptr) {
+                              const fg_route_config::Raw* expected = nullptr, std::optional<uint64_t> load_epoch = {}) {
   using namespace fg_route_config;
   const auto path = ReShadeBaseDirectory() / L"ReShade.ini";
   static std::shared_mutex transaction_mutex;
@@ -14,7 +14,8 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   for (const auto& [key, value] : changes) groups |= Groups(key);
   groups |= ROUTE;
   std::unique_lock lock(fg_route_state.mutex);
-  if ((expected_revision && fg_route_state.intent.revision != *expected_revision)
+  const auto same_load = [&] { return !load_epoch || *load_epoch == fg_route_state.load_epoch.load(std::memory_order_acquire); };
+  if (!same_load() || (expected_revision && fg_route_state.intent.revision != *expected_revision)
       || (expected && !SameGroup(fg_route_state.raw, *expected, groups))) return false;
   if (!fg_route_state.writable || !disk || !MayWrite(fg_route_state.disk, fg_route_state.raw, *disk, groups, kConfigVersion)) {
     NoteIniIssue("NRIndependentFGBackend", "Configuration changed or is read-only; reload before saving frame generation.");
@@ -50,7 +51,7 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
     lock.unlock();
     for (unsigned attempt = 0; attempt != 40; ++attempt) {
       if ((window_valid && !window_valid->load(std::memory_order_acquire))
-          || (expected_revision && !CurrentFgRouteRevision(*expected_revision)) || shutting_down.load()) break;
+          || (expected_revision && !CurrentFgRouteRevision(*expected_revision)) || !same_load() || shutting_down.load()) break;
       observed = ReadDisk(path, kConfigSection);
       if (observed) {
         if (!MayWrite(disk->raw, desired, *observed, groups, kConfigVersion)) break;
@@ -61,7 +62,7 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     lock.lock();
-    if (expected_revision && !CurrentFgRouteRevision(*expected_revision)) disk_verified = false;
+    if (!same_load() || (expected_revision && !CurrentFgRouteRevision(*expected_revision))) disk_verified = false;
   }
   for (const auto& [key, value] : changes) {
     if (disk_verified && ReadPresentRestoreRaw(key.c_str()) == value

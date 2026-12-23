@@ -2812,6 +2812,7 @@ struct FgEditJob {
   std::function<void(bool)> completed;
   std::optional<fg_route_config::Raw> expected;
   std::shared_ptr<fg_route_config::Changes> restored;
+  uint64_t load_epoch = 0;
 };
 
 struct LegacyFgDelivery {
@@ -2831,6 +2832,7 @@ struct FgRouteState {
   std::optional<LegacyFgDelivery> delivery;
   std::atomic_uint64_t revision{0};
   std::atomic_uint64_t promoted_revision{0};
+  std::atomic_uint64_t load_epoch{0};
   bool writable = false;
   bool edit_in_flight = false;
 };
@@ -2846,7 +2848,7 @@ inline void QueueFgEdit(fg_route_config::Changes changes, std::function<void(boo
   {
     const std::unique_lock lock(fg_route_state.mutex);
     fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed), .expected = std::move(expected),
-                                    .restored = std::move(restored)});
+                                    .restored = std::move(restored), .load_epoch = fg_route_state.load_epoch.load()});
     fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
   }
   const std::unique_lock lock(independent_fg_saved.mutex);
@@ -34499,16 +34501,18 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
       bool applied = true;
       if (edit->restored) {
         for (auto& group : fg_route_config::UndoGroups(edit->changes)) {
-          if (WriteFgRouteGroup(group, 0, {}, nullptr, nullptr, true, expected)) edit->restored->merge(group);
+          if (WriteFgRouteGroup(group, 0, {}, nullptr, nullptr, true, expected, edit->load_epoch)) edit->restored->merge(group);
           else applied = false;
         }
       } else {
-        applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true, expected);
+        applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true, expected, edit->load_epoch);
       }
       const std::unique_lock lock(fg_route_state.mutex);
       fg_route_state.edit_in_flight = false;
       if (edit->completed) {
-        fg_route_state.completions.emplace_back([callback = std::move(edit->completed), applied] { callback(applied); });
+        fg_route_state.completions.emplace_back([callback = std::move(edit->completed), applied, epoch = edit->load_epoch] {
+          callback(applied && epoch == fg_route_state.load_epoch.load(std::memory_order_acquire));
+        });
       }
     }
     if (delivery) {
@@ -42712,6 +42716,7 @@ inline void LoadConfiguration() {
         }
       }
     }
+    fg_route_state.load_epoch.fetch_add(1, std::memory_order_acq_rel);
     fg_route_state.disk = (fg_disk ? fg_disk->raw : fg_route_config::Raw{});
     fg_route_state.writable = fg_disk && fg_disk->writable;
     fg_route_state.raw = fg_raw;

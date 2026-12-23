@@ -865,6 +865,13 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "3"
                   && runtime::ReadPresentRestoreRaw("NRDLSSMFGModel") == "2",
               "the disk worker confirms the complete route before publishing it");
+        {
+          runtime::FgRenderScope overlay;
+          check(runtime::SaveFgRouteSelection({.backend = 0}), "queueing the pre-reload FSR request succeeded");
+        }
+        load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
+        check(run_fg_worker() && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "2",
+              "a pending request from before an RHI reload never overwrites the newly loaded backend");
         load_fg("NRIndependentFGBackend=1\nNRIndependentXeFGStreamline=1\nNRIndependentXeFGFrames=3\n"
                 "NRIndependentXeFGDynamic=1\nNRIndependentXeFGDynamicMaxMultiplier=5\n");
         const auto eligible = runtime::ReadFgRouteIntent();
