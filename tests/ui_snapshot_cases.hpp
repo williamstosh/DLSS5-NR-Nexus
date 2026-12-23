@@ -2492,8 +2492,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         set_writer(fg_panel::Owner::NEXUS_FSR, fg_panel::Engine::NVIDIA_DLSS_MFG);
         fit_settings_page();
         check(fg_method_preview == "Intel SDK", "a stale 3/1 receipt belonging to a different writer does not select Streamline");
-        fg_runtime->device.api = reshade::api::device_api::vulkan;
-        fit_settings_page();
+        const auto before_input = runtime::ReadFgRouteRaw();
+        for (auto api : {reshade::api::device_api::d3d11, reshade::api::device_api::d3d12, reshade::api::device_api::vulkan}) {
+          fg_runtime->device.api = api;
+          fit_settings_page();
+          const auto group = setting_value_id(settings, runtime::kSetFgInput);
+          check(items.contains(group) || items.contains(ImHashStr(ui::Tr("Nexus FG"), 0, group)),
+                "the production FG input field remains visible on DX11, DX12 and Vulkan when Nexus FG is selected");
+          if (api != reshade::api::device_api::d3d12) {
+            check(!items.contains(ImHashStr(ui::Tr("DLSS-G"), 0, group))
+                      && !items.contains(ImHashStr(ui::Tr("FSR FG"), 0, group)),
+                  "a single-source API does not offer game-native FG input buttons");
+          }
+        }
+        check(runtime::ReadFgRouteRaw() == before_input, "displaying the single input on each API does not rewrite the game configuration");
         check(fg_method_preview.empty() && shows_temporal_text(ui::Tr("AMD FSR")),
               "Vulkan legacy B1 renders AMD FSR as its sole output method");
         fg_runtime->device.api = reshade::api::device_api::d3d12;

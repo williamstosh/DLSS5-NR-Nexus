@@ -38139,7 +38139,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   settings.input.creation_locked = true;
   settings.input.adopted = static_cast<uint32_t>(fg::input::route.Selected());
   const auto available = fg::input::available.load(std::memory_order_acquire);
-  if (dx12_output || requested_fg_input.load() != 0) {
+  {
     std::array<const char*, fg::input::kLastSource + 1> names{};
     std::array<uint32_t, fg::input::kLastSource + 1> ids{};
     size_t count = 0;
