@@ -77,6 +77,7 @@
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 #include "reshade_config.hpp"
+#include "fg_route_disk.hpp"
 #include <embed/shaders.h>
 
 // After imgui.h + reshade.hpp: lastgasp.hpp's reshade::log use must see the
@@ -2802,6 +2803,27 @@ struct IndependentFgSavedState {
   std::atomic<int64_t> next_disk_check_ns{0};
 };
 inline IndependentFgSavedState independent_fg_saved;
+
+struct FgRouteState {
+  std::shared_mutex mutex;
+  fg_route_config::Raw disk;
+  fg_route_config::Raw raw;
+  fg_route_config::Changes recovery;
+  fg_route_config::Intent intent;
+  std::optional<std::pair<uint64_t, fg_route_config::LegacyMfgCandidate>> delivery;
+  std::atomic_uint64_t revision{0};
+  bool writable = false;
+};
+inline FgRouteState fg_route_state;
+
+inline fg_route_config::Intent ReadFgRouteIntent() {
+  const std::shared_lock lock(fg_route_state.mutex);
+  return fg_route_state.intent;
+}
+
+inline bool CurrentFgRouteRevision(uint64_t revision) {
+  return revision != 0 && fg_route_state.revision.load(std::memory_order_acquire) == revision;
+}
 inline std::atomic_uintptr_t standalone_xefg_frontend{0};
 inline const temporal_backend::Shader kStandaloneCameraShader{
     .data = __standalone_xefg_camera.data(), .size = __standalone_xefg_camera.size()};
@@ -34395,8 +34417,36 @@ inline void ConfirmIndependentFgSetting(const char* key, Value requested) {
   }
 }
 
+#include "fg_route_persistence.hpp"
+
 inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
   {
+    decltype(fg_route_state.delivery) delivery;
+    {
+      const std::unique_lock lock(fg_route_state.mutex);
+      delivery = std::exchange(fg_route_state.delivery, std::nullopt);
+    }
+    if (delivery) {
+      const auto& [request, candidate] = *delivery;
+      fg_route_config::Changes writes{{"NRIndependentFGBackend", "3"}, {"NRDLSSMFGModel", "1"},
+          {"NRIndependentXeFGStreamline", std::nullopt}, {"NRDLSSMFGMultiplier", std::to_string(candidate.multiplier)},
+          {"NRDLSSMFGDynamic", candidate.dynamic ? "1" : "0"}, {"NRDLSSMFGDynamicMaximum", std::to_string(candidate.dynamic_maximum)},
+          {"NRDLSSMFGDynamicTarget", std::to_string(candidate.dynamic_target)}};
+      if (!candidate.limiter_present && !candidate.limit_fps_present && candidate.limit_fps) {
+        writes["NRStreamlineLimiter"] = "0";
+        writes["NRStreamlineLimitFps"] = std::to_string(candidate.limit_fps);
+      }
+      if (WriteFgRouteGroup(std::move(writes), fg_route_config::INTEL | fg_route_config::SOFTWARE, request)) {
+        independent_dxgi_backend = 3;
+        dlss_mfg_model = 1;
+        dlss_mfg_multiplier = candidate.multiplier;
+        dlss_mfg_dynamic = candidate.dynamic;
+        dlss_mfg_dynamic_maximum = candidate.dynamic_maximum;
+        dlss_mfg_dynamic_target = candidate.dynamic_target;
+        streamline_limiter = candidate.limiter;
+        streamline_limit_fps = candidate.limit_fps;
+      }
+    }
     uint64_t revision = 0;
     {
       std::shared_lock lock(independent_fg_saved.mutex);
@@ -35988,6 +36038,16 @@ inline bool ApplyPresentRestoreDefaults() {
 
 inline void PersistConfig(bool persist_present_restore = true) {
   // Restore defaults have their own verified migration before the global stamp.
+  fg_route_config::Changes compatibility;
+  {
+    const std::shared_lock lock(fg_route_state.mutex);
+    if (!fg_route_state.writable) return;
+    if (fg_route_state.raw.contains("NRIndependentVFGPreferDriverPacing")) compatibility["NRIndependentVFGPreferDriverPacing"] = {};
+    if (fg_route_config::Number(fg_route_state.raw, "NRIndependentXeFGHighMultiplierPacing", 0, 3) == 2) {
+      compatibility["NRIndependentXeFGHighMultiplierPacing"] = "3";
+    }
+  }
+  if (!compatibility.empty() && !WriteFgRouteGroup(std::move(compatibility))) return;
   if (persist_present_restore) {
     std::shared_lock policy_lock(hdr_pedestal_policy_state.mutex);
     if (hdr_pedestal_policy_state.configuration.writable) {
@@ -36001,6 +36061,9 @@ inline void PersistConfig(bool persist_present_restore = true) {
     for (const Setting* setting : section) {
       // The verified restore migration has already saved this policy and its version.
       if (!persist_present_restore && setting == &kSetPresentSdrRestorePolicy) continue;
+      // FG groups persist at their edit boundary. Materializing defaults here
+      // would turn an unselected route or a missing limiter into an explicit choice.
+      if (fg_route_config::Groups(setting->key)) continue;
       setting->Persist();
     }
   }
@@ -42414,6 +42477,20 @@ inline void OnUpdatePresent(reshade::api::effect_runtime* runtime) {
 inline void LoadConfiguration() {
   LoadUpdateConfiguration();
   profile_reload_epoch.fetch_add(1, std::memory_order_relaxed);
+  const auto fg_disk = fg_route_config::ReadDisk(ReShadeBaseDirectory() / L"ReShade.ini", kConfigSection);
+  fg_route_config::Raw fg_raw;
+  for (const auto& key : fg_route_config::keys) {
+    if (const auto value = ReadPresentRestoreRaw(key.name)) fg_raw[key.name] = *value;
+  }
+  {
+    const std::unique_lock lock(fg_route_state.mutex);
+    fg_route_state.disk = (fg_disk ? fg_disk->raw : fg_route_config::Raw{});
+    fg_route_state.writable = fg_disk && fg_disk->writable;
+    fg_route_state.raw = fg_raw;
+    fg_route_state.intent = fg_route_config::Decode(fg_raw);
+    fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
+    fg_route_state.delivery.reset();
+  }
   // Config schema marker (kConfigVersion at the top of this file).  v5.3
   // replaces the wholesale stale-config reset - the v5 failure mode that
   // silently erased user tuning - with TARGETED key-wise migration: reads are
@@ -42538,12 +42615,12 @@ inline void LoadConfiguration() {
   RefreshHostOverlayHotkey(nullptr);
   monitor_observation_epoch.fetch_add(1);
   uint32_t raw_global_version = 0;
-  bool global_writable = true;
+  bool global_writable = fg_disk && fg_disk->writable;
   if (global_version_raw) {
     section_has_settings = true;
     const auto parsed = std::from_chars(global_version_raw->data(),
         global_version_raw->data() + global_version_raw->size(), raw_global_version);
-    global_writable = !global_version_raw->empty() && parsed.ec == std::errc{}
+    global_writable &= !global_version_raw->empty() && parsed.ec == std::errc{}
         && parsed.ptr == global_version_raw->data() + global_version_raw->size()
         && raw_global_version <= kConfigVersion;
   }
@@ -42723,9 +42800,10 @@ inline void LoadConfiguration() {
   // The host's typed getter accepts a numeric prefix, such as "2" in
   // "2.5". The startup request must accept the same complete scalar as
   // preset import and independent persistence confirmation.
-  const auto read_temporal_setting = []<typename Value>(const Setting& setting, Value* output) {
+  const auto read_temporal_setting = [&fg_raw]<typename Value>(const Setting& setting, Value* output) {
     const auto index = IndependentTemporalParameterIndex(setting.key);
-    const auto raw = ReadPresentRestoreRaw(setting.key);
+    const auto raw = (fg_route_config::Groups(setting.key) ? fg_route_config::Value(fg_raw, setting.key)
+                                                          : ReadPresentRestoreRaw(setting.key));
     if (!index || !raw) return false;
     const auto parsed = ParseIndependentTemporalParameterValue(*index, *raw);
     if (!parsed) return false;
@@ -43657,9 +43735,10 @@ inline void LoadConfiguration() {
   temporal_guide_estimation_enabled.store(saved_guide_estimation);
   // Both the new SR switch and the native-only FG request must be explicit.
   // A partial numeric parse could otherwise turn a malformed INI into an opt-in.
-  const auto load_explicit_setting = [](const Setting* setting) {
+  const auto load_explicit_setting = [&fg_raw](const Setting* setting) {
     auto value = static_cast<uint32_t>(setting->fallback);
-    if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
+    if (const auto raw = (fg_route_config::Groups(setting->key) ? fg_route_config::Value(fg_raw, setting->key)
+                                                                 : ReadPresentRestoreRaw(setting->key))) {
       const auto* end = raw->data() + raw->size();
       const auto parsed = std::from_chars(raw->data(), end, value);
       if (parsed.ec != std::errc{} || parsed.ptr != end || !setting->AcceptsValue(static_cast<float>(value))) {
@@ -43688,7 +43767,7 @@ inline void LoadConfiguration() {
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
                               &kSetDlssMfgModel, &kSetDlssMfgMultiplier}) {
     auto value = static_cast<uint32_t>(setting->fallback);
-    if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
+    if (const auto raw = fg_route_config::Value(fg_raw, setting->key)) {
       const auto parsed = ParseIndependentFgConfigurationValue(*IndependentFgConfigurationIndex(setting->key), *raw);
       if (parsed) {
         value = *parsed;
@@ -43706,7 +43785,7 @@ inline void LoadConfiguration() {
                               &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
                               &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit}) {
     auto value = static_cast<uint32_t>(setting->fallback);
-    if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
+    if (const auto raw = fg_route_config::Value(fg_raw, setting->key)) {
       const auto parsed = ParseIndependentTemporalParameterValue(*IndependentTemporalParameterIndex(setting->key), *raw);
       if (parsed) {
         value = static_cast<uint32_t>(*parsed);
@@ -43733,6 +43812,10 @@ inline void LoadConfiguration() {
   standalone_xefg_present_pacing.store(saved_xefg_present_pacing, std::memory_order_relaxed);
   standalone_xefg_tensor_core.store(saved_xefg_tensor_core, std::memory_order_relaxed);
   standalone_xefg_streamline.store(saved_xefg_streamline, std::memory_order_relaxed);
+  if (saved_xefg_high_multiplier_pacing == 2) {
+    saved_xefg_high_multiplier_pacing = 3;
+    NoteIniIssue("NRIndependentXeFGHighMultiplierPacing", "Direct driver pacing was retired; high multipliers now use Nexus.");
+  }
   standalone_xefg_high_multiplier_pacing.store(saved_xefg_high_multiplier_pacing, std::memory_order_relaxed);
   independent_vfg_prefer_driver.store(saved_vfg_prefer_driver, std::memory_order_relaxed);
   standalone_xefg_dx11_copy_order.store(saved_xefg_dx11_copy_order, std::memory_order_relaxed);
