@@ -1718,6 +1718,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     load_monitor_session("NRScreenshotKey=118\n");
     check(runtime::fg_toggle_hotkey.load() == 0 && runtime::screenshot_hotkey.load() == VK_F7,
           "a missing FG key never steals F7 from an explicit action");
+    load_monitor_session("NROfficialCycleKey=118\n");
+    check(runtime::official_cycle_key.load() == VK_F7 && runtime::fg_toggle_hotkey.load() == 0,
+          "a cycle binding without an old opt-in flag is active and reserves its key");
     load_monitor_session("NROfficialCycleEnabled=0\nNROfficialCycleKey=118\n");
     check(runtime::official_cycle_key.load() == 0 && runtime::fg_toggle_hotkey.load() == VK_F7,
           "a previously disabled profile key stays off and no longer reserves F7");

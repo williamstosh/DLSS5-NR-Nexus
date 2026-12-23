@@ -42971,9 +42971,10 @@ inline void LoadConfiguration() {
     missing[i] = !configuration::Get(nullptr, kConfigSection, setting.key, key);
     if (const auto* flag = LegacyCycleFlag(setting.key)) {
       bool active = false;
-      configuration::Get(nullptr, kConfigSection, flag, active);
-      if (!active) key = 0;
-      else if (missing[i]) key = (i == 2 ? VK_F9 : VK_F10);
+      if (configuration::Get(nullptr, kConfigSection, flag, active)) {
+        if (!active) key = 0;
+        else if (missing[i]) key = (i == 2 ? VK_F9 : VK_F10);
+      }
       missing[i] = false;
     }
     setting.u->store(ui::hotkey::ValidBinding(key) ? key : 0u);
