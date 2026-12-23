@@ -1,0 +1,126 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace renodx::addons::dlss5::fg_route_config {
+
+struct Route {
+  uint32_t backend = 3;
+  uint32_t model = 1;
+  bool operator==(const Route&) const = default;
+};
+
+struct LegacyMfgCandidate {
+  uint32_t multiplier = 2;
+  bool dynamic = false;
+  uint32_t dynamic_maximum = 4;
+  uint32_t dynamic_target = 0;
+  uint32_t limiter = 0;
+  uint32_t limit_fps = 0;
+  bool target_unrepresentable = false;
+  bool limiter_present = false;
+  bool limit_fps_present = false;
+  // A linked software target may become a limit only when the actual output
+  // owner confirms that the link was effective, with no competing limiter.
+  std::optional<uint32_t> linked_limit_fps;
+  bool operator==(const LegacyMfgCandidate&) const = default;
+};
+
+struct Intent {
+  Route route;
+  bool explicit_route = false;
+  bool legacy_xefg_streamline = false;
+  uint64_t revision = 0;
+  LegacyMfgCandidate candidate;
+};
+
+using Raw = std::map<std::string, std::string, std::less<>>;
+using Changes = std::map<std::string, std::optional<std::string>, std::less<>>;
+
+enum Group : uint32_t { ROUTE = 1, INTEL = 2, VFG = 4, MFG = 8, SOFTWARE = 16 };
+struct Key {
+  const char* name;
+  uint32_t groups;
+};
+inline constexpr std::array keys{
+    Key{"NRIndependentFG", ROUTE}, Key{"NRFrameGenerationInput", ROUTE}, Key{"NRIndependentFGBackend", ROUTE},
+    Key{"NRDLSSMFGModel", ROUTE}, Key{"NRIndependentXeFGStreamline", ROUTE},
+    Key{"NRIndependentXeFGFrames", INTEL}, Key{"NRIndependentXeFGDynamic", INTEL},
+    Key{"NRIndependentXeFGDynamicMaxMultiplier", INTEL}, Key{"NRIndependentXeFGDynamicTargetLimit", INTEL},
+    Key{"NRIndependentXeFGHighMultiplierPacing", INTEL}, Key{"NRIndependentXeLLOutputFps", INTEL},
+    Key{"NRIndependentXeFGTensorCore", INTEL | MFG}, Key{"NRIndependentVFGModel", VFG | MFG},
+    Key{"NRIndependentVFGPreferDriverPacing", VFG}, Key{"NRIndependentVFGMultiplier", VFG},
+    Key{"NRIndependentVFGDynamic", VFG}, Key{"NRIndependentVFGDynamicMaxMultiplier", VFG},
+    Key{"NRIndependentVFGDynamicTargetLimit", VFG}, Key{"NRDLSSMFGMultiplier", MFG},
+    Key{"NRDLSSMFGDynamic", MFG}, Key{"NRDLSSMFGDynamicMaximum", MFG}, Key{"NRDLSSMFGDynamicTarget", MFG},
+    Key{"NRStreamlineLimiter", MFG}, Key{"NRStreamlineLimitFps", MFG}, Key{"NRIndependentFGOutputFps", SOFTWARE},
+    Key{"NRIndependentFGDynamicTargetFps", SOFTWARE}};
+
+constexpr uint32_t Groups(std::string_view name) {
+  for (const auto& key : keys) {
+    if (key.name == name) return key.groups;
+  }
+  return 0;
+}
+
+inline std::optional<std::string> Value(const Raw& raw, std::string_view key) {
+  const auto found = raw.find(key);
+  return (found == raw.end() ? std::nullopt : std::optional(found->second));
+}
+
+inline std::optional<uint32_t> Number(const Raw& raw, std::string_view key, uint32_t minimum, uint32_t maximum) {
+  const auto found = raw.find(key);
+  if (found == raw.end() || found->second.empty()) return {};
+  const auto& text = found->second;
+  uint32_t number = 0;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, number);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || number < minimum || number > maximum) return {};
+  return number;
+}
+
+constexpr bool ValidPacing(uint32_t value) { return value == 0 || value == 1 || value == 3; }
+
+inline Intent Decode(const Raw& raw) {
+  Intent intent;
+  const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
+  const auto model = Number(raw, "NRDLSSMFGModel", 0, 2);
+  intent.explicit_route = backend.has_value() || (!raw.contains("NRIndependentFGBackend") && model.has_value());
+  intent.route = {.backend = backend.value_or(3), .model = model.value_or(1)};
+  intent.legacy_xefg_streamline = backend == 1 && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1;
+  if (!intent.legacy_xefg_streamline) return intent;
+
+  auto& candidate = intent.candidate;
+  candidate.multiplier = 1 + Number(raw, "NRIndependentXeFGFrames", 1, 5).value_or(1);
+  candidate.dynamic = Number(raw, "NRIndependentXeFGDynamic", 0, 1) == 1;
+  candidate.dynamic_maximum = Number(raw, "NRIndependentXeFGDynamicMaxMultiplier", 2, 6).value_or(4);
+  const auto soft = Number(raw, "NRIndependentFGDynamicTargetFps", 0, 1'000'000);
+  const auto representable = [](uint32_t fps) { return fps >= 20 && fps <= 1000; };
+  if (soft && representable(*soft)) {
+    candidate.dynamic_target = *soft;
+  } else if (soft.value_or(0) != 0) {
+    candidate.target_unrepresentable = true;
+  }
+  candidate.limiter_present = raw.contains("NRStreamlineLimiter");
+  candidate.limit_fps_present = raw.contains("NRStreamlineLimitFps");
+  candidate.limiter = Number(raw, "NRStreamlineLimiter", 0, 1).value_or(0);
+  const auto sl_fps = Number(raw, "NRStreamlineLimitFps", 0, 1000).value_or(0);
+  candidate.limit_fps = (representable(sl_fps) ? sl_fps : 0);
+  if (!candidate.limiter_present && !candidate.limit_fps_present) {
+    if (candidate.dynamic && Number(raw, "NRIndependentXeFGDynamicTargetLimit", 0, 1) == 1) {
+      if (soft && representable(*soft)) candidate.linked_limit_fps = *soft;
+    } else if (const auto cap = Number(raw, "NRIndependentFGOutputFps", 20, 1000)) {
+      candidate.limit_fps = *cap;
+    }
+  }
+  return intent;
+}
+
+}  // namespace renodx::addons::dlss5::fg_route_config
