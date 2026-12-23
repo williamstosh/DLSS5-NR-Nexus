@@ -2516,11 +2516,15 @@ int main() {
     {
       namespace timers = renodx::addons::dlss5::gpu_timers;
       if (!runtime::ui_runtime_monitor_state.detailed) click(find("monitor_details"));
-      const auto original = timers::stage_stats[1];
+      const auto stage = static_cast<size_t>(runtime::RequestedStagePlan().effective[0]);
+      constexpr std::array paths{"preSR", "postSR", "present"};
+      auto& sample = timers::stage_stats[stage];
+      const auto original = sample;
       const bool was_enabled = runtime::enabled.load();
       runtime::enabled = true;
-      auto& sample = timers::stage_stats[1];
       sample = {};
+      strcpy_s(sample.path, paths[stage]);
+      sample.identity.stable_epoch = runtime::comparison_stable_epochs[stage];
       sample.valid = true;
       sample.state = timers::SampleState::VALID;
       sample.measured_ns = timers::NowNs();
