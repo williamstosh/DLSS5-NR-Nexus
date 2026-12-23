@@ -802,6 +802,58 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::ReadPresentRestoreRaw("NRIndependentXeFGStreamline") == "1"
                   && !runtime::ReadPresentRestoreRaw("NRStreamlineLimiter") && !runtime::ReadPresentRestoreRaw("NRStreamlineLimitFps"),
               "an unconfirmed legacy request survives full persistence without synthesizing a limiter");
+        const auto request = runtime::ReadFgRouteIntent();
+        check(request.legacy_xefg_streamline && request.candidate.multiplier == 4 && request.candidate.dynamic_maximum == 5,
+              "cold configuration hands the unchanged XeFG tuple to the migration owner");
+        auto invalid_window = std::make_shared<std::atomic_bool>(false);
+        check(!runtime::ConfirmLegacyFgRoute(request.revision, request.candidate, invalid_window)
+                  && !runtime::LegacyFgRoutePromoted(request.revision),
+              "a retired window cannot promote settings");
+        check(runtime::SaveFgRouteSelection({.backend = 1, .model = 0}, 1)
+                  && !runtime::ReadPresentRestoreRaw("NRIndependentXeFGStreamline")
+                  && !runtime::CurrentFgRouteRevision(request.revision),
+              "explicit Intel selection clears only the legacy request and invalidates old receipts");
+        check(WritePrivateProfileStringA(runtime::kConfigSection, "NRIndependentFGBackend", "2", ".\\ReShade.ini"),
+              "RHI fixture wrote only the backend");
+        check(!runtime::SaveFgRouteSelection({.backend = 3, .model = 0})
+                  && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "2",
+              "a concurrent RHI route change wins over an outdated UI group");
+        runtime::LoadConfiguration();
+        check(runtime::ReadFgRouteIntent().route.backend == 2, "the next actual load adopts RHI's edit");
+
+        const auto raw = runtime::ReadFgRouteRaw();
+        configuration_fixture::cache.clear();
+        for (const auto& [key, value] : raw) configuration_fixture::cache[{runtime::kConfigSection, key}] = value;
+        configuration_fixture::use_cache = true;
+        configuration_fixture::dropped_key = "NRDLSSMFGModel";
+        const bool partial = runtime::SaveFgRouteSelection({.backend = 3, .model = 1});
+        const bool rolled_back = runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "2"
+            && runtime::ReadPresentRestoreRaw("NRDLSSMFGModel") == "0";
+        configuration_fixture::dropped_key.clear();
+        configuration_fixture::use_cache = false;
+        configuration_fixture::cache.clear();
+        check(!partial && rolled_back && runtime::ReadFgRouteIntent().route.backend == 2,
+              "partial host writes restore the whole group and preserve the runtime request");
+
+        const auto attributes = GetFileAttributesW(L".\\ReShade.ini");
+        check(attributes != INVALID_FILE_ATTRIBUTES && SetFileAttributesW(L".\\ReShade.ini", attributes | FILE_ATTRIBUTE_READONLY),
+              "fixture made ReShade.ini read-only");
+        const bool readonly_write = runtime::SaveFgRouteSelection({.backend = 3, .model = 2});
+        const bool attributes_restored = SetFileAttributesW(L".\\ReShade.ini", attributes) != FALSE;
+        check(attributes_restored && !readonly_write && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "2",
+              "read-only route writes leave both the file and request unchanged");
+        load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
+        namespace presets = renodx::addons::dlss5::presets;
+        const presets::Document partial_vfg{.scope = presets::Scope::FULL, .settings = {{"NRIndependentVFGMultiplier", 8u}}};
+        std::string import_error;
+        check(runtime::preset_ui::Apply(partial_vfg, true, true, &import_error)
+                  && runtime::ReadPresentRestoreRaw("NRIndependentVFGMultiplier") == "8"
+                  && runtime::ReadFgRouteIntent().route.backend == 2
+                  && runtime::preset_ui::Undo(&import_error)
+                  && !runtime::ReadPresentRestoreRaw("NRIndependentVFGMultiplier")
+                  && !runtime::ReadPresentRestoreRaw("NRIndependentVFGDynamic"),
+              "full import and undo preserve standalone 8x and restore physically missing keys");
+        load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
       }
       {
         namespace presets = renodx::addons::dlss5::presets;
