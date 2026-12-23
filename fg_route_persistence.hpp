@@ -41,6 +41,10 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
     if (backup[key] == value) continue;
     configuration::Set(nullptr, kConfigSection, key.c_str(), value ? value->c_str() : nullptr);
   }
+  const auto matches = [](const Raw& actual, const Changes& target) {
+    for (const auto& [key, value] : target) if (Value(actual, key) != value) return false;
+    return true;
+  };
   bool disk_verified = !require_disk;
   std::optional<Disk> observed;
   if (require_disk) {
@@ -55,8 +59,7 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
       observed = ReadDisk(path, kConfigSection);
       if (observed) {
         if (!MayWrite(disk->raw, desired, *observed, groups, kConfigVersion)) break;
-        disk_verified = true;
-        for (const auto& [key, value] : changes) disk_verified &= Value(observed->raw, key) == value;
+        disk_verified = matches(observed->raw, changes);
         if (disk_verified) break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -67,9 +70,20 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   for (const auto& [key, value] : changes) {
     if (disk_verified && ReadPresentRestoreRaw(key.c_str()) == value
         && (!window_valid || window_valid->load(std::memory_order_acquire))) continue;
+    if (require_disk) {
+      lock.unlock();
+      observed = ReadDisk(path, kConfigSection);
+      lock.lock();
+    }
     bool restored = true;
+    const bool may_restore = !require_disk || (observed && observed->writable
+        && (!observed->raw.contains("ConfigVersion") || Number(observed->raw, "ConfigVersion", 0, kConfigVersion)));
     for (const auto& [saved_key, old] : backup) {
       const auto actual = ReadPresentRestoreRaw(saved_key.c_str());
+      if (!may_restore) {
+        restored = false;
+        continue;
+      }
       // If a different editor supplied a third value during the flush, preserve
       // that disk value in the shared host cache rather than replaying stale data.
       if (observed) {
@@ -87,6 +101,22 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
         configuration::Set(nullptr, kConfigSection, saved_key.c_str(), old ? old->c_str() : nullptr);
       }
       restored &= ReadPresentRestoreRaw(saved_key.c_str()) == old;
+    }
+    if (require_disk && restored) {
+      lock.unlock();
+      restored = false;
+      for (unsigned attempt = 0; attempt != 40; ++attempt) {
+        const auto actual = ReadDisk(path, kConfigSection);
+        if (!actual || !actual->writable || (actual->raw.contains("ConfigVersion")
+            && !Number(actual->raw, "ConfigVersion", 0, kConfigVersion))) break;
+        if (matches(actual->raw, backup)) {
+          restored = true;
+          break;
+        }
+        if (shutting_down.load()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      lock.lock();
     }
     std::string reason = "Save failed; previous frame generation settings restored.";
     if (!restored) {
