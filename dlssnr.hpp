@@ -44268,10 +44268,6 @@ inline void LoadConfiguration() {
   // FUTURE-version file is never rewritten: no stamp, no persist - the
   // newer schema owns the file and this build only reads what it knows.
   if (future_config) return;
-  if (!LoadedFgGroupsStillWritable()) {
-    NoteIniIssue("NRIndependentFGBackend", "Configuration changed or is read-only; reload before saving frame generation.");
-    return;
-  }
   bool restore_defaults_needed = migrate_config;
   {
     std::shared_lock config_lock(present_restore_configuration.mutex);
@@ -44279,16 +44275,16 @@ inline void LoadConfiguration() {
     restore_defaults_needed |= scope.initialize_new
         || (scope.writable && scope.reason == present_restore_scope::Reason::NO_SCOPE_KEYS);
   }
+  if (restore_defaults_needed && !LoadedFgGroupsStillWritable()) {
+    NoteIniIssue("NRIndependentFGBackend", "Configuration changed or is read-only; reload before saving frame generation.");
+    return;
+  }
   if (restore_defaults_needed && !ApplyPresentRestoreDefaults()) {
     Log(reshade::log::level::warning,
         "Present restore defaults migration could not be verified; global configuration version unchanged");
     return;
   }
-  if (migrate_config) {
-    PersistConfig(false);
-  } else {
-    configuration::Set(nullptr, kConfigSection, "ConfigVersion", kConfigVersion);
-  }
+  if (migrate_config) PersistConfig(false);
 }
 
 inline bool Shutdown(bool proof_gated);

@@ -807,6 +807,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::ReadPresentRestoreRaw("NRIndependentXeFGStreamline") == "1"
                   && !runtime::ReadPresentRestoreRaw("NRStreamlineLimiter") && !runtime::ReadPresentRestoreRaw("NRStreamlineLimitFps"),
               "an unconfirmed legacy request survives full persistence without synthesizing a limiter");
+        const auto settled_writes = configuration_writes;
+        runtime::LoadConfiguration();
+        check(configuration_writes == settled_writes, "re-reading a current legacy candidate writes no settings");
         const auto request = runtime::ReadFgRouteIntent();
         check(request.legacy_xefg_streamline && request.candidate.multiplier == 4 && request.candidate.dynamic_maximum == 5,
               "cold configuration hands the unchanged XeFG tuple to the migration owner");
