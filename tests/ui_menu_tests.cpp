@@ -1256,6 +1256,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                         ui::ThemeId::CYBER_NEON);
         check(tensor.Get() == 0.f && !runtime::ReadFgRouteIntent().legacy_xefg_streamline,
               "invalid XeFG values cannot enable Tensor or migrate a route");
+        std::puts("PASS shared XeFG Tensor preference and legacy route isolation");
       }
       const auto& xefg_queue_priority = runtime::kSetXeFGDisplayQueuePriority;
       check(xefg_queue_priority.Get() == 0.f && xefg_queue_priority.fallback == 0.f,

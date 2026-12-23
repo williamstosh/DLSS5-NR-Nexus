@@ -17,7 +17,7 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
-      kSetIndependentDxgiBackend.key, kSetIndependentVfgMultiplier.key, kSetVfgPreferDriver.key, kSetIndependentFgOutputFps.key,
+      kSetIndependentDxgiBackend.key, kSetIndependentVfgMultiplier.key, kSetIndependentFgOutputFps.key,
       kSetDlssMfgMultiplier.key, kSetDlssMfgDynamic.key, kSetDlssMfgDynamicMaximum.key, kSetDlssMfgDynamicTarget.key,
       kSetStreamlineLimiter.key, kSetStreamlineLimitFps.key,
       kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
@@ -1748,8 +1748,8 @@ inline Json Execute(const Json& request) {
     applied = resolution_edit::Confirm();
     error = resolution_edit::error;
     resolution_edit::Cancel();
-  } else if (is_foveated_toggle || setting == &kSetVfgPreferDriver) {
-    // Live switches use their own menu setter, not the preset compatibility filter.
+  } else if (is_foveated_toggle) {
+    // The live switch uses its menu setter, not the preset compatibility filter.
     if (!unchanged) {
       setting->Commit(value.get<bool>() ? 1.f : 0.f);
     }

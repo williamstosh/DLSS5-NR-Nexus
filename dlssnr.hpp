@@ -2342,7 +2342,6 @@ inline constexpr uint32_t kAmdAnalysisSize = static_cast<uint32_t>(temporal_back
 inline constexpr uint32_t kNvofPreset = static_cast<uint32_t>(temporal_backend::NvofQuality::QUALITY);
 inline constexpr bool kStandaloneXeFGPresentPacing = false;
 inline constexpr bool kStandaloneXeFGTensorCore = false;
-inline constexpr bool kStandaloneXeFGStreamline = false;
 inline constexpr uint32_t kStandaloneXeFGHighMultiplierPacing =
     static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::AUTO);
 inline constexpr bool kStandaloneXeFGDx11CopyOrder = false;
@@ -2753,10 +2752,8 @@ inline std::atomic_uint32_t independent_xefg_dynamic_maximum{ui::independent_fg_
 inline std::atomic_uint32_t independent_fg_dynamic_target_fps{0};
 inline std::atomic_uint32_t independent_vfg_dynamic_target_limit{0};
 inline std::atomic_uint32_t independent_xefg_dynamic_target_limit{0};
-inline std::atomic_bool independent_vfg_prefer_driver{false};
 // These preferences are sampled when creating a standalone XeFG swap chain.
 inline std::atomic_bool standalone_xefg_tensor_core{defaults::kStandaloneXeFGTensorCore};
-inline std::atomic_bool standalone_xefg_streamline{defaults::kStandaloneXeFGStreamline};
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
@@ -35012,8 +35009,6 @@ inline constexpr Setting kSetIndependentXeFGTargetLimit{
 inline constexpr Setting kSetIndependentVfgModel{
     ui::independent_fg_panel::kVfgModelKey, &independent_vfg_model,
     ui::independent_fg_panel::kDefaultVfgModel, SettingEffect::kNone};
-inline constexpr Setting kSetVfgPreferDriver{
-    ui::independent_fg_panel::kVfgPreferDriverKey, &independent_vfg_prefer_driver, false, SettingEffect::kNone};
 inline constexpr Setting kSetTemporalGuideEstimation{
     "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetUnifiedDlssSr{"NRUnifiedDLSSSR", &sr::enabled, false, SettingEffect::kNone};
@@ -35076,9 +35071,6 @@ inline constexpr Setting kSetXeFGTensorCore{
 inline std::atomic_bool native_reflex_to_xell{false};
 inline constexpr Setting kSetNativeReflexToXeLL{
     "NRNativeReflexToXeLL", &native_reflex_to_xell, false, SettingEffect::kNone};
-inline constexpr Setting kSetXeFGStreamline{
-    ui::independent_fg_panel::kXeFGStreamlineKey, &standalone_xefg_streamline, defaults::kStandaloneXeFGStreamline,
-    SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
     presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGHighMultiplierPacing{
