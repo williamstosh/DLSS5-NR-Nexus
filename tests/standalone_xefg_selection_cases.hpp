@@ -28,13 +28,13 @@ struct Selection {
   bool software = false;
 };
 
-inline constexpr Selection LEGACY{"2x", 1, sdk::PacingMode::DRIVER_PREFERRED, backend::PacingOwner::NEXUS};
+inline constexpr Selection LEGACY{"2x", 1, sdk::PacingMode::AUTO, backend::PacingOwner::NEXUS};
 inline constexpr std::array SELECTIONS{
     LEGACY,
     Selection{"3x Intel", 2, sdk::PacingMode::INTEL_SDK, backend::PacingOwner::INTEL_SDK},
-    Selection{"3x NVIDIA", 2, sdk::PacingMode::NVIDIA_DRIVER, backend::PacingOwner::UNCONFIRMED},
+    Selection{"3x preferred", 2, sdk::PacingMode::AUTO, backend::PacingOwner::INTEL_SDK},
     Selection{"4x Intel", 3, sdk::PacingMode::INTEL_SDK, backend::PacingOwner::INTEL_SDK},
-    Selection{"4x NVIDIA", 3, sdk::PacingMode::NVIDIA_DRIVER, backend::PacingOwner::UNCONFIRMED},
+    Selection{"4x preferred", 3, sdk::PacingMode::AUTO, backend::PacingOwner::INTEL_SDK},
 };
 
 struct Fixture : handoff::Fixture {
@@ -235,9 +235,6 @@ struct Fixture : handoff::Fixture {
                  || !physical->CanPresent(managed->window->StagedPresenter())) {
         return false;
       }
-      if (selection.mode == sdk::PacingMode::NVIDIA_DRIVER) {
-        return !scheduled_interpolation && diagnostics.pacing_owner == backend::PacingOwner::UNCONFIRMED;
-      }
       if (selection.software && scheduled_interpolation) {
         const DWORD submitter = first_interpolation_thread.load();
         return submitter != 0 && submitter != GetCurrentThreadId() && handoff::Await([&] {
@@ -272,16 +269,9 @@ struct Fixture : handoff::Fixture {
 
 template <typename Check>
 bool Run(const Check& check) {
-  const auto run = [&](const Selection& from, const Selection& to, bool check_refusal) {
+  const auto run = [&](const Selection& from, const Selection& to) {
     Fixture fixture;
-    if (!fixture.Initialize(LEGACY)) return false;
-    if (!fixture.Select(LEGACY) || !fixture.Select(from) || !fixture.Select(to)) return false;
-    if (!check_refusal) return true;
-    const auto refusal = adapter::QueryDiagnostics(fixture.managed);
-    return refusal.settings.pacing_unavailable && refusal.settings.pacing_attempt == sdk::PacingAttempt::DRIVER_UNAVAILABLE
-        && fixture.SubmitSource() && !fixture.scheduled_interpolation
-        && adapter::QueryDiagnostics(fixture.managed).pacing_owner == backend::PacingOwner::UNCONFIRMED
-        && fixture.Select(from) && fixture.Select(to);
+    return fixture.Initialize(LEGACY) && fixture.Select(LEGACY) && fixture.Select(from) && fixture.Select(to);
   };
 
   // At 2x Nexus owns the legacy pair even with an explicit Intel preference.
@@ -298,7 +288,7 @@ bool Run(const Check& check) {
   for (const auto& from : SELECTIONS) {
     for (const auto& to : SELECTIONS) {
       if (&from == &to) continue;
-      const bool passed = run(from, to, false);
+      const bool passed = run(from, to);
       if (!passed) {
         std::printf("FAIL selection %.*s -> %.*s\n",
                     static_cast<int>(from.name.size()), from.name.data(), static_cast<int>(to.name.size()), to.name.data());
@@ -307,12 +297,6 @@ bool Run(const Check& check) {
       check(passed, "directed XeFG selection preserves physical output and routes the selected source");
     }
   }
-  check(run(SELECTIONS[1], SELECTIONS[2], true), "unavailable strict NVIDIA keeps B and retries after reselecting 3x Intel");
-  check(run(SELECTIONS[3], SELECTIONS[4], true), "unavailable strict NVIDIA keeps B and retries after reselecting 4x Intel");
-  check(run(SELECTIONS[2], {"3x Auto", 2, sdk::PacingMode::DRIVER_PREFERRED, backend::PacingOwner::INTEL_SDK}, false),
-        "automatic 3x uses Intel after an unavailable strict NVIDIA selection");
-  check(run(SELECTIONS[4], {"4x Auto", 3, sdk::PacingMode::DRIVER_PREFERRED, backend::PacingOwner::INTEL_SDK}, false),
-        "automatic 4x uses Intel after an unavailable strict NVIDIA selection");
   using sdk::PacingMode;
   using backend::PacingOwner;
   constexpr Selection five{"5x Intel", 4, PacingMode::INTEL_SDK, PacingOwner::INTEL_SDK};
@@ -321,9 +305,8 @@ bool Run(const Check& check) {
   const bool cold = higher.Initialize(LEGACY, handoff::OldCallbacks::CONFIGURED_GROUP, sdk::MAX_OUTPUT_INTERPOLATIONS);
   const bool valid = cold && higher.Select(LEGACY) && higher.Select(five) && higher.Select(six);
   check(valid, "Intel 5x to 6x keeps the same physical writer and delivers every requested phase");
-  check(valid && higher.Select({"6x NVIDIA", 5, PacingMode::NVIDIA_DRIVER, PacingOwner::UNCONFIRMED})
-            && higher.Select({"6x Preferred", 5, PacingMode::DRIVER_PREFERRED, PacingOwner::INTEL_SDK}),
-        "strict NVIDIA 6x reports its missing output capability; preferred 6x uses Intel on the same writer");
+  check(valid && higher.Select({"6x Preferred", 5, PacingMode::AUTO, PacingOwner::INTEL_SDK}),
+        "automatic 6x keeps the available Intel SDK writer");
   Fixture live;
   live.live_multiplier = true;
   live.queue_capacity = sdk::MAX_OUTPUT_INTERPOLATIONS + 1;
@@ -534,7 +517,7 @@ void RunSoftware(const Check& check) {
             "cold software 3x queues gated I/I/B through the staged worker and retires them on the retained display queue");
       check(cold && fixture.Select(SELECTIONS[1]) && fixture.Select(software_3)
                 && fixture.Select(SELECTIONS[2]) && fixture.Select(software_3),
-            "same-count changes switch between software worker, Intel relay and strict driver admission");
+            "same-count changes switch between software worker, the Intel relay and SDK-preferred output");
     }
   }
   {

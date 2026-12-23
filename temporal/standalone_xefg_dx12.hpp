@@ -266,7 +266,7 @@ struct Runtime {
 struct Settings {
   uint32_t interpolations = 1;
   uint32_t xell_minimum_interval_us = 0;
-  PacingMode pacing_mode = PacingMode::DRIVER_PREFERRED;
+  PacingMode pacing_mode = PacingMode::AUTO;
   uint32_t output_fps = 0;
   dynamic_fg::Options dynamic;
 };
@@ -300,7 +300,6 @@ struct SettingsStatus {
   SettingState xell_state = SettingState::NOT_APPLIED;
   xell_result_t xell_result = XELL_RESULT_ERROR_UNINITIALIZED;
   bool pacing_unavailable = false;
-  PacingAttempt pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
 
   bool CanUseManagedReceiver() const noexcept {
     return applied_interpolations != 0 && applied_interpolations <= initialized_max_interpolations
@@ -1025,7 +1024,7 @@ class Window {
     if (result < 0) return result;
     const auto device_max_interpolations = properties_.maxSupportedInterpolations;
     capacity.device_max = device_max_interpolations;
-    const bool software_pacing = RequestsNexusSoftwarePacing(info.settings.pacing_mode, info.settings.interpolations);
+    const bool software_pacing = !info.sdk_native && AllowsNexusSoftwarePacing(info.settings.pacing_mode, info.settings.interpolations);
     const bool managed_multiframe = info.managed_handoff
         && (software_pacing || runtime_->SupportsStagedMultiframe(info.settings.interpolations));
     const bool cold_managed_multiframe = managed_multiframe && info.retained_output == nullptr && !info.sdk_native;
@@ -1528,23 +1527,13 @@ class Window {
     if (output_retiring_) frame.enabled = false;
     const auto& selection = settings_.status;
     const auto admission = ResolvePacingAdmission(selection.requested.pacing_mode, selection.requested.interpolations);
-    // An already-started SDK batch keeps its writer through B. This
-    // admission applies only to the next source before enabling generation.
-    const auto driver_block = (admission == PacingAdmission::REQUIRE_DRIVER && direct_controller_ != nullptr
-        ? direct_controller_->StrictPacingBlock() : std::nullopt);
-    const auto refusal = StrictPacingSourceBlock(selection.requested.pacing_mode, selection.requested.interpolations,
-        direct_controller_ != nullptr && selection.xell_minimum_interval_us == 0, driver_block);
-    const bool was_unavailable = settings_.status.pacing_unavailable;
-    settings_.status.pacing_unavailable = refusal.has_value() || admission == PacingAdmission::UNSUPPORTED
+    settings_.status.pacing_unavailable = admission == PacingAdmission::UNSUPPORTED
         || (UsesStreamlineOutput() && output_timing_->streamline->Unavailable())
         || (admission == PacingAdmission::INTEL_SDK && StagedPresenter() != nullptr)
         || (RequestsNexusSoftwarePacing(selection.requested.pacing_mode, selection.requested.interpolations)
             && !UsesNexusSoftwareOutput());
     if (settings_.status.pacing_unavailable) {
-      settings_.status.pacing_attempt = refusal.value_or(PacingAttempt::NOT_ATTEMPTED);
       frame.enabled = false;
-    } else if (was_unavailable) {
-      settings_.status.pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
     }
     Receipt prepared{.present_id = frame.present_id, .source_epoch = frame.source_epoch,
         .source_sequence = frame.source_sequence, .color_version = frame.color_version, .application = frame.application,
@@ -2297,8 +2286,6 @@ class Window {
     const auto admitted_before = (order_generated_copy ? output_presenter->AdmittedSequence() : 0);
     if (direct_controller_ != nullptr) {
       const bool bound_source = current_.PresentIdBound();
-      direct_controller_->SetEligible(current_.interpolation_enabled && !current_.reset_history && current_.resources_tagged
-          && bound_source && applied_interpolations > 1 && settings_.status.xell_minimum_interval_us == 0);
       if (bound_source) {
         direct_controller_->BeginApplicationSource(current_.source_epoch, current_.source_sequence, current_.present_id,
             !current_.interpolation_enabled || current_.reset_history, current_.physical);
@@ -2312,13 +2299,8 @@ class Window {
       current_.present_result = DXGI_ERROR_WAS_STILL_DRAWING;
     }
     if (direct_controller_ != nullptr) {
-      PacingAttempt attempt = PacingAttempt::NOT_ATTEMPTED;
-      if (const auto owner = direct_controller_->EndApplicationSource(current_.present_result, &attempt); owner.has_value()) {
+      if (const auto owner = direct_controller_->EndApplicationSource(); owner.has_value()) {
         direct_pacing_owner_ = *owner;
-      }
-      if (attempt != PacingAttempt::NOT_ATTEMPTED) {
-        settings_.status.pacing_attempt = attempt;
-        settings_.status.pacing_unavailable = direct_controller_->StrictPacingBlock().has_value();
       }
     }
     if (output_timing_ != nullptr) {
@@ -2738,12 +2720,10 @@ class Window {
       auto controller = std::make_shared<sdk_direct::Controller>(reinterpret_cast<uintptr_t>(runtime_->frame_generation));
       auto* const relay = RelayPresenter();
       auto* const display = (relay == nullptr ? nullptr : physical_output_->DisplayQueue());
-      if (!controller->Bind(context_, window, physical_output_->Chain(), direct_factory_->NativeProducer(), relay, display, managed_dx11_bridge_)
+      if (!controller->Bind(context_, window, physical_output_->Chain(), direct_factory_->NativeProducer(), relay, display)
           || !sdk_direct::Publish(controller)) return false;
-      controller->SetPacingMode(settings_.status.requested.pacing_mode, settings_.status.requested.interpolations);
       direct_controller_ = std::move(controller);
       settings_.status.pacing_unavailable = false;
-      settings_.status.pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
       return true;
     } catch (const std::bad_alloc&) {
       return false;
@@ -2962,7 +2942,7 @@ class Window {
     if (!enable && UsesNativeOutput()) {
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       relay_outputs_.ResetOwner();
-      if (direct_controller_ != nullptr) direct_controller_->SetEligible(false);
+      if (direct_controller_ != nullptr) direct_controller_->Reset();
     }
     if (sdk_enabled_ == enable) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     // Keep UI-state proof within the current enabled cadence of this context.
@@ -3002,11 +2982,9 @@ class Window {
     settings_.ApplyInterpolation(*runtime_, context_, requested.interpolations, between_frames && between_output_groups);
     if (between_frames) {
       settings_.status.requested.pacing_mode = requested.pacing_mode;
-      const bool controller_changed = direct_controller_ != nullptr
-          && direct_controller_->SetPacingMode(requested.pacing_mode, settings_.status.applied_interpolations);
-      if (mode_changed || controller_changed || settings_.status.applied_interpolations != applied) {
+      if (mode_changed || settings_.status.applied_interpolations != applied) {
+        if (direct_controller_ != nullptr) direct_controller_->Reset();
         settings_.status.pacing_unavailable = false;
-        settings_.status.pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
         direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       }
     }

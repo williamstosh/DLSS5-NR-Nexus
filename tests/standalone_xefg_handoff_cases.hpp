@@ -113,6 +113,7 @@ struct Fixture : cases::Mock {
     UINT attempts = 0;
     UINT flags = 0;
   } blocked_interpolation;
+  UINT physical_latency = 0;
   DXGI_SWAP_CHAIN_DESC1 physical_desc{};
   backend::XeFGHandoffDx12 route;
   backend::standalone_xefg_output::ResizeBuffersRouteDx12 resize_route;
@@ -123,7 +124,7 @@ struct Fixture : cases::Mock {
   std::atomic_bool old_wait_enqueued{false};
   std::atomic_uint32_t presented{0}, creations{0}, initializations{0}, requested{1};
   UINT first_held_display_read = UINT_MAX;
-  sdk::PacingMode requested_pacing = sdk::PacingMode::DRIVER_PREFERRED;
+  sdk::PacingMode requested_pacing = sdk::PacingMode::AUTO;
   backend::dynamic_fg::Options requested_dynamic;
   bool dynamic_guides_available = true;
   bool managed_dx11_bridge = false;
@@ -400,6 +401,21 @@ struct Fixture : cases::Mock {
     });
     proxy.Set(18, +[](Com* object, DXGI_SWAP_CHAIN_DESC1* desc) -> HRESULT {
       *desc = Get(object).physical_desc;
+      return S_OK;
+    });
+    proxy.Set(16, +[](Com*, DXGI_FRAME_STATISTICS*) -> HRESULT { return DXGI_ERROR_FRAME_STATISTICS_DISJOINT; });
+    proxy.Set(20, +[](Com* object, HWND* window) -> HRESULT {
+      *window = reinterpret_cast<HWND>(&Get(object));
+      return S_OK;
+    });
+    proxy.Set(31, +[](Com* object, UINT limit) -> HRESULT {
+      if (limit == 0 || limit > 16) return E_INVALIDARG;
+      Get(object).physical_latency = limit;
+      return S_OK;
+    });
+    proxy.Set(32, +[](Com* object, UINT* limit) -> HRESULT {
+      auto& fixture = Get(object);
+      *limit = fixture.physical_latency == 0 ? fixture.physical_desc.BufferCount : fixture.physical_latency;
       return S_OK;
     });
     proxy.Set(22, +[](Com* object, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) -> HRESULT {
@@ -1779,46 +1795,6 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   return failures == 0 ? 0 : 1;
 }
 
-inline int RunFirstGateRetirementCase() {
-  namespace direct = sdk::sdk_direct;
-  const DXGI_SWAP_CHAIN_DESC1 description{
-      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
-      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
-      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
-  Fixture fixture;
-  Fixture::active = &fixture;
-  if (FAILED(fixture.InitializeFixture(description))) {
-    std::puts("FAIL SDK direct gate retirement: initialize WARP");
-    return 1;
-  }
-  direct::internal::Gate gate;
-  if (!gate.Initialize(fixture.graphics_device.Get(), fixture.application_queue.Get())
-      || FAILED(fixture.application_queue->Wait(fixture.block_old.Get(), 1))) {
-    std::puts("FAIL SDK direct gate retirement: establish the held queue dependency");
-    return 1;
-  }
-  const auto unblock = [](ID3D12Fence* fence) { fence->Signal(1); };
-  const std::unique_ptr<ID3D12Fence, decltype(unblock)> unblock_on_failure(fixture.block_old.Get(), unblock);
-  const auto ticket = gate.Arm(1, direct::Qpc(), 0, 3, 4, {});
-  if (ticket == 0 || !gate.HasOutstandingPass(ticket)) {
-    std::puts("FAIL SDK direct gate retirement: materialize a gate on the held physical queue");
-    return 1;
-  }
-  gate.Flush();
-  if (gate.Retire() || gate.CanAdmit() || !gate.HasOutstandingPass(ticket)) {
-    std::puts("FAIL SDK direct gate retirement: cancellation cannot return the writer before the GPU pass retires");
-    return 1;
-  }
-  if (FAILED(fixture.block_old->Signal(1)) || !Await([&] { return gate.Retire(); }) || gate.HasOutstandingPass(ticket)) {
-    std::puts("FAIL SDK direct gate retirement: release the source and retire the last gate reference");
-    return 1;
-  }
-  if (gate.Arm(2, direct::Qpc(), 0, 3, 3, {}) != 0) {
-    std::puts("FAIL SDK direct gate retirement: the retired gate accepted a new generation");
-    return 1;
-  }
-  return 0;
-}
 
 inline int RunNativeInitializationAdmissionCase() {
   // Exercise a real WARP pipeline and full-resolution guide tags on retry.
@@ -1879,6 +1855,7 @@ inline int RunNativeInitializationAdmissionCase() {
           ++observed->count;
         }, &attempts, fixture.application_queue.Get());
     const bool accepted = result == XEFG_SWAPCHAIN_RESULT_SUCCESS && !window.UsesNativeOutput()
+        && window.UsesNexusSoftwareOutput() == arm.native_attempt
         && fixture.creations == 1 && fixture.context_creations == 1 && fixture.initializations == 1
         && !fixture.runtime->direct_attached && window.ReadSettings().applied_interpolations == arm.interpolations;
     sdk::Receipt receipt;
@@ -3211,7 +3188,6 @@ inline bool RunManagedDx11ColdCase(sdk::PacingMode mode) {
 }
 
 inline int Run() {
-  const int gate_retirement = RunFirstGateRetirementCase();
   const int native_admission = RunNativeInitializationAdmissionCase();
   const int native_factory = RunNativeFactoryOwnershipCase();
   const int capacity = RunCase(false);
@@ -3286,9 +3262,6 @@ inline int Run() {
     std::puts("PASS SDK direct production initialization admission and staged fallback evidence=WARP+MOCK");
     std::puts("PASS SDK direct retry tags full-resolution guides and submits 3x and 4x staged groups evidence=WARP+MOCK");
   }
-  if (gate_retirement == 0) {
-    std::puts("PASS SDK direct gate retirement waits for physical queue fence evidence=WARP");
-  }
   if (early_guides == 0) {
     std::puts("PASS staged DX12 early guide ownership evidence=WARP+MOCK");
   }
@@ -3331,7 +3304,7 @@ inline int Run() {
   if (snapshot_saturation_6x == 0) {
     std::puts("PASS staged DX12 6x snapshot FIFO saturation evidence=WARP+MOCK");
   }
-  return (gate_retirement == 0 && native_admission == 0 && native_factory == 0
+  return (native_admission == 0 && native_factory == 0
           && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && managed_dx11_retry == 0 && legacy_pair == 0

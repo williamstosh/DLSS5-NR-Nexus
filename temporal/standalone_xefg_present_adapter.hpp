@@ -743,7 +743,7 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
   const auto requested = setup.settings.interpolations;
   const bool sdk_pacing = setup.streamline_session == nullptr
       && !sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, requested);
-  if (setup.managed_dx11_bridge && sdk_pacing && requested > 1
+  if (setup.managed_dx11_bridge && setup.settings.pacing_mode == sdk::PacingMode::INTEL_SDK && requested > 1
       && (setup.runtime == nullptr || !setup.runtime->SupportsStagedMultiframe(requested))) {
     if (observe != nullptr && setup.runtime != nullptr) {
       observe({.requested_interpolations = requested, .image_state = setup.runtime->image_state},
@@ -768,7 +768,7 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
     // replacement keeps the host's writer and borrows the same physical chain.
     const auto closed = window->Close();
     if (closed < 0) return closed;
-    if (setup.managed_dx11_bridge) return result;
+    if (setup.settings.pacing_mode == sdk::PacingMode::INTEL_SDK) return result;
   }
   const auto result = initialize(setup);
   if (refused_external_receiver || result != XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
@@ -902,7 +902,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
       if (runtime == nullptr) return WindowResult::FAILED;
     }
     ComPtr<ID3D12CommandQueue> fg_queue;
-    const bool software_pacing = sdk::RequestsNexusSoftwarePacing(initial.pacing_mode, requested);
+    const bool software_pacing = sdk::AllowsNexusSoftwarePacing(initial.pacing_mode, requested);
     const bool staged_multiframe = runtime->SupportsStagedMultiframe(requested) || software_pacing;
     if (can_handoff && (options.managed_dx11_bridge
         || ((options.pace_output || nvidia_hardware || software_pacing) && (requested == 1 || staged_multiframe)))) {
@@ -1129,7 +1129,7 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
           if (runtime == nullptr) {
             handoff->result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
           } else {
-            const bool exact_count = sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, count)
+            const bool exact_count = sdk::AllowsNexusSoftwarePacing(setup.settings.pacing_mode, count)
                                      || runtime->SupportsStagedMultiframe(count)
                                      || (count == 1 && setup.managed_dx11_bridge)
                                      || (count == 1 && runtime->image_state == sdk::compatibility::State::ENABLED);
@@ -1273,7 +1273,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       // initialization needs a different receiver before B can yield its writer.
       const auto selection = handoff.replacement->ApplySettings(requested);
       if ((handoff.replacement->UsesNativeOutput() || handoff.replacement->StagedPresenter() != nullptr)
-          && software_pacing == handoff.replacement->UsesNexusSoftwareOutput()
+          && (requested.pacing_mode == sdk::PacingMode::AUTO || software_pacing == handoff.replacement->UsesNexusSoftwareOutput())
           && selection.requested.interpolations == requested.interpolations
           && selection.applied_interpolations == requested.interpolations
           && selection.CanUseManagedReceiver()) {

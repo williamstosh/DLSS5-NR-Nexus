@@ -10,6 +10,7 @@
 #include "../temporal/reflex_motion.hpp"
 #include "../temporal/standalone_xefg_present_adapter.hpp"
 #include "d3d12_test_gpu.hpp"
+#include "legacy_xefg_handoff_cases.hpp"
 #include "dlss_mfg_xefg_cases.hpp"
 #include "standalone_xefg_owner_cases.hpp"
 #include "standalone_xefg_pacing_cases.hpp"
@@ -719,11 +720,7 @@ int main(int argc, char** argv) {
   if (failures == first_present_begin) {
     std::cout << "PASS SDK direct first-I submit ownership and Intel fallback evidence=CPU+MOCK\n";
   }
-  const auto first_gate_begin = failures;
-  standalone_xefg_direct_cases::RunFirstGateFeedback(check);
-  if (failures == first_gate_begin) {
-    std::cout << "PASS SDK direct first-I readiness feedback and generation isolation evidence=CPU\n";
-  }
+  legacy_xefg_handoff_cases::Run(check);
   const auto relay_begin = failures;
   standalone_xefg_sdk_relay_cases::Run(check);
   if (failures == relay_begin) {
