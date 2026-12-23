@@ -182,8 +182,6 @@ Choose a location for your goal: **Upscaled**, after DLSS upscaling, is useful f
 <a id="en-frame-generation"></a>
 #### Frame generation: algorithm, output method and current window
 
-Choose the algorithm once. If more than one output method is possible and the game has not reported its capabilities yet, Nexus remembers your choice for this game across restarts. **Pending confirmation** means the output method is not verified yet. You can wait for detection or pick a method yourself under **Output method**.
-
 Use **Frame generation** as its own tab. It separates saved settings from the engine actually attached to this window. Changing the attached engine, or enabling frame generation for a window that was created without it, requires a game restart. The warning stays on the relevant control until the setting is reverted or the new window adopts it. If a game or OptiScaler already owns presentation, **Provide inputs to external FG** controls only Nexus’s contribution on a supported route. **External frame input submitted** confirms the handoff, while the external generator’s use of the input and actual display remain unconfirmed.
 
 **NVIDIA driver settings.** The frame generation tab changes the current game’s NVIDIA profile. Executables sharing that profile share these changes. **Driver G-SYNC** allows or disables G-SYNC for the game. Enable it on the display first. **Driver V-Sync** offers Global, App controlled, Force off, Force on and Fast Sync. For other engines, **Driver FPS limit** sets the per-game cap.
@@ -199,7 +197,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Checking HDR brightness.** Use **Lilium's HDR analysis** (`lilium__hdr_and_sdr_analysis.fx`, in RHI's **Lilium HDR Shaders** pack). Put it after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. The reading describes the image at that point in the effects list, before later overlays or generated frames.
 
-**Development build (unreleased).** New profiles start with frame generation off, Nexus FG input and XeSS-FG selected. Choose an algorithm; open **Output method** only to pick the presenter yourself. **Pending confirmation** means Nexus has saved your choice but hasn’t confirmed which method this game can use. After restarting, check **This window** for the active method. Nexus prefers compatible Streamline output and keeps a method you choose explicitly, even if it’s unavailable.
+**Development build (unreleased).** New profiles start with frame generation off, Nexus FG input and XeSS-FG selected. Choose an algorithm; open **Output method** only to pick the presenter yourself. **Pending confirmation** means Nexus remembers the algorithm for this game across restarts while it checks which output method can run. After restarting, check **This window** for the active method. Nexus prefers compatible Streamline output and keeps a method you choose explicitly, even if it’s unavailable.
 
 | FG algorithm | Output method | When to choose it |
 | --- | --- | --- |
@@ -1066,8 +1064,6 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 <a id="zh-frame-generation"></a>
 #### 补帧：选择算法、输出方式并查看本局状态
 
-补帧算法只需选一次。如果有多种输出方式，游戏还没报告支持哪种，Nexus 会记住这个游戏的选择，重启后仍然保留。「待确认」表示输出方式尚未验证；可以等待检测，也可以展开「输出方式」自行指定。
-
 使用独立**补帧**页签，分开显示已保存的设置与当前窗口实际接入的引擎。更换引擎，或窗口创建时未装配补帧而现在开启，需要重启游戏。对应控件会持续提示，改回当前值或新窗口采用设置后才撤下。若游戏或 OptiScaler 已经负责出画，**向外部补帧提供输入**只控制 Nexus 在可用路径上的供帧。**已向外部补帧提交输入**表示 Nexus 已经提交，外部补帧方是否使用、生成画面是否实际显示仍未确认。
 
 **NVIDIA 驱动设置。** 补帧页修改当前游戏的 NVIDIA 配置，共用此配置的程序也会受影响。**驱动 G-SYNC** 可允许或禁止游戏使用 G-SYNC，请先在显示器上启用该功能。**驱动垂直同步**可选继承全局、由应用程序控制、强制关闭、强制开启或快速同步。其他引擎可用**驱动帧率限制**设置当前游戏的上限。
@@ -1083,7 +1079,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **核对 HDR 亮度。** 使用 **Lilium's HDR analysis**（`lilium__hdr_and_sdr_analysis.fx`，属于 RHI 的 **Lilium HDR Shaders** 特效包）。把它放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。读数对应列表中该位置的画面，后续叠层和生成帧不在测量范围内。
 
-**开发版（尚未发布）。** 新配置默认关闭补帧，输入为 Nexus FG，首选 XeSS-FG。选好算法即可；只有想手动指定时，才需要展开「输出方式」。「待确认」表示已记住你选的算法，游戏可用的送显方式尚未确认。重启后看「本局」确认实际生效的方式。兼容时优先推荐 Streamline；手动指定的方式即使暂不可用也会保留。
+**开发版（尚未发布）。** 新配置默认关闭补帧，输入为 Nexus FG，首选 XeSS-FG。选好算法即可；只有想手动指定时，才需要展开「输出方式」。「待确认」表示 Nexus 会为这款游戏保留你选的算法，重启也不会丢失；可用的送显方式还在检测中。重启后看「本局」确认实际生效的方式。兼容时优先推荐 Streamline；手动指定的方式即使暂不可用也会保留。
 
 | 补帧算法 | 输出方式 | 适用场景 |
 | --- | --- | --- |
