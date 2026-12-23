@@ -221,6 +221,37 @@ struct Runtime {
   std::optional<VfgFailure> vfg_failure;
   std::optional<VfgOutputLimitObservation> vfg_output_limit;
   std::optional<fg_route_recommendation::RetiredStreamlineTrial> retired_streamline_trial;
+  // A model/context admitted on the game's current SL output is not a
+  // generated-group receipt. Keep its SDK/model bounds separate from dlss.
+  std::optional<uint32_t> dlss_game_admitted_model;
+  std::optional<fg_route_recommendation::Capability> dlss_game_capability;
+
+  void ObserveNativeStreamlineCapability(std::optional<uint32_t> model, std::optional<uint32_t> sdk_max,
+      std::optional<bool> dynamic, uint32_t model_max = 5) {
+    using namespace fg_route_recommendation;
+    dlss_game_admitted_model = model;
+    dlss_game_capability.reset();
+    if (!model || !sdk_max) return;
+    const auto maximum = (std::min)({5u, *sdk_max, model_max});
+    dlss_game_capability = maximum ? Capability{Support::SUPPORTED, Reason::NONE, maximum,
+        dynamic ? (*dynamic ? Support::SUPPORTED : Support::UNSUPPORTED) : Support::UNKNOWN}
+        : Capability{Support::UNSUPPORTED, Reason::DEVICE_OR_RUNTIME};
+  }
+
+  fg_route_recommendation::Capability StreamlineCapability(uint32_t model) const {
+    using namespace fg_route_recommendation;
+    if (!current_output || owner != Owner::NEXUS_DLSS_MFG) return {};
+    if (dlss_game_streamline) {
+      if (installed_engine != Engine::NVIDIA_DLSS_MFG || dlss_game_admitted_model != model
+          || !dlss_game_capability) return {};
+      return *dlss_game_capability;
+    }
+    if (!dlss || dlss->model != model || !dlss_rate || dlss_rate->capability_mark != 0xd6) return {};
+    const auto& rate = *dlss_rate;
+    return rate.device_max_generated == 0 ? Capability{Support::UNSUPPORTED, Reason::DEVICE_OR_RUNTIME}
+        : Capability{Support::SUPPORTED, Reason::NONE, rate.device_max_generated, rate.dynamic_capability_known
+            ? (rate.dynamic_supported ? Support::SUPPORTED : Support::UNSUPPORTED) : Support::UNKNOWN};
+  }
 
   constexpr fg_route_recommendation::Method SelectedMethod(Algorithm algorithm, uint32_t backend,
       bool legacy_candidate, bool game_dlss_g, uint32_t xefg_pacing) const {

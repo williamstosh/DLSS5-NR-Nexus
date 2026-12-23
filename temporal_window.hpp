@@ -179,13 +179,7 @@ inline fg_route_recommendation::RouteCapabilities ReadFgRouteCapabilities(
     caps.streamline = unsupported(Reason::FORMAT);
   else if (actual.nonnvidia)
     caps.streamline = unsupported(Reason::DEVICE_OR_RUNTIME);
-  else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss && actual.dlss->model == model
-           && actual.dlss_rate && actual.dlss_rate->capability_mark == 0xd6) {
-    const auto& rate = *actual.dlss_rate;
-    caps.streamline = rate.device_max_generated == 0 ? unsupported(Reason::DEVICE_OR_RUNTIME)
-        : confirmed(rate.device_max_generated, rate.dynamic_capability_known
-            ? (rate.dynamic_supported ? Support::SUPPORTED : Support::UNSUPPORTED) : Support::UNKNOWN);
-  }
+  else caps.streamline = actual.StreamlineCapability(model);
   const bool fallback_owner = (algorithm == Algorithm::XESS && actual.owner == panel::Owner::NEXUS_XEFG
       && actual.installed_engine == panel::Engine::INTEL_XEFG)
       || (algorithm == Algorithm::VFG && actual.owner == panel::Owner::NEXUS_VFG
@@ -975,6 +969,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     actual.installed_engine = (shared_dlss_mfg ? std::optional(panel::Engine::NVIDIA_DLSS_MFG)
         : installed_engine <= kDlssMfgEngine ? std::optional(static_cast<panel::Engine>(installed_engine)) : std::nullopt);
     actual.retired_streamline_trial = retired_trial;
+    actual.dlss_game_streamline = shared_dlss_mfg;
+    actual.dlss_game_admitted_model.reset();
+    actual.dlss_game_capability.reset();
     actual.dlss = installed_choice;
     if (!own_window || !requested
         || actual.owner != panel::Owner::NEXUS_DLSS_MFG
@@ -994,8 +991,17 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         const auto applied = fg::native_options::ReadGameMfgAppliedOptions(output);
         const auto accepted = (applied ? std::optional(applied->multiplier) : std::nullopt);
         const auto schedule = output_framerate::Read(output, now);
-        const bool native_xefg = dlss_mfg_startup.load(std::memory_order_acquire).model == 1;
-        actual.dlss_game_streamline = true;
+        const auto startup_model = dlss_mfg_startup.load(std::memory_order_acquire).model;
+        const bool native_xefg = startup_model == 1;
+        if (applied && actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
+          if (native_xefg) {
+            if (const auto model_capacity = native_game_xefg::AdmittedCapacity(stream)) {
+              actual.ObserveNativeStreamlineCapability(1u, applied->max_generated, applied->dynamic_supported, *model_capacity);
+            }
+          } else if (startup_model == 0) {
+            actual.ObserveNativeStreamlineCapability(0u, applied->max_generated, applied->dynamic_supported);
+          }
+        }
         actual.dlss_game_multiplier_live = !native_xefg
             || native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity;
         actual.dlss_game_multiplier_accepted = accepted;

@@ -254,6 +254,15 @@ inline void BeginGroup(const NVSDK_NGX_Handle* handle, const output_framerate::O
   }
 }
 
+inline std::optional<uint32_t> AdmittedCapacity(const PresentStream& stream) {
+  if (!stream.game_xefg_feature || !stream.application_output) return {};
+  const auto found = sessions.find(stream.game_xefg_feature);
+  if (found == sessions.end()) return {};
+  const auto& session = *found->second;
+  if (session.group_output != stream.application_output || !session.model.Ready()) return {};
+  return session.model.Format().interpolations;
+}
+
 inline std::optional<uint32_t> RecordedMultiplier(const PresentStream& stream, uint64_t history_epoch,
                                                   uint32_t sdk_group, int64_t now) {
   if (!stream.game_xefg_feature || !history_epoch) return {};
