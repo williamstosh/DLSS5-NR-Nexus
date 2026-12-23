@@ -38348,15 +38348,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     constexpr std::array names{"NVIDIA Streamline", "Intel SDK", "Nexus pacing", "AMD FSR"};
     return names[static_cast<size_t>(method)];
   };
-  const auto apply = [&](panel::Algorithm value, routes::Method method, bool recommended, bool restore = false) {
+  const auto apply = [&](panel::Algorithm value, routes::Method method, bool recommended) {
     fg_route_config::Route next = intent.route;
     std::optional<uint32_t> pacing;
     if (method == routes::Method::STREAMLINE) {
       next = {3, value == panel::Algorithm::XESS ? 1u : value == panel::Algorithm::VFG ? 2u : 0u};
     } else if (value == panel::Algorithm::XESS) {
       next.backend = 1;
-      if (restore) pacing = 0u;
-      else if (!recommended) pacing = method == routes::Method::NEXUS ? 3u : 1u;
+      if (!recommended) pacing = method == routes::Method::NEXUS ? 3u : 1u;
     } else {
       next.backend = value == panel::Algorithm::VFG ? 2u : 0u;
     }
@@ -38366,7 +38365,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     auto* storage = ImGui::GetStateStorage();
     ImGui::PushID(runtime);
     const auto pending_id = ImGui::GetID("pending_fg_algorithm");
-    const auto restoring_id = ImGui::GetID("restoring_fg_method");
     const auto revision_lo = ImGui::GetID("pending_fg_revision_lo");
     const auto revision_hi = ImGui::GetID("pending_fg_revision_hi");
     ImGui::PopID();
@@ -38395,7 +38393,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         && vulkan_output && intent.route.backend == 1;
     const bool select_algorithm = clicked >= 0 && (clicked != static_cast<int>(algorithm) || select_legacy_fsr);
     if (select_algorithm) {
-      storage->SetBool(restoring_id, false);
       algorithm = static_cast<panel::Algorithm>(clicked);
       if (algorithm == selected_algorithm && intent.pending_algorithm && !select_legacy_fsr)
         QueueFgEdit({{fg_route_config::PENDING_EDIT, std::nullopt}});
@@ -38416,7 +38413,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       const bool remembered = intent.pending_algorithm == static_cast<uint32_t>(algorithm);
       if ((best.support == routes::Support::SUPPORTED || (selecting && routes::AlgorithmClickSelects(algorithm, caps, demand, best)))
           && (remembered && !selecting ? CompletePendingFgRoute(intent.revision, algorithm, best.method)
-                                       : apply(algorithm, best.method, true, storage->GetBool(restoring_id))))
+                                       : apply(algorithm, best.method, true)))
         storage->SetInt(pending_id, -1);
       else {
         ImGui::TextWrapped("%s · %s", ui::Tr(best.support == routes::Support::UNKNOWN ? "Pending confirmation" : "Unsupported"),
@@ -38447,8 +38444,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
             "The change takes effect after restarting the game.", nullptr, nullptr, !text.modern);
         if (chosen >= 0 && apply(algorithm, methods[chosen], false)) storage->SetInt(pending_id, -1);
         if (ui::ActionButton(ui::Tr("Restore recommended output"), "restore_fg_output")) {
-          storage->SetBool(restoring_id, true);
-          remember_pending(static_cast<int>(algorithm));
+          if (RememberPendingFgAlgorithm(static_cast<uint32_t>(algorithm))) remember_pending(static_cast<int>(algorithm));
         }
       } else {
         const auto only = algorithm == panel::Algorithm::FSR ? routes::Method::FSR : routes::Method::STREAMLINE;
@@ -42063,8 +42059,9 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
         const std::shared_lock lock(fg_route_state.mutex);
         const auto& intent = fg_route_state.intent;
         const auto& raw = fg_route_state.raw;
-        matched = intent.revision == routing.revision && fg_route_demand::Matches(raw, intent.route, algorithm, *writer, caps.streamline.max_generated)
-            && rec::Check(algorithm, *writer, caps, fg_route_demand::ForMethod(raw, algorithm, *writer)).support == rec::Support::SUPPORTED;
+        const auto demand = fg_route_demand::Read(raw, intent.route, algorithm).demand;
+        const auto best = rec::Recommend(algorithm, fg_route_demand::RecommendationCapabilities(raw, intent.route, algorithm, caps), demand);
+        matched = intent.revision == routing.revision && best.support == rec::Support::SUPPORTED && best.method == *writer;
       }
       if (matched) CompletePendingFgRoute(routing.revision, algorithm, *writer);
     }

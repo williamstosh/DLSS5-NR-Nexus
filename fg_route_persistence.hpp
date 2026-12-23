@@ -235,10 +235,16 @@ inline bool CompletePendingFgRoute(uint64_t revision, fg_route_recommendation::A
     route = intent.route;
     raw = fg_route_state.raw;
   }
+  // A pending recommendation for the selected algorithm is an explicit restore.
+  // Only that action resets the independent high-rate preference; switching
+  // algorithms or confirming a 2x writer must preserve a dormant preference.
+  std::optional<uint32_t> pacing;
   if (method == rec::Method::STREAMLINE) route = {3, algorithm == rec::Algorithm::VFG ? 2u : 1u};
-  else route.backend = algorithm == rec::Algorithm::VFG ? 2u : 1u;
-  // A 2x group is always paced by Nexus; its writer cannot select a 3x+ preference.
-  return QueueFgEdit(FgRouteSelectionChanges(route, std::nullopt), {}, std::move(raw), {}, revision);
+  else {
+    if (algorithm == rec::Algorithm::XESS && (route.backend == 1 || (route.backend == 3 && route.model == 1))) pacing = 0u;
+    route.backend = algorithm == rec::Algorithm::VFG ? 2u : 1u;
+  }
+  return QueueFgEdit(FgRouteSelectionChanges(route, pacing), {}, std::move(raw), {}, revision);
 }
 
 inline bool SaveFgRouteSelection(fg_route_config::Route route, std::optional<uint32_t> intel_pacing = {}) {
