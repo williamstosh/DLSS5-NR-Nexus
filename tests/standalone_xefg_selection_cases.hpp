@@ -284,6 +284,16 @@ bool Run(const Check& check) {
         && fixture.Select(from) && fixture.Select(to);
   };
 
+  // At 2x Nexus owns the legacy pair even with an explicit Intel preference.
+  // Raising the multiplier reuses that preference rather than persisting a 2x override.
+  {
+    Fixture fixture;
+    constexpr Selection intel_pair{"2x Intel preference", 1, sdk::PacingMode::INTEL_SDK, backend::PacingOwner::NEXUS};
+    check(fixture.Initialize(intel_pair) && fixture.Select(intel_pair) && fixture.Select(SELECTIONS[1])
+              && fixture.Select(intel_pair) && fixture.Select(SELECTIONS[1]),
+          "a 2x Nexus writer retains the explicit Intel high-rate preference across hot changes");
+  }
+
   bool directed_passed = true;
   for (const auto& from : SELECTIONS) {
     for (const auto& to : SELECTIONS) {
