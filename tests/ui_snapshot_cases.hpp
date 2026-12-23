@@ -1620,8 +1620,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!ui::driver_settings::state.Busy(), "the mocked driver profile worker publishes its result");
       if (draw_page) { fit_settings_page(); }
     };
-    if (fg_vfg_snapshot || fg_dlss_mfg_snapshot) {
+    const auto toggle_window_details = [&](bool opening) {
       fit_settings_page();
+      check(shows_temporal_text(ui::Tr("Current owner")) != opening, "FG window details start in the expected state");
+      click(find("open_fg_diagnostics"));
+      fit_settings_page();
+      check(shows_temporal_text(ui::Tr("Current owner")) == opening
+                && shows_temporal_text(ui::Tr(fg_panel::RateLabel(fg_panel::RateBasis::DISPLAYED))) == opening,
+            "the diagnostics disclosure owns both the window identity and final display rate");
+    };
+    if (fg_vfg_snapshot || fg_dlss_mfg_snapshot) {
+      toggle_window_details(true);
       wait_for_driver();
       check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID))
                 && items.contains(ImHashStr("##driver_fps", 0, settings->ID))
@@ -1855,6 +1864,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   == "使用 NVIDIA VFG 时，建议关闭游戏内垂直同步，并用下方的「补帧输出上限（FPS）」限帧，不要用显卡驱动或 RTSS 锁帧。",
               "VFG guidance recommends disabling in-game VSync and using the Simplified Chinese output limit");
       }
+      toggle_window_details(true);
       const auto* fg_window = find("open_fg_diagnostics").window;
       const auto toggle_id = [&](const runtime::Setting& setting) {
         return ImHashStr("##value", 0, ImHashStr(setting.key, 0, fg_window->ID));
@@ -3939,6 +3949,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       interaction = "real A/B buttons; 16 synthetic completed samples per side; no game or performance claim";
     }
+    if (fg_panel_snapshot || fg_vfg_snapshot || fg_dlss_mfg_snapshot) toggle_window_details(false);
     if (scenario.action.find("tooltip") == std::string::npos) {
       io.AddMousePosEvent(-100.f, -100.f);
       frame(diagnostic);

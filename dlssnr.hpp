@@ -38873,40 +38873,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     if (text.modern) ImGui::TreePop();
   }
-  ui::RowLabel("Current owner");
-  ImGui::TextWrapped("%s", ui::Tr(panel::OwnerLabel(actual.owner)));
-  ui::RowLabel("Current window");
-  ImGui::TextWrapped("%s", ui::Tr(panel::ProgressLabel(status.progress)));
-  const auto draw_saved = [&](const char* label, const panel::SettingState& setting, const char* current) {
-    ui::RowLabel(label);
-    const auto value_text = [&](uint32_t value) {
-      if (std::string_view(label) == "FG input") return panel::InputLabel(static_cast<Input>(value));
-      return (std::string_view(label) == "FG engine"
-          ? panel::EngineLabel(static_cast<panel::Engine>(value)) : (value != 0 ? "On" : "Off"));
-    };
-    draw_setting_status(ui::Tr(value_text(setting.requested)),
-                        ui::Tr(setting.confirmed ? value_text(*setting.confirmed) : "Unconfirmed"), ui::Tr(current));
-  };
-  if (dx12_output || game_input || actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
-    const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
-        && !panel::IsExternalOwner(actual.owner);
-    draw_saved("FG input", settings.input, used ? panel::InputLabel(*actual.consumed_input) : "Unconfirmed");
-  }
-  if (external) {
-    draw_saved("Provide inputs to external FG", settings.enabled,
-        settings.enabled.requested == 0 ? "Off"
-        : actual.external_input_submitted ? panel::ProgressLabel(panel::Progress::EXTERNAL_INPUT) : "Pending confirmation");
-  } else {
-    draw_saved("FG switch", settings.enabled, actual.enabled ? (*actual.enabled ? "On" : "Off") : "Unconfirmed");
-    if (FgConfigurationPending()) ImGui::TextWrapped("%s", ui::Tr("Waiting for configuration save"));
-    if (intent.pending_algorithm) {
-      ImGui::TextWrapped("%s: %s · %s: %s", ui::Tr("Saved"), ui::Tr(panel::kAlgorithmLabels[*intent.pending_algorithm]),
-                         ui::Tr("Output method"), ui::Tr("Pending confirmation"));
-    } else if (settings.engine.confirmed && (*settings.engine.confirmed != 3 || settings.dlss_model.confirmed)) {
-      const auto saved = panel::PlayerAlgorithm(*settings.engine.confirmed, settings.dlss_model.confirmed.value_or(0));
-      ImGui::TextWrapped("%s: %s", ui::Tr("Saved"), ui::Tr(panel::kAlgorithmLabels[static_cast<size_t>(saved)]));
-    }
-  }
   const auto restart = [&](bool required, const char* item) {
     if (!required) return;
     ImGui::TextColored(ui::CurrentTheme().warn, "%s: %s",
@@ -38918,82 +38884,33 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto& live = actual.dlss_rate;
   const bool variable = live && (live->dynamic.enabled || live->driver_maximum || live->driver_override);
   const bool base_only = variable && live->delivered == 1;
+  if (FgConfigurationPending()) ImGui::TextWrapped("%s", ui::Tr("Waiting for configuration save"));
   if (live && actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
-    if (live->submitted) {
-      ui::RowLabel("Submitted FG multiplier");
-      ImGui::Text("%ux", static_cast<unsigned>(live->submitted));
-    }
-    if (live->delivered && live->delivered != live->submitted) {
-      ui::RowLabel("Streamline multiplier", nullptr, true);
-      ImGui::Text("%ux", live->delivered);
-    }
     const bool requested = dlss_mfg_dynamic.load() != 0;
     if (live->dynamic_refused || (requested && !live->dynamic_supported
         && !live->dynamic.enabled && !live->driver_maximum && live->delivered > 1)) {
       ImGui::TextWrapped("%s", ui::Tr("Dynamic MFG unavailable. Using the fixed multiplier."));
     }
-    if (live->driver_maximum || live->driver_dynamic || live->dynamic.enabled) {
-      ui::RowLabel("Dynamic MFG");
-      const bool overridden = live->driver_override && (live->driver_dynamic || live->driver_maximum);
-      ImGui::TextWrapped("%s", ui::Tr(overridden ? "Driver override"
-          : live->driver_dynamic ? "The driver selects the multiplier."
-          : live->driver_status_valid ? "Streamline" : "Unconfirmed"));
-      if (const auto maximum = live->CurrentMaximum()) {
-        if (live->driver_dynamic && live->driver_target_fps) {
-          ImGui::TextWrapped("%s · %ux · %u FPS", ui::Tr("Dynamic MFG maximum"), maximum, live->driver_target_fps);
-        } else {
-          ImGui::TextWrapped("%s · %ux", ui::Tr("Dynamic MFG maximum"), maximum);
-        }
-        if (live->dynamic.maximum && maximum > live->dynamic.maximum && !live->MaximumNeedsRestart()) {
-          ImGui::TextWrapped("%s · %ux · %s", ui::Tr("Dynamic MFG maximum"), live->dynamic.maximum, ui::Tr("Unsupported"));
-        }
-      } else if (live->dynamic.maximum) {
-        ImGui::TextWrapped("%s · %s", ui::Tr("Dynamic MFG maximum"), ui::Tr("Unconfirmed"));
-      }
-      if (live->MaximumNeedsRestart()) {
-        ImGui::TextWrapped("%s · %s", ui::Tr("Dynamic MFG maximum"), ui::Tr("Restart required"));
-      }
-    } else if (live->driver_override) {
-      ImGui::TextWrapped("%s · %s", ui::Tr("NVIDIA driver"), ui::Tr("Current settings: execution unconfirmed."));
+    if (const auto maximum = live->CurrentMaximum(); maximum && live->dynamic.maximum && maximum > live->dynamic.maximum && !live->MaximumNeedsRestart()) {
+      ImGui::TextWrapped("%s · %ux · %s", ui::Tr("Dynamic MFG maximum"), live->dynamic.maximum, ui::Tr("Unsupported"));
     }
-    if (base_only) ImGui::TextWrapped("1x · %s", ui::Tr("Base frame only"));
+    if (live->MaximumNeedsRestart()) {
+      ImGui::TextWrapped("%s · %s", ui::Tr("Dynamic MFG maximum"), ui::Tr("Restart required"));
+    }
   }
   if (actual.dlss_game_streamline) {
-    ui::RowLabel("NVIDIA DLSS MFG model");
-    if (actual.dlss && !base_only && (!variable || live->delivered == actual.dlss->multiplier)) {
-      ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(actual.dlss->model), actual.dlss->multiplier);
-    } else if (base_only) {
-      ImGui::TextUnformatted(ui::Tr("Base frame only"));
-    }
     const auto requested = dlss_mfg_multiplier.load();
     if (!variable && actual.dlss_game_multiplier_live && actual.dlss_game_multiplier_refused == requested) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
-    } else if (!base_only && (!actual.dlss || (variable ? live->delivered != actual.dlss->multiplier
-        : actual.dlss_game_multiplier_live && (actual.dlss->multiplier != requested || actual.dlss_game_multiplier_accepted != requested)))) {
-      ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
     }
     restart(!variable && !actual.dlss_game_multiplier_live
             && dlss_mfg_startup.load(std::memory_order_acquire).multiplier != requested, kMultiplierLabel);
     restart(dlss_mfg_model.load() != dlss_mfg_startup.load(std::memory_order_acquire).model, "NVIDIA DLSS MFG model");
   } else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
     const auto& installed = *actual.dlss;
-    const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
-        && (installed.model == panel::kDlssMfgVfgModel ? vfg_group : installed.model == 0 || private_live);
-    const auto submitted = (private_live && live->delivered > 1 ? std::optional(live->delivered) : std::nullopt);
-    ui::RowLabel("NVIDIA DLSS MFG model");
-    if (used && (!private_live || submitted)) {
-      ImGui::TextWrapped("%s · %ux · Streamline", ui::Tr(panel::kDlssMfgModels.at(installed.model)),
-                         vfg_group ? *actual.vfg_applied_multiplier : submitted.value_or(installed.multiplier));
-    } else if (base_only) {
-      ImGui::TextUnformatted(ui::Tr(panel::kDlssMfgModels.at(installed.model)));
-    }
     const auto requested = dlss_mfg_multiplier.load();
-    const bool private_refused = private_live && !variable && live->refused == requested;
-    if (private_refused) {
+    if (private_live && !variable && live->refused == requested) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
-    } else if (!base_only && (!used || (private_live && (!submitted || (!variable && submitted != requested)))
-        || (vfg_group && vfg_model_pending))) {
-      ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
     }
     restart(installed.model != dlss_mfg_model.load(), "NVIDIA DLSS MFG model");
     if (installed.model == 1 && intel) {
@@ -39034,49 +38951,141 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           || settings.dlss_model.save_failed || settings.dlss_multiplier.save_failed
           || settings.xefg_single_color.save_failed
           || settings.hook_policy.save_failed || settings.vfg_multiplier.save_failed || settings.vfg_model.save_failed);
-  const auto reported = output_framerate::Read(output, now);
-  double application_fps = (reported.available && reported.source == output_framerate::Source::PRESENT ? reported.fps : 0.);
-  if (application_fps <= 0. && output && runtime != nullptr) {
-    std::shared_lock lock(present_metrics.mutex);
-    const auto sample = present_metrics.stream.Read(now);
-    if (sample.valid && sample.source == ui::frame_metrics::Source::PRESENT
-        && sample.identity.runtime == reinterpret_cast<uint64_t>(runtime)
-        && sample.identity.device == reinterpret_cast<uint64_t>(runtime->get_device())
-        && runtime->get_back_buffer_count() != 0 && sample.identity.surface == runtime->get_back_buffer(0).handle
-        && sample.identity.epoch == monitor_history_epoch.load()
-        && sample.identity.configuration == configuration_generation.load()) {
-      application_fps = sample.Fps();
-    }
-  }
-  const auto rate_detail = [](panel::RateBasis basis, double fps) {
-    ui::RowLabel(panel::RateLabel(basis));
-    if (std::isfinite(fps) && fps > 0.) {
-      ImGui::Text("%.1f", fps);
-    } else {
-      ImGui::TextUnformatted(ui::Tr("Unmeasured"));
-    }
-  };
-  rate_detail(panel::RateBasis::APPLICATION, application_fps);
-  if (reported.available && (reported.source == output_framerate::Source::XEFG_STATUS
-                            || reported.source == output_framerate::Source::NATIVE_STATE)) {
-    rate_detail(panel::RateBasis::SDK_ESTIMATE, reported.fps);
-  }
-  if (actual.owner == panel::Owner::NEXUS_FSR || actual.owner == panel::Owner::NEXUS_XEFG
-      || actual.owner == panel::Owner::NEXUS_VFG || actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
-    rate_detail(panel::RateBasis::SUBMITTED, submitted_fps);
-  }
-  if (reported.available && reported.source == output_framerate::Source::INDEPENDENT_PHYSICAL) {
-    rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, reported.fps);
-  } else if (output_limit) {
-    rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, output_limit->accepted_fps);
-  }
-  rate_detail(panel::RateBasis::DISPLAYED, displayed_fps);
   if (estimation && ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
     ui_menu_page = static_cast<int>(panel::Page::QUALITY);
     ui_open_motion_settings = true;
   }
-  if (ui::ActionButton(ui::Tr("View this window's FG diagnostics"), "open_fg_diagnostics")) {
-    ui_open_diagnostics = true;
+  if (ui::TreeNode("###open_fg_diagnostics", ui::Tr("View this window's FG diagnostics"))) {
+    ui::RowLabel("Current owner");
+    ImGui::TextWrapped("%s", ui::Tr(panel::OwnerLabel(actual.owner)));
+    ui::RowLabel("Current window");
+    ImGui::TextWrapped("%s", ui::Tr(panel::ProgressLabel(status.progress)));
+    const auto draw_saved = [&](const char* label, const panel::SettingState& setting, const char* current) {
+      ui::RowLabel(label);
+      const auto value_text = [&](uint32_t value) {
+        if (std::string_view(label) == "FG input") return panel::InputLabel(static_cast<Input>(value));
+        return (std::string_view(label) == "FG engine"
+            ? panel::EngineLabel(static_cast<panel::Engine>(value)) : (value != 0 ? "On" : "Off"));
+      };
+      draw_setting_status(ui::Tr(value_text(setting.requested)),
+                          ui::Tr(setting.confirmed ? value_text(*setting.confirmed) : "Unconfirmed"), ui::Tr(current));
+    };
+    if (dx12_output || game_input || actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
+      const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
+          && !panel::IsExternalOwner(actual.owner);
+      draw_saved("FG input", settings.input, used ? panel::InputLabel(*actual.consumed_input) : "Unconfirmed");
+    }
+    if (external) {
+      draw_saved("Provide inputs to external FG", settings.enabled,
+          settings.enabled.requested == 0 ? "Off"
+          : actual.external_input_submitted ? panel::ProgressLabel(panel::Progress::EXTERNAL_INPUT) : "Pending confirmation");
+    } else {
+      draw_saved("FG switch", settings.enabled, actual.enabled ? (*actual.enabled ? "On" : "Off") : "Unconfirmed");
+      if (intent.pending_algorithm) {
+        ImGui::TextWrapped("%s: %s · %s: %s", ui::Tr("Saved"), ui::Tr(panel::kAlgorithmLabels[*intent.pending_algorithm]),
+                           ui::Tr("Output method"), ui::Tr("Pending confirmation"));
+      } else if (settings.engine.confirmed && (*settings.engine.confirmed != 3 || settings.dlss_model.confirmed)) {
+        const auto saved = panel::PlayerAlgorithm(*settings.engine.confirmed, settings.dlss_model.confirmed.value_or(0));
+        ImGui::TextWrapped("%s: %s", ui::Tr("Saved"), ui::Tr(panel::kAlgorithmLabels[static_cast<size_t>(saved)]));
+      }
+    }
+    if (live && actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
+      if (live->submitted) {
+        ui::RowLabel("Submitted FG multiplier");
+        ImGui::Text("%ux", static_cast<unsigned>(live->submitted));
+      }
+      if (live->delivered && live->delivered != live->submitted) {
+        ui::RowLabel("Streamline multiplier", nullptr, true);
+        ImGui::Text("%ux", live->delivered);
+      }
+      if (live->driver_maximum || live->driver_dynamic || live->dynamic.enabled) {
+        ui::RowLabel("Dynamic MFG");
+        const bool overridden = live->driver_override && (live->driver_dynamic || live->driver_maximum);
+        ImGui::TextWrapped("%s", ui::Tr(overridden ? "Driver override"
+            : live->driver_dynamic ? "The driver selects the multiplier."
+            : live->driver_status_valid ? "Streamline" : "Unconfirmed"));
+        if (const auto maximum = live->CurrentMaximum()) {
+          if (live->driver_dynamic && live->driver_target_fps) {
+            ImGui::TextWrapped("%s · %ux · %u FPS", ui::Tr("Dynamic MFG maximum"), maximum, live->driver_target_fps);
+          } else {
+            ImGui::TextWrapped("%s · %ux", ui::Tr("Dynamic MFG maximum"), maximum);
+          }
+        } else if (live->dynamic.maximum) {
+          ImGui::TextWrapped("%s · %s", ui::Tr("Dynamic MFG maximum"), ui::Tr("Unconfirmed"));
+        }
+      } else if (live->driver_override) {
+        ImGui::TextWrapped("%s · %s", ui::Tr("NVIDIA driver"), ui::Tr("Current settings: execution unconfirmed."));
+      }
+      if (base_only) ImGui::TextWrapped("1x · %s", ui::Tr("Base frame only"));
+    }
+    if (actual.dlss_game_streamline) {
+      ui::RowLabel("NVIDIA DLSS MFG model");
+      if (actual.dlss && !base_only && (!variable || live->delivered == actual.dlss->multiplier)) {
+        ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(actual.dlss->model), actual.dlss->multiplier);
+      } else if (base_only) {
+        ImGui::TextUnformatted(ui::Tr("Base frame only"));
+      }
+      const auto requested = dlss_mfg_multiplier.load();
+      if (!base_only && (!actual.dlss || (variable ? live->delivered != actual.dlss->multiplier
+          : actual.dlss_game_multiplier_live && (actual.dlss->multiplier != requested || actual.dlss_game_multiplier_accepted != requested)))) {
+        ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
+      }
+    } else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
+      const auto& installed = *actual.dlss;
+      const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
+          && (installed.model == panel::kDlssMfgVfgModel ? vfg_group : installed.model == 0 || private_live);
+      const auto submitted = (private_live && live->delivered > 1 ? std::optional(live->delivered) : std::nullopt);
+      ui::RowLabel("NVIDIA DLSS MFG model");
+      if (used && (!private_live || submitted)) {
+        ImGui::TextWrapped("%s · %ux · Streamline", ui::Tr(panel::kDlssMfgModels.at(installed.model)),
+                           vfg_group ? *actual.vfg_applied_multiplier : submitted.value_or(installed.multiplier));
+      } else if (base_only) {
+        ImGui::TextUnformatted(ui::Tr(panel::kDlssMfgModels.at(installed.model)));
+      }
+      const auto requested = dlss_mfg_multiplier.load();
+      if (!base_only && (!used || (private_live && (!submitted || (!variable && submitted != requested)))
+          || (vfg_group && vfg_model_pending))) {
+        ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
+      }
+    }
+    const auto reported = output_framerate::Read(output, now);
+    double application_fps = (reported.available && reported.source == output_framerate::Source::PRESENT ? reported.fps : 0.);
+    if (application_fps <= 0. && output && runtime != nullptr) {
+      std::shared_lock lock(present_metrics.mutex);
+      const auto sample = present_metrics.stream.Read(now);
+      if (sample.valid && sample.source == ui::frame_metrics::Source::PRESENT
+          && sample.identity.runtime == reinterpret_cast<uint64_t>(runtime)
+          && sample.identity.device == reinterpret_cast<uint64_t>(runtime->get_device())
+          && runtime->get_back_buffer_count() != 0 && sample.identity.surface == runtime->get_back_buffer(0).handle
+          && sample.identity.epoch == monitor_history_epoch.load()
+          && sample.identity.configuration == configuration_generation.load()) {
+        application_fps = sample.Fps();
+      }
+    }
+    const auto rate_detail = [](panel::RateBasis basis, double fps) {
+      ui::RowLabel(panel::RateLabel(basis));
+      if (std::isfinite(fps) && fps > 0.) {
+        ImGui::Text("%.1f", fps);
+      } else {
+        ImGui::TextUnformatted(ui::Tr("Unmeasured"));
+      }
+    };
+    rate_detail(panel::RateBasis::APPLICATION, application_fps);
+    if (reported.available && (reported.source == output_framerate::Source::XEFG_STATUS
+                              || reported.source == output_framerate::Source::NATIVE_STATE)) {
+      rate_detail(panel::RateBasis::SDK_ESTIMATE, reported.fps);
+    }
+    if (actual.owner == panel::Owner::NEXUS_FSR || actual.owner == panel::Owner::NEXUS_XEFG
+        || actual.owner == panel::Owner::NEXUS_VFG || actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
+      rate_detail(panel::RateBasis::SUBMITTED, submitted_fps);
+    }
+    if (reported.available && reported.source == output_framerate::Source::INDEPENDENT_PHYSICAL) {
+      rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, reported.fps);
+    } else if (output_limit) {
+      rate_detail(panel::RateBasis::PHYSICALLY_ACCEPTED, output_limit->accepted_fps);
+    }
+    rate_detail(panel::RateBasis::DISPLAYED, displayed_fps);
+    ImGui::TreePop();
   }
   if (!text.modern || ui::TreeNode("fg_advanced", ui::Tr("With game or OptiScaler frame generation"))) {
       ToggleSetting(text, kSetPresentBlockHudless, "XeFG single-color processing",
