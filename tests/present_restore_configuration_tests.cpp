@@ -351,9 +351,12 @@ int main(int argc, char** argv) {
         throw std::runtime_error("unknown case: " + test_case);
       }
     }
-    // Existing restore-policy cases model a configuration whose independent
-    // XeFG default migration has already completed. Fresh cases exercise it.
+    // Restore-policy cases at the current schema model completed, independent
+    // XeFG migrations. Fresh and old-registry cases still exercise the upgrade.
     if (!addon.empty()) addon += "NRPresentBlockHudlessConfigVersion=1\r\n";
+    if (addon.starts_with(current_global) && test_case != "old-registry") {
+      addon += "NRIndependentXeFGTensorCore=1\r\nNRXeFGTensorCoreConfigVersion=1\r\n";
+    }
     if (test_case != "new-reload") {
       std::ofstream fixture(ini_path, std::ios::binary | std::ios::trunc);
       fixture << "[GENERAL]\r\nPresetPath=other.ini\r\n[OTHER.ADDON]\r\nPersistent=17\r\n";
@@ -820,6 +823,17 @@ int main(int argc, char** argv) {
       RunProfileRuntimeCases(base_directory / "profile-runtime-cases");
     }
     if (test_case == "presets") {
+      constexpr const char* PRESENT_FRAMES_KEY = "NRPresentFrames";
+      {
+        const auto before_capture = Bytes();
+        const auto initial = runtime::preset_ui::Capture(renodx::addons::dlss5::presets::Scope::FULL, {});
+        const auto present_frames = initial.settings.find(PRESENT_FRAMES_KEY);
+        Check(Read(PRESENT_FRAMES_KEY) == "<absent>" && runtime::present_frames.load() == 0u
+                  && present_frames != initial.settings.end()
+                  && present_frames->is_number_integer() && *present_frames == 0u
+                  && Bytes() == before_capture,
+              "The absent legacy key loads Every present and Full capture exports integer zero without writing.");
+      }
       {
         namespace profile = runtime::profile_ui;
         namespace data = renodx::addons::dlss5::profiles;
@@ -1150,6 +1164,8 @@ int main(int argc, char** argv) {
       std::string stage_error;
       Check(adapter::Undo(&stage_error), "Undo partial preset without changing stages.");
       Check(adapter::Apply(stage_original, true, true, &stage_error), "Restore original configuration before stage undo.");
+      Check(Read(PRESENT_FRAMES_KEY) == "0" && runtime::present_frames.load() == 0u,
+            "Explicit Full import with compatibility persists the Every present key as zero.");
       Check(apply(stage_settings, presets::Scope::QUALITY_MULTIPASS, false) && adapter::Undo(&stage_error)
                 && capture().settings == stage_original.settings, "Stage batch undo restores exact original snapshot.");
       const auto quality_original = capture();
@@ -1519,12 +1535,11 @@ int main(int argc, char** argv) {
       }
       runtime::LoadConfiguration();
       const auto persisted = capture();
-      constexpr const char* PRESENT_FRAMES_KEY = "NRPresentFrames";
       const auto captured_present_frames = persisted.settings.find(PRESENT_FRAMES_KEY);
-      Check(Read(PRESENT_FRAMES_KEY) == "<absent>" && runtime::present_frames.load() == 0u
+      Check(Read(PRESENT_FRAMES_KEY) == "0" && runtime::present_frames.load() == 0u
                 && captured_present_frames != persisted.settings.end()
                 && captured_present_frames->is_number_integer() && *captured_present_frames == 0u,
-            "The legacy INI key stays absent and Full capture exports the Every present default as integer zero.");
+            "After the explicit Full import, the Every present value is persisted and captured as integer zero.");
       const auto saved_local_size = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
       std::wstring saved_local(saved_local_size, L'\0');
       if (saved_local_size != 0) {
@@ -2057,8 +2072,16 @@ int main(int argc, char** argv) {
           Check(event.pair_present_at_global, "scope pair durably stored BEFORE global stamp");
         }
       }
-      Check(saw_global, "first initialization actually wrote global stamp");
-      if (test_case == "old-registry") Check(Read("NRIntensity") == "0.75", "v8 missing scope initialization preserves tuning");
+      if (test_case == "old-registry") {
+        Check(!saw_global, "an already current global schema does not need a second stamp");
+        Check(WasWritten(SCOPE_KEY) && WasWritten(VERSION_KEY), "missing scope pair is initialized at current global schema");
+        Check(Read("NRIntensity") == "0.75", "missing scope initialization preserves tuning");
+        Check(Read("NRIndependentXeFGTensorCore") == "1" && Read("NRXeFGTensorCoreConfigVersion") == "1"
+                  && WasWritten("NRXeFGTensorCoreConfigVersion"),
+              "independent Tensor default migration still runs when the global schema is already current");
+      } else {
+        Check(saw_global, "first initialization actually wrote global stamp");
+      }
     } else if (test_case == "fail-scope" || test_case == "fail-version" || test_case == "fail-sdr"
                || test_case == "fail-hdr" || test_case == "fail-bypass"
                || test_case == "fail-sdr-version" || test_case == "fail-hdr-version") {
