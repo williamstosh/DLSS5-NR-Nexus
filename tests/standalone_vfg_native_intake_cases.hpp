@@ -46,6 +46,7 @@ struct Case {
   ID3D12CommandQueue* output = nullptr;
   ComPtr<ID3D12Fence> copy_ready;
   uint64_t copy_serial = 0;
+  std::atomic_bool capture_failed{false};
   std::exception_ptr capture_error;
   std::atomic<vfg::Worker*> worker{nullptr};
   std::atomic_bool worker_stopped{false}, hold_base{false};
@@ -79,6 +80,7 @@ inline HRESULT STDMETHODCALLTYPE ObservePresent(IDXGISwapChain4* chain, UINT syn
     return DXGI_ERROR_WAS_STILL_DRAWING;
   }
   std::vector<uint8_t> pixels;
+  if (test->capture_failed.load(std::memory_order_relaxed)) return E_FAIL;
   if (auto* gpu = test->capture_gpu) {
     try {
       ComPtr<ID3D12Resource> target;
@@ -94,6 +96,7 @@ inline HRESULT STDMETHODCALLTYPE ObservePresent(IDXGISwapChain4* chain, UINT syn
       pixels = gpu->ReadTexture(transfer);
     } catch (...) {
       test->capture_error = std::current_exception();
+      test->capture_failed.store(true, std::memory_order_release);
       return E_FAIL;
     }
   }
@@ -154,7 +157,7 @@ inline std::filesystem::path ModulePath(HMODULE module) {
   return path;
 }
 
-inline std::vector<uint8_t> MovingColor(UINT offset, bool scrgb) {
+inline std::vector<uint8_t> MovingColor(UINT offset, bool scrgb = false) {
   std::vector<uint8_t> pixels(static_cast<size_t>(WIDTH) * HEIGHT * (scrgb ? 8 : 4));
   for (UINT y = 0; y < HEIGHT; ++y) {
     for (UINT x = 0; x < WIDTH; ++x) {
@@ -339,8 +342,11 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root, bool scrgb) {
   std::cout << "native_vfg sdk end_qpc=" << run_end << " sdk_result=" << test.sdk_result
             << " injected_busy=" << test.busy.load() << '\n' << std::flush;
   Check(test.sdk_result == 0, "native VFG SDK Run returned an error");
-  Check(PumpUntil(8s, [&] { return test.base_accepts.load(std::memory_order_acquire) == 2; }),
-        "both native bases must reach the original physical chain after release");
+  const auto delivered = PumpUntil(8s, [&] {
+    return test.base_accepts.load(std::memory_order_acquire) == 2 || test.capture_failed.load(std::memory_order_acquire);
+  });
+  if (test.capture_failed.load(std::memory_order_acquire)) std::rethrow_exception(test.capture_error);
+  Check(delivered, "both native bases must reach the original physical chain after release");
   const auto count = test.native_count.load(std::memory_order_acquire);
   Check(count <= test.native.size(), "native VFG physical trace capacity");
   std::string order;
