@@ -38257,7 +38257,8 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   const auto window = ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
   // An external owner's settings row supplies guides; it is not a frame-generation switch.
   if (panel::IsExternalOwner(window.actual.owner) && requested_fg_input.load() == 0) return;
-  const auto current = independent_fg_enabled.load(std::memory_order_relaxed);
+  const FgMenuScope menu;
+  const auto current = static_cast<uint32_t>(kSetIndependentFg.Displayed());
   const auto policy = ProjectFrameGenerationSwitch(device, window.actual, engine, AvailableDlssMfgModes(device), current);
   if (policy.disabled) return;
   const uint32_t on = (policy.native_only ? panel::kNativeFgRequest : 1u);

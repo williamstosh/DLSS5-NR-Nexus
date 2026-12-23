@@ -1966,6 +1966,36 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled()
                   && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
               "the FG switch requests game motion and depth without enabling estimation");
+        if (scenario.language == 1) {
+          const auto old_binding = runtime::fg_toggle_hotkey.exchange(VK_F7);
+          const auto visible_request = [&] {
+            const runtime::FgMenuScope view;
+            return runtime::kSetIndependentFg.Displayed();
+          };
+          const auto press_f7 = [&] {
+            for (bool down : {false, true, false}) {
+              runtime::PollBoundHotkeys([&](uint32_t key) { return down && key == VK_F7; }, true, true, true);
+            }
+            const auto key = runtime::fg_toggle_key_request.exchange(0);
+            check(key == VK_F7, "the bound F7 edge reaches the FG action");
+            if (key == VK_F7) {
+              const runtime::FgRenderScope render;
+              runtime::ApplyFrameGenerationHotkey(nullptr);
+            }
+          };
+          click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
+          check(visible_request() == 0.f && runtime::kSetIndependentFg.Get() == 2.f,
+                "the native-only FG switch shows off before its worker receipt is consumed");
+          press_f7();
+          check(visible_request() == 2.f, "F7 immediately reverses the last mouse request");
+          press_f7();
+          check(visible_request() == 0.f, "a second F7 reverses the first outstanding key request");
+          press_f7();
+          settle();
+          check(runtime::kSetIndependentFg.Get() == 2.f && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
+                "mouse and F7 preserve the last native-only request through disk confirmation");
+          runtime::fg_toggle_hotkey = old_binding;
+        }
       }
       click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
       settle();
