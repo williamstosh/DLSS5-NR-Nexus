@@ -238,7 +238,7 @@ inline void Draw(bool streamline, std::optional<uint32_t> reflex, DrawMethod dra
   ImGui::EndDisabled();
   const bool app_controlled = vsync_ok && snapshot.vsync.value == drs::kVsyncApp;
   RowLabel("Driver V-Sync", streamline && app_controlled
-      ? "NVIDIA Streamline frame pacing requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate."
+      ? "NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate."
       : nullptr);
   ImGui::BeginDisabled(!vsync_ok || state.Busy());
   if (ImGui::BeginCombo("##driver_vsync", vsync_ok ? preview(snapshot.vsync, sync).c_str() : Tr("Unknown"))) {

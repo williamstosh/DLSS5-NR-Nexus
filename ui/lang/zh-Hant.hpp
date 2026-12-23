@@ -30,7 +30,7 @@ inline constexpr Translation kZhHant[] = {
     {"Dynamic MFG target (FPS)", "動態多幀生成目標幀率"},
     {"Streamline FPS limiter", "Streamline 限幀方式"},
     {"Streamline FPS limit", "Streamline 幀率上限"},
-    {"NVIDIA Streamline frame pacing requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "使用 NVIDIA Streamline 排幀時，預設會要求啟用垂直同步。垂直同步和 G-SYNC 同時生效時，Reflex 會自動將幀率限制在更新率以下。"},
+    {"NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA Streamline 預設會要求啟用垂直同步。垂直同步和 G-SYNC 同時生效時，Reflex 會自動將幀率限制在更新率以下。"},
     {"Automatic VRR limit", "VRR 自動限幀"},
     {"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", "此驅動程式的幀率上限可能讓動態多幀生成維持在 1×。請關閉驅動程式限幀並重新啟動遊戲，以使用 VRR 自動限幀。"},
     {"Turn off the driver limit", "關閉驅動程式限幀"},

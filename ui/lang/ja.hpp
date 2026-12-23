@@ -30,7 +30,7 @@ inline constexpr Translation kJa[] = {
     {"Dynamic MFG target (FPS)", "動的 MFG の目標 FPS"},
     {"Streamline FPS limiter", "Streamline の FPS 制限方式"},
     {"Streamline FPS limit", "Streamline の FPS 上限"},
-    {"NVIDIA Streamline frame pacing requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA Streamline でフレームを表示する場合、既定で垂直同期を要求します。垂直同期と G-SYNC がともに有効な場合、Reflex はフレームレートをリフレッシュレート未満に抑えます。"},
+    {"NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA Streamline は既定で垂直同期を要求します。垂直同期と G-SYNC がともに有効な場合、Reflex はフレームレートをリフレッシュレート未満に抑えます。"},
     {"Automatic VRR limit", "VRR の自動上限"},
     {"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", "このドライバー上限により、動的 MFG が 1× のままになることがあります。VRR の自動上限を使うには、ドライバーの上限をオフにしてゲームを再起動してください。"},
     {"Turn off the driver limit", "ドライバーの上限をオフにする"},

@@ -30,7 +30,7 @@ inline constexpr Translation kSl[] = {
     {"Dynamic MFG target (FPS)", "Cilj dinamičnega MFG (FPS)"},
     {"Streamline FPS limiter", "Omejevalnik FPS Streamline"},
     {"Streamline FPS limit", "Omejitev FPS Streamline"},
-    {"NVIDIA Streamline frame pacing requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "Pri prikazu sličic prek NVIDIA Streamline se privzeto zahteva V-Sync. Ko sta V-Sync in G-SYNC aktivna, Reflex ohranja hitrost sličic pod frekvenco osveževanja."},
+    {"NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA Streamline privzeto zahteva V-Sync. Ko sta V-Sync in G-SYNC aktivna, Reflex ohranja hitrost sličic pod frekvenco osveževanja."},
     {"Automatic VRR limit", "Samodejna omejitev VRR"},
     {"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", "Zaradi te omejitve gonilnika lahko dinamični MFG ostane pri 1×. Za samodejno omejitev VRR jo izklopite in znova zaženite igro."},
     {"Turn off the driver limit", "Izklopi omejitev gonilnika"},
