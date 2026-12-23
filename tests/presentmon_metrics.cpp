@@ -185,6 +185,67 @@ int main() {
   Display(&a, 600, 630, 'B', "O -1 -1 -1", 0, 33);
   Check(!a.Snapshot(635).attributed, "retarget in mid-packet does not leak old observations");
 
+  Start(&a);
+  Present(&a, 100, 'S', 1);
+  Display(&a, 100, 150, 'B');
+  Present(&a, 200, 'S', 1);
+  Display(&a, 200, 250, 'B');
+  Check(a.Snapshot(255).fps.has_value(), "old epoch has a legitimate measurement before switching");
+  a.Retarget(42, 700, 1000);
+  Present(&a, 900, 'S', 2);
+  Display(&a, 900, 1100, 'G', "O 0 1 100");
+  Display(&a, 900, 1150, 'B', "O 0 1 101");
+  Present(&a, 950, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 950 1200 B 800 0 H 0 1 102 71 1 1 1195"), "delayed prior-epoch hardware base and token drained");
+  m = a.Snapshot(1250);
+  Check(!m.attributed && !m.displayed && !m.latest_complete_multiplier && !m.pcl_median_ms && !m.fps,
+        "same chain and HWND cannot import old submissions whose display timestamps fall after a target switch");
+  Present(&a, 1000, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1000 1300 G 0 0 H 0 1 103 72 1 2 1300"), "new submit exactly at epoch start is accepted");
+  Present(&a, 1400, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1400 1500 B 1000 0 H 0 1 104 72 2 2 1500"), "new complete same-token base");
+  m = a.Snapshot(1505);
+  Check(m.attributed && m.submitted == 2 && m.displayed == 2 && m.latest_complete_multiplier == 2u
+            && Near(m.fps, 5000) && Near(m.pcl_median_ms, .5),
+        "post-boundary submits rebuild only current output timing, group, and strict physical PCL");
+  Present(&a, 1600, 'S', 2);
+  Display(&a, 1600, 1610, 'G');
+  a.Retarget(42, 700, 1700);
+  Display(&a, 1600, 1750, 'B');
+  Present(&a, 1690, 'S', 1);
+  Display(&a, 1690, 1800, 'B');
+  Check(!a.Snapshot(1810).attributed, "half a packet and a fully delayed older submission cannot survive an epoch change");
+  Present(&a, 1710, 'S', 1);
+  Display(&a, 1710, 1820, 'B');
+  Present(&a, 1850, 'S', 1);
+  Display(&a, 1850, 1900, 'B');
+  Check(a.Snapshot(1905).submitted == 2 && a.Snapshot(1905).displayed == 2 && Near(a.Snapshot(1905).fps, 12500),
+        "accepted fresh packets recover immediately after draining older wire records");
+  a.Retarget(99, 700, 2000);
+  Present(&a, 1990, 'S', 1, 11, 700);
+  Display(&a, 1990, 2100, 'B', "O -1 -1 -1", 0, 11);
+  Present(&a, 2010, 'S', 1, 33, 700);
+  Display(&a, 2010, 2120, 'B', "O -1 -1 -1", 0, 33);
+  Present(&a, 2200, 'S', 1, 33, 700);
+  Display(&a, 2200, 2250, 'B', "O -1 -1 -1", 0, 33);
+  m = a.Snapshot(2255);
+  Check(m.chain == 33 && !m.ambiguous && m.displayed == 2 && m.fps,
+        "delayed old-window swapchain cannot create false contention with a new uniquely attributed HWND output");
+  Check(a.SubmitLine("NPM1 STATUS lost 1") && a.SubmitLine("NPM1 HELLO 1000000 123") && a.SubmitLine("NPM1 STATUS ready 0"),
+        "source reset without target change retains its epoch boundary");
+  Present(&a, 1995, 'S', 1, 11, 700);
+  Display(&a, 1995, 2300, 'B', "O -1 -1 -1", 0, 11);
+  Check(!a.Snapshot(2310).attributed, "loss and HELLO do not reopen a retired output epoch");
+  a.Reset(123, 42, 0, 3000);
+  Check(a.SubmitLine("NPM1 HELLO 1000000 123") && a.SubmitLine("NPM1 STATUS ready 0"), "new session inherits recorded target QPC");
+  Present(&a, 2990, 'S', 1, 42, 0);
+  Display(&a, 2990, 3100, 'B');
+  Present(&a, 3000, 'S', 1, 42, 0);
+  Display(&a, 3000, 3150, 'B');
+  m = a.Snapshot(3155);
+  Check(m.chain == 42 && m.submitted == 1 && m.displayed == 1 && !m.fps,
+        "restarted collector still drops pre-boundary packets while explicit native identity with missing HWND works");
+
   Start(&a, 42);
   Present(&a, 100, 'S', 1, 11, 700);
   Display(&a, 100, 110, 'B', "O -1 -1 -1", 0, 11);

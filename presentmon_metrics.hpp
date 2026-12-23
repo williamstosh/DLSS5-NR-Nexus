@@ -88,19 +88,20 @@ class Aggregator {
   static constexpr uint32_t MAX_DISPLAYS_PER_PRESENT = 256;
   static constexpr uint64_t WINDOW_SECONDS = 4, STALE_MILLISECONDS = 1500;
 
-  void Reset(uint32_t pid, uint64_t chain, uint64_t hwnd = 0) {
+  void Reset(uint32_t pid, uint64_t chain, uint64_t hwnd = 0, uint64_t target_begin_qpc = 0) {
     pending_ = {};
     pid_ = pid;
     frequency_ = 0;
     state_ = SourceState::WAITING;
     code_ = 0;
     timing_ = {};
-    Retarget(chain, hwnd);
+    Retarget(chain, hwnd, target_begin_qpc);
   }
 
-  void Retarget(uint64_t chain, uint64_t hwnd = 0) {
+  void Retarget(uint64_t chain, uint64_t hwnd = 0, uint64_t target_begin_qpc = 0) {
     chain_ = chain;
     hwnd_ = hwnd;
+    target_begin_qpc_ = target_begin_qpc;
     history_.clear();
     rows_ = 0;
     // Drain the rest of any wire packet before admitting data to the new output epoch.
@@ -183,7 +184,11 @@ class Aggregator {
       // A registered COM identity can be a wrapper rather than the native ETW
       // swapchain. Retain window evidence (including conflicts), as well as the
       // exact address candidate even when ETW cannot supply its HWND.
-      keep_pending_ = pending_.chain && (chain_ == pending_.chain || (hwnd_ && pending_.hwnd));
+      // Native display receipts can arrive after a target switch for submits
+      // that belong to the preceding output epoch, even on the same HWND.
+      // Consume the wire packet but never attach those old submissions here.
+      keep_pending_ = pending_.start >= target_begin_qpc_ && pending_.chain
+          && (chain_ == pending_.chain || (hwnd_ && pending_.hwnd));
     } else if (type == "D") {
       internal::Display frame{};
       uint64_t chain = 0, start = 0, present_id = 0;
@@ -274,9 +279,10 @@ class Aggregator {
   Metrics Snapshot(uint64_t now_qpc, bool detailed = true) const {
     Metrics result{.state = state_, .status_code = code_};
     result.collector_timing = timing_;
-    if (state_ != SourceState::READY || !frequency_ || !now_qpc) return result;
+    if (state_ != SourceState::READY || !frequency_ || !now_qpc || now_qpc < target_begin_qpc_) return result;
     const auto window = frequency_ * WINDOW_SECONDS;
-    const auto cutoff = (now_qpc > window ? now_qpc - window : 0);
+    const auto cutoff = (std::max)(now_qpc > window ? now_qpc - window : 0,
+                                  target_begin_qpc_ ? target_begin_qpc_ - 1 : 0);
     const auto stale = frequency_ * STALE_MILLISECONDS / 1000;
     for (const auto& p : history_) {
       if (p.chain == chain_ && p.newest > cutoff && p.newest <= now_qpc) {
@@ -591,7 +597,7 @@ class Aggregator {
   }
 
   uint32_t pid_ = 0, code_ = 0;
-  uint64_t chain_ = 0, hwnd_ = 0, frequency_ = 0;
+  uint64_t chain_ = 0, hwnd_ = 0, target_begin_qpc_ = 0, frequency_ = 0;
   SourceState state_ = SourceState::WAITING;
   CollectorTiming timing_;
   std::deque<internal::Packet> history_;
