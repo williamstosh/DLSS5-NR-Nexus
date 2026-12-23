@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -252,6 +253,18 @@ inline void Stop(bool unload = false) {
   internal::state.reading = {};
   if (unload) internal::state.addon = nullptr;
   ReleaseSRWLockExclusive(&internal::state.lock);
+}
+
+// Existing opt-in telemetry can inspect the same publication as the HUD, without
+// starting collection, blocking the game, or taking a second measurement.
+inline std::optional<Reading> Published() {
+  auto& state = internal::state;
+  if (!TryAcquireSRWLockShared(&state.lock)) return {};
+  const auto reading = state.reading;
+  const bool current = state.running && reading.requested && state.target.hwnd != 0
+      && GetTickCount64() - state.heartbeat < internal::LEASE_MS;
+  ReleaseSRWLockShared(&state.lock);
+  return current ? std::optional<Reading>(reading) : std::nullopt;
 }
 
 inline Reading Observe(const Target& target) {

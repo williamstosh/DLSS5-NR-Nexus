@@ -32619,8 +32619,28 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
        << "s win=" << window_s << "s presents=" << telemetry_pacing.count
        << " ticks=" << telemetry_window_ticks << " fps="
        << (telemetry_pacing.sum_ms > 0.0 ? 1000.0 * telemetry_pacing.count / telemetry_pacing.sum_ms : 0.0)
-       << " fps_source=present_callback fps_scope=present_stream fps_available=" << (telemetry_pacing.count != 0)
-       << " frame_ms[avg="
+       << " fps_source=present_callback fps_scope=present_stream fps_available=" << (telemetry_pacing.count != 0);
+  if (const auto publication = presentmon::client::Published()) {
+    const auto& m = publication->metrics;
+    const char* source = "waiting";
+    switch (m.state) {
+      case presentmon::SourceState::READY: source = "ready"; break;
+      case presentmon::SourceState::LOST: source = "lost"; break;
+      case presentmon::SourceState::DENIED: source = "denied"; break;
+      case presentmon::SourceState::FAILED: source = "failed"; break;
+      case presentmon::SourceState::ENDED: source = "ended"; break;
+      default: break;
+    }
+    line << " display_telemetry[state=" << source << " code=" << m.status_code
+         << " attributed=" << m.attributed << " ambiguous=" << m.ambiguous << " fresh=" << m.fresh
+         << " last_display_qpc=" << m.last_display_qpc << " displays=" << m.displayed
+         << " base=" << m.base << " generated=" << m.generated << " physical_clock=" << m.hardware_only;
+    if (m.fps) line << " fps=" << *m.fps;
+    if (m.latest_complete_multiplier) line << " group=" << *m.latest_complete_multiplier;
+    if (m.pcl_median_ms) line << " matched_pcl_ms=" << *m.pcl_median_ms;
+    line << ']';
+  }
+  line << " frame_ms[avg="
        << (telemetry_pacing.count != 0
                ? telemetry_pacing.sum_ms / telemetry_pacing.count
                : 0.0)
