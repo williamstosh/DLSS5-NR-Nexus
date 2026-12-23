@@ -4320,9 +4320,9 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11,
           .external_receiver = dx11 ? &fg::xefg::HasExternalReceiver : nullptr,
           .read_output_fps = +[](void* window_context, temporal_backend::dynamic_fg::OutputLinkReference reference,
-                                uint32_t applied_auto, bool xell_available) noexcept {
+                                uint32_t applied_auto) noexcept {
             auto limit = standalone_xefg_present::SelectLinkedOutputLimit(ConfiguredXeFGDynamic(),
-                ConfiguredIndependentFgOutputFps(), xell_available && ConfiguredXeLLOutputFps() != 0, reference, applied_auto);
+                ConfiguredIndependentFgOutputFps(), ConfiguredXeLLOutputFps() != 0, reference, applied_auto);
             limit.fps = StandaloneDxgiOutputFps(standalone_xefg_frontend.load(std::memory_order_acquire),
                 ui::independent_fg_panel::Owner::NEXUS_XEFG, static_cast<HWND>(window_context), limit.fps);
             return limit;
