@@ -481,7 +481,7 @@ int Run(SpatialCase spatial = SpatialCase::OFF) {
           source[pixel * 4 + 3] = DirectX::PackedVector::XMConvertFloatToHalf(.25f + .125f * ((pixel + source_frame) % 4));
           if (trace_color != nullptr) std::ranges::copy(*trace_color, source.begin() + pixel * 4);
           const uint32_t rgb = (pixel % width < 2 ? (1u << 10) | (2u << 20)
-              : (change == Change::COLOR ? 610u | (650u << 10) | (680u << 20) : 460u | (500u << 10) | (530u << 20)));
+              : (change == Change::COLOR ? 610u | (650u << 10) | (680u << 20) : 430u | (470u << 10) | (500u << 20)));
           source_pq[pixel] = rgb | (((pixel + source_frame) % 4) << 30);
         }
         if (pq) {
@@ -567,23 +567,11 @@ int Run(SpatialCase spatial = SpatialCase::OFF) {
             continue;
           }
           auto light = linear_709(source_pq[pixel]);
-          // The reference patch peaks at 114 nits. Its 200-nit Display proxy
-          // is below the shoulder, so only the paper-white roll-off and the
-          // remaining upward budget affect this single positive edit.
-          double mix = 1.0;
-          if (native::hdr_brightness_protection.load() == 1.f) {
-            constexpr std::array<double, 3> luma{.212639, .715169, .072192};
-            const double t = (std::ranges::max(light) * 10000.0 - 100.0) / 100.0;
-            const double weight = 1.0 - t * t * (3.0 - 2.0 * t);
-            double original = 0.0, increase = 0.0;
-            for (size_t c = 0; c < light.size(); ++c) {
-              original += luma[c] * light[c];
-              increase += luma[c] * light[c] * (gains[c] - 1.0);
-            }
-            mix = weight / (1.0 + 3.0 * increase / original);
-          }
+          // Below half paper white every channel must retain the original
+          // edit, both on model refresh and when reusing the transported edit.
+          Check(std::ranges::max(light) * 10000.0 < 100.0, "PQ reference lies below the highlight transition");
           for (uint32_t channel = 0; channel < 3; ++channel) {
-            light[channel] *= 1.0 + mix * (gains[channel] - 1.0);
+            light[channel] *= gains[channel];
           }
           const std::array<double, 3> target{.6274040 * light[0] + .3292820 * light[1] + .0433136 * light[2],
               .0690970 * light[0] + .9195400 * light[1] + .0113612 * light[2],

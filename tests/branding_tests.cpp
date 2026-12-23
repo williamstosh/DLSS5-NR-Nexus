@@ -33,8 +33,8 @@ int main() {
   }
   const char* report_strings[] = {
       "HDR brightness protection",
-      "Uses the original HDR image before each group's first pass. Limits shifts in highlights and near-black tones"
-      " and cumulative brightness changes across passes. 0 turns protection off. SDR is unaffected.",
+      "Default 1 uses the HDR image before each group's first pass to protect highlights and near-black tones."
+      " Mid-tones retain each pass's full NR edit. 0 turns protection off. SDR is unaffected.",
       "Preparation mode",
       "Prepare all levels",
       "On-demand (experimental)",

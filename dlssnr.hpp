@@ -40115,8 +40115,8 @@ inline void DrawSectionHdrDetails(const ui::PanelText& text) {
       " way.");
   SliderSetting(
       text, kSetHdrBrightnessProtection, "HDR brightness protection", 0.f, 1.f, "%.2f",
-      "Uses the original HDR image before each group's first pass. Limits shifts in highlights and near-black tones"
-      " and cumulative brightness changes across passes. 0 turns protection off. SDR is unaffected.");
+      "Default 1 uses the HDR image before each group's first pass to protect highlights and near-black tones."
+      " Mid-tones retain each pass's full NR edit. 0 turns protection off. SDR is unaffected.");
   SliderSetting(
       text, kSetStyleHighlightGuard, "Style highlight guard (stops)", 0.f, 2.f,
       "%.2f",

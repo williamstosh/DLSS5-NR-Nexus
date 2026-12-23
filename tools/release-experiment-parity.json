@@ -1388,8 +1388,8 @@
       "intent": ["NRHdrBrightnessProtection"],
       "commands": [],
       "producer": "The HDR codec keeps the untouched linear frame, its white level and the current proxy scale.",
-      "consumer": "Each pass bounds its own edit against that frame. Pedestal correction and transported edits respect the same reference.",
-      "success": "Black, diffuse white, highlights and alpha survive two opposing or cumulative edits while midtones respond in both directions.",
+      "consumer": "Each pass preserves the original midtone edit and limits shadow or highlight changes against that frame. Pedestal correction and transported edits respect the same reference.",
+      "success": "Black, diffuse white, highlights and alpha survive opposing or cumulative edits. Midtone pixels from both passes match protection off at half and full strength.",
       "refusal": "An SDR source or zero strength leaves the previous transfer unchanged.",
       "fallback": "Relative HDR uses the current GPU normalization scale when no absolute nit reference exists.",
       "sources": [
@@ -1410,10 +1410,10 @@
           "receipt": "^PASS hdr-brightness-protection cases=4 hardware=0 actual-production-ring NVIDIA-NR=substituted no-game-display-performance-claim$",
           "scenarios": ["scrgb-display", "scrgb-auto-divisor", "pq10-display", "pq10-auto-divisor"],
           "expect": {
-            "scrgb-display": "^(?<trace>HDR_BRIGHTNESS format=scRGB codec=Display passes=2 strength=0,0\\.5,1 reference=original midtones=bidirectional reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$",
-            "scrgb-auto-divisor": "^(?<trace>HDR_BRIGHTNESS format=scRGB codec=AutoDivisor passes=2 strength=0,0\\.5,1 reference=original midtones=bidirectional reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$",
-            "pq10-display": "^(?<trace>HDR_BRIGHTNESS format=PQ10 codec=Display passes=2 strength=0,0\\.5,1 reference=original midtones=bidirectional reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$",
-            "pq10-auto-divisor": "^(?<trace>HDR_BRIGHTNESS format=PQ10 codec=AutoDivisor passes=2 strength=0,0\\.5,1 reference=original midtones=bidirectional reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$"
+            "scrgb-display": "^(?<trace>HDR_BRIGHTNESS format=scRGB codec=Display passes=2 strength=0,0\\.5,1 reference=original midtones=exact-unprotected reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$",
+            "scrgb-auto-divisor": "^(?<trace>HDR_BRIGHTNESS format=scRGB codec=AutoDivisor passes=2 strength=0,0\\.5,1 reference=original midtones=exact-unprotected reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$",
+            "pq10-display": "^(?<trace>HDR_BRIGHTNESS format=PQ10 codec=Display passes=2 strength=0,0\\.5,1 reference=original midtones=exact-unprotected reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$",
+            "pq10-auto-divisor": "^(?<trace>HDR_BRIGHTNESS format=PQ10 codec=AutoDivisor passes=2 strength=0,0\\.5,1 reference=original midtones=exact-unprotected reverse=responsive black=exact shadows=protected highlights=protected gamut=preserved alpha=exact)$"
           }
         }
       ]

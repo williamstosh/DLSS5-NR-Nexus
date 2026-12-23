@@ -2002,36 +2002,40 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       addon::codec_mode = 2u;
       addon::linear_unit_nits = 80.f;
       addon::diffuse_white_nits = 200.f;
-      addon::transfer_strength = 1.f;
-      addon::color_strength = 1.f;
       mock.present_test_red = .25f;
       game_clear[3] = .5f;
-      const auto measure = [&](float nits, float protection) {
+      const auto measure = [&](float nits, float protection, bool both = true) {
         using DirectX::PackedVector::XMConvertHalfToFloat;
+        addon::transfer_strength = both ? 1.f : 0.f;
+        addon::color_strength = both ? 1.f : 0.f;
         std::fill_n(game_clear, 3, nits / 80.f);
         addon::hdr_brightness_protection = protection;
         Check(submitted_frame() == NrDeclineReason::kCount && original_is_sampled()
-                  && mock.evaluates.size() == 2 && mock.evaluates[0].handle == first && mock.evaluates[1].handle == third,
-            "Vulkan HDR brightness uses both recovered passes and keeps the original sampled");
+                  && mock.evaluates.size() == (both ? 2u : 1u) && mock.evaluates.back().handle == third
+                  && (!both || mock.evaluates.front().handle == first),
+            "Vulkan HDR executes exactly the enabled edits and keeps the original sampled");
         std::array<uint16_t, 4> rgba{};
         std::memcpy(rgba.data(), pixels, sizeof(rgba));
         for (size_t offset = pixel_size; offset < output_size; offset += pixel_size) {
           Check(std::memcmp(pixels + offset, rgba.data(), pixel_size) == 0, "uniform Vulkan HDR writeback");
         }
         Check(XMConvertHalfToFloat(rgba[3]) == .5f, "Vulkan HDR brightness preserves source alpha");
-        return 80.f * (.212639f * XMConvertHalfToFloat(rgba[0]) + .715169f * XMConvertHalfToFloat(rgba[1])
-                       + .072192f * XMConvertHalfToFloat(rgba[2]));
+        return std::pair{rgba, 80.f * (.212639f * XMConvertHalfToFloat(rgba[0]) + .715169f * XMConvertHalfToFloat(rgba[1])
+                                      + .072192f * XMConvertHalfToFloat(rgba[2]))};
       };
-      const float legacy_mid = measure(40.f, 0.f);
-      const float legacy_white = measure(200.f, 0.f);
-      const float protected_mid = measure(40.f, 1.f);
-      const float protected_white = measure(200.f, 1.f);
-      std::cout << "Vulkan HDR brightness scRGB passes=2 input_nits=40,200 off_nits=" << legacy_mid << ',' << legacy_white
-                << " on_nits=" << protected_mid << ',' << protected_white << '\n';
-      Check(legacy_mid > 0.f && legacy_mid < 20.f && legacy_white > 0.f && legacy_white < 100.f,
+      const auto legacy_mid = measure(40.f, 0.f);
+      const auto legacy_white = measure(200.f, 0.f);
+      const auto protected_mid = measure(40.f, 1.f);
+      const auto protected_white = measure(200.f, 1.f);
+      const auto one_mid = measure(40.f, 0.f, false);
+      const auto protected_one_mid = measure(40.f, 1.f, false);
+      std::cout << "Vulkan HDR brightness scRGB single_mid_nits=" << one_mid.second << " passes=2 input_nits=40,200 off_nits="
+                << legacy_mid.second << ',' << legacy_white.second << " on_nits=" << protected_mid.second << ',' << protected_white.second << '\n';
+      Check(legacy_mid.second > 0.f && legacy_mid.second < 20.f && legacy_white.second > 0.f && legacy_white.second < 100.f,
           "unprotected Vulkan edits darken both source levels");
-      Check(protected_mid > .72f * 40.f && protected_mid < .95f * 40.f && std::abs(protected_white - 200.f) < 1.f,
-          "Vulkan protects paper white and bounds two edits against the original midtone without bypassing them");
+      Check(one_mid.first == protected_one_mid.first && legacy_mid.first == protected_mid.first && one_mid.first != legacy_mid.first,
+          "Vulkan delivers the exact unprotected one- and two-pass midtone pixels with distinct cumulative edits");
+      Check(std::abs(protected_white.second - 200.f) < 1.f, "Vulkan preserves paper white after two edits");
       cleanup();
       Check(addon::stage_source_api.load() == capability::Api::UNKNOWN && !addon::stage_source_rr.load(),
             "Vulkan shutdown and device destruction retract the current Vulkan source observation");

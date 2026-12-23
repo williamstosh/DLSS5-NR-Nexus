@@ -627,7 +627,7 @@ int Run(bool hardware, bool model_pair_only = false, bool render_stage = false) 
           Check(evaluations.size() == 2 && mean_rgb(evaluations[1].input) > low_input + .05f,
                 "Pass 2 GPU input follows Pass 1's modified output across the full-stage handoff");
           Check(mean_rgb(upstream_changed) > 0.f, "upstream-change final GPU output remains valid");
-          // Straddle the current HDR proxy; two darker stamps can spend nearly the same remaining budget.
+          // Straddle the current HDR proxy so both edit directions reach the output.
           stamps = {0x3400, static_cast<uint16_t>(hdr ? 0x3a00 : 0x3900)};
           const auto downstream_changed = record();
           gpu.Submit();

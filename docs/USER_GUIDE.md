@@ -847,7 +847,7 @@ Change these for wrong encoding, HDR brightness or motion direction. Usually kee
 | Color | **1**; **0–1** | Fraction of the neural change on float HDR. Separate from the result Colour control. |
 | Chroma clamp | **1 stop**; **0.25–2** | Bounds chroma transfer around the luma gain. |
 | Neural transfer | **Bounded ratio**; Consistent (curve-aware) | Display-codec HDR transfer. Both feed the same model input; Consistent compensates for the proxy curve. |
-| HDR brightness protection | **1** · **0–1** | Each pass at the same processing location uses the HDR image from before the first pass to protect highlights and near-black tones and limit cumulative brightness shifts. Lower it for stronger lighting changes. Set it to **0** to disable this protection. SDR is unaffected. |
+| HDR brightness protection | **1** · **0–1** | Uses the HDR image before each group’s first pass to protect highlights and near-black tones. Mid-tones retain each pass’s full NR edit. Lower it for weaker protection; set it to **0** to turn protection off. SDR is unaffected. |
 | Style highlight guard | **0** · **0–2 stops** | Separately limits how much Natural and Cinematic can darken highlights on the Display codec. **0** and **2** leave this extra limit off. |
 | Near-black colour guard | **On** | Divisor-family HDR transfer; prevents near-black neural colour noise from being amplified. |
 | Brightness source | **Auto**; v1 (frame meter), v2 (game exposure) | Relative HDR only. Auto uses game exposure when usable evidence exists, otherwise frame metering. |
@@ -1729,7 +1729,7 @@ GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 �
 | 颜色强度（Color） | **1**；**0–1** | 浮点 HDR 的神经改变量比例，与结果 Colour 控件不同。 |
 | 色度限制 | **1 档**；**0.25–2** | 限制亮度增益两侧的色度传递。 |
 | 神经传递 | **Bounded ratio**；Consistent（曲线感知） | Display 编解码 HDR 传递；模型输入相同，Consistent 补偿代理曲线。 |
-| HDR 亮度保护 | **1**，**0–1** | 同一处理位置的各个 Pass 都以第一遍之前的 HDR 原图为准，保护高光和近黑细节，限制多遍叠加带来的亮度偏移。想保留更强的光照变化可以调低，设为 **0** 关闭此项。SDR 不受影响。 |
+| HDR 亮度保护 | **1**，**0–1** | 以每组首遍前的 HDR 原图为基准，保护高光和近黑区域；普通中间调完整保留每遍的 NR 编辑。调低可减弱保护，设为 **0** 关闭保护。SDR 不受影响。 |
 | 风格高光保护 | **0**，**0–2 档** | 使用 Display 编解码时，可另行限制 Natural／Cinematic 风格压暗高光的幅度。**0** 和 **2** 都不加这层限制。 |
 | 近黑颜色保护 | **开** | 除数类 HDR 传递，防止近黑模型色噪被放大。 |
 | 亮度来源 | **Auto**；v1（帧计量）、v2（游戏曝光） | 仅相对 HDR，Auto 有可用证据时用游戏曝光，否则帧计量。 |

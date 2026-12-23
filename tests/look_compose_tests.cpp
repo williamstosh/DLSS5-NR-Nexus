@@ -695,17 +695,18 @@ int wmain(int argc, wchar_t** argv) {
       for (UINT slot = 36; slot < 40; ++slot) srv(slot, clean.Get());
       const auto prior = range_controls(kFlags, 0, look::ChainOutputRange::FLOAT16);
       dispatch(gpu.list.Get(), prior, 32, b.Get(), a.Get(), 22, 24, true);
-      for (const float strength : {0.f, 1.f}) {
+      float unprotected = 0.f;
+      for (const float strength : {0.f, .5f, 1.f}) {
         auto current = range_controls(kFlags | kTransportOnly, prior.a.write_version, look::ChainOutputRange::FLOAT16);
         look::SetChainHdrBrightness(current.c, strength, 1.f, 1.f);
         dispatch(gpu.list.Get(), current, 36, a.Get(), b.Get(), 22, 24, true);
         const float observed = color();
         if (strength == 0.f) {
           Equal(observed, base + edit, .0005f, "unprotected HDR chain transports the prior edit");
+          unprotected = observed;
         } else if (base == .25f || base == .375f) {
-          Check((observed - base) * edit > 0.f && observed >= base * .75f && observed <= base * (4.f / 3.f),
-                "protected HDR midtone retains a bounded edit in the original direction");
-        } else {
+          Equal(observed, unprotected, 0.f, "HDR chain transports the exact unprotected midtone in either direction");
+        } else if (strength == 1.f) {
           Equal(observed, base, 0.f, "HDR chain preserves black, near-black and highlights despite history");
         }
       }

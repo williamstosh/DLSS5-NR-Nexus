@@ -216,7 +216,7 @@ int Run(bool hardware, bool brightness_only = false) {
       target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
       target.independent_resolution_pair = true;
       const bool hdr = format != DXGI_FORMAT_R8G8B8A8_UNORM;
-      static constexpr std::array NITS{0.f, .05f, 12.f, 200.f, 800.f};
+      static constexpr std::array NITS{0.f, .05f, 12.f, 200.f, 800.f, 150.f};
       static constexpr std::array SIGNED_SCRGB{-1.f, 6.f, 2.f};
       const auto write_frame = [&](uint8_t sdr) {
         if (!hdr) {
@@ -413,6 +413,8 @@ int Run(bool hardware, bool brightness_only = false) {
               float first_mid;
               float final_mid;
               float highlight;
+              float transition;
+              std::array<float, 8> mid_rgba;  // Intermediate and delivered pixels in their native encodings.
             };
             const auto read_row = [](const Snapshot& snapshot) {
               std::array<float, 16 * 4> row{};
@@ -465,10 +467,6 @@ int Run(bool hardware, bool brightness_only = false) {
                 Check(std::abs(nits[1] - NITS[1]) < .002f, "protected near-black stays close to 0.05 nit");
                 Check(std::abs(nits[3] - NITS[3]) < 2.f && std::abs(nits[4] - NITS[4]) < 8.f,
                     "protected paper white and highlight stay within one percent");
-                // Allow for FP16 storage and rounding the input and output to 10-bit PQ.
-                Check(mid_one >= .74f * NITS[2] && mid_one <= 1.35f * NITS[2]
-                          && nits[2] >= .74f * NITS[2] && nits[2] <= 1.35f * NITS[2],
-                    "both edits stay bounded against the pre-chain midtone, without compounding");
                 if (pq) {
                   // In BT.709 linear each BT.2020 primary needs two negative components.
                   // Losing either one leaks light into another channel on the return to PQ.
@@ -493,7 +491,8 @@ int Run(bool hardware, bool brightness_only = false) {
                       "scRGB protects highlight luminance with a negative channel");
                 }
               }
-              return Measurement{.first_mid = mid_one, .final_mid = nits[2], .highlight = nits[4]};
+              return Measurement{.first_mid = mid_one, .final_mid = nits[2], .highlight = nits[4], .transition = nits[5],
+                  .mid_rgba = {pass_one[8], pass_one[9], pass_one[10], pass_one[11], rgba[8], rgba[9], rgba[10], rgba[11]}};
             };
             // The divisor codec treats an empty model output as identity. Stamp FP16 1/64 instead.
             const uint16_t dark = (display ? 0u : 0x2400u);
@@ -508,17 +507,22 @@ int Run(bool hardware, bool brightness_only = false) {
                 "changing only Pass 2 changes the protected output");
             const auto legacy_dim = measure(0.f, dark, dark);
             const auto legacy_lift = measure(0.f, LIGHT, LIGHT);
+            const auto legacy_reverse = measure(0.f, dark, LIGHT);
+            Check(dim.mid_rgba == legacy_dim.mid_rgba && lift.mid_rgba == legacy_lift.mid_rgba
+                      && reverse.mid_rgba == legacy_reverse.mid_rgba,
+                "ordinary midtones retain the exact unprotected Pass 1 and Pass 2 pixels for both edit directions");
             Check(legacy_dim.final_mid < .5f * NITS[2] && legacy_dim.highlight < (display ? .5f : .65f) * NITS[4]
                       && legacy_lift.final_mid > 1.8f * NITS[2],
-                "disabling protection restores large cumulative edits");
+                "unprotected reference carries large cumulative edits");
             const auto half_dim = measure(.5f, dark, dark);
             const auto half_lift = measure(.5f, LIGHT, LIGHT);
-            constexpr float MARGIN = .05f * NITS[2];
-            Check(legacy_dim.final_mid + MARGIN < half_dim.final_mid && half_dim.final_mid + MARGIN < dim.final_mid
-                      && lift.final_mid + MARGIN < half_lift.final_mid && half_lift.final_mid + MARGIN < legacy_lift.final_mid,
-                "half protection yields intermediate midtones for both darkening and brightening");
+            Check(half_dim.mid_rgba == legacy_dim.mid_rgba && half_lift.mid_rgba == legacy_lift.mid_rgba,
+                "half strength also leaves ordinary midtones unchanged through both passes");
+            Check(legacy_dim.transition < half_dim.transition && half_dim.transition < dim.transition
+                      && dim.transition < NITS[5] && legacy_dim.highlight < half_dim.highlight && half_dim.highlight < dim.highlight,
+                "shadowing edits roll off progressively toward the highlight at half and full protection");
             std::cout << "HDR_BRIGHTNESS format=" << (pq ? "PQ10" : "scRGB") << " codec=" << codec
-                      << " passes=2 strength=0,0.5,1 reference=original midtones=bidirectional reverse=responsive"
+                      << " passes=2 strength=0,0.5,1 reference=original midtones=exact-unprotected reverse=responsive"
                          " black=exact shadows=protected highlights=protected gamut=preserved alpha=exact\n";
             ++cases;
             continue;

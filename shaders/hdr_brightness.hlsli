@@ -24,12 +24,12 @@ HdrEditRange HdrRange(float3 source, float white, float divisor, float strength)
   const float shadows = smoothstep(1.0 / 2048.0, 1.0 / 128.0, y / reference);
   const float editable = shadows * (1.0 - highlights);
 
-  // A shared +/- log2(4/3) stop budget in the midtones. Loosening it
-  // continuously towards zero strength keeps repeated passes and transported
-  // edits on the same bounds. Near black the floor lets partial edits fade.
-  const float slack = max(y, reference / 128.0) * ((1.0 - strength) / max(strength, 1e-8));
+  // Spend a shared budget only in the shadow/highlight transition. An
+  // ordinary midtone must carry the full model edit into the next pass.
+  const float protection = strength * (1.0 - editable);
+  const float slack = max(y, reference / 128.0) * ((1.0 - protection) / max(protection, 1e-8));
   HdrEditRange limits;
-  limits.weight = lerp(1.0, editable, strength);
+  limits.weight = 1.0 - protection;
   limits.lower = y * (1.0 - 0.25 * editable) - slack;
   limits.upper = y * (1.0 + editable / 3.0) + slack;
   return limits;
@@ -46,11 +46,15 @@ float3 ProtectHdrBrightness(float3 source, float3 current, float3 edited,
   float3 result = edited;
   if (strength > 0.0 && FiniteHdr(source) && FiniteHdr(current)) {
     const HdrEditRange limits = HdrRange(source, white, divisor, strength);
-    const float current_y = Luminance(current);
-    const float dy = Luminance(edited) - current_y;
-    const float room = max(0.0, dy >= 0.0 ? limits.upper - current_y : current_y - limits.lower);
-    const float gain = limits.weight * (room / max(room + limits.weight * abs(dy), 1e-20));
-    result = limits.weight > 0.0 && FiniteHdr(edited) ? lerp(current, edited, gain) : source;
+    if (!FiniteHdr(edited) || limits.weight <= 0.0) {
+      result = source;
+    } else if (limits.weight < 1.0) {
+      const float current_y = Luminance(current);
+      const float dy = Luminance(edited) - current_y;
+      const float room = max(0.0, dy >= 0.0 ? limits.upper - current_y : current_y - limits.lower);
+      const float gain = limits.weight * (room / max(room + limits.weight * abs(dy), 1e-20));
+      result = lerp(current, edited, gain);
+    }
   }
   return result;
 }
@@ -61,13 +65,15 @@ float3 LimitTransportedHdrEdit(float3 source, float3 edited, float white, float 
   float3 result = edited;
   if (strength > 0.0 && FiniteHdr(source)) {
     const HdrEditRange limits = HdrRange(source, white, divisor, strength);
-    const float y = Luminance(source);
-    const float applied = Luminance(edited);
-    const float bounded = clamp(applied, limits.lower, limits.upper);
-    if (limits.weight <= 0.0 || !FiniteHdr(edited)) {
+    if (!FiniteHdr(edited) || limits.weight <= 0.0) {
       result = source;
-    } else if (bounded != applied) {
-      result = lerp(source, edited, saturate((bounded - y) / (applied - y)));
+    } else if (limits.weight < 1.0) {
+      const float y = Luminance(source);
+      const float applied = Luminance(edited);
+      const float bounded = clamp(applied, limits.lower, limits.upper);
+      if (bounded != applied) {
+        result = lerp(source, edited, saturate((bounded - y) / (applied - y)));
+      }
     }
   }
   return result;
