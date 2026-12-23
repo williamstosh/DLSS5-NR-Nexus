@@ -30,7 +30,7 @@ inline constexpr Translation kKo[] = {
     {"Dynamic MFG target (FPS)", "동적 MFG 목표 FPS"},
     {"Streamline FPS limiter", "Streamline FPS 제한 방식"},
     {"Streamline FPS limit", "Streamline FPS 상한"},
-    {"NVIDIA DLSS MFG requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA DLSS MFG는 기본적으로 수직 동기화를 요청합니다. 수직 동기화와 G-SYNC가 모두 활성화되면 Reflex가 프레임 속도를 주사율보다 낮게 유지합니다."},
+    {"NVIDIA Streamline frame pacing requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA Streamline으로 프레임을 표시할 때는 기본적으로 수직 동기화를 요청합니다. 수직 동기화와 G-SYNC가 모두 활성화되면 Reflex가 프레임 속도를 주사율보다 낮게 유지합니다."},
     {"Automatic VRR limit", "자동 VRR 상한"},
     {"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", "이 드라이버 상한으로 인해 동적 MFG가 1×에 머물 수 있습니다. 자동 VRR 상한을 사용하려면 드라이버 상한을 끄고 게임을 다시 시작하세요."},
     {"Turn off the driver limit", "드라이버 상한 끄기"},

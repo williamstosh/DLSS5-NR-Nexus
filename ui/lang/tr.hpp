@@ -30,7 +30,7 @@ inline constexpr Translation kTr[] = {
     {"Dynamic MFG target (FPS)", "Dinamik MFG hedefi (FPS)"},
     {"Streamline FPS limiter", "Streamline FPS sınırlayıcısı"},
     {"Streamline FPS limit", "Streamline FPS sınırı"},
-    {"NVIDIA DLSS MFG requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA DLSS MFG varsayılan olarak V-Sync ister. V-Sync ve G-SYNC etkinken Reflex, FPS değerini yenileme hızının altında tutar."},
+    {"NVIDIA Streamline frame pacing requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "Kareler NVIDIA Streamline ile sunulduğunda varsayılan olarak V-Sync istenir. V-Sync ve G-SYNC etkinken Reflex, FPS değerini yenileme hızının altında tutar."},
     {"Automatic VRR limit", "Otomatik VRR sınırı"},
     {"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", "Bu sürücü sınırı Dinamik MFG çarpanını 1× düzeyinde tutabilir. Otomatik VRR sınırını kullanmak için sürücü sınırını kapatıp oyunu yeniden başlatın."},
     {"Turn off the driver limit", "Sürücü sınırını kapat"},

@@ -30,7 +30,7 @@ inline constexpr Translation kEs[] = {
     {"Dynamic MFG target (FPS)", "Objetivo de MFG dinámico (FPS)"},
     {"Streamline FPS limiter", "Limitador de FPS de Streamline"},
     {"Streamline FPS limit", "Límite de FPS de Streamline"},
-    {"NVIDIA DLSS MFG requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA DLSS MFG solicita V-Sync de forma predeterminada. Con V-Sync y G-SYNC activos, Reflex mantiene los FPS por debajo de la frecuencia de actualización."},
+    {"NVIDIA Streamline frame pacing requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "Al usar NVIDIA Streamline para presentar los fotogramas, se solicita V-Sync de forma predeterminada. Con V-Sync y G-SYNC activos, Reflex mantiene los FPS por debajo de la frecuencia de actualización."},
     {"Automatic VRR limit", "Límite VRR automático"},
     {"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", "Este límite del controlador puede mantener el MFG dinámico en 1×. Desactívalo y reinicia el juego para usar el límite VRR automático."},
     {"Turn off the driver limit", "Desactivar el límite del controlador"},
