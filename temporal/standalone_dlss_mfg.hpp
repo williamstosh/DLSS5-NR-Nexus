@@ -27,7 +27,7 @@ namespace guides = standalone_xefg_present;
 class Window {
  public:
   Window(std::shared_ptr<sl_output::Session> session, guides::ResolveInputs resolve, uint32_t interpolations,
-         uint32_t (*read_rate)() noexcept,
+         WindowRead<uint32_t> read_rate,
          std::shared_ptr<sl_output::Session::OutputEvidence> evidence = {}, void* resolve_context = nullptr,
          std::shared_ptr<sdk::Runtime> xefg = {}, sdk::tensor::NativeInterface native = nullptr,
          bool tensor_requested = false)
@@ -365,7 +365,7 @@ class Window {
   guides::ResolveInputs resolve_;
   void* resolve_context_;
   uint32_t startup_multiplier_;
-  uint32_t (*read_rate_)() noexcept;
+  WindowRead<uint32_t> read_rate_;
   std::shared_ptr<sl_output::Session::OutputEvidence> output_evidence_;
   std::shared_ptr<sdk::Runtime> xefg_;
   sdk::tensor::NativeInterface native_;

@@ -130,8 +130,8 @@ class Host {
   uint32_t MaximumInterpolations() const noexcept { return maximum_; }
   bool SupportsDynamic() const noexcept { return supports_dynamic_; }
   uint32_t StartupMaximum() const noexcept { return startup_maximum_; }
-  void SetReflexLimitSource(dlss_mfg::ReadReflexLimit read, bool app_vsync = false,
-                            dlss_mfg::ReadDynamic next_dynamic = nullptr) noexcept {
+  void SetReflexLimitSource(dlss_mfg::WindowRead<std::optional<uint32_t>> read, bool app_vsync = false,
+                            dlss_mfg::WindowRead<dlss_mfg::DynamicOptions> next_dynamic = nullptr) noexcept {
     read_limit_ = read;
     next_dynamic_ = next_dynamic;
     app_vsync_ = app_vsync;
@@ -1319,9 +1319,9 @@ class Host {
   std::atomic<Mode> applied_mode_{};
   dlss_mfg::reflex_sync::Accepted previous_sync_{};
   dlss_mfg::present::Ticket previous_ticket_{};
-  dlss_mfg::ReadReflexLimit read_limit_ = nullptr;
+  dlss_mfg::WindowRead<std::optional<uint32_t>> read_limit_ = nullptr;
   bool app_vsync_ = false;
-  dlss_mfg::ReadDynamic next_dynamic_ = nullptr;
+  dlss_mfg::WindowRead<dlss_mfg::DynamicOptions> next_dynamic_ = nullptr;
   HWND output_window_ = nullptr;
   uint64_t next_refresh_ms_ = 0;
   uint32_t display_preset_fps_ = 0;

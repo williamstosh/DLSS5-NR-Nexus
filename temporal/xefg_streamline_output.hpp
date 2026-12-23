@@ -146,7 +146,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
   };
 
   void EnableLiveMultiplier(bool allowed, std::shared_ptr<OutputEvidence> evidence = {},
-                            dlss_mfg::ReadReflexLimit fixed_limit = nullptr) noexcept {
+                            dlss_mfg::WindowRead<std::optional<uint32_t>> fixed_limit = nullptr) noexcept {
     output_evidence_ = std::move(evidence);
     fixed_limit_ = allowed ? fixed_limit : nullptr;
     live_multiplier_.store(allowed, std::memory_order_relaxed);
@@ -154,7 +154,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
   }
   // Installed before the writer starts. A DRS setting is a staging hint,
   // never a substitute for the call issued by the NVIDIA runtime.
-  void SetDynamicControl(dlss_mfg::ReadDynamic read, bool driver_override) noexcept {
+  void SetDynamicControl(dlss_mfg::WindowRead<dlss_mfg::DynamicOptions> read, bool driver_override) noexcept {
     read_dynamic_ = read;
     driver_override_.store(driver_override, std::memory_order_relaxed);
   }
@@ -393,8 +393,8 @@ class Session : public standalone_xefg_output::PresentationProxy {
 
  private:
   const bool ordered_snapshot_queue_;
-  dlss_mfg::ReadDynamic read_dynamic_ = nullptr;
-  dlss_mfg::ReadReflexLimit fixed_limit_ = nullptr;
+  dlss_mfg::WindowRead<dlss_mfg::DynamicOptions> read_dynamic_ = nullptr;
+  dlss_mfg::WindowRead<std::optional<uint32_t>> fixed_limit_ = nullptr;
   std::atomic_bool driver_override_{false};
   std::atomic_bool unavailable_{false};
   std::atomic_bool live_multiplier_{false};

@@ -4,6 +4,7 @@
 #include <dxgi.h>
 #include <guiddef.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -22,6 +23,25 @@ using ReadDynamic = DynamicOptions (*)() noexcept;
 
 // Empty relinquishes the Nexus contribution to the one active Reflex wait.
 using ReadReflexLimit = std::optional<uint32_t> (*)() noexcept;
+
+// The window/session owns the context. Normal game callbacks stay process-local;
+// a migrating output can use its own candidate without changing saved settings.
+template <class T>
+class WindowRead {
+ public:
+  using Global = T (*)() noexcept;
+  using Bound = T (*)(const void*) noexcept;
+  constexpr WindowRead(std::nullptr_t = nullptr) noexcept {}
+  constexpr WindowRead(Global fn) noexcept : global_(fn) {}
+  constexpr WindowRead(Bound fn, const void* context) noexcept : bound_(fn), context_(context) {}
+  constexpr explicit operator bool() const noexcept { return global_ || bound_; }
+  T operator()() const noexcept { return bound_ ? bound_(context_) : global_(); }
+  constexpr bool operator==(const WindowRead&) const = default;
+ private:
+  Global global_ = nullptr;
+  Bound bound_ = nullptr;
+  const void* context_ = nullptr;
+};
 
 // Preserve the caller's nonzero interval and the semantics of every
 // special Present (test, nonblocking, restart or partial updates).
@@ -128,7 +148,7 @@ struct LiveRate {
   DynamicOptions mode{};
 
   uint32_t Select(uint32_t next, uint32_t startup, uint32_t maximum, DynamicOptions intent = {},
-                  ReadReflexLimit fixed_limit = nullptr) noexcept {
+                  WindowRead<std::optional<uint32_t>> fixed_limit = nullptr) noexcept {
     if (intent.enabled || !fixed_limit) fixed_confirmed_ = false;
     if (next < 2) return (status.delivered >= 2 ? status.delivered : startup);
     // A refusal belongs to the SL mode and target. A driver-only ceiling
