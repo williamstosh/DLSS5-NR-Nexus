@@ -1268,23 +1268,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       bool fitted = false;
       for (int attempt = 0; attempt < 12; ++attempt) {
         settle();
-        for (auto* window : ImGui::GetCurrentContext()->Windows) {
-          if (window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr
-              && std::strstr(window->Name, "/gpu_comparison_") == nullptr) settings = window;
-        }
-        check(settings != nullptr, "snapshot production settings child missing");
+        settings = menu_settings_window();
         // Measure the host's complete chrome budget, including spacing below BeginChild.
         const float desired = std::ceil(panel_height - settings->InnerRect.GetHeight()
                                        + settings->ContentSize.y + settings->WindowPadding.y * 2.f + font_size);
         check(desired < 24000.f, "snapshot content exceeds bounded virtual viewport");
-        // A vertical scrollbar changes the available width and line wrapping. After the
-        // first measurement, accept the fitted side of that layout rather than oscillating.
-        if (attempt > 0 && panel_height + 1.f >= desired && settings->ScrollMax.y <= 1.f
-            && settings->Scroll.y <= 1.f) {
+        if (std::abs(panel_height - desired) < 2.f && settings->ScrollMax.y <= 1.f) {
           fitted = true;
           break;
         }
-        panel_height = (attempt == 0) ? desired : std::max(panel_height, desired);
+        panel_height = desired;
         io.DisplaySize = ImVec2(panel_width, panel_height);
         ImGui::SetScrollY(settings, 0.f);
       }
@@ -3921,8 +3914,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             window->Pos.x + window->Size.x, window->Pos.y + window->Size.y};
       }
       std::string name;
-      if (std::strstr(window->Name, "/##nr_settings_") != nullptr
-          && std::strstr(window->Name, "/gpu_comparison_") == nullptr) name = "page_body";
+      if (is_menu_settings_window(window)) name = "page_body";
       if ((window->Flags & ImGuiWindowFlags_Popup) != 0
           && std::strstr(window->Name, "nr_preset_manager") != nullptr
           && (window->Flags & ImGuiWindowFlags_ChildWindow) == 0) name = "library";

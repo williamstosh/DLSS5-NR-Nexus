@@ -2051,10 +2051,13 @@ int main() {
       io.AddMousePosEvent(-100.f, -100.f);
       frame();
     };
+    const auto is_menu_settings_window = [](const ImGuiWindow* window) {
+      const auto* name = std::strstr(window->Name, "/##nr_settings_");
+      return window->Active && name != nullptr && std::strchr(name + 1, '/') == nullptr;
+    };
     const auto menu_settings_window = [&]() -> ImGuiWindow* {
       for (auto* window : ImGui::GetCurrentContext()->Windows) {
-        const auto* settings_name = std::strstr(window->Name, "/##nr_settings_");
-        if (window->Active && settings_name != nullptr && std::strchr(settings_name + 1, '/') == nullptr) return window;
+        if (is_menu_settings_window(window)) return window;
       }
       throw std::runtime_error("menu settings window is missing");
     };
