@@ -344,6 +344,7 @@ inline std::shared_ptr<PresentWindow> PresentWindowFor(VkDevice device, VkSwapch
 }
 
 struct PresentOutputReceipt {
+  bool scrgb = false;
   bool mfg = false;
   bool registered = false;
   bool independent_attached = false;
@@ -385,7 +386,8 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
     if (window->device.device != device || !std::ranges::any_of(window->images,
             [image](const PresentSlot& slot) { return slot.image == image; })) continue;
     const auto output = window->Output();
-    PresentOutputReceipt receipt{.mfg = output.dxgi && output.fg, .registered = true, .independent_attached = output.fg,
+    PresentOutputReceipt receipt{.scrgb = window->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT,
+        .mfg = output.dxgi && output.fg, .registered = true, .independent_attached = output.fg,
         .companion_available = window->module != nullptr, .fg_startup = window->fg_startup};
     bool current_group = false;
     int64_t bound_ns = 0;
