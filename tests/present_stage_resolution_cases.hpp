@@ -217,6 +217,11 @@ int Run(bool hardware, bool brightness_only = false) {
       target.independent_resolution_pair = true;
       const bool hdr = format != DXGI_FORMAT_R8G8B8A8_UNORM;
       static constexpr std::array NITS{0.f, .05f, 12.f, 200.f, 800.f, 150.f};
+      // Each model darkens a smooth neutral gradient. Protecting its floor
+      // must not carve a darker band out of the brighter side of the ramp.
+      static constexpr std::array RAMP_NITS{.05f, .1f, .2f, .3f, .4f, .525f, .7f, .9f,
+                                            1.1f, 1.35f, 1.586f, 1.928f, 3.f, 4.f, 12.f, 50.f};
+      constexpr uint32_t kRampRow = 8;
       static constexpr std::array SIGNED_SCRGB{-1.f, 6.f, 2.f};
       const auto write_frame = [&](uint8_t sdr) {
         if (!hdr) {
@@ -246,19 +251,19 @@ int Run(bool hardware, bool brightness_only = false) {
               continue;
             }
             // D65 neutral steps plus signed scRGB or saturated BT.2020 primaries, all with nonopaque alpha.
-            const float nits = NITS[x % NITS.size()];
+            const float nits = (y == kRampRow ? RAMP_NITS[x] : NITS[x % NITS.size()]);
             if (linear) {
               using DirectX::PackedVector::XMConvertFloatToHalf;
               const auto gray = XMConvertFloatToHalf(nits / 80.f);
               std::array rgba{gray, gray, gray, XMConvertFloatToHalf(.5f)};
-              if (x == NITS.size()) {
+              if (y != kRampRow && x == NITS.size()) {
                 for (size_t c = 0; c < 3; ++c) {
                   rgba[c] = XMConvertFloatToHalf(SIGNED_SCRGB[c]);
                 }
               }
               std::memcpy(pixel, rgba.data(), sizeof(scrgb));
             } else {
-              const bool primary = x >= NITS.size() && x < NITS.size() + 3;
+              const bool primary = y != kRampRow && x >= NITS.size() && x < NITS.size() + 3;
               const float pq_code = addon::screenshot::internal::LinearNitsToPq(primary ? NITS[4] : nits);
               const auto code = static_cast<uint32_t>(std::lround(pq_code * 1023.f));
               const uint32_t rgb = (primary ? (code << (10 * (x - NITS.size()))) : (code | (code << 10) | (code << 20)));
@@ -414,12 +419,14 @@ int Run(bool hardware, bool brightness_only = false) {
               float final_mid;
               float highlight;
               float transition;
+              std::array<std::array<float, RAMP_NITS.size()>, 2> ramp{};  // Per-pass neutral readback, nits.
               std::array<float, 8> mid_rgba;  // Intermediate and delivered pixels in their native encodings.
             };
-            const auto read_row = [](const Snapshot& snapshot) {
+            const auto read_row = [](const Snapshot& snapshot, uint32_t y = 0) {
               std::array<float, 16 * 4> row{};
               const auto pixels = snapshot.Pixels();
-              Check(snapshot.width == 16 && shot::DecodeDiagnosticRow(pixels.data(), 16, snapshot.format, row.data()),
+              Check(snapshot.width == 16 && y < snapshot.height && shot::DecodeDiagnosticRow(
+                        pixels.data() + y * snapshot.width * snapshot.pixel_bytes, 16, snapshot.format, row.data()),
                   "decode HDR brightness readback");
               for (const auto channel : row) {
                 Check(std::isfinite(channel), "finite HDR brightness readback");
@@ -491,8 +498,16 @@ int Run(bool hardware, bool brightness_only = false) {
                       "scRGB protects highlight luminance with a negative channel");
                 }
               }
+              std::array<std::array<float, RAMP_NITS.size()>, 2> ramp{};
+              const auto ramp_first = read_row(intermediate, kRampRow);
+              const auto ramp_final = read_row(delivered, kRampRow);
+              for (size_t x = 0; x < RAMP_NITS.size(); ++x) {
+                ramp[0][x] = target.units.unit_nits * luma709(ramp_first.data() + 4 * x);
+                const auto* rgb = ramp_final.data() + 4 * x;
+                ramp[1][x] = (pq ? shot::PqToNits(rgb[0]) : 80.f * luma709(rgb));
+              }
               return Measurement{.first_mid = mid_one, .final_mid = nits[2], .highlight = nits[4], .transition = nits[5],
-                  .mid_rgba = {pass_one[8], pass_one[9], pass_one[10], pass_one[11], rgba[8], rgba[9], rgba[10], rgba[11]}};
+                  .ramp = ramp, .mid_rgba = {pass_one[8], pass_one[9], pass_one[10], pass_one[11], rgba[8], rgba[9], rgba[10], rgba[11]}};
             };
             // The divisor codec treats an empty model output as identity. Stamp FP16 1/64 instead.
             const uint16_t dark = (display ? 0u : 0x2400u);
@@ -516,6 +531,26 @@ int Run(bool hardware, bool brightness_only = false) {
                 "unprotected reference carries large cumulative edits");
             const auto half_dim = measure(.5f, dark, dark);
             const auto half_lift = measure(.5f, LIGHT, LIGHT);
+            if (display) {
+              // With a black mock model, Display resolve makes a bounded negative
+              // gain. Compare each protected curve to the same unprotected run.
+              for (size_t pass = 0; pass < dim.ramp.size(); ++pass) {
+                for (const auto* arm : {&legacy_dim, &half_dim, &dim}) {
+                  const auto& row = arm->ramp[pass];
+                  uint32_t reversed = 0, plateaus = 0;
+                  for (size_t x = 1; x < row.size(); ++x) {
+                    reversed += row[x] < row[x - 1];
+                    plateaus += row[x] == row[x - 1];
+                  }
+                  std::cout << "HDR_SHADOW_RAMP codec=Display format=" << (pq ? "PQ10" : "scRGB")
+                            << " pass=" << (pass + 1) << " strength=" << (arm == &dim ? 1.f : (arm == &half_dim ? .5f : 0.f))
+                            << " reversals=" << reversed << " plateaus=" << plateaus << " nits=";
+                  for (const auto nits : row) std::cout << ' ' << nits;
+                  std::cout << '\n';
+                  Check(reversed == 0 && plateaus == 0, "ordered neutral HDR source and model darkening keep distinct shadow steps");
+                }
+              }
+            }
             Check(half_dim.mid_rgba == legacy_dim.mid_rgba && half_lift.mid_rgba == legacy_lift.mid_rgba,
                 "half strength also leaves ordinary midtones unchanged through both passes");
             Check(legacy_dim.transition < half_dim.transition && half_dim.transition < dim.transition
