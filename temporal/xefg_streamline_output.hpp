@@ -15,8 +15,6 @@
 #include <utility>
 
 #include "dlss_mfg_live_rate.hpp"
-#include "standalone_xefg_output_factory.hpp"
-#include "standalone_xefg_staged_output.hpp"
 #include "xefg_streamline_host.hpp"
 #include "xefg_streamline_provider.hpp"
 
@@ -31,56 +29,11 @@ struct DynamicControl {
   bool on_demand = false;
 };
 
-// Intel consumes the tagged guides immediately. SL consumes the same values
-// later on the presentation queue, when the matching I...B group is complete.
 struct Inputs {
   Frame frame;
-  std::array<ComPtr<ID3D12Resource>, 2> guides;
-  standalone_xefg_output::BaseFrame retained_base;
   std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints{};
   PhaseSource phases{};
   bool dynamic_snapshot = false;
-
-  bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* commands, const Frame& source) noexcept {
-    frame = source;
-    const std::array textures{&frame.motion, &frame.depth};
-    for (size_t i = 0; i < textures.size(); ++i) {
-      auto& texture = *textures[i];
-      const auto description = texture.texture->GetDesc();
-      const auto allocated = (guides[i] != nullptr ? guides[i]->GetDesc() : D3D12_RESOURCE_DESC{});
-      if (allocated.Width != description.Width || allocated.Height != description.Height
-          || allocated.Format != description.Format || allocated.MipLevels != description.MipLevels) {
-        constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-        auto copy = description;
-        copy.Flags = D3D12_RESOURCE_FLAG_NONE;
-        guides[i].Reset();
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &copy,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&guides[i])))) return false;
-      }
-    }
-    for (size_t i = 0; i < textures.size(); ++i) {
-      auto& texture = *textures[i];
-      D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-          .Transition = {texture.texture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, texture.state,
-                         D3D12_RESOURCE_STATE_COPY_SOURCE}};
-      if (texture.state != D3D12_RESOURCE_STATE_COPY_SOURCE) commands->ResourceBarrier(1, &barrier);
-      // Explicitly leave the snapshot in COMMON for the cross-queue handoff.
-      D3D12_RESOURCE_BARRIER destination{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-          .Transition = {guides[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST}};
-      commands->ResourceBarrier(1, &destination);
-      commands->CopyResource(guides[i].Get(), texture.texture);
-      std::swap(destination.Transition.StateBefore, destination.Transition.StateAfter);
-      commands->ResourceBarrier(1, &destination);
-      if (texture.state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        commands->ResourceBarrier(1, &barrier);
-      }
-      texture.texture = guides[i].Get();
-      texture.state = D3D12_RESOURCE_STATE_COMMON;
-    }
-    return true;
-  }
 };
 
 struct Submission {
@@ -101,10 +54,11 @@ struct Submission {
 
 // One physical writer serializes all submissions and disables the proxy
 // before handing the HWND to a base-only receiver or resizing the chain.
-class Session : public standalone_xefg_output::PresentationProxy {
+class Session {
  public:
-  explicit Session(bool ordered_snapshot_queue = false) noexcept : ordered_snapshot_queue_(ordered_snapshot_queue) {}
-  bool UsesOrderedSnapshotQueue() const noexcept { return ordered_snapshot_queue_; }
+  virtual ~Session() = default;
+  virtual HRESULT Create(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) noexcept = 0;
   virtual bool Supports(const DXGI_SWAP_CHAIN_DESC1& description, DXGI_COLOR_SPACE_TYPE color_space,
                         uint32_t interpolations) const noexcept {
     return host.Supports(description, color_space, interpolations);
@@ -242,7 +196,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
     if (!Unavailable()) host.BeginSubmit(epoch, sequence);
   }
 
-  HRESULT Disable() noexcept final {
+  HRESULT Disable() noexcept {
     return DisableForHandoff(false);
   }
 
@@ -397,7 +351,6 @@ class Session : public standalone_xefg_output::PresentationProxy {
   }
 
  private:
-  const bool ordered_snapshot_queue_;
   dlss_mfg::WindowRead<dlss_mfg::DynamicOptions> read_dynamic_ = nullptr;
   bool (*implicit_rate_)() noexcept = nullptr;
   dlss_mfg::WindowRead<std::optional<uint32_t>> fixed_limit_ = nullptr;

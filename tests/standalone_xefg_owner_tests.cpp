@@ -431,7 +431,6 @@ int main(int argc, char** argv) {
   standalone_xefg_owner_cases::RunDynamicStability(check);
   if (failures == physical_clock_begin) {
     std::cout << "PASS XeFG Auto clock, workload and trial stability evidence=CPU\n";
-    std::cout << "PASS XeFG Streamline complete and base-only group accounting evidence=CPU\n";
   }
   if (argc == 2 && std::string_view(argv[1]) == "--dynamic-only") {
     std::cout << "Standalone XeFG Auto contracts: " << checks << " checks, " << failures << " failures\n";
@@ -466,90 +465,20 @@ int main(int argc, char** argv) {
     const backend::CreateWindowDx12 input{
         .queue = mock.queue.As<ID3D12CommandQueue>(), .factory = mock.factory.As<IDXGIFactory2>(),
         .window = reinterpret_cast<HWND>(&mock), .description = &description};
-    struct Session final : sdk::streamline::Session {
-      using sdk::streamline::Session::CompleteProvider;
-      unsigned closes = 0;
-      HRESULT Close() noexcept override { return ++closes == 1 ? E_FAIL : S_OK; }
-      HRESULT Create(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
-                     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) noexcept override {
-        return E_NOTIMPL;
-      }
-    };
     adapter::Options options{
         .resolve = &Mock::Resolve, .context = &mock,
         .settings = {.interpolations = 2, .xell_minimum_interval_us = 10'000, .pacing_mode = sdk::PacingMode::INTEL_SDK},
         .quiesce_xell_gpu = +[](void*) noexcept { return true; },
-        .tensor_acceleration = tensor, .streamline_presentation = true, .streamline_session = std::make_shared<Session>()};
-    adapter::Owner selection;
-    selection.options = options;
-    const auto hosted = adapter::SelectSourceSettings(selection, options.settings);
-    check(hosted.pacing_mode == sdk::PacingMode::STREAMLINE && hosted.xell_minimum_interval_us == 0
-              && sdk::ResolvePacingAdmission(hosted.pacing_mode, 1) == sdk::PacingAdmission::STREAMLINE
-              && sdk::ResolvePacingAdmission(hosted.pacing_mode, 2) == sdk::PacingAdmission::STREAMLINE,
-          "an attached Streamline session selects its own timing for both pairs and multiframe batches");
-    selection.output_link_reference.store({.fps = 116, .fresh = true});
-    selection.options.read_output_fps = +[](void*, backend::dynamic_fg::OutputLinkReference reference,
-                                             uint32_t applied, bool xell_available) noexcept {
-      return adapter::SelectLinkedOutputLimit({.enabled = true, .target_as_limit = true}, 0, xell_available, reference, applied);
-    };
-    check(selection.ReadLiveOutputLimit().fps == 116,
-          "a saved XeLL interval does not suppress linked Auto while Streamline owns pacing");
-    selection.options.streamline_session.reset();
-    check(selection.ReadLiveOutputLimit().fps == 0,
-          "the fallback honors the saved XeLL limit even if Streamline was requested");
+        .tensor_acceleration = tensor};
     void* context = nullptr;
     sdk::ComPtr<IDXGISwapChain4> output;
     const auto create = [&] {
       return adapter::Create(&input, options, &context, output.GetAddressOf(), nullptr, nullptr, mock.runtime);
     };
-    check(create() == backend::WindowResult::FAILED && context == nullptr && output == nullptr
-              && mock.initialized_interpolations.empty(),
-          "Streamline cannot publish a window without the managed physical handoff");
-    if (!tensor) {
-      auto cold = options;
-      cold.settings.interpolations = 3;
-      check(adapter::InitialSettings(cold).interpolations == 3, "a fixed SL startup keeps the player's full request");
-      cold.settings.dynamic.enabled = true;
-      cold.settings.dynamic.maximum = 4;
-      check(adapter::InitialSettings(cold).interpolations == 1 && cold.settings.interpolations == 3,
-            "Auto admits an SL device with only one available interpolation before its limit is known");
-      cold.streamline_session.reset();
-      check(adapter::InitialSettings(cold).interpolations == 3, "the prior Auto startup count survives SL fallback");
-      for (const auto failure : {0, 1, 2}) {
-        auto unavailable = std::make_shared<Session>();
-        unavailable->CompleteProvider(false, false, {});
-        unavailable->CompleteProvider(true, true, {.disabled = 1});
-        check(!unavailable->Unavailable(), "warming, disabled and reset batches do not stop SL");
-        unavailable->CompleteProvider(true, failure != 0,
-                                      {.rejected = (failure == 1 ? 1u : 0u), .incomplete = (failure == 2)});
-        unavailable->CompleteProvider(false, false, {});
-        adapter::Owner failed;
-        failed.options.streamline_session = unavailable;
-        failed.diagnostics.streamline_hosted = true;
-        failed.diagnostics.pacing_owner = backend::PacingOwner::STREAMLINE;
-        const auto status = adapter::QueryDiagnostics(&failed);
-        check(unavailable->Unavailable() && unavailable->BeginFrame(1, 2) == S_FALSE
-                  && status.settings.pacing_unavailable && status.pacing_owner == backend::PacingOwner::UNCONFIRMED,
-              "an unbound, rejected or incomplete group suspends the session without credit for later bases");
-      }
-      auto session = std::make_shared<Session>();
-      auto held = std::make_shared<backend::standalone_xefg_output::PhysicalOutput>(true, session);
-      auto* retiring = new adapter::Owner();
-      retiring->options.streamline_session = session;
-      retiring->handoff = std::make_unique<adapter::Handoff>();
-      retiring->handoff->setup.retained_output = held;
-      const bool deferred = !adapter::TryDestroy(retiring);
-      check(deferred && session->closes == 0, "a frontend reference keeps the physical SL chain alive");
-      held.reset();
-      const bool retry = deferred && !adapter::TryDestroy(retiring);
-      check(retry && session->closes == 1, "a failed SL shutdown retains the owner even while local options hold the session");
-      check(retry && adapter::TryDestroy(retiring) && session->closes == 2, "the same owner retries SL shutdown after SDK retirement");
-    }
-    options.streamline_session.reset();
     const auto fallback = create();
     check(fallback == backend::WindowResult::READY && output.Get() == mock.proxy.As<IDXGISwapChain4>()
               && mock.initialization_factory == input.factory,
-          "unpublished Streamline refusal leaves the original XeFG factory and proxy available");
+          "the independent Intel SDK publishes its factory and proxy");
     if (fallback == backend::WindowResult::READY) {
       check(adapter::SleepBeforeInput(context, 1) == XELL_RESULT_SUCCESS
                 && adapter::ApplySettings(context, options.settings).xell_state == sdk::SettingState::APPLIED,
@@ -567,8 +496,6 @@ int main(int argc, char** argv) {
       const auto stats = static_cast<adapter::Owner*>(context)->window->TensorStatistics();
       const bool preserved = actual.tensor_requested == tensor && !actual.tensor_active && stats.launches == 0 && stats.submitted_launches == 0
                 && (!tensor || std::string_view(stats.status) == "fatbin_missing")
-                && actual.streamline_requested && !actual.streamline_hosted
-                && actual.pacing_owner != backend::PacingOwner::STREAMLINE
                 && actual.settings.requested.pacing_mode == sdk::PacingMode::INTEL_SDK
                 && actual.settings.xell_minimum_interval_us == options.settings.xell_minimum_interval_us
                 && actual.settings.applied_interpolations == 2 && actual.sdk_frames_queued == 4
@@ -576,8 +503,7 @@ int main(int argc, char** argv) {
       if (!preserved) {
         std::cerr << "Tensor fallback: selected=" << tensor << " requested=" << actual.tensor_requested
                   << " active=" << actual.tensor_active << " status=" << stats.status << " launches=" << stats.launches
-                  << "/" << stats.submitted_launches << " streamline=" << actual.streamline_requested << "/"
-                  << actual.streamline_hosted << " owner=" << static_cast<unsigned>(actual.pacing_owner)
+                  << "/" << stats.submitted_launches << " owner=" << static_cast<unsigned>(actual.pacing_owner)
                   << " mode=" << static_cast<unsigned>(actual.settings.requested.pacing_mode)
                   << " interval=" << actual.settings.xell_minimum_interval_us << " I=" << actual.settings.applied_interpolations
                   << " queued=" << actual.sdk_frames_queued << " calls=" << mock.present_calls << " tags=" << mock.tags.size() << "\n";
@@ -590,13 +516,13 @@ int main(int argc, char** argv) {
   }
   if (failures == routing_begin) {
     std::cout << "PASS XeFG Tensor Off and missing fatbin preserve 3x tags and output evidence=MOCK\n";
-    std::cout << "PASS XeFG Streamline handoff refusal preserves Intel and XeLL evidence=MOCK\n";
+    std::cout << "PASS XeFG independent Intel output and XeLL evidence=MOCK\n";
   }
   standalone_xefg_owner_cases::Run(check);
   const auto seal_begin = failures;
   xefg_staged_seal_cases::Run(check);
   if (failures == seal_begin) {
-    std::cout << "PASS XeFG Streamline snapshot and guide fence retirement evidence=WARP+MOCK\n";
+    std::cout << "PASS XeFG provider submission receipts and independent DX12 handoff evidence=WARP+MOCK\n";
   }
   const auto motion_begin = failures;
   try {

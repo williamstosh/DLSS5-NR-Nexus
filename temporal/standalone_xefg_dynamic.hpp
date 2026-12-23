@@ -18,7 +18,7 @@ enum class DynamicStart { FIXED_SETTING, CONFIRMED_OUTPUT, DEFAULT };
 struct DynamicStatus {
   uint64_t intent = 0, source_epoch = 0, source_sequence = 0;
   uint32_t desired = 0, applied = 0, last_confirmed = 0, multiplier_seen = 0;
-  uint32_t accepted_mask = 0, legal = 0, streamline_presented = 0;
+  uint32_t accepted_mask = 0, legal = 0;
   dynamic_fg::Evidence evidence = dynamic_fg::Evidence::NONE;
   double physical_fps = 0., multiplier_observed = 0., proxy_error = 0.;
   std::array<double, 2> split_fps{};
@@ -31,9 +31,7 @@ struct DynamicStatus {
   PacingOwner first_owner = PacingOwner::UNCONFIRMED;
   dynamic_fg::Action decision = dynamic_fg::Action::HOLD;
 
-  // SL owns the intermediate flips, so even a confirmed group has only
-  // its base in the mask of physical Presents made directly by Nexus.
-  bool BaseOnly() const noexcept { return accepted_mask == 1u && streamline_presented == 0; }
+  bool BaseOnly() const noexcept { return accepted_mask == 1u; }
 };
 
 class DynamicOutput {
@@ -56,8 +54,6 @@ class DynamicOutput {
     std::array<int64_t, dynamic_fg::MAX_MULTIPLIER> accepted_ns{};
     PacingOwner first_owner = PacingOwner::UNCONFIRMED;
     bool rejected = false, complete_range = true, attempted = false;
-    uint32_t streamline_presented = 0;
-    dynamic_fg::Evidence evidence = dynamic_fg::Evidence::PHYSICAL;
   };
 
   Run Select(dynamic_fg::Options options, uint32_t fixed, uint32_t possible) noexcept {
@@ -131,11 +127,7 @@ class DynamicOutput {
     const auto accepted = frame.accepted_mask;
     if (source.sequence == 0 || (latest_.epoch == source.epoch && latest_.sequence >= source.sequence)
         || latest_.epoch > source.epoch || !(accepted & 1u)) return;
-    const bool streamline = frame.evidence == dynamic_fg::Evidence::STREAMLINE_REPORTED;
-    const bool reported = streamline && accepted == 1 && frame.complete_range && frame.first_owner == PacingOwner::STREAMLINE
-        && frame.streamline_presented == frame.multiplier && frame.multiplier >= dynamic_fg::MIN_MULTIPLIER
-        && frame.multiplier <= dynamic_fg::MAX_MULTIPLIER;
-    const bool paired = (reported || (accepted & 3u) == 3u);
+    const bool paired = (accepted & 3u) == 3u;
     const bool confirmed = paired && frame.multiplier == source.run.multiplier;
     const auto base = frame.accepted_ns[0];
     const bool consecutive = latest_.epoch == source.epoch && latest_.sequence + 1 == source.sequence;
@@ -150,7 +142,6 @@ class DynamicOutput {
     status_.source_epoch = source.epoch;
     status_.source_sequence = source.sequence;
     status_.accepted_mask = accepted;
-    status_.streamline_presented = (reported ? frame.streamline_presented : 0u);
     status_.multiplier_seen = frame.multiplier;
     status_.first_owner = (paired ? frame.first_owner : PacingOwner::UNCONFIRMED);
     status_.applied = confirmed ? frame.multiplier : 0;
@@ -232,9 +223,7 @@ class DynamicOutput {
       }
       conversion_.known = consecutive && frame.complete_range
           && source.source_ns > 0 && base > conversion_.start_ns;
-      if (conversion_.known && reported) {
-        conversion_.accepted += frame.streamline_presented;
-      } else if (conversion_.known) {
+      if (conversion_.known) {
         for (uint32_t phase = 0; phase < actual.size(); ++phase) {
           if ((accepted & (1u << phase)) != 0 && actual[phase] > conversion_.start_ns && actual[phase] <= base) {
             ++conversion_.accepted;
@@ -303,22 +292,17 @@ class DynamicOutput {
       gaps[used++] = Milliseconds(actual[phase] - preceding);
       preceding = actual[phase];
     }
-    // SL returns the whole batch in one call. Its count can drive the rate
-    // estimate, but B-to-B timing cannot yield the gaps between those images.
-    if (!streamline) {
-      gaps[used++] = Milliseconds(base - preceding);
-    }
-    const auto feedback_mask = (reported ? (1u << frame.streamline_presented) - 1u : accepted);
+    gaps[used++] = Milliseconds(base - preceding);
     if (window_.Empty()) window_begin_ns_ = previous.accepted_ns[0];
     auto evidence = window_.Record({.elapsed_ms = Milliseconds(base - previous.accepted_ns[0]),
         .source_interval_ms = Milliseconds(source.source_ns - previous.source.source_ns),
         // A wait after the preceding source entered can affect this interval,
         // but its overlap with game work is unknown. Never subtract it from observed supply.
         .source_wait_ms = previous.source.wait_ms, .base_age_ms = Milliseconds(base - source.source_ns),
-        .gaps_ms = std::span(gaps).first(used), .accepted_mask = feedback_mask,
+        .gaps_ms = std::span(gaps).first(used), .accepted_mask = accepted,
         .pacing_mask = paired && frame.first_owner != PacingOwner::UNCONFIRMED
             ? 1u << static_cast<uint32_t>(frame.first_owner) : 0u},
-        source.run.multiplier, frame.evidence);
+        source.run.multiplier, dynamic_fg::Evidence::PHYSICAL);
     if (!evidence) return;
     if (external_unknown || display_unknown) {
       evidence->comparable = false;
@@ -367,7 +351,6 @@ class DynamicOutput {
     status_.desired = multiplier;
     status_.applied = 0;
     status_.accepted_mask = 0;
-    status_.streamline_presented = 0;
     status_.multiplier_seen = 0;
     InvalidateRate();
     status_.delivery = DynamicDelivery::PREPARING;

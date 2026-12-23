@@ -25,15 +25,6 @@ using WrapOutput = HRESULT (*)(IDXGISwapChain4*, IDXGIFactory2* virtual_parent, 
 using DeviceIdentity = const void* (*)(IUnknown*) noexcept;
 using ExternalReceiver = bool (*)(HWND, IDXGISwapChain1*) noexcept;
 
-// A proxy owns its factory/runtime through the lifetime of the physical
-// swap chain, even while the SDK receiver is being replaced.
-struct PresentationProxy {
-  virtual HRESULT Create(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
-                         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) noexcept = 0;
-  virtual HRESULT Disable() noexcept = 0;
-  virtual ~PresentationProxy() = default;
-};
-
 struct ResizeBuffersRouteDx12 {
   HRESULT (*begin)(void*) noexcept = nullptr;
   HRESULT (*resize)(void*, UINT, UINT, UINT, DXGI_FORMAT, UINT) noexcept = nullptr;
@@ -78,15 +69,10 @@ inline constexpr GUID BEGIN_EXPLICIT_RESIZE_DX11_DXGI{0xb335220f, 0x1f8b, 0x4308
 
 class PhysicalOutput {
  public:
-  explicit PhysicalOutput(bool managed_handoff = false, std::shared_ptr<PresentationProxy> proxy = {},
-                          UINT application_flags = 0) noexcept
-      : managed_handoff_(managed_handoff), proxy_(std::move(proxy)),
-        proxy_paces_latency_(proxy_ != nullptr && (application_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {}
+  explicit PhysicalOutput(bool managed_handoff = false) noexcept : managed_handoff_(managed_handoff) {}
   IDXGISwapChain4* Chain() const noexcept { return chain_.Get(); }
   ID3D12CommandQueue* DisplayQueue() const noexcept { return queue_.Get(); }
   bool ManagedHandoff() const noexcept { return managed_handoff_; }
-  PresentationProxy* Proxy() const noexcept { return proxy_.get(); }
-  bool ProxyPacesLatency() const noexcept { return proxy_paces_latency_; }
 
   bool CanPresent(const void* writer) const noexcept {
     return !managed_handoff_ || writer_.load(std::memory_order_acquire) == writer;
@@ -118,7 +104,6 @@ class PhysicalOutput {
     if (SUCCEEDED(result)) {
       description_ = *description;
       request_ = *description;
-      if (proxy_ != nullptr) request_.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     }
     return result;
   }
@@ -131,8 +116,6 @@ class PhysicalOutput {
   std::shared_mutex submission_mutex_;
   std::atomic_bool presenter_attached_{false};
   const bool managed_handoff_;
-  const std::shared_ptr<PresentationProxy> proxy_;
-  const bool proxy_paces_latency_;
   std::atomic<const void*> writer_{nullptr};
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
   Microsoft::WRL::ComPtr<IDXGISwapChain4> chain_;
@@ -442,16 +425,7 @@ class Factory final : public IDXGIFactory7 {
       return DXGI_ERROR_UNSUPPORTED;
     }
     const auto create_unpublished = [&](IUnknown* queue, Microsoft::WRL::ComPtr<IDXGISwapChain1>* chain) noexcept {
-      auto* proxy = (physical_output_ != nullptr ? physical_output_->Proxy() : nullptr);
-      // Intel waits for a virtual slot. Only the game's original request
-      // decides whether the application or the SL pacer owns physical latency.
-      auto physical = *description;
-      if (proxy != nullptr && physical_output_->ProxyPacesLatency()) {
-        physical.Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-      }
-      const auto result = (proxy != nullptr
-          ? proxy->Create(original_.Get(), queue, window, &physical, fullscreen, physical_output, chain->GetAddressOf())
-          : create_physical_(original_.Get(), queue, window, description, fullscreen, physical_output, chain->GetAddressOf()));
+      const auto result = create_physical_(original_.Get(), queue, window, description, fullscreen, physical_output, chain->GetAddressOf());
       if (SUCCEEDED(result) && *chain != nullptr && external_receiver_ != nullptr
           && external_receiver_(window, chain->Get())) {
         // Leave the external receiver to its owner and end this private
@@ -518,16 +492,12 @@ class Factory final : public IDXGIFactory7 {
           }
           return result;
         }
-        if (physical_output_ != nullptr && physical_output_->Proxy() != nullptr) {
-          creation_.store(Creation::CLOSED);
-          return FAILED(result) ? result : DXGI_ERROR_UNSUPPORTED;
-        }
         // The HWND accepts one flip chain. Release this unpublished chain and
         // its display queue before trying the next compatible path.
       }
     }
 
-    if (require_sdk_queue_relay_ || (physical_output_ != nullptr && physical_output_->Proxy() != nullptr)) {
+    if (require_sdk_queue_relay_) {
       creation_.store(Creation::CLOSED);
       return DXGI_ERROR_UNSUPPORTED;
     }

@@ -98,13 +98,6 @@ class StagedOutput {
     };
     // The proxy has joined the worker, but a failed output may still own GPU work.
     drain(display_.Get(), fence_.Get(), submitted_, signal_error_);
-    // A rejected queue Wait leaves the external reader outside the display
-    // timeline. Only the owner of that fence can complete it.
-    for (const auto& copy : copies_) {
-      if (copy.unqueued_input != 0) {
-        drain(nullptr, copy.input_fence.Get(), copy.unqueued_input, S_OK);
-      }
-    }
     if (producer_ != nullptr) {
       // An SDK callback can have written its slot before its Present gets
       // rejected by retirement. Seal the producer after the proxy is released.
@@ -420,35 +413,10 @@ class StagedOutput {
     return S_OK;
   }
 
-  // A retained ingress base already supplied this output. The SDK still
-  // wrote its virtual buffer, so resize and teardown must wait for that write.
-  HRESULT RetireSnapshotWrite(bool nonblocking) noexcept {
-    std::unique_lock lock(mutex_, std::defer_lock);
-    if (nonblocking) {
-      if (!lock.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
-    } else {
-      lock.lock();
-    }
-    if (stopping_ || snapshot_count_ == 0) return DXGI_ERROR_INVALID_CALL;
-    uint64_t completed = 0;
-    if (const auto hr = ReadCompleted(&completed, handoff_fence_.Get()); FAILED(hr)) return hr;
-    if (const auto hr = SignalSnapshotWrite(); FAILED(hr)) return hr;
-    current_ = (current_ + 1) % buffer_count_;
-    return S_OK;
-  }
-
   bool SnapshotWritable(UINT needed = 1) noexcept {
     std::unique_lock lock(mutex_);
     if (stopping_ || needed == 0 || needed > snapshot_count_) return false;
-    const auto room = SnapshotCapacity(needed);
-    if (next_input_retire_ != 0 && room.read_completed >= next_input_retire_ && SUCCEEDED(failure_)) {
-      // Source preparation can reuse a completed guide before this specific
-      // display allocator is selected again. Drop references outside the lock.
-      RetiredInputs retired;
-      CollectInputs(room.read_completed, &retired);
-      lock.unlock();
-    }
-    return room.available >= needed;
+    return SnapshotCapacity(needed).available >= needed;
   }
 
   // A blocking source can need more slots than the single-slot DXGI waitable.
@@ -472,104 +440,22 @@ class StagedOutput {
     return WaitForFence(handoff_fence_.Get(), ready, snapshot_stopped_, deadline);
   }
 
-  // The FIFO worker borrows the image until it releases this pending slot.
-  ID3D12Resource* PendingSnapshot(UINT index) const noexcept {
-    std::shared_lock lock(mutex_);
-    if (index >= snapshot_count_ || !snapshots_[index].pending) return nullptr;
-    return snapshots_[index].image.Get();
-  }
-
   // The worker owns the slot until ReleaseSnapshot, even on cancellation.
   // Admission must publish the index before its FIFO hands it to the worker.
   HRESULT BeginSnapshot(IDXGISwapChain4* physical, UINT index, Transfer* transfer,
-                        PhysicalOutput* output, const void* writer, HANDLE deadline = nullptr,
-                        const BaseFrame* retained_base = nullptr, bool gpu_ordered = false) noexcept {
+                        PhysicalOutput* output, const void* writer, HANDLE deadline = nullptr) noexcept {
     BaseFrame source;
-    uint64_t interpolation_ready = 0;
     {
       std::shared_lock lock(mutex_);
       if (index >= snapshot_count_ || !snapshots_[index].pending) return DXGI_ERROR_INVALID_CALL;
       const auto& snapshot = snapshots_[index];
-      if (retained_base != nullptr) {
-        if (retained_base->image == nullptr || (retained_base->ready_value != 0 && retained_base->ready_fence == nullptr)) {
-          return E_INVALIDARG;
-        }
-        interpolation_ready = snapshot.write_retire;
-      } else {
-        source.image = snapshot.image;
-        source.ready_fence = handoff_fence_;
-        source.ready_value = snapshot.write_retire;
-        retained_base = &source;
-      }
+      source.image = snapshot.image;
+      source.ready_fence = handoff_fence_;
+      source.ready_value = snapshot.write_retire;
     }
-    if (!gpu_ordered && interpolation_ready != 0) {
-      if (const auto hr = WaitForFence(handoff_fence_.Get(), interpolation_ready, snapshot_stopped_, deadline); hr != S_OK) return hr;
-    }
-    return BeginCopy(physical, index, transfer, output, writer, retained_base, index, snapshot_stopped_,
-                     gpu_ordered ? CopyMode::FENCE_ORDERED : CopyMode::QUEUED, deadline, interpolation_ready);
+    return BeginCopy(physical, index, transfer, output, writer, &source, index, snapshot_stopped_, CopyMode::QUEUED, deadline);
   }
 
-  // The sole worker seals a complete presentation batch after Present. Its
-  // input reads can outlive the backbuffer copy, including on a failed Present.
-  HRESULT SealPresentation(Transfer* transfer, ID3D12Fence* input_fence, uint64_t input_value,
-                           std::shared_ptr<const void> inputs) noexcept {
-    if (transfer == nullptr) return E_POINTER;
-    if (input_fence == nullptr && input_value != 0) return E_INVALIDARG;
-    auto* copy = pending_presentation_.copy;
-    {
-      std::shared_lock lock(mutex_);
-      if (copy == nullptr || transfer->fence_value != copy->retire || copy->retire != submitted_
-          || transfer->slot != pending_presentation_.snapshot_index || transfer->slot >= snapshot_count_
-          || !snapshots_[transfer->slot].pending || transfer->source != copy->snapshot.Get()) {
-        return DXGI_ERROR_INVALID_CALL;
-      }
-    }
-    pending_presentation_ = {};
-    copy->input_fence = input_fence;
-    const auto wait = (input_value != 0 ? display_->Wait(input_fence, input_value) : S_OK);
-    if (FAILED(wait)) {
-      copy->unqueued_input = input_value;
-    }
-    copy->retire = ++submitted_;
-    transfer->fence_value = copy->retire;
-    const auto signal = display_->Signal(fence_.Get(), submitted_);
-    std::unique_lock lock(mutex_);
-    copy->inputs.swap(inputs);
-    copy->input_retire = (copy->inputs != nullptr ? copy->retire : 0);
-    if (next_input_retire_ == 0) {
-      next_input_retire_ = copy->input_retire;
-    }
-    snapshots_[transfer->slot].read_retire = copy->retire;
-    if (FAILED(signal)) {
-      signal_error_ = signal;
-    }
-    if (FAILED(wait)) return LatchFailure(wait);
-    if (FAILED(signal)) return LatchFailure(signal);
-    last_presentation_ = copy->retire;
-    return failure_;
-  }
-
-  // The physical submission lock excludes new seals. Only wait for the last
-  // submitted presentation, never for a copy whose B may still be pending.
-  HRESULT WaitForPresentation(DWORD timeout_ms) noexcept {
-    std::unique_lock lock(mutex_);
-    uint64_t completed = 0;
-    if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
-    const auto value = last_presentation_;
-    if (completed >= value) return S_OK;
-    if (timeout_ms == 0) return DXGI_ERROR_WAIT_TIMEOUT;
-    lock.unlock();
-    // The worker can be using copy_ready_ to await the next snapshot.
-    std::unique_ptr<void, decltype(&CloseHandle)> ready{CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle};
-    if (!ready) return HRESULT_FROM_WIN32(GetLastError());
-    if (const auto hr = fence_->SetEventOnCompletion(value, ready.get()); FAILED(hr)) return hr;
-    const HANDLE events[]{failed_, ready.get()};
-    const auto result = WaitForMultipleObjects(2, events, FALSE, timeout_ms);
-    if (result == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
-    lock.lock();
-    if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
-    return completed >= value ? S_OK : DXGI_ERROR_WAIT_TIMEOUT;
-  }
 
   // A discarded item supplies zero. A submitted copy retains its recorded
   // read retirement even if returning that copy to the caller failed.
@@ -610,7 +496,7 @@ class StagedOutput {
   }
 
  private:
-  enum class CopyMode { QUEUED, FENCE_ORDERED, RELAY_BLOCKING, RELAY_NONBLOCKING };
+  enum class CopyMode { QUEUED, RELAY_BLOCKING, RELAY_NONBLOCKING };
 
   // State lock held. Keep an unsignalled write on the producer drain path.
   HRESULT SignalSnapshotWrite() noexcept {
@@ -624,8 +510,7 @@ class StagedOutput {
 
   HRESULT BeginCopy(IDXGISwapChain4* physical, UINT slot, Transfer* transfer,
                     PhysicalOutput* output, const void* writer, const BaseFrame* base, UINT snapshot_index,
-                     HANDLE cancelled, CopyMode mode = CopyMode::QUEUED, HANDLE deadline = nullptr,
-                    uint64_t interpolation_ready = 0) noexcept {
+                    HANDLE cancelled, CopyMode mode = CopyMode::QUEUED, HANDLE deadline = nullptr) noexcept {
     if (transfer == nullptr) return E_POINTER;
     if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
     const bool snapshot = snapshot_index != UINT_MAX;
@@ -652,10 +537,7 @@ class StagedOutput {
         continue;
       }
       copy = std::find_if(copies_.begin(), end, [completed](const auto& item) { return item.retire <= completed; });
-      if (copy != end) {
-        copy->input_fence.Reset();
-        break;
-      }
+      if (copy != end) break;
       if (mode == CopyMode::RELAY_NONBLOCKING) return DXGI_ERROR_WAS_STILL_DRAWING;
       const auto oldest = std::min_element(copies_.begin(), end, [](const auto& a, const auto& b) {
         return a.retire < b.retire;
@@ -730,27 +612,6 @@ class StagedOutput {
 #endif
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
-    if (mode == CopyMode::FENCE_ORDERED) {
-      // The last Intel snapshot orders all earlier I frames. At 2x the
-      // retained B comes from ingress and has its own producer fence.
-      if (interpolation_ready != 0) {
-        if (const auto hr = display_->Wait(handoff_fence_.Get(), interpolation_ready); FAILED(hr)) return fail(hr);
-      }
-      if (ready_value != 0) {
-        if (const auto hr = display_->Wait(ready_fence, ready_value); FAILED(hr)) {
-          // The first Wait still owns the handoff fence even without a copy.
-          if (interpolation_ready != 0) {
-            signal_error_ = display_->Signal(fence_.Get(), ++submitted_);
-          }
-          return fail(hr);
-        }
-        // Until SealPresentation retains the full input batch, the copy
-        // must also cover cancellation or a failed retirement signal.
-        if (interpolation_ready != 0) {
-          copy->input_fence = ready_fence;
-        }
-      }
-    }
     if (relay && producer_ != nullptr) {
       // The SDK completed submission of its writes before this callback. Keep
       // the dependency on the queues so DO_NOT_WAIT never waits for GPU work.
@@ -800,7 +661,6 @@ class StagedOutput {
       RefreshCapacity();
       if (FAILED(failure_)) return failure_;
     }
-    pending_presentation_ = {.copy = (snapshot ? &*copy : nullptr), .snapshot_index = snapshot_index};
     *transfer = {.fence_value = copy->retire, .slot = slot, .destination_index = destination_index,
                  .source = image, .destination = copy->destination.Get(), .allocator_dependency = transfer->allocator_dependency,
                  .allocator_wait_begin = transfer->allocator_wait_begin, .allocator_wait_end = transfer->allocator_wait_end};
@@ -878,17 +738,13 @@ class StagedOutput {
       }
     }
     {
-      RetiredInputs retired;
       std::unique_lock lock(mutex_);
       if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
-      CollectInputs(completed, &retired);
     }
     for (auto& copy : copies_) {
       copy.snapshot.Reset();
       copy.destination.Reset();
-      copy.input_fence.Reset();
     }
-    pending_presentation_ = {};
     const auto result = resize();
     if (SUCCEEDED(result)) {
       const auto allocation = device_->GetResourceAllocationInfo(0, 1, &description).SizeInBytes
@@ -940,35 +796,11 @@ class StagedOutput {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12Resource> snapshot;
     ComPtr<ID3D12Resource> destination;
-    // Only the guide lease is shared with admission. The sole worker owns
-    // the display allocator and can advance its retirement independently.
-    std::shared_ptr<const void> inputs;
-    uint64_t input_retire = 0;
-    ComPtr<ID3D12Fence> input_fence;
-    uint64_t unqueued_input = 0;
     uint64_t retire = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     xefg_stage_timing::Sample timing;
 #endif
   };
-
-  using RetiredInputs = std::array<std::shared_ptr<const void>, DXGI_MAX_SWAP_CHAIN_BUFFERS + 1>;
-
-  // State lock held. A failed Wait or Signal closes admission before the
-  // input references can be reclaimed through this path.
-  void CollectInputs(uint64_t completed, RetiredInputs* retired) noexcept {
-    next_input_retire_ = 0;
-    for (UINT i = 0; i < copy_count_; ++i) {
-      auto& copy = copies_[i];
-      if (copy.input_retire == 0) continue;
-      if (copy.input_retire <= completed) {
-        (*retired)[i] = std::move(copy.inputs);
-        copy.input_retire = 0;
-      } else if (next_input_retire_ == 0 || copy.input_retire < next_input_retire_) {
-        next_input_retire_ = copy.input_retire;
-      }
-    }
-  }
 
   HRESULT MakeAllocators(UINT count) noexcept {
     for (UINT index = 0; index < count; ++index) {
@@ -1186,10 +1018,6 @@ class StagedOutput {
   std::array<Buffer, DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers_;
   std::array<Snapshot, SNAPSHOT_CAPACITY> snapshots_;
   std::array<Copy, DXGI_MAX_SWAP_CHAIN_BUFFERS + 1> copies_;
-  struct {
-    Copy* copy = nullptr;
-    UINT snapshot_index = UINT_MAX;
-  } pending_presentation_;
   HANDLE capacity_ = nullptr;
   HANDLE notify_ = nullptr;
   HANDLE copy_ready_ = nullptr;
@@ -1204,8 +1032,6 @@ class StagedOutput {
   UINT snapshot_count_ = 0;
   UINT maximum_latency_ = 0;
   uint64_t submitted_ = 0;
-  uint64_t last_presentation_ = 0;
-  uint64_t next_input_retire_ = 0;
   uint64_t handoff_submitted_ = 0;
   std::atomic_uint64_t allocation_bytes_ = 0;
   SnapshotRoomWatch snapshot_room_watch_;

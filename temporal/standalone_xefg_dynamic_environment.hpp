@@ -185,12 +185,8 @@ class DynamicReturnClock {
       return limits;
     }
 
-    const auto first = pictures.phases[1].owner;
-    // The managed legacy 2x writer is Nexus even with its timer off. Only actual software
-    // pacing or an accepted NVIDIA batch makes the native return unsuitable for FRL learning.
-    // A single SL proxy return can also span multiple images.
-    const bool timed_by_output = pictures.gate_installed || pictures.software_waited || first == PacingOwner::NVIDIA_DRIVER
-        || pictures.streamline_presented != 0;
+    // A Nexus timer can space native returns independently of an external limit.
+    const bool timed_by_output = pictures.gate_installed || pictures.software_waited;
     const auto observe = [&](uint32_t phase) {
       if ((pictures.mask & (1u << phase)) == 0) return;
       const auto& picture = pictures.phases[phase];
@@ -202,8 +198,6 @@ class DynamicReturnClock {
       const auto as_time = [](int64_t qpc) { return Clock::time_point(std::chrono::duration_cast<Clock::duration>(
           std::chrono::nanoseconds(sdk_direct::internal::ToNs(qpc)))); };
       const auto returned = as_time(picture.returned);
-      // A successful NVAPI batch may itself space the native returns.
-      // It cannot establish an independent limiter, but can disconfirm one.
       const bool confirmed = clock_.OutputFps() != 0;
       clock_.Observe(profile_, last_, as_time(picture.entered), returned, phase,
                      nexus == 0 && !timed_by_output && !last_metered_, period);
