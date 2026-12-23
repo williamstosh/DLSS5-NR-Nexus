@@ -2185,9 +2185,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       {
         using renodx::addons::dlss5::temporal_backend::PacingOwner;
         const auto& tensor = runtime::kSetXeFGTensorCore;
-        click(items.at(toggle_id(tensor)));
+        const auto method = ImHashStr("fg_method_group", 0, fg_window->ID);
+        const auto id = toggle_id(tensor);
+        check(items.at(id).rect.Min.y >= items.at(method).rect.Max.y
+                  && items.at(id).rect.Max.y < items.at(fixed_choice_id).rect.Min.y,
+              "the single Tensor control sits directly below output settings and above multiplier controls");
+        const bool was_on = tensor.Get() != 0.f;
+        click(items.at(id));
         settle();
-        check(runtime::ReadPresentRestoreRaw(tensor.key) == "1", "Tensor request is saved independently of output method");
+        check(runtime::ReadPresentRestoreRaw(tensor.key) == (was_on ? "0" : "1"),
+              "the real Tensor switch saves independently of output method");
+        if (was_on) {
+          click(items.at(id));
+          settle();
+        }
         {
           renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
           auto& receipt = *runtime::present_streams.at(window).temporal_xefg_ui;

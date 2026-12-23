@@ -38327,6 +38327,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       }
       ImGui::TreePop();
     }
+    if (algorithm == panel::Algorithm::XESS) {
+      ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)",
+          "Accelerate supported XeSS-FG operations on NVIDIA RTX. Requires xefg_cuda_layers.fatbin. Restart the game to apply.", true);
+      if (intel && actual.owner == panel::Owner::NEXUS_XEFG && intel->tensor_requested) {
+        ImGui::TextWrapped("%s", ui::Tr(intel->tensor_active
+            ? "Tensor Cores used in this window." : "No Tensor Core activity detected in this window."));
+      }
+    }
   }
   const bool active_streamline = actual.enabled.value_or(false) && actual.owner == panel::Owner::NEXUS_DLSS_MFG;
   const bool streamline_controls = active_streamline || dlss_controls;
@@ -38502,7 +38510,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       && (!private_live || actual.dlss_rate->delivered == actual.vfg_applied_multiplier);
   bool vfg_model_pending = false;
   if (dlss_controls && mfg_modes) {
-    constexpr const char* kRestart = "The change takes effect after restarting the game.";
     const bool dynamic = kSetDlssMfgDynamic.Get() != 0.f;
     std::array<const char*, panel::kDlssMfgMultipliers.size() + 1> choices{};
     std::copy_n(panel::kDlssMfgMultipliers.begin(), mfg_modes, choices.begin());
@@ -38535,9 +38542,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
                     {}, std::span(values).first(mfg_modes + 1));
     }
     const auto model = dlss_mfg_model.load(std::memory_order_relaxed);
-    if (model == 1) {
-      ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)", kRestart, true);
-    } else if (model == panel::kDlssMfgVfgModel) {
+    if (model == panel::kDlssMfgVfgModel) {
       vfg_model_pending = !draw_vfg_model(vfg_group);
     }
   } else if (vfg_controls) {
@@ -38768,12 +38773,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       if (observed.last_sdk_count_valid) {
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);
       }
-    }
-    ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)",
-        "Accelerate supported XeSS-FG operations on NVIDIA RTX. Requires xefg_cuda_layers.fatbin. Restart the game to apply.", true);
-    if (xefg_window && intel->tensor_requested) {
-      ImGui::TextWrapped("%s", ui::Tr(intel->tensor_active
-          ? "Tensor Cores used in this window." : "No Tensor Core activity detected in this window."));
     }
     if (game_sl) {
       ToggleSetting(text, kSetNativeReflexToXeLL, "Use XeLL instead of Reflex (experimental)", "Restart required", true);
