@@ -212,7 +212,7 @@ static DWORD WINAPI Listen(void* argument) {
               response = Error(id, "transport_stopped", "The control listener was stopped.");
             } else {
               request = std::make_shared<Request>();
-              if (request->completed.value == nullptr) return 0;
+              if (request->completed.value == nullptr || request->callback_idle.value == nullptr) return 0;
               request->payload = std::move(payload);
               request->id = id;
               request->deadline_ms = request_deadline_ms;
