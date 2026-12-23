@@ -63,12 +63,13 @@ int main() {
   Check(m.attributed && m.fresh && m.hardware_only && m.submitted == 3 && m.presented == 2 && m.discarded == 1
             && m.displayed == 4 && m.base == 2 && m.generated == 2 && m.complete_groups == 2, "submit/display/type coverage");
   Check(m.latest_complete_multiplier == 2u && Near(m.effective_multiplier, 2) && Near(m.fps, 1000)
-            && m.intervals == 3 && Near(m.interval_p95_ms, 1), "multi-display receipt, actual cadence and ratio");
+            && m.intervals == 3 && Near(m.interval_p50_ms, 1) && Near(m.interval_p95_ms, 1) && Near(m.interval_p99_ms, 1)
+            && Near(m.displayed_base_fps, 500), "multi-display receipt, actual cadence and ratio");
   Check(m.pcl_samples == 2 && Near(m.pcl_median_ms, 2.5) && !m.one_percent_low, "only B token-to-scan PCL, no sparse 1% LOW");
   Check(Near(m.latest_interval_ms, 1) && m.interval_begin_qpc == 3100 && m.interval_end_qpc == 4100,
         "fully hardware trend exposes exactly one observed interval bounded by two scan QPCs");
   m = a.Snapshot(4200, false);
-  Check(m.fps && !m.pcl_samples && !m.pcl_median_ms && !m.interval_p95_ms && !m.latest_interval_ms && !m.interval_end_qpc, "basic HUD skips extended statistics");
+  Check(m.fps && !m.pcl_samples && !m.pcl_median_ms && !m.displayed_base_fps && !m.interval_p50_ms && !m.interval_p95_ms && !m.interval_p99_ms && !m.latest_interval_ms && !m.interval_end_qpc, "basic HUD skips extended statistics");
   Present(&a, 4500, 'S', 1);
   Display(&a, 4500, 5100, 'R', "H 0 1 96", 100, 42, " 0 0 0 5050");
   Present(&a, 5200, 'S', 1);
