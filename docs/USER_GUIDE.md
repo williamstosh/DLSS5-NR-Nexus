@@ -197,7 +197,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Checking HDR brightness.** Use **Lilium's HDR analysis** (`lilium__hdr_and_sdr_analysis.fx`, in RHI's **Lilium HDR Shaders** pack). Put it after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. The reading describes the image at that point in the effects list, before later overlays or generated frames.
 
-**Development build (unreleased).** New profiles start with frame generation off, Nexus FG input and XeSS-FG selected. Choose an algorithm; open **Output method** only to pick the presenter yourself. **Pending detection** means Nexus has saved your choice but hasn’t confirmed which method this game can use. After restarting, check **This window** for the active method. Nexus prefers compatible Streamline output and keeps a method you choose explicitly, even if it’s unavailable.
+**Development build (unreleased).** New profiles start with frame generation off, Nexus FG input and XeSS-FG selected. Choose an algorithm; open **Output method** only to pick the presenter yourself. **Pending confirmation** means Nexus has saved your choice but hasn’t confirmed which method this game can use. After restarting, check **This window** for the active method. Nexus prefers compatible Streamline output and keeps a method you choose explicitly, even if it’s unavailable.
 
 | FG algorithm | Output method | When to choose it |
 | --- | --- | --- |
@@ -1079,7 +1079,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **核对 HDR 亮度。** 使用 **Lilium's HDR analysis**（`lilium__hdr_and_sdr_analysis.fx`，属于 RHI 的 **Lilium HDR Shaders** 特效包）。把它放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。读数对应列表中该位置的画面，后续叠层和生成帧不在测量范围内。
 
-**开发版（尚未发布）。** 新配置默认关闭补帧，输入为 Nexus FG，首选 XeSS-FG。选好算法即可；只有想手动指定时，才需要展开「输出方式」。「待检测」表示已记住你选的算法，游戏可用的送显方式尚未确认。重启后看「本局」确认实际生效的方式。兼容时优先推荐 Streamline；手动指定的方式即使暂不可用也会保留。
+**开发版（尚未发布）。** 新配置默认关闭补帧，输入为 Nexus FG，首选 XeSS-FG。选好算法即可；只有想手动指定时，才需要展开「输出方式」。「待确认」表示已记住你选的算法，游戏可用的送显方式尚未确认。重启后看「本局」确认实际生效的方式。兼容时优先推荐 Streamline；手动指定的方式即使暂不可用也会保留。
 
 | 补帧算法 | 输出方式 | 适用场景 |
 | --- | --- | --- |
