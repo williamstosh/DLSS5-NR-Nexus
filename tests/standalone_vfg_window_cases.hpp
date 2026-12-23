@@ -1684,7 +1684,7 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
               active->physical_bound = true;
               const auto initialized = (active->fake_worker
                   ? window_owner->Initialize(info->queue, physical.Get(), info->color_space, nullptr, &RunWorker,
-                                             active->model_queue.Get(), nullptr, nullptr, nullptr, active->streamline)
+                                             active->model_queue.Get(), nullptr, nullptr, active->streamline)
                   : window_owner->Initialize(info->queue, physical.Get(), info->color_space, info->library_path));
               if (FAILED(initialized)) {
                 return backend::WindowResult::FAILED;
@@ -2288,7 +2288,7 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
       {
         vfg::Window owner(+[]() noexcept { return active->settings; });
         Check(owner.Initialize(gpu->queue.Get(), test.physical.Get(), color_space, nullptr, &RunWorker,
-                               nullptr, nullptr, nullptr, graphics_context, session) == S_OK
+                               nullptr, nullptr, graphics_context, session) == S_OK
                   && owner.AdoptStreamline() == session.get() && ready.wait_for(5s) == std::future_status::ready,
               "VFG Streamline adopts the new session on the exact graphics device");
         for (uint64_t sequence = 1; sequence <= 2; ++sequence) {

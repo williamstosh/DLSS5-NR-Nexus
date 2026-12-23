@@ -9,7 +9,6 @@
 #include <span>
 #include <stdexcept>
 
-#include "../temporal/standalone_vfg_flip_meter.hpp"
 #include "../temporal/standalone_vfg_opportunities.hpp"
 #include "../temporal/standalone_vfg_pacing.hpp"
 #include "../temporal/standalone_vfg_playout.hpp"
@@ -595,7 +594,7 @@ inline void CheckRollingPhysicalLimit() {
     constexpr uint64_t external = (3ull << 32) | 116;
     // Stray #1997: exact receipt looked like a 21.86-ms tail although the
     // complete source was still in flight. It still owns a physical call.
-    samples.Record(start + 306us, 6031, 0, {}, 0, start + 497us, external, false, true);
+    samples.Record(start + 306us, 6031, 0, {}, 0, start + 497us, external, true);
     samples.Record(start + 32ms, 6032, 0, {}, 0, start + 34ms, external);
     const auto* waiting = samples.Match(6031, start + 22354us, start + 34ms);
     const auto* ready = samples.Match(6032, start + 34596us, start + 35ms);
@@ -1525,369 +1524,6 @@ inline void CheckDriverGrants() {
 }
 
 inline void Run() {
-  using renodx::addons::dlss5::temporal_backend::standalone_vfg::ContinueFlipMeter;
-  using renodx::addons::dlss5::temporal_backend::standalone_vfg::FlipMeterHandoff;
-  using renodx::addons::dlss5::temporal_backend::standalone_vfg::FlipMeterPlan;
-  using renodx::addons::dlss5::temporal_backend::standalone_vfg::PlanFlipMeter;
-  {
-    constexpr double p = 1000. / 116;
-    std::array phases{
-        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 4.},
-        playout::Phase{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 13., .tail_ms = .5},
-        playout::Phase{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 8., .tail_ms = .5}};
-    const std::array open{2., 14., 19., 24.};
-    const std::array blocked_second{2., 17., 19., 24.};
-    auto plan = PlanFlipMeter(4, 6., 8.65, p, 33., phases, open);
-    Check(plan && !PlanFlipMeter(4, 6., 8.65, p, 33., phases, blocked_second),
-          "metered whole batch ignored an intermediate rolling grant");
-    Check(plan->ReanchorFirst(6.1) && !plan->ReanchorFirst(7.1),
-          "late request accepted a batch that spends the existing B deadline");
-    const auto remainder = std::span(phases).subspan(1);
-    FlipMeterHandoff handoff{.now = 13., .call_floor = 13., .base_due = 33., .base_tail = 1., .base_call_floor = 24., .base_call_tail = .2};
-    const auto wait = ContinueFlipMeter(*plan, 2, handoff, remainder);
-    Check(wait && wait->action == playout::Action::WAIT && wait->wake_at && *wait->wake_at < 15.,
-          "published first picture required all phases ready or did not bound the next phase");
-    phases[1].state = playout::PhaseState::READABLE;
-    const auto image = ContinueFlipMeter(*plan, 2, handoff, remainder);
-    handoff.now = 16.;
-    Check(image && image->phase == 2 && !ContinueFlipMeter(*plan, 2, handoff, remainder),
-          "metered continuation used a picture after the preparation window");
-    handoff.now = 13.;
-    handoff.base_due = 31.;
-    Check(!ContinueFlipMeter(*plan, 2, handoff, remainder), "metered continuation infringed an existing B window");
-    handoff.now = handoff.call_floor = handoff.base_call_floor = 30.;
-    handoff.base_due = 33.;
-    const auto base = ContinueFlipMeter(*plan, 4, handoff, {});
-    handoff.now = 32.;
-    Check(base && base->action == playout::Action::BASE && !ContinueFlipMeter(*plan, 4, handoff, {}),
-          "metered final B missed its physical estimate instead of taking the ordinary path");
-
-    constexpr double r = 1000. / 120;
-    const std::array fixed{playout::Opportunity{r, 0.}, playout::Opportunity{2 * r, r},
-                           playout::Opportunity{3 * r, 2 * r}, playout::Opportunity{4 * r, 3 * r}};
-    const auto fixed_plan = PlanFlipMeter(4, r, r, r, 4 * r, phases, open, fixed);
-    Check(fixed_plan && fixed_plan->DisplayAt(0) == 4 * r,
-          "valid fixed slots vanished when the float batch interval was marshalled");
-    Check(!PlanFlipMeter(4, r, r, r, 4 * r, phases, open, std::span(fixed).last(3)),
-          "fixed metering reused the same refresh or counted a missing one");
-  }
-  {
-    // Stray 4x/116, source 1135. Only I1 is published at this decision;
-    // the later values are forecasts and must not be treated as readable.
-    constexpr double period = 1000. / 116;
-    constexpr double software_first = 27.700, due = 50.598;
-    constexpr double hardware_first = 20.6741 + .15 + 2.7798;
-    const std::array phases{
-        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 20.6741},
-        playout::Phase{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 23.8, .tail_ms = 7.0},
-        playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 28., .tail_ms = 7.0}};
-    const std::array early_floors{10., 15., 21., 28.};
-    const std::array blocked_second{10., 34., 35., 36.};
-    const auto hardware = PlanFlipMeter(4, software_first, 35.148 / 4, period, due, phases, early_floors, {}, hardware_first);
-    Check(!PlanFlipMeter(4, software_first, 35.148 / 4, period, due, phases, early_floors)
-              && hardware && hardware->DisplayAt(1) == hardware_first && hardware->DisplayAt(0) <= due,
-          "VFG continues on the verified hardware clock instead of throwing out a batch at the ordinary display target");
-    Check(!PlanFlipMeter(4, software_first, 35.148 / 4, period, due, phases, blocked_second, {}, hardware_first)
-              && !PlanFlipMeter(4, software_first, 35.148 / 4, period, 48.9, phases, early_floors, {}, hardware_first)
-              && !PlanFlipMeter(4, 33.915, 29.563 / 4, period, 50.968, phases, early_floors, {}, 27.1108 + .16 + 2.1134),
-          "VFG still rejects a hard rolling floor or a tighter retained B or late first-picture window");
-  }
-  {
-    // Stray source 1138: the old I3 and B ordinals open separate rolling
-    // call floors. I3 publication may wake recording before its call floor.
-    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 34.655296f, .first_display = 26.275, .base_due = 52.267};
-    playout::Phase i3{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .tail_ms = 12.40,
-                      .call_to_scan_ms = 1.95, .physical_submit_ms = .193};
-    FlipMeterHandoff handoff{.now = 21.9427, .call_floor = 41.5884, .base_due = 52.267, .base_tail = 8.005,
-                             .base_call_floor = 44.2618, .base_call_tail = 8.};
-    const auto wait = ContinueFlipMeter(plan, 3, handoff, std::span(&i3, 1));
-    Check(wait && wait->wake_at && *wait->wake_at > 24.1543 && *wait->wake_at < handoff.call_floor,
-          "a delayed native quota destroyed the still-legal preparation window");
-    handoff.now = 24.1543;
-    i3.state = playout::PhaseState::READABLE;
-    const auto image = ContinueFlipMeter(plan, 3, handoff, std::span(&i3, 1));
-    Check(image && image->phase == 3 && image->call_at == handoff.call_floor
-              && handoff.call_floor + i3.tail_ms > *image->display_at,
-          "metered preparation must be early without making an early native call or charging copy twice");
-    auto tight = handoff;
-    tight.call_floor = 42.;
-    Check(!ContinueFlipMeter(plan, 3, tight, std::span(&i3, 1)), "true late I call was allowed to spend the driver slot");
-    tight = handoff;
-    tight.base_call_floor = 51.;
-    Check(!ContinueFlipMeter(plan, 3, tight, std::span(&i3, 1)), "an early copy displaced B's true physical allowance");
-    handoff.now = 42.3;
-    handoff.call_floor = handoff.base_call_floor;
-    const auto base = ContinueFlipMeter(plan, 4, handoff, {});
-    Check(base && base->call_at == handoff.base_call_floor && handoff.call_floor + handoff.base_tail > *base->display_at,
-          "a future B call floor must not also delay recording the same B");
-
-    const FlipMeterPlan early_base{.outputs = 4, .batch_ms = 34.4f, .first_display = 10., .base_due = 50.};
-    const auto early_handoff = FlipMeterHandoff{.now = 20., .call_floor = 26., .base_due = 50., .base_tail = 13.,
-                                                .base_call_floor = 32., .base_call_tail = 2.};
-    i3.tail_ms = .4;
-    i3.call_to_scan_ms = .2;
-    Check(!ContinueFlipMeter(early_base, 3, early_handoff, std::span(&i3, 1)),
-          "preparing I must leave B's reserved driver slot, not merely its later expiration");
-  }
-  {
-    // FRL holds real acceptance until a driver grant, while the same work can
-    // be recorded and the native call can start inside the existing lead.
-    constexpr double p = 1000. / 116;
-    const playout::PresentationWork work{.record_ms = .2, .gpu_copy_ms = 2., .submit_ms = .2, .after_receipt_ms = .3};
-    const playout::DriverReturnBudget driver{.period_ms = p, .last_return = 11., .image = work, .base = work};
-    const auto external_entry = driver.EntryFloor(work, 0., driver.last_return);
-    const auto external_grant = driver.last_return + p;
-    const auto projected = driver.Project(work, 13., 0., driver.last_return);
-    using renodx::addons::dlss5::temporal_backend::standalone_vfg::FlipMeterDisplayAfterCall;
-    Check(projected.submit_at == external_entry && projected.submit_at < external_grant
-              && projected.accepted_at == external_grant
-              && FlipMeterDisplayAfterCall(external_entry, .5, .2, external_grant) == projected.display_at,
-          "VFG metering reuses the real FRL admission instead of waiting or budgeting it twice");
-
-    constexpr auto frl = (1ull << 32) | 116;
-    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 34.483f, .first_display = 11.3, .base_due = 39., .external_clock = frl};
-    const playout::Phase i2{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 13., .tail_ms = 2.5,
-                            .call_to_scan_ms = .5, .physical_submit_ms = .2};
-    FlipMeterHandoff handoff{.now = 13., .call_floor = external_entry, .base_due = 39., .base_tail = 2.5,
-                             .base_call_floor = 0., .base_call_tail = .5, .accepted_floor = external_grant,
-                             .base_accepted_floor = driver.last_return + 3 * p, .base_submit = .2};
-    const auto ok = ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1));
-    Check(ok && ok->phase == 2 && ok->call_at == external_entry, "VFG canceled a lawful metered phase behind FRL");
-    handoff.first_scan_floor = plan.DisplayAt(2);
-    Check(ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)).has_value(),
-          "a metered I can use its actual synchronized opportunity");
-    handoff.first_scan_floor = plan.DisplayAt(2) + .1;
-    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)),
-          "a new same-window full-scan bound can invalidate a proposed metered slot");
-    handoff.first_scan_floor.reset();
-    handoff.accepted_floor += 1.;
-    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)), "VFG counted a DXGI entry as the actual external grant");
-    handoff.accepted_floor = external_grant;
-    handoff.base_accepted_floor += 1.;
-    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)), "VFG reserved a phase without its true external B grant");
-
-    const FlipMeterPlan advanced{.outputs = 4, .batch_ms = 34.483f, .first_display = 10., .base_due = 39., .external_clock = frl};
-    const playout::Phase i3{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 14., .tail_ms = 2.5,
-                            .call_to_scan_ms = .4, .physical_submit_ms = .2};
-    handoff = {.now = 14., .call_floor = 26.6, .base_due = 39., .base_tail = 2.5, .base_call_floor = 0., .base_call_tail = 1.2,
-               .accepted_floor = 11.4 + p, .base_accepted_floor = 11.4 + 2 * p, .base_submit = .2};
-    Check(!ContinueFlipMeter(advanced, 3, handoff, std::span(&i3, 1)),
-          "VFG fed a late I through an early fictional external grant for the following B");
-  }
-  {
-    // Source 1122's preceding return was 14.0475ms and the ordinary I1
-    // projection 28.967ms. Later phase forecasts here price the same prefix.
-    constexpr double period = 1000. / 116;
-    constexpr double due = 51.326;
-    const double first_grant = 14.0475 + period;
-    std::array phases{
-        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 21.185},
-        playout::Phase{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 26., .tail_ms = 8.},
-        playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 31., .tail_ms = 8.}};
-    const std::array openings{first_grant + .664, first_grant + period + .664,
-                              first_grant + 2 * period + .664, first_grant + 3 * period + .244};
-    const auto first = openings.front();
-    const auto metered = PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first, true);
-    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first)
-              && metered && metered->DisplayAt(1) == first && metered->DisplayAt(0) <= due,
-          "a qualified external tearing batch must not inherit the separate compositor tail");
-    auto blocked = openings;
-    blocked[3] = due + .01;
-    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, blocked, {}, first, true),
-          "the live B projection still has to fit the frozen deadline");
-    phases[2].state = playout::PhaseState::UNAVAILABLE;
-    Check(!PlanFlipMeter(4, 28.967, period, period, due, phases, openings, {}, first, true),
-          "an external allowance cannot replace a real phase");
-  }
-  {
-    // Source 1105: both remaining I were readable when the first native
-    // returned, and the next three driver grants could still finish before B.
-    constexpr double p = 1000. / 116;
-    constexpr auto frl = (5ull << 32) | 116;
-    FlipMeterPlan plan{.outputs = 4, .batch_ms = 34.482761f, .first_display = 24.673,
-        .base_due = 51.560, .external_clock = frl};
-    playout::Phase i2{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 20.8476,
-        .tail_ms = 6.8, .call_to_scan_ms = 3.02, .physical_submit_ms = 1.191};
-    const playout::PresentationWork work{.record_ms = .10, .gpu_copy_ms = 5.598841, .submit_ms = 1.191, .after_receipt_ms = .244};
-    playout::DriverReturnBudget grants{.period_ms = p, .last_return = 23.0592, .image = work, .base = work};
-    FlipMeterHandoff handoff{.now = 23.067, .call_floor = 29.492, .base_due = 51.560, .base_tail = 7.524,
-        .base_call_floor = 0., .base_call_tail = 1.83, .accepted_floor = grants.last_return + p,
-        .base_accepted_floor = grants.last_return + 3 * p, .base_submit = 1.191};
-    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1)), "the old nominal scan can reject the 1105 input");
-    plan.external_tearing = true;
-    std::optional<double> latest_call;
-    const auto image = ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1), &grants, &latest_call);
-    Check(image && image->phase == 2 && image->call_at == handoff.call_floor && latest_call && *latest_call < 33.,
-          "the same real I and remaining grants can keep the batch without moving B");
-    handoff.base_due = 49.;
-    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1), &grants),
-          "a new ready successor that takes away B's end still defeats an optional I");
-    handoff.base_due = 51.560;
-    i2.state = playout::PhaseState::IN_FLIGHT;
-    const auto wait = ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1), &grants);
-    Check(wait && wait->wake_at && !wait->call_at && *wait->wake_at < *latest_call,
-          "wait only for a real publication before the last possible copy");
-    handoff.now = *latest_call + .01;
-    Check(!ContinueFlipMeter(plan, 2, handoff, std::span(&i2, 1), &grants),
-          "a late unpublished image cannot keep a metered slot alive");
-
-    // Source 1112 after I3. Resetting here did not advance B's next physical
-    // grant, and its copy was already complete at native entry.
-    const auto base_submit_at = 47.6678, preceding_return = 40.999;
-    plan = {.outputs = 4, .batch_ms = 34.800201f, .first_display = 26.45,
-        .base_due = 52.807, .external_clock = frl, .external_tearing = true};
-    grants.last_return = preceding_return;
-    grants.base = work.WithCopyProgress(true, true);
-    handoff = {.now = base_submit_at, .call_floor = base_submit_at, .base_due = 52.807,
-        .base_tail = 1.83, .base_call_floor = 0., .base_call_tail = 1.83};
-    const auto base = ContinueFlipMeter(plan, 4, handoff, {}, &grants);
-    const auto old_slot = plan.DisplayAt(0);
-    Check(base && base->action == playout::Action::BASE && base->call_at == base_submit_at
-              && base->display_at && *base->display_at < old_slot,
-          "the promised terminal B should take the existing real grant without a reset");
-    handoff.base_due = 49.;
-    const auto owed = ContinueFlipMeter(plan, 4, handoff, {}, &grants);
-    Check(owed && owed->call_at == base->call_at && owed->phase == 0,
-          "do not postpone the only remaining real B or insert an extra frame when its deadline tightens");
-  }
-  {
-    // cd9 result, source 1110: actual first FRL grant ~25.758ms; a prior
-    // same-clock B report left a 1.0972ms residual, but no positive I tail.
-    constexpr double period = 1000. / 116;
-    constexpr double first = 25.758, due = 54.500, base_residual = 1.0972;
-    constexpr std::array stages{
-        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 18.716},
-        playout::Phase{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 21.027},
-        playout::Phase{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 23.137}};
-    const std::array earliest{first, first + period, first + 2 * period, first + 3 * period + base_residual};
-    const auto meter = PlanFlipMeter(4, first, period, period, due, stages, earliest, {}, first, true);
-    Check(!PlanFlipMeter(4, first, period, period, due, stages, earliest, {}, first)
-              && meter && meter->DisplayAt(1) == first && meter->DisplayAt(0) >= earliest.back()
-              && meter->DisplayAt(0) <= due && meter->Step() > 8.98 && meter->Step() < 9.,
-          "use the legal batch interval instead of rejecting an arbitrary preferred spacing");
-    auto later = earliest;
-    later[1] = first + 9.2;
-    const auto room = PlanFlipMeter(4, first, period, period, due, stages, later, {}, first, true);
-    Check(room && room->DisplayAt(2) >= later[1] && room->DisplayAt(0) <= due
-              && !PlanFlipMeter(4, first, period, period, first + 3 * 9.19, stages, later, {}, first, true),
-          "the solution must honor every projected slot, not only the terminal B");
-  }
-  {
-    // Uncapped source 1585: the software quote consumes all the interval
-    // remaining after 53.089ms. A later entry cannot reuse that exact quote.
-    constexpr double due = 70.387, source_step = 27.408 / 4.;
-    constexpr std::array phases{
-        playout::Phase{.index = 1, .state = playout::PhaseState::READABLE, .readable_at = 49.895},
-        playout::Phase{.index = 2, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 52.434},
-        playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 60.989}};
-    constexpr std::array open{51.802, 54.141, 62.696, 64.};
-    auto old = PlanFlipMeter(4, 53.089, source_step, 0., due, phases, open);
-    auto prepared = PlanFlipMeter(4, 53.089, source_step, 0., due, phases, open, {}, 51.955, false, true);
-    Check(old && !old->ReanchorFirst(53.089 + .05)
-              && prepared && prepared->uncapped_tearing && prepared->ReanchorFirst(51.802 + .05)
-              && prepared->DisplayAt(0) <= due && prepared->DisplayAt(3) >= open[2],
-          "quote a prepared uncapped first frame with room for the physical entry and keep the original B");
-    auto unavailable = open;
-    unavailable[2] = 66.;
-    Check(!PlanFlipMeter(4, 53.089, source_step, 0., due, phases, unavailable, {}, 51.955, false, true)
-              && !PlanFlipMeter(4, 53.089, source_step, 0., 68.05, phases, open, {}, 51.955, false, true),
-          "a late third image or an earlier competing B independently prevents quoting a full batch");
-  }
-  {
-    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 26.410112f, .first_display = 52.563,
-                             .base_due = 72.371, .uncapped_tearing = true};
-    constexpr std::array images{
-        playout::Phase{.index = 2, .state = playout::PhaseState::READABLE, .readable_at = 53.03,
-                      .tail_ms = 2.21, .submit_tail_ms = .33, .call_to_scan_ms = 2.08, .physical_submit_ms = .20},
-        playout::Phase{.index = 3, .state = playout::PhaseState::IN_FLIGHT, .readable_at = 61.71,
-                      .tail_ms = 2.4, .submit_tail_ms = .37, .call_to_scan_ms = 2.18, .physical_submit_ms = .20}};
-    FlipMeterHandoff handoff{.now = 53.04, .call_floor = 0., .base_due = 72.371, .base_tail = 3.35,
-                            .base_call_floor = 0., .base_call_tail = 2.3, .wake_tail_ms = .10,
-                            .image_copy = {.gpu_copy_ms = 1., .display_ms = .2},
-                            .base_copy = {.record_ms = .45, .gpu_copy_ms = 2.05, .display_ms = .85}};
-    std::optional<double> latest;
-    const auto i2 = ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest);
-    Check(i2 && i2->action == playout::Action::IMAGE && i2->call_at && *i2->call_at > 58.64
-              && *i2->call_at < 58.69 && latest && *latest > *i2->call_at,
-          "do not turn a ready second frame into an immediate flip on the uncapped driver batch");
-    auto mixed_composition = images;
-    mixed_composition.front().call_to_scan_ms = 11.16;
-    const auto no_compositor_tail = ContinueFlipMeter(plan, 2, handoff, mixed_composition);
-    Check(no_compositor_tail && no_compositor_tail->call_at == i2->call_at,
-          "ordinary display tail cannot move the offer of a prepared driver picture");
-    handoff.now = 59.40;
-    const auto after_wake = ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest);
-    Check(after_wake && after_wake->call_at && *after_wake->call_at >= 59.40 && latest && *latest > *after_wake->call_at,
-          "a miss of the soft source target must not reset a physically feasible batch");
-    handoff.now = 53.04;
-    handoff.base_due = 60.4;
-    Check(!ContinueFlipMeter(plan, 2, handoff, images, nullptr, &latest),
-          "a later image not expected before an actually competing B cannot consume B's turn");
-    auto earlier_images = images;
-    earlier_images[1].state = playout::PhaseState::READABLE;
-    earlier_images[1].readable_at = 53.04;
-    const auto early = ContinueFlipMeter(plan, 2, handoff, earlier_images, nullptr, &latest);
-    Check(early && early->call_at && *early->call_at < 58.64 && *early->call_at >= handoff.now
-              && latest && *latest > *early->call_at,
-          "a tighter B keeps the same hardware batch when the real earlier image can fit");
-    handoff.now = 63.10;
-    handoff.base_due = 72.371;
-    handoff.base_copy.record_ms = 0.;
-    handoff.base_copy.submit_ms = handoff.base_call_tail = .2;
-    handoff.prepared_copy_ready_at = handoff.now;
-    const auto base = ContinueFlipMeter(plan, 4, handoff, {}, nullptr, &latest);
-    Check(base && base->action == playout::Action::BASE && base->call_at && *base->call_at > 72.06
-              && latest && *latest > *base->call_at,
-          "a prepared terminal B must not erase the last interval of an uncapped batch");
-    handoff.base_due = 67.;
-    const auto earlier_base = ContinueFlipMeter(plan, 4, handoff, {});
-    Check(earlier_base && earlier_base->call_at && *earlier_base->call_at < 66.9
-              && earlier_base->display_at && *earlier_base->display_at == 67.,
-          "the same terminal B can advance when a newly ready successor narrows its time");
-
-    playout::Phase last{.index = 3, .state = playout::PhaseState::READABLE, .readable_at = 66.,
-                       .copy_enqueued = true, .call_to_scan_ms = 6., .physical_submit_ms = .2};
-    handoff.now = 66.;
-    handoff.base_due = 72.2;
-    handoff.base_call_tail = 1.;
-    handoff.base_copy = {.record_ms = .15, .gpu_copy_ms = 2., .display_ms = 1.};
-    handoff.prepared_copy_ready_at = 71.;
-    Check(!ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)),
-          "an unretired image copy cannot leave its serial GPU work for the same terminal B");
-    last.copy_retired = true;
-    handoff.prepared_copy_ready_at = handoff.now;
-    Check(ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)).has_value(),
-          "a retired copy leaves no duplicate GPU charge when B still fits");
-    last.copy_enqueued = last.copy_retired = false;
-    handoff.image_copy.gpu_copy_ms = 1.;
-    handoff.prepared_copy_ready_at.reset();
-    handoff.copy_queue_ready_at = 69.;
-    Check(!ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)),
-          "the last accepted image can still owe its predecessors' serial queue work");
-    handoff.copy_queue_ready_at = handoff.now;
-    Check(ContinueFlipMeter(plan, 3, handoff, std::span(&last, 1)).has_value(),
-          "observation of that exact retirement removes old queue work within the same batch");
-  }
-  {
-    // Stray source 1620: a completed B was switched back to software even
-    // though this batch still owed it and the original B window was open.
-    const FlipMeterPlan plan{.outputs = 4, .batch_ms = 23.468843f, .first_display = 52.138,
-                             .base_due = 69.740, .uncapped_tearing = true};
-    FlipMeterHandoff handoff{.now = 65.268, .call_floor = 0., .base_due = 69.740, .base_tail = 5.2,
-                             .base_call_floor = 0., .base_call_tail = 5.2,
-                             .base_copy = {.submit_ms = .169, .display_ms = 3.48},
-                             .prepared_copy_ready_at = 64.681};
-    std::optional<double> latest;
-    const auto owed = ContinueFlipMeter(plan, 4, handoff, {}, nullptr, &latest);
-    Check(owed && owed->action == playout::Action::BASE && owed->call_at == handoff.now
-              && latest && *latest > handoff.now,
-          "the software display estimate cannot reset a retired original B with physical time left");
-    handoff.prepared_copy_ready_at = 69.741;
-    Check(!ContinueFlipMeter(plan, 4, handoff, {}), "true remaining B copy work must fit the same frozen deadline");
-    handoff.prepared_copy_ready_at = 64.681;
-    handoff.now = 69.60;
-    Check(!ContinueFlipMeter(plan, 4, handoff, {}), "a completed B does not make a missed native deadline feasible");
-  }
   CheckDriverGrants();
   {
     using namespace playout;
@@ -1926,7 +1562,7 @@ inline void Run() {
         clock.Observe(116, last, last + (i % 2 ? 6100us : 700us), next, i % 3, true, scan);
         last = next;
       }
-      Check(!clock.OutputFps() && clock.ReadyForFlipMeter(116),
+      Check(!clock.OutputFps(),
             "ordinary 120-Hz synchronized returns must not claim an unbound 116-FPS profile");
       Check(vfg::PhysicalReturnCadence::Tolerance(vfg::PhysicalReturnCadence::Period(60), scan) == vfg::Clock::duration{},
             "indistinguishable synchronized return periods are not positive FRL evidence");
@@ -1952,30 +1588,19 @@ inline void Run() {
     }
     {
       vfg::PhysicalReturnCadence clock;
-      Check(clock.ReadyForFlipMeter(0) && !clock.ReadyForFlipMeter(116),
-            "VFG treated a configured but unverified profile as either no limiter or an active one");
+      Check(clock.OutputFps() == 0, "an unverified external limiter is not active");
       auto last = initial;
-      for (const bool learn : {false, true}) {
-        for (uint32_t i = 0; i < 6; ++i) {
-          const auto next = last + period;
-          clock.Observe(116, last, last + (i % 2 ? 6100us : 700us), next, i % 3, learn);
-          last = next;
-        }
-        Check(clock.ReadyForFlipMeter(116) == learn && (clock.OutputFps() == 116) == learn,
-              "VFG confirmed an external cap from its own flip meter instead of separate native evidence");
+      for (uint32_t i = 0; i < 6; ++i) {
+        const auto next = last + period;
+        clock.Observe(116, last, last + (i % 2 ? 6100us : 700us), next, i % 3);
+        last = next;
       }
-      for (uint32_t i = 0; i < 2; ++i) {
-        clock.Observe(116, last, last + 1ms, last + 3ms, i, false);
-        last += 3ms;
-      }
-      Check(!clock.ReadyForFlipMeter(116) && clock.OutputFps() == 0,
-            "VFG combined flip pacing held an invalid external clock instead of returning to ordinary observation");
+      Check(clock.OutputFps() == 116, "alternating physical phases confirm an external limiter");
       for (uint32_t i = 0; i < 2; ++i) {
         clock.Observe(116, last, last + 1ms, last + 3ms, i);
         last += 3ms;
       }
-      Check(clock.ReadyForFlipMeter(116) && clock.OutputFps() == 0,
-            "VFG continued suppressing flip metering when this profile was observed not throttling");
+      Check(clock.OutputFps() == 0, "unthrottled physical returns revoke the external clock");
     }
     {
       vfg::PhysicalReturnCadence clock;
@@ -1984,8 +1609,7 @@ inline void Run() {
         clock.Observe(240, last, last + 9ms, last + 9100us, phase);
         last += 9100us;
       }
-      Check(clock.ReadyForFlipMeter(240) && clock.OutputFps() == 0,
-            "VFG treated a nonbinding profile at this native source cadence as a permanent metering barrier");
+      Check(!clock.OutputFps(), "nonbinding external cap is not reported as active");
     }
     for (auto hint : {0u, 70u, 116u}) {
       auto last = initial;

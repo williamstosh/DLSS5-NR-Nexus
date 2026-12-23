@@ -26,7 +26,7 @@ class AsyncWindow {
 
   HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
                      DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
-                     ID3D12CommandQueue* meter_queue = nullptr, ID3D12Device* graphics_context_device = nullptr,
+                     ID3D12Device* graphics_context_device = nullptr,
                      std::shared_ptr<standalone_xefg::streamline::Session> session = {});
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
@@ -142,7 +142,7 @@ class AsyncWindow {
     uint64_t generation = 0, clock_epoch = 0, external_clock = 0, driver_limit_epoch = 0, source_epoch = 0, nr_workload = 0;
     uintptr_t display_monitor = 0;
     uint32_t model = 0, sync_interval = 0;
-    bool allow_tearing = false, nr_edited = false, prefer_driver = false;
+    bool allow_tearing = false, nr_edited = false;
     dynamic_fg::Limits limits;
     bool operator==(const DynamicScope&) const = default;
   };
@@ -257,7 +257,7 @@ class AsyncWindow {
 
 inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
                                        DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory,
-                                       void (*run_worker)(Worker&), ID3D12CommandQueue* meter_queue,
+                                       void (*run_worker)(Worker&),
                                        ID3D12Device* graphics_context_device,
                                        std::shared_ptr<standalone_xefg::streamline::Session> session) {
   producer_ = producer;
@@ -284,7 +284,7 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   model_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
   device_->CreateCommandQueue(&model_desc, IID_PPV_ARGS(&model_queue));
   result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
-                              (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get(), meter_queue,
+                              (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get(),
                               graphics_context_device, session);
   if (FAILED(result)) return result;
   UpdateSourceSurface(space);
@@ -1025,7 +1025,7 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       .nr_workload = (run.nr_workload != 0 ? run.nr_workload
                       : delivery.nr_edited && state.scope ? state.scope->nr_workload : 0),
       .display_monitor = delivery.display_monitor, .model = delivery.model, .sync_interval = delivery.sync_interval,
-      .allow_tearing = delivery.allow_tearing, .nr_edited = delivery.nr_edited, .prefer_driver = delivery.prefer_driver,
+      .allow_tearing = delivery.allow_tearing, .nr_edited = delivery.nr_edited,
       .limits = delivery.limits};
   const auto returned = delivery.completed;
   if (returned == Clock::time_point{} || returned <= state.last_closed) return;
@@ -1203,12 +1203,9 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
     if (after >= before) gaps[gaps_count++] = Milliseconds(after - before);
     before = after;
   };
-  uint32_t pacing = 0;
   for (uint32_t phase = 1; phase < run.multiplier; ++phase) {
     if ((delivery.accepted & (1u << phase)) == 0) continue;
-    const auto& picture = delivery.pictures[phase];
-    add(picture.returned);
-    pacing |= 1u << static_cast<unsigned>(picture.pacing);
+    add(delivery.pictures[phase].returned);
   }
   if (base_accepted) add(delivery.pictures[0].returned);
   state.last_physical = before;
@@ -1218,7 +1215,7 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
            .source_wait_ms = Milliseconds(slot.prior_source_wait),
            .base_age_ms = Milliseconds(returned - delivery.arrival), .gaps_ms = {gaps.data(), gaps_count},
            .accepted_mask = delivery.accepted, .readable_mask = delivery.gpu_readable, .missing_base = base_accepted ? 0u : 1u,
-           .pacing_mask = pacing},
+           .pacing_mask = ((delivery.accepted & ~1u) != 0 ? 1u << static_cast<unsigned>(PacingOwner::NEXUS) : 0u)},
           run.multiplier, dynamic_fg::Evidence::PHYSICAL)) {
     if (external_unknown || missing_vrr) {
       // A whole interval without this display or bound can close a trial
@@ -1227,12 +1224,6 @@ inline void AsyncWindow::ObserveDynamic(const Slot& slot, const DynamicDelivery&
       state.last_window.reset();
       issued(state.controller.Observe(*feedback, comparison_goal, state.conversion_cost, &state.costs[run.multiplier]));
       return;
-    }
-    // Mixed ownership changes which scores can be compared, not which
-    // changes already failed at this target and workload.
-    if (state.last_window && state.last_window->multiplier == run.multiplier && feedback->pacing_mask != 0
-        && state.last_window->pacing_mask != 0 && state.last_window->pacing_mask != feedback->pacing_mask) {
-      state.controller.InvalidateSamples();
     }
     state.last_window = feedback;
     state.measured_begin = state.sample_begin;
@@ -1415,10 +1406,6 @@ inline void AsyncWindow::Consume() noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL)
     namespace trace = xefg_stage_timing;
     if (delivery && slot.arrival_qpc != 0 && trace::Enabled()) {
-      uint32_t metered = 0;
-      for (uint32_t phase = 0; phase < delivery->run.multiplier; ++phase) {
-        if (delivery->pictures[phase].pacing == PacingOwner::NVIDIA_DRIVER) metered |= 1u << phase;
-      }
       TraceLoggingWrite(trace::Provider(), "StandaloneVfgDynamicGroup", TraceLoggingLevel(5),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_), "PhysicalSwapChain"),
           TraceLoggingUInt64(delivery->generation, "WindowGeneration"),
@@ -1433,7 +1420,7 @@ inline void AsyncWindow::Consume() noexcept {
           TraceLoggingUInt32(delivery->limits.nexus_output, "NexusLimit"),
           TraceLoggingUInt32(static_cast<uint32_t>(delivery->limits.display), "DisplayMode"),
           TraceLoggingUInt32(delivery->accepted, "AcceptedMask"), TraceLoggingUInt32(delivery->gpu_readable, "GpuReadableMask"),
-          TraceLoggingUInt32(metered, "NvidiaMeteredMask"), TraceLoggingUInt32(delivery->pictures[0].ordinal, "BasePresentOrdinal"),
+          TraceLoggingUInt32(delivery->pictures[0].ordinal, "BasePresentOrdinal"),
           TraceLoggingUInt32(delivery->refused_multipliers, "RefusedModes"),
           TraceLoggingUInt32(static_cast<uint32_t>(delivery->preparation), "Preparation"),
           TraceLoggingUInt32(static_cast<uint32_t>(prior_intent != dynamic_.intent || prior_window != dynamic_.window_serial
