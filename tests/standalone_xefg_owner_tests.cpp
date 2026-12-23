@@ -475,14 +475,14 @@ int main(int argc, char** argv) {
     const auto create = [&] {
       return adapter::Create(&input, options, &context, output.GetAddressOf(), nullptr, nullptr, mock.runtime);
     };
-    const auto fallback = create();
-    check(fallback == backend::WindowResult::READY && output.Get() == mock.proxy.As<IDXGISwapChain4>()
+    const auto created = create();
+    check(created == backend::WindowResult::READY && output.Get() == mock.proxy.As<IDXGISwapChain4>()
               && mock.initialization_factory == input.factory,
           "the independent Intel SDK publishes its factory and proxy");
-    if (fallback == backend::WindowResult::READY) {
+    if (created == backend::WindowResult::READY) {
       check(adapter::SleepBeforeInput(context, 1) == XELL_RESULT_SUCCESS
                 && adapter::ApplySettings(context, options.settings).xell_state == sdk::SettingState::APPLIED,
-            "fallback accepts the saved XeLL interval after a successful pre-input sleep");
+            "Intel accepts the saved XeLL interval after a successful pre-input sleep");
       backend::WindowReceiptDx12 receipt;
       const auto submit = [&](uint64_t sequence) {
         const auto frame = mock.Frame(sequence);
@@ -491,7 +491,7 @@ int main(int argc, char** argv) {
       };
       check(submit(1) && receipt.reset_to_scratch && !receipt.generation_scheduled
                 && submit(2) && receipt.generation_scheduled,
-            "fallback primes one base then queues the matching interpolation pair");
+            "Intel primes one base then queues the matching interpolation pair");
       const auto actual = adapter::QueryDiagnostics(context);
       const auto stats = static_cast<adapter::Owner*>(context)->window->TensorStatistics();
       const bool preserved = actual.tensor_requested == tensor && !actual.tensor_active && stats.launches == 0 && stats.submitted_launches == 0
@@ -501,7 +501,7 @@ int main(int argc, char** argv) {
                 && actual.settings.applied_interpolations == 2 && actual.sdk_frames_queued == 4
                 && mock.present_calls == 2 && mock.tags.size() == 6;
       if (!preserved) {
-        std::cerr << "Tensor fallback: selected=" << tensor << " requested=" << actual.tensor_requested
+        std::cerr << "Intel Tensor routing: selected=" << tensor << " requested=" << actual.tensor_requested
                   << " active=" << actual.tensor_active << " status=" << stats.status << " launches=" << stats.launches
                   << "/" << stats.submitted_launches << " owner=" << static_cast<unsigned>(actual.pacing_owner)
                   << " mode=" << static_cast<unsigned>(actual.settings.requested.pacing_mode)

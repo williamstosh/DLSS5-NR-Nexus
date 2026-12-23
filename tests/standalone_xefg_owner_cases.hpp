@@ -748,7 +748,7 @@ void RunDynamicStability(Check check) {
       constexpr int64_t three_at_110 = 27'272'728;
       const bool up = scenario == Scenario::PRICE_HIGH;
       const uint32_t mode = (up ? 4u : 2u);
-      const auto owner = (up ? Owner::NVIDIA_DRIVER : Owner::NEXUS);
+      const auto owner = (up ? Owner::INTEL_SDK : Owner::NEXUS);
       const auto trial = observe(first, three_at_110, Owner::INTEL_SDK, 2);
       check(trial.desired == mode && trial.decision == (up ? policy::Action::PROBE_UP : policy::Action::PROBE_DOWN),
             "actual 110 FPS at 3x starts the bounded legal neighbor trial");
@@ -772,39 +772,39 @@ void RunDynamicStability(Check check) {
     }
 
     const auto incumbent_period = (scenario == Scenario::CLOCK_COST ? 27'272'728 : three_at_114);
-    const auto initial = observe(first, incumbent_period, Owner::NVIDIA_DRIVER, 2);
+    const auto initial = observe(first, incumbent_period, Owner::INTEL_SDK, 2);
     check(initial.desired == 4 && initial.decision == policy::Action::PROBE_UP,
           "an unresolved two FPS difference allows the first bounded 3x to 4x trial");
     const auto candidate = select();
     if (scenario != Scenario::OWNER) {
-      group(first, three_at_114, Owner::NVIDIA_DRIVER, external);
+      group(first, three_at_114, Owner::INTEL_SDK, external);
       check(output.Read().intent == candidate.intent && output.Read().applied == 0,
             "delayed receipts from the settled 3x do not confirm a fresh 4x intent");
       if (scenario == Scenario::CLOCK_COST) {
         // Twelve B-only turns lose 36 changes during handoff. A six-FPS
         // improvement over the next four seconds cannot pay that cost.
         for (int n = 0; n < 12; ++n) {
-          group(candidate, four_at_114, Owner::NVIDIA_DRIVER, n < 6 ? external : unobserved, false);
+          group(candidate, four_at_114, Owner::INTEL_SDK, n < 6 ? external : unobserved, false);
         }
       }
-      group(candidate, four_at_114, Owner::NVIDIA_DRIVER, unobserved);
+      group(candidate, four_at_114, Owner::INTEL_SDK, unobserved);
       const auto moment = output.Read();
       const auto live_goal = (scenario == Scenario::DISPLAY_HOLE ? 0. : scenario == Scenario::CLOCK_REFERENCE ? 120. : 116.);
       check(moment.applied == 4 && moment.external_output == unobserved.external_output && moment.goal.effective == live_goal,
             "the real 4x, known external limit and live fallback target are still reported truthfully");
       if (scenario == Scenario::CLOCK_UNRESOLVED) {
         for (int n = 0; n < 80 && output.Read().intent == candidate.intent; ++n) {
-          group(candidate, four_at_114, Owner::NVIDIA_DRIVER, unobserved);
+          group(candidate, four_at_114, Owner::INTEL_SDK, unobserved);
         }
         check(output.Read().desired == 3 && output.Read().decision == policy::Action::RESTORE,
               "an entire interval without comparable external evidence takes the old bounded restore");
         continue;
       }
     } else {
-      group(candidate, four_at_114, Owner::NVIDIA_DRIVER, external);
+      group(candidate, four_at_114, Owner::INTEL_SDK, external);
     }
     const auto declined = observe(candidate, scenario == Scenario::CLOCK_COST ? 34'482'760 : four_at_114,
-                                  Owner::NVIDIA_DRIVER, 2);
+                                  Owner::INTEL_SDK, 2);
     const auto restored_three = declined.desired == 3 && declined.decision == policy::Action::RESTORE;
     switch (scenario) {
       case Scenario::CLOCK_COST:
@@ -822,18 +822,18 @@ void RunDynamicStability(Check check) {
     }
     if (declined.desired != 3 || scenario != Scenario::OWNER) continue;
     const auto restored = select();
-    observe(restored, three_at_114, Owner::NVIDIA_DRIVER, 1);
-    group(restored, three_at_114, Owner::INTEL_SDK, external);
-    check(output.Read().first_owner == Owner::INTEL_SDK && output.Read().applied == 3,
-          "one accepted Intel 3x group still reports its native owner");
-    const auto steady = observe(restored, three_at_114, Owner::NVIDIA_DRIVER, 3);
+    observe(restored, three_at_114, Owner::INTEL_SDK, 1);
+    group(restored, three_at_114, Owner::NEXUS, external);
+    check(output.Read().first_owner == Owner::NEXUS && output.Read().applied == 3,
+          "one accepted Nexus 3x group reports its software owner");
+    const auto steady = observe(restored, three_at_114, Owner::INTEL_SDK, 3);
     check(steady.intent == restored.intent && steady.desired == 3 && steady.window_serial != 0,
-          "one Intel group amid otherwise identical NVIDIA 3x output does not reopen the failed 4x");
+          "one Nexus group amid otherwise identical Intel 3x output does not reopen the failed 4x");
     if (steady.desired != 3) continue;
-    const auto supply_changed = observe(restored, 30'000'000, Owner::NVIDIA_DRIVER, 4);
+    const auto supply_changed = observe(restored, 30'000'000, Owner::INTEL_SDK, 4);
     check(supply_changed.desired == 4 && supply_changed.decision == policy::Action::PROBE_UP,
           "a real sustained 3x loss still permits a fresh neighboring trial");
-    const auto benefited = observe(select(), 34'482'760, Owner::NVIDIA_DRIVER, 1);
+    const auto benefited = observe(select(), 34'482'760, Owner::INTEL_SDK, 1);
     check(benefited.desired == 4 && benefited.applied == 4 && benefited.decision == policy::Action::ACCEPT_TRIAL,
           "fresh actual 116 FPS still wins under the existing comparison policy");
   }
