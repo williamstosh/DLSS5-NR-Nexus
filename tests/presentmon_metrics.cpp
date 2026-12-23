@@ -142,6 +142,25 @@ int main() {
   Present(&a, 1100, 'S', 1);
   Display(&a, 1100, 2000, 'B');
   Check(!a.Snapshot(5100).fps, "no mixed-basis FPS if older helper omitted OS timestamp");
+  Start(&a);
+  Present(&a, 200, 'S', 1);
+  Display(&a, 200, 500, 'B', "H 0 1 21", 20, 42, " 11 1 1 800");
+  Present(&a, 400, 'S', 1);
+  Display(&a, 400, 550, 'U');
+  m = a.Snapshot(850);
+  Check(!m.ambiguous && m.cadence_breaks == 1 && !m.fps && Near(m.pcl_median_ms, .48),
+        "cross-present OS reversal breaks cadence only, preserving independently proven hardware PCL");
+  Present(&a, 600, 'S', 1);
+  Display(&a, 600, 1000, 'B');
+  m = a.Snapshot(1050);
+  Check(!m.ambiguous && m.cadence_breaks == 1 && m.intervals == 1 && Near(m.fps, 1000000.0 / 450)
+            && m.interval_begin_qpc == 550 && m.interval_end_qpc == 1000 && !m.one_percent_low,
+        "FPS restarts on the first valid new segment, with honest tail coverage and endpoints");
+  Present(&a, 1100, 'U', 0);
+  Present(&a, 1200, 'S', 1);
+  Display(&a, 1200, 1250, 'B');
+  m = a.Snapshot(1260);
+  Check(m.cadence_breaks == 2 && !m.fps && m.pcl_samples == 1, "an unresolved present also splits the interval series");
   Start(&a, 0);
   Present(&a, 100, 'S', 1, 11, 0);
   Display(&a, 100, 110, 'B', "O -1 -1 -1", 0, 11);

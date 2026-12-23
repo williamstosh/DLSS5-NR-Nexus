@@ -27,7 +27,7 @@ struct Metrics {
   uint64_t chain = 0, last_display_qpc = 0;
   uint32_t submitted = 0, presented = 0, discarded = 0, unresolved = 0;
   uint32_t displayed = 0, base = 0, generated = 0, repeated = 0, unknown = 0;
-  uint32_t hardware_displays = 0, pcl_samples = 0, complete_groups = 0, intervals = 0;
+  uint32_t hardware_displays = 0, pcl_samples = 0, complete_groups = 0, intervals = 0, cadence_breaks = 0;
   std::optional<double> fps, one_percent_low, interval_p95_ms, effective_multiplier, pcl_median_ms;
   // One real interval for a sampled trend, not a history reconstructed from repeated snapshots.
   uint64_t interval_begin_qpc = 0, interval_end_qpc = 0;
@@ -253,8 +253,16 @@ class Aggregator {
     uint32_t next_phase = 0, batch_size = 0;
     std::unordered_set<uint64_t> started_tokens;
     int64_t source = -1, layer = -1;
-    bool gap = false, missing_basis = false;
+    bool incomplete_coverage = false;
     std::vector<uint64_t> intervals, latencies;
+    const auto begin_segment = [&]() {
+      // Never sort inversions or join across a missing endpoint. Tail statistics
+      // resume with the next two valid observations; unrelated token/PCL evidence survives.
+      ++result.cadence_breaks;
+      first_content = last_content = previous_basis = 0;
+      result.intervals = 0;
+      intervals.clear();
+    };
     for (const auto& p : history_) {
       if (p.chain != result.chain || p.newest <= cutoff || p.newest > now_qpc) continue;
       if (hwnd_ && p.hwnd && p.hwnd != hwnd_) {
@@ -276,7 +284,12 @@ class Aggregator {
         if (p.outcome == 'U') ++result.unresolved;
       }
       if (p.outcome != 'S' || !p.received) {
-        if (p.outcome != 'D' || p.received) gap = true;
+        if (p.outcome != 'D' || p.received) {
+          incomplete_coverage = true;
+          begin_segment();
+          active_token = 0;
+          result.latest_complete_multiplier.reset();
+        }
         continue;
       }
       uint32_t packet_base = 0, packet_generated = 0, packet_other = 0;
@@ -286,7 +299,7 @@ class Aggregator {
         const auto stamp = (scans_only ? d.stamp : d.os_stamp);
         if ((stamp ? stamp : d.stamp) <= cutoff) continue;
         if (d.layer == -2 || (d.layer >= 0 && layer >= 0 && (d.layer != layer || d.source != source))
-            || (stamp && stamp <= previous_basis)) {
+            || (i && stamp && stamp <= previous_basis)) {
           result.ambiguous = true;
           break;
         }
@@ -295,11 +308,15 @@ class Aggregator {
           layer = d.layer;
         }
         previous_display = (std::max)(previous_display, (stamp ? stamp : d.stamp));
-        if (stamp) {
-          previous_basis = stamp;
-        } else {
-          missing_basis = true;
+        if (!stamp || (previous_basis && stamp <= previous_basis)) {
+          begin_segment();
+          if (scans_only) {
+            // Non-monotonic physical receipts cannot complete a group across this boundary.
+            active_token = 0;
+            result.latest_complete_multiplier.reset();
+          }
         }
+        previous_basis = stamp;
         if (d.token) {
           token_packet = true;
           if (d.phase == 1) {
@@ -373,7 +390,7 @@ class Aggregator {
     }
     result.last_display_qpc = previous_display;
     result.fresh = previous_display && now_qpc - previous_display <= stale;
-    if (result.ambiguous || gap || !result.fresh) {
+    if (result.ambiguous || !result.fresh) {
       result.latest_complete_multiplier.reset();
       return result;
     }
@@ -387,9 +404,9 @@ class Aggregator {
       const auto lo = latencies[(latencies.size() - 1) / 2];
       result.pcl_median_ms = ms * (static_cast<double>(lo) + static_cast<double>(latencies[mid] - lo) / 2.0);
     }
-    if (missing_basis || !last_content || now_qpc - last_content > stale || !result.intervals) return result;
+    if (!last_content || now_qpc - last_content > stale || !result.intervals) return result;
     result.fps = static_cast<double>(frequency_) * result.intervals / (last_content - first_content);
-    if (result.base >= 2 && !result.unknown) {
+    if (result.base >= 2 && !result.unknown && !incomplete_coverage) {
       result.effective_multiplier = static_cast<double>(result.base + result.generated) / result.base;
     }
     if (!detailed) return result;
