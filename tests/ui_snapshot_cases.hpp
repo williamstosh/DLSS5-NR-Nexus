@@ -662,6 +662,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto seed = renodx::addons::dlss5::fg_route_config::Route{static_cast<uint32_t>(fixture_engine),
           static_cast<uint32_t>(runtime::kSetDlssMfgModel.Get())};
       runtime::LoadConfiguration();
+      runtime::ui_theme_choice = scenario.theme;
+      runtime::ui_language_choice = scenario.language;
+      runtime::RefreshUiLanguage();
       const auto loaded = runtime::ReadFgRouteIntent().route;
       if (loaded.backend != seed.backend || (loaded.backend == 3 && loaded.model != seed.model))
         std::fprintf(stderr, "scenario=%s seeded=%u/%u loaded=%u/%u\n", scenario.id.c_str(), seed.backend, seed.model, loaded.backend, loaded.model);
@@ -688,6 +691,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui = {.current_output = true, .owner = fg_panel::Owner::NEXUS_FSR,
                                  .availability = fg_panel::Availability::ATTACHED,
                                  .installed_engine = fg_panel::Engine::AMD_FSR, .enabled = true};
+        stream.temporal_fg_ui.route_api = fg_panel::Runtime::Api::DX12;
         if (fg_dlss_mfg_snapshot) {
           stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_DLSS_MFG;
           stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_DLSS_MFG;
@@ -2342,8 +2346,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::streamline_startup_cap.store(previous_startup);
       fg_native->rate.reset();
 
-      const auto prior_engine = runtime::kSetIndependentDxgiBackend.Get();
-      runtime::kSetIndependentDxgiBackend.Store(static_cast<float>(fg_panel::Engine::AMD_FSR));
+      select_route(fg_panel::Algorithm::FSR, "AMD FSR");
       fit_settings_page();
       check(items.contains(setting_value_id(settings, runtime::kSetStreamlineLimiter)) && shows_temporal_text(ui::Tr("Streamline FPS limit"))
                 && !shows_temporal_text(ui::Tr("Driver FPS limit")) && !shows_temporal_text(ui::Tr("FG output FPS limit")),
@@ -2357,7 +2360,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!items.contains(setting_value_id(settings, runtime::kSetStreamlineLimiter))
                 && !shows_temporal_text(ui::Tr("Streamline FPS limit")) && shows_temporal_text(ui::Tr("Driver FPS limit")),
             "a disabled Streamline output leaves the ordinary driver limit available for FSR");
-      runtime::kSetIndependentDxgiBackend.Store(prior_engine);
+      select_route(fg_panel::Algorithm::DLSS, "Streamline");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         runtime::present_streams.at(output_key).temporal_fg_ui.enabled = true;
