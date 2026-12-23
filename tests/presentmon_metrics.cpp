@@ -309,6 +309,73 @@ int main() {
   Present(&a, 300, 'S', 1);
   Check(!a.SubmitLine("NPM1 D 42 300 350 G 0 0 H 0 1 12 0 0 0 350 2 7 56 1 4"),
         "unknown writer backend cannot attest a role");
+
+  Start(&a);
+  Present(&a, 100, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 100 150 B 0 0 H 0 1 10 0 0 0 150 1 7 55 0 1"), "VFG left base boundary");
+  Check(!a.Snapshot(155).latest_complete_multiplier, "first observed base cannot close an unobserved group");
+  Present(&a, 200, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 200 250 B 0 0 H 0 1 11 0 0 0 250 1 7 56 0 1"), "consecutive base-only group");
+  m = a.Snapshot(255);
+  Check(m.latest_complete_multiplier == 1u && m.latest_complete_group_source == pm::GroupSource::VFG_WRITER_HARDWARE,
+        "two adjacent fully displayed base boundaries attest actual 1x, irrespective of configuration");
+  Present(&a, 300, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 300 350 G 0 0 H 0 1 12 0 0 0 350 2 7 57 2 1"), "VFG deliberately skips phase one");
+  Check(a.Snapshot(355).latest_complete_multiplier == 1u, "open valid group retains the previous actual closed group");
+  Present(&a, 400, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 400 450 B 0 0 H 0 1 13 0 0 0 450 1 7 57 0 1"), "VFG phase-two and base closes group");
+  m = a.Snapshot(455);
+  Check(m.latest_complete_multiplier == 2u && m.complete_groups == 2 && m.latest_complete_group_source == pm::GroupSource::VFG_WRITER_HARDWARE,
+        "a displayed phase-two and base are 2x, never inferred 3x from highest phase");
+  Present(&a, 500, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 500 550 G 0 0 O 0 1 14 0 0 0 550 2 7 58 1 1"), "same-plane continuous OS display receipt");
+  Present(&a, 600, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 600 650 G 0 0 H 0 1 15 0 0 0 650 2 7 58 2 1"), "second generated displayed image");
+  Present(&a, 700, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 700 750 B 0 0 H 0 1 16 0 0 0 750 1 7 58 0 1"), "VFG completed 3x with same-plane OS timeline");
+  m = a.Snapshot(755);
+  Check(m.latest_complete_multiplier == 3u && m.complete_groups == 3 && m.latest_complete_group_source == pm::GroupSource::VFG_WRITER_OS
+            && !m.pcl_median_ms,
+        "three independently shown images qualify OS group count, without converting estimates to physical scan or PCL");
+  Present(&a, 800, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 800 850 G 0 0 H 0 1 18 0 0 0 850 2 7 59 1 1"), "missing native present ordinal");
+  Check(!a.Snapshot(855).latest_complete_multiplier, "a native present ID gap clears the previous group immediately");
+  Present(&a, 900, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 900 950 B 0 0 H 0 1 19 0 0 0 950 1 7 59 0 1"), "base establishes new boundary only");
+  Check(!a.Snapshot(955).latest_complete_multiplier, "a later base cannot repair a damaged prior group");
+  Present(&a, 1000, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1000 1050 G 0 0 H 0 1 20 0 0 0 1050 2 7 60 1 1"), "VFG first generated submission");
+  Present(&a, 1100, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1100 1150 G 0 0 H 0 1 21 0 0 0 1150 2 7 60 1 1"), "duplicate phase even with different ID");
+  Present(&a, 1200, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1200 1250 B 0 0 H 0 1 22 0 0 0 1250 1 7 60 0 1"), "tail base cannot settle duplicated phase group");
+  Check(!a.Snapshot(1255).latest_complete_multiplier, "repeated writer phase cannot certify discrete group");
+  Present(&a, 1300, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1300 1350 B 0 0 H 0 1 23 0 0 0 1350 1 7 61 0 1"), "recovered exact group");
+  Check(a.Snapshot(1355).latest_complete_multiplier == 1u, "valid consecutive boundaries resume measurement after a gap");
+  Present(&a, 1400, 'D', 0);
+  m = a.Snapshot(1455);
+  Check(!m.latest_complete_multiplier && m.latest_complete_group_source == pm::GroupSource::NONE,
+        "an explicitly discarded packet invalidates writer group continuity, never carries the old multiplier");
+  Present(&a, 1500, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1500 1550 B 0 0 H 0 1 24 0 0 0 1550 1 8 62 0 1"), "new source epoch boundary");
+  Present(&a, 1600, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1600 1650 B 0 0 O 0 1 -1 0 0 0 1650 1 8 63 0 1"), "OS display without native ID");
+  Check(!a.Snapshot(1655).latest_complete_multiplier, "OS receipt without continuous native identity cannot establish a writer group");
+  Present(&a, 1700, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1700 1750 B 0 0 H 0 1 25 0 0 0 1750 1 8 64 0 1"), "new identity known boundary");
+  Present(&a, 1800, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1800 1850 B 0 0 H 0 1 26 0 0 0 1850 1 8 66 0 1"), "source sequence gap");
+  Check(!a.Snapshot(1855).latest_complete_multiplier, "missing source sequence cannot be a proven adjacent group");
+  Present(&a, 1900, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1900 1950 B 0 0 H 0 1 27 0 0 0 1950 1 8 67 0 1"), "next group after discontinuity");
+  Check(a.Snapshot(1955).latest_complete_multiplier == 1u, "new exact adjacent sequence resumes group evidence");
+  Present(&a, 2000, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 2000 2050 B 0 0 H 0 1 28 0 0 0 2050 1 8 68 0 2"), "different writer backend");
+  Check(!a.Snapshot(2055).latest_complete_multiplier, "switching writer backend must not carry a completed VFG group");
+  Check(a.SubmitLine("NPM1 STATUS lost 1") && !a.Snapshot(2060).latest_complete_multiplier,
+        "loss invalidates all proven group history");
+
   Start(&a);
   Present(&a, 100, 'S', 2);
   Check(!a.SubmitLine("NPM1 D 42 100 150 B 0 0 H 0 1 10 0 0 0 150 1 7 55 0 1"),

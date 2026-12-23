@@ -19,6 +19,7 @@
 namespace renodx::addons::dlss5::presentmon {
 
 enum class SourceState { WAITING, READY, LOST, DENIED, FAILED, ENDED };
+enum class GroupSource { NONE, SDK_MARKERS, PRESENT_EVENT, VFG_WRITER_HARDWARE, VFG_WRITER_OS };
 
 struct CollectorTiming {
   uint64_t callback_now_qpc = 0, event_watermark_qpc = 0, latest_emitted_display_qpc = 0;
@@ -41,9 +42,10 @@ struct Metrics {
   // One real interval for a sampled trend, not a history reconstructed from repeated snapshots.
   uint64_t interval_begin_qpc = 0, interval_end_qpc = 0;
   std::optional<double> latest_interval_ms;
-  // Displayed pictures in the most recent exact SDK-token or explicitly typed single-PresentEvent FG group.
-  // Neither a requested multiplier nor a grouping inferred between different Present calls.
+  // Actual displayed pictures in the most recent proven closed output group.
+  // An independent VFG group can close with only its base, or skip a generated phase.
   std::optional<uint32_t> latest_complete_multiplier;
+  GroupSource latest_complete_group_source = GroupSource::NONE;
   // Collector-wide diagnostics, independent of target attribution and display freshness.
   CollectorTiming collector_timing;
 };
@@ -59,8 +61,11 @@ inline bool Decimal(std::string_view field, T* value) {
 
 struct Display {
   uint64_t stamp = 0, os_stamp = 0, input = 0, token = 0;
+  uint64_t writer_epoch = 0, writer_sequence = 0;
   uint32_t phase = 0, batch = 0;
+  uint32_t writer_phase = 0, writer_backend = 0;
   int64_t source = -1, layer = -1;
+  std::optional<uint64_t> present_id;
   char kind = 'U', raw_kind = 'U', writer_kind = 'U';
   bool hardware = false;
 };
@@ -192,6 +197,7 @@ class Aggregator {
           || ((frame.source < 0 || frame.layer < 0) && frame.source != frame.layer)
           || (fields[11] != "-1" && !Decimal(fields[11], &present_id))) return failed();
       frame.hardware = fields[8] == "H";
+      if (fields[11] != "-1") frame.present_id = present_id;
       if ((!frame.hardware && fields[8] != "O") || (frame.hardware && (frame.layer < 0 || fields[11] == "-1"))) {
         return failed();
       }
@@ -204,19 +210,18 @@ class Aggregator {
       if (n >= 16 && (!Decimal(fields[15], &frame.os_stamp) || (!frame.hardware && !frame.os_stamp)
           || (!frame.hardware && frame.os_stamp != frame.stamp))) return failed();
       if (n == 21) {
-        uint64_t writer_epoch = 0, writer_sequence = 0;
-        uint32_t writer_role = 0, writer_phase = 0, writer_backend = 0;
-        if (!Decimal(fields[16], &writer_role) || !Decimal(fields[17], &writer_epoch)
-            || !Decimal(fields[18], &writer_sequence) || !Decimal(fields[19], &writer_phase)
-            || !Decimal(fields[20], &writer_backend)) return failed();
+        uint32_t writer_role = 0;
+        if (!Decimal(fields[16], &writer_role) || !Decimal(fields[17], &frame.writer_epoch)
+            || !Decimal(fields[18], &frame.writer_sequence) || !Decimal(fields[19], &frame.writer_phase)
+            || !Decimal(fields[20], &frame.writer_backend)) return failed();
         if (writer_role == 0) {
-          if (writer_epoch || writer_sequence || writer_phase || writer_backend) return failed();
+          if (frame.writer_epoch || frame.writer_sequence || frame.writer_phase || frame.writer_backend) return failed();
         } else {
           // One verified writer call can identify one displayed image, not
           // multiple display receipts or the cardinality of a generated batch.
           if (pending_.outcome != 'S' || pending_.expected != 1 || writer_role > 2
-              || (writer_role == 1 && writer_phase) || (writer_role == 2 && !writer_phase)
-              || !writer_backend || writer_backend > 3) return failed();
+              || (writer_role == 1 && frame.writer_phase) || (writer_role == 2 && !frame.writer_phase)
+              || !frame.writer_backend || frame.writer_backend > 3) return failed();
           frame.writer_kind = (writer_role == 1 ? 'B' : 'G');
         }
       }
@@ -315,6 +320,23 @@ class Aggregator {
     std::unordered_set<uint64_t> started_tokens;
     int64_t source = -1, layer = -1;
     bool incomplete_coverage = false;
+    GroupSource group_source = GroupSource::NONE;
+    struct WriterBoundary {
+      uint64_t epoch = 0, sequence = 0, last_id = 0, last_stamp = 0, last_native_stamp = 0;
+      int64_t source = -1, layer = -1;
+      uint32_t last_phase = 0, generated = 0;
+      bool active = false, hardware_only = false, last_hardware = false;
+    } writer;
+    const auto writer_group_source = [&]() {
+      return group_source == GroupSource::VFG_WRITER_HARDWARE || group_source == GroupSource::VFG_WRITER_OS;
+    };
+    const auto reset_writer = [&]() {
+      if (writer.active) writer = {};
+      if (writer_group_source()) {
+        result.latest_complete_multiplier.reset();
+        group_source = GroupSource::NONE;
+      }
+    };
     std::vector<uint64_t> intervals, latencies;
     const auto begin_segment = [&]() {
       first_base = last_base = 0;
@@ -347,6 +369,7 @@ class Aggregator {
         if (p.outcome == 'U') ++result.unresolved;
       }
       if (p.outcome != 'S' || !p.received) {
+        reset_writer();
         if (p.outcome != 'D' || p.received) {
           incomplete_coverage = true;
           begin_segment();
@@ -356,11 +379,14 @@ class Aggregator {
         continue;
       }
       uint32_t packet_base = 0, packet_generated = 0, packet_other = 0;
-      bool token_packet = false;
+      bool token_packet = false, writer_packet = false;
       for (size_t i = 0; i < p.received; ++i) {
         const auto& d = p.At(i);
         const auto stamp = (scans_only ? d.stamp : d.os_stamp);
-        if ((stamp ? stamp : d.stamp) <= cutoff) continue;
+        if ((stamp ? stamp : d.stamp) <= cutoff) {
+          reset_writer();
+          continue;
+        }
         if (d.layer == -2 || (d.layer >= 0 && layer >= 0 && (d.layer != layer || d.source != source))
             || (i && stamp && stamp <= previous_basis)) {
           result.ambiguous = true;
@@ -372,6 +398,7 @@ class Aggregator {
         }
         previous_display = (std::max)(previous_display, (stamp ? stamp : d.stamp));
         if (!stamp || (previous_basis && stamp <= previous_basis)) {
+          reset_writer();
           begin_segment();
           if (scans_only) {
             // Non-monotonic physical receipts cannot complete a group across this boundary.
@@ -380,6 +407,52 @@ class Aggregator {
           }
         }
         previous_basis = stamp;
+        if (d.writer_backend == 1 && !d.token) {
+          writer_packet = true;
+          if (!writer_group_source()) result.latest_complete_multiplier.reset();
+          // VFG's successful phase-zero Present closes its interpolation. An
+          // adjacent earlier base bounds the start of the next group. Unique
+          // same-plane native present IDs rule out a missing display between
+          // those boundaries; the source may intentionally skip a phase.
+          const bool valid = d.writer_kind == d.kind && (d.kind == 'B' || d.kind == 'G')
+              && d.writer_epoch && d.writer_sequence && d.present_id && d.source >= 0 && d.layer >= 0 && stamp;
+          if (!valid) {
+            reset_writer();
+          } else {
+            if (writer.active) {
+              const bool contiguous = writer.epoch == d.writer_epoch && writer.sequence != UINT64_MAX
+                  && d.writer_sequence == writer.sequence + 1 && writer.source == d.source && writer.layer == d.layer
+                  && writer.last_id != UINT64_MAX && *d.present_id == writer.last_id + 1 && stamp > writer.last_stamp
+                  && (!writer.last_hardware || !d.hardware || d.stamp > writer.last_native_stamp)
+                  && (d.kind == 'B' || d.writer_phase > writer.last_phase);
+              if (!contiguous) {
+                reset_writer();
+              } else {
+                writer.last_id = *d.present_id;
+                writer.last_stamp = stamp;
+                writer.last_native_stamp = d.stamp;
+                writer.last_hardware = d.hardware;
+                writer.hardware_only = writer.hardware_only && d.hardware;
+                if (d.kind == 'G') {
+                  writer.last_phase = d.writer_phase;
+                  ++writer.generated;
+                } else {
+                  result.latest_complete_multiplier = writer.generated + 1;
+                  group_source = (writer.hardware_only ? GroupSource::VFG_WRITER_HARDWARE : GroupSource::VFG_WRITER_OS);
+                  ++result.complete_groups;
+                  last_group = d.stamp;
+                }
+              }
+            }
+            if (d.kind == 'B') {
+              writer = {.epoch = d.writer_epoch, .sequence = d.writer_sequence, .last_id = *d.present_id,
+                        .last_stamp = stamp, .last_native_stamp = d.stamp, .source = d.source, .layer = d.layer,
+                        .active = true, .hardware_only = d.hardware, .last_hardware = d.hardware};
+            }
+          }
+        } else {
+          reset_writer();
+        }
         if (d.token) {
           token_packet = true;
           if (d.phase == 1) {
@@ -396,6 +469,7 @@ class Aggregator {
             if (d.phase == batch_size) {
               active_token = 0;
               result.latest_complete_multiplier = batch_size;
+              group_source = GroupSource::SDK_MARKERS;
               ++result.complete_groups;
               last_group = d.stamp;
               if (detailed && d.hardware && d.input && d.input <= p.start && d.input < d.stamp) {
@@ -451,9 +525,10 @@ class Aggregator {
       if (result.ambiguous) break;
       // One PresentEvent's explicit base + generated displays are attributable
       // to that present. A standalone "B" cannot settle a multi-present SDK group.
-      if (token_packet) continue;
+      if (token_packet || writer_packet) continue;
       if (packet_base == 1 && packet_generated && !packet_other && packet_base + packet_generated == p.received) {
         result.latest_complete_multiplier = 1 + packet_generated;
+        group_source = GroupSource::PRESENT_EVENT;
         ++result.complete_groups;
         last_group = previous_display;
       } else {
@@ -468,6 +543,7 @@ class Aggregator {
     }
     result.hardware_only = result.displayed && result.hardware_displays == result.displayed;
     if (!last_group || now_qpc - last_group > stale) result.latest_complete_multiplier.reset();
+    if (result.latest_complete_multiplier) result.latest_complete_group_source = group_source;
     result.pcl_samples = static_cast<uint32_t>(latencies.size());
     const auto ms = 1000.0 / static_cast<double>(frequency_);
     if (result.pcl_samples) {
