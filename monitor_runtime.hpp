@@ -197,7 +197,7 @@ struct MonitorCadence {
   bool ApplyDisplayMeasurement(const presentmon::Metrics& measurement) {
     if (!measurement.attributed || !measurement.fresh || !measurement.fps) return false;
     FormatRate({}, {}, measurement.fps);
-    fps_tip = measurement.hardware_only ? "PresentMon · VSync" : "PresentMon · OS";
+    fps_tip = measurement.hardware_only ? "PresentMon: hardware display timing" : "PresentMon: OS display timing";
     return true;
   }
   void FormatHeadlineRate(const output_framerate::Snapshot& output, const ui::frame_metrics::Sample& frame_sample,

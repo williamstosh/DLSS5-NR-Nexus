@@ -704,8 +704,15 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   const auto observed = Measurement{.attributed = true, .fresh = true, .hardware_only = true, .fps = 116.0};
   check(cadence.ApplyDisplayMeasurement(observed) && cadence.text == "116"
             && std::string_view(cadence.fps_label) == "Displayed output FPS"
-            && std::string_view(cadence.fps_tip).starts_with("PresentMon"),
-        "HUD selects measured display changes rather than submitted or requested FPS");
+            && std::string_view(cadence.fps_tip) == "PresentMon: hardware display timing",
+        "HUD selects hardware display timing rather than submitted or requested FPS");
+  check(cadence.ApplyDisplayMeasurement(Measurement{.attributed = true, .fresh = true, .fps = 90.0})
+            && cadence.text == "90" && std::string_view(cadence.fps_tip) == "PresentMon: OS display timing",
+        "OS display timing has its own source label");
+  cadence.FormatRate({}, {});
+  check(!cadence.ApplyDisplayMeasurement(Measurement{.attributed = true, .fresh = true})
+            && cadence.text.empty() && std::string_view(cadence.fps_label) == "Game FPS",
+        "missing display measurement keeps the empty fallback rather than displaying zero");
   check(!cadence.ApplyDisplayMeasurement(Measurement{.fresh = true, .fps = 90.0})
             && !cadence.ApplyDisplayMeasurement(Measurement{.attributed = true, .fps = 90.0}),
         "unmatched or stale external evidence never changes HUD attribution");
