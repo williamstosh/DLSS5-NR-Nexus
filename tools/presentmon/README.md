@@ -1,0 +1,76 @@
+# Portable PresentMon collector
+
+The add-on starts this x64 process only while its monitor needs data. It uses
+Intel [PresentMon v2.6.1](https://github.com/GameTechDev/PresentMon/tree/v2.6.1/PresentData)
+directly, not its Windows service. It writes only to stdout: no ETL, CSV, driver
+installation, runtime downloads, or environment changes. Windows must grant the
+caller ETW session access. Access denied is a reported status, not a request to
+elevate the game.
+
+From PowerShell 7 with Git and the x64 Visual C++ Build Tools:
+
+~~~powershell
+./tools/presentmon/build.ps1 -OutputDirectory ./build/Release/NR-Nexus/monitor
+~~~
+
+The builder fetches only files from the exact commit in `upstream.lock.json`,
+verifies each SHA-256 and patches a private staging copy. Supply `-SourceCache`
+for an already populated offline cache with that directory structure. The CRT
+is statically linked. Distribute the helper with the upstream license and
+project third-party notices.
+
+### Capture and replay
+
+~~~text
+nexus-presentmon.exe --pid PID [--pcl]
+nexus-presentmon.exe --etl capture.etl --pid PID [--pcl]
+~~~
+
+A live sampler owns a uniquely named session; closing its stdin pipe, sending any
+byte on that pipe, or losing the target process ends it. Replay uses only the
+named ETL file, never opens the (historic) PID or starts a live session. An ETL
+with an unlocated loss reports that loss rather than reporting a complete window.
+To test concurrent same-PID samplers, stdin/target shutdown and session cleanup:
+
+~~~powershell
+./tools/presentmon/test-lifetime.ps1 -Executable ./build/Release/NR-Nexus/monitor/nexus-presentmon.exe
+~~~
+
+For a regression trace, run `python -B tools/presentmon/test-replay.py --help`. It checks protocol ordering, unique submissions, and optionally the exact per-plane scan IDs and QPC values against an independent receipt.
+
+The input marker option affects latency sampling only. Output markers can identify
+a complete NVIDIA batch in either mode. No frame type is assigned merely because a
+game requested generation, or because the OS reported no frame type.
+
+### Pipe protocol (NPM1)
+
+ASCII, LF-terminated, decimal integers. Only the requested PID is emitted; a
+consumer must still identify its swapchain. Each P is immediately followed by
+its indicated number of D records.
+
+~~~text
+NPM1 HELLO frequency pid
+NPM1 STATUS ready|denied|failed|lost|ended code_or_lost_count
+NPM1 P chain present_start_qpc S|D|U display_count hwnd present_mode
+NPM1 D chain present_start_qpc display_qpc B|G|R|U input_qpc raw_type H|O source layer present_id token phase count os_qpc
+~~~
+
+* P: shown, discarded or unknown. Unknown outcome is not a discarded frame.
+  HWND 0 and mode 0 mean unavailable. Multiple swapchains are not added together.
+* D: actual application frame, generated, repeated, or unknown. The raw type
+  retains the PresentData enum. A nonzero token and 1-based phase come from a
+  full, same-thread NVIDIA output-marker batch whose native DXGI calls were
+  individually enclosed and successful. An ordinary Present is not a generation
+  group, and an untyped frame is not assumed to be an application frame.
+* H: the actual adapter, source, layer and scan ID were linked through
+  kernel events; `FrameQPCTime` comes from the matching VSync frame number.
+  O: OS/driver/compositor timing, including corrected driver scheduling or a
+  matching sync-DPC notification. These endpoints are not interchangeable with
+  whole-refresh timing or light measured at a pixel. `os_qpc` preserves the
+  separate OS-side timeline when available; zero means missing.
+* Source/layer/ID are -1 when unavailable; -2 source/layer indicates ambiguous
+  attribution. A missing latency value is 0. Input time is emitted only for
+  an unambiguous single sender, an associated input echo and the final base
+  phase of a verified batch on the hardware timeline. It is not NVIDIA overlay
+  latency. A subscriber must verify display-phase coverage before aggregating
+  a batch or publishing its physical base-frame latency.

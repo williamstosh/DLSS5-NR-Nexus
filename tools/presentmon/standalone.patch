@@ -1,0 +1,275 @@
+--- a/PresentData/Debug.hpp
++++ b/PresentData/Debug.hpp
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include <stdint.h>
+-#include "../IntelPresentMon/CommonUtilities/log/Log.h"
++#include "standalone_log.hpp"
+ 
+ #ifndef PRESENTMON_ENABLE_DEBUG_TRACE
+ #ifdef NDEBUG
+--- a/PresentData/NvidiaTraceConsumer.cpp
++++ b/PresentData/NvidiaTraceConsumer.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "PresentMonTraceConsumer.hpp"
+ #include "NvidiaTraceConsumer.hpp"
++#include "native_scan.hpp"
+ 
+ NVTraceConsumer::NVTraceConsumer()
+ {
+@@ -53,6 +54,7 @@
+         }
+ 
+         lastFlipTime = proposedFlipTime;
++        nexus::ObserveRequest(pEventRecord, pmConsumer->mMetadata, vidPnSourceId, token, delay);
+ 
+         {
+             NvFlipRequest flipRequest;
+--- a/PresentData/PresentMonTraceConsumer.cpp
++++ b/PresentData/PresentMonTraceConsumer.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #include "PresentMonTraceConsumer.hpp"
++#include "native_scan.hpp"
+ 
+ #include "ETW/Intel_PresentMon.h"
+ #include "ETW/Microsoft_Windows_D3D9.h"
+@@ -401,13 +402,16 @@
+             auto Flags        = desc[1].GetData<uint32_t>();
+             auto SyncInterval = desc[2].GetData<int32_t>();
+ 
++            if (hdr.ProcessId == nexus::target_pid) { nexus::NativeCall(hdr, pSwapChain, true, true); if (mTrackPcLatency) nexus::ObserveDxgi(hdr, pSwapChain, true, true); }
+             RuntimePresentStart(Runtime::DXGI, hdr, pSwapChain, Flags, SyncInterval);
+         }
+         break;
+     case Microsoft_Windows_DXGI::Present_Stop::Id:
+     case Microsoft_Windows_DXGI::PresentMultiplaneOverlay_Stop::Id:
+         if (IsProcessTrackedForFiltering(hdr.ProcessId)) {
+-            RuntimePresentStop(Runtime::DXGI, hdr, mMetadata.GetEventData<uint32_t>(pEventRecord, L"Result"));
++            const auto result = mMetadata.GetEventData<uint32_t>(pEventRecord, L"Result");
++            if (hdr.ProcessId == nexus::target_pid) { nexus::NativeCall(hdr, 0, false, result == 0); if (mTrackPcLatency) nexus::ObserveDxgi(hdr, 0, false, result == 0); }
++            RuntimePresentStop(Runtime::DXGI, hdr, result);
+         }
+         break;
+     case Microsoft_Windows_DXGI::SwapChain_Start::Id:
+@@ -889,6 +893,7 @@
+ 
+ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
+ {
++    nexus::NativeKernel(mMetadata, pEventRecord);
+     auto const& hdr = pEventRecord->EventHeader;
+ 
+     if (hdr.EventDescriptor.Id == Microsoft_Windows_DxgKrnl::PresentHistory_Start::Id ||
+--- a/PresentData/PresentMonTraceSession.cpp
++++ b/PresentData/PresentMonTraceSession.cpp
+@@ -5,6 +5,8 @@
+ #include "Debug.hpp"
+ #include "PresentMonTraceConsumer.hpp"
+ #include "PresentMonTraceSession.hpp"
++#include "buffer_sink.hpp"
++#include "capture_evidence.hpp"
+ #include "NvidiaTraceConsumer.hpp"
+ 
+ #include "ETW/Microsoft_Windows_D3D9.h"
+@@ -305,38 +307,8 @@
+         return;
+     }
+ 
+-    if constexpr (IS_REALTIME_SESSION) {
+-        session->ProcessEtwEventLatencyStats(hdr.TimeStamp.QuadPart);
+-    }
+-
+     if constexpr (!IS_REALTIME_SESSION) {
+-        if (session->mStartTimestamp.QuadPart == 0) {
+-            session->mStartTimestamp = hdr.TimeStamp;
+-            // one-time capture of timing info needed to calibrate ETL replay event pacing
+-            if (session->mPMConsumer->mPaceEvents || session->mPMConsumer->mRetimeEvents) {
+-                session->mPacingActualLogStartTimestamp = hdr.TimeStamp.QuadPart;
+-                session->mPacingRealtimeStartTimestamp = pmon::util::GetCurrentTimestamp();
+-                session->mPacingQpcPeriod = pmon::util::GetTimestampPeriodSeconds();
+-                session->mPacingQpcOffset = session->mPacingRealtimeStartTimestamp - hdr.TimeStamp.QuadPart;
+-                // override the processing start timestamp with the adjusted value
+-                session->mStartTimestamp.QuadPart = session->mPacingRealtimeStartTimestamp;
+-                if (session->mPMConsumer->mRetimeEvents) {
+-                    // perform the first adjustment of the event header (no wait or calculation necessary)
+-                    pEventRecord->EventHeader.TimeStamp.QuadPart = session->mPacingRealtimeStartTimestamp;
+-                }
+-            }
+-        }
+-        else if (session->mPMConsumer->mPaceEvents || session->mPMConsumer->mRetimeEvents) {
+-            const auto currentQpc = pmon::util::GetCurrentTimestamp();
+-            const auto adjustedTimestamp = hdr.TimeStamp.QuadPart + session->mPacingQpcOffset;
+-            const auto delta = pmon::util::TimestampDeltaToSeconds(currentQpc, adjustedTimestamp, session->mPacingQpcPeriod);
+-            if (session->mPMConsumer->mPaceEvents && delta > 0.001) {
+-                session->mPacingWaiter.Wait(delta);
+-            }
+-            if (session->mPMConsumer->mRetimeEvents) {
+-                pEventRecord->EventHeader.TimeStamp.QuadPart = adjustedTimestamp;
+-            }
+-        }
++        if (session->mStartTimestamp.QuadPart == 0) session->mStartTimestamp = hdr.TimeStamp;
+     }
+ 
+     VerboseTraceEvent(session->mPMConsumer, pEventRecord, &session->mPMConsumer->mMetadata);
+@@ -423,7 +395,7 @@
+ 
+     if constexpr (TRACK_PCL) {
+         if (hdr.ProviderId == Nvidia_PCL::GUID) {
+-            session->mPMConsumer->HandlePclEvent(pEventRecord);
++            nexus::CaptureMarkers(pEventRecord);
+             return;
+         }
+     }
+@@ -467,6 +439,7 @@
+ ULONG CALLBACK BufferCallback(EVENT_TRACE_LOGFILE* pLogFile)
+ {
+     auto session = (PMTraceSession*) pLogFile->Context;
++    nexus::OnBuffer(*session);
+     return session->mContinueProcessingBuffers; // TRUE = continue processing events, FALSE = return out of ProcessTrace()
+ }
+ 
+@@ -483,7 +456,7 @@
+     mStartTimestamp.QuadPart = 0;
+     mContinueProcessingBuffers = TRUE;
+     mIsRealtimeSession = etlPath == nullptr;
+-    ResetEtwEventLatencyStats();
++
+     mPMConsumer->mIsRealtimeSession = mIsRealtimeSession;
+ 
+     // If we're not reading an ETL, start a realtime trace session with the
+@@ -521,6 +494,7 @@
+     EVENT_TRACE_LOGFILEW traceProps = {};
+     traceProps.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+     traceProps.Context = this;
++    traceProps.BufferCallback = &BufferCallback;
+ 
+     if (mIsRealtimeSession) {
+         traceProps.LoggerName = (wchar_t*) sessionName;
+@@ -548,6 +522,10 @@
+         return openTraceError;
+     }
+ 
++    if (!mIsRealtimeSession) {
++        mNumEventsLost = traceProps.LogfileHeader.EventsLost;
++        mNumBuffersLost = traceProps.LogfileHeader.BuffersLost;
++    }
+     // Save the initial time to base capture off of.  ETL captures use the
+     // time of the first event, which matches GPUVIEW usage, and realtime
+     // captures are based off the timestamp here.
+@@ -716,70 +694,6 @@
+     }
+ 
+     return true;
+-}
+-
+-void PMTraceSession::ProcessEtwEventLatencyStats(uint64_t eventQpcTimestamp)
+-{
+-    const auto statsEnabled = pmon::util::log::GlobalPolicy::Get().GetLogLevel() >= pmon::util::log::Level::Debug;
+-    if (!statsEnabled) {
+-        if (mEtwEventLatencyStatsWindowStartQpc != 0) {
+-            ResetEtwEventLatencyStats();
+-        }
+-        return;
+-    }
+-
+-    if (eventQpcTimestamp == 0) {
+-        return;
+-    }
+-
+-    const auto now = pmon::util::GetCurrentTimestamp();
+-    if (mEtwEventLatencyStatsWindowStartQpc == 0) {
+-        mEtwEventLatencyStatsWindowStartQpc = now;
+-    }
+-
+-    const auto periodSeconds = pmon::util::GetTimestampPeriodSeconds();
+-    const auto eventLagMs = pmon::util::TimestampDeltaToSeconds(
+-        static_cast<int64_t>(eventQpcTimestamp),
+-        now,
+-        periodSeconds) * 1000.0;
+-    mEtwEventLatencyStatsMs.AddSample(eventLagMs);
+-
+-    const auto elapsedSeconds = pmon::util::TimestampDeltaToSeconds(
+-        mEtwEventLatencyStatsWindowStartQpc,
+-        now,
+-        periodSeconds);
+-    if (elapsedSeconds < 10.0) {
+-        return;
+-    }
+-
+-    mEtwEventLatencyStatsMs.Prepare();
+-    const auto count = mEtwEventLatencyStatsMs.GetSampleCount();
+-    if (count > 0) {
+-        pmlog_(pmon::util::log::Level::Debug).note(std::format(
+-            "ETW event latency stats [{} events] avg={:.3f} ms min={:.3f} ms p01={:.3f} ms p05={:.3f} ms p10={:.3f} ms p50={:.3f} ms p90={:.3f} ms p95={:.3f} ms p99={:.3f} ms max={:.3f} ms",
+-            count,
+-            mEtwEventLatencyStatsMs.GetMean(),
+-            mEtwEventLatencyStatsMs.GetPercentile(0.00),
+-            mEtwEventLatencyStatsMs.GetPercentile(0.01),
+-            mEtwEventLatencyStatsMs.GetPercentile(0.05),
+-            mEtwEventLatencyStatsMs.GetPercentile(0.10),
+-            mEtwEventLatencyStatsMs.GetPercentile(0.50),
+-            mEtwEventLatencyStatsMs.GetPercentile(0.90),
+-            mEtwEventLatencyStatsMs.GetPercentile(0.95),
+-            mEtwEventLatencyStatsMs.GetPercentile(0.99),
+-            mEtwEventLatencyStatsMs.GetPercentile(1.00)));
+-    } else {
+-        pmlog_(pmon::util::log::Level::Debug).note("ETW event latency stats [0 events]");
+-    }
+-
+-    mEtwEventLatencyStatsMs.Reset();
+-    mEtwEventLatencyStatsWindowStartQpc = now;
+-}
+-
+-void PMTraceSession::ResetEtwEventLatencyStats()
+-{
+-    mEtwEventLatencyStatsMs.Reset();
+-    mEtwEventLatencyStatsWindowStartQpc = 0;
+ }
+ 
+ ULONG PMTraceSession::StartProviders()
+--- a/PresentData/PresentMonTraceSession.hpp
++++ b/PresentData/PresentMonTraceSession.hpp
+@@ -1,8 +1,8 @@
+ ﻿// Copyright (C) 2017-2024 Intel Corporation
+ // Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved
+ // SPDX-License-Identifier: MIT
+-#include "../IntelPresentMon/CommonUtilities/PrecisionWaiter.h"
+-#include "../IntelPresentMon/CommonUtilities/SampleStatistics.h"
++
++
+ #include "IFilterBuildListener.h"
+ 
+ struct PMTraceConsumer;
+@@ -31,7 +31,7 @@
+     int64_t mPacingRealtimeStartTimestamp = 0;
+     int64_t mPacingQpcOffset = 0;
+     double mPacingQpcPeriod = 0;
+-    pmon::util::PrecisionWaiter mPacingWaiter{ 0.000'5 };
++
+ 
+     LARGE_INTEGER mStartTimestamp = {};
+     LARGE_INTEGER mTimestampFrequency = {};
+@@ -48,7 +48,7 @@
+     ULONG mNumBuffersLost = 0;
+ 
+     bool mIsRealtimeSession = false;
+-    pmon::util::SampleStatistics<double> mEtwEventLatencyStatsMs;
++
+     int64_t mEtwEventLatencyStatsWindowStartQpc = 0;
+ 
+     // Cached ETW status for CSV output (updated periodically via QueryEtwStatus)
+--- a/PresentData/TraceLogging.h
++++ b/PresentData/TraceLogging.h
+@@ -1,7 +1,7 @@
+ #pragma once
+-#include "../IntelPresentMon/CommonUtilities/Exception.h"
++#include "standalone_log.hpp"
+ #include "../IntelPresentMon/CommonUtilities/Meta.h"
+-#include "../IntelPresentMon/CommonUtilities/log/Log.h"
++#include "standalone_log.hpp"
+ #include <windows.h>
+ #include <stdexcept>
+ 

@@ -1,0 +1,2 @@
+standalone.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+LICENSE-PresentMon.txt -text whitespace=cr-at-eol,-blank-at-eof
