@@ -767,14 +767,14 @@
       ],
       "commands": [],
       "producer": "The XeSS-FG menu submits and saves fixed 2x through 6x, with 2x as the default. The opt-in Auto selector retains the fixed preference and uses the same source handoff with a separate maximum and soft target. Managed receivers can rebuild for a higher admitted capacity; the SDK still validates the device and format before a new count is applied.",
-      "consumer": "An inherited XeLL-only cap supplies the SDK minimum interval. An explicit FG output cap uses one clock at the owned XeFG source Present, reserving the accepted source range across the Intel, NVIDIA and Nexus pacing modes. Same-source physical acceptances confirm Auto and can close an unresolved reservation without advancing the clock again. Managed DX12 and DX11 Bridge 2x starts request the shared 3x/4x runtime profile while initializing the legacy receiver with one interpolation. The retained physical output keeps presenting base frames while the worker creates the selected context. The managed DX11 Bridge selects the current writer for each source and preserves the physical waitable handle and its accepted queue capacity.",
+      "consumer": "An inherited XeLL-only cap supplies the SDK minimum interval. An explicit FG output cap uses one clock at the owned XeFG source Present, reserving the accepted source range across the Intel SDK and Nexus pacing modes. Same-source physical acceptances confirm Auto and can close an unresolved reservation without advancing the clock again. Managed DX12 and DX11 Bridge 2x starts request the shared 3x/4x runtime profile while initializing the legacy receiver with one interpolation. The retained physical output keeps presenting base frames while the worker creates the selected context. The managed DX11 Bridge selects the current writer for each source and preserves the physical waitable handle and its accepted queue capacity.",
       "success": "The paired software tests observe engine, count, interval and signed jitter mapping. The staged DX12 frontend keeps base frames ordered through old producer waits, physical backpressure and uncertain SDK status. Fixed and dynamic selection consume the same physical group evidence. A refused replacement restores the last working multiplier without changing the saved request. Managed DX11 validates the cold fallback, Bridge ingress, and retry of a base already accepted by the physical receiver. Native D3D11 startup and resize qualify its waitable handle separately.",
       "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
       "fallback": "The existing window uses the appropriate runtime result and does not substitute a requested setting for observed output.",
       "sources": [
-        ["dlssnr.hpp", "kSetIndependentXeFGDynamic.Commit(clicked == dynamic_choice ? 1.f : 0.f);"],
-        ["dlssnr.hpp", "else setting.Commit(choice);"],
-        ["temporal_window.hpp", "SelectLinkedOutputLimit(ConfiguredXeFGDynamic(),"],
+        ["dlssnr.hpp", "CommitFgRateChoice(kSetXeFGInterpolations, kSetIndependentXeFGDynamic,"],
+        ["dlssnr.hpp", "if (fixed) Setting::QueueInteractiveFgEdit(std::move(edits), {{&rate, static_cast<float>(*fixed)}, {&mode, 0.f}});"],
+        ["temporal_window.hpp", "SelectLinkedOutputLimit(requested.dynamic, requested.output_fps,"],
         ["temporal/standalone_xefg_present_adapter.hpp", "account_accepted(AcceptedGroupReservation(native), entered, native.physical)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "SelectSourceSettings(owner, settings)"],
         ["temporal/standalone_xefg_present_adapter.hpp", "diagnostics.delivered_multiplier = (complete ? planned"],
@@ -786,7 +786,7 @@
         ["temporal/standalone_xefg_present_adapter.hpp", "runtime = sdk::Runtime::Load(options->paths, capacity)"],
         [
           "temporal_window.hpp",
-          "inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings()"
+          "inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings(bool initial = false,"
         ],
         [
           "temporal_window.hpp",
@@ -962,7 +962,7 @@
         ["temporal/standalone_xefg_pacing_policy.hpp", "bool WaitForPacingTarget("],
         ["temporal/software_flip_queue.hpp", "Decision BeforePresent("],
         ["temporal/display_cadence_dxgi.hpp", "RenewIntervals(HWND window, uint64_t generation)"],
-        ["ui/runtime_monitor.hpp", "void DrawDisplayedFrameIntervals("]
+        ["ui/runtime_monitor.hpp", "pacing = Tr(XeFGPacingOwnerLabel(*inputs.fg_pacing_owner));"]
       ],
       "cases": [
         {
@@ -2059,12 +2059,14 @@
     }
   ],
   "legacySettings": {
-    "settings": { "count": 243, "sha256": "13AB0E2F04BD42373B62620E952E6EDA041A4EE4AC13E36C8CDF76F1DB50ADDA" },
-    "presets": { "count": 267, "sha256": "658A9EC770D3AA7BFE6363071F9DCE97C6A51242603005DD888EBA7F40031F68" },
-    "ini": { "count": 166, "sha256": "E976A04C0D674732F8B4C8333CBF251D33F2570786685E268CE4C904E9C48F85" }
+    "settings": { "count": 241, "sha256": "66F0F27C14632E0EA8FCF074B476059866F40591668ACF32D4CF5646893C24B8" },
+    "presets": { "count": 265, "sha256": "AE24B142D7DFCEA5A0353FCE2C10C933EC97F69C80E93384487F612057305833" },
+    "ini": { "count": 164, "sha256": "2926B4D141C3F94DEB32B9E77D8F5BB3A3A76CFF23B1E698BF98C0DACF712DE9" }
   },
   "nonGameplaySettings": {
     "ForceShortcutModifiers": { "catalogs": ["ini"], "purpose": "Observe the host INPUT section when matching shortcut modifiers." },
+    "NROfficialCycleEnabled": { "catalogs": ["ini"], "purpose": "Retain compatibility with persisted official profile shortcut opt-in flags." },
+    "NRCustomCycleEnabled": { "catalogs": ["ini"], "purpose": "Retain compatibility with persisted custom profile shortcut opt-in flags." },
     "NRToggleFGKey": { "catalogs": ["settings", "presets", "ini"], "purpose": "Assign the frame generation toggle shortcut; the binding alone does not change a route." },
     "NRIndependentXeFGStreamline": { "catalogs": ["presets", "ini"], "purpose": "Recognize legacy independent XeFG Streamline intent during configuration migration." },
     "NRIndependentVFGPreferDriverPacing": { "catalogs": ["presets", "ini"], "purpose": "Recognize retired VFG pacing input without applying it to a physical window." },

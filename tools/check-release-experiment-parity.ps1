@@ -277,12 +277,24 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
         $symbol = $reader.Groups[1].Value
         if ($configSymbols.ContainsKey($symbol)) { $configSymbols[$symbol] }
     })
-    $shortcutLoader = [regex]::Match($Config, '(?s)\bconst auto load_shortcut\s*=.*?\{(?<body>.*?)\r?\n  \};')
-    if ($shortcutLoader.Groups['body'].Value -cmatch 'configuration::Get\(nullptr, kConfigSection, setting\.key,') {
-        foreach ($call in [regex]::Matches($Config, '\bload_shortcut\((\w+),')) {
-            $symbol = $call.Groups[1].Value
+    # Hotkeys are read through the actual Settings table, while the old cycle flags are INI-only aliases.
+    $bindingLoader = [regex]::Match($Config,
+        '(?s)\bfor\s*\(size_t i = 0; i < binding_settings\.size\(\); \+\+i\)\s*\{(?<body>.*?)\r?\n  \}')
+    $bindingBody = $bindingLoader.Groups['body'].Value
+    if ($bindingBody -cmatch '(?s)\bconst auto& setting = \*binding_settings\[i\];.*?\bconfiguration::Get\(nullptr, kConfigSection, setting\.key,') {
+        $bindings = [regex]::Match($Config, '\bconst std::array binding_settings\s*=\s*\{(?<members>[^{}]+)\};')
+        if (!$bindings.Success) { throw 'Cannot identify the shortcut binding table.' }
+        $bindingKeys = @(foreach ($entry in [regex]::Matches($bindings.Groups['members'].Value, '&(\w+)')) {
+            $symbol = $entry.Groups[1].Value
             if (!$configSymbols.ContainsKey($symbol)) { throw "Unresolved shortcut setting: $symbol" }
-            $iniKeys += $configSymbols[$symbol]
+            $configSymbols[$symbol]
+        })
+        $iniKeys += $bindingKeys
+        if ($bindingBody -cmatch '(?s)\bconst auto\* flag = LegacyCycleFlag\(setting\.key\).*?\bconfiguration::Get\(nullptr, kConfigSection, flag,') {
+            $aliasesBody = [regex]::Match($Config, '(?s)\bLegacyCycleFlag\(std::string_view key\)\s*\{(?<body>[^{}]+)\}').Groups['body'].Value
+            $iniKeys += @(foreach ($alias in [regex]::Matches($aliasesBody, '\bif \(key == "(\w+)"\) return "(\w+)";')) {
+                if ($bindingKeys -ccontains $alias.Groups[1].Value) { $alias.Groups[2].Value }
+            })
         }
     }
     if ($Config -cmatch '(?s)for \(const auto& key : fg_route_config::keys\)\s*\{\s*if \(const auto value = ReadPresentRestoreRaw\(key\.name\)\)') {
