@@ -1976,6 +1976,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.language == 1) {
         // Stock ReShade keeps config edits in memory until a later Present flush.
         // Drive the real widget, while the actual temporary INI still has the preceding value.
+        const auto exact_line = [&](std::string_view line) {
+          return std::ranges::any_of(rendered_text, [&](const auto& item) { return item.text == line; });
+        };
+        const auto saved_line = ui::Tr("Saved");
+        const auto pending_line = std::format("{}: {}", saved_line, ui::Tr("Pending confirmation"));
+        const auto failed_line = ui::Tr("The last configuration write was not confirmed; the last confirmed saved value is retained.");
+        check(wait_for_fg_disk(static_cast<uint32_t>(runtime::kSetIndependentFg.Get()), &fg_panel::Settings::enabled),
+              "the earlier FG preference has an actual disk receipt");
+        frame();
+        check(exact_line(saved_line), "the old preference has a visible saved receipt before the new click");
         using Clock = std::chrono::steady_clock;
         const auto start = Clock::now();
         {
@@ -1985,6 +1995,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
         click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
         const auto visible = Clock::now();
+        check(exact_line(pending_line) && !exact_line(saved_line),
+              "first overlay frame after the click shows pending, not the previous saved receipt");
         check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING)))
                   && runtime::FgConfigurationPending(),
               "the next actual FG overlay frame shows the new choice before disk confirmation");
@@ -2008,7 +2020,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           configuration_fixture::deferred_fg_switch.reset();
         }
         settle();
-        check(runtime::kSetIndependentFg.Get() == 0.f, "the verified switch also reaches the runtime");
+        check(wait_for_fg_disk(0u, &fg_panel::Settings::enabled), "the new FG value reached disk");
+        frame();
+        check(runtime::kSetIndependentFg.Get() == 0.f && exact_line(saved_line) && !exact_line(pending_line),
+              "only the matching disk receipt restores the saved label for the new live value");
         std::printf("FG UI: mouse gesture + first drawn request %.2f ms; validated runtime request %.2f ms; confirmed disk save %.2f ms\n",
                     std::chrono::duration<double,std::milli>(visible-start).count(),
                     std::chrono::duration<double,std::milli>(activated-start).count(),
@@ -2037,6 +2052,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(runtime::kSetIndependentFg.Get() == 0.f && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "0"
                   && !runtime::FgConfigurationPending() && shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING))),
               "lost cache edit restores the previous actual setting, disk value and FG menu");
+        check(exact_line(failed_line) && !exact_line(saved_line) && !exact_line(pending_line),
+              "a rejected write reports its failure rather than claiming the restored value was the requested save");
 
         // Three real gestures before one host flush: FG on, another live setting off, then the same FG key off.
         // Read the add-on's generator and guide requests, independently of its rendered pending projection.

@@ -2834,6 +2834,8 @@ struct FgMenuRequest {
   }
 };
 
+enum class FgMenuSave : uint8_t { NONE, PENDING, SAVED, FAILED };
+
 struct FgRouteState {
   std::shared_mutex mutex;
   std::condition_variable_any edit_arrived;
@@ -2844,6 +2846,8 @@ struct FgRouteState {
   fg_route_config::Changes recovery;
   std::map<uint64_t, fg_route_config::Changes> menu_edits;
   std::shared_ptr<const FgMenuRequest> menu_request;
+  uint64_t menu_save_edit = 0;
+  std::atomic<FgMenuSave> menu_save{FgMenuSave::NONE};
   fg_route_config::Intent intent;
   std::optional<LegacyFgDelivery> delivery;
   std::atomic_uint64_t revision{0};
@@ -2937,12 +2941,19 @@ inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(boo
         || fg_route_state.edit_in_flight || !fg_route_state.edits.empty())) return false;
     const uint64_t edit_id = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
     fg_route_state.intent.revision = edit_id;
-    if (!restored && fg_route_state.writable) {
-      fg_route_state.menu_edits.emplace(edit_id, changes);
-      RefreshFgMenuRequestLocked();
+    if (!restored) {
+      if (fg_route_state.writable) {
+        fg_route_state.menu_edits.emplace(edit_id, changes);
+        RefreshFgMenuRequestLocked();
+      }
+      fg_route_state.menu_save_edit = edit_id;
+      fg_route_state.menu_save.store(FgMenuSave::PENDING, std::memory_order_release);
       completed = [edit_id, callback = std::move(completed)](bool applied) {
         if (callback) callback(applied);
         const std::unique_lock lock(fg_route_state.mutex);
+        if (fg_route_state.menu_save_edit == edit_id) {
+          fg_route_state.menu_save.store(applied ? FgMenuSave::SAVED : FgMenuSave::FAILED, std::memory_order_release);
+        }
         if (fg_route_state.menu_edits.erase(edit_id)) RefreshFgMenuRequestLocked();
       };
     }
@@ -37342,13 +37353,15 @@ inline void EditTemporalIntegerSetting(const char* id, const Setting& setting, i
 }
 
 inline void DrawTemporalParameterSaveStatus(std::span<const TemporalParameterSaveState> fields,
-                                            bool pending = false, bool failed = false) {
-  bool changed = false;
+                                            bool pending = false, bool failed = false, FgMenuSave menu = FgMenuSave::NONE) {
+  bool changed = (menu == FgMenuSave::SAVED);
+  pending |= menu == FgMenuSave::PENDING;
+  failed |= menu == FgMenuSave::FAILED;
   {
     std::shared_lock lock(independent_fg_saved.mutex);
     pending |= std::ranges::any_of(fields, &TemporalParameterSaveState::awaiting_disk);
     failed |= std::ranges::any_of(fields, &TemporalParameterSaveState::save_failed);
-    changed = std::ranges::any_of(fields, &TemporalParameterSaveState::requested);
+    changed |= std::ranges::any_of(fields, &TemporalParameterSaveState::requested);
   }
   if (pending) {
     ImGui::TextWrapped("%s: %s", ui::Tr("Saved"), ui::Tr("Pending confirmation"));
@@ -39088,7 +39101,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       settings.enabled.save_failed || settings.engine.save_failed || settings.input.save_failed
           || settings.dlss_model.save_failed || settings.dlss_multiplier.save_failed
           || settings.xefg_single_color.save_failed
-          || settings.hook_policy.save_failed || settings.vfg_multiplier.save_failed || settings.vfg_model.save_failed);
+          || settings.hook_policy.save_failed || settings.vfg_multiplier.save_failed || settings.vfg_model.save_failed,
+      fg_route_state.menu_save.load(std::memory_order_acquire));
   if (estimation && ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
     ui_menu_page = static_cast<int>(panel::Page::QUALITY);
     ui_open_motion_settings = true;
@@ -43053,6 +43067,8 @@ inline void LoadConfiguration() {
     fg_route_state.load_epoch.fetch_add(1, std::memory_order_acq_rel);
     fg_route_state.menu_edits.clear();
     fg_route_state.menu_request.reset();
+    fg_route_state.menu_save_edit = 0;
+    fg_route_state.menu_save.store(FgMenuSave::NONE, std::memory_order_release);
     fg_route_state.disk = (fg_disk ? fg_disk->raw : fg_route_config::Raw{});
     fg_route_state.writable = fg_disk && fg_disk->writable;
     for (const auto key : fg_route_config::XESS_RATE_KEYS) {
