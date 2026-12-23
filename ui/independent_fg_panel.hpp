@@ -228,7 +228,8 @@ struct Runtime {
     if (backend == static_cast<uint32_t>(Engine::NVIDIA_DLSS_MFG)) return STREAMLINE;
     // A legacy bit belongs to a particular DXGI migration, not to every window using the INI.
     if (legacy_candidate && !game_dlss_g && (route_api == Api::DX11 || route_api == Api::DX12)
-        && current_output && installed_engine == Engine::NVIDIA_DLSS_MFG && dlss && dlss->model == 1)
+        && current_output && owner == Owner::NEXUS_DLSS_MFG && installed_engine == Engine::NVIDIA_DLSS_MFG
+        && dlss && dlss->model == 1)
       return STREAMLINE;
     return algorithm == Algorithm::VFG || xefg_pacing == 3 ? NEXUS : INTEL_SDK;
   }

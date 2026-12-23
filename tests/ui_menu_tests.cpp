@@ -555,7 +555,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         constexpr panel::Runtime native_window{.route_api = panel::Runtime::Api::DX12, .current_output = true,
             .installed_engine = panel::Engine::INTEL_XEFG};
         constexpr panel::Runtime migrated_window{.route_api = panel::Runtime::Api::DX12, .current_output = true,
-            .installed_engine = panel::Engine::NVIDIA_DLSS_MFG, .dlss = panel::DlssMfgChoice{1, 3}};
+            .owner = panel::Owner::NEXUS_DLSS_MFG, .installed_engine = panel::Engine::NVIDIA_DLSS_MFG,
+            .dlss = panel::DlssMfgChoice{1, 3}};
         constexpr panel::Runtime vulkan_window{.route_api = panel::Runtime::Api::VULKAN, .current_output = true,
             .installed_engine = panel::Engine::AMD_FSR};
         static_assert(native_window.SelectedMethod(rec::Algorithm::XESS, 1, true, true, 1) == rec::Method::INTEL_SDK);
