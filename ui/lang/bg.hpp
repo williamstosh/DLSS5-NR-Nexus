@@ -263,6 +263,7 @@ inline constexpr Translation kBg[] = {
     {"NVIDIA Optical Flow unavailable", "NVIDIA Optical Flow не е наличен"},
     {"Independent FG engine", "Модул за независимо генериране на кадри"},
     {"The change takes effect after restarting the game.", "Промяната влиза в сила след рестартиране на играта."},
+    {"Enable frame generation", "Генериране на кадри"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "Базови кадри само за медия"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "Използва векторите на движение и дълбочината от играта, когато са налични. Рестартирайте играта след първото включване на генерирането на кадри."},

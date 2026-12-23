@@ -263,6 +263,7 @@ inline constexpr Translation kSl[] = {
     {"NVIDIA Optical Flow unavailable", "NVIDIA Optical Flow ni na voljo"},
     {"Independent FG engine", "Pogon za neodvisno ustvarjanje sličic"},
     {"The change takes effect after restarting the game.", "Sprememba začne veljati po ponovnem zagonu igre."},
+    {"Enable frame generation", "Ustvarjanje sličic"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "Video: samo osnovne sličice"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "Če je mogoče, uporabi vektorje gibanja in globino iz igre. Po prvem vklopu ustvarjanja sličic znova zaženite igro."},

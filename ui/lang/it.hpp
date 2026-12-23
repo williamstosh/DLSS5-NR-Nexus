@@ -263,6 +263,7 @@ inline constexpr Translation kIt[] = {
     {"NVIDIA Optical Flow unavailable", "NVIDIA Optical Flow non disponibile"},
     {"Independent FG engine", "Motore di generazione fotogrammi indipendente"},
     {"The change takes effect after restarting the game.", "La modifica si applica al riavvio del gioco."},
+    {"Enable frame generation", "Generazione dei fotogrammi"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "Video: solo fotogrammi base"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "Usa i vettori di movimento e la profondità del gioco quando disponibili. Riavvia il gioco dopo aver attivato per la prima volta la generazione dei fotogrammi."},

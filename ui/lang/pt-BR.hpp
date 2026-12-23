@@ -263,6 +263,7 @@ inline constexpr Translation kPtBr[] = {
     {"NVIDIA Optical Flow unavailable", "NVIDIA Optical Flow indisponível"},
     {"Independent FG engine", "Motor de geração de quadros independente"},
     {"The change takes effect after restarting the game.", "A alteração é aplicada ao reiniciar o jogo."},
+    {"Enable frame generation", "Geração de quadros"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "Vídeo: somente quadros base"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "Usa os vetores de movimento e a profundidade do jogo quando disponíveis. Reinicie o jogo ao ativar a geração de quadros pela primeira vez."},

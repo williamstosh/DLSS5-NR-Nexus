@@ -263,6 +263,7 @@ inline constexpr Translation kJa[] = {
     {"NVIDIA Optical Flow unavailable", "NVIDIA Optical Flow を利用できません"},
     {"Independent FG engine", "独立フレーム生成エンジン"},
     {"The change takes effect after restarting the game.", "ゲームを再起動すると変更が適用されます。"},
+    {"Enable frame generation", "フレーム生成"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "動画：ベースフレームのみ"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "ゲームが提供するモーションベクトルと深度を優先します。初めてフレーム生成を有効にした後はゲームを再起動してください。"},

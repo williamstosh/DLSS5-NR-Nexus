@@ -38338,8 +38338,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
               vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, fg_toggle_available, fg_toggle_disabled]
       = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
   ImGui::BeginDisabled(fg_toggle_disabled);
-  ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
-      : external ? "Provide inputs to external FG" : "Independent frame generation",
+  ToggleSetting(text, kSetIndependentFg, !game_input && external
+      ? "Provide inputs to external FG" : "Enable frame generation",
       vfg_controls || vfg_mfg_requested ? kVfgHelp
           : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       false, native_only ? panel::kNativeFgRequest : 1u,

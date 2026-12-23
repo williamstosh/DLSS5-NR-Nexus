@@ -1334,6 +1334,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
       }
       check(scroller, "fixed viewport must expose the production vertical scroller");
+      if (scenario.page == 0 && scenario.language == 14) {
+        check(std::ranges::any_of(rendered_text, [](const auto& item) { return item.text == "神经渲染"; }),
+              "the Chinese Quality page labels the neural rendering switch in Chinese");
+      }
     }
     std::string interaction = (scenario.action == "doc-default" ? "production default folds" : "real expand_all/collapse_all button");
     const auto restart_line = std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG algorithm");
@@ -1885,6 +1889,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       });
       check(input_label != rendered_text.end() && items.at(top_switch).rect.Min.y < input_label->rect.Min.y,
             "FG switch precedes input");
+      check(shows(scenario.language == 14 ? "帧生成" : "Enable frame generation"),
+            "the primary switch names the action rather than the underlying backend");
       const auto shortcut_shares_switch_row = [&](uint32_t key) {
         const auto& box = items.at(top_switch).rect;
         return std::ranges::any_of(rendered_text, [&](const auto& item) {

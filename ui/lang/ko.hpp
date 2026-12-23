@@ -263,6 +263,7 @@ inline constexpr Translation kKo[] = {
     {"NVIDIA Optical Flow unavailable", "NVIDIA Optical Flow를 사용할 수 없음"},
     {"Independent FG engine", "독립 프레임 생성 엔진"},
     {"The change takes effect after restarting the game.", "게임을 다시 시작하면 변경 사항이 적용됩니다."},
+    {"Enable frame generation", "프레임 생성"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "동영상: 기본 프레임만"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "가능하면 게임의 모션 벡터와 깊이를 사용합니다. 프레임 생성을 처음 켠 후 게임을 다시 시작하세요."},

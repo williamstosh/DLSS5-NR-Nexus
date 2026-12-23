@@ -263,6 +263,7 @@ inline constexpr Translation kEs[] = {
     {"NVIDIA Optical Flow unavailable", "NVIDIA Optical Flow no está disponible"},
     {"Independent FG engine", "Motor de generación de fotogramas independiente"},
     {"The change takes effect after restarting the game.", "El cambio se aplica al reiniciar el juego."},
+    {"Enable frame generation", "Generación de fotogramas"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "Vídeo: solo fotogramas base"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "Usa los vectores de movimiento y la profundidad del juego cuando estén disponibles. Reinicia el juego tras activar la generación de fotogramas por primera vez."},

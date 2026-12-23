@@ -263,6 +263,7 @@ inline constexpr Translation kTh[] = {
     {"NVIDIA Optical Flow unavailable", "ไม่สามารถใช้ NVIDIA Optical Flow ได้"},
     {"Independent FG engine", "เอนจินสร้างเฟรมอิสระ"},
     {"The change takes effect after restarting the game.", "การเปลี่ยนแปลงจะมีผลเมื่อเริ่มเกมใหม่"},
+    {"Enable frame generation", "การสร้างเฟรม"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "วิดีโอ: เฉพาะเฟรมพื้นฐาน"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "ใช้เวกเตอร์การเคลื่อนไหวและข้อมูลความลึกจากเกมเมื่อมีให้ใช้ โปรดเริ่มเกมใหม่หลังจากเปิดการสร้างเฟรมครั้งแรก"},

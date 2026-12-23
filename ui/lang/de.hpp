@@ -263,6 +263,7 @@ inline constexpr Translation kDe[] = {
     {"NVIDIA Optical Flow unavailable", "NVIDIA Optical Flow nicht verfügbar"},
     {"Independent FG engine", "Engine für unabhängige Frame-Generierung"},
     {"The change takes effect after restarting the game.", "Die Änderung wird nach einem Neustart des Spiels wirksam."},
+    {"Enable frame generation", "Frame-Generierung"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "Medien: nur Basisframes"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "Nutzt nach Möglichkeit Bewegungsvektoren und Tiefe aus dem Spiel. Starte das Spiel nach der ersten Aktivierung der Frame-Generierung neu."},

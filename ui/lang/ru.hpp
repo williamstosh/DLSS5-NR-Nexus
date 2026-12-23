@@ -263,6 +263,7 @@ inline constexpr Translation kRu[] = {
     {"NVIDIA Optical Flow unavailable", "NVIDIA Optical Flow недоступен"},
     {"Independent FG engine", "Модуль независимой генерации кадров"},
     {"The change takes effect after restarting the game.", "Изменение вступит в силу после перезапуска игры."},
+    {"Enable frame generation", "Генерация кадров"},
     {"Independent frame generation", "Independent frame generation"},
     {"Media: base frames only", "Видео: только базовые кадры"},
     {"Use game motion and depth when available. Restart the game after enabling frame generation for the first time.", "По возможности используются векторы движения и глубина из игры. После первого включения генерации кадров перезапустите игру."},
