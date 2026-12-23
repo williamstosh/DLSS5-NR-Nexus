@@ -3735,7 +3735,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   NexusStreamlineSession(std::filesystem::path directory, bool native_inference, bool device_scoped, bool allow_game,
                          temporal_backend::dlss_mfg::WindowRead<temporal_backend::dlss_mfg::DynamicOptions> dynamic,
                          uint32_t startup_maximum, std::shared_ptr<LegacyMfgWindow> legacy)
-      : Session(allow_game && !native_inference), directory_(std::move(directory)), native_inference_(native_inference),
+      : directory_(std::move(directory)), native_inference_(native_inference),
         device_scoped_(device_scoped), allow_game_(allow_game), dynamic_source_(dynamic),
         requested_startup_maximum_(startup_maximum), legacy_(std::move(legacy)) {}
 
