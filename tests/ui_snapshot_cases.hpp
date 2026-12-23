@@ -1973,7 +1973,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             return runtime::kSetIndependentFg.Displayed();
           };
           const auto press_f7 = [&] {
-            for (bool down : {false, true, false}) {
+            for (bool down : {false, false, true, false}) {
               runtime::PollBoundHotkeys([&](uint32_t key) { return down && key == VK_F7; }, true, true, true);
             }
             const auto key = runtime::fg_toggle_key_request.exchange(0);
