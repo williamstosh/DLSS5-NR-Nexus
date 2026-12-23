@@ -1709,6 +1709,16 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     for (size_t i = 0; i < saved_keys.size(); ++i) {
       check(hotkey_settings[i]->Get() == saved_keys[i], "stored single, unbound and chord shortcuts reload unchanged");
     }
+    for (bool enabled : {false, true}) {
+      const std::string legacy_flags = enabled ? "NROfficialCycleEnabled=1\nNRCustomCycleEnabled=1\n"
+                                              : "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=0\n";
+      load_monitor_session("NRScreenshotKey=116\nNRMonitorKey=122\n"
+                           "NROfficialCycleKey=120\nNRCustomCycleKey=121\n" + legacy_flags);
+      check(runtime::screenshot_hotkey.load() == VK_F5 && runtime::monitor_hotkey.load() == VK_F11
+                && runtime::fg_toggle_hotkey.load() == VK_F7 && runtime::official_cycle_key.load() == (enabled ? VK_F9 : 0)
+                && runtime::custom_cycle_key.load() == (enabled ? VK_F10 : 0),
+            "an upgraded F5/F11 configuration keeps the old keys and cycle intent while adding unused F7");
+    }
     load_monitor_session("NRIndependentFGBackend=3\n");
     check(keys_match(default_keys), "an installer route prewrite does not convert an unbound game to legacy shortcut defaults");
     load_theme_case("[INPUT]\nKeyOverlay=118,0,0,0\n", ui::ThemeId::CYBER_NEON);
