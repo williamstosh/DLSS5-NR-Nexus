@@ -525,7 +525,7 @@ The add-on reports locations available through the actual input path. Standalone
 
 | Control | Default / options or range | Use |
 | --- | --- | --- |
-| Independent frame generation | **Off** / On | Nexus can insert frames between game frames in a compatible window, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
+| Enable frame generation | **Off** / On | Nexus can insert frames between game frames in a compatible window, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
 | DLAA (Estimated Motion) | **Off** / On | Runs NVIDIA DLAA at the current output size using Nexus optical flow, including with NR and independent FG off. Requires the DLSS Super Resolution runtime. Use it in games without temporal upscaling or DLAA. |
 | Depth and motion | **Optional** / Required / Never | Optional prefers matching game depth and motion and can fill in missing inputs. Required needs valid game motion vectors for the current frame. If only depth is missing, Required uses a fixed plane. Never uses neutral depth and motion for Present NR. |
 | FG input | **Nexus FG** / DLSS-G / FSR FG / FSR 3.0 FG / XeSS-FG | Use Nexus FG for independent generation, or choose a detected DX12 game input and restart. [Input and engine](#en-frame-generation) |
@@ -1408,7 +1408,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |
-| 独立帧生成 | **关** / 开 | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
+| 帧生成 | **关** / 开 | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
 | DLAA（估算运动） | **关** / 开 | 在当前输出尺寸运行 NVIDIA DLAA，使用 Nexus 光流。关闭 NR 和独立补帧时也可单独使用。需要 DLSS Super Resolution 运行时。适合未使用时域超分或 DLAA 的游戏。 |
 | 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选模式优先使用匹配的游戏深度和运动，也可补足缺项。必需模式要求当前帧有有效的游戏运动矢量。若只缺深度，就用固定平面补足。从不模式为 Present NR 使用中性深度和运动。 |
 | 补帧输入 | **Nexus FG**／DLSS-G／FSR FG／FSR 3.0 FG／XeSS-FG | 独立补帧用 Nexus FG。要更换游戏的补帧引擎，选已识别的 DX12 游戏输入后重启。[输入与引擎](#zh-frame-generation) |
