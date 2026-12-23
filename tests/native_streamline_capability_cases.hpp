@@ -46,6 +46,9 @@ void Run(Check check) {
   actual.ObserveNativeStreamlineCapability(1u, std::nullopt, true, 5u);
   check(actual.StreamlineCapability(1).support == rec::Support::UNKNOWN,
       "unwritten SDK capacity remains unknown rather than inferred from the initialized model");
+  actual.ObserveNativeStreamlineCapability(1u, UINT32_MAX, true, 5u);
+  check(actual.StreamlineCapability(1).support == rec::Support::UNKNOWN,
+      "the SDK unwritten maximum sentinel cannot be clamped into a false 6x confirmation");
   actual.ObserveNativeStreamlineCapability(1u, 0u, true, 5u);
   check(actual.StreamlineCapability(1).support == rec::Support::UNSUPPORTED,
       "explicit zero SDK capacity still excludes Streamline");

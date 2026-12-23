@@ -231,7 +231,7 @@ struct Runtime {
     using namespace fg_route_recommendation;
     dlss_game_admitted_model = model;
     dlss_game_capability.reset();
-    if (!model || !sdk_max) return;
+    if (!model || !sdk_max || *sdk_max == UINT32_MAX) return;
     const auto maximum = (std::min)({5u, *sdk_max, model_max});
     dlss_game_capability = maximum ? Capability{Support::SUPPORTED, Reason::NONE, maximum,
         dynamic ? (*dynamic ? Support::SUPPORTED : Support::UNSUPPORTED) : Support::UNKNOWN}
