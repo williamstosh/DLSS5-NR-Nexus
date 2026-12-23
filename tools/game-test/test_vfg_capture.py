@@ -121,7 +121,7 @@ class VfgCapCaptureTests(unittest.TestCase):
     def test_cap_only_change_uses_the_saved_setting_and_waits_for_readback(self):
         key = vfg_capture.OUTPUT_FPS_KEY
         status = {"model": 1, "multiplier": 4, "availability": 2, "presenter_generation": 17}
-        states = [{"state": {"settings": {"NRIndependentFG": 1, key: fps}, "nvidia_vfg": status}}
+        states = [{"state": {"settings": {"NRIndependentFGBackend": 2, "NRIndependentFG": 1, key: fps}, "nvidia_vfg": status}}
                   for fps in (0, 0, 90)]
         client = mock.Mock()
         client.set.return_value = {"ok": True}
@@ -131,6 +131,23 @@ class VfgCapCaptureTests(unittest.TestCase):
         client.set.assert_called_once_with(key, 90)
         self.assertEqual(changes, [{"ok": True}])
         self.assertEqual(before, states[-1]["state"])
+
+    def test_public_routes_have_separate_ranges_and_runtime_controls(self):
+        self.assertEqual(vfg_capture.capture_arms({"multipliers": [7, 8]}), [(7, None), (8, None)])
+        with self.assertRaises(ValueError):
+            vfg_capture.capture_arms({"output": "streamline", "multipliers": [7]})
+        selected = {"NRIndependentFGBackend": 3, "NRDLSSMFGModel": 2, "NRIndependentFG": 1}
+        target = {"settings": selected, "nvidia_vfg": {"model": 1, "multiplier": 4, "availability": 2}}
+        client = mock.Mock()
+        client.set.return_value = {"ok": True}
+        client.status.return_value = {"state": target}
+        with self.assertRaises(RuntimeError):
+            vfg_capture.selected_phase(client, 4, mock.Mock())
+        client.set.assert_not_called()
+        client.status.side_effect = [{"state": target | {"nvidia_vfg": {"multiplier": 2}}},
+                                    {"state": target | {"streamline": {"sdk_group_multiplier": 4}}}]
+        vfg_capture.selected_phase(client, 4, mock.Mock(), route="streamline")
+        client.set.assert_called_once_with("NRDLSSMFGMultiplier", 4)
 
     def test_cap_receipt_has_an_independent_window_and_pixel_directory(self):
         directory = Path(__file__).resolve().parents[2] / "tmp"

@@ -140,9 +140,13 @@ def trace(out, owner, size_mib):
 
 
 def capture_arms(options):
+    route = options.get("output", "nexus")
+    if route not in ("nexus", "streamline"):
+        raise ValueError("VFG capture output must be nexus or streamline")
+    maximum = 8 if route == "nexus" else 6
     phases = options.get("multipliers", PHASES)
     if not isinstance(phases, (list, tuple)) or not phases or not any(phases) or any(
-            type(phase) is not int or phase not in PHASES for phase in phases):
+            type(phase) is not int or (phase != 0 and not 2 <= phase <= maximum) for phase in phases):
         raise ValueError("VFG capture multipliers must include a supported generation mode")
     if "cap_fps_by_multiplier" in options:
         limits = options["cap_fps_by_multiplier"]
@@ -172,7 +176,7 @@ def capture_arms(options):
     return arms
 
 
-def selected_phase(client, multiplier, check, output_fps=None):
+def selected_phase(client, multiplier, check, output_fps=None, route="nexus"):
     def set_value(key, value):
         check()
         result = client.set(key, value)
@@ -189,23 +193,35 @@ def selected_phase(client, multiplier, check, output_fps=None):
         check()
         observed = client.status()["state"]
     saved = observed.get("settings", {})
+    streamline = route == "streamline"
+    backend = saved.get("NRIndependentFGBackend")
+    if (not streamline and backend != 2) or (streamline and (backend != 3 or saved.get("NRDLSSMFGModel") != 2)):
+        raise RuntimeError(f"Requested VFG {route} capture does not match the configured backend/model")
+    cap_key = "NRStreamlineLimitFps" if streamline else OUTPUT_FPS_KEY
+    if streamline and output_fps is not None and saved.get("NRStreamlineLimiter") != 0:
+        raise RuntimeError("Streamline cap capture requires the Reflex limiter; driver settings are left unchanged")
     vfg = observed.get("nvidia_vfg") or {}
     if output_fps is not None:
-        if OUTPUT_FPS_KEY not in saved:
+        if cap_key not in saved:
             raise RuntimeError("DEV candidate does not expose the common VFG output limit")
-        if saved[OUTPUT_FPS_KEY] != output_fps:
-            changes.append(set_value(OUTPUT_FPS_KEY, output_fps))
+        if saved[cap_key] != output_fps:
+            changes.append(set_value(cap_key, output_fps))
     if multiplier and vfg.get("multiplier") != multiplier:
-        changes.append(set_value("NRIndependentVFGMultiplier", multiplier))
+        changes.append(set_value("NRDLSSMFGMultiplier" if streamline else "NRIndependentVFGMultiplier", multiplier))
     if saved.get("NRIndependentFG") != int(multiplier != 0):
         changes.append(set_value("NRIndependentFG", int(multiplier != 0)))
     while True:
         check()
         state = client.status()["state"]
         vfg = state.get("nvidia_vfg") or {}
-        cap_matches = output_fps is None or state.get("settings", {}).get(OUTPUT_FPS_KEY) == output_fps
-        if cap_matches and (not multiplier or (vfg.get("model") == 1 and vfg.get("multiplier") == multiplier
-                                               and vfg.get("availability") == 2)):
+        settings = state.get("settings", {})
+        cap_matches = output_fps is None or settings.get(cap_key) == output_fps
+        sl = state.get("streamline") or {}
+        route_matches = settings.get("NRIndependentFGBackend") == backend and (
+            settings.get("NRDLSSMFGModel") == 2 if streamline else not sl)
+        delivered = not streamline or sl.get("sdk_group_multiplier") == multiplier
+        if route_matches and cap_matches and (not multiplier or (delivered and vfg.get("model") == 1
+                and vfg.get("multiplier") == multiplier and vfg.get("availability") == 2)):
             return changes, state
         if time.monotonic() >= until:
             raise TimeoutError(f"VFG arm {multiplier}x, output FPS {output_fps}, did not become ready: {vfg}")
@@ -294,6 +310,8 @@ def capture(run):
     target = read(out / "target.json")
     options = target.get("vfg_capture", {})
     arms = capture_arms(options)
+    route = options.get("output", "nexus")
+    cap_key = "NRStreamlineLimitFps" if route == "streamline" else OUTPUT_FPS_KEY
     sampler = None
     if "pixel_sampler" in options:
         sampler = Path(options["pixel_sampler"]).resolve(strict=True)
@@ -314,7 +332,7 @@ def capture(run):
     mapped = False
     with trace(out, owner, trace_limit_mib(options, len(arms))) as receipt:
         for multiplier, output_fps in arms:
-            changes, beginning = selected_phase(client, multiplier, check, output_fps)
+            changes, beginning = selected_phase(client, multiplier, check, output_fps, route)
             if multiplier and not mapped:
                 runner.dump(out / "vfg-mapped-modules.json", runtime_modules(owner, options.get("runtime_sha256", {})))
                 mapped = True
@@ -326,11 +344,11 @@ def capture(run):
             end = clock()
             check()
             after = client.status()["state"]
-            row = dict(multiplier=multiplier, start_qpc=start, end_qpc=end, input=inputs, pixels=pixel_status,
+            row = dict(requested_output=route, multiplier=multiplier, start_qpc=start, end_qpc=end, input=inputs, pixels=pixel_status,
                        requests=changes, before=beginning, after=after)
             if output_fps is not None:
                 row["output_fps"] = output_fps
-                row["output_fps_setting_held"] = after.get("settings", {}).get(OUTPUT_FPS_KEY) == output_fps
+                row["output_fps_setting_held"] = after.get("settings", {}).get(cap_key) == output_fps
             if output_fps:
                 baseline = rows[-1]
                 generations = [(state.get("nvidia_vfg") or {}).get("presenter_generation")
