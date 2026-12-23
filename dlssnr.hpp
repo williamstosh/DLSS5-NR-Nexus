@@ -38048,16 +38048,22 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool estimation = TemporalGuideEstimationEnabled();
   namespace routes = fg_route_recommendation;
   const auto intent = ReadFgRouteIntent();
-  const auto selected_algorithm = vulkan_output && intent.route.backend == 1 ? panel::Algorithm::FSR
-      : panel::PlayerAlgorithm(intent.route.backend, intent.route.model);
+  // The first run can choose a compatible writer without saving a backend preference.
+  const auto menu_backend = [&](const auto& current) {
+    return !current.explicit_route && actual.installed_engine
+        ? static_cast<uint32_t>(*actual.installed_engine) : current.route.backend;
+  };
+  const auto shown_backend = menu_backend(intent);
+  const auto selected_algorithm = vulkan_output && shown_backend == 1 ? panel::Algorithm::FSR
+      : panel::PlayerAlgorithm(shown_backend, intent.route.model);
   const auto window_sl = ReadFgRouteCapabilities(actual, selected_algorithm).streamline;
   const auto mfg_modes = window_sl.support == routes::Support::SUPPORTED
       ? (std::min)(panel::kDlssMfgMultipliers.size(), static_cast<size_t>(window_sl.max_generated))
       : AvailableDlssMfgModes(display_device);
   auto algorithm = selected_algorithm;
-  auto requested_method = intent.legacy_xefg_streamline || intent.route.backend == 3 ? routes::Method::STREAMLINE
+  auto requested_method = intent.legacy_xefg_streamline || shown_backend == 3 ? routes::Method::STREAMLINE
       : algorithm == panel::Algorithm::FSR ? routes::Method::FSR
-      : intent.route.backend == 2 || standalone_xefg_high_multiplier_pacing.load() == 3
+      : shown_backend == 2 || standalone_xefg_high_multiplier_pacing.load() == 3
           ? routes::Method::NEXUS : routes::Method::INTEL_SDK;
   const auto name = [](routes::Method method) {
     constexpr std::array names{"Streamline", "Intel SDK", "Nexus pacing", "AMD FSR"};
@@ -38097,8 +38103,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       requested_method = best.method;
       if (best.support == routes::Support::SUPPORTED && apply(algorithm, best.method, true))
         storage->SetInt(pending_id, -1);
-      else
-        ImGui::TextWrapped("%s", ui::Tr(best.support == routes::Support::UNKNOWN ? "Pending confirmation" : "Unsupported"));
+      else {
+        ImGui::TextWrapped("%s · %s", ui::Tr(best.support == routes::Support::UNKNOWN ? "Pending confirmation" : "Unsupported"),
+                           ui::Tr("Output method"));
+        if (clicked >= 0) ImGui::SetNextItemOpen(true);
+      }
     }
     if (ui::TreeNode("fg_method_group", ui::Tr("Output method"))) {
       if (algorithm == panel::Algorithm::XESS || algorithm == panel::Algorithm::VFG) {
@@ -38131,7 +38140,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::TreePop();
     }
   }
-  settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
+  settings.engine.requested = menu_backend(ReadFgRouteIntent());
   if (vulkan_output) {
     constexpr auto legacy = static_cast<uint32_t>(panel::Engine::INTEL_XEFG);
     if (settings.engine.requested == legacy) settings.engine.requested = static_cast<uint32_t>(panel::Engine::AMD_FSR);
