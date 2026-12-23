@@ -70,7 +70,12 @@ HANDLE WINAPI Set(UINT format, HANDLE memory) {
   return memory;
 }
 }  // namespace clipboard_fixture
+std::string fg_method_preview;
 namespace ImGui {
+inline bool ObservedBeginCombo(const char* id, const char* preview, ImGuiComboFlags flags = 0) {
+  if (std::string_view(id) == "##fg_method") fg_method_preview = preview;
+  return BeginCombo(id, preview, flags);
+}
 inline void ObservedTextV(const char* fmt, va_list args) {
   va_list copy;
   va_copy(copy, args);
@@ -153,6 +158,7 @@ inline BOOL WINAPI Foreground(HWND window) {
   return SetForegroundWindow(window);
 }
 }  // namespace native_window_fixture
+#define BeginCombo ObservedBeginCombo
 #define TextUnformatted ObservedTextUnformatted
 #define Text            ObservedText
 #define TextDisabled    ObservedTextDisabled
@@ -181,6 +187,7 @@ inline BOOL WINAPI Foreground(HWND window) {
 #undef GetClipboardData
 #undef EmptyClipboard
 #undef SetClipboardData
+#undef BeginCombo
 #undef TextUnformatted
 #undef Text
 #undef TextDisabled
@@ -816,6 +823,19 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         const auto load_fg = [&](const std::string& keys) {
           load_theme_case((section + "UiTheme=cyber_neon\n" + keys).c_str(), ui::ThemeId::CYBER_NEON);
         };
+        load_fg("NRDLSSMFGMultiplier=4\nNRIndependentXeFGFrames=1\n");
+        check(runtime::ReadFgRouteIntent().ImplicitXeSS()
+                  && runtime::RequestedStandaloneXeFGSettings(true).interpolations == 3
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == 1,
+              "only the implicitly selected Intel output carries the requested fixed 4x");
+        load_fg("NRDLSSMFGDynamic=1\nNRDLSSMFGDynamicMaximum=5\nNRDLSSMFGDynamicTarget=90\n");
+        const auto initial_dynamic = runtime::RequestedStandaloneXeFGSettings(true).dynamic;
+        check(initial_dynamic.enabled && initial_dynamic.maximum == 5 && initial_dynamic.target_fps == 90,
+              "the implicit independent XeSS output preserves selected Auto, ceiling and target");
+        load_fg("NRIndependentFGBackend=3\nNRDLSSMFGMultiplier=4\nNRIndependentXeFGFrames=1\n");
+        check(!runtime::ReadFgRouteIntent().ImplicitXeSS()
+                  && runtime::RequestedStandaloneXeFGSettings(true).interpolations == 1,
+              "explicit B3 cannot transfer its rate to the independent output");
         for (const uint32_t fixed : {7u, 8u}) {
           load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\nNRDLSSMFGDynamic=1\n"
                   "NRIndependentVFGPreferDriverPacing=1\nNRIndependentVFGMultiplier=" + std::to_string(fixed) + "\n");
@@ -1822,6 +1842,7 @@ int main() {
       overflow_origins.clear();
       snapshot_regions.clear();
       rendered_text.clear();
+      fg_method_preview.clear();
       tooltip_text.clear();
       ImGui::GetStyle().FontSizeBase = font_size;
       ImGui::NewFrame();

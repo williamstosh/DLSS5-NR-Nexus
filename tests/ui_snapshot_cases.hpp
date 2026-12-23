@@ -2404,6 +2404,61 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "reselecting 6x exits Dynamic");
       choose_setting(window, runtime::kSetDlssMfgMultiplier, "Dynamic");
       settle();
+      if (scenario.language == 1) {
+        namespace route = renodx::addons::dlss5::fg_route_config;
+        // The config fixture covers decoding and saving; here hold a decoded legacy
+        // request constant and read the actual preview string passed to Dear ImGui.
+        const auto saved_intent = runtime::ReadFgRouteIntent();
+        const auto saved_input = runtime::kSetFgInput.Get();
+        const auto saved_pacing = runtime::kSetXeFGHighMultiplierPacing.Get();
+        const auto saved_width = panel_width;
+        fg_panel::Runtime saved_window;
+        {
+          std::unique_lock lock(runtime::fg_route_state.mutex);
+          runtime::fg_route_state.intent = route::Decode({{"NRIndependentFGBackend","1"}, {"NRIndependentXeFGStreamline","1"}});
+        }
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          saved_window = runtime::present_streams.at(output_key).temporal_fg_ui;
+        }
+        panel_width = io.DisplaySize.x = 340.f;
+        runtime::kSetXeFGHighMultiplierPacing.Store(1.f);
+        runtime::kSetFgInput.Store(1.f);  // Game-native DLSS-G is not a private SL migration.
+        const auto set_writer = [&](fg_panel::Owner owner, fg_panel::Engine engine) {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& actual = runtime::present_streams.at(output_key).temporal_fg_ui;
+          actual.owner = owner;
+          actual.installed_engine = engine;
+          actual.dlss = fg_panel::DlssMfgChoice{1, 3};
+        };
+        set_writer(fg_panel::Owner::NEXUS_XEFG, fg_panel::Engine::INTEL_XEFG);
+        fit_settings_page();
+        check(fg_method_preview == "Intel SDK", "legacy B1 native DLSS-G input renders Intel SDK as the selected method");
+        runtime::kSetFgInput.Store(0.f);
+        set_writer(fg_panel::Owner::NEXUS_DLSS_MFG, fg_panel::Engine::NVIDIA_DLSS_MFG);
+        fit_settings_page();
+        check(fg_method_preview == "Streamline", "legacy B1 adopted by this DX12 3/1 writer renders Streamline");
+        set_writer(fg_panel::Owner::NEXUS_FSR, fg_panel::Engine::NVIDIA_DLSS_MFG);
+        fit_settings_page();
+        check(fg_method_preview == "Intel SDK", "a stale 3/1 receipt belonging to a different writer does not select Streamline");
+        fg_runtime->device.api = reshade::api::device_api::vulkan;
+        fit_settings_page();
+        check(fg_method_preview.empty() && shows_temporal_text(ui::Tr("AMD FSR")),
+              "Vulkan legacy B1 renders AMD FSR as its sole output method");
+        fg_runtime->device.api = reshade::api::device_api::d3d12;
+        {
+          std::unique_lock lock(runtime::fg_route_state.mutex);
+          runtime::fg_route_state.intent = saved_intent;
+        }
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          runtime::present_streams.at(output_key).temporal_fg_ui = saved_window;
+        }
+        runtime::kSetFgInput.Store(saved_input);
+        runtime::kSetXeFGHighMultiplierPacing.Store(saved_pacing);
+        panel_width = io.DisplaySize.x = saved_width;
+        fit_settings_page();
+      }
       interaction = "DLSS MFG with XeSS-FG and Reflex, dynamic target and maximum, synthetic DLSS-G window";
     } else if (fg_vfg_snapshot) {
       const auto& shows = shows_temporal_text;
