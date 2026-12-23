@@ -462,6 +462,7 @@ inline constexpr Translation kPtBr[] = {
     {"Reset Multi-Pass",
      "Redefinir Multi-Pass"},
     {"Toggle frame generation", "Ativar ou desativar a geração de quadros"},
+    {"Clear", "Limpar"},
     {"Unbound", "Não atribuído"},
     {"Unbind frame generation key", "Remover o atalho de geração de quadros"},
     {"Hotkeys & screenshots",

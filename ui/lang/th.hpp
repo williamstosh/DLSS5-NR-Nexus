@@ -462,6 +462,7 @@ inline constexpr Translation kTh[] = {
     {"Reset Multi-Pass",
      "รีเซ็ต Multi-Pass"},
     {"Toggle frame generation", "เปิด/ปิดการสร้างเฟรม"},
+    {"Clear", "ล้าง"},
     {"Unbound", "ยังไม่ได้กำหนด"},
     {"Unbind frame generation key", "ยกเลิกการกำหนดปุ่มลัดสร้างเฟรม"},
     {"Hotkeys & screenshots",

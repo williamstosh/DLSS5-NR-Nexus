@@ -462,6 +462,7 @@ inline constexpr Translation kRu[] = {
     {"Reset Multi-Pass",
      "Сбросить Multi-Pass"},
     {"Toggle frame generation", "Включить/выключить генерацию кадров"},
+    {"Clear", "Очистить"},
     {"Unbound", "Не назначено"},
     {"Unbind frame generation key", "Убрать привязку клавиши генерации кадров"},
     {"Hotkeys & screenshots",

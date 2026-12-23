@@ -3323,11 +3323,24 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::requested_fg_input = old_input;
       runtime::independent_dxgi_backend = old_engine;
       runtime::temporal_guide_estimation_enabled = old_estimation;
-      click(find("unbind_fg_toggle"));
+      click(find("clear_NRToggleFGKey"));
       check(settings[6]->Get() == 0 && GetPrivateProfileIntA(runtime::kConfigSection, settings[6]->key, 999,
                 ".\\ReShade.ini") == 0 && find("NRToggleFGKey").label.starts_with(ui::Tr("Unbound")),
             "the optional FG shortcut can be unbound and persists zero");
-      interaction = "production shortcut recorder: individual keys and chords, reserved host shortcut, and FG dispatch and unbind";
+      for (std::size_t index = 0; index < 7; ++index) {
+        // Exercise the same exposed button on every row with a nonzero binding.
+        if (settings[index]->Get() == 0) settings[index]->Store(static_cast<float>('A' + index));
+        settle();
+        const std::string clear_id = std::string("clear_") + settings[index]->key;
+        click(find(clear_id.c_str()));
+        check(settings[index]->Get() == 0 && find(clear_id.c_str()).disabled
+                  && find(settings[index]->key).label.starts_with(ui::Tr("Unbound"))
+                  && GetPrivateProfileIntA(runtime::kConfigSection, settings[index]->key, 999, ".\\ReShade.ini") == 0,
+              "every clear button removes, persists and displays the binding");
+      }
+      for (std::size_t index = 0; index < 7; ++index) settings[index]->Store(original[index]);
+      settle();
+      interaction = "production shortcut recorder: individual keys and chords, host shortcut, FG dispatch and all seven clear controls";
     } else if (scenario.action == "r2-reset-confirm") {
       click(find("reset_page"));
       check(!find("cancel_page_reset").disabled, "shared page reset confirmation is accessible");

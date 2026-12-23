@@ -30106,6 +30106,7 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
 
 // Human-readable name for a virtual-key code (overlay buttons, rebind log).
 inline std::string VirtualKeyName(uint32_t binding) {
+  if (binding == 0) return ui::Tr("Unbound");
   switch (binding) {
     case VK_CONTROL: return "Ctrl";
     case VK_LCONTROL: return "LCtrl";
@@ -40362,16 +40363,51 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     const bool capturing =
         hotkey_capture_target.load(std::memory_order_relaxed) == target;
     const uint32_t binding = static_cast<uint32_t>(setting.Get());
-    const std::string key = (binding == 0 ? ui::Tr("Unbound") : VirtualKeyName(binding));
+    const std::string key = VirtualKeyName(binding);
+    const char* clear_label = ui::Tr("Clear");
+    const float clear_width = ImGui::CalcTextSize(clear_label).x + ImGui::GetStyle().FramePadding.x * 2.f;
+    const auto clear_button = [&]() {
+      ImGui::BeginDisabled(binding == 0);
+      if (ui::ActionButton(clear_label, (std::string("clear_") + setting.key).c_str())) {
+        setting.Commit(0.f);
+        hotkey_capture_target = 0;
+        if (target == 7 || target <= 2) {
+          std::scoped_lock lock(primary_keys_mutex);
+          if (target == 7) {
+            fg_toggle_key_edge.SuppressUntilRelease();
+            fg_toggle_key_request = 0;
+          } else {
+            primary_key_edges[target - 1].SuppressUntilRelease();
+          }
+        } else if (target <= 4) {
+          std::scoped_lock lock(profile_keys_mutex);
+          profile_key_edges[target - 3].SuppressUntilRelease();
+          uint32_t request = target - 2;
+          profile_cycle_request.compare_exchange_strong(request, 0u);
+        } else {
+          std::scoped_lock lock(monitor_key_mutex);
+          if (target == 5) {
+            monitor_key_edge.SuppressUntilRelease();
+          } else {
+            monitor_mode_key_edge.SuppressUntilRelease();
+            monitor_mode_cycle_request = 0;
+          }
+        }
+      }
+      ImGui::EndDisabled();
+    };
     if (text.modern) {
       ui::RowLabel(label, ui::text::kRebindTip);
       const std::string shown =
           (capturing ? std::string(ui::Tr("Press a key (Esc cancels)")) : key) + "###"
           + setting.key;
-      if (ImGui::Button(shown.c_str(), ImVec2(ImGui::CalcItemWidth(), 0.f))) {
+      const float key_width = (std::max)(ImGui::GetFrameHeight(), ImGui::CalcItemWidth() - clear_width - ImGui::GetStyle().ItemSpacing.x);
+      if (ImGui::Button(shown.c_str(), ImVec2(key_width, 0.f))) {
         hotkey_capture_target = capturing ? 0 : target;
       }
       ui::ItemTooltip("%s", ui::Tr(ui::text::kRebindTip));
+      ImGui::SameLine();
+      clear_button();
       if (!capturing && setting.Modified() && !HotkeyBindingConflict(static_cast<uint32_t>(setting.fallback), target - 1)
           && ui::ResetButton(
               setting.key, setting.fallback == 0 ? ui::Tr("Unbound") : VirtualKeyName(static_cast<uint32_t>(setting.fallback)).c_str())) {
@@ -40390,11 +40426,11 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
                   .c_str())) {
         hotkey_capture_target = 0;
       }
-      return;
-    }
-    if (ui::ActionButton((std::string(label) + ": " + key).c_str())) {
+    } else if (ui::ActionButton((std::string(label) + ": " + key).c_str())) {
       hotkey_capture_target = target;
     }
+    ui::SameLineIfFits(clear_width);
+    clear_button();
   };
   hotkey_button(text.Pick("NR Toggle Key", "Toggle NR"), kSetToggleKey, 1);
   hotkey_button(text.Pick("Screenshot Key", "Screenshot"), kSetScreenshotKey, 2);
@@ -40406,28 +40442,8 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   hotkey_button("Cycle custom profiles", kSetCustomCycleKey, 4);
   hotkey_button("Show / hide runtime monitor", kSetMonitorKey, 5);
   hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6);
-  ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Unbind monitor mode key")).x + ImGui::GetStyle().FramePadding.x * 2.f);
-  ImGui::BeginDisabled(monitor_mode_key.load() == 0);
-  if (ui::ActionButton(ui::Tr("Unbind monitor mode key"), "unbind_monitor_mode")) {
-    kSetMonitorModeKey.Commit(0.f);
-    hotkey_capture_target = 0;
-    std::scoped_lock key_lock(monitor_key_mutex);
-    monitor_mode_key_edge = {};
-    monitor_mode_cycle_request = 0;
-  }
-  ImGui::EndDisabled();
   ui::ItemTooltip("%s", ui::Tr("F8 cycles monitor modes by default. Games, Steam or other overlays may use the same key. Change or unbind it if needed; host input is not blocked."));
   hotkey_button("Toggle frame generation", kSetFgToggleKey, 7);
-  ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Unbind frame generation key")).x + ImGui::GetStyle().FramePadding.x * 2.f);
-  ImGui::BeginDisabled(fg_toggle_hotkey.load() == 0);
-  if (ui::ActionButton(ui::Tr("Unbind frame generation key"), "unbind_fg_toggle")) {
-    kSetFgToggleKey.Commit(0.f);
-    hotkey_capture_target = 0;
-    std::scoped_lock key_lock(primary_keys_mutex);
-    fg_toggle_key_edge.SuppressUntilRelease();
-    fg_toggle_key_request = 0;
-  }
-  ImGui::EndDisabled();
   if (MonitorKeyConflict(monitor_hotkey.load())) {
     ImGui::TextWrapped("%s", ui::Tr("Monitor key conflicts with another shortcut. Choose a different key."));
   }
@@ -43781,12 +43797,12 @@ inline void LoadConfiguration() {
   norm_cut_aware = saved_norm_cut_aware;
   chained_temporal_history = saved_chained_history;
   neural_floor_guard = saved_neural_floor_guard;
-  toggle_hotkey = ui::hotkey::ValidBinding(saved_toggle_key) ? saved_toggle_key : VK_F6;
-  official_cycle_key = ui::hotkey::ValidBinding(saved_official_cycle_key) ? saved_official_cycle_key : VK_F9;
-  custom_cycle_key = ui::hotkey::ValidBinding(saved_custom_cycle_key) ? saved_custom_cycle_key : VK_F10;
+  toggle_hotkey = saved_toggle_key == 0 || ui::hotkey::ValidBinding(saved_toggle_key) ? saved_toggle_key : VK_F6;
+  official_cycle_key = saved_official_cycle_key == 0 || ui::hotkey::ValidBinding(saved_official_cycle_key) ? saved_official_cycle_key : VK_F9;
+  custom_cycle_key = saved_custom_cycle_key == 0 || ui::hotkey::ValidBinding(saved_custom_cycle_key) ? saved_custom_cycle_key : VK_F10;
   official_cycle_enabled = saved_official_cycle_enabled;
   custom_cycle_enabled = saved_custom_cycle_enabled;
-  screenshot_hotkey = ui::hotkey::ValidBinding(saved_screenshot_key) ? saved_screenshot_key : VK_F5;
+  screenshot_hotkey = saved_screenshot_key == 0 || ui::hotkey::ValidBinding(saved_screenshot_key) ? saved_screenshot_key : VK_F5;
   // ENV-01: every value that could not be used as written, with the one in
   // use, once per load; the ini_value_invalid row shows the same list.
   {

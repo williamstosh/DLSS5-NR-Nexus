@@ -462,6 +462,7 @@ inline constexpr Translation kEs[] = {
     {"Reset Multi-Pass",
      "Restablecer Multi-Pass"},
     {"Toggle frame generation", "Activar o desactivar la generación de fotogramas"},
+    {"Clear", "Borrar"},
     {"Unbound", "Sin asignar"},
     {"Unbind frame generation key", "Quitar el atajo de generación de fotogramas"},
     {"Hotkeys & screenshots",

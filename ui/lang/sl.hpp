@@ -462,6 +462,7 @@ inline constexpr Translation kSl[] = {
     {"Reset Multi-Pass",
      "Ponastavi Multi-Pass"},
     {"Toggle frame generation", "Vklop/izklop ustvarjanja sličic"},
+    {"Clear", "Počisti"},
     {"Unbound", "Ni dodeljeno"},
     {"Unbind frame generation key", "Odstrani bližnjico za ustvarjanje sličic"},
     {"Hotkeys & screenshots",

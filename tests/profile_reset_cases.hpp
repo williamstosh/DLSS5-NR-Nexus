@@ -32,14 +32,61 @@
   Check(runtime::fg_toggle_hotkey.load() == fg_key
             && adapter::Capture(presets::Scope::FULL, Json::object()).settings["NRToggleFGKey"] == fg_key,
         "Configuration reload and full export preserve the FG chord.");
-  Check(adapter::Apply({.scope = presets::Scope::FULL,
-                        .settings = {{"NRMonitorKey", 0}, {"NRMonitorModeKey", 0}, {"NRToggleFGKey", 0}}}, true, true, &error),
-        "Unbound monitor shortcuts are valid in a full profile.");
-  Check(adapter::Capture(presets::Scope::FULL, Json::object()).settings["NRMonitorKey"] == 0
-            && adapter::Capture(presets::Scope::FULL, Json::object()).settings["NRMonitorModeKey"] == 0
-            && adapter::Capture(presets::Scope::FULL, Json::object()).settings["NRToggleFGKey"] == 0
-            && adapter::Undo(&error) && runtime::fg_toggle_hotkey.load() == fg_key,
-        "Full profile capture and undo retain the unbound monitor keys and restore the previous FG chord.");
+  {
+    const std::array hotkeys = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey, &runtime::kSetOfficialCycleKey,
+                                &runtime::kSetCustomCycleKey, &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey,
+                                &runtime::kSetFgToggleKey};
+    Json clear = Json::object(), prior = Json::object();
+    for (const auto* setting : hotkeys) {
+      clear[setting->key] = 0;
+      prior[setting->key] = static_cast<unsigned>(setting->Get());
+    }
+    Check(adapter::Apply({.scope = presets::Scope::FULL, .settings = clear}, true, true, &error),
+          "Full profiles accept an explicitly unbound value for every keyboard action.");
+    Check(adapter::Undo(&error) && std::ranges::all_of(hotkeys, [&](const auto* setting) {
+            return prior[setting->key] == static_cast<unsigned>(setting->Get());
+          }), "Undo restores the seven previous single/chord/unbound assignments.");
+    Check(adapter::Apply({.scope = presets::Scope::FULL, .settings = clear}, true, false, &error),
+          "Persist an explicit zero through each existing key.");
+    runtime::LoadConfiguration();
+    const auto full = adapter::Capture(presets::Scope::FULL, Json::object());
+    for (const auto* setting : hotkeys) {
+      Check(Read(setting->key) == "0" && setting->Get() == 0 && full.settings.at(setting->key) == 0,
+            "Explicit zero survives disk reload and full export for each shortcut.");
+    }
+    Check(runtime::VirtualKeyName(0) == renodx::addons::dlss5::ui::Tr("Unbound"),
+          "An unbound key has a player-readable name in every shortcut display.");
+    const auto old_enabled = runtime::enabled.load();
+    auto& screenshot_request = renodx::addons::dlss5::screenshot::internal::capture_requested;
+    const auto previous_screenshot = screenshot_request.exchange(false);
+    const auto old_monitor = runtime::monitor_requested.load();
+    runtime::fg_toggle_key_request = 0;
+    runtime::profile_cycle_request = 0;
+    runtime::monitor_mode_cycle_request = 0;
+    for (bool overlay : {false, true}) {
+      for (bool held : {false, false, true, false}) {
+        runtime::PollBoundHotkeys([&](uint32_t vk) {
+          Check(vk != 0, "An unbound assignment never causes a physical key zero query.");
+          return held && vk >= VK_F1 && vk <= VK_F24;
+        }, true, overlay, true);
+      }
+    }
+    Check(runtime::enabled.load() == old_enabled && runtime::monitor_requested.load() == old_monitor
+              && !runtime::fg_toggle_key_request.load() && !runtime::profile_cycle_request.load()
+              && !runtime::monitor_mode_cycle_request.load() && !screenshot_request.load(),
+          "Unbound keys cannot dispatch actions through gameplay or overlay polling.");
+    screenshot_request = previous_screenshot;
+    for (const auto* setting : hotkeys) {
+      Check(WritePrivateProfileStringA(runtime::kConfigSection, setting->key, nullptr, ini_path.c_str()) != FALSE,
+            "Remove only the isolated fixture's saved key for the missing-key case.");
+    }
+    WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini_path.c_str());
+    runtime::LoadConfiguration();
+    Check(std::ranges::all_of(hotkeys, [](const auto* setting) { return setting->Get() == setting->fallback; }),
+          "Missing keys still load the original seven installation defaults, unlike explicit zero.");
+    Check(adapter::Apply({.scope = presets::Scope::FULL, .settings = prior}, true, false, &error),
+          "Restore prior fixture shortcut configuration after the reload checks.");
+  }
   Check(adapter::Apply({.scope = presets::Scope::FULL,
                         .settings = {{"UiHudAnchor", 8}, {"UiHudOffsetX", -12.5f}, {"UiHudOffsetY", -7.25f}}},
                        true, false, &error), "Apply signed fractional notice offsets through the preset adapter.");

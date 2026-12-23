@@ -462,6 +462,7 @@ inline constexpr Translation kFr[] = {
     {"Reset Multi-Pass",
      "Réinitialiser Multi-Pass"},
     {"Toggle frame generation", "Activer ou désactiver la génération d’images"},
+    {"Clear", "Effacer"},
     {"Unbound", "Non attribué"},
     {"Unbind frame generation key", "Effacer le raccourci de génération d’images"},
     {"Hotkeys & screenshots",

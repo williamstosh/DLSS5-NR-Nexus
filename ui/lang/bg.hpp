@@ -462,6 +462,7 @@ inline constexpr Translation kBg[] = {
     {"Reset Multi-Pass",
      "Нулирай Multi-Pass"},
     {"Toggle frame generation", "Включване/изключване на генерирането на кадри"},
+    {"Clear", "Изчисти"},
     {"Unbound", "Не е зададен"},
     {"Unbind frame generation key", "Премахване на клавиша за генериране на кадри"},
     {"Hotkeys & screenshots",

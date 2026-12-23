@@ -462,6 +462,7 @@ inline constexpr Translation kKo[] = {
     {"Reset Multi-Pass",
      "Multi-Pass 초기화"},
     {"Toggle frame generation", "프레임 생성 켜기/끄기"},
+    {"Clear", "지우기"},
     {"Unbound", "미지정"},
     {"Unbind frame generation key", "프레임 생성 단축키 해제"},
     {"Hotkeys & screenshots",

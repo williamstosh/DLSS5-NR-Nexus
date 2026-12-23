@@ -462,6 +462,7 @@ inline constexpr Translation kTr[] = {
     {"Reset Multi-Pass",
      "Multi-Pass sıfırla"},
     {"Toggle frame generation", "Kare oluşturmayı aç/kapat"},
+    {"Clear", "Temizle"},
     {"Unbound", "Atanmamış"},
     {"Unbind frame generation key", "Kare oluşturma kısayolunu kaldır"},
     {"Hotkeys & screenshots",

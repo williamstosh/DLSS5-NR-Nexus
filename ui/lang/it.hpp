@@ -462,6 +462,7 @@ inline constexpr Translation kIt[] = {
     {"Reset Multi-Pass",
      "Ripristina Multi-Pass"},
     {"Toggle frame generation", "Attiva o disattiva la generazione dei fotogrammi"},
+    {"Clear", "Cancella"},
     {"Unbound", "Non assegnato"},
     {"Unbind frame generation key", "Rimuovi il tasto per la generazione dei fotogrammi"},
     {"Hotkeys & screenshots",

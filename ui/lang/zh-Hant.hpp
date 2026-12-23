@@ -464,6 +464,7 @@ inline constexpr Translation kZhHant[] = {
     {"Reset Multi-Pass",
      "重設疊層"},
     {"Toggle frame generation", "開關補幀"},
+    {"Clear", "清除"},
     {"Unbound", "未綁定"},
     {"Unbind frame generation key", "取消補幀快速鍵綁定"},
     {"Hotkeys & screenshots",

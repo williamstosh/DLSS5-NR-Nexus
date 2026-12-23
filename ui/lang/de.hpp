@@ -462,6 +462,7 @@ inline constexpr Translation kDe[] = {
     {"Reset Multi-Pass",
      "Multi-Pass zurücksetzen"},
     {"Toggle frame generation", "Frame-Generierung ein-/ausschalten"},
+    {"Clear", "Löschen"},
     {"Unbound", "Nicht belegt"},
     {"Unbind frame generation key", "Tastenbelegung für Frame-Generierung entfernen"},
     {"Hotkeys & screenshots",

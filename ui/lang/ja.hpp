@@ -462,6 +462,7 @@ inline constexpr Translation kJa[] = {
     {"Reset Multi-Pass",
      "Multi-Pass をリセット"},
     {"Toggle frame generation", "フレーム生成のオン／オフ"},
+    {"Clear", "クリア"},
     {"Unbound", "未割り当て"},
     {"Unbind frame generation key", "フレーム生成のキー割り当てを解除"},
     {"Hotkeys & screenshots",

@@ -457,6 +457,7 @@ inline constexpr Translation kZhHans[] = {
     {"Reset Multi-Pass",
      "重置叠层"},
     {"Toggle frame generation", "开关补帧"},
+    {"Clear", "清除"},
     {"Unbound", "未绑定"},
     {"Unbind frame generation key", "取消补帧快捷键绑定"},
     {"Hotkeys & screenshots",
