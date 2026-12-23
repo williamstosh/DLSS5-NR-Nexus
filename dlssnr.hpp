@@ -2913,6 +2913,7 @@ inline std::atomic_uint32_t amd_analysis_percent{50};
 inline std::atomic_uint32_t amd_flow_refinement{0};
 inline std::atomic_uint32_t nvof_preset{defaults::kNvofPreset};
 inline std::atomic_uint32_t xefg_interpolations{1};
+inline std::array<std::atomic_uint64_t, 3> xefg_rate_edit_epochs{};  // Mode, dynamic ceiling, dynamic target.
 inline std::atomic_uint32_t xell_output_fps{0};
 inline constexpr uint32_t kUnconfiguredIndependentFgOutputFps = UINT32_MAX;
 inline std::atomic_uint32_t independent_fg_output_fps{kUnconfiguredIndependentFgOutputFps};
@@ -34801,6 +34802,9 @@ struct Setting {
     } else {
       b->store(value != 0.f);
     }
+    if (const auto field = fg_route_config::XeSSRateField(key)) {
+      xefg_rate_edit_epochs[*field].fetch_add(1, std::memory_order_release);
+    }
     for (uint32_t pass = 1; pass < kMaxNrPasses; ++pass) {
       if (u == &pass_resolution_mode[pass - 1]) {
         ++nr_resolution_commit_epochs[pass];
@@ -36391,16 +36395,18 @@ inline void SliderSetting(const ui::PanelText& text, const Setting& setting,
 inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, std::span<const char* const> items,
                           const char* tooltip, std::span<const char* const> option_tips = {},
-                          std::span<const uint32_t> stored_values = {}, bool wrap_label = false) {
+                          std::span<const uint32_t> stored_values = {}, bool wrap_label = false,
+                          std::optional<uint32_t> presented = {}) {
   ImGui::PushID(setting.key);
-  int index = static_cast<int>(setting.Get());
+  const int selected = (presented ? static_cast<int>(*presented) : static_cast<int>(setting.Get()));
+  int index = selected;
   const int count = static_cast<int>(items.size());
   int fallback_index = static_cast<int>(setting.fallback);
   if (!stored_values.empty()) {
     index = -1;
     fallback_index = -1;
     for (int i = 0; i < count; ++i) {
-      if (stored_values[i] == static_cast<uint32_t>(setting.Get())) {
+      if (stored_values[i] == static_cast<uint32_t>(selected)) {
         index = i;
       }
       if (stored_values[i] == static_cast<uint32_t>(setting.fallback)) {
@@ -38604,8 +38610,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     static_assert(std::size(choices) == panel::kMaxSelectableXeFGInterpolations + 1);
     static_assert(std::size(maximum_values) == panel::kMaxSelectableXeFGInterpolations);
     constexpr int dynamic_choice = static_cast<int>(std::size(choices)) - 1;
-    const bool was_dynamic = kSetIndependentXeFGDynamic.Get() != 0.f;
-    const auto fixed = xefg_interpolations.load(std::memory_order_relaxed);
+    const auto effective = RequestedStandaloneXeFGSettings(false, xefg_window && intel->initial_rate ? &*intel->initial_rate : nullptr);
+    const bool was_dynamic = effective.dynamic.enabled;
+    const auto fixed = effective.interpolations;
     const int selected = was_dynamic ? dynamic_choice
         : panel::IsSelectableXeFGInterpolationCount(fixed) ? static_cast<int>(fixed) - 1 : -1;
     ImGui::PushID(kSetXeFGInterpolations.key);
@@ -38621,7 +38628,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       kSetIndependentXeFGDynamic.Commit(0.f);
     }
     ImGui::PopID();
-    const bool wants_dynamic = kSetIndependentXeFGDynamic.Get() != 0.f;
+    const bool wants_dynamic = effective.dynamic.enabled;
     const auto* dynamic = (wants_dynamic && xefg_window && intel->dynamic.intent != 0
         ? &intel->dynamic : nullptr);
     const auto multiplier_label = [&](uint32_t multiplier) {
@@ -38630,7 +38637,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     };
     const auto chosen = wants_dynamic
         ? (dynamic != nullptr && dynamic->desired >= 2 ? dynamic->desired - 1 : 0u)
-        : xefg_interpolations.load(std::memory_order_relaxed);
+        : fixed;
     using temporal_backend::standalone_xefg::PacingMode;
     const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
     const bool dynamic_pacing_unavailable = dynamic != nullptr && dynamic->BaseOnly() && chosen > 1
@@ -38638,11 +38645,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         && intel->settings.requested.pacing_mode == pacing_mode && intel->settings.pacing_unavailable;
     if (wants_dynamic && dynamic_controls) {
       ChoiceSetting(text, kSetIndependentXeFGDynamicMaximum, "Maximum FG multiplier",
-                    std::span(choices).first<panel::kMaxSelectableXeFGInterpolations>(), nullptr, {}, maximum_values);
+                    std::span(choices).first<panel::kMaxSelectableXeFGInterpolations>(), nullptr, {}, maximum_values,
+                    false, effective.dynamic.maximum);
       ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
-      draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget,
-                  static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
-      if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
+      draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget, effective.dynamic.target_fps);
+      if (effective.dynamic.target_fps == 0) {
         using GoalSource = temporal_backend::dynamic_fg::GoalSource;
         const char* basis = nullptr;
         if (dynamic != nullptr) {
@@ -42723,6 +42730,7 @@ inline void LoadConfiguration() {
   profile_reload_epoch.fetch_add(1, std::memory_order_relaxed);
   const auto fg_disk = fg_route_config::ReadDisk(ReShadeBaseDirectory() / L"ReShade.ini", kConfigSection);
   fg_route_config::Raw fg_raw;
+  std::array<bool, 3> xefg_rate_reloaded{};
   for (const auto& key : fg_route_config::keys) {
     if (const auto value = ReadPresentRestoreRaw(key.name)) fg_raw[key.name] = *value;
   }
@@ -42743,6 +42751,11 @@ inline void LoadConfiguration() {
     fg_route_state.load_epoch.fetch_add(1, std::memory_order_acq_rel);
     fg_route_state.disk = (fg_disk ? fg_disk->raw : fg_route_config::Raw{});
     fg_route_state.writable = fg_disk && fg_disk->writable;
+    for (const auto key : fg_route_config::XESS_RATE_KEYS) {
+      if (fg_route_config::Value(fg_route_state.raw, key) != fg_route_config::Value(fg_raw, key)) {
+        xefg_rate_reloaded[*fg_route_config::XeSSRateField(key)] = true;
+      }
+    }
     fg_route_state.raw = fg_raw;
     fg_route_state.intent = fg_route_config::Decode(fg_raw);
     fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -44286,6 +44299,11 @@ inline void LoadConfiguration() {
     ++independent_fg_saved.revision;
     if (!independent_fg_saved.disk_check_running) {
       independent_fg_saved.next_disk_check_ns.store(0, std::memory_order_release);
+    }
+  }
+  for (size_t i = 0; i < xefg_rate_reloaded.size(); ++i) {
+    if (xefg_rate_reloaded[i]) {
+      xefg_rate_edit_epochs[i].fetch_add(1, std::memory_order_release);
     }
   }
   if (single_color_cache_migrated) {

@@ -77,6 +77,12 @@ using RetirementFailure = void (*)(void*, xefg_swapchain_result_t, void*) noexce
 using ObserveInitialization = void (*)(const sdk::InitializationCapacity&, xefg_swapchain_result_t, bool replacing,
                                        void*) noexcept;
 
+struct InitialRate {
+  std::array<uint64_t, 3> epochs{};
+  uint32_t interpolations = 0;
+  dynamic_fg::Options dynamic;
+};
+
 struct Options {
   sdk::RuntimePaths paths;
   uint32_t maximum_interpolations = 0;  // Use the runtime device limit.
@@ -115,6 +121,7 @@ struct Options {
   bool tensor_acceleration = false;
   sdk::tensor::NativeInterface native_interface = nullptr;
   bool live_multiplier = false;
+  std::optional<InitialRate> initial_rate;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -137,6 +144,7 @@ struct Diagnostics {
   bool tensor_active = false;
   uint32_t delivered_multiplier = 0;  // 0 unknown, 1 base only, otherwise a complete group.
   bool live_rate = false;
+  std::optional<InitialRate> initial_rate;
   uint32_t verified_linked_output_fps = 0;  // Current owner and output generation only.
 };
 
@@ -800,6 +808,12 @@ inline standalone_xefg_output::BridgeCopyOrder* ReceiverBridgeCopyOrder(const Op
   return options.bridge_copy_order;
 }
 
+inline const InitialRate* InitialSelection(const void* context) noexcept {
+  if (!context) return nullptr;
+  const auto& rate = static_cast<const Owner*>(context)->options.initial_rate;
+  return (rate ? &*rate : nullptr);
+}
+
 inline sdk::Settings InitialSettings(const Options& options) noexcept {
   auto initial = options.settings;
   if (initial.dynamic.enabled) {
@@ -945,7 +959,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     bool foreign_physical_receiver = false;
     auto result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context,
         owner->handoff != nullptr ? owner->handoff->native_application_queue.Get() : nullptr, &foreign_physical_receiver);
-    if (!foreign_physical_receiver && setup.managed_dx11_bridge && requested > 1
+    if (!options.initial_rate && !foreign_physical_receiver && setup.managed_dx11_bridge && requested > 1
         && (result == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED || result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT)) {
       auto& handoff = *owner->handoff;
       handoff.RefuseRate(setup.settings, result);
@@ -1941,6 +1955,7 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
   owner.DrainDynamic();
   auto diagnostics = owner.diagnostics;
   diagnostics.live_rate = owner.options.live_multiplier && owner.handoff != nullptr;
+  diagnostics.initial_rate = owner.options.initial_rate;
   diagnostics.dynamic = owner.dynamic.Read();
   const auto link = owner.OutputLinkEvidence();
   diagnostics.driver_limit_configured = link.driver_configured;

@@ -10,6 +10,7 @@
 #include "../temporal/reflex_motion.hpp"
 #include "../temporal/standalone_xefg_present_adapter.hpp"
 #include "d3d12_test_gpu.hpp"
+#include "initial_xess_admission_cases.hpp"
 #include "legacy_xefg_handoff_cases.hpp"
 #include "dlss_mfg_xefg_cases.hpp"
 #include "standalone_xefg_owner_cases.hpp"
@@ -646,6 +647,7 @@ int main(int argc, char** argv) {
   if (failures == first_present_begin) {
     std::cout << "PASS SDK direct first-I submit ownership and Intel fallback evidence=CPU+MOCK\n";
   }
+  initial_xess_admission_cases::Run(check);
   legacy_xefg_handoff_cases::Run(check);
   const auto relay_begin = failures;
   standalone_xefg_sdk_relay_cases::Run(check);

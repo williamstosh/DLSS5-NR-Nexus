@@ -39,6 +39,7 @@
 #include "standalone_xefg_virtual_camera.hpp"
 #include "streamline_game.hpp"
 #include "standalone_xefg_compatibility.hpp"
+#include "xefg_streamline_admission.hpp"
 #include "xefg_streamline_color_tags.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -194,7 +195,7 @@ class Host {
                  ID3D12Device* game_recording_device = nullptr,
                  bool (*prepare_game_reflex)(bool) = nullptr,
                  const std::filesystem::path& ngx_directory = {}, uint32_t startup_maximum = 0,
-                 bool (*prepare_settings)() noexcept = nullptr) noexcept {
+                 bool (*prepare_settings)() noexcept = nullptr, InitialXeSSAdmission* initial = nullptr) noexcept {
     if (output == nullptr) return E_POINTER;
     *output = nullptr;
     if (!directory.is_absolute() || factory == nullptr || queue == nullptr || window == nullptr || description == nullptr
@@ -294,6 +295,22 @@ class Host {
         if (!Check("slInit", result)) return fail(E_FAIL);
       }
       initialized_ = true;
+      // A typed rejection returns the initialized capability session to its owner.
+      // Only that owner knows whether game SR or NR still holds shared NGX leases.
+      if (initial) {
+        const auto support = reinterpret_cast<PFun_slIsFeatureSupported*>(GetProcAddress(module_, "slIsFeatureSupported"));
+        if (support) {
+          auto luid = device_->GetAdapterLuid();
+          sl::AdapterInfo adapter{};
+          adapter.deviceLUID = reinterpret_cast<uint8_t*>(&luid);
+          adapter.deviceLUIDSizeInBytes = sizeof(luid);
+          const auto result = support(sl::kFeatureDLSS_G, adapter);
+          if (InitialXeSSAdmission::DeviceExcluded(result)) {
+            Check("slIsFeatureSupported", result);
+            return initial->Exclude(InitialXeSSAdmission::Reason::DEVICE_OR_RUNTIME);
+          }
+        }
+      }
       // slInit maps the requested plugins. Only the private DLSS-G image
       // may consume this startup ceiling while its device is being bound.
       sl::Result device_result{};
@@ -303,11 +320,20 @@ class Host {
         device_result = set_device(device_.Get());
         consumer = startup.Consumer();
       }
-      if (!Check("slSetD3DDevice", device_result)) return fail(E_FAIL);
+      if (!Check("slSetD3DDevice", device_result)) {
+        if (initial && InitialXeSSAdmission::DeviceExcluded(device_result))
+          return initial->Exclude(InitialXeSSAdmission::Reason::DEVICE_OR_RUNTIME);
+        return fail(E_FAIL);
+      }
       ngx_device_.store(device_.Get(), std::memory_order_release);
       for (const auto feature : features) {
         bool active = false;
-        if (!Check("slIsFeatureLoaded", loaded(feature, active)) || !active) return fail(DXGI_ERROR_UNSUPPORTED);
+        const auto result = loaded(feature, active);
+        if (!Check("slIsFeatureLoaded", result) || !active) {
+          if (initial && (result == sl::Result::eOk || InitialXeSSAdmission::DeviceExcluded(result)))
+            return initial->Exclude(InitialXeSSAdmission::Reason::DEVICE_OR_RUNTIME);
+          return fail(DXGI_ERROR_UNSUPPORTED);
+        }
       }
       const auto feature = [this, lookup, &game]<class T>(sl::Feature id, T** function, const char* name) {
         void* entry = nullptr;
@@ -328,16 +354,29 @@ class Host {
           || !feature(sl::kFeaturePCL, &marker_, "slPCLSetMarker")) return fail(DXGI_ERROR_UNSUPPORTED);
       if (consumer == reinterpret_cast<const void*>(get_state_)) startup_maximum_ = startup_maximum;
       sl::DLSSGState state{};
-      if (!Check("slDLSSGGetState", get_state_(viewport_, state, nullptr))) return fail(DXGI_ERROR_UNSUPPORTED);
-      maximum_ = state.numFramesToGenerateMax;
+      // SDKs that do not write these newer fields have not reported a zero capacity or a dynamic refusal.
+      state.numFramesToGenerateMax = UINT32_MAX;
+      state.bIsDynamicMFGSupported = sl::eInvalid;
+      const auto state_result = get_state_(viewport_, state, nullptr);
+      if (!Check("slDLSSGGetState", state_result)) {
+        if (initial && InitialXeSSAdmission::DeviceExcluded(state_result))
+          return initial->Exclude(InitialXeSSAdmission::Reason::DEVICE_OR_RUNTIME);
+        return fail(DXGI_ERROR_UNSUPPORTED);
+      }
+      const bool maximum_known = state.structVersion >= sl::kStructVersion2 && state.numFramesToGenerateMax != UINT32_MAX;
+      maximum_ = (maximum_known ? state.numFramesToGenerateMax : 0u);
       vsync_supported_ = SupportsVsync(state);
       dynamic_known_ = state.structVersion >= sl::kStructVersion4 &&
           (state.bIsDynamicMFGSupported == sl::eTrue || state.bIsDynamicMFGSupported == sl::eFalse);
       supports_dynamic_ = dynamic_known_ && state.bIsDynamicMFGSupported == sl::eTrue;
       if (supports_dynamic_ && !driver_probe_) driver_probe_.emplace();
       if (!supports_dynamic_) driver_probe_.reset();
-      queried_limit_.store({device_->GetAdapterLuid(), maximum_, true}, std::memory_order_release);
+      queried_limit_.store({device_->GetAdapterLuid(), maximum_, maximum_known}, std::memory_order_release);
       minimum_size_ = state.minWidthOrHeight;
+      if (initial) {
+        const auto reason = initial->CheckState(state, *description);
+        if (reason != InitialXeSSAdmission::Reason::NONE) return initial->Exclude(reason);
+      }
       if (!Check("slReflexSetOptions", SetReflex(true))) return fail(DXGI_ERROR_UNSUPPORTED);
 
       ping_message_ = 0;

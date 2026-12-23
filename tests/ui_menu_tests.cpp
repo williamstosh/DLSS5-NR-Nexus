@@ -828,10 +828,30 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::RequestedStandaloneXeFGSettings(true).interpolations == 3
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == 1,
               "only the implicitly selected Intel output carries the requested fixed 4x");
+        const auto freeze_initial = [&] {
+          const auto settings = runtime::RequestedStandaloneXeFGSettings(true);
+          return temporal::standalone_xefg_present::InitialRate{
+              .epochs = {runtime::xefg_rate_edit_epochs[0].load(), runtime::xefg_rate_edit_epochs[1].load(),
+                         runtime::xefg_rate_edit_epochs[2].load()},
+              .interpolations = settings.interpolations, .dynamic = settings.dynamic};
+        };
+        const auto initial_fixed = freeze_initial();
+        runtime::kSetXeFGInterpolations.Commit(2.f);
+        check(runtime::RequestedStandaloneXeFGSettings(false, &initial_fixed).interpolations == 2
+                  && runtime::ReadPresentRestoreRaw("NRDLSSMFGMultiplier") == "4",
+              "a successful 3x live independent edit replaces the 4x seed without touching dormant SL");
         load_fg("NRDLSSMFGDynamic=1\nNRDLSSMFGDynamicMaximum=5\nNRDLSSMFGDynamicTarget=90\n");
         const auto initial_dynamic = runtime::RequestedStandaloneXeFGSettings(true).dynamic;
         check(initial_dynamic.enabled && initial_dynamic.maximum == 5 && initial_dynamic.target_fps == 90,
               "the implicit independent XeSS output preserves selected Auto, ceiling and target");
+        const auto initial_auto = freeze_initial();
+        runtime::kSetIndependentXeFGDynamicMaximum.Commit(3.f);
+        const auto revised_auto = runtime::RequestedStandaloneXeFGSettings(false, &initial_auto).dynamic;
+        check(revised_auto.enabled && revised_auto.maximum == 3 && revised_auto.target_fps == 90,
+              "editing the live Auto ceiling retains Auto and its unrelated target");
+        runtime::kSetIndependentXeFGDynamic.Commit(0.f);
+        check(!runtime::RequestedStandaloneXeFGSettings(false, &initial_auto).dynamic.enabled,
+              "an explicit fixed mode replaces the seed even when dormant independent Auto was already off");
         load_fg("NRIndependentFGBackend=3\nNRDLSSMFGMultiplier=4\nNRIndependentXeFGFrames=1\n");
         check(!runtime::ReadFgRouteIntent().ImplicitXeSS()
                   && runtime::RequestedStandaloneXeFGSettings(true).interpolations == 1,

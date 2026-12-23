@@ -48,6 +48,10 @@ struct Intent {
   bool legacy_xefg_streamline = false;
   uint64_t revision = 0;
   LegacyMfgCandidate candidate;
+
+  constexpr bool ImplicitXeSS() const noexcept {
+    return !explicit_route && route.backend == 3 && route.model == 1;
+  }
 };
 
 using Raw = std::map<std::string, std::string, std::less<>>;
@@ -81,6 +85,16 @@ inline std::string FloatValue(float value) {
   std::array<char, 32> buffer{};
   const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
   return std::string(buffer.data(), result.ptr);
+}
+
+inline constexpr std::array<std::string_view, 4> XESS_RATE_KEYS{"NRIndependentXeFGFrames", "NRIndependentXeFGDynamic",
+    "NRIndependentXeFGDynamicMaxMultiplier", "NRIndependentFGDynamicTargetFps"};
+
+constexpr std::optional<size_t> XeSSRateField(std::string_view key) {
+  if (key == XESS_RATE_KEYS[0] || key == XESS_RATE_KEYS[1]) return 0;  // Fixed/Auto selection.
+  if (key == XESS_RATE_KEYS[2]) return 1;
+  if (key == XESS_RATE_KEYS[3]) return 2;
+  return std::nullopt;
 }
 
 constexpr uint32_t Groups(std::string_view name) {
