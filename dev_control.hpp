@@ -934,10 +934,11 @@ inline Json Execute(const Json& request) {
   const bool consumer_operation = *operation == "fg_consumer_capture";
   const bool benchmark_operation = *operation == "sr_benchmark";
   const bool handoff_capture_operation = *operation == "present_handoff_capture";
+  const bool hdr_roi_operation = *operation == "hdr_roi_capture";
   const bool fg_observation_operation = *operation == "fg_execution_observation";
   const auto fg_observation_action = (fg_observation_operation ? request.value("action", Json(nullptr)) : Json(nullptr));
   const bool compact_operation = marker_operation || sr_marker_operation || consumer_operation || benchmark_operation
-      || handoff_capture_operation || fg_observation_operation
+      || handoff_capture_operation || hdr_roi_operation || fg_observation_operation
 #if defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
       || xefg_operation
 #endif
@@ -946,6 +947,16 @@ inline Json Execute(const Json& request) {
     const auto capture = screenshot::CopyFgConsumerStatus();
     return Json{{"capture_id", capture.capture_id}, {"status", capture.status},
         {"reason", capture.reason}, {"serial", capture.serial}};
+  };
+  const auto hdr_roi_snapshot = []() {
+    const auto capture = screenshot::CopyHdrSampleStatus();
+    const auto utf8 = [](const std::filesystem::path& path) {
+      const auto text = path.u8string();
+      return std::string(text.begin(), text.end());
+    };
+    return Json{{"capture_id", capture.capture_id}, {"serial", capture.serial},
+        {"status", capture.status}, {"reason", capture.reason}, {"meta", utf8(capture.meta)},
+        {"nr_off", utf8(capture.pre_image)}, {"nr_on", utf8(capture.post_image)}};
   };
   const auto marker_snapshot = []() {
     const auto& marker = fg_output_marker_window;
@@ -982,6 +993,12 @@ inline Json Execute(const Json& request) {
   if (handoff_capture_operation && request.value("action", Json(nullptr)) == "status") {
     return {{"id", *id}, {"ok", true}, {"status", "observed"}, {"capture", present_handoff_capture::Status()},
         {"state", ProcessIdentityState()}};
+  }
+  if (hdr_roi_operation && request.value("action", Json(nullptr)) == "status") {
+    const bool valid = request.size() == 3;
+    return {{"id", *id}, {"ok", valid}, {"status", valid ? "observed" : "rejected"},
+        {"reason", valid ? "hdr_roi_status" : "invalid_hdr_roi_request"},
+        {"capture", hdr_roi_snapshot()}, {"state", ProcessIdentityState()}};
   }
   if (*operation == "status" || (fg_observation_action == "status" && request.size() == 3)) {
     const auto spatial = request.find("spatial");
@@ -1513,6 +1530,64 @@ inline Json Execute(const Json& request) {
     return complete();
   }
 #endif
+  if (hdr_roi_operation) {
+    response["reason"] = "invalid_hdr_roi_request";
+    const auto input = request.find("roi");
+    if (request.value("action", Json(nullptr)) != "arm" || request.size() != 4
+        || input == request.end() || !input->is_object() || input->size() != 4) return finish();
+    for (const char* key : {"x", "y", "width", "height"}) {
+      const auto value = input->find(key);
+      if (value == input->end() || !value->is_number_integer() || *value < 0 || *value > UINT32_MAX) return finish();
+    }
+    const screenshot::CaptureRect roi{.x = (*input)["x"].get<uint32_t>(), .y = (*input)["y"].get<uint32_t>(),
+        .width = (*input)["width"].get<uint32_t>(), .height = (*input)["height"].get<uint32_t>()};
+    if (!screenshot::internal::ValidHdrRoi(roi)) {
+      response["reason"] = "invalid_hdr_roi";
+      return finish();
+    }
+    if (configuration_busy) {
+      response["reason"] = "configuration_busy";
+      return finish();
+    }
+    std::filesystem::path base;
+    try {
+      base = renodx::utils::path::GetReShadeBasePath().lexically_normal();
+      if (!base.is_absolute() || _wcsicmp(base.root_name().c_str(), L"D:") != 0
+          || std::none_of(base.begin(), base.end(), [](const auto& part) { return part == L"tmp"; })) {
+        response["reason"] = "invalid_hdr_capture_output_base";
+        return finish();
+      }
+    } catch (...) {
+      response["reason"] = "invalid_hdr_capture_output_base";
+      return finish();
+    }
+    {
+      RuntimeTryLock lock(runtime_mutex);
+      if (!lock.owns_lock()) {
+        response["reason"] = "runtime_busy";
+      } else {
+        const auto now = SteadyNowNs();
+        const auto last_present = last_present_steady_ns.load();
+        const auto width = last_output_width.load();
+        const auto height = last_output_height.load();
+        if (!enabled.load() || !present_hdr_pedestal_active.load() || last_present <= 0
+            || last_present > now || now - last_present >= kPresentStarvationNs || width == 0 || height == 0) {
+          response["reason"] = "hdr_present_unavailable";
+        } else if (roi.x >= width || roi.y >= height
+            || roi.width > width - roi.x || roi.height > height - roi.y) {
+          response["reason"] = "hdr_roi_outside_present";
+        } else if (const auto* reason = screenshot::RequestHdrSample({
+                       .mode = screenshot::HdrCaptureMode::MODEL_TRACE, .roi = roi,
+                       .dev_request_id = id->get<std::string>(), .dev_output_base = std::move(base)})) {
+          response["reason"] = reason;
+        } else {
+          response.update({{"ok", true}, {"status", "armed"}, {"reason", "waiting_for_final_hdr_present"}});
+        }
+      }
+    }
+    response["capture"] = hdr_roi_snapshot();
+    return finish();
+  }
   if (consumer_operation) {
     response["reason"] = "invalid_consumer_request";
     const auto directory = request.find("output_directory");

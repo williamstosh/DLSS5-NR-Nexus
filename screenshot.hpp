@@ -301,7 +301,22 @@ struct HdrCapturePlan {
   HdrCaptureMode mode = HdrCaptureMode::MODEL_TRACE;
   CaptureRect roi;
   bool sequence = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::string dev_request_id;
+  std::filesystem::path dev_output_base;
+  uint64_t dev_serial = 0;
+#endif
 };
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct HdrSampleStatus {
+  std::string capture_id;
+  uint64_t serial = 0;
+  const char* status = "idle";
+  std::string reason;
+  std::filesystem::path pre_image, post_image, meta;
+};
+#endif
 
 inline CaptureRect HdrPlaneRect(const HdrCapturePlan& plan, const char* name,
                                uint32_t full_width, uint32_t full_height) {
@@ -728,11 +743,23 @@ struct FinishedCapture {
 inline std::mutex finished_mutex;
 inline FinishedCapture finished;
 inline std::atomic_uint64_t finished_serial = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline HdrSampleStatus hdr_sample_status;  // guarded by finished_mutex
+#endif
 
 inline void PublishFinished(FinishedCapture record) noexcept {
   try {
     std::scoped_lock lock(finished_mutex);
     const uint64_t serial = record.serial;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (hdr_sample_status.serial != 0 && hdr_sample_status.serial == serial) {
+      hdr_sample_status.status = record.outcome;
+      hdr_sample_status.reason = (record.reason.empty() ? record.outcome : record.reason);
+      hdr_sample_status.pre_image = record.pre_image;
+      hdr_sample_status.post_image = record.post_image;
+      hdr_sample_status.meta = record.meta;
+    }
+#endif
     if (serial < finished.serial) return;
     finished = std::move(record);
     finished_serial.store(serial, std::memory_order_release);
@@ -2196,6 +2223,31 @@ inline bool WriteCaptureFiles(
   return true;
 }
 
+}  // namespace internal
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline bool ResolveCaptureParent(const std::filesystem::path& parent, std::filesystem::path* output) {
+  if (!parent.is_absolute() || _wcsicmp(parent.root_name().c_str(), L"D:") != 0
+      || parent.native().find(L'\0') != std::wstring::npos) return false;
+  std::error_code ec;
+  const auto resolved = std::filesystem::canonical(parent, ec);
+  if (ec || _wcsicmp(resolved.root_name().c_str(), L"D:") != 0
+      || !std::filesystem::is_directory(resolved, ec)) return false;
+  auto ancestor = resolved;
+  while (ancestor.has_relative_path()) {
+    if (ancestor.filename() == L"tmp" && std::filesystem::is_regular_file(ancestor.parent_path() / L"screenshot.hpp", ec)
+        && std::filesystem::is_regular_file(ancestor.parent_path() / L"AGENTS.md", ec)) {
+      *output = resolved;
+      return true;
+    }
+    ancestor = ancestor.parent_path();
+  }
+  return false;
+}
+#endif
+
+namespace internal {
+
 // ---------------------------------------------------------------------------
 // Worker thread. Owns everything after the hand-off; must never throw across
 // its boundary.
@@ -2774,13 +2826,29 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
     }
 #endif
     std::filesystem::path directory;
-    try {
-      directory =
-          renodx::utils::path::GetReShadeBasePath() / std::filesystem::path(L"DLSS5 Screenshots");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const bool dev_hdr_sample = work->hdr_plan && work->hdr_plan->dev_serial != 0;
+    if (dev_hdr_sample) {
+      // The protected run owns this base. Never fall back to a game directory.
+      if (!ResolveCaptureParent(work->hdr_plan->dev_output_base, &directory)) {
+        throw std::runtime_error("invalid_hdr_capture_output_base");
+      }
+      directory /= L"DLSS5 Screenshots";
       std::error_code ec;
-      std::filesystem::create_directories(directory, ec);
-    } catch (...) {
-      directory.clear();
+      std::filesystem::create_directory(directory, ec);
+      if (ec || std::filesystem::canonical(directory, ec) != directory || ec) {
+        throw std::runtime_error("hdr_capture_output_unavailable");
+      }
+    } else
+#endif
+    {
+      try {
+        directory = renodx::utils::path::GetReShadeBasePath() / L"DLSS5 Screenshots";
+        std::error_code ec;
+        std::filesystem::create_directories(directory, ec);
+      } catch (...) {
+        directory.clear();
+      }
     }
 
     std::filesystem::path base = directory.empty()
@@ -2841,6 +2909,11 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
                 " black");
     }
     std::string meta = work->meta;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (dev_hdr_sample) {
+      meta += "\nhdr_capture_request_id=" + work->hdr_plan->dev_request_id + "\n";
+    }
+#endif
     if (work->request_kind == RequestKind::PRE_FG_SERVICE) {
       work->required_planes_complete = ValidatePreFgPlanes(*work, &meta);
       const bool receivers_verified = VerifyPreFgReceivers(*work);
@@ -3155,10 +3228,16 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
             "NR capture meta written: " + PathToLogString(meta_path));
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (dev_hdr_sample && std::strcmp(record.outcome, "written") == 0 && !sequence_result.written) {
+      record.outcome = "incomplete";
+      record.reason = (record.meta.empty() ? "hdr_metadata_write_failed" : "hdr_planes_incomplete");
+    }
+#endif
   } catch (const std::exception& ex) {
     record.outcome = "exception";
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (work->inline_restore || work->fg_consumer) {
+    if (work->inline_restore || work->fg_consumer || (work->hdr_plan && work->hdr_plan->dev_serial != 0)) {
       record.reason = ex.what();
     }
 #endif
@@ -3166,7 +3245,7 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
   } catch (...) {
     record.outcome = "exception";
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (work->inline_restore || work->fg_consumer) {
+    if (work->inline_restore || work->fg_consumer || (work->hdr_plan && work->hdr_plan->dev_serial != 0)) {
       record.reason = "unknown_export_exception";
     }
 #endif
@@ -3627,7 +3706,29 @@ inline bool HasPending() {
 namespace internal {
 inline std::atomic_bool device_abort_deferred{false};
 
+inline bool HasUnclaimedHdrSampleLocked() {
+  return configured_hdr_plan && !configured_hdr_plan->sequence
+      && requested_kind.load() == RequestKind::FINAL_PRESENTATION;
+}
+
+inline bool FinishUnclaimedHdrSampleLocked(const char* outcome, const char* reason) {
+  if (!HasUnclaimedHdrSampleLocked()) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto serial = configured_hdr_plan->dev_serial;
+#endif
+  configured_hdr_plan.reset();
+  if (!pending) stage_busy.store(false, std::memory_order_release);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (serial != 0) {
+    PublishFinished({.serial = serial, .outcome = outcome, .reason = reason});
+    return true;
+  }
+#endif
+  return false;
+}
+
 inline void CancelHdrSequenceLocked() {
+  FinishUnclaimedHdrSampleLocked("cancelled", "capture_aborted_before_claim");
   while (sequence.active && sequence.attempted < sequence.frames.size()) {
     sequence.frames[sequence.attempted++] = {.generation = sequence.next_generation++, .outcome = SequenceOutcome::CANCELLED};
   }
@@ -3833,19 +3934,29 @@ struct SequenceStatus {
   std::array<internal::SequenceFrame, 120> frames{};
 };
 
+namespace internal {
+inline bool ValidHdrRoi(CaptureRect roi) {
+  return roi.width > 0 && roi.height > 0
+      && roi.x <= UINT32_MAX - roi.width && roi.y <= UINT32_MAX - roi.height;
+}
+
+inline bool CanConfigureHdrLocked() {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (inline_restore_active.load()) return false;
+#endif
+  if (capture_requested.load() && (requested_kind.load() == RequestKind::PRE_FG_SERVICE
+      || HasUnclaimedHdrSampleLocked())) return false;
+  return !pending && hdr_in_flight.empty() && !sequence.active
+      && aggregate_bytes.load() == 0 && outstanding_jobs.load() == 0
+      && !sequence_manifest_dirty.load() && !sequence_manifest_busy.load() && !sequence_manifest_failed.load();
+}
+}  // namespace internal
+
 inline bool ConfigureHdrCapture(const HdrCapturePlan& plan) {
-  if (plan.roi.width == 0 || plan.roi.height == 0
-      || plan.roi.x > UINT32_MAX - plan.roi.width || plan.roi.y > UINT32_MAX - plan.roi.height) return false;
+  if (!internal::ValidHdrRoi(plan.roi)) return false;
   std::scoped_lock lock(internal::state_mutex);
   internal::ApplyDeferredDeviceAbortLocked();
-#if defined(NR_NEXUS_DEV_CONTROL)
-  if (internal::inline_restore_active.load()) return false;
-#endif
-  if (internal::capture_requested.load() && internal::requested_kind.load() == RequestKind::PRE_FG_SERVICE) return false;
-  if (internal::pending || !internal::hdr_in_flight.empty() || internal::sequence.active
-      || internal::aggregate_bytes.load() != 0 || internal::outstanding_jobs.load() != 0
-      || internal::sequence_manifest_dirty.load() || internal::sequence_manifest_busy.load()
-      || internal::sequence_manifest_failed.load()) return false;
+  if (!internal::CanConfigureHdrLocked()) return false;
   internal::configured_hdr_plan = plan;
   return true;
 }
@@ -3959,6 +4070,7 @@ inline void PreserveStageSubmissionProofs() {
 
 inline void Disarm() {
   std::scoped_lock lock(internal::state_mutex);
+  internal::FinishUnclaimedHdrSampleLocked("cancelled", "request_disarmed");
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (internal::requested_fg_consumer) {
     internal::requested_fg_consumer.reset();
@@ -3971,6 +4083,32 @@ inline void Disarm() {
   internal::capture_requested.store(false, std::memory_order_release);
   if (!internal::pending.has_value()) internal::stage_busy.store(false, std::memory_order_release);
 }
+
+namespace internal {
+inline void ArmScreenshotLocked(SourceMode source) {
+  internal::requested_kind.store(RequestKind::FINAL_PRESENTATION, std::memory_order_relaxed);
+  internal::requires_passthrough_frame.store(false, std::memory_order_relaxed);
+  internal::requested_source.store(
+      source,
+      std::memory_order_relaxed);
+  internal::request_id.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t format = file_format.load(std::memory_order_relaxed);
+  internal::requested_output = {
+      format <= 2u ? static_cast<FileFormat>(format) : FileFormat::kPng,
+      layout.load(std::memory_order_relaxed) == 1u,
+      jpeg_quality.load(std::memory_order_relaxed),
+      max_megabytes.load(std::memory_order_relaxed)};
+  internal::presents_while_armed.store(0, std::memory_order_relaxed);
+  internal::capture_requested.store(true, std::memory_order_release);
+  internal::SafeLog(
+      reshade::log::level::info,
+      source == SourceMode::kFinalPresent
+          ? "NR screenshot armed: one final presentation image, before and after NR"
+            " (temporarily uses On Present; HDR stays HDR)"
+          : "NR diagnostic armed: evaluated model input/output from one pass;"
+            " excludes look, transfer, game tone mapping and UI");
+}
+}  // namespace internal
 
 // Arms the one-shot capture. Ignored while a capture is already armed or
 // waiting for its GPU completion window.
@@ -3989,30 +4127,45 @@ inline bool RequestCapture() {
         || internal::retained_sets.load(std::memory_order_relaxed) != 0) return false;
     internal::stage_busy.store(true, std::memory_order_release);
   }
-  internal::requested_kind.store(RequestKind::FINAL_PRESENTATION, std::memory_order_relaxed);
-  internal::requires_passthrough_frame.store(false, std::memory_order_relaxed);
-  internal::requested_source.store(
-      ResolveSource(source_mode.load(std::memory_order_relaxed),
-                    separate_presentation.load(std::memory_order_relaxed)),
-      std::memory_order_relaxed);
-  internal::request_id.fetch_add(1, std::memory_order_relaxed);
-  const uint32_t format = file_format.load(std::memory_order_relaxed);
-  internal::requested_output = {
-      format <= 2u ? static_cast<FileFormat>(format) : FileFormat::kPng,
-      layout.load(std::memory_order_relaxed) == 1u,
-      jpeg_quality.load(std::memory_order_relaxed),
-      max_megabytes.load(std::memory_order_relaxed)};
-  internal::presents_while_armed.store(0, std::memory_order_relaxed);
-  internal::capture_requested.store(true, std::memory_order_release);
-  internal::SafeLog(
-      reshade::log::level::info,
-      WantsFinalPresent()
-          ? "NR screenshot armed: one final presentation image, before and after NR"
-            " (temporarily uses On Present; HDR stays HDR)"
-          : "NR diagnostic armed: evaluated model input/output from one pass;"
-            " excludes look, transfer, game tone mapping and UI");
+  internal::ArmScreenshotLocked(
+      ResolveSource(source_mode.load(std::memory_order_relaxed), separate_presentation.load(std::memory_order_relaxed)));
   return true;
 }
+
+// The H0 menu and DEV command both arm this single final Present sample.
+inline const char* RequestHdrSample(HdrCapturePlan plan) {
+  if (plan.sequence || !internal::ValidHdrRoi(plan.roi)) return "invalid_hdr_roi";
+  std::scoped_lock lock(internal::state_mutex);
+  internal::ApplyDeferredDeviceAbortLocked();
+  if (!internal::CanConfigureHdrLocked() || internal::capture_requested.load()
+      || internal::stage_busy.load() || internal::retained_sets.load() != 0
+      || internal::shutdown_requested.load()) return "capture_busy";
+  {
+    std::scoped_lock job_lock(internal::job_mutex);
+    if (internal::job || internal::worker_busy.load()) return "capture_busy";
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (!plan.dev_request_id.empty()) {
+    std::scoped_lock finished_lock(internal::finished_mutex);
+    if (internal::hdr_sample_status.capture_id == plan.dev_request_id) return "capture_id_reused";
+    if (!internal::EnsureWorkerStarted()) return "hdr_capture_worker_unavailable";
+    plan.dev_serial = internal::capture_serial.fetch_add(1) + 1;
+    internal::hdr_sample_status = {.capture_id = plan.dev_request_id, .serial = plan.dev_serial,
+        .status = "armed", .reason = "waiting_for_final_hdr_present"};
+  }
+#endif
+  internal::configured_hdr_plan = std::move(plan);
+  internal::stage_busy.store(true, std::memory_order_release);
+  internal::ArmScreenshotLocked(SourceMode::kFinalPresent);
+  return nullptr;
+}
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline HdrSampleStatus CopyHdrSampleStatus() {
+  std::scoped_lock lock(internal::finished_mutex);
+  return internal::hdr_sample_status;
+}
+#endif
 
 inline bool WantsPreFgService() {
   return IsArmed() && internal::requested_kind.load(std::memory_order_relaxed) == RequestKind::PRE_FG_SERVICE;
@@ -4046,6 +4199,7 @@ inline bool RequestPreFgService(const HdrCapturePlan& plan) {
 // substitute a pre-tonemap NGX texture and call it a displayed NR off/on pair.
 inline void FailRequest(const char* outcome, const char* explanation) {
   std::scoped_lock lock(internal::state_mutex);
+  const bool hdr_reported = internal::FinishUnclaimedHdrSampleLocked(outcome, explanation);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (internal::requested_kind.load() == RequestKind::FG_CONSUMER_ROI) {
     internal::requested_fg_consumer.reset();
@@ -4074,10 +4228,9 @@ inline void FailRequest(const char* outcome, const char* explanation) {
   } else {
     internal::stage_busy.store(false, std::memory_order_release);
   }
-  internal::FinishedCapture record;
-  record.serial = internal::capture_serial.fetch_add(1) + 1;
-  record.outcome = outcome;
-  internal::PublishFinished(std::move(record));
+  if (!hdr_reported) {
+    internal::PublishFinished({.serial = internal::capture_serial.fetch_add(1) + 1, .outcome = outcome});
+  }
   internal::SafeLog(reshade::log::level::warning,
                     std::string("NR screenshot unavailable: ") + explanation);
 }
@@ -4169,6 +4322,8 @@ inline bool PrepareCapture(
 #else
       false;
 #endif
+  const bool hdr_sample = internal::HasUnclaimedHdrSampleLocked();
+  if (hdr_sample && hdr_mode == 0) return false;
   const auto hdr_plan = ((hdr_mode != 0 || prefg || fg_consumer) ? internal::configured_hdr_plan : std::nullopt);
   if (prefg && (internal::pending || !internal::capture_requested.load() || !hdr_plan)) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -4274,7 +4429,10 @@ inline bool PrepareCapture(
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::system_clock::now().time_since_epoch())
           .count());
-  capture.serial = internal::capture_serial.fetch_add(1) + 1;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (hdr_sample && hdr_plan->dev_serial != 0) capture.serial = hdr_plan->dev_serial;
+#endif
+  if (capture.serial == 0) capture.serial = internal::capture_serial.fetch_add(1) + 1;
   capture.creation_generation = generation;
 
   if (!internal::MakeReadbackBuffer(device, total_bytes, &capture.pre_nr_readback, !capture.stage_planes || fg_consumer)
@@ -4309,7 +4467,7 @@ inline bool PrepareCapture(
     internal::QueueSequenceManifest();
   }
   internal::pending = std::move(capture);
-  if (prefg || fg_consumer) internal::configured_hdr_plan.reset();
+  if (prefg || fg_consumer || hdr_sample) internal::configured_hdr_plan.reset();
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (fg_consumer) {
     internal::requested_fg_consumer.reset();
@@ -5796,25 +5954,6 @@ inline void AbortPending() {
 // worker; all heavy work happens off this thread.
 
 #if defined(NR_NEXUS_DEV_CONTROL)
-inline bool ResolveCaptureParent(const std::filesystem::path& parent, std::filesystem::path* output) {
-  if (!parent.is_absolute() || _wcsicmp(parent.root_name().c_str(), L"D:") != 0
-      || parent.native().find(L'\0') != std::wstring::npos) return false;
-  std::error_code ec;
-  const auto resolved = std::filesystem::canonical(parent, ec);
-  if (ec || _wcsicmp(resolved.root_name().c_str(), L"D:") != 0
-      || !std::filesystem::is_directory(resolved, ec)) return false;
-  auto ancestor = resolved;
-  while (ancestor.has_relative_path()) {
-    if (ancestor.filename() == L"tmp" && std::filesystem::is_regular_file(ancestor.parent_path() / L"screenshot.hpp", ec)
-        && std::filesystem::is_regular_file(ancestor.parent_path() / L"AGENTS.md", ec)) {
-      *output = resolved;
-      return true;
-    }
-    ancestor = ancestor.parent_path();
-  }
-  return false;
-}
-
 inline bool StartUpscaledReplay(const std::filesystem::path& parent, uint32_t frame_count) {
   using namespace internal;
   std::filesystem::path resolved;

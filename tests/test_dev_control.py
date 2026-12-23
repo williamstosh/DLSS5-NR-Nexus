@@ -64,6 +64,27 @@ class ClientTests(unittest.TestCase):
         self.assertNotEqual(*[r['id'] for r in self.transport.requests])
         self.assertEqual(dev.NamedPipeTransport(42).path, r'\\.\pipe\nr-nexus-dev-42')
 
+    def test_hdr_roi_capture_cli_and_read_only_status(self):
+        client = self.client()
+        args = ['dev_control.py', '--pid', '42', '--process-created', '123', 'hdr-roi-capture']
+        with mock.patch.object(dev, 'Client', return_value=client), redirect_stdout(io.StringIO()):
+            with mock.patch.object(sys, 'argv', args + ['arm', '--roi', '12', '14', '128', '64',
+                                                        '--capture-id', 'check-hdr-1']):
+                self.assertEqual(dev.main(), 0)
+            with mock.patch.object(sys, 'argv', args + ['status']):
+                self.assertEqual(dev.main(), 0)
+        arm, status = self.transport.requests
+        self.assertEqual(arm, dict(id='check-hdr-1', op='hdr_roi_capture', action='arm',
+                                   roi=dict(x=12, y=14, width=128, height=64)))
+        self.assertEqual(set(status), {'id', 'op', 'action'})
+        self.assertEqual((status['op'], status['action']), ('hdr_roi_capture', 'status'))
+        for roi in [(0, 0, 0, 1), (False, 0, 1, 1), (0, 0, 0.5, 1), ((1 << 32) - 1, 0, 1, 1)]:
+            with self.assertRaises(ValueError):
+                client.hdr_roi_capture('arm', roi=roi)
+        with self.assertRaises(ValueError):
+            client.hdr_roi_capture('status', roi=(0, 0, 1, 1))
+        self.assertEqual(len(self.transport.requests), 2)
+
     def test_sr_output_marker_has_explicit_stage_and_read_only_default(self):
         client = self.client()
         client.sr_output_marker()

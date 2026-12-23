@@ -241,6 +241,15 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 
 在线更新使用 `Client.online_update(action, ...)` 或 `tools/dev_control.py ... online-update <action> [JSON值]`。`status` 读取更新快照，`check`、`download`、`choose_directory`、`open_directory`、`open_release` 调用玩家面板相同的正式业务入口；`auto_check` 接受布尔 `enabled`，`download_directory` 接受绝对目录 `directory`。命令请求受理与检查／下载完成分开查看，使用 `update.busy`、`check_state`、`download_state`、错误和 `completed_path` 跟踪结果。它不受 NR 开关或画质事务限制，设置由独立帧回调保存到 `[RenoDX.DLSS5.Update]`；DEV 只提供脚本通道，普通构建共用更新功能。
 
+HDR 复核可用 DEV 的 `hdr-roi-capture` 调用 H0 菜单同一帧的 ModelTrace（ROI）。先用已有受保护实机流程将 ReShade BasePath 指向本轮 D 盘项目 `tmp/` 目录，等待实际 HDR Present NR 工作；命令不改 INI、画质、截图设置或 NR 开关。
+
+```powershell
+python -B tools/dev_control.py --pid $gamePid --process-created $created hdr-roi-capture arm --roi 100 200 256 128 --capture-id hdr-check-1
+python -B tools/dev_control.py --pid $gamePid --process-created $created hdr-roi-capture status
+```
+
+`--roi` 是实际背缓的左、上、宽、高整数像素；坐标为零起点。`armed` 是请求接纳，读数应核对 `capture.capture_id`、`serial`；`written` 才表示成对图像、必需平面和元数据已完成导出。`capture.meta` 返回本轮 `DLSS5 Screenshots` 下的元数据路径；相邻文件保存该帧 NR 前后 ROI、各 Pass 和 HDR 提交流程的浮点数据及原生打包数据（DX11 原生接收面按实际合同写出）。检查元数据中的捕获有效性、平面状态及提交证明；不完整、GPU 未确认或未取到合格的 HDR Present 都保留原请求 ID 和错误原因。
+
 Mafia 单 Pass Upscaled 的恢复诊断使用独立请求 `inline-restore-roi <绝对目录>`，协议操作为 `inline_restore_roi`，字段为 `output_directory`。它只布防一次求值，不提交画质设置或切换接入点。目标目录须为 D 盘本项目 `tmp/mafia-same-frame-roi/<capture_id>/` 下尚未创建的批次目录，`capture_id` 使用英文字母、数字、连字符或下划线，最长 96 个字符。请求接受时冻结目录；目录无效或写盘失败会报告失败，不使用游戏截图目录。
 
 这条诊断的状态、API、取样插点和热路径判断全部受 `NR_NEXUS_DEV_CONTROL` 编译条件保护。普通发布构建关闭该选项，保留原有结构、函数签名和调用路径；开发构建才包含采集能力。认领一次合格求值后新增四次 `CopyTextureRegion` 和八次复制前后的资源状态转换，净原码为 175,392 字节；READBACK 还包含行填充与堆分配对齐。它复用已有求值、提交与完成证明，不新增模型调用或渲染线程等待。实机 GPU 拷贝耗时及帧时影响尚未测量。

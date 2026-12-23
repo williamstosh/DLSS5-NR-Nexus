@@ -1434,6 +1434,87 @@
               "a missing source releases the request without files, settings, history changes or GPU access");
       }
     }
+    {
+      const auto observe = [] {
+        return control::Execute({{"id", "hdr-observe"}, {"op", "hdr_roi_capture"}, {"action", "status"}});
+      };
+      Json request{{"id", "hdr-one-shot"}, {"op", "hdr_roi_capture"}, {"action", "arm"},
+          {"roi", {{"x", 12}, {"y", 14}, {"width", 128}, {"height", 64}}}};
+      auto invalid = request;
+      invalid["id"] = "hdr-invalid";
+      invalid["roi"]["width"] = 0;
+      check(observe()["capture"]["status"] == "idle" && !control::Execute(invalid)["ok"]
+                && !screenshot::internal::configured_hdr_plan, "invalid HDR ROI leaves no plan");
+      invalid["id"] = "hdr-untyped";
+      invalid["roi"]["width"] = 1.0;
+      check(!control::Execute(invalid)["ok"], "HDR ROI requires four integers");
+      std::filesystem::path base;
+      if (screenshot::ResolveCaptureParent(renodx::utils::path::GetReShadeBasePath(), &base)) {
+        const auto was_enabled = runtime::enabled.exchange(true);
+        const auto was_hdr = runtime::present_hdr_pedestal_active.exchange(false);
+        const auto last_present = runtime::last_present_steady_ns.exchange(runtime::SteadyNowNs());
+        const auto old_width = runtime::last_output_width.exchange(3840);
+        const auto old_height = runtime::last_output_height.exchange(2160);
+        const auto previous_worker = screenshot::internal::worker_started.exchange(true);
+        invalid = request;
+        invalid["id"] = "hdr-unavailable";
+        check(control::Execute(invalid)["reason"] == "hdr_present_unavailable" && !screenshot::IsArmed(),
+            "HDR capture waits for an actual supported Present");
+        runtime::present_hdr_pedestal_active = true;
+        invalid["id"] = "hdr-outside";
+        invalid["roi"]["x"] = 3800;
+        check(control::Execute(invalid)["reason"] == "hdr_roi_outside_present" && !screenshot::IsArmed(),
+            "HDR capture rejects an ROI outside the last output");
+        const auto armed = control::Execute(request);
+        check(armed["ok"] && armed["capture"]["status"] == "armed" && screenshot::WantsFinalPresent()
+                  && screenshot::internal::configured_hdr_plan
+                  && screenshot::internal::configured_hdr_plan->mode == screenshot::HdrCaptureMode::MODEL_TRACE,
+            "DEV arms the real H0 ModelTrace final-Present operation");
+        check(observe()["capture"] == armed["capture"] && control::Execute(request) == armed,
+            "polling and immediate replays preserve the same armed receipt");
+        invalid = request;
+        invalid["id"] = "hdr-busy";
+        check(control::Execute(invalid)["reason"] == "capture_busy"
+                  && observe()["capture"]["capture_id"] == "hdr-one-shot",
+            "a competing capture keeps the original ROI and ID");
+        screenshot::FailRequest("no_nr_frame", "no_eligible_hdr_present");
+        const auto failed = observe()["capture"];
+        check(failed["status"] == "no_nr_frame" && failed["capture_id"] == "hdr-one-shot"
+                  && failed["reason"] == "no_eligible_hdr_present" && !screenshot::IsArmed()
+                  && !screenshot::internal::configured_hdr_plan && !screenshot::internal::stage_busy,
+            "an unclaimed one-shot failure publishes the original ID and releases the plan");
+        request["id"] = "hdr-completes";
+        const auto second = control::Execute(request);
+        check(second["ok"], "another HDR sample can arm after failed acquisition");
+        if (second["ok"]) {
+          const auto serial = second["capture"]["serial"].get<uint64_t>();
+          // Model the existing handoff: a claimed frame owns the one-shot serial, then the worker publishes it.
+          {
+            std::scoped_lock lock(screenshot::internal::state_mutex);
+            screenshot::internal::configured_hdr_plan.reset();
+            screenshot::internal::capture_requested = false;
+            screenshot::internal::stage_busy = false;
+          }
+          const auto unrelated_serial = screenshot::internal::capture_serial.fetch_add(1) + 1;
+          screenshot::internal::PublishFinished({.serial = unrelated_serial, .outcome = "written"});
+          check(observe()["capture"]["status"] == "armed", "another capture's worker result cannot complete this ID");
+          screenshot::internal::PublishFinished({.serial = serial, .outcome = "written", .meta = base / "hdr-fixture.meta.txt"});
+          const auto completed = observe()["capture"];
+          check(completed["capture_id"] == "hdr-completes" && completed["serial"] == serial
+                    && completed["status"] == "written" && !completed["meta"].get<std::string>().empty(),
+              "the worker result is observable with the same request ID and destination");
+        }
+        screenshot::internal::worker_started = previous_worker;
+        runtime::last_output_width = old_width;
+        runtime::last_output_height = old_height;
+        runtime::last_present_steady_ns = last_present;
+        runtime::present_hdr_pedestal_active = was_hdr;
+        runtime::enabled = was_enabled;
+        check(control::Identity() == before_identity && runtime::history_reset_epoch == before_history
+                  && runtime::hook_point == before_route && configuration_writes == before_writes,
+            "HDR observation and capture do not write settings, reset history or change the configured route");
+      }
+    }
     const auto output = project / L"tmp" / L"mafia-same-frame-roi" / L"dev-control-contract";
     const auto worker_started = screenshot::internal::worker_started.exchange(true);
     const Json request{{"id", "roi-idempotent"}, {"op", "inline_restore_roi"},

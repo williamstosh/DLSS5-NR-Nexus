@@ -444,6 +444,29 @@ class Client:
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
+    def hdr_roi_capture(self, action, *, roi=None, capture_id=None, deadline=None):
+        """Arm or observe a single protected ModelTrace sample of final HDR Present."""
+        if action not in ('arm', 'status'):
+            raise ValueError('hdr_roi_capture requires arm or status')
+        request = dict(id=str(uuid.uuid4()), op='hdr_roi_capture', action=action)
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        if action == 'status':
+            if roi is not None or capture_id is not None:
+                raise ValueError('ROI and capture ID apply only to arm')
+            return self._request(request, deadline)
+        if (not isinstance(roi, (list, tuple)) or len(roi) != 4
+                or any(type(v) is not int or not 0 <= v <= 0xffffffff for v in roi)
+                or not roi[2] or not roi[3] or roi[0] + roi[2] > 0xffffffff or roi[1] + roi[3] > 0xffffffff):
+            raise ValueError('arm requires integer x y width height, with positive width and height')
+        if capture_id is not None:
+            if (not isinstance(capture_id, str) or not 1 <= len(capture_id) <= 96 or not capture_id.isascii()
+                    or not all(c.isalnum() or c in '-_.' for c in capture_id)):
+                raise ValueError('invalid HDR capture ID')
+            request['id'] = capture_id
+        request['roi'] = dict(zip(('x', 'y', 'width', 'height'), roi))
+        return self._mutation(request, deadline)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pid', type=int, required=True)
@@ -460,11 +483,13 @@ def main():
     parser.add_argument('--y', type=int, help='sr-output-marker arm only: optional top pixel, requires --x')
     parser.add_argument('--linear-white-scale', type=float,
                         help='sr-output-marker arm only: linear white multiplier from 1/4096 to 1 (default 1)')
-    parser.add_argument('--capture-id', help='Present handoff capture batch ID, required for arm and stop')
+    parser.add_argument('--capture-id', help='Present handoff batch ID or optional HDR arm request ID')
+    parser.add_argument('--roi', type=int, nargs=4, metavar=('X', 'Y', 'WIDTH', 'HEIGHT'),
+                        help='hdr-roi-capture arm only: physical final Present pixel rectangle')
     parser.add_argument('--start-on-real-guides', action='store_true',
                         help='Wait up to 60 seconds for a Present with confirmed real guides')
     parser.add_argument('op', choices=('status', 'set', 'online-update', 'reset-nr', 'inline-restore-roi', 'present-handoff-capture',
-                                       'upscaled-replay-capture', 'sr-output-marker'))
+                                       'upscaled-replay-capture', 'sr-output-marker', 'hdr-roi-capture'))
     parser.add_argument('key', nargs='?')
     parser.add_argument('value', nargs='?', help='JSON typed value')
     args = parser.parse_args()
@@ -472,8 +497,12 @@ def main():
         parser.error('--spatial requires status')
     if args.tail_frames is not None and (args.op != 'inline-restore-roi' or not 2 <= args.tail_frames <= 48):
         parser.error('--tail-frames requires inline-restore-roi and a value from 2 to 48')
-    if args.op != 'present-handoff-capture' and (args.capture_id is not None or args.start_on_real_guides):
-        parser.error('capture options require present-handoff-capture')
+    if args.start_on_real_guides and args.op != 'present-handoff-capture':
+        parser.error('--start-on-real-guides requires present-handoff-capture')
+    if args.capture_id is not None and args.op not in ('present-handoff-capture', 'hdr-roi-capture'):
+        parser.error('--capture-id requires present-handoff-capture or hdr-roi-capture')
+    if args.roi is not None and (args.op != 'hdr-roi-capture' or args.key != 'arm'):
+        parser.error('--roi requires hdr-roi-capture arm')
     if args.frames is not None and (args.op != 'upscaled-replay-capture' or args.key != 'arm'):
         parser.error('--frames requires upscaled-replay-capture arm')
     if any(v is not None for v in (args.stage, args.x, args.y, args.linear_white_scale)) and (
@@ -529,6 +558,13 @@ def main():
             if args.key != 'arm' and args.value is not None:
                 parser.error('output directory applies to arm only')
             response = client.upscaled_replay_capture(args.key, output_directory=args.value, frames=args.frames)
+        elif args.op == 'hdr-roi-capture':
+            if args.value is not None or args.query_id is not None or args.confirm:
+                parser.error('hdr-roi-capture accepts only arm/status and HDR capture options')
+            try:
+                response = client.hdr_roi_capture(args.key or 'status', roi=args.roi, capture_id=args.capture_id)
+            except ValueError as error:
+                parser.error(str(error))
         elif args.op == 'sr-output-marker':
             if args.query_id is not None or args.confirm:
                 parser.error('sr-output-marker does not accept --query-id or --confirm')

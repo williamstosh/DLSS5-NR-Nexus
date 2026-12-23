@@ -40623,11 +40623,8 @@ inline void DrawSectionDiagnosticsRaw() {
             first_generation = present_generation + 1;
           }
           const bool configured = (short_sequence ? screenshot::StartHdrSequence(plan, first_generation)
-                                                 : screenshot::ConfigureHdrCapture(plan));
+                                                 : screenshot::RequestHdrSample(plan) == nullptr);
           if (configured) {
-            if (one_sample) {
-              screenshot::RequestCapture();
-            }
             capture_message = "HDR capture armed. Keep scene and options stable; gaps are explicit.";
           } else {
             capture_message = "Capture busy or invalid ROI; let pending GPU copies and exports settle.";

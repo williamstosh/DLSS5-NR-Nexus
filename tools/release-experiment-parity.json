@@ -2080,6 +2080,7 @@
     "status": "Snapshot readout.",
     "sr_benchmark": "Bounded SR benchmark capture.",
     "inline_restore_roi": "Instrumentation readback.",
+    "hdr_roi_capture": "One-shot ModelTrace readback of final HDR Present through the existing H0 screenshot recorder.",
     "fg_consumer_capture": "FG consumer capture.",
     "dlss_mfg_phase_probe": "Bounded readback of recorded Streamline output phases for image and cadence diagnostics.",
     "present_handoff_capture": "Bounded original and final BB ROI readback for an owned protected run.",
