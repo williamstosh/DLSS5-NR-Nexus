@@ -2,7 +2,8 @@
 // Composed in the configuration owner, alongside ReShade's saved-value observer.
 
 inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups = 0,
-                              std::optional<uint64_t> expected_revision = {}) {
+                              std::optional<uint64_t> expected_revision = {},
+                              const fg_route_config::LegacyMfgCandidate* promoted = nullptr) {
   using namespace fg_route_config;
   const auto path = ReShadeBaseDirectory() / L"ReShade.ini";
   const auto disk = ReadDisk(path, kConfigSection);
@@ -59,6 +60,17 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   }
   Overlay(&fg_route_state.raw, changes);
   fg_route_state.intent = Decode(fg_route_state.raw);
+  if (changes.contains("NRIndependentFGBackend")) independent_dxgi_backend = fg_route_state.intent.route.backend;
+  if (changes.contains("NRDLSSMFGModel")) dlss_mfg_model = fg_route_state.intent.route.model;
+  if (promoted != nullptr) {
+    dlss_mfg_multiplier = promoted->multiplier;
+    dlss_mfg_dynamic = promoted->dynamic;
+    dlss_mfg_dynamic_maximum = promoted->dynamic_maximum;
+    dlss_mfg_dynamic_target = promoted->dynamic_target;
+    streamline_limiter = promoted->limiter;
+    streamline_limit_fps = promoted->limit_fps;
+    fg_route_state.promoted_revision.store(*expected_revision, std::memory_order_release);
+  }
   fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
   lock.unlock();
   for (const auto& [key, value] : changes) {
@@ -81,21 +93,6 @@ inline bool SaveFgRouteSelection(fg_route_config::Route route, std::optional<uin
   if (intel_pacing) changes["NRIndependentXeFGHighMultiplierPacing"] = std::to_string(*intel_pacing);
   if (route.backend == 2) changes["NRIndependentVFGPreferDriverPacing"] = {};
   if (!WriteFgRouteGroup(std::move(changes))) return false;
-  independent_dxgi_backend.store(route.backend, std::memory_order_relaxed);
-  if (route.backend == 3) dlss_mfg_model.store(route.model, std::memory_order_relaxed);
   if (intel_pacing) standalone_xefg_high_multiplier_pacing.store(*intel_pacing, std::memory_order_relaxed);
-  return true;
-}
-
-// The output owner checks window generation, ownership and actual delivery.
-// A receipt only schedules work. INI access runs on the existing disk worker.
-inline bool ConfirmLegacyFgRoute(uint64_t revision, const fg_route_config::LegacyMfgCandidate& candidate) {
-  std::unique_lock lock(fg_route_state.mutex);
-  if (!fg_route_state.writable || !CurrentFgRouteRevision(revision) || !fg_route_state.intent.legacy_xefg_streamline) return false;
-  auto allowed = fg_route_state.intent.candidate;
-  if (allowed.linked_limit_fps == candidate.limit_fps) allowed.limit_fps = candidate.limit_fps;
-  if (candidate != allowed) return false;
-  fg_route_state.delivery = std::pair{revision, candidate};
-  independent_fg_saved.next_disk_check_ns.store(0, std::memory_order_release);
   return true;
 }

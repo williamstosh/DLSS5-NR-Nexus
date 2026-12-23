@@ -2812,6 +2812,7 @@ struct FgRouteState {
   fg_route_config::Intent intent;
   std::optional<std::pair<uint64_t, fg_route_config::LegacyMfgCandidate>> delivery;
   std::atomic_uint64_t revision{0};
+  std::atomic_uint64_t promoted_revision{0};
   bool writable = false;
 };
 inline FgRouteState fg_route_state;
@@ -2828,6 +2829,26 @@ inline fg_route_config::Raw ReadFgRouteRaw() {
 
 inline bool CurrentFgRouteRevision(uint64_t revision) {
   return revision != 0 && fg_route_state.revision.load(std::memory_order_acquire) == revision;
+}
+
+inline bool LegacyFgRoutePromoted(uint64_t original_revision) {
+  return original_revision != 0 && fg_route_state.promoted_revision.load(std::memory_order_acquire) == original_revision;
+}
+
+// The output owner checks window generation, ownership and actual delivery.
+// A receipt only schedules work. INI access runs on the existing disk worker.
+inline bool ConfirmLegacyFgRoute(uint64_t revision, const fg_route_config::LegacyMfgCandidate& candidate) {
+  std::unique_lock lock(fg_route_state.mutex);
+  if (!fg_route_state.writable || !CurrentFgRouteRevision(revision) || !fg_route_state.intent.legacy_xefg_streamline) return false;
+  auto allowed = fg_route_state.intent.candidate;
+  if (allowed.linked_limit_fps == candidate.limit_fps) allowed.limit_fps = candidate.limit_fps;
+  if (candidate != allowed) return false;
+  fg_route_state.delivery = std::pair{revision, candidate};
+  lock.unlock();
+  const std::unique_lock saved_lock(independent_fg_saved.mutex);
+  ++independent_fg_saved.revision;
+  independent_fg_saved.next_disk_check_ns.store(0, std::memory_order_release);
+  return true;
 }
 inline std::atomic_uintptr_t standalone_xefg_frontend{0};
 inline const temporal_backend::Shader kStandaloneCameraShader{
@@ -34441,16 +34462,7 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
         writes["NRStreamlineLimiter"] = "0";
         writes["NRStreamlineLimitFps"] = std::to_string(candidate.limit_fps);
       }
-      if (WriteFgRouteGroup(std::move(writes), fg_route_config::INTEL | fg_route_config::SOFTWARE, request)) {
-        independent_dxgi_backend = 3;
-        dlss_mfg_model = 1;
-        dlss_mfg_multiplier = candidate.multiplier;
-        dlss_mfg_dynamic = candidate.dynamic;
-        dlss_mfg_dynamic_maximum = candidate.dynamic_maximum;
-        dlss_mfg_dynamic_target = candidate.dynamic_target;
-        streamline_limiter = candidate.limiter;
-        streamline_limit_fps = candidate.limit_fps;
-      }
+      WriteFgRouteGroup(std::move(writes), fg_route_config::INTEL | fg_route_config::SOFTWARE, request, &candidate);
     }
     uint64_t revision = 0;
     {
@@ -42552,6 +42564,7 @@ inline void LoadConfiguration() {
     fg_route_state.intent = fg_route_config::Decode(fg_raw);
     fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
     fg_route_state.delivery.reset();
+    fg_route_state.promoted_revision.store(0, std::memory_order_release);
   }
   // Config schema marker (kConfigVersion at the top of this file).  v5.3
   // replaces the wholesale stale-config reset - the v5 failure mode that
