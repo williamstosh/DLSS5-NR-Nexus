@@ -1820,7 +1820,8 @@ int main() {
         if (window->Active && (window->Flags & ImGuiWindowFlags_ChildWindow) != 0
             && (std::strstr(window->Name, "NR Nexus menu fixture") != nullptr
                 || std::strstr(window->Name, "nr_preset_manager") != nullptr)) {
-          const float overflow = window->DC.CursorMaxPos.x - (window->Pos.x + window->Size.x - window->WindowPadding.x - window->ScrollbarSizes.x);
+          const float content_right = window->Pos.x + window->Size.x - window->WindowPadding.x - window->ScrollbarSizes.x;
+          const float overflow = window->DC.CursorMaxPos.x - content_right;
           if (overflow > 1.f) {
             std::printf("overflow: window=%s width=%.0f font=%.0f page=%d classic=%d scroll_x=%.1f\n",
                         window->Name, panel_width, font_size, runtime::ui_menu_page,
@@ -1829,13 +1830,13 @@ int main() {
                         window->DC.CursorMaxPos.x, window->Pos.x, window->Size.x, window->WindowPadding.x,
                         window->ScrollbarSizes.x, window->WorkRect.GetWidth());
             for (const auto& [id, item] : items) {
-              if (item.window == window && item.rect.Max.x > window->InnerRect.Max.x) {
+              if (item.window == window && item.rect.Max.x > content_right) {
                 std::printf("  item=%s rect_min_x=%.1f rect_max_x=%.1f right=%.1f language=%d\n", item.label.c_str(),
                             item.rect.Min.x, item.rect.Max.x, window->InnerRect.Max.x, runtime::ui_language_choice.load());
               }
             }
             for (const TextItem& text : rendered_text) {
-              if (text.window == window && text.rect.Max.x > window->InnerRect.Max.x) {
+              if (text.window == window && text.rect.Max.x > content_right) {
                 std::printf("  text=%s rect_max_x=%.1f\n", text.text.c_str(), text.rect.Max.x);
               }
             }
