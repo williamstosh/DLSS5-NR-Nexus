@@ -697,9 +697,9 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
         && !attribution.Observe(paced_group, 19, false, false, S_OK)
         && attribution.Observe({.first = 22, .outputs = 4}, 22, false, false, S_OK) == PacingOwner::UNCONFIRMED,
         "actual I pacing proves its group and the next passthrough cannot borrow it");
-  cadence.FormatRate(estimate, {.source = frame::Source::IMGUI, .interval_ms = 8.f, .valid = true});
+  cadence.FormatRate(estimate, {.source = frame::Source::NONE, .interval_ms = 8.f, .valid = true});
   check(cadence.text.empty() && std::string_view(cadence.fps_label) == "Game FPS",
-        "SDK and UI cadence cannot stand in for unavailable base FPS");
+        "SDK estimates and untyped intervals cannot stand in for unavailable base FPS");
   using Measurement = renodx::addons::dlss5::presentmon::Metrics;
   const auto observed = Measurement{.attributed = true, .fresh = true, .hardware_only = true, .fps = 116.0};
   check(cadence.ApplyDisplayMeasurement(observed) && cadence.text == "116"
@@ -1393,7 +1393,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
         "recreating a runtime establishes a fresh owner epoch");
   check(no_old_gpu(refresh_while_locked()), "runtime recreation cannot reuse old cached GPU evidence");
 
-  // Source selection and warming use deterministic timestamps in RunFrameMetricsCases.
+  // Present cadence warming uses deterministic timestamps in RunFrameMetricsCases.
   r::monitor_cadence = std::move(*std::make_unique<r::MonitorCadence>());
   ImGui::GetIO().Framerate = 144.f;
   r::UpdateMonitorCadence(nullptr);

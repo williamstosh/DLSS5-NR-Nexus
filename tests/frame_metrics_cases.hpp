@@ -21,7 +21,6 @@ void RunFrameMetricsCases(const Check& check) {
   constexpr int64_t step = 10'000'000;
   const metrics::Identity target{.device = 1, .surface = 2, .runtime = 3, .epoch = 4, .configuration = 5};
   auto present = std::make_unique<metrics::Stream>();
-  auto fallback = std::make_unique<metrics::Stream>();
   present->Observe(metrics::Source::PRESENT, target, start);
   check(!present->Read(start).valid, "one Present cannot establish a callback interval or frame rate");
   present->Observe(metrics::Source::PRESENT, target, start + step);
@@ -29,7 +28,6 @@ void RunFrameMetricsCases(const Check& check) {
       "telemetry retains startup raw intervals independently of UI frame-rate warm-up");
   for (int64_t index = 2; index <= 80; ++index) {
     present->Observe(metrics::Source::PRESENT, target, start + index * step);
-    fallback->Observe(metrics::Source::IMGUI, target, start + index * step, 20.f);
   }
   const auto now = start + 80 * step;
   const auto sample = present->Read(now);
@@ -48,17 +46,14 @@ void RunFrameMetricsCases(const Check& check) {
           && std::abs(telemetry->latest.interval_ms - 15.625f) < 0.001f
           && std::abs(telemetry->latest.Fps() - 64.f) < 0.001f,
       "raw spikes remain visible while summary and FPS share the latest sixteen-interval mean");
-  check(std::strcmp(metrics::SourceName(metrics::Source::PRESENT), "Present") == 0
-          && std::strstr(metrics::SourceName(metrics::Source::IMGUI), "ImGui") != nullptr
-          && std::strstr(metrics::SourceTip(metrics::Source::IMGUI), "Fallback") != nullptr,
-      "short source labels and fallback explanations remain explicit");
-  check(metrics::Select(sample, fallback->Read(now), target, now).source == metrics::Source::PRESENT,
-      "verified Present takes precedence over a valid ImGui fallback");
-  check(metrics::Select({}, fallback->Read(now), target, now).source == metrics::Source::IMGUI
-          && fallback->Read(now).Fps() == 50.f,
-      "fallback derives FPS from DeltaTime rather than an unrelated smoothed IO FPS");
-  check(!metrics::Select(sample, fallback->Read(now), target, now + metrics::Stream::STALE_NS + 1).valid,
-      "expired Present and fallback samples cannot keep a cached numeric FPS alive");
+  check(sample.source == metrics::Source::PRESENT
+          && std::strstr(metrics::SourceTip(sample.source), "Present callback cadence") != nullptr
+          && std::strstr(metrics::SourceTip(metrics::Source::NONE), "waiting for fresh samples") != nullptr,
+      "the source tip distinguishes measured Present cadence from unavailable data");
+  check(!present->Read(now + metrics::Stream::STALE_NS + 1).valid
+          && !present->Read(now + metrics::Stream::STALE_NS + 1).raw_valid,
+      "expired Present samples cannot keep a cached numeric FPS or interval alive");
+  auto identity_probe = std::make_unique<metrics::Stream>();
   for (unsigned field = 0; field < 5; ++field) {
     auto other = target;
     switch (field) {
@@ -68,14 +63,23 @@ void RunFrameMetricsCases(const Check& check) {
       case 3: ++other.epoch; break;
       case 4: ++other.configuration; break;
     }
-    check(!metrics::Select(sample, fallback->Read(now), other, now).valid,
-        "device/surface/runtime/session/configuration identity cannot leak between selected sources");
+    identity_probe->Reset(metrics::Source::PRESENT, target);
+    for (int64_t index = 0; index <= 80; ++index) {
+      identity_probe->Observe(metrics::Source::PRESENT, target, start + index * step);
+    }
+    const auto before_change = identity_probe->generation;
+    identity_probe->Observe(metrics::Source::PRESENT, other, now + step);
+    check(identity_probe->generation != before_change && identity_probe->latest.identity == other
+            && !identity_probe->latest.valid && !identity_probe->latest.raw_valid,
+        "device/surface/runtime/session/configuration identity starts a new measured stream");
   }
-  auto invalid = sample;
-  invalid.interval_ms = std::numeric_limits<float>::quiet_NaN();
-  check(!metrics::Select(invalid, {}, target, now).valid, "nonfinite intervals are not selectable");
-  invalid.interval_ms = 0.f;
-  check(!metrics::Select(invalid, {}, target, now).valid, "zero intervals cannot become infinite FPS");
+  identity_probe->Reset(metrics::Source::NONE, target);
+  for (int64_t index = 0; index <= 80; ++index) {
+    identity_probe->Observe(metrics::Source::NONE, target, start + index * step);
+  }
+  check(!identity_probe->latest.raw_valid && !identity_probe->latest.valid
+          && identity_probe->latest.raw_interval_ms == 0.f,
+      "timestamps without Present evidence never establish frame cadence");
   check(!present->Read(now - 1).valid, "future samples cannot be read after clock reversal");
   const auto generation = present->generation;
   present->Observe(metrics::Source::PRESENT, target, now + metrics::Stream::STALE_NS + 1);
@@ -89,14 +93,14 @@ void RunFrameMetricsCases(const Check& check) {
       "a presenting queue change is a new measurement contract");
   present->Observe(metrics::Source::PRESENT, other_queue, now);
   check(!present->latest.valid && present->first_ns == now, "out-of-order callbacks restart warming");
+  present->Observe(metrics::Source::PRESENT, other_queue, now);
+  check(!present->latest.raw_valid && !present->latest.valid, "identical callback timestamps cannot invent a frame rate");
   for (int64_t index = 1; index <= 1500; ++index) {
     present->Observe(metrics::Source::PRESENT, other_queue, now + index * step);
   }
   check(present->latest.valid && present->latest.sequence == present->published
           && present->events[(present->published - 1) % present->CAPACITY].sequence == present->published,
       "the bounded event ring wraps without manufacturing samples");
-  fallback->Observe(metrics::Source::IMGUI, target, now + 1, std::numeric_limits<float>::infinity());
-  check(!fallback->latest.valid, "invalid fallback DeltaTime invalidates the previous sample");
   auto history = std::make_unique<ui::MonitorHistory>();
   history->Add(ui::MonitorMetric::GPU, now, 2.f);
   history->Add(ui::MonitorMetric::FPS, now, sample.Fps());

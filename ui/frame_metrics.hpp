@@ -11,7 +11,7 @@
 
 namespace renodx::addons::dlss5::ui::frame_metrics {
 
-enum class Source { NONE, PRESENT, IMGUI };
+enum class Source { NONE, PRESENT };
 
 struct Identity {
   uint64_t device = 0;
@@ -67,13 +67,13 @@ struct Stream {
     ++generation;
   }
 
-  void Observe(Source next_source, const Identity& next_identity, int64_t now_ns, float fallback_ms = 0.f) {
+  void Observe(Source next_source, const Identity& next_identity, int64_t now_ns) {
     if (source != next_source || identity != next_identity || now_ns <= previous_ns
         || (previous_ns != 0 && now_ns - previous_ns > STALE_NS)) {
       Reset(next_source, next_identity);
     }
     const float interval_ms = (source == Source::PRESENT
-        ? static_cast<float>((now_ns - previous_ns) / 1e6) : fallback_ms);
+        ? static_cast<float>((now_ns - previous_ns) / 1e6) : 0.f);
     const bool interval_valid = now_ns > 0 && previous_ns > 0 && std::isfinite(interval_ms)
         && interval_ms > 0.f && interval_ms <= STALE_NS / 1e6f;
     if (!interval_valid) {
@@ -110,34 +110,10 @@ struct Stream {
   }
 };
 
-inline Sample Select(const Sample& present, const Sample& fallback, const Identity& target, int64_t now_ns) {
-  const auto matches = [&](const Sample& sample) {
-    return sample.valid && std::isfinite(sample.interval_ms) && sample.interval_ms > 0.f
-        && std::isfinite(sample.Fps()) && sample.time_ns > 0 && now_ns >= sample.time_ns
-        && now_ns - sample.time_ns <= Stream::STALE_NS
-        && sample.identity.device == target.device && sample.identity.surface == target.surface
-        && sample.identity.runtime == target.runtime && sample.identity.epoch == target.epoch
-        && sample.identity.configuration == target.configuration;
-  };
-  if (present.source == Source::PRESENT && matches(present)) return present;
-  if (fallback.source == Source::IMGUI && matches(fallback)) return fallback;
-  return {};
-}
-
-inline const char* SourceName(Source source) {
-  switch (source) {
-    case Source::PRESENT: return "Present";
-    case Source::IMGUI: return "ImGui fallback";
-    default: return "Frame rate unavailable";
-  }
-}
-
 inline const char* SourceTip(Source source) {
   switch (source) {
     case Source::PRESENT:
       return "Present callback cadence for this runtime and surface. Does not measure final frame-generated output FPS.";
-    case Source::IMGUI:
-      return "Fallback: ImGui DeltaTime update cadence for this runtime. Does not measure final frame-generated output FPS.";
     default:
       return "Frame rate unavailable: waiting for fresh samples for this runtime.";
   }
