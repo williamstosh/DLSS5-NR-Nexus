@@ -18,8 +18,6 @@
 #include <utility>
 #include <vector>
 
-#include "fg_input.hpp"
-
 namespace renodx::addons::dlss5::output_framerate {
 
 enum class Source { NONE, PRESENT, XEFG_STATUS, NATIVE_STATE, NATIVE_FIXED, INDEPENDENT_PHYSICAL, INDEPENDENT_STREAMLINE };
@@ -553,6 +551,19 @@ struct Stream {
   }
 };
 
+// Each SDK registration can supply its own live input ownership query. The
+// query runs under the output state lock and must only read its owning route;
+// it must not call back into output_framerate or retain output state. Its
+// lifetime is the same as the registered SDK receiver in this module.
+struct XeFGInputOwner {
+  uintptr_t receiver = 0;
+  bool (*is_yielded)(uintptr_t receiver, uintptr_t frontend) = nullptr;
+
+  bool ProvidesInput(uintptr_t frontend) const {
+    return receiver != 0 && frontend != 0 && is_yielded != nullptr && is_yielded(receiver, frontend);
+  }
+};
+
 namespace internal {
 struct NativePresentRoute {
   int64_t decided_ns = 0;
@@ -647,7 +658,7 @@ struct Output {
   uint32_t xefg_requested = 0;
   uint32_t xefg_maximum = 0;
   uint64_t xefg_serial = 0;
-  uintptr_t xefg_receiver = 0;  // SDK handle, distinct from the adapter object in identity.view.
+  XeFGInputOwner xefg_input;  // SDK receiver, distinct from the adapter object in identity.view.
   OutputIdentity linked_present;
   std::optional<Snapshot> independent_variable;
   int64_t independent_variable_ns = 0;
@@ -684,21 +695,14 @@ inline bool OwnsBackBuffer(const Output& output, uintptr_t back_buffer) {
   return back_buffer != 0 && std::ranges::find(output.back_buffers, back_buffer) != output.back_buffers.end();
 }
 
-// A yielded game receiver can keep reporting SDK status through its proxy.
-// Its optional SR link must not change the owner of the Nexus frontend.
-inline bool ProvidesXeFGInput(uintptr_t receiver, uintptr_t frontend) {
-  if (receiver == 0 || frontend == 0 || fg::input::route.Selected() != fg::input::Source::XESS_FG) return false;
-  const auto lease = fg::input::route.Current();
-  return lease.source == fg::input::Source::XESS_FG && lease.context == receiver && lease.frontend == frontend;
-}
-
 inline OutputIdentity ResolvePresentOutput(const Output& output, bool* ambiguous = nullptr) {
   if (output.native_swapchain == 0) return output.identity;
   OutputIdentity proxy;
   for (const auto& [context, candidate] : state.xefg) {
     if (candidate.linked_present != output.identity && candidate.identity.swapchain != output.native_swapchain
         && candidate.native_swapchain != output.native_swapchain) continue;
-    if (ProvidesXeFGInput(candidate.xefg_receiver, output.native_swapchain)) continue;
+    // A yielded game receiver supplies inputs, even if its SDK still reports status.
+    if (candidate.xefg_input.ProvidesInput(output.native_swapchain)) continue;
     if (proxy) {
       if (ambiguous != nullptr) {
         *ambiguous = true;
@@ -1801,19 +1805,21 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
 }
 
 inline OutputIdentity RegisterXeFGOutput(uintptr_t proxy, uintptr_t device, uintptr_t context,
-                                         uintptr_t application_swapchain, uintptr_t receiver = 0) {
+                                         uintptr_t application_swapchain, XeFGInputOwner input = {}) {
   if (proxy == 0 || device == 0 || context == 0) return {};
   std::unique_lock lock(internal::state.mutex);
   auto& state = internal::state;
   for (auto& [swapchain, output] : state.present) {
     if (output.native_swapchain == proxy || (application_swapchain != 0
         && output.native_swapchain == application_swapchain)) {
-      if (!internal::ProvidesXeFGInput(receiver, output.native_swapchain)) output.stream.Reset(Reason::kUNKNOWN_FG);
+      if (!input.ProvidesInput(output.native_swapchain)) {
+        output.stream.Reset(Reason::kUNKNOWN_FG);
+      }
     }
   }
   auto& output = state.xefg[context];
   output = {.identity = {.swapchain = proxy, .device = device, .view = context, .generation = ++state.generation},
-      .native_swapchain = application_swapchain, .xefg_receiver = receiver};
+      .native_swapchain = application_swapchain, .xefg_input = input};
   return output.identity;
 }
 
@@ -1834,7 +1840,7 @@ inline void ObserveXeFGOutputLink(const OutputIdentity& identity, uintptr_t swap
   const auto it = outputs.find(swapchain);
   if (it != outputs.end() && it->second.native_swapchain == native_swapchain && native_swapchain != 0) {
     if (proxy->linked_present != it->second.identity) {
-      if (!internal::ProvidesXeFGInput(proxy->xefg_receiver, native_swapchain)) {
+      if (!proxy->xefg_input.ProvidesInput(native_swapchain)) {
         it->second.stream.Reset(Reason::kUNKNOWN_FG);
       }
       proxy->linked_present = it->second.identity;

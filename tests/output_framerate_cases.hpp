@@ -494,6 +494,45 @@ void RunOutputFramerateCases(const Check& check) {
       "separate successful XeFG Presents of the same application frame increase only output count");
   rate::ReleaseXeFGOutput(xe_replacement);
 
+  {
+    constexpr uintptr_t owner = 0xA101, native = 0xA102, receiver = 0xA103, view = 0xA104, proxy = 0xA105;
+    constexpr uintptr_t buffers[] = {0xA106, 0xA107};
+    // Stand-in for the adapter's authoritative current lease. The policy
+    // neither owns the SDK route nor caches the result of that query.
+    static uintptr_t active_receiver = 0, active_frontend = 0;
+    const rate::XeFGInputOwner input{.receiver = receiver,
+        .is_yielded = [](uintptr_t sdk_receiver, uintptr_t frontend) {
+          return sdk_receiver == active_receiver && frontend == active_frontend;
+        }};
+    rate::RegisterPresentOutput(owner, 1, native, buffers);
+    const auto physical = rate::MatchPresentOutput(owner, buffers[0]);
+    for (int64_t i = 0; i <= 200; ++i) {
+      rate::ObservePresent(physical, start + i * step);
+    }
+    const auto end = start + 200 * step;
+    const auto previous = rate::Read(physical, end);
+    active_receiver = receiver;
+    active_frontend = native;
+    const auto sdk = rate::RegisterXeFGOutput(proxy, 1, view, native, input);
+    rate::ObserveXeFGOutputLink(sdk, owner, native);
+    const auto current = rate::Read(physical, end);
+    check(previous.available && current.available && current.window_serial == previous.window_serial
+              && rate::MatchPresentOutput(owner, buffers[1]) == physical,
+        "the yielded receiver registration and SDK source link preserve the real application cadence");
+    active_receiver = receiver + 1;
+    check(rate::MatchPresentOutput(owner, buffers[0]) == sdk, "another live receiver cannot hide this SDK output");
+    active_receiver = receiver;
+    active_frontend = native + 1;
+    check(rate::MatchPresentOutput(owner, buffers[1]) == sdk, "another frontend cannot hide this SDK output");
+    active_frontend = native;
+    check(rate::MatchPresentOutput(owner, buffers[0]) == physical, "valid current ownership restores the application output");
+    active_receiver = 0;
+    check(rate::MatchPresentOutput(owner, buffers[1]) == sdk, "withdrawn input ownership immediately restores SDK attribution");
+    rate::ReleaseXeFGOutput(sdk);
+    rate::DestroyPresentOutput(owner);
+    active_frontend = 0;
+  }
+
   const uintptr_t back_buffers_a[] = {30, 31};
   const uintptr_t back_buffers_b[] = {32, 33};
   rate::RegisterPresentOutput(21, 1, 210, back_buffers_a);

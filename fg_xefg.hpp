@@ -1228,7 +1228,13 @@ inline void RegisterOutput(Context* context, const void* receiver = nullptr) {
   if (output_framerate::IsCurrentOutput(context->output_identity)) return;
   const auto output = output_framerate::RegisterXeFGOutput(context->proxy_identity,
       reinterpret_cast<uintptr_t>(context->device_identity.Get()), reinterpret_cast<uintptr_t>(context),
-      context->application_swapchain_identity, reinterpret_cast<uintptr_t>(receiver));
+      context->application_swapchain_identity,
+      {.receiver = reinterpret_cast<uintptr_t>(receiver),
+       .is_yielded = [](uintptr_t sdk_receiver, uintptr_t frontend) {
+         if (input::route.Selected() != input::Source::XESS_FG) return false;
+         const auto lease = input::route.Current();
+         return lease.source == input::Source::XESS_FG && lease.context == sdk_receiver && lease.frontend == frontend;
+       }});
   if (context->output_identity != output) {
     context->status = {};
     context->output_identity = output;
