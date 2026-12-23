@@ -367,6 +367,7 @@ struct CreateInfo {
   ID3D12CommandQueue* application_queue = nullptr;
   standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
   bool sdk_native = false;
+  bool software_fallback = false;
   bool managed_dx11_bridge = false;
   standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
   bool tensor_acceleration = false;
@@ -1024,7 +1025,8 @@ class Window {
     if (result < 0) return result;
     const auto device_max_interpolations = properties_.maxSupportedInterpolations;
     capacity.device_max = device_max_interpolations;
-    const bool software_pacing = !info.sdk_native && AllowsNexusSoftwarePacing(info.settings.pacing_mode, info.settings.interpolations);
+    const bool software_pacing = RequestsNexusSoftwarePacing(info.settings.pacing_mode, info.settings.interpolations)
+        || (info.software_fallback && AllowsNexusSoftwarePacing(info.settings.pacing_mode, info.settings.interpolations));
     const bool managed_multiframe = info.managed_handoff
         && (software_pacing || runtime_->SupportsStagedMultiframe(info.settings.interpolations));
     const bool cold_managed_multiframe = managed_multiframe && info.retained_output == nullptr && !info.sdk_native;

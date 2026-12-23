@@ -740,6 +740,7 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
     }
     return result;
   };
+  auto fallback = setup;
   const auto requested = setup.settings.interpolations;
   const bool sdk_pacing = setup.streamline_session == nullptr
       && !sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, requested);
@@ -769,8 +770,12 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
     const auto closed = window->Close();
     if (closed < 0) return closed;
     if (setup.settings.pacing_mode == sdk::PacingMode::INTEL_SDK) return result;
+    fallback.software_fallback = true;
+  } else if (setup.settings.pacing_mode == sdk::PacingMode::AUTO && requested > 1
+             && (native_application_queue != nullptr || setup.managed_dx11_bridge)) {
+    fallback.software_fallback = true;
   }
-  const auto result = initialize(setup);
+  const auto result = initialize(fallback);
   if (refused_external_receiver || result != XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
       || setup.maximum_interpolations != 0 || requested <= 1) return result;
   const auto settings = window->ReadSettings();
@@ -782,7 +787,7 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
   // reject a smaller mode. Rebuild at that mode before exposing the proxy.
   const auto closed = window->Close();
   if (closed < 0) return closed;
-  auto exact = setup;
+  auto exact = fallback;
   exact.maximum_interpolations = requested;
   const auto retry = initialize(exact);
   if (retry >= 0 && window->ReadSettings().applied_interpolations != requested) {
@@ -908,7 +913,8 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         || ((options.pace_output || nvidia_hardware || software_pacing) && (requested == 1 || staged_multiframe)))) {
       ComPtr<ID3D12Device> device;
       if (SUCCEEDED(application_queue->GetDevice(IID_PPV_ARGS(&device)))) {
-        const bool bind_native_output = !options.managed_dx11_bridge && (nvidia_hardware || software_pacing)
+        const bool bind_native_output = !options.managed_dx11_bridge && (nvidia_hardware
+            || sdk::RequestsNexusSoftwarePacing(initial.pacing_mode, requested))
             && options.bridge_copy_order == nullptr;
         auto* native_queue = (bind_native_output && options.native_application_queue != nullptr
             ? options.native_application_queue(info->queue) : nullptr);
@@ -1129,7 +1135,7 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
           if (runtime == nullptr) {
             handoff->result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
           } else {
-            const bool exact_count = sdk::AllowsNexusSoftwarePacing(setup.settings.pacing_mode, count)
+            const bool exact_count = sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, count)
                                      || runtime->SupportsStagedMultiframe(count)
                                      || (count == 1 && setup.managed_dx11_bridge)
                                      || (count == 1 && runtime->image_state == sdk::compatibility::State::ENABLED);
