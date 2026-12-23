@@ -38364,7 +38364,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       remember_pending(algorithm == selected_algorithm && !select_legacy_fsr ? -1 : clicked);
     }
     const auto caps = ReadFgRouteCapabilities(actual, algorithm);
-    const auto demand = ReadFgRouteDemand(algorithm);
+    const auto demand = menu.request
+        ? fg_route_demand::Read(menu.request->raw, intent.route, algorithm).demand : ReadFgRouteDemand(algorithm);
     if (storage->GetInt(pending_id, -1) >= 0) {
       const auto eligible = [&] {
         if (menu.request) return fg_route_demand::RecommendationCapabilities(menu.request->raw, intent.route, algorithm, caps);

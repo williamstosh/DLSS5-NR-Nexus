@@ -56,7 +56,9 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   };
   bool disk_verified = !require_disk;
   std::optional<Disk> observed;
-  if (require_disk) {
+  if (require_disk && std::ranges::all_of(changes, [](const auto& item) {
+        return ReadPresentRestoreRaw(item.first.c_str()) == item.second;
+      })) {
     // The host normally flushes its INI on the next one-second Present cycle.
     // Leave the render thread and its cached request free while awaiting that receipt.
     // A host flush may publish earlier verified cache writes (e.g. the Tensor
@@ -204,7 +206,7 @@ inline fg_route_config::Changes FgRouteSelectionChanges(fg_route_config::Route r
 }
 
 inline bool RememberPendingFgAlgorithm(uint32_t algorithm) {
-  auto raw = ReadFgRouteRaw();
+  auto raw = displayed_fg_request ? displayed_fg_request->raw : ReadFgRouteRaw();
   auto stamp = fg_route_config::PendingEdit(raw, algorithm, profiles::ExecutableOwner());
   if (stamp.empty()) {
     NoteIniIssue(fg_route_config::PENDING_EDIT, "Cannot save the unfinished output selection.");
