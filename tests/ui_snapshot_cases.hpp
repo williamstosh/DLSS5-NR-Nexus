@@ -2538,7 +2538,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
         fg_native->rate = backend::dlss_mfg::LiveRateStatus{.delivered = 4, .refused = 6};
         fit_settings_page();
-        check(!shows_temporal_text(current), "a multiplier alone cannot confirm Streamline pacing");
+        check_streamline_diagnostics({{current.c_str(), false}});
         {
           renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
           auto& stream = runtime::present_streams.at(key);
@@ -2546,14 +2546,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           stream.temporal_fg_status_ns = runtime::SteadyNowNs();
         }
         settle();
-        check(shows_temporal_text(current)
-                  && shows_temporal_text(std::string(ui::Tr("FG multiplier")) + " 6x: " + ui::Tr("Unsupported")),
-              "the panel shows the confirmed VFG group while reporting a higher refused request");
+        check_streamline_diagnostics({{current.c_str(), true}});
+        check(shows_temporal_text(std::string(ui::Tr("FG multiplier")) + " 6x: " + ui::Tr("Unsupported")),
+              "the refused player request stays on the FG settings page");
         choose_setting(window, runtime::kSetDlssMfgMultiplier, "4x");
         fg_native->rate->refused = 0;
         check(wait_for_fg_disk(4u, &fg_panel::Settings::dlss_multiplier), "DLSS MFG VFG saves the supported multiplier");
         fit_settings_page();
-        check(shows_temporal_text(current), "the active Streamline VFG group remains visible after the multiplier change");
+        check_streamline_diagnostics({{current.c_str(), true}});
         // Dynamic delivery can alternate between base-only and generated groups.
         // The warning must follow that evidence without moving later controls.
         {
@@ -3129,8 +3129,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               std::printf("Native XeSS UI %s %s %s %s: restore=%.0f tensor=%.0f multiplier=%.0f maximum=%.0f limit=%.0f refresh=%.0f diagnostics=%.0f first_moved=%s\n",
                           scenario.id.c_str(), details ? "diagnostics" : "settings", dynamic ? "dynamic" : "fixed", sample.stage, coords[0], coords[1],
                           coords[2], coords[3], coords[4], coords[5], coords[6], first);
+              const std::string base_only = std::string("1x · ") + ui::Tr("Base frame only");
               check_streamline_diagnostics({{"Reflex limit unavailable", sample.refused},
-                  {"A lower FPS limit can keep Dynamic MFG at 1×.", dynamic && sample.has_rate && sample.vrr == 116}});
+                  {"A lower FPS limit can keep Dynamic MFG at 1×.", dynamic && sample.has_rate && sample.vrr == 116},
+                  {"XeSS-FG · 4x", sample.delivered == 4}, {base_only.c_str(), dynamic && sample.delivered == 1}});
             }
           }
         }
