@@ -2812,6 +2812,13 @@ inline constexpr Translation kJa[] = {
     {NR_NEXUS_NAME " · Intel XeSS-FG", NR_NEXUS_NAME " · Intel XeSS-FG"},
     {"OptiScaler · XeFG", "OptiScaler · XeFG"},
     {"External XeSS-FG", "外部 XeSS-FG"},
+    {"FG algorithm", "フレーム生成方式"},
+    {"Output method", "出力方式"},
+    {"Restore recommended output", "推奨の出力方式に戻す"},
+    {"Required runtime or device unavailable", "必要なランタイムまたはデバイスが利用できません"},
+    {"Unsupported color format", "非対応のカラー形式"},
+    {"Incompatible input", "非対応の入力"},
+    {"Incompatible window", "非対応のウィンドウ"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

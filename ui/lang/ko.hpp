@@ -2812,6 +2812,13 @@ inline constexpr Translation kKo[] = {
     {NR_NEXUS_NAME " · Intel XeSS-FG", NR_NEXUS_NAME " · Intel XeSS-FG"},
     {"OptiScaler · XeFG", "OptiScaler · XeFG"},
     {"External XeSS-FG", "외부 XeSS-FG"},
+    {"FG algorithm", "프레임 생성 알고리즘"},
+    {"Output method", "출력 방식"},
+    {"Restore recommended output", "권장 출력 복원"},
+    {"Required runtime or device unavailable", "필요한 런타임 또는 장치를 사용할 수 없음"},
+    {"Unsupported color format", "지원하지 않는 색상 형식"},
+    {"Incompatible input", "호환되지 않는 입력"},
+    {"Incompatible window", "호환되지 않는 창"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2812,6 +2812,13 @@ inline constexpr Translation kRu[] = {
     {NR_NEXUS_NAME " · Intel XeSS-FG", NR_NEXUS_NAME " · Intel XeSS-FG"},
     {"OptiScaler · XeFG", "OptiScaler · XeFG"},
     {"External XeSS-FG", "Внешний XeSS-FG"},
+    {"FG algorithm", "Алгоритм генерации кадров"},
+    {"Output method", "Способ вывода"},
+    {"Restore recommended output", "Восстановить рекомендуемый вывод"},
+    {"Required runtime or device unavailable", "Требуемая среда выполнения или устройство недоступны"},
+    {"Unsupported color format", "Неподдерживаемый формат цвета"},
+    {"Incompatible input", "Несовместимый вход"},
+    {"Incompatible window", "Несовместимое окно"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

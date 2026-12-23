@@ -2812,6 +2812,13 @@ inline constexpr Translation kPtBr[] = {
     {NR_NEXUS_NAME " · Intel XeSS-FG", NR_NEXUS_NAME " · Intel XeSS-FG"},
     {"OptiScaler · XeFG", "OptiScaler · XeFG"},
     {"External XeSS-FG", "XeSS-FG externo"},
+    {"FG algorithm", "Algoritmo de geração de quadros"},
+    {"Output method", "Método de saída"},
+    {"Restore recommended output", "Restaurar saída recomendada"},
+    {"Required runtime or device unavailable", "Componente ou dispositivo necessário indisponível"},
+    {"Unsupported color format", "Formato de cor não compatível"},
+    {"Incompatible input", "Entrada incompatível"},
+    {"Incompatible window", "Janela incompatível"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

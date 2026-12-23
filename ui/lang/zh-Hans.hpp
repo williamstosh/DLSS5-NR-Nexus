@@ -2823,6 +2823,13 @@ inline constexpr Translation kZhHans[] = {
     {NR_NEXUS_NAME " · Intel XeSS-FG", NR_NEXUS_NAME " · Intel XeSS-FG"},
     {"OptiScaler · XeFG", "OptiScaler · XeFG"},
     {"External XeSS-FG", "外部 XeSS-FG"},
+    {"FG algorithm", "补帧算法"},
+    {"Output method", "输出方式"},
+    {"Restore recommended output", "恢复推荐输出"},
+    {"Required runtime or device unavailable", "所需运行库或设备不可用"},
+    {"Unsupported color format", "不支持此颜色格式"},
+    {"Incompatible input", "输入不兼容"},
+    {"Incompatible window", "当前窗口不兼容"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

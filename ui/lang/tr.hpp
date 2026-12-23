@@ -2812,6 +2812,13 @@ inline constexpr Translation kTr[] = {
     {NR_NEXUS_NAME " · Intel XeSS-FG", NR_NEXUS_NAME " · Intel XeSS-FG"},
     {"OptiScaler · XeFG", "OptiScaler · XeFG"},
     {"External XeSS-FG", "Harici XeSS-FG"},
+    {"FG algorithm", "Kare üretme algoritması"},
+    {"Output method", "Çıkış yöntemi"},
+    {"Restore recommended output", "Önerilen çıkışı geri yükle"},
+    {"Required runtime or device unavailable", "Gerekli çalışma ortamı veya aygıt kullanılamıyor"},
+    {"Unsupported color format", "Desteklenmeyen renk biçimi"},
+    {"Incompatible input", "Uyumsuz giriş"},
+    {"Incompatible window", "Uyumsuz pencere"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

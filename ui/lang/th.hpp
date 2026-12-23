@@ -2812,6 +2812,13 @@ inline constexpr Translation kTh[] = {
     {NR_NEXUS_NAME " · Intel XeSS-FG", NR_NEXUS_NAME " · Intel XeSS-FG"},
     {"OptiScaler · XeFG", "OptiScaler · XeFG"},
     {"External XeSS-FG", "XeSS-FG ภายนอก"},
+    {"FG algorithm", "อัลกอริทึมสร้างเฟรม"},
+    {"Output method", "วิธีแสดงผล"},
+    {"Restore recommended output", "คืนค่าวิธีแสดงผลที่แนะนำ"},
+    {"Required runtime or device unavailable", "ไม่พบรันไทม์หรืออุปกรณ์ที่จำเป็น"},
+    {"Unsupported color format", "ไม่รองรับรูปแบบสีนี้"},
+    {"Incompatible input", "อินพุตไม่เข้ากัน"},
+    {"Incompatible window", "หน้าต่างไม่เข้ากัน"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

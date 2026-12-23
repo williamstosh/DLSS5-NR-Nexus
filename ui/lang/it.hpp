@@ -2812,6 +2812,13 @@ inline constexpr Translation kIt[] = {
     {NR_NEXUS_NAME " · Intel XeSS-FG", NR_NEXUS_NAME " · Intel XeSS-FG"},
     {"OptiScaler · XeFG", "OptiScaler · XeFG"},
     {"External XeSS-FG", "XeSS-FG esterno"},
+    {"FG algorithm", "Algoritmo di generazione fotogrammi"},
+    {"Output method", "Metodo di uscita"},
+    {"Restore recommended output", "Ripristina l’uscita consigliata"},
+    {"Required runtime or device unavailable", "Runtime o dispositivo richiesto non disponibile"},
+    {"Unsupported color format", "Formato colore non supportato"},
+    {"Incompatible input", "Ingresso incompatibile"},
+    {"Incompatible window", "Finestra incompatibile"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
