@@ -221,6 +221,18 @@ struct Runtime {
   std::optional<VfgFailure> vfg_failure;
   std::optional<VfgOutputLimitObservation> vfg_output_limit;
 
+  constexpr fg_route_recommendation::Method SelectedMethod(Algorithm algorithm, uint32_t backend,
+      bool legacy_candidate, bool game_dlss_g, uint32_t xefg_pacing) const {
+    using enum fg_route_recommendation::Method;
+    if (algorithm == Algorithm::FSR) return FSR;
+    if (backend == static_cast<uint32_t>(Engine::NVIDIA_DLSS_MFG)) return STREAMLINE;
+    // A legacy bit belongs to a particular DXGI migration, not to every window using the INI.
+    if (legacy_candidate && !game_dlss_g && (route_api == Api::DX11 || route_api == Api::DX12)
+        && current_output && installed_engine == Engine::NVIDIA_DLSS_MFG && dlss && dlss->model == 1)
+      return STREAMLINE;
+    return algorithm == Algorithm::VFG || xefg_pacing == 3 ? NEXUS : INTEL_SDK;
+  }
+
   bool UsesVfgStreamline() const {
     return owner == Owner::NEXUS_DLSS_MFG && !dlss_game_streamline && dlss && dlss->model == kDlssMfgVfgModel;
   }

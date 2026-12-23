@@ -552,6 +552,16 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         static_assert(panel::PlayerAlgorithm(2, 0) == panel::Algorithm::VFG && panel::PlayerAlgorithm(3, 2) == panel::Algorithm::VFG);
         static_assert(panel::PlayerAlgorithm(1, 0) == panel::Algorithm::XESS && panel::PlayerAlgorithm(3, 1) == panel::Algorithm::XESS);
         static_assert(panel::PlayerAlgorithm(3, 0) == panel::Algorithm::DLSS && panel::PlayerAlgorithm(0, 2) == panel::Algorithm::FSR);
+        constexpr panel::Runtime native_window{.route_api = panel::Runtime::Api::DX12, .current_output = true,
+            .installed_engine = panel::Engine::INTEL_XEFG};
+        constexpr panel::Runtime migrated_window{.route_api = panel::Runtime::Api::DX12, .current_output = true,
+            .installed_engine = panel::Engine::NVIDIA_DLSS_MFG, .dlss = panel::DlssMfgChoice{1, 3}};
+        constexpr panel::Runtime vulkan_window{.route_api = panel::Runtime::Api::VULKAN, .current_output = true,
+            .installed_engine = panel::Engine::AMD_FSR};
+        static_assert(native_window.SelectedMethod(rec::Algorithm::XESS, 1, true, true, 1) == rec::Method::INTEL_SDK);
+        static_assert(native_window.SelectedMethod(rec::Algorithm::XESS, 1, true, false, 3) == rec::Method::NEXUS);
+        static_assert(migrated_window.SelectedMethod(rec::Algorithm::XESS, 1, true, false, 0) == rec::Method::STREAMLINE);
+        static_assert(vulkan_window.SelectedMethod(rec::Algorithm::FSR, 1, true, false, 3) == rec::Method::FSR);
         constexpr rec::Capability low{rec::Support::SUPPORTED, rec::Reason::NONE, 1, rec::Support::UNSUPPORTED};
         constexpr rec::Capability soft{rec::Support::SUPPORTED, rec::Reason::NONE, 7, rec::Support::SUPPORTED};
         constexpr rec::RouteCapabilities vfg{low, {}, soft, {}};

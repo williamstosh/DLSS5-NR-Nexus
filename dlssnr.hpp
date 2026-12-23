@@ -38184,10 +38184,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ? (std::min)(panel::kDlssMfgMultipliers.size(), static_cast<size_t>(window_sl.max_generated))
       : window_sl.support == routes::Support::UNSUPPORTED ? size_t{0} : panel::kDlssMfgMultipliers.size();
   auto algorithm = selected_algorithm;
-  auto requested_method = intent.legacy_xefg_streamline || shown_backend == 3 ? routes::Method::STREAMLINE
-      : algorithm == panel::Algorithm::FSR ? routes::Method::FSR
-      : shown_backend == 2 || standalone_xefg_high_multiplier_pacing.load() == 3
-          ? routes::Method::NEXUS : routes::Method::INTEL_SDK;
+  auto requested_method = actual.SelectedMethod(algorithm, shown_backend, intent.legacy_xefg_streamline,
+      game_sl, standalone_xefg_high_multiplier_pacing.load());
   const auto name = [](routes::Method method) {
     constexpr std::array names{"Streamline", "Intel SDK", "Nexus pacing", "AMD FSR"};
     return names[static_cast<size_t>(method)];
