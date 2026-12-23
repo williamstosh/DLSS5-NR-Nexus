@@ -135,6 +135,8 @@ inline bool IsHotkeyBindingField(std::string_view key) {
 
 inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   const std::string_view key(rule.key);
+  if (key == "NRIndependentXeFGStreamline" || key == "NRIndependentVFGPreferDriverPacing") return value.is_boolean();
+  if (fg_route_config::Groups(key) && !value.is_number_integer() && !value.is_boolean()) return false;
   if (key == "UiTheme") {
     if (!value.is_string()) {
       return false;
@@ -207,7 +209,12 @@ inline presets::Document Capture(presets::Scope scope, const Json& metadata) {
   RuntimeLock lock(runtime_mutex);
   presets::Document document{.metadata = metadata, .scope = scope, .settings = Json::object()};
   const unsigned passes = ReadSetting("NRPasses").get<unsigned>();
+  const auto fg = ReadFgRouteRaw();
   for (const auto& rule : presets::FieldRules()) {
+    const std::string_view name(rule.key);
+    if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") continue;
+    if ((name == "NRIndependentFGBackend" || name == "NRDLSSMFGModel" || name == "NRStreamlineLimiter"
+         || name == "NRStreamlineLimitFps") && !fg.contains(name)) continue;
     if (!InScope(rule, scope, passes)) {
       continue;
     }
@@ -231,6 +238,13 @@ struct ScopeSnapshot {
   std::optional<std::string> raw_version;
 };
 
+struct FgGroupUndo {
+  fg_route_config::Changes before;
+  fg_route_config::Changes after;
+  fg_route_config::Raw expected;
+  uint32_t groups = fg_route_config::ROUTE;
+};
+
 struct Difference {
   std::string key;
   Json before;
@@ -241,6 +255,7 @@ struct Difference {
   std::optional<ScopeSnapshot> scope_before;
   std::string capability_reason;
   bool supplied = false;  // Includes fields translated from legacy keys.
+  std::shared_ptr<const FgGroupUndo> fg_undo;
 };
 
 // Page ownership follows the stored field, not every place that edits it.
@@ -313,7 +328,10 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
   RuntimeLock lock(runtime_mutex);
   std::vector<Difference> differences;
   Json settings = document.settings;
+  const auto fg = ReadFgRouteRaw();
   if (!restore_missing) {
+    const auto high_pacing = settings.find("NRIndependentXeFGHighMultiplierPacing");
+    if (high_pacing != settings.end() && high_pacing->is_number_integer() && *high_pacing == 2) *high_pacing = 3u;
     // An old multiplier key represented fixed mode. Undo only restores the
     // values that actually changed; it is not an old preset to migrate.
     const auto restore_fixed_mode = [&](const Setting& multiplier, const Setting& dynamic) {
@@ -357,13 +375,19 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
   for (const auto& [key, value] : settings.items()) {
     const auto* rule = presets::FindRule(key);
     Difference row{.key = key, .before = ReadSetting(key), .after = value, .rule = rule, .supplied = true};
+    const bool legacy_sl = key == "NRIndependentXeFGStreamline";
+    const bool legacy_driver = key == "NRIndependentVFGPreferDriverPacing";
+    if (legacy_sl || legacy_driver) {
+      const auto existing = fg_route_config::Number(fg, key, 0, 1);
+      row.before = (existing ? Json(*existing != 0) : Json(nullptr));
+    }
     bool inherited_scope = false;
     if (key == "NRPresentRestoreScope") {
       std::shared_lock config_lock(present_restore_configuration.mutex);
       inherited_scope = present_restore_configuration.scope.inherited;
     }
     const bool startup = key == "EnableHooks" || key == "DX11Source" || key == "ForeignNr";
-    if (rule == nullptr || (row.before.is_null() && !startup && key != kSetIndependentFgOutputFps.key)
+    if (rule == nullptr || (row.before.is_null() && !startup && !legacy_sl && !legacy_driver && key != kSetIndependentFgOutputFps.key)
         || (startup && !row.before.is_null() && !ValidateValue(*rule, row.before))) {
       row.status = "Unsupported";
     } else if (!builtin_reset && !InScope(*rule, document.scope, passes)) {
@@ -372,8 +396,10 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
       row.status = "Invalid value";
     } else if (rule->category == presets::FieldRule::Category::COMPATIBILITY && !compatibility) {
       row.status = "Skipped (compatibility)";
-    } else if (row.before != row.after || inherited_scope) {
-      row.status = "Will change";
+    } else if (legacy_driver) {
+      row.status = "Retired driver pacing; Nexus is used";
+    } else if (row.before != row.after || inherited_scope || (fg_route_config::Groups(key) && !fg.contains(key))) {
+      row.status = (legacy_sl && value == true ? "Legacy request; awaiting window verification" : "Will change");
       row.apply = true;
     }
     if (rule != nullptr && ValidateValue(*rule, value)) {
@@ -437,7 +463,7 @@ inline std::string notice;
 // publishing any runtime values; this is not a disk/GPU atomic transaction.
 inline bool Apply(const presets::Document& document, bool compatibility, bool remember, std::string* error,
                   bool restore_missing = false, const ScopeSnapshot* restore_scope = nullptr, bool builtin_reset = false,
-                  const Json* expected = nullptr) {
+                  const Json* expected = nullptr, const fg_route_config::Changes* restore_fg = nullptr) {
   SettleSlider(true);
   auto differences = Preview(document, compatibility, builtin_reset, restore_missing);
   if (!restore_missing && !document.settings.contains("UiHudAnchor")
@@ -570,6 +596,41 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     }
     restart |= row.key == "EnableHooks" || row.key == "DX11Source" || row.key == "ForeignNr";
   }
+  fg_route_config::Changes fg_changes;
+  for (auto item = writes.begin(); item != writes.end();) {
+    if (!fg_route_config::Groups(item.key())) {
+      ++item;
+      continue;
+    }
+    const auto& value = item.value();
+    if (value.is_null()) fg_changes[item.key()] = {};
+    else if (value.is_boolean()) fg_changes[item.key()] = (value.get<bool>() ? "1" : "0");
+    else fg_changes[item.key()] = std::to_string(value.get<uint32_t>());
+    item = writes.erase(item);
+  }
+  if (restore_fg != nullptr) {
+    fg_changes = *restore_fg;
+  } else if (!fg_changes.empty()) {
+    if ((document.settings.contains("NRIndependentFGBackend") || document.settings.contains("NRDLSSMFGModel"))
+        && !document.settings.contains("NRIndependentXeFGStreamline")) {
+      fg_changes["NRIndependentXeFGStreamline"] = {};
+    }
+    fg_changes["NRIndependentVFGPreferDriverPacing"] = {};
+  }
+  std::shared_ptr<FgGroupUndo> fg_history;
+  if (remember && !fg_changes.empty()) {
+    const auto before = ReadFgRouteRaw();
+    fg_history = std::make_shared<FgGroupUndo>();
+    fg_history->expected = before;
+    fg_route_config::Overlay(&fg_history->expected, fg_changes);
+    for (const auto& [key, value] : fg_changes) {
+      const auto old = fg_route_config::Value(before, key);
+      if (old == value) continue;
+      fg_history->before[key] = old;
+      fg_history->after[key] = value;
+      fg_history->groups |= fg_route_config::Groups(key);
+    }
+  }
   std::map<std::string, std::optional<std::string>> backup;
   for (const auto& [key, value] : writes.items()) {
     backup[key] = ReadPresentRestoreRaw(key.c_str());
@@ -622,7 +683,8 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   for (const auto& [key, value] : writes.items()) {
     verified &= matches(key, value);
   }
-  if (!verified) {
+  const bool fg_refused = verified && !fg_changes.empty() && !WriteFgRouteGroup(std::move(fg_changes));
+  if (!verified || fg_refused) {
     bool restored = true;
     for (const auto& [key, value] : backup) {
       configuration::Set(nullptr, kConfigSection, key.c_str(), value ? value->c_str() : nullptr);
@@ -640,6 +702,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     }
     *error = (restored ? "Configuration write failed; previous settings restored."
                        : "Configuration write failed; runtime unchanged. Some saved values could not be restored.");
+    if (fg_refused && restored) *error = "Frame generation settings changed or were not writable. Reload before importing.";
     return false;
   }
   if (!sr_changes.empty()) {
@@ -737,6 +800,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     }
   }
   if (remember) {
+    if (fg_history && !changes.empty()) changes.front().fg_undo = std::move(fg_history);
     undo = changes;
     active_settings = Json::object();
     for (const auto& row : differences) {
@@ -758,7 +822,23 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
 inline bool Undo(std::string* error, std::vector<Difference>* history = &undo) {
   presets::Document document{.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = Json::object()};
   std::optional<ScopeSnapshot> restore_scope;
+  fg_route_config::Changes restore_fg;
+  bool fg_matches = false;
+  if (!history->empty() && history->front().fg_undo) {
+    const auto& group = *history->front().fg_undo;
+    const auto now = ReadFgRouteRaw();
+    const auto disk = fg_route_config::ReadDisk(ReShadeBaseDirectory() / L"ReShade.ini", kConfigSection);
+    std::shared_lock lock(fg_route_state.mutex);
+    fg_matches = disk && fg_route_config::MayWrite(fg_route_state.disk, now, *disk, group.groups, kConfigVersion);
+    for (const auto& key : fg_route_config::keys) {
+      if ((group.groups & key.groups) && fg_route_config::Value(now, key.name) != fg_route_config::Value(group.expected, key.name)) {
+        fg_matches = false;
+      }
+    }
+    if (fg_matches) restore_fg = group.before;
+  }
   for (const auto& row : *history) {
+    if (fg_route_config::Groups(row.key) && (!fg_matches || row.key == "NRIndependentXeFGStreamline")) continue;
     if (ReadSetting(row.key) == row.after) {
       if (row.scope_before) {
         std::shared_lock config_lock(present_restore_configuration.mutex);
@@ -772,7 +852,7 @@ inline bool Undo(std::string* error, std::vector<Difference>* history = &undo) {
       }
     }
   }
-  if (!Apply(document, true, false, error, true, (restore_scope ? &*restore_scope : nullptr))) {
+  if (!Apply(document, true, false, error, true, (restore_scope ? &*restore_scope : nullptr), false, nullptr, &restore_fg)) {
     return false;
   }
   history->clear();
