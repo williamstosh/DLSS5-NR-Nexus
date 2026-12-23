@@ -32635,7 +32635,13 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
          << " attributed=" << m.attributed << " ambiguous=" << m.ambiguous << " fresh=" << m.fresh
          << " last_display_qpc=" << m.last_display_qpc << " displays=" << m.displayed
          << " base=" << m.base << " generated=" << m.generated << " physical_clock=" << m.hardware_only;
-    line << " wire_records=" << publication->records;
+    line << " raw_roles=" << m.raw_role_displays << " writer_roles=" << m.writer_role_displays
+         << " withdrawn_roles=" << m.withdrawn_roles << " wire_records=" << publication->records;
+    const auto& timing = m.collector_timing;
+    if (timing.callback_now_qpc)
+      line << " transport_qpc=" << timing.callback_now_qpc << ',' << timing.event_watermark_qpc
+           << ',' << timing.latest_emitted_display_qpc << ',' << timing.oldest_blocked_start_qpc
+           << " flush=" << timing.flush_count << ',' << timing.flush_last_error;
     if (publication->rejected[0]) line << " rejected={" << publication->rejected.data() << '}';
     if (m.fps) line << " fps=" << *m.fps;
     if (m.latest_complete_multiplier) line << " group=" << *m.latest_complete_multiplier;
