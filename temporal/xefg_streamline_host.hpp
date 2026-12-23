@@ -129,6 +129,7 @@ class Host {
   sl::Result LastResult() const noexcept { return result_; }
   uint32_t MaximumInterpolations() const noexcept { return maximum_; }
   bool SupportsDynamic() const noexcept { return supports_dynamic_; }
+  bool KnowsDynamicSupport() const noexcept { return dynamic_known_; }
   uint32_t StartupMaximum() const noexcept { return startup_maximum_; }
   void SetReflexLimitSource(dlss_mfg::WindowRead<std::optional<uint32_t>> read, bool app_vsync = false,
                             dlss_mfg::WindowRead<dlss_mfg::DynamicOptions> next_dynamic = nullptr) noexcept {
@@ -329,7 +330,9 @@ class Host {
       if (!Check("slDLSSGGetState", get_state_(viewport_, state, nullptr))) return fail(DXGI_ERROR_UNSUPPORTED);
       maximum_ = state.numFramesToGenerateMax;
       vsync_supported_ = SupportsVsync(state);
-      supports_dynamic_ = state.structVersion >= sl::kStructVersion4 && state.bIsDynamicMFGSupported == sl::eTrue;
+      dynamic_known_ = state.structVersion >= sl::kStructVersion4 &&
+          (state.bIsDynamicMFGSupported == sl::eTrue || state.bIsDynamicMFGSupported == sl::eFalse);
+      supports_dynamic_ = dynamic_known_ && state.bIsDynamicMFGSupported == sl::eTrue;
       if (supports_dynamic_ && !driver_probe_) driver_probe_.emplace();
       if (!supports_dynamic_) driver_probe_.reset();
       queried_limit_.store({device_->GetAdapterLuid(), maximum_, true}, std::memory_order_release);
@@ -1350,6 +1353,7 @@ class Host {
   uint32_t maximum_ = 0, minimum_size_ = 0, active_ = 0, index_ = 0;
   dlss_mfg::DynamicOptions active_dynamic_{}, refused_dynamic_{};
   bool supports_dynamic_ = false;
+  bool dynamic_known_ = false;
   bool vsync_supported_ = false;
   uint64_t presented_epoch_ = 0, presented_sequence_ = 0, previous_sequence_ = 0;
   DXGI_COLOR_SPACE_TYPE previous_color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;

@@ -106,6 +106,11 @@ struct LiveRateStatus {
   bool driver_override = false;
   bool driver_status_valid = false;
   bool driver_dynamic = false;
+  // Previously alignment padding; only valid with the current producer's mark.
+  // Keep all old fields and the size of the shared DXGI receipt unchanged.
+  uint8_t device_max_generated = 0;
+  uint8_t dynamic_capability_known = 0;
+  uint8_t capability_mark = 0;
   uint32_t driver_maximum = 0;
   uint32_t driver_target_fps = 0;
   uint32_t reflex_limit_us = 0;
@@ -141,6 +146,8 @@ struct LiveRateStatus {
     if (!accepted || !generated) tensor_active = false;
   }
 };
+
+static_assert(offsetof(LiveRateStatus, driver_maximum) == offsetof(LiveRateStatus, driver_dynamic) + 4);
 
 struct LiveRate {
   uint32_t requested = 0;

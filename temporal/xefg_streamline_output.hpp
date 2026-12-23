@@ -198,6 +198,9 @@ class Session : public standalone_xefg_output::PresentationProxy {
     const auto& presentation = submission.host;
     const bool was_dynamic = rate->dynamic.enabled || rate->driver_override;
     rate->dynamic_supported = host.SupportsDynamic();
+    rate->device_max_generated = static_cast<uint8_t>((std::min)(host.MaximumInterpolations(), 5u));
+    rate->dynamic_capability_known = host.KnowsDynamicSupport();
+    rate->capability_mark = 0xd6;
     rate->dynamic = presentation.dynamic;
     rate->dynamic_refused = presentation.dynamic_refused;
     rate->driver_override = driver_override_.load(std::memory_order_relaxed);

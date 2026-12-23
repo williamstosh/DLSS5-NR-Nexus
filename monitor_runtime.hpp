@@ -713,7 +713,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 .confirms_groups = confirms_groups,
                 .multiplier = confirms_groups ? facts->delivered_multiplier : (dynamic_xefg && facts ? facts->dynamic.applied : 0u),
                 .base_only = confirms_groups ? facts->delivered_multiplier == 1 : (dynamic_xefg && facts && facts->dynamic.BaseOnly()),
-                .streamline_hosted = dlss_mfg || (cadence.independent_xefg && facts && facts->streamline_hosted)};
+                .streamline_hosted = dlss_mfg};
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
               const auto actual_owner = (dlss_mfg
                   ? actual.generation_scheduled ? temporal_backend::PacingOwner::STREAMLINE : temporal_backend::PacingOwner::UNCONFIRMED

@@ -61,8 +61,53 @@ inline std::optional<ui::independent_fg_panel::DlssMfgChoice> InstalledMfgChoice
       && value.model <= 2 ? std::optional(value) : std::nullopt;
 }
 
-inline bool WriterUsesVfg(const ui::independent_fg_panel::Runtime& runtime) {
-  return runtime.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_VFG || runtime.UsesVfgStreamline();
+inline fg_route_recommendation::RouteCapabilities ReadFgRouteCapabilities(
+    const ui::independent_fg_panel::Runtime& actual, fg_route_recommendation::Algorithm algorithm) {
+  namespace panel = ui::independent_fg_panel;
+  using namespace fg_route_recommendation;
+  using Api = panel::Runtime::Api;
+  RouteCapabilities caps;
+  if (!actual.current_output || actual.route_api == Api::UNKNOWN) return caps;
+  const auto unsupported = [](Reason reason) { return Capability{Support::UNSUPPORTED, reason}; };
+  const auto confirmed = [](uint32_t max, Support dynamic) {
+    return max != 0 ? Capability{Support::SUPPORTED, Reason::NONE, max, dynamic} : Capability{};
+  };
+  const auto input = fg::input::route.Selected();
+  const bool dx12 = actual.route_api == Api::DX12;
+  const auto model = algorithm == Algorithm::DLSS ? 0u : algorithm == Algorithm::VFG ? 2u : 1u;
+  if (!panel::SupportsInputRoute(input, dx12, panel::Engine::NVIDIA_DLSS_MFG, model))
+    caps.streamline = unsupported(Reason::INPUT);
+  else if (actual.scrgb && !(dx12 && input == fg::input::Source::DLSS_G))
+    caps.streamline = unsupported(Reason::FORMAT);
+  else if (actual.nonnvidia)
+    caps.streamline = unsupported(Reason::DEVICE_OR_RUNTIME);
+  else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss && actual.dlss->model == model
+           && actual.dlss_rate && actual.dlss_rate->capability_mark == 0xd6) {
+    const auto& rate = *actual.dlss_rate;
+    caps.streamline = confirmed(rate.device_max_generated, rate.dynamic_capability_known
+        ? (rate.dynamic_supported ? Support::SUPPORTED : Support::UNSUPPORTED) : Support::UNKNOWN);
+  }
+  if (actual.route_api == Api::VULKAN) {
+    caps.intel_sdk = caps.nexus = unsupported(Reason::WINDOW);
+  } else if (!panel::SupportsInputRoute(input, dx12, algorithm == Algorithm::VFG
+      ? panel::Engine::NVIDIA_VFG : panel::Engine::INTEL_XEFG)) {
+    caps.intel_sdk = caps.nexus = unsupported(Reason::INPUT);
+  } else if (algorithm == Algorithm::XESS && actual.owner == panel::Owner::NEXUS_XEFG) {
+    caps.intel_sdk = confirmed(actual.intel_device_max, Support::SUPPORTED);
+    caps.nexus = confirmed(actual.intel_receiver_max, Support::SUPPORTED);
+  } else if (algorithm == Algorithm::VFG) {
+    if (actual.nonnvidia) caps.nexus = unsupported(Reason::DEVICE_OR_RUNTIME);
+    else if (actual.owner == panel::Owner::NEXUS_VFG && actual.vfg_loaded_model)
+      caps.nexus = confirmed(panel::kMaxVfgMultiplier - 1, Support::SUPPORTED);
+    else if (actual.installed_engine == panel::Engine::NVIDIA_VFG && actual.vfg_failure)
+      caps.nexus = unsupported(*actual.vfg_failure == panel::VfgFailure::UNSUPPORTED_COLOR
+          ? Reason::FORMAT : Reason::DEVICE_OR_RUNTIME);
+  }
+  if (input != fg::input::Source::NEXUS) caps.fsr = unsupported(Reason::INPUT);
+  else if (actual.owner == panel::Owner::NEXUS_FSR) caps.fsr = confirmed(1, Support::UNSUPPORTED);
+  if (actual.draining || (input == fg::input::Source::NEXUS && panel::IsExternalOwner(actual.owner)))
+    caps.streamline = caps.intel_sdk = caps.nexus = caps.fsr = unsupported(Reason::WINDOW);
+  return caps;
 }
 
 inline bool OtherFgOwnsTemporalOutput(const output_framerate::OutputIdentity& output) {
@@ -753,7 +798,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_external_fg_motion = {};
       stream.temporal_xefg_ui.reset();
       stream.temporal_xefg_tensor_logged = false;
-      stream.temporal_xefg_streamline_logged = false;
+      stream.temporal_fg_ui.intel_device_max = stream.temporal_fg_ui.intel_receiver_max = 0;
       stream.temporal_vfg_status.reset();
       stream.temporal_ffx_pacing.reset();
       stream.temporal_fsr_output_limit.reset();
@@ -782,6 +827,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool foreign = OtherFgOwnsTemporalOutput(output);
     auto& actual = stream.temporal_fg_ui;
     actual.current_output = true;
+    actual.route_api = api == reshade::api::device_api::d3d12 ? panel::Runtime::Api::DX12 : panel::Runtime::Api::DX11;
+    actual.scrgb = space == reshade::api::color_space::scrgb;
     const auto external_xefg = (provider.Identity()
         ? fg::xefg::ReadExternalOwner(provider.output, provider) : fg::xefg::ReadExternalOwner(output));
     const bool provider_active = external_xefg != fg::xefg::ObservedOwner::NONE;
@@ -850,6 +897,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               .dynamic = applied->dynamic, .dynamic_supported = applied->dynamic_supported.value_or(false),
               .dynamic_refused = applied->dynamic_refused, .driver_override = profile.HasOverride(),
               // An accepted SetReflexSync does not confirm bDfgControl on the game's device.
+              .device_max_generated = static_cast<uint8_t>((std::min)(5u, applied->max_generated)),
+              .dynamic_capability_known = static_cast<uint8_t>(applied->dynamic_supported.has_value()), .capability_mark = 0xd6,
               .driver_maximum = applied->driver_maximum,
               .driver_target_fps = applied->driver_target_fps,
               .reflex_limit_us = applied->reflex_limit_us.value_or(0),
@@ -3534,8 +3583,7 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
     // Pausing interpolation does not detach this window's Intel presenter.
     const auto current = std::ranges::find_if(present_streams, [frontend](const auto& item) {
       return item.second.temporal_registered_frontend == frontend
-             && (item.second.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::INTEL_XEFG
-                 || item.second.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG);
+             && item.second.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::INTEL_XEFG;
     });
     if (current != present_streams.end()) {
       auto& stream = current->second;
@@ -3543,9 +3591,6 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
       if (!stream.temporal_fg_owner) facts.pacing_owner = PacingOwner::UNCONFIRMED;
       if (facts.tensor_active && !std::exchange(stream.temporal_xefg_tensor_logged, true)) {
         Log(reshade::log::level::info, "Independent XeFG submitted Tensor Core kernels");
-      }
-      if (facts.pacing_owner == PacingOwner::STREAMLINE && !std::exchange(stream.temporal_xefg_streamline_logged, true)) {
-        Log(reshade::log::level::info, "Independent XeFG confirmed a Streamline group with XeFG interpolation");
       }
       if (facts.pacing_owner == PacingOwner::UNCONFIRMED && stream.temporal_xefg_ui
           && stream.temporal_xefg_ui->pacing_owner != PacingOwner::UNCONFIRMED) {
@@ -3575,6 +3620,8 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
       } else if (was_dynamic) {
         output_framerate::PublishIndependentVariable(stream.application_output, 0);
       }
+      stream.temporal_fg_ui.intel_device_max = facts.settings.device_max_interpolations;
+      stream.temporal_fg_ui.intel_receiver_max = facts.settings.managed_receiver_interpolations;
       stream.temporal_xefg_ui = std::move(facts);
     }
   });

@@ -98,6 +98,7 @@ struct GameMfgViewport {
   output_framerate::OutputIdentity refused_output;
   GameMfgRequest refused;
   output_framerate::OutputIdentity support_output;
+  uint32_t max_generated = 0;
   std::optional<bool> dynamic_supported;
   bool vsync_supported = false;
   bool submitted = false;
@@ -1364,8 +1365,10 @@ static sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGSt
           if (owner && output_framerate::IsCurrentOutput(owner)) {
             if (saved.support_output != owner) {
               saved.support_output = owner;
+              saved.max_generated = 0;
               saved.dynamic_supported.reset();
             }
+            if (usable) saved.max_generated = output.numFramesToGenerateMax;
             saved.vsync_supported = usable && version >= sl::kStructVersion2 && output.structVersion >= sl::kStructVersion2
                 && output.bIsVsyncSupportAvailable == sl::eTrue;
             if (usable && version >= sl::kStructVersion4 && output.structVersion >= sl::kStructVersion4
@@ -1461,6 +1464,7 @@ struct AppliedGameMfgOptions {
   // In dynamic mode this is the fixed fallback, never an observed output.
   uint32_t multiplier;
   uint64_t history_epoch;
+  uint32_t max_generated;
   uint32_t refused_multiplier = 0;
   temporal_backend::dlss_mfg::DynamicOptions dynamic{};
   std::optional<bool> dynamic_supported;
@@ -1489,6 +1493,7 @@ inline std::optional<AppliedGameMfgOptions> ReadGameMfgAppliedOptions(const outp
   return AppliedGameMfgOptions{
     .multiplier = saved.controlled->multiplier,
     .history_epoch = saved.history_epoch,
+    .max_generated = saved.support_output == output ? saved.max_generated : 0u,
     .refused_multiplier = (saved.refused_output == output && !saved.refused.dynamic.enabled ? saved.refused.multiplier : 0u),
     .dynamic = saved.controlled->dynamic,
     .dynamic_supported = saved.DynamicSupport(output, saved.requested.structVersion),
