@@ -4149,14 +4149,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
             renodx::utils::directx::NativeFromReShadeProxy(&object);
             return object;
           },
-          .streamline_presentation = fg::input::route.Selected() != fg::input::Source::DLSS_G
-              && standalone_xefg_streamline.load(std::memory_order_relaxed),
           .live_multiplier = managed_handoff};
-    if (options.streamline_presentation && managed_handoff && bind_application_latency != nullptr) {
-      options.streamline_session = NexusStreamlineSession::Acquire(frame_generation_path.parent_path() / L"streamline",
-          window->queue, false, false, false, nullptr);
-      if (options.streamline_session != nullptr) options.streamline_session->EnableLiveMultiplier(managed_handoff);
-    }
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
@@ -4166,18 +4159,6 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     bool retirement_deferred = false;
     HRESULT latency_result = S_OK;
     auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
-    if (created == WindowResult::FAILED && !retirement_deferred && options.streamline_session != nullptr
-        && !fg::xefg::HasExternalReceiver(window->window)) {
-      GuardHook([&] {
-        const auto& host = options.streamline_session->host;
-        Log(reshade::log::level::warning, std::string("Independent XeFG Streamline unavailable at ")
-            + host.LastStage() + " result=" + std::to_string(static_cast<int>(host.LastResult()))
-            + ", retrying with the saved pacing preference");
-      });
-      options.streamline_session.reset();
-      initialization.reset();
-      created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
-    }
     if (created == WindowResult::READY && dx11 && fg::xefg::HasExternalReceiver(window->window)) {
       // A legacy SDK path may return its own proxy without using our physical
       // factory. A matching external receiver still owns the target HWND.
@@ -4192,10 +4173,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       if (const auto physical = (staged_owner.handoff != nullptr ? staged_owner.handoff->setup.retained_output
                                                                : staged_owner.window->RetainPhysicalOutput());
           physical != nullptr) {
-        // An older frontend can release this reference after destroying the
-        // window owner. Route latency through the retained base writer so
-        // its SL module outlives the last physical proxy reference.
-        latency_result = bind_application_latency(*output, physical->Proxy() != nullptr ? *output : physical->Chain());
+        latency_result = bind_application_latency(*output, physical->Chain());
       }
       if (FAILED(latency_result)) {
         std::exchange(*output, nullptr)->Release();
