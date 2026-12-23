@@ -65,12 +65,15 @@ inline void Overlay(Raw* original, const Changes& changes) {
 
 inline bool MayWrite(const Raw& baseline, const Raw& requested, const Disk& actual, uint32_t groups, uint32_t version) {
   if (!actual.writable || (actual.raw.contains("ConfigVersion") && !Number(actual.raw, "ConfigVersion", 0, version))) return false;
+  bool matches_disk = true;
+  bool matches_requested = true;
   for (const auto& key : keys) {
     if (!(key.groups & groups)) continue;
     const auto value = Value(actual.raw, key.name);
-    if (value != Value(baseline, key.name) && value != Value(requested, key.name)) return false;
+    matches_disk &= value == Value(baseline, key.name);
+    matches_requested &= value == Value(requested, key.name);
   }
-  return true;
+  return matches_disk || matches_requested;
 }
 
 }  // namespace renodx::addons::dlss5::fg_route_config

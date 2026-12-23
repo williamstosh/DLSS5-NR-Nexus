@@ -2344,7 +2344,7 @@ inline constexpr bool kStandaloneXeFGPresentPacing = false;
 inline constexpr bool kStandaloneXeFGTensorCore = false;
 inline constexpr bool kStandaloneXeFGStreamline = false;
 inline constexpr uint32_t kStandaloneXeFGHighMultiplierPacing =
-    static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::DRIVER_PREFERRED);
+    static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::AUTO);
 inline constexpr bool kStandaloneXeFGDx11CopyOrder = false;
 inline constexpr bool kStandaloneXeFGHighPriorityDisplayQueue = false;
 // The Present hook point's encoding: 0 = Auto (the swapchain's colour space),
@@ -34568,6 +34568,20 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
             setting.awaiting_disk = false;
           }
         }
+        // A disk receipt advances only our comparison baseline, never a live
+        // route. An RHI write after that receipt must not look like an old unflushed value.
+        {
+          const std::unique_lock route_lock(fg_route_state.mutex);
+          for (const auto& key : fg_route_config::keys) {
+            std::optional<std::string> raw;
+            if (const auto route = IndependentFgConfigurationIndex(key.name)) raw = disk->routing[*route];
+            else if (const auto parameter = IndependentTemporalParameterIndex(key.name)) raw = disk->parameters[*parameter];
+            else continue;
+            if (raw != fg_route_config::Value(fg_route_state.raw, key.name)) continue;
+            if (raw) fg_route_state.disk[key.name] = *raw;
+            else fg_route_state.disk.erase(key.name);
+          }
+        }
         independent_fg_saved.initial_disk_observed = true;
       }
       // Stock ReShade flushes deferred changes on Present, at one-second
@@ -34706,6 +34720,14 @@ struct Setting {
   }
   // Always to the global config file, as PersistConfig explains.
   void Persist() const {
+    if (fg_route_config::Groups(key)) {
+      const std::string_view name(key);
+      if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") return;
+      if (u != &independent_fg_output_fps || SavedIndependentFgOutputFps()) {
+        WriteFgRouteGroup({{key, std::to_string(static_cast<uint32_t>(Get()))}});
+      }
+      return;
+    }
     if (b == &debug_bypass_hdr_pedestal || u == &debug_hdr_capture_mode) return;
     if (u == &present_sdr_restore_policy) {
       if (!present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
@@ -35973,6 +35995,10 @@ inline void ResetSettings(std::initializer_list<SettingGroup> groups) {
     for (const SettingGroup& group : groups) {
       for (const Setting* setting : group) {
         if (!setting->Modified()) continue;
+        if (fg_route_config::Groups(setting->key)) {
+          setting->Commit(setting->fallback);
+          continue;
+        }
         if (setting->spatial_field != nullptr) {
           spatial_geometry = true;
           continue;
@@ -42567,6 +42593,18 @@ inline void LoadConfiguration() {
   }
   {
     const std::unique_lock lock(fg_route_state.mutex);
+    if (fg_disk) {
+      // ReShade can still hold a cached scalar from before RHI's edit.
+      // A disk change since our last load wins, except a known newer local write.
+      for (const auto& key : fg_route_config::keys) {
+        const auto actual = fg_route_config::Value(fg_disk->raw, key.name);
+        const auto baseline = fg_route_config::Value(fg_route_state.disk, key.name);
+        if ((fg_route_state.intent.revision == 0 && actual) || actual != baseline) {
+          if (actual) fg_raw[key.name] = *actual;
+          else fg_raw.erase(key.name);
+        }
+      }
+    }
     fg_route_state.disk = (fg_disk ? fg_disk->raw : fg_route_config::Raw{});
     fg_route_state.writable = fg_disk && fg_disk->writable;
     fg_route_state.raw = fg_raw;
