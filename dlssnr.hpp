@@ -2832,6 +2832,7 @@ struct FgRouteState {
   std::atomic_uint64_t revision{0};
   std::atomic_uint64_t promoted_revision{0};
   bool writable = false;
+  bool edit_in_flight = false;
 };
 inline FgRouteState fg_route_state;
 
@@ -34490,6 +34491,7 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
       if (!fg_route_state.edits.empty()) {
         edit = std::move(fg_route_state.edits.front());
         fg_route_state.edits.pop_front();
+        fg_route_state.edit_in_flight = true;
       }
     }
     if (edit) {
@@ -34503,8 +34505,9 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
       } else {
         applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true, expected);
       }
+      const std::unique_lock lock(fg_route_state.mutex);
+      fg_route_state.edit_in_flight = false;
       if (edit->completed) {
-        const std::unique_lock lock(fg_route_state.mutex);
         fg_route_state.completions.emplace_back([callback = std::move(edit->completed), applied] { callback(applied); });
       }
     }
@@ -34670,6 +34673,23 @@ inline void ObserveIndependentFgConfigurationFile(int64_t now) {
   std::unique_lock lock(independent_fg_saved.mutex);
   independent_fg_saved.disk_check_running = false;
   independent_fg_saved.next_disk_check_ns.store(now + 1'000'000'000, std::memory_order_release);
+}
+
+inline bool FgConfigurationPending() {
+  const std::shared_lock lock(fg_route_state.mutex, std::try_to_lock);
+  return !lock || fg_route_state.edit_in_flight || !fg_route_state.edits.empty() || !fg_route_state.completions.empty();
+}
+
+// A single owner (the primary Present callback) publishes asynchronous edits.
+inline void PumpFgConfiguration() {
+  const FgRenderScope render_scope;
+  std::deque<std::function<void()>> completed_edits;
+  {
+    const std::unique_lock lock(fg_route_state.mutex, std::try_to_lock);
+    if (lock) completed_edits.swap(fg_route_state.completions);
+  }
+  for (auto& completed : completed_edits) completed();
+  ObserveIndependentFgConfigurationFile(SteadyNowNs());
 }
 
 // The legacy mode key only chooses which stored ratio the user edits. It
@@ -41719,13 +41739,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
       monitor_status_output = MatchRuntimePresentOwner(runtime);
     }
   }
-  std::deque<std::function<void()>> completed_edits;
-  {
-    const std::unique_lock lock(fg_route_state.mutex, std::try_to_lock);
-    if (lock) completed_edits.swap(fg_route_state.completions);
-  }
-  for (auto& completed : completed_edits) completed();
-  ObserveIndependentFgConfigurationFile(SteadyNowNs());
+  PumpFgConfiguration();
   CompleteDriverSettings();
   SaveMonitorVisibility();
   if (const auto key = fg_toggle_key_request.exchange(0);
