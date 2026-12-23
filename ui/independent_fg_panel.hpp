@@ -220,6 +220,7 @@ struct Runtime {
   std::optional<temporal_backend::VfgDynamicStatusDxgi> vfg_dynamic;
   std::optional<VfgFailure> vfg_failure;
   std::optional<VfgOutputLimitObservation> vfg_output_limit;
+  std::optional<fg_route_recommendation::RetiredStreamlineTrial> retired_streamline_trial;
 
   constexpr fg_route_recommendation::Method SelectedMethod(Algorithm algorithm, uint32_t backend,
       bool legacy_candidate, bool game_dlss_g, uint32_t xefg_pacing) const {

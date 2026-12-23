@@ -38423,7 +38423,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         QueueFgEdit({{fg_route_config::PENDING_EDIT, std::nullopt}});
       remember_pending(algorithm == selected_algorithm && !select_legacy_fsr ? -1 : clicked);
     }
-    const auto caps = ReadFgRouteCapabilities(actual, algorithm);
+    const auto caps = ReadFgRouteCapabilities(actual, algorithm,
+        intent.pending_algorithm == static_cast<uint32_t>(algorithm) ? intent.revision : 0);
     const auto demand = menu.request
         ? fg_route_demand::Read(menu.request->raw, intent.route, algorithm).demand : ReadFgRouteDemand(algorithm);
     if (storage->GetInt(pending_id, -1) >= 0) {
@@ -42074,7 +42075,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
     const auto algorithm = static_cast<rec::Algorithm>(*routing.pending_algorithm);
     const auto window = ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
     const auto& actual = window.actual;
-    const auto caps = ReadFgRouteCapabilities(actual, algorithm);
+    const auto caps = ReadFgRouteCapabilities(actual, algorithm, routing.revision);
     std::optional<rec::Method> writer;
     if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss && actual.dlss->model == (algorithm == rec::Algorithm::VFG ? 2u : 1u)
         && (algorithm != rec::Algorithm::VFG || actual.vfg_loaded_model)) writer = rec::Method::STREAMLINE;
@@ -42091,8 +42092,18 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
         const auto& intent = fg_route_state.intent;
         const auto& raw = fg_route_state.raw;
         const auto demand = fg_route_demand::Read(raw, intent.route, algorithm).demand;
-        const auto best = rec::Recommend(algorithm, fg_route_demand::RecommendationCapabilities(raw, intent.route, algorithm, caps), demand);
-        matched = intent.revision == routing.revision && best.support == rec::Support::SUPPORTED && best.method == *writer;
+        const auto eligible = fg_route_demand::RecommendationCapabilities(raw, intent.route, algorithm, caps);
+        const auto best = rec::Recommend(algorithm, eligible, demand);
+        // Both independent XeSS pacing methods save B=1. The trial may have
+        // fallen back with the old explicit pacing preference; the confirmed
+        // writer still resolves the rejected SL trial, then Restore saves Auto.
+        const bool independent_fallback = actual.retired_streamline_trial
+            && actual.retired_streamline_trial->Matches(routing.revision, algorithm)
+            && caps.streamline.support == rec::Support::UNSUPPORTED
+            && *writer != rec::Method::STREAMLINE && best.method != rec::Method::STREAMLINE
+            && rec::Check(algorithm, *writer, eligible, demand).support == rec::Support::SUPPORTED;
+        matched = intent.revision == routing.revision && best.support == rec::Support::SUPPORTED
+            && (best.method == *writer || independent_fallback);
       }
       if (matched) CompletePendingFgRoute(routing.revision, algorithm, *writer);
     }

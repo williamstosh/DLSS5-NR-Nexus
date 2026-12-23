@@ -15,6 +15,17 @@ enum class Method : uint8_t { STREAMLINE, INTEL_SDK, NEXUS, FSR };
 enum class Support : uint8_t { UNKNOWN, UNSUPPORTED, SUPPORTED };
 enum class Reason : uint8_t { NONE, PENDING, DEVICE_OR_RUNTIME, FORMAT, INPUT, WINDOW, MULTIPLIER, DYNAMIC };
 
+struct RetiredStreamlineTrial {
+  uint64_t revision = 0;
+  Algorithm algorithm = Algorithm::XESS;
+  Reason reason = Reason::NONE;
+
+  constexpr bool Matches(uint64_t requested_revision, Algorithm requested_algorithm) const noexcept {
+    return requested_revision != 0 && revision == requested_revision && algorithm == requested_algorithm
+        && reason != Reason::NONE && reason != Reason::PENDING;
+  }
+};
+
 struct Capability {
   Support support = Support::UNKNOWN;
   Reason reason = Reason::PENDING;

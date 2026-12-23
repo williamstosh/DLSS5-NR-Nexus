@@ -53,6 +53,15 @@ inline constexpr GUID kIndependentFrontendEngine{0x475616d1, 0xdddc, 0x491a, {0x
 
 inline constexpr GUID kIndependentFrontendMfgChoice{0x5b60ec69, 0xff1e, 0x4e6a, {0xa4, 0xac, 0x0a, 0x96, 0x66, 0x27, 0xbc, 0x19}};
 
+inline constexpr GUID kRetiredStreamlineTrial{0xbf8f2e12, 0x934a, 0x4cd4, {0x91, 0x6b, 0xa9, 0xf0, 0x5e, 0xc2, 0x1b, 0x64}};
+
+inline std::optional<fg_route_recommendation::RetiredStreamlineTrial> ReadRetiredStreamlineTrial(IDXGISwapChain* frontend) {
+  fg_route_recommendation::RetiredStreamlineTrial receipt;
+  UINT bytes = sizeof(receipt);
+  return frontend && frontend->GetPrivateData(kRetiredStreamlineTrial, &bytes, &receipt) == S_OK && bytes == sizeof(receipt)
+      ? std::optional(receipt) : std::nullopt;
+}
+
 inline std::optional<ui::independent_fg_panel::DlssMfgChoice> InstalledMfgChoice(IDXGISwapChain* frontend, uint32_t engine) {
   ui::independent_fg_panel::DlssMfgChoice value;
   UINT bytes = sizeof(value);
@@ -150,7 +159,8 @@ inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettin
 }
 
 inline fg_route_recommendation::RouteCapabilities ReadFgRouteCapabilities(
-    const ui::independent_fg_panel::Runtime& actual, fg_route_recommendation::Algorithm algorithm) {
+    const ui::independent_fg_panel::Runtime& actual, fg_route_recommendation::Algorithm algorithm,
+    uint64_t pending_revision = 0) {
   namespace panel = ui::independent_fg_panel;
   using namespace fg_route_recommendation;
   using Api = panel::Runtime::Api;
@@ -175,6 +185,14 @@ inline fg_route_recommendation::RouteCapabilities ReadFgRouteCapabilities(
     caps.streamline = rate.device_max_generated == 0 ? unsupported(Reason::DEVICE_OR_RUNTIME)
         : confirmed(rate.device_max_generated, rate.dynamic_capability_known
             ? (rate.dynamic_supported ? Support::SUPPORTED : Support::UNSUPPORTED) : Support::UNKNOWN);
+  }
+  const bool fallback_owner = (algorithm == Algorithm::XESS && actual.owner == panel::Owner::NEXUS_XEFG
+      && actual.installed_engine == panel::Engine::INTEL_XEFG)
+      || (algorithm == Algorithm::VFG && actual.owner == panel::Owner::NEXUS_VFG
+          && actual.installed_engine == panel::Engine::NVIDIA_VFG);
+  if (caps.streamline.support == Support::UNKNOWN && fallback_owner && actual.retired_streamline_trial
+      && actual.retired_streamline_trial->Matches(pending_revision, algorithm)) {
+    caps.streamline = unsupported(actual.retired_streamline_trial->reason);
   }
   if (actual.route_api == Api::VULKAN) {
     caps.intel_sdk = caps.nexus = unsupported(Reason::WINDOW);
@@ -760,6 +778,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   // Direct video uses the same source frontend but has no FG provider.
   const bool own_window = has_frontend && (!video_output || installed_engine != UINT32_MAX);
   const auto installed_choice = InstalledMfgChoice(frontend, installed_engine);
+  const auto retired_trial = own_window && (installed_engine == 1 || installed_engine == kNvidiaVfgEngine)
+      && pending_fg_startup_algorithm.load(std::memory_order_acquire) != UINT32_MAX
+      ? ReadRetiredStreamlineTrial(frontend) : std::nullopt;
   const bool vfg_window = installed_engine == kNvidiaVfgEngine || (installed_choice && installed_choice->model == 2);
   const bool requested = own_window ? (vfg_window ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
                                                    : EffectiveIndependentFgEnabled()) : RequestedIndependentFgEnabled();
@@ -953,6 +974,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
     actual.installed_engine = (shared_dlss_mfg ? std::optional(panel::Engine::NVIDIA_DLSS_MFG)
         : installed_engine <= kDlssMfgEngine ? std::optional(static_cast<panel::Engine>(installed_engine)) : std::nullopt);
+    actual.retired_streamline_trial = retired_trial;
     actual.dlss = installed_choice;
     if (!own_window || !requested
         || actual.owner != panel::Owner::NEXUS_DLSS_MFG
@@ -5199,7 +5221,16 @@ inline HRESULT CreateIndependentDxgi(
           || PendingStandaloneXeFGWindowRetirement(request->window) != standalone_xefg_present::RetirementScope::NONE;
       if (!initial->CanSelectIndependent(current->load() && CurrentFgRouteRevision(intent.revision)
           && input == fg::input::route.Selected(), competing)) return hr;
-      return CreateIndependentDxgiRoute(request, output, {}, false, initial);
+      const auto fallback_hr = CreateIndependentDxgiRoute(request, output, {}, false, initial);
+      if (pending && fallback_hr == S_OK && *output && CurrentFgRouteRevision(intent.revision)
+          && input == fg::input::route.Selected()) {
+        // The replacement frontend alone can attest to the retired trial. Do
+        // not globalize this exclusion or persist it for future requests.
+        const fg_route_recommendation::RetiredStreamlineTrial receipt{
+            .revision = intent.revision, .algorithm = initial->algorithm, .reason = initial->excluded};
+        (*output)->SetPrivateData(kRetiredStreamlineTrial, sizeof(receipt), &receipt);
+      }
+      return fallback_hr;
     }
     temporal_dxgi::StartupReceipt startup;
     auto local = *request;
