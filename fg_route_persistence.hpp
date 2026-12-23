@@ -47,12 +47,30 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
       }
       restored &= ReadPresentRestoreRaw(saved_key.c_str()) == old;
     }
+    std::string reason = "Save failed; previous frame generation settings restored.";
     if (!restored) {
       fg_route_state.recovery = std::move(backup);
       fg_route_state.writable = false;
+      presets::Json snapshot = presets::Json::object();
+      for (const auto& [original_key, original] : fg_route_state.recovery) {
+        snapshot[original_key] = (original ? presets::Json(*original) : presets::Json(nullptr));
+      }
+      const auto name = "ReShade.ini.nr-nexus-fg-" + std::to_string(GetCurrentProcessId()) + "-"
+                      + std::to_string(GetTickCount64()) + ".recovery.json";
+      const auto handle = CreateFileW((path.parent_path() / name).c_str(), GENERIC_WRITE, 0, nullptr,
+                                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+      bool backed_up = false;
+      if (handle != INVALID_HANDLE_VALUE) {
+        const auto text = snapshot.dump(2);
+        DWORD size = 0;
+        backed_up = text.size() <= MAXDWORD && WriteFile(handle, text.data(), static_cast<DWORD>(text.size()), &size, nullptr)
+                    && size == text.size() && FlushFileBuffers(handle);
+        CloseHandle(handle);
+      }
+      reason = (backed_up ? "Save failed; previous raw settings are in " + name + ". Reload before saving."
+                          : "Save failed; disk backup also failed. Original values remain in memory; keep this session open.");
     }
-    NoteIniIssue(key.c_str(), restored ? "Save failed; previous frame generation settings restored."
-                                      : "Save failed; recovery values retained. Reload before saving again.");
+    NoteIniIssue(key.c_str(), std::move(reason));
     return false;
   }
   for (const auto& key : keys) {
