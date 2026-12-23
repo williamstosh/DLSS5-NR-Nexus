@@ -38252,7 +38252,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       requested_method = best.method;
       const bool selecting = select_algorithm && (algorithm != selected_algorithm || select_legacy_fsr);
       const bool remembered = intent.pending_algorithm == static_cast<uint32_t>(algorithm);
-      if ((best.support == routes::Support::SUPPORTED || (selecting && routes::AlgorithmClickSelects(algorithm, eligible, demand, best)))
+      if ((best.support == routes::Support::SUPPORTED || (selecting && routes::AlgorithmClickSelects(algorithm, caps, demand, best)))
           && (remembered && !selecting ? CompletePendingFgRoute(intent.revision, algorithm, best.method)
                                        : apply(algorithm, best.method, true, storage->GetBool(restoring_id))))
         storage->SetInt(pending_id, -1);

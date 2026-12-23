@@ -2369,8 +2369,23 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
 
       select_route(fg_panel::Algorithm::FSR, "AMD FSR");
       if (scenario.language == 1) {
-        auto* current_window = find("open_fg_diagnostics").window;
-        click_segment(current_window->ID, "##fg_algorithm", fg_panel::kAlgorithmLabels[static_cast<size_t>(fg_panel::Algorithm::VFG)]);
+        const auto original_vfg_fixed = runtime::ReadPresentRestoreRaw("NRIndependentVFGMultiplier");
+        const auto select_vfg = [&] {
+          click_segment(find("open_fg_diagnostics").window->ID, "##fg_algorithm",
+                        fg_panel::kAlgorithmLabels[static_cast<size_t>(fg_panel::Algorithm::VFG)]);
+        };
+        runtime::QueueFgEdit({{"NRIndependentVFGMultiplier", "2"}, {"NRDLSSMFGMultiplier", "3"}});
+        settle();
+        select_vfg();
+        check(runtime::ReadFgRouteIntent().route.backend == 0
+                  && runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG)
+                  && runtime::ReadPresentRestoreRaw("NRDLSSMFGMultiplier") == "3"
+                  && runtime::ReadPresentRestoreRaw("NRIndependentVFGMultiplier") == "2",
+              "filtering the saved Streamline 3x method does not confirm the remaining unverified Nexus 2x method");
+        select_route(fg_panel::Algorithm::FSR, "AMD FSR");
+        runtime::QueueFgEdit({{"NRIndependentVFGMultiplier", "3"}});
+        settle();
+        select_vfg();
         const auto request = runtime::ReadFgRouteIntent();
         check(request.pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG) && request.route.backend == 0,
               "one ordinary VFG selection remembers the algorithm without selecting an unconfirmed output");
@@ -2441,7 +2456,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           check(runtime::ReadFgRouteIntent().route.backend == 1 && runtime::ReadPresentRestoreRaw(preference) == saved,
                 "fixed or Auto at 2x preserves explicit Intel, automatic and originally missing high-rate preferences");
         }
-        runtime::QueueFgEdit({{preference,cfg::Value(original,preference)}, {"NRIndependentXeFGFrames",cfg::Value(original,"NRIndependentXeFGFrames")},
+        runtime::QueueFgEdit({{"NRIndependentVFGMultiplier",original_vfg_fixed},
+            {preference,cfg::Value(original,preference)}, {"NRIndependentXeFGFrames",cfg::Value(original,"NRIndependentXeFGFrames")},
             {"NRIndependentXeFGDynamic",cfg::Value(original,"NRIndependentXeFGDynamic")}});
         pump();
         select_route(fg_panel::Algorithm::FSR, "AMD FSR");
