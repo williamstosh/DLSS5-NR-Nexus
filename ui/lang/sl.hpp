@@ -468,7 +468,6 @@ inline constexpr Translation kSl[] = {
     {"Single keys", "Posamezne tipke"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "Ta prednastavitev uporablja bližnjico, ki je že dodeljena v Nexusu."},
     {"This preset conflicts with the ReShade overlay shortcut.", "Ta prednastavitev uporablja isto bližnjico kot prekrivni meni ReShade."},
     {"Hotkeys & screenshots",
      "Bli\xc5\xbenjice in posnetki"},

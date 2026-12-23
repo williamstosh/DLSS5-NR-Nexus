@@ -468,7 +468,6 @@ inline constexpr Translation kTh[] = {
     {"Single keys", "ปุ่มเดี่ยว"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "ชุดนี้มีปุ่มลัดซ้ำกับปุ่มลัดอื่นของ Nexus"},
     {"This preset conflicts with the ReShade overlay shortcut.", "ชุดนี้มีปุ่มลัดซ้ำกับปุ่มเปิดโอเวอร์เลย์ ReShade"},
     {"Hotkeys & screenshots",
      "\xe0\xb8\x9b\xe0\xb8\xb8\xe0\xb9\x88\xe0\xb8\xa1\xe0\xb8\xa5\xe0\xb8\xb1\xe0\xb8\x94\xe0\xb9\x81\xe0\xb8\xa5\xe0\xb8\xb0\xe0\xb8\xa0\xe0\xb8\xb2\xe0\xb8\x9e\xe0\xb8\xab\xe0\xb8\x99\xe0\xb9\x89\xe0\xb8\xb2\xe0\xb8\x88\xe0\xb8\xad"},

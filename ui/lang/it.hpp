@@ -468,7 +468,6 @@ inline constexpr Translation kIt[] = {
     {"Single keys", "Tasti singoli"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "Questa preimpostazione usa una scorciatoia già assegnata in Nexus."},
     {"This preset conflicts with the ReShade overlay shortcut.", "Questa preimpostazione usa la stessa scorciatoia che apre il menu di ReShade."},
     {"Hotkeys & screenshots",
      "Tasti rapidi e screenshot"},

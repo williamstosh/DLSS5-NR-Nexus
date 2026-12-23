@@ -468,7 +468,6 @@ inline constexpr Translation kEs[] = {
     {"Single keys", "Teclas individuales"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "Este preajuste entra en conflicto con otro atajo de Nexus."},
     {"This preset conflicts with the ReShade overlay shortcut.", "Este preajuste entra en conflicto con el atajo de la interfaz de ReShade."},
     {"Hotkeys & screenshots",
      "Atajos y capturas"},

@@ -682,9 +682,9 @@ Passes 2–4 retain model strength (1, 0–2), HDR transfer (1, 0–1) and Color
 <a id="en-capture"></a>
 #### Keys and capture
 
-In the development build, choose **Single keys**, **Ctrl** or **Alt+Shift** under **Hotkey presets** to set the six NR, screenshot, monitor and profile shortcuts together. Each preset uses the same six base keys; only the modifiers change. Your bindings stay as they are until you choose a preset. Presets leave the frame generation shortcut and both profile-cycling switches unchanged. If a preset would reuse your frame generation shortcut, rebind or clear that shortcut before applying the preset. You can still rebind each action individually.
+In the development build, **Hotkey presets** offers **Single keys**, **Ctrl** and **Alt+Shift**. All three use the same base keys: **F3** monitor mode, **F5** screenshot, **F6** toggle NR, **F7** toggle frame generation, **F8** cycle official profiles, **F9** cycle custom profiles and **F11** show or hide the monitor. Choosing a preset replaces all seven bindings but leaves both profile-cycling switches unchanged. Until you choose one, the initial defaults and your saved bindings stay as they are. You can still rebind each action individually.
 
-Click a binding and press the key you want. For a combination, hold one or more of **Ctrl**, **Shift** and **Alt**, then press the main key (for example, **Ctrl+Shift+F6**). All seven actions accept keyboard shortcuts only. To bind a modifier by itself, tap and release it without pressing another key. **Esc** or a second click cancels. Nexus distinguishes **F6** from **Ctrl+F6**; games and other overlays may still handle the same input.
+Click a binding and press the key you want. For a combination, hold one or more of **Ctrl**, **Shift** and **Alt**, then press the main key (for example, **Ctrl+Shift+F6**). All seven actions accept keyboard shortcuts only. To bind a modifier by itself, tap and release it without pressing another key. **Esc** or a second click cancels. Nexus distinguishes **F6** from **Ctrl+F6**; games and other overlays may still handle the same input. In Red Dead Redemption 2, **F6**, **Ctrl+F6** and **Alt+Shift+F6** all opened Photo Mode in testing. Choose a different base key for NR in that game.
 
 | Control | Default / choices or range | Use |
 | --- | --- | --- |
@@ -1557,9 +1557,9 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 <a id="zh-capture"></a>
 #### 快捷键与截图
 
-在开发版的**快捷键预设**中，点击**单键**、**Ctrl** 或 **Alt+Shift**，即可一次设置 NR、截图、监视器和方案轮换的六项快捷键。三套预设的六个主键相同，区别只在修饰键。不点预设就保留现有键位；预设保留补帧快捷键和两个方案轮换开关，仍可逐项改键。若预设与补帧快捷键重复，需先改绑或清除补帧快捷键，才能应用该预设。
+开发版提供**单键**、**Ctrl** 和 **Alt+Shift** 三套快捷键预设。三套使用相同的主键：**F3** 切换监视器模式、**F5** 截图、**F6** 开关 NR、**F7** 开关补帧、**F8** 轮换官方方案、**F9** 轮换自定义方案、**F11** 显示或隐藏监视器。点击预设会替换全部七项绑定，两个方案轮换开关保持原状。不点击就沿用初始默认值或已保存的键位，仍可逐项改键。
 
-点击当前键位，再按想用的键。要改成组合键，先按住 **Ctrl、Shift、Alt** 中的一个或多个，再按主键，例如 **Ctrl+Shift+F6**。七项操作都只接受键盘快捷键。要单绑一个修饰键，单独轻按并松开即可。按 **Esc** 或再次点击可取消。Nexus 会区分 **F6** 和 **Ctrl+F6**；游戏或其他覆盖层仍可能响应相同的按键。
+点击当前键位，再按想用的键。要改成组合键，先按住 **Ctrl、Shift、Alt** 中的一个或多个，再按主键，例如 **Ctrl+Shift+F6**。七项操作都只接受键盘快捷键。要单绑一个修饰键，单独轻按并松开即可。按 **Esc** 或再次点击可取消。Nexus 会区分 **F6** 和 **Ctrl+F6**；游戏或其他覆盖层仍可能响应相同的按键。实测《荒野大镖客：救赎 2》中，**F6**、**Ctrl+F6** 和 **Alt+Shift+F6** 都会打开游戏拍照模式，建议只为这款游戏把 NR 改绑到其他主键。
 
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |

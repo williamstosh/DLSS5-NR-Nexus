@@ -468,7 +468,6 @@ inline constexpr Translation kDe[] = {
     {"Single keys", "Einzeltasten"},
     {"Ctrl", "Strg"},
     {"Alt+Shift", "Alt+Umschalt"},
-    {"This preset conflicts with another Nexus shortcut.", "Diese Voreinstellung verwendet ein bereits belegtes Nexus-Tastenkürzel."},
     {"This preset conflicts with the ReShade overlay shortcut.", "Diese Voreinstellung verwendet das Tastenkürzel für das ReShade-Overlay."},
     {"Hotkeys & screenshots",
      "Tasten & Screenshots"},

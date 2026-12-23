@@ -468,7 +468,6 @@ inline constexpr Translation kRu[] = {
     {"Single keys", "Одиночные клавиши"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "В этом наборе используется сочетание клавиш, уже занятое в Nexus."},
     {"This preset conflicts with the ReShade overlay shortcut.", "В этом наборе используется сочетание клавиш для открытия меню ReShade."},
     {"Hotkeys & screenshots",
      "\xd0\x9a\xd0\xbb\xd0\xb0\xd0\xb2\xd0\xb8\xd1\x88\xd0\xb8 \xd0\xb8 \xd1\x81\xd0\xba\xd1\x80\xd0\xb8\xd0\xbd\xd1\x88\xd0\xbe\xd1\x82\xd1\x8b"},

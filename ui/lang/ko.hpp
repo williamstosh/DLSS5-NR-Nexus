@@ -468,7 +468,6 @@ inline constexpr Translation kKo[] = {
     {"Single keys", "단일 키"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "이 프리셋의 단축키가 다른 Nexus 단축키와 겹칩니다."},
     {"This preset conflicts with the ReShade overlay shortcut.", "이 프리셋의 단축키가 ReShade 오버레이 단축키와 겹칩니다."},
     {"Hotkeys & screenshots",
      "\xeb\x8b\xa8\xec\xb6\x95\xed\x82\xa4 \xeb\xb0\x8f \xec\x8a\xa4\xed\x81\xac\xeb\xa6\xb0\xec\x83\xb7"},

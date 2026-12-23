@@ -468,7 +468,6 @@ inline constexpr Translation kBg[] = {
     {"Single keys", "Отделни клавиши"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "Тази настройка използва друга клавишна комбинация на Nexus."},
     {"This preset conflicts with the ReShade overlay shortcut.", "Тази настройка използва клавишната комбинация за отваряне на менюто на ReShade."},
     {"Hotkeys & screenshots",
      "\xd0\x9a\xd0\xbb\xd0\xb0\xd0\xb2\xd0\xb8\xd1\x88\xd0\xb8 \xd0\xb8 \xd1\x81\xd0\xbd\xd0\xb8\xd0\xbc\xd0\xba\xd0\xb8"},

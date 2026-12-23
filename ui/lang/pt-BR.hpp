@@ -468,7 +468,6 @@ inline constexpr Translation kPtBr[] = {
     {"Single keys", "Teclas individuais"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "Esta predefinição usa um atalho já atribuído no Nexus."},
     {"This preset conflicts with the ReShade overlay shortcut.", "Esta predefinição usa o mesmo atalho que abre a interface do ReShade."},
     {"Hotkeys & screenshots",
      "Atalhos e capturas"},

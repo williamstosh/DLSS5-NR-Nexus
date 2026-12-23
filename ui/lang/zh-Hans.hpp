@@ -463,7 +463,6 @@ inline constexpr Translation kZhHans[] = {
     {"Single keys", "单键"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "此预设中的快捷键与另一个 Nexus 快捷键冲突。"},
     {"This preset conflicts with the ReShade overlay shortcut.", "此预设中的快捷键与 ReShade 菜单快捷键冲突。"},
     {"Hotkeys & screenshots",
      "\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae\xe4\xb8\x8e\xe6\x88\xaa\xe5\x9b\xbe"},

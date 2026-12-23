@@ -468,7 +468,6 @@ inline constexpr Translation kJa[] = {
     {"Single keys", "単独キー"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "このプリセットには、Nexus の別のショートカットと同じ割り当てがあります。"},
     {"This preset conflicts with the ReShade overlay shortcut.", "このプリセットには、ReShade のオーバーレイを開くキーと同じ割り当てがあります。"},
     {"Hotkeys & screenshots",
      "\xe3\x83\x9b\xe3\x83\x83\xe3\x83\x88\xe3\x82\xad\xe3\x83\xbc\xe3\x81\xa8\xe3\x82\xb9\xe3\x82\xaf\xe3\x83\xaa\xe3\x83\xbc\xe3\x83\xb3\xe3\x82\xb7\xe3\x83\xa7\xe3\x83\x83\xe3\x83\x88"},

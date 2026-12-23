@@ -3277,11 +3277,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       io.AddKeyEvent(ImGuiMod_Ctrl, true); io.AddKeyEvent(ImGuiKey_LeftCtrl, true); frame();
       press(ImGuiKey_F5);
       io.AddKeyEvent(ImGuiMod_Ctrl, false); io.AddKeyEvent(ImGuiKey_LeftCtrl, false); frame();
-      const auto first_six = runtime::HotkeyBindings();
-      const auto conflicts_with_fg = find(ui::Tr("Ctrl"));
-      check(conflicts_with_fg.disabled, "one-click presets cannot overwrite a player's seventh binding");
-      click(conflicts_with_fg);
-      check(runtime::HotkeyBindings() == first_six, "FG conflict leaves the whole preset unchanged");
+      check(!find(ui::Tr("Ctrl")).disabled,
+            "a previous binding that collides with another action in the new preset cannot block its replacement");
       click(find("NRToggleFGKey"));
       press(ImGuiKey_J);
       check(settings[6]->Get() == 'J', "a bare key is valid for frame generation");
@@ -3296,32 +3293,33 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto old_official_enabled = runtime::official_cycle_enabled.exchange(true);
       const auto old_custom_enabled = runtime::custom_cycle_enabled.exchange(false);
       const auto screenshot_source = runtime::kSetScreenshotSource.Get();
-      const auto expected = [&](unsigned mods) {
-        std::array<uint32_t, 6> keys{};
-        for (size_t i = 0; i < keys.size(); ++i) {
-          keys[i] = static_cast<uint32_t>(settings[i]->fallback) | mods;
-        }
+      const auto expected = [](unsigned mods) {
+        std::array<uint32_t, 7> keys = {VK_F6, VK_F5, VK_F8, VK_F9, VK_F11, VK_F3, VK_F7};
+        for (auto& key : keys) key |= mods;
         return keys;
       };
       const auto check_preset = [&](const char* label, unsigned mods) {
+        runtime::fg_toggle_key_request = runtime::fg_toggle_hotkey.load();
         click(find(ui::Tr(label)));
         const auto keys = expected(mods);
-        check(std::ranges::equal(std::span<const uint32_t>(runtime::HotkeyBindings()).first<6>(), keys), "one click updates all six actions to the selected preset");
+        check(runtime::HotkeyBindings() == keys && runtime::fg_toggle_key_request.load() == 0
+                  && runtime::fg_toggle_key_edge.awaiting_context_release,
+              "one click assigns all seven keys and discards an old queued FG edge");
         for (size_t i = 0; i < keys.size(); ++i) {
           check(GetPrivateProfileIntA(runtime::kConfigSection, settings[i]->key, 0, ".\\ReShade.ini") == keys[i],
                 "each preset binding reaches its existing INI key");
         }
         check(runtime::official_cycle_enabled && !runtime::custom_cycle_enabled
-                  && runtime::kSetScreenshotSource.Get() == screenshot_source && settings[6]->Get() == fg_chord,
+                  && runtime::kSetScreenshotSource.Get() == screenshot_source,
               "shortcut presets retain enabled and disabled cycles and screenshot settings");
       };
       check_preset("Ctrl", ui::hotkey::kCtrl);
-      runtime::host_overlay_hotkey = expected(ui::hotkey::kAlt | ui::hotkey::kShift)[4];
+      runtime::host_overlay_hotkey = expected(ui::hotkey::kAlt | ui::hotkey::kShift)[6];
       settle();
       const auto blocked = find(ui::Tr("Alt+Shift"));
       check(blocked.disabled, "a preset containing the exact host chord is unavailable");
       click(blocked);
-      check(std::ranges::equal(std::span<const uint32_t>(runtime::HotkeyBindings()).first<6>(), expected(ui::hotkey::kCtrl)), "a host conflict cannot partly apply a preset");
+      check(runtime::HotkeyBindings() == expected(ui::hotkey::kCtrl), "a host conflict cannot partly apply a preset");
       runtime::host_overlay_hotkey = saved_host_binding;
       settle();
       check_preset("Alt+Shift", ui::hotkey::kAlt | ui::hotkey::kShift);
@@ -3330,7 +3328,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       press(ImGuiKey_K);
       auto custom = expected(0);
       custom[0] = 'K';
-      check(std::ranges::equal(std::span<const uint32_t>(runtime::HotkeyBindings()).first<6>(), custom), "individual rebind after a preset leaves the other five bindings intact");
+      check(runtime::HotkeyBindings() == custom, "individual rebind after a preset leaves the other six bindings intact");
+      click(find("NRToggleFGKey"));
+      modifiers(true);
+      press(ImGuiKey_J);
+      modifiers(false);
+      check(settings[6]->Get() == fg_chord, "the preset FG binding remains individually editable");
       const auto old_input = runtime::requested_fg_input.exchange(0);
       const auto old_engine = runtime::independent_dxgi_backend.exchange(static_cast<unsigned>(ui::independent_fg_panel::Engine::INTEL_XEFG));
       const auto old_estimation = runtime::temporal_guide_estimation_enabled.exchange(false);
@@ -3344,7 +3347,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           if (vk == VK_MENU) return (mods & ui::hotkey::kAlt) != 0;
           return vk == 'J' && held;
         }, true, overlay, true);
-        if (runtime::fg_toggle_key_request.exchange(false)) runtime::ApplyFrameGenerationHotkey(nullptr);
+        if (const auto key = runtime::fg_toggle_key_request.exchange(0); key && key == runtime::fg_toggle_hotkey.load()) {
+          runtime::ApplyFrameGenerationHotkey(nullptr);
+        }
       };
       for (bool overlay : {false, true}) {
         dispatch(false, 0, overlay); dispatch(false, 0, overlay);
@@ -3372,9 +3377,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(settings[6]->Get() == 0 && GetPrivateProfileIntA(runtime::kConfigSection, settings[6]->key, 999,
                 ".\\ReShade.ini") == 0 && find("NRToggleFGKey").label.starts_with(ui::Tr("Unbound")),
             "the optional FG shortcut can be unbound and persists zero");
+      check_preset("Alt+Shift", ui::hotkey::kAlt | ui::hotkey::kShift);
       runtime::official_cycle_enabled = old_official_enabled;
       runtime::custom_cycle_enabled = old_custom_enabled;
-      interaction = "production shortcut recorder, six persisted keys from each one-click preset, exact host conflict and individual override";
+      interaction = "production shortcut recorder, seven persisted keys from each one-click preset, host conflict and individual override";
     } else if (scenario.action == "r2-reset-confirm") {
       click(find("reset_page"));
       check(!find("cancel_page_reset").disabled, "shared page reset confirmation is accessible");

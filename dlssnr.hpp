@@ -2949,7 +2949,8 @@ inline std::atomic_uint32_t toggle_hotkey = defaults::kToggleHotkey;
 inline std::atomic_uint32_t screenshot_hotkey = defaults::kScreenshotHotkey;
 inline std::atomic_uint32_t fg_toggle_hotkey{0};
 inline ui::hotkey::Edge fg_toggle_key_edge;
-inline std::atomic_bool fg_toggle_key_request{false};
+// Deliver only an edge from the still-configured binding, even if an INI reload occurs before Present.
+inline std::atomic_uint32_t fg_toggle_key_request{0};
 inline std::mutex primary_keys_mutex;
 inline std::array<ui::hotkey::Edge, 2> primary_key_edges;
 inline std::atomic_uint32_t hotkey_capture_target = 0;
@@ -30301,7 +30302,7 @@ inline void PollBoundHotkeys(IsDown read_down, bool permitted, bool overlay, boo
     }
     if (fg_toggle_key_edge.Poll(bindings[6], base_down(bindings[6]), modifiers, bindings[6] != 0,
                                 permitted && !ProfileKeyConflict(6), overlay, other_down)) {
-      fg_toggle_key_request = true;
+      fg_toggle_key_request = bindings[6];
     }
   }
   if (fire[0]) ToggleNrFromHotkey(bindings[0], overlay);
@@ -40356,24 +40357,25 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   // already bound to the other action is skipped, and keys without a virtual
   // key (mouse, gamepad) cannot bind.
   const std::array settings = {&kSetToggleKey, &kSetScreenshotKey, &kSetOfficialCycleKey,
-                               &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey};
+                               &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey};
+  // Choosing a preset is explicit; initial and per-action reset bindings remain independent.
+  constexpr std::array<uint32_t, 7> base_keys = {VK_F6, VK_F5, VK_F8, VK_F9, VK_F11, VK_F3, VK_F7};
   constexpr const char* labels[] = {"Single keys", "Ctrl", "Alt+Shift"};
   constexpr uint32_t preset_modifiers[] = {0u, ui::hotkey::kCtrl, ui::hotkey::kAlt | ui::hotkey::kShift};
   const auto current = HotkeyBindings();
   ui::RowLabel("Hotkey presets");
   ImGui::PushID("hotkey_presets");
   for (std::size_t preset_index = 0; preset_index < std::size(labels); ++preset_index) {
-    std::array<uint32_t, 6> keys;
+    std::array<uint32_t, base_keys.size()> keys;
     for (std::size_t i = 0; i < settings.size(); ++i) {
-      keys[i] = ui::hotkey::Chord(static_cast<uint32_t>(settings[i]->fallback), preset_modifiers[preset_index]);
+      keys[i] = ui::hotkey::Chord(base_keys[i], preset_modifiers[preset_index]);
     }
     const char* label = ui::Tr(labels[preset_index]);
     if (preset_index != 0) {
       ui::SameLineIfFits(ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(label).x);
     }
-    const bool host_conflict = std::ranges::find(keys, host_overlay_hotkey.load()) != keys.end();
-    const bool conflict = host_conflict || std::ranges::find(keys, current.back()) != keys.end();
-    const bool selected = std::ranges::equal(keys, std::span(current).first<6>());
+    const bool conflict = std::ranges::find(keys, host_overlay_hotkey.load()) != keys.end();
+    const bool selected = current == keys;
     ImGui::BeginDisabled(conflict);
     if (ImGui::RadioButton(label, selected) && !selected) {
       {
@@ -40385,6 +40387,8 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
         ++present_restore_configuration.epoch;
         for (auto& edge : primary_key_edges) edge.SuppressUntilRelease();
         for (auto& edge : profile_key_edges) edge.SuppressUntilRelease();
+        fg_toggle_key_edge.SuppressUntilRelease();
+        fg_toggle_key_request = 0;
         monitor_key_edge.SuppressUntilRelease();
         monitor_mode_key_edge.SuppressUntilRelease();
       }
@@ -40396,8 +40400,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     }
     ImGui::EndDisabled();
     if (conflict) {
-      ui::ItemTooltip("%s", host_conflict ? ui::Tr("This preset conflicts with the ReShade overlay shortcut.")
-                                         : ui::Tr("This preset conflicts with another Nexus shortcut."));
+      ui::ItemTooltip("%s", ui::Tr("This preset conflicts with the ReShade overlay shortcut."));
     }
   }
   ImGui::PopID();
@@ -40417,8 +40420,13 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
       ui::ItemTooltip("%s", ui::Tr(ui::text::kRebindTip));
       if (!capturing && setting.Modified() && !HotkeyBindingConflict(static_cast<uint32_t>(setting.fallback), target - 1)
           && ui::ResetButton(
-              setting.key, VirtualKeyName(static_cast<uint32_t>(setting.fallback)).c_str())) {
+              setting.key, setting.fallback == 0 ? ui::Tr("Unbound") : VirtualKeyName(static_cast<uint32_t>(setting.fallback)).c_str())) {
         setting.Commit(setting.fallback);
+        if (target == 7) {
+          std::scoped_lock lock(primary_keys_mutex);
+          fg_toggle_key_edge.SuppressUntilRelease();
+          fg_toggle_key_request = 0;
+        }
       }
       return;
     }
@@ -40462,8 +40470,8 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     kSetFgToggleKey.Commit(0.f);
     hotkey_capture_target = 0;
     std::scoped_lock key_lock(primary_keys_mutex);
-    fg_toggle_key_edge = {};
-    fg_toggle_key_request = false;
+    fg_toggle_key_edge.SuppressUntilRelease();
+    fg_toggle_key_request = 0;
   }
   ImGui::EndDisabled();
   if (MonitorKeyConflict(monitor_hotkey.load())) {
@@ -40505,12 +40513,12 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     const auto solo = modifier_capture.Poll(capture_target, side_mask, other || pressed_base);
     const auto vk = pressed_base ? (released_with_base ? 0u : ui::hotkey::Chord(pressed_base, modifiers)) : solo;
     if (vk != 0 && !HotkeyBindingConflict(vk, capture_target - 1)) {
-      const auto* setting = (capture_target == 7 ? &kSetFgToggleKey : settings[capture_target - 1]);
+      const auto* setting = settings[capture_target - 1];
       if (capture_target <= 2 || capture_target == 7) {
         std::scoped_lock lock(primary_keys_mutex);
         if (capture_target == 7) {
           fg_toggle_key_edge.SuppressUntilRelease();
-          fg_toggle_key_request = false;
+          fg_toggle_key_request = 0;
         } else {
           primary_key_edges[capture_target - 1].SuppressUntilRelease();
         }
@@ -41387,7 +41395,8 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   ObserveIndependentFgConfigurationFile(SteadyNowNs());
   CompleteDriverSettings();
   SaveMonitorVisibility();
-  if (fg_toggle_key_request.exchange(false) && hotkey_capture_target.load() == 0) {
+  if (const auto key = fg_toggle_key_request.exchange(0);
+      key != 0 && key == fg_toggle_hotkey.load() && hotkey_capture_target.load() == 0) {
     DWORD foreground = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
     if (foreground == GetCurrentProcessId()) ApplyFrameGenerationHotkey(runtime);

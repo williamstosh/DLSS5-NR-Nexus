@@ -468,7 +468,6 @@ inline constexpr Translation kTr[] = {
     {"Single keys", "Tek tuşlar"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Shift"},
-    {"This preset conflicts with another Nexus shortcut.", "Bu hazır ayardaki bir kısayol başka bir Nexus kısayoluyla çakışıyor."},
     {"This preset conflicts with the ReShade overlay shortcut.", "Bu hazır ayardaki bir kısayol ReShade menüsünü açan kısayolla çakışıyor."},
     {"Hotkeys & screenshots",
      "K\xc4\xb1sayollar ve ekran g\xc3\xb6r\xc3\xbcnt\xc3\xbcleri"},

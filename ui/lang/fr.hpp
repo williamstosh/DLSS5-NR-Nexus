@@ -468,7 +468,6 @@ inline constexpr Translation kFr[] = {
     {"Single keys", "Touches seules"},
     {"Ctrl", "Ctrl"},
     {"Alt+Shift", "Alt+Maj"},
-    {"This preset conflicts with another Nexus shortcut.", "Ce préréglage utilise un raccourci déjà attribué dans Nexus."},
     {"This preset conflicts with the ReShade overlay shortcut.", "Ce préréglage utilise le raccourci qui ouvre l’interface de ReShade."},
     {"Hotkeys & screenshots",
      "Raccourcis et captures"},
