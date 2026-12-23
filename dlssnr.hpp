@@ -2811,6 +2811,7 @@ struct FgEditJob {
   fg_route_config::Changes changes;
   std::function<void(bool)> completed;
   std::optional<fg_route_config::Raw> expected;
+  std::shared_ptr<fg_route_config::Changes> restored;
 };
 
 struct LegacyFgDelivery {
@@ -2840,10 +2841,11 @@ inline fg_route_config::Intent ReadFgRouteIntent() {
 }
 
 inline void QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {},
-                        std::optional<fg_route_config::Raw> expected = {}) {
+                        std::optional<fg_route_config::Raw> expected = {}, std::shared_ptr<fg_route_config::Changes> restored = {}) {
   {
     const std::unique_lock lock(fg_route_state.mutex);
-    fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed), .expected = std::move(expected)});
+    fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed), .expected = std::move(expected),
+                                    .restored = std::move(restored)});
     fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
   }
   const std::unique_lock lock(independent_fg_saved.mutex);
@@ -34491,8 +34493,16 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
       }
     }
     if (edit) {
-      const bool applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true,
-                                             edit->expected ? &*edit->expected : nullptr);
+      const auto* expected = (edit->expected ? &*edit->expected : nullptr);
+      bool applied = true;
+      if (edit->restored) {
+        for (auto& group : fg_route_config::UndoGroups(edit->changes)) {
+          if (WriteFgRouteGroup(group, 0, {}, nullptr, nullptr, true, expected)) edit->restored->merge(group);
+          else applied = false;
+        }
+      } else {
+        applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true, expected);
+      }
       if (edit->completed) {
         const std::unique_lock lock(fg_route_state.mutex);
         fg_route_state.completions.emplace_back([callback = std::move(edit->completed), applied] { callback(applied); });

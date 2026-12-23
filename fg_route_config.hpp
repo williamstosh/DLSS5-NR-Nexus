@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace renodx::addons::dlss5::fg_route_config {
 
@@ -87,6 +88,33 @@ constexpr uint32_t Groups(std::string_view name) {
     if (key.name == name) return key.groups;
   }
   return 0;
+}
+
+// Preserve a route switch and its accompanying settings as one transaction. A
+// partial preset can change unrelated algorithm families independently. A shared
+// setting joins the families it actually touches.
+inline std::vector<Changes> UndoGroups(const Changes& changes) {
+  for (const auto& [key, value] : changes) {
+    if (Groups(key) & ROUTE) return {changes};
+  }
+  std::vector<std::pair<uint32_t, Changes>> families;
+  for (const auto& [key, value] : changes) {
+    auto mask = Groups(key);
+    Changes part{{key, value}};
+    for (auto family = families.begin(); family != families.end();) {
+      if (!(family->first & mask)) {
+        ++family;
+        continue;
+      }
+      mask |= family->first;
+      part.merge(family->second);
+      family = families.erase(family);
+    }
+    families.emplace_back(mask, std::move(part));
+  }
+  std::vector<Changes> result;
+  for (auto& family : families) result.push_back(std::move(family.second));
+  return result;
 }
 
 inline std::optional<std::string> Value(const Raw& raw, std::string_view key) {

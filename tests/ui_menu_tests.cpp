@@ -875,6 +875,15 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && !runtime::ReadPresentRestoreRaw("NRIndependentVFGMultiplier")
                   && !runtime::ReadPresentRestoreRaw("NRIndependentVFGDynamic"),
               "full import and undo preserve standalone 8x and restore physically missing keys");
+        const presets::Document mixed{.scope = presets::Scope::FULL,
+            .settings = {{"NRIndependentVFGMultiplier", 8u}, {"NRIndependentFfxSafetyMarginMs", 0.125f}}};
+        check(runtime::preset_ui::Apply(mixed, true, true, &import_error)
+                  && runtime::ReadPresentRestoreRaw("NRIndependentFfxSafetyMarginMs") == "0.125",
+              "one partial preset preserves separate VFG and fractional FSR settings");
+        vfg_multiplier.Commit(6.f);
+        check(runtime::preset_ui::Undo(&import_error) && runtime::ReadPresentRestoreRaw("NRIndependentVFGMultiplier") == "6"
+                  && !runtime::ReadPresentRestoreRaw("NRIndependentFfxSafetyMarginMs"),
+              "undo restores untouched FSR tuning while retaining a later VFG edit");
         load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
       }
       {
