@@ -38225,7 +38225,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         const int chosen = ui::Segmented("##fg_method", labels.data(), static_cast<int>(count), current,
             "The change takes effect after restarting the game.", nullptr, nullptr, !text.modern);
         if (chosen >= 0 && apply(algorithm, methods[chosen], false)) storage->SetInt(pending_id, -1);
-        if (ImGui::SmallButton(ui::Tr("Restore recommended output"))) storage->SetInt(pending_id, static_cast<int>(algorithm));
+        if (ui::ActionButton(ui::Tr("Restore recommended output"), "restore_fg_output")) storage->SetInt(pending_id, static_cast<int>(algorithm));
       } else {
         const auto only = algorithm == panel::Algorithm::FSR ? routes::Method::FSR : routes::Method::STREAMLINE;
         if (storage->GetInt(pending_id, -1) < 0) ImGui::TextUnformatted(ui::Tr(name(only)));
