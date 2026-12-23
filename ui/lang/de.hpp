@@ -2406,6 +2406,7 @@ inline constexpr Translation kDe[] = {
     {"Dimensions", "Abmessungen"},
     {"Enable official profile key", "Taste für offizielle Profile aktivieren"},
     {"Cycle custom profiles", "Eigene Profile durchschalten"},
+    {"No NR frame has been confirmed for this output yet.", "Für diese Ausgabe wurde noch kein NR-Frame bestätigt."},
     {"Pending confirmation", "Bestätigung ausstehend"},
     {"NVIDIA driver", "NVIDIA-Treiber"},
     {"Intel SDK", "Intel SDK"},

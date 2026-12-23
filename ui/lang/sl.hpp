@@ -2406,6 +2406,7 @@ inline constexpr Translation kSl[] = {
     {"Dimensions", "Mere"},
     {"Enable official profile key", "Omogoči tipko za uradne profile"},
     {"Cycle custom profiles", "Menjaj profile po meri"},
+    {"No NR frame has been confirmed for this output yet.", "Za ta izhod še ni potrjene sličice z NR."},
     {"Pending confirmation", "Čaka na potrditev"},
     {"NVIDIA driver", "Gonilnik NVIDIA"},
     {"Intel SDK", "Intel SDK"},

@@ -2410,6 +2410,7 @@ inline constexpr Translation kZhHans[] = {
     {"Dimensions", "尺寸"},
     {"Enable official profile key", "启用官方方案快捷键"},
     {"Cycle custom profiles", "轮换自定义方案"},
+    {"No NR frame has been confirmed for this output yet.", "尚未确认当前输出有应用 NR 的帧。"},
     {"Pending confirmation", "待确认"},
     {"NVIDIA driver", "NVIDIA 驱动"},
     {"Intel SDK", "Intel SDK"},

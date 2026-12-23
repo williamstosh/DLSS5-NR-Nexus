@@ -56,7 +56,7 @@ inline ui::CardInputs ProjectSelectedCardInputs(ui::CardInputs in, bool has_pres
   if (in.verdict.state == NrState::kOff || in.verdict.state == NrState::kUnavailable) return in;
   const auto observed = in.verdict;
   in.verdict = {.api = observed.api, .path = (has_present ? "present" : observed.path)};
-  in.starting = true;
+  in.verdict.reason = "output_unconfirmed";
   in.dlss_hint = 0;
   in.issues = 0;
   in.present = has_present;
@@ -80,6 +80,7 @@ inline ui::CardInputs ProjectSelectedCardInputs(ui::CardInputs in, bool has_pres
   }
   if ((has_present && receipt.consumer != MonitorConsumer::NONE) || (!has_present && execution != nullptr)) {
     in.verdict.state = NrState::kEngaged;
+    in.verdict.reason = nullptr;
     in.active_features = 1;
   }
   if (has_present && (receipt.consumer == MonitorConsumer::NATIVE_FG || receipt.consumer == MonitorConsumer::XE_FG)) {

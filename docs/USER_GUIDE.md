@@ -381,6 +381,8 @@ For garbled Chinese, use the **keyboard button** by the field title or right-cli
 <a id="en-diagnostics"></a>
 #### Diagnostics and runtime monitor
 
+**Pending confirmation** means Nexus has not confirmed an NR frame for the selected output. It does not say whether the game is running DLSS. If it persists during gameplay, open Diagnostics and compare the support report with `ReShade.log`.
+
 Read NR status, reasons, dimensions, GPU cost and reporting here. Address status issues first, then compare performance; expand **Detailed diagnostics** for more.
 
 ##### F11 persistent performance HUD
@@ -1248,6 +1250,8 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 
 <a id="zh-diagnostics"></a>
 #### 诊断与运行监视器
+
+**待确认**表示 Nexus 尚未确认当前输出有应用 NR 的帧，与游戏是否启用 DLSS 是两回事。进入实际游戏后如果仍显示待确认，请在诊断页查看支持报告，并对照 `ReShade.log`。
 
 诊断集中显示 NR 状态、原因、工作尺寸、GPU 开销和反馈入口。先解决状态问题，再比较性能；需要细节时展开**详细诊断**。
 

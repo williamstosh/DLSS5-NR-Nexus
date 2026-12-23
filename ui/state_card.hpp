@@ -607,6 +607,14 @@ inline StatusCard ComputeStatusCard(const CardInputs& in) {
     }
 
     case NrState::kNotEngaged:
+      if (Equal(in.verdict.reason, "output_unconfirmed")) {
+        Set(card, in.starting ? CardId::kStarting : CardId::kNotRunning, CardTone::kIdle, CardGlyph::kIdle,
+            "Pending confirmation", "No NR frame has been confirmed for this output yet.");
+        card.path_note = nullptr;
+        SetFix(card, "Open Diagnostics and check the latest result and skipped reasons.");
+        card.action = CardAction::kOpenDiagnostics;
+        return card;
+      }
       if (in.verdict.IsFgPending()) {
         Set(card, CardId::kStarting, CardTone::kIdle, CardGlyph::kWaiting,
             "Starting...", "Waiting for first valid frame");

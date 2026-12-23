@@ -470,7 +470,9 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
     check_status(phase, output_of(target), ui::CardTone::kGood, ui::CardId::kActive, "", 1);
   };
   const auto check_unproven = [&](const char* phase) {
-    check_status(phase, output_of(session), ui::CardTone::kIdle, ui::CardId::kStarting, "", 1);
+    const auto output = output_of(session);
+    check_status(phase, output, ui::CardTone::kIdle,
+                 card_inputs(output).starting ? ui::CardId::kStarting : ui::CardId::kNotRunning, "output_unconfirmed", 1);
   };
   const auto check_warn = [&](const char* phase, const char* reason) {
     check_status(phase, output_of(session), ui::CardTone::kWarn, ui::CardId::kNotRunning, reason, 0);
@@ -1444,7 +1446,8 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
             "a busy monitor must not manufacture selected delivery from an SDK status");
       const auto fresh = xefg::ReadStatus(output_of(other_sdk));
       native::InvalidateMonitorDisplay(fresh);
-      Check(native::monitor_snapshot.card.id == ui::CardId::kStarting
+      Check(native::monitor_snapshot.verdict.IsFgPending()
+                && native::monitor_snapshot.card.id == ui::CardId::kStarting
                 && native::monitor_snapshot.card.tone == ui::CardTone::kIdle,
             "a new output with no result cannot use other generation's green");
       std::cout << "PASS xefg-monitor-busy no_unproven_green=1 new_scope_unknown=1" << std::endl;

@@ -287,7 +287,8 @@ void TestSelectedReportDiagnostics() {
     runtime::nr_cost_gpu_ms = 99.f;
     const auto pending = runtime::CopyReportDiagnostics(a, plan, now, settings, session);
     const auto card = runtime::SelectedReportCardJson(pending);
-    Require(card["id"] == addon::ui::CardSlug(addon::ui::CardId::kStarting)
+    Require(card["id"] == addon::ui::CardSlug(addon::ui::CardId::kNotRunning)
+                && std::string_view(pending.card.verdict.ReasonName()) == "output_unconfirmed"
                 && card["basis"] == "selected_output_at_request" && !card["present_before_fg"].get<bool>(),
             "A pending primary status cannot borrow process B engagement or FG delivery");
     const auto other = render(pending.output);

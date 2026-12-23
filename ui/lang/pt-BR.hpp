@@ -2406,6 +2406,7 @@ inline constexpr Translation kPtBr[] = {
     {"Dimensions", "Dimensões"},
     {"Enable official profile key", "Ativar tecla de perfis oficiais"},
     {"Cycle custom profiles", "Alternar perfis personalizados"},
+    {"No NR frame has been confirmed for this output yet.", "Ainda não há quadro com NR confirmado para esta saída."},
     {"Pending confirmation", "Aguardando confirmação"},
     {"NVIDIA driver", "Driver NVIDIA"},
     {"Intel SDK", "SDK Intel"},

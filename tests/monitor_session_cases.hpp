@@ -1365,6 +1365,17 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     const auto reset = r::history_reset_epoch.load();
     const r::present_frame_policy::Frame frame_a{.source = 31, .generation = 1, .sequence = 1};
     const r::present_frame_policy::Frame frame_b{.source = 32, .generation = 1, .sequence = 1};
+    for (bool warming : {false, true}) {
+      ui::CardInputs no_dlss;
+      no_dlss.starting = warming;
+      no_dlss.verdict.api = "d3d11";
+      no_dlss.verdict.stage = addon::FunnelStage::kNgxHooked;
+      const auto card = ui::ComputeStatusCard(r::ProjectSelectedCardInputs(no_dlss, false, nullptr));
+      check(card.id == (warming ? ui::CardId::kStarting : ui::CardId::kNotRunning)
+                && std::string_view(card.body) == "No NR frame has been confirmed for this output yet."
+                && card.action == ui::CardAction::kOpenDiagnostics,
+            "missing selected-output evidence does not imply that the game is running DLSS");
+    }
     r::MonitorDelivery receipt{.output = output_a, .configuration = configuration, .reset_epoch = reset,
         .frame = frame_a, .accepted_ns = now, .consumer = r::MonitorConsumer::DXGI};
     ui::CardInputs session;

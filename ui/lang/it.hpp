@@ -2406,6 +2406,7 @@ inline constexpr Translation kIt[] = {
     {"Dimensions", "Dimensioni"},
     {"Enable official profile key", "Abilita tasto profili ufficiali"},
     {"Cycle custom profiles", "Scorri profili personalizzati"},
+    {"No NR frame has been confirmed for this output yet.", "Per questa uscita non è stato ancora confermato alcun fotogramma con NR."},
     {"Pending confirmation", "In attesa di conferma"},
     {"NVIDIA driver", "Driver NVIDIA"},
     {"Intel SDK", "SDK Intel"},
