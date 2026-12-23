@@ -944,6 +944,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (registered_frontend != stream.temporal_registered_frontend || !requested || foreign) {
       if (api == reshade::api::device_api::d3d11) stream.standalone_sr_activity.clear();
       stream.temporal_fsr_output_limit.reset();
+      stream.temporal_xefg_settings_revision = 0;
       if (stream.temporal_xefg_ui) stream.temporal_xefg_ui->output_limit.reset();
       if (stream.temporal_xefg_ui && stream.temporal_xefg_ui->pacing_owner != temporal_backend::PacingOwner::UNCONFIRMED) {
         stream.temporal_xefg_ui->pacing_owner = temporal_backend::PacingOwner::UNCONFIRMED;
@@ -3579,6 +3580,7 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
   GuardHook([&] {
     const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
     if (frontend == 0) return;
+    const auto revision = fg_route_state.revision.load(std::memory_order_acquire);
     auto facts = temporal_backend::standalone_xefg_present::QueryDiagnostics(context);
     RuntimeLock lock(runtime_mutex);
     if (standalone_xefg_frontend.load(std::memory_order_acquire) != frontend) return;
@@ -3624,6 +3626,7 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
       }
       stream.temporal_fg_ui.intel_device_max = facts.settings.device_max_interpolations;
       stream.temporal_fg_ui.intel_receiver_max = facts.settings.managed_receiver_interpolations;
+      stream.temporal_xefg_settings_revision = CurrentFgRouteRevision(revision) ? revision : 0;
       stream.temporal_xefg_ui = std::move(facts);
     }
   });
@@ -3701,6 +3704,20 @@ class LegacyMfgWindow final : public temporal_backend::dlss_mfg::WindowLifecycle
 // Requests are registered only at window creation, not on the frame path.
 // A later factory call for this HWND invalidates the previous generation.
 inline std::shared_ptr<LegacyMfgWindow> BeginLegacyMfgWindow(HWND window, const fg_route_config::Intent& intent, bool eligible) {
+  auto candidate = intent.candidate;
+  if (eligible && candidate.linked_limit_fps && !HoldingRuntimeLock()) {
+    RuntimeLock runtime_lock(runtime_mutex);
+    const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
+    for (const auto& [key, stream] : present_streams) {
+      if (frontend && frontend == stream.temporal_registered_frontend && window == stream.temporal_registered_window
+          && stream.temporal_fg_owner && stream.temporal_xefg_ui && stream.temporal_xefg_settings_revision == intent.revision
+          && stream.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::INTEL_XEFG) {
+        const auto verified = stream.temporal_xefg_ui->verified_linked_output_fps;
+        if (verified) candidate = fg_route_config::WithVerifiedLinkedLimit(candidate, verified, true, true);
+        break;
+      }
+    }
+  }
   static std::mutex mutex;
   static std::map<HWND, std::weak_ptr<std::atomic_bool>> windows;
   static uint64_t generation = 0;
@@ -3713,7 +3730,7 @@ inline std::shared_ptr<LegacyMfgWindow> BeginLegacyMfgWindow(HWND window, const 
   if (!eligible) return {};
   std::erase_if(windows, [](const auto& item) { return item.second.expired(); });
   auto route = std::make_shared<LegacyMfgWindow>(temporal_backend::legacy_xefg::Identity{
-      reinterpret_cast<uintptr_t>(window), ++generation, intent.revision}, intent.candidate, fg::input::route.Selected());
+      reinterpret_cast<uintptr_t>(window), ++generation, intent.revision}, std::move(candidate), fg::input::route.Selected());
   windows[window] = route->current;
   return route;
 }
