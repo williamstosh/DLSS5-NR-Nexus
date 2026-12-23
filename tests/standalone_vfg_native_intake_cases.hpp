@@ -52,6 +52,7 @@ struct Case {
   std::atomic_bool worker_stopped{false}, hold_base{false};
   std::atomic_uint busy{0}, runs{0}, base_accepts{0}, native_count{0};
   std::atomic_uint64_t run_begin{0}, run_end{0};
+  std::shared_ptr<vfg::Batch> pair;
   int sdk_result = 0;
   std::array<NativePresent, 32> native;
 };
@@ -114,13 +115,14 @@ inline int __cdecl ObserveRun(backend::vfg::internal::Effect effect, int asynchr
   auto* test = active.load(std::memory_order_acquire);
   const auto begin = trace::Qpc();
   if (test != nullptr && test->runs.fetch_add(1, std::memory_order_relaxed) == 0) {
+    if (auto* worker = test->worker.load(std::memory_order_acquire)) {
+      std::shared_lock lock(worker->mutex);
+      test->pair = worker->active_batch;
+    }
     test->run_begin.store(begin, std::memory_order_release);
     const auto result = real_run(effect, asynchronous);
     test->sdk_result = result;
     test->run_end.store(trace::Qpc(), std::memory_order_release);
-    // The trampoline has now executed the actual SDK call. Release even on an
-    // SDK error so that the fixture can report the result and retire its B.
-    test->hold_base.store(false, std::memory_order_release);
     return result;
   }
   return real_run(effect, asynchronous);
@@ -331,6 +333,9 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root, bool scrgb) {
   test.hold_base.store(true, std::memory_order_release);
   intake(REFERENCE, before.Get());
   Check(PumpUntil(5s, [&] { return test.busy.load(std::memory_order_acquire) != 0; }), "reference B reached the injected gate");
+  // The fixture declares a 200-ms source cadence. Let the two real intakes follow it.
+  const auto next_source = vfg::Clock::now() + 200ms;
+  PumpUntil(250ms, [&] { return vfg::Clock::now() >= next_source; });
   intake(SOURCE, after.Get());
   Check(PumpUntil(10s, [&] { return test.run_begin.load(std::memory_order_acquire) != 0; }),
         "adjacent pair did not enter the actual SDK while B was gated");
@@ -342,6 +347,13 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root, bool scrgb) {
   std::cout << "native_vfg sdk end_qpc=" << run_end << " sdk_result=" << test.sdk_result
             << " injected_busy=" << test.busy.load() << '\n' << std::flush;
   Check(test.sdk_result == 0, "native VFG SDK Run returned an error");
+  Check(test.pair && test.pair->reference_sequence == REFERENCE && test.pair->multiplier == 2
+            && PumpUntil(5s, [&] { return (test.pair->ready_phases.load(std::memory_order_acquire) & 2u) != 0; }),
+        "the same native pair must publish a readable I1 before releasing the staged reference");
+  const auto phase_value = test.pair->ready_values[0];
+  Check(phase_value != 0, "native I1 requires a real publication fence");
+  std::cout << "native_vfg published ref=" << test.pair->reference_sequence << " phase=1 fence=" << phase_value << '\n';
+  test.hold_base.store(false, std::memory_order_release);
   const auto delivered = PumpUntil(8s, [&] {
     return test.base_accepts.load(std::memory_order_acquire) == 2 || test.capture_failed.load(std::memory_order_acquire);
   });
