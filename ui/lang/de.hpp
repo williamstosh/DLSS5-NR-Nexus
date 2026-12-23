@@ -2815,6 +2815,7 @@ inline constexpr Translation kDe[] = {
     {"FG algorithm", "Algorithmus zur Frame-Erzeugung"},
     {"Output method", "Ausgabemethode"},
     {"Restore recommended output", "Empfohlene Ausgabe wiederherstellen"},
+    {"Waiting for configuration save", "Warten auf das Speichern der Einstellungen"},
     {"Legacy request; awaiting window verification", "Frühere Auswahl; Fensterprüfung steht aus"},
     {"Retired driver pacing; Nexus is used", "Früheres Treiber-Pacing entfernt; Nexus wird verwendet"},
     {"Dynamic mode unavailable", "Dynamischer Modus nicht verfügbar"},

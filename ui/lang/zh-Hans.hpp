@@ -2826,6 +2826,7 @@ inline constexpr Translation kZhHans[] = {
     {"FG algorithm", "补帧算法"},
     {"Output method", "输出方式"},
     {"Restore recommended output", "恢复推荐输出"},
+    {"Waiting for configuration save", "等待设置保存"},
     {"Legacy request; awaiting window verification", "旧设置，等待当前窗口验证"},
     {"Retired driver pacing; Nexus is used", "驱动排帧已退役，现使用 Nexus 排帧"},
     {"Dynamic mode unavailable", "动态模式不可用"},

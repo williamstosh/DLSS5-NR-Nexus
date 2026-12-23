@@ -2815,6 +2815,7 @@ inline constexpr Translation kJa[] = {
     {"FG algorithm", "フレーム生成方式"},
     {"Output method", "出力方式"},
     {"Restore recommended output", "推奨の出力方式に戻す"},
+    {"Waiting for configuration save", "設定の保存を待っています"},
     {"Legacy request; awaiting window verification", "以前の設定：ウィンドウでの確認待ち"},
     {"Retired driver pacing; Nexus is used", "ドライバーによるフレーム制御は廃止され、Nexus が使用されます"},
     {"Dynamic mode unavailable", "動的モードは利用できません"},

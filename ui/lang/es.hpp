@@ -2815,6 +2815,7 @@ inline constexpr Translation kEs[] = {
     {"FG algorithm", "Algoritmo de generación de fotogramas"},
     {"Output method", "Método de salida"},
     {"Restore recommended output", "Restablecer la salida recomendada"},
+    {"Waiting for configuration save", "Esperando a que se guarden los ajustes"},
     {"Legacy request; awaiting window verification", "Solicitud anterior; pendiente de verificar la ventana"},
     {"Retired driver pacing; Nexus is used", "La temporización del controlador se retiró; se usa Nexus"},
     {"Dynamic mode unavailable", "Modo dinámico no disponible"},

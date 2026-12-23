@@ -2815,6 +2815,7 @@ inline constexpr Translation kIt[] = {
     {"FG algorithm", "Algoritmo di generazione fotogrammi"},
     {"Output method", "Metodo di uscita"},
     {"Restore recommended output", "Ripristina l’uscita consigliata"},
+    {"Waiting for configuration save", "In attesa del salvataggio delle impostazioni"},
     {"Legacy request; awaiting window verification", "Richiesta precedente; in attesa della verifica della finestra"},
     {"Retired driver pacing; Nexus is used", "La temporizzazione del driver è stata rimossa; viene usato Nexus"},
     {"Dynamic mode unavailable", "Modalità dinamica non disponibile"},

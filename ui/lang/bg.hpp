@@ -2815,6 +2815,7 @@ inline constexpr Translation kBg[] = {
     {"FG algorithm", "Алгоритъм за генериране на кадри"},
     {"Output method", "Метод за извеждане"},
     {"Restore recommended output", "Възстановяване на препоръчаното извеждане"},
+    {"Waiting for configuration save", "Изчакване на записа на настройките"},
     {"Legacy request; awaiting window verification", "Стара заявка; изчаква проверка на прозореца"},
     {"Retired driver pacing; Nexus is used", "Старото планиране от драйвера е премахнато; използва се Nexus"},
     {"Dynamic mode unavailable", "Динамичният режим не е достъпен"},

@@ -2815,6 +2815,7 @@ inline constexpr Translation kTh[] = {
     {"FG algorithm", "อัลกอริทึมสร้างเฟรม"},
     {"Output method", "วิธีแสดงผล"},
     {"Restore recommended output", "คืนค่าวิธีแสดงผลที่แนะนำ"},
+    {"Waiting for configuration save", "กำลังรอบันทึกการตั้งค่า"},
     {"Legacy request; awaiting window verification", "คำขอเดิม: กำลังรอตรวจสอบหน้าต่าง"},
     {"Retired driver pacing; Nexus is used", "ยกเลิกการจัดจังหวะเฟรมผ่านไดรเวอร์แล้ว ใช้ Nexus แทน"},
     {"Dynamic mode unavailable", "โหมดไดนามิกไม่พร้อมใช้งาน"},

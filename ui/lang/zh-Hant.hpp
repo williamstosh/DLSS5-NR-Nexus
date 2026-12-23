@@ -2817,6 +2817,7 @@ inline constexpr Translation kZhHant[] = {
     {"FG algorithm", "補幀演算法"},
     {"Output method", "輸出方式"},
     {"Restore recommended output", "恢復建議輸出"},
+    {"Waiting for configuration save", "等待設定儲存"},
     {"Legacy request; awaiting window verification", "舊設定，等待目前視窗驗證"},
     {"Retired driver pacing; Nexus is used", "驅動排幀已淘汰，現使用 Nexus 排幀"},
     {"Dynamic mode unavailable", "動態模式無法使用"},

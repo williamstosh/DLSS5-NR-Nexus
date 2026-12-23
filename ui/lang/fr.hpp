@@ -2815,6 +2815,7 @@ inline constexpr Translation kFr[] = {
     {"FG algorithm", "Algorithme de génération d’images"},
     {"Output method", "Méthode de sortie"},
     {"Restore recommended output", "Rétablir la sortie recommandée"},
+    {"Waiting for configuration save", "En attente de l’enregistrement des réglages"},
     {"Legacy request; awaiting window verification", "Ancienne demande ; vérification de la fenêtre en attente"},
     {"Retired driver pacing; Nexus is used", "Le cadencement par le pilote a été retiré ; Nexus est utilisé"},
     {"Dynamic mode unavailable", "Mode dynamique indisponible"},

@@ -2815,6 +2815,7 @@ inline constexpr Translation kPtBr[] = {
     {"FG algorithm", "Algoritmo de geração de quadros"},
     {"Output method", "Método de saída"},
     {"Restore recommended output", "Restaurar saída recomendada"},
+    {"Waiting for configuration save", "Aguardando o salvamento das configurações"},
     {"Legacy request; awaiting window verification", "Solicitação anterior; aguardando verificação da janela"},
     {"Retired driver pacing; Nexus is used", "O controle de ritmo pelo driver foi removido; Nexus será usado"},
     {"Dynamic mode unavailable", "Modo dinâmico indisponível"},

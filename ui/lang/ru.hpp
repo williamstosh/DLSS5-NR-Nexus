@@ -2815,6 +2815,7 @@ inline constexpr Translation kRu[] = {
     {"FG algorithm", "Алгоритм генерации кадров"},
     {"Output method", "Способ вывода"},
     {"Restore recommended output", "Восстановить рекомендуемый вывод"},
+    {"Waiting for configuration save", "Ожидание сохранения настроек"},
     {"Legacy request; awaiting window verification", "Прежний запрос; ожидается проверка окна"},
     {"Retired driver pacing; Nexus is used", "Управление ритмом кадров через драйвер удалено; используется Nexus"},
     {"Dynamic mode unavailable", "Динамический режим недоступен"},

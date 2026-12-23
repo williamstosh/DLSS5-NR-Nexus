@@ -2815,6 +2815,7 @@ inline constexpr Translation kTr[] = {
     {"FG algorithm", "Kare üretme algoritması"},
     {"Output method", "Çıkış yöntemi"},
     {"Restore recommended output", "Önerilen çıkışı geri yükle"},
+    {"Waiting for configuration save", "Ayarların kaydedilmesi bekleniyor"},
     {"Legacy request; awaiting window verification", "Önceki istek; pencerenin doğrulanması bekleniyor"},
     {"Retired driver pacing; Nexus is used", "Sürücü ile kare zamanlama kaldırıldı; Nexus kullanılıyor"},
     {"Dynamic mode unavailable", "Dinamik mod kullanılamıyor"},

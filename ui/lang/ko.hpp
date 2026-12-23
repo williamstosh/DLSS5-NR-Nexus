@@ -2815,6 +2815,7 @@ inline constexpr Translation kKo[] = {
     {"FG algorithm", "프레임 생성 알고리즘"},
     {"Output method", "출력 방식"},
     {"Restore recommended output", "권장 출력 복원"},
+    {"Waiting for configuration save", "설정 저장 대기 중"},
     {"Legacy request; awaiting window verification", "이전 요청: 창 검증 대기 중"},
     {"Retired driver pacing; Nexus is used", "드라이버 페이싱이 제거되어 Nexus를 사용합니다"},
     {"Dynamic mode unavailable", "동적 모드를 사용할 수 없음"},

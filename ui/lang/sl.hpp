@@ -2815,6 +2815,7 @@ inline constexpr Translation kSl[] = {
     {"FG algorithm", "Algoritem ustvarjanja sličic"},
     {"Output method", "Način izpisa"},
     {"Restore recommended output", "Obnovi priporočeni izpis"},
+    {"Waiting for configuration save", "Čakanje na shranjevanje nastavitev"},
     {"Legacy request; awaiting window verification", "Prejšnja zahteva; čakanje na preverjanje okna"},
     {"Retired driver pacing; Nexus is used", "Razporejanje z gonilnikom je ukinjeno; uporabljen je Nexus"},
     {"Dynamic mode unavailable", "Dinamični način ni na voljo"},
