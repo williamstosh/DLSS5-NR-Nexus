@@ -38157,6 +38157,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto shown_backend = menu_backend(intent);
   const auto selected_algorithm = vulkan_output && shown_backend == 1 ? panel::Algorithm::FSR
       : panel::PlayerAlgorithm(shown_backend, intent.route.model);
+  if (!actual.dlss_rate && actual.owner == panel::Owner::NEXUS_DLSS_MFG && !actual.dlss_game_streamline
+      && actual.dlss && !vulkan_output && runtime != nullptr) {
+    auto* chain = reinterpret_cast<IDXGISwapChain*>(runtime->get_native());
+    temporal_backend::dlss_mfg::LiveRateStatus rate;
+    UINT size = sizeof(rate);
+    if (chain && chain->GetPrivateData(temporal_backend::dlss_mfg::LIVE_RATE_DXGI, &size, &rate) == S_OK
+        && size == sizeof(rate)) actual.dlss_rate = rate;
+  }
   const auto window_sl = ReadFgRouteCapabilities(actual, selected_algorithm).streamline;
   const auto mfg_modes = window_sl.support == routes::Support::SUPPORTED
       ? (std::min)(panel::kDlssMfgMultipliers.size(), static_cast<size_t>(window_sl.max_generated))
@@ -38321,14 +38329,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::SetNextItemWidth((std::min)(ImGui::CalcItemWidth(), 8.f * ImGui::GetFontSize()));
     EditTemporalIntegerSetting(id, setting, 0, panel::kMaxOutputFps, false, shown);
   };
-  if (!actual.dlss_rate && actual.owner == panel::Owner::NEXUS_DLSS_MFG && !actual.dlss_game_streamline
-      && actual.dlss && !vulkan_output && runtime != nullptr) {
-    auto* chain = reinterpret_cast<IDXGISwapChain*>(runtime->get_native());
-    temporal_backend::dlss_mfg::LiveRateStatus rate;
-    UINT size = sizeof(rate);
-    if (chain && chain->GetPrivateData(temporal_backend::dlss_mfg::LIVE_RATE_DXGI, &size, &rate) == S_OK
-        && size == sizeof(rate)) actual.dlss_rate = rate;
-  }
   const bool streamline_owner = actual.owner == panel::Owner::NEXUS_DLSS_MFG;
   ui::RowLabel(streamline_owner ? "Current limit setting" : "Current output limit", nullptr, true);
   if (streamline_owner) {
