@@ -34763,7 +34763,7 @@ struct Setting {
       const std::string_view name(key);
       if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") return;
       if (u != &independent_fg_output_fps || SavedIndependentFgOutputFps()) {
-        fg_route_config::Changes writes{{key, std::to_string(static_cast<uint32_t>(Get()))}};
+        fg_route_config::Changes writes{{key, f ? fg_route_config::FloatValue(Get()) : std::to_string(static_cast<uint32_t>(Get()))}};
         if (fg_render_callback) QueueFgEdit(std::move(writes));
         else WriteFgRouteGroup(std::move(writes));
       }
@@ -34818,7 +34818,7 @@ struct Setting {
           if (!SaveFgRouteSelection(route) || fg_render_callback) return;
         }
       } else {
-        fg_route_config::Changes changes{{key, std::to_string(number)}};
+        fg_route_config::Changes changes{{key, f ? fg_route_config::FloatValue(value) : std::to_string(number)}};
         if (fg_route_config::Groups(key) & fg_route_config::VFG) changes["NRIndependentVFGPreferDriverPacing"] = {};
         if (fg_render_callback) {
           QueueFgEdit(std::move(changes), [setting = *this, value](bool applied) {
@@ -42994,8 +42994,7 @@ inline void LoadConfiguration() {
   configuration::Get(nullptr, kConfigSection, "NRHookPoint", saved_hook_point);
   configuration::Get(
       nullptr, kConfigSection, "NRPresentGuides", saved_present_guides);
-  bool saved_guide_estimation = false;
-  configuration::Get(nullptr, kConfigSection, kSetTemporalGuideEstimation.key, saved_guide_estimation);
+  const bool saved_guide_estimation = fg_route_config::Number(fg_raw, kSetTemporalGuideEstimation.key, 0, 1) == 1;
   // The host's typed getter accepts a numeric prefix, such as "2" in
   // "2.5". The startup request must accept the same complete scalar as
   // preset import and independent persistence confirmation.
@@ -44207,6 +44206,10 @@ inline void LoadConfiguration() {
     }
   }
   if (single_color_cache_migrated) {
+    {
+      const std::unique_lock lock(fg_route_state.mutex);
+      fg_route_state.raw["NRPresentBlockHudless"] = "1";
+    }
     TrackIndependentFgConfigurationWrite(*IndependentFgConfigurationIndex("NRPresentBlockHudless"), 1u, true, true);
   }
   // Stamp the schema marker.  A migrated config persists its (possibly

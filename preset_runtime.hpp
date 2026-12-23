@@ -136,7 +136,8 @@ inline bool IsHotkeyBindingField(std::string_view key) {
 inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   const std::string_view key(rule.key);
   if (key == "NRIndependentXeFGStreamline" || key == "NRIndependentVFGPreferDriverPacing") return value.is_boolean();
-  if (fg_route_config::Groups(key) && !value.is_number_integer() && !value.is_boolean()) return false;
+  if (fg_route_config::Groups(key) && key != "NRIndependentFfxSafetyMarginMs" && key != "NRIndependentFfxVariance"
+      && !value.is_number_integer() && !value.is_boolean()) return false;
   if (key == "UiTheme") {
     if (!value.is_string()) {
       return false;
@@ -614,6 +615,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     const auto& value = item.value();
     if (value.is_null()) fg_changes[item.key()] = {};
     else if (value.is_boolean()) fg_changes[item.key()] = (value.get<bool>() ? "1" : "0");
+    else if (value.is_number_float()) fg_changes[item.key()] = fg_route_config::FloatValue(value.get<float>());
     else fg_changes[item.key()] = std::to_string(value.get<uint32_t>());
     item = writes.erase(item);
   }

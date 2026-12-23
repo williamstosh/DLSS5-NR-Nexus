@@ -52,7 +52,7 @@ struct Intent {
 using Raw = std::map<std::string, std::string, std::less<>>;
 using Changes = std::map<std::string, std::optional<std::string>, std::less<>>;
 
-enum Group : uint32_t { ROUTE = 1, INTEL = 2, VFG = 4, MFG = 8, SOFTWARE = 16 };
+enum Group : uint32_t { ROUTE = 1, INTEL = 2, VFG = 4, MFG = 8, SOFTWARE = 16, FSR = 32 };
 struct Key {
   const char* name;
   uint32_t groups;
@@ -69,7 +69,18 @@ inline constexpr std::array keys{
     Key{"NRIndependentVFGDynamicTargetLimit", VFG}, Key{"NRDLSSMFGMultiplier", MFG},
     Key{"NRDLSSMFGDynamic", MFG}, Key{"NRDLSSMFGDynamicMaximum", MFG}, Key{"NRDLSSMFGDynamicTarget", MFG},
     Key{"NRStreamlineLimiter", MFG}, Key{"NRStreamlineLimitFps", MFG}, Key{"NRIndependentFGOutputFps", SOFTWARE},
-    Key{"NRIndependentFGDynamicTargetFps", SOFTWARE}};
+    Key{"NRIndependentFGDynamicTargetFps", SOFTWARE}, Key{"NRIndependentXeFGPresentPacing", INTEL},
+    Key{"NRIndependentXeFGDx11CopyOrder", INTEL}, Key{"NRIndependentXeFGDisplayQueuePriority", INTEL},
+    Key{"NRNativeReflexToXeLL", INTEL}, Key{"NRTemporalGuideEstimation", ROUTE},
+    Key{"NRPresentFrames", ROUTE}, Key{"NRPresentFgSource", ROUTE}, Key{"NRPresentBlockHudless", ROUTE},
+    Key{"NRIndependentFfxSafetyMarginMs", FSR}, Key{"NRIndependentFfxVariance", FSR},
+    Key{"NRIndependentFfxHybridSleep", FSR}, Key{"NRIndependentFfxHybridSpin", FSR}, Key{"NRIndependentFfxFenceEvent", FSR}};
+
+inline std::string FloatValue(float value) {
+  std::array<char, 32> buffer{};
+  const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+  return std::string(buffer.data(), result.ptr);
+}
 
 constexpr uint32_t Groups(std::string_view name) {
   for (const auto& key : keys) {
