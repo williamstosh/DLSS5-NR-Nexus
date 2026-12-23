@@ -55,6 +55,9 @@ struct MonitorRecentHealth {
 
 struct MonitorOutputRates {
   double displayed = 0.;
+  std::optional<double> pcl_median_ms;
+  bool pcl_requested = false;
+  uint32_t collector_error = 0;
   std::optional<double> accepted_output_fps;
   bool accepted_output_owner = false;
   double submitted = 0.;
@@ -495,6 +498,14 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     const auto field = [](const char* label, const std::string& value) {
       ImGui::TextWrapped("%s: %s", Tr(label), value.empty() ? Tr("Pending confirmation") : value.c_str());
     };
+    if (state->detailed && inputs.output_rates.pcl_requested) {
+      if (const auto pcl = inputs.output_rates.pcl_median_ms) ImGui::Text("PCL: %.1f ms", *pcl);
+      else ImGui::TextUnformatted("PCL: —");
+      if (inputs.output_rates.collector_error) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("PresentMon: Win32 %u", inputs.output_rates.collector_error);
+      }
+    }
     if (!inputs.dlaa.empty()) field("DLAA", inputs.dlaa);
     if (!inputs.edit_reuse_effective.empty()) {
       ImGui::TextWrapped("%s | %s", Tr(text::kEditReuseMonitorRequested), inputs.edit_reuse_effective.c_str());
@@ -623,7 +634,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           }
         }
       }
-      const char* names[] = {"Game FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU"};
+      const char* names[] = {"Displayed output FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU"};
       const unsigned metric_count = 3u + (std::min)(inputs.pass_count, 4u);
       const ImVec4 colors[] = {CurrentTheme().accent, CurrentTheme().good, CurrentTheme().accent,
           CurrentTheme().good, CurrentTheme().warn, CurrentTheme().text_primary, CurrentTheme().text_secondary};
@@ -674,7 +685,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         const ImVec2 origin = ImGui::GetCursorScreenPos();
         const ImVec2 size((std::max)(1.f, ImGui::GetContentRegionAvail().x), font * 6.f);
         ImGui::Dummy(size);
-        ItemTooltip("%s\n%s", Tr(inputs.summary.fps_tip), Tr("FPS follows the current output estimate when available, otherwise cadence. Frame interval shows raw samples. GPU curves preserve completed sample peaks and leave gaps empty."));
+        if (first == 0) ItemTooltip("PresentMon: %s / %s", Tr("Displayed output FPS"), Tr("Frame interval (ms)"));
         ImDrawList* draw = ImGui::GetWindowDrawList();
         const ImVec2 edge(origin.x + size.x, origin.y + size.y);
         draw->AddRectFilled(origin, edge, ImGui::GetColorU32(ImGuiCol_ChildBg), 3.f);

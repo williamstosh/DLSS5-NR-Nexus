@@ -37,6 +37,7 @@ struct MonitorSnapshot {
   ui::frame_metrics::Sample frame;
   output_framerate::OutputIdentity output;
   std::optional<MonitorStreamlineGroup> streamline;
+  std::optional<uint32_t> displayed_multiplier;
   std::optional<fg::xefg::StatusSnapshot> xefg_status;
   std::array<uint64_t, 3> adaptive_sources{};
   std::string execution;
@@ -86,16 +87,12 @@ struct MonitorCadence {
   int64_t last_ns = 0;
   int64_t formatted_ns = 0;
   std::string text;
-  ui::frame_metrics::Stream fallback;
-  ui::frame_metrics::Stream present;
   ui::frame_metrics::Sample selected;
-  uint64_t consumed = 0;
-  bool recording = false;
-  bool fps_uses_output = false;
-  output_framerate::OutputIdentity fps_output;
-  output_framerate::Source fps_output_source = output_framerate::Source::NONE;
-  uint64_t fps_output_generation = 0;
-  uint64_t fps_output_serial = 0;
+  uint64_t recorded_interval = 0;
+  uint64_t recorded_chain = 0;
+  bool recorded_hardware = false;
+  output_framerate::OutputIdentity native_registration;
+  uintptr_t native_address = 0;
   output_framerate::MonitorPresenterSample independent_rates;
   output_framerate::OutputIdentity independent_registration;
   uintptr_t independent_frontend = 0;
@@ -196,6 +193,13 @@ struct MonitorCadence {
       text = value;
     }
   }
+  // Keep the previous source's own label if display events are missing, stale, or ambiguous.
+  bool ApplyDisplayMeasurement(const presentmon::Metrics& measurement) {
+    if (!measurement.attributed || !measurement.fresh || !measurement.fps) return false;
+    FormatRate({}, {}, measurement.fps);
+    fps_tip = measurement.hardware_only ? "PresentMon · VSync" : "PresentMon · OS";
+    return true;
+  }
   void FormatHeadlineRate(const output_framerate::Snapshot& output, const ui::frame_metrics::Sample& frame_sample,
       std::optional<double> accepted, bool independent, output_framerate::OutputIdentity identity,
       uint64_t generation, int64_t now) {
@@ -217,8 +221,7 @@ struct MonitorCadence {
 };
 inline thread_local MonitorCadence monitor_cadence;
 
-// FPS tracks application frames only; the separate interval graph can fall back to ImGui cadence.
-// Both use only the selected runtime's device/backbuffer identity.
+// Keep application Present cadence distinct from the externally observed display.
 inline void UpdateMonitorCadence(reshade::api::effect_runtime* runtime) {
   const auto owner = monitor_runtime.load();
   if (runtime != nullptr && owner != nullptr && runtime != owner) return;
@@ -242,66 +245,24 @@ inline void UpdateMonitorCadence(reshade::api::effect_runtime* runtime) {
       .surface = (runtime->get_back_buffer_count() != 0 ? runtime->get_back_buffer(0).handle : 0),
       .runtime = reinterpret_cast<uint64_t>(runtime), .epoch = epoch,
       .configuration = configuration_generation.load()};
-  cadence.fallback.Observe(ui::frame_metrics::Source::IMGUI, target, now, ImGui::GetIO().DeltaTime * 1000.f);
-  std::unique_lock pacing_lock(present_metrics.mutex);
-  if (present_metrics.target != target) {
-    present_metrics.target = target;
-    present_metrics.stream.Reset(ui::frame_metrics::Source::PRESENT, target);
-  }
-  cadence.present = present_metrics.stream;
-  pacing_lock.unlock();
-  const auto selected = ui::frame_metrics::Select(cadence.present.Read(now), cadence.fallback.Read(now), target, now);
-  const auto output = output_framerate::Read(cadence.output, now);
-  const bool output_available = MonitorCadence::HasGameBaseRate(output);
-  const bool fps_changed = output_available != cadence.fps_uses_output
-      || (output_available && (output.output != cadence.fps_output
-          || output.source != cadence.fps_output_source
-          || output.source_generation != cadence.fps_output_generation));
-  const bool changed = selected.source != cadence.selected.source || selected.identity != cadence.selected.identity
-      || selected.generation != cadence.selected.generation;
-  const bool record = monitor_history.active && monitor_requested.load();
-  const bool record_changed = record != cadence.recording;
-  const auto& stream = (selected.source == ui::frame_metrics::Source::PRESENT ? cadence.present : cadence.fallback);
-  const bool reset_cursor = changed || record_changed || stream.published < cadence.consumed
-      || stream.published - cadence.consumed > stream.CAPACITY;
-  if (reset_cursor || fps_changed) {
-    if (cadence.recording || record) {
-      monitor_history.values.BeginSegment();
-    }
-  }
-  if (reset_cursor) {
-    cadence.consumed = stream.published;
-  }
-  cadence.selected = selected;
-  cadence.recording = record;
-  if (record) {
-    for (; cadence.consumed < stream.published; ++cadence.consumed) {
-      const auto& sample = stream.events[cadence.consumed % stream.CAPACITY];
-      if (sample.generation != selected.generation || sample.identity != selected.identity) continue;
-      monitor_history.values.Add(ui::MonitorMetric::INTERVAL, sample.time_ns, sample.raw_interval_ms, sample.valid);
-      if (!output_available) {
-        monitor_history.values.Add(ui::MonitorMetric::FPS, sample.time_ns, sample.Fps(),
-                                   sample.valid && sample.source == ui::frame_metrics::Source::PRESENT);
+  ui::frame_metrics::Sample selected;
+  {
+    std::unique_lock lock(present_metrics.mutex, std::try_to_lock);
+    if (lock.owns_lock()) {
+      if (present_metrics.target != target) {
+        present_metrics.target = target;
+        present_metrics.stream.Reset(ui::frame_metrics::Source::PRESENT, target);
       }
+      selected = present_metrics.stream.Read(now);
+    } else if (cadence.selected.identity == target && now >= cadence.selected.time_ns
+               && now - cadence.selected.time_ns <= ui::frame_metrics::Stream::STALE_NS) {
+      selected = cadence.selected;
     }
-    if (!selected.valid) {
-      monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, 0.f, false);
-    }
-    if (!output_available && (!selected.valid || selected.source != ui::frame_metrics::Source::PRESENT)) {
-      monitor_history.values.Add(ui::MonitorMetric::FPS, now, 0.f, false);
-    }
-    if (output_available && (fps_changed || record_changed || output.window_serial != cadence.fps_output_serial)) {
-      monitor_history.values.Add(ui::MonitorMetric::FPS, now, static_cast<float>(output.fps), true, false, true);
-    }
-  } else {
-    cadence.consumed = stream.published;
   }
-  cadence.fps_uses_output = output_available;
-  cadence.fps_output = output.output;
-  cadence.fps_output_source = output.source;
-  cadence.fps_output_generation = output.source_generation;
-  cadence.fps_output_serial = output.window_serial;
-  if (changed || fps_changed || now - cadence.formatted_ns >= kMonitorRefreshNs) {
+  const bool changed = selected.source != cadence.selected.source || selected.valid != cadence.selected.valid;
+  cadence.selected = selected;
+  const auto output = output_framerate::Read(cadence.output, now);
+  if (changed || now - cadence.formatted_ns >= kMonitorRefreshNs) {
     cadence.FormatRate(output, selected);
     cadence.formatted_ns = now;
   }
@@ -819,11 +780,46 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (sdk_headline && output_rates.accepted_output_owner) {
     monitor_cadence.fps_tip = output_framerate::SourceText(output_framerate::Source::INDEPENDENT_STREAMLINE);
   }
-  if (!frame_current && monitor_history.active && monitor_requested.load()) {
-    monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, 0.f, false);
-    if (!MonitorCadence::HasGameBaseRate(output_rate)) {
-      monitor_history.values.Add(ui::MonitorMetric::FPS, now, 0.f, false);
+  presentmon::client::Reading external;
+  if (need_monitor && monitor_requested.load(std::memory_order_relaxed) && owner != nullptr) {
+    const auto hwnd = reinterpret_cast<uintptr_t>(owner->get_hwnd());
+    // App proxy addresses and Vulkan handles do not identify the native DXGI writer.
+    if (cadence.native_registration != cadence.output_registration) {
+      cadence.native_registration = cadence.output_registration;
+      cadence.native_address = 0;
     }
+    if (!cadence.native_address && !output_rates.independent_attached) {
+      cadence.native_address = output_framerate::NativeSwapchain(cadence.output_registration, true);
+    }
+    const auto native_chain = output_rates.independent_attached ? 0 : cadence.native_address;
+    external = presentmon::client::Observe({.chain = native_chain, .hwnd = hwnd, .epoch = epoch,
+                                            .detailed = ui_runtime_monitor_state.detailed || ui_runtime_monitor_state.trends});
+  }
+  const auto& measured = external.metrics;
+  output_rates.pcl_requested = external.requested && ui_runtime_monitor_state.detailed;
+  if (output_rates.pcl_requested && measured.fresh && measured.attributed) output_rates.pcl_median_ms = measured.pcl_median_ms;
+  if (measured.state == presentmon::SourceState::DENIED || measured.state == presentmon::SourceState::FAILED) {
+    output_rates.collector_error = measured.status_code;
+  }
+  if (cadence.ApplyDisplayMeasurement(measured)) output_rates.displayed = *measured.fps;
+  const auto displayed_multiplier = measured.fresh && measured.attributed ? measured.latest_complete_multiplier : std::nullopt;
+  const bool displayed_group_changed = displayed_multiplier != cached.displayed_multiplier;
+  cached.displayed_multiplier = displayed_multiplier;
+  if (monitor_history.active && monitor_requested.load()) {
+    const bool valid = measured.fresh && measured.attributed && measured.latest_interval_ms && measured.fps;
+    if (cadence.recorded_chain != (valid ? measured.chain : 0) || (valid && cadence.recorded_hardware != measured.hardware_only)) {
+      monitor_history.values.BeginSegment();
+      cadence.recorded_chain = valid ? measured.chain : 0;
+      cadence.recorded_interval = 0;
+    }
+    if (valid && cadence.recorded_interval != measured.interval_end_qpc) {
+      cadence.recorded_interval = measured.interval_end_qpc;
+      cadence.recorded_hardware = measured.hardware_only;
+      monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, static_cast<float>(*measured.latest_interval_ms));
+      monitor_history.values.Add(ui::MonitorMetric::FPS, now, static_cast<float>(*measured.fps), true, false, true);
+    }
+  } else {
+    cadence.recorded_chain = cadence.recorded_interval = 0;
   }
   const auto& previous_rates = cached.monitor.output_rates;
   const bool group_changed = cached.streamline != streamline;
@@ -852,6 +848,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const auto summarize_fg = [&](ui::StatusSummaryFields* summary,
                                 const std::optional<temporal_backend::WindowResult>& independent_fg) {
     summary->fg = "—";
+    if (displayed_multiplier) {
+      summary->fg = std::to_string(*displayed_multiplier) + "x";
+      summary->fg_tip = "PresentMon";
+      return;
+    }
     char multiplier[96]{};
     char multiplier_detail[96]{};
     const bool independent = output_rates.independent_attached;
@@ -932,7 +933,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (!changed && !display_measurement_changed && !edit_reuse_changed && (!need_monitor || cached.complete)
       && now <= cached.valid_until_ns && now >= cached.attempted_ns
       && now - cached.attempted_ns < kMonitorRefreshNs) {
-    if (group_changed && streamline) {
+    if ((group_changed && streamline) || displayed_group_changed) {
       summarize_fg(&cached.summary, std::nullopt);
       cached.monitor.summary.fg = cached.summary.fg;
       cached.monitor.summary.fg_tip = cached.summary.fg_tip;

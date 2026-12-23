@@ -1,0 +1,279 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <windows.h>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "presentmon_metrics.hpp"
+
+namespace renodx::addons::dlss5::presentmon::client {
+
+struct Target {
+  uint64_t chain = 0;
+  uintptr_t hwnd = 0;
+  uint64_t epoch = 0;
+  bool detailed = false;
+  bool operator==(const Target&) const = default;
+};
+
+// Source status is published by the same parser that owns metric validity.
+struct Reading {
+  Metrics metrics;
+  bool requested = false;
+};
+
+namespace internal {
+
+struct Handle {
+  HANDLE value = nullptr;
+  ~Handle() { Close(); }
+  void Close() {
+    if (value && value != INVALID_HANDLE_VALUE) CloseHandle(std::exchange(value, nullptr));
+  }
+};
+
+struct State {
+  SRWLOCK lock = SRWLOCK_INIT;
+  HMODULE addon = nullptr;
+  uint64_t heartbeat = 0;
+  bool running = false;
+  Target target;
+  Reading reading;
+};
+inline State state;
+inline constexpr uint64_t LEASE_MS = 5000;
+
+inline DWORD WINAPI Work(void* parameter) {
+  const auto module = static_cast<HMODULE>(parameter);
+  // Scope every C++ owner above FreeLibraryAndExitThread: it does not unwind the stack.
+  try {
+    const auto run = [&]() {
+      struct Session {
+        Handle input, output, child;
+        std::string line;
+        uint64_t sampled = 0;
+        uint64_t started = 0;
+        bool failed = false;
+        Target target;
+        Aggregator metrics;
+        Reading reading;
+
+        void Close() {
+          // EOF releases the collector's own ETW session. Never terminate arbitrary
+          // loggers or run session-stop commands against a shared PresentMon session.
+          input.Close();
+          output.Close();
+          child.Close();
+          line.clear();
+        }
+      } s;
+      for (;;) {
+        AcquireSRWLockExclusive(&state.lock);
+        const auto now = GetTickCount64();
+        const auto target = state.target;
+        const bool active = state.addon == module && target.hwnd != 0 && now - state.heartbeat < LEASE_MS;
+        if (!active) state.reading = {};
+        ReleaseSRWLockExclusive(&state.lock);
+        if (!active) break;
+
+        if (s.target != target && s.child.value != nullptr && !s.failed && s.target.detailed == target.detailed) {
+          // Retarget the same process feed without restarting its ETW logger. No display
+          // samples survive an output/window generation change.
+          s.metrics.Retarget(target.chain, target.hwnd);
+          s.target = target;
+          s.sampled = 0;
+        }
+        if (s.target != target) {
+          s.Close();
+          s.target = target;
+          s.failed = false;
+          s.sampled = 0;
+          s.started = now;
+          s.metrics.Reset(GetCurrentProcessId(), target.chain, target.hwnd);
+          s.reading = {.requested = true};
+          std::wstring path(32768, L'\0');
+          const auto n = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+          DWORD error = 0;
+          if (n == 0 || n >= path.size()) {
+            error = n == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
+          } else {
+            path.resize(n);
+            const auto exe = std::filesystem::path(path).parent_path() / L"NR-Nexus" / L"monitor" / L"nexus-presentmon.exe";
+            std::wstring command = L"\"" + exe.wstring() + L"\" --pid " + std::to_wstring(GetCurrentProcessId());
+            if (target.detailed) command += L" --pcl";
+            SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+            Handle child_in, child_out, child_err;
+            if (!CreatePipe(&child_in.value, &s.input.value, &sa, 0)
+                || !SetHandleInformation(s.input.value, HANDLE_FLAG_INHERIT, 0)
+                || !CreatePipe(&s.output.value, &child_out.value, &sa, 64 * 1024)
+                || !SetHandleInformation(s.output.value, HANDLE_FLAG_INHERIT, 0)) {
+              error = GetLastError();
+            } else {
+              child_err.value = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+              HANDLE inherited[] = {child_in.value, child_out.value, child_err.value};
+              SIZE_T bytes = 0;
+              InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+              std::vector<BYTE> storage(bytes);
+              auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+              if (child_err.value == INVALID_HANDLE_VALUE || !InitializeProcThreadAttributeList(attributes, 1, 0, &bytes)) {
+                error = GetLastError();
+              } else {
+                STARTUPINFOEXW startup{};
+                startup.StartupInfo.cb = sizeof(startup);
+                startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                startup.StartupInfo.hStdInput = child_in.value;
+                startup.StartupInfo.hStdOutput = child_out.value;
+                startup.StartupInfo.hStdError = child_err.value;
+                startup.lpAttributeList = attributes;
+                PROCESS_INFORMATION process{};
+                if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                               inherited, sizeof(inherited), nullptr, nullptr)
+                    || !CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+                                       EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                                       nullptr, exe.parent_path().c_str(), &startup.StartupInfo, &process)) {
+                  error = GetLastError();
+                } else {
+                  s.child.value = process.hProcess;
+                  CloseHandle(process.hThread);
+                }
+                DeleteProcThreadAttributeList(attributes);
+              }
+            }
+          }
+          if (error != 0) {
+            s.failed = true;
+            s.reading.metrics = {.state = error == ERROR_ACCESS_DENIED ? SourceState::DENIED : SourceState::FAILED,
+                                 .status_code = error};
+            s.Close();
+          }
+        }
+
+        if (!s.failed) {
+          DWORD available = 0;
+          if (!PeekNamedPipe(s.output.value, nullptr, 0, nullptr, &available, nullptr)) {
+            s.failed = true;
+            const auto error = GetLastError();
+            LARGE_INTEGER end{};
+            QueryPerformanceCounter(&end);
+            const auto last = s.metrics.Snapshot(end.QuadPart, false);
+            if (last.state == SourceState::DENIED || last.state == SourceState::FAILED) {
+              s.reading.metrics = {.state = last.state, .status_code = last.status_code};
+            } else {
+              s.reading.metrics = {.state = SourceState::FAILED, .status_code = error};
+            }
+          } else if (available != 0) {
+            std::array<char, 16384> buffer;
+            DWORD size = 0;
+            if (!ReadFile(s.output.value, buffer.data(), (std::min)(available, static_cast<DWORD>(buffer.size())), &size, nullptr)) {
+              s.failed = true;
+              s.reading.metrics = {.state = SourceState::FAILED, .status_code = GetLastError()};
+            } else {
+              s.line.append(buffer.data(), size);
+              size_t from = 0;
+              for (;;) {
+                const auto nl = s.line.find('\n', from);
+                if (nl == std::string::npos) break;
+                const auto line = std::string_view(s.line).substr(from, nl - from);
+                if (!s.metrics.SubmitLine(line)) {
+                  s.failed = true;
+                  s.reading.metrics = {.state = SourceState::FAILED, .status_code = ERROR_INVALID_DATA};
+                  break;
+                }
+                from = nl + 1;
+              }
+              s.line.erase(0, from);
+              if (s.line.size() > 4096) {
+                s.failed = true;
+                s.reading.metrics = {.state = SourceState::FAILED, .status_code = ERROR_INVALID_DATA};
+              }
+            }
+          }
+          if (s.failed) s.Close();
+        }
+
+        if (now - s.sampled >= 100 || s.sampled == 0) {
+          s.sampled = now;
+          LARGE_INTEGER qpc{};
+          QueryPerformanceCounter(&qpc);
+          if (!s.failed) s.reading.metrics = s.metrics.Snapshot(qpc.QuadPart, target.detailed);
+          AcquireSRWLockExclusive(&state.lock);
+          if (state.target == target) state.reading = s.reading;
+          ReleaseSRWLockExclusive(&state.lock);
+        }
+        Sleep(s.failed ? 100 : 20);
+      }
+    };
+    run();
+  } catch (...) { /* The optional collector must not terminate its host. */ }
+  AcquireSRWLockExclusive(&state.lock);
+  state.reading = {};
+  state.running = false;
+  ReleaseSRWLockExclusive(&state.lock);
+  FreeLibraryAndExitThread(module, 0);
+}
+
+}  // namespace internal
+
+inline void Attach(HMODULE module) {
+  AcquireSRWLockExclusive(&internal::state.lock);
+  internal::state.addon = module;
+  ReleaseSRWLockExclusive(&internal::state.lock);
+}
+
+inline void Stop(bool unload = false) {
+  AcquireSRWLockExclusive(&internal::state.lock);
+  internal::state.target = {};
+  internal::state.reading = {};
+  if (unload) internal::state.addon = nullptr;
+  ReleaseSRWLockExclusive(&internal::state.lock);
+}
+
+inline Reading Observe(const Target& target) {
+  auto& state = internal::state;
+  // A busy publish must not flicker the HUD or expose a different target's last sample.
+  thread_local Target previous_target;
+  thread_local Reading previous;
+  thread_local uint64_t read_at = 0;
+  if (target.hwnd == 0) return {};
+  if (!TryAcquireSRWLockExclusive(&state.lock)) {
+    return target == previous_target && GetTickCount64() - read_at <= 200 ? previous : Reading{};
+  }
+  const bool start = state.addon != nullptr && !state.running;
+  if (state.target != target || GetTickCount64() - state.heartbeat >= internal::LEASE_MS) state.reading = {};
+  state.heartbeat = GetTickCount64();
+  state.target = target;
+  read_at = state.heartbeat;
+  previous_target = target;
+  previous = state.reading;
+  const Reading reading = previous;
+  if (start) state.running = true;
+  ReleaseSRWLockExclusive(&state.lock);
+  if (start) {
+    HMODULE hold = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&internal::Work), &hold)) {
+      if (const auto thread = CreateThread(nullptr, 0, internal::Work, hold, 0, nullptr)) {
+        CloseHandle(thread);
+        return reading;
+      }
+      FreeLibrary(hold);
+    }
+    AcquireSRWLockExclusive(&state.lock);
+    state.running = false;
+    ReleaseSRWLockExclusive(&state.lock);
+  }
+  return reading;
+}
+
+}  // namespace renodx::addons::dlss5::presentmon::client

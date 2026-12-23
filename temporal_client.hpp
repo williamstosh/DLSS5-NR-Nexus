@@ -78,7 +78,6 @@ struct Module {
   RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
   temporal_dxgi::WindowFunctions window;
   bool (*accepted_output_dxgi)(IDXGISwapChain4*, HWND, uint64_t, bool, double*) noexcept = nullptr;
-  double (*read_displayed_sample_dxgi)(IDXGISwapChain4*, HWND, uint64_t, int64_t*) noexcept = nullptr;
   void (*read_display_intervals_dxgi)(IDXGISwapChain4*, HWND, uint64_t, output_framerate::DisplayIntervals*) noexcept = nullptr;
   ffx_pacing::Result (*apply_ffx_pacing_dxgi)(IDXGISwapChain4*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
   ffx_pacing::Result (*apply_ffx_pacing_vk)(void*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
@@ -220,8 +219,6 @@ inline void Load() {
       .destroy = reinterpret_cast<DestroyWindowDx12Fn>(symbol("NexusTemporalDestroyWindowDx12")),
       .present = reinterpret_cast<PresentWindowDx12Fn>(symbol("NexusTemporalPresentWindowDx12"))};
   candidate->accepted_output_dxgi = reinterpret_cast<decltype(Module::accepted_output_dxgi)>(symbol("NexusTemporalAcceptedOutputDxgi"));
-  candidate->read_displayed_sample_dxgi = reinterpret_cast<decltype(Module::read_displayed_sample_dxgi)>(
-      symbol("NexusTemporalReadDisplayedSampleDxgi"));
   candidate->read_display_intervals_dxgi = reinterpret_cast<decltype(Module::read_display_intervals_dxgi)>(
       symbol("NexusTemporalReadDisplayIntervalsDxgi"));
   candidate->apply_ffx_pacing_dxgi = reinterpret_cast<decltype(Module::apply_ffx_pacing_dxgi)>(symbol("NexusTemporalApplyFfxPacingDxgi"));

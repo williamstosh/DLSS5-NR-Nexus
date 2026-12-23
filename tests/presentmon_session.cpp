@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT
+// The same test image plays the add-on host and a controllable pipe peer.
+#include "../presentmon_client.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+
+namespace pm = renodx::addons::dlss5::presentmon;
+
+int Peer(DWORD target) {
+  const auto signal_name = L"Local\\NR-Nexus-PM-test-" + std::to_wstring(target);
+  HANDLE stopped = OpenEventW(EVENT_MODIFY_STATE, FALSE, signal_name.c_str());
+  LARGE_INTEGER f{}, t{};
+  QueryPerformanceFrequency(&f);
+  QueryPerformanceCounter(&t);
+  if (!stopped) return 9;
+  char mode[16]{};
+  GetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE", mode, sizeof(mode));
+  if (std::string_view(mode) == "denied") {
+    std::puts("NPM1 STATUS denied 5");
+    std::fflush(stdout);
+  } else {
+    std::printf("NPM1 HELLO %llu %lu\nNPM1 STATUS ready 0\n", static_cast<uint64_t>(f.QuadPart), target);
+    for (unsigned n = 0; n != 25; ++n) {
+      const uint64_t stamp = t.QuadPart - (25-n)*(f.QuadPart/100);
+      std::printf("NPM1 P 7 %llu S 1 19 1\n", stamp-2);
+      std::printf("NPM1 D 7 %llu %llu U 0 0 O -1 -1 -1 0 0 0 %llu\n",stamp-2,stamp,stamp);
+    }
+    std::fflush(stdout);
+  }
+  DWORD available = 0;
+  while (PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &available, nullptr)) Sleep(10);
+  SetEvent(stopped);
+  CloseHandle(stopped);
+  return 0;
+}
+
+int wmain(int argc, wchar_t** argv) {
+  if (argc >= 3 && std::wcscmp(argv[1],L"--pid")==0) return Peer(std::wcstoul(argv[2],nullptr,10));
+  const auto name = L"Local\\NR-Nexus-PM-test-" + std::to_wstring(GetCurrentProcessId());
+  HANDLE stopped = CreateEventW(nullptr, FALSE, FALSE, name.c_str());
+  pm::client::Attach(GetModuleHandleW(nullptr));
+  const pm::client::Target target{.chain=7,.hwnd=19,.epoch=1,.detailed=true};
+  const auto await = [&](const auto& condition) {
+    for (unsigned n=0; n!=200; ++n) {
+      const auto reading=pm::client::Observe(target);
+      if (condition(reading.metrics)) return true;
+      Sleep(10);
+    }
+    return false;
+  };
+  if (!await([](const auto& m) {return m.attributed && m.fresh && m.fps && *m.fps>99.9 && *m.fps<100.1 && !m.latest_complete_multiplier;})) return 2;
+  pm::client::Stop();
+  if (WaitForSingleObject(stopped,1500)!=WAIT_OBJECT_0) return 3;
+  SetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE","denied");
+  if (!await([](const auto& m) {return m.state==pm::SourceState::DENIED && m.status_code==5 && !m.fps;})) return 4;
+  pm::client::Stop(true);
+  if (WaitForSingleObject(stopped,1500)!=WAIT_OBJECT_0) return 5;
+  CloseHandle(stopped);
+  std::puts("PRESENTMON_SESSION: scoped helper transport, measured FPS, denied state, two EOF shutdowns passed.");
+  return 0;
+}

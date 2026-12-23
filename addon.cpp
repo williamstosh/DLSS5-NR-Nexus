@@ -82,6 +82,7 @@ bool RegisterAddon(HMODULE module, HMODULE reshade_module = nullptr) {
   reshade::register_event<reshade::addon_event::init_swapchain>(ObserveOutputInit);
   reshade::register_event<reshade::addon_event::present>(ObserveOutputPresent);
   reshade::register_event<reshade::addon_event::destroy_swapchain>(ObserveOutputDestroy);
+  nr::presentmon::client::Attach(module);
   addon_registered = true;
   return true;
 }
@@ -122,6 +123,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
     nr::temporal_backend::client::BeginProcessTermination();
     nr::temporal_backend::standalone_camera_source::UnregisterEvents();
   } else {
+    nr::presentmon::client::Stop(true);
     nr::internal::OnTemporalHostUnload();
     nr::internal::vk::StopPresentWindowAcceptedOutputSampling();
     nr::update::OnHostUnload();

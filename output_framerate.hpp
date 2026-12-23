@@ -1442,8 +1442,13 @@ inline std::optional<uint32_t> NativeViewport(const OutputIdentity& identity) {
   return (output != nullptr ? output->native.viewport : std::nullopt);
 }
 
-inline uintptr_t NativeSwapchain(const OutputIdentity& identity) {
-  std::shared_lock lock(internal::state.mutex);
+inline uintptr_t NativeSwapchain(const OutputIdentity& identity, bool non_blocking = false) {
+  std::shared_lock lock(internal::state.mutex, std::defer_lock);
+  if (non_blocking) {
+    if (!lock.try_lock()) return 0;
+  } else {
+    lock.lock();
+  }
   const auto* output = internal::FindOutput(identity);
   return (output != nullptr ? output->native_swapchain : 0);
 }

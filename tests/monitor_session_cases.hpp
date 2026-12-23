@@ -700,6 +700,15 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   cadence.FormatRate(estimate, {.source = frame::Source::IMGUI, .interval_ms = 8.f, .valid = true});
   check(cadence.text.empty() && std::string_view(cadence.fps_label) == "Game FPS",
         "SDK and UI cadence cannot stand in for unavailable base FPS");
+  using Measurement = renodx::addons::dlss5::presentmon::Metrics;
+  const auto observed = Measurement{.attributed = true, .fresh = true, .hardware_only = true, .fps = 116.0};
+  check(cadence.ApplyDisplayMeasurement(observed) && cadence.text == "116"
+            && std::string_view(cadence.fps_label) == "Displayed output FPS"
+            && std::string_view(cadence.fps_tip).starts_with("PresentMon"),
+        "HUD selects measured display changes rather than submitted or requested FPS");
+  check(!cadence.ApplyDisplayMeasurement(Measurement{.fresh = true, .fps = 90.0})
+            && !cadence.ApplyDisplayMeasurement(Measurement{.attributed = true, .fps = 90.0}),
+        "unmatched or stale external evidence never changes HUD attribution");
   check(r::MonitorSdkOutputEstimate({.source = rate::Source::XEFG_STATUS, .fps = 89.}) == 0.
             && r::MonitorSdkOutputEstimate({.available = true, .source = rate::Source::NATIVE_FIXED, .fps = 90.}) == 0.,
         "stale SDK rates and configured multipliers cannot be reported as estimates");

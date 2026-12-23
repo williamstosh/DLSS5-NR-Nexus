@@ -129,6 +129,7 @@
 #include "evaluate_chain.hpp"
 #include "funnel.hpp"
 #include "health.hpp"
+#include "presentmon_client.hpp"
 #include "ui/fg_route.hpp"
 #include "ui/independent_fg_panel.hpp"
 #include "ui/frame_metrics.hpp"
@@ -3255,7 +3256,10 @@ inline void ToggleMonitor() {
   while (!monitor_requested.compare_exchange_weak(previous, !previous)) {}
   monitor_visible_preference = !previous;
   monitor_visibility_dirty = true;
-  if (previous) gpu_timers::monitor_events.enabled = false;
+  if (previous) {
+    gpu_timers::monitor_events.enabled = false;
+    presentmon::client::Stop();
+  }
   monitor_observation_epoch.fetch_add(1);
   monitor_history_epoch.fetch_add(1);
 }
@@ -33562,6 +33566,7 @@ inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
   if (live_effect_runtimes.empty()) dev_control_pipe::Stop();
 #endif
   if (monitor_runtime.load() == runtime) {
+    presentmon::client::Stop();
     monitor_runtime = live_effect_runtimes.empty() ? nullptr : live_effect_runtimes.front();
     monitor_status_output = {};
     gpu_timers::monitor_events.enabled = false;
