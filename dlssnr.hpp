@@ -30165,6 +30165,7 @@ inline std::string VirtualKeyName(uint32_t binding) {
   if (binding & ui::hotkey::kShift) prefix += "Shift+";
   if (binding & ui::hotkey::kAlt) prefix += "Alt+";
   const uint32_t virtual_key = ui::hotkey::Base(binding);
+  if (virtual_key == VK_SNAPSHOT) return prefix + "Print Screen";
   char name[64] = {};
   const UINT scan_code =
       MapVirtualKeyA(static_cast<UINT>(virtual_key), MAPVK_VK_TO_VSC);
@@ -30225,7 +30226,7 @@ inline uint32_t VkFromImGuiKey(ImGuiKey key) {
     case ImGuiKey_CapsLock: return VK_CAPITAL;
     case ImGuiKey_ScrollLock: return VK_SCROLL;
     case ImGuiKey_NumLock: return VK_NUMLOCK;
-    case ImGuiKey_PrintScreen: return VK_PRINT;
+    case ImGuiKey_PrintScreen: return VK_SNAPSHOT;
     case ImGuiKey_Pause: return VK_PAUSE;
     case ImGuiKey_KeypadDecimal: return VK_DECIMAL;
     case ImGuiKey_KeypadDivide: return VK_DIVIDE;

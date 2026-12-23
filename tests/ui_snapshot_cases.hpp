@@ -3299,14 +3299,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && find("NRToggleFGKey").label.starts_with(ui::Tr("Unbound")),
             "FG starts unbound without changing the six existing bindings");
       click(find("NRToggleFGKey"));
-      press(ImGuiKey_J);
-      check(settings[6]->Get() == 'J', "a bare key is valid for frame generation");
+      press(ImGuiKey_PrintScreen);
+      check(settings[6]->Get() == VK_SNAPSHOT && find("NRToggleFGKey").label.starts_with("Print Screen")
+                && GetPrivateProfileIntA(runtime::kConfigSection, settings[6]->key, 0, ".\\ReShade.ini") == VK_SNAPSHOT,
+            "physical Print Screen records, displays and persists the Windows snapshot key");
       click(find("NRToggleFGKey"));
       modifiers(true);
-      press(ImGuiKey_J);
+      press(ImGuiKey_PrintScreen);
       modifiers(false);
-      constexpr unsigned fg_chord = 0x700 | 'J';
-      check(settings[6]->Get() == fg_chord && find("NRToggleFGKey").label.starts_with(runtime::VirtualKeyName(fg_chord))
+      constexpr unsigned fg_chord = 0x700 | VK_SNAPSHOT;
+      check(settings[6]->Get() == fg_chord && find("NRToggleFGKey").label.starts_with("Ctrl+Shift+Alt+Print Screen")
                 && GetPrivateProfileIntA(runtime::kConfigSection, settings[6]->key, 0, ".\\ReShade.ini") == fg_chord,
             "FG chord is recorded, displayed and persisted under its own key");
       const auto old_input = runtime::requested_fg_input.exchange(0);
@@ -3320,7 +3322,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           if (vk == VK_CONTROL) return (mods & ui::hotkey::kCtrl) != 0;
           if (vk == VK_SHIFT) return (mods & ui::hotkey::kShift) != 0;
           if (vk == VK_MENU) return (mods & ui::hotkey::kAlt) != 0;
-          return vk == 'J' && held;
+          return vk == VK_SNAPSHOT && held;
         }, true, overlay, true);
         if (const auto key = runtime::fg_toggle_key_request.exchange(0); key && key == runtime::fg_toggle_hotkey.load()) {
           runtime::ApplyFrameGenerationHotkey(nullptr);
