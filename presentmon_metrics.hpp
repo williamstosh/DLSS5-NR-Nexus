@@ -173,7 +173,7 @@ class Aggregator {
       if (n >= 15 && (!Decimal(fields[12], &frame.token) || !Decimal(fields[13], &frame.phase)
           || !Decimal(fields[14], &frame.batch))) return failed();
       frame.os_stamp = (frame.hardware ? 0 : frame.stamp);
-      if (n == 16 && (!Decimal(fields[15], &frame.os_stamp) || !frame.os_stamp
+      if (n == 16 && (!Decimal(fields[15], &frame.os_stamp) || (!frame.hardware && !frame.os_stamp)
           || (!frame.hardware && frame.os_stamp != frame.stamp))) return failed();
       if (frame.token) {
         // Marker 22 count plus exact, same-token 11/12 pairs identify generated phases and the final B.

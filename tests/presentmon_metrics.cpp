@@ -112,9 +112,9 @@ int main() {
   Check(m.latest_complete_multiplier == 3u && m.complete_groups == 1 && m.generated == 2 && m.base == 1
             && Near(m.pcl_median_ms, .4), "physically observed token group across native presents, not an estimate");
   Present(&a, 600, 'S', 1);
-  Display(&a, 600, 610, 'G', "H 0 1 11", 0, 42, " 88 1 3");
+  Display(&a, 600, 610, 'G', "H 0 1 11", 0, 42, " 88 1 3 0");
   Present(&a, 650, 'S', 1);
-  Display(&a, 650, 660, 'B', "H 0 1 12", 20, 42, " 88 3 3");
+  Display(&a, 650, 660, 'B', "H 0 1 12", 20, 42, " 88 3 3 0");
   m = a.Snapshot(680);
   Check(m.complete_groups == 1 && !m.latest_complete_multiplier && m.pcl_samples == 1,
         "missing phase never yields a complete SDK group or physical base PCL");
