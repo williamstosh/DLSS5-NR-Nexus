@@ -518,6 +518,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     struct UnboundDxgiChain final : IDXGISwapChain {
       unsigned live_rate_reads = 0;
       std::optional<renodx::addons::dlss5::temporal_backend::dlss_mfg::LiveRateStatus> rate;
+      std::optional<renodx::addons::dlss5::fg_route_recommendation::RetiredStreamlineTrial> retired_trial;
       HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (out == nullptr) return E_POINTER;
         *out = nullptr;
@@ -529,9 +530,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
       ULONG STDMETHODCALLTYPE Release() override { return 1; }
-      HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+      HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID key, UINT bytes, const void* data) override {
+        if (key != runtime::kRetiredStreamlineTrial || !data
+            || bytes != sizeof(renodx::addons::dlss5::fg_route_recommendation::RetiredStreamlineTrial)) return E_NOTIMPL;
+        std::memcpy(&retired_trial.emplace(), data, bytes);
+        return S_OK;
+      }
       HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
       HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID key, UINT* bytes, void* data) override {
+        if (key == runtime::kRetiredStreamlineTrial && retired_trial && bytes && data && *bytes >= sizeof(*retired_trial)) {
+          *bytes = sizeof(*retired_trial);
+          std::memcpy(data, &*retired_trial, *bytes);
+          return S_OK;
+        }
         if (key == renodx::addons::dlss5::temporal_backend::dlss_mfg::LIVE_RATE_DXGI) {
           ++live_rate_reads;
           if (rate && data && bytes && *bytes >= sizeof(*rate)) {
@@ -2705,15 +2716,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::QueueFgEdit({{"NRIndependentXeFGFrames","2"}, {"NRIndependentXeFGDynamic","0"},
                               {"NRDLSSMFGMultiplier","3"}, {"NRDLSSMFGDynamic","0"}});
         settle();
+        const auto reload = [&] {
+          runtime::LoadConfiguration();
+          runtime::ui_theme_choice = scenario.theme;
+          runtime::ui_language_choice = scenario.language;
+          runtime::RefreshUiLanguage();
+          fit_settings_page();
+        };
         for (const auto& [method, preference] : {std::pair{"Intel SDK", "1"}, {"Nexus pacing", "3"}}) {
           select_route(fg_panel::Algorithm::XESS, method);
-          const auto reload = [&] {
-            runtime::LoadConfiguration();
-            runtime::ui_theme_choice = scenario.theme;
-            runtime::ui_language_choice = scenario.language;
-            runtime::RefreshUiLanguage();
-            fit_settings_page();
-          };
           reload();
           check(runtime::ReadFgRouteIntent().route.backend == 1 && !runtime::ReadFgRouteIntent().pending_algorithm
                     && runtime::ReadPresentRestoreRaw(restore_preference) == preference,
@@ -2756,11 +2767,115 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             actual.dlss_rate.reset();
           }
         }
+        namespace rec_restore = renodx::addons::dlss5::fg_route_recommendation;
+        namespace backend_restore = renodx::addons::dlss5::temporal_backend;
+        const auto original_intel_receipt = runtime::present_streams.at(restore_output_key).temporal_xefg_ui;
+        runtime::QueueFgEdit({{"NRIndependentVFGMultiplier","3"}, {"NRIndependentVFGDynamic","0"}});
+        settle();
+        struct FallbackCase {
+          fg_panel::Algorithm algorithm;
+          const char* method;
+          backend_restore::PacingOwner pacing;
+        };
+        for (const auto& fallback : std::array{
+                 FallbackCase{fg_panel::Algorithm::XESS, "Intel SDK", backend_restore::PacingOwner::INTEL_SDK},
+                 FallbackCase{fg_panel::Algorithm::XESS, "Nexus pacing", backend_restore::PacingOwner::NEXUS},
+                 FallbackCase{fg_panel::Algorithm::VFG, "Nexus pacing", backend_restore::PacingOwner::NEXUS}}) {
+          const bool vfg = fallback.algorithm == fg_panel::Algorithm::VFG;
+          const uint32_t backend = vfg ? 2u : 1u;
+          {
+            renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+            auto& stream = runtime::present_streams.at(restore_output_key);
+            auto& actual = stream.temporal_fg_ui;
+            actual.owner = vfg ? fg_panel::Owner::NEXUS_VFG : fg_panel::Owner::NEXUS_XEFG;
+            actual.installed_engine = vfg ? fg_panel::Engine::NVIDIA_VFG : fg_panel::Engine::INTEL_XEFG;
+            actual.dlss.reset();
+            actual.dlss_rate.reset();
+            actual.retired_streamline_trial.reset();
+            actual.intel_device_max = actual.intel_receiver_max = 5;
+            actual.vfg_loaded_model = vfg ? std::optional(1u) : std::nullopt;
+            actual.vfg_applied_multiplier = vfg ? std::optional(3u) : std::nullopt;
+            actual.generated_submitted = true;
+            stream.temporal_fg_status_ns = runtime::SteadyNowNs();
+            stream.temporal_xefg_ui.emplace().pacing_owner = fallback.pacing;
+          }
+          select_route(fallback.algorithm, fallback.method);
+          reload();
+          const auto restore_action = ImHashStr("###restore_fg_output", 0,
+              ImHashStr("fg_method_group", 0, find("open_fg_diagnostics").window->ID));
+          click(items.at(restore_action));
+          settle();
+          check(runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fallback.algorithm)
+                    && runtime::ReadFgRouteIntent().route.backend == backend,
+                "restore with an old active independent writer requests a new trial, not a false lower-priority receipt");
+          reload();
+          const auto revision = runtime::ReadFgRouteIntent().revision;
+          check(runtime::independent_fg_startup_engine.load() == 3
+                    && runtime::dlss_mfg_startup.load().model == (vfg ? 2u : 1u),
+                "cold load actually projects the matching 3x Streamline trial");
+          runtime::OnProfilePresent(&*fg_runtime);
+          check(!runtime::FgConfigurationPending()
+                    && runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fallback.algorithm),
+                "the actual Present path cannot complete a cold trial from an old independent writer");
+          runtime::InitialXeSSAdmission trial{.demand = {.multiplier = 3}, .algorithm = fallback.algorithm, .model_maximum = 5};
+          sl::DLSSGState state{};
+          state.numFramesToGenerateMax = 1;
+          state.minWidthOrHeight = 256;
+          const DXGI_SWAP_CHAIN_DESC1 desc{.Width = 1920, .Height = 1080, .SampleDesc = {1, 0}};
+          const auto rejection = trial.CheckState(state, desc);
+          check(rejection == rec_restore::Reason::MULTIPLIER && trial.Exclude(rejection) == DXGI_ERROR_UNSUPPORTED,
+                "the real SDK admission rejects fixed 3x on a one-generated-frame SL capability");
+          trial.ObserveShutdown(S_OK);
+          check(trial.CanSelectIndependent(true, false), "the rejected scoped SL trial has fully retired");
+          UnboundDxgiChain replacement;
+          const auto publish_from_frontend = [&](uint64_t trial_revision, fg_panel::Algorithm trial_algorithm) {
+            const rec_restore::RetiredStreamlineTrial receipt{
+                .revision = trial_revision, .algorithm = trial_algorithm, .reason = rejection};
+            check(replacement.SetPrivateData(runtime::kRetiredStreamlineTrial, sizeof(receipt), &receipt) == S_OK
+                && !runtime::ReadRetiredStreamlineTrial(&*fg_native),
+                "the scoped negative receipt belongs only to the replacement DXGI frontend");
+            renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+            runtime::present_streams.at(restore_output_key).temporal_fg_ui.retired_streamline_trial
+                = runtime::ReadRetiredStreamlineTrial(&replacement);
+          };
+          publish_from_frontend(revision - 1, fallback.algorithm);
+          fit_settings_page();
+          runtime::OnProfilePresent(&*fg_runtime);
+          check(!runtime::FgConfigurationPending() && runtime::ReadFgRouteIntent().revision == revision,
+                "a stale frontend receipt cannot resolve the current restored recommendation");
+          publish_from_frontend(revision, vfg ? fg_panel::Algorithm::XESS : fg_panel::Algorithm::VFG);
+          fit_settings_page();
+          runtime::OnProfilePresent(&*fg_runtime);
+          check(!runtime::FgConfigurationPending() && runtime::ReadFgRouteIntent().revision == revision,
+                "a rejected trial of another algorithm cannot resolve this output");
+          publish_from_frontend(revision, fallback.algorithm);
+          runtime::OnProfilePresent(&*fg_runtime);
+          const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+          do { runtime::PumpFgConfiguration(); std::this_thread::yield(); }
+          while (runtime::FgConfigurationPending() && std::chrono::steady_clock::now() < until);
+          const auto saved = cfg_restore::ReadDisk(runtime::ReShadeBaseDirectory() / L"ReShade.ini", runtime::kConfigSection);
+          check(saved && !cfg_restore::Value(saved->raw, cfg_restore::PENDING_EDIT)
+                    && cfg_restore::Value(saved->raw, "NRIndependentFGBackend") == std::to_string(backend)
+                    && cfg_restore::Value(saved->raw, "NRIndependentXeFGFrames") == "2"
+                    && cfg_restore::Value(saved->raw, "NRIndependentVFGMultiplier") == "3"
+                    && cfg_restore::Value(saved->raw, "NRDLSSMFGMultiplier") == "3"
+                    && (vfg || cfg_restore::Value(saved->raw, restore_preference) == "0"),
+                "the actual Present callback saves the rejected trial's confirmed independent backend without another overlay click");
+          reload();
+          check(!runtime::ReadFgRouteIntent().pending_algorithm
+                    && runtime::pending_fg_startup_algorithm.load() == UINT32_MAX
+                    && runtime::independent_fg_startup_engine.load() == backend,
+                "the next cold load keeps the legal independent backend rather than retrying the rejected trial");
+        }
         {
           renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
-          runtime::present_streams.at(restore_output_key).temporal_fg_ui = restore_window;
+          auto& stream = runtime::present_streams.at(restore_output_key);
+          stream.temporal_fg_ui = restore_window;
+          stream.temporal_xefg_ui = original_intel_receipt;
         }
-        runtime::QueueFgEdit({{restore_preference,cfg_restore::Value(original_restore_raw,restore_preference)},
+        runtime::QueueFgEdit({{"NRIndependentVFGMultiplier",cfg_restore::Value(original_restore_raw,"NRIndependentVFGMultiplier")},
+              {"NRIndependentVFGDynamic",cfg_restore::Value(original_restore_raw,"NRIndependentVFGDynamic")},
+              {restore_preference,cfg_restore::Value(original_restore_raw,restore_preference)},
               {"NRIndependentXeFGFrames",cfg_restore::Value(original_restore_raw,"NRIndependentXeFGFrames")},
               {"NRIndependentXeFGDynamic",cfg_restore::Value(original_restore_raw,"NRIndependentXeFGDynamic")},
               {"NRDLSSMFGMultiplier",cfg_restore::Value(original_restore_raw,"NRDLSSMFGMultiplier")},
