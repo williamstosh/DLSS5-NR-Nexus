@@ -37,10 +37,16 @@ struct NativePresent {
   uint64_t begin = 0, end = 0;
   HRESULT result = E_UNEXPECTED;
   UINT sync = 0, flags = 0;
+  std::vector<uint8_t> pixels;
 };
 
 struct Case {
   IDXGISwapChain4* physical = nullptr;
+  d3d12_test::Gpu* capture_gpu = nullptr;
+  ID3D12CommandQueue* output = nullptr;
+  ComPtr<ID3D12Fence> copy_ready;
+  uint64_t copy_serial = 0;
+  std::exception_ptr capture_error;
   std::atomic<vfg::Worker*> worker{nullptr};
   std::atomic_bool worker_stopped{false}, hold_base{false};
   std::atomic_uint busy{0}, runs{0}, base_accepts{0}, native_count{0};
@@ -72,11 +78,30 @@ inline HRESULT STDMETHODCALLTYPE ObservePresent(IDXGISwapChain4* chain, UINT syn
         TraceLoggingInt32(DXGI_ERROR_WAS_STILL_DRAWING, "HResult"));
     return DXGI_ERROR_WAS_STILL_DRAWING;
   }
+  std::vector<uint8_t> pixels;
+  if (auto* gpu = test->capture_gpu) {
+    try {
+      ComPtr<ID3D12Resource> target;
+      Check(SUCCEEDED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&target)))
+                && target->GetDesc().Format == DXGI_FORMAT_R16G16B16A16_FLOAT, "physical scRGB buffer");
+      auto transfer = gpu->CreateTextureTransfer(target.Get());
+      Check(SUCCEEDED(test->output->Signal(test->copy_ready.Get(), ++test->copy_serial))
+                && SUCCEEDED(gpu->queue->Wait(test->copy_ready.Get(), test->copy_serial)), "scRGB source copy fence");
+      gpu->Transition(target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu->RecordTextureReadback(target.Get(), transfer);
+      gpu->Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+      gpu->Submit();
+      pixels = gpu->ReadTexture(transfer);
+    } catch (...) {
+      test->capture_error = std::current_exception();
+      return E_FAIL;
+    }
+  }
   const auto begin = trace::Qpc();
   const auto result = real_present(chain, sync, flags);
   const auto end = trace::Qpc();
   const auto index = test->native_count.load(std::memory_order_relaxed);
-  if (index < test->native.size()) test->native[index] = {begin, end, result, sync, flags};
+  if (index < test->native.size()) test->native[index] = {begin, end, result, sync, flags, std::move(pixels)};
   test->native_count.store(index + 1, std::memory_order_release);
   if (!generated && result == S_OK) test->base_accepts.fetch_add(1, std::memory_order_release);
   return result;
@@ -129,13 +154,21 @@ inline std::filesystem::path ModulePath(HMODULE module) {
   return path;
 }
 
-inline std::vector<uint8_t> MovingColor(UINT offset) {
-  std::vector<uint8_t> pixels(static_cast<size_t>(WIDTH) * HEIGHT * 4);
+inline std::vector<uint8_t> MovingColor(UINT offset, bool scrgb) {
+  std::vector<uint8_t> pixels(static_cast<size_t>(WIDTH) * HEIGHT * (scrgb ? 8 : 4));
   for (UINT y = 0; y < HEIGHT; ++y) {
     for (UINT x = 0; x < WIDTH; ++x) {
       const bool object = x >= offset && x < offset + 148 && y >= 168 && y < 358;
       const bool tile = ((x / 24 + y / 24) % 2) == 0;
       const auto index = (static_cast<size_t>(y) * WIDTH + x) * 4;
+      if (scrgb) {
+        // Binary16: two neutral HDR patches (2.0/4.0), crossed by a colored moving object.
+        const uint16_t gray = tile ? 0x4000 : 0x4400;
+        const std::array<uint16_t, 4> rgba = object ? std::array<uint16_t, 4>{0x4800, 0x4000, 0x3400, 0x3c00}
+                                                    : std::array<uint16_t, 4>{gray, gray, gray, 0x3c00};
+        std::memcpy(pixels.data() + index * 2, rgba.data(), sizeof(rgba));
+        continue;
+      }
       pixels[index] = object ? 220 : (tile ? 46 : 75);
       pixels[index + 1] = object ? (tile ? 173 : 117) : (tile ? 88 : 109);
       pixels[index + 2] = object ? 36 : (tile ? 130 : 166);
@@ -148,7 +181,7 @@ inline std::vector<uint8_t> MovingColor(UINT offset) {
 // Invoke in an isolated DEV test process from the visible HWND's message
 // thread. Start the capture externally before launch and retain the same ETL
 // for Nexus, DXGI, and PresentMon. The SDK root contains nvvfx/libs or bin.
-inline void Run(HWND hwnd, const std::filesystem::path& sdk_root) {
+inline void Run(HWND hwnd, const std::filesystem::path& sdk_root, bool scrgb) {
   DWORD window_pid = 0;
   const auto window_tid = GetWindowThreadProcessId(hwnd, &window_pid);
   Check(window_pid == GetCurrentProcessId() && window_tid == GetCurrentThreadId() && IsWindowVisible(hwnd),
@@ -160,6 +193,8 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root) {
   auto desc = fixture::DESCRIPTION;
   desc.Width = WIDTH;
   desc.Height = HEIGHT;
+  if (scrgb) desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  const auto space = (scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : fixture::SDR_SPACE);
   const D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> output;
   ComPtr<IDXGISwapChain1> swapchain;
@@ -167,6 +202,7 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root) {
   Check(SUCCEEDED(gpu.device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&output)))
             && gpu.factory->CreateSwapChainForHwnd(output.Get(), hwnd, &desc, nullptr, nullptr, &swapchain) == S_OK
             && SUCCEEDED(swapchain.As(&physical)), "native VFG original HWND chain");
+  if (scrgb) Check(SUCCEEDED(physical->SetColorSpace1(space)), "select scRGB on the original window");
   HWND physical_hwnd = nullptr;
   Check(physical->GetHwnd(&physical_hwnd) == S_OK && physical_hwnd == hwnd, "native VFG swap chain HWND identity");
   const auto dxgi = GetModuleHandleW(L"dxgi.dll");
@@ -186,13 +222,15 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root) {
              << L" exe=\"" << executable.native() << L"\" dxgi=\"" << dxgi_image.native() << L"\"\n"
              << std::flush;
 
-  const auto before = gpu.Texture(WIDTH, HEIGHT, fixture::FORMAT);
-  const auto after = gpu.Texture(WIDTH, HEIGHT, fixture::FORMAT);
-  fixture::Upload(&gpu, before.Get(), MovingColor(304));
-  fixture::Upload(&gpu, after.Get(), MovingColor(344));
+  const auto before = gpu.Texture(WIDTH, HEIGHT, desc.Format);
+  const auto after = gpu.Texture(WIDTH, HEIGHT, desc.Format);
+  fixture::Upload(&gpu, before.Get(), MovingColor(304, scrgb));
+  fixture::Upload(&gpu, after.Get(), MovingColor(344, scrgb));
   gpu.Submit();
 
-  Case test{.physical = physical.Get()};
+  Case test{.physical = physical.Get(), .capture_gpu = (scrgb ? &gpu : nullptr), .output = output.Get()};
+  if (scrgb) Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&test.copy_ready))),
+                   "create physical scRGB readback fence");
   Case* idle = nullptr;
   Check(active.compare_exchange_strong(idle, &test), "only one native VFG fixture may run per process");
   std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> core(nullptr, &FreeLibrary);
@@ -222,7 +260,7 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root) {
   window = std::make_unique<vfg::AsyncWindow>(+[]() noexcept {
     return vfg::Settings{.enabled = true, .model = 1, .multiplier = 2};
   });
-  Check(window->Initialize(gpu.queue.Get(), output.Get(), physical.Get(), fixture::SDR_SPACE,
+  Check(window->Initialize(gpu.queue.Get(), output.Get(), physical.Get(), space,
                            sdk_root.c_str(), &RunWorker) == S_OK, "native VFG async intake initialization");
   worker_started = true;
 
@@ -270,7 +308,7 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root) {
     const backend::WindowFrameDx12 frame{.final_color = texture, .color_state = D3D12_RESOURCE_STATE_COMMON,
         .producer_fence = gpu.fence.Get(), .producer_value = gpu.serial, .source_epoch = EPOCH,
         .source_sequence = sequence, .color_version = sequence, .frame_time_ms = 200.f,
-        .color_space = fixture::SDR_SPACE, .enabled = true, .do_not_wait = true, .complete_base = texture};
+        .color_space = space, .enabled = true, .do_not_wait = true, .complete_base = texture};
     backend::WindowReceiptDx12 receipt;
     window->Prepare(frame, &receipt);
     const auto entry = trace::Qpc();
@@ -311,6 +349,22 @@ inline void Run(HWND hwnd, const std::filesystem::path& sdk_root) {
     const bool generated = (call.flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
     if (call.result == S_OK) {
       if (order.empty()) Check(!generated && run_end <= call.begin, "actual SDK call must precede the first actual B Present");
+      if (scrgb) {
+        if (generated) {
+          // The centers of the two stationary HDR patches survive PQ packing and unpacking.
+          for (UINT x : {12u, 36u}) {
+            std::array<uint16_t, 4> sample{};
+            Check(call.pixels.size() == static_cast<size_t>(WIDTH) * HEIGHT * sizeof(sample), "scRGB insert byte extent");
+            std::memcpy(sample.data(), call.pixels.data() + (12u * WIDTH + x) * sizeof(sample), sizeof(sample));
+            const uint16_t expected = x == 12 ? 0x4000 : 0x4400;
+            for (size_t c = 0; c < 3; ++c) {
+              Check(std::abs(int(sample[c]) - int(expected)) < 96, "physical I1 restored linear scRGB HDR patch");
+            }
+          }
+        } else {
+          Check(call.pixels == MovingColor(order.empty() ? 304 : 344, true), "physical B preserves every FP16 source bit");
+        }
+      }
       order += generated ? 'I' : 'B';
     }
     std::cout << "native_vfg dxgi begin_qpc=" << call.begin << " end_qpc=" << call.end << " sync=" << call.sync

@@ -36,14 +36,14 @@ int main(int argc, char** argv) {
         return 0;
       }
     }
-    if (argc == 3 && std::string_view(argv[1]) == "--native-intake") {
+    if (argc == 3 && (std::string_view(argv[1]) == "--native-intake" || std::string_view(argv[1]) == "--native-intake-scrgb")) {
       const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(
           CreateWindowExW(0, L"STATIC", L"NVIDIA VFG native intake fixture", WS_OVERLAPPEDWINDOW,
                           CW_USEDEFAULT, CW_USEDEFAULT, 980, 590, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),
           &DestroyWindow);
       d3d12_test::Check(window != nullptr, "native VFG fixture HWND");
       ShowWindow(window.get(), SW_SHOW);
-      standalone_vfg_native_intake_cases::Run(window.get(), argv[2]);
+      standalone_vfg_native_intake_cases::Run(window.get(), argv[2], std::string_view(argv[1]) == "--native-intake-scrgb");
       return 0;
     }
 #endif
@@ -63,7 +63,8 @@ int main(int argc, char** argv) {
                    "--ordered-input-only | --async-intake-only | --media-only | --fixed-window-only | "
                    "--double-busy-only | --cold-clocks-only]\n";
 #if defined(NR_NEXUS_DEV_CONTROL)
-      std::cerr << "       standalone_vfg_window_tests --native-same-pair-async <sdk-root>\n"
+      std::cerr << "       standalone_vfg_window_tests --native-intake[-scrgb] <sdk-root>\n"
+                   "       standalone_vfg_window_tests --native-same-pair-async <sdk-root>\n"
                    "       standalone_vfg_window_tests --native-same-pair-export-failure <sdk-root>\n"
                    "       standalone_vfg_window_tests --native-same-pair-d3d-observation-failure <sdk-root>\n";
 #endif
