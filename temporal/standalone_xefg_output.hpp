@@ -1716,14 +1716,37 @@ class SwapChain final : public IDXGISwapChain4 {
       int64_t present_enter = 0;
 #endif
       int64_t observed_entry = 0;
+      presentmon_writer::PresentReceipt presentmon_receipt;
       const auto result = standalone_xefg::sdk_direct::PresentRelay(this, interval, flags, [&] {
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (trace_relay) present_enter = OutputQpc();
 #endif
         if (receipt != nullptr && receipt->base.physical != nullptr) observed_entry = OutputQpc();
-        return (is_present1 ? physical_->Present1(interval, flags, parameters)
-                            : physical_->Present(interval, flags));
+        // The strict source receipt is valid only inside the actual SDK relay
+        // call. Preserve the SDK's incoming and outgoing Win32 error state.
+        if (receipt != nullptr) {
+          const auto incoming_error = GetLastError();
+          presentmon_receipt.Begin();
+          SetLastError(incoming_error);
+        }
+        const auto physical_result = (is_present1 ? physical_->Present1(interval, flags, parameters)
+                                                  : physical_->Present(interval, flags));
+        if (receipt != nullptr) {
+          const auto outgoing_error = GetLastError();
+          presentmon_receipt.End();
+          SetLastError(outgoing_error);
+        }
+        return physical_result;
       }, require_source);
+      if (presentmon_receipt && submitted != nullptr) {
+        const auto outgoing_error = GetLastError();
+        const bool base = submitted->role == Role::BASE;
+        presentmon_receipt.Publish(reinterpret_cast<uintptr_t>(physical_.Get()), result,
+            base ? presentmon_writer::Role::BASE : presentmon_writer::Role::GENERATED,
+            submitted->source.epoch, submitted->source.sequence, base ? 0 : submitted->position + 1,
+            presentmon_writer::Backend::XEFG_SDK_RELAY);
+        SetLastError(outgoing_error);
+      }
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (trace_relay && present_enter != 0) {
         TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGRelayPresent", TraceLoggingLevel(5),

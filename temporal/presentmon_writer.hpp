@@ -9,7 +9,7 @@
 namespace renodx::addons::dlss5::temporal_backend::presentmon_writer {
 
 enum class Role : uint8_t { BASE = 1, GENERATED = 2 };
-enum class Backend : uint8_t { VFG_SOFTWARE = 1, XEFG_SOFTWARE = 2 };
+enum class Backend : uint8_t { VFG_SOFTWARE = 1, XEFG_SOFTWARE = 2, XEFG_SDK_RELAY = 3 };
 
 inline TraceLoggingHProvider Provider() noexcept {
   TRACELOGGING_DEFINE_PROVIDER_STORAGE(
