@@ -297,6 +297,15 @@ Fixture 中 FG 模型／SDK 为替身：`same-stage-model-pair`、`same-stage-mi
 分别标记，参数与模型请求标 MOCK；XeFG resource lifecycle 是 WARP＋fake SDK MOCK，
 DLL 生命周期为 MOCK。NVIDIA GPU 资源通过不表示 NVIDIA NGX／XeFG SDK 已运行。
 
+## XeSS-FG CUDA 单算子微基准（NATIVE_GPU）
+
+准备本地 CUDA 工具和产品 fatbin 后，从项目根目录执行：
+
+    ./tools/test-xefg-cuda.ps1
+    ./tools/test-xefg-cuda.ps1 -CandidateFatbin tmp/path/candidate.fatbin -CandidateGeometry 'dcd8becf=8,2'
+
+不加载 Intel SDK 或游戏。以锁定的产品内核为 A，B 默认使用同一内核，也可以指定自行构建的候选。调度几何发生变化时，用 `层名称=tile 高度,grid z` 指定候选；只改变计算实现时无需此项。夹具直接在 CUDA 上交替进行 A/B，覆盖 13 种内核、14 个实际工作尺寸及带保护字的奇数尺寸、区域用例。`layers.stdout.log` 和 `results.json` 记录每层的 GPU 时间中位数／P95（µs）、输出差异和写入边界错误；补充用例仅检查正确性。`inputs.json` 记录测试和 fatbin 的实际 SHA-256。GPU 时间不包含完整 SDK、游戏渲染或排帧，不能用于推算实际 FPS。用于比较本项目自有 CUDA 代码和候选，不是独立 Tensor 算术数学参考。
+
 ## 独立 XeSS-FG 的 Tensor Core 和 Streamline
 
 从根目录执行。[准备依赖](../../README.md#zh-build)后，离线夹具直接使用锁定的本地输入，无需向游戏目录安装。普通和 DEV 的软件回归分别用 `./tools/run-tests.ps1 -Suite standalone-xefg -DevControlMode Off` 和 `-DevControlMode On`。其中 WARP 与模拟接口覆盖旧排帧回退、代理归属、快照退役、窗口重建和 Auto 计数。
