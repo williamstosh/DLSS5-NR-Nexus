@@ -2384,6 +2384,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "returning to the saved algorithm cancels its unfinished replacement");
         click_segment(find("open_fg_diagnostics").window->ID, "##fg_algorithm", fg_panel::kAlgorithmLabels[static_cast<size_t>(fg_panel::Algorithm::VFG)]);
         const auto repeated = runtime::ReadFgRouteIntent();
+        const auto rate_groups = [] {
+          namespace cfg = renodx::addons::dlss5::fg_route_config;
+          const auto raw = runtime::ReadFgRouteRaw();
+          std::array<std::optional<std::string>, 11> values;
+          constexpr std::array keys{"NRIndependentVFGMultiplier", "NRIndependentVFGDynamic", "NRIndependentVFGDynamicMaxMultiplier",
+              "NRIndependentVFGDynamicTargetLimit", "NRIndependentFGOutputFps", "NRDLSSMFGMultiplier", "NRDLSSMFGDynamic",
+              "NRDLSSMFGDynamicMaximum", "NRDLSSMFGDynamicTarget", "NRStreamlineLimiter", "NRStreamlineLimitFps"};
+          for (size_t i = 0; i < keys.size(); ++i) values[i] = cfg::Value(raw, keys[i]);
+          return values;
+        };
+        const auto before_rates = rate_groups();
         check(repeated.pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG)
                   && runtime::CompletePendingFgRoute(repeated.revision, fg_panel::Algorithm::VFG,
                       renodx::addons::dlss5::fg_route_recommendation::Method::NEXUS),
@@ -2391,6 +2402,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         settle();
         check(!runtime::ReadFgRouteIntent().pending_algorithm && runtime::ReadFgRouteIntent().route.backend == 2,
               "a matching receipt completes the request with the original independent backend ID");
+        check(rate_groups() == before_rates, "completing a VFG software recommendation preserves each route's raw rate, limit and absence");
+        select_route(fg_panel::Algorithm::VFG, "Streamline");
+        check(runtime::ReadFgRouteIntent().route.backend == 3 && runtime::ReadFgRouteIntent().route.model == 2
+                  && rate_groups() == before_rates, "switching back to VFG Streamline leaves both saved rate groups unchanged");
         select_route(fg_panel::Algorithm::FSR, "AMD FSR");
       }
       fit_settings_page();

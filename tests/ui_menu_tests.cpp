@@ -573,16 +573,6 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         constexpr rec::Capability low{rec::Support::SUPPORTED, rec::Reason::NONE, 1, rec::Support::UNSUPPORTED};
         constexpr rec::Capability soft{rec::Support::SUPPORTED, rec::Reason::NONE, 7, rec::Support::SUPPORTED};
         constexpr rec::RouteCapabilities vfg{low, {}, soft, {}};
-        namespace cfg = renodx::addons::dlss5::fg_route_config;
-        cfg::Changes transfer;
-        runtime::CarryFgRouteDemand(transfer, {{"NRDLSSMFGMultiplier","4"}}, {3,2}, {2,2}, rec::Algorithm::VFG);
-        check(transfer["NRIndependentVFGMultiplier"] == "4" && transfer["NRIndependentVFGDynamic"] == "0",
-              "an automatic move to standalone VFG retains the supported fixed demand");
-        transfer.clear();
-        runtime::CarryFgRouteDemand(transfer, {{"NRDLSSMFGDynamic","1"},{"NRDLSSMFGDynamicMaximum","5"},
-            {"NRDLSSMFGMultiplier","3"}}, {3,1}, {1,1}, rec::Algorithm::XESS);
-        check(transfer["NRIndependentXeFGDynamicMaxMultiplier"] == "5" && !transfer.contains("NRIndependentXeFGFrames"),
-              "native dynamic to software Auto carries the actual limit, not the dormant fixed multiplier");
         constexpr rec::RouteCapabilities unknown{}, vulkan{.nexus = {rec::Support::UNSUPPORTED, rec::Reason::WINDOW}};
         constexpr auto can_click = [](rec::Algorithm a, rec::RouteCapabilities caps, rec::Demand demand = {}) {
           return rec::AlgorithmClickSelects(a, caps, demand, rec::Recommend(a, caps, demand));
