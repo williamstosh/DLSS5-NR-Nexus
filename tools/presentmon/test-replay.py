@@ -28,7 +28,7 @@ def main():
             raise ValueError("An exact reference must contain unique nonempty scan identities")
 
     last = {}
-    remaining = displays = matched = lost = 0
+    remaining = displays = matched = lost = display_count = 0
     ended = False
     timing = []
     command = [args.exe.resolve(), "--etl", args.etl.resolve(), "--pid", str(args.pid), "--pcl"]
@@ -55,12 +55,17 @@ def main():
             assert len(fields) == 8 and remaining == 0 and start > last.get(chain, 0), line
             assert fields[4] in ("S", "D", "U"), line
             last[chain] = start
-            remaining = int(fields[5])
+            remaining = display_count = int(fields[5])
         else:
-            assert fields[1] == "D" and len(fields) == 16 and remaining > 0, line
+            assert fields[1] == "D" and len(fields) in (16, 21) and remaining > 0, line
             assert (chain, start) == tuple(map(int, fields[2:4])) and int(fields[4]) > 0, line
             if fields[8] == "O":
                 assert fields[4] == fields[15], line
+            if len(fields) == 21:
+                role, _, _, phase, backend = map(int, fields[16:21])
+                assert display_count == 1 and role in (1, 2) and backend in (1, 2, 3), line
+                assert (phase == 0) == (role == 1), line
+                assert fields[5] in ("U", "B" if role == 1 else "G") and fields[6] == "0", line
             remaining -= 1
             displays += 1
             if int(fields[6]):

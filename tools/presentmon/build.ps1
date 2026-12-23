@@ -1,6 +1,6 @@
 #requires -Version 7
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OutputDirectory, [string]$SourceCache)
+param([Parameter(Mandatory)][string]$OutputDirectory, [string]$SourceCache, [switch]$VerifyWriterMatch)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $output = [IO.Path]::GetFullPath($OutputDirectory)
@@ -55,7 +55,11 @@ try {
   [IO.File]::WriteAllLines((Join-Path $work compile.rsp),[string[]]@(($rsp -join ' ')),[Text.UnicodeEncoding]::new($false,$true))
   Push-Location $work
   try {
-    & $env:ComSpec /d /c ('call "{0}" x64 >nul && cl.exe @compile.rsp' -f $vc)
+    $compile = ('call "{0}" x64 >nul && cl.exe @compile.rsp' -f $vc)
+    if ($VerifyWriterMatch) {
+      $compile += (' && cl.exe /nologo /std:c++20 /EHsc /MT "{0}" /Fe:writer-test.exe && writer-test.exe' -f (Join-Path $PSScriptRoot test-writer.cpp))
+    }
+    & $env:ComSpec /d /c $compile
     if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $exe)) { throw 'Portable collector build failed' }
   } finally { Pop-Location }
   [IO.Directory]::CreateDirectory($output) | Out-Null

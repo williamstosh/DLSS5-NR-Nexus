@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cwchar>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string_view>
@@ -22,6 +23,9 @@ std::atomic<bool> stopping{}, pipe_failed{};
 std::map<PresentKey, std::shared_ptr<PresentEvent>> pending;
 std::map<uint64_t, uint64_t> last_emitted;
 uint64_t last_loss{}, last_check{}, live_loss{};
+uint64_t last_timing{}, last_display_emitted{};
+std::atomic<uint64_t> processed_watermark{}, flush_count{};
+std::atomic<ULONG> flush_last_error{};
 constexpr DWORD CHECK_MS = 100;
 bool replay_watermarks = false;
 
@@ -68,11 +72,27 @@ void OnBuffer(PMTraceSession& session) {
     requests.clear();
     native.clear();
     native_open.clear();
+    writer_pending.clear();
+    writer_roles.clear();
     sequence_owner.clear();
     last_emitted.clear();
     pending_inputs = 0;
     previous_ping = 0;
+    last_display_emitted = 0;
   }
+  const auto cutoff = (watermark > frequency * 3 ? watermark - frequency * 3 : 0);
+  std::erase_if(writer_pending, [&](const auto& marker) {
+    if (const auto key = MatchWriter(marker, native)) {
+      if (key->second > last_emitted[key->first]) {
+        auto [it, inserted] = writer_roles.try_emplace(*key, WriterAssignment{.marker = marker});
+        if (!inserted) {
+          it->second.ambiguous = true;
+        }
+      }
+      return true;
+    }
+    return marker.end < cutoff;
+  });
   // Independent scan evidence need not wait for PresentData's deferred completion.
   // Reserve successful native submissions in order, including those still awaiting
   // their scan, so a later verified packet cannot eclipse an older unresolved one.
@@ -90,6 +110,7 @@ void OnBuffer(PMTraceSession& session) {
   }
   bool wrote = false;
   uint64_t blocked_chain = 0;
+  uint64_t oldest_blocked = 0;
   for (auto it = pending.begin(); it != pending.end();) {
     const auto& p = *it->second;
     const PresentKey key{p.SwapChainAddress, p.PresentStartTime};
@@ -109,19 +130,43 @@ void OnBuffer(PMTraceSession& session) {
       continue;
     }
     const auto nr = native.find(key);
+    if (nr != native.end() && nr->second.end && nr->second.end + frequency / 4 > watermark) {
+      blocked_chain = key.first;
+      ++it;
+      continue;
+    }
     const auto verified = (nr != native.end() && Verified(nr->second) && p.ReportedPresentIds.size() <= 1);
     const auto group = groups.find(key);
     const auto candidate = group_candidates.find(key);
     const bool open_group = (candidate != group_candidates.end() && group == groups.end()
                                 && batches.contains(candidate->second) && !batches.at(candidate->second).invalid);
-    // Give a pending native submission and an explicitly begun marker batch
-    // their full deferral budget. Only settled receipts take the short path;
-    // an unresolved earlier packet blocks its own chain, not other windows.
+    // Keep the full deferral budget for a solitary unresolved submission.
+    // If a later, settled display has already been witnessed on this same
+    // chain, retire a 500ms-old unresolved prefix as U (or untyped actual
+    // displays). Never let that prefix hide all newer real observations.
     if (watermark - key.second < frequency * 2
         && (open_group || (p.IsLost && nr != native.end() && Submitted(nr->second) && !verified))) {
-      blocked_chain = key.first;
-      ++it;
-      continue;
+      bool later_display = false;
+      if (watermark - key.second >= frequency / 2) {
+        for (auto next = std::next(it); next != pending.end() && next->first.first == key.first; ++next) {
+          const auto& later = *next->second;
+          if (later.PresentStartTime + frequency / 4 > watermark) break;
+          const auto native_later = native.find(next->first);
+          if (native_later != native.end() && native_later->second.end + frequency / 4 > watermark) continue;
+          if ((native_later != native.end() && Verified(native_later->second) && later.ReportedPresentIds.size() <= 1)
+              || (!later.IsLost && later.FinalState == PresentResult::Presented
+                  && std::any_of(later.Displayed.begin(), later.Displayed.end(), [](const auto& d) { return d.second != 0; }))) {
+            later_display = true;
+            break;
+          }
+        }
+      }
+      if (!later_display) {
+        blocked_chain = key.first;
+        oldest_blocked = (!oldest_blocked ? key.second : (std::min)(oldest_blocked, key.second));
+        ++it;
+        continue;
+      }
     }
     auto reported = (p.IsLost || p.FinalState != PresentResult::Presented ? std::vector<std::pair<FrameType, uint64_t>>{} : p.Displayed);
     std::erase_if(reported, [](const auto& entry) { return entry.second == 0; });
@@ -154,6 +199,8 @@ void OnBuffer(PMTraceSession& session) {
         case FrameType::Repeated:    kind = 'R'; break;
         default:                     break;
       }
+      const auto raw_kind = kind;
+      char sdk_kind = 'U';
       uint64_t stamp = os_time, input = 0, token = 0;
       unsigned phase = 0, count = 0;
       int64_t vidpn = -1, layer = -1, id = -1;
@@ -177,6 +224,7 @@ void OnBuffer(PMTraceSession& session) {
           && batches.contains(group->second.token) && !batches.at(group->second.token).invalid && p.Runtime == Runtime::DXGI && vidpn != -2) {
         const auto& g = group->second;
         const auto expected = (g.phase == g.count ? 'B' : 'G');
+        sdk_kind = expected;
         if (kind == 'U' || kind == expected) {
           kind = expected;
           phase = g.phase;
@@ -189,21 +237,40 @@ void OnBuffer(PMTraceSession& session) {
           kind = 'U';
         }
       }
+      const WriterMarker* writer = nullptr;
+      if (displayed == 1 && p.Runtime == Runtime::DXGI && vidpn != -2) {
+        if (const auto hit = writer_roles.find(key); hit != writer_roles.end()) {
+          if (!hit->second.ambiguous) {
+            writer = &hit->second.marker;
+          }
+          const auto expected = (writer ? (writer->role == 1 ? 'B' : 'G') : 'U');
+          kind = ((raw_kind == 'U' || raw_kind == expected) && (sdk_kind == 'U' || sdk_kind == expected) ? expected : 'U');
+          // Writer roles do not turn an unrelated SDK marker into a complete
+          // output batch or a physical input-to-base latency association.
+          token = input = 0;
+          phase = count = 0;
+        }
+      }
       const auto os_stamp = (source == 'O' ? stamp : (os_time ? os_time : (verified && nr->second.corrected ? nr->second.corrected : (verified && nr->second.scan ? nr->second.scan : 0))));
-      std::printf("NPM1 D %llu %llu %llu %c %llu %d %c %lld %lld %lld %llu %u %u %llu\n",
+      std::printf("NPM1 D %llu %llu %llu %c %llu %d %c %lld %lld %lld %llu %u %u %llu",
                   key.first, key.second, stamp, kind, input, int(type), source, vidpn, layer, id, token, phase, count, os_stamp);
+      if (writer) {
+        std::printf(" %u %llu %llu %u %u", unsigned(writer->role), writer->epoch, writer->sequence, writer->phase, unsigned(writer->backend));
+      }
+      std::putchar('\n');
+      last_display_emitted = (std::max)({last_display_emitted, stamp, os_stamp});
     }
     last_emitted[key.first] = key.second;
     it = pending.erase(it);
     wrote = true;
   }
-  const auto cutoff = (watermark > frequency * 3 ? watermark - frequency * 3 : 0);
   std::erase_if(pulses, [&](const auto& e) { return e.second.record < cutoff; });
   std::erase_if(scan_ids, [&](const auto& e) { return e.second.second < cutoff; });
   std::erase_if(requests, [&](const auto& e) { return e.second.at < cutoff; });
   std::erase_if(sequence_owner, [&](const auto& e) { return e.second.second < cutoff; });
   std::erase_if(native_open, [&](const auto& e) { return e.second.second < cutoff; });
   std::erase_if(native, [&](const auto& e) { return e.first.second < cutoff; });
+  std::erase_if(writer_roles, [&](const auto& e) { return e.first.second < cutoff; });
   // Retire dead swapchains without allowing exceptionally late PM completions
   // to reopen an already retired chain as new current HUD data.
   if (watermark > frequency * 60) {
@@ -211,6 +278,18 @@ void OnBuffer(PMTraceSession& session) {
     std::erase_if(last_emitted, [&](const auto& entry) { return entry.second && entry.second < old; });
   }
   Prune();
+  if (session.mIsRealtimeSession && watermark != UINT64_MAX - frequency) {
+    processed_watermark.store(watermark, std::memory_order_relaxed);
+    const auto tick = GetTickCount64();
+    if (tick - last_timing >= 1000) {
+      last_timing = tick;
+      LARGE_INTEGER now{};
+      QueryPerformanceCounter(&now);
+      std::printf("NPM1 TIMING %llu %llu %llu %llu %llu %lu\n", uint64_t(now.QuadPart), watermark,
+                  last_display_emitted, oldest_blocked, flush_count.load(std::memory_order_relaxed), flush_last_error.load(std::memory_order_relaxed));
+      wrote = true;
+    }
+  }
   if ((wrote || loss) && std::fflush(stdout) != 0) {
     pipe_failed = true;
   }
@@ -313,6 +392,7 @@ int wmain(int argc, wchar_t** argv) {
   });
   const auto stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
   const auto monitor_stdin = (!etl && GetFileType(stdin_handle) == FILE_TYPE_PIPE);
+  uint64_t last_flush = GetTickCount64();
   while (!done && !pipe_failed) {
     if (target && WaitForSingleObject(target, CHECK_MS) != WAIT_TIMEOUT) {
       break;
@@ -324,6 +404,21 @@ int wmain(int argc, wchar_t** argv) {
       DWORD available = 0;
       if (!PeekNamedPipe(stdin_handle, nullptr, 0, nullptr, &available, nullptr) || available) {
         break;
+      }
+    }
+    if (target && GetTickCount64() - last_flush >= 250) {
+      LARGE_INTEGER now{};
+      QueryPerformanceCounter(&now);
+      const auto progress = processed_watermark.load(std::memory_order_relaxed);
+      if (!progress || (uint64_t(now.QuadPart) > progress && uint64_t(now.QuadPart) - progress > frequency / 2)) {
+        struct : EVENT_TRACE_PROPERTIES {
+          wchar_t name[256];
+        } properties{};
+        properties.Wnode.BufferSize = sizeof(properties);
+        properties.LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        flush_last_error.store(ControlTraceW(session.mSessionHandle, nullptr, &properties, EVENT_TRACE_CONTROL_FLUSH), std::memory_order_relaxed);
+        flush_count.fetch_add(1, std::memory_order_relaxed);
+        last_flush = GetTickCount64();
       }
     }
   }

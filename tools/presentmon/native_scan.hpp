@@ -2,17 +2,32 @@
 // when a trace omits unrelated compositor events even though its scan was recorded.
 #pragma once
 #include "capture_evidence.hpp"
+#include "writer_decode.hpp"
 
 namespace nexus {
 struct NativeReceipt {
   uint64_t mpo_at{}, mpo_id{}, whole{}, corrected{}, hwnd{}, end{}, packet_qpc{}, window_qpc{}, flip_qpc{}, scan{}, flip_id{};
-  uint32_t mpo_tid{}, mpo_token{}, seq{}, source{}, status{}, n_packets{}, n_windows{}, n_flips{};
+  uint32_t call_tid{}, mpo_tid{}, mpo_token{}, seq{}, source{}, status{}, n_packets{}, n_windows{}, n_flips{};
   Plane plane{};
-  bool ok{}, kernel_ok{}, ambiguous{};
+  bool ok{}, kernel_ok{}, ambiguous{}, call_ambiguous{};
 };
 inline std::map<DWORD, PresentKey> native_open;
 inline std::map<PresentKey, NativeReceipt> native;
 inline std::map<uint32_t, PresentKey> sequence_owner;
+struct WriterAssignment {
+  WriterMarker marker;
+  bool ambiguous{};
+};
+inline std::vector<WriterMarker> writer_pending;
+inline std::map<PresentKey, WriterAssignment> writer_roles;
+
+inline void CaptureWriter(EVENT_RECORD* event) {
+  if (event->EventHeader.ProcessId != target_pid) return;
+  if (auto marker = DecodeWriter(event)) {
+    watermark = (std::max)(watermark, uint64_t(event->EventHeader.TimeStamp.QuadPart));
+    writer_pending.push_back(*marker);
+  }
+}
 
 struct Pulse {
   uint64_t stamp{}, record{};
@@ -39,11 +54,16 @@ inline void NativeCall(const EVENT_HEADER& h, uint64_t chain, bool start, bool o
   watermark = (std::max)(watermark, q);
   if (start) {
     const PresentKey key{chain, q};
+    bool nested = false;
     if (auto it = native_open.find(h.ThreadId); it != native_open.end()) {
       native[it->second].ambiguous = true;
+      native[it->second].call_ambiguous = true;
+      nested = true;
     }
     native_open[h.ThreadId] = key;
-    native.try_emplace(key);
+    auto [entry, inserted] = native.try_emplace(key);
+    entry->second.call_tid = h.ThreadId;
+    entry->second.call_ambiguous = nested || !inserted;
   } else if (const auto it = native_open.find(h.ThreadId); it != native_open.end()) {
     auto& r = native[it->second];
     r.end = q;

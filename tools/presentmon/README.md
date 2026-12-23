@@ -44,8 +44,10 @@ that drain. Realtime ETW buffers have a one-second flush interval in addition
 to the event-clock settlement time. An independently settled native receipt
 can be published after 250ms; an unresolved earlier submission or incomplete
 marker batch keeps its own chain ordered until settlement or the two-second
-deferral deadline. A consumer still rejects observations that actually arrive
-too late.
+deferral deadline. When a newer settled display on that chain is already
+witnessed, a still-unresolved prefix can be finalized as unknown after 500ms,
+without manufacturing a missing display or a generation phase. A consumer
+still rejects observations that actually arrive too late.
 
 The input marker option affects latency sampling only. Output markers can identify
 a complete NVIDIA batch in either mode. No frame type is assigned merely because a
@@ -71,6 +73,17 @@ NPM1 D chain present_start_qpc display_qpc B|G|R|U input_qpc raw_type H|O source
   full, same-thread NVIDIA output-marker batch whose native DXGI calls were
   individually enclosed and successful. An ordinary Present is not a generation
   group, and an untyped frame is not assumed to be an application frame.
+* An independent Nexus software writer may append five decimal fields after
+  `os_qpc`: `writer_role source_epoch source_sequence source_phase backend`.
+  Role 1 is base (phase 0); role 2 is generated (positive phase). Backend 1 is
+  independent VFG software; backend 2 is independent XeSS software; backend 3
+  is a strictly identified independent XeSS SDK relay submission. The
+  collector requires the provider's actual physical chain and exactly one
+  successful, same-PID/TID DXGI call enclosed in its measured call interval.
+  Separate OS display evidence still determines whether it was shown.
+  Contradictory roles remain unknown; the raw PresentData type and writer
+  evidence remain separate. Writer roles do not supply a complete SDK group
+  count or PCL. `build.ps1 -VerifyWriterMatch` runs the CPU matching tests.
 * H: the actual adapter, source, layer and scan ID were linked through
   kernel events; `FrameQPCTime` comes from the matching VSync frame number.
   O: OS/driver/compositor timing, including corrected driver scheduling or a
@@ -83,3 +96,12 @@ NPM1 D chain present_start_qpc display_qpc B|G|R|U input_qpc raw_type H|O source
   phase of a verified batch on the hardware timeline. It is not NVIDIA overlay
   latency. A subscriber must verify display-phase coverage before aggregating
   a batch or publishing its physical base-frame latency.
+
+During realtime capture a periodic `NPM1 TIMING` record reports the collector's
+QPC clock, latest processed event watermark, latest emitted display timestamp,
+oldest native/marker-deferred submission start (or zero), count of explicit
+own-session flush attempts and the last flush's Win32 result. These are
+transport diagnostics, not frame samples. When the processed watermark is
+more than 500ms behind the live clock, the controller requests a flush on its
+own ETW session, at most once per 250ms. The event timestamps and consumer
+freshness limits are unchanged.
