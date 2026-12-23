@@ -42452,11 +42452,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       DrawDiagnostics(verdict, runtime);
       DrawIssueReport(runtime);
     } else {
-      char hotkeys[128];
-      std::snprintf(hotkeys, sizeof(hotkeys), ui::Tr(ui::text::kHotkeysHint),
-                    VirtualKeyName(toggle_hotkey.load()).c_str(),
-                    VirtualKeyName(screenshot_hotkey.load()).c_str());
-      if (ui::SectionHeader(ui::text::kHotkeys, hotkeys, ui::text::kResetHotkeys,
+      if (ui::SectionHeader(ui::text::kHotkeys, nullptr, ui::text::kResetHotkeys,
                             AnyModified({kHotkeySettings}), &reset)) {
         DrawSectionHotkeys(text);
       }

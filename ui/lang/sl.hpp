@@ -467,8 +467,6 @@ inline constexpr Translation kSl[] = {
     {"ReShade overlay", "Prekrivni meni ReShade"},
     {"Hotkeys & screenshots",
      "Bli\xc5\xbenjice in posnetki"},
-    {"%s toggle | %s screenshot",
-     "%s preklop | %s posnetek"},
     {"Reset hotkeys",
      "Ponastavi bli\xc5\xbenjice"},
     {"Diagnostics",

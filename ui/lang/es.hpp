@@ -467,8 +467,6 @@ inline constexpr Translation kEs[] = {
     {"ReShade overlay", "Interfaz superpuesta de ReShade"},
     {"Hotkeys & screenshots",
      "Atajos y capturas"},
-    {"%s toggle | %s screenshot",
-     "%s alternar | %s captura"},
     {"Reset hotkeys",
      "Restablecer atajos"},
     {"Diagnostics",

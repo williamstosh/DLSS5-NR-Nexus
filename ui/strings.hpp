@@ -460,8 +460,6 @@ inline constexpr const char* kPerformanceHint = "stacking, resolution, upsamplin
 inline constexpr const char* kResetPerformance =
     "Reset Multi-Pass";
 inline constexpr const char* kHotkeys = "Hotkeys & screenshots";
-// The Hotkeys header's hint: the toggle key, then the screenshot key.
-inline constexpr const char* kHotkeysHint = "%s toggle | %s screenshot";
 inline constexpr const char* kResetHotkeys = "Reset hotkeys";
 inline constexpr const char* kDiagnostics = "Diagnostics";
 inline constexpr const char* kDiagnosticsHint = "counters, support report";

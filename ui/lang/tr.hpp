@@ -467,8 +467,6 @@ inline constexpr Translation kTr[] = {
     {"ReShade overlay", "ReShade ekran katmanı"},
     {"Hotkeys & screenshots",
      "K\xc4\xb1sayollar ve ekran g\xc3\xb6r\xc3\xbcnt\xc3\xbcleri"},
-    {"%s toggle | %s screenshot",
-     "%s a\xc3\xa7/kapat | %s ekran g\xc3\xb6r\xc3\xbcnt\xc3\xbcs\xc3\xbc"},
     {"Reset hotkeys",
      "K\xc4\xb1sayollar\xc4\xb1 s\xc4\xb1" "f\xc4\xb1rla"},
     {"Diagnostics",

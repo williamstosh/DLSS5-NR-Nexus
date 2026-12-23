@@ -467,8 +467,6 @@ inline constexpr Translation kPtBr[] = {
     {"ReShade overlay", "Sobreposição do ReShade"},
     {"Hotkeys & screenshots",
      "Atalhos e capturas"},
-    {"%s toggle | %s screenshot",
-     "%s alternar | %s captura"},
     {"Reset hotkeys",
      "Redefinir atalhos"},
     {"Diagnostics",

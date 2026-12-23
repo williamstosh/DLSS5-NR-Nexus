@@ -467,8 +467,6 @@ inline constexpr Translation kDe[] = {
     {"ReShade overlay", "ReShade-Overlay"},
     {"Hotkeys & screenshots",
      "Tasten & Screenshots"},
-    {"%s toggle | %s screenshot",
-     "%s umschalten | %s Screenshot"},
     {"Reset hotkeys",
      "Tasten zur\xc3\xbc" "cksetzen"},
     {"Diagnostics",

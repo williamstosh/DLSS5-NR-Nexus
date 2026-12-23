@@ -467,8 +467,6 @@ inline constexpr Translation kIt[] = {
     {"ReShade overlay", "Overlay di ReShade"},
     {"Hotkeys & screenshots",
      "Tasti rapidi e screenshot"},
-    {"%s toggle | %s screenshot",
-     "%s attiva/disattiva | %s screenshot"},
     {"Reset hotkeys",
      "Ripristina tasti rapidi"},
     {"Diagnostics",

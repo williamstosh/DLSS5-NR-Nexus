@@ -467,8 +467,6 @@ inline constexpr Translation kFr[] = {
     {"ReShade overlay", "Interface de ReShade"},
     {"Hotkeys & screenshots",
      "Raccourcis et captures"},
-    {"%s toggle | %s screenshot",
-     "%s activer | %s capture"},
     {"Reset hotkeys",
      "Réinit. raccourcis"},
     {"Diagnostics",
