@@ -42182,7 +42182,6 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
         ImGui::EndTable();
       }
     } else if (ui_menu_page == static_cast<int>(PanelPage::FRAME_GENERATION)) {
-      ui::SectionCaption("Frame generation", nullptr, false, true);
       DrawFrameGenerationSettings(runtime, text);
     } else if (ui_menu_page == 1) {
       preset_ui::DrawEntry(true);
