@@ -315,7 +315,13 @@ std::map<std::pair<std::string, std::string>, std::string> cache;
 std::string dropped_key;
 // Locked by the production configuration wrapper around the add-on API.
 bool defer_fg_switch = false;
-std::optional<std::string> deferred_fg_switch;
+std::optional<std::string> deferred_fg_switch, deferred_guide;
+std::optional<std::string>* DeferredFgKey(std::string_view key) {
+  if (!defer_fg_switch) return nullptr;
+  if (key == "NRIndependentFG") return &deferred_fg_switch;
+  if (key == "NRTemporalGuideEstimation") return &deferred_guide;
+  return nullptr;
+}
 
 void FlushCache() {
   std::ofstream ini("ReShade.ini", std::ios::binary | std::ios::trunc);
@@ -334,9 +340,8 @@ void FlushCache() {
 }  // namespace configuration_fixture
 extern "C" __declspec(dllexport) bool ReShadeGetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, char* value, size_t* size) {
-  if (configuration_fixture::defer_fg_switch && std::string_view(key) == "NRIndependentFG"
-      && configuration_fixture::deferred_fg_switch) {
-    const auto& staged = *configuration_fixture::deferred_fg_switch;
+  if (const auto* entry = configuration_fixture::DeferredFgKey(key); entry && *entry) {
+    const auto& staged = **entry;
     if (value && *size >= staged.size() + 1) std::memcpy(value, staged.c_str(), staged.size() + 1);
     *size = staged.size() + 2;
     return true;
@@ -379,8 +384,8 @@ unsigned configuration_writes = 0;
 extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, const char* value) {
   ++configuration_writes;
-  if (configuration_fixture::defer_fg_switch && std::string_view(key) == "NRIndependentFG" && value) {
-    configuration_fixture::deferred_fg_switch = value;
+  if (auto* entry = configuration_fixture::DeferredFgKey(key); entry && value) {
+    *entry = value;
     return;
   }
   if (configuration_fixture::dropped_key == key) return;

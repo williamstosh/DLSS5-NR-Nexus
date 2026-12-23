@@ -6,7 +6,7 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
                               const fg_route_config::LegacyMfgCandidate* promoted = nullptr,
                               const std::atomic_bool* window_valid = nullptr, bool require_disk = false,
                               const fg_route_config::Raw* expected = nullptr, std::optional<uint64_t> load_epoch = {},
-                              std::function<void()>* cache_accepted = nullptr) {
+                              std::function<void()>* cache_accepted = nullptr, std::vector<FgEditJob>* joined = nullptr) {
   using namespace fg_route_config;
   const auto path = ReShadeBaseDirectory() / L"ReShade.ini";
   static std::shared_mutex transaction_mutex;
@@ -55,6 +55,7 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
     for (const auto& [key, value] : target) if (Value(actual, key) != value) return false;
     return true;
   };
+  std::vector<Raw> intermediate;
   bool disk_verified = !require_disk;
   std::optional<Disk> observed;
   const auto cache_matches = [&] {
@@ -65,26 +66,70 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
     // Leave the render thread and its cached request free while awaiting that receipt.
     // A host flush may publish earlier verified cache writes (e.g. the Tensor
     // upgrade) together with this window's edit, or immediately before it.
-    if (cache_accepted && *cache_accepted) {
-      fg_route_state.completions.emplace_back([callback = std::move(*cache_accepted), load_epoch] {
+    const bool interactive = cache_accepted && *cache_accepted && joined;
+    const auto publish_request = [&](std::function<void()>& callback) {
+      fg_route_state.completions.emplace_back([callback = std::move(callback), load_epoch] {
         if (load_epoch && *load_epoch == fg_route_state.load_epoch.load(std::memory_order_acquire)) callback();
       });
-    }
+    };
+    if (cache_accepted && *cache_accepted) publish_request(*cache_accepted);
     const auto prior_cache = fg_route_state.raw;
     auto desired = prior_cache;
     Overlay(&desired, changes);
+    const auto recognized = [&](const Disk& actual, uint32_t mask) {
+      return MayWrite(disk->raw, prior_cache, actual, mask, kConfigVersion)
+          || MayWrite(prior_cache, desired, actual, mask, kConfigVersion)
+          || std::ranges::any_of(intermediate, [&](const auto& raw) { return MayWrite(raw, desired, actual, mask, kConfigVersion); });
+    };
+    using Clock = std::chrono::steady_clock;
+    auto deadline = Clock::now() + std::chrono::seconds(4);
     lock.unlock();
-    for (unsigned attempt = 0; attempt != 40; ++attempt) {
+    while (Clock::now() < deadline) {
+      const auto wake_revision = fg_route_state.revision.load(std::memory_order_acquire);
       if ((window_valid && !window_valid->load(std::memory_order_acquire))
           || (expected_revision && !CurrentFgRouteRevision(*expected_revision)) || !same_load() || shutting_down.load() || !cache_matches()) break;
       observed = ReadDisk(path, kConfigSection);
-      if (observed) {
-        if (!MayWrite(disk->raw, prior_cache, *observed, groups, kConfigVersion)
-            && !MayWrite(prior_cache, desired, *observed, groups, kConfigVersion)) break;
-        disk_verified = SameGroup(observed->raw, desired, groups);
-        if (disk_verified) break;
+      if (observed && !recognized(*observed, groups)) break;
+      if (observed && SameGroup(observed->raw, desired, groups)) {
+        disk_verified = true;
+        break;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      lock.lock();
+      // Only consecutive live edits share a flush. Restore, migration, and route selections remain ordered barriers.
+      auto& queue = fg_route_state.edits;
+      if (interactive && observed && !desired.contains(PENDING_EDIT) && !queue.empty() && queue.front().joinable
+          && queue.front().load_epoch == *load_epoch && same_load() && fg_route_state.writable) {
+        auto mask = groups;
+        for (const auto& [key, value] : queue.front().changes) mask |= Groups(key);
+        const bool known_cache = std::ranges::all_of(keys, [&](const auto& key) {
+          if (!(key.groups & mask)) return true;
+          auto value = ReadPresentRestoreRaw(key.name);
+          return value == Value(desired, key.name) || (!changes.contains(key.name) && value == Value(fg_route_state.disk, key.name));
+        });
+        if (known_cache && recognized(*observed, mask)) {
+          joined->push_back(std::move(queue.front()));
+          queue.pop_front();
+          auto& next = joined->back();
+          intermediate.push_back(desired);
+          groups = mask;
+          // A partial write also belongs to this batch's rollback. Save originals before changing the host.
+          for (const auto& [key, value] : next.changes) {
+            const auto current = ReadPresentRestoreRaw(key.c_str());
+            backup.try_emplace(key, current);
+            changes.insert_or_assign(key, value);
+            if (current != value) configuration::Set(nullptr, kConfigSection, key.c_str(), value ? value->c_str() : nullptr);
+          }
+          Overlay(&desired, next.changes);
+          if (cache_matches()) publish_request(next.cache_accepted);
+          deadline = Clock::now() + std::chrono::seconds(4);
+          lock.unlock();
+          continue;
+        }
+      }
+      fg_route_state.edit_arrived.wait_for(lock, std::chrono::milliseconds(100), [&] {
+        return fg_route_state.revision.load(std::memory_order_acquire) != wake_revision;
+      });
+      lock.unlock();
     }
     lock.lock();
     if (!same_load() || (expected_revision && !CurrentFgRouteRevision(*expected_revision))) disk_verified = false;
@@ -110,7 +155,10 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
       // that disk value in the shared host cache rather than replaying stale data.
       if (observed) {
         const auto external = Value(observed->raw, saved_key);
-        if (external != Value(disk->raw, saved_key) && external != changes.at(saved_key)) {
+        const bool own_intermediate = std::ranges::any_of(intermediate, [&](const auto& stage) {
+          return SameGroup(stage, observed->raw, groups);
+        });
+        if (external != Value(disk->raw, saved_key) && external != changes.at(saved_key) && !own_intermediate) {
           if (actual == changes.at(saved_key)) {
             configuration::Set(nullptr, kConfigSection, saved_key.c_str(), external ? external->c_str() : nullptr);
           }

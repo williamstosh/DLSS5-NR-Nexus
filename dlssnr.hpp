@@ -42,6 +42,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <condition_variable>
 #include <shared_mutex>
 #include <span>
 #include <sstream>
@@ -2803,6 +2804,7 @@ struct FgRenderScope {
 struct FgEditJob {
   fg_route_config::Changes changes;
   std::function<void()> cache_accepted;
+  bool joinable = false;
   std::function<void(bool)> completed;
   std::optional<fg_route_config::Raw> expected;
   std::shared_ptr<fg_route_config::Changes> restored;
@@ -2834,6 +2836,7 @@ struct FgMenuRequest {
 
 struct FgRouteState {
   std::shared_mutex mutex;
+  std::condition_variable_any edit_arrived;
   std::deque<FgEditJob> edits;
   std::deque<std::function<void()>> completions;
   fg_route_config::Raw disk;
@@ -2915,8 +2918,10 @@ inline bool ExternalIndependentFgGuideFeedEnabled() {
 inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {},
                         std::optional<fg_route_config::Raw> expected = {}, std::shared_ptr<fg_route_config::Changes> restored = {},
                         std::optional<uint64_t> auto_revision = {}, std::function<void()> cache_accepted = {}) {
+  bool joinable = cache_accepted && !expected && !restored && !auto_revision;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (dev_fg_commit_receipt) {
+    joinable = false;  // DEV requested a separate durable receipt for this command.
     auto receipt = std::make_shared<std::optional<bool>>();
     *dev_fg_commit_receipt = receipt;
     completed = [callback = std::move(completed), receipt = std::move(receipt)](bool applied) {
@@ -2941,10 +2946,11 @@ inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(boo
         if (fg_route_state.menu_edits.erase(edit_id)) RefreshFgMenuRequestLocked();
       };
     }
-    fg_route_state.edits.push_back({.changes = std::move(changes), .cache_accepted = std::move(cache_accepted), .completed = std::move(completed), .expected = std::move(expected),
+    fg_route_state.edits.push_back({.changes = std::move(changes), .cache_accepted = std::move(cache_accepted), .joinable = joinable, .completed = std::move(completed), .expected = std::move(expected),
                                     .restored = std::move(restored), .load_epoch = fg_route_state.load_epoch.load()});
     if (auto_revision) last_auto_queue_revision = fg_route_state.intent.revision;
   }
+  fg_route_state.edit_arrived.notify_one();
   const std::unique_lock lock(independent_fg_saved.mutex);
   ++independent_fg_saved.revision;
   independent_fg_saved.next_disk_check_ns.store(0, std::memory_order_release);
@@ -34611,21 +34617,26 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
     if (edit) {
       const auto* expected = (edit->expected ? &*edit->expected : nullptr);
       bool applied = true;
+      std::vector<FgEditJob> joined;
       if (edit->restored) {
         for (auto& group : fg_route_config::UndoGroups(edit->changes)) {
           if (WriteFgRouteGroup(group, 0, {}, nullptr, nullptr, true, expected, edit->load_epoch)) edit->restored->merge(group);
           else applied = false;
         }
       } else {
-        applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true, expected, edit->load_epoch, &edit->cache_accepted);
+        applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true, expected, edit->load_epoch, &edit->cache_accepted, edit->joinable ? &joined : nullptr);
       }
       const std::unique_lock lock(fg_route_state.mutex);
       fg_route_state.edit_in_flight = false;
-      if (edit->completed) {
-        fg_route_state.completions.emplace_back([callback = std::move(edit->completed), applied, epoch = edit->load_epoch] {
+      const auto complete = [&](FgEditJob& job) {
+        if (job.completed) fg_route_state.completions.emplace_back([callback = std::move(job.completed), applied, epoch = job.load_epoch] {
           callback(applied && epoch == fg_route_state.load_epoch.load(std::memory_order_acquire));
         });
-      }
+      };
+      // The host persists the burst as one snapshot. Unwind live values newest first on failure.
+      if (!applied) for (auto i = joined.rbegin(); i != joined.rend(); ++i) complete(*i);
+      complete(*edit);
+      if (applied) for (auto& job : joined) complete(job);
     }
     if (delivery) {
       const auto& [request, candidate, window_valid] = *delivery;

@@ -2039,6 +2039,60 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(runtime::kSetIndependentFg.Get() == 0.f && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "0"
                   && !runtime::FgConfigurationPending() && shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING))),
               "lost cache edit restores the previous actual setting, disk value and FG menu");
+
+        // Three real gestures before one host flush: FG on, another live setting off, then the same FG key off.
+        // Read the add-on's generator and guide requests, independently of its rendered pending projection.
+        const auto burst = [&](bool flush) {
+          const auto old_guide = runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation");
+          check(old_guide == "1" && runtime::kSetIndependentFg.Get() == 0.f, "known starting state for burst");
+          {
+            std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
+            configuration_fixture::deferred_fg_switch.reset();
+            configuration_fixture::deferred_guide.reset();
+            configuration_fixture::defer_fg_switch = true;
+          }
+          const auto begin = Clock::now();
+          const auto gesture = [&](const runtime::Setting& setting, const auto& reached) {
+            const auto start = Clock::now();
+            click_in_overlay(items.at(toggle_id(setting)));
+            while (!reached() && Clock::now() - start < std::chrono::milliseconds(750)) {
+              runtime::PumpFgConfiguration();
+              std::this_thread::yield();
+            }
+            check(reached() && runtime::FgConfigurationPending(), "each live request precedes the outstanding disk receipt");
+            return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+          };
+          const double first = gesture(runtime::kSetIndependentFg, [] { return runtime::RequestedIndependentFgEnabled(); });
+          const double second = gesture(runtime::kSetTemporalGuideEstimation, [] { return !runtime::TemporalGuideEstimationEnabled(); });
+          const double third = gesture(runtime::kSetIndependentFg, [] { return runtime::kSetIndependentFg.Get() == 0.f; });
+          namespace cfg = renodx::addons::dlss5::fg_route_config;
+          const auto disk = cfg::ReadDisk(std::filesystem::current_path() / "ReShade.ini", runtime::kConfigSection);
+          check(disk && cfg::Value(disk->raw, "NRIndependentFG") == "0"
+                    && cfg::Value(disk->raw, "NRTemporalGuideEstimation") == old_guide,
+                "original physical file unchanged through both distinct and repeated clicks");
+          if (flush) std::this_thread::sleep_until(begin + std::chrono::milliseconds(1050));
+          {
+            std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
+            check(configuration_fixture::deferred_fg_switch == "0" && configuration_fixture::deferred_guide == "0",
+                  "one host cache holds latest request for both controls");
+            if (flush) check(WritePrivateProfileStringA(runtime::kConfigSection, "NRTemporalGuideEstimation", "0", ".\\ReShade.ini") != 0,
+                             "flush final changed guide request; FG final value already equals its physical entry");
+            configuration_fixture::defer_fg_switch = false;
+            configuration_fixture::deferred_fg_switch.reset();
+            configuration_fixture::deferred_guide.reset();
+          }
+          settle();
+          check(runtime::kSetIndependentFg.Get() == 0.f && runtime::TemporalGuideEstimationEnabled() == !flush
+                    && runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation") == (flush ? "0" : "1"),
+                "successful burst retains final choices; rejected burst unwinds same-key and distinct changes");
+          std::printf("FG burst %s: actual requests %.2f / %.2f / %.2f ms; final disk/result %.2f ms\n",
+                      flush ? "saved" : "rejected", first, second, third,
+                      std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
+        };
+        burst(false);
+        burst(true);
+        click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
+        settle();
       } else {
         toggle_fg(false);
       }
