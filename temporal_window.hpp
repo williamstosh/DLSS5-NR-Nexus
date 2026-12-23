@@ -68,10 +68,28 @@ inline temporal_backend::dynamic_fg::Options ConfiguredXeFGDynamic() noexcept {
           .target_as_limit = independent_xefg_dynamic_target_limit.load(std::memory_order_relaxed) != 0};
 }
 
+inline fg_route_recommendation::Demand ReadFgRouteDemand(fg_route_recommendation::Algorithm algorithm) {
+  thread_local uint64_t cached_revision = UINT64_MAX;
+  thread_local std::array<fg_route_recommendation::Demand, 4> demands{};
+  if (cached_revision != fg_route_state.revision.load(std::memory_order_acquire)) {
+    const std::shared_lock lock(fg_route_state.mutex);
+    const auto& intent = fg_route_state.intent;
+    for (size_t i = 0; i < demands.size(); ++i) {
+      demands[i] = fg_route_demand::Read(fg_route_state.raw, intent.route,
+          static_cast<fg_route_recommendation::Algorithm>(i)).demand;
+    }
+    cached_revision = intent.revision;
+  }
+  return demands[static_cast<size_t>(algorithm)];
+}
+
 struct InitialMfgPreferences {
   bool implicit_xess = false;
   bool fixed = false;
   bool dynamic = false;
+  std::optional<uint32_t> pending_algorithm;
+  fg_route_config::Route route;
+  uint64_t revision = 0;
 };
 
 inline InitialMfgPreferences ReadInitialMfgPreferences() noexcept {
@@ -81,9 +99,10 @@ inline InitialMfgPreferences ReadInitialMfgPreferences() noexcept {
   if (last != revision) {
     const std::shared_lock lock(fg_route_state.mutex);
     const auto& intent = fg_route_state.intent;
-    preferences = {.implicit_xess = intent.ImplicitXeSS(),
+    preferences = {.implicit_xess = (!intent.pending_algorithm && intent.ImplicitXeSS()),
         .fixed = fg_route_state.raw.contains(ui::independent_fg_panel::kDlssMfgMultiplierKey),
-        .dynamic = fg_route_state.raw.contains("NRDLSSMFGDynamic")};
+        .dynamic = fg_route_state.raw.contains("NRDLSSMFGDynamic"),
+        .pending_algorithm = intent.pending_algorithm, .route = intent.route, .revision = intent.revision};
     last = intent.revision;
   }
   return preferences;
@@ -4558,6 +4577,7 @@ inline std::filesystem::path VfgSdkDirectory(const std::filesystem::path& assets
 struct VfgStreamlineCreate {
   std::filesystem::path directory;
   uint32_t startup_maximum = 0;
+  std::shared_ptr<InitialXeSSAdmission> initial;
   // The DXGI frontend owns the writer. A Vulkan adapter can query its
   // confirmed output counters while retaining that frontend.
   temporal_backend::standalone_vfg::AsyncWindow* writer = nullptr;
@@ -4602,6 +4622,11 @@ inline temporal_backend::WindowResult CreateStandaloneVfg(const temporal_backend
       auto& session = pending.session;
       session = NexusStreamlineSession::Acquire(streamline->directory, output_queue, false, native_dx12, true,
           &ReadDlssMfgDynamic, streamline->startup_maximum);
+      if (streamline->initial && !session->host.Initialized()) {
+        streamline->initial->session = session;
+        streamline->initial->model_maximum = ui::independent_fg_panel::kMaxVfgMultiplier - 1;
+        session->initial_admission = streamline->initial;
+      }
       session->EnableLiveMultiplier(true, {}, &ReadStreamlineReflexLimit);
       const auto result = session->Create(factory.Get(), output_queue, info->window, info->description,
                                           info->fullscreen, temporal_dxgi::internal_restrict_output, &native);
@@ -4689,13 +4714,13 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunct
 
 // No preference is saved here. Exclude a private writer only on actual negative evidence;
 // the chosen backend's normal initialization must still establish its own output.
-inline uint32_t InitialDxgiEngine(const temporal_dxgi::FactoryRequest& request) {
-  const auto selected = independent_dxgi_backend.load(std::memory_order_relaxed);
-  if (selected != kDlssMfgEngine || !independent_fg_enabled.load(std::memory_order_relaxed)
-      || fg::input::route.Selected() == fg::input::Source::DLSS_G) return selected;
-  const auto intent = ReadFgRouteIntent();
-  if (!intent.ImplicitXeSS()) return selected;
-  const auto standalone = 1u;
+inline uint32_t InitialDxgiEngine(const temporal_dxgi::FactoryRequest& request, const InitialXeSSAdmission* initial) {
+  if (!initial) return independent_dxgi_backend.load(std::memory_order_relaxed);
+  const auto selected = kDlssMfgEngine;
+  const auto standalone = (initial->algorithm == fg_route_recommendation::Algorithm::VFG ? kNvidiaVfgEngine : 1u);
+  if (initial->excluded != InitialXeSSAdmission::Reason::NONE || !initial->streamline_matches) return standalone;
+  if (fg::input::route.Selected() == fg::input::Source::DLSS_G) return selected;
+  if (initial->demand.software_auto || initial->demand.multiplier > 6) return standalone;
   using Host = temporal_backend::standalone_xefg::streamline::Host;
   if (!Host::AcceptsFormat(request.description->Format)) return standalone;
   Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
@@ -4732,7 +4757,8 @@ inline HRESULT CreateIndependentDxgiRoute(
       || request->device_or_queue == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
       || !hooks_enabled.load(std::memory_order_relaxed)) return S_FALSE;
   const auto engine = legacy ? (fallback ? 1u : kDlssMfgEngine)
-      : (initial && initial->excluded != InitialXeSSAdmission::Reason::NONE ? 1u : InitialDxgiEngine(*request));
+      : InitialDxgiEngine(*request, initial.get());
+  if (initial && engine != kDlssMfgEngine && !initial->independent_matches) return S_FALSE;
   const bool independent = legacy ? EffectiveIndependentFgEnabled() : IndependentFgEnabledForEngine(engine);
   const bool use_video = sr::video::Requested();
   const bool direct_video = use_video && !independent;
@@ -4920,6 +4946,7 @@ inline HRESULT CreateIndependentDxgiRoute(
     VfgStreamlineCreate streamline;
     if (dlss_mfg) {
       streamline.directory = module->assets / L"streamline";
+      streamline.initial = initial;
       if (!std::filesystem::exists(streamline.directory / L"sl.interposer.dll")) return decline(Startup::MISSING_COMPONENTS);
     }
     if (direct_video) {
@@ -5119,7 +5146,13 @@ inline HRESULT CreateIndependentDxgi(
   if (!request || !output || !request->description || !request->window || !request->device_or_queue) return S_FALSE;
   try {
     const auto intent = ReadFgRouteIntent();
-    bool eligible = intent.legacy_xefg_streamline && intent.route.backend == 1 && EffectiveIndependentFgEnabled()
+    const auto projected = pending_fg_startup_algorithm.load(std::memory_order_acquire);
+    const bool pending = intent.pending_algorithm && *intent.pending_algorithm == projected;
+    if (projected != UINT32_MAX && !pending && (intent.pending_algorithm
+        || (intent.route.backend == kDlssMfgEngine && intent.route.model != dlss_mfg_startup.load(std::memory_order_acquire).model))) {
+      return S_FALSE;  // The new selection requires another startup; never create the superseded trial model.
+    }
+    bool eligible = !intent.pending_algorithm && intent.legacy_xefg_streamline && intent.route.backend == 1 && EffectiveIndependentFgEnabled()
         && fg::input::route.Selected() != fg::input::Source::DLSS_G
         && hooks_enabled.load(std::memory_order_acquire) && temporal_callbacks_active.load(std::memory_order_acquire);
     if (eligible) {
@@ -5133,21 +5166,34 @@ inline HRESULT CreateIndependentDxgi(
           && GetProcAddress(module->image, dx12 ? temporal_dxgi::SUPPORTS_XEFG_HANDOFF : SUPPORTS_XEFG_HANDOFF_DX11);
     }
     const auto input = fg::input::route.Selected();
-    const bool implicit = intent.ImplicitXeSS()
+    const bool implicit = pending || (!intent.pending_algorithm && intent.ImplicitXeSS()
         && independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine && EffectiveIndependentFgEnabled()
-        && input != fg::input::Source::DLSS_G;
+        && input != fg::input::Source::DLSS_G);
     const auto current = (implicit ? std::make_shared<std::atomic_bool>(true) : nullptr);
     auto window = BeginLegacyMfgWindow(request->window, intent, eligible, current);
     if (!window) {
       if (!current) return CreateIndependentDxgiRoute(request, output);
       const auto initial = std::make_shared<InitialXeSSAdmission>();
       const auto dynamic = ReadDlssMfgDynamic();
-      initial->demand = {.multiplier = (dynamic.enabled || ImplicitMfgRate() ? 0u : dlss_mfg_multiplier.load()),
-                         .dynamic = dynamic.enabled};
+      if (pending) {
+        initial->algorithm = static_cast<fg_route_recommendation::Algorithm>(*intent.pending_algorithm);
+        const auto raw = ReadFgRouteRaw();
+        initial->demand = fg_route_demand::Read(raw, intent.route, initial->algorithm).demand;
+        initial->streamline_matches = fg_route_demand::Matches(raw, intent.route, initial->algorithm, fg_route_recommendation::Method::STREAMLINE);
+        initial->independent_matches = fg_route_demand::Matches(raw, intent.route, initial->algorithm, fg_route_recommendation::Method::NEXUS);
+        initial->streamline_default = !raw.contains("NRDLSSMFGMultiplier") && !initial->demand.dynamic;
+        if (!initial->demand.multiplier && !initial->demand.dynamic) {
+          initial->demand = fg_route_demand::ForMethod(raw, initial->algorithm, fg_route_recommendation::Method::STREAMLINE);
+        }
+        if (!CurrentFgRouteRevision(intent.revision)) return S_FALSE;
+      } else {
+        initial->demand = {.multiplier = (dynamic.enabled ? dynamic.maximum : ImplicitMfgRate() ? 0u : dlss_mfg_multiplier.load()),
+                           .dynamic = dynamic.enabled};
+      }
       const auto hr = CreateIndependentDxgiRoute(request, output, {}, false, initial);
       // No physical swapchain was attempted when the current SDK issued this exclusion.
       // Ordinary creation failures, unknown capability, and previously delivering sessions have no such receipt.
-      if (hr != S_FALSE || *output || initial->excluded == InitialXeSSAdmission::Reason::NONE) return hr;
+      if (hr != S_FALSE || *output || input == fg::input::Source::DLSS_G || initial->excluded == InitialXeSSAdmission::Reason::NONE) return hr;
       const bool competing = fg::xefg::HasStandaloneReservation() || fg::xefg::OwnsStream()
           || fg::xefg::HasExternalReceiver(request->window)
           || PendingStandaloneXeFGWindowRetirement(request->window) != standalone_xefg_present::RetirementScope::NONE;

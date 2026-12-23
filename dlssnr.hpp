@@ -78,6 +78,7 @@
 #include <include/reshade.hpp>
 #include "reshade_config.hpp"
 #include "fg_route_disk.hpp"
+#include "fg_route_demand.hpp"
 #include <embed/shaders.h>
 
 // After imgui.h + reshade.hpp: lastgasp.hpp's reshade::log use must see the
@@ -2682,6 +2683,8 @@ inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiB
 // Vulkan reserves queues at startup. DX12 native recording must also
 // honor the engine selected for this process, not a pending restart choice.
 inline std::atomic_uint32_t independent_fg_startup_engine{defaults::kIndependentDxgiBackend};
+// A menu edit is only a candidate on the next startup. The requested B/M stay untouched until positive window evidence.
+inline std::atomic_uint32_t pending_fg_startup_algorithm{UINT32_MAX};
 inline constexpr uint32_t kDlssMfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG);
 inline constexpr uint32_t kNvidiaVfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_VFG);
 inline std::atomic<ui::independent_fg_panel::DlssMfgChoice> dlss_mfg_startup{};
@@ -2724,25 +2727,11 @@ inline bool UsesVfgGenerator(uint32_t engine) {
       && dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgVfgModel);
 }
 
-inline bool RequestedVfgGenerator() {
-  const auto engine = independent_dxgi_backend.load(std::memory_order_relaxed);
-  return engine == kNvidiaVfgEngine || (engine == kDlssMfgEngine
-      && dlss_mfg_model.load(std::memory_order_relaxed) == ui::independent_fg_panel::kDlssMfgVfgModel);
-}
-
 inline bool IndependentFgEnabledForEngine(uint32_t engine) {
   return UsesVfgGenerator(engine) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
                                  : EffectiveIndependentFgEnabled();
 }
 
-inline bool RequestedIndependentFgEnabled() {
-  return RequestedVfgGenerator() ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
-                                 : EffectiveIndependentFgEnabled();
-}
-
-inline bool ExternalIndependentFgGuideFeedEnabled() {
-  return !RequestedVfgGenerator() && EstimatedIndependentFgEnabled();
-}
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
 inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
 inline std::atomic_uint32_t independent_vfg_dynamic{0};
@@ -2849,6 +2838,31 @@ inline fg_route_config::Intent ReadFgRouteIntent() {
   return fg_route_state.intent;
 }
 
+inline bool RequestedVfgGenerator() {
+  const auto pending = pending_fg_startup_algorithm.load(std::memory_order_acquire);
+  if (pending != UINT32_MAX) {
+    thread_local uint64_t last = UINT64_MAX;
+    thread_local std::optional<uint32_t> trial;
+    if (last != fg_route_state.revision.load(std::memory_order_acquire)) {
+      const auto intent = ReadFgRouteIntent();
+      last = intent.revision;
+      trial = intent.pending_algorithm;
+    }
+    if (trial == pending) return pending == static_cast<uint32_t>(fg_route_recommendation::Algorithm::VFG);
+  }
+  const auto engine = independent_dxgi_backend.load(std::memory_order_relaxed);
+  return engine == kNvidiaVfgEngine || (engine == kDlssMfgEngine
+      && dlss_mfg_model.load(std::memory_order_relaxed) == ui::independent_fg_panel::kDlssMfgVfgModel);
+}
+
+inline bool RequestedIndependentFgEnabled() {
+  return RequestedVfgGenerator() ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                                 : EffectiveIndependentFgEnabled();
+}
+
+inline bool ExternalIndependentFgGuideFeedEnabled() {
+  return !RequestedVfgGenerator() && EstimatedIndependentFgEnabled();
+}
 inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {},
                         std::optional<fg_route_config::Raw> expected = {}, std::shared_ptr<fg_route_config::Changes> restored = {},
                         std::optional<uint64_t> auto_revision = {}) {
@@ -38092,31 +38106,6 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   Log(reshade::log::level::info, std::string("FG hotkey requested NRIndependentFG=") + std::to_string(checked ? 0u : on));
 }
 
-inline fg_route_recommendation::Demand ReadFgRouteDemand(fg_route_recommendation::Algorithm algorithm) {
-  namespace routes = fg_route_recommendation;
-  const auto intent = ReadFgRouteIntent();
-  thread_local uint64_t cached_revision = UINT64_MAX;
-  thread_local std::array<routes::Demand, 4> demands{};
-  if (cached_revision != intent.revision) {
-    const auto raw = ReadFgRouteRaw();
-    const auto value = [&](const char* key, uint32_t min, uint32_t max) {
-      return fg_route_config::Number(raw, key, min, max).value_or(0);
-    };
-    const auto mfg = routes::Demand{value("NRDLSSMFGMultiplier", 2, 6),
-                                    value("NRDLSSMFGDynamic", 0, 1) != 0, false};
-    const auto count = value("NRIndependentXeFGFrames", 1, 5);
-    const bool xe_auto = value("NRIndependentXeFGDynamic", 0, 1) != 0;
-    const bool vfg_auto = value("NRIndependentVFGDynamic", 0, 1) != 0;
-    const auto xe = routes::Demand{xe_auto ? value("NRIndependentXeFGDynamicMaxMultiplier", 2, 6) : count ? count + 1 : 0,
-                                   xe_auto, xe_auto};
-    const auto vfg = routes::Demand{vfg_auto ? value("NRIndependentVFGDynamicMaxMultiplier", 2, 8)
-                                             : value("NRIndependentVFGMultiplier", 2, 8), vfg_auto, vfg_auto};
-    demands = {intent.route.backend == 1 ? xe : mfg, mfg, intent.route.backend == 2 ? vfg : mfg, routes::Demand{2}};
-    cached_revision = intent.revision;
-  }
-  return demands[static_cast<size_t>(algorithm)];
-}
-
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
   namespace panel = ui::independent_fg_panel;
   const auto now = SteadyNowNs();
@@ -41814,6 +41803,36 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
     }
   }
   PumpFgConfiguration();
+  const auto routing = ReadInitialMfgPreferences();
+  if (runtime && routing.pending_algorithm && !FgConfigurationPending()
+      && fg::input::route.Selected() == static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_acquire))) {
+    namespace rec = fg_route_recommendation;
+    namespace panel = ui::independent_fg_panel;
+    const auto algorithm = static_cast<rec::Algorithm>(*routing.pending_algorithm);
+    const auto window = ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
+    const auto& actual = window.actual;
+    const auto caps = ReadFgRouteCapabilities(actual, algorithm);
+    std::optional<rec::Method> writer;
+    if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss && actual.dlss->model == (algorithm == rec::Algorithm::VFG ? 2u : 1u)
+        && (algorithm != rec::Algorithm::VFG || actual.vfg_loaded_model)) writer = rec::Method::STREAMLINE;
+    else if (algorithm == rec::Algorithm::VFG && actual.owner == panel::Owner::NEXUS_VFG && actual.vfg_loaded_model)
+      writer = rec::Method::NEXUS;
+    else if (algorithm == rec::Algorithm::XESS && actual.owner == panel::Owner::NEXUS_XEFG && window.intel) {
+      if (window.intel->pacing_owner == temporal_backend::PacingOwner::INTEL_SDK) writer = rec::Method::INTEL_SDK;
+      else if (window.intel->pacing_owner == temporal_backend::PacingOwner::NEXUS) writer = rec::Method::NEXUS;
+    }
+    if (writer && rec::Check(algorithm, *writer, caps, ReadFgRouteDemand(algorithm)).support == rec::Support::SUPPORTED) {
+      bool matched = false;
+      {
+        const std::shared_lock lock(fg_route_state.mutex);
+        const auto& intent = fg_route_state.intent;
+        const auto& raw = fg_route_state.raw;
+        matched = intent.revision == routing.revision && fg_route_demand::Matches(raw, intent.route, algorithm, *writer, caps.streamline.max_generated)
+            && rec::Check(algorithm, *writer, caps, fg_route_demand::ForMethod(raw, algorithm, *writer)).support == rec::Support::SUPPORTED;
+      }
+      if (matched) CompletePendingFgRoute(routing.revision, algorithm, *writer);
+    }
+  }
   CompleteDriverSettings();
   SaveMonitorVisibility();
   if (const auto key = fg_toggle_key_request.exchange(0);
@@ -44093,8 +44112,21 @@ inline void LoadConfiguration() {
     }
     setting->u->store(value, std::memory_order_relaxed);
   }
-  independent_fg_startup_engine.store(independent_dxgi_backend.load(std::memory_order_relaxed), std::memory_order_release);
-  dlss_mfg_startup.store({dlss_mfg_model.load(), dlss_mfg_multiplier.load()}, std::memory_order_release);
+  const auto startup_intent = ReadFgRouteIntent();
+  const auto pending_algorithm = startup_intent.pending_algorithm;
+  auto startup_engine = independent_dxgi_backend.load(std::memory_order_relaxed);
+  auto startup_model = dlss_mfg_model.load(std::memory_order_relaxed);
+  if (pending_algorithm) {
+    const auto algorithm = static_cast<fg_route_recommendation::Algorithm>(*pending_algorithm);
+    const auto demand = fg_route_demand::Read(fg_raw, startup_intent.route, algorithm).demand;
+    const bool vfg = algorithm == fg_route_recommendation::Algorithm::VFG;
+    startup_engine = (demand.software_auto || demand.multiplier > 6 || !fg_route_demand::Matches(fg_raw, startup_intent.route, algorithm,
+        fg_route_recommendation::Method::STREAMLINE) ? (vfg ? kNvidiaVfgEngine : 1u) : kDlssMfgEngine);
+    startup_model = (vfg ? 2u : 1u);
+  }
+  pending_fg_startup_algorithm.store(pending_algorithm.value_or(UINT32_MAX), std::memory_order_release);
+  independent_fg_startup_engine.store(startup_engine, std::memory_order_release);
+  dlss_mfg_startup.store({startup_model, dlss_mfg_multiplier.load()}, std::memory_order_release);
   for (const auto* setting : {&kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
                               &kSetDlssMfgDynamic, &kSetDlssMfgDynamicTarget, &kSetDlssMfgDynamicMaximum,
                               &kSetStreamlineLimiter, &kSetStreamlineLimitFps,

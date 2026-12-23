@@ -482,7 +482,7 @@ inline PFN_vkVoidFunction VKAPI_CALL HookedLayerGipa(VkInstance instance, const 
 
 inline bool VulkanFgRequested() noexcept {
   const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
-  if (engine == kNvidiaVfgEngine) return false;
+  if (engine == kNvidiaVfgEngine || (engine == 1 && pending_fg_startup_algorithm.load(std::memory_order_acquire) == 0)) return false;
   return engine == kDlssMfgEngine
       ? fg::input::route.Selected() == fg::input::Source::NEXUS && IndependentFgEnabledForEngine(engine)
       : EstimatedIndependentFgEnabled();
@@ -505,7 +505,14 @@ struct VulkanOutput {
 };
 
 inline VulkanOutput RequestedVulkanOutput() noexcept {
-  const bool fg = VulkanFgRequested();
+  bool fg = VulkanFgRequested();
+  if (const auto projected = pending_fg_startup_algorithm.load(std::memory_order_acquire); fg && projected != UINT32_MAX) {
+    const auto current = ReadInitialMfgPreferences();
+    if (current.pending_algorithm != projected) {
+      fg = !current.pending_algorithm && current.route.backend == kDlssMfgEngine
+          && current.route.model == dlss_mfg_startup.load(std::memory_order_acquire).model;
+    }
+  }
   const bool video = sr::video::Requested();
   // The native FidelityFX presenter owns its own WSI images. Only the DXGI
   // bridge can hand the final application color to the video frontend.

@@ -1,7 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
-#include "../fg_route_config.hpp"
+#include "../fg_route_demand.hpp"
 #include "../temporal/xefg_streamline_admission.hpp"
 
 namespace initial_xess_admission_cases {
@@ -24,6 +24,29 @@ void Run(Check&& check) {
         && !Admission::DeviceExcluded(Result::eErrorNotInitialized)
         && !Admission::DeviceExcluded(Result::eOk), "only typed device or runtime exclusions select another presenter");
 
+  using fg_route_recommendation::Algorithm;
+  using fg_route_recommendation::Method;
+  const fg_route_config::Route fsr{0, 0}, xess_sl{3, 1};
+  fg_route_config::Raw groups{{"NRDLSSMFGMultiplier", "3"}, {"NRIndependentVFGMultiplier", "8"}};
+  check(fg_route_demand::Read(groups, fsr, Algorithm::VFG).demand.multiplier == 8
+      && !fg_route_demand::Matches(groups, fsr, Algorithm::VFG, Method::STREAMLINE)
+      && fg_route_demand::Matches(groups, fsr, Algorithm::VFG, Method::NEXUS),
+      "cold VFG selection preserves its 8x, not the other MFG group's 3x");
+  groups["NRIndependentVFGDynamic"] = "1";
+  groups["NRIndependentVFGDynamicMaxMultiplier"] = "7";
+  const auto local = fg_route_demand::Read(groups, xess_sl, Algorithm::VFG);
+  check(local.independent && local.demand.software_auto && local.demand.multiplier == 7
+      && !fg_route_demand::Matches(groups, xess_sl, Algorithm::VFG, Method::STREAMLINE),
+      "the target's stored software Auto and ceiling survive an algorithm switch");
+  groups = {{"NRDLSSMFGDynamic", "1"}, {"NRDLSSMFGDynamicMaximum", "5"}, {"NRDLSSMFGMultiplier", "2"}};
+  const auto native = fg_route_demand::Read(groups, xess_sl, Algorithm::XESS);
+  check(!native.independent && native.demand.dynamic && native.demand.multiplier == 5
+      && !fg_route_demand::Matches(groups, xess_sl, Algorithm::XESS, Method::INTEL_SDK),
+      "native Auto checks its ceiling, not its dormant fixed multiplier, and never overwrites Intel settings");
+  groups = {{"NRIndependentVFGMultiplier", "2"}};
+  check(fg_route_demand::Matches(groups, fsr, Algorithm::VFG, Method::STREAMLINE, 1)
+      && !fg_route_demand::Matches(groups, fsr, Algorithm::VFG, Method::STREAMLINE, 5),
+      "only the real two-slot-output default keeps an explicitly requested 2x without a cross-group write");
   Admission probe{.model_maximum = 5};
   DXGI_SWAP_CHAIN_DESC1 display{.Width = 1920, .Height = 1080, .SampleDesc = {1, 0}};
   sl::DLSSGState state{};
@@ -34,6 +57,16 @@ void Run(Check&& check) {
   check(probe.CheckState(state, display) == Reason::MULTIPLIER, "fixed 3x needs two generated frames");
   state.numFramesToGenerateMax = 5;
   check(probe.CheckState(state, display) == Reason::NONE, "same fixed request fits a different current device");
+  probe.algorithm = Algorithm::VFG;
+  probe.streamline_default = true;
+  probe.demand.multiplier = 2;
+  check(probe.CheckState(state, display) == Reason::MULTIPLIER, "a 3x SL default does not commit a pending VFG 2x");
+  state.numFramesToGenerateMax = 1;
+  check(probe.CheckState(state, display) == Reason::NONE, "this adapter bounds the same pending VFG default to 2x");
+  state.numFramesToGenerateMax = 5;
+  probe.algorithm = Algorithm::XESS;
+  probe.streamline_default = false;
+  probe.demand.multiplier = 3;
   probe.model_maximum = 1;
   check(probe.CheckState(state, display) == Reason::MULTIPLIER, "actual model capacity also bounds the request");
   probe.model_maximum = 5;

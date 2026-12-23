@@ -20,6 +20,8 @@ struct InitialXeSSAdmission {
   using Reason = fg_route_recommendation::Reason;
   using Support = fg_route_recommendation::Support;
   fg_route_recommendation::Demand demand;
+  fg_route_recommendation::Algorithm algorithm = fg_route_recommendation::Algorithm::XESS;
+  bool streamline_matches = true, independent_matches = true, streamline_default = false;
   uint32_t model_maximum = 0;
   Reason excluded = Reason::NONE;
   bool retired = false;
@@ -51,7 +53,9 @@ struct InitialXeSSAdmission {
       dynamic = (state.bIsDynamicMFGSupported == sl::eTrue ? Support::SUPPORTED : Support::UNSUPPORTED);
     }
     caps.streamline = {Support::SUPPORTED, Reason::NONE, (std::min)(state.numFramesToGenerateMax, model_maximum), dynamic};
-    const auto checked = Check(Algorithm::XESS, Method::STREAMLINE, caps, demand);
+    if (streamline_default && demand.multiplier &&
+        demand.multiplier != ((std::min)(3u, state.numFramesToGenerateMax + 1))) return Reason::MULTIPLIER;
+    const auto checked = Check(algorithm, Method::STREAMLINE, caps, demand);
     return (checked.support == Support::UNSUPPORTED ? checked.reason : Reason::NONE);
   }
 
