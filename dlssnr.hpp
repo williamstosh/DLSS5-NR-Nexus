@@ -38249,8 +38249,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         intent.pending_algorithm ? static_cast<int>(*intent.pending_algorithm) : -1);
     if (pending >= 0 && pending < 4) algorithm = static_cast<panel::Algorithm>(pending);
     ui::RowLabel("FG algorithm");
-    const int clicked = ui::Segmented("##fg_algorithm", panel::kAlgorithmLabels.data(), 4,
-        static_cast<int>(algorithm), nullptr, nullptr, nullptr, !text.modern);
+    constexpr std::array order{panel::Algorithm::XESS, panel::Algorithm::VFG, panel::Algorithm::DLSS, panel::Algorithm::FSR};
+    constexpr std::array labels{panel::kAlgorithmLabels[static_cast<size_t>(order[0])], panel::kAlgorithmLabels[static_cast<size_t>(order[1])],
+                                panel::kAlgorithmLabels[static_cast<size_t>(order[2])], panel::kAlgorithmLabels[static_cast<size_t>(order[3])]};
+    const int current = static_cast<int>(std::ranges::find(order, algorithm) - order.begin());
+    const int position = ui::Segmented("##fg_algorithm", labels.data(), static_cast<int>(labels.size()),
+        current, nullptr, nullptr, nullptr, !text.modern);
+    const int clicked = position >= 0 ? static_cast<int>(order[static_cast<size_t>(position)]) : -1;
     // On Vulkan a legacy B=1 looks like FSR, but explicitly selecting FSR saves B=0.
     const bool select_legacy_fsr = clicked == static_cast<int>(panel::Algorithm::FSR)
         && vulkan_output && intent.route.backend == 1;
