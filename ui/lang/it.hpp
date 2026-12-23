@@ -233,7 +233,6 @@ inline constexpr Translation kIt[] = {
     {"Current pacing", "Cadenza attuale"},
     {"Frame generation needs to be rebuilt for this window.", "Per questa finestra occorre ricreare la generazione dei fotogrammi."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Il sistema di gestione della cadenza selezionato non è disponibile. Vengono mostrati solo i fotogrammi base."},
-    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Per un’esperienza ottimale, imposta il limite di FPS nel driver grafico o in RTSS a 3–4 FPS al di sotto della frequenza di aggiornamento dello schermo e attiva la sincronizzazione verticale."},
     {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "Per NVIDIA VFG, disattiva la sincronizzazione verticale nel gioco e usa il limite FPS in uscita qui sotto anziché quello del driver grafico o di RTSS."},
     {"XeLL output FPS limit", "Limite FPS in uscita XeLL"},
     {"FG output FPS limit", "Limite FPS in uscita della generazione dei fotogrammi"},

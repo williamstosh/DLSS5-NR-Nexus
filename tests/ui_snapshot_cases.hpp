@@ -1795,8 +1795,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
 
     if (fg_panel_snapshot) {
       const auto& shows = shows_temporal_text;
-      const auto* cap_guidance = ui::Tr(
-          "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.");
       const auto* vfg_guidance = ui::Tr(
           "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
           "instead of limiting FPS in the graphics driver or RTSS.");
@@ -1857,9 +1855,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.language == 14) {
         check(std::string_view(ui::Tr("Frame generation")) == "补帧", "the FG page uses its Simplified Chinese translation");
         check(std::string_view(ui::Tr("Nexus pacing")) == "Nexus 排帧", "all XeFG multipliers use the same short Nexus label");
-        check(std::string_view(cap_guidance)
-                  == "建议在显卡驱动或 RTSS 中将帧率上限设为比显示器刷新率低 3–4 FPS，并开启垂直同步，以获得最佳体验",
-              "XeSS-FG guidance uses its Simplified Chinese translation");
         check(std::string_view(vfg_guidance)
                   == "使用 NVIDIA VFG 时，建议关闭游戏内垂直同步，并用下方的「补帧输出上限（FPS）」限帧，不要用显卡驱动或 RTSS 锁帧。",
               "VFG guidance recommends disabling in-game VSync and using the Simplified Chinese output limit");
@@ -1872,7 +1867,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!items.at(toggle_id(runtime::kSetIndependentFg)).disabled
                 && shows(ui::Tr("Optical flow estimation"))
                 && !shows(ui::Tr("Depth estimator"))
-                && !shows(cap_guidance) && !shows(vfg_guidance)
+                && !shows(vfg_guidance)
                 && shows(ui::Tr("With estimation off, only frames with game motion and depth can generate extra frames.")),
             "without estimation the player can explicitly request native-only FG");
       {
@@ -1930,7 +1925,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       {
         choose_engine(fg_panel::Engine::NVIDIA_VFG, "AMD FSR");
         const auto& multiplier = runtime::kSetIndependentVfgMultiplier;
-        check(shows(vfg_guidance) && !shows(cap_guidance)
+        check(shows(vfg_guidance)
                   && !items.contains(ImHashStr("NRIndependentVFGPreferDriverPacing", 0, fg_window->ID)),
               "VFG uses Nexus timing without a legacy driver preference control");
         choose_setting(fg_window, multiplier, "8x");
@@ -1954,7 +1949,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the installed AMD engine shows the shared output cap");
       toggle_fg(false);
       check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING)))
-                && !shows(cap_guidance) && !shows(vfg_guidance),
+                && !shows(vfg_guidance),
             "the attached AMD window reports stopping without showing another engine's guidance");
       toggle_fg(true);
       check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
@@ -1973,8 +1968,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       choose_engine(fg_panel::Engine::INTEL_XEFG, "NVIDIA VFG");
       check(!items.contains(match_id) && !shows(ui::Tr("Match single-view guides")),
             "standalone XeFG does not offer manual guide matching");
-      check(shows(restart_line) && shows(cap_guidance) && !shows(vfg_guidance),
-            "selecting XeSS-FG shows its driver cap tip and the visible restart warning");
+      check(shows(restart_line) && !shows(vfg_guidance),
+            "selecting XeSS-FG keeps the restart warning visible");
       click(find("open_motion_settings"));
       settle();
       check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::QUALITY),

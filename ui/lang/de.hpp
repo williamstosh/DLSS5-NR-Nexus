@@ -233,7 +233,6 @@ inline constexpr Translation kDe[] = {
     {"Current pacing", "Aktive Bildtaktung"},
     {"Frame generation needs to be rebuilt for this window.", "Die Frame-Generierung für dieses Fenster muss neu aufgebaut werden."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Die gewählte Bildtaktung ist nicht verfügbar. Es werden nur Basisframes angezeigt."},
-    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Für das beste Spielerlebnis empfehlen wir, das FPS-Limit im Grafiktreiber oder in RTSS auf 3–4 FPS unter der Bildwiederholrate des Monitors einzustellen und VSync zu aktivieren."},
     {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "Schalte für NVIDIA VFG VSync im Spiel aus und nutze das unten stehende FG-Ausgabe-FPS-Limit statt der Begrenzung im Grafiktreiber oder in RTSS."},
     {"XeLL output FPS limit", "XeLL-Ausgabe-FPS-Limit"},
     {"FG output FPS limit", "FPS-Ausgabelimit für Frame-Generierung"},

@@ -233,7 +233,6 @@ inline constexpr Translation kRu[] = {
     {"Current pacing", "Текущий ритм вывода кадров"},
     {"Frame generation needs to be rebuilt for this window.", "Для этого окна нужно заново инициализировать генерацию кадров."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Выбранный механизм управления ритмом вывода кадров недоступен. Отображаются только базовые кадры."},
-    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Для комфортной игры установите в графическом драйвере или RTSS ограничение частоты кадров на 3–4 FPS ниже частоты обновления экрана и включите вертикальную синхронизацию."},
     {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "Для NVIDIA VFG отключите вертикальную синхронизацию в игре и используйте указанный ниже лимит выходных кадров вместо ограничения в графическом драйвере или RTSS."},
     {"XeLL output FPS limit", "Лимит выходных FPS XeLL"},
     {"FG output FPS limit", "Лимит выходных FPS генерации кадров"},
