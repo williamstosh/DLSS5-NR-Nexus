@@ -186,6 +186,9 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
     return number == 0
         || (std::floor(number) == number && ui::hotkey::ValidBinding(static_cast<uint32_t>(number)));
   }
+  if (key == "NRIndependentXeFGHighMultiplierPacing") {
+    return std::floor(number) == number && fg_route_config::ValidPacing(static_cast<uint32_t>(number));
+  }
   if (key == kSetDlssMfgDynamicMaximum.key || key == kSetDlssMfgDynamicTarget.key || key == kSetStreamlineLimitFps.key) {
     return setting != nullptr && std::floor(number) == number && setting->AcceptsValue(static_cast<float>(number));
   }
@@ -392,6 +395,8 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
       row.status = "Unsupported";
     } else if (!builtin_reset && !InScope(*rule, document.scope, passes)) {
       row.status = "Skipped (outside scope)";
+    } else if (fg_route_config::Groups(key) && !compatibility) {
+      row.status = "Skipped (compatibility)";
     } else if (!ValidateValue(*rule, value)) {
       row.status = "Invalid value";
     } else if (rule->category == presets::FieldRule::Category::COMPATIBILITY && !compatibility) {
@@ -399,7 +404,10 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
     } else if (legacy_driver) {
       row.status = "Retired driver pacing; Nexus is used";
     } else if (row.before != row.after || inherited_scope || (fg_route_config::Groups(key) && !fg.contains(key))) {
-      row.status = (legacy_sl && value == true ? "Legacy request; awaiting window verification" : "Will change");
+      const bool legacy_candidate = legacy_sl && value == true
+          && (settings.contains("NRIndependentFGBackend") ? settings["NRIndependentFGBackend"] == 1u
+                                                         : fg_route_config::Number(fg, "NRIndependentFGBackend", 0, 3) == 1u);
+      row.status = (legacy_candidate ? "Legacy request; awaiting window verification" : "Will change");
       row.apply = true;
     }
     if (rule != nullptr && ValidateValue(*rule, value)) {
@@ -611,8 +619,9 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   if (restore_fg != nullptr) {
     fg_changes = *restore_fg;
   } else if (!fg_changes.empty()) {
-    if ((document.settings.contains("NRIndependentFGBackend") || document.settings.contains("NRDLSSMFGModel"))
-        && !document.settings.contains("NRIndependentXeFGStreamline")) {
+    const bool changes_route = document.settings.contains("NRIndependentFGBackend")
+        || (document.settings.contains("NRDLSSMFGModel") && ReadFgRouteIntent().route.backend == 3);
+    if (changes_route && !document.settings.contains("NRIndependentXeFGStreamline")) {
       fg_changes["NRIndependentXeFGStreamline"] = {};
     }
     fg_changes["NRIndependentVFGPreferDriverPacing"] = {};
