@@ -260,7 +260,8 @@ struct PacingRetirementTest {
       uint32_t index = 1;
       operator uint32_t() const override { return index; }
     } token;
-    auto session = std::make_shared<runtime::NexusStreamlineSession>(std::filesystem::path{}, true, false, true, nullptr);
+    auto session = std::make_shared<runtime::NexusStreamlineSession>(std::filesystem::path{}, true, false, true,
+        dlss_mfg::WindowRead<dlss_mfg::DynamicOptions>{}, 0, nullptr);
     auto& host = session->host;
     Check(!Host::Owned() && !sl_game::game.load(), "private retirement fixture has exclusive ownership");
     Host::owned_.store(true);
