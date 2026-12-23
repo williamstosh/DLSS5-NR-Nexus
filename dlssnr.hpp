@@ -38577,6 +38577,36 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     EditTemporalIntegerSetting(id, setting, 0, panel::kMaxOutputFps, false, shown);
   };
   const bool streamline_owner = actual.owner == panel::Owner::NEXUS_DLSS_MFG;
+  const auto draw_streamline_limit_feedback = [&] {
+    if (!actual.dlss_rate) return;
+    const auto& live = *actual.dlss_rate;
+    const auto& driver = ui::driver_settings::state.snapshot;
+    const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
+    const auto driver_interval = ui::driver_settings::DriverIntervalUs(initial);
+    const bool active_dynamic = live.driver_dynamic || live.dynamic.enabled;
+    const bool saved_conflict = active_dynamic && driver_game_settings::HasFpsValue(driver)
+        && driver.fps.value && driver.fps.value <= live.native_vrr_fps;
+    if (initial != UINT32_MAX && live.reflex_limit_us > driver_interval && kSetStreamlineLimiter.Displayed() != 0.f) {
+      const auto fps = (1'000'000u + live.reflex_limit_us / 2) / live.reflex_limit_us;
+      if (driver_game_settings::saved_limit.load() == fps) {
+        ImGui::TextWrapped("%s", ui::Tr("Reflex is applying the new cap until the next restart."));
+      }
+    }
+    if (!vfg_dynamic_layout || initial != UINT32_MAX) {
+      if (saved_conflict && initial && initial <= live.native_vrr_fps) {
+        ImGui::TextWrapped("%s", ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."));
+      } else if (saved_conflict || (active_dynamic && live.delivered == 1 && live.reflex_limit_us > driver_interval)) {
+        ImGui::TextWrapped("%s", ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."));
+      }
+    }
+    if (live.reflex_limit_refused) {
+      ImGui::TextWrapped("%s", ui::Tr("Reflex limit unavailable"));
+    }
+    if (initial != UINT32_MAX && initial
+        && ((reflex && (!*reflex || *reflex > initial)) || (driver.fps.status == 0 && driver.fps.value != initial))) {
+      ImGui::TextWrapped("%s", ui::Tr("Reflex applies immediately. A lower driver limit stays in effect until you restart the game."));
+    }
+  };
   ui::RowLabel(streamline_owner ? "Current limit setting" : "Current output limit", nullptr, true);
   if (streamline_owner) {
     const auto& live = actual.dlss_rate;
@@ -38589,9 +38619,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     } else if (live && live->reflex_limit_us > driver_interval) {
       const auto fps = (1'000'000u + live->reflex_limit_us / 2) / live->reflex_limit_us;
       ImGui::Text("%u FPS · NVIDIA Reflex", fps);
-      if (kSetStreamlineLimiter.Displayed() != 0.f && driver_game_settings::saved_limit.load() == fps) {
-        ImGui::TextWrapped("%s", ui::Tr("Reflex is applying the new cap until the next restart."));
-      }
     } else if (initial != 0) {
       ImGui::Text("%u FPS · %s", initial, ui::Tr("Driver limit at startup"));
     } else if (!expected_reflex && !intent.legacy_xefg_streamline) {
@@ -38611,30 +38638,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     } else {
       ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
     }
-    if (live) {
-      const bool active_dynamic = live->driver_dynamic || live->dynamic.enabled;
-      const bool saved_cap_active = driver_game_settings::HasFpsValue(driver) && driver.fps.value;
-      const bool saved_conflict = active_dynamic && saved_cap_active && driver.fps.value <= live->native_vrr_fps;
-      if (!vfg_dynamic_layout) {
-        if (saved_conflict && initial && initial <= live->native_vrr_fps) {
-          ImGui::TextWrapped("%s", ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."));
-        } else if (saved_conflict || (active_dynamic && live->delivered == 1 && live->reflex_limit_us > driver_interval)) {
-          ImGui::TextWrapped("%s", ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."));
-        }
-        }
-      if (saved_cap_active && (saved_conflict || (initial != UINT32_MAX && initial))) {
-        auto& profile = ui::driver_settings::state;
-        ImGui::BeginDisabled(profile.Busy());
-        if (ImGui::SmallButton(std::format("{}###driver_limit_off", ui::Tr("Turn off the driver limit")).c_str())) {
-          profile.Start(driver_game_settings::Kind::FPS_LIMIT, 0u);
-        }
-        ImGui::EndDisabled();
+    const bool saved_cap_active = driver_game_settings::HasFpsValue(driver) && driver.fps.value;
+    if (saved_cap_active && (vfg_dynamic_layout || (live && ((initial != UINT32_MAX && initial)
+        || ((live->driver_dynamic || live->dynamic.enabled) && driver.fps.value <= live->native_vrr_fps))))) {
+      auto& profile = ui::driver_settings::state;
+      ImGui::BeginDisabled(profile.Busy());
+      if (ImGui::SmallButton(std::format("{}###driver_limit_off", ui::Tr("Turn off the driver limit")).c_str())) {
+        profile.Start(driver_game_settings::Kind::FPS_LIMIT, 0u);
       }
-      if (live->reflex_limit_refused) ImGui::TextWrapped("%s", ui::Tr("Reflex limit unavailable"));
-      if (initial != UINT32_MAX && initial
-          && ((reflex && (!*reflex || *reflex > initial)) || (driver.fps.status == 0 && driver.fps.value != initial))) {
-        ImGui::TextWrapped("%s", ui::Tr("Reflex applies immediately. A lower driver limit stays in effect until you restart the game."));
-      }
+      ImGui::EndDisabled();
+    }
+    if (!vfg_dynamic_layout) {
+      draw_streamline_limit_feedback();
     }
   } else if (external) {
     ImGui::TextWrapped("%s", ui::Tr("External limit unconfirmed"));
@@ -39272,19 +39287,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     draw_fg_diagnostics();
     draw_fg_advanced();
   }
-  if (vfg_dynamic_layout && streamline_owner && actual.dlss_rate) {
-    const auto& live = *actual.dlss_rate;
-    const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
-    const auto driver_interval = ui::driver_settings::DriverIntervalUs(initial);
-    const auto& driver = ui::driver_settings::state.snapshot;
-    const bool active_dynamic = live.driver_dynamic || live.dynamic.enabled;
-    const bool saved_cap_active = driver_game_settings::HasFpsValue(driver) && driver.fps.value;
-    const bool saved_conflict = active_dynamic && saved_cap_active && driver.fps.value <= live.native_vrr_fps;
-    if (initial != UINT32_MAX && saved_conflict && initial && initial <= live.native_vrr_fps) {
-      ImGui::TextWrapped("%s", ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."));
-    } else if (initial != UINT32_MAX && (saved_conflict || (active_dynamic && live.delivered == 1 && live.reflex_limit_us > driver_interval))) {
-      ImGui::TextWrapped("%s", ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."));
-    }
+  if (vfg_dynamic_layout && streamline_owner) {
+    draw_streamline_limit_feedback();
   }
   if (vfg_controls && dynamic_controls) {
     const auto multiplier_label = [&](std::optional<uint32_t> multiplier) {

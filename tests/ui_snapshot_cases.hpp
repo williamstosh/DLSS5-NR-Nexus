@@ -2544,6 +2544,33 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             check(shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×.")) == (phase % 2 != 0),
                   "dynamic VFG Streamline keeps the base-only warning truthful");
           }
+          const auto previous_cap = driver_fixture.fps;
+          driver_fixture.fps = {.value = 110, .inherited = false, .status = 0};
+          click(find("driver_refresh"));
+          wait_for_driver();
+          fg_native->rate->delivered = 3;
+          fg_native->rate->reflex_limit_us = 0;
+          fg_native->rate->native_vrr_fps = 116;
+          fit_settings_page();
+          const auto action = find("driver_limit_off");
+          const auto refresh = find("driver_refresh").rect.Min.y;
+          const auto diagnostics = find("open_fg_diagnostics").rect.Min.y;
+          for (unsigned vrr : {0u, 116u, 0u, 116u}) {
+            fg_native->rate->native_vrr_fps = vrr;
+            fg_native->rate->reflex_limit_refused = vrr == 0;
+            settle();
+            const auto off = find("driver_limit_off");
+            check(!off.disabled && off.id == action.id && std::abs(off.rect.Min.y - action.rect.Min.y) < 1.f
+                      && std::abs(find("driver_refresh").rect.Min.y - refresh) < 1.f
+                      && std::abs(find("open_fg_diagnostics").rect.Min.y - diagnostics) < 1.f,
+                  "the saved 110 FPS cap action and lower controls stay fixed across 116/0 VRR and Reflex refusal");
+            check(shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×.")) == (vrr == 116)
+                      && shows_temporal_text(ui::Tr("Reflex limit unavailable")) == (vrr == 0),
+                  "the VFG warnings follow the actual VRR/refusal receipts without moving controls");
+          }
+          driver_fixture.fps = previous_cap;
+          click(find("driver_refresh"));
+          wait_for_driver();
           runtime::streamline_startup_cap.store(saved_startup);
           runtime::kSetDlssMfgDynamic.Store(saved_dynamic);
           *fg_native->rate = saved_rate;
