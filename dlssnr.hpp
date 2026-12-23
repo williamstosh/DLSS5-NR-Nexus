@@ -38559,29 +38559,37 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   if (streamline_owner) {
     const auto& live = actual.dlss_rate;
     const auto& driver = ui::driver_settings::state.snapshot;
-    if (!live) {
+    const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
+    const auto driver_interval = ui::driver_settings::DriverIntervalUs(initial);
+    const auto expected_reflex = ReadStreamlineReflexLimit();
+    if (initial == UINT32_MAX) {
       ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
-    } else {
-      const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
-      const auto driver_interval = ui::driver_settings::DriverIntervalUs(initial);
-      if (initial == UINT32_MAX) {
-        ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
-      } else if (live->reflex_limit_us > driver_interval) {
-        const auto fps = (1'000'000u + live->reflex_limit_us / 2) / live->reflex_limit_us;
-        ImGui::Text("%u FPS · NVIDIA Reflex", fps);
-        if (kSetStreamlineLimiter.Displayed() != 0.f && driver_game_settings::saved_limit.load() == fps) {
-          ImGui::TextWrapped("%s", ui::Tr("Reflex is applying the new cap until the next restart."));
-        }
-      } else if (initial != 0) {
-        ImGui::Text("%u FPS · %s", initial, ui::Tr("Driver limit at startup"));
-      } else if (live->native_vrr_fps) {
-        ImGui::TextUnformatted(ui::Tr("Automatic VRR limit"));
-        if (reflex && *reflex == live->native_vrr_fps) {
-          ui::ItemTooltip("%s", ui::Tr("Dynamic MFG uses the automatic VRR limit for the matching Reflex preset."));
-        }
-      } else {
-        ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+    } else if (live && live->reflex_limit_us > driver_interval) {
+      const auto fps = (1'000'000u + live->reflex_limit_us / 2) / live->reflex_limit_us;
+      ImGui::Text("%u FPS · NVIDIA Reflex", fps);
+      if (kSetStreamlineLimiter.Displayed() != 0.f && driver_game_settings::saved_limit.load() == fps) {
+        ImGui::TextWrapped("%s", ui::Tr("Reflex is applying the new cap until the next restart."));
       }
+    } else if (initial != 0) {
+      ImGui::Text("%u FPS · %s", initial, ui::Tr("Driver limit at startup"));
+    } else if (!expected_reflex && !intent.legacy_xefg_streamline) {
+      // With both explicit limiter requests off, VRR is an independent driver
+      // observation, not a changing Nexus limit setting. A base-only token
+      // may have no VRR receipt; do not infer a change in the selected cap.
+      ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+      if (live && live->native_vrr_fps) {
+        ui::ItemTooltip("%s", ui::Tr("Automatic VRR limit"));
+      }
+    } else if (live && live->native_vrr_fps && (intent.legacy_xefg_streamline
+        || temporal_backend::dlss_mfg::PreferNativeVrr(expected_reflex, live->native_vrr_fps))) {
+      ImGui::TextUnformatted(ui::Tr("Automatic VRR limit"));
+      if (reflex && *reflex == live->native_vrr_fps) {
+        ui::ItemTooltip("%s", ui::Tr("Dynamic MFG uses the automatic VRR limit for the matching Reflex preset."));
+      }
+    } else {
+      ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
+    }
+    if (live) {
       const bool active_dynamic = live->driver_dynamic || live->dynamic.enabled;
       const bool saved_cap_active = driver_game_settings::HasFpsValue(driver) && driver.fps.value;
       const bool saved_conflict = active_dynamic && saved_cap_active && driver.fps.value <= live->native_vrr_fps;

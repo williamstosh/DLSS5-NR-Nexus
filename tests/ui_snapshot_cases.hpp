@@ -2466,6 +2466,30 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(output_limit_is(ui::Tr("Automatic VRR limit")),
             "the native VRR ceiling is shown without claiming an extra Reflex limit");
 
+      const auto limiter_before_vrr_gap = runtime::kSetStreamlineLimiter.Get();
+      const auto reflex_before_vrr_gap = runtime::kSetStreamlineLimitFps.Get();
+      const auto saved_before_vrr_gap = driver::saved_limit.exchange(0);
+      const auto rate_before_vrr_gap = fg_native->rate;
+      runtime::kSetStreamlineLimiter.Store(1.f);
+      for (const auto& sample : std::array<std::optional<LiveRateStatus>, 3>{
+             LiveRateStatus{.delivered = 3, .driver_dynamic = true, .native_vrr_fps = 116},
+             LiveRateStatus{.delivered = 1}, std::nullopt}) {
+        fg_native->rate = sample;
+        fit_settings_page();
+        check(output_limit_is(ui::Tr("No independent FG limit")),
+              "no requested cap renders consistently across valid, base-only and missing VRR receipts");
+      }
+      runtime::kSetStreamlineLimiter.Store(0.f);
+      runtime::kSetStreamlineLimitFps.Store(116.f);
+      fit_settings_page();
+      check(output_limit_is(ui::Tr("Unconfirmed")),
+            "a requested Reflex cap without a receipt is not reported as no independent limit");
+      runtime::kSetStreamlineLimiter.Store(limiter_before_vrr_gap);
+      runtime::kSetStreamlineLimitFps.Store(reflex_before_vrr_gap);
+      driver::saved_limit.store(saved_before_vrr_gap);
+      fg_native->rate = rate_before_vrr_gap;
+      fit_settings_page();
+
       const auto previous_fps = driver_fixture.fps;
       const auto before_off = driver_fixture_writes;
       driver_fixture.fps = {.value = 116, .inherited = false, .status = 0};
