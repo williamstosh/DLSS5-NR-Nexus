@@ -2581,7 +2581,11 @@ inline constexpr float kResolutionScale = profiles::kBalancedResolutionScale;
 // v8.0.0 reading; 2 Resource - the whole output resource, through rc10.
 inline constexpr uint32_t kOutputRect = 0;
 inline constexpr uint32_t kToggleHotkey = VK_F6;
-inline constexpr uint32_t kScreenshotHotkey = VK_F5;
+inline constexpr uint32_t kScreenshotHotkey = VK_F3;
+inline constexpr uint32_t kFgToggleHotkey = VK_F7;
+inline constexpr uint32_t kMonitorHotkey = VK_F10;
+inline constexpr uint32_t kMonitorModeHotkey = VK_F8;
+inline constexpr uint32_t kProfileCycleHotkey = 0;
 // Per-stage GPU timestamp diagnostics around the injected chain
 // (gpu_timers.hpp).  Off by default: the frame path pays nothing until the
 // user (or a profiling session) asks for numbers.
@@ -2947,7 +2951,7 @@ inline std::atomic_uint32_t present_mvec_units = defaults::kPresentMvecUnits;
 // Gameplay polls Win32 and the open overlay polls ReShade; both feed the same physical-key edges.
 inline std::atomic_uint32_t toggle_hotkey = defaults::kToggleHotkey;
 inline std::atomic_uint32_t screenshot_hotkey = defaults::kScreenshotHotkey;
-inline std::atomic_uint32_t fg_toggle_hotkey{0};
+inline std::atomic_uint32_t fg_toggle_hotkey{defaults::kFgToggleHotkey};
 inline ui::hotkey::Edge fg_toggle_key_edge;
 // Deliver only an edge from the still-configured binding, even if an INI reload occurs before Present.
 inline std::atomic_uint32_t fg_toggle_key_request{0};
@@ -2956,8 +2960,8 @@ inline std::array<ui::hotkey::Edge, 2> primary_key_edges;
 inline std::atomic_uint32_t hotkey_capture_target = 0;
 // ReShade processes its own menu shortcut before add-on panels; carry that single failed edit across the close.
 inline std::atomic_uint32_t capture_closed_by_host{0};
-inline std::atomic_uint32_t official_cycle_key{VK_F9};
-inline std::atomic_uint32_t custom_cycle_key{VK_F10};
+inline std::atomic_uint32_t official_cycle_key{defaults::kProfileCycleHotkey};
+inline std::atomic_uint32_t custom_cycle_key{defaults::kProfileCycleHotkey};
 inline std::atomic_bool official_cycle_enabled{false};
 inline std::atomic_bool custom_cycle_enabled{false};
 inline std::atomic_uint32_t profile_cycle_request{0};
@@ -2965,8 +2969,8 @@ inline std::shared_mutex profile_keys_mutex;
 inline std::array<ui::ProfileKeyEdge, 2> profile_key_edges;
 // Shared by the gameplay and ReShade input readers.
 inline std::atomic_bool hud_overlay_open{false};
-inline std::atomic_uint32_t monitor_hotkey{VK_F11};
-inline std::atomic_uint32_t monitor_mode_key{VK_F8};
+inline std::atomic_uint32_t monitor_hotkey{defaults::kMonitorHotkey};
+inline std::atomic_uint32_t monitor_mode_key{defaults::kMonitorModeHotkey};
 inline std::atomic_uint32_t host_overlay_hotkey{VK_HOME};
 inline std::atomic_bool host_force_shortcut_modifiers{true};
 
@@ -35147,13 +35151,13 @@ inline constexpr Setting kSetToggleKey{
 inline constexpr Setting kSetScreenshotKey{
     "NRScreenshotKey", &screenshot_hotkey, defaults::kScreenshotHotkey,
     SettingEffect::kNone};
-inline constexpr Setting kSetFgToggleKey{"NRToggleFGKey", &fg_toggle_hotkey, 0u, SettingEffect::kNone};
-inline constexpr Setting kSetOfficialCycleKey{"NROfficialCycleKey", &official_cycle_key, VK_F9, SettingEffect::kNone};
-inline constexpr Setting kSetCustomCycleKey{"NRCustomCycleKey", &custom_cycle_key, VK_F10, SettingEffect::kNone};
+inline constexpr Setting kSetFgToggleKey{"NRToggleFGKey", &fg_toggle_hotkey, defaults::kFgToggleHotkey, SettingEffect::kNone};
+inline constexpr Setting kSetOfficialCycleKey{"NROfficialCycleKey", &official_cycle_key, defaults::kProfileCycleHotkey, SettingEffect::kNone};
+inline constexpr Setting kSetCustomCycleKey{"NRCustomCycleKey", &custom_cycle_key, defaults::kProfileCycleHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetOfficialCycleEnabled{"NROfficialCycleEnabled", &official_cycle_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetCustomCycleEnabled{"NRCustomCycleEnabled", &custom_cycle_enabled, false, SettingEffect::kNone};
-inline constexpr Setting kSetMonitorKey{"NRMonitorKey", &monitor_hotkey, VK_F11, SettingEffect::kNone};
-inline constexpr Setting kSetMonitorModeKey{"NRMonitorModeKey", &monitor_mode_key, VK_F8, SettingEffect::kNone};
+inline constexpr Setting kSetMonitorKey{"NRMonitorKey", &monitor_hotkey, defaults::kMonitorHotkey, SettingEffect::kNone};
+inline constexpr Setting kSetMonitorModeKey{"NRMonitorModeKey", &monitor_mode_key, defaults::kMonitorModeHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKeepVisible{"UiMonitorKeepVisible", &monitor_keep_visible, true, SettingEffect::kNone};
 inline constexpr Setting kSetScreenshotSource{
     "NRScreenshotSource", &screenshot::source_mode, 0u, SettingEffect::kNone};
@@ -42498,17 +42502,24 @@ inline void LoadConfiguration() {
   monitor_state.measured_height = 0.f;
   ui_monitor_saved_pin = ui_runtime_monitor_state.pin;
   ui_monitor_saved_detailed = ui_runtime_monitor_state.detailed;
-  uint32_t saved_monitor_key = VK_F11;
-  uint32_t saved_monitor_mode_key = VK_F8;
-  uint32_t saved_fg_toggle_key = 0;
-  configuration::Get(nullptr, kConfigSection, "NRToggleFGKey", saved_fg_toggle_key);
-  fg_toggle_hotkey = ui::hotkey::ValidBinding(saved_fg_toggle_key) ? saved_fg_toggle_key : 0u;
+  // A missing key in an existing Nexus section used its original default. In particular,
+  // assigning the new monitor default there would steal F10 from an existing custom cycle.
+  const bool fresh_shortcuts = first_install_evidence == profile_ui::FirstInstallEvidence::PROVEN_EMPTY;
+  const auto load_shortcut = [fresh_shortcuts](const Setting& setting, uint32_t legacy_default) {
+    const uint32_t fallback = (fresh_shortcuts ? static_cast<uint32_t>(setting.fallback) : legacy_default);
+    uint32_t value = fallback;
+    configuration::Get(nullptr, kConfigSection, setting.key, value);
+    setting.u->store((value == 0 || ui::hotkey::ValidBinding(value)) ? value : fallback);
+  };
+  load_shortcut(kSetToggleKey, VK_F6);
+  load_shortcut(kSetScreenshotKey, VK_F5);
+  load_shortcut(kSetFgToggleKey, 0);
+  load_shortcut(kSetMonitorKey, VK_F11);
+  load_shortcut(kSetMonitorModeKey, VK_F8);
+  load_shortcut(kSetOfficialCycleKey, VK_F9);
+  load_shortcut(kSetCustomCycleKey, VK_F10);
   bool saved_monitor_keep = true;
-  configuration::Get(nullptr, kConfigSection, "NRMonitorKey", saved_monitor_key);
-  configuration::Get(nullptr, kConfigSection, "NRMonitorModeKey", saved_monitor_mode_key);
   configuration::Get(nullptr, kConfigSection, "UiMonitorKeepVisible", saved_monitor_keep);
-  monitor_hotkey = ui::hotkey::ValidBinding(saved_monitor_key) ? saved_monitor_key : 0;
-  monitor_mode_key = saved_monitor_mode_key == 0 || ui::hotkey::ValidBinding(saved_monitor_mode_key) ? saved_monitor_mode_key : VK_F8;
   monitor_keep_visible = saved_monitor_keep;
   if (!monitor_visibility_initialized.exchange(true)) {
     bool saved_visible = false;
@@ -42640,9 +42651,6 @@ inline void LoadConfiguration() {
   bool saved_norm_cut_aware = defaults::kNormCutAware;
   bool saved_chained_history = defaults::kChainedHistory;
   bool saved_neural_floor_guard = defaults::kNeuralFloorGuard;
-  uint32_t saved_toggle_key = defaults::kToggleHotkey;
-  uint32_t saved_screenshot_key = defaults::kScreenshotHotkey;
-  uint32_t saved_official_cycle_key = VK_F9, saved_custom_cycle_key = VK_F10;
   bool saved_official_cycle_enabled = false, saved_custom_cycle_enabled = false;
   uint32_t saved_worksets = kDefaultMaxWorksets;
   uint32_t saved_passes = defaults::kStackPasses;
@@ -42928,13 +42936,6 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRChainedHistory", saved_chained_history);
   configuration::Get(
       nullptr, kConfigSection, "NRNeuralFloorGuard", saved_neural_floor_guard);
-  // Hotkeys: persisted virtual-key codes.  Anything outside the defined range
-  // (a corrupted or hand-edited line) falls back to the defaults.
-  configuration::Get(nullptr, kConfigSection, "NRToggleKey", saved_toggle_key);
-  configuration::Get(
-      nullptr, kConfigSection, "NRScreenshotKey", saved_screenshot_key);
-  configuration::Get(nullptr, kConfigSection, "NROfficialCycleKey", saved_official_cycle_key);
-  configuration::Get(nullptr, kConfigSection, "NRCustomCycleKey", saved_custom_cycle_key);
   configuration::Get(nullptr, kConfigSection, "NROfficialCycleEnabled", saved_official_cycle_enabled);
   configuration::Get(nullptr, kConfigSection, "NRCustomCycleEnabled", saved_custom_cycle_enabled);
   uint32_t saved_worksets_read = saved_worksets;
@@ -43881,12 +43882,8 @@ inline void LoadConfiguration() {
   norm_cut_aware = saved_norm_cut_aware;
   chained_temporal_history = saved_chained_history;
   neural_floor_guard = saved_neural_floor_guard;
-  toggle_hotkey = saved_toggle_key == 0 || ui::hotkey::ValidBinding(saved_toggle_key) ? saved_toggle_key : VK_F6;
-  official_cycle_key = saved_official_cycle_key == 0 || ui::hotkey::ValidBinding(saved_official_cycle_key) ? saved_official_cycle_key : VK_F9;
-  custom_cycle_key = saved_custom_cycle_key == 0 || ui::hotkey::ValidBinding(saved_custom_cycle_key) ? saved_custom_cycle_key : VK_F10;
   official_cycle_enabled = saved_official_cycle_enabled;
   custom_cycle_enabled = saved_custom_cycle_enabled;
-  screenshot_hotkey = saved_screenshot_key == 0 || ui::hotkey::ValidBinding(saved_screenshot_key) ? saved_screenshot_key : VK_F5;
   // ENV-01: every value that could not be used as written, with the one in
   // use, once per load; the ini_value_invalid row shows the same list.
   {

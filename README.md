@@ -56,7 +56,7 @@ The Witcher 3 — Velen · Crookback Bog
 | **Reflex with Nexus FG** | DLSS MFG can use Reflex even if the game has no Reflex setting. In compatible games, sampling input later can make camera turns respond faster at the same frame rate. [Input latency and measurement](docs/USER_GUIDE.md#en-frame-generation) |
 | **Working resolution per NR pass** | For example, run Pass 1 at 100% and Pass 2 at 67% to reduce the cost of the second pass without changing the game's render resolution. [Working resolution](docs/USER_GUIDE.md#en-resolution) · [x2 edit reuse (experimental, off by default)](docs/USER_GUIDE.md#en-edit-reuse) |
 | **Adaptive NR resolution and dynamic FG multiplier** | Set a target output FPS for compatible NR paths and let Nexus adjust working resolution. Standalone XeSS-FG and NVIDIA VFG can select a multiplier for a target frame rate. The unreleased development build also adds native Dynamic MFG and Reflex frame limiting for all three models in NVIDIA DLSS MFG. [Adaptive resolution](docs/USER_GUIDE.md#en-adaptive-resolution) · [Dynamic multiplier](docs/USER_GUIDE.md#en-frame-generation) |
-| **Performance monitor and GPU A/B** | Press **F11** to see FPS, NR GPU cost, per-pass information and frame generation status. Press **F8** to switch views. Use GPU A/B to compare the cost of the same pass at two different working resolutions. [Monitor](docs/USER_GUIDE.md#en-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#en-gpu-ab) |
+| **Performance monitor and GPU A/B** | Open the runtime monitor to see FPS, NR GPU cost, per-pass information and frame generation status. Press **F8** to switch views. Use GPU A/B to compare the cost of the same pass at two different working resolutions. [Monitor](docs/USER_GUIDE.md#en-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#en-gpu-ab) |
 | **Presets and a shared library** | Start with Lite, Balanced or Max. Save your setup in one of three custom slots per game, or use the shared library to apply it in other games and export it to share. [Profiles](docs/USER_GUIDE.md#en-presets) |
 
 **Recommended starting settings**
@@ -67,7 +67,7 @@ All three setups below use **NVIDIA DLSS MFG**. Keep **V-Sync** on. Nexus enable
 2. **Upscaling, but no built-in frame generation.** If the game uses a supported FSR or XeSS mode, leave it selected in the game and enable **DLSS Super Resolution** in Nexus. If the game already runs DLSS, keep it. In **Quality**, turn on NR and set **Hook point** to **Present**. In **Frame generation**, select **Nexus FG** for **FG input**, **NVIDIA DLSS MFG** for **FG engine**, and **XeSS-FG** for the model.
 3. **Compatible built-in frame generation (DX12).** Enable frame generation in the game. In Nexus, turn on NR and set **Hook point** to **Present**. In **Frame generation**, pick the matching game option under **FG input** (for example, **DLSS-G**), set **FG engine** to **NVIDIA DLSS MFG**, and choose **XeSS-FG** as the model. Leave optical flow estimation off if the game provides the inputs.
 
-Turn on **Frame generation** in Nexus, then restart after changing its input, engine, model or the VSR output mode. Check **This window** and **F11** to see what is active.
+Turn on **Frame generation** in Nexus, then restart after changing its input, engine, model or the VSR output mode. Check **This window** and the runtime monitor to see what is active.
 
 <a id="en-interface"></a>
 
@@ -100,24 +100,25 @@ RHI 2.9.7.1 does not install `NR Nexus.fx`. An RHI-only installation uses the de
 
 4. **Optional: [set a custom effect order](docs/USER_GUIDE.md#en-present).** Copy the ZIP's `reshade-shaders/` folder as-is next to the game EXE, merging it with any existing folder. Keep one copy of `NR Nexus.fx` in `reshade-shaders/Shaders/`. If it does not appear in ReShade, add that `Shaders` folder under **Settings → Effect search paths** and reload effects. Leave the marker unchecked for the default order.
 
-Use full Add-on ReShade only in single-player games that permit mods. Keep one active NR add-on per game. After either install method, start the game, press **Home** to open ReShade, select **Add-ons → NR Nexus**, and press **F11** to check NR and frame generation.
+Use full Add-on ReShade only in single-player games that permit mods. Keep one active NR add-on per game. After either install method, start the game, press **Home** to open ReShade, select **Add-ons → NR Nexus**, and open the runtime monitor to check NR and frame generation.
 
 **RTSS overlay:** ReShade 6.9.0 fixed issues in the D3D11-on-D3D12 path; 6.9.1 keeps those fixes. In *The Bridge Curse* on DX12, we verified the RTSS 7.3.7 overlay worked with frame generation after upgrading to 6.9.0, and the previous startup crash did not recur. [ReShade 6.9 changelog](https://reshade.me/releases/10394-6-9)
 
 
 #### Quick Controls
 
-| Default key | Use |
+| Default key (development build, fresh install or explicit reset) | Use |
 | --- | --- |
 | **Home** (usually) | Open/close ReShade; find NR Nexus under Add-ons. |
-| **F5** | Save NR off/on comparison screenshots; use F6 to compare the final image with mixed-stage chains. |
+| **F3** | Save NR off/on comparison screenshots; use F6 to compare the final image with mixed-stage chains. |
 | **F6** | Toggle Neural Rendering to compare the picture in the same scene. |
+| **F7** | Toggle Nexus frame generation. If the Frame Generation page requires a restart, restart the game to apply the change. |
 | **F8** | Cycle the monitor through Compact, Details, Compact + Trends and Details + Trends. |
-| **F9** (off by default) | Once enabled, cycle through the Lite, Balanced and Max official profiles. |
-| **F10** (off by default) | Once enabled, cycle through saved, available custom profiles, skipping empty or unavailable slots. |
-| **F11** | Show/hide the runtime monitor to watch FPS and NR cost while playing. |
+| **F10** | Show/hide the runtime monitor to watch FPS and NR cost while playing. |
+| **Unbound** | Cycle official profiles (Lite, Balanced, Max). Assign a key and enable official profile cycling to use it. |
+| **Unbound** | Cycle saved custom profiles, skipping empty or unavailable slots. Assign a key and enable custom profile cycling to use it. |
 
-All keys can be changed: adjust the menu key in **ReShade settings**, and the others under **NR Nexus → Advanced → Hotkeys & screenshots**; enable each profile-cycling action there to use F9/F10. Rebind as needed if they conflict with the game or other tools. See [detailed controls](docs/USER_GUIDE.md#en-capture).
+Upgrading preserves your bindings, including cleared keys, and both profile-cycling switches. If you used v1.9.1, your screenshot and monitor keys may still be **F5** and **F11**. Check or change your actual keys under **NR Nexus → Advanced → Hotkeys & screenshots**; change the menu key in **ReShade settings**. See [detailed controls](docs/USER_GUIDE.md#en-capture).
 
 #### Quick Start
 
@@ -127,7 +128,7 @@ Spend five minutes in one fixed scene: try profiles, then change one setting at 
 2. **Try the three official profiles.** The first three of the six slots at the top of Quality are official starting points: **Lite** uses Render/B/one pass at 75%, before game upscaling; **Balanced** uses Present/B/one pass at 67% on the final game frame; **Max** uses Present/A → B/two passes at 100%, combining two models and usually costing more GPU time. Left-click to switch and compare the same scene. Read the reason for greyed-out profiles; Lite needs compatible DLSS SR/DLAA. Official slots also retain personal edits; right-click **Restore official defaults** to try the original recipe again.
 3. **Tune what matters to you.** Return to Balanced. In Quality, compare **model A/B** with a runtime identified as **310.9.16.0** that contains the corresponding models. Use **Hook point** for Render before upscaling, Upscaled after upscaling or Present on the final image; the first two need compatible DLSS SR/DLAA. Try changing **working scale from 67% to 50%**, comparing detail and cost. **Style** changes the generated look; enable **Adjust NR's look** to tune light, colour and detail. To explore layering, select Max, open **Multi-Pass** and click Pass 1/2 to inspect each model and look. Each pass processes the previous result; see the [two-pass example](docs/USER_GUIDE.md#en-two-pass-example) for inheritance and independent editing.
 4. **Save a personal profile.** The last three slots are custom profiles for this game. Left-click an empty slot and choose **Save current settings to this slot**; later edits to the selected profile save automatically. Left-click a populated slot to apply it; right-click to rename or clear it. Save one or several tuned configurations through **Manage profiles → Profile library** for reuse across games. In another game, select a library profile, click **Preview selected preset**, review the differences and click **Confirm and apply preset**. [Profile controls](docs/USER_GUIDE.md#en-presets)
-5. **Watch performance.** Press **F11** for the monitor and **F8** to change views or trends. Compare NR GPU cost and smoothness before and after switching profiles. More passes and larger working sizes usually cost more GPU time; choose your preferred balance. See [GPU A/B](docs/USER_GUIDE.md#en-gpu-ab) for closer per-pass comparisons, and the key table above for quick controls.
+5. **Watch performance.** Open the runtime monitor and use its mode shortcut (default **F8**) to change views or trends. Compare NR GPU cost and smoothness before and after switching profiles. More passes and larger working sizes usually cost more GPU time; choose your preferred balance. See [GPU A/B](docs/USER_GUIDE.md#en-gpu-ab) for closer per-pass comparisons, and the key table above for quick controls.
 
 <a id="en-compatibility"></a>
 ### Compatibility and known limits
@@ -357,7 +358,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 | **Nexus FG 与 Reflex** | DLSS MFG 可以在游戏没有自带 Reflex 选项时使用 Reflex。对兼容的游戏，稍晚采样输入可以让转镜在相同帧率下响应更快。[输入延迟与测量](docs/USER_GUIDE.md#zh-frame-generation) |
 | **逐层调整 NR 工作分辨率** | 例如第 1 层保持 100%，第 2 层设为 67%，减少第二层的开销，不改变游戏自身的渲染分辨率。[工作分辨率](docs/USER_GUIDE.md#zh-resolution) · [隔帧复用（实验，默认关）](docs/USER_GUIDE.md#zh-edit-reuse) |
 | **NR 自适应分辨率和补帧动态倍率** | 在兼容路径上，设定目标输出帧率后可自动调整 NR 工作分辨率。独立 Intel XeSS-FG 和 NVIDIA VFG 可按目标帧率自动选择倍率。尚未发布的开发版也为 NVIDIA DLSS MFG 的三个模型加入了原生动态多帧生成和 Reflex 限帧。[自适应分辨率](docs/USER_GUIDE.md#zh-adaptive-resolution) · [动态倍率](docs/USER_GUIDE.md#zh-frame-generation) |
-| **性能监视和 GPU A/B** | 按 **F11** 查看帧率、NR GPU 开销、逐层信息和补帧状态，按 **F8** 切换视图。用 GPU A/B 比较同一层在两种工作分辨率下的开销。[监视器](docs/USER_GUIDE.md#zh-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#zh-gpu-ab) |
+| **性能监视和 GPU A/B** | 打开运行监视器查看帧率、NR GPU 开销、逐层信息和补帧状态，按 **F8** 切换视图。用 GPU A/B 比较同一层在两种工作分辨率下的开销。[监视器](docs/USER_GUIDE.md#zh-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#zh-gpu-ab) |
 | **预设与共享方案库** | 可从轻量、均衡或极致起步。每个游戏有三个自定义槽；也可将方案存入共享方案库，在其他游戏直接应用，或导出分享。[方案管理](docs/USER_GUIDE.md#zh-presets) |
 
 **开发者推荐设置**
@@ -368,7 +369,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 2. **游戏有超分，但没有自带补帧。** 游戏使用支持的 FSR 或 XeSS 时，保留游戏里的选项，在 Nexus 开启 **DLSS 超分**。如果已在使用 DLSS，就继续沿用。在「画质」开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。
 3. **游戏有兼容的原生补帧（DX12）。** 先在游戏内开启补帧。在 Nexus 开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」，在「补帧输入」选择与游戏对应的选项（例如 **DLSS-G**），把「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。直接使用游戏提供的输入，无需光流估算。
 
-在 Nexus 打开「补帧」开关。更改补帧输入、引擎、模型或 VSR 输出模式后重启游戏，再通过「本局」和 **F11** 查看是否生效。
+在 Nexus 打开「补帧」开关。更改补帧输入、引擎、模型或 VSR 输出模式后重启游戏，再通过「本局」和运行监视器查看是否生效。
 
 <a id="zh-interface"></a>
 
@@ -401,24 +402,25 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 
 4. **可选：[自定义特效顺序](docs/USER_GUIDE.md#zh-present)。** 将主包的 `reshade-shaders/` 文件夹原样复制到游戏 EXE 所在目录，已有同名文件夹就合并。`NR Nexus.fx` 留在 `reshade-shaders/Shaders/` 里，只保留一份。如果列表里没出现该特效，在 ReShade 的**设置 → 特效搜索路径**加入这个 `Shaders` 文件夹，再重新加载特效。 使用默认顺序时，不用勾选。
 
-完整 Add-on ReShade 仅用于允许模组的单机游戏，同一游戏只保留一套生效的 NR 插件。任选一种方式安装后，启动游戏，按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**，按 **F11** 核对 NR 与补帧状态。
+完整 Add-on ReShade 仅用于允许模组的单机游戏，同一游戏只保留一套生效的 NR 插件。任选一种方式安装后，启动游戏，按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**，打开运行监视器核对 NR 与补帧状态。
 
 **RTSS 监控叠层：** ReShade 6.9.0 修正了 D3D11-on-D3D12 兼容问题，6.9.1 保留了这些修复。《女鬼桥》DX12 实测从旧版升级至 6.9.0 后，开启补帧时 RTSS 7.3.7 叠层可正常显示，原有启动崩溃未再出现。[ReShade 6.9 更新记录](https://reshade.me/releases/10394-6-9)
 
 
 #### 常用快捷键
 
-| 按键（默认绑定） | 用途 |
+| 快捷键（开发版新装或主动恢复默认后） | 用途 |
 | --- | --- |
 | **Home**（通常） | 打开／关闭 ReShade 菜单，在 Add-ons 中进入 NR Nexus。 |
-| **F5** | 保存 NR 关／开对比截图；跨阶段链请用 F6 比较最终画面。 |
+| **F3** | 保存 NR 关／开对比截图；跨阶段链请用 F6 比较最终画面。 |
 | **F6** | 开关 Neural Rendering，在同一场景比较画面。 |
+| **F7** | 开关 Nexus 补帧。若补帧页提示需要重启，重启游戏后生效。 |
 | **F8** | 循环监视器的精简、详细、精简＋趋势、详细＋趋势四种显示模式。 |
-| **F9**（默认关闭） | 启用后轮换轻量、均衡、极致三套官方方案。 |
-| **F10**（默认关闭） | 启用后轮换已保存且可用的自定义方案，跳过空槽或不可用槽。 |
-| **F11** | 显示／隐藏运行监视器，游玩时查看帧率与 NR 开销。 |
+| **F10** | 显示／隐藏运行监视器，游玩时查看帧率与 NR 开销。 |
+| **未绑定** | 轮换轻量、均衡、极致三套官方方案。请先指定快捷键，并开启官方方案轮换。 |
+| **未绑定** | 轮换已保存的自定义方案，跳过空槽或不可用槽。请先指定快捷键，并开启自定义方案轮换。 |
 
-所有按键均可修改：菜单键在 **ReShade 设置**中调整，其余在 **NR Nexus → 高级 → 快捷键与截图**中调整；F9／F10 还需分别开启方案轮换。可能与游戏或其他工具重键，请按需更改；[详细说明](docs/USER_GUIDE.md#zh-capture)。
+升级会保留原键位、已清除的绑定以及两个方案轮换开关。此前使用 v1.9.1 的玩家，截图和监视器可能仍是 **F5** 和 **F11**。请到 **NR Nexus → 高级 → 快捷键与截图** 查看或修改实际键位；ReShade 菜单键在 **ReShade 设置**中修改。[详细说明](docs/USER_GUIDE.md#zh-capture)。
 
 #### 5 分钟快速上手
 
@@ -428,7 +430,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 2. **试三个官方方案。** 画质页顶部六槽中，前三个是官方起点：**轻量**为 Render／B／单层 75%，在游戏放大前处理；**均衡**为 Present／B／单层 67%，处理最终游戏画面；**极致**为 Present／A → B／双层 100%，叠加两种模型，通常更费 GPU。左键切换，在同一场景比较，灰色方案先查看原因；轻量需要兼容的 DLSS SR／DLAA。官方槽也会记住个人修改，想重试原配方时右键选**恢复官方默认**。
 3. **调整自己在意的部分。** 回到均衡，在画质页比较**模型 A／B**（需要识别为 **310.9.16.0** 且包含相应模型的 Runtime）；在**介入点（处理位置）**选择超分前 Render、超分后 Upscaled 或最终画面 Present，前两者需要兼容 DLSS SR／DLAA。先试把**工作比例 67% 改为 50%**，比较细节与成本。**风格**改变模型生成的观感；开启**调整 NR 的外观**后可调亮暗、颜色和细节。想体验叠层，可切到极致，打开**叠层**并点击第 1／2 层分别查看模型和外观；每层依次处理前层结果，继承与独立编辑见[两层实例](docs/USER_GUIDE.md#zh-two-pass-example)。
 4. **保存个人方案。** 后三个槽是本游戏的自定义槽。左键空槽，选**将当前设置保存为此方案**；之后编辑该选中方案会自动保存。已有内容的槽左键应用，右键可重命名或清空。想跨游戏复用一套或多套精调配置，用**管理方案 → 方案库**保存；换游戏后选中库内方案，点**预览所选方案**，检查差异后点**确认并应用方案**即可。[方案操作](docs/USER_GUIDE.md#zh-presets)
-5. **观察性能。** 按 **F11** 显示监视器，用 **F8** 切换视图或趋势，比较切换方案前后的 NR GPU 开销与流畅度。层数越多、工作尺寸越大通常越费 GPU；挑选自己能接受的画质与成本。更细的逐层成本比较见[GPU A/B](docs/USER_GUIDE.md#zh-gpu-ab)，快捷键用途见上表。
+5. **观察性能。** 打开运行监视器，用模式快捷键（默认 **F8**）切换视图或趋势，比较切换方案前后的 NR GPU 开销与流畅度。层数越多、工作尺寸越大通常越费 GPU；挑选自己能接受的画质与成本。更细的逐层成本比较见[GPU A/B](docs/USER_GUIDE.md#zh-gpu-ab)，快捷键用途见上表。
 
 <a id="zh-compatibility"></a>
 ### 兼容性与已知限制

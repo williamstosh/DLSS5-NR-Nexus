@@ -45,7 +45,7 @@ RHI 2.9.7.1 does not install `NR Nexus.fx`. An RHI-only installation uses the de
 
 **Optional: [set a custom effect order](#en-present).** Copy the ZIP's `reshade-shaders/` folder as-is next to the game EXE, merging it with any existing folder. Keep one copy of `NR Nexus.fx` in `reshade-shaders/Shaders/`. If it does not appear in ReShade, add that `Shaders` folder under **Settings → Effect search paths** and reload effects. On **Home**, drag **NR Nexus (Drag to Set NR Position)** to the desired position, then check it. Leave it unchecked for the default order.
 
-**After either installation:** Open **Home → Add-ons → NR Nexus**. Use **Version & about/Diagnostics** to verify the loaded version. **F11** shows active NR and frame generation. Enable **Optical flow estimation** only for features that need estimated motion. For an offline copy, open `NR-Nexus-Guide·玩家指南.html` from the main ZIP.
+**After either installation:** Open **Home → Add-ons → NR Nexus**. Use **Version & about/Diagnostics** to verify the loaded version. Open the runtime monitor to see active NR and frame generation. Check your [current shortcuts](#en-capture) if the monitor does not open. Enable **Optical flow estimation** only for features that need estimated motion. For an offline copy, open `NR-Nexus-Guide·玩家指南.html` from the main ZIP.
 
 #### Built-in update checks for manual installations
 
@@ -65,7 +65,7 @@ RHI 2.9.7.1 does not install `NR Nexus.fx`. An RHI-only installation uses the de
 2. A fresh install uses **Present, model B, one pass at 67%**, even before Balanced is selected. Existing settings are retained. Check the selected profile and actual parameters, then compare the picture. For manual troubleshooting, save your current setup and use **one pass, Auto and Upscaled**, keeping look and advanced compatibility defaults. This troubleshooting route requires compatible DLSS SR or DLAA output.
 3. Return to gameplay and read the top status. If waiting, runtime or resource issues appear, click through to **Diagnostics** and follow the reason.
 4. Compare the same scene stationary and moving. **Model styling** changes generation; **Adjust NR's look** controls its resulting light, colour and detail.
-5. Save favourite settings to a **custom profile**; use **F11** for watching NR GPU cost while playing.
+5. Save favourite settings to a **custom profile**; use the runtime monitor to watch NR GPU cost while playing.
 
 The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagnostics** and **Advanced**. In the classic layout, look for the same-named sections. **Manage profiles** opens a separate window from Quality. Expand all/Collapse all affects the current page or pass's advanced groups. Ordinary edits save automatically. Let the picture settle after changing models, pass count, location or size.
 
@@ -147,7 +147,7 @@ You can adjust these controls while playing.
 
 **VSR output** shows the passes that ran on either side of VSR. Hover over the result for the number of base frames accepted for this output. The count excludes generated frames and does not measure physical display refreshes. Switch VSR off to compare with ordinary scaling. Restart with VSR off to return to the game's original output path.
 
-With NVIDIA frame generation on DX11 or DX12, you can keep the **F11** monitor and ReShade FPS counter visible. Check the active multiplier in **F11**. These overlays are processed with the game image, so small text may shimmer during camera movement.
+With NVIDIA frame generation on DX11 or DX12, you can keep the runtime monitor and ReShade FPS counter visible. Check the active multiplier in the monitor. These overlays are processed with the game image, so small text may shimmer during camera movement.
 
 In some exclusive fullscreen games, menu clicks can land away from the cursor after upscaling. Use the keyboard or a controller to navigate, or select **Deblur only** and restart to keep the original dimensions.
 
@@ -193,7 +193,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 - **Reflex** uses the existing game or Nexus wait. You can change the limit during play. A stricter game or startup driver limit still applies. **Off** removes the selected cap and leaves Reflex latency control available.
 - **NVIDIA driver** saves a per-game limit. **Global** switches to driver limiting and clears the game override. NVIDIA’s game default can take precedence over the global value. A driver limit active at launch can persist until restart. Reflex can apply a tighter limit in the meantime. Check the startup limit shown in the menu before adding another cap.
 
-**Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Press **F11** to check whether frame generation is active in your scene.
+**Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Open the runtime monitor to check whether frame generation is active in your scene.
 
 **Checking HDR brightness.** Use **Lilium's HDR analysis** (`lilium__hdr_and_sdr_analysis.fx`, in RHI's **Lilium HDR Shaders** pack). Put it after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. The reading describes the image at that point in the effects list, before later overlays or generated frames.
 
@@ -209,7 +209,7 @@ VFG uses only two consecutive color frames. You can leave optical flow and depth
 
 - **Dynamic MFG** targets the current display’s refresh rate by default. You can set a different target in the NVIDIA app or RHI. With V-Sync active, Streamline ignores a custom target and aims near the refresh rate. The FPS limit controls the output ceiling separately.
 - **Dynamic MFG maximum** can request a lower ceiling where supported. The driver may deliver base frames alone. When you switch, a few groups can exceed the new maximum. Some Vulkan games read the maximum only at startup. Restart the game if the new value does not take effect.
-- **F11** shows the last complete group submitted by the driver when available. The tooltip identifies the source when it falls back to Streamline. **This window** can show both counts. The driver finishes asynchronously, so the counts can refer to adjacent groups. **Base frame only** means 1×. The display can still drop frames.
+- The runtime monitor shows the last complete group submitted by the driver when available. The tooltip identifies the source when it falls back to Streamline. **This window** can show both counts. The driver finishes asynchronously, so the counts can refer to adjacent groups. **Base frame only** means 1×. The display can still drop frames.
 - A driver override from NVIDIA App or RHI can remain active over a fixed choice. Clear that override and restart to return control to Nexus. If native dynamic mode is unavailable, Nexus uses the saved fixed rate.
 
 With G-SYNC and V-Sync active, Reflex can keep output just below the refresh rate, about 116 FPS on a 120 Hz display. Start with the extra limit **Off**. In Dynamic MFG, Nexus defers to automatic VRR limiting when you select the matching Reflex preset. A lower limit or a startup driver cap can hold the multiplier at **1×** below your target. Check **Current limit setting**. To remove a saved driver cap, choose **Turn off the driver limit** and restart the game.
@@ -228,7 +228,7 @@ All three setups below use **NVIDIA DLSS MFG**. Keep **V-Sync** on. Nexus enable
 2. **Upscaling, but no built-in frame generation.** If the game uses a supported FSR or XeSS mode, leave it selected in the game and enable **DLSS Super Resolution** in Nexus. If the game already runs DLSS, keep it. In **Quality**, turn on NR and set **Hook point** to **Present**. In **Frame generation**, select **Nexus FG** for **FG input**, **NVIDIA DLSS MFG** for **FG engine**, and **XeSS-FG** for the model.
 3. **Compatible built-in frame generation (DX12).** Enable frame generation in the game. In Nexus, turn on NR and set **Hook point** to **Present**. In **Frame generation**, pick the matching game option under **FG input** (for example, **DLSS-G**), set **FG engine** to **NVIDIA DLSS MFG**, and choose **XeSS-FG** as the model. Leave optical flow estimation off if the game provides the inputs.
 
-Turn on **Frame generation** in Nexus, then restart after changing its input, engine, model or the VSR output mode. Check **This window** and **F11** to see what is active.
+Turn on **Frame generation** in Nexus, then restart after changing its input, engine, model or the VSR output mode. Check **This window** and the runtime monitor to see what is active.
 
 **Use a game's built-in frame generation with another engine (DX12).** **FG input** tells Nexus where to get motion and depth. **FG engine** chooses which engine creates the extra frames. Existing profiles use **Nexus FG**: leave the game's own frame generation off for this mode.
 
@@ -260,23 +260,23 @@ You can also select **Nexus pacing** at 3× and above. Intel generates the inter
 
 **FG multiplier** shows the choices for the selected engine. AMD FSR uses 2×, standalone Intel XeSS-FG uses 2×–6×, and NVIDIA VFG uses 2×–8×, subject to compatibility. NVIDIA DLSS MFG uses the range above. With standalone Intel XeSS-FG on DX11 Bridge or DX12, change the rate during play without changing input; Auto can also choose 5× or 6×. DX11 Bridge uses Nexus FG; DX12 also supports the four game inputs listed above. **This window** shows the last confirmed output; the game may briefly show only base frames or resume the earlier rate if the new rate is refused. Restart to change engines.
 
-For **XeSS-FG**, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
+For **XeSS-FG**, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. The runtime monitor shows which provider handled the latest confirmed interpolation.
 
 For the **standalone NVIDIA VFG engine**, turn off in-game VSync. With the default **Nexus pacing**, use Nexus’s **FG output FPS limit** instead of a driver or RTSS cap. If you enable **Prefer NVIDIA driver**, use NVIDIA Control Panel’s **Max Frame Rate** if you want a cap, and set the Nexus limit to 0. The Nexus limit counts base and generated frames together; 0 adds no Nexus cap.
 
-In **F11**, the FG cell shows the XeSS-FG multiplier and its latest confirmed pacing owner. For VFG, it shows the mode once the current output has accepted a generated frame in that mode. **Pending confirmation** appears while a new mode is awaiting its first attributable submission.
+In the runtime monitor, the FG cell shows the XeSS-FG multiplier and its latest confirmed pacing owner. For VFG, it shows the mode once the current output has accepted a generated frame in that mode. **Pending confirmation** appears while a new mode is awaiting its first attributable submission.
 
 **DX11 copy ordering (experimental)** is a separate switch, off by default. It changes when generated frames are copied for display. It applies with experimental pacing on DX11 Bridge at independent XeSS-FG 2×, with VSync and the legacy XeLL limit off. It can remove a long copy wait; pacing and camera response vary by game. Restart after changing it.
 
 **XeSS-FG display queue priority** applies to independent XeSS-FG 2× with asynchronous presentation. **Normal priority** is the default. The choice is saved per game and applies after restart. If High is unavailable, Nexus tries Normal. Without a separate display queue, it uses the original XeSS-FG queue. High improved interval consistency in *The Bridge Curse: Road to Salvation* (DX11) and worsened it in *Stray* in testing.
 
-The Intel engine needs compatible camera and motion inputs for the current game frame. When depth alone is missing, it uses a fixed depth plane. The game continues to show its base frames if another required input is unavailable. Opening Home or F11 is supported only when the window can also supply the separate host interface layer. Game compatibility and HDR interface output are still being validated.
+The Intel engine needs compatible camera and motion inputs for the current game frame. When depth alone is missing, it uses a fixed depth plane. The game continues to show its base frames if another required input is unavailable. Opening the ReShade menu or the runtime monitor is supported only when the window can also supply the separate host interface layer. Game compatibility and HDR interface output are still being validated.
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
-**F11** labels its FPS readout by source. With Nexus in control, **Submitted FPS** counts base and generated frames accepted on the current presentation chain. A dash means the first sample is pending. Zero means a valid interval contained no new submissions. For external XeFG, such as OptiScaler, an available Intel report supplies the submitted rate. **Game FPS** uses the game's frame rate. For XeSS-FG display timing, see **Displayed frame intervals** below.
+The runtime monitor labels its FPS readout by source. With Nexus in control, **Submitted FPS** counts base and generated frames accepted on the current presentation chain. A dash means the first sample is pending. Zero means a valid interval contained no new submissions. For external XeFG, such as OptiScaler, an available Intel report supplies the submitted rate. **Game FPS** uses the game's frame rate. For XeSS-FG display timing, see **Displayed frame intervals** below.
 
-With independent XeSS-FG, **F11** and **Frame generation** show **Displayed frame intervals** when Windows provides enough feedback while the panel is open. P50 and P95 use adjacent display timestamps from base and generated frames.
+With independent XeSS-FG, the runtime monitor and **Frame generation** show **Displayed frame intervals** when Windows provides enough feedback while the panel is open. P50 and P95 use adjacent display timestamps from base and generated frames.
 
 If controls feel slow at a high multiplier, try a lower multiplier at the same FPS limit. This gives the game more opportunities to sample input if the GPU can render the extra base frames.
 
@@ -291,7 +291,7 @@ The standalone NVIDIA VFG engine uses two consecutive color frames to generate i
 
 **Dynamic multiplier.** Select **Dynamic** in the VFG or XeSS-FG multiplier row. Each backend remembers its own maximum and fixed choice; neither automatically chooses below **2×**. Leave **Target output FPS** at **Auto** or enter a value. The target guides multiplier selection unless you turn on **Use target as Nexus cap**, which defaults to off for each backend. Auto links only to a verified output reference. If a driver limit is already configured or confirmed in use, Nexus does not add a linked limit. The original independent limit is saved and returns when you turn off linkage or select a fixed multiplier. Leave linkage off when limiting FPS in the driver or RTSS. **This window** shows the confirmed multiplier or reports when only game frames are being delivered. XeSS-FG uses its existing 2× route at 2× and the chosen high-multiplier pacing at higher settings. Select a fixed multiplier to exit.
 
-**Frame pacing** defaults to **Nexus pacing**. At 3× and above, **Prefer NVIDIA driver** lets the driver handle pacing when available. At 2×, Nexus handles pacing without changing your preference for higher multipliers. NVIDIA VFG generates the frames with either option. When the driver accepts a group, it spaces its flips; Nexus keeps the selected output limit and falls back to Nexus pacing when needed. Check the **FG** row in the detailed F11 monitor for the latest confirmed pacing provider. This option does not set the NVIDIA Control Panel’s Max Frame Rate.
+**Frame pacing** defaults to **Nexus pacing**. At 3× and above, **Prefer NVIDIA driver** lets the driver handle pacing when available. At 2×, Nexus handles pacing without changing your preference for higher multipliers. NVIDIA VFG generates the frames with either option. When the driver accepts a group, it spaces its flips; Nexus keeps the selected output limit and falls back to Nexus pacing when needed. Check the **FG** row in the detailed monitor view for the latest confirmed pacing provider. This option does not set the NVIDIA Control Panel’s Max Frame Rate.
 
 VFG interpolates HDR frames in 10-bit PQ. For scRGB, Nexus converts the inputs to PQ and converts the generated frames back to FP16 scRGB for presentation. The game's base frames retain their original HDR signal and continue to display if VFG components are missing or a frame cannot be generated. HDR10 interpolation has been observed in games on both DirectX 12 and DX11 Bridge. scRGB has been verified in a DirectX 12 test window.
 
@@ -372,7 +372,7 @@ Official starting points are **Lite: Render, B, one pass at 75%; Balanced: Prese
 
 ![Save profile](images/ui/presets.webp)
 
-*Offscreen production UI examples of profile saving and the F11 monitor. Enter a name to save, export or copy share text; monitor values are synthetic.*
+*Offscreen production UI examples of profile saving and the runtime monitor. Enter a name to save, export or copy share text; monitor values are synthetic.*
 
 Slot edits autosave; independent library files need explicit saving. Drag/resize the window; X or Esc while focused and not editing closes it. Session drafts remain; closing does not save or apply an import.
 
@@ -385,14 +385,14 @@ For garbled Chinese, use the **keyboard button** by the field title or right-cli
 
 Read NR status, reasons, dimensions, GPU cost and reporting here. Address status issues first, then compare performance; expand **Detailed diagnostics** for more.
 
-##### F11 persistent performance HUD
+##### Persistent performance HUD
 
-- **F11** toggles it; rebind under **Advanced → Hotkeys & screenshots**. The monitor title shows the actual binding. It starts hidden on first use, then remembers this game's latest visibility choice across launches. **Advanced → Runtime monitor** controls whether it remains visible after closing the main menu.
+- The default monitor key is **F10** on a fresh install or after resetting to defaults; rebind under **Advanced → Hotkeys & screenshots**. The monitor title shows the actual binding. It starts hidden on first use, then remembers this game's latest visibility choice across launches. **Advanced → Runtime monitor** controls whether it remains visible after closing the main menu.
 - **F8** cycles Compact, Details, Compact + Trends and Details + Trends; it can also be rebound or unbound. Conflicts are reported without suppressing game or Steam input.
 - It accepts no gameplay mouse/keyboard input. Press **Home** to open ReShade, then move, resize or lock position/size. Dragging saves a custom position.
 - **Compact/Details** show NR state, GPU cost, FPS and FG status; Details adds pass costs and issues. Changing the view or trends fits content once. Manual resizing retains your size preference; **Fit to content** recalculates it on demand. The pass chain shows stage, configured model and actual size. Either view can show optional **Trends** for the last **10/30/60 seconds**; select FPS, frame interval (ms), NR GPU or individual pass GPU curves.
 - Changing hook point, pass count, model or working ratio starts a new trend segment while retaining earlier valid history. Gaps remain empty and old GPU samples are never presented as current for the new configuration.
-- The **Game FPS** number in F11 includes generated frames when Nexus owns the output or a current third-party XeFG count is available. Hover to see its source. The FPS trend still uses game **Present** cadence, not the SDK total. Frame-interval curves use actual callback intervals with ImGui cadence as a fallback. GPU curves use completed timing samples in **50 ms** buckets that preserve peaks and leave missing data empty.
+- The **Game FPS** number in the monitor includes generated frames when Nexus owns the output or a current third-party XeFG count is available. Hover to see its source. The FPS trend still uses game **Present** cadence, not the SDK total. Frame-interval curves use actual callback intervals with ImGui cadence as a fallback. GPU curves use completed timing samples in **50 ms** buckets that preserve peaks and leave missing data empty.
 - Under **Advanced → Runtime monitor**, set **background opacity from 0–100%, default 80%**. Only backgrounds fade; text and graphs stay clear. The monitor's **Position** menu shares nine anchors, custom placement, Fit to content and reset with Advanced; Advanced also offers horizontal/vertical offsets in UI pixels. Dragging switches back to a custom position.
 
 Across stages, NR GPU shows a **reference sum** only when every stage group has recent valid samples with matching configuration, device, source, display conditions and queue. Each stage group's total span is counted once, including its shared work. This describes recent cost rather than same-frame end-to-end latency. Otherwise, read individual pass data; missing measurements and passes that did not run are shown separately.
@@ -429,7 +429,7 @@ Settings are grouped into **Hotkeys & screenshots, Runtime monitor, Interface & 
 
 *The image shows the base theme examples; use the in-app theme selector for the current theme list.*
 
-**F5** captures NR off/on, normally under **DLSS5 Screenshots** in ReShade's base directory. Mixed-stage chains do not yet support same-frame final-image comparisons; use F6 or model buffers. See [capture reference](#en-capture).
+The screenshot shortcut (default **F3**) captures NR off/on, normally under **DLSS5 Screenshots** in ReShade's base directory. Mixed-stage chains do not yet support same-frame final-image comparisons; use F6 or model buffers. See [capture reference](#en-capture).
 
 With explicitly identified NR OFF/ON screenshots, the separate [in-game comparison tool](GAME_COMPARISONS.md#english) creates a labeled static image and a local interactive preview. It does not change the game or capture feature. Candidates require human review before publication.
 
@@ -567,7 +567,7 @@ Scale applies to width and height; 50% is about one quarter of the pixels. Rende
 
 The available ranges for position, size and transition width adjust to keep the layout inside the image. Changing one leaves the other values in place. **Restore default spatial layout** resets all layout values and leaves Foveated NR enabled.
 
-Select Classic upsampling. It uses native motion and depth on eligible paths and can be combined with fixed or adaptive resolution on DX12 and the DX11 bridge. After SR on DX12 and the DX11 bridge is eligible for one SDR pass or two consecutive SDR passes at the same working resolution. Compatible HDR uses one pass with Display and Feed v1. DX12 covers relative linear FP16, scRGB and HDR10 (PQ); choose Display explicitly for scRGB or HDR10. Vulkan After SR uses one compatible SDR pass. Direct DX12 frame-generation inputs use one compatible SDR pass; external XeFG also supports a single HDR10 backbuffer with native guides, Display and Feed v1. Other configurations use the regular layout. F11 detail shows the completed layout beside its actual model size.
+Select Classic upsampling. It uses native motion and depth on eligible paths and can be combined with fixed or adaptive resolution on DX12 and the DX11 bridge. After SR on DX12 and the DX11 bridge is eligible for one SDR pass or two consecutive SDR passes at the same working resolution. Compatible HDR uses one pass with Display and Feed v1. DX12 covers relative linear FP16, scRGB and HDR10 (PQ); choose Display explicitly for scRGB or HDR10. Vulkan After SR uses one compatible SDR pass. Direct DX12 frame-generation inputs use one compatible SDR pass; external XeFG also supports a single HDR10 backbuffer with native guides, Display and Feed v1. Other configurations use the regular layout. The detailed monitor view shows the completed layout beside its actual model size.
 
 Game testing verified Foveated NR at a fixed 67% scale in The Witcher 3 (DX12) and Stray (DX11 bridge) with one relative-linear FP16 After SR pass. The Witcher 3's native DLSS-G consumed the edited HDR10 scene at full output resolution after NR's After SR pass. A separate run verified a single HDR10 backbuffer feeding external XeFG at 4×. Same-resolution SDR two-pass passed offline software checks. The real AMD FSR SDK also received the full edited SDR base frames in a separate off-screen test. Vulkan SDR After SR passed an off-screen GPU test with the NVIDIA NR runtime. Human review of motion and HDR appearance is still pending.
 
@@ -686,10 +686,10 @@ Click a binding and press the key you want. For a combination, hold one or more 
 
 | Control | Default / choices or range | Use |
 | --- | --- | --- |
-| Toggle NR / Screenshot | **F6 / F5** | Toggle NR or capture a comparison. Choose distinct keyboard shortcuts for the two actions. |
-| Toggle frame generation (development build) | **Unbound**; assign or clear a shortcut | Changes the same Nexus setting as the switch on the Frame Generation page. It does not switch the game’s own or another mod’s frame generation. If the page calls for a restart, the change takes effect after restarting the game. |
-| Cycle official profiles | **F9 recommended; off by default** | Separate switch for cycling Lite, Balanced and Max. If the key duplicates another enabled NR Nexus action, profile cycling is disabled until rebound. |
-| Cycle custom profiles | **F10 recommended; off by default** | Separate switch for cycling saved, available custom Slots; empty or unavailable Slots are skipped. Duplicate NR Nexus bindings disable cycling until rebound. |
+| Toggle NR / Screenshot | **F6 / F3** | Toggle NR or capture a comparison. Choose distinct keyboard shortcuts for the two actions. |
+| Toggle Nexus frame generation (development build) | **F7**; rebind or clear | Changes the same Nexus setting as the switch on the Frame Generation page. It does not switch the game’s own or another mod’s frame generation. If the page calls for a restart, the change takes effect after restarting the game. |
+| Cycle official profiles | **Unbound; cycling off by default** | Separate switch for cycling Lite, Balanced and Max. If the key duplicates another enabled NR Nexus action, profile cycling is disabled until rebound. |
+| Cycle custom profiles | **Unbound; cycling off by default** | Separate switch for cycling saved, available custom Slots; empty or unavailable Slots are skipped. Duplicate NR Nexus bindings disable cycling until rebound. |
 | Capture source | **Auto** / Final presentation / Evaluated model buffers | Auto captures final presentation unless a separate helper window is explicitly identified. Model buffers show the last evaluated pass's input/output **before** result shaping, transfer, game tone mapping and UI; they are not the displayed game frame. |
 | File format | **PNG** / JPEG / PNG + JPEG | PNG is lossless; JPEG is sized for sharing. HDR captures retain HDR and need an appropriate viewer. |
 | Comparison layout | **Pair** / Pair + side by side | Optional extra side-by-side file: off left, on right. |
@@ -697,7 +697,9 @@ Click a binding and press the key you want. For a combination, hold one or more 
 | JPEG size limit | **10 MB**, **0–50 MB** | Only shown for JPEG output. Zero disables the limit; check export status for oversized images. |
 | Take a screenshot now | Action + status | Same capture request as the screenshot key; wait for completion/status. |
 
-Use **F11** for monitor visibility and **F8** for mode cycling. F9/F10 are independent and off by default. Resolve conflicts with games, ReShade, Steam and other add-ons.
+In this development build, on a fresh install or after an explicit reset to defaults, **F10** shows or hides the monitor and **F8** cycles its modes. The two profile actions each need a key and their own switch enabled. Assigning a key does not enable either action.
+
+Upgrading keeps your bindings, including keys you cleared, and your profile-cycling switches. For example, v1.9.1 used **F5** for screenshots and **F11** for the monitor. Even if an older configuration saved only some bindings, upgrading does not take **F10** away from its old action for the monitor. Check the keys shown on this page.
 
 Final presentation captures the same frame before and after Present NR, without the ReShade overlay, then restores location; **mixed-stage chains do not yet support it**. Model buffers show the last evaluated pass before result edits, game tone mapping and UI, useful for model inspection. Compare motion by moving in gameplay.
 
@@ -757,7 +759,7 @@ Native DLSS FG **Pre-FG Present x2** uses the same switch. Select Present and en
 
 **Ordinary D3D12 Present x2** uses one NR pass at a fixed full-frame working resolution. With FG off, choose **Present** under **Processing & compatibility → Hook point** and **Game frames** (`NRPresentFrames=1`) under **FG advanced settings → FG frame processing policy**. The game must copy the complete SR image from the verified source for that frame to the current FP16 scRGB backbuffer. If the source cannot be verified, the game image is kept. Ordinary HDR10/PQ also keeps the game image. Select **Every frame** (`NRPresentFrames=0`) to restore processing on each present.
 
-Render and Upscaled use FP16 scRGB. Eligible fixed-resolution Upscaled x2 works with native DLSS Frame Generation and uses the same Quality switch. NR writes back to the game's SR output, and the game feeds FG through its usual path. XeFG Present x2 uses one pass and a single backbuffer, with FP16 scRGB or HDR10/PQ under its existing conditions. Open the monitor with the default shortcut **F11** to see the x2 request, its effective state, and why NR is running every frame or keeping the original image.
+Render and Upscaled use FP16 scRGB. Eligible fixed-resolution Upscaled x2 works with native DLSS Frame Generation and uses the same Quality switch. NR writes back to the game's SR output, and the game feeds FG through its usual path. XeFG Present x2 uses one pass and a single backbuffer, with FP16 scRGB or HDR10/PQ under its existing conditions. Open the runtime monitor to see the x2 request, its effective state, and why NR is running every frame or keeping the original image.
 
 In The Witcher 3, two 4K Upscaled passes with FG off have been tested in game. The standard v0.6.0 candidate also verified 4K single-pass Upscaled refresh and reuse with native DLSS FG on. Offline tests cover same-resolution multi-pass behavior when only the FG declaration changes. Multi-pass with FG on, mixed working resolutions and multi-pass Render still need in-game testing. Ordinary scRGB Present has been tested offline on real hardware with the NVIDIA Runtime and still needs in-game validation. Edit reuse was observed with a single HDR10/PQ XeFG backbuffer in a static Witcher 3 scene. The frame-rate benefit still needs validation. If you notice ghosting, brightness jumps or stutter, turn off x2 to compare per-frame NR.
 
@@ -918,7 +920,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 
 **可选：[自定义特效顺序](#zh-present)。** 将主包的 `reshade-shaders/` 文件夹原样复制到游戏 EXE 所在目录，已有同名文件夹就合并。`NR Nexus.fx` 留在 `reshade-shaders/Shaders/` 里，只保留一份。如果列表里没出现该特效，在 ReShade 的**设置 → 特效搜索路径**加入这个 `Shaders` 文件夹，再重新加载特效。 在**主页**把 **NR Nexus (Drag to Set NR Position)** 拖到所需位置，再勾选。保持未勾选即使用默认顺序。
 
-**安装完成后：** 按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**。通过**版本与关于／诊断**核对加载版本，按 **F11** 查看 NR 和补帧状态。只在功能需要估算运动时开启**光流估算**。离线指南见主包里的 `NR-Nexus-Guide·玩家指南.html`。
+**安装完成后：** 按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**。通过**版本与关于／诊断**核对加载版本，打开运行监视器查看 NR 和补帧状态。若按键没有打开监视器，请核对[当前快捷键](#zh-capture)。只在功能需要估算运动时开启**光流估算**。离线指南见主包里的 `NR-Nexus-Guide·玩家指南.html`。
 
 #### 手动安装的内置更新检查
 
@@ -938,7 +940,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 2. 全新安装默认使用 **Present、B 模型、1 层、67%**，无需先选中均衡预设；已有设置保留。先查看选中的方案和实际参数，直接比较画面。需要手动排查时，再保存当前方案并改用 **1 层、Auto 模型、Upscaled（超分后）**，保留外观和高级兼容默认值；这条排查路径需要兼容的 DLSS SR 或 DLAA 输出。
 3. 回到正常游玩画面，查看顶部状态；若提示等待、缺少运行时或资源，点击状态进入**诊断**，按提示处理。
 4. 比较同一场景的静止和移动画面。想改变生成风格，调整**模型风格**；想控制生成后的亮暗、颜色和细节，开启**调整 NR 的外观**。
-5. 将喜欢的配置存入**自定义方案**；按 **F11** 边玩边看 NR GPU 开销。
+5. 将喜欢的配置存入**自定义方案**；打开运行监视器，边玩边看 NR GPU 开销。
 
 现代布局有**画质、叠层、补帧、诊断、高级**五个页签，经典布局可找同名分区。**管理方案**从画质页打开。全部展开／收起作用于本页或当前 Pass 的高级分组。一般参数会自动保存。更换模型、层数、位置或尺寸后，等画面稳定再比较。
 
@@ -1020,7 +1022,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **VSR 输出**会显示 VSR 前后实际执行的 NR 次数。将鼠标悬停在结果上，可查看当前输出已接收的基础帧数。该计数不含生成帧，也不衡量屏幕实际刷新次数。关闭 VSR 可与普通缩放对比。保持关闭并重启游戏，可恢复游戏原有的输出路径。
 
-在 DX11 或 DX12 游戏中使用 NVIDIA 补帧时，可以保留 **F11** 监控和 ReShade 帧率计数器，在 **F11** 中查看实际补帧倍率。这些叠层会与游戏画面一起处理，转动镜头时小字可能闪烁。
+在 DX11 或 DX12 游戏中使用 NVIDIA 补帧时，可以保留运行监视器和 ReShade 帧率计数器，在监视器中查看实际补帧倍率。这些叠层会与游戏画面一起处理，转动镜头时小字可能闪烁。
 
 部分游戏在独占全屏下放大画面后，菜单点击位置可能与光标错开。可用键盘或手柄操作，或选择**仅去模糊**并重启游戏，保留原始尺寸。
 
@@ -1066,7 +1068,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 - **Reflex** 复用游戏或 Nexus 已有的等待时机，支持在游戏中调整上限。游戏自身或启动时已生效的驱动上限更低时，仍受其限制。**关闭**只撤销所选的上限，Reflex 仍可降低延迟。
 - **NVIDIA 驱动**将限帧值写入游戏配置。选**继承全局**会切到驱动限帧并清除该游戏的覆盖值，NVIDIA 对该游戏的默认设置可能优先于全局值。启动时已生效的驱动限帧可能保持到重启。调低上限时，Reflex 可以在重启前临时执行更低的上限。请先核对菜单中的启动上限，避免叠加限帧。
 
-**菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可按 **F11** 查看当前场景的补帧状态。
+**菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可打开运行监视器查看当前场景的补帧状态。
 
 **核对 HDR 亮度。** 使用 **Lilium's HDR analysis**（`lilium__hdr_and_sdr_analysis.fx`，属于 RHI 的 **Lilium HDR Shaders** 特效包）。把它放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。读数对应列表中该位置的画面，后续叠层和生成帧不在测量范围内。
 
@@ -1082,7 +1084,7 @@ VFG 只用相邻两张颜色帧生成插帧，无需开启光流或深度估算�
 
 - **动态多帧生成**默认以当前显示器刷新率为目标。可在 NVIDIA App 或 RHI 中另设目标。垂直同步生效时，Streamline 会忽略自定义动态目标，改用接近刷新率的目标。帧率上限单独限制输出。
 - **动态多帧生成倍率上限**可在支持时收紧最高倍率。驱动可以只送出基础帧。切换时，少数组可能短暂超过新上限。部分 Vulkan 游戏只在启动时读取上限，调整后若未生效，请重启游戏。
-- **F11** 优先显示驱动最近完整提交的一组。缺少提交记录时，提示会标明读数来自 Streamline。**本局**可同时显示两种读数。驱动异步提交，两者可能相隔一组。**仅基础帧**即 1×。提交后，显示环节仍可能丢帧。
+- 运行监视器优先显示驱动最近完整提交的一组。缺少提交记录时，提示会标明读数来自 Streamline。**本局**可同时显示两种读数。驱动异步提交，两者可能相隔一组。**仅基础帧**即 1×。提交后，显示环节仍可能丢帧。
 - NVIDIA App 或 RHI 的驱动覆盖在选回固定档后仍可能生效。要交回 Nexus 控制，请清除该覆盖并重启游戏。原生动态不可用时沿用已保存的固定档。
 
 G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷新率的位置，例如 120 Hz 屏幕约为 116 FPS。建议先**关闭**额外限帧。使用动态倍率时，若选择了匹配当前屏幕的 Reflex 预设，Nexus 会交给 VRR 自动限帧。更低的上限或启动时已有的驱动限帧可能使倍率停在 **1×**，达不到目标帧率。请查看**本局限帧设置**。如需移除已有的驱动上限，选**关闭驱动限帧**并重启游戏。
@@ -1101,7 +1103,7 @@ G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷
 2. **游戏有超分，但没有自带补帧。** 游戏使用支持的 FSR 或 XeSS 时，保留游戏里的选项，在 Nexus 开启 **DLSS 超分**。如果已在使用 DLSS，就继续沿用。在「画质」开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。
 3. **游戏有兼容的原生补帧（DX12）。** 先在游戏内开启补帧。在 Nexus 开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」，在「补帧输入」选择与游戏对应的选项（例如 **DLSS-G**），把「补帧引擎」选成 **NVIDIA DLSS MFG**，「模型」选成 **XeSS-FG**。直接使用游戏提供的输入，无需光流估算。
 
-在 Nexus 打开「补帧」开关。更改补帧输入、引擎、模型或 VSR 输出模式后重启游戏，再通过「本局」和 **F11** 查看是否生效。
+在 Nexus 打开「补帧」开关。更改补帧输入、引擎、模型或 VSR 输出模式后重启游戏，再通过「本局」和运行监视器查看是否生效。
 
 **给游戏自带的补帧换引擎（DX12）。** **补帧输入**决定从哪里取运动矢量和深度，**补帧引擎**决定由谁生成插帧。旧配置默认使用 **Nexus FG**，这种模式请关闭游戏内补帧。
 
@@ -1133,23 +1135,23 @@ DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹
 
 **补帧倍率**按所选引擎显示。AMD FSR 固定 2×，独立 Intel XeSS-FG 可选 2×–6×，NVIDIA VFG 可选 2×–8×；实际可用档位取决于兼容性。NVIDIA DLSS MFG 的倍率见上文。独立 Intel XeSS-FG 在 DX11 Bridge 和 DX12 可在游玩中切换倍率，无需更改补帧输入，自动倍率也能选择 5×、6×。DX11 Bridge 使用 Nexus FG，DX12 也支持上面列出的四种游戏输入。**本局**显示最近确认的输出；切换中可能短暂只显示基础帧，新档被拒绝时可恢复上一个倍率。更换引擎仍需重启。
 
-使用 **XeSS-FG** 时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。按 F11 可查看最近一批已确认的插帧实际由谁排帧。
+使用 **XeSS-FG** 时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。在运行监视器可查看最近一批已确认的插帧实际由谁排帧。
 
 使用**独立 NVIDIA VFG 引擎**时，建议关闭游戏内垂直同步。默认使用 **Nexus 排帧**，用 Nexus 的 **补帧输出上限（FPS）** 限帧，不用驱动或 RTSS 限帧。开启 **NVIDIA 驱动优先** 时，如需限帧，用 NVIDIA 控制面板的「最大帧率」，Nexus 上限填 0。Nexus 上限按基础帧和插帧合计，填 0 表示 Nexus 不限帧。
 
-**F11** 的补帧栏显示 XeSS-FG 倍率和最近确认的排帧方。使用 VFG 时，当前窗口成功接纳该档第一张插帧后显示生效倍率。新档仍在等待可归属的插帧时显示**待确认**。
+运行监视器的补帧栏显示 XeSS-FG 倍率和最近确认的排帧方。使用 VFG 时，当前窗口成功接纳该档第一张插帧后显示生效倍率。新档仍在等待可归属的插帧时显示**待确认**。
 
 **DX11 拷贝排序（实验性）**有独立开关，默认关闭。对启用实验性送显的 DX11 Bridge 独立 XeSS-FG 2×，在关闭游戏垂直同步且旧版 XeLL 上限未启用时，它会调整拷贝排队时机，可减少部分游戏的复制长等待。帧节奏和转镜手感因游戏而异，修改后重启。
 
 **XeSS-FG 送显队列优先级**用于开启异步送显的独立 XeSS-FG 2×。默认**常规**，按游戏保存，重启生效。高优先级不可用时尝试常规；独立队列不可用时沿用原队列。实测《女鬼桥：开魂路》（DX11）的间隔更均匀，《迷失》的间隔波动则增大。
 
-Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深度时使用固定平面。其他必要输入缺失时，游戏继续显示基础帧。开启 Home 或 F11 时，还需要窗口能提供独立的宿主界面图层。游戏兼容性与 HDR 界面输出仍在验证。
+Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深度时使用固定平面。其他必要输入缺失时，游戏继续显示基础帧。打开 ReShade 菜单或运行监视器时，还需要窗口能提供独立的宿主界面图层。游戏兼容性与 HDR 界面输出仍在验证。
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
-**F11** 按取数来源标注帧率。Nexus 接管时，**提交帧率**统计当前呈现链接纳的基础帧和插帧。首个样本到来前显示横线，有效采样期间未接纳新帧则显示 0。使用 OptiScaler 等外部 XeFG 时，有 Intel 回报就显示它的提交帧率。**游戏帧率**使用游戏自身的帧率。XeSS-FG 的显示时间可看下方的**实显帧间隔**。
+运行监视器按取数来源标注帧率。Nexus 接管时，**提交帧率**统计当前呈现链接纳的基础帧和插帧。首个样本到来前显示横线，有效采样期间未接纳新帧则显示 0。使用 OptiScaler 等外部 XeFG 时，有 Intel 回报就显示它的提交帧率。**游戏帧率**使用游戏自身的帧率。XeSS-FG 的显示时间可看下方的**实显帧间隔**。
 
-使用独立 XeSS-FG 时，打开 **F11** 或**补帧**页并取得足够的 Windows 显示反馈后，可以查看**实显帧间隔**。P50 和 P95 根据基础帧和插帧的相邻出屏时间计算。
+使用独立 XeSS-FG 时，打开运行监视器或**补帧**页并取得足够的 Windows 显示反馈后，可以查看**实显帧间隔**。P50 和 P95 根据基础帧和插帧的相邻出屏时间计算。
 
 高倍率下若觉得操作迟缓，可保持输出帧率上限不变，试着调低倍率。只要显卡能渲染更多基础帧，游戏就有更多机会响应输入。
 
@@ -1164,7 +1166,7 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 **动态倍率。** 在 VFG 或 XeSS-FG 的**补帧倍率**中选择**动态**。两个后端各自记住最高倍率和固定档，最低自动选择 **2×**。**目标输出帧率**可手填，也可留为**自动**。它只影响选档，开启**同时用作 Nexus 限帧**才会联动限帧。各后端的开关默认关闭。自动只采用已确认的输出参考。驱动已配置或确认正在限帧时，Nexus 不会叠加联动限帧。原独立上限会保留，关掉联动或返回固定倍率后继续使用。用驱动或 RTSS 限帧时，请关闭联动。**本局**显示已确认的倍率，也会提示暂时只交付基础帧。XeSS-FG 在 2× 沿用原 2× 路径，更高倍率沿用所选高倍排帧方案。选择固定档即可退出动态。
 
-**帧队列方案**默认用 **Nexus 排帧**。3× 及更高倍率可选择 **NVIDIA 驱动优先**，条件允许时由驱动接管。2× 由 Nexus 排帧，原有高倍率偏好不变。两种方式都由 NVIDIA VFG 生成插帧。驱动接管时由驱动安排同组画面的送显间距；Nexus 仍遵循所设输出上限，驱动无法接管时恢复自身排帧。F11 详细模式的**帧生成**栏显示最近一次插帧由谁负责排帧。该选项不会改变 NVIDIA 控制面板里的「最大帧率」。
+**帧队列方案**默认用 **Nexus 排帧**。3× 及更高倍率可选择 **NVIDIA 驱动优先**，条件允许时由驱动接管。2× 由 Nexus 排帧，原有高倍率偏好不变。两种方式都由 NVIDIA VFG 生成插帧。驱动接管时由驱动安排同组画面的送显间距；Nexus 仍遵循所设输出上限，驱动无法接管时恢复自身排帧。监视器详细模式的**帧生成**栏显示最近一次插帧由谁负责排帧。该选项不会改变 NVIDIA 控制面板里的「最大帧率」。
 
 VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输入转换为 PQ，再将生成帧转换回 FP16 scRGB 呈现。游戏基础帧保留原始 HDR 信号，缺少 VFG 组件或某一帧无法生成时仍继续显示。HDR10 插帧已在 DirectX 12 和 DX11 Bridge 游戏中观察到实际出屏。scRGB 已在 DirectX 12 测试窗口验证。
 
@@ -1245,7 +1247,7 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 
 ![保存方案](images/ui/presets-zh.webp)
 
-*方案保存与 F11 监视器的生产 UI 离屏示例。填写名称后可保存、导出文件或复制分享文本；监视器数值为合成数据。*
+*方案保存与运行监视器的生产 UI 离屏示例。填写名称后可保存、导出文件或复制分享文本；监视器数值为合成数据。*
 
 槽位编辑自动保存，独立库文件需主动保存。窗口可拖缩，X 或窗口有焦点且未编辑文字时按 Esc 关闭；会话草稿保留，关闭不会自动保存或应用导入。
 
@@ -1258,13 +1260,13 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 
 诊断集中显示 NR 状态、原因、工作尺寸、GPU 开销和反馈入口。先解决状态问题，再比较性能；需要细节时展开**详细诊断**。
 
-##### F11 常驻性能 HUD
+##### 常驻性能 HUD
 
-- **F11** 显示／隐藏，在**高级 → 快捷键与截图**可改绑定，监视器标题显示实际按键。首次默认隐藏；之后按本游戏记住最近的显示选择，下次启动自动恢复。关闭主菜单后是否常驻由**高级 → 运行时监视器**控制。
+- 新装或主动恢复默认后，按 **F10** 显示／隐藏监视器，在**高级 → 快捷键与截图**可改绑定，监视器标题显示实际按键。首次默认隐藏；之后按本游戏记住最近的显示选择，下次启动自动恢复。关闭主菜单后是否常驻由**高级 → 运行时监视器**控制。
 - **F8** 默认循环精简、详细、精简＋趋势、详细＋趋势四种模式；可改绑或取消。F8 与宿主快捷键冲突时会提示，不会屏蔽游戏或 Steam 输入。
 - 游戏中不接收鼠标或键盘输入；按 **Home** 打开 ReShade 主菜单后可拖动、缩放、锁定位置与尺寸。拖动后记忆自定义位置。
 - **精简／详细（Compact／Details）**显示 NR 状态、GPU 开销、帧率和 FG 状态；详细视图增加逐层开销与异常。切换视图或趋势时自动适应一次，手动缩放后保留尺寸偏好；也可主动点击**适应内容**。逐层链显示渲染、超分后、呈现等位置、模型配置和实际尺寸。两种视图均可选开**趋势（Trends）**，查看最近 **10／30／60 秒**，并选择帧率、帧间隔（ms）、NR GPU 或各 Pass GPU 曲线。
-- Nexus 接管输出、或当前窗口取得有效的第三方 XeFG 计数时，F11 的**游戏帧率**数值包含插帧；悬停可看来源。帧率趋势仍用游戏 **Present** 的节奏，不使用 SDK 总数。帧间隔曲线保留实际回调间隔，缺少时可回退到 ImGui 节奏；GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
+- Nexus 接管输出、或当前窗口取得有效的第三方 XeFG 计数时，监视器的**游戏帧率**数值包含插帧；悬停可看来源。帧率趋势仍用游戏 **Present** 的节奏，不使用 SDK 总数。帧间隔曲线保留实际回调间隔，缺少时可回退到 ImGui 节奏；GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
 - 切换介入点、Pass 数量、模型或工作比例时，趋势会记录新的配置代次并保留前一段有效历史；无效区间显示为空缺，不把旧 GPU 样本当作当前配置。
 - **高级 → 运行时监视器**可设置 **0–100% 背景不透明度，默认 80%**；仅背景变淡，文字和曲线保持清晰。监视器内的**位置**菜单与高级页共用九宫格、自定义、适应内容和重置操作；高级页还可用水平／垂直偏移微调（UI 像素）。拖动会切回自定义位置。
 
@@ -1302,7 +1304,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 *配图展示基础主题示意；当前可用主题以界面中的主题选择器为准。*
 
-默认 **F5** 截取 NR 关／开对比，通常存入 ReShade 基础目录 **DLSS5 Screenshots**。跨阶段链暂不支持同帧最终画面对比，使用 F6 比较或模型缓冲捕获。完整选项见[截图参考](#zh-capture)。
+截图快捷键（默认 **F3**）可截取 NR 关／开对比，通常存入 ReShade 基础目录 **DLSS5 Screenshots**。跨阶段链暂不支持同帧最终画面对比，使用 F6 比较或模型缓冲捕获。完整选项见[截图参考](#zh-capture)。
 
 已有明确 NR OFF／ON 截图时，可用独立的[实机画面对比工具](GAME_COMPARISONS.md#简体中文)生成带标签的静态图与本地拖动预览。此工具不改变游戏或截图功能，候选须人工审核后才可公开。
 
@@ -1440,7 +1442,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 位置、大小和过渡宽度的可调范围随当前布局变化，使布局保持在画面内。调整一项时，其余值不变。选择**恢复默认空间布局**可还原所有布局参数，功能继续开启。
 
-上采样选「经典」。兼容路径需要原生运动和深度。DX12 和 DX11 桥接可同时使用固定或自适应分辨率。DX12 和 DX11 桥接的超分后路径适用于 SDR 单 Pass，或相同工作分辨率的连续双 Pass。兼容的 HDR 路径使用单 Pass、「显示」色彩处理和 Feed v1。DX12 覆盖相对线性 FP16、scRGB 和 HDR10（PQ），scRGB 或 HDR10 请明确选择「显示」。Vulkan 超分后使用兼容的 SDR 单 Pass。DX12 直接在补帧输入接入时使用兼容的 SDR 单 Pass；外部 XeFG 也可用单张 HDR10 底帧，需要原生引导、「显示」色彩处理与 Feed v1。其他配置沿用常规布局。F11 详细视图可看到已完成帧的布局和实际送模尺寸。
+上采样选「经典」。兼容路径需要原生运动和深度。DX12 和 DX11 桥接可同时使用固定或自适应分辨率。DX12 和 DX11 桥接的超分后路径适用于 SDR 单 Pass，或相同工作分辨率的连续双 Pass。兼容的 HDR 路径使用单 Pass、「显示」色彩处理和 Feed v1。DX12 覆盖相对线性 FP16、scRGB 和 HDR10（PQ），scRGB 或 HDR10 请明确选择「显示」。Vulkan 超分后使用兼容的 SDR 单 Pass。DX12 直接在补帧输入接入时使用兼容的 SDR 单 Pass；外部 XeFG 也可用单张 HDR10 底帧，需要原生引导、「显示」色彩处理与 Feed v1。其他配置沿用常规布局。监视器详细视图可看到已完成帧的布局和实际送模尺寸。
 
 《巫师 3》（DX12）和《Stray》（DX11 桥接）均已实机验证在固定 67% 工作分辨率下开启「中心画质优先」，使用相对线性 FP16 的超分后单 Pass。《巫师 3》的原生 DLSS-G 已实际读取超分后 NR 编辑的完整尺寸 HDR10 场景色。另一轮实机验证了外部 XeFG 在 4× 下使用空间编辑的 HDR10 单底帧。同工作分辨率的 SDR 双 Pass 通过了离线软件验证。另一次离屏测试中，真正的 AMD FSR SDK 收到了完整的 SDR 空间编辑底帧。Vulkan SDR 超分后已使用 NVIDIA NR 运行库通过显卡离屏验证。动态画面和 HDR 观感还需人工对照。
 
@@ -1559,10 +1561,10 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |
-| NR 开关／截图 | **F6／F5** | 切换 NR 或抓取一组对比图。两项需使用不同的键盘快捷键。 |
-| 开关补帧（开发版） | **默认未绑定**；可设置或清除快捷键 | 与补帧页的 Nexus 总开关相同。游戏自带或其他模组的补帧由各自控制。若页面提示需要重启，更改将在重启游戏后生效。 |
-| 官方方案轮换 | **推荐 F9；默认关闭** | 独立开关；在 Lite、Balanced、Max 间轮换。与 NR Nexus 内部其他已启用动作重复绑定时停用，重新绑定后恢复。 |
-| 自定义方案轮换 | **推荐 F10；默认关闭** | 独立开关；轮换已保存且可用的自定义 Slot，跳过空槽或不可用槽。NR Nexus 内部重复绑定时停用，重新绑定后恢复。 |
+| NR 开关／截图 | **F6／F3** | 切换 NR 或抓取一组对比图。两项需使用不同的键盘快捷键。 |
+| 开关 Nexus 补帧（开发版） | **F7**；可改绑或清除 | 与补帧页的 Nexus 总开关相同。游戏自带或其他模组的补帧由各自控制。若页面提示需要重启，更改将在重启游戏后生效。 |
+| 官方方案轮换 | **未绑定；轮换默认关闭** | 独立开关；在 Lite、Balanced、Max 间轮换。与 NR Nexus 内部其他已启用动作重复绑定时停用，重新绑定后恢复。 |
+| 自定义方案轮换 | **未绑定；轮换默认关闭** | 独立开关；轮换已保存且可用的自定义 Slot，跳过空槽或不可用槽。NR Nexus 内部重复绑定时停用，重新绑定后恢复。 |
 | 捕获来源 | **Auto**／Final presentation／Evaluated model buffers | Auto 默认捕获最终呈现，除非明确识别独立辅助窗口。模型缓冲捕获最后求值层的输入／输出，位于结果、传递、游戏色调映射和 UI **之前**，不是显示帧。 |
 | 文件格式 | **PNG**／JPEG／PNG + JPEG | PNG 无损，JPEG 适合分享；HDR 保留 HDR，需合适查看器。 |
 | 比较布局 | **Pair／成对**；Pair + side by side／另加并排 | 并排额外文件为左关、右开。 |
@@ -1570,7 +1572,9 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 | JPEG 体积上限 | **10 MB**，**0–50 MB** | 仅 JPEG 输出显示；0 不限，过大时检查导出状态。 |
 | 立即截图 | 操作与状态 | 与快捷键同一请求，等待完成状态。 |
 
-另有 **F11** 监视器显示／隐藏键和 **F8** 模式循环键。F9／F10 独立且默认关闭。游戏、ReShade、Steam 和其他插件的重键需自行调整。
+本开发版新装或主动恢复默认后，按 **F10** 显示／隐藏监视器，按 **F8** 循环切换模式。两项方案轮换各有独立开关；要使用哪项，就为它指定快捷键并开启对应开关。仅指定快捷键不会开启轮换。
+
+升级会保留原键位、已清除的绑定以及两个轮换开关的状态。例如，v1.9.1 的默认截图键和监视器键分别为 **F5** 和 **F11**。即使旧配置只保存了部分键位，升级也不会把原来分配给其他动作的 **F10** 改成监视器键。实际绑定以本页显示为准。
 
 最终呈现捕获同一帧 Present NR 前后的画面，不含 ReShade 覆盖层，之后恢复处理位置；**跨阶段链暂不支持**。模型缓冲是最后求值层在结果编辑、游戏色调映射和 UI 前的输入／输出，适合排查模型；动态效果还需实际移动视角比较。
 
@@ -1630,7 +1634,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 
 **普通 D3D12 Present x2**使用单层和固定全幅工作尺寸。FG 关闭时，在**处理与兼容性 → 介入点**选**呈现（Present）**，再在 **FG 高级设置 → FG 帧处理策略**选**游戏帧**（Game frames，`NRPresentFrames=1`）。游戏须把已确认的同帧 SR 图像整幅复制到当前 FP16 scRGB Backbuffer。无法确认同帧来源时保留原画，普通 HDR10/PQ 也保留原画。选择**每帧**（`NRPresentFrames=0`）可恢复按呈现帧处理。
 
-Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled x2 可与原生 DLSS FG 同时运行，继续使用画质页的同一个开关。NR 在游戏 SR 输出上写回编辑，游戏随后按原流程交给 FG。XeFG 的 Present x2 使用单层和单 Backbuffer，可在既有条件下使用 FP16 scRGB 或 HDR10/PQ。可用默认快捷键 **F11** 打开监视器，查看 x2 请求、生效状态，以及逐帧处理或保留原画的原因。
+Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled x2 可与原生 DLSS FG 同时运行，继续使用画质页的同一个开关。NR 在游戏 SR 输出上写回编辑，游戏随后按原流程交给 FG。XeFG 的 Present x2 使用单层和单 Backbuffer，可在既有条件下使用 FP16 scRGB 或 HDR10/PQ。可打开运行监视器，查看 x2 请求、生效状态，以及逐帧处理或保留原画的原因。
 
 《巫师 3》已实机验证关闭 FG 的 4K 双层 Upscaled。使用 v0.6.0 普通构建候选也验证了原生 DLSS FG 开启时的 4K 单层 Upscaled 刷新与复用。同尺寸多层随 FG 声明变化的验证来自离线测试。开启 FG 的多层实机、异尺寸实机和多层 Render 仍待验。普通 scRGB Present 已用真实 GPU 和 NVIDIA Runtime 离线验证，游戏内表现仍待验收。XeFG 单 Backbuffer 的 HDR10/PQ 已在《巫师 3》静态场景确认隔帧调用，其帧率收益仍待验证。若在自己的场景看到拖影、明暗跳变或感到卡顿，可关闭 x2 比较逐帧效果。
 

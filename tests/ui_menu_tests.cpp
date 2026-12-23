@@ -1278,8 +1278,43 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     };
     const std::array hotkey_settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey,
                                         &runtime::kSetOfficialCycleKey, &runtime::kSetCustomCycleKey,
-                                        &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey};
-    const std::array<unsigned, 6> default_keys = {VK_F6, VK_F5, VK_F9, VK_F10, VK_F11, VK_F8};
+                                        &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey, &runtime::kSetFgToggleKey};
+    const std::array<unsigned, 7> default_keys = {VK_F6, VK_F3, 0, 0, VK_F10, VK_F8, VK_F7};
+    const auto keys_match = [&](const auto& expected) {
+      for (size_t i = 0; i < expected.size(); ++i) {
+        if (hotkey_settings[i]->Get() != expected[i]) return false;
+      }
+      return true;
+    };
+    for (const char* ini : std::array<const char*, 2>{nullptr, "[INPUT]\nKeyOverlay=36,0,0,0\n"}) {
+      load_theme_case(ini, ui::ThemeId::CYBER_NEON);
+      check(keys_match(default_keys) && !runtime::official_cycle_enabled && !runtime::custom_cycle_enabled,
+            "fresh and host-only INIs start with the new seven shortcuts and both cycles off");
+      runtime::LoadConfiguration();
+      check(keys_match(default_keys), "new shortcuts survive a second production load");
+    }
+    load_monitor_session("NRToggleKey=0\nNRCustomCycleKey=121\nNRMonitorModeKey=843\n"
+                         "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=1\n");
+    const std::array<unsigned, 7> partial_old = {0, VK_F5, VK_F9, VK_F10, VK_F11, 843, 0};
+    check(keys_match(partial_old) && !runtime::official_cycle_enabled && runtime::custom_cycle_enabled,
+          "old Nexus INI retains unset legacy shortcuts, an explicit zero, custom F10, chord and cycle flags");
+    {
+      namespace presets = renodx::addons::dlss5::presets;
+      presets::Document old;
+      check(presets::Parse(R"({"format":"nr-nexus-preset","schema_version":1,"scope":"full","settings":{"NRToggleKey":0}})", &old),
+            "schema v1 full preset without newer hotkey fields parses");
+      const auto rows = runtime::preset_ui::Preview(old, true);
+      for (size_t i = 1; i < hotkey_settings.size(); ++i) {
+        const auto row = std::ranges::find_if(rows, [&](const auto& r) { return r.key == hotkey_settings[i]->key; });
+        check(row != rows.end() && !row->apply && row->before == partial_old[i] && row->after == row->before,
+              "an omitted shortcut in a legacy full preset leaves the existing binding alone");
+      }
+    }
+    runtime::ResetSettings({runtime::kHotkeySettings});
+    runtime::LoadConfiguration();
+    check(keys_match(default_keys) && !runtime::official_cycle_enabled && !runtime::custom_cycle_enabled,
+          "explicit hotkey defaults persist across a real config reload of an upgraded INI");
+
     const std::array<unsigned, 6> saved_keys = {'X', 0x600 | 'K', 0x100 | 'K', 0x300 | 'K', 0, 0x700 | 'K'};
     std::string persisted = "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=1\n";
     for (size_t i = 0; i < saved_keys.size(); ++i) {
@@ -1306,8 +1341,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     check(!runtime::official_cycle_enabled.load() && runtime::custom_cycle_enabled.load(),
           "persisted chord values do not alter the profile enable switches");
     load_monitor_session("");
-    for (size_t i = 0; i < default_keys.size(); ++i) {
-      check(hotkey_settings[i]->Get() == default_keys[i], "missing shortcuts preserve the six factory keys");
+    const std::array<unsigned, 7> legacy_defaults = {VK_F6, VK_F5, VK_F9, VK_F10, VK_F11, VK_F8, 0};
+    for (size_t i = 0; i < legacy_defaults.size(); ++i) {
+      check(hotkey_settings[i]->Get() == legacy_defaults[i], "existing Nexus section without keys keeps the legacy bindings");
     }
     check(!runtime::official_cycle_enabled.load() && !runtime::custom_cycle_enabled.load(),
           "both profile shortcuts stay disabled by default");

@@ -995,7 +995,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       monitor_fixture = &window_evidence;
       synthetic_monitor_state.open = true;
       if (round_five_monitor) {
-        window_evidence.hotkey = "F11";
+        window_evidence.hotkey = runtime::VirtualKeyName(static_cast<unsigned>(runtime::kSetMonitorKey.fallback));
         window_evidence.current_conclusion = (scenario.action == "r5-monitor-long"
             ? "Synthetic evidence: a deliberately long status for testing wrapping at a larger UI scale"
             : "Synthetic monitor — layout preview");
@@ -3047,7 +3047,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const bool closing = scenario.action == "b-hud-keep" || scenario.action == "b-hud-menuclose";
       runtime::ui_runtime_monitor_state = {.detailed = scenario.action == "b-hud-detailed"};
       runtime::ui_monitor_saved_detailed = runtime::ui_runtime_monitor_state.detailed;
-      runtime::monitor_hotkey = VK_F11;
+      const auto saved_monitor_key = runtime::monitor_hotkey.exchange(VK_F11);
+      restore_hotkey_fixture = [saved_monitor_key] { runtime::monitor_hotkey = saved_monitor_key; };
       runtime::monitor_key_edge = {};
       runtime::hud_enabled = false;
       runtime::hud_overlay_open = edit || closing;
@@ -3306,6 +3307,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         resize(scenario.width);
         visit_page(fg_panel::Page::ADVANCED);
       };
+      constexpr std::array<unsigned, 7> factory_keys{VK_F6, VK_F3, 0, 0, VK_F10, VK_F8, VK_F7};
+      const auto check_factory_keys = [&](bool restored) {
+        for (size_t i = 0; i < factory_keys.size(); ++i) {
+          const auto expected = factory_keys[i];
+          check(settings[i]->fallback == expected && settings[i]->Get() == expected
+                    && find(settings[i]->key).label.starts_with(runtime::VirtualKeyName(expected) + "###"),
+                "the production shortcut row shows its factory binding");
+          if (restored) {
+            check(GetPrivateProfileIntA(runtime::kConfigSection, settings[i]->key, 999, ".\\ReShade.ini") == expected,
+                  "restoring a shortcut saves its current factory binding");
+          }
+        }
+      };
+      check_factory_keys(false);
       click(find("NRToggleKey"));
       modifiers(true);
       check(runtime::hotkey_capture_target.load() == 1 && settings[0]->Get() == original[0],
@@ -3378,9 +3393,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       press(ImGuiKey_K);
       check(settings[1]->Get() == 'K' && settings[0]->Get() == chord,
             "the same base key with different modifiers remains independently assignable");
-      check(runtime::kSetFgToggleKey.fallback == 0 && settings[6]->Get() == 0
-                && find("NRToggleFGKey").label.starts_with(ui::Tr("Unbound")),
-            "FG starts unbound without changing the six existing bindings");
       click(find("NRToggleFGKey"));
       press(ImGuiKey_PrintScreen);
       check(settings[6]->Get() == VK_SNAPSHOT && find("NRToggleFGKey").label.starts_with("Print Screen")
@@ -3459,7 +3471,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       const char* unbound = ui::Tr("Unbound");
       check_shortcut_hints(unbound, unbound, unbound, unbound, unbound);
-      for (std::size_t index = 0; index < 7; ++index) settings[index]->Store(original[index]);
+      click(find(settings[2]->key));
+      press(ImGuiKey_O);
+      click(find(settings[3]->key));
+      press(ImGuiKey_C);
+      for (size_t i = 0; i < factory_keys.size(); ++i) {
+        const auto& setting = *settings[i];
+        const auto reset_id = ImHashStr(ui::icons::kUndo, 0, ImHashStr(setting.key, 0, menu_settings_window()->ID));
+        check(items.contains(reset_id), "each modified shortcut exposes its own restore-default button");
+        click(Item(items.at(reset_id)));
+      }
+      check_factory_keys(true);
       settle();
       click(find("NRScreenshotKey"));
       press(ImGuiKey_F6);

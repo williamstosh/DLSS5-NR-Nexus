@@ -1099,10 +1099,10 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   }
   reset_key();
   r::PollMonitorKey(true, true, false);
-  check(!r::monitor_requested.load(), "initially held default F11 is consumed");
+  check(!r::monitor_requested.load(), "initially held fixture F11 is consumed");
   r::PollMonitorKey(false, true, false);
   r::PollMonitorKey(true, true, false);
-  check(r::monitor_requested.load(), "a fresh default F11 press opens the monitor");
+  check(r::monitor_requested.load(), "a fresh fixture F11 press opens the monitor");
   const auto pressed_epoch = r::monitor_observation_epoch.load();
   for (int tick = 0; tick < 5; ++tick) r::PollMonitorKey(true, true, false);
   check(r::monitor_requested.load() && r::monitor_observation_epoch.load() == pressed_epoch,
