@@ -1502,14 +1502,17 @@
       "state": "ready",
       "intent": [],
       "commands": [],
-      "producer": "The selected effect runtime supplies its Win32 window and the current overlay supplies interaction intent.",
-      "consumer": "DrawIndependentMonitor refreshes diagnostics and checks window visibility before consuming the frame's drawing opportunity.",
-      "success": "A passive monitor remains suppressed while its valid window is hidden, preserves sampling and saved geometry, and draws when the window becomes visible.",
-      "refusal": "The hidden passive frame does not commit drawing or geometry even if the swapchain already produces frames.",
-      "fallback": "Same-frame interactive drawing and drawing without a valid Win32 window follow the existing monitor path.",
+      "producer": "The selected effect runtime supplies its output/window identity; the overlay supplies monitor intent; the portable PresentMon collector reports attributed OS display events separately from the game's and FG provider's submissions.",
+      "consumer": "DrawIndependentMonitor refreshes diagnostics and checks window visibility; the ordinary monitor client and aggregation path use the same collector record contract in both builds.",
+      "success": "A passive monitor remains suppressed while its valid window is hidden, preserves saved geometry, and draws when the window becomes visible. Fresh attributable displayed FPS and display intervals use the measured output; application cadence, accepted submissions, base-frame evidence and effective measured multiplier have separate meanings.",
+      "refusal": "Hidden passive frames do not commit drawing or geometry. Missing permissions, ambiguous or stale output attribution and lost samples must not manufacture displayed measurements.",
+      "fallback": "The existing labeled game/submitted sources remain available without displaying them as confirmed display rates. The CPU metric contract is tested independently; physical display and latency accuracy require live evidence.",
       "sources": [
         ["monitor_runtime.hpp", "inline void DrawIndependentMonitor("],
-        ["monitor_runtime.hpp", "IsWindow(window) && !IsWindowVisible(window)"]
+        ["monitor_runtime.hpp", "IsWindow(window) && !IsWindowVisible(window)"],
+        ["monitor_runtime.hpp", "presentmon::client::Observe("],
+        ["presentmon_client.hpp", "inline Reading Observe("],
+        ["presentmon_metrics.hpp", "class Aggregator"]
       ],
       "cases": [
         {

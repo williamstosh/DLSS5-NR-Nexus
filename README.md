@@ -56,7 +56,7 @@ The Witcher 3 — Velen · Crookback Bog
 | **Reflex with Nexus FG** | NVIDIA Streamline can use Reflex even if the game has no Reflex setting. In compatible games, sampling input later can make camera turns respond faster at the same frame rate. [Input latency and measurement](docs/USER_GUIDE.md#en-frame-generation) |
 | **Working resolution per NR pass** | For example, run Pass 1 at 100% and Pass 2 at 67% to reduce the cost of the second pass without changing the game's render resolution. [Working resolution](docs/USER_GUIDE.md#en-resolution) · [x2 edit reuse (experimental, off by default)](docs/USER_GUIDE.md#en-edit-reuse) |
 | **Adaptive NR resolution and software Auto** | On supported paths Nexus can adjust the NR working resolution to meet an output FPS target. Standalone XeSS-FG and VFG also offer software Auto where supported; this is distinct from Streamline Dynamic. [Adaptive resolution](docs/USER_GUIDE.md#en-adaptive-resolution) · [Frame generation](docs/USER_GUIDE.md#en-frame-generation) |
-| **Performance monitor and GPU A/B** | Open the runtime monitor to see FPS, NR GPU cost, per-pass information and frame generation status. Press **F8** to switch views. Use GPU A/B to compare the cost of the same pass at two different working resolutions. [Monitor](docs/USER_GUIDE.md#en-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#en-gpu-ab) |
+| **Performance monitor and GPU A/B** | Open the runtime monitor to see FPS, NR GPU cost, per-pass information and frame generation status. Press **F8** to switch views. The development build adds PresentMon-based display timing and separates measured display FPS from submission FPS (game compatibility validation is in progress). Use GPU A/B to compare the cost of the same pass at two different working resolutions. [Monitor](docs/USER_GUIDE.md#en-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#en-gpu-ab) |
 | **Presets and a shared library** | Start with Lite, Balanced or Max. Save your setup in one of three custom slots per game, or use the shared library to apply it in other games and export it to share. [Profiles](docs/USER_GUIDE.md#en-presets) |
 
 **Recommended starting settings**
@@ -202,7 +202,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 
 On the development branch, use a D-drive checkout for the fixed temporal dependency preparation.
 [host/temporal-lock.json](host/temporal-lock.json) pins the frame generation and optical flow inputs.
-The output is **`build/Release/renodx-dlss5.addon64`**. This checkout places the companion DLL and assets in **`build/Release/NR-Nexus/`**.
+The output is **`build/Release/renodx-dlss5.addon64`**. This checkout places the companion DLL and assets in **`build/Release/NR-Nexus/`**. The development build also compiles a portable PresentMon-based collector from the pinned source into `NR-Nexus/monitor/`, with its license; the first build downloads the verified upstream source files. No PresentMon service installation is needed.
 
 The Windows ZIP includes the XeSS-FG Tensor Core component and the NVIDIA Streamline runtime. Tensor Core acceleration is on by default for compatible NVIDIA RTX systems, and Nexus recommends Streamline output where supported. The following steps are for local builds. Standard XeSS-FG uses the bundled Intel runtime and needs neither component. From your source checkout, run the setup for the mode you want. Tensor builds `xefg_cuda_layers.fatbin` locally from the project's CUDA source. Streamline extracts the **NVIDIA Streamline SDK 2.14.16** runtime (including DLSS-G and Reflex) and preserves its notices. To use an existing official Streamline ZIP, pass `-Archive <path>`.
 
@@ -358,7 +358,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 | **Nexus FG 与 Reflex** | NVIDIA Streamline 可以在游戏没有自带 Reflex 选项时使用 Reflex。对兼容的游戏，稍晚采样输入可以让转镜在相同帧率下响应更快。[输入延迟与测量](docs/USER_GUIDE.md#zh-frame-generation) |
 | **逐层调整 NR 工作分辨率** | 例如第 1 层保持 100%，第 2 层设为 67%，减少第二层的开销，不改变游戏自身的渲染分辨率。[工作分辨率](docs/USER_GUIDE.md#zh-resolution) · [隔帧复用（实验，默认关）](docs/USER_GUIDE.md#zh-edit-reuse) |
 | **NR 自适应分辨率与软件 Auto** | 兼容路径可按输出 FPS 目标自动调节 NR 工作分辨率。独立 XeSS-FG 和 VFG 在支持的组合上还有软件 Auto，与 Streamline 的原生动态倍率不是同一功能。[自适应分辨率](docs/USER_GUIDE.md#zh-adaptive-resolution) · [补帧说明](docs/USER_GUIDE.md#zh-frame-generation) |
-| **性能监视和 GPU A/B** | 打开运行监视器查看帧率、NR GPU 开销、逐层信息和补帧状态，按 **F8** 切换视图。用 GPU A/B 比较同一层在两种工作分辨率下的开销。[监视器](docs/USER_GUIDE.md#zh-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#zh-gpu-ab) |
+| **性能监视和 GPU A/B** | 打开运行监视器查看帧率、NR GPU 开销、逐层信息和补帧状态，按 **F8** 切换视图。开发版增加基于 PresentMon 的显示计时，区分实测显示帧率和提交帧率（实机兼容性验证中）。用 GPU A/B 比较同一层在两种工作分辨率下的开销。[监视器](docs/USER_GUIDE.md#zh-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#zh-gpu-ab) |
 | **预设与共享方案库** | 可从轻量、均衡或极致起步。每个游戏有三个自定义槽；也可将方案存入共享方案库，在其他游戏直接应用，或导出分享。[方案管理](docs/USER_GUIDE.md#zh-presets) |
 
 **开发者推荐设置**
@@ -500,7 +500,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 ```
 
 开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
-当前源码的产物为 **`build/Release/renodx-dlss5.addon64`**，配套 DLL 和资源位于 **`build/Release/NR-Nexus/`**。
+当前源码的产物为 **`build/Release/renodx-dlss5.addon64`**，配套 DLL 和资源位于 **`build/Release/NR-Nexus/`**。开发版也会从固定版本的 PresentMon 源码编译便携采集器及其许可，放在 `NR-Nexus/monitor/`；首次构建下载并校验上游源文件，无需安装 PresentMon 服务。
 
 Windows 主包已包含 XeSS-FG 的 Tensor Core 组件和 NVIDIA Streamline 运行库。在兼容的 NVIDIA RTX 显卡上默认开启 Tensor Core 加速；支持 NVIDIA Streamline 输出时会优先推荐。下列步骤用于本地构建。普通 XeSS-FG 使用随包的 Intel 运行库，两者都不需要。在相应版本的源码目录按所需功能准备。Tensor 脚本从项目 CUDA 源码在本地编译 `xefg_cuda_layers.fatbin`。Streamline 脚本从 **NVIDIA Streamline SDK 2.14.16** 提取运行库（含 DLSS-G 和 Reflex）并保留许可文件。若已有官方 Streamline ZIP，可用 `-Archive <路径>` 指定。
 

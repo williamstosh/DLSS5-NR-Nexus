@@ -179,6 +179,47 @@ foreach ($taskDocument in @('README.md', 'docs/USER_GUIDE.md')) {
     if ([string]::IsNullOrWhiteSpace($taskDocumentText)) { throw "Empty package input: $taskDocument" }
 }
 
+# The portable collector comes from this exact add-on candidate. Keep the license
+# alongside the executable so RHI's private-directory install preserves the notice.
+$taskMonitorLock = Get-Content -LiteralPath (Join-Path $taskRoot 'tools/presentmon/upstream.lock.json') -Raw | ConvertFrom-Json
+$taskMonitorExe = 'NR-Nexus/monitor/nexus-presentmon.exe'
+$taskMonitorLicense = 'NR-Nexus/monitor/LICENSE-PresentMon.txt'
+$taskMonitorPath = Join-Path $taskBinaryDirectory $taskMonitorExe
+if (-not (Test-Path -LiteralPath $taskMonitorPath -PathType Leaf)) {
+    throw "Missing PresentMon collector in the candidate tree: $taskMonitorExe"
+}
+$taskMonitorBytes = [IO.File]::ReadAllBytes($taskMonitorPath)
+if ($taskMonitorBytes.Length -lt 64 -or [BitConverter]::ToUInt16($taskMonitorBytes, 0) -ne 0x5a4d) {
+    throw 'PresentMon collector is not a PE executable.'
+}
+$taskMonitorOffset = [BitConverter]::ToInt32($taskMonitorBytes, 0x3c)
+if ($taskMonitorOffset -lt 64 -or $taskMonitorOffset -gt $taskMonitorBytes.Length - 26 -or
+    [BitConverter]::ToUInt32($taskMonitorBytes, $taskMonitorOffset) -ne 0x4550 -or
+    [BitConverter]::ToUInt16($taskMonitorBytes, $taskMonitorOffset + 4) -ne 0x8664 -or
+    [BitConverter]::ToUInt16($taskMonitorBytes, $taskMonitorOffset + 24) -ne 0x20b -or
+    ([BitConverter]::ToUInt16($taskMonitorBytes, $taskMonitorOffset + 22) -band 0x2002) -ne 2) {
+    throw 'PresentMon collector must be an AMD64 PE32+ executable, not a DLL.'
+}
+$taskFiles[$taskMonitorExe] = $taskMonitorBytes
+$taskMonitorLicensePath = Join-Path $taskBinaryDirectory $taskMonitorLicense
+if (-not (Test-Path -LiteralPath $taskMonitorLicensePath -PathType Leaf)) {
+    throw "Missing PresentMon license in the candidate tree: $taskMonitorLicense"
+}
+$taskMonitorLicenseBytes = [IO.File]::ReadAllBytes($taskMonitorLicensePath)
+$taskMonitorLicenseHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskMonitorLicenseBytes))
+if ($taskMonitorLicenseHash -ine $taskMonitorLock.files.'LICENSE.txt') {
+    throw 'PresentMon license differs from the pinned upstream license.'
+}
+$taskFiles[$taskMonitorLicense] = $taskMonitorLicenseBytes
+$taskTemporalSummary['PresentMon'] = [ordered]@{
+    Version = $taskMonitorLock.version
+    Commit = $taskMonitorLock.commit
+    Inputs = @(
+        [ordered]@{ package = $taskMonitorExe; sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskMonitorBytes)) },
+        [ordered]@{ package = $taskMonitorLicense; sha256 = $taskMonitorLicenseHash }
+    )
+}
+
 $taskEffect = 'NR Nexus.fx'
 $taskEffectBytes = [IO.File]::ReadAllBytes((Join-Path $taskBinaryDirectory $taskEffect))
 if (-not $taskEffectBytes.Length -or

@@ -113,6 +113,11 @@ try {
     & $taskCmake @taskBuildArguments
     if ($LASTEXITCODE -ne 0) { throw "dlss5 build failed: $LASTEXITCODE" }
     if (-not $ForTest) {
+        # Both ordinary and DEV candidates carry the same native, portable ETW collector.
+        $taskMonitorDirectory = Resolve-NexusProjectPath -Root $taskRoot -Path (Join-Path $taskBuild "$Configuration/NR-Nexus/monitor")
+        & (Join-Path $PSScriptRoot 'presentmon/build.ps1') -OutputDirectory $taskMonitorDirectory | Out-Null
+        & $taskCmake -E copy_if_different (Join-Path $PSScriptRoot 'presentmon/LICENSE-PresentMon.txt') (Join-Path $taskMonitorDirectory 'LICENSE-PresentMon.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'PresentMon license deployment failed.' }
         # A clean ReShade installation searches the base directory for effects.
         & $taskCmake -E copy_if_different (Join-Path $taskRoot 'distribution/NR Nexus.fx') (Join-Path $taskBuild "$Configuration/NR Nexus.fx")
         if ($LASTEXITCODE -ne 0) { throw "NR Nexus.fx deployment failed: $LASTEXITCODE" }

@@ -216,7 +216,7 @@ Optical flow and depth estimation can remain off for VFG. The quality control ap
 
 - **Dynamic MFG** targets the current display’s refresh rate by default. You can set a different target in the NVIDIA app or RHI. With V-Sync active, Streamline ignores a custom target and aims near the refresh rate. The FPS limit controls the output ceiling separately.
 - **Dynamic MFG maximum** can request a lower ceiling where supported. The driver may deliver base frames alone. When you switch, a few groups can exceed the new maximum. Some Vulkan games read the maximum only at startup. Restart the game if the new value does not take effect.
-- The runtime monitor shows the last complete group submitted by the driver when available. The tooltip identifies the source when it falls back to Streamline. **View this window's FG diagnostics** can show both counts; the top-level **Diagnostics** page shows the current group's model and pending status. The driver finishes asynchronously, so the counts can refer to adjacent groups. **Base frame only** means 1×. The display can still drop frames.
+- The runtime monitor shows the last complete group submitted by the driver when available. In the PresentMon development build, it can prefer a measured complete display group where the frame types are attributable. The tooltip identifies the source, including Streamline when used. **View this window's FG diagnostics** can show both counts; the top-level **Diagnostics** page shows the current group's model and pending status. The driver finishes asynchronously, so the counts can refer to adjacent groups. **Base frame only** means 1×. The display can still drop frames.
 - A driver override from NVIDIA App or RHI can remain active over a fixed choice. Clear that override and restart to return control to Nexus. If native dynamic mode is unavailable, Nexus uses the saved fixed rate.
 
 With G-SYNC and V-Sync active, Reflex can keep output just below the refresh rate, about 116 FPS on a 120 Hz display. Start with the extra limit **Off**. In Dynamic MFG, Nexus defers to automatic VRR limiting when you select the matching Reflex preset. A lower limit or a startup driver cap can hold the multiplier at **1×** below your target. Check the top-level **Diagnostics** page for a 1× limit warning or Reflex limit refusal, and check **Current limit setting** on the frame generation page. To remove a saved driver cap, choose **Turn off the driver limit** there and restart the game.
@@ -281,7 +281,7 @@ The Intel engine needs compatible camera and motion inputs for the current game 
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
-The runtime monitor labels its FPS readout by source. With Nexus in control, **Submitted FPS** counts base and generated frames accepted on the current presentation chain. A dash means the first sample is pending. Zero means a valid interval contained no new submissions. For external XeFG, such as OptiScaler, an available Intel report supplies the submitted rate. **Game FPS** uses the game's frame rate.
+The runtime monitor labels FPS by source. **Submitted FPS** counts base and generated frames accepted on the current presentation chain, or uses the current Intel report for external XeFG. A dash means no valid sample yet; zero means a valid interval contained no new submissions. **Game FPS** measures the game's Present cadence. The development build adds **Displayed output FPS** from attributable PresentMon display events. See [the monitor](#en-diagnostics) for the distinction between the three rates.
 
 With independent XeSS-FG, **Frame generation** shows **Displayed frame intervals** when Windows provides enough feedback while the panel is open. P50 and P95 use adjacent display timestamps from base and generated frames.
 
@@ -399,7 +399,9 @@ Read NR status, reasons, dimensions, GPU cost and reporting here. Address status
 - It accepts no gameplay mouse/keyboard input. Press **Home** to open ReShade, then move, resize or lock position/size. Dragging saves a custom position.
 - **Compact/Details** show NR state, GPU cost, FPS and FG status; Details adds pass costs and issues. Changing the view or trends fits content once. Manual resizing retains your size preference; **Fit to content** recalculates it on demand. The pass chain shows stage, configured model and actual size. Either view can show optional **Trends** for the last **10/30/60 seconds**; select FPS, frame interval (ms), NR GPU or individual pass GPU curves.
 - Changing hook point, pass count, model or working ratio starts a new trend segment while retaining earlier valid history. Gaps remain empty and old GPU samples are never presented as current for the new configuration.
-- The **Game FPS** number in the monitor includes generated frames when Nexus owns the output or a current third-party XeFG count is available. Hover to see its source. The FPS trend still uses game **Present** cadence, not the SDK total. Frame-interval curves use actual callback intervals with ImGui cadence as a fallback. GPU curves use completed timing samples in **50 ms** buckets that preserve peaks and leave missing data empty.
+- Hover over FPS to see its source. In released builds, FPS may reflect the provider's submitted output, while the FPS trend follows the game's Present cadence. GPU curves use completed timing samples in **50 ms** buckets that preserve peaks and leave missing data empty.
+- **PresentMon (development build; live validation in progress).** Displayed output FPS, display intervals and 1% low use attributable Windows display events. Game Present cadence and submitted FPS remain separate: a submitted frame can be dropped before display. Actual displayed base frames and the measured FG ratio require identifiable base/generated frames; when the driver or game does not expose enough evidence, the measured value is unavailable rather than inferred from the requested multiplier. PC latency in Details uses the median of matching input and physical base-frame timing samples; it stays unavailable without those samples and is distinct from display latency.
+- This development collector ships with NR Nexus in `NR-Nexus/monitor/` and runs only when the monitor requests it. No background service or separate PresentMon installation is needed. If Windows denies ETW access (for example, Win32 error 5), or the helper is missing, the monitor can still show labeled game/submission data; displayed measurements are unavailable. Keep the entire NR-Nexus folder when updating. ETW access may require administrator permissions or membership in Windows' Performance Log Users group; if access is restricted, check with your system administrator.
 - Under **Advanced → Runtime monitor**, set **background opacity from 0–100%, default 80%**. Only backgrounds fade; text and graphs stay clear. The monitor's **Position** menu shares nine anchors, custom placement, Fit to content and reset with Advanced; Advanced also offers horizontal/vertical offsets in UI pixels. Dragging switches back to a custom position.
 
 Across stages, NR GPU shows a **reference sum** only when every stage group has recent valid samples with matching configuration, device, source, display conditions and queue. Each stage group's total span is counted once, including its shared work. This describes recent cost rather than same-frame end-to-end latency. Otherwise, read individual pass data; missing measurements and passes that did not run are shown separately.
@@ -812,7 +814,7 @@ UI Composition and other UI Modes retain their existing compatibility routes wit
 
 **NR cost meter** defaults on; **GPU stage profiling** defaults off in Detailed diagnostics. DX12/DX11 Bridge show per-pass location, configured model, working/output size and GPU cost, plus Encode, model evaluation (NGX), Resolve and stage total.
 
-GPU time describes NR work; monitor FPS prefers the internal output rate, with its current source available on hover. See the [performance HUD](#en-diagnostics) above for the cross-stage **reference sum** and individual pass data. FG, CPU limits and caps affect overall FPS; compare smoothness in gameplay. Without reliable bottleneck evidence, a without-NR FPS estimate stays hidden. Look is included in Resolve, and NGX includes boundary operations. Readings must be fresh, completed and match settings. Model labels reflect compatibility-resolved configuration; internal runtime networks offer no readback.
+GPU time describes NR work; hover over monitor FPS for its current source. In the development build, attributable PresentMon display measurements take priority. See the [performance HUD](#en-diagnostics) above for the cross-stage **reference sum** and individual pass data. FG, CPU limits and caps affect overall FPS; compare smoothness in gameplay. Without reliable bottleneck evidence, a without-NR FPS estimate stays hidden. Look is included in Resolve, and NGX includes boundary operations. Readings must be fresh, completed and match settings. Model labels reflect compatibility-resolved configuration; internal runtime networks offer no readback.
 
 GPU A/B collects 16 valid samples, with a 1-second settling period at start/rebuild and 10-second timeout. It shows median, variation and B−A, accepting one pass's actual size change. Keep scene, location, models, FG, HDR and other settings constant; recapture after changes during collection or a scene change.
 
@@ -1099,7 +1101,7 @@ VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项�
 
 - **动态多帧生成**默认以当前显示器刷新率为目标。可在 NVIDIA App 或 RHI 中另设目标。垂直同步生效时，Streamline 会忽略自定义动态目标，改用接近刷新率的目标。帧率上限单独限制输出。
 - **动态多帧生成倍率上限**可在支持时收紧最高倍率。驱动可以只送出基础帧。切换时，少数组可能短暂超过新上限。部分 Vulkan 游戏只在启动时读取上限，调整后若未生效，请重启游戏。
-- 运行监视器优先显示驱动最近完整提交的一组。缺少提交记录时，提示会标明读数来自 Streamline。**查看本窗补帧诊断**可同时显示两种读数；顶级**诊断**页显示当前帧组的模型及待确认状态。驱动异步提交，两者可能相隔一组。**仅基础帧**即 1×。提交后，显示环节仍可能丢帧。
+- 运行监视器会显示驱动最近完整提交的一组。PresentMon 开发版在帧型可明确归属时，可以优先显示实测完整显示帧组。提示会标明读数来源，包括回退到 Streamline 的情况。**查看本窗补帧诊断**可同时显示两种读数；顶级**诊断**页显示当前帧组的模型及待确认状态。驱动异步提交，两者可能相隔一组。**仅基础帧**即 1×。提交后，显示环节仍可能丢帧。
 - NVIDIA App 或 RHI 的驱动覆盖在选回固定档后仍可能生效。要交回 Nexus 控制，请清除该覆盖并重启游戏。原生动态不可用时沿用已保存的固定档。
 
 G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷新率的位置，例如 120 Hz 屏幕约为 116 FPS。建议先**关闭**额外限帧。使用动态倍率时，若选择了匹配当前屏幕的 Reflex 预设，Nexus 会交给 VRR 自动限帧。更低的上限或启动时已有的驱动限帧可能使倍率停在 **1×**，达不到目标帧率。请在顶级**诊断**页查看 1× 限帧警告或 Reflex 限帧被拒绝的提示，并在补帧页查看**本局限帧设置**。如需移除已有的驱动上限，在补帧页选**关闭驱动限帧**并重启游戏。
@@ -1164,7 +1166,7 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
-运行监视器按取数来源标注帧率。Nexus 接管时，**提交帧率**统计当前呈现链接纳的基础帧和插帧。首个样本到来前显示横线，有效采样期间未接纳新帧则显示 0。使用 OptiScaler 等外部 XeFG 时，有 Intel 回报就显示它的提交帧率。**游戏帧率**使用游戏自身的帧率。
+运行监视器按取数来源标注帧率。**提交帧率**统计当前呈现链接纳的基础帧和插帧；使用 OptiScaler 等外部 XeFG 时可读取当前 Intel 回报。尚无有效样本时显示横线，有效采样期间未接纳新帧则显示 0。**游戏帧率**反映游戏的 Present 节奏。开发版增加基于 PresentMon 已归属显示事件的**显示输出帧率**。三种帧率的区别见[监视器](#zh-diagnostics)。
 
 使用独立 XeSS-FG 时，打开**补帧**页并取得足够的 Windows 显示反馈后，可以查看**实显帧间隔**。P50 和 P95 根据基础帧和插帧的相邻出屏时间计算。
 
@@ -1281,7 +1283,9 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 - **F8** 默认循环精简、详细、精简＋趋势、详细＋趋势四种模式；可改绑或取消。F8 与宿主快捷键冲突时会提示，不会屏蔽游戏或 Steam 输入。
 - 游戏中不接收鼠标或键盘输入；按 **Home** 打开 ReShade 主菜单后可拖动、缩放、锁定位置与尺寸。拖动后记忆自定义位置。
 - **精简／详细（Compact／Details）**显示 NR 状态、GPU 开销、帧率和 FG 状态；详细视图增加逐层开销与异常。切换视图或趋势时自动适应一次，手动缩放后保留尺寸偏好；也可主动点击**适应内容**。逐层链显示渲染、超分后、呈现等位置、模型配置和实际尺寸。两种视图均可选开**趋势（Trends）**，查看最近 **10／30／60 秒**，并选择帧率、帧间隔（ms）、NR GPU 或各 Pass GPU 曲线。
-- Nexus 接管输出、或当前窗口取得有效的第三方 XeFG 计数时，监视器的**游戏帧率**数值包含插帧；悬停可看来源。帧率趋势仍用游戏 **Present** 的节奏，不使用 SDK 总数。帧间隔曲线保留实际回调间隔，缺少时可回退到 ImGui 节奏；GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
+- 悬停帧率可查看数据来源。已发布版本的帧率可能取自补帧提供方的提交计数，而帧率趋势采用游戏的 Present 节奏。GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
+- **PresentMon（开发版，实机验证中）。** 显示输出帧率、显示帧间隔和 1% LOW 来自已归属的 Windows 显示事件。游戏 Present 节奏和提交帧率独立保留：提交后的帧仍可能未被显示。实际显示的基础帧及实测补帧倍率需要可识别的基础帧／插帧证据；驱动或游戏未提供足够证据时，实测值为空，不用请求倍率推算。详细视图中的 PC 延迟取同一标记匹配的输入至基础帧物理送显样本中位数；缺少样本则留空，与显示延迟不同。
+- 开发版将采集器随 NR Nexus 放在 `NR-Nexus/monitor/`，只在监视器请求时运行，无需常驻服务或另装 PresentMon。若 Windows 拒绝 ETW 权限（例如 Win32 错误 5）或缺少采集器，监视器仍可显示带来源标注的游戏／提交数据，显示实测值为空。更新时请保留完整 NR-Nexus 目录。ETW 可能需要管理员权限或加入 Windows 的 Performance Log Users（性能日志用户）组；权限受限时请联系系统管理员。
 - 切换介入点、Pass 数量、模型或工作比例时，趋势会记录新的配置代次并保留前一段有效历史；无效区间显示为空缺，不把旧 GPU 样本当作当前配置。
 - **高级 → 运行时监视器**可设置 **0–100% 背景不透明度，默认 80%**；仅背景变淡，文字和曲线保持清晰。监视器内的**位置**菜单与高级页共用九宫格、自定义、适应内容和重置操作；高级页还可用水平／垂直偏移微调（UI 像素）。拖动会切回自定义位置。
 
@@ -1695,7 +1699,7 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 
 **NR 开销计量**默认开，**GPU 分阶段计时**默认关，可在详细诊断开启。DX12／DX11 Bridge 支持查看各层位置、模型配置、工作／输出尺寸和 GPU 耗时，及 Encode、模型求值（NGX）、Resolve、阶段总耗时。
 
-GPU 时间描述 NR 工作；监视器帧率优先采用内置输出FPS，悬停可查看当前来源。跨阶段的 **参考合计**与独立 Pass 数据见上方[性能 HUD](#zh-diagnostics)说明。FG、CPU 瓶颈和限帧影响整体 FPS，整体流畅度在游戏中比较；目前不显示缺少可靠瓶颈依据的“无 NR FPS”估算。Look 已含于 Resolve，NGX 含边界操作；读数须新鲜、已完成且匹配当前配置。模型标签是兼容规则解析后的配置，运行时内部网络不提供回读。
+GPU 时间描述 NR 工作；悬停监视器帧率可查看当前来源。开发版优先显示可归属的 PresentMon 实测数据。跨阶段的 **参考合计**与独立 Pass 数据见上方[性能 HUD](#zh-diagnostics)说明。FG、CPU 瓶颈和限帧影响整体 FPS，整体流畅度在游戏中比较；目前不显示缺少可靠瓶颈依据的“无 NR FPS”估算。Look 已含于 Resolve，NGX 含边界操作；读数须新鲜、已完成且匹配当前配置。模型标签是兼容规则解析后的配置，运行时内部网络不提供回读。
 
 GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 秒超时；显示中位数、波动和 B−A，只接受一层实际尺寸变化。场景、位置、模型、FG、HDR 和其他设置保持相同；采集中改设置或换场景需重新采集。
 

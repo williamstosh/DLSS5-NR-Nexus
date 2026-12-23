@@ -20,6 +20,10 @@ $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal
 $taskReShadeNotices = Get-Content -LiteralPath (Join-Path $taskRoot 'host/reshade-notices.lock.json') -Raw | ConvertFrom-Json
 $taskCompanionName = 'NR-Nexus/nexus-temporal.dll'
 $taskCompanionPath = Join-Path (Split-Path $taskBinary -Parent) $taskCompanionName
+$taskMonitorLock = Get-Content -LiteralPath (Join-Path $taskRoot 'tools/presentmon/upstream.lock.json') -Raw | ConvertFrom-Json
+$taskMonitorExe = 'NR-Nexus/monitor/nexus-presentmon.exe'
+$taskMonitorLicense = 'NR-Nexus/monitor/LICENSE-PresentMon.txt'
+$taskMonitorExePath = Join-Path (Split-Path $taskBinary -Parent) $taskMonitorExe
 # 仅在新项目的隔离输出下生成测试夹具；不替换真实输入或安装环境。
 . (Join-Path $PSScriptRoot 'test-support.ps1')
 $taskOutput = Initialize-TestOutput $OutputDirectory
@@ -145,7 +149,7 @@ try {
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
-    $taskExpected += @($taskCompanionName, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'reshade-shaders/Shaders/NR Nexus.fx', 'licenses/ReShade/SOURCE.json')
+    $taskExpected += @($taskCompanionName, $taskMonitorExe, $taskMonitorLicense, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'reshade-shaders/Shaders/NR Nexus.fx', 'licenses/ReShade/SOURCE.json')
     $taskVulkanEntries = @('Install.cmd','Uninstall.cmd','Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')
     $taskExpected += @('Vulkan/Compatibility.ini')
     $taskExpected += @('Vulkan/ReShade64.json','Vulkan/PAYLOAD.json') + @($taskVulkanEntries | ForEach-Object { "Vulkan/$_" })
@@ -166,7 +170,7 @@ try {
         $taskEffectText -cmatch '>\s*\{\s*\}\s*$' -and
         $taskEffectText -cnotmatch '(?m)#\s*include|^\s*pass\b') 'Invalid Present NR ordering marker.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('Vulkan/Compatibility.ini', 'renodx-dlss5.addon64', 'dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries = @('Vulkan/Compatibility.ini', 'renodx-dlss5.addon64', 'dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName, $taskMonitorExe) + @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
@@ -236,6 +240,21 @@ try {
         $taskTemporalSummary.Depth.Missing -ceq 'fixed-plane' -and
         $taskTemporalSummary.Depth.ModelBundled -eq $false -and
         $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
+    $taskMonitorSummary = $taskTemporalSummary.PresentMon
+    Assert-Test ($taskMonitorSummary.Version -ceq $taskMonitorLock.version -and
+        $taskMonitorSummary.Commit -ceq $taskMonitorLock.commit -and
+        $taskMonitorSummary.Inputs.Count -eq 2 -and
+        -not (Compare-Object @($taskMonitorExe, $taskMonitorLicense) @($taskMonitorSummary.Inputs.package) -CaseSensitive)) 'PresentMon package receipt mismatch.'
+    foreach ($taskMonitorInput in $taskMonitorSummary.Inputs) {
+        $taskActualMonitorInput = $taskZip.GetEntry($taskMonitorInput.package).Open()
+        try { $taskActualMonitorHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskActualMonitorInput)) }
+        finally { $taskActualMonitorInput.Dispose() }
+        $taskExpectedMonitorHash = if ($taskMonitorInput.package -ceq $taskMonitorExe) {
+            (Get-FileHash -LiteralPath $taskMonitorExePath -Algorithm SHA256).Hash
+        } else { $taskMonitorLock.files.'LICENSE.txt' }
+        Assert-Test ($taskActualMonitorHash -ieq $taskExpectedMonitorHash -and
+            $taskActualMonitorHash -ieq $taskMonitorInput.sha256) "PresentMon bytes or receipt differ: $($taskMonitorInput.package)"
+    }
     $taskXeFgSummary = $taskTemporalSummary.XeFg
     Assert-Test ($taskXeFgSummary.TensorNvccVersion -ceq $taskTensorLock.nvcc -and
         $taskXeFgSummary.StreamlineSdkVersion -ceq $taskStreamlineLock.sdkVersion -and
@@ -429,6 +448,34 @@ $taskWrongRuntime = Join-Path $taskTemporalFixture $taskFirstTemporalInput.packa
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskWrongRuntime))
 [IO.File]::WriteAllText($taskWrongRuntime, 'Not the pinned runtime.')
 Assert-PackageRejected $taskNegative 'Temporal candidate input differs'
+$taskNegative.BinaryPath = $taskBinary
+
+# A real candidate's reusable read-only runtime inputs are linked into this owned
+# fixture without copying them. The helper and its license stay under test control.
+$taskMonitorFixture = Join-Path $taskOutput 'monitor-candidate'
+[void][IO.Directory]::CreateDirectory($taskMonitorFixture)
+$taskMonitorFixtureBinary = Join-Path $taskMonitorFixture 'renodx-dlss5.addon64'
+$taskCandidateDirectory = Split-Path $taskBinary -Parent
+foreach ($taskInput in @('renodx-dlss5.addon64', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)) {
+    Add-TestReadOnlyInputLink -Directory $taskOutput -Source (Join-Path $taskCandidateDirectory $taskInput) -Destination (Join-Path $taskMonitorFixture $taskInput)
+}
+$taskNegative.BinaryPath = $taskMonitorFixtureBinary
+Assert-PackageRejected $taskNegative 'Missing PresentMon collector'
+$taskFixtureMonitorExe = Join-Path $taskMonitorFixture $taskMonitorExe
+$taskFixtureMonitorLicense = Join-Path $taskMonitorFixture $taskMonitorLicense
+[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskFixtureMonitorExe))
+[IO.File]::WriteAllText($taskFixtureMonitorExe, 'Not a collector executable.')
+Assert-PackageRejected $taskNegative 'PresentMon collector is not a PE executable'
+[byte[]]$taskFakeMonitorDll = [IO.File]::ReadAllBytes($taskMonitorExePath)
+$taskFakeMonitorOffset = [BitConverter]::ToInt32($taskFakeMonitorDll, 0x3c)
+[BitConverter]::GetBytes([uint16]([BitConverter]::ToUInt16($taskFakeMonitorDll, $taskFakeMonitorOffset + 22) -bor 0x2000)).CopyTo($taskFakeMonitorDll, $taskFakeMonitorOffset + 22)
+[IO.File]::WriteAllBytes($taskFixtureMonitorExe, $taskFakeMonitorDll)
+Assert-PackageRejected $taskNegative 'PresentMon collector must be an AMD64 PE32\+ executable, not a DLL'
+[IO.File]::Delete($taskFixtureMonitorExe)
+Add-TestReadOnlyInputLink -Directory $taskOutput -Source $taskMonitorExePath -Destination $taskFixtureMonitorExe
+Assert-PackageRejected $taskNegative 'Missing PresentMon license'
+[IO.File]::WriteAllText($taskFixtureMonitorLicense, 'Not the upstream license.')
+Assert-PackageRejected $taskNegative 'PresentMon license differs'
 $taskNegative.BinaryPath = $taskBinary
 
 $taskNegative.DlssNrArchivePath = Join-Path $taskOutput 'missing-nr.zip'

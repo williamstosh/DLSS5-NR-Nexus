@@ -257,6 +257,23 @@ try {
     if ($candidateReceipt.Count -ne 1) { throw 'Candidate receipt validation contracts did not complete.' }
     $summary['candidateReceiptContracts'] = @{status='Passed'; evidence='CPU'; receipt=$candidateReceipt[0]}
 
+    # Both ordinary and DEV use the same metrics implementation. Exercise the
+    # collector record/aggregation contract independently of GPU and ETW access.
+    $monitorMetricsOutput = Join-Path $OutputDirectory 'presentmon-metrics'
+    $monitorMetricsChecks = @(& (Join-Path $repo 'tests/run-presentmon-metrics.ps1') -OutputDirectory $monitorMetricsOutput)
+    $monitorMetricReceipt = @($monitorMetricsChecks | Where-Object {
+        $_ -is [string] -and $_ -cmatch '^PASS: [1-9][0-9]* checks$'
+    })
+    if ($monitorMetricReceipt.Count -ne 1) { throw 'PresentMon CPU metric contracts did not complete.' }
+    $summary['presentMonMetrics'] = @{status='Passed'; evidence='CPU'; receipt=$monitorMetricReceipt[0]}
+    $monitorSessionOutput = Join-Path $OutputDirectory 'presentmon-session'
+    $monitorSessionChecks = @(& (Join-Path $repo 'tests/run-presentmon-session.ps1') -OutputDirectory $monitorSessionOutput)
+    $monitorSessionReceipt = @($monitorSessionChecks | Where-Object {
+        $_ -is [string] -and $_ -ceq 'PRESENTMON_SESSION: scoped helper transport, measured FPS, denied state, two EOF shutdowns passed.'
+    })
+    if ($monitorSessionReceipt.Count -ne 1) { throw 'PresentMon CPU helper lifecycle contracts did not complete.' }
+    $summary['presentMonSession'] = @{status='Passed'; evidence='CPU+MOCK'; receipt=$monitorSessionReceipt[0]}
+
     $registration = Get-ReleaseParityRegistration -SourceRoot $repo -AllowPending
     $summary['releaseParity'] = [ordered]@{ status='Running'; pending=$registration.pending; rows=@(); builds=@{} }
     if ($registration.pending.Count) {
