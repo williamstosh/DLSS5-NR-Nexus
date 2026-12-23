@@ -2372,6 +2372,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::kSetIndependentFg.Commit(previous_enable);
         settle();
         runtime::LoadConfiguration();
+        runtime::ui_theme_choice = scenario.theme;
+        runtime::ui_language_choice = scenario.language;
+        runtime::RefreshUiLanguage();
         fit_settings_page();
         check(runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG),
               "a fresh configuration load recovers the pending ordinary-menu selection");
