@@ -2510,6 +2510,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         runtime::present_streams.at(stream_key).temporal_fg_ui = loaded_window;
       }
+      // The recovered window removes its failure message and shifts the selector.
+      fit_settings_page();
       choose_setting(window, runtime::kSetIndependentVfgMultiplier, "Dynamic");
       using GoalSource = renodx::addons::dlss5::temporal_backend::dynamic_fg::GoalSource;
       runtime::kSetIndependentFgDynamicTarget.Commit(120.f);
