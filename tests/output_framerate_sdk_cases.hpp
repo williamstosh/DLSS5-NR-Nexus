@@ -42,6 +42,28 @@ inline void Run() {
   auto output = rate::MatchPresentOutput(owner, buffer);
   {
     namespace clock = renodx::addons::dlss5::temporal_backend::sl_game;
+    {
+      native_adapter::GameMfgViewport ada;
+      ada.output = ada.support_output = output;
+      ada.max_generated = 1;
+      ada.dynamic_supported = false;
+      sl::DLSSGOptions on;
+      on.mode = sl::DLSSGMode::eOn;
+      const auto prior = native_adapter::implicit_game_rate.exchange(+[]() noexcept { return true; });
+      Check(ada.Select(output, on, 3, {})->multiplier == 2, "the default uses one reported interpolation on a limited device");
+      native_adapter::implicit_game_rate.store(nullptr);
+      Check(ada.Select(output, on, 3, {})->multiplier == 0 && ada.refused.multiplier == 3,
+            "an explicit unsupported fixed rate cannot become an installed writer");
+      ada.controlled = native_adapter::GameMfgRequest{2};
+      Check(ada.Select(output, on, 4, {.enabled = true})->multiplier == 2 && ada.refused.dynamic.enabled,
+            "negative dynamic support retains only the current confirmed fixed writer");
+      ada.max_generated = 0;
+      Check(ada.Select(output, on, 2, {})->multiplier == 0, "a reported zero does not mean that capability is pending");
+      ada.max_generated.reset();
+      ada.refused = {};
+      Check(ada.Select(output, on, 3, {})->multiplier == 3, "an older state with no maximum is still unknown");
+      native_adapter::implicit_game_rate.store(prior);
+    }
     auto& reflex = native_adapter::reflex_sleep;
     const auto original_set_reflex = reflex.options;
     const auto original_sleep = reflex.sleep;
@@ -78,6 +100,7 @@ inline void Run() {
     static renodx::addons::dlss5::temporal_backend::dlss_mfg::DynamicOptions requested_dynamic;
     static sl::DLSSGOptions received;
     static uint32_t sdk_state_calls = 0;
+    static uint32_t hardware_generated = 5;
     static float rejected_target = -1.f;
     static uint32_t requested_game_multiplier = 4;
     static uint32_t sdk_options_calls = 0;
@@ -90,6 +113,7 @@ inline void Run() {
     native_adapter::state.get_state = +[](const sl::ViewportHandle&, sl::DLSSGState& state, const sl::DLSSGOptions*) {
       ++sdk_state_calls;
       state.numFramesActuallyPresented = 7;
+      if (state.structVersion >= sl::kStructVersion2) state.numFramesToGenerateMax = hardware_generated;
       return sl::Result::eOk;
     };
     native_adapter::state.real = +[](const sl::ViewportHandle&, const sl::DLSSGOptions& options) {

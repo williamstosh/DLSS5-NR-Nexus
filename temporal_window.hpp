@@ -84,8 +84,9 @@ inline fg_route_recommendation::RouteCapabilities ReadFgRouteCapabilities(
   else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss && actual.dlss->model == model
            && actual.dlss_rate && actual.dlss_rate->capability_mark == 0xd6) {
     const auto& rate = *actual.dlss_rate;
-    caps.streamline = confirmed(rate.device_max_generated, rate.dynamic_capability_known
-        ? (rate.dynamic_supported ? Support::SUPPORTED : Support::UNSUPPORTED) : Support::UNKNOWN);
+    caps.streamline = rate.device_max_generated == 0 ? unsupported(Reason::DEVICE_OR_RUNTIME)
+        : confirmed(rate.device_max_generated, rate.dynamic_capability_known
+            ? (rate.dynamic_supported ? Support::SUPPORTED : Support::UNSUPPORTED) : Support::UNKNOWN);
   }
   if (actual.route_api == Api::VULKAN) {
     caps.intel_sdk = caps.nexus = unsupported(Reason::WINDOW);
@@ -897,8 +898,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               .dynamic = applied->dynamic, .dynamic_supported = applied->dynamic_supported.value_or(false),
               .dynamic_refused = applied->dynamic_refused, .driver_override = profile.HasOverride(),
               // An accepted SetReflexSync does not confirm bDfgControl on the game's device.
-              .device_max_generated = static_cast<uint8_t>((std::min)(5u, applied->max_generated)),
-              .dynamic_capability_known = static_cast<uint8_t>(applied->dynamic_supported.has_value()), .capability_mark = 0xd6,
+              .device_max_generated = static_cast<uint8_t>((std::min)(5u, applied->max_generated.value_or(0))),
+              .dynamic_capability_known = static_cast<uint8_t>(applied->dynamic_supported.has_value()),
+              .capability_mark = static_cast<uint8_t>(applied->max_generated ? 0xd6 : 0),
               .driver_maximum = applied->driver_maximum,
               .driver_target_fps = applied->driver_target_fps,
               .reflex_limit_us = applied->reflex_limit_us.value_or(0),
