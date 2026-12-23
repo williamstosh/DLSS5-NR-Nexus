@@ -471,10 +471,11 @@ inline std::string notice;
 // publishing any runtime values; this is not a disk/GPU atomic transaction.
 inline bool Apply(const presets::Document& document, bool compatibility, bool remember, std::string* error,
                   bool restore_missing = false, const ScopeSnapshot* restore_scope = nullptr, bool builtin_reset = false,
-                  const Json* expected = nullptr, const fg_route_config::Changes* restore_fg = nullptr) {
-  SettleSlider(true);
-  auto differences = Preview(document, compatibility, builtin_reset, restore_missing);
-  if (!restore_missing && !document.settings.contains("UiHudAnchor")
+                  const Json* expected = nullptr, const fg_route_config::Changes* restore_fg = nullptr,
+                  const std::vector<Difference>* confirmed_rows = nullptr, std::shared_ptr<FgGroupUndo> confirmed_history = {}) {
+  if (!confirmed_rows) SettleSlider(true);
+  auto differences = (confirmed_rows ? *confirmed_rows : Preview(document, compatibility, builtin_reset, restore_missing));
+  if (!confirmed_rows && !restore_missing && !document.settings.contains("UiHudAnchor")
       && (document.settings.contains("UiHudX") || document.settings.contains("UiHudY"))) {
     // Old full profiles own percentage placement; a current anchor must not mask it.
     auto legacy = document;
@@ -626,8 +627,9 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     }
     fg_changes["NRIndependentVFGPreferDriverPacing"] = {};
   }
-  std::shared_ptr<FgGroupUndo> fg_history;
-  if (remember && !fg_changes.empty()) {
+  std::shared_ptr<FgGroupUndo> fg_history = std::move(confirmed_history);
+  if (confirmed_rows) fg_changes.clear();
+  if ((remember || fg_render_callback) && !fg_changes.empty()) {
     const auto before = ReadFgRouteRaw();
     fg_history = std::make_shared<FgGroupUndo>();
     fg_history->expected = before;
@@ -639,6 +641,40 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
       fg_history->after[key] = value;
       fg_history->groups |= fg_route_config::Groups(key);
     }
+  }
+  if (fg_render_callback && !fg_changes.empty()) {
+    const auto scope = (restore_scope ? std::optional(*restore_scope) : std::nullopt);
+    const auto expected_values = (expected ? std::optional(*expected) : std::nullopt);
+    QueueFgEdit(std::move(fg_changes),
+        [document, compatibility, remember, restore_missing, scope, builtin_reset, expected_values,
+         differences = std::move(differences), fg_history = std::move(fg_history)](bool applied) {
+          if (!applied) {
+            notice = "Frame generation settings changed or were not writable. Reload before importing.";
+            return;
+          }
+          // Publish on the menu thread only after the worker saw the complete group on disk.
+          // A second edit to a non-FG field while the host flushed must not be overwritten.
+          std::string error;
+          for (const auto& row : differences) {
+            if (row.apply && !fg_route_config::Groups(row.key) && ReadSetting(row.key) != row.before) {
+              error = "Settings changed. Review the refreshed preview and confirm again.";
+              break;
+            }
+          }
+          if (!error.empty() || !Apply(document, compatibility, remember, &error, restore_missing,
+                                       scope ? &*scope : nullptr, builtin_reset, expected_values ? &*expected_values : nullptr,
+                                       nullptr, &differences, fg_history)) {
+            notice = error;
+            if (fg_history && !fg_history->before.empty()) QueueFgEdit(fg_history->before);
+          } else if (restore_missing) {
+            undo.clear();
+            active_name.clear();
+            active_settings.clear();
+            notice = "Import undone. Later edits were kept.";
+          }
+        });
+    notice = "Waiting for configuration save";
+    return true;
   }
   std::map<std::string, std::optional<std::string>> backup;
   for (const auto& [key, value] : writes.items()) {
@@ -836,9 +872,13 @@ inline bool Undo(std::string* error, std::vector<Difference>* history = &undo) {
   if (!history->empty() && history->front().fg_undo) {
     const auto& group = *history->front().fg_undo;
     const auto now = ReadFgRouteRaw();
-    const auto disk = fg_route_config::ReadDisk(ReShadeBaseDirectory() / L"ReShade.ini", kConfigSection);
-    std::shared_lock lock(fg_route_state.mutex);
-    fg_matches = disk && fg_route_config::MayWrite(fg_route_state.disk, now, *disk, group.groups, kConfigVersion);
+    // When invoked from the panel, the actual disk comparison belongs to the queued writer.
+    fg_matches = true;
+    if (!fg_render_callback) {
+      const auto disk = fg_route_config::ReadDisk(ReShadeBaseDirectory() / L"ReShade.ini", kConfigSection);
+      std::shared_lock lock(fg_route_state.mutex);
+      fg_matches = disk && fg_route_config::MayWrite(fg_route_state.disk, now, *disk, group.groups, kConfigVersion);
+    }
     for (const auto& key : fg_route_config::keys) {
       if ((group.groups & key.groups) && fg_route_config::Value(now, key.name) != fg_route_config::Value(group.expected, key.name)) {
         fg_matches = false;
@@ -864,6 +904,7 @@ inline bool Undo(std::string* error, std::vector<Difference>* history = &undo) {
   if (!Apply(document, true, false, error, true, (restore_scope ? &*restore_scope : nullptr), false, nullptr, &restore_fg)) {
     return false;
   }
+  if (fg_render_callback && !restore_fg.empty()) return true;
   history->clear();
   if (history == &undo) {
     active_name.clear();

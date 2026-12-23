@@ -2804,6 +2804,17 @@ struct IndependentFgSavedState {
 };
 inline IndependentFgSavedState independent_fg_saved;
 
+inline thread_local bool fg_render_callback = false;
+struct FgRenderScope {
+  bool previous = std::exchange(fg_render_callback, true);
+  ~FgRenderScope() { fg_render_callback = previous; }
+};
+
+struct FgEditJob {
+  fg_route_config::Changes changes;
+  std::function<void(bool)> completed;
+};
+
 struct LegacyFgDelivery {
   uint64_t revision;
   fg_route_config::LegacyMfgCandidate candidate;
@@ -2812,6 +2823,8 @@ struct LegacyFgDelivery {
 
 struct FgRouteState {
   std::shared_mutex mutex;
+  std::deque<FgEditJob> edits;
+  std::deque<std::function<void()>> completions;
   fg_route_config::Raw disk;
   fg_route_config::Raw raw;
   fg_route_config::Changes recovery;
@@ -2826,6 +2839,17 @@ inline FgRouteState fg_route_state;
 inline fg_route_config::Intent ReadFgRouteIntent() {
   const std::shared_lock lock(fg_route_state.mutex);
   return fg_route_state.intent;
+}
+
+inline void QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {}) {
+  {
+    const std::unique_lock lock(fg_route_state.mutex);
+    fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed)});
+    fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+  const std::unique_lock lock(independent_fg_saved.mutex);
+  ++independent_fg_saved.revision;
+  independent_fg_saved.next_disk_check_ns.store(0, std::memory_order_release);
 }
 
 inline fg_route_config::Raw ReadFgRouteRaw() {
@@ -30419,6 +30443,7 @@ inline void PollBoundHotkeys(IsDown read_down, bool permitted, bool overlay, boo
 }
 
 inline void PollHotkeys() {
+  const FgRenderScope render_scope;
   const uint32_t toggle_key = toggle_hotkey.load(std::memory_order_relaxed);
   if (!hud_overlay_open.load()) {
     DWORD foreground = 0;
@@ -30475,6 +30500,7 @@ inline void PollHotkeys() {
 
 // ReShade's own input remains available when the overlay blocks the game's Win32 keyboard state.
 inline void OnOverlayHotkeys(reshade::api::effect_runtime* runtime) {
+  const FgRenderScope render_scope;
   if (!hud_overlay_open.load()) return;
   // ReShade saves KeyOverlay when its active shortcut field receives a key (Backspace clears it).
   if (ImGui::IsAnyItemActive() && runtime->last_key_pressed() != 0) RefreshHostOverlayHotkey(runtime);
@@ -34456,9 +34482,21 @@ inline void ConfirmIndependentFgSetting(const char* key, Value requested) {
 inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
   {
     decltype(fg_route_state.delivery) delivery;
+    std::optional<FgEditJob> edit;
     {
       const std::unique_lock lock(fg_route_state.mutex);
       delivery = std::exchange(fg_route_state.delivery, std::nullopt);
+      if (!fg_route_state.edits.empty()) {
+        edit = std::move(fg_route_state.edits.front());
+        fg_route_state.edits.pop_front();
+      }
+    }
+    if (edit) {
+      const bool applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true);
+      if (edit->completed) {
+        const std::unique_lock lock(fg_route_state.mutex);
+        fg_route_state.completions.emplace_back([callback = std::move(edit->completed), applied] { callback(applied); });
+      }
     }
     if (delivery) {
       const auto& [request, candidate, window_valid] = *delivery;
@@ -34471,7 +34509,7 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
         writes["NRStreamlineLimitFps"] = std::to_string(candidate.limit_fps);
       }
       WriteFgRouteGroup(std::move(writes), fg_route_config::INTEL | fg_route_config::SOFTWARE,
-                        request, &candidate, window_valid.get());
+                        request, &candidate, window_valid.get(), true);
     }
     uint64_t revision = 0;
     {
@@ -34589,6 +34627,10 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
       const bool pending = std::ranges::any_of(fields, [](const auto* setting) { return setting->awaiting_disk; })
           || std::ranges::any_of(independent_fg_saved.parameters, &TemporalParameterSaveState::awaiting_disk);
       next = (pending ? SteadyNowNs() + 1'000'000'000 : INT64_MAX);
+    }
+    {
+      const std::shared_lock route_lock(fg_route_state.mutex);
+      if (!fg_route_state.edits.empty() || fg_route_state.delivery) next = 0;
     }
     independent_fg_saved.disk_check_running = false;
     independent_fg_saved.next_disk_check_ns.store(next, std::memory_order_release);
@@ -34724,7 +34766,9 @@ struct Setting {
       const std::string_view name(key);
       if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") return;
       if (u != &independent_fg_output_fps || SavedIndependentFgOutputFps()) {
-        WriteFgRouteGroup({{key, std::to_string(static_cast<uint32_t>(Get()))}});
+        fg_route_config::Changes writes{{key, std::to_string(static_cast<uint32_t>(Get()))}};
+        if (fg_render_callback) QueueFgEdit(std::move(writes));
+        else WriteFgRouteGroup(std::move(writes));
       }
       return;
     }
@@ -34768,11 +34812,27 @@ struct Setting {
         if (name == "NRIndependentFGBackend") route.backend = number;
         else route.model = number;
         if (name == "NRDLSSMFGModel" && route.backend != 3) {
+          if (fg_render_callback) {
+            QueueFgEdit({{key, std::to_string(number)}});
+            return;
+          }
           if (!WriteFgRouteGroup({{key, std::to_string(number)}})) return;
-        } else if (!SaveFgRouteSelection(route)) return;
+        } else {
+          if (!SaveFgRouteSelection(route) || fg_render_callback) return;
+        }
       } else {
         fg_route_config::Changes changes{{key, std::to_string(number)}};
         if (fg_route_config::Groups(key) & fg_route_config::VFG) changes["NRIndependentVFGPreferDriverPacing"] = {};
+        if (fg_render_callback) {
+          QueueFgEdit(std::move(changes), [setting = *this, value](bool applied) {
+            if (!applied) return;
+            setting.Store(value);
+            DropIniIssue(setting.key);
+            ApplySettingEffect(setting.effect);
+            fg::xefg::ReconcileNrService();
+          });
+          return;
+        }
         if (!WriteFgRouteGroup(std::move(changes))) return;
       }
     }
@@ -41642,6 +41702,7 @@ inline void CompleteDriverSettings() {
 // ReShade's frame callback owns profile transactions even with the add-on panel
 // closed. Key readers only queue an action; no JSON/file work is added to hooks.
 inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
+  const FgRenderScope render_scope;
   CancelLateBridgePresent(nullptr, runtime);
   CancelDx12HostColor(nullptr, runtime);
   if (shutting_down.load()) return;
@@ -41652,6 +41713,12 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
       monitor_status_output = MatchRuntimePresentOwner(runtime);
     }
   }
+  std::deque<std::function<void()>> completed_edits;
+  {
+    const std::unique_lock lock(fg_route_state.mutex, std::try_to_lock);
+    if (lock) completed_edits.swap(fg_route_state.completions);
+  }
+  for (auto& completed : completed_edits) completed();
   ObserveIndependentFgConfigurationFile(SteadyNowNs());
   CompleteDriverSettings();
   SaveMonitorVisibility();
@@ -42166,6 +42233,7 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
 // capture lane fails. The modern layout uses the available width and keeps
 // its settings scroller separate from the summary and category navigation.
 inline void OnOverlay(reshade::api::effect_runtime* runtime) {
+  const FgRenderScope render_scope;
   const int64_t started = ui_capture_dir.empty() ? 0 : SteadyNowNs();
   // One palette for the whole callback, including its popups and custom draws.
   // A clicked preference is visible on the next frame without rebuilding NR.

@@ -4,9 +4,11 @@
 inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups = 0,
                               std::optional<uint64_t> expected_revision = {},
                               const fg_route_config::LegacyMfgCandidate* promoted = nullptr,
-                              const std::atomic_bool* window_valid = nullptr) {
+                              const std::atomic_bool* window_valid = nullptr, bool require_disk = false) {
   using namespace fg_route_config;
   const auto path = ReShadeBaseDirectory() / L"ReShade.ini";
+  static std::mutex transaction_mutex;
+  const std::unique_lock transaction_lock(transaction_mutex);
   const auto disk = ReadDisk(path, kConfigSection);
   for (const auto& [key, value] : changes) groups |= Groups(key);
   groups |= ROUTE;
@@ -36,8 +38,29 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
     if (backup[key] == value) continue;
     configuration::Set(nullptr, kConfigSection, key.c_str(), value ? value->c_str() : nullptr);
   }
+  bool disk_verified = !require_disk;
+  if (require_disk) {
+    // The host normally flushes its INI on the next one-second Present cycle.
+    // Leave the render thread and its cached request free while awaiting that receipt.
+    auto desired = disk->raw;
+    Overlay(&desired, changes);
+    lock.unlock();
+    for (unsigned attempt = 0; attempt != 40; ++attempt) {
+      if ((window_valid && !window_valid->load(std::memory_order_acquire))
+          || (expected_revision && !CurrentFgRouteRevision(*expected_revision)) || shutting_down.load()) break;
+      const auto current = ReadDisk(path, kConfigSection);
+      if (!current || !MayWrite(disk->raw, desired, *current, groups, kConfigVersion)) break;
+      disk_verified = true;
+      for (const auto& [key, value] : changes) disk_verified &= Value(current->raw, key) == value;
+      if (disk_verified) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    lock.lock();
+    if (expected_revision && !CurrentFgRouteRevision(*expected_revision)) disk_verified = false;
+  }
   for (const auto& [key, value] : changes) {
-    if (ReadPresentRestoreRaw(key.c_str()) == value && (!window_valid || window_valid->load(std::memory_order_acquire))) continue;
+    if (disk_verified && ReadPresentRestoreRaw(key.c_str()) == value
+        && (!window_valid || window_valid->load(std::memory_order_acquire))) continue;
     bool restored = true;
     for (const auto& [saved_key, old] : backup) {
       const auto actual = ReadPresentRestoreRaw(saved_key.c_str());
@@ -112,6 +135,12 @@ inline bool SaveFgRouteSelection(fg_route_config::Route route, std::optional<uin
   if (route.backend == 3) changes["NRDLSSMFGModel"] = std::to_string(route.model);
   if (intel_pacing) changes["NRIndependentXeFGHighMultiplierPacing"] = std::to_string(*intel_pacing);
   if (route.backend == 2) changes["NRIndependentVFGPreferDriverPacing"] = {};
+  if (fg_render_callback) {
+    QueueFgEdit(std::move(changes), [intel_pacing](bool applied) {
+      if (applied && intel_pacing) standalone_xefg_high_multiplier_pacing = *intel_pacing;
+    });
+    return true;
+  }
   if (!WriteFgRouteGroup(std::move(changes))) return false;
   if (intel_pacing) standalone_xefg_high_multiplier_pacing.store(*intel_pacing, std::memory_order_relaxed);
   return true;
