@@ -833,6 +833,7 @@
     check(set(count.key, 0u)["reason"] == "invalid_value" && set(count.key, 6u)["reason"] == "invalid_value"
               && count.Get() == 5.f,
           "out-of-range XeFG multipliers keep the last valid selection");
+    configuration_fixture::flush_cache_to_disk = true;
     {
       const auto mode = (saved_pacing == 3u ? 1u : 3u);
       const Json request{{"id", "fg-present-receipt"}, {"op", "set"}, {"key", pacing.key}, {"value", mode}};
@@ -846,10 +847,11 @@
         Sleep(5);
       }
       const auto final = control::Execute(request);
-      check(final["ok"] && final["state"]["settings"][pacing.key] == mode && control::Execute(request) == final,
+      check(final.value("ok", false) && final["state"]["settings"][pacing.key] == mode && control::Execute(request) == final,
             "the same DEV request receives an idempotent final receipt after the physical write");
     }
     check(set(pacing.key, saved_pacing)["ok"], "restore the test's initial acknowledged pacing preference");
+    configuration_fixture::flush_cache_to_disk = false;
     check(set(pacing.key, 2u)["reason"] == "invalid_value" && pacing.Get() == saved_pacing,
           "DEV cannot write the retired driver pacing ID");
     for (uint32_t mode : {3u, 1u, 0u}) {

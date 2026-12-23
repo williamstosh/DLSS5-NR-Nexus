@@ -303,6 +303,7 @@ namespace configuration_fixture {
 // Opt-in contract model for targeted tests; default cases keep their disk shim.
 // Reference: https://github.com/crosire/reshade/blob/18deaa52de0c425a78b329e9cb3c497281cd00ec/source/addon.cpp
 bool use_cache = false;
+bool flush_cache_to_disk = false;
 std::map<std::pair<std::string, std::string>, std::string> cache;
 std::string dropped_key;
 }  // namespace configuration_fixture
@@ -349,7 +350,7 @@ extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
   if (configuration_fixture::dropped_key == key) return;
   if (configuration_fixture::use_cache) {
     configuration_fixture::cache[{section, key}] = (value == nullptr ? "" : value);
-    return;
+    if (!configuration_fixture::flush_cache_to_disk) return;
   }
   if (!WritePrivateProfileStringA(section, key, value, ".\\ReShade.ini")) {
     std::abort();
