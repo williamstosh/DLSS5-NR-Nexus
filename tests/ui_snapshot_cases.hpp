@@ -406,7 +406,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     frame();
   };
   const auto& click_in_overlay = click;
-  const auto click = [&](const Item& item) {
+  const auto click = [&](Item item) {
     click_in_overlay(item);
     if (runtime::FgConfigurationPending()) settle();
   };
@@ -1332,6 +1332,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         return item.window && item.window->Active && (item.window->Flags & ImGuiWindowFlags_Popup) &&
                item.label == ui::Tr(label);
       });
+      if (match == items.end()) {
+        std::fprintf(stderr, "%s missing popup option %s (stack=%d):", scenario.id.c_str(), label, ImGui::GetCurrentContext()->OpenPopupStack.Size);
+        for (const auto& [id, item] : items) if (item.window && item.window->Active && (item.window->Flags & ImGuiWindowFlags_Popup))
+          std::fprintf(stderr, " [%s]", item.label.c_str());
+        std::fprintf(stderr, "\n");
+      }
       check(match != items.end(), "the requested item is in the open selector popup");
       return match->second;
     };
