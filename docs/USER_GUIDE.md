@@ -682,6 +682,8 @@ Passes 2–4 retain model strength (1, 0–2), HDR transfer (1, 0–1) and Color
 <a id="en-capture"></a>
 #### Keys and capture
 
+In the development build, choose **Single keys**, **Ctrl** or **Alt+Shift** under **Hotkey presets** to replace all six bindings at once. Each preset uses the same six base keys; only the modifiers change. Your bindings stay as they are until you choose a preset. Applying one leaves both profile-cycling switches as they are, and you can still rebind individual actions afterward.
+
 Click a binding and press the key you want. For a combination, hold one or more of **Ctrl**, **Shift** and **Alt**, then press the main key (for example, **Ctrl+Shift+F6**). All six shortcuts below are keyboard-only. To bind a modifier by itself, tap and release it without pressing another key. **Esc** or a second click cancels. Nexus distinguishes **F6** from **Ctrl+F6**; games and other overlays may still handle the same input.
 
 | Control | Default / choices or range | Use |
@@ -1553,6 +1555,8 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 
 <a id="zh-capture"></a>
 #### 快捷键与截图
+
+在开发版的**快捷键预设**中，点击**单键**、**Ctrl** 或 **Alt+Shift**，即可一次替换六项绑定。三套预设的六个主键相同，区别只在修饰键。不点预设就保留现有键位；应用预设不会改变官方方案和自定义方案的轮换开关，之后仍可逐项改键。
 
 点击当前键位，再按想用的键。要改成组合键，先按住 **Ctrl、Shift、Alt** 中的一个或多个，再按主键，例如 **Ctrl+Shift+F6**。下面六项快捷键都只接受键盘输入。要单绑一个修饰键，单独轻按并松开即可。按 **Esc** 或再次点击可取消。Nexus 会区分 **F6** 和 **Ctrl+F6**；游戏或其他覆盖层仍可能响应相同的按键。
 

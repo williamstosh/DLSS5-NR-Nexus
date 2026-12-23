@@ -40282,6 +40282,49 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   // ReShade's own input pipeline. Escape or a second click cancels; a key
   // already bound to the other action is skipped, and keys without a virtual
   // key (mouse, gamepad) cannot bind.
+  const std::array settings = {&kSetToggleKey, &kSetScreenshotKey, &kSetOfficialCycleKey,
+                               &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey};
+  constexpr const char* labels[] = {"Single keys", "Ctrl", "Alt+Shift"};
+  constexpr uint32_t preset_modifiers[] = {0u, ui::hotkey::kCtrl, ui::hotkey::kAlt | ui::hotkey::kShift};
+  const auto current = HotkeyBindings();
+  ui::RowLabel("Hotkey presets");
+  ImGui::PushID("hotkey_presets");
+  for (std::size_t preset_index = 0; preset_index < std::size(labels); ++preset_index) {
+    std::array<uint32_t, 6> keys;
+    for (std::size_t i = 0; i < settings.size(); ++i) {
+      keys[i] = ui::hotkey::Chord(static_cast<uint32_t>(settings[i]->fallback), preset_modifiers[preset_index]);
+    }
+    const char* label = ui::Tr(labels[preset_index]);
+    if (preset_index != 0) {
+      ui::SameLineIfFits(ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(label).x);
+    }
+    const bool conflict = std::ranges::find(keys, host_overlay_hotkey.load()) != keys.end();
+    ImGui::BeginDisabled(conflict);
+    if (ImGui::RadioButton(label, current == keys) && current != keys) {
+      {
+        std::scoped_lock key_lock(primary_keys_mutex, profile_keys_mutex, monitor_key_mutex);
+        std::unique_lock config_lock(present_restore_configuration.mutex);
+        for (std::size_t i = 0; i < settings.size(); ++i) {
+          settings[i]->StoreLocked(static_cast<float>(keys[i]));
+        }
+        ++present_restore_configuration.epoch;
+        for (auto& edge : primary_key_edges) edge.SuppressUntilRelease();
+        for (auto& edge : profile_key_edges) edge.SuppressUntilRelease();
+        monitor_key_edge.SuppressUntilRelease();
+        monitor_mode_key_edge.SuppressUntilRelease();
+      }
+      hotkey_capture_target = 0;
+      for (const auto* setting : settings) {
+        setting->Persist();
+        DropIniIssue(setting->key);
+      }
+    }
+    ImGui::EndDisabled();
+    if (conflict) {
+      ui::ItemTooltip("%s", ui::Tr("This preset conflicts with the ReShade overlay shortcut."));
+    }
+  }
+  ImGui::PopID();
   const auto hotkey_button = [&text](const char* label, const Setting& setting, uint32_t target) {
     const bool capturing =
         hotkey_capture_target.load(std::memory_order_relaxed) == target;
@@ -40374,8 +40417,6 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     const auto solo = modifier_capture.Poll(capture_target, side_mask, other || pressed_base);
     const auto vk = pressed_base ? (released_with_base ? 0u : ui::hotkey::Chord(pressed_base, modifiers)) : solo;
     if (vk != 0 && !HotkeyBindingConflict(vk, capture_target - 1)) {
-      const Setting* settings[] = {&kSetToggleKey, &kSetScreenshotKey, &kSetOfficialCycleKey,
-                                   &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey};
       if (capture_target <= 2) {
         std::scoped_lock lock(primary_keys_mutex);
         primary_key_edges[capture_target - 1].SuppressUntilRelease();

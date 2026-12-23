@@ -3199,9 +3199,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "non-preset independent scale is labeled Custom");
       interaction = "production independent 100/67/58/50 shortcuts and Custom 63% slider; synthetic configuration";
     } else if (scenario.action == "r3-hotkey") {
-      const std::array settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey};
-      std::array<float, 2> original{};
-      std::array<std::array<char, 24>, 2> ini{};
+      const std::array settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey, &runtime::kSetOfficialCycleKey,
+                                   &runtime::kSetCustomCycleKey, &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey};
+      std::array<float, 6> original{};
+      std::array<std::array<char, 24>, 6> ini{};
       for (size_t i = 0; i < settings.size(); ++i) {
         original[i] = settings[i]->Get();
         GetPrivateProfileStringA(runtime::kConfigSection, settings[i]->key, "", ini[i].data(),
@@ -3268,7 +3269,47 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       press(ImGuiKey_K);
       check(settings[1]->Get() == 'K' && settings[0]->Get() == chord,
             "the same base key with different modifiers remains independently assignable");
-      interaction = "production shortcut recorder: Ctrl+Shift+Alt+K, conflict/Escape, single Shift, host Insert versus Home, plain K and persistence";
+      const auto old_official_enabled = runtime::official_cycle_enabled.exchange(true);
+      const auto old_custom_enabled = runtime::custom_cycle_enabled.exchange(false);
+      const auto screenshot_source = runtime::kSetScreenshotSource.Get();
+      const auto expected = [&](unsigned mods) {
+        std::array<uint32_t, 6> keys{};
+        for (size_t i = 0; i < settings.size(); ++i) {
+          keys[i] = static_cast<uint32_t>(settings[i]->fallback) | mods;
+        }
+        return keys;
+      };
+      const auto check_preset = [&](const char* label, unsigned mods) {
+        click(find(ui::Tr(label)));
+        const auto keys = expected(mods);
+        check(runtime::HotkeyBindings() == keys, "one click updates all six actions to the selected preset");
+        for (size_t i = 0; i < settings.size(); ++i) {
+          check(GetPrivateProfileIntA(runtime::kConfigSection, settings[i]->key, 0, ".\\ReShade.ini") == keys[i],
+                "each preset binding reaches its existing INI key");
+        }
+        check(runtime::official_cycle_enabled && !runtime::custom_cycle_enabled
+                  && runtime::kSetScreenshotSource.Get() == screenshot_source,
+              "shortcut presets retain enabled and disabled cycles and screenshot settings");
+      };
+      check_preset("Ctrl", ui::hotkey::kCtrl);
+      runtime::host_overlay_hotkey = expected(ui::hotkey::kAlt | ui::hotkey::kShift)[4];
+      settle();
+      const auto blocked = find(ui::Tr("Alt+Shift"));
+      check(blocked.disabled, "a preset containing the exact host chord is unavailable");
+      click(blocked);
+      check(runtime::HotkeyBindings() == expected(ui::hotkey::kCtrl), "a host conflict cannot partly apply a preset");
+      runtime::host_overlay_hotkey = saved_host_binding;
+      settle();
+      check_preset("Alt+Shift", ui::hotkey::kAlt | ui::hotkey::kShift);
+      check_preset("Single keys", 0);
+      click(find("NRToggleKey"));
+      press(ImGuiKey_K);
+      auto custom = expected(0);
+      custom[0] = 'K';
+      check(runtime::HotkeyBindings() == custom, "individual rebind after a preset leaves the other five bindings intact");
+      runtime::official_cycle_enabled = old_official_enabled;
+      runtime::custom_cycle_enabled = old_custom_enabled;
+      interaction = "production shortcut recorder, six persisted keys from each one-click preset, exact host conflict and individual override";
     } else if (scenario.action == "r2-reset-confirm") {
       click(find("reset_page"));
       check(!find("cancel_page_reset").disabled, "shared page reset confirmation is accessible");
