@@ -34,10 +34,20 @@ void Run(Check&& check) {
       "cold VFG selection preserves its 8x, not the other MFG group's 3x");
   groups["NRIndependentVFGDynamic"] = "1";
   groups["NRIndependentVFGDynamicMaxMultiplier"] = "7";
-  const auto local = fg_route_demand::Read(groups, xess_sl, Algorithm::VFG);
-  check(local.independent && local.demand.software_auto && local.demand.multiplier == 7
-      && !fg_route_demand::Matches(groups, xess_sl, Algorithm::VFG, Method::STREAMLINE),
-      "the target's stored software Auto and ceiling survive an algorithm switch");
+  const auto switched = fg_route_demand::Read(groups, xess_sl, Algorithm::VFG);
+  check(!switched.independent && !switched.demand.dynamic && !switched.demand.software_auto
+      && switched.demand.multiplier == 3
+      && fg_route_demand::Matches(groups, xess_sl, Algorithm::VFG, Method::STREAMLINE)
+      && !fg_route_demand::Matches(groups, xess_sl, Algorithm::VFG, Method::NEXUS),
+      "switching models in B3 retains the active Streamline group, not dormant independent Auto");
+  const fg_route_config::Route vfg_nexus{2, 0};
+  const auto local = fg_route_demand::Read(groups, vfg_nexus, Algorithm::VFG);
+  const auto independent_method = fg_route_demand::ForMethod(groups, Algorithm::VFG, Method::NEXUS);
+  check(local.independent && local.demand.dynamic && local.demand.software_auto && local.demand.multiplier == 7
+      && independent_method.dynamic && independent_method.software_auto && independent_method.multiplier == 7
+      && fg_route_demand::Matches(groups, vfg_nexus, Algorithm::VFG, Method::NEXUS)
+      && !fg_route_demand::Matches(groups, vfg_nexus, Algorithm::VFG, Method::STREAMLINE),
+      "the independent VFG software Auto and ceiling survive the model switch for an explicit B2 selection");
   groups = {{"NRDLSSMFGDynamic", "1"}, {"NRDLSSMFGDynamicMaximum", "5"}, {"NRDLSSMFGMultiplier", "2"}};
   const auto native = fg_route_demand::Read(groups, xess_sl, Algorithm::XESS);
   check(!native.independent && native.demand.dynamic && native.demand.multiplier == 5
