@@ -61,6 +61,22 @@ void CheckRawCompatibility(Check check) {
           "explicit independent VFG continues using its own software Auto group");
   }
   {
+    namespace rec = renodx::addons::dlss5::fg_route_recommendation;
+    namespace demand = renodx::addons::dlss5::fg_route_demand;
+    const Raw raw{{"NRIndependentFGBackend", "3"}, {"NRDLSSMFGModel", "2"},
+                  {"NRDLSSMFGMultiplier", "3"}, {"NRIndependentXeFGFrames", "2"},
+                  {"NRIndependentXeFGDynamic", "0"}};
+    const auto route = Decode(raw).route;
+    const auto wanted = demand::Read(raw, route, rec::Algorithm::XESS).demand;
+    const rec::Capability supported{rec::Support::SUPPORTED, rec::Reason::NONE, 5, rec::Support::SUPPORTED};
+    const rec::RouteCapabilities confirmed{supported, supported, supported, {}};
+    const auto eligible = demand::RecommendationCapabilities(raw, route, rec::Algorithm::XESS, confirmed);
+    check(rec::Check(rec::Algorithm::XESS, rec::Method::INTEL_SDK, eligible, wanted).support == rec::Support::SUPPORTED
+              && rec::Check(rec::Algorithm::XESS, rec::Method::NEXUS, eligible, wanted).support == rec::Support::SUPPORTED
+              && rec::Recommend(rec::Algorithm::XESS, eligible, wanted).method == rec::Method::STREAMLINE,
+          "XeSS prefers confirmed Streamline even when both independent writers can preserve the exact same rate");
+  }
+  {
     Raw source{{"NRIndependentFGBackend", "0"}, {"NRIndependentVFGMultiplier", "8"}};
     source[PENDING_EDIT] = PendingEdit(source, 2, "current-game");
     const auto reload = Decode(source, "current-game");
