@@ -856,6 +856,11 @@
           "DEV cannot write the retired driver pacing ID");
     for (uint32_t mode : {3u, 1u, 0u}) {
       const auto reply = set(pacing.key, mode);
+      if (!reply.value("ok", false) || pacing.Get() != mode) {
+        std::fprintf(stderr, "DEV pacing: requested=%u, runtime=%.0f, cache=%s, reason=%s, receipt=%s\n",
+            mode, pacing.Get(), runtime::ReadPresentRestoreRaw(pacing.key).value_or("missing").c_str(),
+            reply.value("reason", "").c_str(), reply.value("status", "").c_str());
+      }
       check(reply["ok"] && reply["state"]["settings"][pacing.key] == mode
                 && !reply["state"]["settings"].contains(count.key) && pacing.Get() == mode,
             "the live queue command commits the same preference as the FG page");
