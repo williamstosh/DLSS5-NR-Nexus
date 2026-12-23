@@ -4631,7 +4631,7 @@ inline uint32_t InitialDxgiEngine(const temporal_dxgi::FactoryRequest& request) 
 
 inline HRESULT CreateIndependentDxgiRoute(
     const temporal_dxgi::FactoryRequest* request, IDXGISwapChain4** output,
-    const std::shared_ptr<LegacyMfgWindow>& legacy = {}, bool fallback = false) noexcept {
+    const std::shared_ptr<LegacyMfgWindow>& legacy = {}, bool fallback = false) {
   using namespace temporal_backend;
   using Startup = temporal_dxgi::StartupOutcome;
   if (request == nullptr || output == nullptr || request->description == nullptr || request->window == nullptr
