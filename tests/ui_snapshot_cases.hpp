@@ -2188,7 +2188,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto method = ImHashStr("fg_method_group", 0, fg_window->ID);
         const auto id = toggle_id(tensor);
         check(items.at(id).rect.Min.y >= items.at(method).rect.Max.y
-                  && items.at(id).rect.Max.y < items.at(fixed_choice_id).rect.Min.y,
+                  && items.at(id).rect.Max.y < items.at(items.contains(xefg_combo_id) ? xefg_combo_id : fixed_choice_id).rect.Min.y,
               "the single Tensor control sits directly below output settings and above multiplier controls");
         const bool was_on = tensor.Get() != 0.f;
         click(items.at(id));
