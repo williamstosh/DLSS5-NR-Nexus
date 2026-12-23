@@ -6,6 +6,7 @@ automatically restored; partial backups are retained if setup fails.
 """
 
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes
 import hashlib
 import json
@@ -16,6 +17,8 @@ import stat
 
 GENERIC_READ = 0x80000000
 FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+FILE_SHARE_DELETE = 0x00000004
 OPEN_EXISTING = 3
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -76,9 +79,9 @@ def _plain_path(path, *, file=False):
     return path
 
 
-def _open_locked(path):
+def _open_reader(path, share=FILE_SHARE_READ):
     _plain_path(path, file=True)
-    handle = _kernel.CreateFileW(str(path), GENERIC_READ, FILE_SHARE_READ,
+    handle = _kernel.CreateFileW(str(path), GENERIC_READ, share,
                                  None, OPEN_EXISTING,
                                  FILE_FLAG_OPEN_REPARSE_POINT, None)
     if handle == INVALID_HANDLE_VALUE:
@@ -121,6 +124,46 @@ def _backup_hash(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _read_mutable(path, output=None):
+    handle, _ = _open_reader(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    try:
+        return _stream(handle, output)
+    finally:
+        _kernel.CloseHandle(handle)
+
+
+@contextmanager
+def snapshot_updates(paths, directory):
+    """Back up existing live metadata, then observe it without restoring stale state."""
+    if not paths:
+        yield
+        return
+    directory = _plain_path(directory)
+    directory.mkdir(parents=True, exist_ok=False)
+    before = []
+    for index, raw in enumerate(paths):
+        path = Path(raw)
+        backup = directory / f'{index:06d}.bin'
+        with backup.open('xb') as output:
+            digest, size = _read_mutable(path, output)
+        if _backup_hash(backup) != digest or _read_mutable(path) != (digest, size):
+            raise RuntimeError(f'Mutable file changed while backing up: {path}')
+        before.append(dict(path=str(path), backup_path=str(backup), sha256=digest, size=size))
+    (directory / 'before.json').write_text(json.dumps(before, indent=2), encoding='utf-8')
+    try:
+        yield
+    finally:
+        after = []
+        for entry in before:
+            try:
+                digest, size = _read_mutable(Path(entry['path']))
+                status = 'unchanged' if digest == entry['sha256'] else 'updated'
+            except FileNotFoundError:
+                digest, size, status = None, None, 'removed'
+            after.append(dict(path=entry['path'], status=status, sha256=digest, size=size))
+        (directory / 'after.json').write_text(json.dumps(after, indent=2), encoding='utf-8')
 
 
 class ProtectedFiles:
@@ -167,7 +210,7 @@ class ProtectedFiles:
             self._empty_destination()
             for raw_path in self._paths:
                 path = _plain_path(raw_path, file=True)
-                handle, identity = _open_locked(path)
+                handle, identity = _open_reader(path)
                 self._handles.append((path, handle, identity))
             directory = self._empty_destination()
             directory.mkdir(parents=True, exist_ok=True)
@@ -197,7 +240,7 @@ class ProtectedFiles:
     def __exit__(self, exc_type, exc_value, traceback):
         try:
             for (path, handle, identity), entry in zip(self._handles, self._manifest):
-                current, current_identity = _open_locked(path)
+                current, current_identity = _open_reader(path)
                 try:
                     if (current_identity != identity or
                             _stream(handle) != (entry["sha256"], entry["size"]) or

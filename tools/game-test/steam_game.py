@@ -28,8 +28,8 @@ PROFILES = {
         "app_id": "1174180", "install_dir": "Red Dead Redemption 2", "exe": "RDR2.exe",
         "scenes": ("window",),
         "documents_dir": "Rockstar Games/Red Dead Redemption 2",
-        "document_patterns": ("Settings/system.xml", "Profiles/*/cfg.dat", "Profiles/*/cloudsavedata.dat",
-                              "Profiles/*/Player", "Profiles/*/ProfileSettings", "Profiles/*/SRDR*"),
+        "document_patterns": ("Settings/system.xml", "Profiles/*/ProfileSettings", "Profiles/*/SRDR*"),
+        "snapshot_patterns": ("Profiles/*/cfg.dat", "Profiles/*/cloudsave*.dat", "Profiles/*/Player"),
     },
     "skyrim-se": {
         "app_id": "489830", "install_dir": "Skyrim Special Edition", "exe": "SkyrimSE.exe",
@@ -1009,6 +1009,9 @@ def resolve_target(args):
         game_documents = documents / profile["documents_dir"]
         cfg["lock_files"].extend(str(path) for pattern in profile["document_patterns"]
                                  for path in sorted(game_documents.glob(pattern)) if path.is_file())
+        if "snapshot_patterns" in profile:
+            cfg["snapshot_files"] = [str(path) for pattern in profile["snapshot_patterns"]
+                                     for path in sorted(game_documents.glob(pattern)) if path.is_file()]
     if args.game == "ffxv":
         configure_ffxv(cfg, args)
     if args.game == "cyberpunk2077":

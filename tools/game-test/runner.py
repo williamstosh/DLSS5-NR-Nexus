@@ -323,14 +323,15 @@ def bg3_external_addon_config(cfg, out):
 
 @contextmanager
 def protected_game_run(cfg, out, protected):
-    from guard import ProtectedFiles
+    from guard import ProtectedFiles, snapshot_updates
 
     fixture = cfg.get('update_preferences_fixture')
     if fixture:
         config, backup = Path(fixture['path']), Path(fixture['backup'])
         protected.remove(config)
         protected.append(backup)
-    with bg3_external_addon_config(cfg, out), ProtectedFiles(protected, out / 'protected') as guard:
+    with (bg3_external_addon_config(cfg, out), ProtectedFiles(protected, out / 'protected') as guard,
+          snapshot_updates(cfg.get('snapshot_files'), out / 'mutable-files')):
         if fixture:
             backup_entry = next(entry for entry in guard.manifest if Path(entry['path']) == backup)
             if (backup_entry['sha256'] != fixture['original_sha256']

@@ -60,8 +60,10 @@ class SteamLaunchTests(unittest.TestCase):
                 binary = steam / "steamapps/common" / install_dir
                 protected = [binary / "renodx-dlss5.addon64", binary / "ReShade.ini",
                              *(docs / docs_dir / relative for relative in files)]
+                mutable = ([docs / docs_dir / "Profiles/test" / name for name in
+                            ("cfg.dat", "cloudsavedata.dat", "cloudsavebackup.dat", "Player")] if game == "rdr2" else [])
                 cache = docs / docs_dir / "Settings/cache.bin"
-                for path in [*protected, cache, binary / exe, steam / "steam.exe"]:
+                for path in [*protected, *mutable, cache, binary / exe, steam / "steam.exe"]:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.touch()
                 (steam / f"steamapps/appmanifest_{app_id}.acf").write_text(
@@ -75,7 +77,28 @@ class SteamLaunchTests(unittest.TestCase):
                 self.assertEqual(cfg["app_id"], app_id)
                 self.assertEqual(bool(cfg.get("direct_steam_environment")), game == "skyrim-se")
                 self.assertCountEqual(cfg["lock_files"], list(map(str, protected)))
+                self.assertCountEqual(cfg.get("snapshot_files", []), list(map(str, mutable)))
                 self.assertEqual(steam_game.PROFILES[game]["scenes"], ("window",))
+                if mutable:
+                    out = root / "run"
+                    # A running launcher may have a writable handle even before the game starts.
+                    with mutable[0].open("ab") as launcher, steam_game.runner.protected_game_run(cfg, out, protected):
+                        launcher.write(b"new"); launcher.flush()
+                        new_index = mutable[1].with_suffix(".new")
+                        new_index.write_bytes(b"new index")
+                        new_index.replace(mutable[1])
+                        mutable[2].unlink()
+                        for original in protected:
+                            with self.assertRaises(PermissionError):
+                                original.open("ab").close()
+                    before = json.loads((out / "mutable-files/before.json").read_bytes())
+                    self.assertTrue(all(Path(e["backup_path"]).read_bytes() == b"" for e in before))
+                    after = {Path(e["path"]): e["status"] for e in
+                             json.loads((out / "mutable-files/after.json").read_bytes())}
+                    self.assertEqual([after[p] for p in mutable], ["updated", "updated", "removed", "unchanged"])
+                    self.assertEqual(mutable[0].read_bytes(), b"new")
+                    self.assertEqual(mutable[1].read_bytes(), b"new index")
+                    self.assertFalse(mutable[2].exists())
 
     def test_resolves_second_library_for_stray(self):
         profile = steam_game.PROFILES["stray"]
