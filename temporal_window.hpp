@@ -3716,6 +3716,19 @@ inline std::shared_ptr<LegacyMfgWindow> BeginLegacyMfgWindow(HWND window, const 
   return route;
 }
 
+// Bounds the project's default only. A live explicit RHI or menu rate retains its original intent.
+inline bool ImplicitMfgRate() noexcept {
+  thread_local uint64_t last = UINT64_MAX;
+  thread_local bool implicit = false;
+  const auto revision = fg_route_state.revision.load(std::memory_order_acquire);
+  if (revision != last) {
+    const std::shared_lock lock(fg_route_state.mutex);
+    implicit = !fg_route_state.raw.contains(ui::independent_fg_panel::kDlssMfgMultiplierKey);
+    last = fg_route_state.intent.revision;
+  }
+  return implicit;
+}
+
 class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session,
                                      public std::enable_shared_from_this<NexusStreamlineSession> {
  public:
@@ -3812,6 +3825,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         const auto& profile = StreamlineStartupProfile();
         const bool overridden = profile.mfg.HasOverride();
         SetDynamicControl(dynamic_source_, overridden);
+        SetImplicitRateReader(legacy_ ? nullptr : &ImplicitMfgRate);
         host.SetReflexLimitSource(FixedLimit(),
             profile.vsync.status == 0 && profile.vsync.value == driver_game_settings::kVsyncApp,
             overridden ? nullptr : dynamic_source_);

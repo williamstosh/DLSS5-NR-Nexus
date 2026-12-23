@@ -159,6 +159,8 @@ class Session : public standalone_xefg_output::PresentationProxy {
     driver_override_.store(driver_override, std::memory_order_relaxed);
   }
 
+  void SetImplicitRateReader(bool (*read)() noexcept) noexcept { implicit_rate_ = read; }
+
   DynamicControl CaptureDynamicControl() const noexcept {
     const auto options = (read_dynamic_ ? read_dynamic_() : dlss_mfg::DynamicOptions{});
     return {.options = options, .on_demand = options.enabled || driver_override_.load(std::memory_order_relaxed)};
@@ -172,7 +174,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
     // Do not reject the writer because a dormant fixed fallback is higher.
     if (!maximum_interpolations || saved <= maximum_interpolations + 1) return saved;
     const bool on_demand = (control ? control->on_demand : OnDemand());
-    return (on_demand ? maximum_interpolations + 1 : saved);
+    return (on_demand || (implicit_rate_ && implicit_rate_()) ? maximum_interpolations + 1 : saved);
   }
 
   uint32_t SelectMultiplier(dlss_mfg::LiveRate& rate, uint32_t saved, uint32_t startup,
@@ -397,6 +399,7 @@ class Session : public standalone_xefg_output::PresentationProxy {
  private:
   const bool ordered_snapshot_queue_;
   dlss_mfg::WindowRead<dlss_mfg::DynamicOptions> read_dynamic_ = nullptr;
+  bool (*implicit_rate_)() noexcept = nullptr;
   dlss_mfg::WindowRead<std::optional<uint32_t>> fixed_limit_ = nullptr;
   std::atomic_bool driver_override_{false};
   std::atomic_bool unavailable_{false};
