@@ -32,7 +32,10 @@ HdrEditRange HdrRange(float3 source, float white, float divisor, float strength,
   const float slack = max(y, reference / 128.0) * ((1.0 - protection) / max(protection, 1e-8));
   HdrEditRange limits;
   limits.shadow_knee = reference / 2048.0;
-  limits.black_anchor = min(y, limits.shadow_knee) * strength;
+  // Fade out over one stop of original shadow light. A midtone pushed into near-black
+  // by the model is still a midtone edit and keeps its full strength.
+  const float shadow_anchor_weight = 1.0 - smoothstep(20.0 * limits.shadow_knee, 40.0 * limits.shadow_knee, y);
+  limits.black_anchor = min(y, limits.shadow_knee) * strength * shadow_anchor_weight;
   limits.weight = 1.0 - protection;
   limits.lower = y * (1.0 - 0.25 * editable) - slack;
   limits.upper = y * (1.0 + editable / 3.0) + slack;
