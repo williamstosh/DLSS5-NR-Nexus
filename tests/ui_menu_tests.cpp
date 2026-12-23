@@ -526,6 +526,19 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
             "explicit AMD uses its Fine and Original defaults when only the estimator was saved");
       {
         namespace panel = ui::independent_fg_panel;
+        namespace rec = renodx::addons::dlss5::fg_route_recommendation;
+        static_assert(panel::PlayerAlgorithm(2, 0) == panel::Algorithm::VFG && panel::PlayerAlgorithm(3, 2) == panel::Algorithm::VFG);
+        static_assert(panel::PlayerAlgorithm(1, 0) == panel::Algorithm::XESS && panel::PlayerAlgorithm(3, 1) == panel::Algorithm::XESS);
+        static_assert(panel::PlayerAlgorithm(3, 0) == panel::Algorithm::DLSS && panel::PlayerAlgorithm(0, 2) == panel::Algorithm::FSR);
+        constexpr rec::Capability low{rec::Support::SUPPORTED, rec::Reason::NONE, 1, rec::Support::UNSUPPORTED};
+        constexpr rec::Capability soft{rec::Support::SUPPORTED, rec::Reason::NONE, 7, rec::Support::SUPPORTED};
+        constexpr rec::RouteCapabilities vfg{low, {}, soft, {}};
+        static_assert(rec::Recommend(rec::Algorithm::VFG, vfg, {}).multiplier == 2);
+        static_assert(rec::Recommend(rec::Algorithm::VFG, vfg, {8}).method == rec::Method::NEXUS);
+        static_assert(rec::Recommend(rec::Algorithm::VFG, vfg, {0, true}).method == rec::Method::NEXUS);
+        static_assert(rec::Check(rec::Algorithm::VFG, rec::Method::STREAMLINE, vfg, {3}).reason == rec::Reason::MULTIPLIER);
+        static_assert(rec::Check(rec::Algorithm::VFG, rec::Method::STREAMLINE, vfg, {2, true}).reason == rec::Reason::DYNAMIC);
+        static_assert(rec::Recommend(rec::Algorithm::XESS, {}, {}).support == rec::Support::UNKNOWN);
         check(panel::kDlssMfgModelDisplayOrder == std::array{1u, 0u, 2u}
                   && std::string_view(panel::kDlssMfgModels[0]) == "DLSS-G"
                   && std::string_view(panel::kDlssMfgModels[1]) == "XeSS-FG"

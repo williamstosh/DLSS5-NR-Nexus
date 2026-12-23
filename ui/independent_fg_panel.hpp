@@ -12,6 +12,7 @@
 #include <string_view>
 
 #include "../brand.h"
+#include "../fg_route_recommendation.hpp"
 #include "../fg_input.hpp"
 #include "../temporal_fg_api.hpp"
 #include "../temporal_xefg_pacing_api.hpp"
@@ -106,6 +107,16 @@ constexpr bool OwnsSetting(std::string_view key) {
 }
 
 enum class Engine : uint8_t { AMD_FSR = 0, INTEL_XEFG = 1, NVIDIA_VFG = 2, NVIDIA_DLSS_MFG = 3 };
+using fg_route_recommendation::Algorithm;
+inline constexpr std::array kAlgorithmLabels{"XeSS-FG", "DLSS-G", "NVIDIA VFG", "AMD FSR FG"};
+
+constexpr Algorithm PlayerAlgorithm(uint32_t backend, uint32_t model) {
+  if (backend == 0) return Algorithm::FSR;
+  if (backend == 2 || (backend == 3 && model == 2)) return Algorithm::VFG;
+  if (backend == 3 && model == 0) return Algorithm::DLSS;
+  return Algorithm::XESS;
+}
+
 inline constexpr uint32_t kMaxSelectableXeFGInterpolations = temporal_backend::standalone_xefg::MAX_OUTPUT_INTERPOLATIONS;
 
 constexpr bool IsSelectableXeFGInterpolationCount(double count) noexcept {

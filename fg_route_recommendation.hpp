@@ -1,0 +1,79 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+
+namespace renodx::addons::dlss5::fg_route_recommendation {
+
+enum class Algorithm : uint8_t { XESS, DLSS, VFG, FSR };
+enum class Method : uint8_t { STREAMLINE, INTEL_SDK, NEXUS, FSR };
+enum class Support : uint8_t { UNKNOWN, UNSUPPORTED, SUPPORTED };
+enum class Reason : uint8_t { NONE, PENDING, DEVICE_OR_RUNTIME, FORMAT, INPUT, WINDOW, MULTIPLIER, DYNAMIC };
+
+struct Capability {
+  Support support = Support::UNKNOWN;
+  Reason reason = Reason::PENDING;
+  uint32_t max_generated = 0;
+  Support dynamic = Support::UNKNOWN;
+};
+// Each table describes one algorithm on one matched output; never share it across windows.
+struct RouteCapabilities {
+  Capability streamline, intel_sdk, nexus, fsr;
+};
+struct Demand {
+  uint32_t multiplier = 0;  // 0: choose the default within confirmed limits
+  bool dynamic = false;
+  bool software_auto = false;
+};
+struct Recommendation {
+  Method method;
+  Support support;
+  Reason reason;
+  uint32_t multiplier;
+};
+
+constexpr bool Offers(Algorithm algorithm, Method method) {
+  if (method == Method::FSR) return algorithm == Algorithm::FSR;
+  if (algorithm == Algorithm::FSR) return false;
+  if (method == Method::STREAMLINE) return true;
+  return algorithm == Algorithm::XESS || (algorithm == Algorithm::VFG && method == Method::NEXUS);
+}
+
+constexpr Recommendation Check(Algorithm algorithm, Method method, const RouteCapabilities& table, Demand demand) {
+  using enum Support;
+  const auto& caps = method == Method::FSR ? table.fsr : method == Method::NEXUS ? table.nexus
+      : method == Method::INTEL_SDK ? table.intel_sdk : table.streamline;
+  if (!Offers(algorithm, method)) return {method, UNSUPPORTED, Reason::DEVICE_OR_RUNTIME, 0};
+  if (demand.software_auto && method == Method::STREAMLINE) return {method, UNSUPPORTED, Reason::DYNAMIC, 0};
+  if (method == Method::STREAMLINE && demand.multiplier > 6) return {method, UNSUPPORTED, Reason::MULTIPLIER, 0};
+  if (caps.support != SUPPORTED) return {method, caps.support, caps.reason, 0};
+  if (!caps.max_generated) return {method, UNKNOWN, Reason::PENDING, 0};
+  if (demand.multiplier && (demand.multiplier < 2 || demand.multiplier - 1 > caps.max_generated))
+    return {method, UNSUPPORTED, Reason::MULTIPLIER, 0};
+  if ((demand.dynamic || demand.software_auto) && caps.dynamic != SUPPORTED)
+    return {method, caps.dynamic, caps.dynamic == UNKNOWN ? Reason::PENDING : Reason::DYNAMIC, 0};
+  const uint32_t normal = method == Method::STREAMLINE ? 3u : 2u;
+  return {method, SUPPORTED, Reason::NONE, demand.multiplier ? demand.multiplier
+      : (std::min)(normal - 1, caps.max_generated) + 1};
+}
+
+constexpr Recommendation Recommend(Algorithm algorithm, const RouteCapabilities& table, Demand demand) {
+  constexpr std::array order{Method::STREAMLINE, Method::INTEL_SDK, Method::NEXUS, Method::FSR};
+  Recommendation result{algorithm == Algorithm::FSR ? Method::FSR : Method::STREAMLINE,
+                        Support::UNSUPPORTED, Reason::DEVICE_OR_RUNTIME, 0};
+  for (auto method : order) {
+    if (!Offers(algorithm, method)) continue;
+    auto candidate = Check(algorithm, method, table, demand);
+    if (candidate.support == Support::SUPPORTED) return candidate;
+    if (candidate.support == Support::UNKNOWN && result.support != Support::UNKNOWN) result = candidate;
+    else if (method == result.method) result = candidate;
+  }
+  return result;
+}
+
+}  // namespace renodx::addons::dlss5::fg_route_recommendation
