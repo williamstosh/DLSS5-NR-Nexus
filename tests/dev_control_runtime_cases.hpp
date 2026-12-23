@@ -833,7 +833,9 @@
     check(set(count.key, 0u)["reason"] == "invalid_value" && set(count.key, 6u)["reason"] == "invalid_value"
               && count.Get() == 5.f,
           "out-of-range XeFG multipliers keep the last valid selection");
-    for (uint32_t mode : {2u, 3u, 1u, 0u}) {
+    check(set(pacing.key, 2u)["reason"] == "invalid_value" && pacing.Get() == saved_pacing,
+          "DEV cannot write the retired driver pacing ID");
+    for (uint32_t mode : {3u, 1u, 0u}) {
       const auto reply = set(pacing.key, mode);
       check(reply["ok"] && reply["state"]["settings"][pacing.key] == mode
                 && !reply["state"]["settings"].contains(count.key) && pacing.Get() == mode,
