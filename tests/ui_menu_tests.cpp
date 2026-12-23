@@ -878,6 +878,21 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
         check(run_fg_worker() && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "2",
               "a pending request from before an RHI reload never overwrites the newly loaded backend");
+        configuration_fixture::cache.clear();
+        configuration_fixture::cache[{runtime::kConfigSection, "ConfigVersion"}] = std::to_string(runtime::kConfigVersion);
+        configuration_fixture::cache[{runtime::kConfigSection, "NRIndependentFGBackend"}] = "2";
+        configuration_fixture::use_cache = true;
+        check(WritePrivateProfileStringA(runtime::kConfigSection, "ConfigVersion", "9999", ".\\ReShade.ini"),
+              "RHI fixture advanced the physical schema independently of the host cache");
+        const auto before_future_load = configuration_writes;
+        runtime::LoadConfiguration();
+        runtime::PersistConfig(false);
+        const bool rejected_future = !runtime::SaveFgRouteSelection({.backend = 0})
+            && configuration_writes == before_future_load;
+        configuration_fixture::use_cache = false;
+        configuration_fixture::cache.clear();
+        check(rejected_future && runtime::ReadPresentRestoreRaw("ConfigVersion") == "9999",
+              "a future physical schema blocks both full and single-field saves with a stale service cache");
         load_fg("NRIndependentFGBackend=1\nNRIndependentXeFGStreamline=1\nNRIndependentXeFGFrames=3\n"
                 "NRIndependentXeFGDynamic=1\nNRIndependentXeFGDynamicMaxMultiplier=5\n");
         const auto eligible = runtime::ReadFgRouteIntent();

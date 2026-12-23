@@ -36199,7 +36199,18 @@ inline bool ApplyPresentRestoreDefaults() {
   return true;
 }
 
+inline bool LoadedFgGroupsStillWritable() {
+  const auto disk = fg_route_config::ReadDisk(ReShadeBaseDirectory() / L"ReShade.ini", kConfigSection);
+  const std::shared_lock lock(fg_route_state.mutex);
+  return fg_route_state.writable && disk && fg_route_config::MayWrite(
+      fg_route_state.disk, fg_route_state.raw, *disk, UINT32_MAX, kConfigVersion);
+}
+
 inline void PersistConfig(bool persist_present_restore = true) {
+  if (!LoadedFgGroupsStillWritable()) {
+    NoteIniIssue("NRIndependentFGBackend", "Configuration changed or is read-only; reload before saving frame generation.");
+    return;
+  }
   // Restore defaults have their own verified migration before the global stamp.
   fg_route_config::Changes compatibility;
   {
@@ -42849,7 +42860,8 @@ inline void LoadConfiguration() {
   RefreshHostOverlayHotkey(nullptr);
   monitor_observation_epoch.fetch_add(1);
   uint32_t raw_global_version = 0;
-  bool global_writable = fg_disk && fg_disk->writable;
+  bool global_writable = fg_disk && fg_disk->writable && (!fg_disk->raw.contains("ConfigVersion")
+      || fg_route_config::Number(fg_disk->raw, "ConfigVersion", 0, kConfigVersion).has_value());
   if (global_version_raw) {
     section_has_settings = true;
     const auto parsed = std::from_chars(global_version_raw->data(),
@@ -42857,6 +42869,10 @@ inline void LoadConfiguration() {
     global_writable &= !global_version_raw->empty() && parsed.ec == std::errc{}
         && parsed.ptr == global_version_raw->data() + global_version_raw->size()
         && raw_global_version <= kConfigVersion;
+  }
+  {
+    const std::unique_lock lock(fg_route_state.mutex);
+    fg_route_state.writable = global_writable;
   }
   {
     const auto saved_theme = ReadPresentRestoreRaw("UiTheme");
@@ -44251,6 +44267,10 @@ inline void LoadConfiguration() {
   // FUTURE-version file is never rewritten: no stamp, no persist - the
   // newer schema owns the file and this build only reads what it knows.
   if (future_config) return;
+  if (!LoadedFgGroupsStillWritable()) {
+    NoteIniIssue("NRIndependentFGBackend", "Configuration changed or is read-only; reload before saving frame generation.");
+    return;
+  }
   bool restore_defaults_needed = migrate_config;
   {
     std::shared_lock config_lock(present_restore_configuration.mutex);
