@@ -59,7 +59,10 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   if (require_disk) {
     // The host normally flushes its INI on the next one-second Present cycle.
     // Leave the render thread and its cached request free while awaiting that receipt.
-    auto desired = disk->raw;
+    // A host flush may publish earlier verified cache writes (e.g. the Tensor
+    // upgrade) together with this window's edit, or immediately before it.
+    const auto prior_cache = fg_route_state.raw;
+    auto desired = prior_cache;
     Overlay(&desired, changes);
     lock.unlock();
     for (unsigned attempt = 0; attempt != 40; ++attempt) {
@@ -67,8 +70,9 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
           || (expected_revision && !CurrentFgRouteRevision(*expected_revision)) || !same_load() || shutting_down.load()) break;
       observed = ReadDisk(path, kConfigSection);
       if (observed) {
-        if (!MayWrite(disk->raw, desired, *observed, groups, kConfigVersion)) break;
-        disk_verified = matches(observed->raw, changes);
+        if (!MayWrite(disk->raw, prior_cache, *observed, groups, kConfigVersion)
+            && !MayWrite(prior_cache, desired, *observed, groups, kConfigVersion)) break;
+        disk_verified = SameGroup(observed->raw, desired, groups);
         if (disk_verified) break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
