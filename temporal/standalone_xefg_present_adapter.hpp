@@ -117,7 +117,8 @@ struct Options {
   standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
   // The frontend's arbiter supplies the current cap, including zero upon
   // losing ownership. Sample outside the owner lock, even on a Present retry.
-  dynamic_fg::OutputLimitChoice (*read_output_fps)(void*, dynamic_fg::OutputLinkReference, uint32_t applied_auto) noexcept = nullptr;
+  dynamic_fg::OutputLimitChoice (*read_output_fps)(void*, dynamic_fg::OutputLinkReference, uint32_t applied_auto,
+                                                  const InitialRate*) noexcept = nullptr;
   bool tensor_acceleration = false;
   sdk::tensor::NativeInterface native_interface = nullptr;
   bool live_multiplier = false;
@@ -460,7 +461,8 @@ struct Owner {
 
   dynamic_fg::OutputLimitChoice ReadLiveOutputLimit() const noexcept {
     if (options.read_output_fps == nullptr) return {};
-    return options.read_output_fps(options.context, OutputLinkEvidence(), applied_auto_limit.load(std::memory_order_acquire));
+    return options.read_output_fps(options.context, OutputLinkEvidence(), applied_auto_limit.load(std::memory_order_acquire),
+        options.initial_rate ? &*options.initial_rate : nullptr);
   }
 
   void SetLiveOutputFps(dynamic_fg::OutputLimitChoice choice) noexcept {

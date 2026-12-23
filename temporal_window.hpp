@@ -61,6 +61,75 @@ inline std::optional<ui::independent_fg_panel::DlssMfgChoice> InstalledMfgChoice
       && value.model <= 2 ? std::optional(value) : std::nullopt;
 }
 
+inline temporal_backend::dynamic_fg::Options ConfiguredXeFGDynamic() noexcept {
+  return {.enabled = independent_xefg_dynamic.load(std::memory_order_relaxed) != 0,
+          .maximum = independent_xefg_dynamic_maximum.load(std::memory_order_relaxed),
+          .target_fps = independent_fg_dynamic_target_fps.load(std::memory_order_relaxed),
+          .target_as_limit = independent_xefg_dynamic_target_limit.load(std::memory_order_relaxed) != 0};
+}
+
+struct InitialMfgPreferences {
+  bool implicit_xess = false;
+  bool fixed = false;
+  bool dynamic = false;
+};
+
+inline InitialMfgPreferences ReadInitialMfgPreferences() noexcept {
+  thread_local uint64_t last = UINT64_MAX;
+  thread_local InitialMfgPreferences preferences;
+  const auto revision = fg_route_state.revision.load(std::memory_order_acquire);
+  if (last != revision) {
+    const std::shared_lock lock(fg_route_state.mutex);
+    const auto& intent = fg_route_state.intent;
+    preferences = {.implicit_xess = intent.ImplicitXeSS(),
+        .fixed = fg_route_state.raw.contains(ui::independent_fg_panel::kDlssMfgMultiplierKey),
+        .dynamic = fg_route_state.raw.contains("NRDLSSMFGDynamic")};
+    last = intent.revision;
+  }
+  return preferences;
+}
+
+inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings(bool initial = false,
+    const temporal_backend::standalone_xefg_present::InitialRate* window_rate = nullptr) noexcept {
+  using temporal_backend::standalone_xefg::PacingMode;
+  auto dynamic = ConfiguredXeFGDynamic();
+  auto interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
+      xefg_interpolations.load(std::memory_order_relaxed));
+  if (window_rate && window_rate->epochs[0] == xefg_rate_edit_epochs[0].load(std::memory_order_acquire)) {
+    interpolations = window_rate->interpolations;
+    dynamic.enabled = window_rate->dynamic.enabled;
+    if (window_rate->epochs[1] == xefg_rate_edit_epochs[1].load(std::memory_order_acquire)) {
+      dynamic.maximum = window_rate->dynamic.maximum;
+    }
+    if (window_rate->epochs[2] == xefg_rate_edit_epochs[2].load(std::memory_order_acquire)) {
+      dynamic.target_fps = window_rate->dynamic.target_fps;
+    }
+  } else if (initial) {
+    const auto preferences = ReadInitialMfgPreferences();
+    if (preferences.implicit_xess && (preferences.fixed || preferences.dynamic)) {
+      if (preferences.fixed) {
+        interpolations = dlss_mfg_multiplier.load(std::memory_order_relaxed) - 1u;
+      }
+      const auto requested = ReadDlssMfgDynamic();
+      dynamic.enabled = requested.enabled;
+      if (requested.enabled) {
+        if (requested.maximum) {
+          dynamic.maximum = requested.maximum;
+        }
+        if (requested.target_fps) {
+          dynamic.target_fps = requested.target_fps;
+        }
+      }
+    }
+  }
+  const auto cap = ConfiguredIndependentFgOutputFps();
+  const auto legacy = ConfiguredXeLLOutputFps();
+  return {.interpolations = interpolations,
+          .xell_minimum_interval_us = (legacy == 0 ? 0u : std::max(1u, 1'000'000u / legacy)),
+          .pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed)),
+          .output_fps = cap, .dynamic = dynamic};
+}
+
 inline fg_route_recommendation::RouteCapabilities ReadFgRouteCapabilities(
     const ui::independent_fg_panel::Runtime& actual, fg_route_recommendation::Algorithm algorithm) {
   namespace panel = ui::independent_fg_panel;
@@ -1983,10 +2052,13 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       stream.dlaa.output->preparation.Submit(native_queue);
     }
     temporal_backend::client::GuideSubmission::ReadPoint read_point;
-    const auto xefg_frames = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
-        xefg_interpolations.load(std::memory_order_relaxed));
-    const bool snapshot_for_xefg = virtual_view && early_guides && xefg_frames >= 2
-                                   && xefg_frames <= temporal_backend::standalone_xefg::compatibility::MAX_INTERPOLATIONS;
+    bool snapshot_for_xefg = false;
+    if (virtual_view && early_guides) {
+      const auto& facts = stream.temporal_xefg_ui;
+      const auto rate = RequestedStandaloneXeFGSettings(false, facts && facts->initial_rate ? &*facts->initial_rate : nullptr);
+      snapshot_for_xefg = rate.interpolations >= 2
+          && rate.interpolations <= temporal_backend::standalone_xefg::compatibility::MAX_INTERPOLATIONS;
+    }
     if (private_guides && !OrderStandaloneDx12GuideRead(*native_guides, native_queue)) return false;
     if (video_guides && !fg_requested && !native_only && !native_guides && !dlaa_requested
         && sr::video::passes_before.load() == 0
@@ -3557,75 +3629,6 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     return;
   }
 }
-inline temporal_backend::dynamic_fg::Options ConfiguredXeFGDynamic() noexcept {
-  return {.enabled = independent_xefg_dynamic.load(std::memory_order_relaxed) != 0,
-          .maximum = independent_xefg_dynamic_maximum.load(std::memory_order_relaxed),
-          .target_fps = independent_fg_dynamic_target_fps.load(std::memory_order_relaxed),
-          .target_as_limit = independent_xefg_dynamic_target_limit.load(std::memory_order_relaxed) != 0};
-}
-
-struct InitialMfgPreferences {
-  bool implicit_xess = false;
-  bool fixed = false;
-  bool dynamic = false;
-};
-
-inline InitialMfgPreferences ReadInitialMfgPreferences() noexcept {
-  thread_local uint64_t last = UINT64_MAX;
-  thread_local InitialMfgPreferences preferences;
-  const auto revision = fg_route_state.revision.load(std::memory_order_acquire);
-  if (last != revision) {
-    const std::shared_lock lock(fg_route_state.mutex);
-    const auto& intent = fg_route_state.intent;
-    preferences = {.implicit_xess = intent.ImplicitXeSS(),
-        .fixed = fg_route_state.raw.contains(ui::independent_fg_panel::kDlssMfgMultiplierKey),
-        .dynamic = fg_route_state.raw.contains("NRDLSSMFGDynamic")};
-    last = intent.revision;
-  }
-  return preferences;
-}
-
-inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings(bool initial = false,
-    const temporal_backend::standalone_xefg_present::InitialRate* window_rate = nullptr) noexcept {
-  using temporal_backend::standalone_xefg::PacingMode;
-  auto dynamic = ConfiguredXeFGDynamic();
-  auto interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
-      xefg_interpolations.load(std::memory_order_relaxed));
-  if (window_rate && window_rate->epochs[0] == xefg_rate_edit_epochs[0].load(std::memory_order_acquire)) {
-    interpolations = window_rate->interpolations;
-    dynamic.enabled = window_rate->dynamic.enabled;
-    if (window_rate->epochs[1] == xefg_rate_edit_epochs[1].load(std::memory_order_acquire)) {
-      dynamic.maximum = window_rate->dynamic.maximum;
-    }
-    if (window_rate->epochs[2] == xefg_rate_edit_epochs[2].load(std::memory_order_acquire)) {
-      dynamic.target_fps = window_rate->dynamic.target_fps;
-    }
-  } else if (initial) {
-    const auto preferences = ReadInitialMfgPreferences();
-    if (preferences.implicit_xess && (preferences.fixed || preferences.dynamic)) {
-      if (preferences.fixed) {
-        interpolations = dlss_mfg_multiplier.load(std::memory_order_relaxed) - 1u;
-      }
-      const auto requested = ReadDlssMfgDynamic();
-      dynamic.enabled = requested.enabled;
-      if (requested.enabled) {
-        if (requested.maximum) {
-          dynamic.maximum = requested.maximum;
-        }
-        if (requested.target_fps) {
-          dynamic.target_fps = requested.target_fps;
-        }
-      }
-    }
-  }
-  const auto cap = ConfiguredIndependentFgOutputFps();
-  const auto legacy = ConfiguredXeLLOutputFps();
-  return {.interpolations = interpolations,
-          .xell_minimum_interval_us = (legacy == 0 ? 0u : std::max(1u, 1'000'000u / legacy)),
-          .pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed)),
-          .output_fps = cap, .dynamic = dynamic};
-}
-
 inline void RememberStandaloneXeFGSettings(void* context) noexcept {
   GuardHook([&] {
     const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
@@ -4409,9 +4412,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11,
           .external_receiver = dx11 ? &fg::xefg::HasExternalReceiver : nullptr,
           .read_output_fps = +[](void* window_context, temporal_backend::dynamic_fg::OutputLinkReference reference,
-                                uint32_t applied_auto) noexcept {
-            auto limit = standalone_xefg_present::SelectLinkedOutputLimit(ConfiguredXeFGDynamic(),
-                ConfiguredIndependentFgOutputFps(), ConfiguredXeLLOutputFps() != 0, reference, applied_auto);
+                                uint32_t applied_auto, const standalone_xefg_present::InitialRate* initial_rate) noexcept {
+            const auto requested = RequestedStandaloneXeFGSettings(false, initial_rate);
+            auto limit = standalone_xefg_present::SelectLinkedOutputLimit(requested.dynamic, requested.output_fps,
+                requested.xell_minimum_interval_us != 0, reference, applied_auto);
             limit.fps = StandaloneDxgiOutputFps(standalone_xefg_frontend.load(std::memory_order_acquire),
                 ui::independent_fg_panel::Owner::NEXUS_XEFG, static_cast<HWND>(window_context), limit.fps);
             return limit;

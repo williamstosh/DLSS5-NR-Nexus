@@ -705,9 +705,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             if (vfg_streamline && !actual.dlss_rate && actual.generated_submitted && vfg_confirmed()) {
               cadence.streamline->delivered = multiplier;
             }
-            const bool dynamic_xefg = fg_requested && cadence.independent_xefg && !dlss_mfg
-                && independent_xefg_dynamic.load(std::memory_order_relaxed) != 0;
             const auto& facts = stream->second.temporal_xefg_ui;
+            const bool dynamic_xefg = fg_requested && cadence.independent_xefg && !dlss_mfg
+                && RequestedStandaloneXeFGSettings(false, facts && facts->initial_rate ? &*facts->initial_rate : nullptr).dynamic.enabled;
             const bool confirms_groups = cadence.independent_xefg && !dlss_mfg && facts && facts->live_rate;
             cadence.xefg = {.dynamic = dynamic_xefg,
                 .confirms_groups = confirms_groups,

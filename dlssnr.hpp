@@ -38327,9 +38327,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
         ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
   };
-  const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
-      || (xefg_controls && kSetIndependentXeFGDynamic.Get() != 0.f);
   const bool xefg_window = intel && actual.owner == panel::Owner::NEXUS_XEFG;
+  const auto xe_settings = RequestedStandaloneXeFGSettings(false, xefg_window && intel->initial_rate ? &*intel->initial_rate : nullptr);
+  const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
+      || (xefg_controls && xe_settings.dynamic.enabled);
   if (!streamline_controls && xefg_controls) {
     ImGui::TextWrapped("%s", text.Tr(
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
@@ -38433,7 +38434,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     } else if (driver_limit_configured) {
       ImGui::TextWrapped("%s", ui::Tr("A driver FPS limit is configured. Nexus has not added a linked limit."));
     } else if (!output_limit || output_limit->target_fps == 0) {
-      const bool automatic = kSetIndependentFgDynamicTarget.Get() == 0.f;
+      const bool automatic = (xefg_controls ? xe_settings.dynamic.target_fps == 0 : kSetIndependentFgDynamicTarget.Get() == 0.f);
       if (!automatic || saved_cap.value_or(inherited_fps) == 0) {
         ImGui::TextWrapped("%s", ui::Tr(automatic ? "Waiting for a verified Auto target." : "Pending confirmation"));
       }
@@ -38610,9 +38611,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     static_assert(std::size(choices) == panel::kMaxSelectableXeFGInterpolations + 1);
     static_assert(std::size(maximum_values) == panel::kMaxSelectableXeFGInterpolations);
     constexpr int dynamic_choice = static_cast<int>(std::size(choices)) - 1;
-    const auto effective = RequestedStandaloneXeFGSettings(false, xefg_window && intel->initial_rate ? &*intel->initial_rate : nullptr);
-    const bool was_dynamic = effective.dynamic.enabled;
-    const auto fixed = effective.interpolations;
+    const bool was_dynamic = xe_settings.dynamic.enabled;
+    const auto fixed = xe_settings.interpolations;
     const int selected = was_dynamic ? dynamic_choice
         : panel::IsSelectableXeFGInterpolationCount(fixed) ? static_cast<int>(fixed) - 1 : -1;
     ImGui::PushID(kSetXeFGInterpolations.key);
@@ -38628,7 +38628,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       kSetIndependentXeFGDynamic.Commit(0.f);
     }
     ImGui::PopID();
-    const bool wants_dynamic = effective.dynamic.enabled;
+    const bool wants_dynamic = xe_settings.dynamic.enabled;
     const auto* dynamic = (wants_dynamic && xefg_window && intel->dynamic.intent != 0
         ? &intel->dynamic : nullptr);
     const auto multiplier_label = [&](uint32_t multiplier) {
@@ -38646,10 +38646,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (wants_dynamic && dynamic_controls) {
       ChoiceSetting(text, kSetIndependentXeFGDynamicMaximum, "Maximum FG multiplier",
                     std::span(choices).first<panel::kMaxSelectableXeFGInterpolations>(), nullptr, {}, maximum_values,
-                    false, effective.dynamic.maximum);
+                    false, xe_settings.dynamic.maximum);
       ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
-      draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget, effective.dynamic.target_fps);
-      if (effective.dynamic.target_fps == 0) {
+      draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget, xe_settings.dynamic.target_fps);
+      if (xe_settings.dynamic.target_fps == 0) {
         using GoalSource = temporal_backend::dynamic_fg::GoalSource;
         const char* basis = nullptr;
         if (dynamic != nullptr) {

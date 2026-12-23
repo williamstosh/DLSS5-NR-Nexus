@@ -525,9 +525,15 @@ void RunOutputLimit(Check check) {
   mock.output_fps = 20;
   adapter::Owner owner;
   owner.options = {.resolve = &Mock::Resolve, .context = &mock,
-      .read_output_fps = +[](void* context, backend::dynamic_fg::OutputLinkReference, uint32_t) noexcept {
-        return backend::dynamic_fg::OutputLimitChoice{.fps = static_cast<Mock*>(context)->output_fps.load()};
+      .read_output_fps = +[](void* context, backend::dynamic_fg::OutputLinkReference, uint32_t,
+                             const adapter::InitialRate* initial) noexcept {
+        return backend::dynamic_fg::OutputLimitChoice{.fps = initial ? initial->dynamic.target_fps
+                                                                    : static_cast<Mock*>(context)->output_fps.load()};
       }};
+  owner.options.initial_rate.emplace().dynamic.target_fps = 47;
+  check(owner.ReadLiveOutputLimit().fps == 47, "linked target samples this output's initial Auto request");
+  owner.options.initial_rate.reset();
+  check(owner.ReadLiveOutputLimit().fps == 20, "ordinary output reads only its original live limit");
   const sdk::Settings settings{.interpolations = 3, .output_fps = mock.output_fps};
   const bool initialized = mock.Initialize(owner.window.get(), settings) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(initialized, "initialize the owner with a unified cap and a 4x request");
