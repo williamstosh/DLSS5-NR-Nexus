@@ -2578,6 +2578,86 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
 
       select_route(fg_panel::Algorithm::FSR, "AMD FSR");
       if (scenario.language == 1) {
+        namespace cfg_restore = renodx::addons::dlss5::fg_route_config;
+        constexpr auto restore_preference = "NRIndependentXeFGHighMultiplierPacing";
+        const auto original_restore_raw = runtime::ReadFgRouteRaw();
+        const auto* restore_output_key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
+        fg_panel::Runtime restore_window;
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& actual = runtime::present_streams.at(restore_output_key).temporal_fg_ui;
+          restore_window = actual;
+          actual.owner = fg_panel::Owner::NEXUS_XEFG;
+          actual.installed_engine = fg_panel::Engine::INTEL_XEFG;
+          actual.dlss.reset();
+          actual.dlss_rate.reset();
+          actual.intel_device_max = actual.intel_receiver_max = 5;
+        }
+        runtime::QueueFgEdit({{"NRIndependentXeFGFrames","2"}, {"NRIndependentXeFGDynamic","0"},
+                              {"NRDLSSMFGMultiplier","3"}, {"NRDLSSMFGDynamic","0"}});
+        settle();
+        for (const auto& [method, preference] : {std::pair{"Intel SDK", "1"}, {"Nexus pacing", "3"}}) {
+          select_route(fg_panel::Algorithm::XESS, method);
+          const auto reload = [&] {
+            runtime::LoadConfiguration();
+            runtime::ui_theme_choice = scenario.theme;
+            runtime::ui_language_choice = scenario.language;
+            runtime::RefreshUiLanguage();
+            fit_settings_page();
+          };
+          reload();
+          check(runtime::ReadFgRouteIntent().route.backend == 1 && !runtime::ReadFgRouteIntent().pending_algorithm
+                    && runtime::ReadPresentRestoreRaw(restore_preference) == preference,
+                "explicit XeSS output is preserved by a cold configuration load");
+          const auto action = ImHashStr("###restore_fg_output", 0, ImHashStr("fg_method_group", 0, find("open_fg_diagnostics").window->ID));
+          click(items.at(action));
+          settle();
+          const auto saved = cfg_restore::ReadDisk(runtime::ReShadeBaseDirectory() / L"ReShade.ini", runtime::kConfigSection);
+          check(saved && cfg_restore::Value(saved->raw, cfg_restore::PENDING_EDIT)
+                    && cfg_restore::Value(saved->raw, restore_preference) == preference
+                    && cfg_restore::Value(saved->raw, "NRIndependentFGBackend") == "1",
+                "the real Restore recommended output button persists its draft without rewriting the selected independent writer");
+          reload();
+          check(runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::XESS)
+                    && runtime::independent_fg_startup_engine.load() == 3
+                    && runtime::dlss_mfg_startup.load().model == 1
+                    && runtime::ReadPresentRestoreRaw(restore_preference) == preference
+                    && runtime::ReadPresentRestoreRaw("NRIndependentXeFGFrames") == "2"
+                    && runtime::ReadPresentRestoreRaw("NRDLSSMFGMultiplier") == "3",
+                "cold load trials the preferred 3x XeSS Streamline writer while preserving both saved rate groups");
+          {
+            renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+            auto& actual = runtime::present_streams.at(restore_output_key).temporal_fg_ui;
+            actual.owner = fg_panel::Owner::NEXUS_DLSS_MFG;
+            actual.installed_engine = fg_panel::Engine::NVIDIA_DLSS_MFG;
+            actual.dlss = fg_panel::DlssMfgChoice{1, 3};
+            actual.dlss_rate = LiveRateStatus{.capability_mark = 0xd6, .device_max_generated = 5};
+          }
+          settle();
+          check(!runtime::ReadFgRouteIntent().pending_algorithm && runtime::ReadFgRouteIntent().route.backend == 3
+                    && runtime::ReadFgRouteIntent().route.model == 1
+                    && runtime::ReadPresentRestoreRaw(restore_preference) == preference,
+                "confirmed XeSS Streamline resolves the persisted recommendation and retains the dormant independent preference");
+          {
+            renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+            auto& actual = runtime::present_streams.at(restore_output_key).temporal_fg_ui;
+            actual.owner = fg_panel::Owner::NEXUS_XEFG;
+            actual.installed_engine = fg_panel::Engine::INTEL_XEFG;
+            actual.dlss.reset();
+            actual.dlss_rate.reset();
+          }
+        }
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          runtime::present_streams.at(restore_output_key).temporal_fg_ui = restore_window;
+        }
+        runtime::QueueFgEdit({{restore_preference,cfg_restore::Value(original_restore_raw,restore_preference)},
+              {"NRIndependentXeFGFrames",cfg_restore::Value(original_restore_raw,"NRIndependentXeFGFrames")},
+              {"NRIndependentXeFGDynamic",cfg_restore::Value(original_restore_raw,"NRIndependentXeFGDynamic")},
+              {"NRDLSSMFGMultiplier",cfg_restore::Value(original_restore_raw,"NRDLSSMFGMultiplier")},
+              {"NRDLSSMFGDynamic",cfg_restore::Value(original_restore_raw,"NRDLSSMFGDynamic")}});
+        settle();
+        select_route(fg_panel::Algorithm::FSR, "AMD FSR");
         const auto original_vfg_fixed = runtime::ReadPresentRestoreRaw("NRIndependentVFGMultiplier");
         const auto select_vfg = [&] {
           click_segment(find("open_fg_diagnostics").window->ID, "##fg_algorithm",
