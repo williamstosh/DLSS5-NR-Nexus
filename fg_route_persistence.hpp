@@ -199,6 +199,27 @@ inline fg_route_config::Changes FgRouteSelectionChanges(fg_route_config::Route r
   return changes;
 }
 
+// Persist only the demand the recommendation actually used, not the other
+// route's dormant rate or the last fixed rate when Dynamic is active.
+inline void CarryFgRouteDemand(fg_route_config::Changes& changes, const fg_route_config::Raw& raw,
+                              fg_route_config::Route source, fg_route_config::Route target,
+                              fg_route_recommendation::Algorithm algorithm) {
+  using fg_route_recommendation::Algorithm;
+  if (algorithm != Algorithm::XESS && algorithm != Algorithm::VFG) return;
+  const auto [demand, independent] = fg_route_demand::Read(raw, source, algorithm);
+  if (independent == (target.backend != 3)) return;
+  const bool xe = algorithm == Algorithm::XESS;
+  const auto* local_auto = xe ? "NRIndependentXeFGDynamic" : "NRIndependentVFGDynamic";
+  const bool explicit_mode = raw.contains(independent ? local_auto : "NRDLSSMFGDynamic");
+  if (demand.multiplier || explicit_mode)
+    changes[target.backend == 3 ? "NRDLSSMFGDynamic" : local_auto] = demand.dynamic ? "1" : "0";
+  if (!demand.multiplier) return;
+  const auto* key = target.backend == 3 ? (demand.dynamic ? "NRDLSSMFGDynamicMaximum" : "NRDLSSMFGMultiplier")
+      : xe ? (demand.dynamic ? "NRIndependentXeFGDynamicMaxMultiplier" : "NRIndependentXeFGFrames")
+           : (demand.dynamic ? "NRIndependentVFGDynamicMaxMultiplier" : "NRIndependentVFGMultiplier");
+  changes[key] = std::to_string(demand.multiplier - (target.backend == 1 && !demand.dynamic ? 1u : 0u));
+}
+
 inline bool RememberPendingFgAlgorithm(uint32_t algorithm) {
   auto raw = ReadFgRouteRaw();
   auto stamp = fg_route_config::PendingEdit(raw, algorithm, profiles::ExecutableOwner());
@@ -222,16 +243,26 @@ inline bool CompletePendingFgRoute(uint64_t revision, fg_route_recommendation::A
     route = intent.route;
     raw = fg_route_state.raw;
   }
+  const auto source = route;
   std::optional<uint32_t> pacing;
   if (method == rec::Method::STREAMLINE) route = {3, algorithm == rec::Algorithm::VFG ? 2u : 1u};
   else if (algorithm == rec::Algorithm::VFG) route.backend = 2;
   else { route.backend = 1; pacing = method == rec::Method::NEXUS ? 3u : 0u; }
-  return QueueFgEdit(FgRouteSelectionChanges(route, pacing), {}, std::move(raw), {}, revision);
+  auto changes = FgRouteSelectionChanges(route, pacing);
+  CarryFgRouteDemand(changes, raw, source, route, algorithm);
+  return QueueFgEdit(std::move(changes), {}, std::move(raw), {}, revision);
 }
 
-inline bool SaveFgRouteSelection(fg_route_config::Route route, std::optional<uint32_t> intel_pacing = {}) {
+inline bool SaveFgRouteSelection(fg_route_config::Route route, std::optional<uint32_t> intel_pacing = {},
+                                 std::optional<fg_route_recommendation::Algorithm> recommended = {}) {
   if (route.backend > 3 || route.model > 2 || (intel_pacing && (route.backend != 1 || !fg_route_config::ValidPacing(*intel_pacing)))) return false;
   auto changes = FgRouteSelectionChanges(route, intel_pacing);
+  if (recommended) {
+    auto raw = ReadFgRouteRaw();
+    CarryFgRouteDemand(changes, raw, fg_route_config::Decode(raw).route, route, *recommended);
+    if (fg_render_callback) return QueueFgEdit(std::move(changes), {}, std::move(raw));
+    return WriteFgRouteGroup(std::move(changes), 0, {}, nullptr, nullptr, false, &raw);
+  }
   if (fg_render_callback) {
     QueueFgEdit(std::move(changes));
     return true;

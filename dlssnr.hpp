@@ -38215,7 +38215,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     } else {
       next.backend = value == panel::Algorithm::VFG ? 2u : 0u;
     }
-    return SaveFgRouteSelection(next, pacing);
+    return SaveFgRouteSelection(next, pacing, recommended ? std::optional(value) : std::nullopt);
   };
   if (!external) {
     auto* storage = ImGui::GetStateStorage();
