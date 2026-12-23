@@ -2,7 +2,6 @@
 
 #include <windows.h>
 
-#include <d3d11_4.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -27,16 +26,12 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
-#include <temporal/standalone_depth_dx11.hpp>
 #include <temporal/standalone_xefg_dx12.hpp>
 
-#include "xefg_streamline_provider_hooks.hpp"
 
 namespace {
 namespace sdk = renodx::addons::dlss5::temporal_backend::standalone_xefg;
 namespace output = renodx::addons::dlss5::temporal_backend::standalone_xefg_output;
-namespace sl_fg = sdk::streamline;
-using renodx::addons::dlss5::temporal_backend::StandaloneDepthDx11;
 using renodx::addons::dlss5::temporal_backend::standalone_xefg_camera::VirtualCamera;
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
@@ -56,119 +51,6 @@ void Check(HRESULT result, const char* stage) {
     throw std::runtime_error(stage);
   }
 }
-
-// Supply real DX11 resources to the managed ingress queue without a game or
-// hooks. The production guide owner handles both shared depth and motion.
-struct BridgeInput {
-  struct Color {
-    ComPtr<ID3D11Texture2D> producer;
-    ComPtr<ID3D12Resource> consumer;
-    UINT64 last_read = 0;
-  };
-  struct Transfer {
-    UINT64 previous = 0, guide_ready = 0, first_read = 0;
-  };
-
-  ComPtr<ID3D11Device5> device;
-  ComPtr<ID3D11DeviceContext4> context;
-  ComPtr<ID3D11Fence> ready11, returned11;
-  ComPtr<ID3D12Fence> ready12, returned12, reader;
-  std::array<Color, 2> colors;
-  ComPtr<ID3DBlob> shader;
-  std::unique_ptr<StandaloneDepthDx11> guides;
-  std::vector<Transfer> transfers;
-  UINT backpressure = 0;
-
-  BridgeInput(IDXGIAdapter* adapter, ID3D12Device* target, UINT width, UINT height, const wchar_t* shader_path) {
-    ComPtr<ID3D11Device> native;
-    ComPtr<ID3D11DeviceContext> immediate;
-    Check(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
-                            &native, nullptr, &immediate), "D3D11 on selected adapter");
-    Check(native.As(&device), "D3D11 device5");
-    Check(immediate.As(&context), "D3D11 immediate context4");
-    D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
-    Check(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options)), "D3D11 options");
-    Require(options.ClearView, "D3D11 ClearView");
-    Check(D3DCompileFromFile(shader_path, nullptr, nullptr, "main", "cs_5_0", 0, 0, &shader, nullptr), "bridge depth shader");
-    guides = std::make_unique<StandaloneDepthDx11>(std::span<const std::byte>{
-        static_cast<const std::byte*>(shader->GetBufferPointer()), shader->GetBufferSize()});
-    const auto share = [&](ComPtr<ID3D12Fence>& fence12, ComPtr<ID3D11Fence>& fence11) {
-      Check(target->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence12)), "shared color fence");
-      HANDLE handle = nullptr;
-      Check(target->CreateSharedHandle(fence12.Get(), nullptr, GENERIC_ALL, nullptr, &handle), "share color fence");
-      const auto opened = device->OpenSharedFence(handle, IID_PPV_ARGS(&fence11));
-      CloseHandle(handle);
-      Check(opened, "open color fence");
-    };
-    share(ready12, ready11);
-    share(returned12, returned11);
-    const D3D11_TEXTURE2D_DESC desc{.Width = width, .Height = height, .MipLevels = 1, .ArraySize = 1,
-        .Format = FORMAT, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-        .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
-    for (auto& color : colors) {
-      Check(device->CreateTexture2D(&desc, nullptr, &color.producer), "shared color texture");
-      ComPtr<IDXGIResource1> shared;
-      Check(color.producer.As(&shared), "DXGI shared color");
-      HANDLE handle = nullptr;
-      Check(shared->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle), "share color");
-      const auto opened = target->OpenSharedHandle(handle, IID_PPV_ARGS(&color.consumer));
-      CloseHandle(handle);
-      Check(opened, "open shared color");
-      Require(color.consumer->GetDesc().Format == FORMAT, "shared color format");
-    }
-  }
-
-  xefg_swapchain_result_t Prepare(ID3D12Device* target, ID3D12CommandQueue* ingress, sdk::Window& window,
-                                 const std::array<ComPtr<ID3D11Texture2D>, 3>& source, sdk::Frame& frame,
-                                 sdk::Receipt& receipt, LARGE_INTEGER& start, const auto& observe_color) {
-    const auto sequence = frame.source_sequence;
-    auto& color = colors[(sequence - 1) % colors.size()];
-    if (color.last_read != 0) {
-      Check(context->Wait(returned11.Get(), color.last_read), "D3D11 wait for color reuse");
-    }
-    context->CopyResource(color.producer.Get(), source[0].Get());
-    Check(context->Signal(ready11.Get(), sequence), "D3D11 color ready");
-    const auto capture = [&] {
-      return guides->Capture(device.Get(), context.Get(), target, ingress, source[2].Get(),
-                             frame.source_epoch, sequence, source[1].Get());
-    };
-    auto lease = capture();
-    if (!lease && sequence > 1) {
-      // An uncapped producer can fill the nonblocking guide pool. Retire
-      // submitted reads before retrying this source once.
-      ++backpressure;
-      Check(returned12->SetEventOnCompletion(sequence - 1, nullptr), "retire busy guides");
-      lease = capture();
-    }
-    Require(lease && lease.Sequence() == sequence && lease.Epoch() == frame.source_epoch
-        && lease.Resource12() && lease.Motion12() && lease.ReadyFence() && lease.ReadyValue() != 0
-        && lease.Resource12()->GetDesc().Format == DXGI_FORMAT_R32_FLOAT
-        && lease.Motion12()->GetDesc().Format == DXGI_FORMAT_R16G16_FLOAT, "D3D11 shared guides");
-    const auto ready = lease.ReadyValue();
-    frame.base.texture = color.consumer.Get();
-    frame.motion.texture = lease.Motion12();
-    frame.producer_fence = ready12.Get();
-    frame.producer_value = sequence;
-    xefg_swapchain_result_t prepared = XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
-    Check(lease.SubmitRead([&](ID3D12Resource* depth) {
-      frame.depth.texture = depth;
-      QueryPerformanceCounter(&start);
-      prepared = window.Prepare(frame, &receipt);
-    }), "D3D12 read shared guides");
-    if (prepared < 0) return prepared;
-    Require(receipt.color_read_submitted && receipt.first_read_fence && receipt.first_read_value != 0
-        && (!reader || (reader.Get() == receipt.first_read_fence && receipt.first_read_value > transfers.back().first_read)),
-        "managed DX11 ingress receipt");
-    reader = receipt.first_read_fence;
-    // SnapshotInputs and the guide lease have both signalled on this queue.
-    // The private ingress receipt cannot be opened directly on D3D11.
-    observe_color(color.consumer.Get());
-    Check(ingress->Signal(returned12.Get(), sequence), "return D3D11 shared inputs");
-    transfers.push_back({color.last_read, ready, receipt.first_read_value});
-    color.last_read = sequence;
-    return prepared;
-  }
-};
 
 ComPtr<ID3D12Resource> Readback(ID3D12Device* device, UINT64 bytes) {
   constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
@@ -238,95 +120,6 @@ struct Capture {
   }
 };
 
-// This executable runs without the add-on loader. Install the same provider
-// callbacks as the standalone Host fixture, then observe production submissions.
-class StreamlineSession final : public sl_fg::Session {
- public:
-  std::filesystem::path directory;
-  std::shared_ptr<Capture> capture;
-  sl_fg::ProviderHooks hooks;
-  std::vector<sl_fg::Submission> groups;
-  UINT multiplier = 0;
-  static inline std::atomic_uint errors = 0;
-
-  ~StreamlineSession() override {
-    host.Close();
-    provider.Close();
-  }
-
-  HRESULT Create(IDXGIFactory2* factory, IUnknown* identity, HWND window, const DXGI_SWAP_CHAIN_DESC1* desc,
-                 const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* restriction,
-                 IDXGISwapChain1** result) noexcept override {
-    ComPtr<IDXGISwapChain1> chain;
-    const auto hr = host.Create(directory, factory, identity, window, desc, fullscreen, restriction, &chain,
-        +[](sl::LogType level, const char* message) {
-          if (level == sl::LogType::eError) ++errors;
-          if (level != sl::LogType::eInfo || std::string_view(message).find("shouldInterpolate") != std::string_view::npos) {
-            std::fprintf(stderr, "SL %s\n", message);
-          }
-        });
-    std::printf("SL host hr=0x%08lx stage=%s result=%d max=%u\n", hr, host.LastStage(),
-                static_cast<int>(host.LastResult()), host.MaximumInterpolations());
-    if (FAILED(hr)) return hr;
-    if (host.MaximumInterpolations() < multiplier - 1) return DXGI_ERROR_UNSUPPORTED;
-    try {
-      ComPtr<ID3D12CommandQueue> display;
-      ComPtr<ID3D12Device> device;
-      Check(identity->QueryInterface(IID_PPV_ARGS(&display)), "SL queue");
-      Check(display->GetDevice(IID_PPV_ARGS(&device)), "SL device");
-      capture->display.Initialize(device.Get(), display.Get());
-      Require(hooks.Attach() && provider.Initialize(device.Get()), "SL provider");
-      *result = chain.Detach();
-      return S_OK;
-    } catch (const std::exception& e) {
-      std::fprintf(stderr, "SL setup: %s\n", e.what());
-      return E_FAIL;
-    }
-  }
-
-  HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags, const sl_fg::Inputs* inputs,
-                  std::span<ID3D12Resource* const> images, sl_fg::Submission* submission) noexcept override {
-    const auto index = capture->accepted.load();
-    try {
-      const bool tail = index >= capture->tail_start;
-      Require(index < groups.size() && (tail ? images.size() <= multiplier - 1
-                                           : images.size() == (index == 0 ? 0 : multiplier - 1)), "SL group size");
-      if (index < CAPTURE_SOURCES || tail) {
-        Require(inputs && inputs->frame.source_epoch == 1 && inputs->frame.source_sequence == index + 1
-            && inputs->frame.present_id == index + 1 && inputs->frame.color_version == index + 1, "SL source identity");
-        // At this boundary the output queue owns both the I... snapshots
-        // and the B already copied into the SL backbuffer.
-        const UINT slot = (tail ? capture->count + index - capture->tail_start : index * multiplier);
-        if (!tail) {
-          for (UINT i = 0; i < images.size(); ++i) capture->Copy(images[i], slot - multiplier + 1 + i);
-        }
-        ComPtr<ID3D12Resource> base;
-        Check(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&base)), "SL base");
-        capture->Copy(base.Get(), slot);
-        capture->display.Submit();
-      }
-    } catch (const std::exception& e) {
-      std::fprintf(stderr, "SL input %u: %s\n", index, e.what());
-      capture->error = E_FAIL;
-      return E_FAIL;
-    }
-    const auto hr = Session::Present(chain, interval, flags, inputs, images, submission);
-    auto& group = groups[index];
-    group = *submission;
-    group.host.input_fence.Reset();
-    if (index < CAPTURE_SOURCES || hr != S_OK || group.host.status != 0 || group.provider.rejected != 0) {
-      std::printf("SL group=%u hr=0x%08lx token=%u stage=%s enabled=%d reset=%d presented=%u status=%u "
-                  "bound=%d calls=%u mask=%u rejected=%u disabled=%u\n", index, hr, group.host.token,
-                  group.host.stage, group.host.enabled, group.host.reset, group.host.presented, group.host.status,
-                  group.provider.feature_bound, group.provider.evaluations, group.provider.recorded_mask,
-                  group.provider.rejected, group.provider.disabled);
-    }
-    if (hr == S_OK) ++capture->accepted;
-    else capture->error = hr;
-    return hr;
-  }
-};
-
 struct BaseProbe {
   const char* scenario;
   UINT source, scene, callback, output_slot, sdk_outputs;
@@ -338,13 +131,12 @@ struct BaseProbe {
 // observes the B actually staged for the Host, regardless of its origin.
 // Both compare against the application texture, independent of Tensor A/B.
 Json CompareBases(const Capture& original, const Capture& capture, const void* output,
-                  std::span<const BaseProbe> bases, bool dx11, const StreamlineSession* session) {
+                  std::span<const BaseProbe> bases) {
   const auto& layout = original.footprint.Footprint;
   const uint64_t pixels = uint64_t{layout.Width} * layout.Height;
   Json result{{"format", "R10G10B10A2_UNORM"}, {"color_space", "RGB_FULL_G2084_NONE_P2020"},
               {"ui_mode", "NONE"}, {"hudless", false},
-              {"input", dx11 ? "d3d11_shared_color" : "d3d12_application_color"},
-              {"output", session ? "staged_before_streamline_present" : "xefg_callback_before_present"}};
+              {"input", "d3d12_application_color"}, {"output", "xefg_callback_before_present"}};
   void* raw = nullptr;
   Check(original.data->Map(0, nullptr, &raw), "map incoming color");
   for (size_t i = 0; i < bases.size(); ++i) {
@@ -357,11 +149,6 @@ Json CompareBases(const Capture& original, const Capture& capture, const void* o
                 {"color_version", base.source + 1}, {"receiver_sequence", base.callback + 1},
                 {"requested_enabled", base.enabled}, {"sdk_enabled", base.sdk_enabled}, {"reset", base.reset},
                 {"sdk_outputs", base.sdk_outputs}, {"sdk_framegen_result", base.generation}};
-    if (session != nullptr) {
-      const auto& group = session->groups[base.source];
-      sample.update(Json{{"sl_enabled", group.host.enabled}, {"sl_presented", group.host.presented},
-                         {"sl_interpolated", group.interpolated}});
-    }
     // Ignore footprint alignment padding. Compare all 32 packed bits.
     for (UINT y = 0; y < layout.Height; ++y) {
       const auto* a = reinterpret_cast<const uint32_t*>(source + y * layout.RowPitch);
@@ -530,8 +317,7 @@ class ObservedChain final : public IDXGISwapChain4 {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) try {
-  Require(argc == 10 || argc == 11 || argc == 12,
-      "arguments: IntelBin multiplier width height warmup samples baseline|fatbin receiver sourceFps [StreamlineDir [DX11DepthShader]]");
+  Require(argc == 10, "arguments: IntelBin multiplier width height warmup samples baseline|fatbin receiver sourceFps");
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
   const std::filesystem::path intel = argv[1];
   const auto multiplier = static_cast<UINT>(std::stoul(argv[2]));
@@ -539,19 +325,14 @@ int wmain(int argc, wchar_t** argv) try {
   const auto height = static_cast<UINT>(std::stoul(argv[4]));
   const auto warmup = static_cast<UINT>(std::stoul(argv[5]));
   const auto samples = static_cast<UINT>(std::stoul(argv[6]));
-  const bool streamline = argc >= 11;
-  const auto maximum_multiplier = (streamline ? sdk::compatibility::MAX_INTERPOLATIONS + 1 : 4u);
-  Require(multiplier >= 2 && multiplier <= maximum_multiplier && width >= 640 && width <= 3840 && height >= 360 && height <= 2160
+  Require(multiplier >= 2 && multiplier <= sdk::MAX_OUTPUT_INTERPOLATIONS + 1 && width >= 640 && width <= 3840 && height >= 360 && height <= 2160
       && warmup >= 1 && warmup <= 100 && samples >= 2 && samples <= 512, "fixture bounds");
   const bool tensor = std::wstring_view(argv[7]) != L"baseline";
   const std::wstring_view receiver_mode = argv[8];
   const bool real_present = receiver_mode == L"dxgi";
-  const bool foreground = receiver_mode == L"foreground";
   const auto source_fps = static_cast<UINT>(std::stoul(argv[9]));
   Require(source_fps == 0 || (source_fps >= 10 && source_fps <= 240), "source fps");
-  const bool dx11 = argc == 12;
-  Require(streamline ? foreground || receiver_mode == L"streamline"
-                     : real_present || receiver_mode == L"offscreen", "receiver mode");
+  Require(real_present || receiver_mode == L"offscreen", "receiver mode");
   const auto mode = (tensor ? "tensor" : "baseline");
   const std::string name = std::to_string(multiplier) + "x-" + mode;
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -571,8 +352,7 @@ int wmain(int argc, wchar_t** argv) try {
   std::printf("gpu=%ls luid=%08lx:%08lx driver_umd=%lld\n", gpu.Description,
               static_cast<unsigned long>(gpu.AdapterLuid.HighPart), gpu.AdapterLuid.LowPart, driver.QuadPart);
   Json report{{"mode", mode}, {"multiplier", multiplier}, {"width", width}, {"height", height},
-              {"input_api", dx11 ? "D3D11_SHARED" : "D3D12"},
-              {"receiver", (streamline ? (foreground ? "SL foreground" : "SL hidden") : real_present ? "DXGI" : "offscreen")},
+              {"input_api", "D3D12"}, {"receiver", real_present ? "DXGI" : "offscreen"},
               {"device", gpu.DeviceId}, {"luid_high", gpu.AdapterLuid.HighPart}, {"luid_low", gpu.AdapterLuid.LowPart},
               {"evidence", "NATIVE_GPU"}, {"warmup", warmup}, {"samples", samples}, {"source_fps", source_fps}};
   if (driver_known) report["driver_umd"] = driver.QuadPart;
@@ -581,8 +361,6 @@ int wmain(int argc, wchar_t** argv) try {
   constexpr D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> queue;
   Check(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)), "direct queue");
-  ComPtr<ID3D12CommandQueue> ingress;
-  if (streamline) Check(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&ingress)), "application queue");
   Recorder submission;
   submission.Initialize(device.Get(), queue.Get());
 
@@ -596,30 +374,12 @@ int wmain(int argc, wchar_t** argv) try {
   const UINT extra_sources = (multiplier == 2 ? static_cast<UINT>(BASE_CASES.size()) : 0u);
   const UINT source_count = measured_end + extra_sources;
   std::array<std::array<ComPtr<ID3D12Resource>, formats.size()>, positions.size()> scene;
-  std::array<std::array<ComPtr<ID3D11Texture2D>, formats.size()>, positions.size()> scene11;
-  std::unique_ptr<BridgeInput> bridge;
   constexpr D3D12_DESCRIPTOR_HEAP_DESC descriptors{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
       .NumDescriptors = static_cast<UINT>(positions.size() * formats.size())};
   ComPtr<ID3D12DescriptorHeap> views;
   D3D12_CPU_DESCRIPTOR_HANDLE handle{};
-  if (dx11) {
-    bridge = std::make_unique<BridgeInput>(adapter.Get(), device.Get(), width, height, argv[11]);
-    bridge->transfers.reserve(source_count);
-    ComPtr<IDXGIDevice> dxgi;
-    ComPtr<IDXGIAdapter> producer;
-    DXGI_ADAPTER_DESC desc{};
-    Check(bridge->device.As(&dxgi), "D3D11 DXGI identity");
-    Check(dxgi->GetAdapter(&producer), "D3D11 adapter");
-    Check(producer->GetDesc(&desc), "D3D11 adapter description");
-    const auto luid = device->GetAdapterLuid();
-    Require(desc.AdapterLuid.HighPart == luid.HighPart && desc.AdapterLuid.LowPart == luid.LowPart, "bridge adapter mismatch");
-    report["dx11_bridge"] = {{"luid_high", desc.AdapterLuid.HighPart}, {"luid_low", desc.AdapterLuid.LowPart},
-        {"feature_level", bridge->device->GetFeatureLevel()}, {"color_slots", bridge->colors.size()},
-        {"color", "R10G10B10A2_UNORM"}, {"motion", "R16G16_FLOAT"}, {"depth", "R32_FLOAT"}};
-  } else {
-    Check(device->CreateDescriptorHeap(&descriptors, IID_PPV_ARGS(&views)), "RTV heap");
-    handle = views->GetCPUDescriptorHandleForHeapStart();
-  }
+  Check(device->CreateDescriptorHeap(&descriptors, IID_PPV_ARGS(&views)), "RTV heap");
+  handle = views->GetCPUDescriptorHandleForHeapStart();
   const auto step = 48L;
   const auto origin = static_cast<LONG>(width / 4);
   for (size_t image = 0; image < scene.size(); ++image) {
@@ -630,28 +390,15 @@ int wmain(int argc, wchar_t** argv) try {
     const float strip_values[][4]{{0.3f, 768.f / 1023.f, 0.1f, 1.f}, {static_cast<float>(dx)}, {0.25f}};
     for (size_t part = 0; part < formats.size(); ++part) {
       auto& texture = scene[image][part];
-      ComPtr<ID3D11RenderTargetView> view;
-      if (dx11) {
-        auto& texture11 = scene11[image][part];
-        const D3D11_TEXTURE2D_DESC desc{.Width = width, .Height = height, .MipLevels = 1, .ArraySize = 1,
-            .Format = formats[part], .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
-        Check(bridge->device->CreateTexture2D(&desc, nullptr, &texture11), "D3D11 scene texture");
-        Check(bridge->device->CreateRenderTargetView(texture11.Get(), nullptr, &view), "D3D11 scene RTV");
-      } else {
-        constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-        const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height,
-            .DepthOrArraySize = 1, .MipLevels = 1, .Format = formats[part], .SampleDesc = {1, 0},
-            .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-        Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                              nullptr, IID_PPV_ARGS(&texture)), "scene texture");
-        device->CreateRenderTargetView(texture.Get(), nullptr, handle);
-      }
+      constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height,
+          .DepthOrArraySize = 1, .MipLevels = 1, .Format = formats[part], .SampleDesc = {1, 0},
+          .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+      Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            nullptr, IID_PPV_ARGS(&texture)), "scene texture");
+      device->CreateRenderTargetView(texture.Get(), nullptr, handle);
       const auto clear = [&](const float* values, const D3D12_RECT* rect) {
-        if (dx11) {
-          bridge->context->ClearView(view.Get(), values, rect, rect ? 1 : 0);
-        } else {
-          submission.commands->ClearRenderTargetView(handle, values, rect ? 1 : 0, rect);
-        }
+        submission.commands->ClearRenderTargetView(handle, values, rect ? 1 : 0, rect);
       };
       clear(background[part], nullptr);
       if (part == 0) {
@@ -671,33 +418,24 @@ int wmain(int argc, wchar_t** argv) try {
           clear(detail, &line);
         }
       }
-      if (!dx11) {
-        sdk::Transition(submission.commands.Get(), texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
-        handle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-      }
+      sdk::Transition(submission.commands.Get(), texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+      handle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     }
   }
-  if (!dx11) {
-    submission.Submit();
-    submission.Drain();
-  }
+  submission.Submit();
+  submission.Drain();
 
   const auto destroy = [](HWND window) { DestroyWindow(window); };
-  std::unique_ptr<HWND__, decltype(destroy)> hwnd(CreateWindowExW(foreground ? 0 : WS_EX_NOACTIVATE,
+  std::unique_ptr<HWND__, decltype(destroy)> hwnd(CreateWindowExW(WS_EX_NOACTIVATE,
       L"STATIC", L"XeFG native test", WS_POPUP, 0, 0, width, height, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr), destroy);
   Require(hwnd != nullptr && !IsWindowVisible(hwnd.get()), "create window");
-  if (foreground) {
-    ShowWindow(hwnd.get(), SW_SHOWNORMAL);
-    ShowWindow(hwnd.get(), SW_SHOW);
-    SetForegroundWindow(hwnd.get());
-  }
   const auto pump = [&] {
     MSG message{};
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
       TranslateMessage(&message);
       DispatchMessageW(&message);
     }
-    Require(IsWindow(hwnd.get()) && (!foreground || GetForegroundWindow() == hwnd.get()), "fixture window or focus lost");
+    Require(IsWindow(hwnd.get()), "fixture window lost");
   };
   pump();
   // The callback signature has no context. The fixture process owns exactly
@@ -705,65 +443,51 @@ int wmain(int argc, wchar_t** argv) try {
   const auto capture = std::make_shared<Capture>();
   static const std::weak_ptr<Capture> receiver = capture;
   capture->real_present = real_present;
-  const auto color = (dx11 ? bridge->colors[0].consumer : scene[0][0])->GetDesc();
+  const auto color = scene[0][0]->GetDesc();
   device->GetCopyableFootprints(&color, 0, 1, 0, &capture->footprint, nullptr, nullptr, &capture->stride);
   capture->stride = (capture->stride + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1)
       & ~(UINT64{D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT} - 1);
   capture->count = 1 + (CAPTURE_SOURCES - 1) * multiplier;
-  capture->tail_start = (streamline ? measured_end : 1 + (measured_end - 1) * multiplier);
-  capture->slots = capture->count + extra_sources * (streamline ? 1 : multiplier);
+  capture->tail_start = 1 + (measured_end - 1) * multiplier;
+  capture->slots = capture->count + extra_sources * multiplier;
   capture->data = Readback(device.Get(), capture->stride * capture->slots);
   // Keep raw source reads on the queue that consumes the application color.
   // This is independent of the SDK callback and of the Tensor A/B reference.
   Capture original;
-  original.display.Initialize(device.Get(), streamline ? ingress.Get() : queue.Get());
+  original.display.Initialize(device.Get(), queue.Get());
   original.footprint = capture->footprint;
   original.stride = capture->stride;
   original.slots = CAPTURE_SOURCES + extra_sources;
   original.data = Readback(device.Get(), original.stride * original.slots);
-  std::shared_ptr<StreamlineSession> session;
   ComPtr<IDXGIFactory2> observed;
-  output::CreatePhysical create = nullptr;
-  if (streamline) {
-    observed = factory;
-    session = std::make_shared<StreamlineSession>();
-    session->directory = argv[10];
-    session->capture = capture;
-    session->groups.resize(source_count);
-    session->multiplier = multiplier;
-    // The output factory delegates physical creation exclusively to Session.
-    create = +[](IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
-                 IDXGIOutput*, IDXGISwapChain1**) noexcept -> HRESULT { return E_UNEXPECTED; };
-  } else {
-    observed.Attach(new output::Factory(hwnd.get(), factory.Get(), nullptr, device.Get(),
-      +[](IDXGIFactory2* native, IUnknown* identity, HWND target, const DXGI_SWAP_CHAIN_DESC1* desc,
-          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* restriction, IDXGISwapChain1** chain) noexcept {
-        try {
-          const auto evidence = receiver.lock();
-          if (!evidence) return E_FAIL;
-          ComPtr<IDXGISwapChain1> dxgi;
-          Check(native->CreateSwapChainForHwnd(identity, target, desc, fullscreen, restriction, &dxgi), "DXGI receiver");
-          ComPtr<ID3D12CommandQueue> display;
-          ComPtr<ID3D12Device> gpu;
-          Check(identity->QueryInterface(IID_PPV_ARGS(&display)), "output queue");
-          Check(display->GetDevice(IID_PPV_ARGS(&gpu)), "output device");
-          evidence->display.Initialize(gpu.Get(), display.Get());
-          auto wrapper = std::make_unique<ObservedChain>();
-          Check(dxgi.As(&wrapper->original), "output interface");
-          wrapper->capture = evidence;
-          if (!evidence->real_present) {
-            wrapper->offscreen = std::make_unique<output::StagedOutput>();
-            Check(wrapper->offscreen->Initialize(display.Get(), display.Get(), wrapper->original.Get(), desc->BufferCount),
-                  "offscreen receiver");
-          }
-          *chain = wrapper.release();
-          return S_OK;
-        } catch (const std::exception& e) {
-          std::fprintf(stderr, "output: %s\n", e.what());
-          return E_FAIL;
+  observed.Attach(new output::Factory(hwnd.get(), factory.Get(), nullptr, device.Get(),
+    +[](IDXGIFactory2* native, IUnknown* identity, HWND target, const DXGI_SWAP_CHAIN_DESC1* desc,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* restriction, IDXGISwapChain1** chain) noexcept {
+      try {
+        const auto evidence = receiver.lock();
+        if (!evidence) return E_FAIL;
+        ComPtr<IDXGISwapChain1> dxgi;
+        Check(native->CreateSwapChainForHwnd(identity, target, desc, fullscreen, restriction, &dxgi), "DXGI receiver");
+        ComPtr<ID3D12CommandQueue> display;
+        ComPtr<ID3D12Device> gpu;
+        Check(identity->QueryInterface(IID_PPV_ARGS(&display)), "output queue");
+        Check(display->GetDevice(IID_PPV_ARGS(&gpu)), "output device");
+        evidence->display.Initialize(gpu.Get(), display.Get());
+        auto wrapper = std::make_unique<ObservedChain>();
+        Check(dxgi.As(&wrapper->original), "output interface");
+        wrapper->capture = evidence;
+        if (!evidence->real_present) {
+          wrapper->offscreen = std::make_unique<output::StagedOutput>();
+          Check(wrapper->offscreen->Initialize(display.Get(), display.Get(), wrapper->original.Get(), desc->BufferCount),
+                "offscreen receiver");
         }
-      }, nullptr, {}));
-  }
+        *chain = wrapper.release();
+        return S_OK;
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "output: %s\n", e.what());
+        return E_FAIL;
+      }
+    }, nullptr, {}));
   const sdk::RuntimePaths paths{.frame_generation = intel / L"libxess_fg.dll", .low_latency = intel / L"libxell.dll",
       .admit = +[](const wchar_t*, const wchar_t*, HMODULE fg, HMODULE ll, void*) noexcept {
         return GetModuleHandleW(L"libxess_fg.dll") == fg && GetModuleHandleW(L"libxell.dll") == ll;
@@ -773,9 +497,7 @@ int wmain(int argc, wchar_t** argv) try {
   std::vector<std::byte> shader(static_cast<size_t>(shader_file.tellg()));
   Require(static_cast<bool>(shader_file.seekg(0).read(reinterpret_cast<char*>(shader.data()), shader.size())), "shader read");
   shader_file.close();
-  // Managed NVIDIA windows load the shared profile even for a 2x start.
-  const auto capacity_request = (streamline && multiplier == 2 ? 2u : multiplier - 1);
-  auto runtime = sdk::Runtime::Load(paths, sdk::compatibility::CapacityFor(capacity_request));
+  auto runtime = sdk::Runtime::Load(paths, sdk::compatibility::CapacityFor(multiplier - 1));
   Require(runtime != nullptr && (multiplier == 2 || runtime->SupportsStagedMultiframe(multiplier - 1)), "XeFG runtime");
   sdk::Window window;
   sdk::InitializationCapacity capacity;
@@ -784,45 +506,18 @@ int wmain(int argc, wchar_t** argv) try {
       .description = {.Width = width, .Height = height, .Format = FORMAT, .SampleDesc = {1, 0},
                       .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
                       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                      .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
-                               | (streamline ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u)},
+                      .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT},
       .color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, .maximum_interpolations = multiplier - 1,
       .ui_mode = XEFG_SWAPCHAIN_UI_MODE_NONE,
-      .settings = {.interpolations = multiplier - 1,
-                   .pacing_mode = (streamline ? sdk::PacingMode::STREAMLINE : sdk::PacingMode::INTEL_SDK)},
-      .device_depth_shader = shader, .create_paced_output = create, .managed_handoff = streamline,
-      .application_queue = ingress.Get(), .managed_dx11_bridge = dx11,
-      .tensor_acceleration = tensor, .streamline_session = session}, &capacity);
+      .settings = {.interpolations = multiplier - 1, .pacing_mode = sdk::PacingMode::INTEL_SDK},
+      .device_depth_shader = shader, .tensor_acceleration = tensor}, &capacity);
   std::printf("initialize=%d image=%s applied=%u\n", initialized, sdk::compatibility::StateName(capacity.image_state).data(),
               capacity.applied_interpolations.value_or(0));
   Require(initialized >= 0 && capture->display.queue && capacity.applied_interpolations == multiplier - 1, "initialize");
-  Require(streamline == window.UsesStreamlineOutput(), "SDK output route");
   report["image"] = sdk::compatibility::StateName(capacity.image_state);
   report["submitted_max"] = capacity.submitted_max.value_or(0);
   report["initialized_max"] = capacity.initialized_max.value_or(0);
   report["applied_interpolations"] = *capacity.applied_interpolations;
-  if (streamline) {
-    auto* const proxy = window.SwapChain();
-    auto* const output = window.StagedPresenter();
-    DXGI_SWAP_CHAIN_DESC1 source_desc{}, output_desc{};
-    Check(proxy->GetDesc1(&source_desc), "proxy layout");
-    Check(output->GetDesc1(&output_desc), "receiver layout");
-    UINT aliases = 0;
-    for (UINT i = 0; i < source_desc.BufferCount; ++i) {
-      ComPtr<ID3D12Resource> input;
-      Check(proxy->GetBuffer(i, IID_PPV_ARGS(&input)), "proxy color");
-      ComPtr<IUnknown> a;
-      Check(input.As(&a), "proxy identity");
-      for (UINT j = 0; j < output_desc.BufferCount; ++j) {
-        ComPtr<ID3D12Resource> handed;
-        Check(output->GetBuffer(j, IID_PPV_ARGS(&handed)), "receiver color");
-        ComPtr<IUnknown> b;
-        Check(handed.As(&b), "receiver identity");
-        if (a == b) ++aliases;
-      }
-    }
-    report["proxy_layout"] = {{"colors", source_desc.BufferCount}, {"outputs", output_desc.BufferCount}, {"aliases", aliases}};
-  }
 
   UINT64 frequency = 0;
   Check(queue->GetTimestampFrequency(&frequency), "timestamp frequency");
@@ -835,16 +530,13 @@ int wmain(int argc, wchar_t** argv) try {
   sdk::tensor::Statistics warmed, stats;
   double seconds = 0;
   UINT expected = 0;
-  std::vector<std::shared_ptr<sdk::PhysicalGroup>> physical;
-  std::vector<LARGE_INTEGER> starts(source_count);
   std::vector<BaseProbe> bases;
   bases.reserve(original.slots);
   const auto retire = [&] {
     const auto deadline = Clock::now() + std::chrono::seconds(5);
-    while ((capture->accepted.load() < expected || (streamline && (physical.back()->Read().mask & 1u) == 0))
+    while (capture->accepted.load() < expected
            && capture->error == S_OK && Clock::now() < deadline) {
       pump();
-      if (streamline) Check(window.StagedPresenter()->Failure(), "SL output worker");
       Sleep(1);
     }
     if (capture->error != S_OK || capture->accepted != expected) {
@@ -853,13 +545,7 @@ int wmain(int argc, wchar_t** argv) try {
     }
     capture->display.Drain();
     submission.Drain();
-    if (streamline) Check(window.StagedPresenter()->Failure(), "SL retirement");
   };
-  // Preserve the same forward depth field in both modes. SL needs a
-  // perspective camera. Convert Nexus's reversed clip Z to forward Z.
-  auto projection = VirtualCamera::Projection(width, height);
-  projection[10] = 1.f - projection[10];
-  projection[14] = -projection[14];
   const auto source_period = std::chrono::nanoseconds(source_fps == 0 ? 0 : 1'000'000'000u / source_fps);
   auto next_source = Clock::now();
   // Exercise a discontinuity, a real SDK reset and an explicit base-only
@@ -870,16 +556,6 @@ int wmain(int argc, wchar_t** argv) try {
     const bool tail = index >= measured_end;
     const bool timed = index >= inputs && !tail;
     const bool observe = index < CAPTURE_SOURCES || tail;
-    if (streamline) {
-      pump();
-      const auto deadline = Clock::now() + std::chrono::seconds(5);
-      while (window.NeedsBaseHandoff(true, multiplier - 1)) {
-        Check(window.StagedPresenter()->Failure(), "SL worker");
-        Require(Clock::now() < deadline && capture->error == S_OK, "SL output not retired");
-        pump();
-        Sleep(1);
-      }
-    }
     if (index == inputs) {
       retire();
       original.display.Drain();
@@ -899,32 +575,24 @@ int wmain(int argc, wchar_t** argv) try {
     if (index == measured_end) {
       // Only the 2x scene-change probe reuses this color after timing.
       // Draw all four A2 codes above the strip on its original producer.
-      ComPtr<ID3D11RenderTargetView> view11;
       D3D12_CPU_DESCRIPTOR_HANDLE view12{};
       auto* commands = original.display.commands.Get();
-      if (dx11) {
-        Check(bridge->device->CreateRenderTargetView(scene11[image][0].Get(), nullptr, &view11), "alpha RTV");
-      } else {
-        view12 = views->GetCPUDescriptorHandleForHeapStart();
-        view12.ptr += image * formats.size() * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        sdk::Transition(commands, source[0].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
-      }
+      view12 = views->GetCPUDescriptorHandleForHeapStart();
+      view12.ptr += image * formats.size() * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+      sdk::Transition(commands, source[0].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
       for (LONG level = 0; level < 4; ++level) {
         const D3D12_RECT band{0, level * ALPHA_ROWS, static_cast<LONG>(width), (level + 1) * ALPHA_ROWS};
         const float rgba[]{0.25f, 0.2f, 0.125f, static_cast<float>(level) / 3.f};
-        if (dx11) bridge->context->ClearView(view11.Get(), rgba, &band, 1);
-        else commands->ClearRenderTargetView(view12, rgba, 1, &band);
+        commands->ClearRenderTargetView(view12, rgba, 1, &band);
       }
-      if (!dx11) {
-        sdk::Transition(commands, source[0].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
-        original.display.Submit();
-      }
+      sdk::Transition(commands, source[0].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+      original.display.Submit();
     }
     sdk::Frame frame{.base = {.texture = source[0].Get()}, .motion = {.texture = source[1].Get()},
         .depth = {.texture = source[2].Get()}, .source_epoch = 1, .source_sequence = index + 1,
         .color_version = index + 1, .present_id = index + 1, .camera_valid = true};
     std::ranges::copy(VirtualCamera::VIEW, frame.constants.viewMatrix);
-    std::ranges::copy(streamline ? projection : VirtualCamera::VIEW, frame.constants.projectionMatrix);
+    std::ranges::copy(VirtualCamera::VIEW, frame.constants.projectionMatrix);
     frame.constants.motionVectorScaleX = frame.constants.motionVectorScaleY = 1.f;
     frame.constants.frameRenderTime = (source_fps != 0 ? 1000.f / source_fps : 33.33f);
     frame.constants.resetHistory = index == measured_end + 1;
@@ -935,20 +603,17 @@ int wmain(int argc, wchar_t** argv) try {
       original.display.Submit();
     };
     sdk::Receipt receipt;
-    if (streamline && !dx11) QueryPerformanceCounter(&starts[index]);
-    const auto prepared = (dx11
-        ? bridge->Prepare(device.Get(), ingress.Get(), window, scene11[image], frame, receipt, starts[index], observe_color)
-        : window.Prepare(frame, &receipt));
+    const auto prepared = window.Prepare(frame, &receipt);
     if (prepared < 0 || receipt.interpolation_enabled != frame.enabled || (frame.enabled && !receipt.resources_tagged)) {
       std::fprintf(stderr, "prepare source=%u hr=0x%08lx result=%d\n", index, receipt.prepare_result, prepared);
       throw std::runtime_error("source preparation");
     }
-    if (!dx11 && observe) observe_color(frame.base.texture);
+    if (observe) observe_color(frame.base.texture);
     if (timed) {
       submission.commands->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (index - inputs) * 2);
       submission.Submit();
     }
-    const auto presented = window.Present(0, (streamline ? DXGI_PRESENT_ALLOW_TEARING : 0u), nullptr, &receipt);
+    const auto presented = window.Present(0, 0, nullptr, &receipt);
     if (timed) {
       const auto offset = (index - inputs) * 2;
       submission.commands->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, offset + 1);
@@ -974,20 +639,14 @@ int wmain(int argc, wchar_t** argv) try {
     if (observe) {
       Require(receipt.source_sequence == index + 1 && receipt.color_version == index + 1
           && receipt.source_epoch == 1 && receipt.present_id == index + 1, "base source identity");
-      const UINT last_callback = expected + (streamline ? 0 : count - 1);
+      const UINT last_callback = expected + count - 1;
       const UINT slot = (tail ? capture->count + last_callback - capture->tail_start : index * multiplier);
       Require(slot < capture->slots, "base callback slot");
       bases.push_back({(tail ? BASE_CASES[index - measured_end] : index == 0 ? "seed" : "steady"),
                        index, image, last_callback, slot, count, frame.enabled, receipt.sdk_present.isFrameGenEnabled != 0,
                        receipt.reset_history, receipt.sdk_present.frameGenResult});
     }
-    if (streamline) {
-      Require(receipt.physical != nullptr && receipt.physical->sequence == index + 1, "SL physical tracking");
-      physical.push_back(receipt.physical);
-      ++expected;
-    } else {
-      expected += count;
-    }
+    expected += count;
     if (index + 1 == measured_end) {
       retire();
       seconds = std::chrono::duration<double>(Clock::now() - begin).count();
@@ -1001,19 +660,6 @@ int wmain(int argc, wchar_t** argv) try {
   }
   Require(bases.size() == original.slots, "missing base comparison");
   Check(device->GetDeviceRemovedReason(), "device retirement");
-  if (dx11) {
-    const auto submitted = source_count;
-    Check(bridge->returned12->SetEventOnCompletion(submitted, nullptr), "D3D12 shared input retirement");
-    Check(bridge->device->GetDeviceRemovedReason(), "D3D11 retirement");
-    const auto ready = bridge->ready12->GetCompletedValue();
-    const auto read = bridge->reader->GetCompletedValue();
-    const auto returned = bridge->returned11->GetCompletedValue();
-    Require(bridge->transfers.size() == submitted && ready == submitted && read == bridge->transfers.back().first_read
-        && returned == submitted, "incomplete shared input handoff");
-    bridge->guides->Retire(bridge->context.Get());
-    report["dx11_bridge"].update(Json{{"ready_completed", ready}, {"first_read_completed", read},
-        {"returned_completed", returned}, {"guide_retries", bridge->backpressure}});
-  }
   report["sources_per_second"] = samples / seconds;
   report["timestamp_frequency"] = frequency;
   // The pinned 3.0.2 graph reuses several kernels. The launch count per
@@ -1047,95 +693,7 @@ int wmain(int argc, wchar_t** argv) try {
   report["present_queue_p95_ms"] = gpu_ms[(samples * 95 - 1) / 100];
   std::printf("sources/s=%.2f present_queue_p50_ms=%.4f p95_ms=%.4f\n",
               samples / seconds, gpu_ms[(samples - 1) / 2], gpu_ms[(samples * 95 - 1) / 100]);
-  if (streamline) Check(session->Disable(), "SL disable");
   Require(window.Close() >= 0, "XeFG shutdown");
-  bool valid_streamline = true;
-  if (streamline) {
-    using renodx::addons::dlss5::temporal_backend::PacingOwner;
-    Check(session->host.Close(), "SL shutdown");
-    session->provider.Close();
-    Require(session->hooks.Detach() && !sl_fg::Host::Owned(), "SL retirement");
-    LARGE_INTEGER qpc{};
-    Require(QueryPerformanceFrequency(&qpc) && qpc.QuadPart > 0, "QPC frequency");
-    const double ms_per_tick = 1000.0 / qpc.QuadPart;
-    report["qpc_frequency"] = qpc.QuadPart;
-    std::vector<double> preparation, intervals;
-    int64_t previous_return = 0;
-    UINT verified = 0, consecutive = 0, longest = 0, early = 0, paused = 0, reported_extra = 0;
-    for (size_t i = 0; i < session->groups.size(); ++i) {
-      const bool probe = i >= measured_end;
-      const bool expect_enabled = (probe ? bases[CAPTURE_SOURCES + i - measured_end].sdk_outputs > 1 : i != 0);
-      const auto& group = session->groups[i];
-      const auto& host = group.host;
-      const auto& provider = group.provider;
-      const auto accepted = physical[i]->Read();
-      const auto& base = accepted.phases[0];
-      const bool owned = base.owner == PacingOwner::STREAMLINE;
-      // SL can submit only B while remaining enabled. Reset or disable
-      // evaluations can also report N outputs even when they all copy B.
-      const bool single = host.presented == 1 && provider.evaluations == 0 && provider.recorded_mask == 0
-          && provider.disabled == 0 && !group.interpolated;
-      const bool disabled = host.presented == multiplier && provider.evaluations == multiplier - 1
-          && provider.disabled == multiplier - 1 && provider.recorded_mask == 0 && !group.interpolated;
-      const bool full = host.presented == multiplier && provider.evaluations == multiplier - 1
-          && provider.recorded_mask == ((1u << (multiplier - 1)) - 1) && provider.disabled == 0 && group.interpolated;
-      const bool valid = host.state_valid && host.result == sl::Result::eOk && host.status == 0
-          && host.token == i + 1 && accepted.mask == 1 && accepted.complete_range && owned == group.interpolated
-          && base.entered >= starts[i].QuadPart && base.returned >= base.entered && base.returned > previous_return
-          && host.enabled == expect_enabled && host.tagged == host.enabled && provider.rejected == 0 && !provider.incomplete
-          && (!expect_enabled ? single : (host.interpolations == multiplier - 1 && provider.sequence == i + 1
-              && provider.feature_bound && (full || single || disabled)));
-      if (!valid) std::fprintf(stderr, "invalid SL source=%zu token=%u mask=%u owner=%d\n", i + 1, host.token, accepted.mask, owned);
-      valid_streamline &= valid;
-      if (i >= inputs && !probe) {
-        if (host.early_reflex) ++early;
-        if (valid && single) ++paused;
-        if (valid && full) ++verified;
-        consecutive = (valid && full ? consecutive + 1 : 0);
-        longest = std::max(longest, consecutive);
-        preparation.push_back((base.returned - starts[i].QuadPart) * ms_per_tick);
-        intervals.push_back((base.returned - previous_return) * ms_per_tick);
-      }
-      previous_return = base.returned;
-      if (!probe && host.presented > 1) reported_extra += host.presented - 1;
-      const auto outcome = (!valid ? "invalid" : i == 0 ? "seed" : full ? "interpolated"
-          : !host.enabled ? "base_only" : single ? "sl_base_only" : host.reset ? "reset" : "interpolation_disabled");
-      auto& groups = report[probe ? "base_probe_groups" : "groups"];
-      groups.push_back({{"source", i + 1}, {"outcome", outcome}, {"early_reflex", host.early_reflex},
-          {"token", host.token}, {"stage", host.stage}, {"result", host.result},
-          {"status", host.status}, {"tagged", host.tagged}, {"enabled", host.enabled}, {"reset", host.reset},
-          {"reported", host.presented}, {"input_fence", host.input_value}, {"provider_sequence", provider.sequence},
-          {"frame_id", provider.backbuffer_frame_id}, {"feature_bound", provider.feature_bound},
-          {"evaluations", provider.evaluations}, {"recorded_mask", provider.recorded_mask},
-          {"disabled", provider.disabled}, {"rejected", provider.rejected}, {"incomplete", provider.incomplete},
-          {"interpolated", group.interpolated},
-          {"source_prepare_qpc", starts[i].QuadPart}, {"base_entered_qpc", base.entered}, {"base_returned_qpc", base.returned},
-          {"streamline_owner", owned}});
-      if (dx11) {
-        const auto& transfer = bridge->transfers[i];
-        groups.back()["dx11_bridge"] = {{"color_slot", i % bridge->colors.size()},
-            {"wait_previous", transfer.previous}, {"ready", i + 1}, {"guide_ready", transfer.guide_ready},
-            {"first_read", transfer.first_read}, {"returned", i + 1}};
-      }
-    }
-    std::ranges::sort(preparation);
-    std::ranges::sort(intervals);
-    report["source_to_proxy_p50_ms"] = preparation[(samples - 1) / 2];
-    report["source_to_proxy_p95_ms"] = preparation[(samples * 95 - 1) / 100];
-    report["proxy_interval_p50_ms"] = intervals[(samples - 1) / 2];
-    report["proxy_interval_p95_ms"] = intervals[(samples * 95 - 1) / 100];
-    report["timed_interpolated_groups"] = verified;
-    report["longest_timed_interpolated_run"] = longest;
-    report["timed_early_reflex"] = early;
-    report["timed_sl_base_only"] = paused;
-    report["reported_extra"] = reported_extra;
-    valid_streamline &= early == samples && (!foreground || longest >= 2);
-    report["streamline_errors"] = StreamlineSession::errors.load();
-    valid_streamline &= StreamlineSession::errors == 0;
-    std::printf("SL accepted=%u reported_extra=%u verified_timed_groups=%u/%u longest=%u base_only=%u early=%u "
-                "errors=%u valid=%d\n", report["accepted"].get<UINT>(), reported_extra, verified, samples, longest, paused, early,
-                StreamlineSession::errors.load(), valid_streamline);
-  }
   runtime.reset();
   Require(!sdk::compatibility::HasUnrestoredImage(), "runtime retirement");
   const auto baseline_path = std::to_string(multiplier) + "x.r10";
@@ -1149,7 +707,7 @@ int wmain(int argc, wchar_t** argv) try {
     Require(baseline.good(), "create baseline");
   }
   Check(capture->data->Map(0, nullptr, &raw), "map readback");
-  report["base_comparison"] = CompareBases(original, *capture, raw, bases, dx11, session.get());
+  report["base_comparison"] = CompareBases(original, *capture, raw, bases);
   std::vector<uint32_t> ref(width);
   double last_center = -1;
   uint64_t different_pixels = 0;
@@ -1226,7 +784,6 @@ int wmain(int argc, wchar_t** argv) try {
       && stats.submitted_launches == expected_total && stats.submitted_launches - warmed.submitted_launches == expected_timed,
       "Tensor coverage or fallback mismatch");
   Require(different_pixels == 0, "output differs from the locked XeFG reference");
-  Require(valid_streamline, "Streamline submission, ownership or generation mismatch");
   return 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr, "FAIL: %s\n", e.what());
