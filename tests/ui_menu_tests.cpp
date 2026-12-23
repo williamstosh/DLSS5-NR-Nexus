@@ -1448,7 +1448,27 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           check(tensor.Get() == 0.f && runtime::ReadPresentRestoreRaw(tensor.key) == "0",
                 "the player's later Tensor Off choice survives a fresh production load");
         }
+        const presets::Document preset_off{.scope = presets::Scope::FULL, .settings = {{tensor.key, false}}};
+        const presets::Document preset_other{.scope = presets::Scope::FULL, .settings = {{"NRIndependentVFGMultiplier", 7u}}};
+        const auto reset = runtime::preset_ui::DefaultsDocument(static_cast<int>(ui::independent_fg_panel::Page::FRAME_GENERATION));
+        std::string reason;
+        tensor.Commit(1.f);
+        check(reset.settings.at(tensor.key) == true && !reset.settings.contains(route::XESS_TENSOR_VERSION)
+                  && runtime::preset_ui::Apply(preset_off, false, false, &reason) && tensor.Get() == 1.f,
+              "the FG reset offers Tensor On, and an import without compatibility leaves it alone");
+        check(runtime::preset_ui::Apply(preset_off, true, true, &reason)
+                  && runtime::preset_ui::Apply(preset_other, true, false, &reason),
+              "apply an explicit preset Off followed by a partial preset without Tensor");
+        runtime::LoadConfiguration();
+        check(tensor.Get() == 0.f && runtime::ReadPresentRestoreRaw(route::XESS_TENSOR_VERSION) == "1",
+              "an imported Tensor Off survives omitted fields and restart without replaying the upgrade");
         const auto old_off = section + "UiTheme=cyber_neon\nNRIndependentXeFGTensorCore=0\n";
+        configuration_fixture::dropped_key = route::XESS_TENSOR_VERSION;
+        load_theme_case(old_off.c_str(), ui::ThemeId::CYBER_NEON);
+        configuration_fixture::dropped_key.clear();
+        check(tensor.Get() == 0.f && runtime::ReadPresentRestoreRaw(tensor.key) == "0"
+                  && !runtime::ReadPresentRestoreRaw(route::XESS_TENSOR_VERSION),
+              "a rejected upgrade marker rolls back the changed Tensor preference");
         for (const char* later : {"ConfigVersion=99\n", "NRXeFGTensorCoreConfigVersion=2\n",
                                   "NRXeFGTensorCoreConfigVersion=invalid\n"}) {
           load_theme_case((old_off + later).c_str(), ui::ThemeId::CYBER_NEON);
