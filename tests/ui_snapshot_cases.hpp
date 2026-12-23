@@ -313,6 +313,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const std::string suffix = (language == 14 ? "-zh" : "");
       scenarios.push_back({.id = "doc-dlss-sr" + suffix, .action = "r7-dlss-sr",
                            .language = language, .doc_role = "dlss-sr", .passes = 1});
+      scenarios.push_back({.id = "doc-fg-route" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+                           .action = "frame-generation-dlss-mfg-vfg", .language = language, .width = 760.f,
+                           .font = 22.f, .doc_role = "fg-route"});
       scenarios.push_back({.id = "doc-video-sr" + suffix, .action = "r7-video-sr",
                            .language = language, .doc_role = "video-sr", .passes = 2});
       scenarios.push_back({.id = "doc-updates" + suffix, .page = 3, .action = "updates-complete",
@@ -2162,7 +2165,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         receipt.dynamic.first_owner = renodx::addons::dlss5::temporal_backend::PacingOwner::INTEL_SDK;
       }
       settle();
-      check(current_pacing_is(fg_window, ui::Tr("NVIDIA driver")) && !shows(base_only),
+      check(current_pacing_is(fg_window, ui::Tr("Intel SDK")) && !shows(base_only),
             "Auto restores its confirmed pacing owner on its own interpolated delivery");
       runtime::kSetIndependentXeFGDynamic.Store(saved_dynamic);
       high_multiplier_pacing.Store(3.f);
@@ -2224,6 +2227,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(wait_for_fg_disk(4u, &fg_panel::Settings::dlss_multiplier), "DLSS MFG VFG saves the supported multiplier");
         fit_settings_page();
         check(shows_temporal_text(current), "the active Streamline VFG group remains visible after the multiplier change");
+      }
+      if (scenario.doc_role == "fg-route") {
+        const auto* host = find("open_fg_diagnostics").window;
+        const auto tree = ImHashStr("fg_method_group", 0, host->ID);
+        const auto action = ImHashStr("restore_fg_output", 0, tree);
+        if (!items.contains(action)) { click(items.at(tree)); fit_settings_page(); }
+        check(items.contains(action), "documentation shows the expanded FG output choice");
       }
       interaction = "DLSS MFG VFG, estimation Off, High quality and 4x saved, synthetic Streamline group";
     } else if (fg_dlss_mfg_snapshot) {
@@ -3879,6 +3889,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                   : scenario.doc_role == "presets" ? "library" : "page_body");
       check(regions.contains(region), "documentation semantic crop region missing");
       regions["doc"] = regions[region];
+      if (scenario.doc_role == "fg-route") {
+        const auto* host = find("open_fg_diagnostics").window;
+        const auto title = std::ranges::find_if(rendered_text, [&](const auto& item) {
+          return item.window == host && item.text == ui::Tr("FG algorithm");
+        });
+        const auto action = ImHashStr("restore_fg_output", 0, ImHashStr("fg_method_group", 0, host->ID));
+        check(title != rendered_text.end() && items.contains(action), "FG algorithm and output method share a documentation crop");
+        regions["doc"][1] = title->rect.Min.y - font_size * 0.3f;
+        regions["doc"][3] = items.at(action).rect.Max.y + font_size * 0.3f;
+      }
       if (scenario.doc_role == "quality") {
         bool appearance_boundary = false;
         for (const auto& text : rendered_text) {
