@@ -1,0 +1,401 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace renodx::addons::dlss5::presentmon {
+
+enum class SourceState { WAITING, READY, LOST, DENIED, FAILED, ENDED };
+
+struct Metrics {
+  SourceState state = SourceState::WAITING;
+  uint32_t status_code = 0;
+  bool attributed = false, fresh = false, ambiguous = false, hardware_only = false;
+  uint64_t chain = 0, last_display_qpc = 0;
+  uint32_t submitted = 0, presented = 0, discarded = 0, unresolved = 0;
+  uint32_t displayed = 0, base = 0, generated = 0, repeated = 0, unknown = 0;
+  uint32_t hardware_displays = 0, pcl_samples = 0, complete_groups = 0, intervals = 0;
+  std::optional<double> fps, one_percent_low, interval_p95_ms, effective_multiplier, pcl_median_ms;
+  // Displayed pictures in the most recent exact SDK-token or explicitly typed single-PresentEvent FG group.
+  // Neither a requested multiplier nor a grouping inferred between different Present calls.
+  std::optional<uint32_t> latest_complete_multiplier;
+};
+
+namespace internal {
+template <typename T>
+inline bool Decimal(std::string_view field, T* value) {
+  if (field.empty()) return false;
+  const auto* end = field.data() + field.size();
+  auto result = std::from_chars(field.data(), end, *value);
+  return result.ec == std::errc{} && result.ptr == end;
+}
+
+struct Display {
+  uint64_t stamp = 0, input = 0, token = 0;
+  uint32_t phase = 0, batch = 0;
+  int64_t source = -1, layer = -1;
+  char kind = 'U';
+  bool hardware = false;
+};
+
+struct Packet {
+  uint64_t chain = 0, start = 0, hwnd = 0, newest = 0;
+  uint32_t expected = 0, received = 0;
+  char outcome = 'U';
+  Display first{};
+  std::vector<Display> others;
+
+  const Display& At(size_t i) const { return (i ? others[i - 1] : first); }
+};
+}  // namespace internal
+
+// Owned by a single collector/reader thread. The render path only consumes a published Metrics value.
+class Aggregator {
+ public:
+  static constexpr size_t MAX_ROWS = 4096;
+  static constexpr uint32_t MAX_DISPLAYS_PER_PRESENT = 256;
+  static constexpr uint64_t WINDOW_SECONDS = 4, STALE_MILLISECONDS = 1500;
+
+  void Reset(uint32_t pid, uint64_t chain, uint64_t hwnd = 0) {
+    pending_ = {};
+    pid_ = pid;
+    frequency_ = 0;
+    state_ = SourceState::WAITING;
+    code_ = 0;
+    Retarget(chain, hwnd);
+  }
+
+  void Retarget(uint64_t chain, uint64_t hwnd = 0) {
+    chain_ = chain;
+    hwnd_ = hwnd;
+    history_.clear();
+    rows_ = 0;
+    // Drain the rest of any wire packet before admitting data to the new output epoch.
+    keep_pending_ = false;
+  }
+
+  bool SubmitLine(std::string_view line) {
+    using internal::Decimal;
+    const auto failed = [&]() {
+      Discontinue(SourceState::FAILED, 0);
+      frequency_ = 0;
+      return false;
+    };
+    if (line.size() > 512) return failed();
+    if (line.ends_with('\r')) line.remove_suffix(1);
+    std::array<std::string_view, 15> fields{};
+    size_t n = 0;
+    while (!line.empty()) {
+      if (n == fields.size()) return failed();
+      const auto space = line.find(' ');
+      fields[n++] = line.substr(0, space);
+      if (space == std::string_view::npos) break;
+      line.remove_prefix(space + 1);
+    }
+    if (n < 2 || fields[0] != "NPM1") return failed();
+    const auto type = fields[1];
+    if (type == "HELLO") {
+      uint64_t frequency = 0;
+      uint32_t pid = 0;
+      if (n != 4 || !Decimal(fields[2], &frequency) || !Decimal(fields[3], &pid) || !pid || pid != pid_
+          || !frequency || frequency > UINT32_MAX) return failed();
+      Discontinue(SourceState::WAITING, 0);
+      frequency_ = frequency;
+      return true;
+    }
+    if (type == "STATUS") {
+      uint32_t code = 0;
+      if (n != 4 || !Decimal(fields[3], &code)) return failed();
+      if (fields[2] == "ready" && frequency_) {
+        state_ = SourceState::READY;
+        code_ = code;
+      } else if (fields[2] == "lost") {
+        Discontinue(SourceState::LOST, code);
+      } else if (fields[2] == "denied") {
+        Discontinue(SourceState::DENIED, code);
+      } else if (fields[2] == "ended") {
+        Discontinue(SourceState::ENDED, code);
+      } else if (fields[2] == "failed") {
+        Discontinue(SourceState::FAILED, code);
+      } else {
+        return failed();
+      }
+      return true;
+    }
+    if (!frequency_ || (state_ != SourceState::READY && state_ != SourceState::LOST)) return failed();
+
+    if (type == "P") {
+      uint32_t mode = 0;
+      if (n != 8 || pending_.expected != pending_.received || fields[4].size() != 1) return failed();
+      pending_ = {};
+      pending_.outcome = fields[4][0];
+      if ((pending_.outcome != 'S' && pending_.outcome != 'D' && pending_.outcome != 'U')
+          || !Decimal(fields[2], &pending_.chain) || !Decimal(fields[3], &pending_.start) || !pending_.start
+          || !Decimal(fields[5], &pending_.expected) || pending_.expected > MAX_DISPLAYS_PER_PRESENT
+          || !Decimal(fields[6], &pending_.hwnd) || !Decimal(fields[7], &mode)) return failed();
+      pending_.newest = pending_.start;
+      keep_pending_ = pending_.chain && (chain_ ? chain_ == pending_.chain : (hwnd_ && hwnd_ == pending_.hwnd));
+    } else if (type == "D") {
+      internal::Display frame{};
+      uint64_t chain = 0, start = 0, present_id = 0;
+      uint32_t raw_type = 0;
+      if ((n != 12 && n != 15) || pending_.received >= pending_.expected || fields[5].size() != 1 || fields[8].size() != 1
+          || !Decimal(fields[2], &chain) || chain != pending_.chain || !Decimal(fields[3], &start)
+          || start != pending_.start || !Decimal(fields[4], &frame.stamp) || !frame.stamp
+          || !Decimal(fields[6], &frame.input) || !Decimal(fields[7], &raw_type)
+          || !Decimal(fields[9], &frame.source) || !Decimal(fields[10], &frame.layer)
+          || frame.source < -2 || frame.layer < -2 || frame.source > UINT32_MAX || frame.layer > UINT32_MAX
+          || ((frame.source < 0 || frame.layer < 0) && frame.source != frame.layer)
+          || (fields[11] != "-1" && !Decimal(fields[11], &present_id))) return failed();
+      frame.hardware = fields[8] == "H";
+      if ((!frame.hardware && fields[8] != "O") || (frame.hardware && (frame.layer < 0 || fields[11] == "-1"))) {
+        return failed();
+      }
+      frame.kind = fields[5][0];
+      const char expected_kind = (raw_type == 2 ? 'B' : raw_type == 3 ? 'R'
+          : (raw_type == 50 || raw_type == 100) ? 'G' : 'U');
+      if (n == 15 && (!Decimal(fields[12], &frame.token) || !Decimal(fields[13], &frame.phase)
+          || !Decimal(fields[14], &frame.batch))) return failed();
+      if (frame.token) {
+        // Marker 22 count plus exact, same-token 11/12 pairs identify generated phases and the final B.
+        const char phase_kind = (frame.phase == frame.batch ? 'B' : 'G');
+        if (!frame.phase || frame.phase > frame.batch || frame.batch > MAX_DISPLAYS_PER_PRESENT
+            || frame.kind != phase_kind || (raw_type > 1 && expected_kind != phase_kind)) return failed();
+      } else if (frame.phase || frame.batch || frame.kind != expected_kind) {
+        return failed();
+      }
+      if (keep_pending_) {
+        pending_.newest = (std::max)(pending_.newest, frame.stamp);
+        if (!pending_.received) {
+          pending_.first = frame;
+        } else {
+          pending_.others.push_back(frame);
+        }
+      }
+      ++pending_.received;
+    } else {
+      return failed();
+    }
+
+    if (pending_.received == pending_.expected && keep_pending_) {
+      const auto cost = 1u + pending_.expected;
+      const auto window = frequency_ * WINDOW_SECONDS;
+      const auto cutoff = (pending_.start > window ? pending_.start - window : 0);
+      while (!history_.empty() && (rows_ + cost > MAX_ROWS || history_.front().newest <= cutoff)) {
+        rows_ -= 1u + history_.front().expected;
+        history_.pop_front();
+      }
+      rows_ += cost;
+      history_.push_back(std::move(pending_));
+      pending_ = {};
+      keep_pending_ = false;
+      state_ = SourceState::READY;
+    }
+    return true;
+  }
+  Metrics Snapshot(uint64_t now_qpc, bool detailed = true) const {
+    Metrics result{.state = state_, .status_code = code_};
+    if (state_ != SourceState::READY || !frequency_ || !now_qpc) return result;
+    const auto window = frequency_ * WINDOW_SECONDS;
+    const auto cutoff = (now_qpc > window ? now_qpc - window : 0);
+    const auto stale = frequency_ * STALE_MILLISECONDS / 1000;
+    result.chain = chain_;
+    if (!chain_) {
+      // A process can own multiple windows and a window can own several display surfaces.
+      // A zero/missing HWND or an arbitrary "busiest chain" is never an output identity.
+      for (const auto& p : history_) {
+        if (p.newest <= cutoff || p.newest > now_qpc || p.outcome != 'S' || !p.received) continue;
+        if (result.chain && result.chain != p.chain) {
+          result.chain = 0;
+          result.ambiguous = true;
+          return result;
+        }
+        result.chain = p.chain;
+      }
+    }
+    if (!result.chain) return result;
+
+    uint64_t previous_start = 0, previous_display = 0, first_content = 0, last_content = 0;
+    uint64_t last_group = 0, active_token = 0;
+    uint32_t next_phase = 0, batch_size = 0;
+    std::unordered_set<uint64_t> started_tokens;
+    int64_t source = -1, layer = -1;
+    bool gap = false;
+    std::vector<uint64_t> intervals, latencies;
+    for (const auto& p : history_) {
+      if (p.chain != result.chain || p.newest <= cutoff || p.newest > now_qpc) continue;
+      if (hwnd_ && p.hwnd && p.hwnd != hwnd_) {
+        result.ambiguous = true;
+        break;
+      }
+      result.attributed = true;
+      // PresentMon completes presents in presentation order. Never sort inverted or
+      // duplicated display stamps into an apparently valid sequence.
+      if (p.start <= previous_start) {
+        result.ambiguous = true;
+        break;
+      }
+      previous_start = p.start;
+      if (p.start > cutoff) {
+        ++result.submitted;
+        if (p.outcome == 'S') ++result.presented;
+        if (p.outcome == 'D') ++result.discarded;
+        if (p.outcome == 'U') ++result.unresolved;
+      }
+      if (p.outcome != 'S' || !p.received) {
+        if (p.outcome != 'D' || p.received) gap = true;
+        continue;
+      }
+      uint32_t packet_base = 0, packet_generated = 0, packet_other = 0;
+      bool token_packet = false;
+      for (size_t i = 0; i < p.received; ++i) {
+        const auto& d = p.At(i);
+        if (d.stamp <= cutoff) continue;
+        if (d.layer == -2 || (d.layer >= 0 && layer >= 0 && (d.layer != layer || d.source != source))
+            || d.stamp <= previous_display) {
+          result.ambiguous = true;
+          break;
+        }
+        if (d.layer >= 0) {
+          source = d.source;
+          layer = d.layer;
+        }
+        previous_display = d.stamp;
+        if (d.token) {
+          token_packet = true;
+          if (d.phase == 1) {
+            if (!started_tokens.insert(d.token).second) {
+              result.ambiguous = true;
+              break;
+            }
+            active_token = d.token;
+            next_phase = 1;
+            batch_size = d.batch;
+          }
+          if (d.token == active_token && d.phase == next_phase && d.batch == batch_size) {
+            ++next_phase;
+            if (d.phase == batch_size) {
+              active_token = 0;
+              result.latest_complete_multiplier = batch_size;
+              ++result.complete_groups;
+              last_group = d.stamp;
+              if (detailed && d.hardware && d.input && d.input <= p.start && d.input < d.stamp) {
+                latencies.push_back(d.stamp - d.input);
+              }
+            }
+          } else {
+            active_token = 0;
+            result.latest_complete_multiplier.reset();
+          }
+        } else {
+          active_token = 0;
+        }
+        ++result.displayed;
+        if (d.hardware) ++result.hardware_displays;
+        switch (d.kind) {
+          case 'B':
+            ++packet_base;
+            ++result.base;
+
+            break;
+          case 'G':
+            ++packet_generated;
+            ++result.generated;
+            break;
+          case 'R':
+            ++packet_other;
+            ++result.repeated;
+            continue;
+          default:
+            ++packet_other;
+            ++result.unknown;
+            break;
+        }
+        if (last_content) {
+          ++result.intervals;
+          if (detailed) intervals.push_back(d.stamp - last_content);
+        } else {
+          first_content = d.stamp;
+        }
+        last_content = d.stamp;
+      }
+      if (result.ambiguous) break;
+      // One PresentEvent's explicit base + generated displays are attributable
+      // to that present. A standalone "B" cannot settle a multi-present SDK group.
+      if (token_packet) continue;
+      if (packet_base == 1 && packet_generated && !packet_other && packet_base + packet_generated == p.received) {
+        result.latest_complete_multiplier = 1 + packet_generated;
+        ++result.complete_groups;
+        last_group = previous_display;
+      } else {
+        result.latest_complete_multiplier.reset();
+      }
+    }
+    result.last_display_qpc = previous_display;
+    result.fresh = previous_display && now_qpc - previous_display <= stale;
+    if (result.ambiguous || gap || !result.fresh) {
+      result.latest_complete_multiplier.reset();
+      return result;
+    }
+    result.hardware_only = result.displayed && result.hardware_displays == result.displayed;
+    if (!last_group || now_qpc - last_group > stale) result.latest_complete_multiplier.reset();
+    if (!last_content || now_qpc - last_content > stale || !result.intervals) return result;
+    result.fps = static_cast<double>(frequency_) * result.intervals / (last_content - first_content);
+    if (result.base >= 2 && !result.unknown) {
+      result.effective_multiplier = static_cast<double>(result.base + result.generated) / result.base;
+    }
+    if (!detailed) return result;
+
+    const auto ms = 1000.0 / static_cast<double>(frequency_);
+    std::sort(intervals.begin(), intervals.end());
+    const size_t count = intervals.size();
+    result.interval_p95_ms = ms * intervals[(count * 95 + 99) / 100 - 1];
+    if (count >= 100) {
+      const size_t tail = (count + 99) / 100;
+      double total = 0.0;
+      for (size_t i = count - tail; i < count; ++i) total += static_cast<double>(intervals[i]);
+      result.one_percent_low = static_cast<double>(frequency_) * tail / total;
+    }
+    result.pcl_samples = static_cast<uint32_t>(latencies.size());
+    if (result.pcl_samples) {
+      std::sort(latencies.begin(), latencies.end());
+      const auto mid = latencies.size() / 2;
+      const auto lo = latencies[(latencies.size() - 1) / 2];
+      result.pcl_median_ms = ms * (static_cast<double>(lo) + static_cast<double>(latencies[mid] - lo) / 2.0);
+    }
+    return result;
+  }
+
+ private:
+  void Discontinue(SourceState state, uint32_t code) {
+    state_ = state;
+    code_ = code;
+    history_.clear();
+    rows_ = 0;
+    pending_ = {};
+    keep_pending_ = false;
+  }
+
+  uint32_t pid_ = 0, code_ = 0;
+  uint64_t chain_ = 0, hwnd_ = 0, frequency_ = 0;
+  SourceState state_ = SourceState::WAITING;
+  std::deque<internal::Packet> history_;
+  size_t rows_ = 0;
+  internal::Packet pending_;
+  bool keep_pending_ = false;
+};
+
+}  // namespace renodx::addons::dlss5::presentmon

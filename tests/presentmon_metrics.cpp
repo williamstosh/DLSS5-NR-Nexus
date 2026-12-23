@@ -1,0 +1,210 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+#include "../presentmon_metrics.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+namespace pm = renodx::addons::dlss5::presentmon;
+using std::to_string;
+
+namespace {
+unsigned checks = 0;
+void Check(bool condition, const char* text) {
+  ++checks;
+  if (!condition) {
+    std::fprintf(stderr, "FAIL: %s\n", text);
+    std::exit(1);
+  }
+}
+
+bool Near(std::optional<double> value, double expected) { return value && std::abs(*value - expected) < .00001; }
+
+void Start(pm::Aggregator* a, uint64_t chain = 42, uint64_t hwnd = 700) {
+  a->Reset(123, chain, hwnd);
+  Check(a->SubmitLine("NPM1 HELLO 1000000 123\r"), "pid + QPC contract");
+  Check(a->SubmitLine("NPM1 STATUS ready 0"), "ready");
+}
+
+void Present(pm::Aggregator* a, uint64_t start, char outcome, unsigned count,
+             uint64_t chain = 42, uint64_t hwnd = 700) {
+  Check(a->SubmitLine("NPM1 P " + to_string(chain) + " " + to_string(start) + " " + outcome + " "
+                      + to_string(count) + " " + to_string(hwnd) + " 1"), "present receipt");
+}
+
+void Display(pm::Aggregator* a, uint64_t start, uint64_t display, char kind,
+             const char* receipt = "O -1 -1 -1", uint64_t input = 0, uint64_t chain = 42, std::string group = {}) {
+  unsigned raw = (kind == 'B' ? 2 : kind == 'G' ? 50 : kind == 'R' ? 3 : 0);
+  Check(a->SubmitLine("NPM1 D " + to_string(chain) + " " + to_string(start) + " " + to_string(display)
+                     + " " + kind + " " + to_string(input) + " " + to_string(raw) + " " + receipt + group), "display receipt");
+}
+}  // namespace
+
+int main() {
+  pm::Aggregator a;
+  a.Reset(123, 42);
+  Check(!a.SubmitLine("NPM1 HELLO 1000000 999") && !a.Snapshot(10).attributed, "another filtered PID rejected");
+  Start(&a);
+  Present(&a, 100, 'D', 0);
+  Check(a.Snapshot(102).discarded == 1 && !a.Snapshot(102).fps, "explicit discard does not manufacture a display");
+  Present(&a, 1000, 'S', 2);
+  Display(&a, 1000, 1100, 'G', "H 0 1 92", 5, 42, " 1000 1 2");
+  Check(a.Snapshot(1200).displayed == 0, "incomplete packet is not published");
+  Display(&a, 1000, 2100, 'B', "H 0 1 93", 100, 42, " 1000 2 2");
+  Present(&a, 2500, 'S', 2);
+  Display(&a, 2500, 3100, 'G', "H 0 1 94", 0, 42, " 2000 1 2");
+  Display(&a, 2500, 4100, 'B', "H 0 1 95", 1100, 42, " 2000 2 2");
+  auto m = a.Snapshot(4200);
+  Check(m.attributed && m.fresh && m.hardware_only && m.submitted == 3 && m.presented == 2 && m.discarded == 1
+            && m.displayed == 4 && m.base == 2 && m.generated == 2 && m.complete_groups == 2, "submit/display/type coverage");
+  Check(m.latest_complete_multiplier == 2u && Near(m.effective_multiplier, 2) && Near(m.fps, 1000)
+            && m.intervals == 3 && Near(m.interval_p95_ms, 1), "multi-display receipt, actual cadence and ratio");
+  Check(m.pcl_samples == 2 && Near(m.pcl_median_ms, 2.5) && !m.one_percent_low, "only B token-to-scan PCL, no sparse 1% LOW");
+  m = a.Snapshot(4200, false);
+  Check(m.fps && !m.pcl_samples && !m.pcl_median_ms && !m.interval_p95_ms, "basic HUD skips extended statistics");
+  Present(&a, 4500, 'S', 1);
+  Display(&a, 4500, 5100, 'R', "H 0 1 96", 100);
+  Present(&a, 5200, 'S', 1);
+  Display(&a, 5200, 6100, 'U', "O -1 -1 -1", 100);
+  m = a.Snapshot(6200);
+  Check(m.displayed == 6 && m.repeated == 1 && m.unknown == 1 && !m.hardware_only && m.fps
+            && Near(m.fps, 800) && m.intervals == 4 && !m.latest_complete_multiplier
+            && !m.effective_multiplier && m.pcl_samples == 2, "repeated scan excluded; unclassified counted only as OS receipt");
+  Check(!a.Snapshot(2'000'000).fps && !a.Snapshot(2'000'000).fresh, "cached output expires");
+  Check(!a.Snapshot(5'000'000).submitted && !a.Snapshot(5'000'000).attributed, "empty window does not claim target");
+
+  Start(&a);
+  Present(&a, 10, 'S', 1);
+  Display(&a, 10, 20, 'B', "O 0 0 10", 1);
+  Present(&a, 30, 'S', 1);
+  Display(&a, 30, 60, 'B', "O 0 0 20", 12);
+  m = a.Snapshot(60);
+  Check(Near(m.fps, 25000) && Near(m.effective_multiplier, 1) && !m.pcl_samples && !m.latest_complete_multiplier,
+        "OS estimate cannot be physical PCL, standalone base frames do not establish a logical group");
+  Present(&a, 70, 'S', 1);
+  Display(&a, 70, 80, 'B', "H 0 1 22");
+  Check(a.Snapshot(90).ambiguous && !a.Snapshot(90).fps && !a.Snapshot(90).pcl_median_ms,
+        "overlapping physical layers are not interleaved");
+  Check(a.SubmitLine("NPM1 STATUS lost 3") && !a.Snapshot(95).attributed
+            && a.Snapshot(95).state == pm::SourceState::LOST, "loss barrier invalidates all previous samples");
+  Present(&a, 100, 'S', 1);
+  Display(&a, 100, 110, 'B');
+  Check(a.Snapshot(110).displayed == 1 && !a.Snapshot(110).fps, "loss recovery requires a new interval");
+
+  Start(&a);
+  Present(&a, 200, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 200 250 G 0 0 H 0 1 8 77 1 3"), "unknown frame type refined by strict token/phase");
+  Present(&a, 300, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 300 380 G 0 1 H 0 1 9 77 2 3"), "explicit second phase");
+  Present(&a, 400, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 400 500 B 100 0 H 0 1 10 77 3 3"), "strict final base frame");
+  m = a.Snapshot(505);
+  Check(m.latest_complete_multiplier == 3u && m.complete_groups == 1 && m.generated == 2 && m.base == 1
+            && Near(m.pcl_median_ms, .4), "physically observed token group across native presents, not an estimate");
+  Present(&a, 600, 'S', 1);
+  Display(&a, 600, 610, 'G', "H 0 1 11", 0, 42, " 88 1 3");
+  Present(&a, 650, 'S', 1);
+  Display(&a, 650, 660, 'B', "H 0 1 12", 20, 42, " 88 3 3");
+  m = a.Snapshot(680);
+  Check(m.complete_groups == 1 && !m.latest_complete_multiplier && m.pcl_samples == 1,
+        "missing phase never yields a complete SDK group or physical base PCL");
+  Present(&a, 700, 'S', 1);
+  Display(&a, 700, 710, 'G', "H 0 1 13", 0, 42, " 77 1 3");
+  Check(a.Snapshot(715).ambiguous && !a.Snapshot(715).pcl_median_ms, "SDK token reuse invalidates duplicate group");
+  Start(&a);
+  Present(&a, 100, 'S', 2);
+  Display(&a, 100, 120, 'G');
+  Display(&a, 100, 130, 'B');
+  Check(a.Snapshot(135).latest_complete_multiplier == 2u && a.Snapshot(135).complete_groups == 1,
+        "one present with explicit typed base/generated remains observable without vendor tokens");
+
+  Start(&a, 0);
+  Present(&a, 100, 'S', 1, 11, 0);
+  Display(&a, 100, 110, 'B', "O -1 -1 -1", 0, 11);
+  Check(!a.Snapshot(115).attributed, "single PID-wide chain is insufficient without target window");
+  Present(&a, 200, 'S', 1, 11, 700);
+  Display(&a, 200, 210, 'B', "O -1 -1 -1", 0, 11);
+  Present(&a, 300, 'S', 1, 33, 900);
+  Display(&a, 300, 310, 'B', "O -1 -1 -1", 0, 33);
+  Present(&a, 400, 'S', 1, 11, 700);
+  Display(&a, 400, 410, 'B', "O -1 -1 -1", 0, 11);
+  m = a.Snapshot(415);
+  Check(m.chain == 11 && m.displayed == 2 && m.attributed && Near(m.fps, 5000), "other window is isolated");
+  Present(&a, 500, 'S', 1, 33, 700);
+  Display(&a, 500, 510, 'B', "O -1 -1 -1", 0, 33);
+  Check(a.Snapshot(520).ambiguous && !a.Snapshot(520).fps, "competing chain on same HWND is unresolved");
+  a.Retarget(33, 700);
+  Check(!a.Snapshot(525).attributed, "reused target/epoch starts empty");
+  Present(&a, 600, 'S', 2, 33);
+  Display(&a, 600, 620, 'G', "O -1 -1 -1", 0, 33);
+  a.Retarget(11, 700);
+  Display(&a, 600, 630, 'B', "O -1 -1 -1", 0, 33);
+  Check(!a.Snapshot(635).attributed, "retarget in mid-packet does not leak old observations");
+
+  Start(&a);
+  Present(&a, 100, 'S', 2);
+  Display(&a, 100, 130, 'G');
+  Display(&a, 100, 120, 'B');
+  Check(a.Snapshot(140).ambiguous && !a.Snapshot(140).fps, "inverted source observations are not sorted into plausible FPS");
+  Start(&a);
+  Present(&a, 10, 'S', 2);
+  Display(&a, 10, 50, 'B', "O -2 -2 -1");
+  Display(&a, 10, 55, 'G');
+  Check(a.Snapshot(60).ambiguous && !a.Snapshot(60).latest_complete_multiplier, "collector-reported plane ambiguity");
+  Start(&a);
+  Present(&a, 100, 'S', 1);
+  Check(!a.SubmitLine("NPM1 D 42 100 110 B 0 0 O -1 -1 -1") && !a.Snapshot(120).fps,
+        "NotSet must remain unknown rather than inferred as application frame");
+  Start(&a);
+  Present(&a, 100, 'S', 2);
+  Display(&a, 100, 110, 'B');
+  Check(!a.SubmitLine("NPM1 P 42 200 S 0 700 1") && !a.Snapshot(250).attributed,
+        "truncated packet is explicit failure, never contaminates successor");
+  Start(&a);
+  Present(&a, 100, 'U', 0);
+  Present(&a, 210, 'S', 0);
+  m = a.Snapshot(220);
+  Check(m.submitted == 2 && m.unresolved == 1 && m.presented == 1 && !m.displayed && !m.fps,
+        "unresolved and upstream-presented without timestamps are not discards or display receipts");
+  Check(a.SubmitLine("NPM1 STATUS denied 5") && a.Snapshot(225).state == pm::SourceState::DENIED
+            && a.Snapshot(225).status_code == 5 && !a.Snapshot(225).submitted, "access denied invalidates old readings");
+
+  Start(&a);
+  uint64_t stamp = 1000;
+  for (int i = 0; i < 101; ++i) {
+    if (i) stamp += (i == 99 ? 9000 : 1000);
+    Present(&a, stamp - 10, 'S', 1);
+    Display(&a, stamp - 10, stamp, 'B');
+  }
+  m = a.Snapshot(stamp + 1);
+  Check(m.intervals == 100 && Near(m.fps, 100000.0 / 108) && Near(m.one_percent_low, 1000.0 / 9)
+            && Near(m.interval_p95_ms, 1), "average FPS, reciprocal mean worst 1% and nearest-rank P95 are distinct");
+
+  // Much faster than a typical game: verify the fixed event cap, including when timestamps cannot age out.
+  Start(&a);
+  for (uint64_t i = 1; i <= 5000; ++i) {
+    Present(&a, i * 10, 'S', 1);
+    Display(&a, i * 10, i * 10 + 1, 'B');
+  }
+  m = a.Snapshot(50'002);
+  Check(m.submitted == pm::Aggregator::MAX_ROWS / 2 && m.base == m.submitted
+            && m.intervals == m.base - 1 && Near(m.fps, 100000), "cap evicts entire packets");
+
+  for (bool detailed : {false, true}) {
+    uint64_t checksum = 0;
+    const auto begin = std::chrono::steady_clock::now();
+    for (uint64_t i = 0; i < 512; ++i) {
+      const auto observed = a.Snapshot(50'002 + i, detailed);
+      checksum += observed.intervals + observed.one_percent_low.has_value();
+    }
+    const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
+    std::printf("CPU synthetic 2048 presents: %s %.2f us/snapshot (checksum %llu)\n",
+                (detailed ? "detail" : "headline"), elapsed / 512.0, static_cast<unsigned long long>(checksum));
+  }
+  std::printf("PASS: %u checks\n", checks);
+}
