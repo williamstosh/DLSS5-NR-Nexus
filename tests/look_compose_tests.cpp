@@ -739,6 +739,91 @@ int wmain(int argc, wchar_t** argv) {
     const auto range_history = ReadHistory(gpu, b.Get());
     Check((range_history[kTarget * 3 + 2] & (1u << 31u)) == 0u, "range rejection clears edit-valid history");
     std::cout << "WARP chain physical format: FP16=" << float_value << ", UNORM exact RGBA Raw\n";
+    // Captured FP16 inputs reach the normal Resolve entry without model calls or a CPU codec replica.
+    const auto resolve_path = std::filesystem::path(argv[1]).parent_path() / "v6_resolve.cs_5_1.hlsl";
+    const HRESULT resolve_compile = D3DCompileFromFile(resolve_path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "cs_5_1", D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, bytes.ReleaseAndGetAddressOf(),
+        diagnostics.ReleaseAndGetAddressOf());
+    if (diagnostics) std::cerr << static_cast<const char*>(diagnostics->GetBufferPointer()) << '\n';
+    Check(SUCCEEDED(resolve_compile), "production HDR Resolve compile");
+    const D3D12_DESCRIPTOR_RANGE resolve_ranges[]{
+        {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 6},
+        {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = 1}};
+    const D3D12_ROOT_PARAMETER resolve_parameters[]{
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &resolve_ranges[0]}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &resolve_ranges[1]}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 28}}};
+    const D3D12_ROOT_SIGNATURE_DESC resolve_signature{.NumParameters = 3, .pParameters = resolve_parameters};
+    Check(SUCCEEDED(D3D12SerializeRootSignature(&resolve_signature, D3D_ROOT_SIGNATURE_VERSION_1,
+        root_bytes.ReleaseAndGetAddressOf(), diagnostics.ReleaseAndGetAddressOf())), "HDR Resolve test root signature");
+    ComPtr<ID3D12RootSignature> resolve_root;
+    Check(SUCCEEDED(gpu.device->CreateRootSignature(0, root_bytes->GetBufferPointer(), root_bytes->GetBufferSize(),
+        IID_PPV_ARGS(&resolve_root))), "HDR Resolve root");
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC resolve_desc{.pRootSignature = resolve_root.Get(),
+        .CS = {bytes->GetBufferPointer(), bytes->GetBufferSize()}};
+    ComPtr<ID3D12PipelineState> resolve_program;
+    Check(SUCCEEDED(gpu.device->CreateComputePipelineState(&resolve_desc, IID_PPV_ARGS(&resolve_program))), "HDR Resolve pipeline");
+    using HalfPixel = std::array<uint16_t, 4>;
+    using Pair = std::array<std::array<float, 4>, 2>;
+    for (const bool display : {false, true}) {
+      const float unit = display ? 1.f : 10000.f;
+      const auto half_gray = XMConvertFloatToHalf(.5f / 10000.f);
+      const HalfPixel source = display ? HalfPixel{XMConvertFloatToHalf(39.84375f), XMConvertFloatToHalf(-2.98828125f),
+          XMConvertFloatToHalf(-.435486f), 0x3c00} : HalfPixel{half_gray, half_gray, half_gray, 0x3c00};
+      const HalfPixel p = display ? HalfPixel{0x3558, 0, 0, 0x3c00} : HalfPixel{0x226c, 0x226c, 0x226c, 0x3c00};
+      const HalfPixel n0 = display ? HalfPixel{0, 0, 0, 0x3c00} : HalfPixel{0x266c, 0x2083, 0x226c, 0x3c00};
+      const HalfPixel n1 = display ? n0 : HalfPixel{0x266c, 0x2084, 0x226c, 0x3c00};
+      auto originals = Upload(gpu, 2, 1, kOutput, std::vector<HalfPixel>{source, source});
+      auto proxies = Upload(gpu, 2, 1, kOutput, std::vector<HalfPixel>{p, p});
+      auto neurals = Upload(gpu, 2, 1, kOutput, std::vector<HalfPixel>{n0, n1});
+      for (UINT index = 0; index < 6; ++index) srv(index, index == 1 ? proxies.Get() : index == 2 ? neurals.Get() : originals.Get());
+      auto read_desc = originals->GetDesc();
+      read_desc.Format = kColor;  // Observe the sign before the subsequent work-surface or PQ quantization.
+      auto observed = DefaultUav(gpu, read_desc);
+      const auto readback = gpu.CreateTextureTransfer(observed.Get());
+      const D3D12_UNORDERED_ACCESS_VIEW_DESC observed_view{.Format = kColor, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+      gpu.device->CreateUnorderedAccessView(observed.Get(), nullptr, &observed_view, cpu_at(6));
+      std::array<Pair, 2> nits{};
+      for (UINT enabled = 0; enabled <= 1; ++enabled) {
+        std::array<uint32_t, 28> c{2, 1, 2, 1, 0, 0, 2, 1, 2, 1};
+        c[10] = std::bit_cast<uint32_t>(display ? 515.f / unit : .0515113f);
+        c[12] = c[13] = c[20] = std::bit_cast<uint32_t>(1.f);
+        c[16] = display ? 1u : 0u;
+        c[21] = std::bit_cast<uint32_t>(static_cast<float>(enabled));
+        c[27] = std::bit_cast<uint32_t>(203.f / unit);
+        gpu.list->SetComputeRootSignature(resolve_root.Get());
+        gpu.list->SetPipelineState(resolve_program.Get());
+        gpu.list->SetDescriptorHeaps(1, heap.GetAddressOf());
+        gpu.list->SetComputeRootDescriptorTable(0, gpu_at(0));
+        gpu.list->SetComputeRootDescriptorTable(1, gpu_at(6));
+        gpu.list->SetComputeRoot32BitConstants(2, static_cast<UINT>(c.size()), c.data(), 0);
+        gpu.list->Dispatch(1, 1, 1);
+        gpu.Transition(observed.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(observed.Get(), readback);
+        gpu.Transition(observed.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.Submit();
+        const auto raw = gpu.ReadTexture(readback);
+        Check(raw.size() == sizeof(Pair), "HDR Resolve FP32 pair readback");
+        std::memcpy(nits[enabled].data(), raw.data(), raw.size());
+        for (auto& pixel : nits[enabled]) for (UINT channel = 0; channel < 3; ++channel) pixel[channel] *= unit;
+      }
+      const auto luma = [](const std::array<float, 4>& rgb) { return .212639f * rgb[0] + .715169f * rgb[1] + .072192f * rgb[2]; };
+      if (display) {
+        const float reference = luma(nits[0][0]);
+        std::cout << "HDR Resolve FP16 signed Y nit: raw=" << reference << " protected=" << luma(nits[1][0]) << '\n';
+        Check(reference < -.001f, "valid Display model result is signed before protection");
+        for (UINT i = 0; i < 3; ++i) Equal(nits[1][0][i], nits[0][0][i], .00002f, "midrange signed Display edit survives unchanged");
+      } else {
+        const float source_nits = XMConvertHalfToFloat(half_gray) * unit;
+        const float low = luma(nits[0][0]) - source_nits;
+        const float high = luma(nits[0][1]) - source_nits;
+        std::cout << "HDR Resolve FP16 near-isoluma: raw deltaY nit=" << low << ',' << high << " protected R nit="
+                  << nits[1][0][0] << ',' << nits[1][1][0] << '\n';
+        Check(low < 0.f && high > 0.f && high - low < .0005f, "adjacent FP16 neural entries straddle zero luminance edit");
+        Check(nits[1][0][0] > source_nits + .01f, "near-isoluma model chroma is retained");
+        for (UINT i = 0; i < 3; ++i) Equal(nits[1][0][i], nits[1][1][i], .001f, "adjacent FP16 model colors stay continuous");
+      }
+    }
     TestStatusReceipts();
     TestGroupSelection(gpu, argv[2]);
     CheckDebug(validation.Get());
