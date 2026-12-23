@@ -643,7 +643,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       // Seed both the settings and the normalized route as a new game configuration would.
       const auto seed = renodx::addons::dlss5::fg_route_config::Route{static_cast<uint32_t>(fixture_engine),
           static_cast<uint32_t>(runtime::kSetDlssMfgModel.Get())};
-      check(runtime::SaveFgRouteSelection(seed), "the isolated snapshot route is saved before the simulated window starts");
+      runtime::LoadConfiguration();
+      const auto loaded = runtime::ReadFgRouteIntent().route;
+      check(loaded.backend == seed.backend && (loaded.backend != 3 || loaded.model == seed.model),
+            "the cold load sees the algorithm and active model seeded for this window");
       if (fg_dlss_mfg_snapshot) {
         fg_native.emplace();
       }
@@ -1320,7 +1323,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         if (dropdown) return popup_option(name);
         // Clipped segment buttons still emit ItemAdd, but not their label.
         const auto option = items.find(ImHashStr(ui::Tr(name), 0, value_id));
-        if (option == items.end()) std::fprintf(stderr, "scenario=%s setting=%s missing option=%s B=%g M=%g\\n",
+        if (option == items.end()) std::fprintf(stderr, "scenario=%s setting=%s missing option=%s B=%g M=%g\n",
             scenario.id.c_str(), setting.key, name, runtime::kSetIndependentDxgiBackend.Get(), runtime::kSetDlssMfgModel.Get());
         check(option != items.end(), "the production option exists before scrolling it into view");
         return option->second;
