@@ -152,7 +152,10 @@ class Aggregator {
           || !Decimal(fields[5], &pending_.expected) || pending_.expected > MAX_DISPLAYS_PER_PRESENT
           || !Decimal(fields[6], &pending_.hwnd) || !Decimal(fields[7], &mode)) return failed();
       pending_.newest = pending_.start;
-      keep_pending_ = pending_.chain && (chain_ ? chain_ == pending_.chain : (hwnd_ && hwnd_ == pending_.hwnd));
+      // A registered COM identity can be a wrapper rather than the native ETW
+      // swapchain. Retain window evidence (including conflicts), as well as the
+      // exact address candidate even when ETW cannot supply its HWND.
+      keep_pending_ = pending_.chain && (chain_ == pending_.chain || (hwnd_ && pending_.hwnd));
     } else if (type == "D") {
       internal::Display frame{};
       uint64_t chain = 0, start = 0, present_id = 0;
@@ -220,12 +223,17 @@ class Aggregator {
     const auto window = frequency_ * WINDOW_SECONDS;
     const auto cutoff = (now_qpc > window ? now_qpc - window : 0);
     const auto stale = frequency_ * STALE_MILLISECONDS / 1000;
-    result.chain = chain_;
-    if (!chain_) {
-      // A process can own multiple windows and a window can own several display surfaces.
-      // A zero/missing HWND or an arbitrary "busiest chain" is never an output identity.
+    for (const auto& p : history_) {
+      if (p.chain == chain_ && p.newest > cutoff && p.newest <= now_qpc) {
+        result.chain = chain_;
+        break;
+      }
+    }
+    if (!result.chain && hwnd_) {
+      // Exact ETW identity takes precedence. If that address is absent, only
+      // a uniquely displayed chain explicitly belonging to this HWND qualifies.
       for (const auto& p : history_) {
-        if (p.newest <= cutoff || p.newest > now_qpc || p.outcome != 'S' || !p.received) continue;
+        if (p.hwnd != hwnd_ || p.newest <= cutoff || p.newest > now_qpc || p.outcome != 'S' || !p.received) continue;
         if (result.chain && result.chain != p.chain) {
           result.chain = 0;
           result.ambiguous = true;

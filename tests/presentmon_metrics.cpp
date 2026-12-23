@@ -185,6 +185,39 @@ int main() {
   Display(&a, 600, 630, 'B', "O -1 -1 -1", 0, 33);
   Check(!a.Snapshot(635).attributed, "retarget in mid-packet does not leak old observations");
 
+  Start(&a, 42);
+  Present(&a, 100, 'S', 1, 11, 700);
+  Display(&a, 100, 110, 'B', "O -1 -1 -1", 0, 11);
+  Present(&a, 200, 'S', 1, 11, 700);
+  Display(&a, 200, 210, 'B', "O -1 -1 -1", 0, 11);
+  m = a.Snapshot(215);
+  Check(m.chain == 11 && m.attributed && Near(m.fps, 10000),
+        "registered wrapper identity absent from ETW may use the uniquely associated HWND chain");
+  Present(&a, 300, 'S', 1, 33, 700);
+  Display(&a, 300, 310, 'B', "O -1 -1 -1", 0, 33);
+  Check(a.Snapshot(315).ambiguous && !a.Snapshot(315).fps, "wrapper fallback rejects competing HWND chains");
+  Present(&a, 400, 'S', 1, 42, 0);
+  Display(&a, 400, 410, 'B');
+  Present(&a, 500, 'S', 1, 42, 0);
+  Display(&a, 500, 510, 'B');
+  m = a.Snapshot(515);
+  Check(m.chain == 42 && !m.ambiguous && m.displayed == 2 && Near(m.fps, 10000),
+        "an actual matching ETW chain wins, including explicit native identity without HWND");
+  Present(&a, 600, 'U', 0, 42, 900);
+  Check(a.Snapshot(615).ambiguous && !a.Snapshot(615).fps, "matching native address with conflicting HWND invalidates output");
+  Start(&a, 42);
+  Present(&a, 100, 'S', 1, 11, 700);
+  Display(&a, 100, 110, 'B', "O -1 -1 -1", 0, 11);
+  Present(&a, 200, 'S', 1, 11, 700);
+  Display(&a, 200, 210, 'B', "O -1 -1 -1", 0, 11);
+  Present(&a, 300, 'U', 0, 11, 900);
+  Check(a.Snapshot(315).ambiguous && !a.Snapshot(315).fps,
+        "an apparent unique HWND chain also seen on a different window is not a unique output");
+  Start(&a, 42);
+  Present(&a, 100, 'S', 1, 11, 0);
+  Display(&a, 100, 110, 'B', "O -1 -1 -1", 0, 11);
+  Check(!a.Snapshot(115).attributed, "a mismatching native hint does not turn a PID-only chain into attribution");
+
   Start(&a);
   Present(&a, 100, 'S', 2);
   Display(&a, 100, 130, 'G');

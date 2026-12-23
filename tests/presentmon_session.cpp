@@ -45,7 +45,7 @@ int wmain(int argc, wchar_t** argv) {
   const auto name = L"Local\\NR-Nexus-PM-test-" + std::to_wstring(GetCurrentProcessId());
   HANDLE stopped = CreateEventW(nullptr, FALSE, FALSE, name.c_str());
   pm::client::Attach(GetModuleHandleW(nullptr));
-  pm::client::Target target{.chain=7,.hwnd=19,.epoch=1,.detailed=true};
+  pm::client::Target target{.chain=47,.hwnd=19,.epoch=1,.detailed=true};  // Proxy identity, not ETW's native address.
   const auto await = [&](const auto& condition) {
     for (unsigned n=0; n!=200; ++n) {
       const auto reading=pm::client::Observe(target);
@@ -54,14 +54,15 @@ int wmain(int argc, wchar_t** argv) {
     }
     return false;
   };
-  if (!await([](const auto& m) {return m.attributed && m.fresh && m.fps && *m.fps>99.9 && *m.fps<100.1 && !m.latest_complete_multiplier;})) return 2;
+  if (!await([](const auto& m) {return m.chain==7 && m.attributed && m.fresh && m.fps && *m.fps>99.9 && *m.fps<100.1 && !m.latest_complete_multiplier;})) return 2;
   SetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE","denied");
   target.detailed = false;  // Change the subscribed providers without overlapping old/new loggers.
   if (!await([](const auto& m) {return m.state==pm::SourceState::DENIED && !m.fps;})) return 6;
   if (WaitForSingleObject(stopped,1500)!=WAIT_OBJECT_0) return 3;
   SetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE",nullptr);
   pm::client::Stop();
-  if (!await([](const auto& m) {return m.attributed && m.fps;})) return 7;  // Same target, new session.
+  target.chain = 7;
+  if (!await([](const auto& m) {return m.chain==7 && m.attributed && m.fps;})) return 7;  // Exact native identity, new session.
   if (WaitForSingleObject(stopped,1500)!=WAIT_OBJECT_0) return 8;
   pm::client::Stop();
   SetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE","denied");
