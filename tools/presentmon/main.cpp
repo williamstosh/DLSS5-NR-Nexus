@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../../presentmon_trace_ownership.hpp"
 #include "buffer_sink.hpp"
 #include "native_scan.hpp"
 #include "PresentMonTraceConsumer.hpp"
@@ -19,6 +20,7 @@
 #include <vector>
 
 namespace nexus {
+GUID session_guid{};
 std::atomic<bool> stopping{}, pipe_failed{};
 std::map<PresentKey, std::shared_ptr<PresentEvent>> pending;
 std::map<uint64_t, uint64_t> last_emitted;
@@ -312,6 +314,10 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
       }
       target_pid = pid;
+    } else if (arg == L"--session-id" && i + 1 < argc && IsEqualGUID(session_guid, GUID{})) {
+      const std::wstring_view token(argv[++i]);
+      if (token.size() != 38 || token.front() != L'{' || token.back() != L'}'
+          || FAILED(CLSIDFromString(token.data(), &session_guid)) || IsEqualGUID(session_guid, GUID{})) return 2;
     } else if (arg == L"--etl" && !etl && i + 1 < argc) {
       etl = argv[++i];
     } else if (arg == L"--pcl") {
@@ -338,17 +344,14 @@ int wmain(int argc, wchar_t** argv) {
       return 1;
     }
   }
-  GUID guid{};
-  if (FAILED(CoCreateGuid(&guid))) {
+  if (IsEqualGUID(session_guid, GUID{}) && FAILED(CoCreateGuid(&session_guid))) {
     status("failed", ERROR_GEN_FAILURE);
     if (target) {
       CloseHandle(target);
     }
     return 1;
   }
-  wchar_t id[40]{};
-  StringFromGUID2(guid, id, ARRAYSIZE(id));
-  const std::wstring session_name = L"NRNexus.PM." + std::to_wstring(target_pid) + L"." + std::to_wstring(GetCurrentProcessId()) + L"." + id;
+  const auto session_name = renodx::addons::dlss5::presentmon::ownership::Name(target_pid, GetCurrentProcessId(), session_guid);
   PMTraceConsumer consumer;
   consumer.mFilteredProcessIds = true;
   consumer.AddTrackedProcessForFiltering(target_pid);

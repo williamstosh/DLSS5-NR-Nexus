@@ -1,5 +1,5 @@
 # CPU-only process, pipe and module lifecycle; no ETW permission or GPU required.
-param([string]$OutputDirectory)
+param([string]$OutputDirectory,[string]$RealCollector)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'test-support.ps1')
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -31,9 +31,15 @@ try {
         $peer = Join-Path $out 'NR-Nexus/monitor/nexus-presentmon.exe'
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($peer)) | Out-Null
         Register-TestDisposable $out $peer
-        New-Item -ItemType HardLink -Path $peer -Target $exe | Out-Null
-        & $exe
-        if ($LASTEXITCODE) { throw "Session assertions failed: $LASTEXITCODE" }
+        if ($RealCollector) {
+            $collector = (Resolve-Path -LiteralPath $RealCollector).Path
+            Add-TestReadOnlyInputLink -Directory $out -Source $collector -Destination $peer | Out-Null
+            & (Join-Path $root 'tools/presentmon/test-lifetime.ps1') -Executable $peer -ClientHost $exe
+        } else {
+            New-Item -ItemType HardLink -Path $peer -Target $exe | Out-Null
+            & $exe
+            if ($LASTEXITCODE) { throw "Session assertions failed: $LASTEXITCODE" }
+        }
         Complete-TestOutput $out -Outcome Passed
     } catch {
         Complete-TestOutput $out -Outcome Failed

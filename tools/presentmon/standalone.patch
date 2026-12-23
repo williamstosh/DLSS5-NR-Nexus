@@ -152,10 +152,11 @@
      mPMConsumer->mIsRealtimeSession = mIsRealtimeSession;
  
      // If we're not reading an ETL, start a realtime trace session with the
-@@ -498,6 +476,7 @@
+@@ -498,6 +476,8 @@
          sessionProps.BufferSize = 64;                                // Buffer size in KB
          sessionProps.MinimumBuffers = 256;                           // Minimum number of buffers allocated for the session's buffer pool
          sessionProps.MaximumBuffers = 1024;                             // Maximum number of buffers (0 = no limit)
++        sessionProps.Wnode.Guid = nexus::session_guid;
 +        sessionProps.FlushTimer = 1;                                 // Seconds: release partially filled realtime buffers
  
          auto status = StartTraceW(&mSessionHandle, sessionName, &sessionProps);

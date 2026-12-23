@@ -105,3 +105,5 @@ transport diagnostics, not frame samples. When the processed watermark is
 more than 500ms behind the live clock, the controller requests a flush on its
 own ETW session, at most once per 250ms. The event timestamps and consumer
 freshness limits are unchanged.
+
+The game-side subscription supplies a unique trace GUID. If its collector exits unexpectedly, only the matching process/GUID session is retired. Run `tests/run-presentmon-session.ps1 -RealCollector <path-to-packaged-helper>` with ETW access to exercise forced collector exit alongside two independent subscribers.

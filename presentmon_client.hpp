@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "presentmon_metrics.hpp"
+#include "presentmon_trace_ownership.hpp"
 
 namespace renodx::addons::dlss5::presentmon::client {
 
@@ -71,6 +72,7 @@ inline DWORD WINAPI Work(void* parameter) {
     const auto run = [&]() {
       struct Session {
         Handle input, output, child;
+        GUID trace_id{};
         std::string line;
         uint64_t sampled = 0;
         uint64_t started = 0;
@@ -82,22 +84,22 @@ inline DWORD WINAPI Work(void* parameter) {
         uint64_t records = 0;
         std::array<char, 240> rejected{};
 
-        ~Session() {
-          input.Close();
-          output.Close();
-          // Shutdown is entirely off the render thread; our child owns the ETW stop.
-          if (child.value) WaitForSingleObject(child.value, 3000);
-        }
-        bool Close() {
-          // EOF releases the collector's own ETW session. Never terminate arbitrary
-          // loggers or run session-stop commands against a shared PresentMon session.
+        bool Close(DWORD timeout = 100, bool final = false) {
           input.Close();
           output.Close();
           line.clear();
-          if (child.value && WaitForSingleObject(child.value, 100) == WAIT_TIMEOUT) return false;
+          if (!child.value) return true;
+          if (WaitForSingleObject(child.value, timeout) != WAIT_OBJECT_0) {
+            if (!final) return false;
+            // The child is privately spawned. A stuck subscriber must not keep a
+            // logger alive after its last owner unloads.
+            if (!TerminateProcess(child.value, ERROR_CANCELLED) || WaitForSingleObject(child.value, 3000) != WAIT_OBJECT_0) return false;
+          }
+          ownership::Retire(GetCurrentProcessId(), GetProcessId(child.value), trace_id);
           child.Close();
           return true;
         }
+        ~Session() { Close(3000, true); }
       } s;
       for (;;) {
         AcquireSRWLockExclusive(&state.lock);
@@ -132,12 +134,15 @@ inline DWORD WINAPI Work(void* parameter) {
           std::wstring path(32768, L'\0');
           const auto n = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
           DWORD error = 0;
-          if (n == 0 || n >= path.size()) {
+          if (FAILED(CoCreateGuid(&s.trace_id))) {
+            error = ERROR_GEN_FAILURE;
+          } else if (n == 0 || n >= path.size()) {
             error = n == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
           } else {
             path.resize(n);
             const auto exe = std::filesystem::path(path).parent_path() / L"NR-Nexus" / L"monitor" / L"nexus-presentmon.exe";
             std::wstring command = L"\"" + exe.wstring() + L"\" --pid " + std::to_wstring(GetCurrentProcessId());
+            command += L" --session-id " + ownership::Token(s.trace_id);
             if (target.detailed) command += L" --pcl";
             SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
             Handle child_in, child_out, child_err;
@@ -234,8 +239,8 @@ inline DWORD WINAPI Work(void* parameter) {
               }
             }
           }
-          if (s.failed) s.Close();
         }
+        if (s.failed && s.child.value) s.Close();
 
         if (now - s.sampled >= 100 || s.sampled == 0) {
           s.sampled = now;

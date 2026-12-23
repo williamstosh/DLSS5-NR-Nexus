@@ -41,6 +41,24 @@ int Peer(DWORD target) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+  if (argc == 2 && std::wstring_view(argv[1]) == L"--live-target") {
+    pm::client::Attach(GetModuleHandleW(nullptr));
+    pm::client::Target capture{.chain=1,.hwnd=1,.epoch=1};
+    DWORD available = 0;
+    while (PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &available, nullptr)) {
+      pm::client::Observe(capture);
+      Sleep(20);
+    }
+    pm::client::Stop(true);
+    for (unsigned i=0; i<400; ++i) {
+      AcquireSRWLockShared(&pm::client::internal::state.lock);
+      const bool running = pm::client::internal::state.running;
+      ReleaseSRWLockShared(&pm::client::internal::state.lock);
+      if (!running) return 0;
+      Sleep(20);
+    }
+    return 20;
+  }
   if (argc >= 3 && std::wcscmp(argv[1],L"--pid")==0) return Peer(std::wcstoul(argv[2],nullptr,10));
   const auto name = L"Local\\NR-Nexus-PM-test-" + std::to_wstring(GetCurrentProcessId());
   HANDLE stopped = CreateEventW(nullptr, FALSE, FALSE, name.c_str());
