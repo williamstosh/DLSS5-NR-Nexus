@@ -3,7 +3,7 @@
 ## Intel PresentMon (portable display telemetry)
 
 - Source: [GameTechDev/PresentMon v2.6.1](https://github.com/GameTechDev/PresentMon/tree/v2.6.1), pinned to `95d0312ab564d89f4b98278a3501ba347259f6cb`.
-- License: MIT; original copyright and SPDX headers remain in the downloaded source files. The upstream license is preserved at [tools/presentmon/LICENSE-PresentMon.txt](tools/presentmon/LICENSE-PresentMon.txt) and distributed beside `NR-Nexus/monitor/nexus-presentmon.exe`.
+- License: MIT. Upstream source headers include `Copyright (C) 2017-2026 Intel Corporation` and `Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved`; the original copyright and SPDX headers remain in the downloaded source files. The upstream license is preserved at [tools/presentmon/LICENSE-PresentMon.txt](tools/presentmon/LICENSE-PresentMon.txt) and distributed beside `NR-Nexus/monitor/nexus-presentmon.exe`.
 - Files: pinned PresentData, ETW headers and required CommonUtilities sources are verified by `tools/presentmon/upstream.lock.json`. The standalone patch and narrow Nexus adapter in `tools/presentmon/` compile them into a private, statically linked collector; the installed PresentMon service, capture GUI and their dependencies are not bundled.
 - Adaptations: standalone support and output records for per-process and swapchain display timing, display identity, frame classification and latency evidence. No upstream code is fetched at game runtime.
 
