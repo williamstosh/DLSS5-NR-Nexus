@@ -159,7 +159,7 @@ int wmain(int argc, wchar_t** argv) {
     ComPtr<ID3D12PipelineState> pipeline;
     Check(SUCCEEDED(gpu.device->CreateComputePipelineState(&pipe_desc, IID_PPV_ARGS(&pipeline))), "pipeline");
     constexpr size_t kCaseCount = 16;
-    constexpr UINT64 kBytes = 64 * kCaseCount;
+    constexpr UINT64 kBytes = 64 * kCaseCount + 4 * 16;
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     const D3D12_RESOURCE_DESC result_desc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = kBytes,
         .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
@@ -227,6 +227,19 @@ int wmain(int argc, wchar_t** argv) {
         equal(at(i, 9), -1.f / 3.f, .0011f, "negative HDR guide mean preserved");
         equal(at(i, 10), 2.375f / 3.375f, .0011f, "unclipped HDR guide highlight");
       }
+    }
+    const auto hdr = [&](size_t sample, size_t channel) {
+      return std::bit_cast<float>(mapped[kCaseCount * 16 + sample * 4 + channel]);
+    };
+    std::cout << "HDR chroma +/-0.0001 nit: R=" << hdr(0, 0) << "/" << hdr(1, 0)
+              << "; 12 nit to signed RGB: R=" << hdr(2, 0) << "/" << hdr(3, 0) << '\n';
+    Check(hdr(0, 3) < 0.f && hdr(1, 3) > 0.f, "near-isoluminant color edits straddle zero luminance change");
+    Check(hdr(0, 0) > .5f && hdr(1, 0) > .5f, "the shadow accepts a chroma edit in both luminance directions");
+    constexpr std::array signed_target{-2.f, -.5f, 1.f};
+    for (size_t c = 0; c < signed_target.size(); ++c) {
+      equal(hdr(0, c), hdr(1, c), .001f, "crossing zero luminance change keeps the shadow color continuous");
+      equal(hdr(2, c), signed_target[c], tol, "direct midtone edit preserves signed scRGB");
+      equal(hdr(3, c), signed_target[c], tol, "transported midtone edit preserves signed scRGB");
     }
     readback->Unmap(0, nullptr);
     for (UINT64 i = 0; i < validation->GetNumStoredMessagesAllowedByRetrievalFilter(); ++i) {

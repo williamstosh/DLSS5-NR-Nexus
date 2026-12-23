@@ -26,7 +26,8 @@ try {
     $object = Join-Path $OutputDirectory 'look_accumulation_tests.obj'
     $dependencies = Join-Path $OutputDirectory 'dependencies.json'
     $hashes = [ordered]@{}
-    foreach ($p in @($source, $shader, (Join-Path $root 'shaders/look_accumulation.hlsli'), $PSCommandPath)) {
+    foreach ($p in @($source, $shader, (Join-Path $root 'shaders/look_accumulation.hlsli'),
+            (Join-Path $root 'shaders/hdr_brightness.hlsli'), (Join-Path $root 'shaders/codec_math.hlsli'), $PSCommandPath)) {
         $hashes[$p] = (Get-FileHash -LiteralPath $p).Hash
     }
     $arguments = @('/nologo','/std:c++20','/EHsc','/W4','/O2','/MT','/utf-8','/DNOMINMAX','/DWIN32_LEAN_AND_MEAN',

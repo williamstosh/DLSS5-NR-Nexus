@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "../shaders/codec_math.hlsli"
+#include "../shaders/hdr_brightness.hlsli"
 #include "../shaders/look_accumulation.hlsli"
 
 RWByteAddressBuffer Result : register(u0);
@@ -11,6 +13,18 @@ RWByteAddressBuffer Result : register(u0);
 void main(uint3 thread : SV_DispatchThreadID) {
   const uint i = thread.x;
   const uint output_base = i * 64u;
+  // Direct signed-linear inputs isolate the protection from codec clamps.
+  if (i < 4u) {
+    const bool shadow = i < 2u;
+    const float dy = (i == 0u ? -0.0001 : 0.0001);
+    const float3 source = (shadow ? 0.5 : 12.0);
+    const float3 edited = shadow
+        ? source + float3(0.5, (dy - 0.5 * 0.212639) / 0.715169, 0.0)
+        : float3(-2.0, -0.5, 1.0);
+    const float3 result = (i == 3u ? LimitTransportedHdrEdit(source, edited, 203.0, 200.0, 1.0)
+                                    : ProtectHdrBrightness(source, source, edited, 203.0, 200.0, 1.0));
+    Result.Store4(16u * 64u + i * 16u, asuint(float4(result, Luminance(edited) - Luminance(source))));
+  }
   const float3 guide = float3(-2.0, 1.0, 8.0);
   float3 signed_sum = 0.0;
   float3 transport_sum = 0.0;
