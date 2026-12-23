@@ -37364,7 +37364,7 @@ inline void DrawTemporalParameterSaveStatus(std::span<const TemporalParameterSav
     changed |= std::ranges::any_of(fields, &TemporalParameterSaveState::requested);
   }
   if (pending) {
-    ImGui::TextWrapped("%s: %s", ui::Tr("Saved"), ui::Tr("Pending confirmation"));
+    ImGui::TextUnformatted(ui::Tr("Waiting for configuration save"));
   } else if (changed && !failed) {
     ImGui::TextUnformatted(ui::Tr("Saved"));
   }

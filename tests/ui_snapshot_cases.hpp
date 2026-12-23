@@ -2010,7 +2010,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           return std::ranges::any_of(rendered_text, [&](const auto& item) { return item.text == line; });
         };
         const auto saved_line = ui::Tr("Saved");
-        const auto pending_line = std::format("{}: {}", saved_line, ui::Tr("Pending confirmation"));
+        const auto pending_line = ui::Tr("Waiting for configuration save");
         const auto failed_line = ui::Tr("The last configuration write was not confirmed; the last confirmed saved value is retained.");
         check(wait_for_fg_disk(static_cast<uint32_t>(runtime::kSetIndependentFg.Get()), &fg_panel::Settings::enabled),
               "the earlier FG preference has an actual disk receipt");
