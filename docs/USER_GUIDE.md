@@ -159,7 +159,7 @@ In some exclusive fullscreen games, menu clicks can land away from the cursor af
 Use [Optical flow estimation](#en-present) to supply missing motion or run Nexus DLAA. It starts off when your configuration has no saved choice.
 
 - **Estimate inputs for NR.** In **NR Nexus → Quality → Processing & compatibility**, select **Present** as the NR processing location, and set **Depth and motion → Optional** (the default). This helps games without native upscaling use Present NR. On compatible DX11 Bridge, DX12 and Vulkan paths, Nexus prefers matching game data and can fill in missing motion and depth separately. See [Location and Present](#en-present) for the depth options. In **Diagnostics → Resources & compatibility → Depth and motion**, check how often the game data, neutral inputs and estimates were used.
-- **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG or [NVIDIA VFG](#en-nvidia-vfg). VFG can run with optical flow estimation off. New profiles select **NVIDIA DLSS MFG** with the **XeSS-FG** model on compatible DX11 Bridge, DX12 and Vulkan windows. If this engine is unavailable, choose an engine supported by your system, such as AMD FSR on Vulkan. Restart after enabling it for a window created without it or switching engines. Then check **Current owner**, **Current window** and **FG engine → This window**. The feature starts off and can run with NR off. With the default Nexus FG input, existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
+- **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG or [NVIDIA VFG](#en-nvidia-vfg). VFG can run with optical flow estimation off. In v1.9.1 the default engine/model is **NVIDIA DLSS MFG / XeSS-FG**. In the development build, pick the algorithm first. Expand **Output method** to change the recommendation for this window. Restart after enabling it for a window created without it or switching engines. Then check **Current owner** and the status for **This window**. The feature starts off and can run with NR off. With the default Nexus FG input, existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
 - **Smooth edges with Nexus DLAA.** Under **Quality → Processing & compatibility**, turn on **DLAA (Estimated Motion)** for a compatible game after disabling other temporal upscaling and DLAA. Nexus DLAA starts off and uses the current output resolution. It can run with NR and independent FG off. Use the bundled DLSS SR DLL described under [installation](#en-install).
 
 ### Everyday controls
@@ -186,9 +186,9 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **NVIDIA driver settings.** The frame generation tab changes the current game’s NVIDIA profile. Executables sharing that profile share these changes. **Driver G-SYNC** allows or disables G-SYNC for the game. Enable it on the display first. **Driver V-Sync** offers Global, App controlled, Force off, Force on and Fast Sync. For other engines, **Driver FPS limit** sets the per-game cap.
 
-**Automatic V-Sync** *(development build, unreleased)*. With **NVIDIA DLSS MFG**, **Driver V-Sync** shows **On by default** for the driver’s **App controlled** setting. When Streamline supports V-Sync, Nexus enables it even if it’s off in the game. Choose **Force off** and restart the game to disable it. Driver overrides take priority. Opening this page leaves the profile unchanged.
+**Automatic V-Sync** *(development build, unreleased)*. With **Streamline** output, **Driver V-Sync** shows **On by default** for the driver’s **App controlled** setting. When Streamline supports V-Sync, Nexus enables it even if it’s off in the game. Choose **Force off** and restart the game to disable it. Driver overrides take priority. Opening this page leaves the profile unchanged.
 
-**Streamline FPS limit** *(development build, unreleased)*. For any of the three **NVIDIA DLSS MFG** models, choose **NVIDIA Reflex** (default) or **NVIDIA driver** and set the limit in the same row. It applies to fixed and dynamic modes. The extra limit starts **Off**. Use a VRR preset or enter **20–1000 FPS** under **Custom**, then choose **Apply** or **Cancel**.
+**Streamline FPS limit** *(development build, unreleased)*. With **Streamline** output for DLSS-G, XeSS-FG or NVIDIA VFG, choose **NVIDIA Reflex** (default) or **NVIDIA driver** and set the limit in the same row. It applies to fixed and dynamic modes. The extra limit starts **Off**. Use a VRR preset or enter **20–1000 FPS** under **Custom**, then choose **Apply** or **Cancel**.
 
 - **Reflex** uses the existing game or Nexus wait. You can change the limit during play. A stricter game or startup driver limit still applies. **Off** removes the selected cap and leaves Reflex latency control available.
 - **NVIDIA driver** saves a per-game limit. **Global** switches to driver limiting and clears the game override. NVIDIA’s game default can take precedence over the global value. A driver limit active at launch can persist until restart. Reflex can apply a tighter limit in the meantime. Check the startup limit shown in the menu before adding another cap.
@@ -210,7 +210,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 Optical flow and depth estimation can remain off for VFG. The quality control applies to both output methods. Older RHI versions call software VFG “NVIDIA VFG” (backend 2); “NVIDIA DLSS MFG” with the VFG model selects Streamline (backend 3, model 2). These are distinct: selecting software VFG preserves its 7×/8× and Auto settings.
 
-**Dynamic MFG** *(development build, unreleased)*. With **NVIDIA DLSS MFG**, select **Dynamic** under **FG multiplier**. Streamline and a compatible NVIDIA driver select the rate for DLSS-G, XeSS-FG and NVIDIA VFG. Switching back to a fixed rate works during play.
+**Dynamic MFG** *(development build, unreleased)*. With **Streamline** output on a compatible device, select **Dynamic** under **FG multiplier**. Streamline and a compatible NVIDIA driver select the rate for DLSS-G, XeSS-FG and NVIDIA VFG. Switching back to a fixed rate works during play.
 
 - **Dynamic MFG** targets the current display’s refresh rate by default. You can set a different target in the NVIDIA app or RHI. With V-Sync active, Streamline ignores a custom target and aims near the refresh rate. The FPS limit controls the output ceiling separately.
 - **Dynamic MFG maximum** can request a lower ceiling where supported. The driver may deliver base frames alone. When you switch, a few groups can exceed the new maximum. Some Vulkan games read the maximum only at startup. Restart the game if the new value does not take effect.
@@ -1039,7 +1039,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 需要补足运动矢量或使用 Nexus DLAA 时，开启[光流估算](#zh-present)。配置中没有保存此项时，默认关闭。
 
 - **为 NR 估算缺失输入。** 在 **NR Nexus → 画质 → 处理与兼容性**将 NR 处理位置选为 **Present**，再将 **深度与运动**设为**可选**（默认）。这让没有原生超分技术的兼容游戏也能用上 Present NR。在兼容的 DX11 Bridge、DX12 和 Vulkan 路径上，Nexus 优先使用与当前帧匹配的游戏数据，也可分别补足缺失的运动和深度。深度档位见[处理位置与 Present](#zh-present)。到 **诊断 → 资源与兼容性 → 深度与运动**可查看游戏数据、中性输入和估算各用了多少帧。
-- **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立帧生成**。可选 AMD FSR；兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG 或 [NVIDIA VFG](#zh-nvidia-vfg)。VFG 无需开启光流估算。新配置默认选 **NVIDIA DLSS MFG** 的 **XeSS-FG** 模型，适用于兼容的 DX11 Bridge、DX12 和 Vulkan 窗口。此引擎不可用时，请改选系统支持的引擎，例如 Vulkan 下的 AMD FSR。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏。随后查看**当前呈现者**、**当前窗口**和**补帧引擎 → 本局**。独立补帧默认关闭，关闭 NR 时也能使用。使用默认的 Nexus FG 输入时，已有的游戏或外部补帧继续负责出画。[补帧控件](#zh-frame-generation)
+- **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立帧生成**。可选 AMD FSR；兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG 或 [NVIDIA VFG](#zh-nvidia-vfg)。VFG 无需开启光流估算。v1.9.1 的默认引擎和模型是 **NVIDIA DLSS MFG / XeSS-FG**。开发版先选算法。要更改当前窗口的推荐方式，展开**输出方式**。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏。随后查看**当前呈现者**和**本局**的状态。独立补帧默认关闭，关闭 NR 时也能使用。使用默认的 Nexus FG 输入时，已有的游戏或外部补帧继续负责出画。[补帧控件](#zh-frame-generation)
 - **用 Nexus DLAA 平滑边缘。** 在兼容游戏中关闭其他时域超分和 DLAA，再到 **画质 → 处理与兼容性**开启 **DLAA（估算运动）**。它默认关闭，以当前输出分辨率处理，关掉 NR 和独立补帧也能使用。按[安装步骤](#zh-install)准备随包的 DLSS SR DLL。
 
 ### 日常操作
@@ -1066,9 +1066,9 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **NVIDIA 驱动设置。** 补帧页修改当前游戏的 NVIDIA 配置，共用此配置的程序也会受影响。**驱动 G-SYNC** 可允许或禁止游戏使用 G-SYNC，请先在显示器上启用该功能。**驱动垂直同步**可选继承全局、由应用程序控制、强制关闭、强制开启或快速同步。其他引擎可用**驱动帧率限制**设置当前游戏的上限。
 
-**自动垂直同步**（开发版，尚未发布）。使用 **NVIDIA DLSS MFG** 时，驱动的**由应用程序控制**在**驱动垂直同步**中显示为**默认开启**。只要 Streamline 支持，游戏内关掉垂直同步后 Nexus 也会请求开启。要关闭，请选**强制关闭**并重启游戏。驱动强制设置优先。仅打开此页面不会改写驱动配置。
+**自动垂直同步**（开发版，尚未发布）。使用 **Streamline** 输出时，驱动的**由应用程序控制**在**驱动垂直同步**中显示为**默认开启**。只要 Streamline 支持，游戏内关掉垂直同步后 Nexus 也会请求开启。要关闭，请选**强制关闭**并重启游戏。驱动强制设置优先。仅打开此页面不会改写驱动配置。
 
-**Streamline 帧率上限**（开发版，尚未发布）。使用 **NVIDIA DLSS MFG** 的任一模型时，在同一行选择 **NVIDIA Reflex**（默认）或 **NVIDIA 驱动**并设置上限。固定倍率和动态倍率共用这项设置。额外限帧默认**关闭**。可选择 VRR 预设，或在**自定义**中输入 **20–1000 FPS**，再选**应用**或**取消**。
+**Streamline 帧率上限**（开发版，尚未发布）。DLSS-G、XeSS-FG 或 NVIDIA VFG 选择 **Streamline** 输出后，在同一行选择 **NVIDIA Reflex**（默认）或 **NVIDIA 驱动**并设置上限。固定倍率和动态倍率共用这项设置。额外限帧默认**关闭**。可选择 VRR 预设，或在**自定义**中输入 **20–1000 FPS**，再选**应用**或**取消**。
 
 - **Reflex** 复用游戏或 Nexus 已有的等待时机，支持在游戏中调整上限。游戏自身或启动时已生效的驱动上限更低时，仍受其限制。**关闭**只撤销所选的上限，Reflex 仍可降低延迟。
 - **NVIDIA 驱动**将限帧值写入游戏配置。选**继承全局**会切到驱动限帧并清除该游戏的覆盖值，NVIDIA 对该游戏的默认设置可能优先于全局值。启动时已生效的驱动限帧可能保持到重启。调低上限时，Reflex 可以在重启前临时执行更低的上限。请先核对菜单中的启动上限，避免叠加限帧。
@@ -1090,7 +1090,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项。旧版 RHI 的「NVIDIA VFG」（后端 2）是软件输出；「NVIDIA DLSS MFG」的 VFG 模型（后端 3、模型 2）是 Streamline 输出。两者不会相互替换，选软件 VFG 时保留 7×、8× 和 Auto 设置。
 
-**动态多帧生成**（开发版，尚未发布）。使用 **NVIDIA DLSS MFG** 时，在**补帧倍率**中选**动态**。Streamline 与兼容的 NVIDIA 驱动会为 DLSS-G、XeSS-FG 和 NVIDIA VFG 选择倍率。游戏中可直接切回固定档。
+**动态多帧生成**（开发版，尚未发布）。在兼容的设备上使用 **Streamline** 输出时，在**补帧倍率**中选**动态**。Streamline 与兼容的 NVIDIA 驱动会为 DLSS-G、XeSS-FG 和 NVIDIA VFG 选择倍率。游戏中可直接切回固定档。
 
 - **动态多帧生成**默认以当前显示器刷新率为目标。可在 NVIDIA App 或 RHI 中另设目标。垂直同步生效时，Streamline 会忽略自定义动态目标，改用接近刷新率的目标。帧率上限单独限制输出。
 - **动态多帧生成倍率上限**可在支持时收紧最高倍率。驱动可以只送出基础帧。切换时，少数组可能短暂超过新上限。部分 Vulkan 游戏只在启动时读取上限，调整后若未生效，请重启游戏。
