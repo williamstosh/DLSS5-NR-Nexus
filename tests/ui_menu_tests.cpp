@@ -235,9 +235,15 @@ struct Item {
   ImGuiItemStatusFlags status = 0;
 };
 std::map<ImGuiID, Item> items;
+struct OverflowOrigin { ImGuiID item_id; float y; std::vector<ImGuiID> scopes; };
+std::map<const ImGuiWindow*, OverflowOrigin> overflow_origins;
 std::map<std::string, ImRect> snapshot_regions;
 
 void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect& rect, const ImGuiLastItemData* last_item) {
+  const auto* win = context->CurrentWindow;
+  if (win && !overflow_origins.contains(win) && win->DC.CursorMaxPos.x > win->Pos.x + win->Size.x - win->WindowPadding.x - win->ScrollbarSizes.x + 1.f) {
+    overflow_origins.emplace(win, OverflowOrigin{id, rect.Min.y, {win->IDStack.begin(), win->IDStack.end()}});
+  }
   const auto flags = (last_item != nullptr ? last_item->ItemFlags : context->CurrentItemFlags);
   items[id] = {.id = id, .rect = rect, .disabled = (flags & ImGuiItemFlags_Disabled) != 0, .window = context->CurrentWindow};
   if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC_CAPTURES") != nullptr) {
@@ -1739,6 +1745,7 @@ int main() {
     ui::MonitorState synthetic_monitor_state;
     const auto frame = [&](const ui::StatusCard* diagnostic_case = nullptr) {
       items.clear();
+      overflow_origins.clear();
       snapshot_regions.clear();
       rendered_text.clear();
       tooltip_text.clear();
@@ -1889,6 +1896,18 @@ int main() {
             std::printf("  cursor_max=%.1f pos=%.1f size=%.1f padding=%.1f scrollbar=%.1f available=%.1f\n",
                         window->DC.CursorMaxPos.x, window->Pos.x, window->Size.x, window->WindowPadding.x,
                         window->ScrollbarSizes.x, window->WorkRect.GetWidth());
+            if (const auto origin = overflow_origins.find(window); origin != overflow_origins.end()) {
+              std::printf("  first overflow y=%.1f id=%08x scope:", origin->second.y, origin->second.item_id);
+              for (auto id : origin->second.scopes) {
+                const auto scoped = items.find(id);
+                std::printf(" %08x[%s]", id, scoped != items.end() ? scoped->second.label.c_str() : "");
+              }
+              std::puts("");
+              for (const auto& [id, item] : items) {
+                if (item.window == window && std::abs(item.rect.Min.y - origin->second.y) < 32.f && !item.label.empty())
+                  std::printf("  nearby=%s y=%.1f\n", item.label.c_str(), item.rect.Min.y);
+              }
+            }
             for (const auto& [id, item] : items) {
               if (item.window == window && item.rect.Max.x > content_right) {
                 std::printf("  item=%s rect_min_x=%.1f rect_max_x=%.1f right=%.1f language=%d\n", item.label.c_str(),
