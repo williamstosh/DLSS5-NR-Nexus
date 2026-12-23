@@ -57,9 +57,10 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   };
   bool disk_verified = !require_disk;
   std::optional<Disk> observed;
-  if (require_disk && std::ranges::all_of(changes, [](const auto& item) {
-        return ReadPresentRestoreRaw(item.first.c_str()) == item.second;
-      })) {
+  const auto cache_matches = [&] {
+    return std::ranges::all_of(changes, [](const auto& item) { return ReadPresentRestoreRaw(item.first.c_str()) == item.second; });
+  };
+  if (require_disk && cache_matches()) {
     // The host normally flushes its INI on the next one-second Present cycle.
     // Leave the render thread and its cached request free while awaiting that receipt.
     // A host flush may publish earlier verified cache writes (e.g. the Tensor
@@ -75,7 +76,7 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
     lock.unlock();
     for (unsigned attempt = 0; attempt != 40; ++attempt) {
       if ((window_valid && !window_valid->load(std::memory_order_acquire))
-          || (expected_revision && !CurrentFgRouteRevision(*expected_revision)) || !same_load() || shutting_down.load()) break;
+          || (expected_revision && !CurrentFgRouteRevision(*expected_revision)) || !same_load() || shutting_down.load() || !cache_matches()) break;
       observed = ReadDisk(path, kConfigSection);
       if (observed) {
         if (!MayWrite(disk->raw, prior_cache, *observed, groups, kConfigVersion)

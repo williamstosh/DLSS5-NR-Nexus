@@ -2013,6 +2013,30 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     std::chrono::duration<double,std::milli>(visible-start).count(),
                     std::chrono::duration<double,std::milli>(activated-start).count(),
                     std::chrono::duration<double,std::milli>(Clock::now()-start).count());
+
+        // An accepted host cache edit need not survive to disk (another editor can replace it).
+        // The displayed and live preference must both return to the last confirmed switch.
+        {
+          std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
+          configuration_fixture::defer_fg_switch = true;
+        }
+        click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
+        const auto retry = Clock::now();
+        while (runtime::kSetIndependentFg.Get() == 0.f && Clock::now() - retry < std::chrono::seconds(3)) {
+          runtime::PumpFgConfiguration();
+          std::this_thread::yield();
+        }
+        check(runtime::kSetIndependentFg.Get() != 0.f && runtime::FgConfigurationPending(),
+              "the accepted but not yet flushed request is live");
+        {
+          std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
+          configuration_fixture::defer_fg_switch = false;
+          configuration_fixture::deferred_fg_switch.reset();
+        }
+        settle();
+        check(runtime::kSetIndependentFg.Get() == 0.f && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "0"
+                  && !runtime::FgConfigurationPending() && shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING))),
+              "lost cache edit restores the previous actual setting, disk value and FG menu");
       } else {
         toggle_fg(false);
       }
