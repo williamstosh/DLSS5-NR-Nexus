@@ -1591,10 +1591,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto method_scope = ImHashStr("fg_method_group", 0, window->ID);
       if (algorithm == fg_panel::Algorithm::XESS || algorithm == fg_panel::Algorithm::VFG) {
         const auto combo = ImHashStr("##fg_method", 0, method_scope);
-        if (!items.contains(combo) && !items.contains(ImHashStr(ui::Tr(method), 0, combo))) {
-          click(items.at(method_scope));
-          settle();
-        }
+        check(items.contains(combo) || items.contains(ImHashStr(ui::Tr(method), 0, combo)),
+              "output method is always visible without opening a second group");
         click_segment(method_scope, "##fg_method", method);
       } else {
         const auto intent = runtime::ReadFgRouteIntent();
@@ -2353,7 +2351,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       {
         using renodx::addons::dlss5::temporal_backend::PacingOwner;
         const auto& tensor = runtime::kSetXeFGTensorCore;
-        const auto method = ImHashStr("fg_method_group", 0, fg_window->ID);
+        const auto method = ImHashStr("###restore_fg_output", 0, ImHashStr("fg_method_group", 0, fg_window->ID));
         const auto id = toggle_id(tensor);
         check(items.at(id).rect.Min.y >= items.at(method).rect.Max.y
                   && items.at(id).rect.Max.y < items.at(items.contains(xefg_combo_id) ? xefg_combo_id : fixed_choice_id).rect.Min.y,
@@ -2518,10 +2516,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       if (scenario.doc_role == "fg-route") {
         const auto* host = find("open_fg_diagnostics").window;
-        const auto tree = ImHashStr("fg_method_group", 0, host->ID);
-        const auto action = ImHashStr("###restore_fg_output", 0, tree);
-        if (!items.contains(action)) { click(items.at(tree)); fit_settings_page(); }
-        check(items.contains(action), "documentation shows the expanded FG output choice");
+        const auto scope = ImHashStr("fg_method_group", 0, host->ID);
+        const auto action = ImHashStr("###restore_fg_output", 0, scope);
+        check(items.contains(action) && !items.contains(scope), "documentation shows the always-visible FG output choice");
       }
       interaction = "DLSS MFG VFG, estimation Off, High quality and 4x saved, synthetic Streamline group";
     } else if (fg_dlss_mfg_snapshot) {
@@ -2666,7 +2663,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             actual.owner = fg_panel::Owner::NEXUS_DLSS_MFG;
             actual.installed_engine = fg_panel::Engine::NVIDIA_DLSS_MFG;
             actual.dlss = fg_panel::DlssMfgChoice{1, 3};
-            actual.dlss_rate = LiveRateStatus{.capability_mark = 0xd6, .device_max_generated = 5};
+            actual.dlss_rate = LiveRateStatus{.device_max_generated = 5, .capability_mark = 0xd6};
           }
           settle();
           check(!runtime::ReadFgRouteIntent().pending_algorithm && runtime::ReadFgRouteIntent().route.backend == 3

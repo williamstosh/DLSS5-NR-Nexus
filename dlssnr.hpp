@@ -38434,10 +38434,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           if (remembered) QueueFgEdit({{fg_route_config::PENDING_EDIT, std::nullopt}});
           storage->SetInt(pending_id, -1);
         }
-        else if (clicked >= 0) ImGui::SetNextItemOpen(true);
       }
     }
-    if (ui::TreeNode("fg_method_group", ui::Tr("Output method"))) {
+    {
+      ui::RowLabel("Output method");
+      ImGui::PushID("fg_method_group");
       if (algorithm == panel::Algorithm::XESS || algorithm == panel::Algorithm::VFG) {
         std::array<routes::Method, 3> methods{};
         std::array<const char*, 3> labels{};
@@ -38474,7 +38475,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
             "Dynamic mode unavailable"};
         ImGui::TextWrapped("%s", ui::Tr(reasons[static_cast<size_t>(selected.reason)]));
       }
-      ImGui::TreePop();
+      ImGui::PopID();
     }
     if (algorithm == panel::Algorithm::XESS) {
       ToggleSetting(text, kSetXeFGTensorCore, "Tensor Core acceleration (experimental)",
