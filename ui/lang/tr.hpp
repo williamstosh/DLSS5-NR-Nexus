@@ -227,6 +227,7 @@ inline constexpr Translation kTr[] = {
     {"Tensor Cores used in this window.", "Bu pencerede Tensor Çekirdekleri kullanıldı."},
     {"No Tensor Core activity detected in this window.", "Bu pencerede henüz Tensor Çekirdeği etkinliği algılanmadı."},
     {"Streamline pacing (experimental)", "Streamline kare zamanlaması (deneysel)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "Kare zamanlaması"},
     {"Prefer NVIDIA driver", "NVIDIA sürücüsüne öncelik ver"},

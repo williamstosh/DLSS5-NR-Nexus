@@ -227,6 +227,7 @@ inline constexpr Translation kJa[] = {
     {"Tensor Cores used in this window.", "このウィンドウで Tensor コアを使用しました。"},
     {"No Tensor Core activity detected in this window.", "このウィンドウではまだ Tensor コアの使用を検出していません。"},
     {"Streamline pacing (experimental)", "Streamline ペーシング（実験的）"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "フレームペーシング"},
     {"Prefer NVIDIA driver", "NVIDIA ドライバーを優先"},

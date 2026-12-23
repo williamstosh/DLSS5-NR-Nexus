@@ -229,6 +229,7 @@ inline constexpr Translation kZhHans[] = {
     {"Tensor Cores used in this window.", "当前窗口已使用 Tensor Core。"},
     {"No Tensor Core activity detected in this window.", "当前窗口尚未检测到 Tensor Core 运算。"},
     {"Streamline pacing (experimental)", "Streamline 排帧（实验性）"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "帧队列方案"},
     {"Prefer NVIDIA driver", "NVIDIA 驱动优先"},

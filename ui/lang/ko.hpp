@@ -227,6 +227,7 @@ inline constexpr Translation kKo[] = {
     {"Tensor Cores used in this window.", "현재 창에서 Tensor 코어를 사용했습니다."},
     {"No Tensor Core activity detected in this window.", "현재 창에서 아직 Tensor 코어 사용이 감지되지 않았습니다."},
     {"Streamline pacing (experimental)", "Streamline 프레임 페이싱(실험적)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "프레임 페이싱"},
     {"Prefer NVIDIA driver", "NVIDIA 드라이버 우선"},

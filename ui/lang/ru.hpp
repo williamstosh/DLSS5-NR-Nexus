@@ -227,6 +227,7 @@ inline constexpr Translation kRu[] = {
     {"Tensor Cores used in this window.", "В этом окне использовались тензорные ядра."},
     {"No Tensor Core activity detected in this window.", "Активность тензорных ядер в этом окне пока не обнаружена."},
     {"Streamline pacing (experimental)", "Ритм кадров Streamline (эксперимент)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "Ритм вывода кадров"},
     {"Prefer NVIDIA driver", "Предпочитать драйвер NVIDIA"},

@@ -227,6 +227,7 @@ inline constexpr Translation kPtBr[] = {
     {"Tensor Cores used in this window.", "Os Tensor Cores foram usados nesta janela."},
     {"No Tensor Core activity detected in this window.", "Nenhuma atividade dos Tensor Cores foi detectada nesta janela até agora."},
     {"Streamline pacing (experimental)", "Cadência do Streamline (experimental)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "Cadência de quadros"},
     {"Prefer NVIDIA driver", "Preferir o driver da NVIDIA"},

@@ -227,6 +227,7 @@ inline constexpr Translation kFr[] = {
     {"Tensor Cores used in this window.", "Les cœurs Tensor ont été utilisés dans cette fenêtre."},
     {"No Tensor Core activity detected in this window.", "Aucune activité des cœurs Tensor détectée dans cette fenêtre pour le moment."},
     {"Streamline pacing (experimental)", "Cadence Streamline (expérimental)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "Cadence des images"},
     {"Prefer NVIDIA driver", "Privilégier le pilote NVIDIA"},

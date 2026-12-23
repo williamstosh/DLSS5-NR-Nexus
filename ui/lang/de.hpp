@@ -227,6 +227,7 @@ inline constexpr Translation kDe[] = {
     {"Tensor Cores used in this window.", "In diesem Fenster wurden Tensor Cores verwendet."},
     {"No Tensor Core activity detected in this window.", "In diesem Fenster wurde bisher keine Tensor-Core-Aktivität erkannt."},
     {"Streamline pacing (experimental)", "Streamline-Bildtaktung (experimentell)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "Bildtaktung"},
     {"Prefer NVIDIA driver", "NVIDIA-Treiber bevorzugen"},

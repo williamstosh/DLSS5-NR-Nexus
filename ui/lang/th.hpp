@@ -227,6 +227,7 @@ inline constexpr Translation kTh[] = {
     {"Tensor Cores used in this window.", "มีการใช้ Tensor Core ในหน้าต่างนี้"},
     {"No Tensor Core activity detected in this window.", "ยังไม่พบการใช้ Tensor Core ในหน้าต่างนี้"},
     {"Streamline pacing (experimental)", "จัดจังหวะเฟรมด้วย Streamline (ทดลอง)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "การจัดจังหวะเฟรม"},
     {"Prefer NVIDIA driver", "ใช้ไดรเวอร์ NVIDIA เป็นตัวเลือกแรก"},

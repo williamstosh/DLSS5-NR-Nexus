@@ -227,6 +227,7 @@ inline constexpr Translation kIt[] = {
     {"Tensor Cores used in this window.", "I Tensor Core sono stati usati in questa finestra."},
     {"No Tensor Core activity detected in this window.", "In questa finestra non è stata ancora rilevata attività dei Tensor Core."},
     {"Streamline pacing (experimental)", "Cadenza Streamline (sperimentale)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "Cadenza dei fotogrammi"},
     {"Prefer NVIDIA driver", "Preferisci il driver NVIDIA"},

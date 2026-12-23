@@ -38211,7 +38211,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   auto requested_method = actual.SelectedMethod(algorithm, shown_backend, intent.legacy_xefg_streamline,
       game_sl, standalone_xefg_high_multiplier_pacing.load());
   const auto name = [](routes::Method method) {
-    constexpr std::array names{"Streamline", "Intel SDK", "Nexus pacing", "AMD FSR"};
+    constexpr std::array names{"NVIDIA Streamline", "Intel SDK", "Nexus pacing", "AMD FSR"};
     return names[static_cast<size_t>(method)];
   };
   const auto apply = [&](panel::Algorithm value, routes::Method method, bool recommended, bool restore = false) {

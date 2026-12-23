@@ -229,6 +229,7 @@ inline constexpr Translation kZhHant[] = {
     {"Tensor Cores used in this window.", "目前視窗已使用 Tensor Core。"},
     {"No Tensor Core activity detected in this window.", "目前視窗尚未偵測到 Tensor Core 運算。"},
     {"Streamline pacing (experimental)", "Streamline 影格排程（實驗性）"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "幀佇列方案"},
     {"Prefer NVIDIA driver", "NVIDIA 驅動優先"},

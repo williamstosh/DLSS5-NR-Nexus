@@ -227,6 +227,7 @@ inline constexpr Translation kSl[] = {
     {"Tensor Cores used in this window.", "V tem oknu so bila uporabljena jedra Tensor."},
     {"No Tensor Core activity detected in this window.", "V tem oknu še ni bila zaznana dejavnost jeder Tensor."},
     {"Streamline pacing (experimental)", "Razporejanje s Streamline (poskusno)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "Časovna razporeditev sličic"},
     {"Prefer NVIDIA driver", "Prednost gonilniku NVIDIA"},

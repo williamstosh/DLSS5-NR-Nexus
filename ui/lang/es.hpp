@@ -227,6 +227,7 @@ inline constexpr Translation kEs[] = {
     {"Tensor Cores used in this window.", "Se han usado Tensor Cores en esta ventana."},
     {"No Tensor Core activity detected in this window.", "Aún no se ha detectado actividad de los Tensor Cores en esta ventana."},
     {"Streamline pacing (experimental)", "Ritmo con Streamline (experimental)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "Ritmo de fotogramas"},
     {"Prefer NVIDIA driver", "Preferir el controlador de NVIDIA"},

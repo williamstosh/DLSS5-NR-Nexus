@@ -227,6 +227,7 @@ inline constexpr Translation kBg[] = {
     {"Tensor Cores used in this window.", "В този прозорец са използвани Tensor ядра."},
     {"No Tensor Core activity detected in this window.", "В този прозорец все още не е засечена активност на Tensor ядрата."},
     {"Streamline pacing (experimental)", "Каданс със Streamline (експериментален)"},
+    {"NVIDIA Streamline", "NVIDIA Streamline"},
     {"Streamline", "Streamline"},
     {"Frame pacing", "Каданс на кадрите"},
     {"Prefer NVIDIA driver", "Предпочитане на драйвера на NVIDIA"},

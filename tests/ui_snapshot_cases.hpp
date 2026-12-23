@@ -1607,7 +1607,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         case fg_panel::Engine::INTEL_XEFG: select_route(fg_panel::Algorithm::XESS, "Intel SDK"); break;
         case fg_panel::Engine::NVIDIA_VFG: select_route(fg_panel::Algorithm::VFG, "Nexus pacing"); break;
         case fg_panel::Engine::AMD_FSR: select_route(fg_panel::Algorithm::FSR, "AMD FSR"); break;
-        case fg_panel::Engine::NVIDIA_DLSS_MFG: select_route(fg_panel::Algorithm::XESS, "Streamline"); break;
+        case fg_panel::Engine::NVIDIA_DLSS_MFG: select_route(fg_panel::Algorithm::XESS, "NVIDIA Streamline"); break;
       }
     };
     const auto wait_for_driver = [&](bool draw_page = true) {
@@ -2245,7 +2245,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     } else if (fg_mfg_vfg_snapshot) {
       fit_settings_page();
       const auto* window = find("open_fg_diagnostics").window;
-      select_route(fg_panel::Algorithm::VFG, "Streamline");
+      select_route(fg_panel::Algorithm::VFG, "NVIDIA Streamline");
       fit_settings_page();
       check(wait_for_fg_disk(2u, &fg_panel::Settings::dlss_model)
                 && !runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
@@ -2441,7 +2441,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(!runtime::ReadFgRouteIntent().pending_algorithm && runtime::ReadFgRouteIntent().route.backend == 2,
               "a matching receipt completes the request with the original independent backend ID");
         check(rate_groups() == before_rates, "completing a VFG software recommendation preserves each route's raw rate, limit and absence");
-        select_route(fg_panel::Algorithm::VFG, "Streamline");
+        select_route(fg_panel::Algorithm::VFG, "NVIDIA Streamline");
         check(runtime::ReadFgRouteIntent().route.backend == 3 && runtime::ReadFgRouteIntent().route.model == 2
                   && rate_groups() == before_rates, "switching back to VFG Streamline leaves both saved rate groups unchanged");
         namespace cfg = renodx::addons::dlss5::fg_route_config;
@@ -2485,7 +2485,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!items.contains(setting_value_id(settings, runtime::kSetStreamlineLimiter))
                 && !shows_temporal_text(ui::Tr("Streamline FPS limit")) && shows_temporal_text(ui::Tr("Driver FPS limit")),
             "a disabled Streamline output leaves the ordinary driver limit available for FSR");
-      select_route(fg_panel::Algorithm::DLSS, "Streamline");
+      select_route(fg_panel::Algorithm::DLSS, "NVIDIA Streamline");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         runtime::present_streams.at(output_key).temporal_fg_ui.enabled = true;
@@ -2493,7 +2493,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fit_settings_page();
       choose_setting(window, runtime::kSetDlssMfgMultiplier, "6x");
       check(wait_for_fg_disk(6u, &fg_panel::Settings::dlss_multiplier), "DLSS-G can request 6x");
-      select_route(fg_panel::Algorithm::XESS, "Streamline");
+      select_route(fg_panel::Algorithm::XESS, "NVIDIA Streamline");
       check(wait_for_fg_disk(1u, &fg_panel::Settings::dlss_model)
                 && wait_for_fg_disk(6u, &fg_panel::Settings::dlss_multiplier),
             "switching to XeSS-FG preserves the saved 6x request");
@@ -2552,7 +2552,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::kSetFgInput.Store(0.f);
         set_writer(fg_panel::Owner::NEXUS_DLSS_MFG, fg_panel::Engine::NVIDIA_DLSS_MFG);
         fit_settings_page();
-        check(fg_method_preview == "Streamline", "legacy B1 adopted by this DX12 3/1 writer renders Streamline");
+        check(fg_method_preview == "NVIDIA Streamline", "legacy B1 adopted by this DX12 3/1 writer renders Streamline");
         set_writer(fg_panel::Owner::NEXUS_FSR, fg_panel::Engine::NVIDIA_DLSS_MFG);
         fit_settings_page();
         check(fg_method_preview == "Intel SDK", "a stale 3/1 receipt belonging to a different writer does not select Streamline");
