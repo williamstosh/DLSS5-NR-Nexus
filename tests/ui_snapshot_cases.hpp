@@ -3035,6 +3035,107 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "reselecting 6x exits Dynamic");
       choose_setting(window, runtime::kSetDlssMfgMultiplier, "Dynamic");
       settle();
+      // The native game's adopted model and GPU capability survive gaps in same-source SDK groups.
+      // Draw successive frames without resizing or scrolling the menu between observations.
+      {
+        namespace input = renodx::addons::dlss5::fg::input;
+        const auto prior_source = input::route.Selected();
+        const auto prior_available = input::available.load();
+        const auto prior_input = runtime::kSetFgInput.Get();
+        const auto prior_cap = driver_fixture.fps;
+        const auto prior_startup_cap = runtime::streamline_startup_cap.exchange(0);
+        const auto prior_startup = runtime::dlss_mfg_startup.exchange({1, 4});
+        fg_panel::Runtime prior_window;
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          prior_window = runtime::present_streams.at(output_key).temporal_fg_ui;
+        }
+        input::Expose(input::Source::DLSS_G);
+        input::route.Configure(input::Source::DLSS_G);
+        runtime::kSetFgInput.Commit(1.f);
+        settle();
+        driver_fixture.fps = {.value = 116, .inherited = false, .status = 0};
+        click(find("driver_refresh"));
+        wait_for_driver();
+        constexpr std::array names{"restore", "tensor", "multiplier", "maximum", "limit", "refresh", "diagnostics"};
+        const auto rect_y = [&](ImGuiID id, const char* option = nullptr) {
+          auto item = items.find(id);
+          if (item == items.end() && option) item = items.find(ImHashStr(ui::Tr(option), 0, id));
+          return item == items.end() ? -1.f : item->second.rect.Min.y;
+        };
+        bool stable = true, truthful = true;
+        for (bool details : {false, true}) {
+          toggle_window_details(details);
+          for (bool dynamic : {false, true}) {
+            choose_setting(window, runtime::kSetDlssMfgMultiplier, dynamic ? "Dynamic" : "4x");
+            fit_settings_page();
+            struct Group { const char* stage; uint32_t delivered, vrr; bool has_rate, refused; };
+            std::array<float, names.size()> reference{};
+            for (const auto sample : {Group{"complete", 4, 116, true, false}, Group{"vrr-gap", 4, 0, true, true},
+                                      Group{"no-pair", 0, 116, true, false}, Group{"base", 1, 0, true, false},
+                                      Group{"no-rate", 0, 0, false, false}, Group{"recovered", 4, 116, true, false}}) {
+              {
+                renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+                auto& stream = runtime::present_streams.at(output_key);
+                stream.temporal_fg_status_ns = runtime::SteadyNowNs();
+                auto& actual = stream.temporal_fg_ui;
+                actual.owner = fg_panel::Owner::NEXUS_DLSS_MFG;
+                actual.installed_engine = fg_panel::Engine::NVIDIA_DLSS_MFG;
+                actual.enabled = actual.dlss_game_streamline = actual.dlss_game_multiplier_live = true;
+                actual.dlss_game_multiplier_accepted = 4;
+                actual.ObserveNativeStreamlineCapability(1u, 5u, true);
+                actual.first_color_read_submitted = actual.generation_scheduled = true;
+                actual.generated_submitted = sample.delivered > 1;
+                actual.consumed_input = input::Source::DLSS_G;
+                actual.dlss = sample.delivered > 1 ? std::optional(fg_panel::DlssMfgChoice{1, sample.delivered}) : std::nullopt;
+                actual.dlss_rate = sample.has_rate ? std::optional(LiveRateStatus{
+                    .delivered = sample.delivered, .dynamic = {.enabled = dynamic, .maximum = 4}, .dynamic_supported = true,
+                    .device_max_generated = 5, .dynamic_capability_known = 1, .capability_mark = 0xd6,
+                    .reflex_limit_refused = sample.refused, .native_vrr_fps = sample.vrr}) : std::nullopt;
+              }
+              frame();
+              const std::array coords{
+                  rect_y(ImHashStr("###restore_fg_output", 0, ImHashStr("fg_method_group", 0, window->ID))),
+                  rect_y(setting_value_id(window, runtime::kSetXeFGTensorCore)),
+                  rect_y(setting_value_id(window, runtime::kSetDlssMfgMultiplier), "2x"),
+                  rect_y(setting_value_id(window, runtime::kSetDlssMfgDynamicMaximum), "Auto"),
+                  rect_y(setting_value_id(window, runtime::kSetStreamlineLimiter), "NVIDIA Reflex"),
+                  find("driver_refresh").rect.Min.y, find("open_fg_diagnostics").rect.Min.y};
+              if (std::string_view(sample.stage) == "complete") reference = coords;
+              const char* first = "none";
+              for (size_t i = 0; i < coords.size(); ++i) {
+                if (i == 3 && !dynamic) continue;
+                if (coords[i] < 0.f || std::abs(coords[i] - reference[i]) > 1.f) {
+                  first = names[i];
+                  stable = false;
+                  break;
+                }
+              }
+              std::printf("Native XeSS UI %s %s %s %s: restore=%.0f tensor=%.0f multiplier=%.0f maximum=%.0f limit=%.0f refresh=%.0f diagnostics=%.0f first_moved=%s\n",
+                          scenario.id.c_str(), details ? "diagnostics" : "settings", dynamic ? "dynamic" : "fixed", sample.stage, coords[0], coords[1],
+                          coords[2], coords[3], coords[4], coords[5], coords[6], first);
+              truthful &= shows_temporal_text(ui::Tr("Reflex limit unavailable")) == (details && sample.refused);
+              truthful &= shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."))
+                  == (details && dynamic && sample.has_rate && sample.vrr == 116);
+            }
+          }
+        }
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          runtime::present_streams.at(output_key).temporal_fg_ui = prior_window;
+        }
+        input::route.Configure(prior_source);
+        input::available.store(prior_available);
+        runtime::kSetFgInput.Commit(prior_input);
+        runtime::streamline_startup_cap.store(prior_startup_cap);
+        runtime::dlss_mfg_startup.store(prior_startup);
+        driver_fixture.fps = prior_cap;
+        click(find("driver_refresh"));
+        wait_for_driver();
+        fit_settings_page();
+        check(stable, "native DLSS-G to XeSS on Streamline: fixed and dynamic controls do not move across missing and returning SDK groups");
+        check(truthful, "native XeSS cap and Reflex warnings follow their receipts in open diagnostics only");
+      }
       if (scenario.language == 1) {
         namespace route = renodx::addons::dlss5::fg_route_config;
         // The config fixture covers decoding and saving; here hold a decoded legacy
