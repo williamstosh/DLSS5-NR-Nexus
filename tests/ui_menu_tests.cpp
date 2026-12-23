@@ -1023,6 +1023,39 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && !runtime::ReadPresentRestoreRaw("NRStreamlineLimiter") && !runtime::ReadPresentRestoreRaw("NRStreamlineLimitFps"),
               "confirmed per-window migration publishes only a complete physical 3/1 group without inventing limits");
         load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
+        // ReShade may flush a verified startup cache edit and the first window's route together on Present.
+        namespace routes = renodx::addons::dlss5::fg_route_config;
+        configuration_fixture::use_cache = true;
+        configuration_fixture::cache.clear();
+        for (const auto& [key, value] : routes::Raw{{"ConfigVersion", "9"}, {"UiTheme", "cyber_neon"},
+                 {"NRPresentBlockHudless", "1"}, {"NRPresentBlockHudlessConfigVersion", "1"},
+                 {"NRIndependentFGBackend", "1"}, {"NRIndependentXeFGStreamline", "1"},
+                 {"NRIndependentXeFGFrames", "3"}, {"NRIndependentXeFGTensorCore", "0"}}) {
+          configuration_fixture::cache[{runtime::kConfigSection, key}] = value;
+        }
+        configuration_fixture::FlushCache();
+        runtime::LoadConfiguration();
+        const auto legacy = runtime::ReadFgRouteIntent();
+        const auto ini_path = std::filesystem::absolute("ReShade.ini");
+        const auto old_disk = routes::ReadDisk(ini_path, runtime::kConfigSection);
+        check(legacy.legacy_xefg_streamline && old_disk && routes::Value(old_disk->raw, "NRIndependentXeFGTensorCore") == "0"
+                  && !routes::Value(old_disk->raw, routes::XESS_TENSOR_VERSION) && runtime::kSetXeFGTensorCore.Get() == 1.f,
+              "first delivery can precede the host flush of the startup Tensor migration");
+        configuration_fixture::flush_cache_to_disk = true;
+        window = std::make_shared<std::atomic_bool>(true);
+        const bool promoted = runtime::ConfirmLegacyFgRoute(legacy.revision, legacy.candidate, window) && run_fg_worker()
+            && runtime::LegacyFgRoutePromoted(legacy.revision);
+        configuration_fixture::flush_cache_to_disk = false;
+        configuration_fixture::use_cache = false;
+        configuration_fixture::cache.clear();
+        const auto flushed = routes::ReadDisk(ini_path, runtime::kConfigSection);
+        check(promoted && flushed && routes::Value(flushed->raw, routes::XESS_TENSOR_VERSION) == "1"
+                  && routes::Value(flushed->raw, "NRIndependentXeFGTensorCore") == "1"
+                  && routes::Value(flushed->raw, "NRIndependentFGBackend") == "3" && routes::Value(flushed->raw, "NRDLSSMFGModel") == "1"
+                  && !routes::Value(flushed->raw, "NRIndependentXeFGStreamline"),
+              "the host's combined flush physically retains Tensor On and promotes the delivered legacy XeSS route to 3/1");
+        std::puts("PASS coalesced host flush of Tensor upgrade and confirmed legacy XeSS route");
+        load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
         namespace presets = renodx::addons::dlss5::presets;
         const presets::Document partial_vfg{.scope = presets::Scope::FULL, .settings = {{"NRIndependentVFGMultiplier", 8u}}};
         std::string import_error;
