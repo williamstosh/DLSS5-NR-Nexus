@@ -62,7 +62,7 @@ RHI 2.9.7.1 does not install `NR Nexus.fx`. An RHI-only installation uses the de
 ### Quick start
 
 1. Open ReShade, select **NR Nexus → Quality** and enable **Neural Rendering**. **F6** toggles NR for comparison.
-2. A compatible fresh empty configuration attempts to start with **Balanced: Present, B, one pass at 67%**; existing settings are retained. Check the selected profile and actual parameters, then compare the picture. For manual troubleshooting, save your current setup and use **one pass, Auto and Upscaled**, keeping look and advanced compatibility defaults. This troubleshooting route requires compatible DLSS SR or DLAA output.
+2. A fresh install uses **Present, model B, one pass at 67%**, even before Balanced is selected. Existing settings are retained. Check the selected profile and actual parameters, then compare the picture. For manual troubleshooting, save your current setup and use **one pass, Auto and Upscaled**, keeping look and advanced compatibility defaults. This troubleshooting route requires compatible DLSS SR or DLAA output.
 3. Return to gameplay and read the top status. If waiting, runtime or resource issues appear, click through to **Diagnostics** and follow the reason.
 4. Compare the same scene stationary and moving. **Model styling** changes generation; **Adjust NR's look** controls its resulting light, colour and detail.
 5. Save favourite settings to a **custom profile**; use **F11** for watching NR GPU cost while playing.
@@ -438,7 +438,7 @@ Keep compatibility defaults for normal picture tuning. For specific HDR, depth, 
 <a id="en-parameters"></a>
 ### Parameter reference
 
-The tables list individual setting defaults. Initial Balanced setup overrides model, location and scale with **B/Present/67%**; other profiles and existing settings may also override individual defaults. Model styling changes generation and resets history; result edits shape generated changes in real time.
+The tables list individual setting defaults. They match the official Balanced profile. Other profiles and explicitly saved settings take precedence. Model styling changes generation and resets history; result edits shape generated changes in real time.
 
 #### NR strength and models
 
@@ -449,9 +449,9 @@ The tables list individual setting defaults. Initial Balanced setup overrides mo
 
 | Choice | Resolution of the request |
 | --- | --- |
-| **Auto** (default) | On the exactly identified **DLSS NR 310.9.16.0** runtime, resolves to **B**. Other runtimes retain their compatible automatic/runtime default; Auto does not always mean A. |
+| **Auto** | On the exactly identified **DLSS NR 310.9.16.0** runtime, resolves to **B**. Other runtimes retain their compatible automatic/runtime default; Auto does not always mean A. |
 | **A — Legacy** | Requests preset 1. Its detail, structure and colour may differ from B. |
-| **B — Small FP8** | Requests preset 2, enabled only for the identified 310.9.16.0 runtime. Compare its appearance and measured GPU cost with A; neither model is best for all scenes. |
+| **B — Small FP8** (default) | Requests preset 2, enabled only for the identified 310.9.16.0 runtime. Compare its appearance and measured GPU cost with A; neither model is best for all scenes. |
 
 Selection is unavailable before runtime identification. Incompatible saved B falls back to A while retaining the choice. Legacy preset 3 is a Custom compatibility entry and resolves to A on the dual-model runtime.
 
@@ -499,8 +499,8 @@ New defaults initialize missing values and migrate the exact old `0.7 / 0.9` def
 | Choice | Input / applicability |
 | --- | --- |
 | **Render** | NR processes the game colour before DLSS upscales it, using game depth and motion at render resolution. Can reduce cost. With Ray Reconstruction, NR stays on the compatible Upscaled path because the pre-RR input is still noisy. |
-| **Upscaled** (default) | NR processes the game's DLSS output, before later game processing and HUD. Requires usable intercepted DLSS resources. |
-| **Present** | Processes the game frame after game post-processing and HUD. Check the active route in Diagnostics. |
+| **Upscaled** | NR processes the game's DLSS output, before later game processing and HUD. Requires usable intercepted DLSS resources. |
+| **Present** (default) | Processes the game frame after game post-processing and HUD. Check the active route in Diagnostics. |
 
 **ReShade effect order.** On compatible direct outputs, ordinary Present NR runs before the first ReShade effect by default. Independent frame generation keeps the same order.
 
@@ -550,8 +550,8 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 
 | Preset | Per-axis scale | Meaning |
 | --- | --- | --- |
-| **100%** (default) | **100%** | Uses the full reference size. Does not enable DLAA or change the game's DLSS setting. |
-| 67% | **67%** | Reduced NR working size. |
+| **100%** | **100%** | Uses the full reference size. Does not enable DLAA or change the game's DLSS setting. |
+| **67%** (default) | **67%** | Reduced NR working size. |
 | 58% | **58%** | Further reduced NR working size. |
 | 50% | **50%** | Half width and height: roughly one quarter of the reference pixel count. Read GPU cost separately. |
 | Follow input | Per-axis minimum of valid guides and reference size | Without valid guides, uses the saved scale. Selecting Follow input preserves that scale and does not change the game's DLSS mode. |
@@ -932,7 +932,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 ### 快速上手
 
 1. 打开 ReShade 覆盖层，选择 **NR Nexus → 画质**，开启 **Neural Rendering**。默认 **F6** 可比较 NR 关／开。
-2. 全新且兼容的空配置会尝试采用**均衡 Balanced：Present、B、1 层、67%**；已有配置保留。先查看选中的方案和实际参数，直接比较画面。需要手动排查时，再保存当前方案并改用 **1 层、Auto 模型、Upscaled（超分后）**，保留外观和高级兼容默认值；这条排查路径需要兼容的 DLSS SR 或 DLAA 输出。
+2. 全新安装默认使用 **Present、B 模型、1 层、67%**，无需先选中均衡预设；已有设置保留。先查看选中的方案和实际参数，直接比较画面。需要手动排查时，再保存当前方案并改用 **1 层、Auto 模型、Upscaled（超分后）**，保留外观和高级兼容默认值；这条排查路径需要兼容的 DLSS SR 或 DLAA 输出。
 3. 回到正常游玩画面，查看顶部状态；若提示等待、缺少运行时或资源，点击状态进入**诊断**，按提示处理。
 4. 比较同一场景的静止和移动画面。想改变生成风格，调整**模型风格**；想控制生成后的亮暗、颜色和细节，开启**调整 NR 的外观**。
 5. 将喜欢的配置存入**自定义方案**；按 **F11** 边玩边看 NR GPU 开销。
@@ -1308,7 +1308,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 <a id="zh-parameters"></a>
 ### 参数参考
 
-下表为单项默认值；首次采用 Balanced 时将模型、位置与比例覆盖为 **B／Present／67%**，其他方案和已有配置也可覆盖单项默认。模型风格改变生成过程并重置历史；结果编辑实时塑造生成的变化。
+下表为单项默认值；与官方均衡预设一致。其他预设和已显式保存的设置优先。模型风格改变生成过程并重置历史；结果编辑实时塑造生成的变化。
 
 #### NR 强度与模型
 
@@ -1319,9 +1319,9 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 选项 | 请求如何解析 |
 | --- | --- |
-| **Auto／自动**（默认） | 精确识别为 **DLSS NR 310.9.16.0** 时解析为 **B**；其他运行时保留兼容的自动／运行时默认行为，不能一概认为 Auto=A。 |
+| **Auto／自动** | 精确识别为 **DLSS NR 310.9.16.0** 时解析为 **B**；其他运行时保留兼容的自动／运行时默认行为，不能一概认为 Auto=A。 |
 | **A — Legacy** | 请求预设 1，细节、结构和颜色可能与 B 不同。 |
-| **B — Small FP8** | 请求预设 2，仅对已识别的 310.9.16.0 启用；与 A 比较外观及实测 GPU 开销，按喜欢的效果选择。 |
+| **B — Small FP8**（默认） | 请求预设 2，仅对已识别的 310.9.16.0 启用；与 A 比较外观及实测 GPU 开销，按喜欢的效果选择。 |
 
 运行时未识别时模型选择不可用。不兼容的已保存 B 会回退 A 并保留选择。旧预设 3 仅作“自定义”兼容项，在双模型运行时解析为 A。
 
@@ -1369,8 +1369,8 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 选项 | 输入与适用性 |
 | --- | --- |
 | **Render** | 在 DLSS 放大之前处理游戏颜色，使用渲染尺寸的深度和运动矢量，可能降低成本。使用 Ray Reconstruction 时，因重建前输入仍有噪声，保持兼容的 Upscaled 路径。 |
-| **Upscaled**（默认） | 在游戏 DLSS 输出之后、后续游戏处理与 HUD 之前运行。依赖可用的被截获 DLSS 资源。 |
-| **Present** | 处理游戏后处理与 HUD 完成后的画面。实际生效的路径可在诊断页查看。 |
+| **Upscaled** | 在游戏 DLSS 输出之后、后续游戏处理与 HUD 之前运行。依赖可用的被截获 DLSS 资源。 |
+| **Present**（默认） | 处理游戏后处理与 HUD 完成后的画面。实际生效的路径可在诊断页查看。 |
 
 **调整 ReShade 特效顺序。** 在兼容的直接输出上，普通 Present NR 默认在第一个 ReShade 特效之前执行。开关独立补帧保持同一顺序。
 
@@ -1420,8 +1420,8 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 预设 | 单轴比例 | 含义 |
 | --- | --- | --- |
-| **100%**（默认） | **100%** | 完整比例基准尺寸，不会选择 DLAA 或更改游戏 DLSS 设置。 |
-| 67% | **67%** | 降低 NR 工作分辨率。 |
+| **100%** | **100%** | 完整比例基准尺寸，不会选择 DLAA 或更改游戏 DLSS 设置。 |
+| **67%**（默认） | **67%** | 降低 NR 工作分辨率。 |
 | 58% | **58%** | 进一步降低尺寸。 |
 | 50% | **50%** | 宽高各半，约为基准像素数四分之一，GPU 成本另看测量。 |
 | Follow input／跟随输入 | 有效 Guide 与参考尺寸逐轴取较小值 | 缺少有效 Guide 时使用先前保存的比例；选择跟随不会改写该比例，也不会更改游戏 DLSS 模式。 |

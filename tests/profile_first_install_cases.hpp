@@ -20,6 +20,44 @@
     }
     WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini_path.c_str());
   };
+  {
+    const auto saved_ini = Bytes();
+    const auto write_ini = [&](const std::string& contents) {
+      WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini_path.c_str());
+      {
+        std::ofstream file(ini_path, std::ios::binary | std::ios::trunc);
+        file << contents;
+        if (!file) throw std::runtime_error("Cannot write synthetic Balanced-defaults fixture.");
+      }
+      WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini_path.c_str());
+      runtime::LoadConfiguration();
+    };
+    const std::string existing = std::string("[") + runtime::kConfigSection + "]\r\nConfigVersion="
+        + std::to_string(runtime::kConfigVersion) + "\r\n";
+    const auto registered = profile::Snapshot(true);
+    const auto balanced = data::Template(1, registered);
+    Check(registered == balanced, "Every registered profile fallback matches official Balanced.");
+    write_ini("[OTHER.ADDON]\r\nPersistent=17\r\n");
+    Check(runtime::first_install_evidence == Evidence::PROVEN_EMPTY && profile::Snapshot() == balanced,
+          "Fresh runtime settings match Balanced before the profile worker runs.");
+    write_ini(existing + "NRHookPoint=0\r\n");
+    Check(runtime::first_install_evidence == Evidence::EXISTING && runtime::hook_point.load() == runtime::kHookUpscaled
+              && runtime::preset.load() == 2u && runtime::nr_resolution_scale.load() == 0.67f,
+          "An existing INI keeps its explicit Upscaled location; absent model and scale use Balanced.");
+    write_ini(existing + "NRPreUpscale=0\r\n");
+    Check(runtime::hook_point.load() == runtime::kHookUpscaled, "Explicit legacy false still means Upscaled.");
+    write_ini(existing + "NRPreUpscale=1\r\n");
+    Check(runtime::hook_point.load() == runtime::kHookRender, "Explicit legacy true still means Render.");
+    write_ini(existing + "NRPreUpscale=1\r\nNRHookPoint=0\r\nNRPreset=1\r\nNRResolutionScale=0.5\r\n");
+    Check(runtime::hook_point.load() == runtime::kHookUpscaled && runtime::preset.load() == 1u
+              && runtime::nr_resolution_scale.load() == 0.5f, "Explicit modern values take precedence.");
+    const runtime::Setting* controls[]{&runtime::kSetHookPoint, &runtime::kSetPreset, &runtime::kSetResolutionScale};
+    runtime::ResetSettings({controls});
+    Check(profile::Snapshot() == balanced, "Reset restores the registered Balanced recipe.");
+    runtime::LoadConfiguration();
+    Check(profile::Snapshot() == balanced, "Balanced reset survives configuration reload.");
+    write_ini(saved_ini);
+  }
   prepare();
   Check(profile::ApplySnapshot({{"NRResolutionScale", 1.f}}, &error), "Set distinct initial scale for real rollback test.");
   const auto original = profile::Snapshot();

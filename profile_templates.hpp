@@ -19,6 +19,9 @@ namespace renodx::addons::dlss5::profiles {
 
 inline constexpr std::uint32_t TEMPLATE_VERSION = 4;
 inline constexpr bool DEVELOPMENT_CANDIDATE = true;
+inline constexpr std::uint32_t kBalancedHookPoint = 2u;
+inline constexpr std::uint32_t kBalancedPreset = 2u;
+inline constexpr float kBalancedResolutionScale = 0.67f;
 
 // Development candidates, not a claim of measured image quality. Runtime supplies
 // actual registered Setting fallbacks for the Slot-managed fields only.
@@ -31,12 +34,12 @@ inline Json Template(std::size_t index, const Json& registered_defaults) {
   }
   auto settings = registered_defaults;
   // dlssnr.hpp: Upscaled=0, Render=1, Present=2; requested model A=1, B=2.
-  settings["NRHookPoint"] = (index == 1 || index == 2 ? 2u : 1u);
+  settings["NRHookPoint"] = (index == 0 ? 1u : kBalancedHookPoint);
   settings["NRPresentGuides"] = 0u;  // Optional, independent of the previous profile.
   settings["NRPasses"] = (index == 2 ? 2u : 1u);
-  settings["NRPreset"] = (index == 2 ? 1u : 2u);
+  settings["NRPreset"] = (index == 2 ? 1u : kBalancedPreset);
   settings["NRFollowInputRes"] = false;
-  settings["NRResolutionScale"] = (index == 0 ? 0.75f : index == 2 ? 1.f : 0.67f);
+  settings["NRResolutionScale"] = (index == 0 ? 0.75f : index == 2 ? 1.f : kBalancedResolutionScale);
   settings["NRStyle"] = (index == 2 ? 2u : 0u);  // Default, Natural=1, Cinematic=2.
   if (index == 2) {
     settings["NRAutoMask"] = true;

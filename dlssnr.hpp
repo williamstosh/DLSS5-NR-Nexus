@@ -2326,9 +2326,9 @@ namespace defaults {
 inline constexpr bool kEnabled = true;
 // NRPreUpscale, read only to migrate a config that predates NRHookPoint.
 inline constexpr bool kPreSr = false;
-// NRHookPoint (rc11): 0 = Upscaled (the after path, the default), 1 = Render
-// (pre-SR), 2 = Present (present_path.hpp).
-inline constexpr uint32_t kHookPoint = 0;
+// NRHookPoint (rc11): 0 = Upscaled (after SR), 1 = Render (pre-SR),
+// 2 = Present (the Balanced default, present_path.hpp).
+inline constexpr uint32_t kHookPoint = profiles::kBalancedHookPoint;
 // The Present hook point's guides: 0 = Optional (the game's DLSS guides when
 // a capture matches the present, neutral ones otherwise), 1 = Required (no
 // capture, no NR), 2 = Never (neutral guides always).
@@ -2406,7 +2406,7 @@ inline constexpr uint32_t kStackPasses = 1;
 // as an explicitly selected legacy diagnostic (NRChainedHistory=0); a stored
 // explicit false is honored, only the absent-key default flips.
 inline constexpr bool kChainedHistory = true;
-inline constexpr uint32_t kPreset = 0;
+inline constexpr uint32_t kPreset = profiles::kBalancedPreset;
 inline constexpr uint32_t kStyle = 0;
 inline constexpr float kIntensity = 1.f;
 inline constexpr float kLocalTone = 1.f;
@@ -2573,7 +2573,7 @@ inline constexpr float kNormSlewStops = 0.02f;
 inline constexpr uint32_t kFeedMode = 0;
 inline constexpr float kPassStrength = 1.f;
 inline constexpr bool kFollowInputRes = false;
-inline constexpr float kResolutionScale = 1.f;
+inline constexpr float kResolutionScale = profiles::kBalancedResolutionScale;
 // Output rect source (v8.0.0-rc2): 0 Auto - the create contract's
 // OutWidth/OutHeight decide, an evaluate block that declares a different
 // size loses (the KCD2 shape); 1 Declared - the evaluate block wins, the
@@ -2611,7 +2611,7 @@ inline constexpr bool kPassFollow = true;
 }  // namespace defaults
 
 inline std::atomic_bool enabled = defaults::kEnabled;
-// NR insertion point (NRHookPoint).  kHookUpscaled (default) = "after": NR
+// NR insertion point (NRHookPoint).  kHookUpscaled = "after": NR
 // runs on the game's DLSS OUTPUT at display resolution.  kHookRender =
 // "pre-SR": NR runs on the game's DLSS INPUT color at render resolution
 // BEFORE the game's evaluate, so the NR network sees render-res color with
@@ -42505,11 +42505,9 @@ inline void LoadConfiguration() {
   // first-party keys drives the migration decisions below.
   const bool has_stored_uplift = configuration::Get(
       nullptr, kConfigSection, "NeuralUplift", saved_enabled);
-  configuration::Get(
-      nullptr, kConfigSection, "NRPreUpscale", saved_pre_upscale);
-  // NRHookPoint replaces NRPreUpscale; a config without it migrates from the
-  // older key, which stays readable (and is no longer written).
-  uint32_t saved_hook_point = saved_pre_upscale ? kHookRender : defaults::kHookPoint;
+  const bool has_pre_upscale = configuration::Get(nullptr, kConfigSection, "NRPreUpscale", saved_pre_upscale);
+  // An explicit legacy false meant Upscaled; only an absent key takes today's default.
+  uint32_t saved_hook_point = has_pre_upscale ? (saved_pre_upscale ? kHookRender : kHookUpscaled) : defaults::kHookPoint;
   configuration::Get(nullptr, kConfigSection, "NRHookPoint", saved_hook_point);
   configuration::Get(
       nullptr, kConfigSection, "NRPresentGuides", saved_present_guides);
