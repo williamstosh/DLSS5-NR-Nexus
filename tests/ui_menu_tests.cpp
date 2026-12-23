@@ -346,10 +346,9 @@ unsigned configuration_writes = 0;
 extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, const char* value) {
   ++configuration_writes;
+  if (configuration_fixture::dropped_key == key) return;
   if (configuration_fixture::use_cache) {
-    if (configuration_fixture::dropped_key != key) {
-      configuration_fixture::cache[{section, key}] = (value == nullptr ? "" : value);
-    }
+    configuration_fixture::cache[{section, key}] = (value == nullptr ? "" : value);
     return;
   }
   if (!WritePrivateProfileStringA(section, key, value, ".\\ReShade.ini")) {
@@ -878,6 +877,17 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
         check(run_fg_worker() && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "2",
               "a pending request from before an RHI reload never overwrites the newly loaded backend");
+        configuration_fixture::dropped_key = "NRDLSSMFGModel";
+        {
+          runtime::FgRenderScope overlay;
+          check(runtime::SaveFgRouteSelection({.backend = 3, .model = 2}), "queueing the physical rollback case succeeded");
+        }
+        const bool worker_completed = run_fg_worker();
+        configuration_fixture::dropped_key.clear();
+        check(worker_completed && runtime::ReadFgRouteIntent().route.backend == 2
+                  && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "2"
+                  && runtime::ReadPresentRestoreRaw("NRDLSSMFGModel") == "0",
+              "an incomplete disk group is restored and never published by the worker");
         configuration_fixture::cache.clear();
         configuration_fixture::cache[{runtime::kConfigSection, "ConfigVersion"}] = std::to_string(runtime::kConfigVersion);
         configuration_fixture::cache[{runtime::kConfigSection, "NRIndependentFGBackend"}] = "2";
