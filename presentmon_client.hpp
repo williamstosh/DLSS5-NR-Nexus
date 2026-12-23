@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -55,12 +56,13 @@ struct Handle {
 struct State {
   SRWLOCK lock = SRWLOCK_INIT;
   HMODULE addon = nullptr;
-  uint64_t heartbeat = 0, sequence = 0;
+  uint64_t heartbeat = 0, sequence = 0, target_begin_qpc = 0;
   bool running = false;
   Target target;
   Reading reading;
   uint64_t records = 0;
   std::array<char, 240> rejected{};
+  std::atomic<uint64_t> target_revision{};
 };
 inline State state;
 inline constexpr uint64_t LEASE_MS = 5000;
@@ -77,7 +79,7 @@ inline DWORD WINAPI Work(void* parameter) {
         uint64_t sampled = 0;
         uint64_t started = 0;
         bool failed = false;
-        uint64_t sequence = 0;
+        uint64_t sequence = 0, begin_qpc = 0;
         Target target;
         Aggregator metrics;
         Reading reading;
@@ -106,15 +108,17 @@ inline DWORD WINAPI Work(void* parameter) {
         const auto now = GetTickCount64();
         const auto target = state.target;
         const auto sequence = state.sequence;
+        const auto target_begin_qpc = state.target_begin_qpc;
         const bool active = state.addon == module && target.hwnd != 0 && now - state.heartbeat < LEASE_MS;
         if (!active) state.reading = {};
         ReleaseSRWLockExclusive(&state.lock);
         if (!active) break;
 
-        if (s.sequence == sequence && s.target != target && s.child.value != nullptr && !s.failed && s.target.detailed == target.detailed) {
+        if (s.sequence == sequence && s.begin_qpc != target_begin_qpc && s.child.value != nullptr && !s.failed && s.target.detailed == target.detailed) {
           // Retarget the same process feed without restarting its ETW logger. No display
           // samples survive an output/window generation change.
-          s.metrics.Retarget(target.chain, target.hwnd);
+          s.metrics.Retarget(target.chain, target.hwnd, target_begin_qpc);
+          s.begin_qpc = target_begin_qpc;
           s.target = target;
           s.sampled = 0;
         }
@@ -123,13 +127,14 @@ inline DWORD WINAPI Work(void* parameter) {
           // for our own child only, before starting another logger for the same game.
           if (!s.Close()) continue;
           s.sequence = sequence;
+          s.begin_qpc = target_begin_qpc;
           s.target = target;
           s.failed = false;
           s.sampled = 0;
           s.started = now;
           s.records = 0;
           s.rejected = {};
-          s.metrics.Reset(GetCurrentProcessId(), target.chain, target.hwnd);
+          s.metrics.Reset(GetCurrentProcessId(), target.chain, target.hwnd, target_begin_qpc);
           s.reading = {.requested = true};
           std::wstring path(32768, L'\0');
           const auto n = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
@@ -248,7 +253,7 @@ inline DWORD WINAPI Work(void* parameter) {
           QueryPerformanceCounter(&qpc);
           if (!s.failed) s.reading.metrics = s.metrics.Snapshot(qpc.QuadPart, target.detailed);
           AcquireSRWLockExclusive(&state.lock);
-          if (state.sequence == sequence && state.target == target) {
+          if (state.sequence == sequence && state.target == target && state.target_begin_qpc == target_begin_qpc) {
             state.reading = s.reading;
             state.records = s.records;
             state.rejected = s.rejected;
@@ -278,6 +283,7 @@ inline void Attach(HMODULE module) {
 inline void Stop(bool unload = false) {
   AcquireSRWLockExclusive(&internal::state.lock);
   ++internal::state.sequence;
+  ++internal::state.target_revision;
   internal::state.target = {};
   internal::state.reading = {};
   if (unload) internal::state.addon = nullptr;
@@ -301,16 +307,24 @@ inline Reading Observe(const Target& target) {
   // A busy publish must not flicker the HUD or expose a different target's last sample.
   thread_local Target previous_target;
   thread_local Reading previous;
-  thread_local uint64_t read_at = 0;
+  thread_local uint64_t read_at = 0, read_revision = 0;
   if (target.hwnd == 0) return {};
   if (!TryAcquireSRWLockExclusive(&state.lock)) {
-    return target == previous_target && GetTickCount64() - read_at <= 200 ? previous : Reading{};
+    return target == previous_target && read_revision == state.target_revision.load(std::memory_order_relaxed)
+        && GetTickCount64() - read_at <= 200 ? previous : Reading{};
   }
   const bool start = state.addon != nullptr && !state.running;
-  if (state.target != target || GetTickCount64() - state.heartbeat >= internal::LEASE_MS) state.reading = {};
+  if (state.target != target || GetTickCount64() - state.heartbeat >= internal::LEASE_MS) {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    ++state.target_revision;
+    state.target_begin_qpc = static_cast<uint64_t>(now.QuadPart);
+    state.reading = {};
+  }
   state.heartbeat = GetTickCount64();
   state.target = target;
   read_at = state.heartbeat;
+  read_revision = state.target_revision.load(std::memory_order_relaxed);
   previous_target = target;
   previous = state.reading;
   const Reading reading = previous;

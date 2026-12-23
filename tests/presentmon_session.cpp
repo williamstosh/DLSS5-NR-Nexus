@@ -24,6 +24,8 @@ int Peer(DWORD target) {
     std::fflush(stdout);
   } else {
     std::printf("NPM1 HELLO %llu %lu\nNPM1 STATUS ready 0\n", static_cast<uint64_t>(f.QuadPart), target);
+    Sleep(270);
+    QueryPerformanceCounter(&t);  // This generation's observations occur after subscribe.
     for (unsigned n = 0; n != 25; ++n) {
       const uint64_t stamp = t.QuadPart - (25-n)*(f.QuadPart/100);
       std::printf("NPM1 P 7 %llu S 1 19 1\n", stamp-2);
