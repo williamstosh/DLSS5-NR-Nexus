@@ -52,7 +52,7 @@
     const auto full = adapter::Capture(presets::Scope::FULL, Json::object());
     for (const auto* setting : hotkeys) {
       Check(Read(setting->key) == "0" && setting->Get() == 0 && full.settings.at(setting->key) == 0,
-            "Explicit zero survives disk reload and full export for each shortcut.");
+            ("Explicit zero survives disk reload and full export: " + std::string(setting->key)).c_str());
     }
     Check(runtime::VirtualKeyName(0) == renodx::addons::dlss5::ui::Tr("Unbound"),
           "An unbound key has a player-readable name in every shortcut display.");

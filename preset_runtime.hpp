@@ -410,7 +410,8 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
       row.status = "Skipped (compatibility)";
     } else if (legacy_driver) {
       row.status = "Retired driver pacing; Nexus is used";
-    } else if (row.before != row.after || inherited_scope || (fg_route_config::Groups(key) && !fg.contains(key))) {
+    } else if (row.before != row.after || inherited_scope || (fg_route_config::Groups(key) && !fg.contains(key))
+               || (IsHotkeyBindingField(key) && value == 0u && ReadPresentRestoreRaw(key.c_str()) != "0")) {
       const bool legacy_candidate = legacy_sl && value == true
           && (settings.contains("NRIndependentFGBackend") ? settings["NRIndependentFGBackend"] == 1u
                                                          : fg_route_config::Number(fg, "NRIndependentFGBackend", 0, 3) == 1u);
