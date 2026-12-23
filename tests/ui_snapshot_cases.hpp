@@ -388,7 +388,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     check(!renodx::addons::dlss5::unicode_input::Busy(), "snapshot must not launch native input worker");
   };
-  const auto settle = [&]() { frame(); frame(); frame(); };
+  const auto settle = [&]() {
+    // The offline overlay has no swapchain Present. Consume the same completion
+    // step as a real game frame before checking an asynchronous route edit.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+      runtime::PumpFgConfiguration();
+      frame();
+      if (!runtime::FgConfigurationPending()) break;
+      check(std::chrono::steady_clock::now() < deadline, "FG configuration save did not settle");
+      std::this_thread::yield();
+    } while (true);
+    frame();
+    frame();
+  };
   const auto custom_slot_button = [&](int slot) {
     const auto* window = find("open_presets").window;
     const auto scope = ImHashStr("nr_profiles", 0, ImHashStr("presets", 0, window->ID));
@@ -542,6 +555,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto wait_for_fg_disk = [&](std::optional<uint32_t> expected = std::nullopt,
                                      fg_panel::SettingState fg_panel::Settings::* field = &fg_panel::Settings::engine) {
       for (int attempt = 0; attempt < 250; ++attempt) {
+        runtime::PumpFgConfiguration();
         {
           std::shared_lock lock(runtime::independent_fg_saved.mutex);
           const auto& saved = runtime::independent_fg_saved.values.*field;
