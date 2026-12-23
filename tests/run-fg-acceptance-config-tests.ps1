@@ -224,12 +224,28 @@ if ($settings.Count -ne 4 -or $settings.NRXeFgGpuCapture -ne 1 -or
     $settings.NRControlMaskGpuCaptureSamples -ne 1024 -or $settings.NRControlMaskGpuCaptureSeconds -ne 90 -or
     $settings.NRControlMaskGpuCaptureWarmupSeconds -ne 1) { throw 'Scripted XeFG capture must write exactly the four diagnostic keys' }
 $diagnosticFixture = "[RenoDX.DLSS5]`nNRToggleKey=117`nNRScreenshotKey=116`nNRScreenshotSource=0`nNRDebugCapturePlanes=0`nNRIntensity=0.75`n"
+$diagnosticFixture += "NRMonitorKey=122`nNRCustomCycleKey=119`n"
 $diagnosticExpected = $diagnosticFixture.Replace('NRScreenshotKey=116','NRScreenshotKey=121').Replace('NRScreenshotSource=0','NRScreenshotSource=2').Replace('NRDebugCapturePlanes=0','NRDebugCapturePlanes=1')
 if ((Set-ModelDiagnosticSection $diagnosticFixture) -cne $diagnosticExpected) {
     throw 'Model diagnostic override changed an unrelated setting or left its capture configuration incomplete'
 }
 if ((Set-ModelDiagnosticSection $diagnosticExpected) -cne $diagnosticExpected) {
     throw 'Model diagnostic override does not preserve an already configured session'
+}
+# The real capture input stays bare F10 even across first-run and legacy fallback policies.
+foreach ($profile in @(
+    @{text="NRMonitorKey=121`nNRCustomCycleKey=0`n"; expected="NRMonitorKey=0`nNRCustomCycleKey=0`n"},
+    @{text="NRCustomCycleKey=0`n"; expected="NRCustomCycleKey=0`nNRMonitorKey=0"},
+    @{text="NRMonitorKey=122`nNRCustomCycleEnabled=1`nNRCustomCycleKey=121`n"; expected="NRMonitorKey=122`nNRCustomCycleEnabled=1`nNRCustomCycleKey=0`n"},
+    @{text="NRMonitorKey=122`nNRCustomCycleEnabled=1`n"; expected="NRMonitorKey=122`nNRCustomCycleEnabled=1`nNRCustomCycleKey=0"},
+    @{text="NRMonitorKey=377`nNRCustomCycleKey=0`nNRToggleFGKey=121`n"; expected="NRMonitorKey=377`nNRCustomCycleKey=0`nNRToggleFGKey=0`n"}
+)) {
+    $base = "[RenoDX.DLSS5]`nNRScreenshotKey=114`nNRScreenshotSource=2`nNRDebugCapturePlanes=1`n"
+    $actual = (Set-ModelDiagnosticSection ($base + $profile.text)).Replace("`r`n","`n").TrimEnd()
+    $expected = ($base.Replace('NRScreenshotKey=114','NRScreenshotKey=121') + $profile.expected).TrimEnd()
+    if ($actual -cne $expected -or [regex]::Matches($actual, '(?m)^NR\w+Key=121$').Count -ne 1) {
+        throw "Expected F10 to reach only the model screenshot, without changing other keys or switches: $actual"
+    }
 }
 $diagnosticConflictRejected = $false
 try { Set-ModelDiagnosticSection ($diagnosticFixture.Replace('NRToggleKey=117','NRToggleKey=121')) | Out-Null }

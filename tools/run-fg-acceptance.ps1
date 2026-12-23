@@ -520,11 +520,21 @@ function Get-ControlMaskSettings(
     return $settings
 }
 function Set-ModelDiagnosticSection([string]$Text) {
-    if ($Text -match '(?m)^NRToggleKey=121\r?$') {
+    if ($Text -match '(?im)^[ \t]*NRToggleKey[ \t]*=[ \t]*0*121[ \t]*\r?$') {
         throw 'F10 is already the NR toggle; choose another profile before model diagnostics.'
     }
-    foreach ($entry in @{NRScreenshotKey=121; NRScreenshotSource=2; NRDebugCapturePlanes=1}.GetEnumerator()) {
-        $pattern = '(?m)^' + $entry.Key + '=[^\r\n]*'
+    # Existing captures send bare F10. Reserve it only in the backed-up session:
+    # a missing monitor key can default to F10, as can a legacy custom-profile key.
+    $settings = [ordered]@{NRScreenshotKey=121; NRScreenshotSource=2; NRDebugCapturePlanes=1}
+    foreach ($key in 'NRMonitorKey','NRCustomCycleKey','NROfficialCycleKey','NRMonitorModeKey','NRToggleFGKey') {
+        $saved = [regex]::Match($Text, '(?im)^[ \t]*' + $key + '[ \t]*=[ \t]*([^\r\n]*)')
+        if (($saved.Success -and $saved.Groups[1].Value.Trim() -match '^0*121$') -or
+                (-not $saved.Success -and $key -in 'NRMonitorKey','NRCustomCycleKey')) {
+            $settings[$key] = 0
+        }
+    }
+    foreach ($entry in $settings.GetEnumerator()) {
+        $pattern = '(?im)^[ \t]*' + $entry.Key + '[ \t]*=[^\r\n]*'
         $line = $entry.Key + '=' + $entry.Value
         if ($Text -match $pattern) {
             $Text = [regex]::Replace($Text, $pattern, $line)
