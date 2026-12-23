@@ -4112,6 +4112,9 @@ int RunNativeOwnerIdleTest() {
     native::present_pre_fg.store(1);
     native::present_guides.store(native::kPresentGuidesNever);
     native::stack_passes.store(1);
+    // Byte-exact ownership checks use the unscaled mock model output;
+    // reduced-resolution SDR uses the separately tested edit transport.
+    native::nr_resolution_scale.store(1.f);
     native::codec_mode.store(0);
     native::transfer_strength.store(1.f);
     native::color_strength.store(1.f);
@@ -4530,6 +4533,9 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
     native::present_pre_fg.store(1);
     native::present_guides.store(native::kPresentGuidesNever);
     native::stack_passes.store(1);
+    // Byte-exact ownership checks use the unscaled mock model output;
+    // reduced-resolution SDR uses the separately tested edit transport.
+    native::nr_resolution_scale.store(1.f);
     native::codec_mode.store(0);
     native::transfer_strength.store(1.f);
     native::color_strength.store(1.f);
