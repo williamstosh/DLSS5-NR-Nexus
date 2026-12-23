@@ -233,6 +233,23 @@ int main() {
   Check(!a.SubmitLine("NPM1 D 42 100 110 B 0 0 O -1 -1 -1") && !a.Snapshot(120).fps,
         "NotSet must remain unknown rather than inferred as application frame");
   Start(&a);
+  Present(&a, 100, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 100 150 U 80 2 H 0 1 10 0 0 0 150"),
+        "collector can explicitly withdraw a contradictory known raw application role");
+  Present(&a, 200, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 200 250 U 0 50 H 0 1 11 0 0 0 250"),
+        "explicit unknown can preserve the contradictory raw FG evidence");
+  Present(&a, 300, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 300 350 U 0 3 O -1 -1 -1 0 0 0 350"),
+        "a withdrawn repeated role is not promoted to base or generated");
+  m = a.Snapshot(355);
+  Check(m.displayed == 3 && m.unknown == 3 && !m.base && !m.generated && !m.repeated && m.fps
+            && !m.latest_complete_multiplier && !m.effective_multiplier && !m.pcl_median_ms,
+        "explicit uncertainty preserves display receipts but cannot certify multiplier or physical input latency");
+  Present(&a, 400, 'S', 1);
+  Check(!a.SubmitLine("NPM1 D 42 400 450 G 0 2 O -1 -1 -1 0 0 0 450"),
+        "a different known role without a matching SDK group is still invalid");
+  Start(&a);
   Present(&a, 100, 'S', 2);
   Display(&a, 100, 110, 'B');
   Check(!a.SubmitLine("NPM1 P 42 200 S 0 700 1") && !a.Snapshot(250).attributed,

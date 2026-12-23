@@ -185,8 +185,11 @@ class Aggregator {
         const char phase_kind = (frame.phase == frame.batch ? 'B' : 'G');
         if (!frame.phase || frame.phase > frame.batch || frame.batch > MAX_DISPLAYS_PER_PRESENT
             || frame.kind != phase_kind || (raw_type > 1 && expected_kind != phase_kind)) return failed();
-      } else if (frame.phase || frame.batch || frame.kind != expected_kind) {
-        return failed();
+      } else {
+        // A collector can explicitly withdraw a known raw role when its SDK
+        // group evidence disagrees. Unknown remains unknown; assigning a
+        // different known role without the exact group is invalid.
+        if (frame.phase || frame.batch || (frame.kind != 'U' && frame.kind != expected_kind)) return failed();
       }
       if (keep_pending_) {
         pending_.newest = (std::max)({pending_.newest, frame.stamp, frame.os_stamp});
