@@ -631,6 +631,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         saved_fg_disk_check_ns = runtime::independent_fg_saved.next_disk_check_ns.load();
         saved_fg_disk_observed = runtime::independent_fg_saved.initial_disk_observed;
       }
+      // Each synthesized game starts with its own on-disk settings, not with
+      // save acknowledgements (or an in-flight expectation) from another scene.
+      {
+        std::unique_lock lock(runtime::independent_fg_saved.mutex);
+        runtime::independent_fg_saved.values = {};
+        runtime::independent_fg_saved.parameters = {};
+        runtime::independent_fg_saved.expected = {};
+        runtime::independent_fg_saved.initial_disk_observed = false;
+        runtime::independent_fg_saved.next_disk_check_ns.store(0);
+        ++runtime::independent_fg_saved.revision;
+      }
       for (size_t index = 0; index < fg_setting_count; ++index) {
         const auto* setting = fg_settings[index];
         saved_fg_settings[index] = setting->Get();
