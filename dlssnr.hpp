@@ -38046,12 +38046,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
   if (!game_input) DrawTemporalGuideEstimationToggle(text);
   const bool estimation = TemporalGuideEstimationEnabled();
-  const auto mfg_modes = AvailableDlssMfgModes(display_device);
-
   namespace routes = fg_route_recommendation;
   const auto intent = ReadFgRouteIntent();
   const auto selected_algorithm = vulkan_output && intent.route.backend == 1 ? panel::Algorithm::FSR
       : panel::PlayerAlgorithm(intent.route.backend, intent.route.model);
+  const auto window_sl = ReadFgRouteCapabilities(actual, selected_algorithm).streamline;
+  const auto mfg_modes = window_sl.support == routes::Support::SUPPORTED
+      ? (std::min)(panel::kDlssMfgMultipliers.size(), static_cast<size_t>(window_sl.max_generated))
+      : AvailableDlssMfgModes(display_device);
   auto algorithm = selected_algorithm;
   auto requested_method = intent.legacy_xefg_streamline || intent.route.backend == 3 ? routes::Method::STREAMLINE
       : algorithm == panel::Algorithm::FSR ? routes::Method::FSR
@@ -38075,9 +38077,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     return SaveFgRouteSelection(next, pacing);
   };
   if (!external) {
-    ImGui::PushID(runtime);
     auto* storage = ImGui::GetStateStorage();
+    ImGui::PushID(runtime);
     const auto pending_id = ImGui::GetID("pending_fg_algorithm");
+    ImGui::PopID();
     const int pending = storage->GetInt(pending_id, -1);
     if (pending >= 0 && pending < 4) algorithm = static_cast<panel::Algorithm>(pending);
     ui::RowLabel("FG algorithm");
@@ -38114,18 +38117,19 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         if (chosen >= 0 && apply(algorithm, methods[chosen], false)) storage->SetInt(pending_id, -1);
         if (ImGui::SmallButton(ui::Tr("Restore recommended output"))) storage->SetInt(pending_id, static_cast<int>(algorithm));
       } else {
-        ImGui::TextUnformatted(ui::Tr(name(algorithm == panel::Algorithm::FSR ? routes::Method::FSR : routes::Method::STREAMLINE)));
+        const auto only = algorithm == panel::Algorithm::FSR ? routes::Method::FSR : routes::Method::STREAMLINE;
+        if (storage->GetInt(pending_id, -1) < 0) ImGui::TextUnformatted(ui::Tr(name(only)));
+        else if (ImGui::SmallButton(ui::Tr(name(only))) && apply(algorithm, only, false)) storage->SetInt(pending_id, -1);
       }
       const auto selected = routes::Check(algorithm, requested_method, caps, demand);
       if (selected.support != routes::Support::SUPPORTED) {
         constexpr std::array reasons{"Unconfirmed", "Pending confirmation", "Required runtime or device unavailable",
             "Unsupported color format", "Incompatible input", "Incompatible window", "The selected multiplier is unsupported on this device.",
-            "Dynamic MFG unavailable. Using the fixed multiplier."};
+            "Dynamic mode unavailable"};
         ImGui::TextWrapped("%s", ui::Tr(reasons[static_cast<size_t>(selected.reason)]));
       }
       ImGui::TreePop();
     }
-    ImGui::PopID();
   }
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   if (vulkan_output) {
@@ -38345,25 +38349,28 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const bool dynamic = kSetDlssMfgDynamic.Get() != 0.f;
     std::array<const char*, panel::kDlssMfgMultipliers.size() + 1> choices{};
     std::copy_n(panel::kDlssMfgMultipliers.begin(), mfg_modes, choices.begin());
+    const bool offer_dynamic = window_sl.dynamic != routes::Support::UNSUPPORTED;
     choices[mfg_modes] = "Dynamic";
     const auto fixed = dlss_mfg_multiplier.load(std::memory_order_relaxed);
-    const auto selected = (dynamic ? static_cast<int>(mfg_modes) : fixed <= mfg_modes + 1 ? static_cast<int>(fixed) - 2 : -1);
+    const auto selected = dynamic ? (offer_dynamic ? static_cast<int>(mfg_modes) : -1)
+        : fixed >= 2 && fixed <= mfg_modes + 1 ? static_cast<int>(fixed) - 2 : -1;
     ImGui::PushID(kSetDlssMfgMultiplier.key);
     if (text.modern) ui::RowLabel(kMultiplierLabel);
     else ui::ControlLabel(ui::Tr(kMultiplierLabel));
-    const int clicked = ui::Segmented("##value", choices.data(), static_cast<int>(mfg_modes + 1), selected,
+    const int clicked = ui::Segmented("##value", choices.data(), static_cast<int>(mfg_modes + (offer_dynamic ? 1 : 0)), selected,
                                       nullptr, nullptr, nullptr, !text.modern);
     if (clicked >= 0 && clicked != selected) {
       const bool next_dynamic = static_cast<size_t>(clicked) == mfg_modes;
       if (!next_dynamic) kSetDlssMfgMultiplier.Commit(static_cast<float>(clicked + 2));
       kSetDlssMfgDynamic.Commit(next_dynamic ? 1.f : 0.f);
     }
-    if (text.modern && (dynamic || kSetDlssMfgMultiplier.Modified()) && ui::ResetButton("reset", "3x")) {
-      kSetDlssMfgMultiplier.Commit(kSetDlssMfgMultiplier.fallback);
+    if (text.modern && (dynamic || kSetDlssMfgMultiplier.Modified()) && ui::ResetButton("reset", mfg_modes == 1 ? "2x" : "3x")) {
+      kSetDlssMfgMultiplier.Commit((std::min)(kSetDlssMfgMultiplier.fallback, static_cast<float>(mfg_modes + 1)));
       kSetDlssMfgDynamic.Commit(0.f);
     }
     ImGui::PopID();
-    if (kSetDlssMfgDynamic.Get() != 0.f) {
+    if (dynamic && !offer_dynamic) ImGui::TextWrapped("%s", ui::Tr("Dynamic mode unavailable"));
+    if (kSetDlssMfgDynamic.Get() != 0.f && offer_dynamic) {
       constexpr const char* maxima[]{"Auto", "2x", "3x", "4x", "5x", "6x"};
       constexpr uint32_t values[]{0, 2, 3, 4, 5, 6};
       ChoiceSetting(text, kSetDlssMfgDynamicMaximum, "Dynamic MFG maximum", std::span(maxima).first(mfg_modes + 1),
@@ -38571,9 +38578,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           }
         }
         if (dynamic->physical_fps > 0.) {
-          const char* label = dynamic->evidence == temporal_backend::dynamic_fg::Evidence::STREAMLINE_REPORTED
-              ? output_framerate::SourceText(output_framerate::Source::INDEPENDENT_STREAMLINE)
-              : panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED);
+          const char* label = panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED);
           ImGui::TextWrapped("%s: %.1f", ui::Tr(label), dynamic->physical_fps);
         }
         if (dynamic->goal.effective > 0.) {
@@ -38889,7 +38894,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   rate_detail(panel::RateBasis::APPLICATION, application_fps);
   if (reported.available && (reported.source == output_framerate::Source::XEFG_STATUS
-                            || reported.source == output_framerate::Source::INDEPENDENT_STREAMLINE
                             || reported.source == output_framerate::Source::NATIVE_STATE)) {
     rate_detail(panel::RateBasis::SDK_ESTIMATE, reported.fps);
   }
