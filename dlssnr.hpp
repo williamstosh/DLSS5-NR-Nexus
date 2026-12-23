@@ -38848,6 +38848,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         : actual.external_input_submitted ? panel::ProgressLabel(panel::Progress::EXTERNAL_INPUT) : "Pending confirmation");
   } else {
     draw_saved("FG switch", settings.enabled, actual.enabled ? (*actual.enabled ? "On" : "Off") : "Unconfirmed");
+    if (FgConfigurationPending()) ImGui::TextWrapped("%s", ui::Tr("Waiting for configuration save"));
     if (settings.engine.confirmed && (*settings.engine.confirmed != 3 || settings.dlss_model.confirmed)) {
       const auto saved = panel::PlayerAlgorithm(*settings.engine.confirmed, settings.dlss_model.confirmed.value_or(0));
       ImGui::TextWrapped("%s: %s", ui::Tr("Saved"), ui::Tr(panel::kAlgorithmLabels[static_cast<size_t>(saved)]));
