@@ -217,9 +217,9 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 
 独立 FG 同窗口对照可用 `Client.set("NRIndependentFG", 0)` 关闭、`Client.set("NRIndependentFG", 1)` 开启，均调用正式的设置事务。先用开启配置启动一次，确认已建立所需窗口所有权；热切只改变生成请求，不将状态回执当成 FG 实际生成或显示。首次冷启动没有接管的窗口不会被事后热切替换。
 
-NVIDIA VFG 倍率可用 `Client.set("NRIndependentVFGMultiplier", 3)` 调整。该命令使用正式菜单的倍率设置，读取 `nvidia_vfg.multiplier`、模型及呈现代次确认实际生效。在已确认进档的公共 Steam runner 中，`-CaptureScript tools/game-test/vfg_capture.py -CaptureSeconds 80` 默认记录 3×、B-only、2×、4× 的同窗 ETL、设置回执和转镜输入。定向复验可在受保护部署配置的 `vfg_capture.multipliers` 中只指定所需顺序，例如 `[0, 2]`。同步采样可提供 `vfg_capture.pixel_sampler` 和 `pixel_sampler_sha256`，并在 `runtime_sha256` 指定应映射的候选文件。ETL 关闭后用 [VFG 离线逐相时序](EVIDENCE.md#nvidia-vfg-原窗离线逐相时序) 关联物理接纳和显示。
+在已进档的受保护 Steam runner 中，`-CaptureScript tools/game-test/vfg_capture.py -CaptureSeconds 80` 默认记录 3×、仅基础帧、2×、4×。部署配置的 `vfg_capture.output` 指定已安装的输出方式：`"nexus"`（默认）测试独立 VFG 的 2×–8×，`"streamline"` 测试 DLSS MFG 的 VFG 模型 2×–6×。两者分别通过 `NRIndependentVFGMultiplier` 和 `NRDLSSMFGMultiplier` 请求倍率；同一窗口代核对 SDK 与输出回执，物理实显另看同窗 ETL。`vfg_capture.multipliers` 可指定顺序，如 `[0, 2]`（0 为仅基础帧）。需要同步采样时提供 `pixel_sampler` 和 `pixel_sampler_sha256`，用 `runtime_sha256` 记录候选身份。独立 VFG 的物理接纳与显示见 [VFG 离线逐相时序](EVIDENCE.md#nvidia-vfg-原窗离线逐相时序)。
 
-同窗 4× 限帧对照可在受保护部署配置中添加 `"vfg_capture": {"multipliers": [4], "cap_fps": 90}`，并保留本次已有的运行件校验和像素采样配置。采集器通过正式设置的 DEV 入口先设 `NRIndependentFGOutputFps=0`，接着只把该值切到 90。旧版 DEV 若无此设置会报告缺失。选择低于本次 4× 自然吞吐的上限，保持原测试场景、双 Pass、Medium、HDR 和同步设置。已有两个约 4.4 秒像素臂的 ETL 用时约 10.5 秒，脚本另留 12 秒停采及收尾余量。只采本对时可为已进档的 capture hold 预留约 30–40 秒，首次实测仍沿用已验证的时段预算。
+同窗 4× 限帧对照可在受保护部署配置中添加 `"vfg_capture": {"multipliers": [4], "cap_fps": 90}`，并保留本次已有的运行件校验和像素采样配置。采集器通过正式设置的 DEV 入口先把当前路径的上限设为 0，再切到 90：独立 VFG 用 `NRIndependentFGOutputFps`，Streamline 用 `NRStreamlineLimitFps`。旧版 DEV 若无此设置会报告缺失。选择低于本次 4× 自然吞吐的上限，保持原测试场景、双 Pass、Medium、HDR 和同步设置。已有两个约 4.4 秒像素臂的 ETL 用时约 10.5 秒，脚本另留 12 秒停采及收尾余量。只采本对时可为已进档的 capture hold 预留约 30–40 秒，首次实测仍沿用已验证的时段预算。
 
 用同一 ETL 做逐相归约。用 `vfg-cap-stage.json` 的 `baseline_start_qpc` 在 `vfg-stages.json` 中定位 4×／0 对照臂，再用限帧回执自身的起止 QPC 定位限帧臂。限帧像素样本在 `capture-review/vfg-4-cap-<FPS>/`。`output_fps_setting_held` 记录保存设置读回，`same_presenter_generation` 检查两臂首尾的呈现代。另用 ETL 核对实际物理链、接纳与实显，用运行回执归因于主动限帧等待或容量返忙。
 
@@ -353,7 +353,7 @@ DX12 在直达或明确复制关系不可用时会自动匹配主视图，不需
 
 在 DEV 版使用同一 `NRNexusXeFGGpu` 提供者可采集 `StandaloneVfgDx12Present`。按进程、线程、`PhysicalSwapChain`、`WindowGeneration` 和提交 QPC 区间关联同次 DXGI Present，再使用该物理链的显示事件确认实际翻转。`SourceEpoch / SourceSequence` 标识右端基础帧，`ReferenceSequence` 标识生成图的左端，`Phase=0` 表示基础帧，生成图的目标相位是 `Phase / Multiplier`。`ImageReadyQpc` 记录生成图已可读的时点，`CopyFence / CopyFenceValue` 用于关联背缓复制退休。`OnlinePixelWitnessAvailable=false` 表示该构建没有实时像素见证，缺字段保留为未知。像素见证缺失时仍可用唯一的 DXGI 与显示事件分别核对接纳和实显。判断图像内容须另有同图像素，缺显示事件则实显状态未知。
 
-在同一 DEV 会话中，`StandaloneVfgDynamicGroup` 记录每个动态源组真正承诺的倍率、请求代、真实物理成功掩码和驱动排帧掩码；`BasePresentOrdinal` 为末 B 的实际提交号（零为缺少可归属序号，是否接纳看掩码与返回）。`Preparation`、`RefusedModes` 与 `BaseResult` 用于区别暖机、拒绝和仅基础帧。`StandaloneVfgDynamicWindow` 记录已结的两段同工况统计，`AcceptedFps`、基础帧龄和间隔均以唯一物理接纳为代理；实扫仍从同窗 Present ordinal 关联显示事件。普通构建不需要打开采集。
+在同一 DEV 会话中，`StandaloneVfgDynamicGroup` 记录每个动态源组真正承诺的倍率、请求代和真实物理成功掩码；`BasePresentOrdinal` 为末 B 的实际提交号（零为缺少可归属序号，是否接纳看掩码与返回）。`Preparation`、`RefusedModes` 与 `BaseResult` 用于区别暖机、拒绝和仅基础帧。`StandaloneVfgDynamicWindow` 记录已结的两段同工况统计，`AcceptedFps`、基础帧龄和间隔均以唯一物理接纳为代理；实扫仍从同窗 Present ordinal 关联显示事件。普通构建不需要打开采集。
 
 XeFG Auto 使用同一 `NRNexusXeFGGpu` 提供者的 `StandaloneXeFGDynamicGroup`。用同进程、`Owner / SourceEpoch / SourceSequence / PresentId` 识别本源和冻结的 `Intent / Committed`。掩码第零位是 B，第 1 位开始为实际 I；`CompleteRange=false` 表示尚无完整归属，不能把缺槽当漏帧。逐相 QPC 数组的零表示未观测；与已有 `StandaloneXeFGRelayPresent`／`StandaloneXeFGOutputPresent` 的实际原窗和调用 QPC 关联，再核同次显示事件。由 Intel SDK 报的提交数继续读取 `StandaloneXeFGRelayStatus`，不是该掩码。F11 的当前倍率和排帧方以同源真实提交为依据，与可见扫描分列。
 
