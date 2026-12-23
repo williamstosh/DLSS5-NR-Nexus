@@ -12,7 +12,6 @@
 #include <optional>
 #include <string>
 
-#include "../output_framerate.hpp"
 #include "../temporal_fg_api.hpp"
 #include "widgets.hpp"
 #include "recent_health.hpp"
@@ -65,7 +64,6 @@ struct MonitorOutputRates {
   std::optional<uint32_t> xefg_applied_multiplier;
   bool xefg_base_only = false;
   bool independent_attached = false;
-  std::optional<output_framerate::DisplayIntervals> displayed_intervals;
 };
 
 inline const char* XeFGPacingOwnerLabel(temporal_backend::PacingOwner owner) noexcept {
@@ -78,16 +76,6 @@ inline const char* XeFGPacingOwnerLabel(temporal_backend::PacingOwner owner) noe
     case PacingOwner::UNCONFIRMED: return "Pending confirmation";
   }
   return "Pending confirmation";
-}
-
-inline void DrawDisplayedFrameIntervals(const output_framerate::DisplayIntervals& intervals) {
-  RowLabel("Displayed frame intervals");
-  if (intervals.samples == 0) {
-    ImGui::TextWrapped("%s", Tr("No confirmed display intervals"));
-  } else {
-    ImGui::TextWrapped(Tr("P50 %.1f ms / P95 %.1f ms (%u samples)"),
-                       intervals.p50_ms, intervals.p95_ms, static_cast<unsigned>(intervals.samples));
-  }
 }
 
 struct MonitorInputs {
@@ -503,9 +491,6 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         ImGui::PopTextWrapPos();
       }
       ImGui::EndTable();
-    }
-    if (inputs.output_rates.displayed_intervals) {
-      DrawDisplayedFrameIntervals(*inputs.output_rates.displayed_intervals);
     }
     const auto field = [](const char* label, const std::string& value) {
       ImGui::TextWrapped("%s: %s", Tr(label), value.empty() ? Tr("Pending confirmation") : value.c_str());

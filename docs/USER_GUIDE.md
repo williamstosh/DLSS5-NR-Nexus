@@ -281,9 +281,9 @@ The Intel engine needs compatible camera and motion inputs for the current game 
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
-The runtime monitor labels its FPS readout by source. With Nexus in control, **Submitted FPS** counts base and generated frames accepted on the current presentation chain. A dash means the first sample is pending. Zero means a valid interval contained no new submissions. For external XeFG, such as OptiScaler, an available Intel report supplies the submitted rate. **Game FPS** uses the game's frame rate. For XeSS-FG display timing, see **Displayed frame intervals** below.
+The runtime monitor labels its FPS readout by source. With Nexus in control, **Submitted FPS** counts base and generated frames accepted on the current presentation chain. A dash means the first sample is pending. Zero means a valid interval contained no new submissions. For external XeFG, such as OptiScaler, an available Intel report supplies the submitted rate. **Game FPS** uses the game's frame rate.
 
-With independent XeSS-FG, the runtime monitor and **Frame generation** show **Displayed frame intervals** when Windows provides enough feedback while the panel is open. P50 and P95 use adjacent display timestamps from base and generated frames.
+With independent XeSS-FG, **Frame generation** shows **Displayed frame intervals** when Windows provides enough feedback while the panel is open. P50 and P95 use adjacent display timestamps from base and generated frames.
 
 If controls feel slow at a high multiplier, try a lower multiplier at the same FPS limit. This gives the game more opportunities to sample input if the GPU can render the extra base frames.
 
@@ -1164,9 +1164,9 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
-运行监视器按取数来源标注帧率。Nexus 接管时，**提交帧率**统计当前呈现链接纳的基础帧和插帧。首个样本到来前显示横线，有效采样期间未接纳新帧则显示 0。使用 OptiScaler 等外部 XeFG 时，有 Intel 回报就显示它的提交帧率。**游戏帧率**使用游戏自身的帧率。XeSS-FG 的显示时间可看下方的**实显帧间隔**。
+运行监视器按取数来源标注帧率。Nexus 接管时，**提交帧率**统计当前呈现链接纳的基础帧和插帧。首个样本到来前显示横线，有效采样期间未接纳新帧则显示 0。使用 OptiScaler 等外部 XeFG 时，有 Intel 回报就显示它的提交帧率。**游戏帧率**使用游戏自身的帧率。
 
-使用独立 XeSS-FG 时，打开运行监视器或**补帧**页并取得足够的 Windows 显示反馈后，可以查看**实显帧间隔**。P50 和 P95 根据基础帧和插帧的相邻出屏时间计算。
+使用独立 XeSS-FG 时，打开**补帧**页并取得足够的 Windows 显示反馈后，可以查看**实显帧间隔**。P50 和 P95 根据基础帧和插帧的相邻出屏时间计算。
 
 高倍率下若觉得操作迟缓，可保持输出帧率上限不变，试着调低倍率。只要显卡能渲染更多基础帧，游戏就有更多机会响应输入。
 

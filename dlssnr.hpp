@@ -38957,8 +38957,15 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     ImGui::EndDisabled();
     if (actual.owner == panel::Owner::NEXUS_XEFG && runtime != nullptr) {
-      ui::DrawDisplayedFrameIntervals(temporal_backend::client::ReadDisplayIntervalsDxgi(
-          xefg_frontend, static_cast<HWND>(runtime->get_hwnd()), xefg_generation));
+      const auto intervals = temporal_backend::client::ReadDisplayIntervalsDxgi(
+          xefg_frontend, static_cast<HWND>(runtime->get_hwnd()), xefg_generation);
+      ui::RowLabel("Displayed frame intervals");
+      if (intervals.samples == 0) {
+        ImGui::TextWrapped("%s", ui::Tr("No confirmed display intervals"));
+      } else {
+        ImGui::TextWrapped(ui::Tr("P50 %.1f ms / P95 %.1f ms (%u samples)"),
+                           intervals.p50_ms, intervals.p95_ms, static_cast<unsigned>(intervals.samples));
+      }
     }
   } else if (fsr_controls) {
     if (text.modern) ui::RowLabel(kMultiplierLabel);

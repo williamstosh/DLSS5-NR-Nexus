@@ -5061,16 +5061,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       runtime::ui_menu_page = static_cast<int>(fg_panel::Page::FRAME_GENERATION);
       settle();
-      check(std::exchange(calls.intervals, 0u) > 0, "Home Frame generation renews display intervals with F11 hidden");
+      check(std::exchange(calls.intervals, 0u) > 0 && calls.mismatches == 0,
+            "Home Frame generation renews display intervals for the exact attached frontend, window and generation");
       check_accepted(10.);
 
       independent_hud_fixture = true;
       runtime::monitor_requested = true;
       settle();
-      const auto& intervals = runtime::monitor_snapshot.monitor.output_rates.displayed_intervals;
-      check(calls.intervals > 0 && intervals && intervals->samples == 12
-                && intervals->p50_ms == 5. && intervals->p95_ms == 17. && calls.mismatches == 0,
-            "passive F11 renews and reads intervals for the exact attached frontend, window and generation");
+      check(calls.intervals == 0 && calls.mismatches == 0,
+            "passive F11 does not read display intervals");
       check_accepted(10.);
       check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation"),
             "an independently accepted base proves a rate but no FG multiplier");

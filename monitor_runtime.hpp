@@ -607,7 +607,7 @@ inline ui::MonitorOutputRates ReadIndependentMonitorRates(const output_framerate
 }
 
 inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
-    const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr, bool read_display_intervals = false) {
+    const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr) {
   auto& cached = monitor_snapshot;
   auto now = SteadyNowNs();
   auto& cadence = monitor_cadence;
@@ -791,16 +791,6 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             && module->accepted_output_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),
                 nullptr, native->application_generation, false, &rate)) {
           output_rates.accepted_output_fps = rate;
-        }
-        // A Streamline group has no per-picture mapping to the proxy's DXGI display timestamps.
-        if (read_display_intervals && (cadence.independent_xefg || cadence.independent_vfg)
-            && !cadence.xefg.streamline_hosted) {
-          output_framerate::DisplayIntervals intervals{};
-          if (module != nullptr && module->read_display_intervals_dxgi != nullptr) {
-            module->read_display_intervals_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),
-                static_cast<HWND>(owner->get_hwnd()), native->application_generation, &intervals);
-          }
-          output_rates.displayed_intervals = intervals;
         }
       }
     }
@@ -1662,7 +1652,7 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
     const auto window = static_cast<HWND>(runtime->get_hwnd());
     // A hidden swapchain's last image can be stretched when its window first appears.
     if (IsWindow(window) && !IsWindowVisible(window)) {
-      // Keep the regular monitor state warm without renewing display statistics.
+      // Keep the monitor state warm without drawing.
       RefreshMonitorSnapshot(true);
       if (++ui_monitor_hidden_requests == 1) {
         const auto extent = ImGui::GetIO().DisplaySize;
@@ -1673,7 +1663,7 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
       return;
     }
   }
-  const auto& snapshot = RefreshMonitorSnapshot(true, nullptr, /*read_display_intervals=*/true);
+  const auto& snapshot = RefreshMonitorSnapshot(true);
   ui_monitor_drawn_frame = ImGui::GetFrameCount();
   ui::SetTheme(ui_theme_choice.load());
   ui_runtime_monitor_state.open = true;
