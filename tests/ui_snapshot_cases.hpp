@@ -2231,7 +2231,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.doc_role == "fg-route") {
         const auto* host = find("open_fg_diagnostics").window;
         const auto tree = ImHashStr("fg_method_group", 0, host->ID);
-        const auto action = ImHashStr("restore_fg_output", 0, tree);
+        const auto action = ImHashStr("###restore_fg_output", 0, tree);
         if (!items.contains(action)) { click(items.at(tree)); fit_settings_page(); }
         check(items.contains(action), "documentation shows the expanded FG output choice");
       }
@@ -3894,7 +3894,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto title = std::ranges::find_if(rendered_text, [&](const auto& item) {
           return item.window == host && item.text == ui::Tr("FG algorithm");
         });
-        const auto action = ImHashStr("restore_fg_output", 0, ImHashStr("fg_method_group", 0, host->ID));
+        const auto action = ImHashStr("###restore_fg_output", 0, ImHashStr("fg_method_group", 0, host->ID));
         check(title != rendered_text.end() && items.contains(action), "FG algorithm and output method share a documentation crop");
         regions["doc"][1] = title->rect.Min.y - font_size * 0.3f;
         regions["doc"][3] = items.at(action).rect.Max.y + font_size * 0.3f;
