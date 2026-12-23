@@ -2406,7 +2406,7 @@ inline constexpr Translation kFr[] = {
     {"Dimensions", "Dimensions"},
     {"Enable official profile key", "Activer la touche des profils officiels"},
     {"Cycle custom profiles", "Parcourir les profils personnalisés"},
-    {"No NR frame has been confirmed for this output yet.", "Aucune image avec NR n’a encore été confirmée pour cette sortie."},
+    {"No recent NR frame has been confirmed for this output.", "Aucune image avec NR n’a été confirmée récemment pour cette sortie."},
     {"Pending confirmation", "En attente de confirmation"},
     {"NVIDIA driver", "Pilote NVIDIA"},
     {"Intel SDK", "SDK Intel"},

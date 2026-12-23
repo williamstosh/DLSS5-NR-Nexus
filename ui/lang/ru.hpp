@@ -2406,7 +2406,7 @@ inline constexpr Translation kRu[] = {
     {"Dimensions", "Размеры"},
     {"Enable official profile key", "Включить клавишу официальных профилей"},
     {"Cycle custom profiles", "Переключение пользовательских профилей"},
-    {"No NR frame has been confirmed for this output yet.", "Для этого вывода пока нет подтверждённого кадра с NR."},
+    {"No recent NR frame has been confirmed for this output.", "За последнее время для этого вывода не подтверждено ни одного кадра с NR."},
     {"Pending confirmation", "Ожидает подтверждения"},
     {"NVIDIA driver", "Драйвер NVIDIA"},
     {"Intel SDK", "Intel SDK"},

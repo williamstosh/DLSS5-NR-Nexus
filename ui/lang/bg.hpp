@@ -2406,7 +2406,7 @@ inline constexpr Translation kBg[] = {
     {"Dimensions", "Размери"},
     {"Enable official profile key", "Включи клавиша за официални профили"},
     {"Cycle custom profiles", "Смяна на персонални профили"},
-    {"No NR frame has been confirmed for this output yet.", "Все още няма потвърден NR кадър за този изход."},
+    {"No recent NR frame has been confirmed for this output.", "Няма скорошно потвърждение за NR кадър за този изход."},
     {"Pending confirmation", "Очаква потвърждение"},
     {"NVIDIA driver", "Драйвер на NVIDIA"},
     {"Intel SDK", "Intel SDK"},

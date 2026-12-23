@@ -2407,7 +2407,7 @@ inline constexpr Translation kZhHant[] = {
     {"Dimensions", "尺寸"},
     {"Enable official profile key", "啟用官方方案快速鍵"},
     {"Cycle custom profiles", "輪替自訂方案"},
-    {"No NR frame has been confirmed for this output yet.", "尚未確認目前輸出有套用 NR 的影格。"},
+    {"No recent NR frame has been confirmed for this output.", "目前輸出最近沒有已確認的 NR 影格。"},
     {"Pending confirmation", "待確認"},
     {"NVIDIA driver", "NVIDIA 驅動"},
     {"Intel SDK", "Intel SDK"},

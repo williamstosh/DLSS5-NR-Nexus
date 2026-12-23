@@ -2406,7 +2406,7 @@ inline constexpr Translation kJa[] = {
     {"Dimensions", "寸法"},
     {"Enable official profile key", "公式プロファイルキーを有効化"},
     {"Cycle custom profiles", "カスタムプロファイルを順に切替"},
-    {"No NR frame has been confirmed for this output yet.", "この出力では、NR を適用したフレームはまだ確認されていません。"},
+    {"No recent NR frame has been confirmed for this output.", "この出力では、直近のフレームで NR の適用を確認できていません。"},
     {"Pending confirmation", "確認待ち"},
     {"NVIDIA driver", "NVIDIA ドライバー"},
     {"Intel SDK", "Intel SDK"},

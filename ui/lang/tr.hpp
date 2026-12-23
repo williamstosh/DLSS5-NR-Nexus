@@ -2406,7 +2406,7 @@ inline constexpr Translation kTr[] = {
     {"Dimensions", "Boyutlar"},
     {"Enable official profile key", "Resmî profil tuşunu etkinleştir"},
     {"Cycle custom profiles", "Özel profiller arasında geçiş"},
-    {"No NR frame has been confirmed for this output yet.", "Bu çıkış için henüz NR uygulanmış bir kare doğrulanmadı."},
+    {"No recent NR frame has been confirmed for this output.", "Bu çıkış için son karelerde NR uygulandığı doğrulanmadı."},
     {"Pending confirmation", "Onay bekleniyor"},
     {"NVIDIA driver", "NVIDIA sürücüsü"},
     {"Intel SDK", "Intel SDK"},

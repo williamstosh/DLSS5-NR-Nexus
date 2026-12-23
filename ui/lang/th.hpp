@@ -2406,7 +2406,7 @@ inline constexpr Translation kTh[] = {
     {"Dimensions", "ขนาด"},
     {"Enable official profile key", "เปิดใช้ปุ่มลัดโปรไฟล์ทางการ"},
     {"Cycle custom profiles", "วนโปรไฟล์กำหนดเอง"},
-    {"No NR frame has been confirmed for this output yet.", "ยังไม่พบเฟรมที่ยืนยันว่าใช้ NR สำหรับเอาต์พุตนี้"},
+    {"No recent NR frame has been confirmed for this output.", "ในช่วงที่ผ่านมา ยังยืนยันไม่ได้ว่ามีเฟรมที่ใช้ NR สำหรับเอาต์พุตนี้"},
     {"Pending confirmation", "รอการยืนยัน"},
     {"NVIDIA driver", "ไดรเวอร์ NVIDIA"},
     {"Intel SDK", "Intel SDK"},

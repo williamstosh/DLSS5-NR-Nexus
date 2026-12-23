@@ -38613,14 +38613,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
 
 inline void DrawSectionHookPoint(const ui::PanelText& text, reshade::api::effect_runtime* runtime,
                                  bool present_details = true) {
-  // NR insertion point.  Upscaled (default): NR runs on the game's finished
+  // NR insertion point.  Upscaled: NR runs on the game's finished
   // DLSS output at display resolution - correct whenever the game feeds DLSS
   // a display-res color.  Render (pre-SR): NR runs on the game's DLSS INPUT
   // color at render resolution against the game's own depth/motion guides,
   // so color and guides share a resolution by construction; the game's DLSS
   // then upscales an already-enhanced image.  For render-resolution DLSS
   // titles (e.g. KCD2: 1440p color in, 4K out, 1440p guides) pre-SR is the
-  // in-spec arrangement; the after path is out of contract there.  Present:
+  // in-spec arrangement; the after path is out of contract there.  Present (default):
   // NR runs on the swapchain's back buffer at the present event, after the
   // game's own post-processing and UI and before ReShade's effects and
   // overlay (present_path.hpp).

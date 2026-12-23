@@ -609,7 +609,7 @@ inline StatusCard ComputeStatusCard(const CardInputs& in) {
     case NrState::kNotEngaged:
       if (Equal(in.verdict.reason, "output_unconfirmed")) {
         Set(card, in.starting ? CardId::kStarting : CardId::kNotRunning, CardTone::kIdle, CardGlyph::kIdle,
-            "Pending confirmation", "No NR frame has been confirmed for this output yet.");
+            "Pending confirmation", "No recent NR frame has been confirmed for this output.");
         card.path_note = nullptr;
         card.action = CardAction::kOpenDiagnostics;
         return card;

@@ -2406,7 +2406,7 @@ inline constexpr Translation kEs[] = {
     {"Dimensions", "Dimensiones"},
     {"Enable official profile key", "Activar tecla de perfiles oficiales"},
     {"Cycle custom profiles", "Alternar perfiles personalizados"},
-    {"No NR frame has been confirmed for this output yet.", "Aún no se ha confirmado ningún fotograma con NR para esta salida."},
+    {"No recent NR frame has been confirmed for this output.", "No se ha confirmado ningún fotograma con NR recientemente para esta salida."},
     {"Pending confirmation", "Pendiente de confirmación"},
     {"NVIDIA driver", "Controlador NVIDIA"},
     {"Intel SDK", "SDK de Intel"},

@@ -2406,7 +2406,7 @@ inline constexpr Translation kKo[] = {
     {"Dimensions", "크기"},
     {"Enable official profile key", "공식 프로필 키 사용"},
     {"Cycle custom profiles", "사용자 프로필 순환"},
-    {"No NR frame has been confirmed for this output yet.", "이 출력에서 NR이 적용된 프레임은 아직 확인되지 않았습니다."},
+    {"No recent NR frame has been confirmed for this output.", "이 출력에서는 최근 프레임에 NR이 적용되었는지 확인되지 않았습니다."},
     {"Pending confirmation", "확인 대기 중"},
     {"NVIDIA driver", "NVIDIA 드라이버"},
     {"Intel SDK", "Intel SDK"},

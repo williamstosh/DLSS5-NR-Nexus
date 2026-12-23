@@ -1372,7 +1372,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       no_dlss.verdict.stage = addon::FunnelStage::kNgxHooked;
       const auto card = ui::ComputeStatusCard(r::ProjectSelectedCardInputs(no_dlss, false, nullptr));
       check(card.id == (warming ? ui::CardId::kStarting : ui::CardId::kNotRunning)
-                && std::string_view(card.body) == "No NR frame has been confirmed for this output yet."
+                && std::string_view(card.body) == "No recent NR frame has been confirmed for this output."
                 && card.fix_count == 0 && card.action == ui::CardAction::kOpenDiagnostics,
             "missing selected-output evidence does not imply that the game is running DLSS");
     }
