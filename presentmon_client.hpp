@@ -46,7 +46,7 @@ struct Handle {
 struct State {
   SRWLOCK lock = SRWLOCK_INIT;
   HMODULE addon = nullptr;
-  uint64_t heartbeat = 0;
+  uint64_t heartbeat = 0, sequence = 0;
   bool running = false;
   Target target;
   Reading reading;
@@ -65,37 +65,50 @@ inline DWORD WINAPI Work(void* parameter) {
         uint64_t sampled = 0;
         uint64_t started = 0;
         bool failed = false;
+        uint64_t sequence = 0;
         Target target;
         Aggregator metrics;
         Reading reading;
 
-        void Close() {
+        ~Session() {
+          input.Close();
+          output.Close();
+          // Shutdown is entirely off the render thread; our child owns the ETW stop.
+          if (child.value) WaitForSingleObject(child.value, 3000);
+        }
+        bool Close() {
           // EOF releases the collector's own ETW session. Never terminate arbitrary
           // loggers or run session-stop commands against a shared PresentMon session.
           input.Close();
           output.Close();
-          child.Close();
           line.clear();
+          if (child.value && WaitForSingleObject(child.value, 100) == WAIT_TIMEOUT) return false;
+          child.Close();
+          return true;
         }
       } s;
       for (;;) {
         AcquireSRWLockExclusive(&state.lock);
         const auto now = GetTickCount64();
         const auto target = state.target;
+        const auto sequence = state.sequence;
         const bool active = state.addon == module && target.hwnd != 0 && now - state.heartbeat < LEASE_MS;
         if (!active) state.reading = {};
         ReleaseSRWLockExclusive(&state.lock);
         if (!active) break;
 
-        if (s.target != target && s.child.value != nullptr && !s.failed && s.target.detailed == target.detailed) {
+        if (s.sequence == sequence && s.target != target && s.child.value != nullptr && !s.failed && s.target.detailed == target.detailed) {
           // Retarget the same process feed without restarting its ETW logger. No display
           // samples survive an output/window generation change.
           s.metrics.Retarget(target.chain, target.hwnd);
           s.target = target;
           s.sampled = 0;
         }
-        if (s.target != target) {
-          s.Close();
+        if (s.sequence != sequence || s.target != target) {
+          // EOF can take a short while to retire the ETW session. Wait on this worker
+          // for our own child only, before starting another logger for the same game.
+          if (!s.Close()) continue;
+          s.sequence = sequence;
           s.target = target;
           s.failed = false;
           s.sampled = 0;
@@ -209,7 +222,7 @@ inline DWORD WINAPI Work(void* parameter) {
           QueryPerformanceCounter(&qpc);
           if (!s.failed) s.reading.metrics = s.metrics.Snapshot(qpc.QuadPart, target.detailed);
           AcquireSRWLockExclusive(&state.lock);
-          if (state.target == target) state.reading = s.reading;
+          if (state.sequence == sequence && state.target == target) state.reading = s.reading;
           ReleaseSRWLockExclusive(&state.lock);
         }
         Sleep(s.failed ? 100 : 20);
@@ -234,6 +247,7 @@ inline void Attach(HMODULE module) {
 
 inline void Stop(bool unload = false) {
   AcquireSRWLockExclusive(&internal::state.lock);
+  ++internal::state.sequence;
   internal::state.target = {};
   internal::state.reading = {};
   if (unload) internal::state.addon = nullptr;

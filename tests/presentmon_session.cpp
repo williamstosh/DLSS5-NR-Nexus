@@ -15,6 +15,8 @@ int Peer(DWORD target) {
   QueryPerformanceFrequency(&f);
   QueryPerformanceCounter(&t);
   if (!stopped) return 9;
+  HANDLE unique = CreateMutexW(nullptr, FALSE, (signal_name + L"-owner").c_str());
+  if (!unique || GetLastError() == ERROR_ALREADY_EXISTS) return 13;
   char mode[16]{};
   GetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE", mode, sizeof(mode));
   if (std::string_view(mode) == "denied") {
@@ -31,6 +33,8 @@ int Peer(DWORD target) {
   }
   DWORD available = 0;
   while (PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &available, nullptr)) Sleep(10);
+  Sleep(150);  // Emulate asynchronous ETW stop before releasing ownership.
+  CloseHandle(unique);
   SetEvent(stopped);
   CloseHandle(stopped);
   return 0;
@@ -41,7 +45,7 @@ int wmain(int argc, wchar_t** argv) {
   const auto name = L"Local\\NR-Nexus-PM-test-" + std::to_wstring(GetCurrentProcessId());
   HANDLE stopped = CreateEventW(nullptr, FALSE, FALSE, name.c_str());
   pm::client::Attach(GetModuleHandleW(nullptr));
-  const pm::client::Target target{.chain=7,.hwnd=19,.epoch=1,.detailed=true};
+  pm::client::Target target{.chain=7,.hwnd=19,.epoch=1,.detailed=true};
   const auto await = [&](const auto& condition) {
     for (unsigned n=0; n!=200; ++n) {
       const auto reading=pm::client::Observe(target);
@@ -51,13 +55,30 @@ int wmain(int argc, wchar_t** argv) {
     return false;
   };
   if (!await([](const auto& m) {return m.attributed && m.fresh && m.fps && *m.fps>99.9 && *m.fps<100.1 && !m.latest_complete_multiplier;})) return 2;
-  pm::client::Stop();
+  SetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE","denied");
+  target.detailed = false;  // Change the subscribed providers without overlapping old/new loggers.
+  if (!await([](const auto& m) {return m.state==pm::SourceState::DENIED && !m.fps;})) return 6;
   if (WaitForSingleObject(stopped,1500)!=WAIT_OBJECT_0) return 3;
+  SetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE",nullptr);
+  pm::client::Stop();
+  if (!await([](const auto& m) {return m.attributed && m.fps;})) return 7;  // Same target, new session.
+  if (WaitForSingleObject(stopped,1500)!=WAIT_OBJECT_0) return 8;
+  pm::client::Stop();
   SetEnvironmentVariableA("NR_NEXUS_FIXTURE_SOURCE","denied");
   if (!await([](const auto& m) {return m.state==pm::SourceState::DENIED && m.status_code==5 && !m.fps;})) return 4;
   pm::client::Stop(true);
   if (WaitForSingleObject(stopped,1500)!=WAIT_OBJECT_0) return 5;
+  // The previous phase can already have signalled this auto-reset event. Join
+  // final retirement before the harness releases the executable fixture.
+  for (unsigned i=0;;++i) {
+    AcquireSRWLockShared(&pm::client::internal::state.lock);
+    const bool running=pm::client::internal::state.running;
+    ReleaseSRWLockShared(&pm::client::internal::state.lock);
+    if (!running) break;
+    if (i==300) return 10;
+    Sleep(10);
+  }
   CloseHandle(stopped);
-  std::puts("PRESENTMON_SESSION: scoped helper transport, measured FPS, denied state, two EOF shutdowns passed.");
+  std::puts("PRESENTMON_SESSION: scoped helper transport, measured FPS, denied state, repeat toggle, non-overlapping providers and EOF shutdowns passed.");
   return 0;
 }
