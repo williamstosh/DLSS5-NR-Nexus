@@ -2055,7 +2055,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(exact_line(failed_line) && !exact_line(saved_line) && !exact_line(pending_line),
               "a rejected write reports its failure rather than claiming the restored value was the requested save");
 
-        // Three real gestures before one host flush: FG on, another live setting off, then the same FG key off.
+        // Three real gestures before one host flush: guide estimation off, native-only FG on, then estimation back on.
         // Read the add-on's generator and guide requests, independently of its rendered pending projection.
         const auto burst = [&](bool flush) {
           const auto old_guide = runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation");
@@ -2074,12 +2074,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               runtime::PumpFgConfiguration();
               std::this_thread::yield();
             }
+            if (!reached() || !runtime::FgConfigurationPending())
+              std::fprintf(stderr, "burst key=%s reached=%d pending=%d FG=%g guides=%d\n", setting.key, reached(),
+                           runtime::FgConfigurationPending(), runtime::kSetIndependentFg.Get(), runtime::TemporalGuideEstimationEnabled());
             check(reached() && runtime::FgConfigurationPending(), "each live request precedes the outstanding disk receipt");
             return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
           };
-          const double first = gesture(runtime::kSetIndependentFg, [] { return runtime::RequestedIndependentFgEnabled(); });
-          const double second = gesture(runtime::kSetTemporalGuideEstimation, [] { return !runtime::TemporalGuideEstimationEnabled(); });
-          const double third = gesture(runtime::kSetIndependentFg, [] { return runtime::kSetIndependentFg.Get() == 0.f; });
+          const double first = gesture(runtime::kSetTemporalGuideEstimation, [] { return !runtime::TemporalGuideEstimationEnabled(); });
+          const double second = gesture(runtime::kSetIndependentFg, [] { return runtime::RequestedIndependentFgEnabled(); });
+          const double third = gesture(runtime::kSetTemporalGuideEstimation, [] { return runtime::TemporalGuideEstimationEnabled(); });
           namespace cfg = renodx::addons::dlss5::fg_route_config;
           const auto disk = cfg::ReadDisk(std::filesystem::current_path() / "ReShade.ini", runtime::kConfigSection);
           check(disk && cfg::Value(disk->raw, "NRIndependentFG") == "0"
@@ -2088,17 +2091,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           if (flush) std::this_thread::sleep_until(begin + std::chrono::milliseconds(1050));
           {
             std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
-            check(configuration_fixture::deferred_fg_switch == "0" && configuration_fixture::deferred_guide == "0",
+            check(configuration_fixture::deferred_fg_switch == "2" && configuration_fixture::deferred_guide == "1",
                   "one host cache holds latest request for both controls");
-            if (flush) check(WritePrivateProfileStringA(runtime::kConfigSection, "NRTemporalGuideEstimation", "0", ".\\ReShade.ini") != 0,
-                             "flush final changed guide request; FG final value already equals its physical entry");
+            if (flush) check(WritePrivateProfileStringA(runtime::kConfigSection, "NRIndependentFG", "2", ".\\ReShade.ini") != 0,
+                             "flush final native FG request; the guide value finished at its initial state");
             configuration_fixture::defer_fg_switch = false;
             configuration_fixture::deferred_fg_switch.reset();
             configuration_fixture::deferred_guide.reset();
           }
           settle();
-          check(runtime::kSetIndependentFg.Get() == 0.f && runtime::TemporalGuideEstimationEnabled() == !flush
-                    && runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation") == (flush ? "0" : "1"),
+          check(runtime::kSetIndependentFg.Get() == (flush ? 2.f : 0.f) && runtime::TemporalGuideEstimationEnabled()
+                    && runtime::ReadPresentRestoreRaw("NRIndependentFG") == (flush ? "2" : "0"),
                 "successful burst retains final choices; rejected burst unwinds same-key and distinct changes");
           std::printf("FG burst %s: actual requests %.2f / %.2f / %.2f ms; final disk/result %.2f ms\n",
                       flush ? "saved" : "rejected", first, second, third,
@@ -2141,7 +2144,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
         burst(false);
         burst(true);
-        click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
+        click(items.at(toggle_id(runtime::kSetIndependentFg)));
         settle();
       } else {
         toggle_fg(false);
