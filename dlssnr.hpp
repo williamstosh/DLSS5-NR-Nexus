@@ -2821,6 +2821,11 @@ inline fg_route_config::Intent ReadFgRouteIntent() {
   return fg_route_state.intent;
 }
 
+inline fg_route_config::Raw ReadFgRouteRaw() {
+  const std::shared_lock lock(fg_route_state.mutex);
+  return fg_route_state.raw;
+}
+
 inline bool CurrentFgRouteRevision(uint64_t revision) {
   return revision != 0 && fg_route_state.revision.load(std::memory_order_acquire) == revision;
 }
@@ -34710,6 +34715,24 @@ struct Setting {
   // A player's change: the value, its config write and its restart.
   void Commit(float value) const {
     if (!AcceptsValue(value)) return;
+    const bool grouped = fg_route_config::Groups(key) != 0;
+    if (grouped) {
+      const auto name = std::string_view(key);
+      if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") return;
+      const auto number = static_cast<uint32_t>(value);
+      if (name == "NRIndependentFGBackend" || name == "NRDLSSMFGModel") {
+        auto route = ReadFgRouteIntent().route;
+        if (name == "NRIndependentFGBackend") route.backend = number;
+        else route.model = number;
+        if (name == "NRDLSSMFGModel" && route.backend != 3) {
+          if (!WriteFgRouteGroup({{key, std::to_string(number)}})) return;
+        } else if (!SaveFgRouteSelection(route)) return;
+      } else {
+        fg_route_config::Changes changes{{key, std::to_string(number)}};
+        if (fg_route_config::Groups(key) & fg_route_config::VFG) changes["NRIndependentVFGPreferDriverPacing"] = {};
+        if (!WriteFgRouteGroup(std::move(changes))) return;
+      }
+    }
     if (u == &present_sdr_restore_policy
         && !present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
     const bool model_selection = IsModelSelection();
@@ -34743,7 +34766,7 @@ struct Setting {
     } else {
       Store(value);
     }
-    Persist();
+    if (!grouped) Persist();
     DropIniIssue(key);
     if (!model_selection && !spatial_geometry && (!model_steering || steering_changed)) {
       ApplySettingEffect(effect);
@@ -34760,12 +34783,15 @@ struct Setting {
       return value >= static_cast<float>(range.minimum) && value <= static_cast<float>(range.maximum);
     }
     if (u == &standalone_xefg_high_multiplier_pacing) {
-      return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)
-             && std::floor(value) == value;
+      return value == 0.f || value == 1.f || value == 3.f;
     }
     if (IsDlssSrRatioValue(key)) {
       return value >= 0.f && value <= 10000.f && std::floor(value) == value
           && sr::ValidRenderRatio(static_cast<uint32_t>(value));
+    }
+    if (u == &independent_vfg_dynamic || u == &independent_vfg_dynamic_maximum || u == &independent_fg_dynamic_target_fps) {
+      const auto* rule = presets::FindRule(key);
+      return rule != nullptr && value >= rule->minimum && value <= rule->maximum && std::floor(value) == value;
     }
     if (u == &dlss_mfg_dynamic_maximum) return value == 0.f || (value >= 2.f && value <= 6.f && std::floor(value) == value);
     if (u == &dlss_mfg_dynamic_target || u == &streamline_limit_fps) {
@@ -35582,10 +35608,10 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetFgInput, &kSetIndependentDxgiBackend, &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetPresentFrames,
     &kSetDlssMfgDynamic, &kSetDlssMfgDynamicTarget, &kSetDlssMfgDynamicMaximum, &kSetStreamlineLimiter, &kSetStreamlineLimitFps,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
-    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetVfgPreferDriver,
+    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
     &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
-    &kSetXeFGTensorCore, &kSetXeFGStreamline, &kSetNativeReflexToXeLL,
+    &kSetXeFGTensorCore, &kSetNativeReflexToXeLL,
     &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
     &kSetXeFGHighMultiplierPacing, &kSetIndependentFgOutputFps,
@@ -42670,9 +42696,7 @@ inline void LoadConfiguration() {
   uint32_t saved_xefg_interpolations = 1, saved_xell_output_fps = 0;
   bool saved_xefg_present_pacing = defaults::kStandaloneXeFGPresentPacing;
   bool saved_xefg_tensor_core = defaults::kStandaloneXeFGTensorCore;
-  bool saved_xefg_streamline = defaults::kStandaloneXeFGStreamline;
   uint32_t saved_xefg_high_multiplier_pacing = defaults::kStandaloneXeFGHighMultiplierPacing;
-  bool saved_vfg_prefer_driver = false;
   bool saved_xefg_dx11_copy_order = defaults::kStandaloneXeFGDx11CopyOrder;
   bool saved_xefg_high_priority_display_queue = defaults::kStandaloneXeFGHighPriorityDisplayQueue;
   bool saved_nvof_temporal_hints = true;
@@ -42824,9 +42848,7 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetXeFGInterpolations, &saved_xefg_interpolations);
   read_temporal_setting(kSetXeFGPresentPacing, &saved_xefg_present_pacing);
   read_temporal_setting(kSetXeFGTensorCore, &saved_xefg_tensor_core);
-  read_temporal_setting(kSetXeFGStreamline, &saved_xefg_streamline);
   read_temporal_setting(kSetXeFGHighMultiplierPacing, &saved_xefg_high_multiplier_pacing);
-  read_temporal_setting(kSetVfgPreferDriver, &saved_vfg_prefer_driver);
   read_temporal_setting(kSetXeFGDx11CopyOrder, &saved_xefg_dx11_copy_order);
   read_temporal_setting(kSetXeFGDisplayQueuePriority, &saved_xefg_high_priority_display_queue);
   read_temporal_setting(kSetXeLLOutputFps, &saved_xell_output_fps);
@@ -43811,13 +43833,11 @@ inline void LoadConfiguration() {
   xefg_interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(saved_xefg_interpolations);
   standalone_xefg_present_pacing.store(saved_xefg_present_pacing, std::memory_order_relaxed);
   standalone_xefg_tensor_core.store(saved_xefg_tensor_core, std::memory_order_relaxed);
-  standalone_xefg_streamline.store(saved_xefg_streamline, std::memory_order_relaxed);
   if (saved_xefg_high_multiplier_pacing == 2) {
     saved_xefg_high_multiplier_pacing = 3;
     NoteIniIssue("NRIndependentXeFGHighMultiplierPacing", "Direct driver pacing was retired; high multipliers now use Nexus.");
   }
   standalone_xefg_high_multiplier_pacing.store(saved_xefg_high_multiplier_pacing, std::memory_order_relaxed);
-  independent_vfg_prefer_driver.store(saved_vfg_prefer_driver, std::memory_order_relaxed);
   standalone_xefg_dx11_copy_order.store(saved_xefg_dx11_copy_order, std::memory_order_relaxed);
   standalone_xefg_high_priority_display_queue.store(saved_xefg_high_priority_display_queue, std::memory_order_relaxed);
   xell_output_fps = std::min(saved_xell_output_fps, 1'000'000u);
