@@ -2379,6 +2379,37 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(wait_for_fg_disk(4u, &fg_panel::Settings::dlss_multiplier), "DLSS MFG VFG saves the supported multiplier");
         fit_settings_page();
         check(shows_temporal_text(current), "the active Streamline VFG group remains visible after the multiplier change");
+        // Dynamic delivery can alternate between base-only and generated groups.
+        // The warning must follow that evidence without moving later controls.
+        {
+          const auto saved_rate = *fg_native->rate;
+          const auto saved_dynamic = runtime::kSetDlssMfgDynamic.Get();
+          const auto saved_startup = runtime::streamline_startup_cap.exchange(0);
+          runtime::kSetDlssMfgDynamic.Store(1.f);
+          fg_native->rate->dynamic.enabled = true;
+          fg_native->rate->dynamic_supported = true;
+          fg_native->rate->driver_dynamic = true;
+          fg_native->rate->reflex_limit_us = 10000;
+          fg_native->rate->delivered = 1;
+          fit_settings_page();
+          check(shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×.")),
+                "dynamic VFG Streamline exposes the real base-only cap warning");
+          const float limit_y = find("driver_refresh").rect.Min.y;
+          const float details_y = find("open_fg_diagnostics").rect.Min.y;
+          for (int phase = 0; phase < 6; ++phase) {
+            fg_native->rate->delivered = (phase % 2 == 0 ? 4u : 1u);
+            settle();
+            check(std::abs(find("driver_refresh").rect.Min.y - limit_y) < 1.f
+                      && std::abs(find("open_fg_diagnostics").rect.Min.y - details_y) < 1.f,
+                  "dynamic VFG Streamline keeps settings fixed while cap evidence changes");
+            check(shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×.")) == (phase % 2 != 0),
+                  "dynamic VFG Streamline keeps the base-only warning truthful");
+          }
+          runtime::streamline_startup_cap.store(saved_startup);
+          runtime::kSetDlssMfgDynamic.Store(saved_dynamic);
+          *fg_native->rate = saved_rate;
+          fit_settings_page();
+        }
         const auto original_rate = *fg_native->rate;
         fg_native->rate->capability_mark = 0xd6;
         fg_native->rate->device_max_generated = 1;
@@ -2825,6 +2856,35 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows(external_limit) && runtime::kSetIndependentFgDynamicTarget.Get() == 120.f
                 && !shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
             "a confirmed external limit caps the effective target without changing the entered target or pretending to warm up");
+      // Alternate real group feedback while a nonzero external limit is active.
+      // Keep the failure and base-only evidence; only its layout must stop moving.
+      {
+        const float limit_y = find("driver_refresh").rect.Min.y;
+        const float details_y = find("open_fg_diagnostics").rect.Min.y;
+        for (int phase = 0; phase < 6; ++phase) {
+          const bool confirmed = phase % 2 == 0;
+          {
+            using namespace renodx::addons::dlss5::temporal_backend;
+            renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+            auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
+            auto& real = *actual.vfg_dynamic;
+            real.desired = 2;
+            real.applied = confirmed ? 2u : 0u;
+            real.last_confirmed = 3;
+            real.group_accepted_mask = confirmed ? 3u : 1u;
+            real.accepted_fps = confirmed ? 100. : 0.;
+            real.delivery = confirmed ? VfgDynamicDeliveryState::CONFIRMED : VfgDynamicDeliveryState::BASE_ONLY;
+            actual.vfg_applied_multiplier = confirmed ? std::optional<uint32_t>{2u} : std::nullopt;
+            actual.generated_submitted = actual.generation_scheduled = actual.first_color_read_submitted = confirmed;
+          }
+          settle();
+          check(std::abs(find("driver_refresh").rect.Min.y - limit_y) < 1.f
+                    && std::abs(find("open_fg_diagnostics").rect.Min.y - details_y) < 1.f,
+                "dynamic VFG Nexus keeps settings fixed while delivery evidence changes");
+          check(shows(ui::Tr("Base frames only")) == !confirmed,
+                "dynamic VFG Nexus preserves the actual base-only status");
+        }
+      }
       {
         using namespace renodx::addons::dlss5::temporal_backend;
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);

@@ -38518,6 +38518,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Displayed() != 0.f)
       || (xefg_controls && xe_settings.dynamic.enabled);
+  const bool vfg_dynamic_layout = (vfg_controls && dynamic_controls)
+      || (dlss_controls && requested_dlss_model == panel::kDlssMfgVfgModel
+          && (kSetDlssMfgDynamic.Displayed() != 0.f
+              || (actual.dlss_rate && (actual.dlss_rate->driver_dynamic || actual.dlss_rate->dynamic.enabled))));
   if (!streamline_controls && xefg_controls) {
     ImGui::TextWrapped("%s", text.Tr(
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
@@ -38568,11 +38572,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       const bool active_dynamic = live->driver_dynamic || live->dynamic.enabled;
       const bool saved_cap_active = driver_game_settings::HasFpsValue(driver) && driver.fps.value;
       const bool saved_conflict = active_dynamic && saved_cap_active && driver.fps.value <= live->native_vrr_fps;
-      if (saved_conflict && initial && initial <= live->native_vrr_fps) {
-        ImGui::TextWrapped("%s", ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."));
-      } else if (saved_conflict || (active_dynamic && live->delivered == 1 && live->reflex_limit_us > driver_interval)) {
-        ImGui::TextWrapped("%s", ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."));
-      }
+      if (!vfg_dynamic_layout) {
+        if (saved_conflict && initial && initial <= live->native_vrr_fps) {
+          ImGui::TextWrapped("%s", ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."));
+        } else if (saved_conflict || (active_dynamic && live->delivered == 1 && live->reflex_limit_us > driver_interval)) {
+          ImGui::TextWrapped("%s", ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."));
+        }
+        }
       if (saved_cap_active && (saved_conflict || (initial != UINT32_MAX && initial))) {
         auto& profile = ui::driver_settings::state;
         ImGui::BeginDisabled(profile.Busy());
@@ -38614,9 +38620,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else {
     ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
   }
-  const auto draw_target_limit = [&](const Setting& setting, uint32_t external_fps, bool driver_limit_configured) {
-    ToggleSetting(text, setting, "Use target as Nexus cap",
-                  "Leave this off when using a driver or RTSS FPS limit.");
+  const auto draw_target_limit_feedback = [&](const Setting& setting, uint32_t external_fps, bool driver_limit_configured) {
     if (setting.Displayed() == 0.f) return;
     if (external_fps != 0) {
       ImGui::TextWrapped("%s", ui::Tr("External driver limit active. No linked Nexus limit was added."));
@@ -38627,6 +38631,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       if (!automatic || saved_cap.value_or(inherited_fps) == 0) {
         ImGui::TextWrapped("%s", ui::Tr(automatic ? "Waiting for a verified Auto target." : "Pending confirmation"));
       }
+    }
+  };
+  const auto draw_target_limit = [&](const Setting& setting, uint32_t external_fps, bool driver_limit_configured) {
+    ToggleSetting(text, setting, "Use target as Nexus cap",
+                  "Leave this off when using a driver or RTSS FPS limit.");
+    if (!vfg_dynamic_layout) {
+      draw_target_limit_feedback(setting, external_fps, driver_limit_configured);
     }
   };
   constexpr char kMultiplierLabel[] = "FG multiplier";
@@ -38707,26 +38718,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget,
                   static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Displayed()));
       if (kSetIndependentFgDynamicTarget.Displayed() == 0.f) {
-        if (actual.vfg_dynamic && actual.vfg_dynamic->target > 0.) {
-          using GoalSource = temporal_backend::dynamic_fg::GoalSource;
-          const auto& real = *actual.vfg_dynamic;
-          const char* basis = nullptr;
-          switch (static_cast<GoalSource>(real.target_source)) {
-            case GoalSource::NEXUS_LIMIT: basis = "FG output FPS limit"; break;
-            case GoalSource::EXTERNAL_LIMIT: basis = "External output limit"; break;
-            case GoalSource::FIXED_REFRESH: basis = "Full-refresh capacity"; break;
-            case GoalSource::VRR_HEADROOM: basis = "VRR headroom"; break;
-            case GoalSource::TEARING_REFERENCE: basis = "Display refresh rate"; break;
-            default: break;
-          }
-          if (basis != nullptr) {
-            ImGui::TextWrapped("%s: %.1f FPS · %s", ui::Tr("Auto"), real.target, ui::Tr(basis));
-          } else {
-            ImGui::TextUnformatted(ui::Tr("Auto"));
-          }
-        } else {
-          ImGui::TextUnformatted(ui::Tr("Auto"));
-        }
+        ImGui::TextUnformatted(ui::Tr("Auto"));
       }
       draw_target_limit(kSetIndependentVfgTargetLimit, actual.vfg_dynamic ? actual.vfg_dynamic->driver_limit : 0u,
                         actual.vfg_dynamic && actual.vfg_dynamic->driver_limit_configured);
@@ -38745,45 +38737,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       const bool only_base = actual.vfg_dynamic && actual.vfg_dynamic->group_accepted_mask == 1u;
       ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
                          only_base ? ui::Tr("Base frames only") : multiplier_label(applied_multiplier));
-      if (actual.vfg_dynamic) {
-        const auto& real = *actual.vfg_dynamic;
-        if (real.desired != real.applied) {
-          ImGui::TextWrapped("%s: %s", ui::Tr("Requested"), multiplier_label(real.desired));
-          if (real.last_confirmed >= panel::kMinVfgMultiplier) {
-            ImGui::TextWrapped("%s: %s", ui::Tr("Last confirmed multiplier"), multiplier_label(real.last_confirmed));
-          }
-        }
-        if (real.accepted_fps > 0.) {
-          ImGui::TextWrapped("%s: %.1f", ui::Tr(panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED)), real.accepted_fps);
-          if (real.applied == panel::kMinVfgMultiplier && real.rate_comparable && real.goal > 0.
-              && real.accepted_fps > real.goal + real.proxy_error) {
-            ImGui::TextWrapped("%s: %s", ui::Tr("Minimum dynamic multiplier"), multiplier_label(real.applied));
-          }
-        }
-        if (real.goal > 0.) {
-          ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Effective target FPS"), real.goal);
-        }
-        if (real.driver_limit > 0) {
-          ImGui::TextWrapped("%s: %u FPS", ui::Tr("External output limit"), real.driver_limit);
-        }
-        if (real.full_refresh_capacity > 0.) {
-          ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Full-refresh capacity"), real.full_refresh_capacity);
-        }
-      }
     } else {
       draw_setting_status(multiplier_label(requested_multiplier), multiplier_label(settings.vfg_multiplier.confirmed),
                           multiplier_label(applied_multiplier));
     }
-    if (wants_dynamic && vfg_installed && actual.vfg_dynamic
-        && actual.vfg_dynamic->applied == panel::kMinVfgMultiplier
-        && (actual.vfg_dynamic->group_accepted_mask & 3u) == 3u) {
-      const bool nexus_paced = vfg_pacing.generation == actual.vfg_dynamic->generation
-          && vfg_pacing.owner == temporal_backend::PacingOwner::NEXUS;
-      ui::RowLabel("Current pacing");
-      ImGui::TextUnformatted(ui::Tr(nexus_paced ? "Nexus pacing" : "Unconfirmed"));
-    }
     const bool model_applied = draw_vfg_model(vfg_installed);
-    if (vfg_installed && settings.enabled.requested != 0 && status.progress != panel::Progress::UNAVAILABLE
+    if (!vfg_dynamic_layout && vfg_installed && settings.enabled.requested != 0 && status.progress != panel::Progress::UNAVAILABLE
         && (wants_dynamic ? !actual.vfg_dynamic || actual.vfg_dynamic->applied != actual.vfg_dynamic->desired
                           : applied_multiplier != requested_multiplier || !model_applied)) {
       ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
@@ -39068,6 +39027,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   restart(status.single_color_restart, "XeFG single-color processing");
   restart(status.hook_restart, "Hook policy");
+  const auto draw_fg_recovery = [&]() {
   if (!external && actual.vfg_failure && status.progress == panel::Progress::UNAVAILABLE) {
     ImGui::TextWrapped("%s", ui::Tr(panel::VfgFailureLabel(*actual.vfg_failure)));
   } else if (actual.vfg_dynamic && actual.vfg_dynamic->allocation_refused && status.progress == panel::Progress::UNAVAILABLE) {
@@ -39087,6 +39047,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else if (status.progress == panel::Progress::UNAVAILABLE || status.enable_restart) {
     ImGui::TextWrapped("%s", ui::Tr(panel::RecoveryLabel(actual.availability)));
   }
+  };
+  if (!vfg_dynamic_layout) {
+    draw_fg_recovery();
+  }
   DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<kMotionPersistenceCount>(),
       settings.enabled.awaiting_disk || settings.engine.awaiting_disk || settings.input.awaiting_disk
           || settings.dlss_model.awaiting_disk || settings.dlss_multiplier.awaiting_disk
@@ -39100,6 +39064,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ui_menu_page = static_cast<int>(panel::Page::QUALITY);
     ui_open_motion_settings = true;
   }
+  const auto draw_fg_diagnostics = [&]() {
   if (ui::TreeNode("###open_fg_diagnostics", ui::Tr("View this window's FG diagnostics"))) {
     ui::RowLabel("Current owner");
     ImGui::TextWrapped("%s", ui::Tr(panel::OwnerLabel(actual.owner)));
@@ -39232,6 +39197,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     rate_detail(panel::RateBasis::DISPLAYED, displayed_fps);
     ImGui::TreePop();
   }
+  };
+  const auto draw_fg_advanced = [&]() {
   if (!text.modern || ui::TreeNode("fg_advanced", ui::Tr("With game or OptiScaler frame generation"))) {
       ToggleSetting(text, kSetPresentBlockHudless, "XeFG single-color processing",
           "XeFG AUTO without UI Composition: process only the backbuffer (1/2 Pass = 1/2 model calls). "
@@ -39252,6 +39219,96 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           ui::text::kFgDetectionTips);
       if (text.modern) ImGui::TreePop();
     }
+  };
+  // Per-frame feedback follows the controls so changing receipts cannot move them.
+  if (vfg_dynamic_layout) {
+    draw_fg_advanced();
+    draw_fg_diagnostics();
+  } else {
+    draw_fg_diagnostics();
+    draw_fg_advanced();
+  }
+  if (vfg_dynamic_layout && streamline_owner && actual.dlss_rate) {
+    const auto& live = *actual.dlss_rate;
+    const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
+    const auto driver_interval = ui::driver_settings::DriverIntervalUs(initial);
+    const auto& driver = ui::driver_settings::state.snapshot;
+    const bool active_dynamic = live.driver_dynamic || live.dynamic.enabled;
+    const bool saved_cap_active = driver_game_settings::HasFpsValue(driver) && driver.fps.value;
+    const bool saved_conflict = active_dynamic && saved_cap_active && driver.fps.value <= live.native_vrr_fps;
+    if (initial != UINT32_MAX && saved_conflict && initial && initial <= live.native_vrr_fps) {
+      ImGui::TextWrapped("%s", ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."));
+    } else if (initial != UINT32_MAX && (saved_conflict || (active_dynamic && live.delivered == 1 && live.reflex_limit_us > driver_interval))) {
+      ImGui::TextWrapped("%s", ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."));
+    }
+  }
+  if (vfg_controls && dynamic_controls) {
+    const auto multiplier_label = [&](std::optional<uint32_t> multiplier) {
+      if (!multiplier || *multiplier < panel::kMinVfgMultiplier || *multiplier > panel::kMaxVfgMultiplier) {
+        return ui::Tr("Unconfirmed");
+      }
+      return ui::Tr(kMultipliers[*multiplier - panel::kMinVfgMultiplier]);
+    };
+    const bool vfg_installed = actual.installed_engine == panel::Engine::NVIDIA_VFG;
+    if (kSetIndependentFgDynamicTarget.Displayed() == 0.f && actual.vfg_dynamic && actual.vfg_dynamic->target > 0.) {
+      using GoalSource = temporal_backend::dynamic_fg::GoalSource;
+      const auto& real = *actual.vfg_dynamic;
+      const char* basis = nullptr;
+      switch (static_cast<GoalSource>(real.target_source)) {
+        case GoalSource::NEXUS_LIMIT: basis = "FG output FPS limit"; break;
+        case GoalSource::EXTERNAL_LIMIT: basis = "External output limit"; break;
+        case GoalSource::FIXED_REFRESH: basis = "Full-refresh capacity"; break;
+        case GoalSource::VRR_HEADROOM: basis = "VRR headroom"; break;
+        case GoalSource::TEARING_REFERENCE: basis = "Display refresh rate"; break;
+        default: break;
+      }
+      if (basis != nullptr) {
+        ImGui::TextWrapped("%s: %.1f FPS · %s", ui::Tr("Auto"), real.target, ui::Tr(basis));
+      }
+    }
+    draw_target_limit_feedback(kSetIndependentVfgTargetLimit, actual.vfg_dynamic ? actual.vfg_dynamic->driver_limit : 0u,
+                               actual.vfg_dynamic && actual.vfg_dynamic->driver_limit_configured);
+    if (actual.vfg_dynamic) {
+      const auto& real = *actual.vfg_dynamic;
+      if (real.desired != real.applied) {
+        ImGui::TextWrapped("%s: %s", ui::Tr("Requested"), multiplier_label(real.desired));
+        if (real.last_confirmed >= panel::kMinVfgMultiplier) {
+          ImGui::TextWrapped("%s: %s", ui::Tr("Last confirmed multiplier"), multiplier_label(real.last_confirmed));
+        }
+      }
+      if (real.accepted_fps > 0.) {
+        ImGui::TextWrapped("%s: %.1f", ui::Tr(panel::RateLabel(panel::RateBasis::PHYSICALLY_ACCEPTED)), real.accepted_fps);
+        if (real.applied == panel::kMinVfgMultiplier && real.rate_comparable && real.goal > 0.
+            && real.accepted_fps > real.goal + real.proxy_error) {
+          ImGui::TextWrapped("%s: %s", ui::Tr("Minimum dynamic multiplier"), multiplier_label(real.applied));
+        }
+      }
+      if (real.goal > 0.) {
+        ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Effective target FPS"), real.goal);
+      }
+      if (real.driver_limit > 0) {
+        ImGui::TextWrapped("%s: %u FPS", ui::Tr("External output limit"), real.driver_limit);
+      }
+      if (real.full_refresh_capacity > 0.) {
+        ImGui::TextWrapped("%s: %.1f FPS", ui::Tr("Full-refresh capacity"), real.full_refresh_capacity);
+      }
+    }
+    if (vfg_installed && actual.vfg_dynamic
+        && actual.vfg_dynamic->applied == panel::kMinVfgMultiplier
+        && (actual.vfg_dynamic->group_accepted_mask & 3u) == 3u) {
+      const bool nexus_paced = vfg_pacing.generation == actual.vfg_dynamic->generation
+          && vfg_pacing.owner == temporal_backend::PacingOwner::NEXUS;
+      ui::RowLabel("Current pacing");
+      ImGui::TextUnformatted(ui::Tr(nexus_paced ? "Nexus pacing" : "Unconfirmed"));
+    }
+    if (vfg_installed && settings.enabled.requested != 0 && status.progress != panel::Progress::UNAVAILABLE
+        && (!actual.vfg_dynamic || actual.vfg_dynamic->applied != actual.vfg_dynamic->desired)) {
+      ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
+    }
+  }
+  if (vfg_dynamic_layout) {
+    draw_fg_recovery();
+  }
 }
 
 inline void DrawSectionHookPoint(const ui::PanelText& text, reshade::api::effect_runtime* runtime,
