@@ -182,6 +182,8 @@ Choose a location for your goal: **Upscaled**, after DLSS upscaling, is useful f
 <a id="en-frame-generation"></a>
 #### Frame generation: algorithm, output method and current window
 
+Choose the algorithm once. If more than one output method is possible and the game has not reported its capabilities yet, Nexus remembers your choice for this game across restarts. **Pending confirmation** means the output method is not verified yet. You can wait for detection or pick a method yourself under **Output method**.
+
 Use **Frame generation** as its own tab. It separates saved settings from the engine actually attached to this window. Changing the attached engine, or enabling frame generation for a window that was created without it, requires a game restart. The warning stays on the relevant control until the setting is reverted or the new window adopts it. If a game or OptiScaler already owns presentation, **Provide inputs to external FG** controls only Nexus’s contribution on a supported route. **External frame input submitted** confirms the handoff, while the external generator’s use of the input and actual display remain unconfirmed.
 
 **NVIDIA driver settings.** The frame generation tab changes the current game’s NVIDIA profile. Executables sharing that profile share these changes. **Driver G-SYNC** allows or disables G-SYNC for the game. Enable it on the display first. **Driver V-Sync** offers Global, App controlled, Force off, Force on and Fast Sync. For other engines, **Driver FPS limit** sets the per-game cap.
@@ -1063,6 +1065,8 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 <a id="zh-frame-generation"></a>
 #### 补帧：选择算法、输出方式并查看本局状态
+
+补帧算法只需选一次。如果有多种输出方式，游戏还没报告支持哪种，Nexus 会记住这个游戏的选择，重启后仍然保留。「待确认」表示输出方式尚未验证；可以等待检测，也可以展开「输出方式」自行指定。
 
 使用独立**补帧**页签，分开显示已保存的设置与当前窗口实际接入的引擎。更换引擎，或窗口创建时未装配补帧而现在开启，需要重启游戏。对应控件会持续提示，改回当前值或新窗口采用设置后才撤下。若游戏或 OptiScaler 已经负责出画，**向外部补帧提供输入**只控制 Nexus 在可用路径上的供帧。**已向外部补帧提交输入**表示 Nexus 已经提交，外部补帧方是否使用、生成画面是否实际显示仍未确认。
 
