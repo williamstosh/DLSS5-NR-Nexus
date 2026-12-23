@@ -4,7 +4,8 @@
 inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups = 0,
                               std::optional<uint64_t> expected_revision = {},
                               const fg_route_config::LegacyMfgCandidate* promoted = nullptr,
-                              const std::atomic_bool* window_valid = nullptr, bool require_disk = false) {
+                              const std::atomic_bool* window_valid = nullptr, bool require_disk = false,
+                              const fg_route_config::Raw* expected = nullptr) {
   using namespace fg_route_config;
   const auto path = ReShadeBaseDirectory() / L"ReShade.ini";
   static std::shared_mutex transaction_mutex;
@@ -13,7 +14,8 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   for (const auto& [key, value] : changes) groups |= Groups(key);
   groups |= ROUTE;
   std::unique_lock lock(fg_route_state.mutex);
-  if (expected_revision && fg_route_state.intent.revision != *expected_revision) return false;
+  if ((expected_revision && fg_route_state.intent.revision != *expected_revision)
+      || (expected && !SameGroup(fg_route_state.raw, *expected, groups))) return false;
   if (!fg_route_state.writable || !disk || !MayWrite(fg_route_state.disk, fg_route_state.raw, *disk, groups, kConfigVersion)) {
     NoteIniIssue("NRIndependentFGBackend", "Configuration changed or is read-only; reload before saving frame generation.");
     return false;

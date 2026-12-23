@@ -2810,6 +2810,7 @@ struct FgRenderScope {
 struct FgEditJob {
   fg_route_config::Changes changes;
   std::function<void(bool)> completed;
+  std::optional<fg_route_config::Raw> expected;
 };
 
 struct LegacyFgDelivery {
@@ -2838,10 +2839,11 @@ inline fg_route_config::Intent ReadFgRouteIntent() {
   return fg_route_state.intent;
 }
 
-inline void QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {}) {
+inline void QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {},
+                        std::optional<fg_route_config::Raw> expected = {}) {
   {
     const std::unique_lock lock(fg_route_state.mutex);
-    fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed)});
+    fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed), .expected = std::move(expected)});
     fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
   }
   const std::unique_lock lock(independent_fg_saved.mutex);
@@ -34489,7 +34491,8 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
       }
     }
     if (edit) {
-      const bool applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true);
+      const bool applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true,
+                                             edit->expected ? &*edit->expected : nullptr);
       if (edit->completed) {
         const std::unique_lock lock(fg_route_state.mutex);
         fg_route_state.completions.emplace_back([callback = std::move(edit->completed), applied] { callback(applied); });
@@ -34822,7 +34825,8 @@ struct Setting {
         if (fg_route_config::Groups(key) & fg_route_config::VFG) changes["NRIndependentVFGPreferDriverPacing"] = {};
         if (fg_render_callback) {
           QueueFgEdit(std::move(changes), [setting = *this, value](bool applied) {
-            if (!applied) return;
+            const auto expected = setting.f ? fg_route_config::FloatValue(value) : std::to_string(static_cast<uint32_t>(value));
+            if (!applied || fg_route_config::Value(ReadFgRouteRaw(), setting.key) != expected) return;
             setting.Store(value);
             DropIniIssue(setting.key);
             ApplySettingEffect(setting.effect);
@@ -34877,7 +34881,7 @@ struct Setting {
   }
 
   bool AcceptsValue(float value) const noexcept {
-    if (f == &hdr_brightness_protection) return value >= 0.f && value <= 1.f;
+    if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
     if (spatial_field != nullptr) {
       const auto range = foveated_nr::RangeFor(ReadFoveatedLayout(), spatial_field);
       return value >= static_cast<float>(range.minimum) && value <= static_cast<float>(range.maximum);

@@ -647,10 +647,11 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   if (fg_render_callback && !fg_changes.empty()) {
     const auto scope = (restore_scope ? std::optional(*restore_scope) : std::nullopt);
     const auto expected_values = (expected ? std::optional(*expected) : std::nullopt);
+    const auto expected_raw = ReadFgRouteRaw();
     QueueFgEdit(std::move(fg_changes),
         [document, compatibility, remember, restore_missing, scope, builtin_reset, expected_values,
          differences = std::move(differences), fg_history = std::move(fg_history)](bool applied) {
-          if (!applied) {
+          if (!applied || !fg_route_config::SameGroup(ReadFgRouteRaw(), fg_history->expected, fg_history->groups)) {
             notice = "Frame generation settings changed or were not writable. Reload before importing.";
             return;
           }
@@ -667,14 +668,14 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
                                        scope ? &*scope : nullptr, builtin_reset, expected_values ? &*expected_values : nullptr,
                                        nullptr, &differences, fg_history)) {
             notice = error;
-            if (fg_history && !fg_history->before.empty()) QueueFgEdit(fg_history->before);
+            if (!fg_history->before.empty()) QueueFgEdit(fg_history->before, {}, fg_history->expected);
           } else if (restore_missing) {
             undo.clear();
             active_name.clear();
             active_settings.clear();
             notice = "Import undone. Later edits were kept.";
           }
-        });
+        }, expected_raw);
     notice = "Waiting for configuration save";
     return true;
   }
@@ -758,13 +759,13 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   }
   for (const auto& row : changes) {
     if (!sr_changes.empty() && IsDlssSrSetting(row.key)) continue;
-    if (const auto index = IndependentFgConfigurationIndex(row.key)) {
+    if (const auto index = IndependentFgConfigurationIndex(row.key); index && !fg_route_config::Groups(row.key)) {
       std::optional<uint32_t> value;
       if (!row.after.is_null()) {
         value = (row.after.is_boolean() ? static_cast<uint32_t>(row.after.get<bool>()) : row.after.get<uint32_t>());
       }
       TrackIndependentFgConfigurationWrite(*index, value, true);
-    } else if (const auto parameter = IndependentTemporalParameterIndex(row.key)) {
+    } else if (const auto parameter = IndependentTemporalParameterIndex(row.key); parameter && !fg_route_config::Groups(row.key)) {
       std::optional<double> value;
       if (!row.after.is_null()) {
         value = (row.after.is_boolean() ? (row.after.get<bool>() ? 1. : 0.)

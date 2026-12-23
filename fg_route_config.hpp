@@ -94,6 +94,13 @@ inline std::optional<std::string> Value(const Raw& raw, std::string_view key) {
   return (found == raw.end() ? std::nullopt : std::optional(found->second));
 }
 
+inline bool SameGroup(const Raw& lhs, const Raw& rhs, uint32_t groups) {
+  for (const auto& key : keys) {
+    if ((key.groups & groups) && Value(lhs, key.name) != Value(rhs, key.name)) return false;
+  }
+  return true;
+}
+
 inline std::optional<uint32_t> Number(const Raw& raw, std::string_view key, uint32_t minimum, uint32_t maximum) {
   const auto found = raw.find(key);
   if (found == raw.end() || found->second.empty()) return {};
