@@ -12,16 +12,18 @@ struct HdrEditRange {
   float weight;
   float lower;
   float upper;
+  float black_anchor;
+  float shadow_knee;
 };
 
-HdrEditRange HdrRange(float3 source, float white, float divisor, float strength) {
+HdrEditRange HdrRange(float3 source, float white, float divisor, float strength, bool darkening) {
   const float reference = white > 0.0 ? white : divisor;
   const float peak = max(source.r, max(source.g, source.b));
   const float y = max(Luminance(source), 0.0);
   // Start returning the source sooner if the proxy shoulder compressed it.
   const float shoulder = smoothstep(0.75, 1.5, peak / divisor);
   const float highlights = smoothstep(0.5 - 0.25 * shoulder, 1.0, peak / reference);
-  const float shadows = smoothstep(1.0 / 2048.0, 1.0 / 128.0, y / reference);
+  const float shadows = darkening ? 1.0 : smoothstep(1.0 / 2048.0, 1.0 / 128.0, y / reference);
   const float editable = shadows * (1.0 - highlights);
 
   // Spend a shared budget only in the shadow/highlight transition. An
@@ -29,6 +31,8 @@ HdrEditRange HdrRange(float3 source, float white, float divisor, float strength)
   const float protection = strength * (1.0 - editable);
   const float slack = max(y, reference / 128.0) * ((1.0 - protection) / max(protection, 1e-8));
   HdrEditRange limits;
+  limits.shadow_knee = reference / 2048.0;
+  limits.black_anchor = min(y, limits.shadow_knee) * strength;
   limits.weight = 1.0 - protection;
   limits.lower = y * (1.0 - 0.25 * editable) - slack;
   limits.upper = y * (1.0 + editable / 3.0) + slack;
@@ -45,15 +49,30 @@ float3 ProtectHdrBrightness(float3 source, float3 current, float3 edited,
                             float white, float divisor, float strength) {
   float3 result = edited;
   if (strength > 0.0 && FiniteHdr(source) && FiniteHdr(current)) {
-    const HdrEditRange limits = HdrRange(source, white, divisor, strength);
+    const float current_y = Luminance(current);
+    const float edited_y = Luminance(edited);
+    const float dy = edited_y - current_y;
+    const HdrEditRange limits = HdrRange(source, white, divisor, strength, dy < 0.0);
     if (!FiniteHdr(edited) || limits.weight <= 0.0) {
       result = source;
-    } else if (limits.weight < 1.0) {
-      const float current_y = Luminance(current);
-      const float dy = Luminance(edited) - current_y;
-      const float room = max(0.0, dy >= 0.0 ? limits.upper - current_y : current_y - limits.lower);
-      const float gain = limits.weight * (room / max(room + limits.weight * abs(dy), 1e-20));
-      result = lerp(current, edited, gain);
+    } else {
+      float gain = 1.0;
+      if (limits.weight < 1.0) {
+        const float room = max(0.0, dy >= 0.0 ? limits.upper - current_y : current_y - limits.lower);
+        gain = limits.weight * (room / max(room + limits.weight * abs(dy), 1e-20));
+      }
+      if (dy < 0.0 && edited_y < 4.0 * limits.shadow_knee) {
+        // Darken only the part above the original black anchor. Fade the anchor
+        // over two stops of the *edited* light: a brighter source cannot abruptly
+        // release a stronger edit halfway up a smooth shadow ramp.
+        const float editable = saturate((current_y - limits.black_anchor)
+            / max(current_y - min(edited_y, 0.0), 1e-20));
+        const float release = smoothstep(limits.shadow_knee, 4.0 * limits.shadow_knee, edited_y);
+        gain *= lerp(editable, 1.0, release);
+      }
+      if (gain < 1.0) {
+        result = lerp(current, edited, gain);
+      }
     }
   }
   return result;
@@ -64,13 +83,14 @@ float3 ProtectHdrBrightness(float3 source, float3 current, float3 edited,
 float3 LimitTransportedHdrEdit(float3 source, float3 edited, float white, float divisor, float strength) {
   float3 result = edited;
   if (strength > 0.0 && FiniteHdr(source)) {
-    const HdrEditRange limits = HdrRange(source, white, divisor, strength);
+    const float y = Luminance(source);
+    const float applied = Luminance(edited);
+    const HdrEditRange limits = HdrRange(source, white, divisor, strength, applied < y);
     if (!FiniteHdr(edited) || limits.weight <= 0.0) {
       result = source;
-    } else if (limits.weight < 1.0) {
-      const float y = Luminance(source);
-      const float applied = Luminance(edited);
-      const float bounded = clamp(applied, limits.lower, limits.upper);
+    } else if (limits.weight < 1.0 || (applied < y && applied < limits.black_anchor)) {
+      const float lower = (applied < y ? max(limits.lower, limits.black_anchor) : limits.lower);
+      const float bounded = clamp(applied, lower, limits.upper);
       if (bounded != applied) {
         result = lerp(source, edited, saturate((bounded - y) / (applied - y)));
       }
