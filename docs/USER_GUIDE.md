@@ -159,7 +159,7 @@ In some exclusive fullscreen games, menu clicks can land away from the cursor af
 Use [Optical flow estimation](#en-present) to supply missing motion or run Nexus DLAA. It starts off when your configuration has no saved choice.
 
 - **Estimate inputs for NR.** In **NR Nexus → Quality → Processing & compatibility**, select **Present** as the NR processing location, and set **Depth and motion → Optional** (the default). This helps games without native upscaling use Present NR. On compatible DX11 Bridge, DX12 and Vulkan paths, Nexus prefers matching game data and can fill in missing motion and depth separately. See [Location and Present](#en-present) for the depth options. In **Diagnostics → Resources & compatibility → Depth and motion**, check how often the game data, neutral inputs and estimates were used.
-- **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG or [NVIDIA VFG](#en-nvidia-vfg). VFG can run with optical flow estimation off. In v1.9.1 the default engine/model is **NVIDIA DLSS MFG / XeSS-FG**. In the development build, pick the algorithm first. Expand **Output method** to change the recommendation for this window. Restart after enabling it for a window created without it or switching engines. Then check **Current owner** and the status for **This window**. The feature starts off and can run with NR off. With the default Nexus FG input, existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
+- **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG or [NVIDIA VFG](#en-nvidia-vfg). VFG can run with optical flow estimation off. In v1.9.1 the default engine/model is **NVIDIA DLSS MFG / XeSS-FG**. In the development build, pick the algorithm first. Expand **Output method** to change the recommendation for this window. Restart after enabling it for a window created without it or switching engines. In the development build, open **View this window's FG diagnostics** to see which output method is active. The feature starts off and can run with NR off. With the default Nexus FG input, existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
 - **Smooth edges with Nexus DLAA.** Under **Quality → Processing & compatibility**, turn on **DLAA (Estimated Motion)** for a compatible game after disabling other temporal upscaling and DLAA. Nexus DLAA starts off and uses the current output resolution. It can run with NR and independent FG off. Use the bundled DLSS SR DLL described under [installation](#en-install).
 
 ### Everyday controls
@@ -197,7 +197,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Checking HDR brightness.** Use **Lilium's HDR analysis** (`lilium__hdr_and_sdr_analysis.fx`, in RHI's **Lilium HDR Shaders** pack). Put it after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. The reading describes the image at that point in the effects list, before later overlays or generated frames.
 
-**Development build (unreleased).** New profiles start with frame generation off, Nexus FG input and XeSS-FG selected. Choose an algorithm; open **Output method** only to pick the presenter yourself. **Pending confirmation** means Nexus remembers the algorithm for this game across restarts while it checks which output method can run. After restarting, check **This window** for the active method. Nexus prefers compatible Streamline output and keeps a method you choose explicitly, even if it’s unavailable.
+**Development build (unreleased).** New profiles start with frame generation off, Nexus FG input and XeSS-FG selected. Choose an algorithm; open **Output method** only to pick the presenter yourself. **Pending confirmation** means Nexus remembers the algorithm for this game across restarts while it checks which output method can run. After restarting, open **View this window's FG diagnostics** to see the active method and its measured frame rates. The settings page shows any restart or refusal message directly. Nexus prefers compatible Streamline output and keeps a method you choose explicitly, even if it’s unavailable.
 
 | FG algorithm | Output method | When to choose it |
 | --- | --- | --- |
@@ -235,7 +235,7 @@ In the development build, these setups use **Streamline** output. In v1.9.1, sel
 2. **Upscaling, but no built-in frame generation.** If the game uses a supported FSR or XeSS mode, leave it selected in the game and enable **DLSS Super Resolution** in Nexus. If the game already runs DLSS, keep it. In **Quality**, turn on NR and set **Hook point** to **Present**. In **Frame generation**, select **Nexus FG** for **FG input**, **XeSS-FG** as the algorithm and **Streamline** as the output method.
 3. **Compatible built-in frame generation (DX12).** Enable frame generation in the game. In Nexus, turn on NR and set **Hook point** to **Present**. In **Frame generation**, pick the matching game option under **FG input** (for example, **DLSS-G**), choose **XeSS-FG** as the algorithm and **Streamline** as the output method. Leave optical flow estimation off if the game provides the inputs.
 
-Turn on **Frame generation** in Nexus, then restart after changing its input, algorithm, output method or the VSR output mode. Check **This window** and the runtime monitor to see what is active.
+Turn on **Frame generation** in Nexus, then restart after changing its input, algorithm, output method or the VSR output mode. In the development build, open **View this window's FG diagnostics**, or use the runtime monitor, to see what is active.
 
 **Use the game’s native FG inputs (DX12).** Input tells Nexus where to get motion and depth. The algorithm generates the extra frames; the output method schedules them. With **Nexus FG** input, leave the game’s own FG off.
 
@@ -1041,7 +1041,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 需要补足运动矢量或使用 Nexus DLAA 时，开启[光流估算](#zh-present)。配置中没有保存此项时，默认关闭。
 
 - **为 NR 估算缺失输入。** 在 **NR Nexus → 画质 → 处理与兼容性**将 NR 处理位置选为 **Present**，再将 **深度与运动**设为**可选**（默认）。这让没有原生超分技术的兼容游戏也能用上 Present NR。在兼容的 DX11 Bridge、DX12 和 Vulkan 路径上，Nexus 优先使用与当前帧匹配的游戏数据，也可分别补足缺失的运动和深度。深度档位见[处理位置与 Present](#zh-present)。到 **诊断 → 资源与兼容性 → 深度与运动**可查看游戏数据、中性输入和估算各用了多少帧。
-- **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立帧生成**。可选 AMD FSR；兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG 或 [NVIDIA VFG](#zh-nvidia-vfg)。VFG 无需开启光流估算。v1.9.1 的默认引擎和模型是 **NVIDIA DLSS MFG / XeSS-FG**。开发版先选算法。要更改当前窗口的推荐方式，展开**输出方式**。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏。随后查看**当前呈现者**和**本局**的状态。独立补帧默认关闭，关闭 NR 时也能使用。使用默认的 Nexus FG 输入时，已有的游戏或外部补帧继续负责出画。[补帧控件](#zh-frame-generation)
+- **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立帧生成**。可选 AMD FSR；兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG 或 [NVIDIA VFG](#zh-nvidia-vfg)。VFG 无需开启光流估算。v1.9.1 的默认引擎和模型是 **NVIDIA DLSS MFG / XeSS-FG**。开发版先选算法。要更改当前窗口的推荐方式，展开**输出方式**。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏。开发版可展开**查看本窗补帧诊断**，确认实际使用的输出方式。独立补帧默认关闭，关闭 NR 时也能使用。使用默认的 Nexus FG 输入时，已有的游戏或外部补帧继续负责出画。[补帧控件](#zh-frame-generation)
 - **用 Nexus DLAA 平滑边缘。** 在兼容游戏中关闭其他时域超分和 DLAA，再到 **画质 → 处理与兼容性**开启 **DLAA（估算运动）**。它默认关闭，以当前输出分辨率处理，关掉 NR 和独立补帧也能使用。按[安装步骤](#zh-install)准备随包的 DLSS SR DLL。
 
 ### 日常操作
@@ -1079,7 +1079,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **核对 HDR 亮度。** 使用 **Lilium's HDR analysis**（`lilium__hdr_and_sdr_analysis.fx`，属于 RHI 的 **Lilium HDR Shaders** 特效包）。把它放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。读数对应列表中该位置的画面，后续叠层和生成帧不在测量范围内。
 
-**开发版（尚未发布）。** 新配置默认关闭补帧，输入为 Nexus FG，首选 XeSS-FG。选好算法即可；只有想手动指定时，才需要展开「输出方式」。「待确认」表示 Nexus 会为这款游戏保留你选的算法，重启也不会丢失；可用的送显方式还在检测中。重启后看「本局」确认实际生效的方式。兼容时优先推荐 Streamline；手动指定的方式即使暂不可用也会保留。
+**开发版（尚未发布）。** 新配置默认关闭补帧，输入为 Nexus FG，首选 XeSS-FG。选好算法即可；只有想手动指定时，才需要展开「输出方式」。「待确认」表示 Nexus 会为这款游戏保留你选的算法，重启也不会丢失；可用的送显方式还在检测中。重启后展开「查看本窗补帧诊断」，即可看到实际输出方式和实测帧率。需要重启或设置被拒绝时，补帧页会直接提示。兼容时优先推荐 Streamline；手动指定的方式即使暂不可用也会保留。
 
 | 补帧算法 | 输出方式 | 适用场景 |
 | --- | --- | --- |
@@ -1117,7 +1117,7 @@ G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷
 2. **游戏有超分，但没有自带补帧。** 游戏使用支持的 FSR 或 XeSS 时，保留游戏里的选项，在 Nexus 开启 **DLSS 超分**。如果已在使用 DLSS，就继续沿用。在「画质」开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧算法」选 **XeSS-FG**，「输出方式」选 **Streamline**。
 3. **游戏有兼容的原生补帧（DX12）。** 先在游戏内开启补帧。在 Nexus 开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」，在「补帧输入」选择与游戏对应的选项（例如 **DLSS-G**），把「补帧算法」选 **XeSS-FG**，「输出方式」选 **Streamline**。直接使用游戏提供的输入，无需光流估算。
 
-在 Nexus 打开「补帧」开关。更改补帧输入、算法、输出方式或 VSR 输出模式后重启游戏，再通过「本局」和运行监视器查看是否生效。
+在 Nexus 打开「补帧」开关。更改补帧输入、算法、输出方式或 VSR 输出模式后重启游戏，在开发版中，展开「查看本窗补帧诊断」或打开运行监视器，即可检查是否生效。
 
 **使用游戏的原生补帧输入（DX12）。** 输入决定从哪里获取运动矢量和深度，算法生成插帧，输出方式负责排帧。选择 **Nexus FG** 输入时，关闭游戏自带补帧。
 
