@@ -1872,8 +1872,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto input_label = std::ranges::find_if(rendered_text, [&](const auto& item) {
         return item.window == fg_window && item.text == ui::Tr("FG input");
       });
-      check(input_label != rendered_text.end() && items.at(top_switch).rect.Min.y < input_label->rect.Min.y
-                && shows(runtime::VirtualKeyName(VK_F2)), "FG switch precedes input and shows the live rebound key");
+      check(input_label != rendered_text.end() && items.at(top_switch).rect.Min.y < input_label->rect.Min.y,
+            "FG switch precedes input");
+      const auto shortcut_shares_switch_row = [&](uint32_t key) {
+        const auto& box = items.at(top_switch).rect;
+        return std::ranges::any_of(rendered_text, [&](const auto& item) {
+          return item.window == fg_window && item.text == runtime::VirtualKeyName(key)
+                 && item.rect.Min.x >= box.Max.x && item.rect.GetCenter().y >= box.Min.y
+                 && item.rect.GetCenter().y <= box.Max.y;
+        });
+      };
+      check(shortcut_shares_switch_row(VK_F2), "FG switch stays beside the rebound key when reset is visible");
       runtime::fg_toggle_hotkey = previous_hotkey;
       settle();
       const auto toggle_id = [&](const runtime::Setting& setting) {
@@ -1948,6 +1957,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         choose_setting(fg_window, multiplier, "2x");
         settle();
         toggle_fg(false);
+        settle();
+        check(shortcut_shares_switch_row(runtime::fg_toggle_hotkey.load()), "FG switch stays beside its shortcut when disabled");
         toggle_fg(true);
         choose_engine(fg_panel::Engine::AMD_FSR);
         check(!runtime::RequestedIndependentFgEnabled(), "the VFG request does not opt into native-only AMD FG");

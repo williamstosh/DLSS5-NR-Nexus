@@ -36486,7 +36486,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
 // modern one.
 inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, const char* tooltip, bool wrap_label = false,
-                          uint32_t enabled_value = 1) {
+                          uint32_t enabled_value = 1, std::optional<uint32_t> shortcut = std::nullopt) {
   ImGui::PushID(setting.key);
   bool value = enabled_value == 1 ? setting.Get() != 0.f : setting.Get() == static_cast<float>(enabled_value);
   bool changed = false;
@@ -36499,6 +36499,15 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
   if (tooltip != nullptr) ui::ItemTooltip("%s", text.Tr(tooltip));
   if (changed) {
     setting.Commit(value ? static_cast<float>(enabled_value) : 0.f);
+  }
+  if (shortcut.has_value()) {
+    ImGui::SameLine();
+    const std::string binding = VirtualKeyName(*shortcut);
+    const float space = (text.modern ? ui::row_slot_x - ImGui::GetCursorScreenPos().x - ImGui::GetStyle().ItemSpacing.x
+                                     : ImGui::GetContentRegionAvail().x);
+    const std::string shown = ui::Ellipsize(binding.c_str(), space);
+    ImGui::TextDisabled("%s", shown.c_str());
+    if (shown != binding) ui::ItemTooltip("%s", binding.c_str());
   }
   if (text.modern && setting.Modified()
       && ui::ResetButton("reset", setting.fallback != 0.f ? "on" : "off")) {
@@ -38180,13 +38189,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       : external ? "Provide inputs to external FG" : "Independent frame generation",
       vfg_controls || vfg_mfg_requested ? kVfgHelp
           : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
-      false, native_only ? panel::kNativeFgRequest : 1u);
+      false, native_only ? panel::kNativeFgRequest : 1u,
+      external ? std::nullopt : std::optional{fg_toggle_hotkey.load()});
   ImGui::EndDisabled();
-  if (!external) {
-    const auto shortcut = VirtualKeyName(fg_toggle_hotkey.load());
-    ui::SameLineIfFits(ImGui::CalcTextSize(shortcut.c_str()).x);
-    ImGui::TextDisabled("%s", shortcut.c_str());
-  }
   const auto available = fg::input::available.load(std::memory_order_acquire);
   {
     std::array<const char*, fg::input::kLastSource + 1> names{};
