@@ -107,18 +107,37 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
           return value == Value(desired, key.name) || (!changes.contains(key.name) && value == Value(fg_route_state.disk, key.name));
         });
         if (known_cache && recognized(*observed, mask)) {
-          joined->push_back(std::move(queue.front()));
+          auto& candidate = queue.front();
+          Changes before;
+          bool accepted = true;
+          for (const auto& [key, value] : candidate.changes) {
+            const auto current = ReadPresentRestoreRaw(key.c_str());
+            before.emplace(key, current);
+            if (current != value) configuration::Set(nullptr, kConfigSection, key.c_str(), value ? value->c_str() : nullptr);
+            accepted &= ReadPresentRestoreRaw(key.c_str()) == value;
+          }
+          if (!accepted) {
+            // Refusal of a later gesture must not roll back a preceding accepted gesture.
+            bool intact = true;
+            for (const auto& [key, old] : before) {
+              const auto actual = ReadPresentRestoreRaw(key.c_str());
+              if (actual != old && actual == candidate.changes.at(key))
+                configuration::Set(nullptr, kConfigSection, key.c_str(), old ? old->c_str() : nullptr);
+              intact &= ReadPresentRestoreRaw(key.c_str()) == old;
+            }
+            if (intact) {
+              candidate.joinable = false;  // Its individual transaction will report its own result.
+              lock.unlock();
+              continue;
+            }
+          }
+          joined->push_back(std::move(candidate));
           queue.pop_front();
           auto& next = joined->back();
           intermediate.push_back(desired);
           groups = mask;
-          // A partial write also belongs to this batch's rollback. Save originals before changing the host.
-          for (const auto& [key, value] : next.changes) {
-            const auto current = ReadPresentRestoreRaw(key.c_str());
-            backup.try_emplace(key, current);
-            changes.insert_or_assign(key, value);
-            if (current != value) configuration::Set(nullptr, kConfigSection, key.c_str(), value ? value->c_str() : nullptr);
-          }
+          backup.merge(before);  // The first write owns the rollback value for repeated keys.
+          for (const auto& [key, value] : next.changes) changes.insert_or_assign(key, value);
           Overlay(&desired, next.changes);
           if (cache_matches()) publish_request(next.cache_accepted);
           deadline = Clock::now() + std::chrono::seconds(4);

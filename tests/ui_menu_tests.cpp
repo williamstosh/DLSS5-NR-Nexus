@@ -313,6 +313,7 @@ bool use_cache = false;
 bool flush_cache_to_disk = false;
 std::map<std::pair<std::string, std::string>, std::string> cache;
 std::string dropped_key;
+unsigned rejected_writes = 0;
 // Locked by the production configuration wrapper around the add-on API.
 bool defer_fg_switch = false;
 std::optional<std::string> deferred_fg_switch, deferred_guide;
@@ -384,11 +385,14 @@ unsigned configuration_writes = 0;
 extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, const char* value) {
   ++configuration_writes;
+  if (configuration_fixture::dropped_key == key) {
+    ++configuration_fixture::rejected_writes;
+    return;
+  }
   if (auto* entry = configuration_fixture::DeferredFgKey(key); entry && value) {
     *entry = value;
     return;
   }
-  if (configuration_fixture::dropped_key == key) return;
   if (configuration_fixture::use_cache) {
     configuration_fixture::cache[{section, key}] = (value == nullptr ? "" : value);
     if (configuration_fixture::flush_cache_to_disk) configuration_fixture::FlushCache();

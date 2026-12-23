@@ -2089,6 +2089,41 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                       flush ? "saved" : "rejected", first, second, third,
                       std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
         };
+        // Reject only the second edit before host cache acceptance. The first still gets its own durable result.
+        {
+          auto& mutex = renodx::addons::dlss5::configuration::internal::mutex;
+          unsigned rejected;
+          {
+            std::unique_lock lock(mutex);
+            configuration_fixture::defer_fg_switch = true;
+            configuration_fixture::dropped_key = "NRTemporalGuideEstimation";
+            rejected = configuration_fixture::rejected_writes;
+          }
+          click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
+          const auto until = Clock::now() + std::chrono::milliseconds(750);
+          while (!runtime::RequestedIndependentFgEnabled() && Clock::now() < until) runtime::PumpFgConfiguration();
+          check(runtime::RequestedIndependentFgEnabled(), "first edit accepted before the unrelated refusal");
+          click_in_overlay(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
+          for (;;) {
+            { std::unique_lock lock(mutex); if (configuration_fixture::rejected_writes > rejected) break; }
+            if (Clock::now() >= until) { check(false, "host refused second control without waiting for the first to flush"); break; }
+            std::this_thread::yield();
+          }
+          {
+            std::unique_lock lock(mutex);
+            check(configuration_fixture::deferred_fg_switch && *configuration_fixture::deferred_fg_switch != "0"
+                      && WritePrivateProfileStringA(runtime::kConfigSection, "NRIndependentFG",
+                           configuration_fixture::deferred_fg_switch->c_str(), ".\\ReShade.ini") != 0, "flush prior accepted edit");
+            configuration_fixture::defer_fg_switch = false;
+            configuration_fixture::deferred_fg_switch.reset();
+          }
+          settle();
+          { std::unique_lock lock(mutex); configuration_fixture::dropped_key.clear(); }
+          check(runtime::RequestedIndependentFgEnabled() && runtime::TemporalGuideEstimationEnabled(),
+                "host refusal of the later edit preserves the preceding accepted switch");
+          click(items.at(toggle_id(runtime::kSetIndependentFg)));
+          settle();
+        }
         burst(false);
         burst(true);
         click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
