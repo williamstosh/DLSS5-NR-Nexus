@@ -2713,6 +2713,47 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
       }
       Check(script->requested_multipliers == expected_rates,
             "VFG dispatches once per accepted interval, never twice for a correction or a busy retry");
+      lock.unlock();
+      if (!direct_dynamic) {
+        // Reproduce the live HUD/menu route: SL's compositor read from the
+        // previous non-packed group can outlive the next application B.
+        ComPtr<ID3D12Fence> first, second;
+        Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&first)) == S_OK
+                  && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&second)) == S_OK,
+              "hold the two distinct compositor readers");
+        const auto release_reader = [](ID3D12Fence* fence) { fence->Signal(1); };
+        const std::unique_ptr<ID3D12Fence, decltype(release_reader)> release_first(first.Get(), release_reader);
+        const std::unique_ptr<ID3D12Fence, decltype(release_reader)> release_second(second.Get(), release_reader);
+        session.early = 2;
+        session.held_input = first;
+        cycle(BASE_2, GUI_2, 1, 1);
+        Check(session.phase_images.size() == 1 && session.phases.size() == 1, "first composited group is accepted");
+        const auto first_image = session.phase_images.front();
+        const auto first_pixels = session.phases.front();
+
+        session.held_input = second;
+        cycle(BASE_0, GUI_0, 1, 1);
+        Check(session.phase_images.size() == 1 && session.phase_images.front() != first_image
+                  && first->GetCompletedValue() == 0 && ReadTexture(gpu, first_image.Get()) == first_pixels,
+              "the next composited group preserves the held prior pixels by using another bank");
+        const auto second_image = session.phase_images.front();
+        const auto second_pixels = session.phases.front();
+
+        const auto before_b = Status(frontend.Get()).generated_presents;
+        submit(BASE_1, GUI_1, S_OK);
+        Check(session.phases.empty() && Status(frontend.Get()).generated_presents == before_b
+                  && first->GetCompletedValue() == 0 && second->GetCompletedValue() == 0,
+              "two genuinely held composited banks still allow an unmodified B");
+        CheckPresent(test, test.present_count - 1, S_OK, output_pixels(BASE_1, GUI_1),
+                     "exhausted composite readers do not block or replace the base");
+
+        Check(first->Signal(1) == S_OK, "release only the first composited reader");
+        session.held_input.Reset();
+        cycle(BASE_2, GUI_2, 1, 1);
+        Check(session.phase_images.size() == 1 && session.phase_images.front() == first_image
+                  && second->GetCompletedValue() == 0 && ReadTexture(gpu, second_image.Get()) == second_pixels,
+              "the retired bank recovers the next group without overwriting the other held reader");
+      }
       return;
     }
     const auto check_pending_bank = [&](size_t index, size_t source) {

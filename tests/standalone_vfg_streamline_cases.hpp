@@ -66,6 +66,7 @@ struct StreamlineSession final : sl_fg::Session {
     try {
       using d3d12_test::Check;
       phases.clear();
+      phase_images.clear();
       if (!supported || disabled_retry) {
         Check(inputs == nullptr && images.empty() && (held_input == nullptr || held_input->GetCompletedValue() == 1),
               "VFG Streamline retires any previous input before submitting an untagged B");
@@ -144,6 +145,7 @@ struct StreamlineSession final : sl_fg::Session {
         auto* image = (deferred ? provided.image : images[i]);
         Check(image != nullptr && image != frame.base.texture, "VFG Streamline separates generated images from B");
         if (buffers.empty()) {
+          phase_images.emplace_back(image);
           phases.push_back(ReadTexture(gpu, image));
           continue;
         }
@@ -205,6 +207,7 @@ struct StreamlineSession final : sl_fg::Session {
   Microsoft::WRL::ComPtr<ID3D12Fence> held_input;
   std::vector<uint8_t> base;
   std::vector<std::vector<uint8_t>> phases;
+  std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> phase_images;
   std::exception_ptr error;
 };
 }  // namespace standalone_vfg_window_cases

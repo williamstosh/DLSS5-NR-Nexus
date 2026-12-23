@@ -1131,9 +1131,23 @@ class Window {
   struct StreamlineOutput {
     std::shared_ptr<sl_output::Session> session;
     static constexpr size_t PHASES = sl_output::ProviderBatch{}.images.size();
-    std::array<ComPtr<ID3D12Resource>, PHASES> images;
-    ComPtr<ID3D12Fence> input_fence;
-    uint64_t input_value = 0;
+    struct CompositedBank {
+      std::array<ComPtr<ID3D12Resource>, PHASES> images;
+      ComPtr<ID3D12Fence> reader;
+      uint64_t value = 0;
+
+      HRESULT WaitForRead(bool nonblocking) const noexcept {
+        return WaitForStreamlineRead(reader.Get(), value, nonblocking);
+      }
+      void RetireRead() noexcept {
+        reader.Reset();
+        value = 0;
+      }
+    };
+    // The proxy can still be reading the preceding composited group when
+    // the next B is ready. Each bank owns its textures until that group's
+    // independent SL read fence retires.
+    std::array<CompositedBank, vfg::OUTPUT_BANK_COUNT> composited_banks;
     std::array<std::shared_ptr<Batch>, vfg::OUTPUT_BANK_COUNT> direct_reads;
     ComPtr<ID3D12Device> retirement_device;
     bool surface_supported = false, pending_reads = false, display_drained = false, owns_session = false;
@@ -1144,7 +1158,11 @@ class Window {
     std::optional<dlss_mfg::LiveRateStatus> published_rate;
     StreamlineStatus status;
     HRESULT WaitForInputs(bool nonblocking) const noexcept {
-      auto result = WaitForStreamlineRead(input_fence.Get(), input_value, nonblocking);
+      for (const auto& bank : composited_banks) {
+        const auto result = bank.WaitForRead(nonblocking);
+        if (FAILED(result)) return result;
+      }
+      auto result = S_OK;
       for (const auto& read : direct_reads) {
         if (SUCCEEDED(result) && read) {
           result = WaitForStreamlineRead(read->provider_input.Get(), read->provider_value, nonblocking);
@@ -1820,8 +1838,8 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
     output.separate_compositor = input_queue_ != queue_ && input_queue_->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT;
     output.startup = settings_().multiplier;
     const auto maximum = output.session->host.MaximumInterpolations();
-    output.maximum = maximum == 0 ? static_cast<uint32_t>(output.images.size())
-                                 : std::min(maximum, static_cast<uint32_t>(output.images.size()));
+    output.maximum = maximum == 0 ? static_cast<uint32_t>(StreamlineOutput::PHASES)
+                                 : std::min(maximum, static_cast<uint32_t>(StreamlineOutput::PHASES));
   }
   timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                       TIMER_MODIFY_STATE | SYNCHRONIZE));
@@ -3548,10 +3566,9 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
   bool provider_reset = false;
   bool blocking_wait_failed = false;
   Clock::time_point start{}, deadline{};
-  const auto textures_available = [&] {
-    return output.input_value == 0
-        || SUCCEEDED(WaitForStreamlineRead(output.input_fence.Get(), output.input_value, true));
-  };
+  const auto composite = std::ranges::find_if(output.composited_banks, [](const auto& bank) {
+    return bank.WaitForRead(true) == S_OK;
+  });
   // Staging and Evaluate share one budget, including any separate GUI composition.
   auto acquire = [&](const sl_output::PhaseRequest& request) noexcept -> sl_output::PhaseOutput {
     const auto phase = request.index;
@@ -3612,12 +3629,9 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
     if (ready == 0 || completed == UINT64_MAX || completed < ready) return {};
     const auto& source = batch->outputs[index];
     if (packed) return {.image = source.buffer.Get(), .footprint = source.footprint};
-    if (output.input_value != 0) {
-      if (!textures_available()) return {};
-      output.input_fence.Reset();
-      output.input_value = 0;
-    }
-    auto& image = output.images[index];
+    if (composite == output.composited_banks.end()) return {};
+    composite->RetireRead();
+    auto& image = composite->images[index];
     if (image == nullptr) {
       constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
       const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -3650,7 +3664,8 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
     return {.image = image.Get()};
   };
   const auto stage = [&] {
-    if (free_read == output.direct_reads.end() || batch == nullptr || pending.interpolation_closed
+    if ((packed ? free_read == output.direct_reads.end() : composite == output.composited_banks.end())
+        || batch == nullptr || pending.interpolation_closed
         || !pending.images || !history_ || batch->reference_sequence != history_->sequence
         || batch->multiplier < vfg::MIN_MULTIPLIER
         || batch->multiplier - 1 > output.maximum || batch->FirstPhase() != 1
@@ -3659,7 +3674,7 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
       return acquire({.count = batch->multiplier - 1, .index = 1}).image != nullptr;
     }
     if (deferred) {
-      return !nonblocking && (packed || (output.separate_compositor && textures_available()));
+      return !nonblocking && (packed || output.separate_compositor);
     }
     for (uint32_t phase = 1; phase < batch->multiplier; ++phase) {
       const auto result = acquire({.count = batch->multiplier - 1, .index = phase});
@@ -3710,9 +3725,8 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
   // Passing no source releases SL's resources. A previous busy or rejected
   // Present can still have a GPU input read even if it delivered no image.
   if (!paced && output.pending_reads) {
-    if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0
-        && ((output.input_fence && output.input_fence->GetCompletedValue() < output.input_value)
-            || std::ranges::any_of(output.direct_reads, [](const auto& read) { return read != nullptr; }))) {
+    if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0 && (FAILED(output.WaitForInputs(true))
+        || std::ranges::any_of(output.direct_reads, [](const auto& read) { return read != nullptr; }))) {
       receipt->generation_scheduled = false;
       return DXGI_ERROR_WAS_STILL_DRAWING;
     }
@@ -3739,13 +3753,13 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
       batch->provider_value = submission.host.input_value;
       *free_read = pending.batch;
     } else if (submission.host.input_value != 0) {
-      output.input_fence = std::move(submission.host.input_fence);
-      output.input_value = submission.host.input_value;
+      composite->reader = std::move(submission.host.input_fence);
+      composite->value = submission.host.input_value;
     } else {
       // SL's default queue mode orders the presenting queue after the
       // proxy. A different queue must observe that tail before reusing I.
-      output.input_fence = (worker_->display_tail ? worker_->display_tail : worker_->d3d_done);
-      output.input_value = batch->last_display_read.load(std::memory_order_acquire);
+      composite->reader = (worker_->display_tail ? worker_->display_tail : worker_->d3d_done);
+      composite->value = batch->last_display_read.load(std::memory_order_acquire);
     }
   }
   // A busy B after provider submission must not replay recorded reads.
@@ -4888,8 +4902,9 @@ inline HRESULT Window::RetireStreamlineInputs() noexcept {
   if (output.display_drained) result = output.WaitForInputs(false);
   if (SUCCEEDED(result)) {
     output.direct_reads = {};
-    output.input_fence.Reset();
-    output.input_value = 0;
+    for (auto& bank : output.composited_banks) {
+      bank.RetireRead();
+    }
     output.pending_reads = false;
   }
   return result;
@@ -4933,7 +4948,7 @@ inline void Window::BeginResize() noexcept {
   if (worker_ == nullptr) return;
   Disable();
   auto result = streamline_ ? static_cast<HRESULT>(counters_.sdk_return_code) : display_recordings_.Drain();
-  if (streamline_ && SUCCEEDED(result)) streamline_->images = {};
+  if (streamline_ && SUCCEEDED(result)) streamline_->composited_banks = {};
   if (SUCCEEDED(result)) {
     std::scoped_lock lock(model_mutex_);
     result = model_recordings_.Drain();
