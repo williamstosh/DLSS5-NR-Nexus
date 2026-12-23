@@ -34,6 +34,14 @@ constexpr std::uint32_t Chord(std::uint32_t vk, std::uint32_t modifiers) {
   return vk == Base(vk) && (modifiers & ~kMods) == 0 && Valid(vk | modifiers) ? vk | modifiers : 0;
 }
 
+// An old generic modifier binding receives either physical side; left and right alone remain distinct.
+constexpr bool BindingsOverlap(std::uint32_t a, std::uint32_t b) {
+  if (a == 0 || b == 0) return false;
+  if (a == b) return true;
+  const bool generic = (a >= 0x10 && a <= 0x12) || (b >= 0x10 && b <= 0x12);
+  return generic && ModifierBit(a) != 0 && ModifierBit(a) == ModifierBit(b);
+}
+
 // ReShade stores its own KeyOverlay as VK,Ctrl,Shift,Alt; SDK string arrays can be NUL-separated.
 inline std::uint32_t HostBinding(std::string_view list, std::uint32_t fallback) {
   while (!list.empty() && list.back() == '\0') list.remove_suffix(1);

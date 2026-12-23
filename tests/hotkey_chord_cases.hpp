@@ -28,6 +28,15 @@ void RunHotkeyChordCases(const Check& check) {
     check(keys::ValidBinding(vk) && !keys::ValidBinding(vk | keys::kShift),
           "standalone modifier keys are valid bindings but cannot also be a decorated primary key");
   }
+  for (const unsigned generic : {0x10u, 0x11u, 0x12u}) {
+    const unsigned left = 0xa0u + (generic - 0x10u) * 2;
+    check(keys::BindingsOverlap(generic, left) && keys::BindingsOverlap(left + 1, generic)
+              && !keys::BindingsOverlap(left, left + 1) && !keys::BindingsOverlap(generic, bindings[1]),
+          "either side overlaps a generic modifier; two specific sides and a chord stay distinct");
+  }
+  check(!keys::BindingsOverlap(0, 0) && !keys::BindingsOverlap(bindings[0], bindings[1])
+            && keys::BindingsOverlap(bindings[2], bindings[2]),
+        "unbound actions never collide; complete chords match exactly");
   for (bool overlay : {false, true}) {
     keys::Edge legacy;
     const auto ctrl = [&](bool held, bool other, bool permitted = true) {

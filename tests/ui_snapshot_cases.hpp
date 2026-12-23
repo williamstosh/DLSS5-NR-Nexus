@@ -3210,6 +3210,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                  static_cast<DWORD>(ini[i].size()), ".\\ReShade.ini");
       }
       restore_hotkey_fixture = [&, original, ini, settings] {
+        runtime::hotkey_capture_target = 0;
         for (size_t i = 0; i < settings.size(); ++i) {
           settings[i]->Store(original[i]);
           check(WritePrivateProfileStringA(runtime::kConfigSection, settings[i]->key,
@@ -3243,6 +3244,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       modifiers(false);
       check(runtime::hotkey_capture_target.load() == 2 && settings[1]->Get() == original[1],
             "an identical chord is rejected across actions without losing the existing binding");
+      const auto shows_conflict = [&](unsigned candidate, const char* owner) {
+        char message[1024]{};
+        std::snprintf(message, sizeof(message),
+                      ui::Tr("%s is already used by %s. Choose another shortcut or press Esc to cancel."),
+                      runtime::VirtualKeyName(candidate).c_str(), ui::Tr(owner));
+        return std::ranges::any_of(rendered_text, [&](const auto& line) { return line.text == message; });
+      };
+      check(shows_conflict(chord, "Toggle NR"), "the recorder names the attempted chord and its actual Nexus owner");
       press(ImGuiKey_Escape);
       check(runtime::hotkey_capture_target.load() == 0 && settings[1]->Get() == original[1],
             "Escape cancels without rebinding");
@@ -3262,10 +3271,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       press(ImGuiKey_Insert);
       check(runtime::hotkey_capture_target.load() == 2 && settings[1]->Get() == VK_LSHIFT,
             "the actual host overlay shortcut remains reserved");
+      check(shows_conflict(VK_INSERT, "ReShade overlay"), "the recorder identifies the actual host binding and its owner");
       press(ImGuiKey_Home);
       check(runtime::hotkey_capture_target.load() == 0 && settings[1]->Get() == VK_HOME,
             "Home can be recorded after the host moves to Insert");
       runtime::host_overlay_hotkey = saved_host_binding;
+      struct HostMenuInput final : OutputRuntimeFixture {
+        HostMenuInput() : OutputRuntimeFixture(false) {}
+        bool is_key_pressed(uint32_t vk) const override { return vk == VK_HOME; }
+        bool is_key_down(uint32_t) const override { return false; }
+      } host_input;
+      click(find("NRScreenshotKey"));
+      check(!runtime::OnReshadeOpenOverlay(&host_input, false, reshade::api::input_source::mouse)
+                && runtime::hotkey_capture_target == 0 && runtime::capture_closed_by_host.load() != 0,
+            "the host keeps ownership of its menu, including when its last navigation source was the mouse");
+      runtime::OnReshadeOpenOverlay(&host_input, true, reshade::api::input_source::keyboard);
+      settle();
+      check(runtime::hotkey_capture_target == 2 && shows_conflict(VK_HOME, "ReShade overlay")
+                && settings[1]->Get() == VK_HOME,
+            "reopening the panel resumes the interrupted edit with the exact host conflict");
+      press(ImGuiKey_Escape);
       click(find("NRScreenshotKey"));
       press(ImGuiKey_K);
       check(settings[1]->Get() == 'K' && settings[0]->Get() == chord,
@@ -3340,7 +3365,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       for (std::size_t index = 0; index < 7; ++index) settings[index]->Store(original[index]);
       settle();
-      interaction = "production shortcut recorder: individual keys and chords, host shortcut, FG dispatch and all seven clear controls";
+      click(find("NRScreenshotKey"));
+      press(ImGuiKey_F6);
+      check(shows_conflict(VK_F6, "Toggle NR") && settings[1]->Get() == original[1],
+            "a rejected edit keeps the original shortcut and its reason visible for the next attempt");
+      interaction = "production shortcut recorder: all seven unbind, named conflicts, recovery, host shortcut and FG dispatch";
     } else if (scenario.action == "r2-reset-confirm") {
       click(find("reset_page"));
       check(!find("cancel_page_reset").disabled, "shared page reset confirmation is accessible");

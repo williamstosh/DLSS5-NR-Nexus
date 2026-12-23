@@ -2954,6 +2954,8 @@ inline std::atomic_uint32_t fg_toggle_key_request{0};
 inline std::mutex primary_keys_mutex;
 inline std::array<ui::hotkey::Edge, 2> primary_key_edges;
 inline std::atomic_uint32_t hotkey_capture_target = 0;
+// ReShade processes its own menu shortcut before add-on panels; carry that single failed edit across the close.
+inline std::atomic_uint32_t capture_closed_by_host{0};
 inline std::atomic_uint32_t official_cycle_key{VK_F9};
 inline std::atomic_uint32_t custom_cycle_key{VK_F10};
 inline std::atomic_bool official_cycle_enabled{false};
@@ -2966,6 +2968,36 @@ inline std::atomic_bool hud_overlay_open{false};
 inline std::atomic_uint32_t monitor_hotkey{VK_F11};
 inline std::atomic_uint32_t monitor_mode_key{VK_F8};
 inline std::atomic_uint32_t host_overlay_hotkey{VK_HOME};
+inline std::atomic_bool host_force_shortcut_modifiers{true};
+
+inline bool HostOverlayBindingConflicts(uint32_t candidate) {
+  const auto host = host_overlay_hotkey.load();
+  if (host_force_shortcut_modifiers.load()) return ui::hotkey::BindingsOverlap(candidate, host);
+  const auto required = ui::hotkey::Modifiers(host);
+  return (ui::hotkey::Modifiers(candidate) & required) == required
+      && ui::hotkey::BindingsOverlap(ui::hotkey::Base(candidate), ui::hotkey::Base(host));
+}
+
+inline void RefreshHostOverlayHotkey(reshade::api::effect_runtime* runtime) {
+  // ReShade loads each INPUT entry from the runtime INI first, then the global INI.
+  char shortcut[64]{};
+  const auto read_shortcut = [&](reshade::api::effect_runtime* source, uint32_t& binding) {
+    size_t size = sizeof(shortcut);
+    if (!configuration::Get(source, "INPUT", "KeyOverlay", shortcut, &size)) return false;
+    binding = size <= sizeof(shortcut)
+        ? ui::hotkey::HostBinding({shortcut, size}, VK_HOME) : VK_HOME;
+    return true;
+  };
+  uint32_t binding = VK_HOME;
+  if (!read_shortcut(runtime, binding) && runtime != nullptr) read_shortcut(nullptr, binding);
+  bool strict = true;
+  if (!configuration::Get(runtime, "INPUT", "ForceShortcutModifiers", strict) && runtime != nullptr) {
+    configuration::Get(nullptr, "INPUT", "ForceShortcutModifiers", strict);
+  }
+  host_force_shortcut_modifiers = strict;
+  host_overlay_hotkey = binding;
+}
+
 inline std::atomic_bool monitor_requested{false};
 inline std::atomic_bool monitor_visible_preference{false};
 inline std::atomic_bool monitor_visibility_dirty{false};
@@ -2992,14 +3024,21 @@ inline std::array<uint32_t, 7> HotkeyBindings() {
           monitor_hotkey.load(), monitor_mode_key.load(), fg_toggle_hotkey.load()};
 }
 
-inline bool HotkeyBindingConflict(uint32_t candidate, std::size_t action) {
-  if (candidate == 0) return false;
-  if (candidate == host_overlay_hotkey.load()) return true;
+inline const char* ConflictingHotkeyAction(uint32_t candidate, std::size_t action) {
+  if (candidate == 0) return nullptr;
+  if (HostOverlayBindingConflicts(candidate)) return "ReShade overlay";
+  constexpr const char* labels[] = {"Toggle NR", "Screenshot", "Cycle official profiles", "Cycle custom profiles",
+                                   "Show / hide runtime monitor", "Cycle runtime monitor mode", "Toggle frame generation"};
   const auto keys = HotkeyBindings();
+  static_assert(std::size(labels) == std::tuple_size_v<decltype(keys)>);
   for (std::size_t i = 0; i < keys.size(); ++i) {
-    if (i != action && keys[i] == candidate) return true;
+    if (i != action && ui::hotkey::BindingsOverlap(candidate, keys[i])) return labels[i];
   }
-  return false;
+  return nullptr;
+}
+
+inline bool HotkeyBindingConflict(uint32_t candidate, std::size_t action) {
+  return ConflictingHotkeyAction(candidate, action) != nullptr;
 }
 
 inline bool MonitorKeyConflict(uint32_t key) { return HotkeyBindingConflict(key, 4); }
@@ -3037,7 +3076,8 @@ inline void CycleMonitorMode();
 
 inline bool ProfileKeyConflict(std::size_t action) {
   const auto keys = HotkeyBindings();
-  return keys[action] == host_overlay_hotkey.load()
+  if (keys[action] == 0) return false;
+  return HostOverlayBindingConflicts(keys[action])
       || ui::HotkeyConflict(keys, {true, true, official_cycle_enabled.load(), custom_cycle_enabled.load(), true, true, true}, action);
 }
 
@@ -30368,6 +30408,8 @@ inline void PollHotkeys() {
 // ReShade's own input remains available when the overlay blocks the game's Win32 keyboard state.
 inline void OnOverlayHotkeys(reshade::api::effect_runtime* runtime) {
   if (!hud_overlay_open.load()) return;
+  // ReShade saves KeyOverlay when its active shortcut field receives a key (Backspace clears it).
+  if (ImGui::IsAnyItemActive() && runtime->last_key_pressed() != 0) RefreshHostOverlayHotkey(runtime);
   const HWND hwnd = static_cast<HWND>(runtime->get_hwnd());
   DWORD foreground = 0;
   GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
@@ -31687,9 +31729,10 @@ inline void MaybeEmitStatusCard(const NrVerdict& verdict, int64_t now_ns,
 // ReShade does not tell an add-on about an open it asked for itself; the
 // capture lane sets hud_overlay_open by hand for that reason.
 inline void (*flush_profile_storage)() = nullptr;
-inline bool OnReshadeOpenOverlay(reshade::api::effect_runtime* /*runtime*/,
+inline bool OnReshadeOpenOverlay(reshade::api::effect_runtime* runtime,
                                  bool open,
-                                 reshade::api::input_source /*source*/) {
+                                 reshade::api::input_source source) {
+  RefreshHostOverlayHotkey(runtime);
   hud_overlay_open.store(open, std::memory_order_relaxed);
   monitor_observation_epoch.fetch_add(1);
   if (open && monitor_visible_preference.load()) {
@@ -31702,7 +31745,19 @@ inline bool OnReshadeOpenOverlay(reshade::api::effect_runtime* /*runtime*/,
   }
   if (!open) {
     nr_adaptive_editing.store(false, std::memory_order_relaxed);
-    hotkey_capture_target = 0;
+    const auto target = hotkey_capture_target.exchange(0);
+    if (target && runtime != nullptr
+        && (source == reshade::api::input_source::keyboard || source == reshade::api::input_source::mouse)
+        && !runtime->is_key_pressed(VK_ESCAPE)) {
+      const auto base = ui::hotkey::Base(host_overlay_hotkey.load());
+      if (base && runtime->is_key_pressed(base)) {
+        const auto mods = (runtime->is_key_down(VK_CONTROL) ? ui::hotkey::kCtrl : 0u)
+                        | (runtime->is_key_down(VK_SHIFT) ? ui::hotkey::kShift : 0u)
+                        | (runtime->is_key_down(VK_MENU) ? ui::hotkey::kAlt : 0u);
+        const auto candidate = ui::hotkey::ModifierBit(base) ? base : ui::hotkey::Chord(base, mods);
+        if (HostOverlayBindingConflicts(candidate)) capture_closed_by_host = (target << 16) | candidate;
+      }
+    }
     ui::overlay_modifiers::Track(nullptr);
   }
   if (!open && flush_profile_storage != nullptr) flush_profile_storage();
@@ -40355,15 +40410,30 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   // open ReShade can block game input (InputProcessing=2), which hides key
   // presses from async key state, while ImGui receives every key through
   // ReShade's own input pipeline. Escape or a second click cancels; a key
-  // already bound to the other action is skipped, and keys without a virtual
-  // key (mouse, gamepad) cannot bind.
+  // already in use leaves the recorder open with the owner's name and original binding.
   const std::array settings = {&kSetToggleKey, &kSetScreenshotKey, &kSetOfficialCycleKey,
                                &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey};
+  ImGui::TextWrapped("%s", ui::Tr("Game and overlay shortcuts can still trigger. If both respond, choose another base key."));
+  static uint32_t rejected_key = 0;
+  if (const auto interrupted = capture_closed_by_host.exchange(0); interrupted && hotkey_capture_target.load() == 0) {
+    rejected_key = interrupted & 0xffffu;
+    hotkey_capture_target = interrupted >> 16;
+  }
   const auto hotkey_button = [&text](const char* label, const Setting& setting, uint32_t target) {
     const bool capturing =
         hotkey_capture_target.load(std::memory_order_relaxed) == target;
     const uint32_t binding = static_cast<uint32_t>(setting.Get());
     const std::string key = VirtualKeyName(binding);
+    const auto draw_capture_hint = [&]() {
+      if (hotkey_capture_target.load(std::memory_order_relaxed) != target) return;
+      if (const auto* owner = ConflictingHotkeyAction(rejected_key, target - 1)) {
+        ImGui::TextWrapped(ui::Tr("%s is already used by %s. Choose another shortcut or press Esc to cancel."),
+                           VirtualKeyName(rejected_key).c_str(), ui::Tr(owner));
+      } else if (const auto host = host_overlay_hotkey.load()) {
+        // ReShade may consume its own menu key before the shortcut recorder sees it.
+        ImGui::TextWrapped("%s: %s", ui::Tr("ReShade overlay"), VirtualKeyName(host).c_str());
+      }
+    };
     const char* clear_label = ui::Tr("Clear");
     const float clear_width = ImGui::CalcTextSize(clear_label).x + ImGui::GetStyle().FramePadding.x * 2.f;
     const auto clear_button = [&]() {
@@ -40403,21 +40473,27 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
           + setting.key;
       const float key_width = (std::max)(ImGui::GetFrameHeight(), ImGui::CalcItemWidth() - clear_width - ImGui::GetStyle().ItemSpacing.x);
       if (ImGui::Button(shown.c_str(), ImVec2(key_width, 0.f))) {
+        rejected_key = 0;
         hotkey_capture_target = capturing ? 0 : target;
       }
       ui::ItemTooltip("%s", ui::Tr(ui::text::kRebindTip));
       ImGui::SameLine();
       clear_button();
-      if (!capturing && setting.Modified() && !HotkeyBindingConflict(static_cast<uint32_t>(setting.fallback), target - 1)
-          && ui::ResetButton(
-              setting.key, setting.fallback == 0 ? ui::Tr("Unbound") : VirtualKeyName(static_cast<uint32_t>(setting.fallback)).c_str())) {
-        setting.Commit(setting.fallback);
-        if (target == 7) {
-          std::scoped_lock lock(primary_keys_mutex);
-          fg_toggle_key_edge.SuppressUntilRelease();
-          fg_toggle_key_request = 0;
+      const auto fallback = static_cast<uint32_t>(setting.fallback);
+      if (!capturing && setting.Modified() && ui::ResetButton(setting.key, VirtualKeyName(fallback).c_str())) {
+        if (HotkeyBindingConflict(fallback, target - 1)) {
+          rejected_key = fallback;
+          hotkey_capture_target = target;
+        } else {
+          setting.Commit(setting.fallback);
+          if (target == 7) {
+            std::scoped_lock lock(primary_keys_mutex);
+            fg_toggle_key_edge.SuppressUntilRelease();
+            fg_toggle_key_request = 0;
+          }
         }
       }
+      draw_capture_hint();
       return;
     }
     if (capturing) {
@@ -40427,10 +40503,12 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
         hotkey_capture_target = 0;
       }
     } else if (ui::ActionButton((std::string(label) + ": " + key).c_str())) {
+      rejected_key = 0;
       hotkey_capture_target = target;
     }
     ui::SameLineIfFits(clear_width);
     clear_button();
+    draw_capture_hint();
   };
   hotkey_button(text.Pick("NR Toggle Key", "Toggle NR"), kSetToggleKey, 1);
   hotkey_button(text.Pick("Screenshot Key", "Screenshot"), kSetScreenshotKey, 2);
@@ -40482,7 +40560,9 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     const bool released_with_base = pressed_base && (modifier_capture.previous & ~side_mask) != 0;
     const auto solo = modifier_capture.Poll(capture_target, side_mask, other || pressed_base);
     const auto vk = pressed_base ? (released_with_base ? 0u : ui::hotkey::Chord(pressed_base, modifiers)) : solo;
-    if (vk != 0 && !HotkeyBindingConflict(vk, capture_target - 1)) {
+    if (vk != 0 && HotkeyBindingConflict(vk, capture_target - 1)) {
+      rejected_key = vk;
+    } else if (vk != 0) {
       const auto* setting = settings[capture_target - 1];
       if (capture_target <= 2 || capture_target == 7) {
         std::scoped_lock lock(primary_keys_mutex);
@@ -42429,11 +42509,7 @@ inline void LoadConfiguration() {
     monitor_requested = saved_visible && saved_monitor_keep;
     monitor_visibility_dirty = false;
   }
-  char overlay_shortcut[64]{};
-  size_t shortcut_size = sizeof(overlay_shortcut);
-  host_overlay_hotkey = configuration::Get(nullptr, "INPUT", "KeyOverlay", overlay_shortcut, &shortcut_size)
-          && shortcut_size <= sizeof(overlay_shortcut)
-      ? ui::hotkey::HostBinding({overlay_shortcut, shortcut_size}, VK_HOME) : VK_HOME;
+  RefreshHostOverlayHotkey(nullptr);
   monitor_observation_epoch.fetch_add(1);
   uint32_t raw_global_version = 0;
   bool global_writable = true;
@@ -44748,7 +44824,10 @@ inline void RegisterReShadeCallbacks() {
   reshade::register_event<reshade::addon_event::finish_present>(internal::OnFinishPresent);
   reshade::register_event<reshade::addon_event::reshade_begin_effects>(internal::OnOrdinaryBeginEffects);
   reshade::register_event<reshade::addon_event::reshade_render_technique>(internal::OnOrdinaryRenderTechnique);
-  reshade::register_event<reshade::addon_event::init_effect_runtime>(internal::OnInitEffectRuntime);
+  reshade::register_event<reshade::addon_event::init_effect_runtime>(+[](reshade::api::effect_runtime* runtime) {
+    internal::OnInitEffectRuntime(runtime);
+    if (internal::monitor_runtime.load() == runtime) internal::RefreshHostOverlayHotkey(runtime);
+  });
   reshade::register_event<reshade::addon_event::init_effect_runtime>(internal::OnUpdateInit);
   reshade::register_event<reshade::addon_event::reshade_present>(internal::OnUpdatePresent);
   reshade::register_event<reshade::addon_event::destroy_effect_runtime>(internal::OnDestroyEffectRuntime);

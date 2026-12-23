@@ -968,6 +968,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
 
   preserve_atomic(r::monitor_hotkey);
   preserve_atomic(r::host_overlay_hotkey);
+  preserve_atomic(r::host_force_shortcut_modifiers);
   preserve_atomic(r::toggle_hotkey);
   preserve_atomic(r::screenshot_hotkey);
   preserve_atomic(r::official_cycle_key);
@@ -2204,4 +2205,31 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   }
   check(read_ini() == original_ini, "session callbacks and monitor frames leave the isolated fixture INI unchanged");
   check(r::flush_profile_storage == nullptr, "profile storage remains disconnected for the entire session test");
+  // Drive the host config service without reloading any Nexus setting.
+  const auto host_entry = [&](const char* key, const char* value) {
+    if (!WritePrivateProfileStringA("INPUT", key, value, ini_path.string().c_str())) {
+      throw std::runtime_error("Cannot set isolated host shortcut fixture.");
+    }
+  };
+  host_entry("KeyOverlay", "117,1,0,0");
+  host_entry("ForceShortcutModifiers", "1");
+  r::OnReshadeOpenOverlay(nullptr, true, reshade::api::input_source::keyboard);
+  const auto ctrl_f6 = ui::hotkey::Chord(VK_F6, ui::hotkey::kCtrl);
+  const auto ctrl_alt_f6 = ui::hotkey::Chord(VK_F6, ui::hotkey::kCtrl | ui::hotkey::kAlt);
+  check(r::HostOverlayBindingConflicts(ctrl_f6) && !r::HostOverlayBindingConflicts(ctrl_alt_f6)
+            && !r::HostOverlayBindingConflicts(VK_HOME),
+        "the open callback refreshes the host key and exact-modifier policy");
+  host_entry("ForceShortcutModifiers", "0");
+  r::RefreshHostOverlayHotkey(runtime_a_fixture.get());
+  check(r::HostOverlayBindingConflicts(ctrl_f6) && r::HostOverlayBindingConflicts(ctrl_alt_f6)
+            && !r::HostOverlayBindingConflicts(VK_F6),
+        "a live permissive host accepts extra modifiers, never missing required ones");
+  host_entry("KeyOverlay", "17,0,0,0");
+  r::RefreshHostOverlayHotkey(runtime_a_fixture.get());
+  check(r::HostOverlayBindingConflicts(VK_LCONTROL) && r::HostOverlayBindingConflicts(VK_RCONTROL)
+            && !r::HostOverlayBindingConflicts(VK_RSHIFT), "a generic host modifier overlaps both physical sides");
+  host_entry("KeyOverlay", "0,0,0,0");
+  r::OnReshadeOpenOverlay(nullptr, false, reshade::api::input_source::keyboard);
+  check(!r::HostOverlayBindingConflicts(VK_LCONTROL) && !r::HostOverlayBindingConflicts(VK_HOME),
+        "clearing the host menu binding takes effect on close without restarting");
 }
