@@ -33,6 +33,14 @@ struct LegacyMfgCandidate {
   bool operator==(const LegacyMfgCandidate&) const = default;
 };
 
+inline LegacyMfgCandidate WithVerifiedLinkedLimit(LegacyMfgCandidate candidate, uint32_t applied_output_fps,
+                                                  bool linked_active, bool external_limit_excluded) {
+  if (linked_active && external_limit_excluded && candidate.linked_limit_fps == applied_output_fps) {
+    candidate.limit_fps = applied_output_fps;
+  }
+  return candidate;
+}
+
 struct Intent {
   Route route;
   bool explicit_route = false;

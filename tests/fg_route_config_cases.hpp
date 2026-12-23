@@ -31,6 +31,12 @@ void CheckRawCompatibility(Check check) {
   raw["NRIndependentFGDynamicTargetFps"] = "119";
   check(Decode(raw).candidate.linked_limit_fps == 119 && Decode(raw).candidate.limit_fps == 0,
         "software target needs output-owner confirmation before becoming a hard limit");
+  const auto linked = Decode(raw).candidate;
+  check(WithVerifiedLinkedLimit(linked, 119, true, true).limit_fps == 119
+            && !WithVerifiedLinkedLimit(linked, 116, true, true).limit_fps
+            && !WithVerifiedLinkedLimit(linked, 119, false, true).limit_fps
+            && !WithVerifiedLinkedLimit(linked, 119, true, false).limit_fps,
+        "only a linked receipt for the same cap without external competition transfers a dynamic output limit");
   raw["NRIndependentFGBackend"] = "3";
   check(Decode(raw).explicit_route && !Decode(raw).legacy_xefg_streamline, "explicit MFG cannot use legacy fallback");
   check(!Decode({}).explicit_route && Decode({{"NRDLSSMFGModel","1"}}).explicit_route
