@@ -176,8 +176,8 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
     return false;
   }
   if (key == "NRToggleKey" || key == "NRScreenshotKey" || key == "NROfficialCycleKey" || key == "NRCustomCycleKey"
-      || key == "NRMonitorKey" || key == "NRMonitorModeKey") {
-    return ((key == "NRMonitorKey" || key == "NRMonitorModeKey") && number == 0)
+      || key == "NRMonitorKey" || key == "NRMonitorModeKey" || key == "NRToggleFGKey") {
+    return ((key == "NRMonitorKey" || key == "NRMonitorModeKey" || key == "NRToggleFGKey") && number == 0)
         || (std::floor(number) == number && ui::hotkey::ValidBinding(static_cast<uint32_t>(number)));
   }
   if (key == kSetDlssMfgDynamicMaximum.key || key == kSetDlssMfgDynamicTarget.key || key == kSetStreamlineLimitFps.key) {

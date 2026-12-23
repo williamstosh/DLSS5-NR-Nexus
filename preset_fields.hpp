@@ -270,6 +270,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NROutputRect", .label = "Output rectangle", .group = "Resolution", .minimum = 0, .maximum = 2, .category = FieldRule::COMPATIBILITY},
 
       {.key = "NeuralUplift", .label = "Neural Rendering", .group = "General", .minimum = 0, .maximum = 1, .category = FieldRule::GENERAL},
+      {.key = "NRToggleFGKey", .label = "Toggle frame generation", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "NRToggleKey", .label = "Toggle NR", .group = "Hotkeys", .minimum = 0x08, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "NRMonitorKey", .label = "Show / hide runtime monitor", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},
       {.key = "NRMonitorModeKey", .label = "Cycle runtime monitor mode", .group = "Hotkeys", .minimum = 0, .maximum = (ui::hotkey::kMods | 0xfeu), .category = FieldRule::GENERAL},

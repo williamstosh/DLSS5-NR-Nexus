@@ -24,12 +24,22 @@
   // A fixture snapshot preserves an absent FG output cap, not an explicit zero.
   auto original = full_defaults;
   for (auto& [key, value] : original.settings.items()) value = adapter::ReadSetting(key);
+  constexpr unsigned fg_key = renodx::addons::dlss5::ui::hotkey::kCtrl | 'J';
+  Check(adapter::Apply({.scope = presets::Scope::FULL, .settings = {{"NRToggleFGKey", fg_key}}},
+                       true, true, &error), "Apply a complete optional FG shortcut from a full profile.");
+  runtime::fg_toggle_hotkey = 0;
+  runtime::LoadConfiguration();
+  Check(runtime::fg_toggle_hotkey.load() == fg_key
+            && adapter::Capture(presets::Scope::FULL, Json::object()).settings["NRToggleFGKey"] == fg_key,
+        "Configuration reload and full export preserve the FG chord.");
   Check(adapter::Apply({.scope = presets::Scope::FULL,
-                        .settings = {{"NRMonitorKey", 0}, {"NRMonitorModeKey", 0}}}, true, true, &error),
+                        .settings = {{"NRMonitorKey", 0}, {"NRMonitorModeKey", 0}, {"NRToggleFGKey", 0}}}, true, true, &error),
         "Unbound monitor shortcuts are valid in a full profile.");
   Check(adapter::Capture(presets::Scope::FULL, Json::object()).settings["NRMonitorKey"] == 0
             && adapter::Capture(presets::Scope::FULL, Json::object()).settings["NRMonitorModeKey"] == 0
-            && adapter::Undo(&error), "Full profile capture and undo retain an unbound shortcut.");
+            && adapter::Capture(presets::Scope::FULL, Json::object()).settings["NRToggleFGKey"] == 0
+            && adapter::Undo(&error) && runtime::fg_toggle_hotkey.load() == fg_key,
+        "Full profile capture and undo retain the unbound monitor keys and restore the previous FG chord.");
   Check(adapter::Apply({.scope = presets::Scope::FULL,
                         .settings = {{"UiHudAnchor", 8}, {"UiHudOffsetX", -12.5f}, {"UiHudOffsetY", -7.25f}}},
                        true, false, &error), "Apply signed fractional notice offsets through the preset adapter.");

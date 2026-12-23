@@ -2947,6 +2947,9 @@ inline std::atomic_uint32_t present_mvec_units = defaults::kPresentMvecUnits;
 // Gameplay polls Win32 and the open overlay polls ReShade; both feed the same physical-key edges.
 inline std::atomic_uint32_t toggle_hotkey = defaults::kToggleHotkey;
 inline std::atomic_uint32_t screenshot_hotkey = defaults::kScreenshotHotkey;
+inline std::atomic_uint32_t fg_toggle_hotkey{0};
+inline ui::hotkey::Edge fg_toggle_key_edge;
+inline std::atomic_bool fg_toggle_key_request{false};
 inline std::mutex primary_keys_mutex;
 inline std::array<ui::hotkey::Edge, 2> primary_key_edges;
 inline std::atomic_uint32_t hotkey_capture_target = 0;
@@ -2983,9 +2986,9 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
 inline ui::StatusCard CurrentOutputCard(reshade::api::effect_runtime* runtime,
     const std::optional<fg::xefg::StatusSnapshot>& xefg);
 
-inline std::array<uint32_t, 6> HotkeyBindings() {
+inline std::array<uint32_t, 7> HotkeyBindings() {
   return {toggle_hotkey.load(), screenshot_hotkey.load(), official_cycle_key.load(), custom_cycle_key.load(),
-          monitor_hotkey.load(), monitor_mode_key.load()};
+          monitor_hotkey.load(), monitor_mode_key.load(), fg_toggle_hotkey.load()};
 }
 
 inline bool HotkeyBindingConflict(uint32_t candidate, std::size_t action) {
@@ -3034,7 +3037,7 @@ inline void CycleMonitorMode();
 inline bool ProfileKeyConflict(std::size_t action) {
   const auto keys = HotkeyBindings();
   return keys[action] == host_overlay_hotkey.load()
-      || ui::HotkeyConflict(keys, {true, true, official_cycle_enabled.load(), custom_cycle_enabled.load(), true, true}, action);
+      || ui::HotkeyConflict(keys, {true, true, official_cycle_enabled.load(), custom_cycle_enabled.load(), true, true, true}, action);
 }
 
 inline void PollProfileKeys(bool official_down, bool custom_down, bool permitted, uint32_t modifiers = 0, bool other_down = false) {
@@ -30296,6 +30299,10 @@ inline void PollBoundHotkeys(IsDown read_down, bool permitted, bool overlay, boo
       fire[i] = primary_key_edges[i].Poll(bindings[i], base_down(bindings[i]), modifiers, true,
           permitted && !ProfileKeyConflict(i), overlay, other_down);
     }
+    if (fg_toggle_key_edge.Poll(bindings[6], base_down(bindings[6]), modifiers, bindings[6] != 0,
+                                permitted && !ProfileKeyConflict(6), overlay, other_down)) {
+      fg_toggle_key_request = true;
+    }
   }
   if (fire[0]) ToggleNrFromHotkey(bindings[0], overlay);
   if (fire[1]) screenshot::RequestCapture();
@@ -35082,6 +35089,7 @@ inline constexpr Setting kSetToggleKey{
 inline constexpr Setting kSetScreenshotKey{
     "NRScreenshotKey", &screenshot_hotkey, defaults::kScreenshotHotkey,
     SettingEffect::kNone};
+inline constexpr Setting kSetFgToggleKey{"NRToggleFGKey", &fg_toggle_hotkey, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetOfficialCycleKey{"NROfficialCycleKey", &official_cycle_key, VK_F9, SettingEffect::kNone};
 inline constexpr Setting kSetCustomCycleKey{"NRCustomCycleKey", &custom_cycle_key, VK_F10, SettingEffect::kNone};
 inline constexpr Setting kSetOfficialCycleEnabled{"NROfficialCycleEnabled", &official_cycle_enabled, false, SettingEffect::kNone};
@@ -35501,7 +35509,7 @@ inline constexpr const Setting* kStackingSettings[] = {
     &kSetPassAutoMask[2], &kSetPassUiCorrection[0], &kSetPassUiCorrection[1],
     &kSetPassUiCorrection[2]};
 inline constexpr const Setting* kHotkeySettings[] = {
-    &kSetMonitorKey, &kSetMonitorModeKey,
+    &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey,
     &kSetOfficialCycleKey, &kSetCustomCycleKey, &kSetOfficialCycleEnabled, &kSetCustomCycleEnabled,
     &kSetToggleKey,        &kSetScreenshotKey,         &kSetScreenshotSource,
     &kSetScreenshotFormat, &kSetScreenshotLayout,      &kSetScreenshotJpegQuality,
@@ -37581,19 +37589,8 @@ inline std::optional<temporal_backend::WindowResult> ObserveVulkanFg(
   return generated ? WindowResult::READY : WindowResult::WARMING;
 }
 
-inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
-  namespace panel = ui::independent_fg_panel;
-  const auto now = SteadyNowNs();
-  ObserveIndependentFgConfigurationFile(now);
-  panel::Settings settings;
-  {
-    std::shared_lock lock(independent_fg_saved.mutex);
-    settings = independent_fg_saved.values;
-  }
-  settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
-  settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
-  settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
-  panel::Runtime actual;
+struct FrameGenerationWindow {
+  ui::independent_fg_panel::Runtime actual;
   double submitted_fps = 0., displayed_fps = 0.;
   uintptr_t xefg_frontend = 0;
   uint64_t xefg_generation = 0;
@@ -37601,7 +37598,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx;
   std::optional<temporal_backend::OutputLimitStatus> output_limit;
   temporal_backend::VfgPacingDxgi vfg_pacing;
-  const auto output = MatchRuntimeOutput(runtime);
+};
+
+inline FrameGenerationWindow ReadFrameGenerationWindow(reshade::api::effect_runtime* runtime,
+                                                       const output_framerate::OutputIdentity& output, int64_t now) {
+  namespace panel = ui::independent_fg_panel;
+  FrameGenerationWindow window{};
+  auto& [actual, submitted_fps, displayed_fps, xefg_frontend, xefg_generation, intel, ffx, output_limit, vfg_pacing] = window;
   const auto* display_device = runtime != nullptr ? runtime->get_device() : nullptr;
   const bool vulkan_output = display_device != nullptr && display_device->get_api() == reshade::api::device_api::vulkan;
   if (vulkan_output && runtime->get_back_buffer_count() != 0) {
@@ -37621,7 +37624,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         }
       }
       if (actual.generated_submitted) actual.enabled = true;
-      else if (settings.enabled.requested == 0) actual.enabled = false;
+      else if (independent_fg_enabled.load(std::memory_order_relaxed) == 0) actual.enabled = false;
       submitted_fps = observation.submitted_fps;
       ffx = observation.ffx_pacing;
       if (observation.accepted_output_owner) output_limit = observation.output_limit;
@@ -37666,6 +37669,106 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       }
     }
   }
+  return window;
+}
+
+inline size_t AvailableDlssMfgModes(const reshade::api::device* display_device) {
+  namespace panel = ui::independent_fg_panel;
+  // Before the first Streamline query, leave the choice to the player.
+  // A device with a known limit only offers multipliers it can present.
+  size_t mfg_modes = panel::kDlssMfgMultipliers.size();
+  if (display_device) {
+    uint32_t vendor = 0;
+    LUID luid{};
+    if (display_device->get_property(reshade::api::device_properties::vendor_id, &vendor) && vendor && vendor != 0x10DE) {
+      mfg_modes = 0;
+    } else if (display_device->get_property(reshade::api::device_properties::adapter_luid, &luid)) {
+      if (const auto limit = temporal_backend::standalone_xefg::streamline::Host::KnownMaximum(luid)) {
+        mfg_modes = std::min<size_t>(mfg_modes, *limit);
+      }
+    }
+  }
+  return mfg_modes;
+}
+
+struct FrameGenerationSwitch {
+  ui::independent_fg_panel::Engine window_engine;
+  bool vfg_controls, xefg_controls, dlss_controls, fsr_controls;
+  bool vfg_mfg_available, vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, available, disabled;
+};
+
+inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::device* display_device,
+    const ui::independent_fg_panel::Runtime& actual, ui::independent_fg_panel::Engine requested_engine,
+    size_t mfg_modes, uint32_t requested) {
+  namespace panel = ui::independent_fg_panel;
+  const auto input = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
+  const bool game_input = input != fg::input::Source::NEXUS;
+  const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
+  const bool estimation = TemporalGuideEstimationEnabled();
+  const bool vulkan_output = display_device && display_device->get_api() == reshade::api::device_api::vulkan;
+  const bool dx12_output = display_device && display_device->get_api() == reshade::api::device_api::d3d12;
+  const uint32_t requested_dlss_model = dlss_mfg_model.load(std::memory_order_relaxed);
+  const bool vfg_controls = !external && !vulkan_output && requested_engine == panel::Engine::NVIDIA_VFG;
+  const bool xefg_controls = !external && requested_engine == panel::Engine::INTEL_XEFG;
+  const bool dlss_controls = !external && requested_engine == panel::Engine::NVIDIA_DLSS_MFG;
+  const bool fsr_controls = !external && requested_engine == panel::Engine::AMD_FSR;
+  const bool vfg_mfg_available = !game_input
+      && (!display_device || dx12_output || vulkan_output || display_device->get_api() == reshade::api::device_api::d3d11);
+  const bool vfg_mfg_requested = dlss_controls && requested_dlss_model == panel::kDlssMfgVfgModel;
+  const bool incompatible_vfg = vfg_mfg_requested && !vfg_mfg_available;
+  const auto window_engine = actual.installed_engine.value_or(
+      actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
+  const bool vfg_for_window = !external
+      && ((!vulkan_output && window_engine == panel::Engine::NVIDIA_VFG) || actual.UsesVfgStreamline()
+          || (!actual.installed_engine && vfg_mfg_requested && vfg_mfg_available));
+  const bool native_only = !game_input && !estimation
+      && (xefg_controls || (dlss_controls && !vfg_mfg_requested) || (fsr_controls && !vulkan_output));
+  const bool fg_toggle_available = (game_input
+      ? panel::SupportsInputRoute(input, dx12_output, requested_engine, requested_dlss_model)
+      : (estimation || vfg_controls || vfg_mfg_requested || vfg_for_window || native_only));
+  return {.window_engine = window_engine, .vfg_controls = vfg_controls, .xefg_controls = xefg_controls,
+          .dlss_controls = dlss_controls, .fsr_controls = fsr_controls, .vfg_mfg_available = vfg_mfg_available,
+          .vfg_mfg_requested = vfg_mfg_requested, .incompatible_vfg = incompatible_vfg, .vfg_for_window = vfg_for_window,
+          .native_only = native_only, .available = fg_toggle_available,
+          .disabled = incompatible_vfg ? !requested : (!fg_toggle_available || (dlss_controls && !mfg_modes && !requested))};
+}
+
+inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
+  namespace panel = ui::independent_fg_panel;
+  const auto* device = runtime ? runtime->get_device() : nullptr;
+  auto engine = static_cast<panel::Engine>(independent_dxgi_backend.load(std::memory_order_relaxed));
+  if (device && device->get_api() == reshade::api::device_api::vulkan && engine == panel::Engine::INTEL_XEFG) {
+    engine = panel::Engine::AMD_FSR;
+  }
+  const auto window = ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
+  // An external owner's settings row supplies guides; it is not a frame-generation switch.
+  if (panel::IsExternalOwner(window.actual.owner) && requested_fg_input.load() == 0) return;
+  const auto current = independent_fg_enabled.load(std::memory_order_relaxed);
+  const auto policy = ProjectFrameGenerationSwitch(device, window.actual, engine, AvailableDlssMfgModes(device), current);
+  if (policy.disabled) return;
+  const uint32_t on = (policy.native_only ? panel::kNativeFgRequest : 1u);
+  const bool checked = (on == 1 ? current != 0 : current == on);
+  kSetIndependentFg.Commit(checked ? 0.f : static_cast<float>(on));
+  Log(reshade::log::level::info, std::string("FG hotkey requested NRIndependentFG=") + std::to_string(checked ? 0u : on));
+}
+
+inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
+  namespace panel = ui::independent_fg_panel;
+  const auto now = SteadyNowNs();
+  ObserveIndependentFgConfigurationFile(now);
+  panel::Settings settings;
+  {
+    std::shared_lock lock(independent_fg_saved.mutex);
+    settings = independent_fg_saved.values;
+  }
+  settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
+  settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
+  settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
+  const auto output = MatchRuntimeOutput(runtime);
+  auto [actual, submitted_fps, displayed_fps, xefg_frontend, xefg_generation, intel, ffx, output_limit, vfg_pacing]
+      = ReadFrameGenerationWindow(runtime, output, now);
+  const auto* display_device = runtime != nullptr ? runtime->get_device() : nullptr;
+  const bool vulkan_output = display_device != nullptr && display_device->get_api() == reshade::api::device_api::vulkan;
   settings.engine.creation_locked = actual.installed_engine.has_value() && runtime != nullptr;
   if (actual.current_output && actual.attach_requires_restart) {
     settings.enabled.adopted = 0;
@@ -37707,20 +37810,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
   if (!game_input) DrawTemporalGuideEstimationToggle(text);
   const bool estimation = TemporalGuideEstimationEnabled();
-  // Before the first Streamline query, leave the choice to the player.
-  // A device with a known limit only offers multipliers it can present.
-  size_t mfg_modes = panel::kDlssMfgMultipliers.size();
-  if (display_device) {
-    uint32_t vendor = 0;
-    LUID luid{};
-    if (display_device->get_property(reshade::api::device_properties::vendor_id, &vendor) && vendor && vendor != 0x10DE) {
-      mfg_modes = 0;
-    } else if (display_device->get_property(reshade::api::device_properties::adapter_luid, &luid)) {
-      if (const auto limit = temporal_backend::standalone_xefg::streamline::Host::KnownMaximum(luid)) {
-        mfg_modes = std::min<size_t>(mfg_modes, *limit);
-      }
-    }
-  }
+  const auto mfg_modes = AvailableDlssMfgModes(display_device);
   constexpr auto* kDlssMfgUnavailable = "DLSS MFG is unavailable. Select a compatible engine.";
   if (!external && (!vulkan_output || !game_input)) {
     std::array<const char*, 4> names{};
@@ -37754,10 +37844,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (settings.engine.confirmed == legacy) settings.engine.confirmed = static_cast<uint32_t>(panel::Engine::AMD_FSR);
   }
   const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
-  const auto settings_engine = requested_engine;
-  const bool vfg_controls = !external && !vulkan_output && settings_engine == panel::Engine::NVIDIA_VFG;
-  const bool xefg_controls = !external && settings_engine == panel::Engine::INTEL_XEFG;
-  const bool dlss_controls = !external && settings_engine == panel::Engine::NVIDIA_DLSS_MFG;
+  const auto [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
+              vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, fg_toggle_available, fg_toggle_disabled]
+      = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
   const bool active_streamline = actual.enabled.value_or(false) && actual.owner == panel::Owner::NEXUS_DLSS_MFG;
   const bool streamline_controls = active_streamline || dlss_controls;
   const auto draw_limiter = [&]() {
@@ -37776,23 +37865,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ? std::optional(streamline_limit_fps.load(std::memory_order_relaxed)) : std::nullopt);
   ui::driver_settings::Draw(streamline_controls, reflex, draw_limiter,
       +[](uint32_t fps) { kSetStreamlineLimitFps.Commit(static_cast<float>(fps)); });
-  const bool fsr_controls = !external && settings_engine == panel::Engine::AMD_FSR;
-  const bool vfg_mfg_available = !game_input
-      && (!display_device || dx12_output || vulkan_output || display_device->get_api() == reshade::api::device_api::d3d11);
-  const bool vfg_mfg_requested = dlss_controls && requested_dlss_model == panel::kDlssMfgVfgModel;
-  const bool incompatible_vfg = vfg_mfg_requested && !vfg_mfg_available;
-  const auto window_engine = actual.installed_engine.value_or(
-      actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
-  const bool vfg_for_window = !external
-      && ((!vulkan_output && window_engine == panel::Engine::NVIDIA_VFG) || actual.UsesVfgStreamline()
-          || (!actual.installed_engine && vfg_mfg_requested && vfg_mfg_available));
-  const bool native_only = !game_input && !estimation
-      && (xefg_controls || (dlss_controls && !vfg_mfg_requested) || (fsr_controls && !vulkan_output));
-  const bool fg_toggle_available = (game_input
-      ? panel::SupportsInputRoute(static_cast<Input>(settings.input.requested), dx12_output, settings_engine, requested_dlss_model)
-      : (estimation || vfg_controls || vfg_mfg_requested || vfg_for_window || native_only));
-  ImGui::BeginDisabled(incompatible_vfg ? !settings.enabled.requested
-      : !fg_toggle_available || (dlss_controls && !mfg_modes && !settings.enabled.requested));
+  ImGui::BeginDisabled(fg_toggle_disabled);
   ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
       : external ? "Provide inputs to external FG" : "Independent frame generation",
       vfg_controls || vfg_mfg_requested ? kVfgHelp
@@ -40298,9 +40371,11 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     if (preset_index != 0) {
       ui::SameLineIfFits(ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(label).x);
     }
-    const bool conflict = std::ranges::find(keys, host_overlay_hotkey.load()) != keys.end();
+    const bool host_conflict = std::ranges::find(keys, host_overlay_hotkey.load()) != keys.end();
+    const bool conflict = host_conflict || std::ranges::find(keys, current.back()) != keys.end();
+    const bool selected = std::ranges::equal(keys, std::span(current).first<6>());
     ImGui::BeginDisabled(conflict);
-    if (ImGui::RadioButton(label, current == keys) && current != keys) {
+    if (ImGui::RadioButton(label, selected) && !selected) {
       {
         std::scoped_lock key_lock(primary_keys_mutex, profile_keys_mutex, monitor_key_mutex);
         std::unique_lock config_lock(present_restore_configuration.mutex);
@@ -40321,14 +40396,16 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     }
     ImGui::EndDisabled();
     if (conflict) {
-      ui::ItemTooltip("%s", ui::Tr("This preset conflicts with the ReShade overlay shortcut."));
+      ui::ItemTooltip("%s", host_conflict ? ui::Tr("This preset conflicts with the ReShade overlay shortcut.")
+                                         : ui::Tr("This preset conflicts with another Nexus shortcut."));
     }
   }
   ImGui::PopID();
   const auto hotkey_button = [&text](const char* label, const Setting& setting, uint32_t target) {
     const bool capturing =
         hotkey_capture_target.load(std::memory_order_relaxed) == target;
-    const std::string key = VirtualKeyName(static_cast<uint32_t>(setting.Get()));
+    const uint32_t binding = static_cast<uint32_t>(setting.Get());
+    const std::string key = (binding == 0 ? ui::Tr("Unbound") : VirtualKeyName(binding));
     if (text.modern) {
       ui::RowLabel(label, ui::text::kRebindTip);
       const std::string shown =
@@ -40378,6 +40455,17 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   }
   ImGui::EndDisabled();
   ui::ItemTooltip("%s", ui::Tr("F8 cycles monitor modes by default. Games, Steam or other overlays may use the same key. Change or unbind it if needed; host input is not blocked."));
+  hotkey_button("Toggle frame generation", kSetFgToggleKey, 7);
+  ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Unbind frame generation key")).x + ImGui::GetStyle().FramePadding.x * 2.f);
+  ImGui::BeginDisabled(fg_toggle_hotkey.load() == 0);
+  if (ui::ActionButton(ui::Tr("Unbind frame generation key"), "unbind_fg_toggle")) {
+    kSetFgToggleKey.Commit(0.f);
+    hotkey_capture_target = 0;
+    std::scoped_lock key_lock(primary_keys_mutex);
+    fg_toggle_key_edge = {};
+    fg_toggle_key_request = false;
+  }
+  ImGui::EndDisabled();
   if (MonitorKeyConflict(monitor_hotkey.load())) {
     ImGui::TextWrapped("%s", ui::Tr("Monitor key conflicts with another shortcut. Choose a different key."));
   }
@@ -40417,9 +40505,15 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     const auto solo = modifier_capture.Poll(capture_target, side_mask, other || pressed_base);
     const auto vk = pressed_base ? (released_with_base ? 0u : ui::hotkey::Chord(pressed_base, modifiers)) : solo;
     if (vk != 0 && !HotkeyBindingConflict(vk, capture_target - 1)) {
-      if (capture_target <= 2) {
+      const auto* setting = (capture_target == 7 ? &kSetFgToggleKey : settings[capture_target - 1]);
+      if (capture_target <= 2 || capture_target == 7) {
         std::scoped_lock lock(primary_keys_mutex);
-        primary_key_edges[capture_target - 1].SuppressUntilRelease();
+        if (capture_target == 7) {
+          fg_toggle_key_edge.SuppressUntilRelease();
+          fg_toggle_key_request = false;
+        } else {
+          primary_key_edges[capture_target - 1].SuppressUntilRelease();
+        }
       } else if (capture_target <= 4) {
         std::scoped_lock lock(profile_keys_mutex);
         profile_key_edges[capture_target - 3].SuppressUntilRelease();
@@ -40427,8 +40521,8 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
         std::scoped_lock lock(monitor_key_mutex);
         (capture_target == 5 ? monitor_key_edge : monitor_mode_key_edge).SuppressUntilRelease();
       }
-      settings[capture_target - 1]->Commit(static_cast<float>(vk));
-      Log(reshade::log::level::info, std::string("hotkey rebound: ") + settings[capture_target - 1]->key
+      setting->Commit(static_cast<float>(vk));
+      Log(reshade::log::level::info, std::string("hotkey rebound: ") + setting->key
           + " = " + VirtualKeyName(vk));
       hotkey_capture_target = 0;
       modifier_capture = {};
@@ -41293,6 +41387,11 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   ObserveIndependentFgConfigurationFile(SteadyNowNs());
   CompleteDriverSettings();
   SaveMonitorVisibility();
+  if (fg_toggle_key_request.exchange(false) && hotkey_capture_target.load() == 0) {
+    DWORD foreground = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+    if (foreground == GetCurrentProcessId()) ApplyFrameGenerationHotkey(runtime);
+  }
   if (monitor_mode_cycle_request.exchange(0) != 0) CycleMonitorMode();
   profile_ui::capability_validator = ValidateConfigurationCapability;
   profile_ui::interaction_busy = [] { return preset_ui::manager_geometry.was_open; };
@@ -42334,6 +42433,9 @@ inline void LoadConfiguration() {
   ui_monitor_saved_detailed = ui_runtime_monitor_state.detailed;
   uint32_t saved_monitor_key = VK_F11;
   uint32_t saved_monitor_mode_key = VK_F8;
+  uint32_t saved_fg_toggle_key = 0;
+  configuration::Get(nullptr, kConfigSection, "NRToggleFGKey", saved_fg_toggle_key);
+  fg_toggle_hotkey = ui::hotkey::ValidBinding(saved_fg_toggle_key) ? saved_fg_toggle_key : 0u;
   bool saved_monitor_keep = true;
   configuration::Get(nullptr, kConfigSection, "NRMonitorKey", saved_monitor_key);
   configuration::Get(nullptr, kConfigSection, "NRMonitorModeKey", saved_monitor_mode_key);

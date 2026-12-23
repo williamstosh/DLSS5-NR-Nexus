@@ -3200,9 +3200,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       interaction = "production independent 100/67/58/50 shortcuts and Custom 63% slider; synthetic configuration";
     } else if (scenario.action == "r3-hotkey") {
       const std::array settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey, &runtime::kSetOfficialCycleKey,
-                                   &runtime::kSetCustomCycleKey, &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey};
-      std::array<float, 6> original{};
-      std::array<std::array<char, 24>, 6> ini{};
+                                   &runtime::kSetCustomCycleKey, &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey,
+                                   &runtime::kSetFgToggleKey, &runtime::kSetIndependentFg};
+      std::array<float, 8> original{};
+      std::array<std::array<char, 24>, 8> ini{};
       for (size_t i = 0; i < settings.size(); ++i) {
         original[i] = settings[i]->Get();
         GetPrivateProfileStringA(runtime::kConfigSection, settings[i]->key, "", ini[i].data(),
@@ -3269,12 +3270,35 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       press(ImGuiKey_K);
       check(settings[1]->Get() == 'K' && settings[0]->Get() == chord,
             "the same base key with different modifiers remains independently assignable");
+      check(runtime::kSetFgToggleKey.fallback == 0 && settings[6]->Get() == 0
+                && find("NRToggleFGKey").label.starts_with(ui::Tr("Unbound")),
+            "FG starts unbound without changing the six existing bindings");
+      click(find("NRToggleFGKey"));
+      io.AddKeyEvent(ImGuiMod_Ctrl, true); io.AddKeyEvent(ImGuiKey_LeftCtrl, true); frame();
+      press(ImGuiKey_F5);
+      io.AddKeyEvent(ImGuiMod_Ctrl, false); io.AddKeyEvent(ImGuiKey_LeftCtrl, false); frame();
+      const auto first_six = runtime::HotkeyBindings();
+      const auto conflicts_with_fg = find(ui::Tr("Ctrl"));
+      check(conflicts_with_fg.disabled, "one-click presets cannot overwrite a player's seventh binding");
+      click(conflicts_with_fg);
+      check(runtime::HotkeyBindings() == first_six, "FG conflict leaves the whole preset unchanged");
+      click(find("NRToggleFGKey"));
+      press(ImGuiKey_J);
+      check(settings[6]->Get() == 'J', "a bare key is valid for frame generation");
+      click(find("NRToggleFGKey"));
+      modifiers(true);
+      press(ImGuiKey_J);
+      modifiers(false);
+      constexpr unsigned fg_chord = 0x700 | 'J';
+      check(settings[6]->Get() == fg_chord && find("NRToggleFGKey").label.starts_with(runtime::VirtualKeyName(fg_chord))
+                && GetPrivateProfileIntA(runtime::kConfigSection, settings[6]->key, 0, ".\\ReShade.ini") == fg_chord,
+            "FG chord is recorded, displayed and persisted under its own key");
       const auto old_official_enabled = runtime::official_cycle_enabled.exchange(true);
       const auto old_custom_enabled = runtime::custom_cycle_enabled.exchange(false);
       const auto screenshot_source = runtime::kSetScreenshotSource.Get();
       const auto expected = [&](unsigned mods) {
         std::array<uint32_t, 6> keys{};
-        for (size_t i = 0; i < settings.size(); ++i) {
+        for (size_t i = 0; i < keys.size(); ++i) {
           keys[i] = static_cast<uint32_t>(settings[i]->fallback) | mods;
         }
         return keys;
@@ -3282,13 +3306,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto check_preset = [&](const char* label, unsigned mods) {
         click(find(ui::Tr(label)));
         const auto keys = expected(mods);
-        check(runtime::HotkeyBindings() == keys, "one click updates all six actions to the selected preset");
-        for (size_t i = 0; i < settings.size(); ++i) {
+        check(std::ranges::equal(std::span<const uint32_t>(runtime::HotkeyBindings()).first<6>(), keys), "one click updates all six actions to the selected preset");
+        for (size_t i = 0; i < keys.size(); ++i) {
           check(GetPrivateProfileIntA(runtime::kConfigSection, settings[i]->key, 0, ".\\ReShade.ini") == keys[i],
                 "each preset binding reaches its existing INI key");
         }
         check(runtime::official_cycle_enabled && !runtime::custom_cycle_enabled
-                  && runtime::kSetScreenshotSource.Get() == screenshot_source,
+                  && runtime::kSetScreenshotSource.Get() == screenshot_source && settings[6]->Get() == fg_chord,
               "shortcut presets retain enabled and disabled cycles and screenshot settings");
       };
       check_preset("Ctrl", ui::hotkey::kCtrl);
@@ -3297,7 +3321,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto blocked = find(ui::Tr("Alt+Shift"));
       check(blocked.disabled, "a preset containing the exact host chord is unavailable");
       click(blocked);
-      check(runtime::HotkeyBindings() == expected(ui::hotkey::kCtrl), "a host conflict cannot partly apply a preset");
+      check(std::ranges::equal(std::span<const uint32_t>(runtime::HotkeyBindings()).first<6>(), expected(ui::hotkey::kCtrl)), "a host conflict cannot partly apply a preset");
       runtime::host_overlay_hotkey = saved_host_binding;
       settle();
       check_preset("Alt+Shift", ui::hotkey::kAlt | ui::hotkey::kShift);
@@ -3306,7 +3330,48 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       press(ImGuiKey_K);
       auto custom = expected(0);
       custom[0] = 'K';
-      check(runtime::HotkeyBindings() == custom, "individual rebind after a preset leaves the other five bindings intact");
+      check(std::ranges::equal(std::span<const uint32_t>(runtime::HotkeyBindings()).first<6>(), custom), "individual rebind after a preset leaves the other five bindings intact");
+      const auto old_input = runtime::requested_fg_input.exchange(0);
+      const auto old_engine = runtime::independent_dxgi_backend.exchange(static_cast<unsigned>(ui::independent_fg_panel::Engine::INTEL_XEFG));
+      const auto old_estimation = runtime::temporal_guide_estimation_enabled.exchange(false);
+      const auto multiplier = runtime::kSetDlssMfgMultiplier.Get();
+      const auto model = runtime::kSetDlssMfgModel.Get();
+      runtime::kSetIndependentFg.Store(0);
+      const auto dispatch = [&](bool held, unsigned mods, bool overlay) {
+        runtime::PollBoundHotkeys([&](uint32_t vk) {
+          if (vk == VK_CONTROL) return (mods & ui::hotkey::kCtrl) != 0;
+          if (vk == VK_SHIFT) return (mods & ui::hotkey::kShift) != 0;
+          if (vk == VK_MENU) return (mods & ui::hotkey::kAlt) != 0;
+          return vk == 'J' && held;
+        }, true, overlay, true);
+        if (runtime::fg_toggle_key_request.exchange(false)) runtime::ApplyFrameGenerationHotkey(nullptr);
+      };
+      for (bool overlay : {false, true}) {
+        dispatch(false, 0, overlay); dispatch(false, 0, overlay);
+        dispatch(true, 0, overlay);
+        check(settings[7]->Get() == 0, "wrong modifiers never change the FG request");
+        dispatch(false, 0, overlay); dispatch(true, 0x700, overlay);
+        dispatch(true, 0x700, overlay);
+        check(settings[7]->Get() == ui::independent_fg_panel::kNativeFgRequest
+                  && GetPrivateProfileIntA(runtime::kConfigSection, settings[7]->key, 0, ".\\ReShade.ini") == 2,
+              "game and overlay FG edges commit the native-only menu request once, not a boolean value");
+        dispatch(false, 0, overlay); dispatch(true, 0x700, overlay);
+        check(settings[7]->Get() == 0, "the next complete chord disables that same FG route");
+      }
+      runtime::temporal_guide_estimation_enabled = true;
+      dispatch(false, 0, true); dispatch(true, 0x700, true);
+      check(settings[7]->Get() == 1 && runtime::kSetDlssMfgModel.Get() == model
+                && runtime::kSetDlssMfgMultiplier.Get() == multiplier && runtime::requested_fg_input.load() == 0
+                && runtime::independent_dxgi_backend.load() == static_cast<unsigned>(ui::independent_fg_panel::Engine::INTEL_XEFG),
+            "estimated-input FG uses the same 1 as the menu without replacing engine, model, multiplier or input");
+      dispatch(false, 0, true);
+      runtime::requested_fg_input = old_input;
+      runtime::independent_dxgi_backend = old_engine;
+      runtime::temporal_guide_estimation_enabled = old_estimation;
+      click(find("unbind_fg_toggle"));
+      check(settings[6]->Get() == 0 && GetPrivateProfileIntA(runtime::kConfigSection, settings[6]->key, 999,
+                ".\\ReShade.ini") == 0 && find("NRToggleFGKey").label.starts_with(ui::Tr("Unbound")),
+            "the optional FG shortcut can be unbound and persists zero");
       runtime::official_cycle_enabled = old_official_enabled;
       runtime::custom_cycle_enabled = old_custom_enabled;
       interaction = "production shortcut recorder, six persisted keys from each one-click preset, exact host conflict and individual override";
