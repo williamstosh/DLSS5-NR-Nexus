@@ -38218,8 +38218,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   const auto reflex = (streamline_controls && kSetStreamlineLimiter.Get() == 0.f
       ? std::optional(streamline_limit_fps.load(std::memory_order_relaxed)) : std::nullopt);
-  ui::driver_settings::Draw(streamline_controls, reflex, draw_limiter,
-      +[](uint32_t fps) { kSetStreamlineLimitFps.Commit(static_cast<float>(fps)); });
   ImGui::BeginDisabled(fg_toggle_disabled);
   ToggleSetting(text, kSetIndependentFg, game_input ? "Frame generation"
       : external ? "Provide inputs to external FG" : "Independent frame generation",
@@ -38274,20 +38272,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::SetNextItemWidth((std::min)(ImGui::CalcItemWidth(), 8.f * ImGui::GetFontSize()));
     EditTemporalIntegerSetting(id, setting, 0, panel::kMaxOutputFps, false, shown);
   };
-  if (!streamline_controls && !dynamic_controls) {
-    ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
-    draw_fg_fps("##independent_fg_output_fps", kSetIndependentFgOutputFps, saved_cap.value_or(inherited_fps));
-    if (saved_cap) {
-      ImGui::TextWrapped("%u FPS · %s", *saved_cap, ui::Tr(*saved_cap == 0 ? "No independent FG limit" : "Supported independent FG"));
-    } else if (legacy_fps != 0) {
-      ImGui::TextWrapped("%u FPS · %s", legacy_fps, ui::Tr("Legacy value, XeSS-FG only"));
-    } else {
-      ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
-    }
-  } else if (!streamline_controls && saved_cap.value_or(inherited_fps) != 0) {
-    ImGui::TextWrapped("%s: %u FPS · %s", ui::Tr("Saved"), saved_cap.value_or(inherited_fps),
-                       ui::Tr(saved_cap ? "FG output FPS limit" : "Legacy value, XeSS-FG only"));
-  }
   if (!actual.dlss_rate && actual.owner == panel::Owner::NEXUS_DLSS_MFG && !actual.dlss_game_streamline
       && actual.dlss && !vulkan_output && runtime != nullptr) {
     auto* chain = reinterpret_cast<IDXGISwapChain*>(runtime->get_native());
@@ -38742,6 +38726,22 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ui::Segmented("##fixed_fsr_multiplier", kMultipliers, 1, 0, nullptr, nullptr, nullptr, !text.modern);
     ImGui::EndDisabled();
   }
+  if (!streamline_controls && !dynamic_controls) {
+    ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
+    draw_fg_fps("##independent_fg_output_fps", kSetIndependentFgOutputFps, saved_cap.value_or(inherited_fps));
+    if (saved_cap) {
+      ImGui::TextWrapped("%u FPS · %s", *saved_cap, ui::Tr(*saved_cap == 0 ? "No independent FG limit" : "Supported independent FG"));
+    } else if (legacy_fps != 0) {
+      ImGui::TextWrapped("%u FPS · %s", legacy_fps, ui::Tr("Legacy value, XeSS-FG only"));
+    } else {
+      ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+    }
+  } else if (!streamline_controls && saved_cap.value_or(inherited_fps) != 0) {
+    ImGui::TextWrapped("%s: %u FPS · %s", ui::Tr("Saved"), saved_cap.value_or(inherited_fps),
+                       ui::Tr(saved_cap ? "FG output FPS limit" : "Legacy value, XeSS-FG only"));
+  }
+  ui::driver_settings::Draw(streamline_controls, reflex, draw_limiter,
+      +[](uint32_t fps) { kSetStreamlineLimitFps.Commit(static_cast<float>(fps)); });
   if (fsr_controls
       && (!text.modern || ui::TreeNode("independent_ffx_pacing", ui::Tr("AMD FSR frame pacing")))) {
     SliderSetting(text, kSetFfxSafetyMargin, "Pacing safety margin (ms)", 0.f, 1.f, "%.2f",
