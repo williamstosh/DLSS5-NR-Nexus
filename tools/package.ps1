@@ -276,7 +276,7 @@ foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
 }
 $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
     'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
-    'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh', 'video-sr', 'video-sr-zh')
+    'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh', 'video-sr', 'video-sr-zh', 'fg-route', 'fg-route-zh')
 foreach ($taskImage in $taskImageNames) {
     $taskSourcePath = "docs/images/ui/$taskImage.webp"
     $taskDestination = "images/ui/$taskImage.webp"

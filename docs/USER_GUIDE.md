@@ -206,6 +206,8 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 | NVIDIA VFG | Streamline or Nexus | Both need only color frames. Choose Nexus for software Auto, 7×–8× or FP16 scRGB on a compatible DirectX window. |
 | AMD FSR FG | AMD FSR | Fixed 2× on compatible inputs. |
 
+![NVIDIA VFG selected; expand Output method to switch between Streamline and Nexus pacing.](images/ui/fg-route.webp)
+
 **NVIDIA VFG with Streamline.** On compatible DX11 Bridge, DX12 or Vulkan windows, turn off the game’s own FG, select **Nexus FG**, then select **NVIDIA VFG** with **Streamline** output. Enable frame generation and restart. The live multiplier range depends on the current output.
 
 Optical flow and depth estimation can remain off for VFG. The quality control applies to both output methods. Older RHI versions call software VFG “NVIDIA VFG” (backend 2); “NVIDIA DLSS MFG” with the VFG model selects Streamline (backend 3, model 2). These are distinct: selecting software VFG preserves its 7×/8× and Auto settings.
@@ -1085,6 +1087,8 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | DLSS-G | Streamline | 支持的设备可选固定 2×–6×；原生动态还需当前会话支持。 |
 | NVIDIA VFG | Streamline 或 Nexus | 都只需要颜色帧。兼容的 DirectX 窗口需要软件 Auto、7×–8× 或 FP16 scRGB 时，选择 Nexus。 |
 | AMD FSR FG | AMD FSR | 在兼容输入上以固定 2× 补帧。 |
+
+![选择 NVIDIA VFG 后，展开「输出方式」，可切换 Streamline 和 Nexus 排帧。](images/ui/fg-route-zh.webp)
 
 **使用 Streamline 输出 NVIDIA VFG。** 在兼容的 DX11 Bridge、DX12 或 Vulkan 窗口，关闭游戏自身补帧，输入选择 **Nexus FG**，算法选择 **NVIDIA VFG**，输出方式选择 **Streamline**。开启补帧并重启。游戏内可调倍率取决于当前输出能力。
 
