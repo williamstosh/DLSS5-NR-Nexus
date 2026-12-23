@@ -1636,8 +1636,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && items.contains(ImHashStr("##driver_fps", 0, settings->ID))
                 && items.contains(ImHashStr("##driver_gsync", 0, settings->ID)),
             "every FG backend exposes all three per-game driver controls");
-      check(!shows_temporal_text(ui::Tr("NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.")),
-            "V-Sync guidance stays in the tooltip instead of taking up a permanent row");
+      check(shows_temporal_text(ui::Tr("NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.")) == fg_dlss_mfg_snapshot,
+            "only Streamline shows permanent Reflex cap guidance beneath its FPS limit");
       if (fg_dlss_mfg_snapshot && !fg_mfg_vfg_snapshot) {
         const auto original_cap = runtime::kSetIndependentFgOutputFps.Get();
         const auto original_xefg_cap = runtime::kSetIndependentXeFGTargetLimit.Get();
@@ -1850,7 +1850,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
 
       select_page(fg_panel::Page::FRAME_GENERATION);
       check(shows(ui::Tr("Driver V-Sync")) && shows(ui::Tr("Driver FPS limit")) && shows(ui::Tr("Driver G-SYNC"))
-                && !shows(ui::Tr("NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.")),
+                && !shows(ui::Tr("NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.")),
             "the initial AMD FSR page has all three driver controls without the DLSS recommendation");
       check(wait_for_fg_disk(0u), "the worker has seen the initial AMD engine in the isolated INI");
       settle();

@@ -30,7 +30,7 @@ inline constexpr Translation kTh[] = {
     {"Dynamic MFG target (FPS)", "เป้าหมาย MFG แบบไดนามิก (FPS)"},
     {"Streamline FPS limiter", "ตัวจำกัด FPS ของ Streamline"},
     {"Streamline FPS limit", "ขีดจำกัด FPS ของ Streamline"},
-    {"NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA Streamline จะขอเปิด V-Sync ตามค่าเริ่มต้น เมื่อ V-Sync และ G-SYNC ทำงานพร้อมกัน Reflex จะรักษา FPS ให้ต่ำกว่าอัตรารีเฟรช"},
+    {"NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.", "NVIDIA Streamline จะขอเปิด V-Sync ตามค่าเริ่มต้น เมื่อ V-Sync และ G-SYNC ทำงานพร้อมกัน Reflex จะรักษา FPS ให้ต่ำกว่าอัตรารีเฟรช เช่น ประมาณ 116 FPS ที่ 120 Hz นี่เป็นการทำงานปกติ ไม่ต้องตั้งค่าจำกัดเฟรมเรตเอง"},
     {"Automatic VRR limit", "ขีดจำกัด VRR อัตโนมัติ"},
     {"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", "ขีดจำกัดของไดรเวอร์นี้อาจทำให้ MFG แบบไดนามิกค้างอยู่ที่ 1× ปิดขีดจำกัดนี้แล้วเริ่มเกมใหม่เพื่อใช้ขีดจำกัด VRR อัตโนมัติ"},
     {"Turn off the driver limit", "ปิดขีดจำกัดของไดรเวอร์"},

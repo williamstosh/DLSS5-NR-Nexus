@@ -71,7 +71,7 @@ int main() {
       "On by default",
       "Current limit setting",
       "Streamline multiplier",
-      "NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.",
+      "NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.",
       "Automatic VRR limit",
       "This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.",
       "Turn off the driver limit",

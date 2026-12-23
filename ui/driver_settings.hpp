@@ -236,10 +236,7 @@ inline void Draw(bool streamline, std::optional<uint32_t> reflex, DrawMethod dra
     ImGui::EndCombo();
   }
   ImGui::EndDisabled();
-  const bool app_controlled = vsync_ok && snapshot.vsync.value == drs::kVsyncApp;
-  RowLabel("Driver V-Sync", streamline && app_controlled
-      ? "NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate."
-      : nullptr);
+  RowLabel("Driver V-Sync");
   ImGui::BeginDisabled(!vsync_ok || state.Busy());
   if (ImGui::BeginCombo("##driver_vsync", vsync_ok ? preview(snapshot.vsync, sync).c_str() : Tr("Unknown"))) {
     if (ImGui::Selectable(Tr("Global"), snapshot.vsync.inherited) && !snapshot.vsync.inherited) {
@@ -294,6 +291,9 @@ inline void Draw(bool streamline, std::optional<uint32_t> reflex, DrawMethod dra
     state.Start(drs::Kind::FPS_LIMIT, fps);
   });
   ImGui::EndDisabled();
+  if (streamline) {
+    ImGui::TextWrapped("%s", Tr("NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed."));
+  }
   if (state.Busy()) {
     ImGui::TextDisabled("%s", Tr("Working..."));
   } else if (state.write_status && *state.write_status != 0) {

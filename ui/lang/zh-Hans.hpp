@@ -30,7 +30,7 @@ inline constexpr Translation kZhHans[] = {
     {"Dynamic MFG target (FPS)", "动态多帧生成目标帧率"},
     {"Streamline FPS limiter", "Streamline 限帧方式"},
     {"Streamline FPS limit", "Streamline 帧率上限"},
-    {"NVIDIA Streamline requests V-Sync by default. With V-Sync and G-SYNC active, Reflex keeps FPS below the refresh rate.", "NVIDIA Streamline 默认请求开启垂直同步。垂直同步和 G-SYNC 同时生效时，Reflex 会自动将帧率限制在刷新率以下。"},
+    {"NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.", "NVIDIA Streamline 默认请求开启垂直同步。垂直同步与 G-SYNC 生效时，Reflex 自动限帧至略低于刷新率（如 120 Hz 约 116 FPS），属正常现象，无需手动限帧。"},
     {"Automatic VRR limit", "VRR 自动限帧"},
     {"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", "此驱动帧率上限可能让动态多帧生成停留在 1×。请关闭驱动限帧并重启游戏，以使用 VRR 自动限帧。"},
     {"Turn off the driver limit", "关闭驱动限帧"},
