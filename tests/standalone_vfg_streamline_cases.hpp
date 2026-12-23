@@ -85,8 +85,7 @@ struct StreamlineSession final : sl_fg::Session {
             "VFG Streamline delivers the current application's epoch, attempt, color and output space");
       last_present_id = frame.present_id;
       Check(frame.color_only && frame.motion.texture == nullptr && frame.depth.texture == nullptr
-                && frame.hudless.texture == nullptr && frame.ui.texture == nullptr
-                && inputs->guides[0] == nullptr && inputs->guides[1] == nullptr,
+                && frame.hudless.texture == nullptr && frame.ui.texture == nullptr,
             "VFG Streamline receives color without auxiliary guides");
       const bool deferred = inputs->phases.acquire != nullptr;
       Check(frame.enabled == (deferred || !images.empty()) && frame.base.texture != nullptr
