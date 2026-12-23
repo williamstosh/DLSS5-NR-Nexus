@@ -147,7 +147,7 @@ try {
     $cases = @('old-arbitrary', 'old-registry', 'new', 'new-reload', 'empty-section', 'scope0', 'scope1',
         'malformed-scope', 'malformed-version', 'incomplete-pair', 'future-scope', 'future-version',
         'future-global', 'malformed-global', 'future-policy', 'fail-scope', 'fail-version',
-        'select', 'save-fail-scope', 'save-fail-version',
+        'select', 'save-fail-scope', 'save-fail-version', 'fg-route-selection',
         'pre8-explicit', 'pre8-legacy-key', 'pre8-future-scope', 'pre8-future-policy',
         'pre8-fail-scope', 'pre8-fail-sdr', 'pre8-fail-hdr', 'pre8-fail-bypass',
         'fail-sdr', 'fail-hdr', 'fail-bypass', 'fail-sdr-version', 'fail-hdr-version',

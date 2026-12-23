@@ -258,7 +258,12 @@ int main(int argc, char** argv) {
       // Empty add-on settings; other ReShade sections do not make it an old add-on.
     } else {
       addon = current_global + policy_keys;
-      if (test_case == "control-mask-depth") {
+      if (test_case == "fg-route-selection") {
+        addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\n"
+                 "NRIndependentFGBackend=3\r\nNRDLSSMFGModel=2\r\nNRDLSSMFGMultiplier=3\r\n"
+                 "NRDLSSMFGDynamic=0\r\nNRIndependentXeFGFrames=2\r\nNRIndependentXeFGDynamic=1\r\n"
+                 "NRIndependentXeFGHighMultiplierPacing=3\r\nNRIndependentVFGMultiplier=3\r\n";
+      } else if (test_case == "control-mask-depth") {
         addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\n";
       } else if (test_case == "native-prefg-resolution-config") {
         addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\n"
@@ -364,6 +369,69 @@ int main(int argc, char** argv) {
     if (test_case == "fail-sdr-version") failed_key = "NRPresentSdrRestoreConfigVersion";
     if (test_case == "fail-hdr-version") failed_key = "NRPresentHdrPedestalConfigVersion";
     runtime::LoadConfiguration();
+    if (test_case == "fg-route-selection") {
+      namespace cfg = renodx::addons::dlss5::fg_route_config;
+      namespace rec = renodx::addons::dlss5::fg_route_recommendation;
+      namespace demand = renodx::addons::dlss5::fg_route_demand;
+      const auto pump = [] {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+        do {
+          runtime::PumpFgConfiguration();
+          std::this_thread::yield();
+        } while (runtime::FgConfigurationPending() && std::chrono::steady_clock::now() < until);
+        Check(!runtime::FgConfigurationPending(), "route transaction finishes and verifies its disk receipt");
+      };
+      const auto initial = runtime::ReadFgRouteIntent();
+      Check(initial.explicit_route && initial.route == cfg::Route{3, 2},
+            "cold production load starts from saved VFG Streamline");
+      const auto raw = runtime::ReadFgRouteRaw();
+      const auto wanted = demand::Read(raw, initial.route, rec::Algorithm::XESS);
+      const rec::Capability ready{rec::Support::SUPPORTED, rec::Reason::NONE, 5, rec::Support::SUPPORTED};
+      const rec::RouteCapabilities unknown_sl{.intel_sdk = ready, .nexus = ready};
+      const auto pending = rec::Recommend(rec::Algorithm::XESS, unknown_sl, wanted.demand);
+      Check(!wanted.independent && wanted.demand.multiplier == 3 && !wanted.demand.software_auto
+                && pending.method == rec::Method::STREAMLINE && pending.support == rec::Support::UNKNOWN,
+            "switching to XeSS keeps the active shared SL rate and waits for target SL capability despite ready Intel/Nexus");
+      Check(runtime::RememberPendingFgAlgorithm(static_cast<uint32_t>(rec::Algorithm::XESS)),
+            "production algorithm selection queues the pending XeSS edit");
+      pump();
+      Check(Read("NRIndependentFGBackend") == "3" && Read("NRDLSSMFGModel") == "2"
+                && Read(cfg::PENDING_EDIT) != "<absent>",
+            "only the unfinished intent is saved until the target output is confirmed");
+      runtime::LoadConfiguration();
+      const auto cold = runtime::ReadFgRouteIntent();
+      Check(cold.pending_algorithm == static_cast<uint32_t>(rec::Algorithm::XESS)
+                && cold.route == cfg::Route{3, 2} && runtime::independent_fg_startup_engine.load() == 3
+                && runtime::dlss_mfg_startup.load().model == 1,
+            "cold production load projects the pending XeSS trial as 3/1 without overwriting the saved VFG route");
+      const rec::RouteCapabilities confirmed_sl{.streamline = ready, .intel_sdk = ready, .nexus = ready};
+      const auto cold_raw = runtime::ReadFgRouteRaw();
+      const auto best = rec::Recommend(rec::Algorithm::XESS,
+          demand::RecommendationCapabilities(cold_raw, cold.route, rec::Algorithm::XESS, confirmed_sl),
+          demand::Read(cold_raw, cold.route, rec::Algorithm::XESS).demand);
+      Check(best.method == rec::Method::STREAMLINE && best.support == rec::Support::SUPPORTED,
+            "confirmed compatible XeSS Streamline wins over the also-supported independent writers");
+      Check(runtime::CompletePendingFgRoute(cold.revision, rec::Algorithm::XESS, best.method),
+            "production completion accepts the matching simulated Streamline capability receipt");
+      pump();
+      runtime::LoadConfiguration();
+      const auto confirmed = runtime::ReadFgRouteIntent();
+      Check(confirmed.explicit_route && !confirmed.pending_algorithm && confirmed.route == cfg::Route{3, 1}
+                && runtime::independent_fg_startup_engine.load() == 3 && runtime::dlss_mfg_startup.load().model == 1
+                && Read("NRIndependentFGBackend") == "3" && Read("NRDLSSMFGModel") == "1"
+                && Read("NRIndependentXeFGDynamic") == "1" && Read(cfg::PENDING_EDIT) == "<absent>",
+            "confirmed XeSS Streamline persists and leaves the dormant independent Auto group intact");
+      Check(runtime::SaveFgRouteSelection({1, 1}, 1),
+            "explicit Intel SDK output selection saves through the production backend transaction");
+      runtime::LoadConfiguration();
+      const auto intel = runtime::ReadFgRouteIntent();
+      Check(intel.explicit_route && !intel.pending_algorithm && !intel.legacy_xefg_streamline
+                && intel.route.backend == 1 && runtime::independent_fg_startup_engine.load() == 1
+                && runtime::kSetXeFGHighMultiplierPacing.Get() == 1.f
+                && Read("NRIndependentFGBackend") == "1" && Read("NRIndependentXeFGHighMultiplierPacing") == "1"
+                && Read("NRDLSSMFGMultiplier") == "3" && Read("NRIndependentXeFGDynamic") == "1",
+            "cold production reload retains explicit Intel SDK selection without changing either rate group");
+    }
     if (test_case == "future-global" || test_case == "malformed-global") {
       namespace updater = renodx::addons::dlss5::update;
       const auto original_create = updater::internal::service.create_thread;
@@ -1848,7 +1916,11 @@ int main(int argc, char** argv) {
           "production raw INI base path is the controlled fixture directory");
     Check(non_global_calls == 0, "configuration I/O targets global INI");
 
-    if (migration || test_case == "old-arbitrary") {
+    if (test_case == "fg-route-selection") {
+      Check(!Configuration().inherited && Configuration().scope == scope::Scope::FINAL_PRESENT_AND_PRE_FG
+                && Read("NRPresentSdrRestorePolicy") == "0" && Read("NRPresentHdrPedestalPolicy") == "2",
+            "FG route transactions preserve the unrelated restore policy and scope");
+    } else if (migration || test_case == "old-arbitrary") {
       const bool failed = test_case.find("-fail-") != std::string::npos;
       const bool read_only = test_case == "pre8-future-scope" || test_case == "pre8-future-policy"
           || test_case == "pre8-malformed-sdr-version" || test_case == "pre8-future-sdr-version";
