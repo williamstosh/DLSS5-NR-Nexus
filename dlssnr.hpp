@@ -41740,80 +41740,6 @@ inline DWORD WINAPI OpenLogFolderMain(void* module) {
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
 // Diagnostics, translated (U3): what the counters mean, one row each, then
 // the report buttons; the alpha44 counters stay one click down.
-inline void DrawStreamlineWindowDiagnostics(const FrameGenerationWindow& window) {
-  namespace panel = ui::independent_fg_panel;
-  const auto& actual = window.actual;
-  if (actual.owner != panel::Owner::NEXUS_DLSS_MFG) return;
-  const auto& live = actual.dlss_rate;
-  const bool variable = live && (live->dynamic.enabled || live->driver_maximum || live->driver_override);
-  const bool base_only = live && live->delivered == 1;
-  const bool private_live = live && !actual.dlss_game_streamline;
-  const bool vfg_group = HasVfgStreamlineGroup(actual, window.vfg_pacing);
-  if (base_only) ImGui::TextWrapped("1x · %s", ui::Tr("Base frame only"));
-  if (actual.dlss_game_streamline) {
-    ui::RowLabel("NVIDIA DLSS MFG model");
-    if (actual.dlss && !base_only && (!variable || live->delivered == actual.dlss->multiplier)) {
-      ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(actual.dlss->model), actual.dlss->multiplier);
-    }
-    const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
-    if (!base_only && (!actual.dlss || (variable ? live->delivered != actual.dlss->multiplier
-        : actual.dlss_game_multiplier_live && (actual.dlss->multiplier != requested || actual.dlss_game_multiplier_accepted != requested)))) {
-      ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
-    }
-  } else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
-    const auto& installed = *actual.dlss;
-    const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
-        && (installed.model == panel::kDlssMfgVfgModel ? vfg_group : installed.model == 0 || private_live);
-    const auto submitted = (private_live && live->delivered > 1 ? std::optional(live->delivered) : std::nullopt);
-    ui::RowLabel("NVIDIA DLSS MFG model");
-    if (used && (!private_live || submitted)) {
-      ImGui::TextWrapped("%s · %ux · Streamline", ui::Tr(panel::kDlssMfgModels.at(installed.model)),
-                         vfg_group ? *actual.vfg_applied_multiplier : submitted.value_or(installed.multiplier));
-    } else if (base_only) {
-      ImGui::TextUnformatted(ui::Tr(panel::kDlssMfgModels.at(installed.model)));
-    }
-    const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
-    if (!base_only && (!used || (private_live && (!submitted || (!variable && submitted != requested)))
-        || (vfg_group && actual.vfg_loaded_model != static_cast<uint32_t>(kSetIndependentVfgModel.Displayed())))) {
-      ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
-    }
-  }
-  if (!live) return;
-  const bool requested = dlss_mfg_dynamic.load() != 0;
-  if (live->dynamic_refused || (requested && !live->dynamic_supported
-      && !live->dynamic.enabled && !live->driver_maximum && live->delivered > 1)) {
-    ImGui::TextWrapped("%s", ui::Tr("Dynamic MFG unavailable. Using the fixed multiplier."));
-  }
-  const auto reflex = kSetStreamlineLimiter.Displayed() == 0.f
-      ? std::optional(static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt;
-  const auto& driver = ui::driver_settings::state.snapshot;
-  const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
-  const auto driver_interval = ui::driver_settings::DriverIntervalUs(initial);
-  const bool active_dynamic = live->driver_dynamic || live->dynamic.enabled;
-  const bool saved_conflict = active_dynamic && driver_game_settings::HasFpsValue(driver)
-      && driver.fps.value && driver.fps.value <= live->native_vrr_fps;
-  if (initial != UINT32_MAX && live->reflex_limit_us > driver_interval && kSetStreamlineLimiter.Displayed() != 0.f) {
-    const auto fps = (1'000'000u + live->reflex_limit_us / 2) / live->reflex_limit_us;
-    if (driver_game_settings::saved_limit.load() == fps) {
-      ImGui::TextWrapped("%s", ui::Tr("Reflex is applying the new cap until the next restart."));
-    }
-  }
-  if (initial != UINT32_MAX) {
-    if (saved_conflict && initial && initial <= live->native_vrr_fps) {
-      ImGui::TextWrapped("%s", ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."));
-    } else if (saved_conflict || (active_dynamic && live->delivered == 1 && live->reflex_limit_us > driver_interval)) {
-      ImGui::TextWrapped("%s", ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."));
-    }
-  }
-  if (live->reflex_limit_refused) {
-    ImGui::TextWrapped("%s", ui::Tr("Reflex limit unavailable"));
-  }
-  if (initial != UINT32_MAX && initial
-      && ((reflex && (!*reflex || *reflex > initial)) || (driver.fps.status == 0 && driver.fps.value != initial))) {
-    ImGui::TextWrapped("%s", ui::Tr("Reflex applies immediately. A lower driver limit stays in effect until you restart the game."));
-  }
-}
-
 inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runtime* runtime) {
   ui::SectionCaption(ui::text::kResources, nullptr, false);
   if (TemporalGuideEstimationEnabled()) {
@@ -41837,7 +41763,80 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
     ui::RowLabel("Independent frame generation");
     ImGui::TextWrapped("%s", ui::Tr(status ? IndependentFgStatusText(*status) : "FG activity unconfirmed"));
   }
-  DrawStreamlineWindowDiagnostics(ReadFrameGenerationMenuWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs()));
+  const auto window = ReadFrameGenerationMenuWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
+  const auto& actual = window.actual;
+  if (actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG) {
+    namespace panel = ui::independent_fg_panel;
+    const auto& live = actual.dlss_rate;
+    const bool variable = live && (live->dynamic.enabled || live->driver_maximum || live->driver_override);
+    const bool base_only = live && live->delivered == 1;
+    const bool private_live = live && !actual.dlss_game_streamline;
+    const bool vfg_group = HasVfgStreamlineGroup(actual, window.vfg_pacing);
+    if (actual.dlss_game_streamline) {
+      ui::RowLabel("NVIDIA DLSS MFG model");
+      if (base_only) ImGui::TextWrapped("1x · %s", ui::Tr("Base frame only"));
+      else if (actual.dlss && (!variable || live->delivered == actual.dlss->multiplier)) {
+        ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(actual.dlss->model), actual.dlss->multiplier);
+      }
+      const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
+      if (!base_only && (!actual.dlss || (variable ? live->delivered != actual.dlss->multiplier
+          : actual.dlss_game_multiplier_live && (actual.dlss->multiplier != requested || actual.dlss_game_multiplier_accepted != requested)))) {
+        ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
+      }
+    } else if (actual.dlss) {
+      const auto& installed = *actual.dlss;
+      const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
+          && (installed.model == panel::kDlssMfgVfgModel ? vfg_group : installed.model == 0 || private_live);
+      const auto submitted = (private_live && live->delivered > 1 ? std::optional(live->delivered) : std::nullopt);
+      ui::RowLabel("NVIDIA DLSS MFG model");
+      if (used && (!private_live || submitted)) {
+        ImGui::TextWrapped("%s · %ux · Streamline", ui::Tr(panel::kDlssMfgModels.at(installed.model)),
+                           vfg_group ? *actual.vfg_applied_multiplier : submitted.value_or(installed.multiplier));
+      } else if (base_only) {
+        ImGui::TextWrapped("%s · 1x · %s", ui::Tr(panel::kDlssMfgModels.at(installed.model)), ui::Tr("Base frame only"));
+      }
+      const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
+      if (!base_only && (!used || (private_live && (!submitted || (!variable && submitted != requested)))
+          || (vfg_group && actual.vfg_loaded_model != static_cast<uint32_t>(kSetIndependentVfgModel.Displayed())))) {
+        ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
+      }
+    }
+    if (live) {
+      const bool requested = dlss_mfg_dynamic.load() != 0;
+      if (live->dynamic_refused || (requested && !live->dynamic_supported
+          && !live->dynamic.enabled && !live->driver_maximum && live->delivered > 1)) {
+        ImGui::TextWrapped("%s", ui::Tr("Dynamic MFG unavailable. Using the fixed multiplier."));
+      }
+      const auto reflex = kSetStreamlineLimiter.Displayed() == 0.f
+          ? std::optional(static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt;
+      const auto& driver = ui::driver_settings::state.snapshot;
+      const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
+      const auto driver_interval = ui::driver_settings::DriverIntervalUs(initial);
+      const bool active_dynamic = live->driver_dynamic || live->dynamic.enabled;
+      const bool saved_conflict = active_dynamic && driver_game_settings::HasFpsValue(driver)
+          && driver.fps.value && driver.fps.value <= live->native_vrr_fps;
+      if (initial != UINT32_MAX && live->reflex_limit_us > driver_interval && kSetStreamlineLimiter.Displayed() != 0.f) {
+        const auto fps = (1'000'000u + live->reflex_limit_us / 2) / live->reflex_limit_us;
+        if (driver_game_settings::saved_limit.load() == fps) {
+          ImGui::TextWrapped("%s", ui::Tr("Reflex is applying the new cap until the next restart."));
+        }
+      }
+      if (initial != UINT32_MAX) {
+        if (saved_conflict && initial && initial <= live->native_vrr_fps) {
+          ImGui::TextWrapped("%s", ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."));
+        } else if (saved_conflict || (active_dynamic && live->delivered == 1 && live->reflex_limit_us > driver_interval)) {
+          ImGui::TextWrapped("%s", ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."));
+        }
+      }
+      if (live->reflex_limit_refused) {
+        ImGui::TextWrapped("%s", ui::Tr("Reflex limit unavailable"));
+      }
+      if (initial != UINT32_MAX && initial
+          && ((reflex && (!*reflex || *reflex > initial)) || (driver.fps.status == 0 && driver.fps.value != initial))) {
+        ImGui::TextWrapped("%s", ui::Tr("Reflex applies immediately. A lower driver limit stays in effect until you restart the game."));
+      }
+    }
+  }
   bool reset_history = false;
   if (ui::SectionHeader("Working resolution history", nullptr, nullptr, false, &reset_history)) {
     const auto pass = static_cast<uint32_t>(std::clamp(ui_selected_pass, 0,
