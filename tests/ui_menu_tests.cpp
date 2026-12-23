@@ -845,9 +845,12 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         runtime::LoadConfiguration();
         check(runtime::ReadFgRouteIntent().route.backend == 2, "the next actual load adopts RHI's edit");
         check(runtime::SaveFgRouteSelection({.backend = 3, .model = 0}), "fixture saved the prior MFG selection");
+        runtime::LoadConfiguration();
+        check(runtime::SaveFgRouteSelection({.backend = 3, .model = 0}), "fixture resubmitted the saved MFG route");
         {
           const std::shared_lock lock(runtime::independent_fg_saved.mutex);
-          check(runtime::independent_fg_saved.values.engine.awaiting_disk, "the prior 3 request is awaiting a disk receipt");
+          const auto& prior = runtime::independent_fg_saved.values.engine;
+          check(prior.confirmed == 3 && prior.awaiting_disk, "the previous confirmed 3 also has a pending 3 receipt");
         }
         check(WritePrivateProfileStringA(runtime::kConfigSection, "NRIndependentFGBackend", "0", ".\\ReShade.ini"),
               "RHI replaced the pending 3 request with FSR");
