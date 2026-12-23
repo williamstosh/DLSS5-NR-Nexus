@@ -2824,6 +2824,9 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
     if (live_rate) {
       auto prior_gui = GUI_1;
       const auto switch_rate = [&](uint32_t requested, uint32_t submitted, backend::dlss_mfg::LiveRateStatus expected) {
+        // The fake session never initializes the real Host. Its capacity and
+        // dynamic support are unknown, but the current receipt layout is marked.
+        expected.capability_mark = 0xd6;
         test.settings.multiplier = requested;
         const auto generation = Status(frontend.Get()).generation;
         backend::WindowStatusDx12 before;
