@@ -2802,6 +2802,7 @@ struct FgRenderScope {
 
 struct FgEditJob {
   fg_route_config::Changes changes;
+  std::function<void()> cache_accepted;
   std::function<void(bool)> completed;
   std::optional<fg_route_config::Raw> expected;
   std::shared_ptr<fg_route_config::Changes> restored;
@@ -2913,7 +2914,7 @@ inline bool ExternalIndependentFgGuideFeedEnabled() {
 }
 inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {},
                         std::optional<fg_route_config::Raw> expected = {}, std::shared_ptr<fg_route_config::Changes> restored = {},
-                        std::optional<uint64_t> auto_revision = {}) {
+                        std::optional<uint64_t> auto_revision = {}, std::function<void()> cache_accepted = {}) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (dev_fg_commit_receipt) {
     auto receipt = std::make_shared<std::optional<bool>>();
@@ -2940,7 +2941,7 @@ inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(boo
         if (fg_route_state.menu_edits.erase(edit_id)) RefreshFgMenuRequestLocked();
       };
     }
-    fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed), .expected = std::move(expected),
+    fg_route_state.edits.push_back({.changes = std::move(changes), .cache_accepted = std::move(cache_accepted), .completed = std::move(completed), .expected = std::move(expected),
                                     .restored = std::move(restored), .load_epoch = fg_route_state.load_epoch.load()});
     if (auto_revision) last_auto_queue_revision = fg_route_state.intent.revision;
   }
@@ -34603,7 +34604,7 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
           else applied = false;
         }
       } else {
-        applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true, expected, edit->load_epoch);
+        applied = WriteFgRouteGroup(std::move(edit->changes), 0, {}, nullptr, nullptr, true, expected, edit->load_epoch, &edit->cache_accepted);
       }
       const std::unique_lock lock(fg_route_state.mutex);
       fg_route_state.edit_in_flight = false;
@@ -34939,6 +34940,9 @@ struct Setting {
       profile_commit_epoch.fetch_add(1, std::memory_order_relaxed);
     }
   }
+  static void QueueInteractiveFgEdit(fg_route_config::Changes changes,
+                                     std::initializer_list<std::pair<const Setting*, float>> controls);
+
   // A player's change: the value, its config write and its restart.
   void Commit(float value) const {
     if (!AcceptsValue(value)) return;
@@ -34964,14 +34968,7 @@ struct Setting {
         fg_route_config::Changes changes{{key, f ? fg_route_config::FloatValue(value) : std::to_string(number)}};
         if (fg_route_config::Groups(key) & fg_route_config::VFG) changes["NRIndependentVFGPreferDriverPacing"] = {};
         if (fg_render_callback) {
-          QueueFgEdit(std::move(changes), [setting = *this, value](bool applied) {
-            const auto expected = setting.f ? fg_route_config::FloatValue(value) : std::to_string(static_cast<uint32_t>(value));
-            if (!applied || fg_route_config::Value(ReadFgRouteRaw(), setting.key) != expected) return;
-            setting.Store(value);
-            DropIniIssue(setting.key);
-            ApplySettingEffect(setting.effect);
-            fg::xefg::ReconcileNrService();
-          });
+          QueueInteractiveFgEdit(std::move(changes), {{this, value}});
           return;
         }
         if (!WriteFgRouteGroup(std::move(changes))) return;
@@ -35066,6 +35063,45 @@ struct Setting {
   foveated_nr::LayoutField spatial_field = nullptr;
 };
 
+// A live preference is usable as soon as its whole group passed the real file
+// guard and was read back from ReShade's cache. The disk receipt stays separate.
+inline void Setting::QueueInteractiveFgEdit(fg_route_config::Changes changes,
+                                            std::initializer_list<std::pair<const Setting*, float>> controls) {
+  struct Change {
+    Setting setting;
+    float requested;
+    std::optional<float> previous;
+    bool missing_cap = false;
+  };
+  auto live = std::make_shared<std::vector<Change>>();
+  for (const auto& [setting, requested] : controls) live->push_back({*setting, requested, {}});
+  const auto epoch = fg_route_state.load_epoch.load(std::memory_order_acquire);
+  auto accepted = [live] {
+    for (auto& change : *live) {
+      change.previous = change.setting.Get();
+      change.missing_cap = change.setting.u == &independent_fg_output_fps && !SavedIndependentFgOutputFps();
+      change.setting.Store(change.requested);
+      ApplySettingEffect(change.setting.effect);
+    }
+    fg::xefg::ReconcileNrService();
+  };
+  QueueFgEdit(std::move(changes), [live, epoch](bool saved) {
+    if (epoch != fg_route_state.load_epoch.load(std::memory_order_acquire)) return;
+    bool reverted = false;
+    for (const auto& change : *live) {
+      if (saved) {
+        DropIniIssue(change.setting.key);
+      } else if (change.previous && change.setting.Get() == change.requested) {
+        if (change.missing_cap) independent_fg_output_fps.store(kUnconfiguredIndependentFgOutputFps, std::memory_order_relaxed);
+        else change.setting.Store(*change.previous);
+        ApplySettingEffect(change.setting.effect);
+        reverted = true;
+      }
+    }
+    if (reverted) fg::xefg::ReconcileNrService();
+  }, {}, {}, {}, std::move(accepted));
+}
+
 // The fixed value and mode are one menu action. Verify/persist them as one group,
 // rather than waiting for two independent ReShade flushes to finish.
 inline void CommitFgRateChoice(const Setting& rate, const Setting& mode, std::optional<uint32_t> fixed) {
@@ -35074,19 +35110,8 @@ inline void CommitFgRateChoice(const Setting& rate, const Setting& mode, std::op
   fg_route_config::Changes edits{{mode.key, std::to_string(dynamic)}};
   if (fixed) edits[rate.key] = std::to_string(*fixed);
   if (fg_route_config::Groups(mode.key) & fg_route_config::VFG) edits["NRIndependentVFGPreferDriverPacing"] = {};
-  QueueFgEdit(std::move(edits), [rate, mode, fixed, dynamic](bool saved) {
-    if (!saved) return;
-    const auto raw = ReadFgRouteRaw();
-    const auto apply = [&](const Setting& setting, uint32_t value) {
-      if (fg_route_config::Value(raw, setting.key) != std::to_string(value)) return;
-      setting.Store(static_cast<float>(value));
-      DropIniIssue(setting.key);
-      ApplySettingEffect(setting.effect);
-    };
-    if (fixed) apply(rate, *fixed);
-    apply(mode, dynamic);
-    fg::xefg::ReconcileNrService();
-  });
+  if (fixed) Setting::QueueInteractiveFgEdit(std::move(edits), {{&rate, static_cast<float>(*fixed)}, {&mode, 0.f}});
+  else Setting::QueueInteractiveFgEdit(std::move(edits), {{&mode, 1.f}});
 }
 
 inline constexpr Setting kSetEnabled{

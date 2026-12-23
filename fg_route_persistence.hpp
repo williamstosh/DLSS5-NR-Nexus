@@ -5,7 +5,8 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
                               std::optional<uint64_t> expected_revision = {},
                               const fg_route_config::LegacyMfgCandidate* promoted = nullptr,
                               const std::atomic_bool* window_valid = nullptr, bool require_disk = false,
-                              const fg_route_config::Raw* expected = nullptr, std::optional<uint64_t> load_epoch = {}) {
+                              const fg_route_config::Raw* expected = nullptr, std::optional<uint64_t> load_epoch = {},
+                              std::function<void()>* cache_accepted = nullptr) {
   using namespace fg_route_config;
   const auto path = ReShadeBaseDirectory() / L"ReShade.ini";
   static std::shared_mutex transaction_mutex;
@@ -63,6 +64,11 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
     // Leave the render thread and its cached request free while awaiting that receipt.
     // A host flush may publish earlier verified cache writes (e.g. the Tensor
     // upgrade) together with this window's edit, or immediately before it.
+    if (cache_accepted && *cache_accepted) {
+      fg_route_state.completions.emplace_back([callback = std::move(*cache_accepted), load_epoch] {
+        if (load_epoch && *load_epoch == fg_route_state.load_epoch.load(std::memory_order_acquire)) callback();
+      });
+    }
     const auto prior_cache = fg_route_state.raw;
     auto desired = prior_cache;
     Overlay(&desired, changes);

@@ -1986,11 +1986,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
         const auto visible = Clock::now();
         check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING)))
-                  && runtime::kSetIndependentFg.Get() != 0.f && runtime::FgConfigurationPending(),
-              "the next actual FG overlay frame shows the new choice before persistence or runtime adoption");
+                  && runtime::FgConfigurationPending(),
+              "the next actual FG overlay frame shows the new choice before disk confirmation");
+        while (runtime::kSetIndependentFg.Get() != 0.f && Clock::now() - start < std::chrono::seconds(3)) {
+          runtime::PumpFgConfiguration();
+          std::this_thread::yield();
+        }
+        const auto activated = Clock::now();
+        check(runtime::kSetIndependentFg.Get() == 0.f && runtime::FgConfigurationPending(),
+              "the validated preference reaches the live setting without waiting for the host flush");
         char original[16]{};
         GetPrivateProfileStringA(runtime::kConfigSection, "NRIndependentFG", "", original, sizeof(original), ".\\ReShade.ini");
-        check(std::string_view(original) != "0", "the physical INI was not mislabeled saved on click");
+        check(std::string_view(original) == "1" || std::string_view(original) == "2", "physical INI still holds the old request");
         std::this_thread::sleep_until(start + std::chrono::milliseconds(1050));
         {
           std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
@@ -2002,8 +2009,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
         settle();
         check(runtime::kSetIndependentFg.Get() == 0.f, "the verified switch also reaches the runtime");
-        std::printf("FG UI: mouse gesture + first drawn request %.2f ms; verified runtime after deferred disk write %.2f ms\n",
+        std::printf("FG UI: mouse gesture + first drawn request %.2f ms; validated runtime request %.2f ms; confirmed disk save %.2f ms\n",
                     std::chrono::duration<double,std::milli>(visible-start).count(),
+                    std::chrono::duration<double,std::milli>(activated-start).count(),
                     std::chrono::duration<double,std::milli>(Clock::now()-start).count());
       } else {
         toggle_fg(false);
