@@ -3083,8 +3083,12 @@ inline std::atomic_uint32_t hotkey_capture_target = 0;
 inline std::atomic_uint32_t capture_closed_by_host{0};
 inline std::atomic_uint32_t official_cycle_key{defaults::kProfileCycleHotkey};
 inline std::atomic_uint32_t custom_cycle_key{defaults::kProfileCycleHotkey};
-inline std::atomic_bool official_cycle_enabled{false};
-inline std::atomic_bool custom_cycle_enabled{false};
+// Legacy INI files split each binding into a key and an opt-in flag.
+inline constexpr const char* LegacyCycleFlag(std::string_view key) {
+  if (key == "NROfficialCycleKey") return "NROfficialCycleEnabled";
+  if (key == "NRCustomCycleKey") return "NRCustomCycleEnabled";
+  return nullptr;
+}
 inline std::atomic_uint32_t profile_cycle_request{0};
 inline std::shared_mutex profile_keys_mutex;
 inline std::array<ui::ProfileKeyEdge, 2> profile_key_edges;
@@ -3203,16 +3207,15 @@ inline bool ProfileKeyConflict(std::size_t action) {
   const auto keys = HotkeyBindings();
   if (keys[action] == 0) return false;
   return HostOverlayBindingConflicts(keys[action])
-      || ui::HotkeyConflict(keys, {true, true, official_cycle_enabled.load(), custom_cycle_enabled.load(), true, true, true}, action);
+      || ui::HotkeyConflict(keys, {true, true, true, true, true, true, true}, action);
 }
 
 inline void PollProfileKeys(bool official_down, bool custom_down, bool permitted, uint32_t modifiers = 0, bool other_down = false) {
   std::unique_lock lock(profile_keys_mutex);
   const bool downs[] = {official_down, custom_down};
   const uint32_t keys[] = {official_cycle_key.load(), custom_cycle_key.load()};
-  const bool on[] = {official_cycle_enabled.load(), custom_cycle_enabled.load()};
   for (std::size_t i = 0; i < profile_key_edges.size(); ++i) {
-    if (profile_key_edges[i].Poll(keys[i], on[i], downs[i], permitted && !ProfileKeyConflict(i + 2), hud_overlay_open.load(), modifiers, other_down)) {
+    if (profile_key_edges[i].Poll(keys[i], keys[i] != 0, downs[i], permitted && !ProfileKeyConflict(i + 2), hud_overlay_open.load(), modifiers, other_down)) {
       uint32_t empty = 0;
       profile_cycle_request.compare_exchange_strong(empty, static_cast<uint32_t>(i + 1));
     }
@@ -34864,7 +34867,9 @@ struct Setting {
     } else if (f != nullptr) {
       persist(f->load());
     } else if (u != nullptr) {
-      persist(u->load());
+      const auto value = u->load();
+      persist(value);
+      if (const auto* flag = LegacyCycleFlag(key)) configuration::Set(nullptr, kConfigSection, flag, value != 0);
     } else {
       persist(b->load());
     }
@@ -35410,8 +35415,6 @@ inline constexpr Setting kSetScreenshotKey{
 inline constexpr Setting kSetFgToggleKey{"NRToggleFGKey", &fg_toggle_hotkey, defaults::kFgToggleHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetOfficialCycleKey{"NROfficialCycleKey", &official_cycle_key, defaults::kProfileCycleHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetCustomCycleKey{"NRCustomCycleKey", &custom_cycle_key, defaults::kProfileCycleHotkey, SettingEffect::kNone};
-inline constexpr Setting kSetOfficialCycleEnabled{"NROfficialCycleEnabled", &official_cycle_enabled, false, SettingEffect::kNone};
-inline constexpr Setting kSetCustomCycleEnabled{"NRCustomCycleEnabled", &custom_cycle_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKey{"NRMonitorKey", &monitor_hotkey, defaults::kMonitorHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorModeKey{"NRMonitorModeKey", &monitor_mode_key, defaults::kMonitorModeHotkey, SettingEffect::kNone};
 inline constexpr Setting kSetMonitorKeepVisible{"UiMonitorKeepVisible", &monitor_keep_visible, true, SettingEffect::kNone};
@@ -35828,7 +35831,7 @@ inline constexpr const Setting* kStackingSettings[] = {
     &kSetPassUiCorrection[2]};
 inline constexpr const Setting* kHotkeySettings[] = {
     &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey,
-    &kSetOfficialCycleKey, &kSetCustomCycleKey, &kSetOfficialCycleEnabled, &kSetCustomCycleEnabled,
+    &kSetOfficialCycleKey, &kSetCustomCycleKey,
     &kSetToggleKey,        &kSetScreenshotKey,         &kSetScreenshotSource,
     &kSetScreenshotFormat, &kSetScreenshotLayout,      &kSetScreenshotJpegQuality,
     &kSetScreenshotMaxMB};
@@ -36278,6 +36281,8 @@ inline void PersistConfig(bool persist_present_restore = true) {
       // FG groups persist at their edit boundary. Materializing defaults here
       // would turn an unselected route or a missing limiter into an explicit choice.
       if (fg_route_config::Groups(setting->key)) continue;
+      // An unavailable default is not an explicit Clear. Do not turn a missing FG binding into a stored zero.
+      if (setting == &kSetFgToggleKey && fg_toggle_hotkey.load() == 0 && !ReadPresentRestoreRaw(setting->key)) continue;
       setting->Persist();
     }
   }
@@ -40909,12 +40914,10 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   };
   hotkey_button(text.Pick("NR Toggle Key", "Toggle NR"), kSetToggleKey, 1);
   hotkey_button(text.Pick("Screenshot Key", "Screenshot"), kSetScreenshotKey, 2);
-  ToggleSetting(text, kSetOfficialCycleEnabled, "Enable official profile key",
+  hotkey_button("Cycle official profiles", kSetOfficialCycleKey, 3,
                 CurrentShortcutTip(text, "Shortcut: %s. Cycle through the Lite, Balanced and Max profiles.", kSetOfficialCycleKey).c_str());
-  hotkey_button("Cycle official profiles", kSetOfficialCycleKey, 3);
-  ToggleSetting(text, kSetCustomCycleEnabled, "Enable custom profile key",
+  hotkey_button("Cycle custom profiles", kSetCustomCycleKey, 4,
                 CurrentShortcutTip(text, "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", kSetCustomCycleKey).c_str());
-  hotkey_button("Cycle custom profiles", kSetCustomCycleKey, 4);
   hotkey_button("Show / hide runtime monitor", kSetMonitorKey, 5);
   hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6,
                 CurrentShortcutTip(text, "Shortcut: %s. Cycle through monitor modes.", kSetMonitorModeKey).c_str());
@@ -42958,22 +42961,35 @@ inline void LoadConfiguration() {
   monitor_state.measured_height = 0.f;
   ui_monitor_saved_pin = ui_runtime_monitor_state.pin;
   ui_monitor_saved_detailed = ui_runtime_monitor_state.detailed;
-  // A missing key in an existing Nexus section used its original default. In particular,
-  // assigning the new monitor default there would steal F10 from an existing custom cycle.
-  const bool fresh_shortcuts = first_install_evidence == profile_ui::FirstInstallEvidence::PROVEN_EMPTY;
-  const auto load_shortcut = [fresh_shortcuts](const Setting& setting, uint32_t legacy_default) {
-    const uint32_t fallback = (fresh_shortcuts ? static_cast<uint32_t>(setting.fallback) : legacy_default);
-    uint32_t value = fallback;
-    configuration::Get(nullptr, kConfigSection, setting.key, value);
-    setting.u->store((value == 0 || ui::hotkey::ValidBinding(value)) ? value : fallback);
-  };
-  load_shortcut(kSetToggleKey, VK_F6);
-  load_shortcut(kSetScreenshotKey, VK_F5);
-  load_shortcut(kSetFgToggleKey, 0);
-  load_shortcut(kSetMonitorKey, VK_F11);
-  load_shortcut(kSetMonitorModeKey, VK_F8);
-  load_shortcut(kSetOfficialCycleKey, VK_F9);
-  load_shortcut(kSetCustomCycleKey, VK_F10);
+  RefreshHostOverlayHotkey(nullptr);
+  const std::array binding_settings = {&kSetToggleKey, &kSetScreenshotKey, &kSetOfficialCycleKey,
+      &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey};
+  std::array<bool, binding_settings.size()> missing{};
+  for (size_t i = 0; i < binding_settings.size(); ++i) {
+    const auto& setting = *binding_settings[i];
+    uint32_t key = 0;
+    missing[i] = !configuration::Get(nullptr, kConfigSection, setting.key, key);
+    if (const auto* flag = LegacyCycleFlag(setting.key)) {
+      bool active = false;
+      configuration::Get(nullptr, kConfigSection, flag, active);
+      if (!active) key = 0;
+      else if (missing[i]) key = (i == 2 ? VK_F9 : VK_F10);
+      missing[i] = false;
+    }
+    setting.u->store(ui::hotkey::ValidBinding(key) ? key : 0u);
+  }
+  // Restore explicit bindings first. A partial config (including an installer prewrite)
+  // may inherit a new default only if it is free. Preserve the old F10 cycle's F11 monitor.
+  for (size_t i = 0; i < binding_settings.size(); ++i) {
+    if (!missing[i]) continue;
+    const auto& setting = *binding_settings[i];
+    const auto key = static_cast<uint32_t>(setting.fallback);
+    if (!HotkeyBindingConflict(key, i)) {
+      setting.u->store(key);
+    } else if (&setting == &kSetMonitorKey && custom_cycle_key.load() == VK_F10 && !HotkeyBindingConflict(VK_F11, i)) {
+      setting.u->store(VK_F11);
+    }
+  }
   bool saved_monitor_keep = true;
   configuration::Get(nullptr, kConfigSection, "UiMonitorKeepVisible", saved_monitor_keep);
   monitor_keep_visible = saved_monitor_keep;
@@ -42984,7 +43000,6 @@ inline void LoadConfiguration() {
     monitor_requested = saved_visible && saved_monitor_keep;
     monitor_visibility_dirty = false;
   }
-  RefreshHostOverlayHotkey(nullptr);
   monitor_observation_epoch.fetch_add(1);
   uint32_t raw_global_version = 0;
   bool global_writable = fg_disk && fg_disk->writable && (!fg_disk->raw.contains("ConfigVersion")
@@ -43110,7 +43125,6 @@ inline void LoadConfiguration() {
   bool saved_norm_cut_aware = defaults::kNormCutAware;
   bool saved_chained_history = defaults::kChainedHistory;
   bool saved_neural_floor_guard = defaults::kNeuralFloorGuard;
-  bool saved_official_cycle_enabled = false, saved_custom_cycle_enabled = false;
   uint32_t saved_worksets = kDefaultMaxWorksets;
   uint32_t saved_passes = defaults::kStackPasses;
   float saved_pass_values[kMaxNrPasses - 1][3] = {};
@@ -43409,8 +43423,6 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRChainedHistory", saved_chained_history);
   configuration::Get(
       nullptr, kConfigSection, "NRNeuralFloorGuard", saved_neural_floor_guard);
-  configuration::Get(nullptr, kConfigSection, "NROfficialCycleEnabled", saved_official_cycle_enabled);
-  configuration::Get(nullptr, kConfigSection, "NRCustomCycleEnabled", saved_custom_cycle_enabled);
   uint32_t saved_worksets_read = saved_worksets;
   configuration::Get(nullptr, kConfigSection, "NRMaxWorksets", saved_worksets_read);
   saved_worksets = saved_worksets_read;
@@ -44371,8 +44383,6 @@ inline void LoadConfiguration() {
   norm_cut_aware = saved_norm_cut_aware;
   chained_temporal_history = saved_chained_history;
   neural_floor_guard = saved_neural_floor_guard;
-  official_cycle_enabled = saved_official_cycle_enabled;
-  custom_cycle_enabled = saved_custom_cycle_enabled;
   // ENV-01: every value that could not be used as written, with the one in
   // use, once per load; the ini_value_invalid row shows the same list.
   {

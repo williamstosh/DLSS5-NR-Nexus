@@ -1659,16 +1659,16 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     };
     for (const char* ini : std::array<const char*, 2>{nullptr, "[INPUT]\nKeyOverlay=36,0,0,0\n"}) {
       load_theme_case(ini, ui::ThemeId::CYBER_NEON);
-      check(keys_match(default_keys) && !runtime::official_cycle_enabled && !runtime::custom_cycle_enabled,
+      check(keys_match(default_keys),
             "fresh and host-only INIs start with the new seven shortcuts and both cycles off");
       runtime::LoadConfiguration();
       check(keys_match(default_keys), "new shortcuts survive a second production load");
     }
     load_monitor_session("NRToggleKey=0\nNRCustomCycleKey=121\nNRMonitorModeKey=843\n"
                          "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=1\n");
-    const std::array<unsigned, 7> partial_old = {0, VK_F5, VK_F9, VK_F10, VK_F11, 843, 0};
-    check(keys_match(partial_old) && !runtime::official_cycle_enabled && runtime::custom_cycle_enabled,
-          "old Nexus INI retains unset legacy shortcuts, an explicit zero, custom F10, chord and cycle flags");
+    const std::array<unsigned, 7> partial_old = {0, VK_F3, 0, VK_F10, VK_F11, 843, VK_F7};
+    check(keys_match(partial_old),
+          "partial INI preserves Clear, an enabled F10 cycle and a chord; missing FG receives F7");
     {
       namespace presets = renodx::addons::dlss5::presets;
       presets::Document old;
@@ -1683,16 +1683,16 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     }
     runtime::ResetSettings({runtime::kHotkeySettings});
     runtime::LoadConfiguration();
-    check(keys_match(default_keys) && !runtime::official_cycle_enabled && !runtime::custom_cycle_enabled,
+    check(keys_match(default_keys),
           "explicit hotkey defaults persist across a real config reload of an upgraded INI");
 
     const std::array<unsigned, 6> saved_keys = {'X', 0x600 | 'K', 0x100 | 'K', 0x300 | 'K', 0, 0x700 | 'K'};
-    std::string persisted = "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=1\n";
+    std::string persisted = "NROfficialCycleEnabled=1\nNRCustomCycleEnabled=1\n";
     for (size_t i = 0; i < saved_keys.size(); ++i) {
       persisted += std::string(hotkey_settings[i]->key) + "=" + std::to_string(saved_keys[i]) + "\n";
     }
     const std::array<unsigned, 6> legacy_keys = {VK_LCONTROL, VK_RSHIFT, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN};
-    std::string legacy;
+    std::string legacy = "NROfficialCycleEnabled=1\nNRCustomCycleEnabled=1\n";
     for (size_t i = 0; i < legacy_keys.size(); ++i) {
       legacy += std::string(hotkey_settings[i]->key) + "=" + std::to_string(legacy_keys[i]) + "\n";
     }
@@ -1709,15 +1709,38 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     for (size_t i = 0; i < saved_keys.size(); ++i) {
       check(hotkey_settings[i]->Get() == saved_keys[i], "stored single, unbound and chord shortcuts reload unchanged");
     }
-    check(!runtime::official_cycle_enabled.load() && runtime::custom_cycle_enabled.load(),
-          "persisted chord values do not alter the profile enable switches");
-    load_monitor_session("");
-    const std::array<unsigned, 7> legacy_defaults = {VK_F6, VK_F5, VK_F9, VK_F10, VK_F11, VK_F8, 0};
-    for (size_t i = 0; i < legacy_defaults.size(); ++i) {
-      check(hotkey_settings[i]->Get() == legacy_defaults[i], "existing Nexus section without keys keeps the legacy bindings");
+    load_monitor_session("NRIndependentFGBackend=3\n");
+    check(keys_match(default_keys), "an installer route prewrite does not convert an unbound game to legacy shortcut defaults");
+    load_theme_case("[INPUT]\nKeyOverlay=118,0,0,0\n", ui::ThemeId::CYBER_NEON);
+    check(runtime::fg_toggle_hotkey.load() == 0, "a missing FG key does not take ReShade's F7 overlay");
+    load_monitor_session("NRToggleFGKey=0\n");
+    check(runtime::fg_toggle_hotkey.load() == 0, "a saved zero (including an explicit Clear) stays unbound");
+    load_monitor_session("NRScreenshotKey=118\n");
+    check(runtime::fg_toggle_hotkey.load() == 0 && runtime::screenshot_hotkey.load() == VK_F7,
+          "a missing FG key never steals F7 from an explicit action");
+    load_monitor_session("NROfficialCycleEnabled=0\nNROfficialCycleKey=118\n");
+    check(runtime::official_cycle_key.load() == 0 && runtime::fg_toggle_hotkey.load() == VK_F7,
+          "a previously disabled profile key stays off and no longer reserves F7");
+    runtime::kSetOfficialCycleKey.Commit('P');
+    runtime::LoadConfiguration();
+    check(runtime::official_cycle_key.load() == 'P', "binding the cycle enables it across restarts without a second action");
+    {
+      namespace presets = renodx::addons::dlss5::presets;
+      presets::Document old{.scope = presets::Scope::FULL,
+          .settings = {{"NROfficialCycleKey", VK_F9}, {"NROfficialCycleEnabled", false},
+                       {"NRCustomCycleKey", VK_F10}, {"NRCustomCycleEnabled", true}}};
+      const auto rows = runtime::preset_ui::Preview(old, true);
+      const auto value_for = [&](const char* key) {
+        const auto it = std::ranges::find_if(rows, [&](const auto& row) { return row.key == key; });
+        return it == rows.end() ? -1 : it->after.template get<int>();
+      };
+      check(value_for("NROfficialCycleKey") == 0 && value_for("NRCustomCycleKey") == VK_F10,
+            "old full presets migrate a disabled bound key to unbound and keep the enabled binding");
     }
-    check(!runtime::official_cycle_enabled.load() && !runtime::custom_cycle_enabled.load(),
-          "both profile shortcuts stay disabled by default");
+    runtime::kSetOfficialCycleKey.Commit(0);
+    runtime::LoadConfiguration();
+    check(runtime::official_cycle_key.load() == 0, "clearing a cycle disables it across restarts");
+    load_monitor_session("");
     check(!runtime::monitor_requested.load() && !runtime::monitor_visible_preference.load(),
           "first installation keeps the monitor hidden without opening the host overlay");
     load_monitor_session("UiMonitorVisible=1\nUiMonitorKeepVisible=1\n");

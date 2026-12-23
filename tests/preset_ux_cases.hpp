@@ -20,8 +20,8 @@
           "preset key previews match the binding buttons without changing the saved numbers");
   }
   check(manager::PreviewValue(presets::FindRule("NRToggleKey"), 65535) == "65535"
-            && manager::PreviewValue(presets::FindRule("NROfficialCycleEnabled"), true) == "true",
-        "invalid bindings and profile switches retain their original preset representation");
+            && presets::FindRule("NROfficialCycleEnabled") == nullptr && presets::FindRule("NRCustomCycleEnabled") == nullptr,
+        "invalid bindings stay visible and obsolete profile switches are absent from current presets");
 
   runtime::ui_language_choice = 1;
   runtime::RefreshUiLanguage();

@@ -3478,16 +3478,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         char mode_tip[512];
         std::snprintf(mode_tip, sizeof(mode_tip), ui::Tr("Shortcut: %s. Cycle through monitor modes."), mode_key);
         hover(find("NRMonitorModeKey"), mode_tip, nullptr);
-        const auto hover_switch = [&](const runtime::Setting& setting, const char* format, const char* key) {
+        const auto hover_hint = [&](const Item& item, const char* format, const char* key) {
           char expected[512];
           std::snprintf(expected, sizeof(expected), ui::Tr(format), key);
-          const auto id = setting_value_id(menu_settings_window(), setting);
-          check(items.contains(id), "the shortcut help belongs to the visible settings section");
-          hover(Item(items.at(id)), expected, nullptr);
+          hover(item, expected, nullptr);
         };
-        hover_switch(runtime::kSetOfficialCycleEnabled, "Shortcut: %s. Cycle through the Lite, Balanced and Max profiles.", official_key);
-        hover_switch(runtime::kSetCustomCycleEnabled, "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", custom_key);
-        hover_switch(runtime::kSetMonitorKeepVisible, "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", monitor_key);
+        hover_hint(find("NROfficialCycleKey"), "Shortcut: %s. Cycle through the Lite, Balanced and Max profiles.", official_key);
+        hover_hint(find("NRCustomCycleKey"), "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", custom_key);
+        hover_hint(Item(items.at(setting_value_id(menu_settings_window(), runtime::kSetMonitorKeepVisible))), "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", monitor_key);
 
         visit_page(fg_panel::Page::QUALITY);
         const Item toggle = find("##nr_enable");

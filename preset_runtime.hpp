@@ -334,6 +334,12 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
   Json settings = document.settings;
   const auto fg = ReadFgRouteRaw();
   if (!restore_missing) {
+    for (const auto* setting : {&kSetOfficialCycleKey, &kSetCustomCycleKey}) {
+      const auto flag = settings.find(LegacyCycleFlag(setting->key));
+      if (flag == settings.end() || !flag->is_boolean()) continue;
+      if (!flag->get<bool>()) settings[setting->key] = 0u;
+      settings.erase(flag);
+    }
     const auto high_pacing = settings.find("NRIndependentXeFGHighMultiplierPacing");
     if (high_pacing != settings.end() && high_pacing->is_number_integer() && *high_pacing == 2) *high_pacing = 3u;
     // An old multiplier key represented fixed mode. Undo only restores the
@@ -565,6 +571,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     const auto* setting = FindSetting(row.key);
     if (setting && IsDlssSrSetting(row.key)) sr_changes.emplace_back(setting, setting_value(row.after));
     writes[row.key] = row.after;
+    if (const auto* flag = LegacyCycleFlag(row.key)) writes[flag] = row.after != 0u;
     if (setting == nullptr || (!setting->IsModelSelection() && !setting->IsModelSteering())) {
       restore_configuration_changed |= setting != &kSetEditReuse;
       if (setting != nullptr) effect = (std::max)(effect, setting->effect);

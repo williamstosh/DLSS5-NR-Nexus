@@ -973,8 +973,6 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   preserve_atomic(r::screenshot_hotkey);
   preserve_atomic(r::official_cycle_key);
   preserve_atomic(r::custom_cycle_key);
-  preserve_atomic(r::official_cycle_enabled);
-  preserve_atomic(r::custom_cycle_enabled);
   preserve_atomic(r::monitor_mode_key);
   preserve_atomic(r::monitor_mode_cycle_request);
   preserve_atomic(r::monitor_settings_epoch);
@@ -1120,9 +1118,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     r::monitor_mode_key_edge = {};
     r::monitor_mode_cycle_request = 0;
     r::official_cycle_key = ui::hotkey::Chord('K', ui::hotkey::kShift);
-    r::custom_cycle_key = ui::hotkey::Chord('K', ui::hotkey::kAlt);
-    r::official_cycle_enabled = true;
-    r::custom_cycle_enabled = false;
+    r::custom_cycle_key = 0;
     r::profile_cycle_request = 0;
     const auto poll = [&](bool down, unsigned modifiers, bool overlay) {
       r::hud_overlay_open = overlay;
@@ -1161,7 +1157,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     poll(true, ui::hotkey::kAlt, true);
     check(r::profile_cycle_request.load() == 0 && !r::monitor_requested.load()
               && r::monitor_mode_cycle_request.load() == 0, "a disabled profile chord never dispatches any action");
-    r::custom_cycle_enabled = true;
+    r::custom_cycle_key = ui::hotkey::Chord('K', ui::hotkey::kAlt);
     poll(true, ui::hotkey::kAlt, true);
     check(r::profile_cycle_request.load() == 0, "enabling a shortcut while held cannot consume another edge");
     poll(false, ui::hotkey::kAlt, true);
@@ -1179,10 +1175,8 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   r::PollMonitorKey(true, true, false);
   check(!r::monitor_requested.load(), "bare Home remains reserved when the host actually uses it");
   for (std::uint32_t binding : {VK_F6, VK_F5, VK_F9, VK_F10, VK_INSERT}) {
-    for (bool cycles_enabled : {false, true}) {
+    {
       reset_key(binding);
-      r::official_cycle_enabled = cycles_enabled;
-      r::custom_cycle_enabled = cycles_enabled;
       const auto epoch = r::monitor_observation_epoch.load();
       r::PollMonitorKey(false, true, false);
       r::PollMonitorKey(true, true, false);

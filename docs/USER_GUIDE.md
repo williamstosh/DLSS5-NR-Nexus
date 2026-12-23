@@ -695,8 +695,8 @@ Click a binding and press the key you want. For a combination, hold one or more 
 | --- | --- | --- |
 | Toggle NR / Screenshot | **F6 / F3** | Toggle NR or capture a comparison. Choose distinct keyboard shortcuts for the two actions. |
 | Toggle Nexus frame generation (development build) | **F7**; rebind or clear | Changes the same Nexus setting as the switch on the Frame Generation page. It does not switch the game’s own or another mod’s frame generation. If the page calls for a restart, the change takes effect after restarting the game. |
-| Cycle official profiles | **Unbound; cycling off by default** | Separate switch for cycling Lite, Balanced and Max. If the key duplicates another enabled NR Nexus action, profile cycling is disabled until rebound. |
-| Cycle custom profiles | **Unbound; cycling off by default** | Separate switch for cycling saved, available custom Slots; empty or unavailable Slots are skipped. Duplicate NR Nexus bindings disable cycling until rebound. |
+| Cycle official profiles | **Unbound** | Assign a shortcut to cycle Lite, Balanced and Max. Clear it to stop cycling. |
+| Cycle custom profiles | **Unbound** | Assign a shortcut to cycle available custom slots. Empty slots are skipped. |
 | Capture source | **Auto** / Final presentation / Evaluated model buffers | Auto captures final presentation unless a separate helper window is explicitly identified. Model buffers show the last evaluated pass's input/output **before** result shaping, transfer, game tone mapping and UI; they are not the displayed game frame. |
 | File format | **PNG** / JPEG / PNG + JPEG | PNG is lossless; JPEG is sized for sharing. HDR captures retain HDR and need an appropriate viewer. |
 | Comparison layout | **Pair** / Pair + side by side | Optional extra side-by-side file: off left, on right. |
@@ -704,9 +704,9 @@ Click a binding and press the key you want. For a combination, hold one or more 
 | JPEG size limit | **10 MB**, **0–50 MB** | Only shown for JPEG output. Zero disables the limit; check export status for oversized images. |
 | Take a screenshot now | Action + status | Same capture request as the screenshot key; wait for completion/status. |
 
-In this development build, on a fresh install or after an explicit reset to defaults, **F10** shows or hides the monitor and **F8** cycles its modes. The two profile actions each need a key and their own switch enabled. Assigning a key does not enable either action.
+On a fresh install or after a reset, **F10** shows or hides the monitor and **F8** cycles its modes.
 
-Upgrading keeps your bindings, including keys you cleared, and your profile-cycling switches. For example, v1.9.1 used **F5** for screenshots and **F11** for the monitor. Even if an older configuration saved only some bindings, upgrading does not take **F10** away from its old action for the monitor. Check the keys shown on this page.
+Upgrading keeps saved bindings, including cleared keys. Previously disabled profile shortcuts stay unbound. If your configuration has no FG shortcut entry, it uses **F7** unless another Nexus action or the ReShade overlay already uses it. A saved zero stays unbound; select **Toggle frame generation** to assign a key.
 
 Final presentation captures the same frame before and after Present NR, without the ReShade overlay, then restores location; **mixed-stage chains do not yet support it**. Model buffers show the last evaluated pass before result edits, game tone mapping and UI, useful for model inspection. Compare motion by moving in gameplay.
 
@@ -1577,8 +1577,8 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 | --- | --- | --- |
 | NR 开关／截图 | **F6／F3** | 切换 NR 或抓取一组对比图。两项需使用不同的键盘快捷键。 |
 | 开关 Nexus 补帧（开发版） | **F7**；可改绑或清除 | 与补帧页的 Nexus 总开关相同。游戏自带或其他模组的补帧由各自控制。若页面提示需要重启，更改将在重启游戏后生效。 |
-| 官方方案轮换 | **未绑定；轮换默认关闭** | 独立开关；在 Lite、Balanced、Max 间轮换。与 NR Nexus 内部其他已启用动作重复绑定时停用，重新绑定后恢复。 |
-| 自定义方案轮换 | **未绑定；轮换默认关闭** | 独立开关；轮换已保存且可用的自定义 Slot，跳过空槽或不可用槽。NR Nexus 内部重复绑定时停用，重新绑定后恢复。 |
+| 官方方案轮换 | **未绑定** | 指定快捷键即可轮换 Lite、Balanced 和 Max；清除绑定即可停用。 |
+| 自定义方案轮换 | **未绑定** | 指定快捷键即可轮换可用的自定义 Slot，自动跳过空槽。 |
 | 捕获来源 | **Auto**／Final presentation／Evaluated model buffers | Auto 默认捕获最终呈现，除非明确识别独立辅助窗口。模型缓冲捕获最后求值层的输入／输出，位于结果、传递、游戏色调映射和 UI **之前**，不是显示帧。 |
 | 文件格式 | **PNG**／JPEG／PNG + JPEG | PNG 无损，JPEG 适合分享；HDR 保留 HDR，需合适查看器。 |
 | 比较布局 | **Pair／成对**；Pair + side by side／另加并排 | 并排额外文件为左关、右开。 |
@@ -1586,9 +1586,9 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 | JPEG 体积上限 | **10 MB**，**0–50 MB** | 仅 JPEG 输出显示；0 不限，过大时检查导出状态。 |
 | 立即截图 | 操作与状态 | 与快捷键同一请求，等待完成状态。 |
 
-本开发版新装或主动恢复默认后，按 **F10** 显示／隐藏监视器，按 **F8** 循环切换模式。两项方案轮换各有独立开关；要使用哪项，就为它指定快捷键并开启对应开关。仅指定快捷键不会开启轮换。
+新装或恢复默认后，**F10** 显示或隐藏监视器，**F8** 切换监视器模式。
 
-升级会保留原键位、已清除的绑定以及两个轮换开关的状态。例如，v1.9.1 的默认截图键和监视器键分别为 **F5** 和 **F11**。即使旧配置只保存了部分键位，升级也不会把原来分配给其他动作的 **F10** 改成监视器键。实际绑定以本页显示为准。
+升级保留已保存的绑定，包括已清除的键；原先关闭的方案轮换保持未绑定。如果旧配置没有补帧快捷键，升级会使用 **F7**，前提是其他 Nexus 动作和 ReShade 菜单未占用它。已保存的 0 保持未绑定；可在“切换 Nexus 补帧”行指定快捷键。
 
 最终呈现捕获同一帧 Present NR 前后的画面，不含 ReShade 覆盖层，之后恢复处理位置；**跨阶段链暂不支持**。模型缓冲是最后求值层在结果编辑、游戏色调映射和 UI 前的输入／输出，适合排查模型；动态效果还需实际移动视角比较。
 
