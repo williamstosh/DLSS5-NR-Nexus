@@ -234,7 +234,7 @@ function Assert-ReleaseParitySourceSection([string]$SourceRoot, [string]$Name, $
     }
 }
 
-function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [string]$PresetRuntime, [string[]]$IniSources, [string]$LookAccumulation, [string]$FgPanel) {
+function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [string]$PresetRuntime, [string[]]$IniSources, [string]$LookAccumulation, [string]$FgPanel, [string]$FgRoute = '') {
     $aliases = @{}
     foreach ($alias in [regex]::Matches("$Config`n$Presets`n$PresetRuntime`n$FgPanel", '\bchar\s+(\w+)\[\]\s*=\s*"([A-Za-z_]\w*)"')) {
         $aliases[$alias.Groups[1].Value] = $alias.Groups[2].Value
@@ -277,8 +277,21 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
         $symbol = $reader.Groups[1].Value
         if ($configSymbols.ContainsKey($symbol)) { $configSymbols[$symbol] }
     })
+    $shortcutLoader = [regex]::Match($Config, '(?s)\bconst auto load_shortcut\s*=.*?\{(?<body>.*?)\r?\n  \};')
+    if ($shortcutLoader.Groups['body'].Value -cmatch 'configuration::Get\(nullptr, kConfigSection, setting\.key,') {
+        foreach ($call in [regex]::Matches($Config, '\bload_shortcut\((\w+),')) {
+            $symbol = $call.Groups[1].Value
+            if (!$configSymbols.ContainsKey($symbol)) { throw "Unresolved shortcut setting: $symbol" }
+            $iniKeys += $configSymbols[$symbol]
+        }
+    }
+    if ($Config -cmatch '(?s)for \(const auto& key : fg_route_config::keys\)\s*\{\s*if \(const auto value = ReadPresentRestoreRaw\(key\.name\)\)') {
+        $table = [regex]::Match($FgRoute, '(?s)constexpr std::array keys\{(?<entries>.*?)\};')
+        if (!$table.Success) { throw 'Cannot identify the persisted frame generation route keys.' }
+        $iniKeys += @([regex]::Matches($table.Groups['entries'].Value, 'Key\{"(\w+)",') | ForEach-Object { $_.Groups[1].Value })
+    }
     $temporalLoader = [regex]::Match($Config,
-        '(?s)\bconst auto read_temporal_setting\s*=\s*\[\]<typename Value>\(const Setting& setting, Value\* output\)\s*\{(?<body>.*?)\r?\n  \};')
+        '(?s)\bconst auto read_temporal_setting\s*=\s*\[[^\]\r\n]*\]<typename Value>\(const Setting& setting, Value\* output\)\s*\{(?<body>.*?)\r?\n  \};')
     if ($temporalLoader.Success -and $temporalLoader.Groups['body'].Value -cmatch '\bReadPresentRestoreRaw\(setting\.key\)') {
         $iniKeys += @(foreach ($reader in [regex]::Matches($Config, '\bread_temporal_setting\(\s*(\w+)\s*,\s*&')) {
             $symbol = $reader.Groups[1].Value
@@ -299,7 +312,7 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
     # Resolve the actual strict INI reader, including indexed ratio settings.
     # A row in the editor alone is insufficient evidence of an INI load.
     $explicitLoader = [regex]::Match($Config,
-        '(?s)\bconst auto load_explicit_setting\s*=\s*\[\]\(const Setting\* setting\)\s*\{(?<body>.*?)\r?\n  \};')
+        '(?s)\bconst auto load_explicit_setting\s*=\s*\[[^\]\r\n]*\]\(const Setting\* setting\)\s*\{(?<body>.*?)\r?\n  \};')
     if ($explicitLoader.Groups['body'].Value -cmatch '\bReadPresentRestoreRaw\(setting->key\)') {
         $symbols = @([regex]::Matches($Config, '\bload_explicit_setting\(&(\w+)\);') |
             ForEach-Object { $_.Groups[1].Value })
@@ -445,7 +458,8 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     $lookAccumulation = Get-Content -LiteralPath (Join-Path $SourceRoot 'look_accumulation_config.hpp') -Raw
     $fgPanel = Get-Content -LiteralPath (Join-Path $SourceRoot 'ui/independent_fg_panel.hpp') -Raw
     $fgPanel += "`n" + (Get-Content -LiteralPath (Join-Path $SourceRoot 'fg_input.hpp') -Raw)
-    $catalog = Get-ReleaseParitySettingCatalog $config $presets $presetRuntime $iniSources $lookAccumulation $fgPanel
+    $fgRoute = Get-Content -LiteralPath (Join-Path $SourceRoot 'fg_route_config.hpp') -Raw
+    $catalog = Get-ReleaseParitySettingCatalog $config $presets $presetRuntime $iniSources $lookAccumulation $fgPanel $fgRoute
     foreach ($directory in $catalog.Keys) {
         $keys = $catalog[$directory]
         foreach ($key in $settings) {
@@ -456,7 +470,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
                     $excluded = '\{\s*\.key\s*=\s*"' + [regex]::Escape($key) +
                         '"\s*,[^{}]*?\.category\s*=\s*FieldRule::EXCLUDED\s*\}'
                     $remaining = [regex]::new($excluded).Replace($presets, '', 1)
-                    if ($remaining -ceq $presets -or (Get-ReleaseParitySettingCatalog $config $remaining $presetRuntime $iniSources $lookAccumulation $fgPanel).presets -ccontains $key) {
+                    if ($remaining -ceq $presets -or (Get-ReleaseParitySettingCatalog $config $remaining $presetRuntime $iniSources $lookAccumulation $fgPanel $fgRoute).presets -ccontains $key) {
                         throw "Applicable or duplicate preset registration found for global formal intent: $key"
                     }
                 }

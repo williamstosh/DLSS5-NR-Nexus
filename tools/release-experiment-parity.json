@@ -854,13 +854,13 @@
     {
       "id": "standalone-nvidia-vfg",
       "state": "ready",
-      "intent": ["NRIndependentFGBackend", "NRIndependentVFGMultiplier", "NRIndependentVFGModel", "NRIndependentVFGPreferDriverPacing", "NRIndependentFGOutputFps", "NRIndependentVFGDynamic", "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentVFGDynamicTargetLimit", "NRIndependentFGDynamicTargetFps"],
+      "intent": ["NRIndependentFGBackend", "NRIndependentVFGMultiplier", "NRIndependentVFGModel", "NRIndependentFGOutputFps", "NRIndependentVFGDynamic", "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentVFGDynamicTargetLimit", "NRIndependentFGDynamicTargetFps"],
       "commands": [],
       "producer": "The saved NVIDIA VFG engine can request the original DX12 or DX11 Bridge window with guide estimation off. The frontend supplies consecutive complete SDR, HDR10 or scRGB colors from that window.",
       "consumer": "The window loads the bundled Maxine runtime or an explicit SDK override and reads the selected model and multiplier. One effect and CUDA stream submit the phases of a source pair in order. Each phase has its own output lifetime and can be presented when its exported GPU writes complete, while later phases are still running. Fixed native DX12 2x can use a dedicated CUDA-in-Graphics context on a supported GPU, with its original independent CUDA context as fallback. Its scRGB path uses 10-bit PQ through Maxine and restores scRGB before presentation. Both generated and base frames use the same physical swapchain.",
-      "success": "Ordinary and DEV share one physical owner, fractional fixed-refresh output budget and source-clock playout. An explicit VFG output limit also paces game frames at the selected multiplier, accounting for time already spent producing and accepting the source. Admission uses the same source and model generation. The physical owner chooses GPU-readable phases or the real base from current readiness and output opportunities. Pixel comparisons are available to offline diagnostics. Busy results retain the unaccepted frame and its copy ownership. The optional NVIDIA flip meter runs on that physical D3D12 queue. Both builds model the same ordered batch against each real slot and confirm driver ownership only after the configured batch's first interpolation is accepted. Normal B acceptance can leave one cold input outstanding for timing with its output closed. A matched DX11 clean scene can prepare CUDA input before the complete base is readable. Physical Present retains the complete base's own producer fence. The paired UI case checks configuration round trips and validation of the engine, multiplier and model in presets.",
+      "success": "Ordinary and DEV share one physical owner, fractional fixed-refresh output budget and source-clock playout. An explicit VFG output limit also paces game frames at the selected multiplier, accounting for time already spent producing and accepting the source. Admission uses the same source and model generation. The physical owner chooses GPU-readable phases or the real base from current readiness and output opportunities. Pixel comparisons are available to offline diagnostics. Busy results retain the unaccepted frame and its copy ownership. Both builds present software-paced groups of two to eight pictures and recognize an external limiter only from physical returns. Normal B acceptance can leave one cold input outstanding for timing with its output closed. A matched DX11 clean scene can prepare CUDA input before the complete base is readable. Physical Present retains the complete base's own producer fence. The paired UI case checks configuration round trips and validation of the engine, multiplier and model in presets.",
       "refusal": "A competing FG owner, an unsupported output format or a mismatched color source prevents generation. The physical owner excludes incomplete GPU exports and uses the known media layer only in its authorized phase. Dynamic generation refuses only the mode with confirmed output allocation failure for the current generator; warmup and busy results do not count as applied or refused modes.",
-      "fallback": "An unconfirmed, declined or expired NVIDIA pacing batch falls back to Nexus pacing. The original window continues with base frames when the SDK or a generated frame is unavailable.",
+      "fallback": "The original window continues with base frames when the SDK or a generated frame is unavailable.",
       "sources": [
         ["dlssnr.hpp", "inline bool RequestedIndependentFgEnabled()"],
         ["dlssnr.hpp", "return UsesVfgGenerator(engine) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0"],
@@ -886,10 +886,8 @@
         ["temporal/standalone_vfg_window.hpp", "choice = playout::Choose(group, {"],
         ["temporal/standalone_vfg_window.hpp", "playout::StaleDriverBaseCost(group, choice,"],
         ["temporal/standalone_vfg_async_window.hpp", "if (feedback.Observe(generated, multiplier, clock, slot.flags, stale)) output_.DiscardStaleDriverCost(clock);"],
-        ["temporal/standalone_vfg_window.hpp", "meter_receipt = flip_meter_.Configure("],
-        ["temporal/standalone_vfg_window.hpp", "started->ReanchorFirst("],
-        ["temporal/standalone_vfg_flip_meter.hpp", "earliest_outputs[index] > display"],
         ["monitor_runtime.hpp", "stream->second.temporal_vfg_pacing.owner"],
+        ["temporal/standalone_vfg_window.hpp", "physical_return_clock_.Observe(probe, previous, called, returned,"],
         ["temporal/standalone_vfg_window.hpp", "batch->ready_values[i - 1] <= completed"],
         ["temporal/standalone_vfg_window.hpp", "Milliseconds(batch->media->PhaseDue(i, batch->multiplier))"],
         ["temporal/standalone_vfg_window.hpp", "ordinal = fixed_clock_.NextAllowed(*ordinal)"],
@@ -901,7 +899,6 @@
         ["temporal/standalone_vfg_async_window.hpp", "output_.PrepareModel(slot.frame, textures, &slot.model_cancelled, std::move(clean_borrow), slot.run)"],
         ["temporal/standalone_vfg_async_window.hpp", "source_cadence_.anchor = SourcePeriodAnchor("],
         ["temporal/standalone_vfg_async_window.hpp", "state.last_window = feedback;"],
-        ["temporal/standalone_vfg_window.hpp", "current_settings_.prefer_driver_pacing && multiplier > vfg::MIN_MULTIPLIER"],
         ["temporal/standalone_vfg_async_window.hpp", "state.delivery = VfgDynamicDeliveryState::BASE_ONLY;"],
         ["temporal_window.hpp", "output_framerate::PublishIndependentVariable(entry->second.application_output, now"],
         ["temporal/standalone_vfg_window.hpp", "frame.media.identified && previous->source.media_clock == frame.media.clock"],
@@ -925,10 +922,11 @@
           "log": "test",
           "existingTrace": true,
           "receipt": "^PASS standalone NVIDIA VFG window evidence=WARP\\+MOCK dev={dev} phase-admission base-retry generated-retry nonblocking gui-retirement resize gpu-ready-phases media-midpoint source-clock-playout$",
-          "scenarios": ["vfg-window-handoff", "vfg-source-clock-playout", "vfg-cold-calibration", "vfg-dynamic-observed-groups"],
+          "scenarios": ["vfg-window-handoff", "vfg-source-clock-playout", "vfg-cold-calibration", "vfg-dynamic-observed-groups", "vfg-software-complete-groups"],
           "expect": {
             "vfg-window-handoff": "^PASS standalone NVIDIA VFG window evidence=WARP\\+MOCK dev={dev} (?<trace>phase-admission base-retry generated-retry nonblocking gui-retirement resize gpu-ready-phases media-midpoint source-clock-playout)$",
             "vfg-source-clock-playout": "^(?<trace>PASS standalone NVIDIA VFG source-clock playout evidence=CPU)$",
+            "vfg-software-complete-groups": "^PASS standalone NVIDIA VFG fixed-slot liveness and late phase evidence=WARP\\+MOCK$",
             "vfg-cold-calibration": "^(?<trace>PASS standalone NVIDIA VFG cold calibration input lifetime evidence=WARP)$",
             "vfg-dynamic-observed-groups": "^(?<trace>PASS standalone NVIDIA VFG dynamic same-source physical receipt replay evidence=CPU)$"
           }
@@ -941,19 +939,16 @@
       "intent": ["NRIndependentXeFGPresentPacing", "NRIndependentXeFGDisplayQueuePriority", "NRIndependentXeFGHighMultiplierPacing"],
       "commands": [],
       "producer": "The ordinary loader reads the saved Intel pacing and display queue priority preferences for the next standalone window creation.",
-      "consumer": "At 3x and 4x the player can select driver-preferred, Intel SDK, NVIDIA driver, or Nexus pacing. The explicit Nexus choice routes Intel-generated frames through the software-paced writer on the original output. The independent 2x receiver keeps its own frame queue and saved timing option. F11 and the settings page read the current output's confirmed interpolation owner.",
+      "consumer": "At 3x through 6x the Intel SDK or Nexus can pace the output. The explicit Nexus choice routes Intel-generated frames through the software-paced writer on the original output. The independent 2x receiver keeps its own frame queue and saved timing option. F11 and the settings page read the current output's confirmed interpolation owner.",
       "success": "Matching early 3x and 4x guide snapshots can be prepared and tagged ahead of the final base dependency. The staged worker waits for the counted SDK range and the real GPU handoff before a physical Present. Confirmed groups use one cadence for each I and B. An interpolation's wait uses its slot deadline. A narrowly timed interpolation can wake early for a bounded active wait through the same target. A later interpolation can use available time while preserving the planned B target and spacing for the remaining outputs. Snapshot reuse follows the corresponding producer and reader retirements.",
       "refusal": "The high-multiplier receiver refuses a full pool without waiting for the old producer. The worker can discard confirmed interpolations that miss their deadlines. The same-chain handoff preserves the base on a refused, unsettled or retrying source. The host accepts a retained retry only after physical Present succeeds.",
-      "fallback": "Driver-preferred keeps Intel pacing when the driver declines a batch. A driver-only refusal finishes any batch already started and preserves base-frame output. The staged presenter retains its existing Normal default and optional High queue priority.",
+      "fallback": "SDK-first Auto can use Nexus when Intel pacing is unavailable. An explicit Intel choice preserves base output on refusal. The staged presenter retains its existing Normal default and optional High queue priority.",
       "sources": [
         ["temporal_window.hpp", "standalone_xefg_present_pacing.load(std::memory_order_relaxed)"],
         ["temporal_window.hpp", "standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed)"],
         ["temporal_client.hpp", "bool snapshot_for_xefg = false"],
         ["temporal/standalone_xefg_dx12.hpp", "const bool split_guides = staged_guides && retain_early"],
         ["temporal/standalone_xefg_direct.hpp", "inline bool Attach(HMODULE image)"],
-        ["temporal/standalone_xefg_direct_meter.hpp", "class DriverMeter : public nvidia_flip_meter::DriverMeter"],
-        ["temporal/driver_nvapi_meter.hpp", "Receipt Configure("],
-        ["temporal/standalone_xefg_direct_gate_pacing.hpp", "CanSkipSdkPace() const"],
         ["temporal/standalone_xefg_output_factory.hpp", "HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd("],
         ["temporal/standalone_xefg_output_factory.hpp", "if ((allow_sdk_queue_relay_ || require_sdk_queue_relay_) && wrap_output_ != nullptr)"],
         ["temporal/standalone_xefg_output.hpp", "HRESULT PresentOutput("],
@@ -973,8 +968,9 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS standalone XeFG bounded output pacing policy$",
-          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "first-gate-readiness", "sdk-native-writer", "sdk-native-admission", "sdk-native-gate-retire", "legacy-pair-pacing-attribution", "sdk-native-frontend-resize", "hot-profile-return", "sdk-native-queue-relay", "full-size-guides-after-retry", "five-state-hot-selection", "software-pacing-hot-selection"],
+          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "sdk-native-writer", "sdk-native-admission", "legacy-pair-pacing-attribution", "sdk-native-frontend-resize", "hot-profile-return", "sdk-native-queue-relay", "full-size-guides-after-retry", "five-state-hot-selection", "independent-intel-xell", "software-pacing-hot-selection"],
           "expect": {
+            "independent-intel-xell": "^PASS XeFG independent Intel output and XeLL evidence=MOCK$",
             "software-pacing-hot-selection": "^PASS standalone XeFG software pacing selection, gate and pending base handoff evidence=WARP\\+MOCK$",
             "bounded-output-cadence": "^PASS standalone XeFG bounded output pacing policy$",
             "five-state-hot-selection": "^PASS standalone XeFG five-state directed selections \\(20\\) evidence=WARP\\+MOCK$",
@@ -982,13 +978,11 @@
             "snapshot-deadline": "^PASS staged DX12 snapshot deadline evidence=WARP\\+MOCK$",
             "early-guide-ownership": "^PASS staged DX12 early guide ownership evidence=WARP\\+MOCK$",
             "sdk-native-first-submit": "^PASS SDK direct first-I submit ownership and Intel fallback evidence=CPU\\+MOCK$",
-            "first-gate-readiness": "^PASS SDK direct first-I readiness feedback and generation isolation evidence=CPU$",
             "sdk-native-writer": "^PASS SDK direct single physical chain across host handoff evidence=WARP\\+MOCK$",
             "sdk-native-admission": "^PASS SDK direct production initialization admission and staged fallback evidence=WARP\\+MOCK$",
             "hot-profile-return": "^PASS hot profile: the 4x to legacy 2x to 4x round trip accepts every application source once$",
             "sdk-native-queue-relay": "^PASS SDK queue relay retains one writer and forwards DXGI results evidence=WARP\\+MOCK$",
             "full-size-guides-after-retry": "^PASS SDK direct retry tags full-resolution guides and submits 3x and 4x staged groups evidence=WARP\\+MOCK$",
-            "sdk-native-gate-retire": "^PASS SDK direct gate retirement waits for physical queue fence evidence=WARP$",
             "legacy-pair-pacing-attribution": "^PASS legacy XeFG 2x confirmed pair preserves copied outputs and clears stale pacing evidence=WARP\\+MOCK$",
             "sdk-native-frontend-resize": "^PASS SDK direct frontend resize retains one writer and separates B-only from 3I\\+B receipts evidence=WARP\\+MOCK$",
             "sdk-native-color-resize": "^PASS SDK direct SDR to HDR10 and repeated PQ preserve the SDK writer through same-description resize evidence=WARP\\+MOCK$"
@@ -1029,10 +1023,10 @@
         },
         {
           "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
-          "receipt": "^PASS XeFG Tensor Core and Streamline startup settings$",
-          "scenarios": ["independent-and-combined-preferences"],
+          "receipt": "^PASS shared XeFG Tensor preference and legacy route isolation$",
+          "scenarios": ["shared-tensor-and-legacy-route-isolation"],
           "expect": {
-            "independent-and-combined-preferences": "^PASS XeFG Tensor Core and Streamline startup settings$"
+            "shared-tensor-and-legacy-route-isolation": "^PASS shared XeFG Tensor preference and legacy route isolation$"
           }
         }
       ]
@@ -1051,7 +1045,7 @@
         ["dlssnr.hpp", "inline constexpr Setting kSetDlssMfgModel{"],
         ["dlssnr.hpp", "inline temporal_backend::dlss_mfg::DynamicOptions ReadDlssMfgDynamic()"],
         ["temporal/dlss_mfg_live_rate.hpp", "constexpr std::optional<uint32_t> ReflexLimit("],
-        ["temporal_window.hpp", "host.SetReflexLimitSource(&ReadStreamlineReflexLimit,"],
+        ["temporal_window.hpp", "host.SetReflexLimitSource(FixedLimit(),"],
         ["temporal_window.hpp", "profile.vsync.status == 0 && profile.vsync.value == driver_game_settings::kVsyncApp,"],
         ["temporal_window.hpp", "overridden ? nullptr : dynamic_source_);"],
         ["temporal/xefg_streamline_host.hpp", "if (dynamic.enabled && !active_dynamic_.enabled && PendingVrrRelease(frame.interpolations)) dynamic = {};"],
@@ -1060,6 +1054,14 @@
         ["temporal/xefg_streamline_host.hpp", "sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn"],
         ["temporal/xefg_streamline_host.hpp", "options.frameLimitUs = limit;"],
         ["temporal/xefg_streamline_provider.hpp", "receipt.requested_phases = count;"],
+        ["temporal_window.hpp", "provider.BindCoreSlot("],
+        ["temporal/xefg_streamline_host.hpp", "HRESULT BeginFrame("],
+        ["temporal/xefg_streamline_host.hpp", "const auto interval = request ? 1u : sync;"],
+        ["temporal/xefg_streamline_host.hpp", "const auto options = request ? flags & ~DXGI_PRESENT_ALLOW_TEARING : flags;"],
+        ["temporal/xefg_streamline_host.hpp", "const auto result = chain->Present(interval, options);"],
+        ["temporal/xefg_streamline_host.hpp", "off.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;"],
+        ["temporal/xefg_streamline_provider.hpp", "ProviderReceipt End("],
+        ["temporal/xefg_streamline_output.hpp", "submission->interpolated ="],
         ["temporal/dlss_mfg_xefg.hpp", "static sl_output::PhaseOutput Acquire("],
         ["temporal/dlss_mfg_reflex_sync.hpp", "copy.maximum = static_cast<uint8_t>(scope->maximum_);"],
         ["fg_native_options.hpp", "const PresentDecisionScope nested(swapchain, flags);"],
@@ -1086,8 +1088,8 @@
         ["ui/independent_fg_panel.hpp", "inline constexpr uint32_t kDlssMfgVfgModel = 2u;"],
         ["dlssnr.hpp", "dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgVfgModel"],
         ["dlssnr.hpp", "dlss_mfg_startup.store("],
-        ["temporal_window.hpp", "const bool independent = IndependentFgEnabledForEngine(engine);"],
-        ["temporal_window.hpp", "const bool use_vfg = independent && UsesVfgGenerator(engine);"],
+        ["temporal_window.hpp", "legacy ? EffectiveIndependentFgEnabled() : IndependentFgEnabledForEngine(engine)"],
+        ["temporal_window.hpp", "const bool use_vfg = independent && (engine == kNvidiaVfgEngine || (dlss_mfg && dlss_model == 2));"],
         ["temporal_window.hpp", "session = NexusStreamlineSession::Acquire(streamline->directory, output_queue,"],
         ["temporal/vk_dlss_mfg.hpp", "create.functions = kStandaloneVfgWindowFunctions;"],
         ["temporal/vk_dlss_mfg.hpp", "delivery_.ObserveWriter(status, SteadyNowNs());"],
@@ -1123,7 +1125,7 @@
         ["temporal/xefg_streamline_provider.hpp", "if (parameters && ColorOnlyTags::RejectUnbound("],
         ["temporal/xefg_streamline_provider.hpp", "list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);"],
         ["temporal_window.hpp", "inline temporal_backend::WindowResult CreateStandaloneDlssMfg("],
-        ["temporal_window.hpp", "if (dlss_mfg_startup.load(std::memory_order_acquire).model == 1)"],
+        ["temporal_window.hpp", "if (legacy || dlss_mfg_startup.load(std::memory_order_acquire).model == 1)"],
         ["temporal_window.hpp", "const auto& profile = StreamlineStartupProfile();"],
         ["temporal_window.hpp", "const bool overridden = profile.mfg.HasOverride();"],
         ["temporal_window.hpp", "SetDynamicControl(dynamic_source_, overridden);"],
@@ -1170,8 +1172,10 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS XeFG Dynamic MFG evidence=WARP\\+MOCK variable phases duplicate rejection recovery$",
-          "scenarios": ["requested-phases"],
+          "scenarios": ["requested-phases", "owned-phase-outputs", "provider-submission-retirement"],
           "expect": {
+            "owned-phase-outputs": "^PASS XeFG Streamline phase outputs evidence=WARP\\+MOCK$",
+            "provider-submission-retirement": "^PASS XeFG provider submission receipts and independent DX12 handoff evidence=WARP\\+MOCK$",
             "requested-phases": "^PASS XeFG Dynamic MFG evidence=WARP\\+MOCK variable phases duplicate rejection recovery$"
           }
         },
@@ -1189,7 +1193,7 @@
     {
       "id": "temporal-reflex-window-input",
       "state": "ready",
-      "intent": ["NRIndependentFGBackend", "NRDLSSMFGModel", "NRIndependentXeFGStreamline", "NRIndependentVFGPreferDriverPacing", "NRIndependentFGOutputFps"],
+      "intent": ["NRIndependentFGBackend", "NRDLSSMFGModel", "NRIndependentFGOutputFps"],
       "commands": [],
       "producer": "Nexus observes completed Streamline Sleep intervals or the independent VFG producer's active frame budget, source submission and removed messages on the game window thread.",
       "consumer": "The game can poll input during an overlapping producer wait. Only the Streamline route consumes a registered PCL ping, once on the source timeline, using the same token as the tags and proxy Present. Source attribution can compare adjacent accepted base images across all three models. Direct DLSS-G can use same-source motion guides when the color format is unavailable or both changes fall below the contrast threshold.",
@@ -1211,7 +1215,7 @@
         ["temporal/reflex_input.hpp", "s.ObserveInput();"],
         ["temporal/reflex_input.hpp", "s.ObserveSleep(sequence, schedule_, previous_idle, idle);"],
         ["temporal/standalone_dlss_mfg.hpp", "slot.input_motion.RecordDirect(session_->host,"],
-        ["temporal/standalone_xefg_dx12.hpp", "slot.input_motion.RecordColor(output_timing_->streamline->host,"],
+        ["temporal/standalone_xefg_dx12.hpp", "InputMotion::Metric::COLOR, request.pair ? &guide : nullptr)"],
         ["temporal/standalone_xefg_dx12.hpp", "host.ObserveInputMotion("],
         ["temporal/standalone_vfg_async_window.hpp", "slot.input_motion.RecordColor("],
         ["temporal/standalone_vfg_async_window.hpp", "host.ObserveInputMotion("],
@@ -1226,58 +1230,6 @@
             "ping-consumption-and-retirement": "^PASS Reflex window ping consumption and retirement evidence=CPU$",
             "motion-guide-sampling": "^PASS Reflex motion guide crop and magnitude evidence=WARP$",
             "adjacent-color-sampling": "^PASS Reflex adjacent base color change evidence=WARP$"
-          }
-        }
-      ]
-    },
-    {
-      "id": "temporal-xefg-streamline",
-      "state": "ready",
-      "intent": ["NRIndependentXeFGStreamline"],
-      "commands": [],
-      "producer": "Nexus requests an owned Streamline host for the physical output. The staged XeFG receiver retains each confirmed interpolation and the matching base, depth and motion until the presentation queue is done. At 2x the presentation queue orders the Intel snapshot and the retained base on their respective producer fences.",
-      "consumer": "The provider supplies XeFG output only to the bound NGX feature, module slot and device. Streamline receives one proxy Present for the base and schedules the recorded phases.",
-      "success": "A complete provider mask and matching successful host report identify a generated group. The output budget uses that count without inventing individual display timestamps. Software CI exercises the provider, retirement, group accounting and refusal paths. Live Streamline, Reflex and displayed cadence require separate native verification.",
-      "refusal": "An unavailable handoff or existing foreign host cannot become a Nexus Streamline session. Missing, disabled and rejected phases do not confirm a generated group.",
-      "fallback": "A safely retired unpublished attempt can retry the saved XeFG pacing preference. A suspended Streamline group retains its base and does not reuse a previous group's interpolation count. An incomplete or rejected provider binding suspends generation for this session.",
-      "sources": [
-        ["dlssnr.hpp", "read_temporal_setting(kSetXeFGStreamline,"],
-        ["temporal_window.hpp", "standalone_xefg_streamline.load("],
-        ["temporal_window.hpp", "provider.BindCoreSlot("],
-        ["temporal/standalone_xefg_present_adapter.hpp", "requested.pacing_mode = sdk::PacingMode::STREAMLINE"],
-        ["temporal/standalone_xefg_dx12.hpp", "inputs->Record("],
-        ["temporal/standalone_xefg_output.hpp", "streamline->Present("],
-        ["temporal/xefg_streamline_host.hpp", "HRESULT BeginFrame("],
-        ["temporal/xefg_streamline_host.hpp", "const auto interval = request ? 1u : sync;"],
-        ["temporal/xefg_streamline_host.hpp", "const auto options = request ? flags & ~DXGI_PRESENT_ALLOW_TEARING : flags;"],
-        ["temporal/xefg_streamline_host.hpp", "const auto result = chain->Present(interval, options);"],
-        ["temporal/xefg_streamline_host.hpp", "off.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;"],
-        ["temporal/standalone_xefg_output.hpp", "group.use_ingress_base = true;"],
-        ["temporal/standalone_xefg_staged_output.hpp", "HRESULT RetireSnapshotWrite("],
-        ["temporal/xefg_streamline_provider.hpp", "ProviderReceipt End("],
-        ["temporal/xefg_streamline_output.hpp", "submission->interpolated ="],
-        ["temporal/standalone_xefg_dx12.hpp", "output_timing_->streamline->Unavailable()"],
-        ["temporal/standalone_xefg_staged_output.hpp", "HRESULT SealPresentation("],
-        ["temporal/standalone_xefg_physical_group.hpp", "streamline_presented_ = streamline_presented;"]
-      ],
-      "cases": [
-        {
-          "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
-          "receipt": "^PASS XeFG Streamline handoff refusal preserves Intel and XeLL evidence=MOCK$",
-          "scenarios": ["managed-handoff-and-fallback", "owned-phase-outputs", "input-retirement", "complete-and-suspended-groups"],
-          "expect": {
-            "managed-handoff-and-fallback": "^PASS XeFG Streamline handoff refusal preserves Intel and XeLL evidence=MOCK$",
-            "owned-phase-outputs": "^PASS XeFG Streamline phase outputs evidence=WARP\\+MOCK$",
-            "input-retirement": "^PASS XeFG Streamline snapshot and guide fence retirement evidence=WARP\\+MOCK$",
-            "complete-and-suspended-groups": "^PASS XeFG Streamline complete and base-only group accounting evidence=CPU$"
-          }
-        },
-        {
-          "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
-          "receipt": "^PASS XeFG Tensor Core and Streamline startup settings$",
-          "scenarios": ["independent-and-combined-preferences"],
-          "expect": {
-            "independent-and-combined-preferences": "^PASS XeFG Tensor Core and Streamline startup settings$"
           }
         }
       ]
@@ -2112,6 +2064,10 @@
     "ini": { "count": 166, "sha256": "E976A04C0D674732F8B4C8333CBF251D33F2570786685E268CE4C904E9C48F85" }
   },
   "nonGameplaySettings": {
+    "ForceShortcutModifiers": { "catalogs": ["ini"], "purpose": "Observe the host INPUT section when matching shortcut modifiers." },
+    "NRToggleFGKey": { "catalogs": ["settings", "presets", "ini"], "purpose": "Assign the frame generation toggle shortcut; the binding alone does not change a route." },
+    "NRIndependentXeFGStreamline": { "catalogs": ["presets", "ini"], "purpose": "Recognize legacy independent XeFG Streamline intent during configuration migration." },
+    "NRIndependentVFGPreferDriverPacing": { "catalogs": ["presets", "ini"], "purpose": "Recognize retired VFG pacing input without applying it to a physical window." },
     "NRNativeGuideSingleView": { "catalogs": ["presets"], "purpose": "Recognize the retired view matching option without applying it to automatic matching." },
     "NRMissingDepthPolicy": { "catalogs": ["presets"], "purpose": "Recognize a retired key in legacy presets without applying it." },
     "NRDepthModelInput": { "catalogs": ["presets"], "purpose": "Recognize a retired DA2 input size in legacy presets without applying it." },

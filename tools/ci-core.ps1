@@ -61,6 +61,17 @@ function Get-CoreCaseReceipt([string]$Case, [string]$Stdout, [string]$Pattern) {
 }
 
 
+function Assert-CoreFgReceipt($Case, [string]$Log, [string]$Variant) {
+    $id = "$($Case.suite)/$($Case.name)"
+    $null = Get-CoreCaseReceipt $id $Log $Case.receipt.Replace('{dev}', $Variant)
+    # A partial window/provider run can print a general receipt without exercising every retained route.
+    if ($Case.suite -cin @('standalone-xefg','standalone-vfg') -and $Case['existingTrace']) {
+        foreach ($scenario in $Case.scenarios) {
+            $null = Get-CoreCaseReceipt "$id/$scenario" $Log $Case.expect[$scenario].Replace('{dev}', $Variant)
+        }
+    }
+}
+
 function Resume-CoreParityFinalization {
     param([string]$PriorDirectory, [string]$Repository, $CurrentContext, $Registration, [hashtable]$Partial, [hashtable]$CompileInputs)
     if (!$PriorDirectory) { return }
@@ -313,7 +324,7 @@ try {
                     $directory = if ($mode -ceq 'Off') { $Off } else { $On }
                     $variant = if ($mode -ceq 'Off') { '0' } else { '1' }
                     $log = Join-Path $directory "$($case.log).stdout.log"
-                    $null = Get-CoreCaseReceipt "$Suite/$($case.name)" $log $case.receipt.Replace('{dev}', $variant)
+                    Assert-CoreFgReceipt $case $log $variant
                 }
             }
             if ($Suite -ceq 'fg-native') {
@@ -442,7 +453,7 @@ try {
                         try {
                             foreach ($case in @($parityCases | Where-Object suite -CEQ $suite)) {
                                 $log = Join-Path $directory "$($case.log).stdout.log"
-                                $null = Get-CoreCaseReceipt "$suite/$($case.name)" $log $case.receipt.Replace('{dev}', '0')
+                                Assert-CoreFgReceipt $case $log '0'
                             }
                         } catch {
                             Write-Host ('Re-running ordinary {0}: {1}' -f $suite,$_.Exception.Message)
@@ -571,7 +582,7 @@ try {
                         foreach ($case in @($parityCases | Where-Object suite -CEQ $suite)) {
                             if ($pair.On.cases -cnotcontains $case.name) { throw "Missing DEV invocation: $($case.name)" }
                             $log = Join-Path $candidate "$($case.log).stdout.log"
-                            $null = Get-CoreCaseReceipt "$suite/$($case.name)" $log $case.receipt.Replace('{dev}', '1')
+                            Assert-CoreFgReceipt $case $log '1'
                         }
                         if ($suite -ceq 'fg-native') {
                             $decisionLog = Join-Path $candidate 'native-present-decision.stdout.log'
