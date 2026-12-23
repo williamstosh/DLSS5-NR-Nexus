@@ -60,22 +60,25 @@ float HdrDarkEditMix(float3 source, float3 delta, float dy, float white, float d
 
 float3 ApplyHdrEditRange(float3 source, float3 current, float3 edited, float current_y,
                          float edited_y, HdrEditRange limits, bool anchor) {
-  if (limits.weight <= 0.0) return source;
-  const float dy = edited_y - current_y;
-  float gain = 1.0;
-  if (limits.weight < 1.0) {
-    const float room = max(0.0, dy >= 0.0 ? limits.upper - current_y : current_y - limits.lower);
-    gain = limits.weight * (room / max(room + limits.weight * abs(dy), 1e-20));
+  float3 result = source;
+  if (limits.weight > 0.0) {
+    const float dy = edited_y - current_y;
+    float gain = 1.0;
+    if (limits.weight < 1.0) {
+      const float room = max(0.0, dy >= 0.0 ? limits.upper - current_y : current_y - limits.lower);
+      gain = limits.weight * (room / max(room + limits.weight * abs(dy), 1e-20));
+    }
+    if (anchor && edited_y < 4.0 * limits.shadow_knee) {
+      // Only darken light above the anchor. The signed target is released too:
+      // outside source shadows an originally valid negative scRGB edit stays intact.
+      const float range = current_y - min(edited_y, 0.0) * limits.shadow_strength;
+      const float editable = saturate((current_y - limits.black_anchor) / max(range, 1e-20));
+      const float release = smoothstep(limits.shadow_knee, 4.0 * limits.shadow_knee, edited_y);
+      gain *= lerp(editable, 1.0, release);
+    }
+    result = gain < 1.0 ? lerp(current, edited, gain) : edited;
   }
-  if (anchor && edited_y < 4.0 * limits.shadow_knee) {
-    // Only darken light above the anchor. The signed target is released too:
-    // outside source shadows an originally valid negative scRGB edit stays intact.
-    const float range = current_y - min(edited_y, 0.0) * limits.shadow_strength;
-    const float editable = saturate((current_y - limits.black_anchor) / max(range, 1e-20));
-    const float release = smoothstep(limits.shadow_knee, 4.0 * limits.shadow_knee, edited_y);
-    gain *= lerp(editable, 1.0, release);
-  }
-  return gain < 1.0 ? lerp(current, edited, gain) : edited;
+  return result;
 }
 
 // Only the new edit spends the remaining range. A neutral pass keeps the
