@@ -7,6 +7,22 @@
 // A separate frame is necessary: the original fixture forces popup geometry
 // every frame and cannot reproduce a user resize followed by a reopen.
 {
+  const auto chord = ui::hotkey::Chord(VK_F6, ui::hotkey::kCtrl);
+  for (const char* key : {"NRToggleKey", "NRScreenshotKey", "NRMonitorKey", "NRMonitorModeKey",
+                          "NRToggleFGKey", "NROfficialCycleKey", "NRCustomCycleKey"}) {
+    const auto* rule = presets::FindRule(key);
+    const Json saved = chord;
+    check(rule && manager::PreviewValue(rule, VK_F6) == runtime::VirtualKeyName(VK_F6)
+              && manager::PreviewValue(rule, saved) == "Ctrl+F6"
+              && manager::PreviewValue(rule, VK_LSHIFT) == "LShift"
+              && manager::PreviewValue(rule, 0) == ui::Tr("Unbound")
+              && saved.is_number_unsigned() && saved.get<uint32_t>() == chord,
+          "preset key previews match the binding buttons without changing the saved numbers");
+  }
+  check(manager::PreviewValue(presets::FindRule("NRToggleKey"), 65535) == "65535"
+            && manager::PreviewValue(presets::FindRule("NROfficialCycleEnabled"), true) == "true",
+        "invalid bindings and profile switches retain their original preset representation");
+
   runtime::ui_language_choice = 1;
   runtime::RefreshUiLanguage();
   ui::SetTheme(ui::ThemeId::CYBER_NEON);

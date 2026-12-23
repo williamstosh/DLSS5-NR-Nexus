@@ -40401,6 +40401,12 @@ inline void DrawSectionDiagnosticsRaw() {
 }
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
+inline std::string CurrentShortcutTip(const ui::PanelText& text, const char* format, const Setting& setting) {
+  char tip[512];
+  std::snprintf(tip, sizeof(tip), text.Tr(format), VirtualKeyName(static_cast<uint32_t>(setting.Get())).c_str());
+  return tip;
+}
+
 // The hotkeys are edge-polled once per frame: by RunLifecycleTick (present,
 // or NGX evaluate while presents starve) during gameplay, and by
 // OnOverlayHotkeys while the overlay is open; the buttons below are the
@@ -40420,7 +40426,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
     rejected_key = interrupted & 0xffffu;
     hotkey_capture_target = interrupted >> 16;
   }
-  const auto hotkey_button = [&text](const char* label, const Setting& setting, uint32_t target) {
+  const auto hotkey_button = [&text](const char* label, const Setting& setting, uint32_t target, const char* tip = nullptr) {
     const bool capturing =
         hotkey_capture_target.load(std::memory_order_relaxed) == target;
     const uint32_t binding = static_cast<uint32_t>(setting.Get());
@@ -40468,7 +40474,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
       ImGui::EndDisabled();
     };
     if (text.modern) {
-      ui::RowLabel(label, ui::text::kRebindTip);
+      ui::RowLabel(label, tip ? tip : ui::text::kRebindTip);
       const std::string shown =
           (capturing ? std::string(ui::Tr("Press a key (Esc cancels)")) : key) + "###"
           + setting.key;
@@ -40477,7 +40483,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
         rejected_key = 0;
         hotkey_capture_target = capturing ? 0 : target;
       }
-      ui::ItemTooltip("%s", ui::Tr(ui::text::kRebindTip));
+      ui::ItemTooltip("%s", tip ? tip : ui::Tr(ui::text::kRebindTip));
       ImGui::SameLine();
       clear_button();
       const auto fallback = static_cast<uint32_t>(setting.fallback);
@@ -40507,6 +40513,7 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
       rejected_key = 0;
       hotkey_capture_target = target;
     }
+    if (tip) ui::ItemTooltip("%s", tip);
     ui::SameLineIfFits(clear_width);
     clear_button();
     draw_capture_hint();
@@ -40514,14 +40521,14 @@ inline void DrawSectionHotkeys(const ui::PanelText& text) {
   hotkey_button(text.Pick("NR Toggle Key", "Toggle NR"), kSetToggleKey, 1);
   hotkey_button(text.Pick("Screenshot Key", "Screenshot"), kSetScreenshotKey, 2);
   ToggleSetting(text, kSetOfficialCycleEnabled, "Enable official profile key",
-                "Recommended F9: Lite, Balanced, Max. Disabled by default. Other software may use the same key.");
+                CurrentShortcutTip(text, "Shortcut: %s. Cycle through the Lite, Balanced and Max profiles.", kSetOfficialCycleKey).c_str());
   hotkey_button("Cycle official profiles", kSetOfficialCycleKey, 3);
   ToggleSetting(text, kSetCustomCycleEnabled, "Enable custom profile key",
-                "Recommended F10: cycle saved, available custom slots. Empty slots are skipped.");
+                CurrentShortcutTip(text, "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", kSetCustomCycleKey).c_str());
   hotkey_button("Cycle custom profiles", kSetCustomCycleKey, 4);
   hotkey_button("Show / hide runtime monitor", kSetMonitorKey, 5);
-  hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6);
-  ui::ItemTooltip("%s", ui::Tr("F8 cycles monitor modes by default. Games, Steam or other overlays may use the same key. Change or unbind it if needed; host input is not blocked."));
+  hotkey_button("Cycle runtime monitor mode", kSetMonitorModeKey, 6,
+                CurrentShortcutTip(text, "Shortcut: %s. Cycle through monitor modes.", kSetMonitorModeKey).c_str());
   hotkey_button("Toggle frame generation", kSetFgToggleKey, 7);
   if (MonitorKeyConflict(monitor_hotkey.load())) {
     ImGui::TextWrapped("%s", ui::Tr("Monitor key conflicts with another shortcut. Choose a different key."));
@@ -41802,7 +41809,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       if (ui::SectionHeader("Runtime monitor", nullptr, "Restore monitor visibility default",
                             AnyModified({kMonitorSettings}), &reset)) {
         ToggleSetting(text, kSetMonitorKeepVisible, "Keep monitor visible after closing the menu",
-            "Default F11 toggles the monitor. Open the menu to move, resize or edit it.");
+            CurrentShortcutTip(text, "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", kSetMonitorKey).c_str());
         DrawSectionMonitorSettings();
       }
       if (reset) ResetSettings({kMonitorSettings});
@@ -41863,7 +41870,7 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
   }
   const auto monitor_binding = monitor_hotkey.load();
   if (ui::DrawStatusSummary(card, snapshot.warnings, snapshot.summary,
-      monitor_binding != 0 && !MonitorKeyConflict(monitor_binding) ? VirtualKeyName(monitor_binding) : "")) ToggleMonitor();
+      !MonitorKeyConflict(monitor_binding) ? VirtualKeyName(monitor_binding) : "")) ToggleMonitor();
   DrawIndependentMonitor(runtime, true);
   ui::SectionGap();
   if (profile_ui::Resetting()) {

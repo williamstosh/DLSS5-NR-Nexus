@@ -3226,6 +3226,45 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                ImGuiMod_Shift, ImGuiMod_Alt}) io.AddKeyEvent(key, down);
         frame();
       };
+      const auto visit_page = [&](fg_panel::Page page) {
+        if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
+          click(find("##nr_pages"));
+        }
+        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+        settle();
+        check(runtime::ui_menu_page == static_cast<int>(page), "shortcut hints use the selected production page");
+      };
+      const auto check_shortcut_hints = [&](const char* nr_key, const char* monitor_key, const char* mode_key) {
+        char mode_tip[512];
+        std::snprintf(mode_tip, sizeof(mode_tip), ui::Tr("Shortcut: %s. Cycle through monitor modes."), mode_key);
+        hover(find("NRMonitorModeKey"), mode_tip, nullptr);
+
+        visit_page(fg_panel::Page::QUALITY);
+        const Item toggle = find("##nr_enable");
+        check(std::ranges::any_of(rendered_text, [&](const auto& item) {
+          return item.window == toggle.window && item.text == nr_key && item.rect.Min.x >= toggle.rect.Max.x
+              && item.rect.Min.y < toggle.rect.Max.y && item.rect.Max.y > toggle.rect.Min.y
+              && item.window->InnerClipRect.Contains(item.rect.GetCenter());
+        }), "the visible hint next to the Quality NR switch shows its current binding");
+
+        const auto monitor = find("status_details");
+        const std::string summary = std::string(ui::Tr("Monitor")) + " · " + monitor_key;
+        check(monitor.label.starts_with(summary) && monitor.window->InnerClipRect.Contains(monitor.rect.GetCenter()),
+              "the top status button displays the current monitor shortcut");
+        click(monitor);
+        check(runtime::monitor_requested.load(), "the top status button opens the production monitor");
+        ImGui::NewFrame();
+        ImGui::LogToBuffer(0);
+        runtime::DrawIndependentMonitor(nullptr, true);
+        const std::string title = std::string(ui::Tr("Runtime monitor")) + " · " + monitor_key + " · " + mode_key;
+        const bool title_drawn = std::string_view(ImGui::GetCurrentContext()->LogBuffer.c_str()).find(title) != std::string_view::npos;
+        ImGui::LogFinish();
+        ImGui::Render();
+        check(title_drawn, "the monitor title renders the current visibility and mode shortcuts");
+        settle();
+        click(find("status_close"));
+        visit_page(fg_panel::Page::ADVANCED);
+      };
       click(find("NRToggleKey"));
       modifiers(true);
       check(runtime::hotkey_capture_target.load() == 1 && settings[0]->Get() == original[0],
@@ -3238,6 +3277,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "real shortcut control records and displays all three modifiers");
       check(GetPrivateProfileIntA(runtime::kConfigSection, settings[0]->key, 0, ".\\ReShade.ini") == chord,
             "the complete chord reaches the isolated INI");
+      click(find("NRMonitorKey"));
+      press(ImGuiKey_M);
+      click(find("NRMonitorModeKey"));
+      press(ImGuiKey_J);
+      check_shortcut_hints("Ctrl+Shift+Alt+K", "M", "J");
       click(find("NRScreenshotKey"));
       modifiers(true);
       press(ImGuiKey_K);
@@ -3365,6 +3409,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && GetPrivateProfileIntA(runtime::kConfigSection, settings[index]->key, 999, ".\\ReShade.ini") == 0,
               "every clear button removes, persists and displays the binding");
       }
+      check_shortcut_hints(ui::Tr("Unbound"), ui::Tr("Unbound"), ui::Tr("Unbound"));
       for (std::size_t index = 0; index < 7; ++index) settings[index]->Store(original[index]);
       settle();
       click(find("NRScreenshotKey"));

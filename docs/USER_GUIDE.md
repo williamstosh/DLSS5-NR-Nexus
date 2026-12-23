@@ -682,7 +682,7 @@ Passes 2–4 retain model strength (1, 0–2), HDR transfer (1, 0–1) and Color
 <a id="en-capture"></a>
 #### Keys and capture
 
-Click a binding and press the key you want. For a combination, hold one or more of **Ctrl**, **Shift** and **Alt**, then press the main key (for example, **Ctrl+Shift+F6**). All seven actions accept keyboard shortcuts only. To bind a modifier by itself, tap and release it without pressing another key. **Esc** or a second click cancels. **Clear** leaves that action unbound, including after a restart. If a shortcut is already assigned to another Nexus action or to the ReShade menu, the recorder identifies the conflict and keeps your original binding. Nexus distinguishes **F6** from **Ctrl+F6**; games and other overlays may still handle the same input. In Red Dead Redemption 2, **F6**, **Ctrl+F6** and **Alt+Shift+F6** all opened Photo Mode in testing. The Bridge Curse likewise toggled fullscreen with **F11**, **Ctrl+F11** and **Alt+Shift+F11**. Choose a different base key for the affected game.
+Click a binding and press the key you want. For a combination, hold one or more of **Ctrl**, **Shift** and **Alt**, then press the main key (for example, **Ctrl+Shift+F6**). All seven actions accept keyboard shortcuts only. To bind a modifier by itself, tap and release it without pressing another key. **Esc** or a second click cancels. **Clear** leaves that action unbound, including after a restart. Shortcut hints on the Quality page, in the monitor and in Advanced update immediately when you rebind or clear a key. If a shortcut is already assigned to another Nexus action or to the ReShade menu, the recorder identifies the conflict and keeps your original binding. Nexus distinguishes **F6** from **Ctrl+F6**; games and other overlays may still handle the same input. In Red Dead Redemption 2, **F6**, **Ctrl+F6** and **Alt+Shift+F6** all opened Photo Mode in testing. The Bridge Curse likewise toggled fullscreen with **F11**, **Ctrl+F11** and **Alt+Shift+F11**. Choose a different base key for the affected game.
 
 | Control | Default / choices or range | Use |
 | --- | --- | --- |
@@ -1555,7 +1555,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 <a id="zh-capture"></a>
 #### 快捷键与截图
 
-点击当前键位，再按想用的键。要改成组合键，先按住 **Ctrl、Shift、Alt** 中的一个或多个，再按主键，例如 **Ctrl+Shift+F6**。七项操作都只接受键盘快捷键。要单绑一个修饰键，单独轻按并松开即可。按 **Esc** 或再次点击可取消。点击**清除**即可取消该项绑定，重启后仍然有效。若新键已被其他 Nexus 操作或 ReShade 菜单使用，录入时会提示占用者，并保留原键位。Nexus 会区分 **F6** 和 **Ctrl+F6**；游戏或其他覆盖层仍可能响应相同的按键。实测《荒野大镖客：救赎 2》中，**F6**、**Ctrl+F6** 和 **Alt+Shift+F6** 都会打开游戏拍照模式，《女鬼桥》里，**F11**、**Ctrl+F11** 和 **Alt+Shift+F11** 也都会切换全屏。遇到这种情况，请为该游戏换一个主键。
+点击当前键位，再按想用的键。要改成组合键，先按住 **Ctrl、Shift、Alt** 中的一个或多个，再按主键，例如 **Ctrl+Shift+F6**。七项操作都只接受键盘快捷键。要单绑一个修饰键，单独轻按并松开即可。按 **Esc** 或再次点击可取消。点击**清除**即可取消该项绑定，重启后仍然有效。改键或清除后，画质页、监视器和高级页中的快捷键提示会立即更新。若新键已被其他 Nexus 操作或 ReShade 菜单使用，录入时会提示占用者，并保留原键位。Nexus 会区分 **F6** 和 **Ctrl+F6**；游戏或其他覆盖层仍可能响应相同的按键。实测《荒野大镖客：救赎 2》中，**F6**、**Ctrl+F6** 和 **Alt+Shift+F6** 都会打开游戏拍照模式，《女鬼桥》里，**F11**、**Ctrl+F11** 和 **Alt+Shift+F11** 也都会切换全屏。遇到这种情况，请为该游戏换一个主键。
 
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |

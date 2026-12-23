@@ -578,10 +578,9 @@ inline constexpr const char* kHookPresentDx11Foreign =
 
 // Under Stack passes, both layouts (through v8.0.2 in Raw details only).
 
-// The HUD pill's second line (U4): where the details are, and the one key
-// that silences it.  %s: the overlay tab's name, then the toggle key.
+// HUD details location and current NR toggle binding (or the unbound label).
 inline constexpr const char* kHudHint =
-    "Details: the %s tab in ReShade's overlay.  %s turns Neural Rendering off.";
+    "Details: the %s tab in ReShade's overlay. NR toggle shortcut: %s.";
 
 // The issue notice (rc11): the HUD's corner note when a health ledger
 // warning starts, under the warning's own title.  %u: the other active
@@ -597,7 +596,7 @@ inline constexpr const char* kHudPositionTip =
     "Vertical: 0% top, 100% bottom. Default: top center (50%, 0%).";
 inline constexpr const char* kIssueNoticesTip =
     "Shows NR activation, warning and issue notices on the game screen. "
-    "Turning this off hides all on-screen notices; Home status and diagnostics remain available.";
+    "Status and diagnostics stay available in the Nexus menu when notices are off.";
 
 // The first-run welcome (U5), shown under the status card until dismissed.
 inline constexpr const char* kWelcomeTitle = "Welcome to " NR_NEXUS_NAME;

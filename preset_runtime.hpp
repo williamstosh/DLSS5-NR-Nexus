@@ -128,6 +128,11 @@ inline bool InScope(const presets::FieldRule& rule, presets::Scope scope, unsign
          && (rule.pass == 0 || rule.pass <= passes);
 }
 
+inline bool IsHotkeyBindingField(std::string_view key) {
+  return key == "NRToggleKey" || key == "NRScreenshotKey" || key == "NROfficialCycleKey" || key == "NRCustomCycleKey"
+      || key == "NRMonitorKey" || key == "NRMonitorModeKey" || key == "NRToggleFGKey";
+}
+
 inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   const std::string_view key(rule.key);
   if (key == "UiTheme") {
@@ -175,8 +180,7 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   if (!std::isfinite(number) || number < rule.minimum || number > rule.maximum) {
     return false;
   }
-  if (key == "NRToggleKey" || key == "NRScreenshotKey" || key == "NROfficialCycleKey" || key == "NRCustomCycleKey"
-      || key == "NRMonitorKey" || key == "NRMonitorModeKey" || key == "NRToggleFGKey") {
+  if (IsHotkeyBindingField(key)) {
     return number == 0
         || (std::floor(number) == number && ui::hotkey::ValidBinding(static_cast<uint32_t>(number)));
   }
@@ -1107,6 +1111,9 @@ inline bool Dirty() {
 inline std::string PreviewValue(const presets::FieldRule* rule, const Json& value) {
   if (rule) {
     const std::string_view key(rule->key);
+    if (IsHotkeyBindingField(key) && ValidateValue(*rule, value)) {
+      return VirtualKeyName(value.get<uint32_t>());
+    }
     if ((key == kSetVideoSrMode.key || key == kSetVideoSrStrength.key || key == kSetVideoSrVulkanInput.key)
         && ValidateValue(*rule, value)) {
       const auto number = value.get<uint32_t>();

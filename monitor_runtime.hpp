@@ -1680,11 +1680,9 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   monitor_snapshot.monitor.history = (record_history ? &monitor_history.values : nullptr);
   monitor_snapshot.monitor.now_ns = SteadyNowNs();
   const auto binding = monitor_hotkey.load();
-  monitor_snapshot.monitor.hotkey = (binding != 0 && !MonitorKeyConflict(binding)
-      ? VirtualKeyName(binding) : "");
+  monitor_snapshot.monitor.hotkey = (MonitorKeyConflict(binding) ? "" : VirtualKeyName(binding));
   const auto mode_binding = monitor_mode_key.load();
-  monitor_snapshot.monitor.mode_hotkey = (mode_binding != 0 && !MonitorModeKeyConflict(mode_binding)
-      ? VirtualKeyName(mode_binding) : "");
+  monitor_snapshot.monitor.mode_hotkey = (MonitorModeKeyConflict(mode_binding) ? "" : VirtualKeyName(mode_binding));
   if (interactive && !ui_monitor_was_interactive) ImGui::SetNextWindowFocus();
   ui_monitor_was_interactive = interactive;
   const auto actions = ui::DrawRuntimeMonitor(snapshot.monitor, &ui_runtime_monitor_state, nullptr, interactive, true);

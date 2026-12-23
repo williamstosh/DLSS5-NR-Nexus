@@ -1061,12 +1061,10 @@ inline const char* CaptureNote(const std::string& result) {
 }
 
 // The report, drawn under the status card and the health ledger's issue
-// list: the button while closed, the current step otherwise.  The capture is
-// named by the key that takes it (NRScreenshotKey), not a fixed F5.
+// list: the button while closed, the current step otherwise.
 inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
   using issue_report::Step;
   const Step at = issue_report::step.load();
-  const std::string capture_key = VirtualKeyName(screenshot_hotkey.load());
   if (at == Step::kClosed) {
     // With a ledger warning active the button names it, and the report
     // carries the row that asked.
@@ -1129,9 +1127,8 @@ inline void DrawIssueReport(reshade::api::effect_runtime* runtime) {
       case Step::kCapturing: {
         ImGui::TextUnformatted(ui::Tr("Step 2 of 3: capturing"));
         ImGui::TextDisabled(
-            ui::Tr("Taking a capture (%s). Keep playing: a menu or loading screen has no NR"
-                   " frame to capture."),
-            capture_key.c_str());
+            ui::Tr("Capturing automatically. Screenshot shortcut: %s. Keep playing until a frame with NR is captured."),
+            VirtualKeyName(screenshot_hotkey.load()).c_str());
         const int64_t timeout_ms = issue_report::test_timeout_ms > 0
                                        ? issue_report::test_timeout_ms
                                        : issue_report::kCaptureTimeoutMs;
