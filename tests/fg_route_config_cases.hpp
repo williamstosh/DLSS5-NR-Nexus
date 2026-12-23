@@ -16,12 +16,49 @@ void CheckRawCompatibility(Check check) {
     const routes::Capability yes{routes::Support::SUPPORTED, routes::Reason::NONE, 5, routes::Support::SUPPORTED};
     const routes::RouteCapabilities actual{.streamline = yes, .nexus = yes};
     const auto algorithm = routes::Algorithm::VFG;
-    const Route prior{.backend = 3, .model = 1};
+    const Route prior{.backend = 2, .model = 1};
     const auto wanted = demand::Read(raw, prior, algorithm).demand;
     const auto compatible = demand::RecommendationCapabilities(raw, prior, algorithm, actual);
     check(routes::Recommend(algorithm, compatible, wanted).method == routes::Method::NEXUS
               && routes::Check(algorithm, routes::Method::STREAMLINE, actual, demand::ForMethod(raw, algorithm, routes::Method::STREAMLINE)).support == routes::Support::SUPPORTED,
           "recommendation keeps the saved VFG 4x and SL 2x groups separate; explicit Streamline remains available");
+  }
+  {
+    namespace routes = renodx::addons::dlss5::fg_route_recommendation;
+    namespace demand = renodx::addons::dlss5::fg_route_demand;
+    // Reproduce switching from XeSS SL to VFG SL with a dormant VFG software
+    // Auto group, then reading the unfinished selection at cold startup.
+    Raw raw{{"NRIndependentFGBackend", "3"}, {"NRDLSSMFGModel", "1"},
+            {"NRDLSSMFGMultiplier", "3"}, {"NRIndependentVFGMultiplier", "3"},
+            {"NRIndependentVFGDynamic", "1"}, {"NRIndependentXeFGFrames", "2"}};
+    const auto prior = Decode(raw).route;
+    const auto vfg = routes::Algorithm::VFG;
+    const auto wanted = demand::Read(raw, prior, vfg);
+    check(!wanted.independent && wanted.demand.multiplier == 3 && !wanted.demand.software_auto
+          && demand::Matches(raw, prior, vfg, routes::Method::STREAMLINE),
+          "SL model switch keeps shared fixed rate instead of dormant VFG software Auto");
+    const routes::Capability yes{routes::Support::SUPPORTED, routes::Reason::NONE, 5, routes::Support::SUPPORTED};
+    const routes::RouteCapabilities unknown_sl{.nexus = yes};
+    auto best = routes::Recommend(vfg, unknown_sl, wanted.demand);
+    check(best.method == routes::Method::STREAMLINE && best.support == routes::Support::UNKNOWN,
+          "unobserved target SL capability remains a pending recommendation, not a lower saved route");
+    const routes::RouteCapabilities confirmed_sl{.streamline = yes, .nexus = yes};
+    best = routes::Recommend(vfg, demand::RecommendationCapabilities(raw, prior, vfg, confirmed_sl), wanted.demand);
+    check(best.method == routes::Method::STREAMLINE && best.support == routes::Support::SUPPORTED,
+          "supported target SL wins when switching models");
+    raw[PENDING_EDIT] = PendingEdit(raw, 2, "current-game");
+    const auto restart = Decode(raw, "current-game");
+    check(restart.pending_algorithm == 2 && demand::Matches(raw, restart.route, vfg, routes::Method::STREAMLINE),
+          "cold startup preserves the selected algorithm and SL trial routing");
+    Overlay(&raw, {{PENDING_EDIT, std::nullopt}, {"NRIndependentFGBackend", "3"}, {"NRDLSSMFGModel", "2"}});
+    const auto completed = Decode(raw, "current-game");
+    check(completed.explicit_route && !completed.pending_algorithm && completed.route == Route{3,2}
+          && raw.at("NRIndependentVFGDynamic") == "1",
+          "saved VFG SL survives reload and retains independent software Auto");
+    raw["NRIndependentFGBackend"] = "2";
+    const auto local = demand::Read(raw, Decode(raw).route, vfg);
+    check(local.independent && local.demand.software_auto,
+          "explicit independent VFG continues using its own software Auto group");
   }
   {
     Raw source{{"NRIndependentFGBackend", "0"}, {"NRIndependentVFGMultiplier", "8"}};

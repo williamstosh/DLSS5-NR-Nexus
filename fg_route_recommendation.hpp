@@ -70,6 +70,9 @@ constexpr Recommendation Recommend(Algorithm algorithm, const RouteCapabilities&
     if (!Offers(algorithm, method)) continue;
     auto candidate = Check(algorithm, method, table, demand);
     if (candidate.support == Support::SUPPORTED) return candidate;
+    // The target SL model may not own a window yet. A confirmed lower-priority
+    // writer is not evidence that the requested SL model is unavailable.
+    if (method == Method::STREAMLINE && candidate.support == Support::UNKNOWN) return candidate;
     if (candidate.support == Support::UNKNOWN && result.support != Support::UNKNOWN) result = candidate;
     else if (method == result.method) result = candidate;
   }

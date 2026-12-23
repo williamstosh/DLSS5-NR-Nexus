@@ -22,8 +22,9 @@ inline Selection Read(const fg_route_config::Raw& raw, fg_route_config::Route ro
   const auto local_fixed = (xe ? (count ? std::optional(*count + 1) : std::nullopt)
                                : Number(raw, "NRIndependentVFGMultiplier", 2, 8));
   const auto local_auto = Number(raw, xe ? "NRIndependentXeFGDynamic" : "NRIndependentVFGDynamic", 0, 1);
-  const bool active_mfg = route.backend == 3 && route.model == (xe ? 1u : 2u);
-  if ((xe || vfg) && (route.backend != 3 || (!active_mfg && (local_fixed || local_auto)))) {
+  // All three models in B=3 share the active SL rate group. Dormant independent
+  // Auto/fixed settings must not redirect a model switch to another writer.
+  if ((xe || vfg) && route.backend != 3) {
     const bool dynamic = local_auto.value_or(0) != 0;
     const auto maximum = Number(raw, xe ? "NRIndependentXeFGDynamicMaxMultiplier" : "NRIndependentVFGDynamicMaxMultiplier",
                                 2, xe ? 6u : 8u);

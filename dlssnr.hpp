@@ -38300,10 +38300,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         std::array<const char*, 3> labels{};
         size_t count = 0;
         int current = -1;
-        const bool awaiting_choice = storage->GetInt(pending_id, -1) >= 0;
+        // A pending recommendation names its proposed method; the pending
+        // status above distinguishes it from a saved or adopted route.
         for (auto method : {routes::Method::STREAMLINE, routes::Method::INTEL_SDK, routes::Method::NEXUS}) {
           if (!routes::Offers(algorithm, method)) continue;
-          if (!awaiting_choice && method == requested_method) current = static_cast<int>(count);
+          if (method == requested_method) current = static_cast<int>(count);
           methods[count] = method;
           labels[count++] = name(method);
         }
@@ -38319,7 +38320,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         if (storage->GetInt(pending_id, -1) < 0) ImGui::TextUnformatted(ui::Tr(name(only)));
         else if (ImGui::SmallButton(ui::Tr(name(only))) && apply(algorithm, only, false)) storage->SetInt(pending_id, -1);
       }
-      const auto selected = routes::Check(algorithm, requested_method, caps, demand);
+      const auto method_demand = [&] {
+        const std::shared_lock lock(fg_route_state.mutex);
+        return fg_route_demand::ForMethod(fg_route_state.raw, algorithm, requested_method);
+      }();
+      const auto selected = routes::Check(algorithm, requested_method, caps, method_demand);
       if (selected.support != routes::Support::SUPPORTED) {
         constexpr std::array reasons{"Unconfirmed", "Pending confirmation", "Required runtime or device unavailable",
             "Unsupported color format", "Incompatible input", "Incompatible window", "The selected multiplier is unsupported on this device.",

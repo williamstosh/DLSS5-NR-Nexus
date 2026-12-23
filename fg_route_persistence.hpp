@@ -235,10 +235,7 @@ inline bool CompletePendingFgRoute(uint64_t revision, fg_route_recommendation::A
 inline bool SaveFgRouteSelection(fg_route_config::Route route, std::optional<uint32_t> intel_pacing = {}) {
   if (route.backend > 3 || route.model > 2 || (intel_pacing && (route.backend != 1 || !fg_route_config::ValidPacing(*intel_pacing)))) return false;
   auto changes = FgRouteSelectionChanges(route, intel_pacing);
-  if (fg_render_callback) {
-    QueueFgEdit(std::move(changes));
-    return true;
-  }
+  if (fg_render_callback) return QueueFgEdit(std::move(changes));
   if (!WriteFgRouteGroup(std::move(changes))) return false;
   return true;
 }
