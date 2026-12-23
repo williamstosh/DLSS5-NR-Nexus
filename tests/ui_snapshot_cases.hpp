@@ -1288,6 +1288,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         io.DisplaySize = ImVec2(panel_width, panel_height);
         ImGui::SetScrollY(settings, 0.f);
       }
+      if (!fitted || settings->Scroll.y > 1.f)
+        std::fprintf(stderr, "capture=%s page=%d height=%.0f child=%s inner=%.0f content=%.0f scroll=%.0f max=%.0f\n",
+                     scenario.id.c_str(), runtime::ui_menu_page, panel_height, settings->Name, settings->InnerRect.GetHeight(),
+                     settings->ContentSize.y, settings->Scroll.y, settings->ScrollMax.y);
       check(fitted && settings->Scroll.y <= 1.f, "full-height snapshot did not settle without scrolling");
       check(settings->DC.CursorMaxPos.y <= settings->InnerRect.Max.y + 1.f, "snapshot bottom controls are clipped");
     };
