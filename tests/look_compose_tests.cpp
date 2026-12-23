@@ -361,7 +361,7 @@ float Sample(const std::vector<float>& p, float x, float y) {
 
 int wmain(int argc, wchar_t** argv) {
   try {
-    Check(argc == 3, "supply Compose and selector shader paths");
+    Check(argc == 4, "supply Compose, selector and HDR Resolve program paths");
     ComPtr<ID3D12Debug> debug;
     Check(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))), "mandatory D3D12 debug layer");
     debug->EnableDebugLayer();
@@ -740,12 +740,7 @@ int wmain(int argc, wchar_t** argv) {
     Check((range_history[kTarget * 3 + 2] & (1u << 31u)) == 0u, "range rejection clears edit-valid history");
     std::cout << "WARP chain physical format: FP16=" << float_value << ", UNORM exact RGBA Raw\n";
     // Captured FP16 inputs reach the normal Resolve entry without model calls or a CPU codec replica.
-    const auto resolve_path = std::filesystem::path(argv[1]).parent_path() / "v6_resolve.cs_5_1.hlsl";
-    const HRESULT resolve_compile = D3DCompileFromFile(resolve_path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-        "main", "cs_5_1", D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, bytes.ReleaseAndGetAddressOf(),
-        diagnostics.ReleaseAndGetAddressOf());
-    if (diagnostics) std::cerr << static_cast<const char*>(diagnostics->GetBufferPointer()) << '\n';
-    Check(SUCCEEDED(resolve_compile), "production HDR Resolve compile");
+    Check(SUCCEEDED(D3DReadFileToBlob(argv[3], bytes.ReleaseAndGetAddressOf())), "production HDR Resolve DXBC");
     const D3D12_DESCRIPTOR_RANGE resolve_ranges[]{
         {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 6},
         {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = 1}};

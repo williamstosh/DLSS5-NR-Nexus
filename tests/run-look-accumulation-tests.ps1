@@ -76,7 +76,15 @@ try {
     }
     $composeLog = Join-Path $OutputDirectory 'compose-warp.log'
     Register-TestFixtureExecutable $OutputDirectory $composeExe
-    & $composeExe $composeShader $selectorShader *> $composeLog
+    # Build Resolve with the ordinary target's FXC flags; the WARP inputs exercise its actual DXBC.
+    $resolveSource = Join-Path $root 'shaders/v6_resolve.cs_5_1.hlsl'
+    $resolveObject = Join-Path $OutputDirectory 'v6_resolve.cso'
+    $fxc = Join-Path $env:WindowsSdkDir ("bin/{0}/x64/fxc.exe" -f $env:WindowsSDKVersion.TrimEnd('\'))
+    Register-TestDisposable $OutputDirectory $resolveObject 'compiler-intermediate'
+    & $fxc $resolveSource -T cs_5_1 /D __SHADER_TARGET_MAJOR=5 /D __SHADER_TARGET_MINOR=1 /nologo /O3 /Qstrip_reflect -E main -Fo $resolveObject *> (Join-Path $OutputDirectory 'compile-resolve.log')
+    if ($LASTEXITCODE -ne 0) { throw "Production HDR Resolve compilation failed: $OutputDirectory/compile-resolve.log" }
+    $resolveHash = (Get-FileHash -LiteralPath $resolveObject).Hash
+    & $composeExe $composeShader $selectorShader $resolveObject *> $composeLog
     if ($LASTEXITCODE -ne 0) { throw "Look Compose execution failed: $composeLog" }
 
     foreach ($p in $hashes.Keys) {
@@ -92,6 +100,7 @@ try {
         sharedShaderSha256=$hashes[(Join-Path $root 'shaders/look_accumulation.hlsli')]
         logSha256=(Get-FileHash -LiteralPath $log).Hash
         composeExecutableSha256=(Get-FileHash -LiteralPath $composeExe).Hash
+        resolveBytecodeSha256=$resolveHash
         composeLogSha256=(Get-FileHash -LiteralPath $composeLog).Hash
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'result.json') -Encoding utf8
     $outcome = 'Passed'
