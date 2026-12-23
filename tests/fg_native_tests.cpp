@@ -1866,8 +1866,10 @@ int main(int argc, char** argv) {
       }
       release_sleep.set_value();
       Check(simulation.get() == sl::Result::eOk && in_sleep, "native sleep reached and released");
-      Check(render.get() == sl::Result::eOk && forwarded == 2 && finished_while_asleep,
-            "native options must finish before native sleep is released");
+      if (render.get() != sl::Result::eOk || forwarded != 2 || !finished_while_asleep) {
+        std::cerr << "FAIL native options must finish before native sleep is released\n";
+        return 2;
+      }
       return 0;
     }, "CPU");
   }
