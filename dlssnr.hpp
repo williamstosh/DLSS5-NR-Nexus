@@ -30170,13 +30170,20 @@ inline std::string VirtualKeyName(uint32_t binding) {
   if (binding & ui::hotkey::kAlt) prefix += "Alt+";
   const uint32_t virtual_key = ui::hotkey::Base(binding);
   if (virtual_key == VK_SNAPSHOT) return prefix + "Print Screen";
-  char name[64] = {};
-  const UINT scan_code =
-      MapVirtualKeyA(static_cast<UINT>(virtual_key), MAPVK_VK_TO_VSC);
-  if (scan_code != 0
-      && GetKeyNameTextA(scan_code << 16, name, static_cast<int>(sizeof(name))) > 0
-      && name[0] != '\0') {
-    return prefix + name;
+  // Windows may return the same scan code for a navigation key and its keypad
+  // counterpart. GetKeyNameText distinguishes them using the extended-key bit.
+  const UINT scan_code = (virtual_key == VK_PAUSE ? 0x45u : MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC_EX));
+  const bool extended = (scan_code >> 8) == 0xe0 || (virtual_key >= VK_PRIOR && virtual_key <= VK_DOWN)
+                        || virtual_key == VK_INSERT || virtual_key == VK_DELETE || virtual_key == VK_NUMLOCK;
+  if (scan_code != 0) {
+    const LONG key_data = static_cast<LONG>((scan_code & 0xffu) << 16) | (extended ? 1L << 24 : 0L);
+    wchar_t name[64]{};
+    const int length = GetKeyNameTextW(key_data, name, static_cast<int>(std::size(name)));
+    if (length > 0) {
+      char utf8[3 * std::size(name)]{};
+      const int bytes = WideCharToMultiByte(CP_UTF8, 0, name, length, utf8, sizeof(utf8), nullptr, nullptr);
+      if (bytes > 0) return prefix.append(utf8, static_cast<size_t>(bytes));
+    }
   }
   return prefix + "VK " + std::to_string(virtual_key);
 }

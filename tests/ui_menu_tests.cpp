@@ -1272,6 +1272,41 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       std::puts("PASS production Intel FG and XeLL request mapping");
     }
 
+    {
+      const auto windows_name = [&](UINT scan, bool extended) {
+        wchar_t wide[128]{};
+        const LONG lparam = static_cast<LONG>((scan & 0xffu) << 16) | (extended ? 1L << 24 : 0L);
+        const int length = GetKeyNameTextW(lparam, wide, static_cast<int>(std::size(wide)));
+        std::string name;
+        check(length > 0 && renodx::addons::dlss5::unicode_input::internal::WideToUtf8(
+                  {wide, static_cast<size_t>(length)}, &name),
+              "Windows supplies a UTF-8 name for the fixture's physical key");
+        return name;
+      };
+      const auto check_pair = [&](ImGuiKey main_key, UINT main_vk, const std::string& main_name,
+                                  ImGuiKey pad_key, UINT pad_vk, const std::string& pad_name) {
+        check(runtime::VkFromImGuiKey(main_key) == main_vk && runtime::VkFromImGuiKey(pad_key) == pad_vk,
+              "shortcut capture preserves separate main and keypad virtual keys");
+        check(main_name != pad_name && runtime::VirtualKeyName(main_vk) == main_name
+                  && runtime::VirtualKeyName(pad_vk) == pad_name,
+              "main and keypad shortcuts display their distinct Windows key names");
+        check(runtime::VirtualKeyName(ui::hotkey::Chord(main_vk, ui::hotkey::kCtrl)) == "Ctrl+" + main_name
+                  && runtime::VirtualKeyName(ui::hotkey::Chord(pad_vk, ui::hotkey::kCtrl)) == "Ctrl+" + pad_name,
+              "adding Ctrl retains the identity of both physical keys");
+      };
+      check_pair(ImGuiKey_Home, VK_HOME, windows_name(0x47, true),
+                 ImGuiKey_Keypad7, VK_NUMPAD7, windows_name(0x47, false));
+      check_pair(ImGuiKey_LeftArrow, VK_LEFT, windows_name(0x4b, true),
+                 ImGuiKey_Keypad4, VK_NUMPAD4, windows_name(0x4b, false));
+      check_pair(ImGuiKey_Insert, VK_INSERT, windows_name(0x52, true),
+                 ImGuiKey_Keypad0, VK_NUMPAD0, windows_name(0x52, false));
+      check_pair(ImGuiKey_Delete, VK_DELETE, windows_name(0x53, true),
+                 ImGuiKey_KeypadDecimal, VK_DECIMAL, windows_name(0x53, false));
+      check_pair(ImGuiKey_Slash, VK_OEM_2, windows_name(MapVirtualKeyW(VK_OEM_2, MAPVK_VK_TO_VSC), false),
+                 ImGuiKey_KeypadDivide, VK_DIVIDE, windows_name(0x35, true));
+      std::puts("PASS localized navigation and keypad shortcut names, including Ctrl chords");
+    }
+
     const auto load_monitor_session = [&](const std::string& values) {
       runtime::monitor_visibility_initialized = false;
       load_theme_case((section + "UiTheme=cyber_neon\n" + values).c_str(), ui::ThemeId::CYBER_NEON);
