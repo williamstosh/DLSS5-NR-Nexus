@@ -2804,13 +2804,19 @@ struct IndependentFgSavedState {
 };
 inline IndependentFgSavedState independent_fg_saved;
 
+struct LegacyFgDelivery {
+  uint64_t revision;
+  fg_route_config::LegacyMfgCandidate candidate;
+  std::shared_ptr<const std::atomic_bool> window_valid;
+};
+
 struct FgRouteState {
   std::shared_mutex mutex;
   fg_route_config::Raw disk;
   fg_route_config::Raw raw;
   fg_route_config::Changes recovery;
   fg_route_config::Intent intent;
-  std::optional<std::pair<uint64_t, fg_route_config::LegacyMfgCandidate>> delivery;
+  std::optional<LegacyFgDelivery> delivery;
   std::atomic_uint64_t revision{0};
   std::atomic_uint64_t promoted_revision{0};
   bool writable = false;
@@ -2837,13 +2843,15 @@ inline bool LegacyFgRoutePromoted(uint64_t original_revision) {
 
 // The output owner checks window generation, ownership and actual delivery.
 // A receipt only schedules work. INI access runs on the existing disk worker.
-inline bool ConfirmLegacyFgRoute(uint64_t revision, const fg_route_config::LegacyMfgCandidate& candidate) {
+inline bool ConfirmLegacyFgRoute(uint64_t revision, const fg_route_config::LegacyMfgCandidate& candidate,
+                                 std::shared_ptr<const std::atomic_bool> window_valid = {}) {
   std::unique_lock lock(fg_route_state.mutex);
   if (!fg_route_state.writable || !CurrentFgRouteRevision(revision) || !fg_route_state.intent.legacy_xefg_streamline) return false;
   auto allowed = fg_route_state.intent.candidate;
   if (allowed.linked_limit_fps == candidate.limit_fps) allowed.limit_fps = candidate.limit_fps;
   if (candidate != allowed) return false;
-  fg_route_state.delivery = std::pair{revision, candidate};
+  if (window_valid && !window_valid->load(std::memory_order_acquire)) return false;
+  fg_route_state.delivery = LegacyFgDelivery{.revision = revision, .candidate = candidate, .window_valid = std::move(window_valid)};
   lock.unlock();
   const std::unique_lock saved_lock(independent_fg_saved.mutex);
   ++independent_fg_saved.revision;
@@ -34453,7 +34461,7 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
       delivery = std::exchange(fg_route_state.delivery, std::nullopt);
     }
     if (delivery) {
-      const auto& [request, candidate] = *delivery;
+      const auto& [request, candidate, window_valid] = *delivery;
       fg_route_config::Changes writes{{"NRIndependentFGBackend", "3"}, {"NRDLSSMFGModel", "1"},
           {"NRIndependentXeFGStreamline", std::nullopt}, {"NRDLSSMFGMultiplier", std::to_string(candidate.multiplier)},
           {"NRDLSSMFGDynamic", candidate.dynamic ? "1" : "0"}, {"NRDLSSMFGDynamicMaximum", std::to_string(candidate.dynamic_maximum)},
@@ -34462,7 +34470,8 @@ inline DWORD WINAPI ObserveIndependentFgConfigurationWorker(void* module) {
         writes["NRStreamlineLimiter"] = "0";
         writes["NRStreamlineLimitFps"] = std::to_string(candidate.limit_fps);
       }
-      WriteFgRouteGroup(std::move(writes), fg_route_config::INTEL | fg_route_config::SOFTWARE, request, &candidate);
+      WriteFgRouteGroup(std::move(writes), fg_route_config::INTEL | fg_route_config::SOFTWARE,
+                        request, &candidate, window_valid.get());
     }
     uint64_t revision = 0;
     {

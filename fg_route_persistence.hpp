@@ -3,7 +3,8 @@
 
 inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups = 0,
                               std::optional<uint64_t> expected_revision = {},
-                              const fg_route_config::LegacyMfgCandidate* promoted = nullptr) {
+                              const fg_route_config::LegacyMfgCandidate* promoted = nullptr,
+                              const std::atomic_bool* window_valid = nullptr) {
   using namespace fg_route_config;
   const auto path = ReShadeBaseDirectory() / L"ReShade.ini";
   const auto disk = ReadDisk(path, kConfigSection);
@@ -30,12 +31,13 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   }
   Changes backup;
   for (const auto& [key, value] : changes) backup[key] = ReadPresentRestoreRaw(key.c_str());
+  if (window_valid && !window_valid->load(std::memory_order_acquire)) return false;
   for (const auto& [key, value] : changes) {
     if (backup[key] == value) continue;
     configuration::Set(nullptr, kConfigSection, key.c_str(), value ? value->c_str() : nullptr);
   }
   for (const auto& [key, value] : changes) {
-    if (ReadPresentRestoreRaw(key.c_str()) == value) continue;
+    if (ReadPresentRestoreRaw(key.c_str()) == value && (!window_valid || window_valid->load(std::memory_order_acquire))) continue;
     bool restored = true;
     for (const auto& [saved_key, old] : backup) {
       const auto actual = ReadPresentRestoreRaw(saved_key.c_str());
