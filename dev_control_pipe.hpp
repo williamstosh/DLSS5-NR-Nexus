@@ -57,6 +57,7 @@ struct Request {
   Phase phase = Phase::QUEUED;
   bool awaiting_configuration_receipt = false;
   Handle completed{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+  Handle callback_idle{CreateEventW(nullptr, TRUE, TRUE, nullptr)};
 };
 
 struct State {
@@ -283,7 +284,7 @@ static DWORD WINAPI Listen(void* argument) {
       // The protocol deadline ends pipe I/O, but an entered callback still needs its DLL.
       // The host must also keep its normal reference until the Present callback returns.
       if (execution_started) {
-        WaitForSingleObject(request->completed.value, INFINITE);
+        WaitForSingleObject(request->callback_idle.value, INFINITE);
       }
     }
   }
@@ -310,6 +311,7 @@ inline void Tick(HMODULE module, Execute execute) {
     if (internal::state.pending && internal::state.pending->awaiting_configuration_receipt) {
       request = internal::state.pending;
       request->awaiting_configuration_receipt = false;
+      ResetEvent(request->callback_idle.value);
     } else if (internal::state.pending && internal::state.pending->phase == internal::Phase::QUEUED) {
       request = internal::state.pending;
       const bool stopped = request->cancellation_epoch != internal::state.cancellation_epoch.load();
@@ -323,6 +325,7 @@ inline void Tick(HMODULE module, Execute execute) {
         request.reset();
       } else {
         request->phase = internal::Phase::EXECUTING;
+        ResetEvent(request->callback_idle.value);
       }
     }
     if (internal::state.worker.value != nullptr
@@ -369,6 +372,7 @@ inline void Tick(HMODULE module, Execute execute) {
   }
   {
     std::unique_lock lock(internal::state.mutex);
+    SetEvent(request->callback_idle.value);
     if (response.value("status", "") == "awaiting_configuration_receipt") {
       request->awaiting_configuration_receipt = true;
       return;

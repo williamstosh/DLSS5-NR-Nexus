@@ -61,6 +61,7 @@ namespace {
 std::uint32_t checks = 0;
 std::atomic<std::uint32_t> calls = 0;
 std::atomic<bool> executing = false;
+std::atomic_uint32_t deferred_ticks = 0;
 std::atomic<bool> release_execution = false;
 Json client_settings{{"NeuralUplift", false}, {"NRHookPoint", 0}, {"NRPasses", 1}, {"NRAdaptiveResolution", false}};
 Json client_receipt;
@@ -104,6 +105,7 @@ void Check(bool passed, const char* message) {
 Json Execute(const Json& request) {
   ++calls;
   if (request.value("op", "") == "throw") throw std::runtime_error("synthetic callback failure");
+  if (request.value("op", "") == "deferred_fg" && ++deferred_ticks < 3) return {{"status", "awaiting_configuration_receipt"}};
   if (request.value("op", "") == "slow") {
     executing.store(true);
     const auto deadline_ms = GetTickCount64() + 7000;
@@ -356,6 +358,13 @@ int main(int argc, char** argv) {
     result = Pump(&response);
     Check(result.value("ok", false) && result["value"] == 777 && calls.load() == 5,
           "retry retrieves the eventual actual receipt without repeating execution");
+    const Json deferred{{"id", "deferred-fg"}, {"op", "deferred_fg"}, {"value", 3}};
+    response = std::async(std::launch::async, Exchange, Frame(deferred.dump()), false);
+    result = Pump(&response);
+    Check(result.value("ok", false) && result["value"] == 3 && deferred_ticks == 3,
+          "the named-pipe client receives the final on-disk receipt, not intermediate Present polls");
+    response = std::async(std::launch::async, Exchange, Frame(deferred.dump()), false);
+    Check(Pump(&response) == result && deferred_ticks == 3, "retrying an acknowledged deferred edit reuses its receipt");
 
     StopAndDrain();
     pipe::Tick(module, Execute);
