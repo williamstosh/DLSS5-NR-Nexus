@@ -75,6 +75,8 @@ static std::atomic<OptionsChanged> options_changed{nullptr};
 static std::atomic<PresentObserved> present_observed{nullptr};
 static std::atomic<GameMfgMultiplier> game_mfg_multiplier{nullptr};
 static std::atomic<GameMfgPresent> game_mfg_present{nullptr};
+using ImplicitGameRate = bool (*)() noexcept;
+static std::atomic<ImplicitGameRate> implicit_game_rate{nullptr};
 static std::atomic<temporal_backend::dlss_mfg::ReadDynamic> game_mfg_dynamic{nullptr};
 static std::atomic<temporal_backend::dlss_mfg::ReadReflexLimit> game_mfg_limit{nullptr};
 
@@ -120,7 +122,24 @@ struct GameMfgViewport {
                                        const sl::DLSSGOptions& original, uint32_t multiplier,
                                        temporal_backend::dlss_mfg::DynamicOptions dynamic) noexcept {
     GameMfgRequest next{.multiplier = (original.mode == sl::DLSSGMode::eOff ? 0u : multiplier)};
-    const bool supported = DynamicSupport(owner, original.structVersion).value_or(false);
+    const auto support = DynamicSupport(owner, original.structVersion);
+    const bool supported = support.value_or(false);
+    if (owner && owner == support_output && max_generated && next.multiplier > 1) {
+      const bool rate_denied = next.multiplier - 1 > max_generated && !(dynamic.enabled && supported);
+      const bool dynamic_denied = dynamic.enabled && support == false;
+      if (rate_denied || dynamic_denied) {
+        const auto implicit = implicit_game_rate.load(std::memory_order_acquire);
+        if (rate_denied && !dynamic_denied && implicit && implicit()) {
+          next.multiplier = (std::min)(6u, max_generated + 1u);
+        } else {
+          refused_output = owner;
+          refused = {.multiplier = next.multiplier, .dynamic = dynamic};
+          if (output == owner && controlled && !controlled->dynamic.enabled && controlled->multiplier > 1
+              && controlled->multiplier - 1 <= max_generated) return controlled;
+          return GameMfgRequest{};  // no previously accepted fixed rate for this output
+        }
+      }
+    }
     if (next.multiplier > 1 && dynamic.enabled && supported) {
       next.dynamic = dynamic;
     }
@@ -1430,7 +1449,8 @@ inline void PollReflexTranslation(bool output = false);
 inline void ConfigureGameMfg(GameMfgMultiplier control, GameMfgPresent present = nullptr,
                              temporal_backend::dlss_mfg::ReadDynamic read_dynamic = nullptr,
                              temporal_backend::dlss_mfg::ReadReflexLimit read_limit = nullptr,
-                             bool app_vsync = false) noexcept {
+                             bool app_vsync = false, internal::ImplicitGameRate implicit = nullptr) noexcept {
+  internal::implicit_game_rate.store(control ? implicit : nullptr, std::memory_order_release);
   if (control && read_dynamic && read_limit) {
     const auto current = internal::game_vrr.load(std::memory_order_acquire);
     if (!current || current->app_vsync != app_vsync) {

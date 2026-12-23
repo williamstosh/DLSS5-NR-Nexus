@@ -4691,7 +4691,7 @@ inline HRESULT CreateIndependentDxgiRoute(
                     || native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity)
             ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : model.multiplier;
       }, &ReadDlssMfgDynamic, &ReadStreamlineReflexLimit,
-          sync.status == 0 && sync.value == driver_game_settings::kVsyncApp);
+          sync.status == 0 && sync.value == driver_game_settings::kVsyncApp, &ImplicitMfgRate);
     }
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
