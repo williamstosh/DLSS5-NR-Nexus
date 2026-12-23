@@ -816,7 +816,7 @@
           "receipt": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
           "scenarios": ["owner-submit-retry-and-retirement", "locked-xefg-image-fingerprints", "staged-dx12-fg-handoff", "staged-dx12-handoff-pending-interpolation", "staged-dx12-handoff-unresolved-status", "staged-dx12-handoff-physical-backpressure", "staged-dx12-confirmation-capacity", "staged-dx12-hot-multiplier", "cold-legacy-shared-profile", "staged-dx12-output-resize", "managed-dx11-ingress-and-retry", "xefg-auto-physical-lifecycle", "xefg-fixed-live-rate", "xefg-native-nonblocking-live-rate"],
           "expect": {
-            "owner-submit-retry-and-retirement": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
+            "owner-submit-retry-and-retirement": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, (?<trace>0 failures)$",
             "locked-xefg-image-fingerprints": "^PASS standalone XeFG locked image fingerprints evidence=CPU$",
             "staged-dx12-fg-handoff": "^PASS staged DX12 FG handoff evidence=WARP\\+MOCK$",
             "staged-dx12-handoff-pending-interpolation": "^PASS pending-I case: one physical receiver sees each B once, then only new I$",
