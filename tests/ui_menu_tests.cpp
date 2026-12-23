@@ -843,6 +843,28 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(attributes_restored && !readonly_write && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "2",
               "read-only route writes leave both the file and request unchanged");
         load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
+        const auto count_before_queue = configuration_writes;
+        {
+          runtime::FgRenderScope overlay;
+          check(runtime::SaveFgRouteSelection({.backend = 3, .model = 2})
+                    && configuration_writes == count_before_queue && runtime::ReadFgRouteIntent().route.backend == 2,
+                "a render-thread route edit only queues work and does not publish a new route");
+        }
+        runtime::ObserveIndependentFgConfigurationFile(runtime::SteadyNowNs());
+        const auto deadline = GetTickCount64() + 6000;
+        bool idle = false;
+        do {
+          std::shared_lock lock(runtime::independent_fg_saved.mutex);
+          idle = !runtime::independent_fg_saved.disk_check_running;
+          if (idle) break;
+          lock.unlock();
+          Sleep(5);
+        } while (GetTickCount64() < deadline);
+        check(idle && runtime::ReadFgRouteIntent().route.backend == 3
+                  && runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "3"
+                  && runtime::ReadPresentRestoreRaw("NRDLSSMFGModel") == "2",
+              "the disk worker confirms the complete route before publishing it");
+        load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\n");
         namespace presets = renodx::addons::dlss5::presets;
         const presets::Document partial_vfg{.scope = presets::Scope::FULL, .settings = {{"NRIndependentVFGMultiplier", 8u}}};
         std::string import_error;
