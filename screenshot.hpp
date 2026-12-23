@@ -665,7 +665,6 @@ inline std::atomic<RequestKind> requested_kind = RequestKind::FINAL_PRESENTATION
 inline std::atomic<SourceMode> requested_source = SourceMode::kFinalPresent;
 inline std::atomic_uint32_t capture_serial = 0;
 inline std::atomic_bool shutdown_requested = false;
-inline std::atomic_bool hotkey_was_down = false;
 // Presents counted while armed without any evaluate having recorded a pair.
 inline std::atomic_uint32_t presents_while_armed = 0;
 inline std::atomic_bool requires_passthrough_frame = false;
@@ -4107,22 +4106,6 @@ inline const char* StatusText() {
   return "capture failed; see the log for its cause";
 }
 // i18n: end
-
-// Edge-detected capture-hotkey poll, called once per present with the
-// configurable virtual-key code (owned by dlssnr.hpp) and whether the game
-// has the foreground: GetAsyncKeyState is system-wide, so without it the key
-// pressed in another application captured the game.  Only a single user32
-// call plus two atomic accesses when idle.
-inline void PollHotkey(uint32_t virtual_key, bool focused) {
-  const bool down = focused
-      && (GetAsyncKeyState(static_cast<int>(virtual_key)) & 0x8000) != 0;
-  if (!down) {
-    internal::hotkey_was_down.store(false, std::memory_order_relaxed);
-    return;
-  }
-  if (internal::hotkey_was_down.exchange(true, std::memory_order_relaxed)) return;
-  RequestCapture();
-}
 
 // Area (crop dimensions) of the currently pending capture, 0 when none.  The
 // evaluate-side gate uses it to keep a larger main-pass capture from being

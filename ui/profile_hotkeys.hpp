@@ -7,37 +7,13 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace renodx::addons::dlss5::ui {
-struct ProfileKeyEdge {
-  bool held = true;
-  std::uint32_t binding = 0;
-  bool enabled = false;
-  bool input_context = false;
-  bool awaiting_context_release = false;
+#include "hotkey_chord.hpp"
 
-  bool Poll(std::uint32_t key, bool on, bool down, bool permitted, bool current_input_context = false) {
-    if (input_context != current_input_context) {
-      input_context = current_input_context;
-      awaiting_context_release = true;
-      binding = key;
-      enabled = on;
-      held = down;
-      return false;
-    }
-    if (awaiting_context_release) {
-      if (!down) awaiting_context_release = false;
-      held = down;
-      return false;
-    }
-    if (binding != key || enabled != on) {
-      binding = key;
-      enabled = on;
-      held = down;
-      return false;
-    }
-    const bool pressed = down && !held;
-    held = down;
-    return pressed && on && permitted;
+namespace renodx::addons::dlss5::ui {
+struct ProfileKeyEdge : hotkey::Edge {
+  bool Poll(std::uint32_t key, bool on, bool down, bool permitted, bool overlay = false,
+            std::uint32_t modifiers = 0, bool other_down = false) {
+    return hotkey::Edge::Poll(key, down, modifiers, on, permitted, overlay, other_down);
   }
 };
 

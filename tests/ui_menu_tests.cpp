@@ -1276,7 +1276,41 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       runtime::monitor_visibility_initialized = false;
       load_theme_case((section + "UiTheme=cyber_neon\n" + values).c_str(), ui::ThemeId::CYBER_NEON);
     };
+    const std::array hotkey_settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey,
+                                        &runtime::kSetOfficialCycleKey, &runtime::kSetCustomCycleKey,
+                                        &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey};
+    const std::array<unsigned, 6> default_keys = {VK_F6, VK_F5, VK_F9, VK_F10, VK_F11, VK_F8};
+    const std::array<unsigned, 6> saved_keys = {'X', 0x600 | 'K', 0x100 | 'K', 0x300 | 'K', 0, 0x700 | 'K'};
+    std::string persisted = "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=1\n";
+    for (size_t i = 0; i < saved_keys.size(); ++i) {
+      persisted += std::string(hotkey_settings[i]->key) + "=" + std::to_string(saved_keys[i]) + "\n";
+    }
+    const std::array<unsigned, 6> legacy_keys = {VK_LCONTROL, VK_RSHIFT, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN};
+    std::string legacy;
+    for (size_t i = 0; i < legacy_keys.size(); ++i) {
+      legacy += std::string(hotkey_settings[i]->key) + "=" + std::to_string(legacy_keys[i]) + "\n";
+    }
+    load_monitor_session(legacy);
+    for (size_t i = 0; i < legacy_keys.size(); ++i) {
+      const auto* rule = renodx::addons::dlss5::presets::FindRule(hotkey_settings[i]->key);
+      check(hotkey_settings[i]->Get() == legacy_keys[i] && rule
+                && runtime::preset_ui::ValidateValue(*rule, legacy_keys[i])
+                && runtime::preset_ui::ValidateValue(*rule, saved_keys[i])
+                && !runtime::preset_ui::ValidateValue(*rule, 0x100u | legacy_keys[i]),
+            "legacy modifier-only and current shortcuts load and validate for presets; decorated modifiers do not");
+    }
+    load_monitor_session(persisted);
+    for (size_t i = 0; i < saved_keys.size(); ++i) {
+      check(hotkey_settings[i]->Get() == saved_keys[i], "stored single, unbound and chord shortcuts reload unchanged");
+    }
+    check(!runtime::official_cycle_enabled.load() && runtime::custom_cycle_enabled.load(),
+          "persisted chord values do not alter the profile enable switches");
     load_monitor_session("");
+    for (size_t i = 0; i < default_keys.size(); ++i) {
+      check(hotkey_settings[i]->Get() == default_keys[i], "missing shortcuts preserve the six factory keys");
+    }
+    check(!runtime::official_cycle_enabled.load() && !runtime::custom_cycle_enabled.load(),
+          "both profile shortcuts stay disabled by default");
     check(!runtime::monitor_requested.load() && !runtime::monitor_visible_preference.load(),
           "first installation keeps the monitor hidden without opening the host overlay");
     load_monitor_session("UiMonitorVisible=1\nUiMonitorKeepVisible=1\n");

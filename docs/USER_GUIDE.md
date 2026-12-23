@@ -682,9 +682,11 @@ Passes 2–4 retain model strength (1, 0–2), HDR transfer (1, 0–1) and Color
 <a id="en-capture"></a>
 #### Keys and capture
 
+Click a binding and press the key you want. For a combination, hold one or more of **Ctrl**, **Shift** and **Alt**, then press the main key (for example, **Ctrl+Shift+F6**). All six shortcuts below are keyboard-only. To bind a modifier by itself, tap and release it without pressing another key. **Esc** or a second click cancels. Nexus distinguishes **F6** from **Ctrl+F6**; games and other overlays may still handle the same input.
+
 | Control | Default / choices or range | Use |
 | --- | --- | --- |
-| Toggle NR / Screenshot | **F6 / F5** | Click to rebind, then press a keyboard key. Esc or another click cancels. The two actions cannot use the same key; mouse/gamepad bindings are not accepted. |
+| Toggle NR / Screenshot | **F6 / F5** | Toggle NR or capture a comparison. Choose distinct keyboard shortcuts for the two actions. |
 | Cycle official profiles | **F9 recommended; off by default** | Separate switch for cycling Lite, Balanced and Max. If the key duplicates another enabled NR Nexus action, profile cycling is disabled until rebound. |
 | Cycle custom profiles | **F10 recommended; off by default** | Separate switch for cycling saved, available custom Slots; empty or unavailable Slots are skipped. Duplicate NR Nexus bindings disable cycling until rebound. |
 | Capture source | **Auto** / Final presentation / Evaluated model buffers | Auto captures final presentation unless a separate helper window is explicitly identified. Model buffers show the last evaluated pass's input/output **before** result shaping, transfer, game tone mapping and UI; they are not the displayed game frame. |
@@ -1552,9 +1554,11 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 <a id="zh-capture"></a>
 #### 快捷键与截图
 
+点击当前键位，再按想用的键。要改成组合键，先按住 **Ctrl、Shift、Alt** 中的一个或多个，再按主键，例如 **Ctrl+Shift+F6**。下面六项快捷键都只接受键盘输入。要单绑一个修饰键，单独轻按并松开即可。按 **Esc** 或再次点击可取消。Nexus 会区分 **F6** 和 **Ctrl+F6**；游戏或其他覆盖层仍可能响应相同的按键。
+
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |
-| NR 开关／截图 | **F6／F5** | 点击后按键重新绑定，Esc 或再次点击取消；两项不能重键，不接受鼠标／手柄键。 |
+| NR 开关／截图 | **F6／F5** | 切换 NR 或抓取一组对比图。两项需使用不同的键盘快捷键。 |
 | 官方方案轮换 | **推荐 F9；默认关闭** | 独立开关；在 Lite、Balanced、Max 间轮换。与 NR Nexus 内部其他已启用动作重复绑定时停用，重新绑定后恢复。 |
 | 自定义方案轮换 | **推荐 F10；默认关闭** | 独立开关；轮换已保存且可用的自定义 Slot，跳过空槽或不可用槽。NR Nexus 内部重复绑定时停用，重新绑定后恢复。 |
 | 捕获来源 | **Auto**／Final presentation／Evaluated model buffers | Auto 默认捕获最终呈现，除非明确识别独立辅助窗口。模型缓冲捕获最后求值层的输入／输出，位于结果、传递、游戏色调映射和 UI **之前**，不是显示帧。 |

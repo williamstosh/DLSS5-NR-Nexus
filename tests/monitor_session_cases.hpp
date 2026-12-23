@@ -1006,6 +1006,9 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   preserve_atomic(r::ngx_ever_hooked);
   preserve_atomic(r::cmd_hooks_ever_installed);
   preserve_atomic(r::ui_welcomed);
+  preserve(r::primary_key_edges);
+  preserve(r::profile_key_edges);
+  preserve_atomic(r::profile_cycle_request);
   preserve(r::monitor_key_edge);
   preserve(r::monitor_mode_key_edge);
   preserve(r::live_effect_runtimes);
@@ -1109,7 +1112,72 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   r::PollMonitorKey(false, true, false);
   r::PollMonitorKey(true, true, false);
   check(!r::monitor_requested.load(), "a released and pressed custom monitor key works");
-  for (std::uint32_t binding : {VK_F6, VK_F5, VK_F9, VK_F10, VK_HOME, VK_INSERT}) {
+  {
+    constexpr unsigned mods = ui::hotkey::kCtrl | ui::hotkey::kAlt;
+    reset_key(ui::hotkey::Chord('K', mods));
+    r::monitor_mode_key = 'K';
+    r::monitor_mode_key_edge = {};
+    r::monitor_mode_cycle_request = 0;
+    r::official_cycle_key = ui::hotkey::Chord('K', ui::hotkey::kShift);
+    r::custom_cycle_key = ui::hotkey::Chord('K', ui::hotkey::kAlt);
+    r::official_cycle_enabled = true;
+    r::custom_cycle_enabled = false;
+    r::profile_cycle_request = 0;
+    const auto poll = [&](bool down, unsigned modifiers, bool overlay) {
+      r::hud_overlay_open = overlay;
+      r::PollBoundHotkeys([&](uint32_t vk) {
+        if (vk == VK_CONTROL) return (modifiers & ui::hotkey::kCtrl) != 0;
+        if (vk == VK_SHIFT) return (modifiers & ui::hotkey::kShift) != 0;
+        if (vk == VK_MENU) return (modifiers & ui::hotkey::kAlt) != 0;
+        return vk == 'K' && down;
+      }, true, overlay, true);
+    };
+    poll(false, 0, false);
+    poll(true, mods, false);
+    poll(true, 0, false);
+    check(r::monitor_requested.load() && r::monitor_mode_cycle_request.load() == 0,
+          "game reader dispatches Ctrl+Alt+K but releasing its modifiers never also runs plain K");
+    poll(true, 0, true);
+    poll(true, mods, true);
+    check(r::monitor_requested.load() && r::monitor_mode_cycle_request.load() == 0,
+          "opening the overlay with K held does not repeat either action");
+    poll(false, 0, true);
+    poll(true, 0, true);
+    check(r::monitor_requested.load() && r::monitor_mode_cycle_request.exchange(0) == 1,
+          "a fresh plain K from the overlay dispatches the mode action only");
+    poll(false, mods, true);
+    poll(true, mods, true);
+    check(!r::monitor_requested.load() && r::monitor_mode_cycle_request.load() == 0,
+          "a fresh matching overlay chord dispatches the monitor without a mode cycle");
+    poll(false, ui::hotkey::kShift, true);
+    poll(true, ui::hotkey::kShift, true);
+    check(r::profile_cycle_request.exchange(0) == 1, "an enabled profile shortcut receives its own chord");
+    r::host_overlay_hotkey = ui::hotkey::Chord('K', ui::hotkey::kShift);
+    poll(false, ui::hotkey::kShift, true);
+    poll(true, ui::hotkey::kShift, true);
+    check(r::profile_cycle_request.load() == 0, "a loaded profile chord cannot override the same host overlay chord");
+    poll(false, ui::hotkey::kAlt, true);
+    poll(true, ui::hotkey::kAlt, true);
+    check(r::profile_cycle_request.load() == 0 && !r::monitor_requested.load()
+              && r::monitor_mode_cycle_request.load() == 0, "a disabled profile chord never dispatches any action");
+    r::custom_cycle_enabled = true;
+    poll(true, ui::hotkey::kAlt, true);
+    check(r::profile_cycle_request.load() == 0, "enabling a shortcut while held cannot consume another edge");
+    poll(false, ui::hotkey::kAlt, true);
+    poll(true, ui::hotkey::kAlt, true);
+    check(r::profile_cycle_request.exchange(0) == 2, "custom profile cycling works after releasing and pressing its chord");
+    r::monitor_mode_key = VK_F8;
+  }
+  reset_key(VK_HOME);
+  r::PollMonitorKey(false, true, false);
+  r::PollMonitorKey(true, true, false);
+  check(r::monitor_requested.load(), "bare Home works when the actual host binding is Insert");
+  reset_key(VK_HOME);
+  r::host_overlay_hotkey = VK_HOME;
+  r::PollMonitorKey(false, true, false);
+  r::PollMonitorKey(true, true, false);
+  check(!r::monitor_requested.load(), "bare Home remains reserved when the host actually uses it");
+  for (std::uint32_t binding : {VK_F6, VK_F5, VK_F9, VK_F10, VK_INSERT}) {
     for (bool cycles_enabled : {false, true}) {
       reset_key(binding);
       r::official_cycle_enabled = cycles_enabled;
@@ -1118,7 +1186,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       r::PollMonitorKey(false, true, false);
       r::PollMonitorKey(true, true, false);
       check(!r::monitor_requested.load() && r::monitor_observation_epoch.load() == epoch,
-            "duplicate action bindings, Home and the custom host-overlay key never toggle the monitor");
+            "duplicate action bindings and the actual host-overlay key never toggle the monitor");
     }
   }
   reset_key();
@@ -1190,7 +1258,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     r::PollMonitorModeKey(false, false, true);
     r::PollMonitorModeKey(true, true, true);
     check(r::monitor_mode_cycle_request.load() == 0, "focus or text input exclusion requires release before rearming F8");
-    for (uint32_t binding : {0u, uint32_t{VK_F11}, uint32_t{VK_F6}, uint32_t{VK_HOME}}) {
+    for (uint32_t binding : {0u, uint32_t{VK_F11}, uint32_t{VK_F6}, r::host_overlay_hotkey.load()}) {
       r::monitor_mode_key = binding;
       r::monitor_mode_key_edge = {};
       for (int tick = 0; tick < 3; ++tick) {

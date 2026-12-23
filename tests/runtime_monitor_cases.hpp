@@ -6,6 +6,7 @@
 
 #include <limits>
 
+#include "hotkey_chord_cases.hpp"
 #include "ui/runtime_monitor.hpp"
 #include "ui/profile_hotkeys.hpp"
 
@@ -322,7 +323,7 @@ void RunRuntimeMonitorCases(const Check& check) {
     raw->StateStorage.SetInt(raw->GetID("###monitor_raw_evidence"), 0);
   }
 
-  // The pure hotkey contract is exercised here without changing profile code.
+  RunHotkeyChordCases(check);
   ui::ProfileKeyEdge key;
   check(!key.Poll(65, true, true, true), "binding a held key never fires");
   check(!key.Poll(65, true, false, true), "release rearms a binding");

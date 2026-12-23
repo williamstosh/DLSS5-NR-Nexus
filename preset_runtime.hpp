@@ -172,9 +172,13 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
     return false;
   }
   const double number = value.get<double>();
-  if ((key == "NRMonitorKey" || key == "NRMonitorModeKey") && number != 0.0 && number < 0x08) return false;
   if (!std::isfinite(number) || number < rule.minimum || number > rule.maximum) {
     return false;
+  }
+  if (key == "NRToggleKey" || key == "NRScreenshotKey" || key == "NROfficialCycleKey" || key == "NRCustomCycleKey"
+      || key == "NRMonitorKey" || key == "NRMonitorModeKey") {
+    return ((key == "NRMonitorKey" || key == "NRMonitorModeKey") && number == 0)
+        || (std::floor(number) == number && ui::hotkey::ValidBinding(static_cast<uint32_t>(number)));
   }
   if (key == kSetDlssMfgDynamicMaximum.key || key == kSetDlssMfgDynamicTarget.key || key == kSetStreamlineLimitFps.key) {
     return setting != nullptr && std::floor(number) == number && setting->AcceptsValue(static_cast<float>(number));

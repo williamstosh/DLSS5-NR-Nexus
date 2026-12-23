@@ -417,6 +417,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool amd_flow_snapshot = scenario.action == "amd-flow-feedback";
     namespace temporal_client = renodx::addons::dlss5::temporal_backend::client;
     std::shared_ptr<temporal_client::Module> saved_amd_flow_module;
+    std::function<void()> restore_hotkey_fixture;
     update::Snapshot update_evidence;
     if (updates_snapshot) {
       update_evidence.addon_directory = LR"(C:\Example Game\Addons)";
@@ -3198,9 +3199,76 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "non-preset independent scale is labeled Custom");
       interaction = "production independent 100/67/58/50 shortcuts and Custom 63% slider; synthetic configuration";
     } else if (scenario.action == "r3-hotkey") {
-      check(find("NRToggleKey").id != 0 && find("NRScreenshotKey").id != 0,
-            "advanced hotkey controls are registered");
-      interaction = "production hotkey controls; bindings are not polled or saved by the snapshot";
+      const std::array settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey};
+      std::array<float, 2> original{};
+      std::array<std::array<char, 24>, 2> ini{};
+      for (size_t i = 0; i < settings.size(); ++i) {
+        original[i] = settings[i]->Get();
+        GetPrivateProfileStringA(runtime::kConfigSection, settings[i]->key, "", ini[i].data(),
+                                 static_cast<DWORD>(ini[i].size()), ".\\ReShade.ini");
+      }
+      restore_hotkey_fixture = [&, original, ini, settings] {
+        for (size_t i = 0; i < settings.size(); ++i) {
+          settings[i]->Store(original[i]);
+          check(WritePrivateProfileStringA(runtime::kConfigSection, settings[i]->key,
+                    ini[i][0] ? ini[i].data() : nullptr, ".\\ReShade.ini") != FALSE, "restore isolated shortcut fixture");
+        }
+      };
+      const auto press = [&](ImGuiKey key) {
+        io.AddKeyEvent(key, true); frame();
+        io.AddKeyEvent(key, false); frame();
+      };
+      const auto modifiers = [&](bool down) {
+        for (const auto key : {ImGuiKey_LeftCtrl, ImGuiKey_LeftShift, ImGuiKey_LeftAlt, ImGuiMod_Ctrl,
+                               ImGuiMod_Shift, ImGuiMod_Alt}) io.AddKeyEvent(key, down);
+        frame();
+      };
+      click(find("NRToggleKey"));
+      modifiers(true);
+      check(runtime::hotkey_capture_target.load() == 1 && settings[0]->Get() == original[0],
+            "modifier-only input keeps the recorder listening");
+      press(ImGuiKey_K);
+      modifiers(false);
+      constexpr unsigned chord = 0x700 | 'K';
+      check(runtime::hotkey_capture_target.load() == 0 && settings[0]->Get() == chord
+                && find("NRToggleKey").label.starts_with(runtime::VirtualKeyName(chord)),
+            "real shortcut control records and displays all three modifiers");
+      check(GetPrivateProfileIntA(runtime::kConfigSection, settings[0]->key, 0, ".\\ReShade.ini") == chord,
+            "the complete chord reaches the isolated INI");
+      click(find("NRScreenshotKey"));
+      modifiers(true);
+      press(ImGuiKey_K);
+      modifiers(false);
+      check(runtime::hotkey_capture_target.load() == 2 && settings[1]->Get() == original[1],
+            "an identical chord is rejected across actions without losing the existing binding");
+      press(ImGuiKey_Escape);
+      check(runtime::hotkey_capture_target.load() == 0 && settings[1]->Get() == original[1],
+            "Escape cancels without rebinding");
+      click(find("NRScreenshotKey"));
+      io.AddKeyEvent(ImGuiKey_LeftShift, true);
+      io.AddKeyEvent(ImGuiMod_Shift, true);
+      frame();
+      check(runtime::hotkey_capture_target.load() == 2 && settings[1]->Get() == original[1],
+            "holding a modifier does not end capture before the player chooses a main key");
+      io.AddKeyEvent(ImGuiKey_LeftShift, false);
+      io.AddKeyEvent(ImGuiMod_Shift, false);
+      frame();
+      check(runtime::hotkey_capture_target.load() == 0 && settings[1]->Get() == VK_LSHIFT,
+            "releasing a standalone Shift records a new single-key shortcut");
+      const auto saved_host_binding = runtime::host_overlay_hotkey.exchange(VK_INSERT);
+      click(find("NRScreenshotKey"));
+      press(ImGuiKey_Insert);
+      check(runtime::hotkey_capture_target.load() == 2 && settings[1]->Get() == VK_LSHIFT,
+            "the actual host overlay shortcut remains reserved");
+      press(ImGuiKey_Home);
+      check(runtime::hotkey_capture_target.load() == 0 && settings[1]->Get() == VK_HOME,
+            "Home can be recorded after the host moves to Insert");
+      runtime::host_overlay_hotkey = saved_host_binding;
+      click(find("NRScreenshotKey"));
+      press(ImGuiKey_K);
+      check(settings[1]->Get() == 'K' && settings[0]->Get() == chord,
+            "the same base key with different modifiers remains independently assignable");
+      interaction = "production shortcut recorder: Ctrl+Shift+Alt+K, conflict/Escape, single Shift, host Insert versus Home, plain K and persistence";
     } else if (scenario.action == "r2-reset-confirm") {
       click(find("reset_page"));
       check(!find("cancel_page_reset").disabled, "shared page reset confirmation is accessible");
@@ -4271,6 +4339,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         setting->Persist();
       }
     }
+    if (restore_hotkey_fixture) restore_hotkey_fixture();
     runtime::nr_adaptive_enabled = saved_adaptive_enabled;
     runtime::nr_adaptive_target_fps = saved_adaptive_target;
     runtime::nr_adaptive_min_scale = saved_adaptive_minimum;

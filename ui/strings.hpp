@@ -437,7 +437,7 @@ inline constexpr const char* kSceneWhiteTip =
     "The same for float-HDR and classic sources (2.5375 is 203-nit paper"
     " white).  PQ HDR games use Paper white and PQ calibration instead.";
 inline constexpr const char* kRebindTip =
-    "Click, then press the new key; Esc cancels.";
+    "Click, then press a key. For a combination, hold Ctrl, Shift or Alt first. Esc cancels.";
 inline constexpr const char* kNoneYet = "none yet";
 // i18n: end
 // Both layouts' status line: version, the loaded runtime's file version (through
