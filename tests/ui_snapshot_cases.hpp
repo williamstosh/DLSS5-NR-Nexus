@@ -1662,6 +1662,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(shows_temporal_text(ui::Tr(message)) == expected, "top-level Diagnostics follows this window's actual Streamline warning");
       }
       visit(fg_panel::Page::FRAME_GENERATION);
+      wait_for_driver();
     };
     if (fg_vfg_snapshot || fg_dlss_mfg_snapshot) {
       toggle_window_details(true);
@@ -2701,8 +2702,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(output_limit_is(startup_limit),
             "a matching startup driver cap takes precedence and explains the 1x risk");
       const auto off = find("driver_limit_off");
+      check(!off.disabled && off.window == menu_settings_window(), "the saved-cap action is available after returning from Diagnostics");
       click(off);
       wait_for_driver();
+      if (driver_fixture_writes != before_off + 1 || driver_fixture.fps.value != 0 || driver::saved_limit.load() != 0
+          || runtime::kSetStreamlineLimitFps.Get() != 116.f || runtime::kSetStreamlineLimiter.Get() != 0.f) {
+        std::fprintf(stderr, "driver cap action id=%08x hover=%08x y=%.0f writes=%u baseline=%u profile=%u inherited=%d saved=%u limiter=%.0f reflex=%.0f\n",
+                     off.id, ImGui::GetCurrentContext()->HoveredId, off.rect.GetCenter().y, driver_fixture_writes,
+                     before_off, driver_fixture.fps.value, driver_fixture.fps.inherited, driver::saved_limit.load(),
+                     runtime::kSetStreamlineLimiter.Get(), runtime::kSetStreamlineLimitFps.Get());
+      }
       check(driver_fixture_writes == before_off + 1 && !driver_fixture.fps.inherited && driver_fixture.fps.value == 0
                 && driver::saved_limit.load() == 0 && runtime::kSetStreamlineLimiter.Get() == 0.f
                 && runtime::kSetStreamlineLimitFps.Get() == 116.f,
