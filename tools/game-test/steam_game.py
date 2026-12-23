@@ -24,6 +24,20 @@ import bridge_curse_scene
 
 
 PROFILES = {
+    "rdr2": {
+        "app_id": "1174180", "install_dir": "Red Dead Redemption 2", "exe": "RDR2.exe",
+        "scenes": ("window",),
+        "documents_dir": "Rockstar Games/Red Dead Redemption 2",
+        "document_patterns": ("Settings/system.xml", "Profiles/*/cfg.dat", "Profiles/*/cloudsavedata.dat",
+                              "Profiles/*/Player", "Profiles/*/ProfileSettings", "Profiles/*/SRDR*"),
+    },
+    "skyrim-se": {
+        "app_id": "489830", "install_dir": "Skyrim Special Edition", "exe": "SkyrimSE.exe",
+        "direct_steam_environment": True, "direct_window_titles": ("skyrim", "skyrim special edition",
+                                                                  "the elder scrolls v: skyrim special edition"),
+        "scenes": ("window",), "documents_dir": "My Games/Skyrim Special Edition",
+        "document_patterns": ("*.ini", "Saves/*.ess", "Saves/*.skse", "Saves/*.bak"),
+    },
     "cyberpunk2077": {
         "app_id": "1091500", "install_dir": "Cyberpunk 2077", "exe": "bin/x64/Cyberpunk2077.exe",
         "scenes": ("window",),
@@ -988,6 +1002,13 @@ def resolve_target(args):
     if profile.get("direct_steam_environment"):
         cfg.update(direct_steam_environment=True, direct_window_prefix=profile.get("direct_window_prefix", ""),
                    direct_window_titles=profile.get("direct_window_titles", ()))
+    if "document_patterns" in profile:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+            documents = Path(os.path.expandvars(winreg.QueryValueEx(key, "Personal")[0]))
+        game_documents = documents / profile["documents_dir"]
+        cfg["lock_files"].extend(str(path) for pattern in profile["document_patterns"]
+                                 for path in sorted(game_documents.glob(pattern)) if path.is_file())
     if args.game == "ffxv":
         configure_ffxv(cfg, args)
     if args.game == "cyberpunk2077":

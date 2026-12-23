@@ -48,6 +48,35 @@ class SteamLaunchTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "settings"):
                     steam_game.resolve_target(args)
 
+    def test_rdr2_and_skyrim_window_profiles_bind_the_game_and_protect_existing_user_files(self):
+        cases = [("rdr2", "1174180", "Red Dead Redemption 2", "RDR2.exe", "Rockstar Games/Red Dead Redemption 2",
+                  ("Settings/system.xml", "Profiles/test/SRDR30000", "Profiles/test/ProfileSettings")),
+                 ("skyrim-se", "489830", "Skyrim Special Edition", "SkyrimSE.exe", "My Games/Skyrim Special Edition",
+                  ("SkyrimPrefs.ini", "Saves/slot.ess", "Saves/slot.skse"))]
+        for game, app_id, install_dir, exe, docs_dir, files in cases:
+            with self.subTest(game=game), project_temporary_directory() as temporary:
+                root = Path(temporary)
+                steam, docs = root / "Steam", root / "Redirected Documents"
+                binary = steam / "steamapps/common" / install_dir
+                protected = [binary / "renodx-dlss5.addon64", binary / "ReShade.ini",
+                             *(docs / docs_dir / relative for relative in files)]
+                cache = docs / docs_dir / "Settings/cache.bin"
+                for path in [*protected, cache, binary / exe, steam / "steam.exe"]:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                (steam / f"steamapps/appmanifest_{app_id}.acf").write_text(
+                    f'"appid" "{app_id}" "installdir" "{install_dir}"', encoding="utf-8")
+                args = SimpleNamespace(game=game, scene="window", launch_arg=[], candidate_dir=None,
+                                       capture_seconds=0, capture_script=None)
+                with patch.object(steam_game.winreg, "OpenKey"), patch.object(
+                        steam_game.winreg, "QueryValueEx", side_effect=lambda _, name: (str(docs if name == "Personal" else steam), 1)):
+                    cfg = steam_game.resolve_target(args)
+                self.assertEqual(cfg["executable"], str(binary / exe))
+                self.assertEqual(cfg["app_id"], app_id)
+                self.assertEqual(bool(cfg.get("direct_steam_environment")), game == "skyrim-se")
+                self.assertCountEqual(cfg["lock_files"], list(map(str, protected)))
+                self.assertEqual(steam_game.PROFILES[game]["scenes"], ("window",))
+
     def test_resolves_second_library_for_stray(self):
         profile = steam_game.PROFILES["stray"]
         with project_temporary_directory() as temporary:

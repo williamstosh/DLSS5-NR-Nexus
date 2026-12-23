@@ -12,6 +12,7 @@
   已实测预检、窗口及插件加载、启动采集、正常退出与文件恢复核验。若 REDEngine 报告队列新出现本次进程的崩溃目录，结果记为失败，`crashes` 仅记录目录名。
 - **巫师3 Steam／DX12**：继续使用下文的 `tools/run-game-test.ps1` 或 `tools/run-fg-acceptance.ps1`。
   支持精确存档、脚本桥进场、指定时段自动采集和受保护退出。
+- **RDR2 / Skyrim Special Edition（Steam 窗口）**：分别用 `./tools/game-test/run-steam-game.ps1 -Game rdr2 -Scene window -Preflight` 或 `-Game skyrim-se`，预检通过后移除 `-Preflight`。须已按测试计划部署候选；RDR2 经 Steam 启动并验证启动标记，Skyrim SE 从正在运行的 Steam 环境直接启动并绑定 `SkyrimSE.exe`。只验证游戏窗口和候选模块，不代表已进档或已验证 NR。沿用受保护流程，备份核对已存在的游戏配置与存档；不变更普通缓存目录。
 - **Stray Steam／DX11**：使用 [run-steam-game.ps1](run-steam-game.ps1)。它将原先成功的
   Steam 直发启动参数和死城视觉导航迁入同一套保护／采集流程。`window` 验证本次实际启动、
   前台窗口和模块绑定，不操作菜单。`dead-city` 进入死城一档，`inside-wall-slot-2` 进入墙内二档。
