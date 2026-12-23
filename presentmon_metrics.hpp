@@ -216,7 +216,7 @@ class Aggregator {
           // multiple display receipts or the cardinality of a generated batch.
           if (pending_.outcome != 'S' || pending_.expected != 1 || writer_role > 2
               || (writer_role == 1 && writer_phase) || (writer_role == 2 && !writer_phase)
-              || (writer_backend != 1 && writer_backend != 2)) return failed();
+              || !writer_backend || writer_backend > 3) return failed();
           frame.writer_kind = (writer_role == 1 ? 'B' : 'G');
         }
       }

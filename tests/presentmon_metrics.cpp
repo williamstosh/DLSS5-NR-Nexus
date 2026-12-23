@@ -297,6 +297,19 @@ int main() {
   Check(!a.SubmitLine("NPM1 D 42 200 250 B 40 0 H 0 1 11 0 0 0 250 1 7 55 0 1"),
         "writer-only role does not assert PCL input without an SDK group");
   Start(&a);
+  Present(&a, 100, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 100 150 G 0 0 H 0 1 10 0 0 0 150 2 7 55 1 3"),
+        "strict Intel SDK receiver relay can identify the independently observed physical writer role");
+  Present(&a, 200, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 200 250 B 0 0 H 0 1 11 0 0 0 250 1 7 55 0 3"),
+        "SDK relay base role is not itself a confirmed output batch");
+  m = a.Snapshot(255);
+  Check(m.writer_role_displays == 2 && m.base == 1 && m.generated == 1 && !m.latest_complete_multiplier && !m.pcl_median_ms,
+        "relay source provenance does not introduce an inferred multiplier or latency");
+  Present(&a, 300, 'S', 1);
+  Check(!a.SubmitLine("NPM1 D 42 300 350 G 0 0 H 0 1 12 0 0 0 350 2 7 56 1 4"),
+        "unknown writer backend cannot attest a role");
+  Start(&a);
   Present(&a, 100, 'S', 2);
   Check(!a.SubmitLine("NPM1 D 42 100 150 B 0 0 H 0 1 10 0 0 0 150 1 7 55 0 1"),
         "single writer call cannot identify multiple independent display receipts");
