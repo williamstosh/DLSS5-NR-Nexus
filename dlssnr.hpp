@@ -37910,6 +37910,31 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   Log(reshade::log::level::info, std::string("FG hotkey requested NRIndependentFG=") + std::to_string(checked ? 0u : on));
 }
 
+inline fg_route_recommendation::Demand ReadFgRouteDemand(fg_route_recommendation::Algorithm algorithm) {
+  namespace routes = fg_route_recommendation;
+  const auto intent = ReadFgRouteIntent();
+  thread_local uint64_t cached_revision = UINT64_MAX;
+  thread_local std::array<routes::Demand, 4> demands{};
+  if (cached_revision != intent.revision) {
+    const auto raw = ReadFgRouteRaw();
+    const auto value = [&](const char* key, uint32_t min, uint32_t max) {
+      return fg_route_config::Number(raw, key, min, max).value_or(0);
+    };
+    const auto mfg = routes::Demand{value("NRDLSSMFGMultiplier", 2, 6),
+                                    value("NRDLSSMFGDynamic", 0, 1) != 0, false};
+    const auto count = value("NRIndependentXeFGFrames", 1, 5);
+    const bool xe_auto = value("NRIndependentXeFGDynamic", 0, 1) != 0;
+    const bool vfg_auto = value("NRIndependentVFGDynamic", 0, 1) != 0;
+    const auto xe = routes::Demand{xe_auto ? value("NRIndependentXeFGDynamicMaxMultiplier", 2, 6) : count ? count + 1 : 0,
+                                   xe_auto, xe_auto};
+    const auto vfg = routes::Demand{vfg_auto ? value("NRIndependentVFGDynamicMaxMultiplier", 2, 8)
+                                             : value("NRIndependentVFGMultiplier", 2, 8), vfg_auto, vfg_auto};
+    demands = {intent.route.backend == 1 ? xe : mfg, mfg, intent.route.backend == 2 ? vfg : mfg, routes::Demand{2}};
+    cached_revision = intent.revision;
+  }
+  return demands[static_cast<size_t>(algorithm)];
+}
+
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
   namespace panel = ui::independent_fg_panel;
   const auto now = SteadyNowNs();
@@ -37969,31 +37994,85 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   if (!game_input) DrawTemporalGuideEstimationToggle(text);
   const bool estimation = TemporalGuideEstimationEnabled();
   const auto mfg_modes = AvailableDlssMfgModes(display_device);
-  constexpr auto* kDlssMfgUnavailable = "DLSS MFG is unavailable. Select a compatible engine.";
-  if (!external && (!vulkan_output || !game_input)) {
-    std::array<const char*, 4> names{};
-    std::array<uint32_t, 4> ids{};
-    size_t count = 0;
-    const auto add = [&](panel::Engine engine) {
-      names[count] = panel::EngineLabel(engine);
-      ids[count++] = static_cast<uint32_t>(engine);
-    };
-    if (mfg_modes) add(panel::Engine::NVIDIA_DLSS_MFG);
-    if (vulkan_output) {
-      add(panel::Engine::AMD_FSR);
-      // Legacy Vulkan profiles stored the DXGI Intel default but always used FSR.
-      if (settings.engine.requested == static_cast<uint32_t>(panel::Engine::INTEL_XEFG)) ids[count - 1] = settings.engine.requested;
+
+  namespace routes = fg_route_recommendation;
+  const auto intent = ReadFgRouteIntent();
+  const auto selected_algorithm = vulkan_output && intent.route.backend == 1 ? panel::Algorithm::FSR
+      : panel::PlayerAlgorithm(intent.route.backend, intent.route.model);
+  auto algorithm = selected_algorithm;
+  auto requested_method = intent.legacy_xefg_streamline || intent.route.backend == 3 ? routes::Method::STREAMLINE
+      : algorithm == panel::Algorithm::FSR ? routes::Method::FSR
+      : intent.route.backend == 2 || standalone_xefg_high_multiplier_pacing.load() == 3
+          ? routes::Method::NEXUS : routes::Method::INTEL_SDK;
+  const auto name = [](routes::Method method) {
+    constexpr std::array names{"Streamline", "Intel SDK", "Nexus pacing", "AMD FSR"};
+    return names[static_cast<size_t>(method)];
+  };
+  const auto apply = [&](panel::Algorithm value, routes::Method method, bool recommended) {
+    fg_route_config::Route next = intent.route;
+    std::optional<uint32_t> pacing;
+    if (method == routes::Method::STREAMLINE) {
+      next = {3, value == panel::Algorithm::XESS ? 1u : value == panel::Algorithm::VFG ? 2u : 0u};
+    } else if (value == panel::Algorithm::XESS) {
+      next.backend = 1;
+      pacing = method == routes::Method::NEXUS ? 3u : recommended ? 0u : 1u;
     } else {
-      add(panel::Engine::INTEL_XEFG);
+      next.backend = value == panel::Algorithm::VFG ? 2u : 0u;
     }
-    if (!vulkan_output && !game_input) {
-      add(panel::Engine::NVIDIA_VFG);
-      add(panel::Engine::AMD_FSR);
+    return SaveFgRouteSelection(next, pacing);
+  };
+  if (!external) {
+    ImGui::PushID(runtime);
+    auto* storage = ImGui::GetStateStorage();
+    const auto pending_id = ImGui::GetID("pending_fg_algorithm");
+    const int pending = storage->GetInt(pending_id, -1);
+    if (pending >= 0 && pending < 4) algorithm = static_cast<panel::Algorithm>(pending);
+    ui::RowLabel("FG algorithm");
+    const int clicked = ui::Segmented("##fg_algorithm", panel::kAlgorithmLabels.data(), 4,
+        static_cast<int>(algorithm), nullptr, nullptr, nullptr, !text.modern);
+    if (clicked >= 0 && clicked != static_cast<int>(algorithm)) {
+      algorithm = static_cast<panel::Algorithm>(clicked);
+      storage->SetInt(pending_id, clicked);
     }
-    ChoiceSetting(text, kSetIndependentDxgiBackend, "FG engine", std::span(names).first(count),
-        (!mfg_modes && settings.engine.requested == kDlssMfgEngine)
-            ? kDlssMfgUnavailable : "The change takes effect after restarting the game.",
-        {}, std::span(ids).first(count));
+    const auto caps = ReadFgRouteCapabilities(actual, algorithm);
+    const auto demand = ReadFgRouteDemand(algorithm);
+    const auto best = routes::Recommend(algorithm, caps, demand);
+    if (storage->GetInt(pending_id, -1) >= 0) {
+      requested_method = best.method;
+      if (best.support == routes::Support::SUPPORTED && apply(algorithm, best.method, true))
+        storage->SetInt(pending_id, -1);
+      else
+        ImGui::TextWrapped("%s", ui::Tr(best.support == routes::Support::UNKNOWN ? "Pending confirmation" : "Unsupported"));
+    }
+    if (ui::TreeNode("fg_method_group", ui::Tr("Output method"))) {
+      if (algorithm == panel::Algorithm::XESS || algorithm == panel::Algorithm::VFG) {
+        std::array<routes::Method, 3> methods{};
+        std::array<const char*, 3> labels{};
+        size_t count = 0;
+        int current = -1;
+        for (auto method : {routes::Method::STREAMLINE, routes::Method::INTEL_SDK, routes::Method::NEXUS}) {
+          if (!routes::Offers(algorithm, method)) continue;
+          if (method == requested_method) current = static_cast<int>(count);
+          methods[count] = method;
+          labels[count++] = name(method);
+        }
+        const int chosen = ui::Segmented("##fg_method", labels.data(), static_cast<int>(count), current,
+            "The change takes effect after restarting the game.", nullptr, nullptr, !text.modern);
+        if (chosen >= 0 && apply(algorithm, methods[chosen], false)) storage->SetInt(pending_id, -1);
+        if (ImGui::SmallButton(ui::Tr("Restore recommended output"))) storage->SetInt(pending_id, static_cast<int>(algorithm));
+      } else {
+        ImGui::TextUnformatted(ui::Tr(name(algorithm == panel::Algorithm::FSR ? routes::Method::FSR : routes::Method::STREAMLINE)));
+      }
+      const auto selected = routes::Check(algorithm, requested_method, caps, demand);
+      if (selected.support != routes::Support::SUPPORTED) {
+        constexpr std::array reasons{"Unconfirmed", "Pending confirmation", "Required runtime or device unavailable",
+            "Unsupported color format", "Incompatible input", "Incompatible window", "The selected multiplier is unsupported on this device.",
+            "Dynamic MFG unavailable. Using the fixed multiplier."};
+        ImGui::TextWrapped("%s", ui::Tr(reasons[static_cast<size_t>(selected.reason)]));
+      }
+      ImGui::TreePop();
+    }
+    ImGui::PopID();
   }
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   if (vulkan_output) {
@@ -38059,26 +38138,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   };
   const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
       || (xefg_controls && kSetIndependentXeFGDynamic.Get() != 0.f);
-  const bool vfg_can_choose_pacing = vfg_controls
-      && (dynamic_controls ? kSetIndependentVfgDynamicMaximum.Get()
-                           : independent_vfg_multiplier.load(std::memory_order_relaxed)) > panel::kMinVfgMultiplier;
   const bool xefg_window = intel && actual.owner == panel::Owner::NEXUS_XEFG;
-  const bool streamline_hosted = xefg_window && intel->streamline_hosted;
-  const bool use_streamline_pacing = !game_sl && kSetXeFGStreamline.Get() != 0.f;
-  if (!streamline_controls && xefg_controls && !streamline_hosted && !use_streamline_pacing) {
+  if (!streamline_controls && xefg_controls) {
     ImGui::TextWrapped("%s", text.Tr(
         "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
   } else if (!streamline_controls && vfg_controls) {
-    ImGui::TextWrapped("%s", text.Tr(vfg_can_choose_pacing && independent_vfg_prefer_driver.load(std::memory_order_relaxed)
-        ? "For NVIDIA VFG driver pacing, turn off in-game VSync. To cap FPS, use the NVIDIA Control Panel "
-          "and set the Nexus limit to 0."
-        : dynamic_controls
+    ImGui::TextWrapped("%s", text.Tr(dynamic_controls
             ? "For NVIDIA VFG, turn off in-game VSync. To limit FPS in Nexus, use the target cap switch below "
               "instead of your graphics driver or RTSS."
             : "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
               "instead of limiting FPS in the graphics driver or RTSS."));
   }
-  const auto legacy_fps = (streamline_hosted ? 0u : xell_output_fps.load(std::memory_order_relaxed));
+  const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
   const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG ? legacy_fps : 0u);
   const auto saved_cap = SavedIndependentFgOutputFps();
   const auto draw_fg_fps = [](const char* id, const Setting& setting, uint32_t shown) {
@@ -38177,7 +38248,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
   } else if (actual.enabled == false) {
     ImGui::TextUnformatted(ui::Tr("Off"));
-  } else if (xefg_window && !streamline_hosted && intel->settings.xell_mode_valid
+  } else if (xefg_window && intel->settings.xell_mode_valid
              && intel->settings.xell_minimum_interval_us != 0) {
     ImGui::TextWrapped("%u FPS · %s", (std::max)(1u, 1'000'000u / intel->settings.xell_minimum_interval_us),
                        ui::Tr("XeLL target, limiter unconfirmed"));
@@ -38218,12 +38289,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   bool vfg_model_pending = false;
   if (dlss_controls && mfg_modes) {
     constexpr const char* kRestart = "The change takes effect after restarting the game.";
-    constexpr auto kModelOrder = panel::kDlssMfgModelDisplayOrder;
-    constexpr std::array kModelNames{panel::kDlssMfgModels[kModelOrder[0]], panel::kDlssMfgModels[kModelOrder[1]],
-                                     panel::kDlssMfgModels[kModelOrder[2]]};
-    const auto model_count = (vfg_mfg_available || vfg_mfg_requested ? kModelNames.size() : kModelNames.size() - 1);
-    ChoiceSetting(text, kSetDlssMfgModel, "NVIDIA DLSS MFG model", std::span(kModelNames).first(model_count),
-                  kRestart, {}, std::span(kModelOrder).first(model_count));
     const bool dynamic = kSetDlssMfgDynamic.Get() != 0.f;
     std::array<const char*, panel::kDlssMfgMultipliers.size() + 1> choices{};
     std::copy_n(panel::kDlssMfgMultipliers.begin(), mfg_modes, choices.begin());
@@ -38353,14 +38418,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       draw_setting_status(multiplier_label(requested_multiplier), multiplier_label(settings.vfg_multiplier.confirmed),
                           multiplier_label(applied_multiplier));
     }
-    if (vfg_can_choose_pacing) {
-      constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Nexus pacing"};
-      constexpr uint32_t kPacingModeValues[] = {1u, 0u};
-      ChoiceSetting(text, kSetVfgPreferDriver, "Frame pacing", kPacingModes, nullptr, {}, kPacingModeValues);
-    } else {
-      ui::RowLabel("Frame pacing");
-      ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
-    }
     if (wants_dynamic && vfg_installed && actual.vfg_dynamic
         && actual.vfg_dynamic->applied == panel::kMinVfgMultiplier
         && (actual.vfg_dynamic->group_accepted_mask & 3u) == 3u) {
@@ -38410,8 +38467,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         : xefg_interpolations.load(std::memory_order_relaxed);
     using temporal_backend::standalone_xefg::PacingMode;
     const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
-    const bool dynamic_pacing_unavailable = !streamline_hosted && dynamic != nullptr && dynamic->BaseOnly() && chosen > 1
-        && pacing_mode == PacingMode::NVIDIA_DRIVER && intel->settings.requested.interpolations == chosen
+    const bool dynamic_pacing_unavailable = dynamic != nullptr && dynamic->BaseOnly() && chosen > 1
+        && pacing_mode == PacingMode::INTEL_SDK && intel->settings.requested.interpolations == chosen
         && intel->settings.requested.pacing_mode == pacing_mode && intel->settings.pacing_unavailable;
     if (wants_dynamic && dynamic_controls) {
       ChoiceSetting(text, kSetIndependentXeFGDynamicMaximum, "Maximum FG multiplier",
@@ -38505,40 +38562,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     if (game_sl) {
       ToggleSetting(text, kSetNativeReflexToXeLL, "Use XeLL instead of Reflex (experimental)", "Restart required", true);
-    } else {
-      ToggleSetting(text, kSetXeFGStreamline, "Streamline pacing (experimental)",
-          "Use NVIDIA Streamline and Reflex to present XeSS-FG frames. Requires the Streamline runtime. Restart the game to apply.", true);
-    }
-    if (xefg_window && intel->streamline_requested) {
-      ImGui::TextWrapped("%s", ui::Tr(streamline_hosted && !intel->settings.pacing_unavailable
-          ? "Streamline connected. The XeLL frame limit is off." : "Streamline is unavailable in this window."));
-    }
-    const char* pacing_label = (streamline_hosted || use_streamline_pacing ? "Fallback pacing" : "Frame pacing");
-    constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Intel SDK", "NVIDIA driver", "Nexus pacing"};
-    constexpr uint32_t kPacingModeValues[] = {
-        static_cast<uint32_t>(PacingMode::DRIVER_PREFERRED),
-        static_cast<uint32_t>(PacingMode::INTEL_SDK),
-        static_cast<uint32_t>(PacingMode::NVIDIA_DRIVER),
-        static_cast<uint32_t>(PacingMode::NEXUS_SOFTWARE)};
-    if (!wants_dynamic && chosen == 1) {
-      ui::RowLabel(pacing_label);
-      ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
-    } else {
-      ChoiceSetting(text, kSetXeFGHighMultiplierPacing, pacing_label, kPacingModes, nullptr, {}, kPacingModeValues);
     }
     ui::RowLabel("Current pacing");
     const char* current_pacing = ui::XeFGPacingOwnerLabel(temporal_backend::PacingOwner::UNCONFIRMED);
     constexpr const char* unavailable_pacing = "The selected pacing provider is unavailable. Only base frames are displayed.";
-    if (streamline_hosted && intel->settings.pacing_unavailable) {
-      current_pacing = unavailable_pacing;
-    } else if (wants_dynamic) {
+    if (wants_dynamic) {
       if (dynamic_pacing_unavailable) {
         current_pacing = unavailable_pacing;
       } else if (dynamic != nullptr && dynamic->applied >= 2) {
         current_pacing = ui::XeFGPacingOwnerLabel(dynamic->first_owner);
       }
     } else if (xefg_window && intel->settings.requested.interpolations == chosen
-        && (chosen == 1 || streamline_hosted || intel->settings.requested.pacing_mode == pacing_mode)) {
+        && (chosen == 1 || intel->settings.requested.pacing_mode == pacing_mode)) {
       const auto& observed = intel->settings;
       if (observed.interpolation_state == temporal_backend::standalone_xefg::SettingState::RECREATE_REQUIRED) {
         current_pacing = "Frame generation needs to be rebuilt for this window.";
@@ -38577,7 +38612,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::EndCombo();
     }
     ImGui::EndDisabled();
-    if (actual.owner == panel::Owner::NEXUS_XEFG && !streamline_hosted && runtime != nullptr) {
+    if (actual.owner == panel::Owner::NEXUS_XEFG && runtime != nullptr) {
       ui::DrawDisplayedFrameIntervals(temporal_backend::client::ReadDisplayIntervalsDxgi(
           xefg_frontend, static_cast<HWND>(runtime->get_hwnd()), xefg_generation));
     }
@@ -38645,9 +38680,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         : actual.external_input_submitted ? panel::ProgressLabel(panel::Progress::EXTERNAL_INPUT) : "Pending confirmation");
   } else {
     draw_saved("FG switch", settings.enabled, actual.enabled ? (*actual.enabled ? "On" : "Off") : "Unconfirmed");
-    draw_saved("FG engine", settings.engine,
-        actual.installed_engine ? panel::EngineLabel(*actual.installed_engine)
-        : dlss_controls && !mfg_modes ? kDlssMfgUnavailable : "Unconfirmed");
+    if (settings.engine.confirmed && (*settings.engine.confirmed != 3 || settings.dlss_model.confirmed)) {
+      const auto saved = panel::PlayerAlgorithm(*settings.engine.confirmed, settings.dlss_model.confirmed.value_or(0));
+      ImGui::TextWrapped("%s: %s", ui::Tr("Saved"), ui::Tr(panel::kAlgorithmLabels[static_cast<size_t>(saved)]));
+    }
   }
   const auto restart = [&](bool required, const char* item) {
     if (!required) return;
@@ -38655,7 +38691,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ui::Tr("Restart required"), ui::Tr(item));
   };
   restart(status.enable_restart, "Independent frame generation");
-  restart(status.engine_restart, "FG engine");
+  restart(status.engine_restart, "FG algorithm");
   restart(settings.input.NeedsRestart(), "FG input");
   const auto& live = actual.dlss_rate;
   const bool variable = live && (live->dynamic.enabled || live->driver_maximum || live->driver_override);
@@ -38744,7 +38780,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   if (xefg_controls && intel && actual.installed_engine == panel::Engine::INTEL_XEFG) {
     restart(intel->tensor_requested != (kSetXeFGTensorCore.Get() != 0.f), "Tensor Core acceleration (experimental)");
-    restart(intel->streamline_requested != use_streamline_pacing, "Streamline pacing (experimental)");
+
   }
   restart(status.single_color_restart, "XeFG single-color processing");
   restart(status.hook_restart, "Hook policy");
