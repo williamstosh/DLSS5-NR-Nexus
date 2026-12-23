@@ -32644,7 +32644,18 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
            << " flush=" << timing.flush_count << ',' << timing.flush_last_error;
     if (publication->rejected[0]) line << " rejected={" << publication->rejected.data() << '}';
     if (m.fps) line << " fps=" << *m.fps;
-    if (m.latest_complete_multiplier) line << " group=" << *m.latest_complete_multiplier;
+    if (m.latest_complete_multiplier) {
+      using GroupSource = decltype(m.latest_complete_group_source);
+      const char* evidence = "unknown";
+      switch (m.latest_complete_group_source) {
+        case GroupSource::SDK_MARKERS: evidence = "sdk_markers"; break;
+        case GroupSource::PRESENT_EVENT: evidence = "present_event"; break;
+        case GroupSource::VFG_WRITER_HARDWARE: evidence = "vfg_hardware_scan"; break;
+        case GroupSource::VFG_WRITER_OS: evidence = "vfg_os_display"; break;
+        default: break;
+      }
+      line << " group=" << *m.latest_complete_multiplier << " group_source=" << evidence;
+    }
     if (m.pcl_median_ms) line << " matched_pcl_ms=" << *m.pcl_median_ms;
     line << ']';
   }
