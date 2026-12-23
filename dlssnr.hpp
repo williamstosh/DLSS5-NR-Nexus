@@ -38366,7 +38366,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto xe_settings = RequestedStandaloneXeFGSettings(false, xefg_window && intel->initial_rate ? &*intel->initial_rate : nullptr);
   const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
       || (xefg_controls && xe_settings.dynamic.enabled);
-  if (!streamline_controls && vfg_controls) {
+  if (!streamline_controls && xefg_controls) {
+    ImGui::TextWrapped("%s", text.Tr(
+        "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
+  } else if (!streamline_controls && vfg_controls) {
     ImGui::TextWrapped("%s", text.Tr(dynamic_controls
             ? "For NVIDIA VFG, turn off in-game VSync. To limit FPS in Nexus, use the target cap switch below "
               "instead of your graphics driver or RTSS."

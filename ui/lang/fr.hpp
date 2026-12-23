@@ -233,6 +233,7 @@ inline constexpr Translation kFr[] = {
     {"Current pacing", "Cadence actuelle"},
     {"Frame generation needs to be rebuilt for this window.", "La génération d’images doit être recréée pour cette fenêtre."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Le mécanisme de cadencement sélectionné est indisponible. Seules les images de base sont affichées."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Pour une expérience optimale, réglez la limite d’IPS dans le pilote graphique ou dans RTSS à 3–4 IPS sous la fréquence de rafraîchissement de votre écran et activez la synchronisation verticale."},
     {"For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below instead of limiting FPS in the graphics driver or RTSS.", "Pour NVIDIA VFG, désactivez la synchronisation verticale dans le jeu et utilisez la limite d’IPS en sortie ci-dessous plutôt que celle du pilote graphique ou de RTSS."},
     {"XeLL output FPS limit", "Limite d’IPS de sortie XeLL"},
     {"FG output FPS limit", "Limite d’IPS en sortie de la génération d’images"},
