@@ -638,13 +638,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         GetPrivateProfileStringA(runtime::kConfigSection, setting->key, "", value.data(),
                                  static_cast<DWORD>(value.size()), ".\\ReShade.ini");
         setting->Store(requested_fg_settings[index]);
-        setting->Persist();
+        if (renodx::addons::dlss5::fg_route_config::Groups(setting->key)) {
+          const auto raw = setting->f ? renodx::addons::dlss5::fg_route_config::FloatValue(setting->Get())
+                                      : std::to_string(static_cast<uint32_t>(setting->Get()));
+          check(WritePrivateProfileStringA(runtime::kConfigSection, setting->key, raw.c_str(), ".\\\\ReShade.ini") != FALSE,
+                "seed the pre-existing game profile before the cold load");
+        } else {
+          setting->Persist();
+        }
       }
       // Seed both the settings and the normalized route as a new game configuration would.
       const auto seed = renodx::addons::dlss5::fg_route_config::Route{static_cast<uint32_t>(fixture_engine),
           static_cast<uint32_t>(runtime::kSetDlssMfgModel.Get())};
       runtime::LoadConfiguration();
       const auto loaded = runtime::ReadFgRouteIntent().route;
+      if (loaded.backend != seed.backend || (loaded.backend == 3 && loaded.model != seed.model))
+        std::fprintf(stderr, "scenario=%s seeded=%u/%u loaded=%u/%u\n", scenario.id.c_str(), seed.backend, seed.model, loaded.backend, loaded.model);
       check(loaded.backend == seed.backend && (loaded.backend != 3 || loaded.model == seed.model),
             "the cold load sees the algorithm and active model seeded for this window");
       if (fg_dlss_mfg_snapshot) {
