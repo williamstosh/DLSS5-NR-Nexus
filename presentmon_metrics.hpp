@@ -389,6 +389,18 @@ class Aggregator {
       for (size_t i = 0; i < p.received; ++i) {
         const auto& d = p.At(i);
         const auto stamp = (scans_only ? d.stamp : d.os_stamp);
+        if (target_begin_qpc_ && (d.stamp < target_begin_qpc_ || (stamp && stamp < target_begin_qpc_))) {
+          // The submit belongs to this epoch, but the display endpoint claims
+          // to precede it. This is missing current-output evidence, not an
+          // ordinary old sample at the rolling window's left edge.
+          incomplete_coverage = true;
+          begin_segment();
+          active_token = 0;
+          result.latest_complete_multiplier.reset();
+          reset_writer();
+          ++packet_other;
+          continue;
+        }
         if ((stamp ? stamp : d.stamp) <= cutoff) {
           reset_writer();
           continue;

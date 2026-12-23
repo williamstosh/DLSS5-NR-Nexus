@@ -246,6 +246,18 @@ int main() {
   Check(m.chain == 42 && m.submitted == 1 && m.displayed == 1 && !m.fps,
         "restarted collector still drops pre-boundary packets while explicit native identity with missing HWND works");
 
+  Start(&a);
+  a.Retarget(42, 700, 1000);
+  Present(&a, 1000, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1000 1100 G 0 0 H 0 1 10 77 1 2 1100"), "new epoch first SDK phase");
+  Present(&a, 1200, 'S', 1);
+  Display(&a, 1200, 900, 'B', "O 0 1 11");
+  Present(&a, 1300, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 1300 1400 B 1050 0 H 0 1 12 77 2 2 1400"), "post-boundary tail after contradictory pre-boundary display timestamp");
+  m = a.Snapshot(1405);
+  Check(m.cadence_breaks && !m.fps && !m.pcl_median_ms && !m.latest_complete_multiplier,
+        "a new submit with a contradictory pre-epoch display endpoint cannot be silently bridged by FPS or a complete SDK token");
+
   Start(&a, 42);
   Present(&a, 100, 'S', 1, 11, 700);
   Display(&a, 100, 110, 'B', "O -1 -1 -1", 0, 11);
