@@ -38183,8 +38183,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       false, native_only ? panel::kNativeFgRequest : 1u);
   ImGui::EndDisabled();
   if (!external) {
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", VirtualKeyName(fg_toggle_hotkey.load()).c_str());
+    const auto shortcut = VirtualKeyName(fg_toggle_hotkey.load());
+    ui::SameLineIfFits(ImGui::CalcTextSize(shortcut.c_str()).x);
+    ImGui::TextDisabled("%s", shortcut.c_str());
   }
   const auto available = fg::input::available.load(std::memory_order_acquire);
   {
