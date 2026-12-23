@@ -55,6 +55,7 @@ struct Request {
   ULONGLONG deadline_ms = 0;
   std::uint64_t cancellation_epoch = 0;
   Phase phase = Phase::QUEUED;
+  bool awaiting_configuration_receipt = false;
   Handle completed{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
 };
 
@@ -306,7 +307,10 @@ inline void Tick(HMODULE module, Execute execute) {
   {
     std::unique_lock lock(internal::state.mutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
-    if (internal::state.pending && internal::state.pending->phase == internal::Phase::QUEUED) {
+    if (internal::state.pending && internal::state.pending->awaiting_configuration_receipt) {
+      request = internal::state.pending;
+      request->awaiting_configuration_receipt = false;
+    } else if (internal::state.pending && internal::state.pending->phase == internal::Phase::QUEUED) {
       request = internal::state.pending;
       const bool stopped = request->cancellation_epoch != internal::state.cancellation_epoch.load();
       if (stopped || GetTickCount64() >= request->deadline_ms) {
@@ -365,6 +369,10 @@ inline void Tick(HMODULE module, Execute execute) {
   }
   {
     std::unique_lock lock(internal::state.mutex);
+    if (response.value("status", "") == "awaiting_configuration_receipt") {
+      request->awaiting_configuration_receipt = true;
+      return;
+    }
     request->response = std::move(response);
     request->phase = internal::Phase::COMPLETE;
     internal::state.last = request;

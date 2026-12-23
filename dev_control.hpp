@@ -7,6 +7,13 @@
 // belong to the selected ReShade frame callback, including with Home closed.
 namespace dev_control {
 using Json = presets::Json;
+struct PendingFgSetting {
+  Json request;
+  Json response;
+  std::shared_ptr<std::optional<bool>> saved;
+};
+inline std::optional<PendingFgSetting> pending_fg_setting;
+
 inline Json last_request;
 inline Json last_receipt;
 
@@ -1049,6 +1056,20 @@ inline Json Execute(const Json& request) {
         + " status=" + response["status"].get<std::string>() + " reason=" + response["reason"].get<std::string>());
     return response;
   };
+  if (pending_fg_setting && pending_fg_setting->request["id"] == *id) {
+    if (pending_fg_setting->request != request) {
+      return {{"id", *id}, {"ok", false}, {"status", "rejected"}, {"reason", "request_id_reused"}};
+    }
+    if (!pending_fg_setting->saved->has_value()) return {{"status", "awaiting_configuration_receipt"}};
+    const bool applied = **pending_fg_setting->saved
+        && preset_ui::ReadSetting(request["key"].get<std::string>()) == request["value"];
+    response = std::move(pending_fg_setting->response);
+    pending_fg_setting.reset();
+    response["ok"] = applied;
+    response["status"] = applied ? "applied" : "rejected";
+    response["reason"] = applied ? "configuration_committed" : "configuration_rejected";
+    return finish();
+  }
   if (fg_observation_operation) {
     response["reason"] = "invalid_fg_observation_action";
     if (request.size() != 3 || (fg_observation_action != "arm" && fg_observation_action != "stop")) return finish();
@@ -1731,6 +1752,12 @@ inline Json Execute(const Json& request) {
     needs_confirmation = resolution_edit::confirmation_required;
   }
   response["changes"] = changes;
+  std::shared_ptr<std::optional<bool>> fg_receipt;
+  struct RestoreSubscriber {
+    decltype(dev_fg_commit_receipt) previous;
+    ~RestoreSubscriber() { dev_fg_commit_receipt = previous; }
+  } subscriber{dev_fg_commit_receipt};
+  if (fg_render_callback && fg_route_config::Groups(key)) dev_fg_commit_receipt = &fg_receipt;
   bool applied = false;
   if ((needs_confirmation && confirmation == request.end())
       || (confirmation != request.end() && (*confirmation)["changes"] != changes)) {
@@ -1770,6 +1797,10 @@ inline Json Execute(const Json& request) {
   } else {
     applied = preset_ui::Apply({.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = changes},
         key == "NRDisableRelease" || setting == &kSetIndependentFg || IsDlssSrSetting(key), false, &error);
+  }
+  if (fg_receipt) {
+    pending_fg_setting = PendingFgSetting{request, std::move(response), std::move(fg_receipt)};
+    return {{"status", "awaiting_configuration_receipt"}};
   }
   response["ok"] = applied;
   response["status"] = applied ? (unchanged ? "unchanged" : "applied") : "rejected";

@@ -2802,6 +2802,10 @@ struct IndependentFgSavedState {
 inline IndependentFgSavedState independent_fg_saved;
 
 inline thread_local bool fg_render_callback = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+// A diagnostic subscriber observes the same completed edit; it does not own the transaction.
+inline thread_local std::shared_ptr<std::optional<bool>>* dev_fg_commit_receipt = nullptr;
+#endif
 struct FgRenderScope {
   bool previous = std::exchange(fg_render_callback, true);
   ~FgRenderScope() { fg_render_callback = previous; }
@@ -2845,6 +2849,16 @@ inline fg_route_config::Intent ReadFgRouteIntent() {
 
 inline void QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {},
                         std::optional<fg_route_config::Raw> expected = {}, std::shared_ptr<fg_route_config::Changes> restored = {}) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (dev_fg_commit_receipt) {
+    auto receipt = std::make_shared<std::optional<bool>>();
+    *dev_fg_commit_receipt = receipt;
+    completed = [callback = std::move(completed), receipt = std::move(receipt)](bool applied) {
+      if (callback) callback(applied);
+      *receipt = applied;
+    };
+  }
+#endif
   {
     const std::unique_lock lock(fg_route_state.mutex);
     fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed), .expected = std::move(expected),

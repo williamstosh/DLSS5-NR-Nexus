@@ -833,6 +833,23 @@
     check(set(count.key, 0u)["reason"] == "invalid_value" && set(count.key, 6u)["reason"] == "invalid_value"
               && count.Get() == 5.f,
           "out-of-range XeFG multipliers keep the last valid selection");
+    {
+      const auto mode = (saved_pacing == 3u ? 1u : 3u);
+      const Json request{{"id", "fg-present-receipt"}, {"op", "set"}, {"key", pacing.key}, {"value", mode}};
+      runtime::FgRenderScope present;
+      const auto first = control::Execute(request);
+      check(first["status"] == "awaiting_configuration_receipt" && pacing.Get() == saved_pacing,
+            "a DEV mutation on real Present waits for the disk receipt without reporting rejection or success");
+      const auto deadline = GetTickCount64() + 6000;
+      while (runtime::FgConfigurationPending() && GetTickCount64() < deadline) {
+        runtime::PumpFgConfiguration();
+        Sleep(5);
+      }
+      const auto final = control::Execute(request);
+      check(final["ok"] && final["state"]["settings"][pacing.key] == mode && control::Execute(request) == final,
+            "the same DEV request receives an idempotent final receipt after the physical write");
+    }
+    check(set(pacing.key, saved_pacing)["ok"], "restore the test's initial acknowledged pacing preference");
     check(set(pacing.key, 2u)["reason"] == "invalid_value" && pacing.Get() == saved_pacing,
           "DEV cannot write the retired driver pacing ID");
     for (uint32_t mode : {3u, 1u, 0u}) {
