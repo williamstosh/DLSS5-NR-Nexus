@@ -29,6 +29,9 @@ struct Metrics {
   uint32_t displayed = 0, base = 0, generated = 0, repeated = 0, unknown = 0;
   uint32_t hardware_displays = 0, pcl_samples = 0, complete_groups = 0, intervals = 0;
   std::optional<double> fps, one_percent_low, interval_p95_ms, effective_multiplier, pcl_median_ms;
+  // One real interval for a sampled trend, not a history reconstructed from repeated snapshots.
+  uint64_t interval_begin_qpc = 0, interval_end_qpc = 0;
+  std::optional<double> latest_interval_ms;
   // Displayed pictures in the most recent exact SDK-token or explicitly typed single-PresentEvent FG group.
   // Neither a requested multiplier nor a grouping inferred between different Present calls.
   std::optional<uint32_t> latest_complete_multiplier;
@@ -391,6 +394,9 @@ class Aggregator {
     }
     if (!detailed) return result;
 
+    result.interval_begin_qpc = last_content - intervals.back();
+    result.interval_end_qpc = last_content;
+    result.latest_interval_ms = ms * intervals.back();
     std::sort(intervals.begin(), intervals.end());
     const size_t count = intervals.size();
     result.interval_p95_ms = ms * intervals[(count * 95 + 99) / 100 - 1];

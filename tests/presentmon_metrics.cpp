@@ -65,8 +65,10 @@ int main() {
   Check(m.latest_complete_multiplier == 2u && Near(m.effective_multiplier, 2) && Near(m.fps, 1000)
             && m.intervals == 3 && Near(m.interval_p95_ms, 1), "multi-display receipt, actual cadence and ratio");
   Check(m.pcl_samples == 2 && Near(m.pcl_median_ms, 2.5) && !m.one_percent_low, "only B token-to-scan PCL, no sparse 1% LOW");
+  Check(Near(m.latest_interval_ms, 1) && m.interval_begin_qpc == 3100 && m.interval_end_qpc == 4100,
+        "fully hardware trend exposes exactly one observed interval bounded by two scan QPCs");
   m = a.Snapshot(4200, false);
-  Check(m.fps && !m.pcl_samples && !m.pcl_median_ms && !m.interval_p95_ms, "basic HUD skips extended statistics");
+  Check(m.fps && !m.pcl_samples && !m.pcl_median_ms && !m.interval_p95_ms && !m.latest_interval_ms && !m.interval_end_qpc, "basic HUD skips extended statistics");
   Present(&a, 4500, 'S', 1);
   Display(&a, 4500, 5100, 'R', "H 0 1 96", 100, 42, " 0 0 0 5050");
   Present(&a, 5200, 'S', 1);
@@ -76,6 +78,9 @@ int main() {
             && Near(m.fps, 4000000.0 / 5050) && m.intervals == 4 && !m.latest_complete_multiplier
             && !m.effective_multiplier && m.pcl_samples == 2, "repeated scan excluded; unclassified counted only as OS receipt");
   Check(!a.Snapshot(2'000'000).fps && !a.Snapshot(2'000'000).fresh, "cached output expires");
+  Check(Near(m.latest_interval_ms, 2.05) && m.interval_begin_qpc == 4050 && m.interval_end_qpc == 6100
+            && a.Snapshot(6400).interval_end_qpc == m.interval_end_qpc && !a.Snapshot(2'000'000).latest_interval_ms,
+        "mixed window samples exact OS time, excludes repeat scan, repeated polls do not synthesize newer data");
   Check(!a.Snapshot(5'000'000).submitted && !a.Snapshot(5'000'000).attributed, "empty window does not claim target");
 
   Start(&a);
