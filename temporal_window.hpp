@@ -4592,6 +4592,41 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunct
       return static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->Present(sync, flags, receipt);
     }};
 
+// No preference is saved here. Exclude a private writer only on actual negative evidence;
+// the chosen backend's normal initialization must still establish its own output.
+inline uint32_t InitialDxgiEngine(const temporal_dxgi::FactoryRequest& request) {
+  const auto selected = independent_dxgi_backend.load(std::memory_order_relaxed);
+  if (selected != kDlssMfgEngine || !independent_fg_enabled.load(std::memory_order_relaxed)
+      || fg::input::route.Selected() == fg::input::Source::DLSS_G) return selected;
+  const auto intent = ReadFgRouteIntent();
+  if (intent.explicit_route || intent.route.backend != kDlssMfgEngine || intent.route.model != 1) return selected;
+  const auto standalone = 1u;
+  using Host = temporal_backend::standalone_xefg::streamline::Host;
+  if (!Host::AcceptsFormat(request.description->Format)) return standalone;
+  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+  Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  if (SUCCEEDED(request.device_or_queue->QueryInterface(IID_PPV_ARGS(&dxgi)))) dxgi->GetAdapter(&adapter);
+  else if (request.factory && SUCCEEDED(request.device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))) {
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+    if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && SUCCEEDED(request.factory->QueryInterface(IID_PPV_ARGS(&factory))))
+      factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter));
+  }
+  DXGI_ADAPTER_DESC desc{};
+  if (adapter && SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId && desc.VendorId != 0x10de) return standalone;
+  std::shared_lock lock(temporal_backend::client::modules.mutex);
+  if (const auto& module = temporal_backend::client::modules.current; module && !module->assets.empty()) {
+    const auto dir = module->assets / L"streamline";
+    for (auto name : {L"sl.interposer.dll", L"sl.common.dll", L"sl.dlss_g.dll", L"sl.reflex.dll"}) {
+      std::error_code ec;
+      if (!std::filesystem::is_regular_file(dir / name, ec) && !ec) return standalone;
+      if (ec == std::errc::no_such_file_or_directory) return standalone;
+    }
+  }
+  return selected;
+}
+
 inline HRESULT CreateIndependentDxgiRoute(
     const temporal_dxgi::FactoryRequest* request, IDXGISwapChain4** output,
     const std::shared_ptr<LegacyMfgWindow>& legacy = {}, bool fallback = false) noexcept {
@@ -4600,7 +4635,7 @@ inline HRESULT CreateIndependentDxgiRoute(
   if (request == nullptr || output == nullptr || request->description == nullptr || request->window == nullptr
       || request->device_or_queue == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
       || !hooks_enabled.load(std::memory_order_relaxed)) return S_FALSE;
-  const auto engine = legacy ? (fallback ? 1u : kDlssMfgEngine) : independent_dxgi_backend.load(std::memory_order_relaxed);
+  const auto engine = legacy ? (fallback ? 1u : kDlssMfgEngine) : InitialDxgiEngine(*request);
   const bool independent = legacy ? EffectiveIndependentFgEnabled() : IndependentFgEnabledForEngine(engine);
   const bool use_video = sr::video::Requested();
   const bool direct_video = use_video && !independent;

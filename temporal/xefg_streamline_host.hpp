@@ -175,15 +175,16 @@ class Host {
     return limit.interpolations;
   }
 
+  static constexpr bool AcceptsFormat(DXGI_FORMAT format) noexcept {
+    return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM
+        || format == DXGI_FORMAT_R10G10B10A2_UNORM;
+  }
+
   bool Supports(const DXGI_SWAP_CHAIN_DESC1& description, DXGI_COLOR_SPACE_TYPE color_space,
                 uint32_t interpolations) const noexcept {
-    if (!initialized_ || interpolations == 0 || interpolations > maximum_
-        || description.Width < minimum_size_ || description.Height < minimum_size_
-        || description.SampleDesc.Count != 1) return false;
-    // The DLSS-G programming guide specifies RGB10/BT.2100 for HDR output.
-    if (color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) return false;
-    return description.Format == DXGI_FORMAT_R8G8B8A8_UNORM || description.Format == DXGI_FORMAT_B8G8R8A8_UNORM
-        || description.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    return initialized_ && interpolations && interpolations <= maximum_ && description.Width >= minimum_size_
+        && description.Height >= minimum_size_ && description.SampleDesc.Count == 1
+        && color_space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 && AcceptsFormat(description.Format);
   }
 
   HRESULT Create(const std::filesystem::path& directory, IDXGIFactory2* factory, IUnknown* queue, HWND window,
