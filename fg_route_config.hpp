@@ -169,10 +169,12 @@ inline std::string PendingEdit(const Raw& raw, uint32_t algorithm, std::string_v
     if (field == PENDING_EDIT || field == "NRIndependentFG") continue;
     const auto it = raw.find(key.name);
     if (it == raw.end()) { stamp += "|-"; continue; }
-    // All route fields are numeric. Reject malformed scalar encodings rather
-    // than embedding arbitrary INI delimiters in transaction metadata.
-    if (it->second.size() > 32 || it->second.find_first_not_of("0123456789.") != std::string::npos) return {};
-    stamp += "|" + it->second;
+    // Preserve exact raw values, including invalid legacy scalars, without
+    // copying INI separators into the private marker.
+    if (stamp.size() + 1 + it->second.size() * 2 >= 4095) return {};
+    constexpr char hex[] = "0123456789abcdef";
+    stamp += '|';
+    for (const unsigned char byte : it->second) { stamp += hex[byte >> 4]; stamp += hex[byte & 15]; }
   }
   return stamp;
 }

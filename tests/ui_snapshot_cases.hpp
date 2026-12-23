@@ -2375,9 +2375,23 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fit_settings_page();
         check(runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG),
               "a fresh configuration load recovers the pending ordinary-menu selection");
+        const auto pending_revision = runtime::ReadFgRouteIntent().revision;
+        check(!runtime::CompletePendingFgRoute(pending_revision - 1, fg_panel::Algorithm::VFG,
+                  renodx::addons::dlss5::fg_route_recommendation::Method::NEXUS),
+              "a receipt for an older window request cannot resolve the persisted pending selection");
         click_segment(find("open_fg_diagnostics").window->ID, "##fg_algorithm", fg_panel::kAlgorithmLabels[static_cast<size_t>(fg_panel::Algorithm::FSR)]);
         check(!runtime::ReadFgRouteIntent().pending_algorithm && runtime::ReadFgRouteIntent().route.backend == 0,
               "returning to the saved algorithm cancels its unfinished replacement");
+        click_segment(find("open_fg_diagnostics").window->ID, "##fg_algorithm", fg_panel::kAlgorithmLabels[static_cast<size_t>(fg_panel::Algorithm::VFG)]);
+        const auto repeated = runtime::ReadFgRouteIntent();
+        check(repeated.pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG)
+                  && runtime::CompletePendingFgRoute(repeated.revision, fg_panel::Algorithm::VFG,
+                      renodx::addons::dlss5::fg_route_recommendation::Method::NEXUS),
+              "the confirmed current-window route queues completion without clicking the advanced output method");
+        settle();
+        check(!runtime::ReadFgRouteIntent().pending_algorithm && runtime::ReadFgRouteIntent().route.backend == 2,
+              "a matching receipt completes the request with the original independent backend ID");
+        select_route(fg_panel::Algorithm::FSR, "AMD FSR");
       }
       fit_settings_page();
       check(items.contains(setting_value_id(settings, runtime::kSetStreamlineLimiter)) && shows_temporal_text(ui::Tr("Streamline FPS limit"))
