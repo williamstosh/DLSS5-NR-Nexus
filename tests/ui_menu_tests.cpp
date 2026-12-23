@@ -766,6 +766,29 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(runtime::kSetFgInput.Get() == 0.f, "a partially parsed input never opts into FG conversion");
       std::puts("PASS production FG and motion defaults and saved preferences");
       {
+        const auto load_fg = [&](const std::string& keys) {
+          load_theme_case((section + "UiTheme=cyber_neon\n" + keys).c_str(), ui::ThemeId::CYBER_NEON);
+        };
+        for (const uint32_t fixed : {7u, 8u}) {
+          load_fg("NRIndependentFGBackend=2\nNRDLSSMFGModel=0\nNRDLSSMFGDynamic=1\n"
+                  "NRIndependentVFGPreferDriverPacing=1\nNRIndependentVFGMultiplier=" + std::to_string(fixed) + "\n");
+          check(engine.Get() == 2.f && vfg_multiplier.Get() == static_cast<float>(fixed)
+                    && runtime::kSetIndependentVfgDynamic.Get() == 0.f,
+                "RHI's standalone VFG backend and 7x/8x remain independent of stale MFG settings");
+        }
+        load_fg("NRIndependentFGBackend=2\nNRIndependentVFGDynamic=1\n");
+        check(engine.Get() == 2.f && vfg_multiplier.Get() == 2.f && runtime::kSetIndependentVfgDynamic.Get() == 1.f
+                  && runtime::kSetIndependentVfgDynamicMaximum.Get() == 4.f,
+              "standalone VFG Auto without a fixed fallback or maximum uses 2x and 4x respectively");
+        load_fg("NRIndependentFGBackend=1\nNRIndependentXeFGStreamline=1\nNRIndependentXeFGFrames=3\n"
+                "NRIndependentXeFGDynamic=1\nNRIndependentXeFGDynamicMaxMultiplier=5\nNRDLSSMFGModel=0\n");
+        runtime::PersistConfig(false);
+        check(runtime::ReadPresentRestoreRaw("NRIndependentFGBackend") == "1"
+                  && runtime::ReadPresentRestoreRaw("NRIndependentXeFGStreamline") == "1"
+                  && !runtime::ReadPresentRestoreRaw("NRStreamlineLimiter") && !runtime::ReadPresentRestoreRaw("NRStreamlineLimitFps"),
+              "an unconfirmed legacy request survives full persistence without synthesizing a limiter");
+      }
+      {
         namespace presets = renodx::addons::dlss5::presets;
         constexpr uint32_t kVfgTestMaxMultiplier = 4;
         for (const auto* setting : {&engine, &vfg_multiplier, &vfg_model, &runtime::kSetFgInput,
