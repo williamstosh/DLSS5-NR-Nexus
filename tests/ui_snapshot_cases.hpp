@@ -3141,7 +3141,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               const std::string base_only = std::string("1x · ") + ui::Tr("Base frame only");
               check_streamline_diagnostics({{"Reflex limit unavailable", sample.refused},
                   {"A lower FPS limit can keep Dynamic MFG at 1×.", dynamic && sample.has_rate && sample.vrr == 116},
-                  {"XeSS-FG · 4x", sample.delivered == 4}, {base_only.c_str(), dynamic && sample.delivered == 1}});
+                  {"XeSS-FG · 4x", sample.delivered == 4}, {base_only.c_str(), sample.delivered == 1}});
             }
           }
         }
