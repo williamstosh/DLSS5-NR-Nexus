@@ -44257,13 +44257,34 @@ inline void LoadConfiguration() {
                                dlss_mfg_model.load(), dlss_mfg_multiplier.load()};
     std::unique_lock lock(independent_fg_saved.mutex);
     const auto fields = IndependentFgConfigurationFields(&independent_fg_saved.values);
+    const auto reconcile_loaded = [&](std::string_view key, auto parse, auto* field, auto* expected) {
+      if (!fg_disk || !fg_route_config::Groups(key)) return;
+      const auto actual = fg_route_config::Value(fg_disk->raw, key);
+      const auto loaded = fg_route_config::Value(fg_raw, key);
+      field->confirmed = actual ? parse(*actual) : std::nullopt;
+      if (actual == loaded || !field->awaiting_disk) {
+        field->awaiting_disk = false;
+        *expected = field->confirmed;
+      } else {
+        // A known host-cache write may really still be waiting for its disk flush.
+        *expected = loaded ? parse(*loaded) : std::nullopt;
+      }
+      field->save_failed = false;
+    };
     for (size_t i = 0; i < fields.size(); ++i) {
+      reconcile_loaded(independent_fg_config_keys[i], [i](const auto& raw) { return ParseIndependentFgConfigurationValue(i, raw); },
+                       fields[i], &independent_fg_saved.expected[i]);
       fields[i]->requested = requested[i];
       if (!fields[i]->adopted) fields[i]->adopted = requested[i];
     }
     independent_fg_saved.values.hook_policy.creation_locked = true;
-    // A cold-load value may already be cached; the frame callback starts
-    // one independent read, without more file operations under loader lock.
+    for (size_t i = 0; i < independent_temporal_parameters.size(); ++i) {
+      auto& parameter = independent_fg_saved.parameters[i];
+      reconcile_loaded(independent_temporal_parameters[i], [i](const auto& raw) { return ParseIndependentTemporalParameterValue(i, raw); },
+                       &parameter, &parameter.expected);
+    }
+    // The physical FG keys above came from this load. Let the worker initialize other observed settings too.
+    independent_fg_saved.initial_disk_observed = false;
     ++independent_fg_saved.revision;
     if (!independent_fg_saved.disk_check_running) {
       independent_fg_saved.next_disk_check_ns.store(0, std::memory_order_release);
