@@ -402,6 +402,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     frame();
     frame();
   };
+  const auto& click_in_overlay = click;
+  const auto click = [&](const Item& item) {
+    click_in_overlay(item);
+    if (runtime::FgConfigurationPending()) settle();
+  };
   const auto custom_slot_button = [&](int slot) {
     const auto* window = find("open_presets").window;
     const auto scope = ImHashStr("nr_profiles", 0, ImHashStr("presets", 0, window->ID));
