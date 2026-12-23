@@ -4865,6 +4865,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   value[0] != 0 ? value.data() : nullptr, ".\\ReShade.ini") != FALSE,
               "restored old setting in the isolated fixture configuration");
       }
+      // The route writer validates against its loaded INI. Restore that baseline
+      // together with the file so the next scenario can use a real FG shortcut.
+      runtime::LoadConfiguration();
       std::unique_lock lock(runtime::independent_fg_saved.mutex);
       runtime::independent_fg_saved.values = saved_fg_confirmation;
       runtime::independent_fg_saved.parameters = saved_fg_parameters;
