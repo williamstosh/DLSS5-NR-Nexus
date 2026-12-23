@@ -180,7 +180,7 @@ $outcome = 'Failed'
 $checks = [Collections.Generic.List[object]]::new()
 $nativeCases = @('stage-chain','stage-resolution','same-stage-resolution','render-stage-resolution',
     'present-stage-resolution','native-prefg-resolution','source-lifecycle','feature-switch',
-    'native-required-menu','native-owner-idle','native-options-resume','native-options-delayed',
+    'native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-reflex-shared-sleep',
     'native-guide-contract','native-present-decision','present-chain',
     'nr-edit-reuse-contracts','nr-edit-reuse-xefg-contracts')
 $bridgeCases = @('stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution')
@@ -404,7 +404,7 @@ try {
             throw 'Required default FG Debug Layer/InfoQueue validation is absent; not a passed graphics-state check.'
         }
         $extra = Initialize-TestOutput (Join-Path $OutputDirectory 'independent')
-        $plan = @($nativeCases | ForEach-Object { @{name="fg/$_";log="fg-$_";exe=(Join-Path $fgDirectory 'fg_native_tests.exe');arguments=@("--$_");evidence=$(if ($_ -eq 'source-lifecycle') {'CPU'} else {'WARP+MOCK'})} })
+        $plan = @($nativeCases | ForEach-Object { @{name="fg/$_";log="fg-$_";exe=(Join-Path $fgDirectory 'fg_native_tests.exe');arguments=@("--$_");evidence=$(if ($_ -in @('source-lifecycle','native-reflex-shared-sleep')) {'CPU'} else {'WARP+MOCK'})} })
         $plan += @($bridgeCases | ForEach-Object { @{name="bridge/$_";log="bridge-$_";exe=(Join-Path $bridgeDirectory 'd3d11_bridge_motion_tests.exe');arguments=@('--warp',"--$_");evidence='WARP+MOCK'} })
         foreach ($case in $plan) { $checks.Add(@{name=$case.name;status='NotRun';reason='not reached';evidence=$case.evidence}) }
         $reusableCases = @{}
