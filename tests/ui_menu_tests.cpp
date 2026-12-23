@@ -313,6 +313,10 @@ bool use_cache = false;
 bool flush_cache_to_disk = false;
 std::map<std::pair<std::string, std::string>, std::string> cache;
 std::string dropped_key;
+// Locked by the production configuration wrapper around the add-on API.
+bool defer_fg_switch = false;
+std::optional<std::string> deferred_fg_switch;
+
 void FlushCache() {
   std::ofstream ini("ReShade.ini", std::ios::binary | std::ios::trunc);
   std::string previous_section;
@@ -330,6 +334,13 @@ void FlushCache() {
 }  // namespace configuration_fixture
 extern "C" __declspec(dllexport) bool ReShadeGetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, char* value, size_t* size) {
+  if (configuration_fixture::defer_fg_switch && std::string_view(key) == "NRIndependentFG"
+      && configuration_fixture::deferred_fg_switch) {
+    const auto& staged = *configuration_fixture::deferred_fg_switch;
+    if (value && *size >= staged.size() + 1) std::memcpy(value, staged.c_str(), staged.size() + 1);
+    *size = staged.size() + 2;
+    return true;
+  }
   if (configuration_fixture::use_cache) {
     const auto found = configuration_fixture::cache.find({section, key});
     if (found == configuration_fixture::cache.end() || found->second.empty()) {
@@ -368,6 +379,10 @@ unsigned configuration_writes = 0;
 extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, const char* value) {
   ++configuration_writes;
+  if (configuration_fixture::defer_fg_switch && std::string_view(key) == "NRIndependentFG" && value) {
+    configuration_fixture::deferred_fg_switch = value;
+    return;
+  }
   if (configuration_fixture::dropped_key == key) return;
   if (configuration_fixture::use_cache) {
     configuration_fixture::cache[{section, key}] = (value == nullptr ? "" : value);

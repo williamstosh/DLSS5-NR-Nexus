@@ -2814,6 +2814,23 @@ struct LegacyFgDelivery {
   std::shared_ptr<const std::atomic_bool> window_valid;
 };
 
+// Interactive intent is not a disk receipt or a window's adopted output.
+struct FgMenuRequest {
+  fg_route_config::Changes changes;
+  fg_route_config::Raw raw;
+  fg_route_config::Intent intent;
+
+  template <typename T>
+  T Value(std::string_view key, T fallback) const {
+    const auto it = changes.find(key);
+    if (it == changes.end() || !it->second) return fallback;
+    const auto& text = *it->second;
+    float value;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return error == std::errc{} && end == text.data() + text.size() ? static_cast<T>(value) : fallback;
+  }
+};
+
 struct FgRouteState {
   std::shared_mutex mutex;
   std::deque<FgEditJob> edits;
@@ -2821,6 +2838,8 @@ struct FgRouteState {
   fg_route_config::Raw disk;
   fg_route_config::Raw raw;
   fg_route_config::Changes recovery;
+  std::map<uint64_t, fg_route_config::Changes> menu_edits;
+  std::shared_ptr<const FgMenuRequest> menu_request;
   fg_route_config::Intent intent;
   std::optional<LegacyFgDelivery> delivery;
   std::atomic_uint64_t revision{0};
@@ -2830,6 +2849,35 @@ struct FgRouteState {
   bool edit_in_flight = false;
 };
 inline FgRouteState fg_route_state;
+
+inline void RefreshFgMenuRequestLocked() {
+  if (fg_route_state.menu_edits.empty()) {
+    fg_route_state.menu_request.reset();
+    return;
+  }
+  auto view = std::make_shared<FgMenuRequest>();
+  for (const auto& [id, changes] : fg_route_state.menu_edits) {
+    for (const auto& [key, value] : changes) view->changes.insert_or_assign(key, value);
+  }
+  view->raw = fg_route_state.raw;
+  fg_route_config::Overlay(&view->raw, view->changes);
+  view->intent = fg_route_config::Decode(view->raw, view->raw.contains(fg_route_config::PENDING_EDIT)
+      ? profiles::ExecutableOwner() : std::string_view{});
+  view->intent.revision = fg_route_state.intent.revision;
+  fg_route_state.menu_request = std::move(view);
+}
+
+inline thread_local const FgMenuRequest* displayed_fg_request = nullptr;
+struct FgMenuScope {
+  std::shared_ptr<const FgMenuRequest> request;
+  const FgMenuRequest* previous;
+  FgMenuScope() : previous(displayed_fg_request) {
+    const std::shared_lock lock(fg_route_state.mutex);
+    request = fg_route_state.menu_request;
+    displayed_fg_request = request.get();
+  }
+  ~FgMenuScope() { displayed_fg_request = previous; }
+};
 
 inline bool CompletePendingFgRoute(uint64_t revision, fg_route_recommendation::Algorithm algorithm, fg_route_recommendation::Method method);
 
@@ -2881,9 +2929,19 @@ inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(boo
     static uint64_t last_auto_queue_revision = 0;
     if (auto_revision && (*auto_revision != fg_route_state.intent.revision || *auto_revision == last_auto_queue_revision
         || fg_route_state.edit_in_flight || !fg_route_state.edits.empty())) return false;
+    const uint64_t edit_id = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
+    fg_route_state.intent.revision = edit_id;
+    if (!restored && fg_route_state.writable) {
+      fg_route_state.menu_edits.emplace(edit_id, changes);
+      RefreshFgMenuRequestLocked();
+      completed = [edit_id, callback = std::move(completed)](bool applied) {
+        if (callback) callback(applied);
+        const std::unique_lock lock(fg_route_state.mutex);
+        if (fg_route_state.menu_edits.erase(edit_id)) RefreshFgMenuRequestLocked();
+      };
+    }
     fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed), .expected = std::move(expected),
                                     .restored = std::move(restored), .load_epoch = fg_route_state.load_epoch.load()});
-    fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (auto_revision) last_auto_queue_revision = fg_route_state.intent.revision;
   }
   const std::unique_lock lock(independent_fg_saved.mutex);
@@ -34765,6 +34823,9 @@ struct Setting {
     if (u != nullptr) return static_cast<float>(u->load());
     return b->load() ? 1.f : 0.f;
   }
+  float Displayed() const {
+    return displayed_fg_request ? displayed_fg_request->Value(key, Get()) : Get();
+  }
   constexpr bool IsInteger() const noexcept { return u != nullptr || spatial_field != nullptr; }
 
   bool Modified() const {
@@ -35004,6 +35065,29 @@ struct Setting {
   SettingEffect effect;
   foveated_nr::LayoutField spatial_field = nullptr;
 };
+
+// The fixed value and mode are one menu action. Verify/persist them as one group,
+// rather than waiting for two independent ReShade flushes to finish.
+inline void CommitFgRateChoice(const Setting& rate, const Setting& mode, std::optional<uint32_t> fixed) {
+  const uint32_t dynamic = fixed ? 0u : 1u;
+  if (!mode.AcceptsValue(static_cast<float>(dynamic)) || (fixed && !rate.AcceptsValue(static_cast<float>(*fixed)))) return;
+  fg_route_config::Changes edits{{mode.key, std::to_string(dynamic)}};
+  if (fixed) edits[rate.key] = std::to_string(*fixed);
+  if (fg_route_config::Groups(mode.key) & fg_route_config::VFG) edits["NRIndependentVFGPreferDriverPacing"] = {};
+  QueueFgEdit(std::move(edits), [rate, mode, fixed, dynamic](bool saved) {
+    if (!saved) return;
+    const auto raw = ReadFgRouteRaw();
+    const auto apply = [&](const Setting& setting, uint32_t value) {
+      if (fg_route_config::Value(raw, setting.key) != std::to_string(value)) return;
+      setting.Store(static_cast<float>(value));
+      DropIniIssue(setting.key);
+      ApplySettingEffect(setting.effect);
+    };
+    if (fixed) apply(rate, *fixed);
+    apply(mode, dynamic);
+    fg::xefg::ReconcileNrService();
+  });
+}
 
 inline constexpr Setting kSetEnabled{
     "NeuralUplift", &enabled, defaults::kEnabled, SettingEffect::kNone};
@@ -36385,7 +36469,7 @@ inline void SliderSetting(const ui::PanelText& text, const Setting& setting,
                           const char* tooltip, const char* sentinel_format = nullptr,
                           float sentinel_shown = 0.f) {
   ImGui::PushID(setting.key);
-  float value = setting.Get();
+  float value = setting.Displayed();
   const char* shown_format = format;
   if (sentinel_format != nullptr && value < 0.f) {
     value = sentinel_shown;
@@ -36425,7 +36509,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
                           std::span<const uint32_t> stored_values = {}, bool wrap_label = false,
                           std::optional<uint32_t> presented = {}) {
   ImGui::PushID(setting.key);
-  const int selected = (presented ? static_cast<int>(*presented) : static_cast<int>(setting.Get()));
+  const int selected = (presented ? static_cast<int>(*presented) : static_cast<int>(setting.Displayed()));
   int index = selected;
   const int count = static_cast<int>(items.size());
   int fallback_index = static_cast<int>(setting.fallback);
@@ -36493,7 +36577,7 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, const char* tooltip, bool wrap_label = false,
                           uint32_t enabled_value = 1, std::optional<uint32_t> shortcut = std::nullopt) {
   ImGui::PushID(setting.key);
-  bool value = enabled_value == 1 ? setting.Get() != 0.f : setting.Get() == static_cast<float>(enabled_value);
+  bool value = enabled_value == 1 ? setting.Displayed() != 0.f : setting.Displayed() == static_cast<float>(enabled_value);
   bool changed = false;
   if (text.modern) {
     ui::RowLabel(label, tooltip, wrap_label);
@@ -38122,6 +38206,7 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
 
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
   namespace panel = ui::independent_fg_panel;
+  const FgMenuScope menu;
   const auto now = SteadyNowNs();
   ObserveIndependentFgConfigurationFile(now);
   panel::Settings settings;
@@ -38129,7 +38214,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     std::shared_lock lock(independent_fg_saved.mutex);
     settings = independent_fg_saved.values;
   }
-  settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
+  settings.enabled.requested = static_cast<uint32_t>(kSetIndependentFg.Displayed());
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   const auto output = MatchRuntimeOutput(runtime);
@@ -38149,16 +38234,16 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   using Input = fg::input::Source;
   const bool dx12_output = display_device && display_device->get_api() == reshade::api::device_api::d3d12;
   constexpr auto* kVfgHelp = "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.";
-  const auto requested_dlss_model = dlss_mfg_model.load(std::memory_order_relaxed);
+  const auto requested_dlss_model = static_cast<uint32_t>(kSetDlssMfgModel.Displayed());
   settings.input.creation_locked = true;
   settings.input.adopted = static_cast<uint32_t>(fg::input::route.Selected());
-  settings.input.requested = requested_fg_input.load(std::memory_order_relaxed);
+  settings.input.requested = static_cast<uint32_t>(kSetFgInput.Displayed());
   const bool game_input = settings.input.requested != 0;
   const bool game_sl = settings.input.requested == static_cast<uint32_t>(Input::DLSS_G);
   const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
   const bool estimation = TemporalGuideEstimationEnabled();
   namespace routes = fg_route_recommendation;
-  const auto intent = ReadFgRouteIntent();
+  const auto intent = menu.request ? menu.request->intent : ReadFgRouteIntent();
   // The first run can choose a compatible writer without saving a backend preference.
   const auto menu_backend = [&](const auto& current) {
     return !current.explicit_route && actual.installed_engine
@@ -38220,7 +38305,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   if (!game_input) DrawTemporalGuideEstimationToggle(text);
   auto algorithm = selected_algorithm;
   auto requested_method = actual.SelectedMethod(algorithm, shown_backend, intent.legacy_xefg_streamline,
-      game_sl, standalone_xefg_high_multiplier_pacing.load());
+      game_sl, static_cast<uint32_t>(kSetXeFGHighMultiplierPacing.Displayed()));
   const auto name = [](routes::Method method) {
     constexpr std::array names{"NVIDIA Streamline", "Intel SDK", "Nexus pacing", "AMD FSR"};
     return names[static_cast<size_t>(method)];
@@ -38282,6 +38367,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto demand = ReadFgRouteDemand(algorithm);
     if (storage->GetInt(pending_id, -1) >= 0) {
       const auto eligible = [&] {
+        if (menu.request) return fg_route_demand::RecommendationCapabilities(menu.request->raw, intent.route, algorithm, caps);
         const std::shared_lock lock(fg_route_state.mutex);
         return fg_route_demand::RecommendationCapabilities(fg_route_state.raw, intent.route, algorithm, caps);
       }();
@@ -38331,6 +38417,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         else if (ImGui::SmallButton(ui::Tr(name(only))) && apply(algorithm, only, false)) storage->SetInt(pending_id, -1);
       }
       const auto method_demand = [&] {
+        if (menu.request) return fg_route_demand::ForMethod(menu.request->raw, algorithm, requested_method);
         const std::shared_lock lock(fg_route_state.mutex);
         return fg_route_demand::ForMethod(fg_route_state.raw, algorithm, requested_method);
       }();
@@ -38357,7 +38444,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto draw_limiter = [&]() {
     constexpr const char* modes[]{"NVIDIA Reflex", "NVIDIA driver"};
     ImGui::PushID(kSetStreamlineLimiter.key);
-    const int index = static_cast<int>(kSetStreamlineLimiter.Get());
+    const int index = static_cast<int>(kSetStreamlineLimiter.Displayed());
     const int choice = ui::Segmented("##value", modes, std::size(modes), index,
         active_streamline ? "Reflex applies immediately. A lower driver limit stays in effect until you restart the game."
                           : "The change takes effect after restarting the game.", nullptr, nullptr, true);
@@ -38366,8 +38453,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     ImGui::PopID();
   };
-  const auto reflex = (streamline_controls && kSetStreamlineLimiter.Get() == 0.f
-      ? std::optional(streamline_limit_fps.load(std::memory_order_relaxed)) : std::nullopt);
+  const auto reflex = (streamline_controls && kSetStreamlineLimiter.Displayed() == 0.f
+      ? std::optional(static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
   if (incompatible_vfg) {
     ImGui::TextWrapped("%s", text.Tr("The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window."));
   } else if (!fg_toggle_available && !game_input) {
@@ -38375,7 +38462,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else if (native_only) {
     ImGui::TextWrapped("%s", text.Tr("With estimation off, only frames with game motion and depth can generate extra frames."));
   }
-  settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
+  settings.enabled.requested = static_cast<uint32_t>(kSetIndependentFg.Displayed());
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   // Engine changes wait for a new window. Report the installed engine
   // before translating a dormant saved request for the selected switch.
@@ -38396,8 +38483,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
   };
   const bool xefg_window = intel && actual.owner == panel::Owner::NEXUS_XEFG;
-  const auto xe_settings = RequestedStandaloneXeFGSettings(false, xefg_window && intel->initial_rate ? &*intel->initial_rate : nullptr);
-  const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Get() != 0.f)
+  auto xe_settings = RequestedStandaloneXeFGSettings(false, xefg_window && intel->initial_rate ? &*intel->initial_rate : nullptr);
+  if (menu.request) {
+    xe_settings.interpolations = menu.request->Value(kSetXeFGInterpolations.key, xe_settings.interpolations);
+    xe_settings.dynamic.enabled = menu.request->Value(kSetIndependentXeFGDynamic.key, xe_settings.dynamic.enabled);
+    xe_settings.dynamic.maximum = menu.request->Value(kSetIndependentXeFGDynamicMaximum.key, xe_settings.dynamic.maximum);
+    xe_settings.dynamic.target_fps = menu.request->Value(kSetIndependentFgDynamicTarget.key, xe_settings.dynamic.target_fps);
+  }
+  const bool dynamic_controls = (vfg_controls && kSetIndependentVfgDynamic.Displayed() != 0.f)
       || (xefg_controls && xe_settings.dynamic.enabled);
   if (!streamline_controls && xefg_controls) {
     ImGui::TextWrapped("%s", text.Tr(
@@ -38412,6 +38505,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto legacy_fps = xell_output_fps.load(std::memory_order_relaxed);
   const auto inherited_fps = (!vulkan_output && requested_engine == panel::Engine::INTEL_XEFG ? legacy_fps : 0u);
   const auto saved_cap = SavedIndependentFgOutputFps();
+  const auto edited_cap = menu.request && menu.request->changes.contains(kSetIndependentFgOutputFps.key)
+      ? std::optional{static_cast<uint32_t>(kSetIndependentFgOutputFps.Displayed())} : saved_cap;
   const auto draw_fg_fps = [](const char* id, const Setting& setting, uint32_t shown) {
     ImGui::SetNextItemWidth((std::min)(ImGui::CalcItemWidth(), 8.f * ImGui::GetFontSize()));
     EditTemporalIntegerSetting(id, setting, 0, panel::kMaxOutputFps, false, shown);
@@ -38431,7 +38526,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       } else if (live->reflex_limit_us > driver_interval) {
         const auto fps = (1'000'000u + live->reflex_limit_us / 2) / live->reflex_limit_us;
         ImGui::Text("%u FPS · NVIDIA Reflex", fps);
-        if (kSetStreamlineLimiter.Get() != 0.f && driver_game_settings::saved_limit.load() == fps) {
+        if (kSetStreamlineLimiter.Displayed() != 0.f && driver_game_settings::saved_limit.load() == fps) {
           ImGui::TextWrapped("%s", ui::Tr("Reflex is applying the new cap until the next restart."));
         }
       } else if (initial != 0) {
@@ -38496,13 +38591,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto draw_target_limit = [&](const Setting& setting, uint32_t external_fps, bool driver_limit_configured) {
     ToggleSetting(text, setting, "Use target as Nexus cap",
                   "Leave this off when using a driver or RTSS FPS limit.");
-    if (setting.Get() == 0.f) return;
+    if (setting.Displayed() == 0.f) return;
     if (external_fps != 0) {
       ImGui::TextWrapped("%s", ui::Tr("External driver limit active. No linked Nexus limit was added."));
     } else if (driver_limit_configured) {
       ImGui::TextWrapped("%s", ui::Tr("A driver FPS limit is configured. Nexus has not added a linked limit."));
     } else if (!output_limit || output_limit->target_fps == 0) {
-      const bool automatic = (xefg_controls ? xe_settings.dynamic.target_fps == 0 : kSetIndependentFgDynamicTarget.Get() == 0.f);
+      const bool automatic = (xefg_controls ? xe_settings.dynamic.target_fps == 0 : kSetIndependentFgDynamicTarget.Displayed() == 0.f);
       if (!automatic || saved_cap.value_or(inherited_fps) == 0) {
         ImGui::TextWrapped("%s", ui::Tr(automatic ? "Waiting for a verified Auto target." : "Pending confirmation"));
       }
@@ -38516,7 +38611,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       return ui::Tr(model && *model < panel::kVfgModelNames.size() ? panel::kVfgModelNames[*model] : "Unconfirmed");
     };
     const auto loaded = (installed ? actual.vfg_loaded_model : std::nullopt);
-    const auto requested = independent_vfg_model.load(std::memory_order_relaxed);
+    const auto requested = static_cast<uint32_t>(kSetIndependentVfgModel.Displayed());
     draw_setting_status(model_label(requested), model_label(settings.vfg_model.confirmed), model_label(loaded));
     return loaded == requested;
   };
@@ -38526,12 +38621,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       && (!private_live || actual.dlss_rate->delivered == actual.vfg_applied_multiplier);
   bool vfg_model_pending = false;
   if (dlss_controls && mfg_modes) {
-    const bool dynamic = kSetDlssMfgDynamic.Get() != 0.f;
+    const bool dynamic = kSetDlssMfgDynamic.Displayed() != 0.f;
     std::array<const char*, panel::kDlssMfgMultipliers.size() + 1> choices{};
     std::copy_n(panel::kDlssMfgMultipliers.begin(), mfg_modes, choices.begin());
     const bool offer_dynamic = window_sl.dynamic != routes::Support::UNSUPPORTED;
     choices[mfg_modes] = "Dynamic";
-    const auto fixed = dlss_mfg_multiplier.load(std::memory_order_relaxed);
+    const auto fixed = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
     const auto selected = dynamic ? (offer_dynamic ? static_cast<int>(mfg_modes) : -1)
         : fixed >= 2 && fixed <= mfg_modes + 1 ? static_cast<int>(fixed) - 2 : -1;
     ImGui::PushID(kSetDlssMfgMultiplier.key);
@@ -38541,45 +38636,42 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
                                       nullptr, nullptr, nullptr, !text.modern);
     if (clicked >= 0 && clicked != selected) {
       const bool next_dynamic = static_cast<size_t>(clicked) == mfg_modes;
-      if (!next_dynamic) kSetDlssMfgMultiplier.Commit(static_cast<float>(clicked + 2));
-      kSetDlssMfgDynamic.Commit(next_dynamic ? 1.f : 0.f);
+      CommitFgRateChoice(kSetDlssMfgMultiplier, kSetDlssMfgDynamic, next_dynamic ? std::nullopt : std::optional<uint32_t>(clicked + 2));
     }
     if (text.modern && (dynamic || kSetDlssMfgMultiplier.Modified()) && ui::ResetButton("reset", mfg_modes == 1 ? "2x" : "3x")) {
-      kSetDlssMfgMultiplier.Commit((std::min)(kSetDlssMfgMultiplier.fallback, static_cast<float>(mfg_modes + 1)));
-      kSetDlssMfgDynamic.Commit(0.f);
+      CommitFgRateChoice(kSetDlssMfgMultiplier, kSetDlssMfgDynamic, static_cast<uint32_t>((std::min)(kSetDlssMfgMultiplier.fallback, static_cast<float>(mfg_modes + 1))));
     }
     ImGui::PopID();
     if (dynamic && !offer_dynamic) ImGui::TextWrapped("%s", ui::Tr("Dynamic mode unavailable"));
-    if (kSetDlssMfgDynamic.Get() != 0.f && offer_dynamic) {
+    if (kSetDlssMfgDynamic.Displayed() != 0.f && offer_dynamic) {
       constexpr const char* maxima[]{"Auto", "2x", "3x", "4x", "5x", "6x"};
       constexpr uint32_t values[]{0, 2, 3, 4, 5, 6};
       ChoiceSetting(text, kSetDlssMfgDynamicMaximum, "Dynamic MFG maximum", std::span(maxima).first(mfg_modes + 1),
                     "The first groups may exceed the new limit. On Vulkan, restart the game if the limit does not take effect.",
                     {}, std::span(values).first(mfg_modes + 1));
     }
-    const auto model = dlss_mfg_model.load(std::memory_order_relaxed);
+    const auto model = static_cast<uint32_t>(kSetDlssMfgModel.Displayed());
     if (model == panel::kDlssMfgVfgModel) {
       vfg_model_pending = !draw_vfg_model(vfg_group);
     }
   } else if (vfg_controls) {
     constexpr uint32_t kVfgMultiplierValues[] = {panel::kMinVfgMultiplier, 3u, 4u, 5u, 6u, 7u, panel::kMaxVfgMultiplier};
     ImGui::TextWrapped("%s", ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."));
-    const bool dynamic = kSetIndependentVfgDynamic.Get() != 0.f;
+    const bool dynamic = kSetIndependentVfgDynamic.Displayed() != 0.f;
     constexpr const char* choices[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x", "Dynamic"};
     constexpr int dynamic_choice = static_cast<int>(std::size(choices)) - 1;
-    const auto fixed = independent_vfg_multiplier.load(std::memory_order_relaxed);
+    const auto fixed = static_cast<uint32_t>(kSetIndependentVfgMultiplier.Displayed());
     const int selected = (dynamic ? dynamic_choice : static_cast<int>(fixed - panel::kMinVfgMultiplier));
     ImGui::PushID(kSetIndependentVfgMultiplier.key);
     if (text.modern) ui::RowLabel(kMultiplierLabel);
     else ui::ControlLabel(ui::Tr(kMultiplierLabel));
     const int clicked = ui::Segmented("##value", choices, std::size(choices), selected, nullptr, nullptr, nullptr, !text.modern);
     if (clicked >= 0 && clicked != selected) {
-      if (clicked != dynamic_choice) kSetIndependentVfgMultiplier.Commit(static_cast<float>(kVfgMultiplierValues[clicked]));
-      kSetIndependentVfgDynamic.Commit(clicked == dynamic_choice ? 1.f : 0.f);
+      CommitFgRateChoice(kSetIndependentVfgMultiplier, kSetIndependentVfgDynamic,
+                         clicked == dynamic_choice ? std::nullopt : std::optional<uint32_t>(kVfgMultiplierValues[clicked]));
     }
     if (text.modern && (dynamic || kSetIndependentVfgMultiplier.Modified()) && ui::ResetButton("reset", "2x")) {
-      kSetIndependentVfgMultiplier.Commit(kSetIndependentVfgMultiplier.fallback);
-      kSetIndependentVfgDynamic.Commit(0.f);
+      CommitFgRateChoice(kSetIndependentVfgMultiplier, kSetIndependentVfgDynamic, static_cast<uint32_t>(kSetIndependentVfgMultiplier.fallback));
     }
     ImGui::PopID();
     if (dynamic_controls) {
@@ -38587,8 +38679,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
                     nullptr, {}, kVfgMultiplierValues);
       ui::RowLabel("Target output FPS", "0 uses Auto. The target is soft unless you link the Nexus FPS limit.");
       draw_fg_fps("##independent_fg_dynamic_target", kSetIndependentFgDynamicTarget,
-                  static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Get()));
-      if (kSetIndependentFgDynamicTarget.Get() == 0.f) {
+                  static_cast<uint32_t>(kSetIndependentFgDynamicTarget.Displayed()));
+      if (kSetIndependentFgDynamicTarget.Displayed() == 0.f) {
         if (actual.vfg_dynamic && actual.vfg_dynamic->target > 0.) {
           using GoalSource = temporal_backend::dynamic_fg::GoalSource;
           const auto& real = *actual.vfg_dynamic;
@@ -38621,8 +38713,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     };
     const bool vfg_installed = actual.installed_engine == panel::Engine::NVIDIA_VFG;
     const auto applied_multiplier = (vfg_installed ? actual.vfg_applied_multiplier : std::nullopt);
-    const auto requested_multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed);
-    const bool wants_dynamic = kSetIndependentVfgDynamic.Get() != 0.f;
+    const auto requested_multiplier = static_cast<uint32_t>(kSetIndependentVfgMultiplier.Displayed());
+    const bool wants_dynamic = kSetIndependentVfgDynamic.Displayed() != 0.f;
     if (wants_dynamic) {
       const bool only_base = actual.vfg_dynamic && actual.vfg_dynamic->group_accepted_mask == 1u;
       ImGui::TextWrapped("%s: %s", ui::Tr("This window"),
@@ -38685,12 +38777,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     else ui::ControlLabel(ui::Tr(kMultiplierLabel));
     const int clicked = ui::Segmented("##value", choices, std::size(choices), selected, nullptr, nullptr, nullptr, !text.modern);
     if (clicked >= 0 && clicked != selected) {
-      if (clicked != dynamic_choice) kSetXeFGInterpolations.Commit(static_cast<float>(clicked + 1));
-      kSetIndependentXeFGDynamic.Commit(clicked == dynamic_choice ? 1.f : 0.f);
+      CommitFgRateChoice(kSetXeFGInterpolations, kSetIndependentXeFGDynamic,
+                         clicked == dynamic_choice ? std::nullopt : std::optional<uint32_t>(clicked + 1));
     }
     if (text.modern && (was_dynamic || kSetXeFGInterpolations.Modified()) && ui::ResetButton("reset", "2x")) {
-      kSetXeFGInterpolations.Commit(kSetXeFGInterpolations.fallback);
-      kSetIndependentXeFGDynamic.Commit(0.f);
+      CommitFgRateChoice(kSetXeFGInterpolations, kSetIndependentXeFGDynamic, static_cast<uint32_t>(kSetXeFGInterpolations.fallback));
     }
     ImGui::PopID();
     const bool wants_dynamic = xe_settings.dynamic.enabled;
@@ -38704,7 +38795,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ? (dynamic != nullptr && dynamic->desired >= 2 ? dynamic->desired - 1 : 0u)
         : fixed;
     using temporal_backend::standalone_xefg::PacingMode;
-    const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
+    const auto pacing_mode = static_cast<PacingMode>(static_cast<uint32_t>(kSetXeFGHighMultiplierPacing.Displayed()));
     const bool dynamic_pacing_unavailable = dynamic != nullptr && dynamic->BaseOnly() && chosen > 1
         && pacing_mode == PacingMode::INTEL_SDK && intel->settings.requested.interpolations == chosen
         && intel->settings.requested.pacing_mode == pacing_mode && intel->settings.pacing_unavailable;
@@ -38820,14 +38911,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::TextWrapped("%s", ui::Tr(
           "If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game."));
     }
-    const bool pacing_enabled = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
+    const bool pacing_enabled = static_cast<uint32_t>(kSetXeFGPresentPacing.Displayed());
     ImGui::BeginDisabled(!pacing_enabled || (!wants_dynamic && chosen != 1));
     ToggleSetting(text, kSetXeFGDx11CopyOrder, "DX11 copy ordering (experimental)", nullptr, /*wrap_label=*/true);
     ImGui::EndDisabled();
     ImGui::TextWrapped("%s", ui::Tr(
         "Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. "
         "Restart the game after changing this setting."));
-    const bool high_priority = standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed);
+    const bool high_priority = static_cast<uint32_t>(kSetXeFGDisplayQueuePriority.Displayed());
     ui::RowLabel("XeSS-FG display queue priority",
                  "High priority can smooth frame spacing in some games. Restart the game to apply.");
     ImGui::BeginDisabled(!pacing_enabled);
@@ -38855,7 +38946,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   if (!streamline_controls && !dynamic_controls) {
     ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
-    draw_fg_fps("##independent_fg_output_fps", kSetIndependentFgOutputFps, saved_cap.value_or(inherited_fps));
+    draw_fg_fps("##independent_fg_output_fps", kSetIndependentFgOutputFps, edited_cap.value_or(inherited_fps));
     if (saved_cap) {
       ImGui::TextWrapped("%u FPS · %s", *saved_cap, ui::Tr(*saved_cap == 0 ? "No independent FG limit" : "Supported independent FG"));
     } else if (legacy_fps != 0) {
@@ -38878,7 +38969,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (!vulkan_output) {
       ToggleSetting(text, kSetFfxHybridSleep, "Allow hybrid sleep",
           "Sleep before the final timed wait to reduce CPU use.");
-      ImGui::BeginDisabled(!ffx_hybrid_sleep.load(std::memory_order_relaxed));
+      ImGui::BeginDisabled(!static_cast<uint32_t>(kSetFfxHybridSleep.Displayed()));
       SliderSetting(text, kSetFfxHybridSpin, "Hybrid spin (timer units)", 0.f, 10.f, "%.0f",
           "Busy-wait allowance in timer-resolution units when hybrid sleep is on.");
       ImGui::EndDisabled();
@@ -38927,26 +39018,26 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
   }
   if (actual.dlss_game_streamline) {
-    const auto requested = dlss_mfg_multiplier.load();
+    const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
     if (!variable && actual.dlss_game_multiplier_live && actual.dlss_game_multiplier_refused == requested) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
     }
     restart(!variable && !actual.dlss_game_multiplier_live
             && dlss_mfg_startup.load(std::memory_order_acquire).multiplier != requested, kMultiplierLabel);
-    restart(dlss_mfg_model.load() != dlss_mfg_startup.load(std::memory_order_acquire).model, "NVIDIA DLSS MFG model");
+    restart(static_cast<uint32_t>(kSetDlssMfgModel.Displayed()) != dlss_mfg_startup.load(std::memory_order_acquire).model, "NVIDIA DLSS MFG model");
   } else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
     const auto& installed = *actual.dlss;
-    const auto requested = dlss_mfg_multiplier.load();
+    const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
     if (private_live && !variable && live->refused == requested) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
     }
-    restart(installed.model != dlss_mfg_model.load(), "NVIDIA DLSS MFG model");
+    restart(installed.model != static_cast<uint32_t>(kSetDlssMfgModel.Displayed()), "NVIDIA DLSS MFG model");
     if (installed.model == 1 && intel) {
-      restart(intel->tensor_requested != (kSetXeFGTensorCore.Get() != 0.f), "Tensor Core acceleration (experimental)");
+      restart(intel->tensor_requested != (kSetXeFGTensorCore.Displayed() != 0.f), "Tensor Core acceleration (experimental)");
     }
   }
   if (xefg_controls && intel && actual.installed_engine == panel::Engine::INTEL_XEFG) {
-    restart(intel->tensor_requested != (kSetXeFGTensorCore.Get() != 0.f), "Tensor Core acceleration (experimental)");
+    restart(intel->tensor_requested != (kSetXeFGTensorCore.Displayed() != 0.f), "Tensor Core acceleration (experimental)");
 
   }
   restart(status.single_color_restart, "XeFG single-color processing");
@@ -39053,7 +39144,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       } else if (base_only) {
         ImGui::TextUnformatted(ui::Tr("Base frame only"));
       }
-      const auto requested = dlss_mfg_multiplier.load();
+      const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
       if (!base_only && (!actual.dlss || (variable ? live->delivered != actual.dlss->multiplier
           : actual.dlss_game_multiplier_live && (actual.dlss->multiplier != requested || actual.dlss_game_multiplier_accepted != requested)))) {
         ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
@@ -39070,7 +39161,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       } else if (base_only) {
         ImGui::TextUnformatted(ui::Tr(panel::kDlssMfgModels.at(installed.model)));
       }
-      const auto requested = dlss_mfg_multiplier.load();
+      const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
       if (!base_only && (!used || (private_live && (!submitted || (!variable && submitted != requested)))
           || (vfg_group && vfg_model_pending))) {
         ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
@@ -42847,6 +42938,8 @@ inline void LoadConfiguration() {
       }
     }
     fg_route_state.load_epoch.fetch_add(1, std::memory_order_acq_rel);
+    fg_route_state.menu_edits.clear();
+    fg_route_state.menu_request.reset();
     fg_route_state.disk = (fg_disk ? fg_disk->raw : fg_route_config::Raw{});
     fg_route_state.writable = fg_disk && fg_disk->writable;
     for (const auto key : fg_route_config::XESS_RATE_KEYS) {

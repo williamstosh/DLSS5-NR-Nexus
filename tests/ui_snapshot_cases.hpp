@@ -1973,7 +1973,41 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "enabling estimation preserves the native-capable independent FG request");
       check(shows(engine_line("AMD FSR FG")) && !shows(restart_line) && shows(ui::Tr("FG output FPS limit")),
             "the installed AMD engine shows the shared output cap");
-      toggle_fg(false);
+      if (scenario.language == 1) {
+        // Stock ReShade keeps config edits in memory until a later Present flush.
+        // Drive the real widget, while the actual temporary INI still has the preceding value.
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        {
+          std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
+          configuration_fixture::defer_fg_switch = true;
+          configuration_fixture::deferred_fg_switch.reset();
+        }
+        click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
+        const auto visible = Clock::now();
+        check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING)))
+                  && runtime::kSetIndependentFg.Get() != 0.f && runtime::FgConfigurationPending(),
+              "the next actual FG overlay frame shows the new choice before persistence or runtime adoption");
+        char original[16]{};
+        GetPrivateProfileStringA(runtime::kConfigSection, "NRIndependentFG", "", original, sizeof(original), ".\\ReShade.ini");
+        check(std::string_view(original) != "0", "the physical INI was not mislabeled saved on click");
+        std::this_thread::sleep_until(start + std::chrono::milliseconds(1050));
+        {
+          std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
+          check(configuration_fixture::deferred_fg_switch == "0", "worker staged the switch in the host cache");
+          check(WritePrivateProfileStringA(runtime::kConfigSection, "NRIndependentFG", "0", ".\\ReShade.ini") != 0,
+                "flush the accepted host value to the real INI");
+          configuration_fixture::defer_fg_switch = false;
+          configuration_fixture::deferred_fg_switch.reset();
+        }
+        settle();
+        check(runtime::kSetIndependentFg.Get() == 0.f, "the verified switch also reaches the runtime");
+        std::printf("FG UI: mouse gesture + first drawn request %.2f ms; verified runtime after deferred disk write %.2f ms\n",
+                    std::chrono::duration<double,std::milli>(visible-start).count(),
+                    std::chrono::duration<double,std::milli>(Clock::now()-start).count());
+      } else {
+        toggle_fg(false);
+      }
       check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING)))
                 && !shows(cap_guidance) && !shows(vfg_guidance),
             "the attached AMD window reports stopping without showing another engine's guidance");
