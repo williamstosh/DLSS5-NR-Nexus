@@ -11,6 +11,11 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   static std::shared_mutex transaction_mutex;
   const std::unique_lock transaction_lock(transaction_mutex);
   const auto disk = ReadDisk(path, kConfigSection);
+  // Guard an unfinished operation against any participating disk field changing
+  // while the edit waits in the worker's queue.
+  if (changes.contains(PENDING_EDIT) && (changes.at(PENDING_EDIT) || expected))
+    groups |= ROUTE | INTEL | VFG | MFG | SOFTWARE | FSR;
+  if (!changes.contains(PENDING_EDIT) && disk && disk->raw.contains(PENDING_EDIT)) changes[PENDING_EDIT] = std::nullopt;
   for (const auto& [key, value] : changes) groups |= Groups(key);
   groups |= ROUTE;
   std::unique_lock lock(fg_route_state.mutex);
@@ -150,7 +155,7 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
     else fg_route_state.disk.erase(key.name);
   }
   Overlay(&fg_route_state.raw, changes);
-  fg_route_state.intent = Decode(fg_route_state.raw);
+  fg_route_state.intent = Decode(fg_route_state.raw, fg_route_state.raw.contains(PENDING_EDIT) ? profiles::ExecutableOwner() : std::string_view{});
   if (changes.contains("NRIndependentFGBackend")) independent_dxgi_backend = fg_route_state.intent.route.backend;
   if (changes.contains("NRDLSSMFGModel")) dlss_mfg_model = fg_route_state.intent.route.model;
   if (changes.contains("NRIndependentXeFGHighMultiplierPacing")) {
@@ -180,13 +185,49 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   return true;
 }
 
-inline bool SaveFgRouteSelection(fg_route_config::Route route, std::optional<uint32_t> intel_pacing = {}) {
-  if (route.backend > 3 || route.model > 2 || (intel_pacing && (route.backend != 1 || !fg_route_config::ValidPacing(*intel_pacing)))) return false;
+inline fg_route_config::Changes FgRouteSelectionChanges(fg_route_config::Route route, std::optional<uint32_t> intel_pacing) {
   fg_route_config::Changes changes{{"NRIndependentFGBackend", std::to_string(route.backend)},
                                   {"NRIndependentXeFGStreamline", std::nullopt}};
   if (route.backend == 3) changes["NRDLSSMFGModel"] = std::to_string(route.model);
   if (intel_pacing) changes["NRIndependentXeFGHighMultiplierPacing"] = std::to_string(*intel_pacing);
   if (route.backend == 2) changes["NRIndependentVFGPreferDriverPacing"] = {};
+  changes[fg_route_config::PENDING_EDIT] = std::nullopt;
+  return changes;
+}
+
+inline bool RememberPendingFgAlgorithm(uint32_t algorithm) {
+  auto raw = ReadFgRouteRaw();
+  auto stamp = fg_route_config::PendingEdit(raw, algorithm, profiles::ExecutableOwner());
+  if (stamp.empty()) {
+    NoteIniIssue(fg_route_config::PENDING_EDIT, "Cannot save the unfinished output selection.");
+    return false;
+  }
+  return QueueFgEdit({{fg_route_config::PENDING_EDIT, std::move(stamp)}}, {}, std::move(raw));
+}
+
+inline bool CompletePendingFgRoute(uint64_t revision, fg_route_recommendation::Algorithm algorithm,
+                                   fg_route_recommendation::Method method) {
+  namespace rec = fg_route_recommendation;
+  if (!rec::Offers(algorithm, method)) return false;
+  fg_route_config::Raw raw;
+  fg_route_config::Route route;
+  {
+    const std::shared_lock lock(fg_route_state.mutex);
+    const auto& intent = fg_route_state.intent;
+    if (intent.revision != revision || intent.pending_algorithm != static_cast<uint32_t>(algorithm)) return false;
+    route = intent.route;
+    raw = fg_route_state.raw;
+  }
+  std::optional<uint32_t> pacing;
+  if (method == rec::Method::STREAMLINE) route = {3, algorithm == rec::Algorithm::VFG ? 2u : 1u};
+  else if (algorithm == rec::Algorithm::VFG) route.backend = 2;
+  else { route.backend = 1; pacing = method == rec::Method::NEXUS ? 3u : 0u; }
+  return QueueFgEdit(FgRouteSelectionChanges(route, pacing), {}, std::move(raw), {}, revision);
+}
+
+inline bool SaveFgRouteSelection(fg_route_config::Route route, std::optional<uint32_t> intel_pacing = {}) {
+  if (route.backend > 3 || route.model > 2 || (intel_pacing && (route.backend != 1 || !fg_route_config::ValidPacing(*intel_pacing)))) return false;
+  auto changes = FgRouteSelectionChanges(route, intel_pacing);
   if (fg_render_callback) {
     QueueFgEdit(std::move(changes));
     return true;

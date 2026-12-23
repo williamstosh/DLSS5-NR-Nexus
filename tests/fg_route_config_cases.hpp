@@ -8,6 +8,22 @@ namespace fg_route_tests {
 template <class Check>
 void CheckRawCompatibility(Check check) {
   using namespace renodx::addons::dlss5::fg_route_config;
+  {
+    Raw source{{"NRIndependentFGBackend", "0"}, {"NRIndependentVFGMultiplier", "8"}};
+    source[PENDING_EDIT] = PendingEdit(source, 2, "current-game");
+    const auto reload = Decode(source, "current-game");
+    check(reload.pending_algorithm == 2 && reload.route.backend == 0
+              && source.at("NRIndependentVFGMultiplier") == "8", "a pending VFG selection survives a cold load without forcing a route or rate");
+    check(!Decode(source, "other-game").pending_algorithm, "another executable cannot inherit an unfinished selection");
+    for (const auto* field : {"NRIndependentFGBackend", "NRFrameGenerationInput", "NRDLSSMFGModel",
+                              "NRIndependentVFGMultiplier"}) {
+      auto changed = source;
+      changed[field] = "1";
+      check(!Decode(changed, "current-game").pending_algorithm, "an external edit invalidates old menu intent");
+    }
+    source.erase(PENDING_EDIT);
+    check(!Decode(source, "current-game").pending_algorithm, "canceling pending selection preserves the last committed method");
+  }
   Raw raw{{"NRIndependentFGBackend", "2"}, {"NRDLSSMFGModel", "0"}, {"NRDLSSMFGDynamic", "1"},
           {"NRIndependentXeFGStreamline", "1"}, {"NRIndependentVFGPreferDriverPacing", "1"}};
   check(Decode(raw).route.backend == 2 && !Decode(raw).legacy_xefg_streamline, "B=2 always preserves independent VFG");

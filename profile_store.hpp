@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cwctype>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -51,6 +52,25 @@ struct State {
   Json last_applied = Json::object();
   std::array<Slot, 6> slots;
 };
+
+// Shared private game identity for per-game storage and unfinished menu edits.
+inline const std::string& ExecutableOwner() {
+  static const std::string id = [] {
+    std::wstring executable(32768, L'\0');
+    const auto count = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (!count || count >= executable.size()) return std::string{};
+    executable.resize(count);
+    for (auto& c : executable) c = static_cast<wchar_t>(std::towlower(c));
+    unsigned char digest[32]{};
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(executable.data()),
+                   static_cast<ULONG>(count * sizeof(wchar_t)), digest, sizeof(digest)) < 0) return std::string{};
+    std::string value;
+    constexpr char hex[] = "0123456789abcdef";
+    for (auto byte : digest) { value += hex[byte >> 4]; value += hex[byte & 15]; }
+    return value;
+  }();
+  return id;
+}
 
 inline State EmptyState(std::string_view owner) {
   State state{.owner = std::string(owner)};

@@ -2358,6 +2358,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fg_native->rate.reset();
 
       select_route(fg_panel::Algorithm::FSR, "AMD FSR");
+      if (scenario.language == 1) {
+        auto* current_window = find("open_fg_diagnostics").window;
+        click_segment(current_window->ID, "##fg_algorithm", fg_panel::kAlgorithmLabels[static_cast<size_t>(fg_panel::Algorithm::VFG)]);
+        const auto request = runtime::ReadFgRouteIntent();
+        check(request.pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG) && request.route.backend == 0,
+              "one ordinary VFG selection remembers the algorithm without selecting an unconfirmed output");
+        runtime::LoadConfiguration();
+        fit_settings_page();
+        check(runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG),
+              "a fresh configuration load recovers the pending ordinary-menu selection");
+        click_segment(find("open_fg_diagnostics").window->ID, "##fg_algorithm", fg_panel::kAlgorithmLabels[static_cast<size_t>(fg_panel::Algorithm::FSR)]);
+        check(!runtime::ReadFgRouteIntent().pending_algorithm && runtime::ReadFgRouteIntent().route.backend == 0,
+              "returning to the saved algorithm cancels its unfinished replacement");
+      }
       fit_settings_page();
       check(items.contains(setting_value_id(settings, runtime::kSetStreamlineLimiter)) && shows_temporal_text(ui::Tr("Streamline FPS limit"))
                 && !shows_temporal_text(ui::Tr("Driver FPS limit")) && !shows_temporal_text(ui::Tr("FG output FPS limit")),

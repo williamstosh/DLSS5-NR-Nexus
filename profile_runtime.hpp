@@ -231,28 +231,8 @@ inline DWORD WINAPI WorkerMain(LPVOID module) {
     }
     std::string error;
     if (loading) {
-      std::wstring executable(32768, L'\0');
-      const DWORD count = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-      std::string owner;
-      if (count == 0 || count >= executable.size()) {
-        error = "Could not identify this game. Profiles were not loaded.";
-      } else {
-        executable.resize(count);
-        for (auto& unit : executable) unit = static_cast<wchar_t>(std::towlower(unit));
-        // The private binding contains only a digest, never the installation path.
-        unsigned char digest[32] = {};
-        if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
-                       reinterpret_cast<PUCHAR>(executable.data()), static_cast<ULONG>(executable.size() * sizeof(wchar_t)),
-                       digest, sizeof(digest)) < 0) {
-          error = "Could not identify this game. Profiles were not loaded.";
-        } else {
-          constexpr char HEX[] = "0123456789abcdef";
-          for (const auto byte : digest) {
-            owner += HEX[byte >> 4];
-            owner += HEX[byte & 15];
-          }
-        }
-      }
+      const auto& owner = data::ExecutableOwner();
+      if (owner.empty()) error = "Could not identify this game. Profiles were not loaded.";
       const auto new_id = [&]() {
         unsigned char bytes[16] = {};
         if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return std::string{};

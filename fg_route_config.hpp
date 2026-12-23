@@ -45,6 +45,7 @@ inline LegacyMfgCandidate WithVerifiedLinkedLimit(LegacyMfgCandidate candidate, 
 struct Intent {
   Route route;
   bool explicit_route = false;
+  std::optional<uint32_t> pending_algorithm;  // Unfinished menu transaction; never an adopted writer.
   bool legacy_xefg_streamline = false;
   uint64_t revision = 0;
   LegacyMfgCandidate candidate;
@@ -62,7 +63,9 @@ struct Key {
   const char* name;
   uint32_t groups;
 };
+inline constexpr char PENDING_EDIT[] = "UIPendingFgSelection";
 inline constexpr std::array keys{
+    Key{PENDING_EDIT, ROUTE},
     Key{"NRIndependentFG", ROUTE}, Key{"NRFrameGenerationInput", ROUTE}, Key{"NRIndependentFGBackend", ROUTE},
     Key{"NRDLSSMFGModel", ROUTE}, Key{"NRIndependentXeFGStreamline", ROUTE},
     Key{"NRIndependentXeFGFrames", INTEL}, Key{"NRIndependentXeFGDynamic", INTEL},
@@ -156,10 +159,31 @@ inline std::optional<uint32_t> Number(const Raw& raw, std::string_view key, uint
 
 constexpr bool ValidPacing(uint32_t value) { return value == 0 || value == 1 || value == 3; }
 
-inline Intent Decode(const Raw& raw) {
+// Stamp the precise source settings; an RHI edit invalidates the unfinished
+// operation instead of being overwritten after the game restarts.
+inline std::string PendingEdit(const Raw& raw, uint32_t algorithm, std::string_view owner) {
+  if ((algorithm != 0 && algorithm != 2) || owner.empty()) return {};
+  std::string stamp = std::to_string(algorithm) + ":" + std::string(owner);
+  for (const auto& key : keys) {
+    if (std::string_view(key.name) == PENDING_EDIT) continue;
+    const auto it = raw.find(key.name);
+    if (it == raw.end()) { stamp += "|-"; continue; }
+    // All route fields are numeric. Reject malformed scalar encodings rather
+    // than embedding arbitrary INI delimiters in transaction metadata.
+    if (it->second.size() > 32 || it->second.find_first_not_of("0123456789.") != std::string::npos) return {};
+    stamp += "|" + it->second;
+  }
+  return stamp;
+}
+
+inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
   Intent intent;
   const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
   const auto model = Number(raw, "NRDLSSMFGModel", 0, 2);
+  if (const auto saved = raw.find(PENDING_EDIT); saved != raw.end() && !saved->second.empty() && !owner.empty()) {
+    const uint32_t algorithm = saved->second.front() == '2' ? 2u : 0u;
+    if (saved->second == PendingEdit(raw, algorithm, owner)) intent.pending_algorithm = algorithm;
+  }
   intent.explicit_route = backend.has_value() || (!raw.contains("NRIndependentFGBackend") && model.has_value());
   intent.route = {.backend = backend.value_or(3), .model = model.value_or(1)};
   intent.legacy_xefg_streamline = backend == 1 && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1;

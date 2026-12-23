@@ -2842,13 +2842,16 @@ struct FgRouteState {
 };
 inline FgRouteState fg_route_state;
 
+inline bool CompletePendingFgRoute(uint64_t revision, fg_route_recommendation::Algorithm algorithm, fg_route_recommendation::Method method);
+
 inline fg_route_config::Intent ReadFgRouteIntent() {
   const std::shared_lock lock(fg_route_state.mutex);
   return fg_route_state.intent;
 }
 
-inline void QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {},
-                        std::optional<fg_route_config::Raw> expected = {}, std::shared_ptr<fg_route_config::Changes> restored = {}) {
+inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {},
+                        std::optional<fg_route_config::Raw> expected = {}, std::shared_ptr<fg_route_config::Changes> restored = {},
+                        std::optional<uint64_t> auto_revision = {}) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (dev_fg_commit_receipt) {
     auto receipt = std::make_shared<std::optional<bool>>();
@@ -2861,13 +2864,18 @@ inline void QueueFgEdit(fg_route_config::Changes changes, std::function<void(boo
 #endif
   {
     const std::unique_lock lock(fg_route_state.mutex);
+    static uint64_t last_auto_queue_revision = 0;
+    if (auto_revision && (*auto_revision != fg_route_state.intent.revision || *auto_revision == last_auto_queue_revision
+        || fg_route_state.edit_in_flight || !fg_route_state.edits.empty())) return false;
     fg_route_state.edits.push_back({.changes = std::move(changes), .completed = std::move(completed), .expected = std::move(expected),
                                     .restored = std::move(restored), .load_epoch = fg_route_state.load_epoch.load()});
     fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (auto_revision) last_auto_queue_revision = fg_route_state.intent.revision;
   }
   const std::unique_lock lock(independent_fg_saved.mutex);
   ++independent_fg_saved.revision;
   independent_fg_saved.next_disk_check_ns.store(0, std::memory_order_release);
+  return true;
 }
 
 inline fg_route_config::Raw ReadFgRouteRaw() {
@@ -38218,13 +38226,15 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::PopID();
     const auto pending_revision = static_cast<uint32_t>(storage->GetInt(revision_lo))
         | (static_cast<uint64_t>(static_cast<uint32_t>(storage->GetInt(revision_hi))) << 32);
-    if (intent.revision != pending_revision) storage->SetInt(pending_id, -1);
+    if (intent.revision != pending_revision)
+      storage->SetInt(pending_id, intent.pending_algorithm ? static_cast<int>(*intent.pending_algorithm) : -1);
     const auto remember_pending = [&](int value) {
       storage->SetInt(revision_lo, static_cast<int>(static_cast<uint32_t>(intent.revision)));
       storage->SetInt(revision_hi, static_cast<int>(intent.revision >> 32));
       storage->SetInt(pending_id, value);
     };
-    const int pending = storage->GetInt(pending_id, -1);
+    const int pending = storage->GetInt(pending_id,
+        intent.pending_algorithm ? static_cast<int>(*intent.pending_algorithm) : -1);
     if (pending >= 0 && pending < 4) algorithm = static_cast<panel::Algorithm>(pending);
     ui::RowLabel("FG algorithm");
     const int clicked = ui::Segmented("##fg_algorithm", panel::kAlgorithmLabels.data(), 4,
@@ -38235,6 +38245,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const bool select_algorithm = clicked >= 0 && (clicked != static_cast<int>(algorithm) || select_legacy_fsr);
     if (select_algorithm) {
       algorithm = static_cast<panel::Algorithm>(clicked);
+      if (algorithm == selected_algorithm && intent.pending_algorithm && !select_legacy_fsr)
+        QueueFgEdit({{fg_route_config::PENDING_EDIT, std::nullopt}});
       remember_pending(algorithm == selected_algorithm && !select_legacy_fsr ? -1 : clicked);
     }
     const auto caps = ReadFgRouteCapabilities(actual, algorithm);
@@ -38243,13 +38255,19 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (storage->GetInt(pending_id, -1) >= 0) {
       requested_method = best.method;
       const bool selecting = select_algorithm && (algorithm != selected_algorithm || select_legacy_fsr);
+      const bool remembered = intent.pending_algorithm == static_cast<uint32_t>(algorithm);
       if ((best.support == routes::Support::SUPPORTED || (selecting && routes::AlgorithmClickSelects(algorithm, caps, demand, best)))
-          && apply(algorithm, best.method, true))
+          && (remembered && !selecting ? CompletePendingFgRoute(intent.revision, algorithm, best.method)
+                                       : apply(algorithm, best.method, true)))
         storage->SetInt(pending_id, -1);
       else {
         ImGui::TextWrapped("%s · %s", ui::Tr(best.support == routes::Support::UNKNOWN ? "Pending confirmation" : "Unsupported"),
                            ui::Tr("Output method"));
-        if (ui::ActionButton(ui::Tr("Cancel"), "cancel_fg_algorithm")) storage->SetInt(pending_id, -1);
+        if (selecting && !remembered) RememberPendingFgAlgorithm(static_cast<uint32_t>(algorithm));
+        if (ui::ActionButton(ui::Tr("Cancel"), "cancel_fg_algorithm")) {
+          if (remembered) QueueFgEdit({{fg_route_config::PENDING_EDIT, std::nullopt}});
+          storage->SetInt(pending_id, -1);
+        }
         else if (clicked >= 0) ImGui::SetNextItemOpen(true);
       }
     }
@@ -38886,7 +38904,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else {
     draw_saved("FG switch", settings.enabled, actual.enabled ? (*actual.enabled ? "On" : "Off") : "Unconfirmed");
     if (FgConfigurationPending()) ImGui::TextWrapped("%s", ui::Tr("Waiting for configuration save"));
-    if (settings.engine.confirmed && (*settings.engine.confirmed != 3 || settings.dlss_model.confirmed)) {
+    if (intent.pending_algorithm) {
+      ImGui::TextWrapped("%s: %s · %s: %s", ui::Tr("Saved"), ui::Tr(panel::kAlgorithmLabels[*intent.pending_algorithm]),
+                         ui::Tr("Output method"), ui::Tr("Pending confirmation"));
+    } else if (settings.engine.confirmed && (*settings.engine.confirmed != 3 || settings.dlss_model.confirmed)) {
       const auto saved = panel::PlayerAlgorithm(*settings.engine.confirmed, settings.dlss_model.confirmed.value_or(0));
       ImGui::TextWrapped("%s: %s", ui::Tr("Saved"), ui::Tr(panel::kAlgorithmLabels[static_cast<size_t>(saved)]));
     }
@@ -42775,7 +42796,7 @@ inline void LoadConfiguration() {
       }
     }
     fg_route_state.raw = fg_raw;
-    fg_route_state.intent = fg_route_config::Decode(fg_raw);
+    fg_route_state.intent = fg_route_config::Decode(fg_raw, fg_raw.contains(fg_route_config::PENDING_EDIT) ? profiles::ExecutableOwner() : std::string_view{});
     fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
     fg_route_state.delivery.reset();
     fg_route_state.promoted_revision.store(0, std::memory_order_release);
