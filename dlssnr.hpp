@@ -37817,6 +37817,8 @@ inline FrameGenerationWindow ReadFrameGenerationWindow(reshade::api::effect_runt
         reinterpret_cast<VkDevice>(runtime->get_device()->get_native()),
         reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
     ObserveVulkanFg(observation, actual);
+    actual.route_api = panel::Runtime::Api::VULKAN;
+    actual.scrgb = observation.scrgb;
     using Startup = temporal_dxgi::StartupOutcome;
     if (observation.independent_attached) {
       actual.availability = panel::Availability::ATTACHED;
@@ -37873,6 +37875,10 @@ inline FrameGenerationWindow ReadFrameGenerationWindow(reshade::api::effect_runt
         }
       }
     }
+  }
+  if (display_device && actual.current_output) {
+    uint32_t vendor = 0;
+    actual.nonnvidia = display_device->get_property(reshade::api::device_properties::vendor_id, &vendor) && vendor && vendor != 0x10de;
   }
   return window;
 }
