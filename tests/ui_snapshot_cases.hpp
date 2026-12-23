@@ -2518,6 +2518,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto request = runtime::ReadFgRouteIntent();
         check(request.pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG) && request.route.backend == 0,
               "one ordinary VFG selection remembers the algorithm without selecting an unconfirmed output");
+        const auto saved_width = panel_width;
+        panel_width = io.DisplaySize.x = 340.f;
+        fit_settings_page();
+        check(fg_method_preview == "NVIDIA Streamline",
+              "the pending algorithm renders the proposed Streamline method in the production compact selector");
+        panel_width = io.DisplaySize.x = saved_width;
+        fit_settings_page();
         const float previous_enable = runtime::kSetIndependentFg.Get();
         runtime::kSetIndependentFg.Commit(previous_enable == 0.f ? 1.f : 0.f);
         settle();
@@ -2532,13 +2539,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fit_settings_page();
         check(runtime::ReadFgRouteIntent().pending_algorithm == static_cast<uint32_t>(fg_panel::Algorithm::VFG),
               "a fresh configuration load recovers the pending ordinary-menu selection");
-        const auto saved_width = panel_width;
-        panel_width = io.DisplaySize.x = 340.f;
-        fit_settings_page();
-        check(fg_method_preview == "NVIDIA Streamline",
-              "the pending algorithm renders the proposed Streamline method in the production compact selector");
-        panel_width = io.DisplaySize.x = saved_width;
-        fit_settings_page();
         const auto pending_revision = runtime::ReadFgRouteIntent().revision;
         check(!runtime::CompletePendingFgRoute(pending_revision - 1, fg_panel::Algorithm::VFG,
                   renodx::addons::dlss5::fg_route_recommendation::Method::NEXUS),
