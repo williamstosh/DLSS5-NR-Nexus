@@ -9,6 +9,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <future>
 #include <limits>
 #include <string>
 #include <thread>
@@ -1826,6 +1827,51 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--stage-resolution-hardware") == 0) return stage_execution_cases::Run(true, true);
   if (argc == 2 && std::strcmp(argv[1], "--native-required-menu") == 0) return RunNativeRequiredMenuTest();
   if (argc == 2 && std::strcmp(argv[1], "--native-owner-idle") == 0) return RunNativeOwnerIdleTest();
+  if (argc == 2 && std::strcmp(argv[1], "--native-reflex-shared-sleep") == 0) {
+    return run_edit_reuse_case([] {
+      namespace hooks = renodx::addons::dlss5::fg::native_options::internal;
+      struct Token final : sl::FrameToken {
+        operator uint32_t() const override { return 41; }
+      };
+      static std::promise<void> entered_sleep, release_sleep;
+      static auto released = release_sleep.get_future();
+      static unsigned forwarded = 0;
+      sl::ReflexOptions request;
+      request.mode = sl::ReflexMode::eLowLatencyWithBoost;
+      request.frameLimitUs = 34482;
+      funnel_accounting_tests::Restore substitutions;
+      substitutions.Value(&hooks::reflex_sleep.options);
+      substitutions.Value(&hooks::reflex_sleep.sleep);
+      hooks::reflex_sleep.options = +[](const sl::ReflexOptions& options) {
+        if (options.mode == sl::ReflexMode::eLowLatencyWithBoost && options.frameLimitUs == 34482) ++forwarded;
+        return sl::Result::eOk;
+      };
+      hooks::reflex_sleep.sleep = +[](const sl::FrameToken&) {
+        entered_sleep.set_value();
+        if (released.wait_for(std::chrono::seconds(15)) != std::future_status::ready) return sl::Result::eErrorInvalidParameter;
+        return sl::Result::eOk;
+      };
+      // The game already owns its Reflex configuration; there is no Nexus cap or private writer.
+      Check(!hooks::RequestedGameReflexLimit(), "fixture must have no additional frame limit");
+      Check(hooks::HookedGameReflexOptions(request) == sl::Result::eOk && forwarded == 1, "prime native options");
+      auto entered = entered_sleep.get_future();
+      auto simulation = std::async(std::launch::async, [] { return hooks::HookedGameReflexSleep(Token{}); });
+      const auto ready = std::future_status::ready;
+      const bool in_sleep = entered.wait_for(std::chrono::seconds(5)) == ready;
+      std::future<sl::Result> render;
+      bool finished_while_asleep = false;
+      if (in_sleep) {
+        render = std::async(std::launch::async, [&] { return hooks::HookedGameReflexOptions(request); });
+        finished_while_asleep = render.wait_for(std::chrono::seconds(5)) == ready;
+      }
+      release_sleep.set_value();
+      Check(simulation.get() == sl::Result::eOk && in_sleep, "native sleep reached and released");
+      Check(render.get() == sl::Result::eOk && forwarded == 2 && finished_while_asleep,
+            "native options must finish before native sleep is released");
+      return 0;
+    }, "CPU");
+  }
+
   if (argc == 2 && std::strcmp(argv[1], "--native-options-resume") == 0) return RunNativeOptionsResumeTest();
   if (argc == 2 && std::strcmp(argv[1], "--native-options-delayed") == 0) {
     return run_edit_reuse_case([] { return RunNativeOptionsResumeTest(true); });

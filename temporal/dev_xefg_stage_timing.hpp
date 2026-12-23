@@ -51,7 +51,7 @@ inline bool FixedGuideSamplesEnabled() noexcept {
   return TraceLoggingProviderEnabled(&provider, 5, 0);
 }
 
-// Sampling SDK calls serializes Sleep and SetOptions. Keep it off in GPU timing captures.
+// Opt in to observing game-owned Sleep even when no production clock needs it.
 inline bool GameReflexObservationEnabled() noexcept {
   TRACELOGGING_DEFINE_PROVIDER_STORAGE(
       provider, "NRNexusGameReflexObservationControl",

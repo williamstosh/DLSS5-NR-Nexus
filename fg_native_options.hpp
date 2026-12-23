@@ -638,15 +638,17 @@ static sl::Result HookedGameReflexOptions(const sl::ReflexOptions& options) {
 static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
   using native_reflex::WaitResult;
   if (!stopped.load(std::memory_order_acquire)) PinRuntimeCallback();
-  std::lock_guard lock(reflex_sleep.mutex);
+  std::unique_lock lock(reflex_sleep.mutex);
+  const auto sleep = reflex_sleep.sleep;
   const auto token = static_cast<uint32_t>(frame);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (reflex_sleep.observation_only.load(std::memory_order_acquire)) {
     namespace trace = temporal_backend::xefg_stage_timing;
     const bool observed = trace::Enabled();
     LARGE_INTEGER begin{}, end{};
+    lock.unlock();
     if (observed) QueryPerformanceCounter(&begin);
-    const auto result = reflex_sleep.sleep(frame);
+    const auto result = sleep(frame);
     if (observed) {
       QueryPerformanceCounter(&end);
       TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameSleep", TraceLoggingLevel(5),
@@ -677,20 +679,27 @@ static sl::Result HookedGameReflexSleep(const sl::FrameToken& frame) {
                         && CanTranslateReflex(*reflex_sleep.requested)
                         && reflex_sleep.applied_limit.load(std::memory_order_acquire).limit_us == 0
                       ? native_reflex::target.Sleep(token, &YieldReflexSleep) : WaitResult::ORIGINAL;
-  if (wait == WaitResult::ORIGINAL) RestoreReflexSleep();
-  // SL still receives Sleep and the original PCL markers for statistics.
-  // If Intel was called, never perform a second wait for this token.
-  const auto result = reflex_sleep.sleep(frame);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const bool options_known = reflex_sleep.requested.has_value();
+  const auto applied = reflex_sleep.applied_limit.load(std::memory_order_acquire);
+#endif
+  if (wait == WaitResult::ORIGINAL) {
+    RestoreReflexSleep();
+    // Games can set options on their render thread while simulation waits in
+    // the native driver. Only a transferred clock needs an exclusive handoff.
+    if (!reflex_sleep.yielded) lock.unlock();
+  }
+  const auto result = sleep(frame);
   if (wait == WaitResult::FAILED_AFTER_TRANSFER) RestoreReflexSleep();
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
   if (trace::Enabled()) {
-    const auto applied = reflex_sleep.applied_limit.load(std::memory_order_acquire);
+    const bool yielded = lock.owns_lock() && reflex_sleep.yielded;
     TraceLoggingWrite(trace::Provider(), "NativeFgReflexGameSleep", TraceLoggingLevel(5),
-        TraceLoggingUInt32(token, "FrameToken"), TraceLoggingBool(reflex_sleep.requested.has_value(), "OptionsKnown"),
-        TraceLoggingBool(applied.known && !reflex_sleep.yielded, "LimitKnown"),
+        TraceLoggingUInt32(token, "FrameToken"), TraceLoggingBool(options_known, "OptionsKnown"),
+        TraceLoggingBool(applied.known && !yielded, "LimitKnown"),
         TraceLoggingUInt32(applied.limit_us, "AppliedLimitUs"), TraceLoggingBool(applied.refused, "LimitRefused"),
-        TraceLoggingBool(reflex_sleep.yielded, "NativeYielded"), TraceLoggingUInt8(static_cast<uint8_t>(wait), "Owner"),
+        TraceLoggingBool(yielded, "NativeYielded"), TraceLoggingUInt8(static_cast<uint8_t>(wait), "Owner"),
         TraceLoggingInt32(static_cast<int32_t>(result), "ReflexResult"));
   }
 #endif
