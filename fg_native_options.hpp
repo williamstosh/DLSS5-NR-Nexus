@@ -1387,6 +1387,8 @@ static sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGSt
               saved.max_generated.reset();
               saved.dynamic_supported.reset();
             }
+            const auto previous_max = saved.max_generated;
+            const auto previous_dynamic = saved.dynamic_supported;
             if (usable && version >= sl::kStructVersion2 && output.structVersion >= sl::kStructVersion2)
               saved.max_generated = output.numFramesToGenerateMax;
             saved.vsync_supported = usable && version >= sl::kStructVersion2 && output.structVersion >= sl::kStructVersion2
@@ -1394,6 +1396,10 @@ static sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGSt
             if (usable && version >= sl::kStructVersion4 && output.structVersion >= sl::kStructVersion4
                 && (output.bIsDynamicMFGSupported == sl::eTrue || output.bIsDynamicMFGSupported == sl::eFalse)) {
               saved.dynamic_supported = output.bIsDynamicMFGSupported == sl::eTrue;
+            }
+            if (saved.refused_output == owner && (saved.max_generated != previous_max || saved.dynamic_supported != previous_dynamic)) {
+              saved.refused = {};
+              saved.refused_output = {};
             }
           }
         }
