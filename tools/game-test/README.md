@@ -121,6 +121,25 @@ python -B tools/game-test/nvidia_pc_latency.py <运行目录> --ocr <本地 OCR.
 输出按阶段给出可读样本数、PC 延迟中位数及每份回执；找不到有效标签或单位、显示 N/A、布局不符时留空。
 这是 NVIDIA 叠加层的「PC 延迟」，和 ETW 按输入／扫屏重建的 PCL 分开记录。
 
+### FrameView 官方桌面：管理员窗口与采集目录
+
+[frameview-output.ps1](frameview-output.ps1) 专供 **已提升权限的 NVIDIA FrameView 桌面客户端**。只在游戏/基准未运行时切换目录，游戏与采集 runner 保持普通权限；不要停止 FrameView SDK 服务，也不要关 UAC。已有 NVIDIA 叠加层和 ETW 归约不会生成桌面版的官方逐帧 CSV。
+
+在可信的 64 位 PowerShell 7 中执行。先在项目 `tmp/` 建好两个独立的空目录，分别用于本轮状态与官方输出。先核实客户端空闲；PID 和创建时间从本轮实际客户端取得，无需填历史值：
+
+```powershell
+$p = Get-Process -Name FrameView_x64 -ErrorAction Stop
+$session = (Resolve-Path .\tmp\my-fv-session).Path
+$out = (Resolve-Path .\tmp\my-fv-csv).Path
+.\tools\game-test\frameview-output.ps1 -Action Prepare -SessionDirectory $session -OutputDirectory $out -ClientPid $p.Id -ClientCreated ($p.StartTime.ToFileTimeUtc()) -IdleConfirmed
+# 游戏与采集全部退出后，原样使用同一个 session 恢复。
+.\tools\game-test\frameview-output.ps1 -Action Restore -SessionDirectory $session -IdleConfirmed
+```
+
+普通权限发起时，工具以系统标准 `RunAs` 启动已签名的 PowerShell 7。验证 NVIDIA 签名和窗口身份，以 WindowPattern 正常关闭桌面 GUI，备份原 INI，仅切换输出目录，再正常启动并独立读回 GUI 与 INI。Prepare 最小化新 GUI，并确认实际前台已是普通进程；仅 `ready.json` 成功才交给游戏 runner，runner 仍须自己核对目标游戏和前台。采集结果以该次 D 盘新增的官方逐帧 CSV、目标游戏 PID、有效指标为准。
+
+Restore 只操作本轮重新启动的 PID/创建时间，按原备份、应用时快照和当前文件恢复目录及已知的退出写回（`OverlayBlackBackground`），保留其他设置的新改动；无法区分的冲突保留关闭前后两份快照并报错。核对 `restored.json` 和实际原目录；失败时查会话目录里的错误回执，不要覆盖整份旧 INI。离线测试：`pwsh -NoProfile -File tools/game-test/test-frameview-output.ps1`。原流程已在 W3 实机核实最小化后仍生成官方逐帧 CSV 与 Summary；本通用入口的完整实机恢复待验。
+
 ### Reflex / PCL 同窗归约
 
 [reflex_timing.py](reflex_timing.py) 在离线分析时调用 `analyze(frames, events, pcl, periods, hz, multiplier=3)`，省略倍率可按每组实际张数统计。先按采集回执核对同一 ETL、PID、HWND、QPC 频率与无丢事件。传入按目标窗口和提交序号唯一关联的 `frames`（`tid/native/dxgi_start/dxgi_end/swapchain/screen_corrected/screen_basis`），Nexus 和 NVIDIA PCL 完整解码的 `events`、`pcl`（`pid/tid/qpc/name/properties`），以及 `name/start/end` 表示的左闭右开 QPC 窗口。校正依据为 `sync_dpc` 或 `nvidia_flip_request`，不以原始 MMIO 时间代替缺失值。运行 `python -B tools/game-test/test_reflex_timing.py` 验证合成样本。
