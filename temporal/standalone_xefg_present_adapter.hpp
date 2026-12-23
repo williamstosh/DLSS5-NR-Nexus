@@ -137,6 +137,7 @@ struct Diagnostics {
   bool tensor_active = false;
   uint32_t delivered_multiplier = 0;  // 0 unknown, 1 base only, otherwise a complete group.
   bool live_rate = false;
+  uint32_t verified_linked_output_fps = 0;  // Current owner and output generation only.
 };
 
 struct DeferredFrame {
@@ -243,6 +244,7 @@ struct Owner {
   uint32_t last_group_frames = 1;
   std::shared_ptr<sdk::PhysicalGroup> last_group_physical;
   uint64_t output_limit_revision = 0;
+  bool linked_limit_accepted = false;
 
   struct DynamicGroup {
     sdk::DynamicOutput::Source source;
@@ -250,6 +252,7 @@ struct Owner {
     sdk::DisplayHints display;
     uint32_t nexus_fps = 0;
     bool rejected = false, attempted = false;
+    std::optional<uint64_t> linked_revision;
   };
   sdk::DynamicOutput dynamic;
   sdk::DynamicDisplayProbe display_probe;
@@ -275,6 +278,7 @@ struct Owner {
     source_attempt = {};
     host_receipt.reset();
     diagnostics.delivered_multiplier = 0;
+    linked_limit_accepted = false;
   }
 
   void SetSource(const WindowFrameDx12& frame) noexcept {
@@ -371,7 +375,12 @@ struct Owner {
             group.display.profile_limit_known ? std::optional{group.display.profile_limit} : std::nullopt,
             group.display.monitor != nullptr && group.display.vrr.status == standalone_vfg::DisplayVrrStatus::OK,
             group.display.vrr.enabled && group.display.vrr.requested);
-        output_link_reference.store(auto_output_reference.value, std::memory_order_release);
+        const auto& link = auto_output_reference.value;
+        output_link_reference.store(link, std::memory_order_release);
+        // A queued source can complete after its target or the source of that target changed.
+        if (group.linked_revision == output_limit_revision && linked_limit_active && group.nexus_fps == output_fps) {
+          linked_limit_accepted = !group.rejected && link.fresh && !link.external && !link.driver_configured;
+        }
 #if defined(NR_NEXUS_DEV_CONTROL)
         const bool traced = group.source.run.intent != 0 && xefg_stage_timing::Enabled();
         const auto before = (traced ? dynamic.Read() : sdk::DynamicStatus{});
@@ -395,7 +404,8 @@ struct Owner {
     DrainDynamic();
     // Observation is bounded by the existing physical in-flight capacity.
     try {
-      dynamic_groups.push_back({source_attempt, std::move(physical), display, output_fps, rejected, attempted});
+      dynamic_groups.push_back({source_attempt, std::move(physical), display, output_fps, rejected, attempted,
+                                (linked_limit_active ? std::optional{output_limit_revision} : std::nullopt)});
       if (dynamic_groups.size() > standalone_xefg_output::StagedOutput::SNAPSHOT_CAPACITY) dynamic_groups.pop_front();
     } catch (const std::bad_alloc&) {
       // The accepted B and its source budget stay owned by the original path.
@@ -416,6 +426,7 @@ struct Owner {
     output_limit_clock.Reset();
     last_group_frames = 1;
     last_group_physical.reset();
+    linked_limit_accepted = false;
     ++output_limit_revision;
     diagnostics.output_limit.reset();
     output_limit_wake.Notify();
@@ -454,7 +465,12 @@ struct Owner {
     // The XeLL transition uses its existing SDK receipt. Don't start a
     // second Nexus budget while the previous interval is still in force.
     SetOutputFps(choice.linked && legacy_interval_active ? 0u : choice.fps);
-    linked_limit_active = choice.linked && output_fps != 0;
+    const bool linked = choice.linked && output_fps != 0;
+    if (linked != linked_limit_active) {
+      linked_limit_active = linked;
+      linked_limit_accepted = false;
+      ++output_limit_revision;
+    }
     applied_auto_limit.store(choice.linked_auto ? output_fps : 0u, std::memory_order_release);
   }
 };
@@ -1926,7 +1942,12 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
   auto diagnostics = owner.diagnostics;
   diagnostics.live_rate = owner.options.live_multiplier && owner.handoff != nullptr;
   diagnostics.dynamic = owner.dynamic.Read();
-  diagnostics.driver_limit_configured = owner.OutputLinkEvidence().driver_configured;
+  const auto link = owner.OutputLinkEvidence();
+  diagnostics.driver_limit_configured = link.driver_configured;
+  if (owner.window != nullptr && owner.linked_limit_active && owner.linked_limit_accepted
+      && link.fresh && !link.external && !link.driver_configured) {
+    diagnostics.verified_linked_output_fps = owner.output_fps;
+  }
   const auto& physical = owner.latest_dynamic_physical;
   if (diagnostics.dynamic.applied != 0 && physical != nullptr
       && physical->epoch == diagnostics.dynamic.source_epoch && physical->sequence == diagnostics.dynamic.source_sequence) {

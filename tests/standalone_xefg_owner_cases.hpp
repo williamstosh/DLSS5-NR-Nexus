@@ -867,6 +867,42 @@ void RunDynamicExternalLimit(Check check) {
     }
     return limits;
   };
+  {
+    adapter::Owner owner;
+    auto clear = display;
+    clear.profile_limit = 0;
+    clear.profile_limit_known = true;
+    owner.SetLiveOutputFps({.fps = 96, .linked = true});
+    const auto group = std::make_shared<sdk::PhysicalGroup>(1, 1, 1, 1, 3);
+    owner.source_attempt = {.epoch = 1, .sequence = 1, .color = 1};
+    owner.AcceptSource(group);
+    owner.dynamic_groups.back().display = clear;
+    check(adapter::QueryDiagnostics(&owner).verified_linked_output_fps == 0,
+          "a configured target does not migrate before its source reaches the physical output");
+    group->Accepted(0, sdk::sdk_direct::internal::AsQpc(10'000'000), backend::PacingOwner::NEXUS,
+                    sdk::sdk_direct::internal::AsQpc(9'000'000), true, 1, 0);
+    check(adapter::QueryDiagnostics(&owner).verified_linked_output_fps == 96,
+          "the current writer's confirmed linked cap is eligible with fresh conflict-free display evidence");
+    const auto clean = owner.output_link_reference.load();
+    for (const auto conflict : {backend::dynamic_fg::OutputLinkReference{.fresh = true, .external = true},
+                                backend::dynamic_fg::OutputLinkReference{.fresh = true, .driver_configured = true},
+                                backend::dynamic_fg::OutputLinkReference{}}) {
+      owner.output_link_reference.store(conflict);
+      check(adapter::QueryDiagnostics(&owner).verified_linked_output_fps == 0,
+            "an external limiter, driver profile or stale display invalidates migration evidence");
+    }
+    owner.output_link_reference.store(clean);
+    const auto delayed = std::make_shared<sdk::PhysicalGroup>(1, 2, 2, 2, 3);
+    owner.source_attempt = {.epoch = 1, .sequence = 2, .color = 2};
+    owner.AcceptSource(delayed);
+    owner.dynamic_groups.back().display = clear;
+    owner.SetLiveOutputFps({.fps = 96});
+    owner.SetLiveOutputFps({.fps = 96, .linked = true});
+    delayed->Accepted(0, sdk::sdk_direct::internal::AsQpc(30'000'000), backend::PacingOwner::NEXUS,
+                      sdk::sdk_direct::internal::AsQpc(29'000'000), true, 1, 0);
+    check(adapter::QueryDiagnostics(&owner).verified_linked_output_fps == 0,
+          "a delayed B cannot authorize a newly linked cap even when the numeric target is unchanged");
+  }
   sdk::DynamicReturnClock verified;
   const auto proven = handoff(verified, 8'620'690, backend::PacingOwner::INTEL_SDK);
   const auto automatic = backend::dynamic_fg::ResolveGoal({}, proven);
