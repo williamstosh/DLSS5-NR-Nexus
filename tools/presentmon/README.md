@@ -37,6 +37,15 @@ To test concurrent same-PID samplers, stdin/target shutdown and session cleanup:
 ~~~
 
 For a regression trace, run `python -B tools/presentmon/test-replay.py --help`. It checks protocol ordering, unique submissions, and optionally the exact per-plane scan IDs and QPC values against an independent receipt.
+Use `--max-publish-age-ms 450` on a continuous, loss-free regression trace to
+check incremental availability on its ETW event clock. The check excludes the
+forced end-of-file drain and requires at least 90% of display records before
+that drain. Realtime ETW buffers have a one-second flush interval in addition
+to the event-clock settlement time. An independently settled native receipt
+can be published after 250ms; an unresolved earlier submission or incomplete
+marker batch keeps its own chain ordered until settlement or the two-second
+deferral deadline. A consumer still rejects observations that actually arrive
+too late.
 
 The input marker option affects latency sampling only. Output markers can identify
 a complete NVIDIA batch in either mode. No frame type is assigned merely because a

@@ -23,6 +23,7 @@ std::map<PresentKey, std::shared_ptr<PresentEvent>> pending;
 std::map<uint64_t, uint64_t> last_emitted;
 uint64_t last_loss{}, last_check{}, live_loss{};
 constexpr DWORD CHECK_MS = 100;
+bool replay_watermarks = false;
 
 void OnBuffer(PMTraceSession& session) {
   if (stopping.load(std::memory_order_relaxed)) {
@@ -59,6 +60,7 @@ void OnBuffer(PMTraceSession& session) {
     last_loss = loss;
     pending.clear();
     groups.clear();
+    group_candidates.clear();
     batches.clear();
     open_phase.clear();
     pulses.clear();
@@ -71,10 +73,11 @@ void OnBuffer(PMTraceSession& session) {
     pending_inputs = 0;
     previous_ping = 0;
   }
-  // A partial ETL can have the complete native sequence but no surviving PM event.
-  // A successful same-thread API and kernel submission proves the call, not its display.
+  // Independent scan evidence need not wait for PresentData's deferred completion.
+  // Reserve successful native submissions in order, including those still awaiting
+  // their scan, so a later verified packet cannot eclipse an older unresolved one.
   for (const auto& [key, r] : native) {
-    if (watermark < key.second || watermark - key.second < frequency * 2 || !Submitted(r) || pending.contains(key) || key.second <= last_emitted[key.first]) {
+    if (watermark < key.second || watermark - key.second < frequency / 4 || !Submitted(r) || pending.contains(key) || key.second <= last_emitted[key.first]) {
       continue;
     }
     auto p = std::make_shared<PresentEvent>();
@@ -86,15 +89,21 @@ void OnBuffer(PMTraceSession& session) {
     pending.try_emplace(key, std::move(p));
   }
   bool wrote = false;
+  uint64_t blocked_chain = 0;
   for (auto it = pending.begin(); it != pending.end();) {
     const auto& p = *it->second;
-    // Allow later same-plane scan receipts / OOB batch end to arrive. The watermark
-    // uses raw ETW ticks, so identical processing applies to accelerated offline replay.
-    if (p.PresentStartTime + frequency / 4 > watermark) {
+    const PresentKey key{p.SwapChainAddress, p.PresentStartTime};
+    if (blocked_chain == key.first) {
       ++it;
       continue;
     }
-    const PresentKey key{p.SwapChainAddress, p.PresentStartTime};
+    // Allow later same-plane scan receipts / OOB batch end to arrive. The watermark
+    // uses raw ETW ticks, so identical processing applies to accelerated offline replay.
+    if (p.PresentStartTime + frequency / 4 > watermark) {
+      blocked_chain = key.first;
+      ++it;
+      continue;
+    }
     if (key.second <= last_emitted[key.first]) {
       it = pending.erase(it);
       continue;
@@ -102,6 +111,18 @@ void OnBuffer(PMTraceSession& session) {
     const auto nr = native.find(key);
     const auto verified = (nr != native.end() && Verified(nr->second) && p.ReportedPresentIds.size() <= 1);
     const auto group = groups.find(key);
+    const auto candidate = group_candidates.find(key);
+    const bool open_group = (candidate != group_candidates.end() && group == groups.end()
+                                && batches.contains(candidate->second) && !batches.at(candidate->second).invalid);
+    // Give a pending native submission and an explicitly begun marker batch
+    // their full deferral budget. Only settled receipts take the short path;
+    // an unresolved earlier packet blocks its own chain, not other windows.
+    if (watermark - key.second < frequency * 2
+        && (open_group || (p.IsLost && nr != native.end() && Submitted(nr->second) && !verified))) {
+      blocked_chain = key.first;
+      ++it;
+      continue;
+    }
     auto reported = (p.IsLost || p.FinalState != PresentResult::Presented ? std::vector<std::pair<FrameType, uint64_t>>{} : p.Displayed);
     std::erase_if(reported, [](const auto& entry) { return entry.second == 0; });
     if (verified && reported.empty()) {
@@ -121,6 +142,9 @@ void OnBuffer(PMTraceSession& session) {
       result = 'S';
     }
     std::printf("NPM1 P %llu %llu %c %u %llu %d\n", key.first, key.second, result, displayed, (nr != native.end() && Submitted(nr->second) ? nr->second.hwnd : p.Hwnd), int(p.PresentMode));
+    if (replay_watermarks) {
+      std::fprintf(stderr, "NPM1-WATERMARK %llu %llu %llu\n", key.first, key.second, watermark);
+    }
     for (const auto& [type, os_time] : reported) {
       char kind = 'U', source = 'O';
       switch (type) {
@@ -165,8 +189,9 @@ void OnBuffer(PMTraceSession& session) {
           kind = 'U';
         }
       }
+      const auto os_stamp = (source == 'O' ? stamp : (os_time ? os_time : (verified && nr->second.corrected ? nr->second.corrected : (verified && nr->second.scan ? nr->second.scan : 0))));
       std::printf("NPM1 D %llu %llu %llu %c %llu %d %c %lld %lld %lld %llu %u %u %llu\n",
-                  key.first, key.second, stamp, kind, input, int(type), source, vidpn, layer, id, token, phase, count, (os_time ? os_time : (verified && nr->second.corrected ? nr->second.corrected : (verified && nr->second.scan ? nr->second.scan : (source == 'O' ? stamp : 0)))));
+                  key.first, key.second, stamp, kind, input, int(type), source, vidpn, layer, id, token, phase, count, os_stamp);
     }
     last_emitted[key.first] = key.second;
     it = pending.erase(it);
@@ -212,11 +237,13 @@ int wmain(int argc, wchar_t** argv) {
       etl = argv[++i];
     } else if (arg == L"--pcl") {
       pcl = true;
+    } else if (arg == L"--replay-watermarks") {
+      replay_watermarks = true;
     } else {
       return 2;
     }
   }
-  if (!target_pid) {
+  if (!target_pid || (replay_watermarks && !etl)) {
     return 2;
   }
   const auto status = [](const char* code, ULONG value) {

@@ -31,6 +31,7 @@ struct Group {
 inline std::map<uint64_t, Batch> batches;
 inline std::map<DWORD, uint64_t> open_phase;
 inline std::map<PresentKey, Group> groups;
+inline std::map<PresentKey, uint64_t> group_candidates;
 inline std::set<std::tuple<DWORD, uint32_t, uint32_t>> senders;
 inline uint64_t input_qpc{}, previous_ping{};
 inline unsigned pending_inputs{};
@@ -143,6 +144,7 @@ inline void ObserveDxgi(const EVENT_HEADER& h, uint64_t chain, bool start, bool 
     ++phase.calls;
     phase.start = h.TimeStamp.QuadPart;
     phase.chain = chain;
+    group_candidates[{chain, phase.start}] = active->second;
   } else {
     if (!ok || phase.stop) {
       batch.invalid = true;
@@ -154,6 +156,7 @@ inline void ObserveDxgi(const EVENT_HEADER& h, uint64_t chain, bool start, bool 
 inline void Prune() {
   const auto cutoff = (watermark > frequency * 3 ? watermark - frequency * 3 : 0);
   std::erase_if(groups, [&](const auto& entry) { return entry.first.second < cutoff; });
+  std::erase_if(group_candidates, [&](const auto& entry) { return entry.first.second < cutoff; });
   std::erase_if(batches, [&](const auto& entry) { return (std::max)(entry.second.ping, entry.second.begin) < cutoff; });
   std::erase_if(open_phase, [](const auto& entry) { return !batches.contains(entry.second); });
 }
