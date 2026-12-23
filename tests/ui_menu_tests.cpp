@@ -195,6 +195,7 @@ namespace ui = renodx::addons::dlss5::ui;
 namespace update = renodx::addons::dlss5::update;
 using Json = nlohmann::json;
 #include "monitor_performance_cases.hpp"
+#include "fg_route_config_cases.hpp"
 #define NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
 #include "adaptive_ui_cases.hpp"
 #undef NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
@@ -504,7 +505,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "the default NVOF request keeps the existing compatible AMD fallback");
         check(runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetXeFGPresentPacing.Get() == 0.f
                   && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f && runtime::kSetXeFGTensorCore.Get() == 0.f
-                  && runtime::kSetXeFGStreamline.Get() == 0.f,
+                  && !runtime::ReadFgRouteIntent().legacy_xefg_streamline,
               "backend preferences leave independent frame generation, pacing and copy ordering Off by default");
         check(runtime::kSetXeFGInterpolations.Get() == 1.f && runtime::kSetXeFGInterpolations.fallback == 1.f
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
@@ -668,7 +669,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(!runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested()
                   && runtime::kSetDlssMfgMultiplier.Get() == 6.f && vfg_multiplier.Get() == 7.f && vfg_model.Get() == 2.f
-                  && runtime::kSetIndependentVfgDynamic.Get() == 1.f && runtime::kSetVfgPreferDriver.Get() == 1.f,
+                  && runtime::kSetIndependentVfgDynamic.Get() == 1.f,
               "a pending model edit keeps the installed generator active and preserves standalone pacing choices");
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(runtime::TemporalGuideEstimationEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
@@ -777,6 +778,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
             "selecting a game's FG protocol does not change the engine or turn on generation");
       load_theme_case((old_choices + "NRFrameGenerationInput=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(runtime::kSetFgInput.Get() == 0.f, "a partially parsed input never opts into FG conversion");
+      fg_route_tests::CheckRawCompatibility(check);
       std::puts("PASS production FG and motion defaults and saved preferences");
       {
         const auto load_fg = [&](const std::string& keys) {
@@ -850,23 +852,10 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(engine.Get() == 3.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f
                   && runtime::dlss_mfg_startup.load().model == 1u && !runtime::UsesVfgGenerator(runtime::kDlssMfgEngine),
               "invalid saved engine, VFG multiplier and model values fall back to their defaults");
-        const auto& driver = runtime::kSetVfgPreferDriver;
-        const auto driver_index = runtime::IndependentTemporalParameterIndex(driver.key);
-        const auto* driver_rule = presets::FindRule(driver.key);
-        check(driver.Get() == 0.f && driver_index && driver_rule && ui::independent_fg_panel::OwnsSetting(driver.key)
-                  && !runtime::ParseIndependentTemporalParameterValue(*driver_index, "2"),
-              "VFG software pacing remains the default and the driver preference is a boolean");
-        const auto xefg_pacing = runtime::kSetXeFGHighMultiplierPacing.Get();
-        driver.Commit(1.f);
-        runtime::LoadConfiguration();
-        check(driver.Get() == 1.f && runtime::ReadPresentRestoreRaw(driver.key) == "1"
-                  && runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())
-                          .settings.value(driver.key, false)
-                  && runtime::kSetXeFGHighMultiplierPacing.Get() == xefg_pacing,
-              "VFG pacing preference round-trips without changing the XeSS-FG setting");
-        driver.Commit(0.f);
-        runtime::LoadConfiguration();
-        check(driver.Get() == 0.f, "disabling driver preference restores the saved Nexus choice");
+        check(!runtime::preset_ui::FindSetting("NRIndependentVFGPreferDriverPacing")
+                  && !runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())
+                          .settings.contains("NRIndependentVFGPreferDriverPacing"),
+              "the retired VFG driver preference is not an executable setting or an export field");
         const auto& mode = runtime::kSetIndependentVfgDynamic;
         const auto& maximum = runtime::kSetIndependentVfgDynamicMaximum;
         const auto& goal = runtime::kSetIndependentFgDynamicTarget;
@@ -1176,8 +1165,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(high_pacing.Get() == 0.f && high_pacing.fallback == 0.f
                 && ui::independent_fg_panel::OwnsSetting(high_pacing.key) && high_pacing_rule != nullptr
                 && high_pacing_rule->minimum == 0 && high_pacing_rule->maximum == 3,
-            "the high-multiplier default is driver preferred and is owned by the FG profile section");
-      for (unsigned choice : {1u, 2u, 3u, 0u}) {
+            "the high-multiplier default is automatic and belongs to FG");
+      for (unsigned choice : {1u, 3u, 0u}) {
         high_pacing.Commit(static_cast<float>(choice));
         high_pacing.Store(choice == 0u ? 1.f : 0.f);
         runtime::LoadConfiguration();
@@ -1195,41 +1184,26 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "write an out-of-domain high-multiplier preference to the test INI");
         high_pacing.Store(3.f);
         runtime::LoadConfiguration();
-        check(high_pacing.Get() == 0.f, "an invalid high-multiplier value loads driver preferred");
+        check(high_pacing.Get() == 0.f, "an invalid high-multiplier value loads automatic pacing");
       }
       high_pacing.Commit(high_pacing.fallback);
       {
         namespace presets = renodx::addons::dlss5::presets;
         const auto& tensor = runtime::kSetXeFGTensorCore;
-        const auto& streamline = runtime::kSetXeFGStreamline;
-        for (const auto* setting : {&tensor, &streamline}) {
-          const auto index = runtime::IndependentTemporalParameterIndex(setting->key);
-          const auto* rule = presets::FindRule(setting->key);
-          check(index && setting->fallback == 0.f && ui::independent_fg_panel::OwnsSetting(setting->key)
-                    && !runtime::ParseIndependentTemporalParameterValue(*index, "2")
-                    && !runtime::ParseIndependentTemporalParameterValue(*index, "0.5")
-                    && rule && rule->category == presets::FieldRule::COMPATIBILITY
-                    && runtime::preset_ui::ValidateValue(*rule, true) && !runtime::preset_ui::ValidateValue(*rule, 2),
-                "each optional XeFG engine setting is a default-off boolean in the FG section");
-        }
-        high_pacing.Commit(3.f);
-        for (const auto& [accelerate, host] : {std::pair{true, false}, {true, true}, {false, true}, {false, false}}) {
+        check(runtime::preset_ui::FindSetting("NRIndependentXeFGStreamline") == nullptr,
+              "the legacy Streamline key is not a control");
+        for (const bool accelerate : {true, false}) {
           tensor.Commit(accelerate ? 1.f : 0.f);
-          streamline.Commit(host ? 1.f : 0.f);
-          tensor.Store(accelerate ? 0.f : 1.f);
-          streamline.Store(host ? 0.f : 1.f);
           runtime::LoadConfiguration();
           const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
-          check(runtime::standalone_xefg_tensor_core.load() == accelerate
-                    && runtime::standalone_xefg_streamline.load() == host
-                    && captured.settings.at(tensor.key) == accelerate && captured.settings.at(streamline.key) == host
-                    && high_pacing.Get() == 3.f && xefg_pacing.Get() == 0.f && runtime::kSetXeLLOutputFps.Get() == 125.f,
-                "XeFG acceleration and Streamline round-trip independently of pacing and the legacy XeLL preference");
+          check(tensor.Get() == (accelerate ? 1.f : 0.f) && captured.settings.at(tensor.key) == accelerate
+                    && !captured.settings.contains("NRIndependentXeFGStreamline"),
+                "shared Tensor preference round-trips without exporting an independent SL switch");
         }
         load_theme_case((section + controls + "NRIndependentXeFGTensorCore=2\nNRIndependentXeFGStreamline=-1\n").c_str(),
                         ui::ThemeId::CYBER_NEON);
-        check(tensor.Get() == 0.f && streamline.Get() == 0.f, "invalid XeFG startup preferences leave both features off");
-        std::puts("PASS XeFG Tensor Core and Streamline startup settings");
+        check(tensor.Get() == 0.f && !runtime::ReadFgRouteIntent().legacy_xefg_streamline,
+              "invalid XeFG values cannot enable Tensor or migrate a route");
       }
       const auto& xefg_queue_priority = runtime::kSetXeFGDisplayQueuePriority;
       check(xefg_queue_priority.Get() == 0.f && xefg_queue_priority.fallback == 0.f,

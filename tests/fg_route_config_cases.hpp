@@ -1,0 +1,49 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "../fg_route_disk.hpp"
+
+namespace fg_route_tests {
+
+template <class Check>
+void CheckRawCompatibility(Check check) {
+  using namespace renodx::addons::dlss5::fg_route_config;
+  Raw raw{{"NRIndependentFGBackend", "2"}, {"NRDLSSMFGModel", "0"}, {"NRDLSSMFGDynamic", "1"},
+          {"NRIndependentXeFGStreamline", "1"}, {"NRIndependentVFGPreferDriverPacing", "1"}};
+  check(Decode(raw).route.backend == 2 && !Decode(raw).legacy_xefg_streamline, "B=2 always preserves independent VFG");
+  raw["NRIndependentFGBackend"] = "1";
+  raw["NRIndependentXeFGFrames"] = "3";
+  raw["NRIndependentXeFGDynamic"] = "1";
+  raw["NRIndependentXeFGDynamicMaxMultiplier"] = "5";
+  raw["NRIndependentXeLLOutputFps"] = "116";
+  raw["NRDLSSMFGMultiplier"] = "6";
+  auto intent = Decode(raw);
+  check(intent.legacy_xefg_streamline && intent.candidate.multiplier == 4 && intent.candidate.dynamic
+            && intent.candidate.dynamic_maximum == 5 && intent.candidate.limit_fps == 0,
+        "legacy MFG candidate uses XeFG generated count and never copies XeLL or dormant MFG values");
+  raw["NRIndependentFGOutputFps"] = "110";
+  check(Decode(raw).candidate.limit_fps == 110, "explicit active software limit is representable by Reflex");
+  raw["NRStreamlineLimiter"] = "0";
+  check(Decode(raw).candidate.limit_fps == 0 && Decode(raw).candidate.limiter_present,
+        "explicit Reflex zero suppresses inheritance");
+  raw.erase("NRStreamlineLimiter");
+  raw["NRIndependentXeFGDynamicTargetLimit"] = "1";
+  raw["NRIndependentFGDynamicTargetFps"] = "119";
+  check(Decode(raw).candidate.linked_limit_fps == 119 && Decode(raw).candidate.limit_fps == 0,
+        "software target needs output-owner confirmation before becoming a hard limit");
+  raw["NRIndependentFGBackend"] = "3";
+  check(Decode(raw).explicit_route && !Decode(raw).legacy_xefg_streamline, "explicit MFG cannot use legacy fallback");
+  check(!Decode({}).explicit_route && Decode({{"NRDLSSMFGModel","1"}}).explicit_route
+            && !Decode({{"NRIndependentFGBackend","2.5"},{"NRDLSSMFGModel","1"}}).explicit_route,
+        "missing, explicit and malformed route IDs remain distinct");
+  const Raw before{{"NRIndependentFGBackend","2"}};
+  Raw selected = before;
+  Overlay(&selected, {{"NRIndependentFGBackend","3"}, {"NRDLSSMFGModel","2"}});
+  check(MayWrite(before, selected, {.raw=before,.writable=true}, ROUTE, 9)
+            && !MayWrite(before, selected, {.raw={{"NRIndependentFGBackend","0"}},.writable=true}, ROUTE, 9)
+            && !MayWrite(before, selected, {.raw={{"ConfigVersion","42"}},.writable=true}, ROUTE, 9)
+            && !MayWrite(before, selected, {.raw=before,.writable=false}, ROUTE, 9),
+        "unflushed own edits are allowed; external, future and read-only files are protected");
+}
+
+}  // namespace fg_route_tests
