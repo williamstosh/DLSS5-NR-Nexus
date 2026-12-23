@@ -640,6 +640,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         setting->Store(requested_fg_settings[index]);
         setting->Persist();
       }
+      // Seed both the settings and the normalized route as a new game configuration would.
+      const auto seed = renodx::addons::dlss5::fg_route_config::Route{static_cast<uint32_t>(fixture_engine),
+          static_cast<uint32_t>(runtime::kSetDlssMfgModel.Get())};
+      check(runtime::SaveFgRouteSelection(seed), "the isolated snapshot route is saved before the simulated window starts");
       if (fg_dlss_mfg_snapshot) {
         fg_native.emplace();
       }
@@ -1316,6 +1320,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         if (dropdown) return popup_option(name);
         // Clipped segment buttons still emit ItemAdd, but not their label.
         const auto option = items.find(ImHashStr(ui::Tr(name), 0, value_id));
+        if (option == items.end()) std::fprintf(stderr, "scenario=%s setting=%s missing option=%s B=%g M=%g\\n",
+            scenario.id.c_str(), setting.key, name, runtime::kSetIndependentDxgiBackend.Get(), runtime::kSetDlssMfgModel.Get());
         check(option != items.end(), "the production option exists before scrolling it into view");
         return option->second;
       };
@@ -2227,6 +2233,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(wait_for_fg_disk(4u, &fg_panel::Settings::dlss_multiplier), "DLSS MFG VFG saves the supported multiplier");
         fit_settings_page();
         check(shows_temporal_text(current), "the active Streamline VFG group remains visible after the multiplier change");
+        const auto original_rate = *fg_native->rate;
+        fg_native->rate->capability_mark = 0xd6;
+        fg_native->rate->device_max_generated = 1;
+        fg_native->rate->dynamic_capability_known = true;
+        fg_native->rate->dynamic_supported = false;
+        fit_settings_page();
+        const auto rate_item = [&](const char* label) {
+          return items.contains(multiplier_option_id(window, runtime::kSetDlssMfgMultiplier, label));
+        };
+        check(rate_item("2x") && !rate_item("3x") && !rate_item("Dynamic") &&
+                  runtime::kSetDlssMfgMultiplier.Get() == 4.f,
+              "the matched window limits MFG to 2x without rewriting the player's saved 4x");
+        fg_native->rate = original_rate;
+        fit_settings_page();
       }
       if (scenario.doc_role == "fg-route") {
         const auto* host = find("open_fg_diagnostics").window;
