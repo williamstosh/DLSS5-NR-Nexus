@@ -32699,6 +32699,9 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
              << " native_vrr_fps=" << rate->native_vrr_fps;
       }
       if (const auto& status = current->temporal_vfg_status) {
+        if (current->temporal_vfg_pacing.generation == status->generation) {
+          line << " pacing_owner=" << static_cast<unsigned>(current->temporal_vfg_pacing.owner);
+        }
         line << " generation=" << status->generation << " availability=" << static_cast<unsigned>(status->availability)
              << " runtime_result=" << status->runtime_result;
         if (current->temporal_fg_status.has_value()) {
