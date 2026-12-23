@@ -1270,8 +1270,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         settle();
         settings = menu_settings_window();
         // Measure the host's complete chrome budget, including spacing below BeginChild.
-        const float desired = std::ceil(panel_height - settings->InnerRect.GetHeight()
-                                       + settings->ContentSize.y + settings->WindowPadding.y * 2.f + font_size);
+        // ContentSize is from the previous frame. A runtime-status change can add a
+        // wrapped line this frame, so measure the rendered bottom before declaring fit.
+        const float bottom_overflow = settings->DC.CursorMaxPos.y - settings->InnerRect.Max.y;
+        const float desired = std::ceil((std::max)(panel_height - settings->InnerRect.GetHeight()
+                                       + settings->ContentSize.y + settings->WindowPadding.y * 2.f + font_size,
+                                       bottom_overflow > 1.f ? panel_height + bottom_overflow + font_size : 0.f));
         check(desired < 24000.f, "snapshot content exceeds bounded virtual viewport");
         if (std::abs(panel_height - desired) < 2.f && settings->ScrollMax.y <= 1.f) {
           fitted = true;
