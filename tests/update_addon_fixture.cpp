@@ -35,6 +35,18 @@ HANDLE WINAPI CaptureDownloadThread(LPSECURITY_ATTRIBUTES attributes, SIZE_T sta
 
 }  // namespace
 
+extern "C" __declspec(dllexport) void* FixtureDevProbeCallback(reshade::addon_event event) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (event == reshade::addon_event::reset_command_list) {
+    return reinterpret_cast<void*>(&nr::native_mfg_disable_probe::ForgetRecording);
+  }
+  if (event == reshade::addon_event::destroy_device) {
+    return reinterpret_cast<void*>(&nr::native_mfg_disable_probe::OnDestroyDevice);
+  }
+#endif
+  return nullptr;
+}
+
 extern "C" __declspec(dllexport) void FixtureWatchFrontends(nr::temporal_backend::client::Module::ClearFrontends clear) {
   auto module = std::make_shared<nr::temporal_backend::client::Module>();
   module->clear_frontends11 = clear;

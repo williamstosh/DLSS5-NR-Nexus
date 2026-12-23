@@ -64,6 +64,8 @@ struct HostRegistration {
 HostRegistration host;
 std::string base_path;
 unsigned frontend_clears = 0;
+void* dev_reset_probe = nullptr;
+void* dev_destroy_probe = nullptr;
 
 void Check(bool condition, const char* message) {
   if (condition) return;
@@ -107,6 +109,18 @@ HMODULE LoadAddon(const fs::path& path) {
   }
   Check(host.module == module, "load did not register its module with the host");
   host.external = false;
+  const auto probe = reinterpret_cast<void* (*)(Event)>(GetProcAddress(module, "FixtureDevProbeCallback"));
+  Check(probe != nullptr, "fixture cannot identify its optional common DEV probe callbacks");
+  dev_reset_probe = probe(Event::reset_command_list);
+  dev_destroy_probe = probe(Event::destroy_device);
+  Check((dev_reset_probe == nullptr) == (dev_destroy_probe == nullptr), "inconsistent DEV probe identity");
+  if (dev_reset_probe != nullptr) {
+    const auto& reset = host.events.at(Event::reset_command_list);
+    const auto& destroy = host.events.at(Event::destroy_device);
+    Check(std::count(reset.begin(), reset.end(), dev_reset_probe) == 1
+              && std::count(destroy.begin(), destroy.end(), dev_destroy_probe) == 1,
+        "expected one actual registration of each DEV probe callback");
+  }
   return module;
 }
 
@@ -179,7 +193,7 @@ std::string_view Transfer(const AddonApi& addon) {
 
 void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
   Check(host.events[Event::init_device].size() == 1
-          && host.events[Event::destroy_device].size() == 2
+          && host.events[Event::destroy_device].size() == (dev_destroy_probe == nullptr ? 2u : 3u)
           && host.events[Event::init_effect_runtime].size() == 2
           && host.events[Event::destroy_effect_runtime].size() == 1
           && host.events[Event::present].size() == 2
@@ -248,8 +262,16 @@ extern "C" __declspec(dllexport) void ReShadeUnregisterAddon(void* module) {
   if (host.module != module) return;
   for (const auto event : VULKAN_DEVICE_EVENTS) {
     const auto callbacks = host.events.find(event);
-    Check(callbacks == host.events.end() || callbacks->second.empty(),
-        "camera or Vulkan callbacks were not explicitly released before add-on unregister");
+    // The common DEV recorder is owned by the SDK add-on registration.
+    // Camera and Vulkan listeners have private lifecycles and must be gone.
+    if (event == Event::reset_command_list && dev_reset_probe != nullptr) {
+      Check(callbacks != host.events.end() && callbacks->second.size() == 1
+                && callbacks->second.front() == dev_reset_probe,
+          "only the identified DEV recorder reset may remain before add-on unregister");
+    } else {
+      Check(callbacks == host.events.end() || callbacks->second.empty(),
+          "camera or Vulkan callbacks were not explicitly released before add-on unregister");
+    }
   }
   host.module = nullptr;
   host.external = false;
