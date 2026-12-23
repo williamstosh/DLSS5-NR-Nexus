@@ -1,7 +1,7 @@
 # NR Nexus vX.Y.Z — Short user-facing summary
 
 <!-- 复制为 v<version>.md，替换版本／前一 Tag，按本次规模填写；所有待填项须替换。 -->
-<!-- 英文完整区块在前，中文完整区块在后。每种语言保留版本亮点、验证情况、已知限制、安装说明四个必需章节；按需保留新增功能与改进、修复内容两个可选章节，中英文对应。 -->
+<!-- 英文完整区块在前，中文完整区块在后。每种语言保留版本亮点、验证情况、已知限制、安装说明四个必需章节；按需保留新增功能与改进、修复内容、贡献者三个可选章节，中英文对应；本版本有社区贡献时须保留贡献者章节。 -->
 <!-- 首发 Previous 为 none；不手填 Source、Full Changelog 或 References，生成器会统一追加 ## Source / 源码、## References / PR 与 Commit 记录。 -->
 <!-- Previous: vPREVIOUS -->
 <!-- 源文件使用标题跳转；发布生成器自动添加包含 Tag 的显式 name 锚点及对应 user-content- 跳转，避免 Releases 列表冲突。 -->
@@ -23,6 +23,11 @@ TODO: List new features and improvements.
 
 <!-- Optional: Remove this section and its Chinese counterpart if there are no fixes. -->
 TODO: List fixes.
+
+### Contributors
+
+<!-- If community contributions are included in this release, list verified public GitHub handles, their contributions and PR/Issue links, and thank them. Include actionable bug reports, reproduction evidence, testing, and adopted suggestions that contributed to this release. Link relevant issues/PRs in the matching Features or Fixes entries. Remove this section and its Chinese counterpart only when there are no community contributions. -->
+TODO: Thank contributors and describe what they contributed, with links to their PRs, Issues or other public references.
 
 ### Validation
 
@@ -53,6 +58,11 @@ TODO：列出新增功能与改进。
 
 <!-- 可选：没有修复时删除本节及对应英文节。 -->
 TODO：列出修复内容。
+
+### 贡献者
+
+<!-- 有社区贡献时保留：核对本版本纳入的公开 GitHub 用户名、贡献内容和 PR／Issue 链接并致谢；纳入本版本的有效问题反馈、复现、测试证据或采纳建议同样计入贡献；对应新增／修复条目引用 Issue／PR。无社区贡献时删除本节及英文对应节。 -->
+TODO：感谢贡献者，列出具体贡献及对应 PR、Issue 或其他公开来源。
 
 ### 验证情况
 
