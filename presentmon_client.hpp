@@ -6,6 +6,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -34,6 +35,12 @@ struct Reading {
   bool requested = false;
 };
 
+struct Publication {
+  Reading reading;
+  uint64_t records = 0;
+  std::array<char, 240> rejected{};
+};
+
 namespace internal {
 
 struct Handle {
@@ -51,6 +58,8 @@ struct State {
   bool running = false;
   Target target;
   Reading reading;
+  uint64_t records = 0;
+  std::array<char, 240> rejected{};
 };
 inline State state;
 inline constexpr uint64_t LEASE_MS = 5000;
@@ -70,6 +79,8 @@ inline DWORD WINAPI Work(void* parameter) {
         Target target;
         Aggregator metrics;
         Reading reading;
+        uint64_t records = 0;
+        std::array<char, 240> rejected{};
 
         ~Session() {
           input.Close();
@@ -114,6 +125,8 @@ inline DWORD WINAPI Work(void* parameter) {
           s.failed = false;
           s.sampled = 0;
           s.started = now;
+          s.records = 0;
+          s.rejected = {};
           s.metrics.Reset(GetCurrentProcessId(), target.chain, target.hwnd);
           s.reading = {.requested = true};
           std::wstring path(32768, L'\0');
@@ -200,7 +213,14 @@ inline DWORD WINAPI Work(void* parameter) {
                 const auto nl = s.line.find('\n', from);
                 if (nl == std::string::npos) break;
                 const auto line = std::string_view(s.line).substr(from, nl - from);
+                ++s.records;
                 if (!s.metrics.SubmitLine(line)) {
+                  // Store only the bounded numeric wire record, never an arbitrary child's text.
+                  if ((line.starts_with("NPM1 P ") || line.starts_with("NPM1 D "))
+                      && line.size() < s.rejected.size()
+                      && line.find_first_not_of(" NPMDSUGORBH0123456789-") == std::string_view::npos) {
+                    std::copy(line.begin(), line.end(), s.rejected.begin());
+                  }
                   s.failed = true;
                   s.reading.metrics = {.state = SourceState::FAILED, .status_code = ERROR_INVALID_DATA};
                   break;
@@ -223,7 +243,11 @@ inline DWORD WINAPI Work(void* parameter) {
           QueryPerformanceCounter(&qpc);
           if (!s.failed) s.reading.metrics = s.metrics.Snapshot(qpc.QuadPart, target.detailed);
           AcquireSRWLockExclusive(&state.lock);
-          if (state.sequence == sequence && state.target == target) state.reading = s.reading;
+          if (state.sequence == sequence && state.target == target) {
+            state.reading = s.reading;
+            state.records = s.records;
+            state.rejected = s.rejected;
+          }
           ReleaseSRWLockExclusive(&state.lock);
         }
         Sleep(s.failed ? 100 : 20);
@@ -257,14 +281,14 @@ inline void Stop(bool unload = false) {
 
 // Existing opt-in telemetry can inspect the same publication as the HUD, without
 // starting collection, blocking the game, or taking a second measurement.
-inline std::optional<Reading> Published() {
+inline std::optional<Publication> Published() {
   auto& state = internal::state;
   if (!TryAcquireSRWLockShared(&state.lock)) return {};
-  const auto reading = state.reading;
-  const bool current = state.running && reading.requested && state.target.hwnd != 0
+  const Publication sample{state.reading, state.records, state.rejected};
+  const bool current = state.running && sample.reading.requested && state.target.hwnd != 0
       && GetTickCount64() - state.heartbeat < internal::LEASE_MS;
   ReleaseSRWLockShared(&state.lock);
-  return current ? std::optional<Reading>(reading) : std::nullopt;
+  return current ? std::optional<Publication>(sample) : std::nullopt;
 }
 
 inline Reading Observe(const Target& target) {

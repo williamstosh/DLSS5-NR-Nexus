@@ -32621,7 +32621,7 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
        << (telemetry_pacing.sum_ms > 0.0 ? 1000.0 * telemetry_pacing.count / telemetry_pacing.sum_ms : 0.0)
        << " fps_source=present_callback fps_scope=present_stream fps_available=" << (telemetry_pacing.count != 0);
   if (const auto publication = presentmon::client::Published()) {
-    const auto& m = publication->metrics;
+    const auto& m = publication->reading.metrics;
     const char* source = "waiting";
     switch (m.state) {
       case presentmon::SourceState::READY: source = "ready"; break;
@@ -32635,6 +32635,8 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
          << " attributed=" << m.attributed << " ambiguous=" << m.ambiguous << " fresh=" << m.fresh
          << " last_display_qpc=" << m.last_display_qpc << " displays=" << m.displayed
          << " base=" << m.base << " generated=" << m.generated << " physical_clock=" << m.hardware_only;
+    line << " wire_records=" << publication->records;
+    if (publication->rejected[0]) line << " rejected={" << publication->rejected.data() << '}';
     if (m.fps) line << " fps=" << *m.fps;
     if (m.latest_complete_multiplier) line << " group=" << *m.latest_complete_multiplier;
     if (m.pcl_median_ms) line << " matched_pcl_ms=" << *m.pcl_median_ms;
