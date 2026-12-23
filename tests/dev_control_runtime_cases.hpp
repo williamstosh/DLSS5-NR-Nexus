@@ -833,6 +833,9 @@
     check(set(count.key, 0u)["reason"] == "invalid_value" && set(count.key, 6u)["reason"] == "invalid_value"
               && count.Get() == 5.f,
           "out-of-range XeFG multipliers keep the last valid selection");
+    // The host flushes its whole cache, including changes made earlier in this scenario.
+    configuration_fixture::FlushCache();
+    runtime::LoadConfiguration();
     configuration_fixture::flush_cache_to_disk = true;
     {
       const auto mode = (saved_pacing == 3u ? 1u : 3u);

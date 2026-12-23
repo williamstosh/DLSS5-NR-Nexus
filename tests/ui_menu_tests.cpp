@@ -306,6 +306,20 @@ bool use_cache = false;
 bool flush_cache_to_disk = false;
 std::map<std::pair<std::string, std::string>, std::string> cache;
 std::string dropped_key;
+void FlushCache() {
+  std::ofstream ini("ReShade.ini", std::ios::binary | std::ios::trunc);
+  std::string previous_section;
+  for (const auto& [entry, value] : cache) {
+    if (value.empty()) continue;
+    if (entry.first != previous_section) {
+      previous_section = entry.first;
+      ini << '[' << previous_section << "]\n";
+    }
+    ini << entry.second << '=' << value << '\n';
+  }
+  ini.close();
+  if (!ini) std::abort();
+}
 }  // namespace configuration_fixture
 extern "C" __declspec(dllexport) bool ReShadeGetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, char* value, size_t* size) {
@@ -350,7 +364,8 @@ extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
   if (configuration_fixture::dropped_key == key) return;
   if (configuration_fixture::use_cache) {
     configuration_fixture::cache[{section, key}] = (value == nullptr ? "" : value);
-    if (!configuration_fixture::flush_cache_to_disk) return;
+    if (configuration_fixture::flush_cache_to_disk) configuration_fixture::FlushCache();
+    return;
   }
   if (!WritePrivateProfileStringA(section, key, value, ".\\ReShade.ini")) {
     std::abort();
