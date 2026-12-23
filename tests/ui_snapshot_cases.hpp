@@ -1644,6 +1644,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows_temporal_text(ui::Tr(fg_panel::RateLabel(fg_panel::RateBasis::DISPLAYED))) == opening,
             "the diagnostics disclosure owns both the window identity and final display rate");
     };
+    const auto check_streamline_diagnostics = [&](std::initializer_list<std::pair<const char*, bool>> warnings) {
+      for (const auto& [message, expected] : warnings) {
+        check(!shows_temporal_text(ui::Tr(message)), "the FG controls do not repeat volatile Streamline warnings");
+      }
+      const auto visit = [&](fg_panel::Page page) {
+        if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
+          click(find("##nr_pages"));
+        }
+        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+        frame();
+        check(runtime::ui_menu_page == static_cast<int>(page), "the real top-level tab selects the requested page");
+      };
+      visit(fg_panel::Page::DIAGNOSTICS);
+      for (const auto& [message, expected] : warnings) {
+        if (shows_temporal_text(ui::Tr(message)) != expected) std::fprintf(stderr, "top Diagnostics expected=%d: %s\n", expected, message);
+        check(shows_temporal_text(ui::Tr(message)) == expected, "top-level Diagnostics follows this window's actual Streamline warning");
+      }
+      visit(fg_panel::Page::FRAME_GENERATION);
+    };
     if (fg_vfg_snapshot || fg_dlss_mfg_snapshot) {
       toggle_window_details(true);
       wait_for_driver();
@@ -2548,8 +2567,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           fg_native->rate->reflex_limit_us = 10000;
           fg_native->rate->delivered = 1;
           fit_settings_page();
-          check(shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×.")),
-                "dynamic VFG Streamline exposes the real base-only cap warning");
+          check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", true}});
           const float limit_y = find("driver_refresh").rect.Min.y;
           const float details_y = find("open_fg_diagnostics").rect.Min.y;
           for (int phase = 0; phase < 6; ++phase) {
@@ -2558,8 +2576,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             check(std::abs(find("driver_refresh").rect.Min.y - limit_y) < 1.f
                       && std::abs(find("open_fg_diagnostics").rect.Min.y - details_y) < 1.f,
                   "dynamic VFG Streamline keeps settings fixed while cap evidence changes");
-            check(shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×.")) == (phase % 2 != 0),
-                  "dynamic VFG Streamline keeps the base-only warning truthful");
+            check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", phase % 2 != 0}});
           }
           const auto previous_cap = driver_fixture.fps;
           driver_fixture.fps = {.value = 110, .inherited = false, .status = 0};
@@ -2581,9 +2598,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                       && std::abs(find("driver_refresh").rect.Min.y - refresh) < 1.f
                       && std::abs(find("open_fg_diagnostics").rect.Min.y - diagnostics) < 1.f,
                   "the saved 110 FPS cap action and lower controls stay fixed across 116/0 VRR and Reflex refusal");
-            check(shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×.")) == (vrr == 116)
-                      && shows_temporal_text(ui::Tr("Reflex limit unavailable")) == (vrr == 0),
-                  "the VFG warnings follow the actual VRR/refusal receipts without moving controls");
+            check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", vrr == 116},
+                                          {"Reflex limit unavailable", vrr == 0}});
           }
           driver_fixture.fps = previous_cap;
           click(find("driver_refresh"));
@@ -2675,15 +2691,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       driver_fixture.fps = {.value = 116, .inherited = false, .status = 0};
       click(find("driver_refresh"));
       wait_for_driver();
-      check(output_limit_is(ui::Tr("Automatic VRR limit"))
-                && shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."))
-                && find("driver_limit_off").id,
+      check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", true}});
+      check(output_limit_is(ui::Tr("Automatic VRR limit")) && find("driver_limit_off").id,
             "the saved driver cap can be removed before it takes effect on restart");
       runtime::streamline_startup_cap.store(116);
       fit_settings_page();
       const auto startup_limit = std::string("116 FPS · ") + ui::Tr("Driver limit at startup");
-      check(output_limit_is(startup_limit)
-                && shows_temporal_text(ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.")),
+      check_streamline_diagnostics({{"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", true}});
+      check(output_limit_is(startup_limit),
             "a matching startup driver cap takes precedence and explains the 1x risk");
       const auto off = find("driver_limit_off");
       click(off);
@@ -2692,9 +2707,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && driver::saved_limit.load() == 0 && runtime::kSetStreamlineLimiter.Get() == 0.f
                 && runtime::kSetStreamlineLimitFps.Get() == 116.f,
             "turning off the driver cap writes explicit Off once and preserves the Reflex preset");
-      check(!items.contains(off.id) && output_limit_is(startup_limit)
-                && !shows_temporal_text(ui::Tr("This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting."))
-                && shows_temporal_text(ui::Tr("Reflex applies immediately. A lower driver limit stays in effect until you restart the game.")),
+      check_streamline_diagnostics({{"This driver limit can keep Dynamic MFG at 1×. Turn it off and restart the game to use automatic VRR limiting.", false},
+                                    {"Reflex applies immediately. A lower driver limit stays in effect until you restart the game.", true}});
+      check(!items.contains(off.id) && output_limit_is(startup_limit),
             "the saved change hides the action but keeps the loaded driver cap visible until restart");
       driver_fixture.fps = previous_fps;
       click(find("driver_refresh"));
@@ -3063,7 +3078,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           if (item == items.end() && option) item = items.find(ImHashStr(ui::Tr(option), 0, id));
           return item == items.end() ? -1.f : item->second.rect.Min.y;
         };
-        bool stable = true, truthful = true;
+        bool stable = true;
         for (bool details : {false, true}) {
           toggle_window_details(details);
           for (bool dynamic : {false, true}) {
@@ -3114,9 +3129,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               std::printf("Native XeSS UI %s %s %s %s: restore=%.0f tensor=%.0f multiplier=%.0f maximum=%.0f limit=%.0f refresh=%.0f diagnostics=%.0f first_moved=%s\n",
                           scenario.id.c_str(), details ? "diagnostics" : "settings", dynamic ? "dynamic" : "fixed", sample.stage, coords[0], coords[1],
                           coords[2], coords[3], coords[4], coords[5], coords[6], first);
-              truthful &= shows_temporal_text(ui::Tr("Reflex limit unavailable")) == (details && sample.refused);
-              truthful &= shows_temporal_text(ui::Tr("A lower FPS limit can keep Dynamic MFG at 1×."))
-                  == (details && dynamic && sample.has_rate && sample.vrr == 116);
+              check_streamline_diagnostics({{"Reflex limit unavailable", sample.refused},
+                  {"A lower FPS limit can keep Dynamic MFG at 1×.", dynamic && sample.has_rate && sample.vrr == 116}});
             }
           }
         }
@@ -3134,7 +3148,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         wait_for_driver();
         fit_settings_page();
         check(stable, "native DLSS-G to XeSS on Streamline: fixed and dynamic controls do not move across missing and returning SDK groups");
-        check(truthful, "native XeSS cap and Reflex warnings follow their receipts in open diagnostics only");
       }
       if (scenario.language == 1) {
         namespace route = renodx::addons::dlss5::fg_route_config;
