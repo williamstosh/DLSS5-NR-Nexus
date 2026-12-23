@@ -53,12 +53,12 @@ int main() {
   Present(&a, 100, 'D', 0);
   Check(a.Snapshot(102).discarded == 1 && !a.Snapshot(102).fps, "explicit discard does not manufacture a display");
   Present(&a, 1000, 'S', 2);
-  Display(&a, 1000, 1100, 'G', "H 0 1 92", 5, 42, " 1000 1 2");
+  Display(&a, 1000, 1100, 'G', "H 0 1 92", 5, 42, " 1000 1 2 1050");
   Check(a.Snapshot(1200).displayed == 0, "incomplete packet is not published");
-  Display(&a, 1000, 2100, 'B', "H 0 1 93", 100, 42, " 1000 2 2");
+  Display(&a, 1000, 2100, 'B', "H 0 1 93", 100, 42, " 1000 2 2 2050");
   Present(&a, 2500, 'S', 2);
-  Display(&a, 2500, 3100, 'G', "H 0 1 94", 0, 42, " 2000 1 2");
-  Display(&a, 2500, 4100, 'B', "H 0 1 95", 1100, 42, " 2000 2 2");
+  Display(&a, 2500, 3100, 'G', "H 0 1 94", 0, 42, " 2000 1 2 3050");
+  Display(&a, 2500, 4100, 'B', "H 0 1 95", 1100, 42, " 2000 2 2 4050");
   auto m = a.Snapshot(4200);
   Check(m.attributed && m.fresh && m.hardware_only && m.submitted == 3 && m.presented == 2 && m.discarded == 1
             && m.displayed == 4 && m.base == 2 && m.generated == 2 && m.complete_groups == 2, "submit/display/type coverage");
@@ -68,12 +68,12 @@ int main() {
   m = a.Snapshot(4200, false);
   Check(m.fps && !m.pcl_samples && !m.pcl_median_ms && !m.interval_p95_ms, "basic HUD skips extended statistics");
   Present(&a, 4500, 'S', 1);
-  Display(&a, 4500, 5100, 'R', "H 0 1 96", 100);
+  Display(&a, 4500, 5100, 'R', "H 0 1 96", 100, 42, " 0 0 0 5050");
   Present(&a, 5200, 'S', 1);
   Display(&a, 5200, 6100, 'U', "O -1 -1 -1", 100);
   m = a.Snapshot(6200);
   Check(m.displayed == 6 && m.repeated == 1 && m.unknown == 1 && !m.hardware_only && m.fps
-            && Near(m.fps, 800) && m.intervals == 4 && !m.latest_complete_multiplier
+            && Near(m.fps, 4000000.0 / 5050) && m.intervals == 4 && !m.latest_complete_multiplier
             && !m.effective_multiplier && m.pcl_samples == 2, "repeated scan excluded; unclassified counted only as OS receipt");
   Check(!a.Snapshot(2'000'000).fps && !a.Snapshot(2'000'000).fresh, "cached output expires");
   Check(!a.Snapshot(5'000'000).submitted && !a.Snapshot(5'000'000).attributed, "empty window does not claim target");
@@ -123,6 +123,20 @@ int main() {
   Check(a.Snapshot(135).latest_complete_multiplier == 2u && a.Snapshot(135).complete_groups == 1,
         "one present with explicit typed base/generated remains observable without vendor tokens");
 
+  Start(&a);
+  Present(&a, 200, 'S', 1);
+  Display(&a, 200, 5000, 'B', "H 0 1 21", 0, 42, " 0 0 0 1000");
+  Present(&a, 1100, 'S', 1);
+  Display(&a, 1100, 2000, 'B');
+  m = a.Snapshot(5100);
+  Check(Near(m.fps, 1000) && !m.ambiguous && !m.hardware_only,
+        "mixed observations use the same OS timestamp basis, not backwards scan-vs-OS intervals");
+  Start(&a);
+  Present(&a, 200, 'S', 1);
+  Display(&a, 200, 5000, 'B', "H 0 1 21");
+  Present(&a, 1100, 'S', 1);
+  Display(&a, 1100, 2000, 'B');
+  Check(!a.Snapshot(5100).fps, "no mixed-basis FPS if older helper omitted OS timestamp");
   Start(&a, 0);
   Present(&a, 100, 'S', 1, 11, 0);
   Display(&a, 100, 110, 'B', "O -1 -1 -1", 0, 11);

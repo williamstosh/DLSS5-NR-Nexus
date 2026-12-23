@@ -44,7 +44,7 @@ inline bool Decimal(std::string_view field, T* value) {
 }
 
 struct Display {
-  uint64_t stamp = 0, input = 0, token = 0;
+  uint64_t stamp = 0, os_stamp = 0, input = 0, token = 0;
   uint32_t phase = 0, batch = 0;
   int64_t source = -1, layer = -1;
   char kind = 'U';
@@ -96,7 +96,7 @@ class Aggregator {
     };
     if (line.size() > 512) return failed();
     if (line.ends_with('\r')) line.remove_suffix(1);
-    std::array<std::string_view, 15> fields{};
+    std::array<std::string_view, 16> fields{};
     size_t n = 0;
     while (!line.empty()) {
       if (n == fields.size()) return failed();
@@ -152,7 +152,7 @@ class Aggregator {
       internal::Display frame{};
       uint64_t chain = 0, start = 0, present_id = 0;
       uint32_t raw_type = 0;
-      if ((n != 12 && n != 15) || pending_.received >= pending_.expected || fields[5].size() != 1 || fields[8].size() != 1
+      if ((n != 12 && n != 15 && n != 16) || pending_.received >= pending_.expected || fields[5].size() != 1 || fields[8].size() != 1
           || !Decimal(fields[2], &chain) || chain != pending_.chain || !Decimal(fields[3], &start)
           || start != pending_.start || !Decimal(fields[4], &frame.stamp) || !frame.stamp
           || !Decimal(fields[6], &frame.input) || !Decimal(fields[7], &raw_type)
@@ -167,8 +167,11 @@ class Aggregator {
       frame.kind = fields[5][0];
       const char expected_kind = (raw_type == 2 ? 'B' : raw_type == 3 ? 'R'
           : (raw_type == 50 || raw_type == 100) ? 'G' : 'U');
-      if (n == 15 && (!Decimal(fields[12], &frame.token) || !Decimal(fields[13], &frame.phase)
+      if (n >= 15 && (!Decimal(fields[12], &frame.token) || !Decimal(fields[13], &frame.phase)
           || !Decimal(fields[14], &frame.batch))) return failed();
+      frame.os_stamp = (frame.hardware ? 0 : frame.stamp);
+      if (n == 16 && (!Decimal(fields[15], &frame.os_stamp) || !frame.os_stamp
+          || (!frame.hardware && frame.os_stamp != frame.stamp))) return failed();
       if (frame.token) {
         // Marker 22 count plus exact, same-token 11/12 pairs identify generated phases and the final B.
         const char phase_kind = (frame.phase == frame.batch ? 'B' : 'G');
@@ -178,7 +181,7 @@ class Aggregator {
         return failed();
       }
       if (keep_pending_) {
-        pending_.newest = (std::max)(pending_.newest, frame.stamp);
+        pending_.newest = (std::max)({pending_.newest, frame.stamp, frame.os_stamp});
         if (!pending_.received) {
           pending_.first = frame;
         } else {
@@ -228,12 +231,26 @@ class Aggregator {
     }
     if (!result.chain) return result;
 
-    uint64_t previous_start = 0, previous_display = 0, first_content = 0, last_content = 0;
+    // Physical scan and driver/OS display estimates can differ by a refresh. Compute each
+    // rolling interval on one basis; keep qualified hardware endpoints for PCL independently.
+    bool scans_only = true;
+    for (const auto& p : history_) {
+      if (p.chain != result.chain || p.newest <= cutoff || p.newest > now_qpc || p.outcome != 'S') continue;
+      for (size_t i = 0; i < p.received; ++i) {
+        const auto& d = p.At(i);
+        if (d.stamp > cutoff && !d.hardware) {
+          scans_only = false;
+          break;
+        }
+      }
+      if (!scans_only) break;
+    }
+    uint64_t previous_start = 0, previous_display = 0, previous_basis = 0, first_content = 0, last_content = 0;
     uint64_t last_group = 0, active_token = 0;
     uint32_t next_phase = 0, batch_size = 0;
     std::unordered_set<uint64_t> started_tokens;
     int64_t source = -1, layer = -1;
-    bool gap = false;
+    bool gap = false, missing_basis = false;
     std::vector<uint64_t> intervals, latencies;
     for (const auto& p : history_) {
       if (p.chain != result.chain || p.newest <= cutoff || p.newest > now_qpc) continue;
@@ -263,9 +280,10 @@ class Aggregator {
       bool token_packet = false;
       for (size_t i = 0; i < p.received; ++i) {
         const auto& d = p.At(i);
-        if (d.stamp <= cutoff) continue;
+        const auto stamp = (scans_only ? d.stamp : d.os_stamp);
+        if ((stamp ? stamp : d.stamp) <= cutoff) continue;
         if (d.layer == -2 || (d.layer >= 0 && layer >= 0 && (d.layer != layer || d.source != source))
-            || d.stamp <= previous_display) {
+            || (stamp && stamp <= previous_basis)) {
           result.ambiguous = true;
           break;
         }
@@ -273,7 +291,12 @@ class Aggregator {
           source = d.source;
           layer = d.layer;
         }
-        previous_display = d.stamp;
+        previous_display = (std::max)(previous_display, (stamp ? stamp : d.stamp));
+        if (stamp) {
+          previous_basis = stamp;
+        } else {
+          missing_basis = true;
+        }
         if (d.token) {
           token_packet = true;
           if (d.phase == 1) {
@@ -324,13 +347,14 @@ class Aggregator {
             ++result.unknown;
             break;
         }
+        if (!stamp) continue;
         if (last_content) {
           ++result.intervals;
-          if (detailed) intervals.push_back(d.stamp - last_content);
+          if (detailed) intervals.push_back(stamp - last_content);
         } else {
-          first_content = d.stamp;
+          first_content = stamp;
         }
-        last_content = d.stamp;
+        last_content = stamp;
       }
       if (result.ambiguous) break;
       // One PresentEvent's explicit base + generated displays are attributable
@@ -352,14 +376,21 @@ class Aggregator {
     }
     result.hardware_only = result.displayed && result.hardware_displays == result.displayed;
     if (!last_group || now_qpc - last_group > stale) result.latest_complete_multiplier.reset();
-    if (!last_content || now_qpc - last_content > stale || !result.intervals) return result;
+    result.pcl_samples = static_cast<uint32_t>(latencies.size());
+    const auto ms = 1000.0 / static_cast<double>(frequency_);
+    if (result.pcl_samples) {
+      std::sort(latencies.begin(), latencies.end());
+      const auto mid = latencies.size() / 2;
+      const auto lo = latencies[(latencies.size() - 1) / 2];
+      result.pcl_median_ms = ms * (static_cast<double>(lo) + static_cast<double>(latencies[mid] - lo) / 2.0);
+    }
+    if (missing_basis || !last_content || now_qpc - last_content > stale || !result.intervals) return result;
     result.fps = static_cast<double>(frequency_) * result.intervals / (last_content - first_content);
     if (result.base >= 2 && !result.unknown) {
       result.effective_multiplier = static_cast<double>(result.base + result.generated) / result.base;
     }
     if (!detailed) return result;
 
-    const auto ms = 1000.0 / static_cast<double>(frequency_);
     std::sort(intervals.begin(), intervals.end());
     const size_t count = intervals.size();
     result.interval_p95_ms = ms * intervals[(count * 95 + 99) / 100 - 1];
@@ -368,13 +399,6 @@ class Aggregator {
       double total = 0.0;
       for (size_t i = count - tail; i < count; ++i) total += static_cast<double>(intervals[i]);
       result.one_percent_low = static_cast<double>(frequency_) * tail / total;
-    }
-    result.pcl_samples = static_cast<uint32_t>(latencies.size());
-    if (result.pcl_samples) {
-      std::sort(latencies.begin(), latencies.end());
-      const auto mid = latencies.size() / 2;
-      const auto lo = latencies[(latencies.size() - 1) / 2];
-      result.pcl_median_ms = ms * (static_cast<double>(lo) + static_cast<double>(latencies[mid] - lo) / 2.0);
     }
     return result;
   }
