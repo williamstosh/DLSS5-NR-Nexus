@@ -250,6 +250,57 @@ int main() {
   Check(!a.SubmitLine("NPM1 D 42 400 450 G 0 2 O -1 -1 -1 0 0 0 450"),
         "a different known role without a matching SDK group is still invalid");
   Start(&a);
+  Present(&a, 100, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 100 150 B 0 0 H 0 1 10 0 0 0 150 1 7 55 0 1"),
+        "writer-proven single native base can refine untyped raw data");
+  Present(&a, 200, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 200 250 G 0 1 O -1 -1 -1 0 0 0 250 2 7 55 2 1"),
+        "independently displayed writer phase is evidence of role, not of an entire batch");
+  Present(&a, 300, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 300 350 B 0 2 H 0 1 11 0 0 0 350 1 0 0 0 2"),
+        "writer and upstream role agree even when writer source sequence is unavailable");
+  Present(&a, 400, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 400 450 G 0 50 O -1 -1 -1 0 0 0 450 2 0 0 1 2"),
+        "unknown writer source identity does not invalidate actual generated role");
+  m = a.Snapshot(455);
+  Check(m.displayed == 4 && m.base == 2 && m.generated == 2 && m.writer_role_displays == 4
+            && m.raw_role_displays == 2 && !m.withdrawn_roles && Near(m.effective_multiplier, 2)
+            && !m.complete_groups && !m.latest_complete_multiplier && !m.pcl_median_ms,
+        "writer-only evidence measures actual roles/window ratio, never a configured or inferred group/PCL");
+  Present(&a, 500, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 500 550 U 0 2 H 0 1 12 0 0 0 550 2 7 56 1 1"),
+        "conflicting raw base and writer generated role must remain unknown");
+  m = a.Snapshot(555);
+  Check(m.unknown == 1 && m.withdrawn_roles == 1 && m.writer_role_displays == 5
+            && m.raw_role_displays == 3 && !m.effective_multiplier && !m.latest_complete_multiplier,
+        "conflicting writer evidence does not produce classification or a ratio");
+  Present(&a, 600, 'S', 1);
+  Check(!a.SubmitLine("NPM1 D 42 600 650 G 0 2 H 0 1 13 0 0 0 650 2 7 57 1 1"),
+        "raw/writer conflict cannot be emitted as a known role");
+  Start(&a);
+  Present(&a, 100, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 100 150 G 0 0 H 0 1 10 77 1 2 150 2 7 55 1 1"),
+        "corroborating writer role can coexist with independent exact SDK group evidence");
+  Present(&a, 200, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 200 250 B 50 2 H 0 1 11 77 2 2 250 1 7 55 0 1"),
+        "independent complete SDK group remains valid for physical PCL");
+  Check(a.Snapshot(255).latest_complete_multiplier == 2u && Near(a.Snapshot(255).pcl_median_ms, .2),
+        "only explicit SDK group and same-token base input can settle the multiplier and PCL");
+  Present(&a, 300, 'S', 1);
+  Check(!a.SubmitLine("NPM1 D 42 300 350 G 0 0 H 0 1 12 78 1 2 350 1 7 56 0 1"),
+        "writer/SDK group disagreement must withdraw the token, not certify the phase");
+  Start(&a);
+  Present(&a, 100, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 100 150 B 0 2 H 0 1 10 0 0 0 150 0 0 0 0 0"),
+        "21-column message may explicitly omit writer data");
+  Present(&a, 200, 'S', 1);
+  Check(!a.SubmitLine("NPM1 D 42 200 250 B 40 0 H 0 1 11 0 0 0 250 1 7 55 0 1"),
+        "writer-only role does not assert PCL input without an SDK group");
+  Start(&a);
+  Present(&a, 100, 'S', 2);
+  Check(!a.SubmitLine("NPM1 D 42 100 150 B 0 0 H 0 1 10 0 0 0 150 1 7 55 0 1"),
+        "single writer call cannot identify multiple independent display receipts");
+  Start(&a);
   Present(&a, 100, 'S', 2);
   Display(&a, 100, 110, 'B');
   Check(!a.SubmitLine("NPM1 P 42 200 S 0 700 1") && !a.Snapshot(250).attributed,

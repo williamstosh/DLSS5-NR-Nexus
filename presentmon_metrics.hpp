@@ -28,6 +28,7 @@ struct Metrics {
   uint32_t submitted = 0, presented = 0, discarded = 0, unresolved = 0;
   uint32_t displayed = 0, base = 0, generated = 0, repeated = 0, unknown = 0;
   uint32_t hardware_displays = 0, pcl_samples = 0, complete_groups = 0, intervals = 0, cadence_breaks = 0;
+  uint32_t raw_role_displays = 0, writer_role_displays = 0, withdrawn_roles = 0;
   std::optional<double> fps, one_percent_low, interval_p50_ms, interval_p95_ms, interval_p99_ms;
   // Cadence of typed, displayed base images, distinct from game-loop or simulation FPS.
   std::optional<double> displayed_base_fps, effective_multiplier, pcl_median_ms;
@@ -52,7 +53,7 @@ struct Display {
   uint64_t stamp = 0, os_stamp = 0, input = 0, token = 0;
   uint32_t phase = 0, batch = 0;
   int64_t source = -1, layer = -1;
-  char kind = 'U';
+  char kind = 'U', raw_kind = 'U', writer_kind = 'U';
   bool hardware = false;
 };
 
@@ -101,7 +102,7 @@ class Aggregator {
     };
     if (line.size() > 512) return failed();
     if (line.ends_with('\r')) line.remove_suffix(1);
-    std::array<std::string_view, 16> fields{};
+    std::array<std::string_view, 21> fields{};
     size_t n = 0;
     while (!line.empty()) {
       if (n == fields.size()) return failed();
@@ -160,7 +161,7 @@ class Aggregator {
       internal::Display frame{};
       uint64_t chain = 0, start = 0, present_id = 0;
       uint32_t raw_type = 0;
-      if ((n != 12 && n != 15 && n != 16) || pending_.received >= pending_.expected || fields[5].size() != 1 || fields[8].size() != 1
+      if ((n != 12 && n != 15 && n != 16 && n != 21) || pending_.received >= pending_.expected || fields[5].size() != 1 || fields[8].size() != 1
           || !Decimal(fields[2], &chain) || chain != pending_.chain || !Decimal(fields[3], &start)
           || start != pending_.start || !Decimal(fields[4], &frame.stamp) || !frame.stamp
           || !Decimal(fields[6], &frame.input) || !Decimal(fields[7], &raw_type)
@@ -173,23 +174,46 @@ class Aggregator {
         return failed();
       }
       frame.kind = fields[5][0];
-      const char expected_kind = (raw_type == 2 ? 'B' : raw_type == 3 ? 'R'
+      frame.raw_kind = (raw_type == 2 ? 'B' : raw_type == 3 ? 'R'
           : (raw_type == 50 || raw_type == 100) ? 'G' : 'U');
       if (n >= 15 && (!Decimal(fields[12], &frame.token) || !Decimal(fields[13], &frame.phase)
           || !Decimal(fields[14], &frame.batch))) return failed();
       frame.os_stamp = (frame.hardware ? 0 : frame.stamp);
-      if (n == 16 && (!Decimal(fields[15], &frame.os_stamp) || (!frame.hardware && !frame.os_stamp)
+      if (n >= 16 && (!Decimal(fields[15], &frame.os_stamp) || (!frame.hardware && !frame.os_stamp)
           || (!frame.hardware && frame.os_stamp != frame.stamp))) return failed();
+      if (n == 21) {
+        uint64_t writer_epoch = 0, writer_sequence = 0;
+        uint32_t writer_role = 0, writer_phase = 0, writer_backend = 0;
+        if (!Decimal(fields[16], &writer_role) || !Decimal(fields[17], &writer_epoch)
+            || !Decimal(fields[18], &writer_sequence) || !Decimal(fields[19], &writer_phase)
+            || !Decimal(fields[20], &writer_backend)) return failed();
+        if (writer_role == 0) {
+          if (writer_epoch || writer_sequence || writer_phase || writer_backend) return failed();
+        } else {
+          // One verified writer call can identify one displayed image, not
+          // multiple display receipts or the cardinality of a generated batch.
+          if (pending_.outcome != 'S' || pending_.expected != 1 || writer_role > 2
+              || (writer_role == 1 && writer_phase) || (writer_role == 2 && !writer_phase)
+              || (writer_backend != 1 && writer_backend != 2)) return failed();
+          frame.writer_kind = (writer_role == 1 ? 'B' : 'G');
+        }
+      }
       if (frame.token) {
         // Marker 22 count plus exact, same-token 11/12 pairs identify generated phases and the final B.
         const char phase_kind = (frame.phase == frame.batch ? 'B' : 'G');
         if (!frame.phase || frame.phase > frame.batch || frame.batch > MAX_DISPLAYS_PER_PRESENT
-            || frame.kind != phase_kind || (raw_type > 1 && expected_kind != phase_kind)) return failed();
+            || frame.kind != phase_kind || (raw_type > 1 && frame.raw_kind != phase_kind)
+            || (frame.writer_kind != 'U' && frame.writer_kind != phase_kind)) return failed();
       } else {
-        // A collector can explicitly withdraw a known raw role when its SDK
-        // group evidence disagrees. Unknown remains unknown; assigning a
-        // different known role without the exact group is invalid.
-        if (frame.phase || frame.batch || (frame.kind != 'U' && frame.kind != expected_kind)) return failed();
+        if (frame.phase || frame.batch) return failed();
+        // An independently matched software-writer role can refine untyped
+        // PM data, but no known role may override contradictory raw evidence.
+        if (frame.writer_kind != 'U') {
+          if (frame.input || (frame.kind != 'U' && (frame.kind != frame.writer_kind
+              || (frame.raw_kind != 'U' && frame.raw_kind != frame.writer_kind)))) return failed();
+        } else if (frame.kind != 'U' && frame.kind != frame.raw_kind) {
+          return failed();
+        }
       }
       if (keep_pending_) {
         pending_.newest = (std::max)({pending_.newest, frame.stamp, frame.os_stamp});
@@ -364,6 +388,9 @@ class Aggregator {
         }
         ++result.displayed;
         if (d.hardware) ++result.hardware_displays;
+        if (d.raw_kind != 'U') ++result.raw_role_displays;
+        if (d.writer_kind != 'U') ++result.writer_role_displays;
+        if (d.kind == 'U' && (d.raw_kind != 'U' || d.writer_kind != 'U')) ++result.withdrawn_roles;
         switch (d.kind) {
           case 'B':
             ++packet_base;
