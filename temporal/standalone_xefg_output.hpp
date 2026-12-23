@@ -33,6 +33,7 @@
 #include "standalone_xefg_output_factory.hpp"
 #include "standalone_xefg_bridge_order.hpp"
 #include "standalone_xefg_staged_output.hpp"
+#include "presentmon_writer.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -1124,18 +1125,29 @@ class SwapChain final : public IDXGISwapChain4 {
       if (completed < retained_copy_.display_value) return DXGI_ERROR_WAS_STILL_DRAWING;
     }
     HRESULT result;
+    presentmon_writer::PresentReceipt presentmon_receipt;
     {
       auto submission = output->LockSubmission();
       if (!output->CanPresent(this)) return DXGI_ERROR_INVALID_CALL;
       const auto entered = (base.physical != nullptr ? OutputQpc() : 0);
+      if (timing_->UsesNexusSoftwarePacing()) {
+        presentmon_receipt.Begin();
+      }
       result = physical_->Present(base.interval, base.flags);
+      const auto returned = (result == S_OK && base.physical != nullptr ? OutputQpc() : 0);
+      presentmon_receipt.End();
       if (result == S_OK) {
         if (base.physical != nullptr) {
-          base.physical->Accepted(0, OutputQpc(), PacingOwner::UNCONFIRMED, entered, base.physical_range_known,
+          base.physical->Accepted(0, returned, PacingOwner::UNCONFIRMED, entered, base.physical_range_known,
                                   base.interval, base.flags);
         }
         if (base.physical_acceptance != nullptr) base.physical_acceptance->store(true, std::memory_order_release);
       }
+    }
+    if (presentmon_receipt) {
+      presentmon_receipt.Publish(reinterpret_cast<uintptr_t>(physical_.Get()), result, presentmon_writer::Role::BASE,
+          base.physical != nullptr ? base.physical->epoch : 0,
+          base.physical != nullptr ? base.physical->sequence : 0, 0, presentmon_writer::Backend::XEFG_SOFTWARE);
     }
     if (result != DXGI_ERROR_WAS_STILL_DRAWING) retained_copy_ = {};
     if (result == S_OK) {
@@ -2120,6 +2132,7 @@ class SwapChain final : public IDXGISwapChain4 {
         for (;;) {
           bool retry_status = false;
           bool wait_serial = false;
+          presentmon_writer::PresentReceipt presentmon_receipt;
           {
             auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
             if ((output != nullptr && !output->CanPresent(this))
@@ -2155,11 +2168,15 @@ class SwapChain final : public IDXGISwapChain4 {
                 observed_entry = OutputQpc();
                 observed_flags = flags;
               }
+              if (software_mode) {
+                presentmon_receipt.Begin();
+              }
               result = (item.present1 ? physical_->Present1(item.interval, flags, item.parameters ? &damage : nullptr)
                                       : physical_->Present(item.interval, flags));
               if (observe && result == S_OK) {
                 observed_return = OutputQpc();
               }
+              presentmon_receipt.End();
               if (result == S_OK && item.sequence != 0) {
                 submitted_sequence_.store(item.sequence, std::memory_order_release);
                 if (base_receipt.accepted != nullptr) base_receipt.accepted->store(true, std::memory_order_release);
@@ -2174,6 +2191,23 @@ class SwapChain final : public IDXGISwapChain4 {
                 retry_status = !retried_status && physical_->GetCurrentBackBufferIndex() == transfer.destination_index;
                 rejected_host_base = !retry_status;
               }
+            }
+          }
+          if (presentmon_receipt) {
+            // Base receipts and confirmed SDK snapshot positions are independent
+            // evidence. Do not mark an unconfirmed slot or a conflicting role.
+            const bool base = item.host_receipt != nullptr || recovered.image != nullptr
+                || base_receipt.accepted != nullptr;
+            const bool generated = confirmed_interpolation
+                || (confirmation.nexus_legacy_pair && confirmed_batch.outputs == 2 && confirmed_position == 0);
+            if (base != generated) {
+              const auto* group = (item.host_receipt != nullptr ? item.host_receipt.get()
+                  : recovered.physical != nullptr ? recovered.physical.get()
+                  : base_receipt.physical != nullptr ? base_receipt.physical.get() : confirmation.physical.get());
+              presentmon_receipt.Publish(reinterpret_cast<uintptr_t>(physical_.Get()), result,
+                  base ? presentmon_writer::Role::BASE : presentmon_writer::Role::GENERATED,
+                  group != nullptr ? group->epoch : 0, group != nullptr ? group->sequence : 0,
+                  base ? 0 : confirmed_position + 1, presentmon_writer::Backend::XEFG_SOFTWARE);
             }
           }
           if (wait_serial) {

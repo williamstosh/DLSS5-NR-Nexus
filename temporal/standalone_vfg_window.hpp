@@ -31,6 +31,7 @@
 #include "../brand.h"
 #include "../temporal_fg_api.hpp"
 #include "dev_xefg_stage_timing.hpp"
+#include "presentmon_writer.hpp"
 #include "dlss_mfg_live_rate.hpp"
 #include "fg_ui_composition_dx12.hpp"
 #include "standalone_vfg_display_vrr.hpp"
@@ -3286,6 +3287,7 @@ inline HRESULT Window::PresentPhysical(
   HRESULT result;
   UINT ordinal = 0;
   Clock::time_point called, returned;
+  presentmon_writer::PresentReceipt presentmon_receipt;
   {
     std::scoped_lock lock(physical_present_mutex_);
     if (phase == 0) {
@@ -3307,15 +3309,22 @@ inline HRESULT Window::PresentPhysical(
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) begin = trace::Qpc();
 #endif
+    presentmon_receipt.Begin();
     result = chain_->Present(sync, flags);
     returned = Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (tracing) end = trace::Qpc();
 #endif
+    presentmon_receipt.End();
     if (result == S_OK) {
       if (FAILED(chain_->GetLastPresentCount(&ordinal))) ordinal = 0;
       if (phase != 0) pacing_owner_ = PacingOwner::NEXUS;
     }
+  }
+  if (presentmon_receipt) {
+    presentmon_receipt.Publish(reinterpret_cast<uintptr_t>(chain_.Get()), result,
+        phase == 0 ? presentmon_writer::Role::BASE : presentmon_writer::Role::GENERATED,
+        pending.source.epoch, pending.source.sequence, phase, presentmon_writer::Backend::VFG_SOFTWARE);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (tracing) {
