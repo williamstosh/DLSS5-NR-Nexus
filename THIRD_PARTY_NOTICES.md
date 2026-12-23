@@ -400,12 +400,6 @@ THE SOFTWARE.
 
 ### MFG Unlocker batch clock and XeFG Tensor Core kernels
 
-`temporal/standalone_xefg_direct_clock.hpp` adapts batch clock and wait
-margin logic from MFG Unlocker
-[`source/native/xess/sdk_pacing_meter.h`](https://github.com/dashdogy/MFG-Unlocker/blob/d3cf74c23621671a1a5ca4ffbddeb8dc43d5f9f7/source/native/xess/sdk_pacing_meter.h)
-at commit `d3cf74c23621671a1a5ca4ffbddeb8dc43d5f9f7`. Nexus binds this
-timing logic to its verified source and readiness feedback for gating the
-first generated frame. The adapted source retains the original notice.
 The selectable Nexus software pacing path uses the MFG Unlocker v1.7.3
 batch clock in `temporal/unlocker_pacing_meter.h`. Nexus connects the clock
 to its staged output queue to time each generated frame and the following
