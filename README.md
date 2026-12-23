@@ -47,21 +47,21 @@ The Witcher 3 — Velen · Crookback Bog
 | Feature | What you can use it for |
 | --- | --- |
 | **DLSS Neural Rendering (NR)** | Tune lighting, colour and detail in compatible games. Apply NR before upscaling (**Render**), after it (**Upscaled**) or to the final image (**Present**). Present can work in games without native temporal upscaling; when game motion is missing, optional NVIDIA or AMD optical flow can estimate it. [Processing options](docs/USER_GUIDE.md#en-present) · [Compatibility](#en-compatibility) |
-| **Frame generation: add it or replace the game's engine** | **Add frame generation with Nexus FG.** It can add frames to games without built-in frame generation, even with NR off. New profiles select NVIDIA DLSS MFG with the XeSS-FG model; frame generation still starts off. Choose a compatible engine for your system. Standalone Intel XeSS-FG and NVIDIA DLSS MFG offer up to 6×, with in-game rate switching on supported paths. On compatible RTX systems, DLSS MFG uses Streamline to pace DLSS-G or XeSS-FG on DX11 Bridge, DX12 and Vulkan. For games without native upscaling, **NVIDIA VFG** uses Nexus FG color frames without optical flow or depth estimation. This third DLSS MFG model runs on compatible DX11 Bridge, DX12 and Vulkan paths. **Replace built-in frame generation on DX12.** Keep the game's DLSS-G (Streamline 2), FSR FG, FSR 3.0 FG or XeSS-FG input and let Intel XeSS-FG or NVIDIA DLSS MFG generate the extra frames. The two multipliers do not stack, and you do not need optical flow estimation. [Inputs, engines and setup](docs/USER_GUIDE.md#en-frame-generation) · [v1.7.0 VFG game measurements](docs/releases/v1.7.0.md#validation) |
+| **Frame generation & native Dynamic MFG** | Add frame generation with **Nexus FG**, even when NR is off, or replace compatible DX12 games’ frame generation while keeping their original input. Choose **XeSS-FG, NVIDIA VFG, DLSS-G or AMD FSR FG** as the algorithm. With **NVIDIA Streamline** output, compatible sessions can use **Dynamic** for DLSS-G, XeSS-FG and VFG, or choose a fixed rate. VFG works with color frames alone; game and Nexus multipliers do not stack. Frame generation starts off. [Setup and output choices](docs/USER_GUIDE.md#en-frame-generation) · [v2.0.0 measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en) |
 | **DLSS Super Resolution** | Keep the original upscaler selected in the game and replace supported FSR or XeSS with DLSS, or adjust native DLSS. Choose a model preset, set a render ratio per game quality mode or use one ratio for all, and check the actual render size and DLSS version. [Supported inputs and settings](docs/USER_GUIDE.md#en-unified-sr) |
 | **Multi-pass NR and A/B models** | Set up to four passes on supported paths. Choose the model, look and result controls for each pass, or inherit settings from Pass 1. For example, use a Natural base and add a Cinematic second pass. A compatible NR runtime lets you mix A and B models. [Two-pass example](docs/USER_GUIDE.md#en-two-pass-example) |
 | **Local picture controls** | Use Foveated NR to preserve more detail in a chosen area. Region masks can soften the NR effect in distant or fast-moving areas. [Working resolution and Foveated NR](docs/USER_GUIDE.md#en-resolution) · [Region masks](docs/USER_GUIDE.md#en-region-mask) |
 | **NVIDIA RTX Video Super Resolution (VSR)** | On a compatible RTX system, upscale the finished game image to a larger window or screen, or reduce blur at the original resolution. Games need no built-in upscaler. Run VSR alone or between two Present NR passes. Same-resolution 4K deblur is GPU-intensive; try quality 1 or disable it if needed. [Setup and output sizes](docs/USER_GUIDE.md#en-video-sr) |
 | **Optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. On compatible paths, turn off other temporal upscalers or DLAA and let Nexus estimate motion. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
-| **Reflex with Nexus FG** | DLSS MFG can use Reflex even if the game has no Reflex setting. In compatible games, sampling input later can make camera turns respond faster at the same frame rate. [Input latency and measurement](docs/USER_GUIDE.md#en-frame-generation) |
+| **Reflex with Nexus FG** | NVIDIA Streamline can use Reflex even if the game has no Reflex setting. In compatible games, sampling input later can make camera turns respond faster at the same frame rate. [Input latency and measurement](docs/USER_GUIDE.md#en-frame-generation) |
 | **Working resolution per NR pass** | For example, run Pass 1 at 100% and Pass 2 at 67% to reduce the cost of the second pass without changing the game's render resolution. [Working resolution](docs/USER_GUIDE.md#en-resolution) · [x2 edit reuse (experimental, off by default)](docs/USER_GUIDE.md#en-edit-reuse) |
-| **Adaptive NR resolution and dynamic FG multiplier** | Set a target output FPS for compatible NR paths and let Nexus adjust working resolution. Standalone XeSS-FG and NVIDIA VFG can select a multiplier for a target frame rate. The unreleased development build also adds native Dynamic MFG and Reflex frame limiting for all three models in NVIDIA DLSS MFG. [Adaptive resolution](docs/USER_GUIDE.md#en-adaptive-resolution) · [Dynamic multiplier](docs/USER_GUIDE.md#en-frame-generation) |
+| **Adaptive NR resolution and software Auto** | On supported paths Nexus can adjust the NR working resolution to meet an output FPS target. Standalone XeSS-FG and VFG also offer software Auto where supported; this is distinct from Streamline Dynamic. [Adaptive resolution](docs/USER_GUIDE.md#en-adaptive-resolution) · [Frame generation](docs/USER_GUIDE.md#en-frame-generation) |
 | **Performance monitor and GPU A/B** | Open the runtime monitor to see FPS, NR GPU cost, per-pass information and frame generation status. Press **F8** to switch views. Use GPU A/B to compare the cost of the same pass at two different working resolutions. [Monitor](docs/USER_GUIDE.md#en-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#en-gpu-ab) |
 | **Presets and a shared library** | Start with Lite, Balanced or Max. Save your setup in one of three custom slots per game, or use the shared library to apply it in other games and export it to share. [Profiles](docs/USER_GUIDE.md#en-presets) |
 
 **Recommended starting settings**
 
-In the development build, these setups use **NVIDIA Streamline** output. In v1.9.1, select **NVIDIA DLSS MFG** and then the named model. Keep **V-Sync** on. Nexus enables Reflex by default with its own Streamline runtime and respects the game’s Reflex setting when using the game’s runtime. With Reflex, G-SYNC and V-Sync active, FPS normally stays below the refresh rate without an extra limiter.
+These setups use **NVIDIA Streamline** output. Keep **V-Sync** on. Nexus enables Reflex by default with its own Streamline runtime and respects the game’s Reflex setting when using the game’s runtime. With Reflex, G-SYNC and V-Sync active, FPS normally stays below the refresh rate without an extra limiter.
 
 1. **No built-in upscaling.** For a DX11 game, first check the [official Luma game list](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List). If a compatible Luma mod gives that game DLSS, enable it and try the next setup. Otherwise, in **Quality**, enable **NVIDIA optical flow estimation** and turn on NR with **Hook point** set to **Present**. Use **NVIDIA RTX VSR** to upscale a lower-resolution game image; choose **Deblur only** selectively, because 4K deblur is GPU-intensive. In **Frame generation**, set **FG input** to **Nexus FG**, choose **NVIDIA VFG** as the algorithm and **NVIDIA Streamline** as its output method. Optical flow is for NR here, not for VFG.
 2. **Upscaling, but no built-in frame generation.** If the game uses a supported FSR or XeSS mode, leave it selected in the game and enable **DLSS Super Resolution** in Nexus. If the game already runs DLSS, keep it. In **Quality**, turn on NR and set **Hook point** to **Present**. In **Frame generation**, select **Nexus FG** for **FG input**, **XeSS-FG** as the algorithm and **NVIDIA Streamline** as the output method.
@@ -107,7 +107,7 @@ Use full Add-on ReShade only in single-player games that permit mods. Keep one a
 
 #### Quick Controls
 
-| Default key (development build, fresh install or explicit reset) | Use |
+| Default key (fresh install or explicit reset) | Use |
 | --- | --- |
 | **Home** (usually) | Open/close ReShade; find NR Nexus under Add-ons. |
 | **F3** | Save NR off/on comparison screenshots; use F6 to compare the final image with mixed-stage chains. |
@@ -115,10 +115,10 @@ Use full Add-on ReShade only in single-player games that permit mods. Keep one a
 | **F7** | Toggle Nexus frame generation. If the Frame Generation page requires a restart, restart the game to apply the change. |
 | **F8** | Cycle the monitor through Compact, Details, Compact + Trends and Details + Trends. |
 | **F10** | Show/hide the runtime monitor to watch FPS and NR cost while playing. |
-| **Unbound** | Cycle official profiles (Lite, Balanced, Max). Assign a key and enable official profile cycling to use it. |
-| **Unbound** | Cycle saved custom profiles, skipping empty or unavailable slots. Assign a key and enable custom profile cycling to use it. |
+| **Unbound** | Cycle official profiles (Lite, Balanced, Max). Assign a key to use it. |
+| **Unbound** | Cycle saved custom profiles, skipping empty or unavailable slots. Assign a key to use it. |
 
-Upgrading preserves your bindings, including cleared keys, and both profile-cycling switches. If you used v1.9.1, your screenshot and monitor keys may still be **F5** and **F11**. Check or change your actual keys under **NR Nexus → Advanced → Hotkeys & screenshots**; change the menu key in **ReShade settings**. See [detailed controls](docs/USER_GUIDE.md#en-capture).
+Upgrading keeps saved bindings, including cleared keys. Previously disabled profile cycling stays unbound. If you used v1.9.1, your screenshot and monitor keys may still be **F5** and **F11**. Check or change your actual keys under **NR Nexus → Advanced → Hotkeys & screenshots**; change the menu key in **ReShade settings**. See [detailed controls](docs/USER_GUIDE.md#en-capture).
 
 #### Quick Start
 
@@ -164,7 +164,7 @@ In principle, a community runtime that preserves the NGX interfaces and behavior
 
 - Compatible games without DLSS can use Present NR with estimated or neutral inputs. Two differently sized passes require FG off. Native Pre-FG with two differently sized passes is unsupported; Upscaled → Present is a limited experiment, disabled by default. See the [full compatibility table](docs/USER_GUIDE.md#en-paths).
 
-See [Release Notes](https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/releases) for version-specific changes.
+See [Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) for version-specific changes.
 
 <a id="en-feedback"></a>
 ### Feedback
@@ -204,7 +204,7 @@ On the development branch, use a D-drive checkout for the fixed temporal depende
 [host/temporal-lock.json](host/temporal-lock.json) pins the frame generation and optical flow inputs.
 The output is **`build/Release/renodx-dlss5.addon64`**. This checkout places the companion DLL and assets in **`build/Release/NR-Nexus/`**.
 
-The Windows ZIP includes the XeSS-FG Tensor Core component and the NVIDIA Streamline runtime. In the development build, Tensor Core acceleration is on by default for compatible NVIDIA RTX systems, and Nexus recommends Streamline output where supported. The following steps are for local builds. Standard XeSS-FG uses the bundled Intel runtime and needs neither component. From your source checkout, run the setup for the mode you want. Tensor builds `xefg_cuda_layers.fatbin` locally from the project's CUDA source. Streamline extracts the **NVIDIA Streamline SDK 2.14.16** runtime (including DLSS-G and Reflex) and preserves its notices. To use an existing official Streamline ZIP, pass `-Archive <path>`.
+The Windows ZIP includes the XeSS-FG Tensor Core component and the NVIDIA Streamline runtime. Tensor Core acceleration is on by default for compatible NVIDIA RTX systems, and Nexus recommends Streamline output where supported. The following steps are for local builds. Standard XeSS-FG uses the bundled Intel runtime and needs neither component. From your source checkout, run the setup for the mode you want. Tensor builds `xefg_cuda_layers.fatbin` locally from the project's CUDA source. Streamline extracts the **NVIDIA Streamline SDK 2.14.16** runtime (including DLSS-G and Reflex) and preserves its notices. To use an existing official Streamline ZIP, pass `-Archive <path>`.
 
 ```powershell
 pwsh ./tools/setup-xefg-tensor.ps1
@@ -290,7 +290,7 @@ DLLs, models and game assets are obtained separately.
 
 [version.h](version.h) defines the add-on version; Git commits identify the source.
 `dev.N` and optional `rc.N` identify pre-releases. Use the [latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest) for installation;
-see [Release Notes](https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/releases) for earlier stable and pre-release feature changes.
+see [Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) for earlier stable and pre-release feature changes.
 [CI](.github/workflows/ci.yml) checks source version and diff formatting on branches and PRs; full software release preflight runs locally. Version tags trigger the
 [release workflow](.github/workflows/release.yml). It verifies a successful branch check on the identical source tree, builds cleanly from the tag, checks the version, development-diagnostic isolation, package and DLL/ZIP SHA-256, and prepares a release draft.
 After extracting the Windows ZIP, open `NR-Nexus-Guide·玩家指南.html` in your browser. It includes this README and the User Guide in English and Chinese, with images embedded. Online comparisons and downloads still need a connection. Find the licenses in `licenses/` and the package version in `NR-Nexus/VERSION.txt`.
@@ -349,21 +349,21 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 | 能力 | 玩家用途 |
 | --- | --- |
 | **DLSS 神经渲染（NR）** | 在兼容游戏中调整光影、色彩和细节。可在超分前（**Render**）、超分后（**Upscaled**）或最终画面（**Present**）处理。没有原生时域超分的游戏也可尝试 Present；缺少游戏运动数据时，可用 NVIDIA 或 AMD 光流估算。[处理位置与设置](docs/USER_GUIDE.md#zh-present) · [兼容性](#zh-compatibility) |
-| **补帧：为游戏添加，或替换原有引擎** | **用 Nexus FG 添加补帧。** 游戏没有自带补帧也能用，且可以单独开启，不用开 NR。新配置默认选 NVIDIA DLSS MFG 的 XeSS-FG 模型，补帧仍默认关闭。可按硬件兼容性更换引擎。独立 Intel XeSS-FG 和 NVIDIA DLSS MFG 均可选最高 6×，兼容路径支持游戏内切换倍率。兼容 RTX 电脑上的 DLSS MFG 支持 DX11 Bridge、DX12 和 Vulkan，可选 DLSS-G 或 XeSS-FG 模型，均由 Streamline 排帧。第三种 DLSS MFG 模型 **NVIDIA VFG** 适合没有原生超分的兼容游戏，使用 Nexus FG 提供的颜色帧，无需估算光流或深度。此模型支持兼容的 DX11 Bridge、DX12 和 Vulkan 路径。 **替换 DX12 游戏的原生补帧。** 沿用游戏的 DLSS-G（Streamline 2）、FSR FG、FSR 3.0 FG 或 XeSS-FG 输入，改由 Intel XeSS-FG 或 NVIDIA DLSS MFG 插帧。两套补帧不会叠加，无需开启光流估算。[输入、引擎与设置](docs/USER_GUIDE.md#zh-frame-generation) · [v1.7.0 VFG 实测](docs/releases/v1.7.0.md#验证情况) |
+| **补帧与原生动态倍率** | 用 **Nexus FG** 为游戏添加补帧，关闭 NR 也能用；兼容的 DX12 游戏还可保留原生输入、替换补帧。算法可选 **XeSS-FG、NVIDIA VFG、DLSS-G 或 AMD FSR FG**。使用 **NVIDIA Streamline** 输出时，兼容会话中的 DLSS-G、XeSS-FG 和 VFG 可选**动态**或固定倍率。VFG 只需要颜色帧；两套倍率不会叠加。补帧默认关闭。[设置与输出选择](docs/USER_GUIDE.md#zh-frame-generation) · [v2.0.0 实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh) |
 | **DLSS 超分** | 游戏内保留原超分选项，可将支持的 FSR 或 XeSS 超分换成 DLSS，也可调整原生 DLSS。可选模型预设，按游戏画质档位分别设置渲染比例，或让各档共用一个比例，并查看实际渲染分辨率与 DLSS 版本。[支持范围与操作](docs/USER_GUIDE.md#zh-unified-sr) |
 | **NR 叠层与 A／B 模型** | 兼容路径最多支持四层。每层可独立选择模型、外观和结果调整，也可沿用第 1 层设置。例如，先用自然风格打底，再叠一层电影风格。兼容的 NR 运行库可混用 A／B 模型。[两层示例](docs/USER_GUIDE.md#zh-two-pass-example) |
 | **局部画质控制** | 用「中心画质优先」在选定区域保留更多细节，也可用区域遮罩减弱远处或快速移动区域的 NR 效果。[工作分辨率与中心画质优先](docs/USER_GUIDE.md#zh-resolution) · [区域遮罩](docs/USER_GUIDE.md#zh-region-mask) |
 | **NVIDIA RTX 视频超分辨率（VSR）** | 在兼容的 RTX 显卡上，即使游戏没有自带超分，也能将最终画面放大到更大的窗口或全屏，或在原分辨率下去模糊。VSR 可单独使用，也可插在两层 Present NR 之间。4K 同分辨率去模糊开销较高，GPU 余量不足时可降低至 1 档或关闭。[设置与输出尺寸](docs/USER_GUIDE.md#zh-video-sr) |
 | **光流 DLAA** | 在游戏输出分辨率下平滑边缘，不做超分。在兼容路径上关闭其他时域超分或 DLAA，再由 Nexus 估算运动进行抗锯齿。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
-| **Nexus FG 与 Reflex** | DLSS MFG 可以在游戏没有自带 Reflex 选项时使用 Reflex。对兼容的游戏，稍晚采样输入可以让转镜在相同帧率下响应更快。[输入延迟与测量](docs/USER_GUIDE.md#zh-frame-generation) |
+| **Nexus FG 与 Reflex** | NVIDIA Streamline 可以在游戏没有自带 Reflex 选项时使用 Reflex。对兼容的游戏，稍晚采样输入可以让转镜在相同帧率下响应更快。[输入延迟与测量](docs/USER_GUIDE.md#zh-frame-generation) |
 | **逐层调整 NR 工作分辨率** | 例如第 1 层保持 100%，第 2 层设为 67%，减少第二层的开销，不改变游戏自身的渲染分辨率。[工作分辨率](docs/USER_GUIDE.md#zh-resolution) · [隔帧复用（实验，默认关）](docs/USER_GUIDE.md#zh-edit-reuse) |
-| **NR 自适应分辨率和补帧动态倍率** | 在兼容路径上，设定目标输出帧率后可自动调整 NR 工作分辨率。独立 Intel XeSS-FG 和 NVIDIA VFG 可按目标帧率自动选择倍率。尚未发布的开发版也为 NVIDIA DLSS MFG 的三个模型加入了原生动态多帧生成和 Reflex 限帧。[自适应分辨率](docs/USER_GUIDE.md#zh-adaptive-resolution) · [动态倍率](docs/USER_GUIDE.md#zh-frame-generation) |
+| **NR 自适应分辨率与软件 Auto** | 兼容路径可按输出 FPS 目标自动调节 NR 工作分辨率。独立 XeSS-FG 和 VFG 在支持的组合上还有软件 Auto，与 Streamline 的原生动态倍率不是同一功能。[自适应分辨率](docs/USER_GUIDE.md#zh-adaptive-resolution) · [补帧说明](docs/USER_GUIDE.md#zh-frame-generation) |
 | **性能监视和 GPU A/B** | 打开运行监视器查看帧率、NR GPU 开销、逐层信息和补帧状态，按 **F8** 切换视图。用 GPU A/B 比较同一层在两种工作分辨率下的开销。[监视器](docs/USER_GUIDE.md#zh-diagnostics) · [GPU A/B](docs/USER_GUIDE.md#zh-gpu-ab) |
 | **预设与共享方案库** | 可从轻量、均衡或极致起步。每个游戏有三个自定义槽；也可将方案存入共享方案库，在其他游戏直接应用，或导出分享。[方案管理](docs/USER_GUIDE.md#zh-presets) |
 
 **开发者推荐设置**
 
-以下三种设置在开发版选择 **NVIDIA Streamline** 输出；v1.9.1 先选 **NVIDIA DLSS MFG**，再选下面对应的模型，建议开启**垂直同步**。Nexus 自带的 Streamline 默认启用 Reflex，使用游戏自带的 Streamline 时沿用游戏的 Reflex 设置。Reflex、G-SYNC 和垂直同步同时生效时，帧率通常会自动保持在刷新率以下，无需额外限帧。
+以下三种设置都使用 **NVIDIA Streamline** 输出，建议开启**垂直同步**。Nexus 自带的 Streamline 默认启用 Reflex，使用游戏自带的 Streamline 时沿用游戏的 Reflex 设置。Reflex、G-SYNC 和垂直同步同时生效时，帧率通常会自动保持在刷新率以下，无需额外限帧。
 
 1. **游戏没有原生超分。** DX11 游戏先查 [Luma 官方游戏列表](https://github.com/Filoppi/Luma-Framework/wiki/Mods-List)。如果有能为该游戏提供 DLSS 的兼容插件，先开启 DLSS，再按下一种方案设置。没有的话，在「画质」开启 **NVIDIA 光流估算**和 **NR**，把「介入点」选成**呈现（Present）**。开启 **NVIDIA RTX VSR** 可放大低分辨率画面；按需选择**仅去模糊**，注意 4K 去模糊开销较高。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧算法」选 **NVIDIA VFG**，「输出方式」选 **NVIDIA Streamline**。这里的光流供 NR 使用，VFG 本身不需要光流。
 2. **游戏有超分，但没有自带补帧。** 游戏使用支持的 FSR 或 XeSS 时，保留游戏里的选项，在 Nexus 开启 **DLSS 超分**。如果已在使用 DLSS，就继续沿用。在「画质」开启 **NR**，把「介入点」选成**呈现（Present）**。到「补帧」把「补帧输入」选成 **Nexus FG**，「补帧算法」选 **XeSS-FG**，「输出方式」选 **NVIDIA Streamline**。
@@ -409,7 +409,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 
 #### 常用快捷键
 
-| 快捷键（开发版新装或主动恢复默认后） | 用途 |
+| 快捷键（新装或主动恢复默认后） | 用途 |
 | --- | --- |
 | **Home**（通常） | 打开／关闭 ReShade 菜单，在 Add-ons 中进入 NR Nexus。 |
 | **F3** | 保存 NR 关／开对比截图；跨阶段链请用 F6 比较最终画面。 |
@@ -417,10 +417,10 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 | **F7** | 开关 Nexus 补帧。若补帧页提示需要重启，重启游戏后生效。 |
 | **F8** | 循环监视器的精简、详细、精简＋趋势、详细＋趋势四种显示模式。 |
 | **F10** | 显示／隐藏运行监视器，游玩时查看帧率与 NR 开销。 |
-| **未绑定** | 轮换轻量、均衡、极致三套官方方案。请先指定快捷键，并开启官方方案轮换。 |
-| **未绑定** | 轮换已保存的自定义方案，跳过空槽或不可用槽。请先指定快捷键，并开启自定义方案轮换。 |
+| **未绑定** | 轮换轻量、均衡、极致三套官方方案。指定快捷键即可使用。 |
+| **未绑定** | 轮换已保存的自定义方案，跳过空槽或不可用槽。指定快捷键即可使用。 |
 
-升级会保留原键位、已清除的绑定以及两个方案轮换开关。此前使用 v1.9.1 的玩家，截图和监视器可能仍是 **F5** 和 **F11**。请到 **NR Nexus → 高级 → 快捷键与截图** 查看或修改实际键位；ReShade 菜单键在 **ReShade 设置**中修改。[详细说明](docs/USER_GUIDE.md#zh-capture)。
+升级会保留原键位和主动清除的绑定。此前关闭的方案轮换保持未绑定。此前使用 v1.9.1 的玩家，截图和监视器可能仍是 **F5** 和 **F11**。请到 **NR Nexus → 高级 → 快捷键与截图** 查看或修改实际键位；ReShade 菜单键在 **ReShade 设置**中修改。[详细说明](docs/USER_GUIDE.md#zh-capture)。
 
 #### 5 分钟快速上手
 
@@ -465,7 +465,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 
 - 兼容的无 DLSS 游戏可在 Present NR 使用估算或中性的深度和运动数据；两层不同尺寸需确认 FG 关闭。原生 Pre-FG 两层异尺寸暂不支持，Upscaled → Present 默认关闭，属于受限实验。见[完整兼容表](docs/USER_GUIDE.md#zh-paths)。
 
-各版本变化见 [Release Notes](https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/releases)。
+各版本变化见 [Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases)。
 
 <a id="zh-feedback"></a>
 ### 问题反馈
@@ -502,7 +502,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
 当前源码的产物为 **`build/Release/renodx-dlss5.addon64`**，配套 DLL 和资源位于 **`build/Release/NR-Nexus/`**。
 
-Windows 主包已包含 XeSS-FG 的 Tensor Core 组件和 NVIDIA Streamline 运行库。开发版在兼容的 NVIDIA RTX 显卡上默认开启 Tensor Core 加速；支持 NVIDIA Streamline 输出时会优先推荐。下列步骤用于本地构建。普通 XeSS-FG 使用随包的 Intel 运行库，两者都不需要。在相应版本的源码目录按所需功能准备。Tensor 脚本从项目 CUDA 源码在本地编译 `xefg_cuda_layers.fatbin`。Streamline 脚本从 **NVIDIA Streamline SDK 2.14.16** 提取运行库（含 DLSS-G 和 Reflex）并保留许可文件。若已有官方 Streamline ZIP，可用 `-Archive <路径>` 指定。
+Windows 主包已包含 XeSS-FG 的 Tensor Core 组件和 NVIDIA Streamline 运行库。在兼容的 NVIDIA RTX 显卡上默认开启 Tensor Core 加速；支持 NVIDIA Streamline 输出时会优先推荐。下列步骤用于本地构建。普通 XeSS-FG 使用随包的 Intel 运行库，两者都不需要。在相应版本的源码目录按所需功能准备。Tensor 脚本从项目 CUDA 源码在本地编译 `xefg_cuda_layers.fatbin`。Streamline 脚本从 **NVIDIA Streamline SDK 2.14.16** 提取运行库（含 DLSS-G 和 Reflex）并保留许可文件。若已有官方 Streamline ZIP，可用 `-Archive <路径>` 指定。
 
 ```powershell
 pwsh ./tools/setup-xefg-tensor.ps1
@@ -577,7 +577,7 @@ Runtime DLL、模型和游戏资源另行获取。
 #### 版本与发布
 
 [version.h](version.h) 定义插件版本，Git Commit 标识源码。`dev.N` 和可选的 `rc.N` 为预发布版本；
-安装以[最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)为准；较早正式版与预发布的功能变化统一查阅 [Release Notes](https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/releases)。
+安装以[最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)为准；较早正式版与预发布的功能变化统一查阅 [Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases)。
 [CI](.github/workflows/ci.yml) 在分支和 PR 上检查源码版本与改动格式，完整软件发布预检在本地完成。版本 Tag 触发[发布工作流](.github/workflows/release.yml)，核对同一完整源码树的分支检查后，按 Tag 干净构建，检查版本、开发诊断隔离、安装包及 DLL／ZIP SHA-256，再准备发布草稿。
 解压 Windows 主包后，双击 `NR-Nexus-Guide·玩家指南.html`，即可离线阅读中英文 README 和玩家指南，配图已内嵌。在线对比和下载仍需联网。许可文件在 `licenses/`，版本记录在 `NR-Nexus/VERSION.txt`。
 
