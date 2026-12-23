@@ -18,7 +18,7 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 struct WindowPacingFixture {
   enum class Scenario {
     LONG_BASE_COPY, LATE_PHASE_REACHES, LATE_PHASE_MISSES, PENDING_BASE_COPY, PUBLISHED_DURING_BASE_COPY,
-    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE, FIXED_TWO_NEXUS, AUTO_TWO_NEXUS
+    PUBLISHED_AFTER_DEADLINE, PAID_VRR_BUSY_BASE, FIXED_TWO_NEXUS, AUTO_TWO_NEXUS, COMPLETE_NEXUS_GROUP
   };
 
   using GetStatistics = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, DXGI_FRAME_STATISTICS*);
@@ -1051,7 +1051,7 @@ struct WindowPacingFixture {
     CheckDriverResume(input);
   }
 
-  static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario) {
+  static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario, uint32_t multiplier = 2) {
     using namespace std::chrono_literals;
     using namespace standalone_vfg_window_cases;
     constexpr UINT FLAGS = DXGI_PRESENT_DO_NOT_WAIT;
@@ -1066,13 +1066,18 @@ struct WindowPacingFixture {
     const bool auto_two = scenario == Scenario::AUTO_TWO_NEXUS;
     const bool nexus_two = auto_two || scenario == Scenario::FIXED_TWO_NEXUS;
     const bool during_copy = scenario == Scenario::PUBLISHED_DURING_BASE_COPY || scenario == Scenario::PUBLISHED_AFTER_DEADLINE;
-    const bool use_phase = phase_reaches || phase_misses || during_copy || nexus_two;
+    const bool complete = scenario == Scenario::COMPLETE_NEXUS_GROUP;
+    const bool use_phase = complete || phase_reaches || phase_misses || during_copy || nexus_two;
     const UINT refresh_hz = (use_phase || slow_copy ? 10 : 120);
     // Keep the synthetic source dates away from a refresh boundary so QPC
     // conversion differences do not move the reserved B into a different slot.
     const auto source_interval = (phase_reaches ? 110ms : phase_misses ? 95ms : 33ms);
 
     Case test{.gpu = gpu, .mock_physical_present = true};
+    if (complete) {
+      test.settings.multiplier = multiplier;
+      test.read_mock_pixels = true;
+    }
     if (during_copy || (nexus_two && !auto_two)) test.settings.multiplier = 2;
     if (nexus_two) test.settings.prefer_driver_pacing = true;
     test.settings.dynamic.enabled = auto_two;
@@ -1120,8 +1125,8 @@ struct WindowPacingFixture {
     batch->multiplier = (nexus_two ? 2u : test.settings.multiplier);
     Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&images->image_ready))),
           "VFG fixed pacing uses a WARP output fence");
-    if (use_phase) {
-      auto& output = batch->outputs[0];
+    for (uint32_t i = 0; i < (complete ? multiplier - 1 : uint32_t{use_phase}); ++i) {
+      auto& output = batch->outputs[i];
       const auto desc = base->GetDesc();
       UINT64 bytes = 0;
       gpu->device->GetCopyableFootprints(&desc, 0, 1, 0, &output.footprint, nullptr, nullptr, &bytes);
@@ -1129,13 +1134,13 @@ struct WindowPacingFixture {
       void* mapped = nullptr;
       const D3D12_RANGE no_reads{};
       Check(SUCCEEDED(upload->Map(0, &no_reads, &mapped)), "VFG late phase maps WARP staging pixels");
-      std::memset(mapped, PHASE_BYTE, static_cast<size_t>(bytes));
+      std::memset(mapped, PHASE_BYTE + i, static_cast<size_t>(bytes));
       upload->Unmap(0, nullptr);
       output.buffer = gpu->Buffer(bytes, D3D12_HEAP_TYPE_DEFAULT);
       gpu->Retain(upload.Get());
       gpu->list->CopyResource(output.buffer.Get(), upload.Get());
       gpu->Transition(output.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-      batch->ready_values[0] = 1;
+      batch->ready_values[i] = i + 1;
     }
     gpu->Submit();
     ComPtr<ID3D12Resource> backbuffer;
@@ -1163,6 +1168,37 @@ struct WindowPacingFixture {
     Check(window.Prepare(frame, &receipt, arrival, 0, gpu->fence.Get(), gpu->serial, &prepared, {}, false, run) == WindowResult::READY
               && receipt.generation_scheduled && gpu->fence->GetCompletedValue() >= gpu->serial,
           "VFG fixed pacing has a readable B and an active pair");
+    if (complete) {
+      const auto mask = (1u << multiplier) - 2u;
+      Check(SUCCEEDED(images->image_ready->Signal(multiplier - 1)), "VFG publishes the last GPU phase fence");
+      batch->ready_phases.store(mask, std::memory_order_release);
+      const auto now = Milliseconds(Clock::now());
+      auto& pending = *window.pending_;
+      pending.playout = pacing::playout::Group{
+          .source = {window.generation_, pending.source.epoch, pending.source.sequence, batch->generation},
+          .base_at = now + 1000., .step_ms = 50., .multiplier = multiplier,
+          .first_image_at = now, .natural_base_at = now + 1000.};
+      pending.playout_clock_epoch = window.pacing_epoch_;
+      bool attempted = false;
+      const auto result = window.Present(0, 0, &receipt, &attempted);
+      Check(result == S_OK && attempted && !window.pending_ && test.present_count == multiplier
+                && window.pacing_owner_ == PacingOwner::NEXUS, "VFG software released one complete group");
+      uint32_t accepted = 0;
+      for (uint32_t phase = 1; phase < multiplier; ++phase) {
+        const auto& presented = test.presents[phase - 1];
+        Check(presented.result == S_OK && (presented.flags & FLAGS) != 0
+                  && presented.pixels == std::vector<uint8_t>(base_pixels.size(), PHASE_BYTE + phase - 1),
+              "VFG software released each physical phase in order");
+        accepted |= 1u << phase;
+      }
+      const auto& last = test.presents[multiplier - 1];
+      Check(accepted == mask && last.result == S_OK && (last.flags & FLAGS) == 0 && last.pixels == base_pixels,
+            "VFG software released the original B exactly once after all generated phases");
+      Check(receipt.first_read_fence != nullptr && receipt.first_read_value != 0
+                && SUCCEEDED(receipt.first_read_fence->SetEventOnCompletion(receipt.first_read_value, nullptr)),
+            "VFG software released the source read fence after the group");
+      return;
+    }
     if (nexus_two) {
       Check(SUCCEEDED(images->image_ready->Signal(1)), "VFG 2x has a real WARP I1 fence");
       batch->ready_phases.store(1u << 1, std::memory_order_release);

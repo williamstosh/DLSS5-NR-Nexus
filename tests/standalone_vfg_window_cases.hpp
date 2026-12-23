@@ -572,7 +572,7 @@ struct Case {
   size_t present_count = 0, submission_count = 0, preparations = 0, physical_tests = 0;
   size_t busy_physical_calls = 0;
   bool physical_bound = false, busy_next_base = false, busy_next_generated = false, fake_worker = false;
-  bool mock_physical_present = false, observe_native_present = false;
+  bool mock_physical_present = false, observe_native_present = false, read_mock_pixels = false;
   size_t mock_held_index = 0;
   HRESULT mock_held_result = S_OK;
   std::binary_semaphore* physical_entered = nullptr;
@@ -596,7 +596,7 @@ inline detours::Record native_present_record;
 inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, UINT sync, UINT flags) {
   if (active == nullptr || chain != active->physical.Get()) return native_present(chain, sync, flags);
   auto& test = *active;
-  if (test.mock_physical_present) {
+  if (test.mock_physical_present && !test.read_mock_pixels) {
     if (test.present_count == test.presents.size()) return E_UNEXPECTED;
     const auto index = test.present_count++;
     const bool held = index == test.mock_held_index;
@@ -657,7 +657,7 @@ inline HRESULT STDMETHODCALLTYPE ObservePhysicalPresent(IDXGISwapChain4* chain, 
       inject_busy = false;
       observed.result = DXGI_ERROR_WAS_STILL_DRAWING;
     } else {
-      observed.result = native_present(chain, sync, flags);
+      observed.result = (test.read_mock_pixels ? S_OK : native_present(chain, sync, flags));
     }
     observed.after = chain->GetCurrentBackBufferIndex();
     return observed.result;
