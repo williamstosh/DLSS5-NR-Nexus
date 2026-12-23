@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
                  "NRExperimentalNativePreFgResolution=1\r\n";
       } else if (test_case == "presets") {
         addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\n"
-                 "NeuralUplift=0\r\nNRIntensity=0.75\r\nNRPreset=1\r\nNRPasses=2\r\n"
+                 "NRHookPoint=0\r\nNeuralUplift=0\r\nNRIntensity=0.75\r\nNRPreset=1\r\nNRPasses=2\r\n"
                  "NRLookMode=1\r\nNRLookStrength=1.4\r\nNREditAccumulationMode=0\r\n"
                  "NRPass4LookFollowPass1=0\r\nNRPass4LookMode=1\r\nNRPass4LookStrength=0.42\r\n"
                  "UnregisteredPersistentKnob=42\r\nEnableHooks=0\r\nDX11Source=auto\r\n";
@@ -311,7 +311,10 @@ int main(int argc, char** argv) {
       } else if (test_case.starts_with("nr-resolution-") || test_case == "profiles") {
         addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\n"
                  "NRFollowInputRes=0\r\nNRResolutionScale=0.58\r\n";
-        if (test_case == "nr-resolution-explicit") {
+        if (test_case == "profiles") {
+          // Independent-size profile transactions use the After SR path, regardless of the installation default.
+          addon += "NRHookPoint=0\r\n";
+        } else if (test_case == "nr-resolution-explicit") {
           addon += "NRPass2ResolutionMode=2\r\nNRPass2ResolutionScale=0.67\r\n"
                    "NRPass3ResolutionMode=1\r\nNRPass3ResolutionScale=0.5\r\n"
                    "NRPass4ResolutionMode=0\r\nNRPass4ResolutionScale=0.33\r\n";
@@ -1560,8 +1563,8 @@ int main(int argc, char** argv) {
       } else if (test_case == "nr-model-legacy") {
         Check(runtime::preset == 3 && runtime::pass_preset[0] == 2, "production load preserves legacy main and unsupported B request");
       } else {
-        Check(runtime::preset == 0 && runtime::pass_preset[0] == 0 && runtime::pass_preset[1] == 0
-                  && runtime::pass_preset[2] == 0, "missing/invalid selections use automatic and inherit defaults");
+        Check(runtime::preset == 2 && runtime::pass_preset[0] == 0 && runtime::pass_preset[1] == 0
+                  && runtime::pass_preset[2] == 0, "missing/invalid main model requests use Balanced B; later passes inherit");
       }
       runtime::PersistConfig();
       Check(Read("NRPreset") == std::to_string(runtime::preset.load())
@@ -1569,6 +1572,12 @@ int main(int argc, char** argv) {
                 && Read("NRPass3Preset") == std::to_string(runtime::pass_preset[1].load())
                 && Read("NRPass4Preset") == std::to_string(runtime::pass_preset[2].load()),
             "production persistence saves raw model choices, not runtime fallback values");
+      if (test_case == "nr-model-explicit") {
+        runtime::kSetPreset.Commit(0.f);
+        runtime::LoadConfiguration();
+        Check(Read("NRPreset") == "0" && runtime::preset == 0,
+              "An explicit Automatic main model is preserved on disk and reloads instead of defaulting to B.");
+      }
       runtime::stack_passes = 2;
       runtime::direct_runtime_requirements.dual_models = true;
       runtime::preset = 1;
