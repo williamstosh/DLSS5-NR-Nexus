@@ -15,12 +15,20 @@
 #include <utility>
 
 #include "dlss_mfg_live_rate.hpp"
+#include "legacy_xefg_handoff.hpp"
 #include "dlss_mfg_xefg.hpp"
 #include "standalone_xefg_present_adapter.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dlss_mfg {
 
 namespace guides = standalone_xefg_present;
+
+// Only the candidate that owns this physical window subscribes to its receipts.
+struct WindowLifecycle {
+  virtual ~WindowLifecycle() = default;
+  virtual void Presented(HRESULT result, bool interpolated) noexcept = 0;
+  virtual void Retired(bool drained_and_closed) noexcept = 0;
+};
 
 // The DXGI frontend already copies each completed base into the current
 // physical buffer. Both models consume the same pair on Streamline's worker.
@@ -30,9 +38,9 @@ class Window {
          WindowRead<uint32_t> read_rate,
          std::shared_ptr<sl_output::Session::OutputEvidence> evidence = {}, void* resolve_context = nullptr,
          std::shared_ptr<sdk::Runtime> xefg = {}, sdk::tensor::NativeInterface native = nullptr,
-         bool tensor_requested = false)
+         bool tensor_requested = false, std::shared_ptr<WindowLifecycle> lifecycle = {})
       : session_(std::move(session)), resolve_(resolve), resolve_context_(resolve_context), startup_multiplier_(interpolations + 1),
-        read_rate_(read_rate), output_evidence_(std::move(evidence)), xefg_(std::move(xefg)), native_(native) {
+        read_rate_(read_rate), output_evidence_(std::move(evidence)), xefg_(std::move(xefg)), native_(native), lifecycle_(std::move(lifecycle)) {
     live_rate_.status.tensor_requested = xefg_ && tensor_requested;
   }
 
@@ -40,15 +48,18 @@ class Window {
   Window& operator=(const Window&) = delete;
 
   ~Window() {
+    bool drained = true;
     if (chain_ != nullptr) {
       if (FAILED(Drain()) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
         // No proof of completion even after resealing the queue. Retain all
         // GPU operands, including the descriptors and command allocators.
         buffers_.release();
+        drained = false;
       }
       chain_.Reset();
     }
-    session_->Close();
+    const auto result = session_->Close();
+    if (lifecycle_) lifecycle_->Retired(drained && SUCCEEDED(result));
   }
 
   WindowResult Initialize(const CreateWindowDx12& info, std::span<const std::byte> shader, IDXGIOutput* restrict_output,
@@ -230,6 +241,7 @@ class Window {
     sl_output::Submission submission;
     const auto result = session_->Present(chain_.Get(), sync, flags, frame.enabled ? &pending_ : nullptr, {}, &submission);
     const auto& actual = submission.host;
+    if (lifecycle_) lifecycle_->Presented(result, xefg_ && submission.interpolated && actual.presented > 1);
     session_->UpdateRate(&live_rate_.status, submission, result);
     if (frame.enabled) {
       // This is the SDK's presenting queue, also used for all reads and
@@ -369,6 +381,7 @@ class Window {
   std::shared_ptr<sl_output::Session::OutputEvidence> output_evidence_;
   std::shared_ptr<sdk::Runtime> xefg_;
   sdk::tensor::NativeInterface native_;
+  std::shared_ptr<WindowLifecycle> lifecycle_;
   uint32_t maximum_ = 0;
   LiveRate live_rate_;
   std::optional<LiveRateStatus> published_rate_;

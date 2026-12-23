@@ -51,6 +51,20 @@ static HRESULT STDMETHODCALLTYPE GetTemporalResourceDevice(
 
 inline constexpr GUID kIndependentFrontendEngine{0x475616d1, 0xdddc, 0x491a, {0x85, 0xad, 0x19, 0x21, 0x55, 0x36, 0x8d, 0x13}};
 
+inline constexpr GUID kIndependentFrontendMfgChoice{0x5b60ec69, 0xff1e, 0x4e6a, {0xa4, 0xac, 0x0a, 0x96, 0x66, 0x27, 0xbc, 0x19}};
+
+inline std::optional<ui::independent_fg_panel::DlssMfgChoice> InstalledMfgChoice(IDXGISwapChain* frontend, uint32_t engine) {
+  ui::independent_fg_panel::DlssMfgChoice value;
+  UINT bytes = sizeof(value);
+  return frontend && engine == kDlssMfgEngine
+      && frontend->GetPrivateData(kIndependentFrontendMfgChoice, &bytes, &value) == S_OK && bytes == sizeof(value)
+      && value.model <= 2 ? std::optional(value) : std::nullopt;
+}
+
+inline bool WriterUsesVfg(const ui::independent_fg_panel::Runtime& runtime) {
+  return runtime.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_VFG || runtime.UsesVfgStreamline();
+}
+
 inline bool OtherFgOwnsTemporalOutput(const output_framerate::OutputIdentity& output) {
   const auto native_mode = output_framerate::NativeMode(output);
   return (native_mode && *native_mode != 0) || fg::xefg::Enabled(output) || NativeOwnsPresentOutput(output, nullptr);
@@ -357,7 +371,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     auto& stream = entry->second;
     const auto& pair = stream.temporal_source.pair;
     const bool fg_guides = stream.temporal_fg_owner && EffectiveIndependentFgEnabled()
-        && !UsesVfgGenerator(stream.temporal_fg_ui.installed_engine)
+        && !WriterUsesVfg(stream.temporal_fg_ui)
         && stream.temporal_frontend == reinterpret_cast<uintptr_t>(captured.frontend);
     const bool video_guides = video::UsesGuides() && video::Attached(captured.frontend)
         && stream.standalone_source.Matches(reinterpret_cast<uintptr_t>(captured.frontend), application_color,
@@ -611,8 +625,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       || installed_size != sizeof(installed_engine) || installed_engine > kDlssMfgEngine)) installed_engine = UINT32_MAX;
   // Direct video uses the same source frontend but has no FG provider.
   const bool own_window = has_frontend && (!video_output || installed_engine != UINT32_MAX);
-  const bool vfg_window = UsesVfgGenerator(installed_engine);
-  const bool requested = (own_window ? IndependentFgEnabledForEngine(installed_engine) : RequestedIndependentFgEnabled());
+  const auto installed_choice = InstalledMfgChoice(frontend, installed_engine);
+  const bool vfg_window = installed_engine == kNvidiaVfgEngine || (installed_choice && installed_choice->model == 2);
+  const bool requested = own_window ? (vfg_window ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                                                   : EffectiveIndependentFgEnabled()) : RequestedIndependentFgEnabled();
 #if defined(NR_NEXUS_DA2_RESEARCH)
   if (module != nullptr && api == reshade::api::device_api::d3d12
       && TemporalGuideEstimationEnabled()
@@ -801,8 +817,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
     actual.installed_engine = (shared_dlss_mfg ? std::optional(panel::Engine::NVIDIA_DLSS_MFG)
         : installed_engine <= kDlssMfgEngine ? std::optional(static_cast<panel::Engine>(installed_engine)) : std::nullopt);
-    actual.dlss = installed_engine == kDlssMfgEngine
-        ? std::optional(dlss_mfg_startup.load(std::memory_order_acquire)) : std::nullopt;
+    actual.dlss = installed_choice;
     if (!own_window || !requested
         || actual.owner != panel::Owner::NEXUS_DLSS_MFG
         || stream.temporal_registered_frontend != reinterpret_cast<uintptr_t>(frontend)) actual.dlss_rate.reset();
@@ -1555,8 +1570,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const auto entry = present_streams.find(swapchain);
   if (entry == present_streams.end()) return;
   auto& stream = entry->second;
-  const bool fg_guides = stream.temporal_fg_owner && !UsesVfgGenerator(stream.temporal_fg_ui.installed_engine);
-  if (!before_nr && !video_guides && UsesVfgGenerator(stream.temporal_fg_ui.installed_engine)) return;
+  const bool fg_guides = stream.temporal_fg_owner && !WriterUsesVfg(stream.temporal_fg_ui);
+  if (!before_nr && !video_guides && WriterUsesVfg(stream.temporal_fg_ui)) return;
   const auto application_attempt = CurrentOrdinaryPresentAttempt(swapchain);
   const auto owner = ordinary_present_attempts.find(swapchain);
   const bool xefg = stream.temporal_frontend != 0
@@ -2199,7 +2214,7 @@ inline bool PrepareIndependentWindow(
     stream.temporal_delivery.nr_workload = video_edit->nr_workload;
     frame->discontinuity |= video_edit->reset;
   };
-  if (UsesVfgGenerator(stream.temporal_fg_ui.installed_engine)) {
+  if (WriterUsesVfg(stream.temporal_fg_ui)) {
     if (prepare_receipt != nullptr) prepare_receipt->pre_effects_not_read = true;
     const auto engine = static_cast<uint32_t>(*stream.temporal_fg_ui.installed_engine);
     if (!IndependentFgEnabledForEngine(engine)
@@ -2843,7 +2858,7 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
         actual.vfg_output_limit.reset();
       }
     }
-    const bool vfg_window = UsesVfgGenerator(actual.installed_engine);
+    const bool vfg_window = WriterUsesVfg(actual);
     const bool vfg_streamline = vfg_window && actual.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG;
     if (vfg_streamline && vfg == nullptr) {
       entry->second.temporal_vfg_pacing = {};
@@ -3005,7 +3020,7 @@ inline void AfterIndependentWindowFrame(
   bool accepted_owner = false;
   temporal_backend::VfgStatusDxgi vfg;
   UINT vfg_size = sizeof(vfg);
-  const bool vfg_current = matched && UsesVfgGenerator(engine)
+  const bool vfg_current = matched && (engine == kNvidiaVfgEngine || engine == kDlssMfgEngine)
       && SUCCEEDED(source->application->GetPrivateData(temporal_backend::NVIDIA_VFG_STATUS_DXGI, &vfg_size, &vfg))
       && vfg_size == sizeof(vfg);
   temporal_backend::VfgPacingDxgi vfg_pacing;
@@ -3567,18 +3582,107 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
 
 enum class StandaloneXeFGHandoff { NONE, DX12, DX11, DX11_LEGACY };
 
+// A retained SDK session can outlive its frontend and still read its settings.
+// These callbacks refer to the same immutable candidate until the verified
+// migration is persisted; they never modify the dormant MFG setting group.
+class LegacyMfgWindow final : public temporal_backend::dlss_mfg::WindowLifecycle {
+  using Identity = temporal_backend::legacy_xefg::Identity;
+  using Delivery = temporal_backend::legacy_xefg::Delivery;
+  using Creation = temporal_backend::legacy_xefg::Creation;
+ public:
+  LegacyMfgWindow(Identity identity, fg_route_config::LegacyMfgCandidate candidate, fg::input::Source selected)
+      : id(identity), values(std::move(candidate)), input(selected), attempt_(identity) {}
+  const Identity id;
+  fg_route_config::LegacyMfgCandidate values;
+  const fg::input::Source input;
+  const std::shared_ptr<std::atomic_bool> current = std::make_shared<std::atomic_bool>(true);
+  std::atomic_bool attached{false};
+  std::weak_ptr<void> sdk, session;
+  bool resources_created = false;
+  bool window_created = false;
+
+  static uint32_t Rate(const void* ptr) noexcept {
+    const auto& self = *static_cast<const LegacyMfgWindow*>(ptr);
+    return LegacyFgRoutePromoted(self.id.request) ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : self.values.multiplier;
+  }
+  static temporal_backend::dlss_mfg::DynamicOptions Dynamic(const void* ptr) noexcept {
+    const auto& self = *static_cast<const LegacyMfgWindow*>(ptr);
+    if (LegacyFgRoutePromoted(self.id.request)) return ReadDlssMfgDynamic();
+    return self.values.dynamic ? temporal_backend::dlss_mfg::DynamicOptions{
+        true, self.values.dynamic_target, self.values.dynamic_maximum} : temporal_backend::dlss_mfg::DynamicOptions{};
+  }
+  static std::optional<uint32_t> Limit(const void* ptr) noexcept {
+    const auto& self = *static_cast<const LegacyMfgWindow*>(ptr);
+    if (LegacyFgRoutePromoted(self.id.request)) return ReadStreamlineReflexLimit();
+    const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
+    const auto saved = driver_game_settings::saved_limit.load(std::memory_order_acquire);
+    return temporal_backend::dlss_mfg::ReflexLimit(self.values.limiter != 0, self.values.limit_fps,
+        initial == UINT32_MAX ? 0u : initial, saved == UINT32_MAX ? std::nullopt : std::optional(saved));
+  }
+  void Presented(HRESULT hr, bool generated) noexcept override {
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return;
+    if (resolved_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex_);
+    if (hr != S_OK) { delivery_ = Delivery::UNKNOWN; return; }
+    delivery_ = generated ? Delivery::INTERPOLATED : Delivery::BASE_ONLY;
+    if (attached && Current() && attempt_.Confirm(id, delivery_)) {
+      resolved_.store(true, std::memory_order_release);
+      ConfirmLegacyFgRoute(id.request, values, current);
+    }
+  }
+  void Retired(bool complete) noexcept override { retired_.store(complete, std::memory_order_release); }
+  bool Current() const noexcept {
+    return current->load(std::memory_order_acquire) && CurrentFgRouteRevision(id.request) && input == fg::input::route.Selected();
+  }
+  bool TakeFallback(bool competing) noexcept {
+    using namespace temporal_backend::legacy_xefg;
+    const bool gone = (!window_created || retired_.load(std::memory_order_acquire)) && sdk.expired() && session.expired()
+        && !fg::xefg::HasStandaloneReservation();
+    std::lock_guard lock(mutex_);
+    return Current() && attempt_.TakeFallback(id, {gone ? (resources_created ? Creation::RETIRED : Creation::NO_RESOURCES)
+                                                      : Creation::OUTSTANDING, delivery_, competing});
+  }
+ private:
+  std::mutex mutex_;
+  temporal_backend::legacy_xefg::Attempt attempt_;
+  std::atomic_bool retired_{false}, resolved_{false};
+  Delivery delivery_ = Delivery::NONE;
+};
+
+// Requests are registered only at window creation, not on the frame path.
+// A later factory call for this HWND invalidates the previous generation.
+inline std::shared_ptr<LegacyMfgWindow> BeginLegacyMfgWindow(HWND window, const fg_route_config::Intent& intent, bool eligible) {
+  static std::mutex mutex;
+  static std::map<HWND, std::weak_ptr<std::atomic_bool>> windows;
+  static uint64_t generation = 0;
+  std::lock_guard lock(mutex);
+  const auto it = windows.find(window);
+  if (it != windows.end()) {
+    if (const auto previous = it->second.lock()) previous->store(false, std::memory_order_release);
+    windows.erase(it);
+  }
+  if (!eligible) return {};
+  std::erase_if(windows, [](const auto& item) { return item.second.expired(); });
+  auto route = std::make_shared<LegacyMfgWindow>(temporal_backend::legacy_xefg::Identity{
+      reinterpret_cast<uintptr_t>(window), ++generation, intent.revision}, intent.candidate, fg::input::route.Selected());
+  windows[window] = route->current;
+  return route;
+}
+
 class NexusStreamlineSession final : public temporal_backend::standalone_xefg::streamline::Session,
                                      public std::enable_shared_from_this<NexusStreamlineSession> {
  public:
   NexusStreamlineSession(std::filesystem::path directory, bool native_inference, bool device_scoped, bool allow_game,
-                         temporal_backend::dlss_mfg::ReadDynamic dynamic, uint32_t startup_maximum = 0)
+                         temporal_backend::dlss_mfg::WindowRead<temporal_backend::dlss_mfg::DynamicOptions> dynamic,
+                         uint32_t startup_maximum, std::shared_ptr<LegacyMfgWindow> legacy)
       : Session(allow_game && !native_inference), directory_(std::move(directory)), native_inference_(native_inference),
         device_scoped_(device_scoped), allow_game_(allow_game), dynamic_source_(dynamic),
-        requested_startup_maximum_(startup_maximum) {}
+        requested_startup_maximum_(startup_maximum), legacy_(std::move(legacy)) {}
 
   static std::shared_ptr<NexusStreamlineSession> Acquire(const std::filesystem::path& directory,
       ID3D12CommandQueue* queue, bool native_inference, bool device_scoped, bool allow_game,
-      temporal_backend::dlss_mfg::ReadDynamic dynamic, uint32_t startup_maximum = 0) {
+      temporal_backend::dlss_mfg::WindowRead<temporal_backend::dlss_mfg::DynamicOptions> dynamic,
+      uint32_t startup_maximum = 0, std::shared_ptr<LegacyMfgWindow> legacy = {}) {
     if (queue && !HoldingRuntimeLock()) {
       if (device_scoped) {
         renodx::utils::directx::NativeFromReShadeProxy(&queue);
@@ -3594,13 +3698,13 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
           RuntimeLock lock(runtime_mutex);
           if (idle_ && idle_->host.UsesNgxDevice(device.Get()) && native_inference == idle_->native_inference_
               && directory == idle_->directory_ && allow_game == idle_->allow_game_ && dynamic == idle_->dynamic_source_
-              && startup_maximum == idle_->requested_startup_maximum_) {
+              && startup_maximum == idle_->requested_startup_maximum_ && legacy == idle_->legacy_) {
             return std::static_pointer_cast<NexusStreamlineSession>(std::move(std::exchange(idle_, nullptr)->keep_alive_));
           }
         }
       }
     }
-    return std::make_shared<NexusStreamlineSession>(directory, native_inference, device_scoped, allow_game, dynamic, startup_maximum);
+    return std::make_shared<NexusStreamlineSession>(directory, native_inference, device_scoped, allow_game, dynamic, startup_maximum, std::move(legacy));
   }
 
   static void EndDevice(ID3D12Device* device) noexcept {
@@ -3661,7 +3765,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         const auto& profile = StreamlineStartupProfile();
         const bool overridden = profile.mfg.HasOverride();
         SetDynamicControl(dynamic_source_, overridden);
-        host.SetReflexLimitSource(&ReadStreamlineReflexLimit,
+        host.SetReflexLimitSource(FixedLimit(),
             profile.vsync.status == 0 && profile.vsync.value == driver_game_settings::kVsyncApp,
             overridden ? nullptr : dynamic_source_);
       }
@@ -3693,7 +3797,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         // Reflex Sync call. Supply its startup maximum without a second limiter.
         const auto maximum = creating && requested_startup_maximum_
             ? driver_game_settings::StreamlineStartupScope::Request(
-                  StreamlineStartupProfile(), ReadStreamlineReflexLimit().has_value(), requested_startup_maximum_) : 0u;
+                  StreamlineStartupProfile(), FixedLimit()().has_value(), requested_startup_maximum_) : 0u;
         const auto result = !creating
             ? host.Recreate(factory, queue, window, description, fullscreen, restrict_output, &proxy)
             : host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
@@ -3784,7 +3888,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
     // On a physical D3D12 game device the host may span many swapchains.
     // Its raw-device lease cannot keep the ReShade device wrapper alive.
     // Wrapped game SL sessions and private D3D11 bridges shut down below.
-    const bool reuse = attached_ && device_scoped_ && host.PrivateOnly() && !Unavailable();
+    const bool reuse = !legacy_ && attached_ && device_scoped_ && host.PrivateOnly() && !Unavailable();
     if (reuse) {
       provider.Close();
       attached_ = false;
@@ -3865,8 +3969,13 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   const bool native_inference_;
   const bool device_scoped_;
   const bool allow_game_;
-  const temporal_backend::dlss_mfg::ReadDynamic dynamic_source_;
+  const temporal_backend::dlss_mfg::WindowRead<temporal_backend::dlss_mfg::DynamicOptions> dynamic_source_;
+  temporal_backend::dlss_mfg::WindowRead<std::optional<uint32_t>> FixedLimit() const noexcept {
+    using Reader = temporal_backend::dlss_mfg::WindowRead<std::optional<uint32_t>>;
+    return legacy_ ? Reader{&LegacyMfgWindow::Limit, legacy_.get()} : Reader{&ReadStreamlineReflexLimit};
+  }
   const uint32_t requested_startup_maximum_;
+  const std::shared_ptr<LegacyMfgWindow> legacy_;
   bool attached_ = false;
 };
 
@@ -3905,7 +4014,11 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
     if (!fg::PinRuntimeCallback()) return WindowResult::FAILED;
     std::shared_ptr<standalone_xefg::Runtime> xefg;
     const bool tensor = standalone_xefg_tensor_core.load(std::memory_order_relaxed);
-    if (dlss_mfg_startup.load(std::memory_order_acquire).model == 1) {
+    std::shared_ptr<LegacyMfgWindow> legacy;
+    if constexpr (!VulkanBridge) {
+      if (info->observer_context) legacy = *static_cast<const std::shared_ptr<LegacyMfgWindow>*>(info->observer_context);
+    }
+    if (legacy || dlss_mfg_startup.load(std::memory_order_acquire).model == 1) {
       if (fg::xefg::HasExternalReceiver(info->window)) return WindowResult::EXTERNAL_PENDING;
       if (fg::xefg::OwnsStream() || !RetryStandaloneXeFGRetirements()) return WindowResult::FAILED;
       const auto assets = std::filesystem::path(info->library_path).parent_path().lexically_normal().make_preferred();
@@ -3921,27 +4034,36 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
       // last GPU slot, not the CPU window, owns the image reservation.
       const auto release = [](const auto*) noexcept { ReleaseRestoredStandaloneXeFGImages(); };
       std::unique_ptr<const standalone_xefg::RuntimePaths, decltype(release)> reservation(&paths, release);
+      if (legacy) legacy->resources_created = true;
       xefg = standalone_xefg::Runtime::Load(paths, standalone_xefg::compatibility::MAX_INTERPOLATIONS);
       if (!xefg) return WindowResult::FAILED;
       xefg->release = +[](HMODULE, HMODULE, void*) noexcept { ReleaseRestoredStandaloneXeFGImages(); };
       reservation.release();
+      if (legacy) legacy->sdk = xefg;
     }
+    using namespace dlss_mfg;
+    using DynamicReader = WindowRead<DynamicOptions>;
+    using LimitReader = WindowRead<std::optional<uint32_t>>;
     auto session = NexusStreamlineSession::Acquire(info->library_path, info->queue, !xefg, DeviceScoped, true,
-        &ReadDlssMfgDynamic, VulkanBridge ? dlss_mfg_dynamic_maximum.load(std::memory_order_relaxed) : 0u);
-    session->EnableLiveMultiplier(true, {}, &ReadStreamlineReflexLimit);
+        legacy ? DynamicReader{&LegacyMfgWindow::Dynamic, legacy.get()} : DynamicReader{&ReadDlssMfgDynamic},
+        VulkanBridge ? dlss_mfg_dynamic_maximum.load(std::memory_order_relaxed) : 0u, legacy);
+    if (legacy) legacy->session = session;
+    session->EnableLiveMultiplier(true, {}, legacy ? LimitReader{&LegacyMfgWindow::Limit, legacy.get()} : LimitReader{&ReadStreamlineReflexLimit});
     VulkanMfgBindings bridge;
     if constexpr (VulkanBridge) {
       if (info->observer_context == nullptr) return WindowResult::INVALID_INPUT;
       bridge = *static_cast<const VulkanMfgBindings*>(info->observer_context);
     }
     // The installed writer owns the rate independently of the selected game-input adapter.
-    const auto read_rate = +[]() noexcept { return dlss_mfg_multiplier.load(std::memory_order_relaxed); };
+    const WindowRead<uint32_t> read_rate = legacy ? WindowRead<uint32_t>{&LegacyMfgWindow::Rate, legacy.get()}
+        : WindowRead<uint32_t>{+[]() noexcept { return dlss_mfg_multiplier.load(std::memory_order_relaxed); }};
     auto window = std::make_unique<dlss_mfg::Window>(session, Resolve, read_rate() - 1, read_rate,
         std::move(bridge.evidence), bridge.resolve_context, std::move(xefg),
         +[](IUnknown* object) noexcept {
           renodx::utils::directx::NativeFromReShadeProxy(&object);
           return object;
-        }, tensor);
+        }, tensor, legacy);
+    if (legacy) legacy->window_created = true;
     auto native = *info;
     renodx::utils::directx::NativeFromReShadeProxy(&native.queue);
     const auto result = window->Initialize(native, {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
@@ -4409,21 +4531,22 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunct
       return static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->Present(sync, flags, receipt);
     }};
 
-inline HRESULT CreateIndependentDxgi(
-    const temporal_dxgi::FactoryRequest* request, IDXGISwapChain4** output, void*) noexcept {
+inline HRESULT CreateIndependentDxgiRoute(
+    const temporal_dxgi::FactoryRequest* request, IDXGISwapChain4** output,
+    const std::shared_ptr<LegacyMfgWindow>& legacy = {}, bool fallback = false) noexcept {
   using namespace temporal_backend;
   using Startup = temporal_dxgi::StartupOutcome;
   if (request == nullptr || output == nullptr || request->description == nullptr || request->window == nullptr
       || request->device_or_queue == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
       || !hooks_enabled.load(std::memory_order_relaxed)) return S_FALSE;
-  const auto engine = independent_dxgi_backend.load(std::memory_order_relaxed);
-  const bool independent = IndependentFgEnabledForEngine(engine);
+  const auto engine = legacy ? (fallback ? 1u : kDlssMfgEngine) : independent_dxgi_backend.load(std::memory_order_relaxed);
+  const bool independent = legacy ? EffectiveIndependentFgEnabled() : IndependentFgEnabledForEngine(engine);
   const bool use_video = sr::video::Requested();
   const bool direct_video = use_video && !independent;
   const bool dlss_mfg = independent && engine == kDlssMfgEngine;
-  const auto dlss_model = dlss_mfg_startup.load(std::memory_order_acquire).model;
+  const auto dlss_model = legacy ? 1u : dlss_mfg_startup.load(std::memory_order_acquire).model;
   const bool native_dlss = dlss_mfg && dlss_model == 0;
-  const bool use_vfg = independent && UsesVfgGenerator(engine);
+  const bool use_vfg = independent && (engine == kNvidiaVfgEngine || (dlss_mfg && dlss_model == 2));
   const bool use_xefg = independent && engine == 1;
   const bool guided_mfg = native_dlss || (dlss_mfg && dlss_model == 1);
   const bool guided = use_xefg || guided_mfg;
@@ -4645,9 +4768,11 @@ inline HRESULT CreateIndependentDxgi(
     }
     // The VFG SDK can live outside the package. Pass the package SL directory
     // separately to the synchronous factory without extending the companion ABI.
+    if (legacy && !legacy->Current()) return decline(Startup::NOT_REQUESTED);
     CreateWindowDx12 window{.factory = request->factory, .window = request->window, .description = request->description,
                             .fullscreen = request->fullscreen, .library_path = library.c_str(),
-                            .observer_context = (dlss_mfg && use_vfg ? &streamline : nullptr)};
+                            .observer_context = (dlss_mfg && use_vfg ? static_cast<void*>(&streamline)
+                                : guided_mfg && legacy ? const_cast<std::shared_ptr<LegacyMfgWindow>*>(&legacy) : nullptr)};
     void* owner = nullptr;
     WindowResult result = WindowResult::INVALID_INPUT;
     if (dx12) {
@@ -4746,12 +4871,23 @@ inline HRESULT CreateIndependentDxgi(
           route != S_OK) return route;
       return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
     }
-    const HRESULT registered = independent ? (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(engine), &engine)
-                                           : S_FALSE;
-    if (FAILED(registered) && dlss_mfg && use_vfg) {
+    if (legacy && (!legacy->Current() || !*output)) {
+      if (*output) std::exchange(*output, nullptr)->Release();
+      return decline(Startup::NOT_REQUESTED);
+    }
+    const ui::independent_fg_panel::DlssMfgChoice installed_choice{dlss_model,
+        legacy ? legacy->values.multiplier : dlss_mfg_startup.load(std::memory_order_acquire).multiplier};
+    if (dlss_mfg && FAILED((*output)->SetPrivateData(kIndependentFrontendMfgChoice, sizeof(installed_choice), &installed_choice))) {
       std::exchange(*output, nullptr)->Release();
       return decline(Startup::FAILED);
     }
+    const HRESULT registered = independent ? (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(engine), &engine)
+                                           : S_FALSE;
+    if (FAILED(registered) && dlss_mfg) {
+      std::exchange(*output, nullptr)->Release();
+      return decline(Startup::FAILED);
+    }
+    if (legacy && !fallback && registered == S_OK) legacy->attached.store(true, std::memory_order_release);
     if (SUCCEEDED(registered) && dx12 && guided) {
       fg::input::route.Attach(reinterpret_cast<uintptr_t>(*output), reinterpret_cast<uintptr_t>(request->window));
     }
@@ -4773,6 +4909,44 @@ inline HRESULT CreateIndependentDxgi(
     if (const auto route = route_retirement(PendingStandaloneXeFGWindowRetirement(request->window));
         route != S_OK) return route;
     return decline(Startup::FAILED);
+  }
+}
+
+inline HRESULT CreateIndependentDxgi(
+    const temporal_dxgi::FactoryRequest* request, IDXGISwapChain4** output, void*) noexcept {
+  using namespace temporal_backend;
+  using Status = temporal_dxgi::StartupOutcome;
+  if (!request || !output || !request->description || !request->window || !request->device_or_queue) return S_FALSE;
+  try {
+    const auto intent = ReadFgRouteIntent();
+    bool eligible = intent.legacy_xefg_streamline && intent.route.backend == 1 && EffectiveIndependentFgEnabled()
+        && fg::input::route.Selected() != fg::input::Source::DLSS_G
+        && hooks_enabled.load(std::memory_order_acquire) && temporal_callbacks_active.load(std::memory_order_acquire);
+    if (eligible) {
+      Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+      Microsoft::WRL::ComPtr<ID3D11Device> device11;
+      const bool dx12 = SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)));
+      const bool dx11 = !dx12 && SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&device11)));
+      std::shared_lock lock(client::modules.mutex);
+      const auto& module = client::modules.current;
+      eligible = module && (dx12 || dx11) && GetProcAddress(module->image, temporal_dxgi::BIND_XEFG_APPLICATION_LATENCY)
+          && GetProcAddress(module->image, dx12 ? temporal_dxgi::SUPPORTS_XEFG_HANDOFF : SUPPORTS_XEFG_HANDOFF_DX11);
+    }
+    auto window = BeginLegacyMfgWindow(request->window, intent, eligible);
+    if (!window) return CreateIndependentDxgiRoute(request, output);
+    temporal_dxgi::StartupReceipt startup;
+    auto local = *request;
+    local.startup = &startup;
+    const auto hr = CreateIndependentDxgiRoute(&local, output, window);
+    if (request->startup) *request->startup = startup;
+    if (hr != S_FALSE || *output || (startup.outcome != Status::FAILED && startup.outcome != Status::UNSUPPORTED
+        && startup.outcome != Status::MISSING_COMPONENTS)) return hr;
+    const bool competing = fg::xefg::OwnsStream() || fg::xefg::HasExternalReceiver(request->window)
+        || PendingStandaloneXeFGWindowRetirement(request->window) != standalone_xefg_present::RetirementScope::NONE;
+    if (!window->TakeFallback(competing)) return hr;
+    return CreateIndependentDxgiRoute(request, output, window, true);
+  } catch (...) {
+    return S_FALSE;
   }
 }
 

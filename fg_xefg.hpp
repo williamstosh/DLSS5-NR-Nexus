@@ -5436,6 +5436,11 @@ inline bool AdmitStandaloneImages(const wchar_t* frame_generation, const wchar_t
   }
 }
 
+inline bool HasStandaloneReservation() noexcept {
+  std::shared_lock lock(internal::install_mutex, std::try_to_lock);
+  return !lock.owns_lock() || !internal::standalone_images.frame_generation.empty();
+}
+
 inline void ReleaseStandaloneImages() noexcept {
   std::unique_lock lock(internal::install_mutex);
   internal::standalone_images = {};
