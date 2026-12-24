@@ -159,7 +159,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         .monitor_passes = 2, .monitor_width = 810.f, .monitor_trends = true, .monitor_opacity = 1.f,
         .font_scale = 1.5f, .summary_width = 1000.f, .monitor_minimal = true});
     for (const auto& theme : ui::kThemes) {
-      if (theme.id == ui::ThemeId::TACTICAL_AMBER) continue; // The existing responsive scenarios cover it.
       scenarios.push_back({.id = std::string("r5-monitor-theme-") + theme.slug, .action = "r5-monitor-centered",
           .theme = theme.id, .language = 14, .width = 2100.f, .font = 18.f,
           .monitor_passes = 2, .monitor_width = 810.f, .monitor_opacity = 1.f, .font_scale = 1.5f, .summary_width = 1000.f});
@@ -1130,6 +1129,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           window_evidence.summary.base = "39";
           window_evidence.summary.p95 = "8.9ms";
           window_evidence.summary.algorithm = "NVIDIA VFG";
+        }
+        if (scenario.monitor_minimal) {
+          // Normal-state preview of the minimal HUD; the manifest still marks synthetic evidence.
+          window_evidence.card.id = ui::CardId::kActive;
+          window_evidence.current_conclusion = ui::Tr("NR running normally");
+          window_evidence.current_limit.clear();
         }
         if (scenario.missing_metrics) {
           window_evidence.summary.fps = "0";
