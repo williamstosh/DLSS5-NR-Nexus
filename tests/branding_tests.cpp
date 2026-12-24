@@ -588,7 +588,6 @@ int main() {
       "Unknown",
       "Official template: 1 Render pass, model B, scale 0.75, Default style.",
       "Official template: 1 Present pass, model B, scale 0.67, Default style.",
-      "Official template: 1 Present pass, model B, scale 1.00, Default style.",
       "Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.",
       "Configured working ratio and current completed working dimensions when available.",
   };

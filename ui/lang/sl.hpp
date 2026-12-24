@@ -2512,7 +2512,6 @@ inline constexpr Translation kSl[] = {
     {"On", "Vklop"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "Uradna predloga: 1 prehod Render, model B, merilo 0.75, privzeti slog."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "Uradna predloga: 1 prehod Present, model B, merilo 0.67, privzeti slog."},
-    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "Uradna predloga: 1 prehod Present, model B, merilo 1.00, privzeti slog."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "Uradna predloga: Present A pri 100% s kinematografskim slogom, nato Present B pri 100% s privzetim slogom; maska lika 0.80 / 0.50."},
     {"Configured working ratio and current completed working dimensions when available.", "Nastavljeno delovno merilo in delovne mere trenutnega zaključenega vzorca, ko so na voljo."},
 

@@ -2512,7 +2512,6 @@ inline constexpr Translation kBg[] = {
     {"On", "Вкл."},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "Официален шаблон: 1 проход Render, модел B, мащаб 0.75, стил по подразбиране."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "Официален шаблон: 1 проход Present, модел B, мащаб 0.67, стил по подразбиране."},
-    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "Официален шаблон: 1 проход Present, модел B, мащаб 1.00, стил по подразбиране."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "Официален шаблон: Present A при 100% с кинематографичен стил, след това Present B при 100% със стандартен стил; маска за персонажи 0.80 / 0.50."},
     {"Configured working ratio and current completed working dimensions when available.", "Зададен работен мащаб и работни размери от текущата завършена проба, когато са налични."},
 

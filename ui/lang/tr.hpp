@@ -2512,7 +2512,6 @@ inline constexpr Translation kTr[] = {
     {"On", "Açık"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "Resmî şablon: 1 Render geçişi, model B, 0.75 ölçek, Varsayılan stil."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "Resmî şablon: 1 Present geçişi, model B, 0.67 ölçek, Varsayılan stil."},
-    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "Resmî şablon: 1 Present geçişi, model B, 1.00 ölçek, Varsayılan stil."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "Resmî şablon: sinematik stille Present A 100% , ardından varsayılan stille Present B 100% ; karakter maskesi 0.80 / 0.50."},
     {"Configured working ratio and current completed working dimensions when available.", "Yapılandırılan çalışma ölçeği ve varsa güncel, tamamlanmış örneğin çalışma boyutları."},
 

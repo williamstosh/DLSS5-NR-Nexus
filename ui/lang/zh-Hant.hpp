@@ -2513,7 +2513,6 @@ inline constexpr Translation kZhHant[] = {
     {"On", "開"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "官方範本：1 個渲染 Pass，模型 B，0.75 比例，預設風格。"},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "官方範本：1 個呈現 Pass，模型 B，0.67 比例，預設風格。"},
-    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "官方範本：1 個呈現 Pass，模型 B，1.00 比例，預設風格。"},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "官方範本：先以電影感風格呈現 A 100% ，再以預設風格呈現 B 100% ；角色遮罩 0.80 / 0.50。"},
     {"Configured working ratio and current completed working dimensions when available.", "設定的工作比例，以及可取得時目前已完成樣本的工作分辨率。"},
 

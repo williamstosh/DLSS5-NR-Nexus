@@ -63,16 +63,12 @@ inline data::State state;
 inline Json defaults_snapshot = Json::object();
 inline Json observed_snapshot = Json::object();
 
-inline bool FullBalancedResolution(std::size_t index) {
-  return index == 1 && CurrentExecutionApi() == capability::Api::VULKAN;
-}
-
 inline Json OfficialTemplate(std::size_t index) {
-  return data::Template(index, defaults_snapshot, FullBalancedResolution(index));
+  return data::Template(index, defaults_snapshot);
 }
 
 inline Json ResolveSlot(std::size_t index, const data::Slot& slot) {
-  return data::Resolve(index, slot, defaults_snapshot, Validate, FullBalancedResolution(index));
+  return data::Resolve(index, slot, defaults_snapshot, Validate);
 }
 inline UndoState undo;
 inline int active = -1;
@@ -724,7 +720,6 @@ struct SlotDisplayCache {
   std::string error;
   bool ready = false;
   bool valid = false;
-  bool full_balanced_resolution = false;
   uint64_t rebuilds = 0;
 };
 inline std::array<SlotDisplayCache, 6> slot_display_cache;
@@ -735,19 +730,17 @@ inline bool SlotDisplayAvailable(int index, std::string* error) {
   if (index < 0 || index >= 6 || !state.slots[index].populated) return false;
   const auto& slot = state.slots[index];
   auto& cached = slot_display_cache[index];
-  const bool full_balanced_resolution = FullBalancedResolution(index);
   if (!cached.ready || cached.source.populated != slot.populated
       || cached.source.template_version != slot.template_version
       || cached.source.overrides != slot.overrides || cached.source.snapshot != slot.snapshot
-      || cached.defaults != defaults_snapshot || cached.full_balanced_resolution != full_balanced_resolution) {
+      || cached.defaults != defaults_snapshot) {
     cached.ready = true;
     cached.source = slot;
     cached.defaults = defaults_snapshot;
-    cached.full_balanced_resolution = full_balanced_resolution;
     cached.error.clear();
     ++cached.rebuilds;
     try {
-      cached.settings = data::Resolve(index, slot, defaults_snapshot, Validate, full_balanced_resolution);
+      cached.settings = ResolveSlot(index, slot);
       cached.valid = ValidateSnapshotFields(cached.settings, &cached.error);
     } catch (const std::exception& exception) {
       cached.valid = false;
@@ -1290,8 +1283,7 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
   } else {
     const char* recipes[] = {
       "Official template: 1 Render pass, model B, scale 0.75, Default style.",
-      FullBalancedResolution(1) ? "Official template: 1 Present pass, model B, scale 1.00, Default style."
-                                : "Official template: 1 Present pass, model B, scale 0.67, Default style.",
+      "Official template: 1 Present pass, model B, scale 0.67, Default style.",
       "Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50."};
     ui::ItemTooltip("%s\n%s\n%s%s%s%s%s", SlotLabel(index).c_str(),
                   ui::Tr(state.slots[index].populated

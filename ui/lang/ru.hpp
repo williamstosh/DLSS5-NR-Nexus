@@ -2512,7 +2512,6 @@ inline constexpr Translation kRu[] = {
     {"On", "Вкл"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "Официальный шаблон: 1 проход Render, модель B, масштаб 0.75, стандартный стиль."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "Официальный шаблон: 1 проход Present, модель B, масштаб 0.67, стандартный стиль."},
-    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "Официальный шаблон: 1 проход Present, модель B, масштаб 1.00, стандартный стиль."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "Официальный шаблон: Present A на 100% с кинематографическим стилем, затем Present B на 100% со стандартным стилем; маска персонажа 0.80 / 0.50."},
     {"Configured working ratio and current completed working dimensions when available.", "Настроенный рабочий масштаб и рабочие размеры текущего завершённого замера, если доступны."},
 

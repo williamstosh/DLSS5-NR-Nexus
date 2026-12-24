@@ -528,21 +528,27 @@ runtime::d3d12_swapchain_seen = false;
   profile::state.slots[1] = {.populated = true, .template_version = profile::data::TEMPLATE_VERSION};
   profile::capability_validator = runtime::ValidateConfigurationCapability;
   Check(profile::SlotAvailable(1, &error) && profile::SlotDisplayAvailable(1, &error)
-            && profile::slot_display_cache[1].settings["NRResolutionScale"] == 1.f,
-        "Vulkan Balanced can actually be selected before NR initializes and requests full working resolution.");
+            && profile::slot_display_cache[1].settings["NRHookPoint"] == 2u
+            && profile::slot_display_cache[1].settings["NRResolutionScale"] == .67f,
+        "Vulkan Balanced can be selected before NR initializes and requests Present at 67%.");
   runtime::temporal_vulkan_present_ready = false;
   Check(!profile::SlotAvailable(1, &error),
         "The profile cannot request Present when the actual Vulkan output window is not prepared.");
   runtime::temporal_vulkan_present_ready = true;
-  profile::state.slots[1].overrides["NRResolutionScale"] = .67f;
+  profile::state.slots[1].overrides["NRResolutionScale"] = 1.f;
   Check(profile::SlotAvailable(1, &error) && profile::SlotDisplayAvailable(1, &error)
-            && profile::slot_display_cache[1].settings["NRResolutionScale"] == .67f,
-        "The explicit Vulkan manual scale override remains available without rewriting the official template.");
+            && profile::slot_display_cache[1].settings["NRResolutionScale"] == 1.f,
+        "An existing explicit Vulkan full-resolution override remains available without rewriting the official template.");
   profile::state.slots[1].overrides.clear();
+  Check(profile::SlotDisplayAvailable(1, &error)
+            && profile::slot_display_cache[1].settings["NRResolutionScale"] == .67f,
+        "Restoring the official Vulkan template returns to 67%.");
+  const auto unified = profile::slot_display_cache[1].settings;
+  const auto rebuilds = profile::slot_display_cache[1].rebuilds;
   runtime::stage_source_api = cap::Api::DX12;
   profile::SlotDisplayAvailable(1, &error);
-  Check(profile::slot_display_cache[1].settings["NRResolutionScale"] == .67f,
-        "The cached Balanced recipe follows API changes instead of retaining the Vulkan adjustment.");
+  Check(profile::slot_display_cache[1].settings == unified && profile::slot_display_cache[1].rebuilds == rebuilds,
+        "The unified cached Balanced recipe is identical across Vulkan and DirectX.");
   runtime::stage_source_api = cap::Api::VULKAN;
   profile::defaults_snapshot = saved_defaults;
   profile::state.slots[1] = saved_slot;

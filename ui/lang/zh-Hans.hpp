@@ -2522,7 +2522,6 @@ inline constexpr Translation kZhHans[] = {
     {"On", "开"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "官方模板：1 个渲染 Pass，模型 B，0.75 比例，默认风格。"},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "官方模板：1 个呈现 Pass，模型 B，0.67 比例，默认风格。"},
-    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "官方模板：1 个呈现 Pass，模型 B，1.00 比例，默认风格。"},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "官方模板：先以电影感风格呈现 A 100% ，再以默认风格呈现 B 100% ；角色遮罩 0.80 / 0.50。"},
     {"Configured working ratio and current completed working dimensions when available.", "配置的工作比例，以及可用时当前已完成样本的工作分辨率。"},
 

@@ -2512,7 +2512,6 @@ inline constexpr Translation kTh[] = {
     {"On", "เปิด"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "แม่แบบทางการ: Render 1 พาส โมเดล B สเกล 0.75 สไตล์เริ่มต้น"},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "แม่แบบทางการ: Present 1 พาส โมเดล B สเกล 0.67 สไตล์เริ่มต้น"},
-    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "แม่แบบทางการ: Present 1 พาส โมเดล B สเกล 1.00 สไตล์เริ่มต้น"},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "แม่แบบทางการ: Present A 100% พร้อมสไตล์ภาพยนตร์ แล้วตามด้วย Present B 100% พร้อมสไตล์เริ่มต้น; มาสก์ตัวละคร 0.80 / 0.50"},
     {"Configured working ratio and current completed working dimensions when available.", "อัตราส่วนการทำงานที่ตั้งค่าไว้และขนาดการทำงานจากตัวอย่างปัจจุบันที่เสร็จสมบูรณ์ หากมี"},
 

@@ -2512,7 +2512,6 @@ inline constexpr Translation kJa[] = {
     {"On", "オン"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "公式テンプレート：Render 1 パス、モデル B、倍率 0.75、デフォルトスタイル。"},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "公式テンプレート：Present 1 パス、モデル B、倍率 0.67、デフォルトスタイル。"},
-    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "公式テンプレート：Present 1 パス、モデル B、倍率 1.00、デフォルトスタイル。"},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "公式テンプレート：Present A 100% ・シネマティックスタイル、続いて Present B 100% ・デフォルトスタイル。キャラクターマスク 0.80 / 0.50。"},
     {"Configured working ratio and current completed working dimensions when available.", "設定された動作倍率と、取得可能な場合は現在の完了済みサンプルの動作寸法。"},
 

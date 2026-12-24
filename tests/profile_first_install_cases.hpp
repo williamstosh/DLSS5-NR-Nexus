@@ -34,6 +34,8 @@
     };
     const std::string existing = std::string("[") + runtime::kConfigSection + "]\r\nConfigVersion="
         + std::to_string(runtime::kConfigVersion) + "\r\n";
+    const auto saved_api = runtime::stage_source_api.exchange(renodx::addons::dlss5::capability::Api::VULKAN);
+    const bool saved_present_ready = runtime::temporal_vulkan_present_ready.exchange(true);
     const auto registered = profile::Snapshot(true);
     const auto balanced = data::Template(1, registered);
     Check(registered == balanced, "Every registered profile fallback matches official Balanced.");
@@ -44,6 +46,9 @@
     Check(runtime::first_install_evidence == Evidence::EXISTING && runtime::hook_point.load() == runtime::kHookUpscaled
               && runtime::preset.load() == 2u && runtime::nr_resolution_scale.load() == 0.67f,
           "An existing INI keeps its explicit Upscaled location; absent model and scale use Balanced.");
+    write_ini(existing + "NRHookPoint=2\r\nNRResolutionScale=1\r\n");
+    Check(runtime::first_install_evidence == Evidence::EXISTING && runtime::nr_resolution_scale.load() == 1.f,
+          "Vulkan preserves an existing explicitly saved 100% working scale on load.");
     write_ini(existing + "NRPreUpscale=0\r\n");
     Check(runtime::hook_point.load() == runtime::kHookUpscaled, "Explicit legacy false still means Upscaled.");
     write_ini(existing + "NRPreUpscale=1\r\n");
@@ -57,6 +62,8 @@
     runtime::LoadConfiguration();
     Check(profile::Snapshot() == balanced, "Balanced reset survives configuration reload.");
     write_ini(saved_ini);
+    runtime::temporal_vulkan_present_ready = saved_present_ready;
+    runtime::stage_source_api = saved_api;
   }
   prepare();
   Check(profile::ApplySnapshot({{"NRResolutionScale", 1.f}}, &error), "Set distinct initial scale for real rollback test.");
@@ -127,14 +134,18 @@
 
   prepare();
   const auto expected = data::Template(1, profile::defaults_snapshot);
-  Check(profile::TryInitializeBalanced(Evidence::PROVEN_EMPTY, supported), "Proven clean first install begins durable preparation.");
+  const auto saved_api = runtime::stage_source_api.exchange(renodx::addons::dlss5::capability::Api::VULKAN);
+  const bool saved_present_ready = runtime::temporal_vulkan_present_ready.exchange(true);
+  Check(profile::TryInitializeBalanced(Evidence::PROVEN_EMPTY, supported), "Proven clean Vulkan first install begins durable preparation.");
   Check(profile::active == -1 && profile::Snapshot() == original, "No association or real apply before storage completion.");
   profile::Request(profile::Action::SWITCH, 0);
   Check(profile::pending_action == profile::Action::NONE, "User action cannot interleave with first-install preparation.");
   settle();
   Check(profile::active == 1 && profile::Snapshot() == expected && profile::state.last_applied == expected
             && disk().selected == "official_balanced" && disk().last_applied == expected,
-        "First install really applies Balanced and persists a matching association.");
+        "Vulkan first install really applies the unified 67% Balanced and persists a matching association.");
+  runtime::temporal_vulkan_present_ready = saved_present_ready;
+  runtime::stage_source_api = saved_api;
   Check(profile::undo.available && profile::undo.configuration, "First install retains existing transactional Undo.");
   Check(!profile::TryInitializeBalanced(Evidence::PROVEN_EMPTY, supported), "Successful initialization never repeats.");
   profile::Request(profile::Action::UNDO);
