@@ -10,6 +10,37 @@ using Microsoft::WRL::ComPtr;
 namespace producer = temporal_backend::frayxel;
 namespace sl_output = temporal_backend::standalone_xefg::streamline;
 
+// Streamline documents this COM query specifically for third-party SDKs
+// which receive its proxies (Programming Guide §5.3). It queries the actual
+// object, not a guessed game/private interposer module. The returned base is
+// borrowed here from the caller's still-live face.
+inline IUnknown* NativeFace(IUnknown* object) noexcept {
+  static constexpr GUID streamline_base = {
+      0xADEC44E2, 0x61F0, 0x45C3, {0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF}};
+  if (!object) return nullptr;
+  for (;;) {
+    auto* original = object;
+    renodx::utils::directx::NativeFromReShadeProxy(&object);
+    IUnknown* base = nullptr;
+    if (SUCCEEDED(object->QueryInterface(streamline_base, reinterpret_cast<void**>(&base))) && base) {
+      object = base;
+      base->Release();
+    }
+    if (object == original) return object;
+  }
+}
+
+inline bool SameDeviceFace(ID3D12Device* first, ID3D12Device* second) noexcept {
+  return renodx::utils::directx::SameNativeObject(NativeFace(first), NativeFace(second));
+}
+
+inline bool OnDevice(ID3D12DeviceChild* object, ID3D12Device* device) noexcept {
+  if (!object) return false;
+  ComPtr<ID3D12Device> owner;
+  auto* native = static_cast<ID3D12DeviceChild*>(NativeFace(object));
+  return SUCCEEDED(native->GetDevice(IID_PPV_ARGS(&owner))) && SameDeviceFace(owner.Get(), device);
+}
+
 struct Phase {
   std::shared_ptr<submission::RecordingStatus> recording;
 };
@@ -65,8 +96,7 @@ inline ComPtr<ID3D12CommandQueue> QueueForReceipt(ID3D12Fence* fence, ID3D12Devi
   std::shared_lock lock(queue_completion_mutex);
   for (const auto& [queue, tracker] : queue_completions) {
     if (tracker.fence != fence) continue;
-    ComPtr<ID3D12Device> owner;
-    if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&owner))) && renodx::utils::directx::SameNativeObject(owner.Get(), device)) {
+    if (OnDevice(queue, device)) {
       return ComPtr<ID3D12CommandQueue>(queue);
     }
   }
@@ -241,9 +271,12 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))
       || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())) != output.device) return {};
   auto& entry = sessions[handle];
-  if (!entry) { entry = std::make_unique<Session>(); entry->device = device; }
+  if (!entry) {
+    entry = std::make_unique<Session>();
+    entry->device = static_cast<ID3D12Device*>(NativeFace(device.Get()));
+  }
   auto& s = *entry;
-  if (!renodx::utils::directx::SameNativeObject(s.device.Get(), device.Get())) return {};
+  if (!SameDeviceFace(s.device.Get(), device.Get())) return {};
 
   if (phase == 1) {
     CollectRetiring();
@@ -274,10 +307,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         auto renderer = std::make_unique<producer::Stream>();
         const auto dll = assets / L"frayxel" / L"frayxel_d3d12.dll";
         if (renderer->Initialize(s.queue.Get(), dll, static_cast<int>(frayxel_startup_quality.load(std::memory_order_relaxed)),
-              +[](IUnknown* object) noexcept {
-                renodx::utils::directx::NativeFromReShadeProxy(&object);
-                return object;
-              })) s.stream = std::move(renderer);
+              &NativeFace)) s.stream = std::move(renderer);
       }
     }
   }
@@ -331,6 +361,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       : OutsideRegion::Unchanged;
   const auto delivery = ChoosePhaseColourDelivery(output_outside, real_outside, phase, flags != nullptr);
   const bool geometry = base && interpolated && window && output_window && compatible(dst)
+      && OnDevice(base, s.device.Get()) && OnDevice(interpolated, s.device.Get())
+      && (!real || OnDevice(real, s.device.Get())) && (!flags || OnDevice(flags, s.device.Get()))
       && !renodx::utils::directx::SameNativeObject(base, interpolated)
       && (!real || (!renodx::utils::directx::SameNativeObject(real, interpolated)
                     && real_window && compatible(real->GetDesc()) && (separate_real || *real_window == *window)))
