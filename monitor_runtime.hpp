@@ -913,9 +913,16 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const auto summarize_fg = [&](ui::StatusSummaryFields* summary,
                                 const std::optional<temporal_backend::WindowResult>& independent_fg) {
     summary->fg = "—";
+    const auto append_submitted_multiplier = [&] {
+      if (streamline && streamline->submitted) {
+        summary->fg_tip += std::string("\n") + ui::Tr("Submitted FG multiplier") + ": "
+            + std::to_string(streamline->submitted) + "x";
+      }
+    };
     if (displayed_multiplier) {
       summary->fg = std::to_string(*displayed_multiplier) + "x";
       summary->fg_tip = "PresentMon";
+      append_submitted_multiplier();
       return;
     }
     char multiplier[96]{};
@@ -929,16 +936,22 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       summary->fg_tip = ui::Tr("FG multiplier");
       if (streamline->disabled) {
         summary->fg = ui::Tr("Not enabled");
-      } else if (streamline->submitted || streamline->delivered) {
-        const auto count = streamline->submitted ? streamline->submitted : streamline->delivered;
-        std::snprintf(multiplier, sizeof(multiplier), "%ux", count);
-        summary->fg = multiplier;
-        summary->fg_tip += std::string("\n") + ui::Tr(streamline->submitted
-            ? "Submitted FG multiplier" : "Streamline multiplier");
-        if (count == 1 && streamline->delivered == 1) summary->fg_tip += std::string("\n") + ui::Tr("Base frames only");
       } else {
-        summary->fg = ui::Tr(streamline->dynamic ? "Dynamic" : "Pending confirmation");
-        summary->fg_tip += std::string("\n") + ui::Tr("FG output rate is unknown");
+        if (streamline->delivered && (!streamline->submitted || streamline->submitted == streamline->delivered)) {
+          std::snprintf(multiplier, sizeof(multiplier), "%ux", streamline->delivered);
+          summary->fg = multiplier;
+          if (streamline->delivered == 1) summary->fg_tip += std::string("\n") + ui::Tr("Base frames only");
+        } else {
+          // The driver's asynchronous submission group is not a displayed
+          // group. It can disagree with the SDK's latest presented count.
+          summary->fg = ui::Tr(streamline->dynamic ? "Dynamic" : "Pending confirmation");
+          summary->fg_tip += std::string("\n") + ui::Tr("FG output rate is unknown");
+        }
+        if (streamline->delivered) {
+          summary->fg_tip += std::string("\n") + ui::Tr(confirmed_streamline_pacing ? "Streamline multiplier" : "FG multiplier")
+              + ": " + std::to_string(streamline->delivered) + "x";
+        }
+        append_submitted_multiplier();
       }
       return;
     } else if (output_rates.vfg_applied_multiplier || output_rates.xefg_applied_multiplier) {
@@ -990,7 +1003,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (!changed && !display_measurement_changed && !edit_reuse_changed && (!need_monitor || cached.complete)
       && now <= cached.valid_until_ns && now >= cached.attempted_ns
       && now - cached.attempted_ns < kMonitorRefreshNs) {
-    if ((group_changed && streamline) || displayed_group_changed) {
+    if (group_changed || displayed_group_changed) {
       summarize_fg(&cached.summary, std::nullopt);
       cached.monitor.summary.fg = cached.summary.fg;
       cached.monitor.summary.fg_tip = cached.summary.fg_tip;

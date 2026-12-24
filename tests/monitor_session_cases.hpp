@@ -1822,9 +1822,16 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
             "Streamline uses the current group rather than the selected setting or the rolling intake ratio");
       publish_mfg(model, 3, false, 1);
       const auto& shorter = r::RefreshMonitorSnapshot(true);
-      check(shorter.summary.fg == "1x" && shorter.summary.fg_tip.find(ui::Tr("Submitted FG multiplier")) != std::string::npos
+      check(shorter.summary.fg != "1x" && shorter.summary.fg != "3x"
+                && shorter.summary.fg_tip.find(std::string(ui::Tr("Submitted FG multiplier")) + ": 1x") != std::string::npos
+                && shorter.summary.fg_tip.find(std::string(ui::Tr("Streamline multiplier")) + ": 3x") != std::string::npos
                 && shorter.summary.fg_tip.find(ui::Tr("Base frames only")) == std::string::npos,
-            "one driver submission takes precedence without asserting which picture survived");
+            "conflicting driver and SDK counts remain separately identified in diagnostics until display evidence");
+      publish_mfg(model, 0, false, 1);
+      const auto& submission_only = r::RefreshMonitorSnapshot(true);
+      check(submission_only.summary.fg != "1x"
+                && submission_only.summary.fg_tip.find(std::string(ui::Tr("Submitted FG multiplier")) + ": 1x") != std::string::npos,
+            "an unpaired driver submission group does not establish a displayed multiplier");
       publish_mfg(model, 3, true, 2);
       check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Dynamic"),
             "a stale driver sample and a stale SDK delta expire together");
