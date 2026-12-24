@@ -524,7 +524,14 @@ class Stream {
           TraceLoggingUInt64(input.frameId, "FrameId"), TraceLoggingUInt64(previous_id_, "ExpectedPrevious"),
           TraceLoggingUInt64(result.previousId, "PreviousId"), TraceLoggingUInt64(result.currentId, "CurrentId"),
           TraceLoggingUInt32(count, "RequestedPhases"), TraceLoggingUInt32(result.validMask, "ValidMask"),
-          TraceLoggingInt32(recorded, "SdkResult"), TraceLoggingBool(reset_, "Reset"),
+          TraceLoggingInt32(recorded, "SdkResult"),
+          TraceLoggingString(recorded < 0 && api_.lastError ? api_.lastError() : "", "SdkError"),
+          TraceLoggingUInt32(static_cast<uint32_t>(list->GetType()), "ListType"),
+          TraceLoggingUInt32(static_cast<uint32_t>(desc.Format), "ResourceFormat"),
+          TraceLoggingUInt32(desc.Flags, "ResourceFlags"), TraceLoggingUInt64(desc.Width, "Width"),
+          TraceLoggingUInt32(desc.Height, "Height"), TraceLoggingUInt32(desc.MipLevels, "MipLevels"),
+          TraceLoggingUInt32(desc.DepthOrArraySize, "ArraySize"), TraceLoggingUInt32(desc.SampleDesc.Count, "Samples"),
+          TraceLoggingBool(reset_, "Reset"),
           TraceLoggingUInt32(index, "Slot"), TraceLoggingUInt32(static_cast<uint32_t>(fmt), "Format"));
     }
 #endif
