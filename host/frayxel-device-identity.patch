@@ -1,0 +1,34 @@
+--- a/native/d3d12.cpp
++++ b/native/d3d12.cpp
+@@ -182,7 +182,30 @@
+ static void validateDevice(ID3D12Device *device, ID3D12DeviceChild *object) {
+     ComPtr<ID3D12Device> owner;
+     check(object->GetDevice(IID_PPV_ARGS(&owner)));
+-    if (owner.Get() != device) throw std::invalid_argument("Different D3D12 device");
++    if (owner.Get() == device) return;
++
++    // ReShade's resource GetDevice may return its public proxy even when
++    // the evaluator queue and list return the underlying device. The host
++    // exposes the base COM interface through this explicit compatibility
++    // contract. Normal COM tear-off interfaces use canonical IUnknown.
++    // Never use an adapter LUID as evidence of common device ownership.
++    const auto identity = [](ID3D12Device *value) {
++        constexpr GUID retrieveReShadeBase{
++            0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}
++        };
++        ComPtr<IUnknown> base;
++        ComPtr<ID3D12Device> native;
++        if (SUCCEEDED(value->QueryInterface(retrieveReShadeBase,
++                                            reinterpret_cast<void **>(base.GetAddressOf()))) && base) {
++            check(base.As(&native));
++            value = native.Get();
++        }
++        ComPtr<IUnknown> canonical;
++        check(value->QueryInterface(IID_PPV_ARGS(&canonical)));
++        return canonical;
++    };
++    if (identity(owner.Get()).Get() != identity(device).Get())
++        throw std::invalid_argument("Different D3D12 device");
+ }
+ 
+ static bool ready(FxD3D12 *fx, U slot, ID3D12Fence *fence, UINT64 value) {

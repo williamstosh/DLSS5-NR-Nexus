@@ -1,0 +1,149 @@
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+Rebuilds audited Frayxel 0.8.1 D3D12 source and a compatibility variant.
+.DESCRIPTION
+Fetches only locked immutable source files, verifies every input, builds the
+unmodified target, and reuses the exact shader bundle for the audited device
+identity patch. Retains separate DLLs and a source/tool/build manifest.
+Does not overwrite official SDK, game files or packaging inputs. Different
+compiler versions/build paths need not produce identical PE bytes.
+#>
+[CmdletBinding()]
+param(
+    [string]$ToolRoot = '.local/shader-tools',
+    [string]$OutputDirectory = "tmp/frayxel-source-$([guid]::NewGuid().ToString('N'))",
+    [ValidateRange(1,16)][int]$Parallel = 4
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'project-paths.ps1')
+$lockPath = Join-Path $root 'host/frayxel-source-lock.json'
+$patchPath = Join-Path $root 'host/frayxel-device-identity.patch'
+$lock = Get-Content -Raw -LiteralPath $lockPath | ConvertFrom-Json
+if ($lock.schema -ne 1 -or $lock.sourceCommit -notmatch '^[a-f0-9]{40}$' -or
+    $lock.repository -cne 'https://github.com/shiquc/Frayxel-Frame-Generation') {
+    throw 'Unsupported Frayxel source lock.'
+}
+function Assert-Hash([string]$Path, [string]$Expected) {
+    if ((Get-FileHash -LiteralPath $Path).Hash -ine $Expected) { throw "Source/tool hash mismatch: $Path" }
+}
+Assert-Hash $patchPath $lock.patchSha256
+$toolDirectory = Resolve-NexusProjectPath -Root $root -Path $ToolRoot
+foreach ($tool in $lock.compiler.tools) { Assert-Hash (Join-Path $toolDirectory $tool.file) $tool.sha256 }
+$dxc = Join-Path $toolDirectory 'dxc.exe'
+$out = Resolve-NexusProjectPath -Root $root -Path $OutputDirectory
+if (Test-Path -LiteralPath $out) { throw 'Use an unused output directory for an isolated source build.' }
+[void][IO.Directory]::CreateDirectory($out)
+$src = Join-Path $out 'source'
+$build = Join-Path $out 'build'
+$work = Join-Path $out 'temp'
+foreach ($p in $src,$build,$work) { [void][IO.Directory]::CreateDirectory($p) }
+$previous = @($env:TEMP,$env:TMP,$env:TMPDIR)
+$vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+$vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Visual Studio 2022 C++ build tools required.' }
+$cmake = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
+$msbuild = Join-Path $vs 'MSBuild/Current/Bin/MSBuild.exe'
+$vcToolsVersion = (Get-Content -Raw -LiteralPath (Join-Path $vs 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt')).Trim()
+$cl = Join-Path $vs "VC/Tools/MSVC/$vcToolsVersion/bin/Hostx64/x64/cl.exe"
+function Identity([string]$Path) {
+    return [ordered]@{path=(Resolve-Path -LiteralPath $Path).Path;sha256=(Get-FileHash -LiteralPath $Path).Hash.ToLowerInvariant()}
+}
+function Invoke-CMake([string[]]$Arguments,[string]$LogName) {
+    $log = Join-Path $out $LogName
+    & $cmake @Arguments *> $log
+    if ($LASTEXITCODE -ne 0) {
+        Get-Content -LiteralPath $log -Tail 50 | Out-Host
+        throw "Frayxel CMake failed: $LogName"
+    }
+}
+Push-Location -LiteralPath $out
+try {
+    $env:TEMP=$env:TMP=$env:TMPDIR=$work
+    if ((Get-Location).Path -ne $out -or $env:TEMP -ne $work -or $env:TMP -ne $work -or $env:TMPDIR -ne $work) {
+        throw 'Unexpected source build paths.'
+    }
+    $origin = "https://raw.githubusercontent.com/shiquc/Frayxel-Frame-Generation/$($lock.sourceCommit)/"
+    foreach ($file in $lock.files) {
+        if ($file.path -notmatch '^[a-zA-Z0-9_./-]+$' -or $file.path.Split('/') -contains '..') {
+            throw "Invalid locked source path: $($file.path)"
+        }
+        $path = Resolve-NexusProjectPath -Root $root -Path (Join-Path $src $file.path)
+        if (!$path.StartsWith($src + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Source path escaped isolated tree.'
+        }
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+        Invoke-WebRequest -Uri ($origin + $file.path) -OutFile $path
+        Assert-Hash $path $file.sha256
+    }
+    $configure = @('-S',$src,'-B',$build,'-G',$lock.compiler.generator,'-A','x64',
+        "-DCMAKE_GENERATOR_INSTANCE=$vs","-DCMAKE_SYSTEM_VERSION=$($lock.compiler.windowsSdk)",
+        '-DFRAYXEL_D3D12=ON','-DBUILD_TESTING=OFF',"-DFX_DXC=$dxc")
+    $compile = @('--build',$build,'--config','Release','--target','frayxel_d3d12','--parallel',"$Parallel")
+    Invoke-CMake $configure 'configure.log'
+    Invoke-CMake $compile 'original.log'
+    $dll = Join-Path $build 'Release/frayxel_d3d12.dll'
+    $originalDir = Join-Path $out 'original'
+    [void][IO.Directory]::CreateDirectory($originalDir)
+    $original = Join-Path $originalDir 'frayxel_d3d12.dll'
+    Copy-Item -LiteralPath $dll -Destination $original
+    $bundle = Join-Path $build 'experiments/native_sdr/dxil.h'
+    $bundleIdentity = Identity $bundle
+
+    # Apply exactly the one locked context diff. Refuse an ambiguous or
+    # changed preimage instead of trying to adapt the hunk silently.
+    $lines = Get-Content -LiteralPath $patchPath
+    if (@($lines | Where-Object { $_ -match '^@@ ' }).Count -ne 1 -or
+        $lines[0] -cne '--- a/native/d3d12.cpp' -or $lines[1] -cne '+++ b/native/d3d12.cpp') {
+        throw 'Unexpected source compatibility patch shape.'
+    }
+    $hunk = @($lines | Select-Object -Skip 3)
+    $old = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('-') } |
+        ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
+    $new = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('+') } |
+        ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
+    $path = Join-Path $src 'native/d3d12.cpp'
+    $text = [IO.File]::ReadAllText($path)
+    if (!$text.Contains($old) -or $text.IndexOf($old) -ne $text.LastIndexOf($old)) {
+        throw 'The locked compatibility hunk no longer matches its source exactly.'
+    }
+    [IO.File]::WriteAllText($path,$text.Replace($old,$new),[Text.UTF8Encoding]::new($false))
+    Invoke-CMake $compile 'compat.log'
+    Assert-Hash $bundle $bundleIdentity.sha256
+    $variantDir = Join-Path $out 'compat'
+    [void][IO.Directory]::CreateDirectory($variantDir)
+    $variant = Join-Path $variantDir 'frayxel_d3d12.dll'
+    Copy-Item -LiteralPath $dll -Destination $variant
+    $originId=Identity $original
+    $variantId=Identity $variant
+    if ($originId.sha256 -eq $variantId.sha256) { throw 'Compatibility compile did not update the output.' }
+    $manifest = [ordered]@{
+        schema='nexus-frayxel-sdk081-source-variant/1'
+        sdkVersion=$lock.sdkVersion
+        sourceCommit=$lock.sourceCommit
+        variant=$lock.variant
+        sourceLock=(Identity $lockPath)
+        patch=(Identity $patchPath)
+        sourceDll=$originId
+        variantDll=$variantId
+        shaderBundle=$bundleIdentity
+        patchedSource=(Identity $path)
+        buildEvidence=@((Identity (Join-Path $out 'configure.log')),(Identity (Join-Path $out 'original.log')),
+            (Identity (Join-Path $out 'compat.log')))
+        compiler=[ordered]@{
+            cmake=(Identity $cmake)
+            msbuild=(Identity $msbuild)
+            cl=(Identity $cl)
+            dxc=@($lock.compiler.tools | ForEach-Object { Identity (Join-Path $toolDirectory $_.file) })
+            configure=$configure
+            compile=$compile
+        }
+    }
+    $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $out 'manifest.json') -Encoding UTF8
+    Write-Output (Join-Path $out 'manifest.json')
+} finally {
+    Pop-Location
+    $env:TEMP,$env:TMP,$env:TMPDIR=$previous
+}
