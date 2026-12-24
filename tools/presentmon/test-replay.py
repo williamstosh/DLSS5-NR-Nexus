@@ -52,7 +52,7 @@ def main():
                 assert fields[2:] == ["ready", "0"], line
         elif fields[1] == "P":
             chain, start = map(int, fields[2:4])
-            assert len(fields) == 8 and remaining == 0 and start > last.get(chain, 0), line
+            assert len(fields) in (8, 11) and remaining == 0 and start > last.get(chain, 0), line
             assert fields[4] in ("S", "D", "U"), line
             last[chain] = start
             remaining = display_count = int(fields[5])

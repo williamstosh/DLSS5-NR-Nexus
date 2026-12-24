@@ -73,11 +73,18 @@ its indicated number of D records.
 ~~~text
 NPM1 HELLO frequency pid
 NPM1 STATUS ready|denied|failed|lost|ended code_or_lost_count
-NPM1 P chain present_start_qpc S|D|U display_count hwnd present_mode
+NPM1 P chain present_start_qpc S|D|U display_count hwnd present_mode [pcl_token simulation_start_qpc tagged_input_qpc]
 NPM1 D chain present_start_qpc display_qpc B|G|R|U input_qpc raw_type H|O source layer present_id token phase count os_qpc
 ~~~
 
 * P: shown, discarded or unknown. Unknown outcome is not a discarded frame.
+  With PCL enabled, an optional timing tuple identifies the exact simulation
+  for a bracketed Present (input 0 means no matched ping). The dashboard uses
+  mean input-to-simulation time once per ping plus mean simulation-to-OS-flip
+  time across actual displayed phases; a ping on a discarded frame extends to
+  the next attributable displayed simulation. Both populations must exist
+  within the rolling four-second window. The independent input-to-physical-base
+  median remains a diagnostic, not the dashboard PC latency.
   HWND 0 and mode 0 mean unavailable. Multiple swapchains are not added together.
 * D: actual application frame, generated, repeated, or unknown. The raw type
   retains the PresentData enum. A nonzero token and 1-based phase come from a

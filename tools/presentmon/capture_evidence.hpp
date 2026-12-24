@@ -15,7 +15,8 @@ inline uint64_t frequency, watermark;
 using PresentKey = std::pair<uint64_t, uint64_t>;        // swap chain, DXGI start QPC
 using Plane = std::tuple<uint64_t, uint32_t, uint32_t>;  // adapter, VidPn source, layer
 struct Batch {
-  uint64_t ping{}, input{}, begin{};
+  uint64_t ping{}, input{}, begin{}, simulation{};
+  bool ambiguous_simulation{};
   uint32_t tid{}, count{};
   bool invalid{};
   struct Phase {
@@ -47,12 +48,17 @@ inline void ObserveInput(const EVENT_HEADER& h, uint32_t msg, uint32_t destinati
 }
 
 inline void ObserveMarker(const EVENT_HEADER& h, unsigned marker, uint64_t token, uint64_t value) {
-  if (!token || (marker != 8 && marker != 11 && marker != 12 && marker != 22)) {
+  if (!token || (marker != 0 && marker != 8 && marker != 11 && marker != 12 && marker != 22)) {
     return;
   }
   auto& b = batches[token];
   const auto qpc = static_cast<uint64_t>(h.TimeStamp.QuadPart);
   watermark = (std::max)(watermark, qpc);
+  if (marker == 0) {
+    if (b.simulation) b.ambiguous_simulation = true;
+    b.simulation = qpc;
+    return;
+  }
   if (marker == 8) {
     if (b.ping) {
       b.invalid = true;
@@ -123,7 +129,7 @@ inline void CaptureMarkers(EVENT_RECORD* event) {
   const auto record = DecodeMarker(event);
   if (record.kind == RecordKind::INPUT && pcl_enabled) {
     ObserveInput(event->EventHeader, static_cast<uint32_t>(record.message), static_cast<uint32_t>(record.destination));
-  } else if (record.kind == RecordKind::MARKER && ((record.marker == 8 && pcl_enabled) || record.marker == 11 || record.marker == 12 || record.marker == 22)) {
+  } else if (record.kind == RecordKind::MARKER && (((record.marker == 0 || record.marker == 8) && pcl_enabled) || record.marker == 11 || record.marker == 12 || record.marker == 22)) {
     ObserveMarker(event->EventHeader, static_cast<unsigned>(record.marker), record.token, record.value);
   }
 }
@@ -157,7 +163,7 @@ inline void Prune() {
   const auto cutoff = (watermark > frequency * 3 ? watermark - frequency * 3 : 0);
   std::erase_if(groups, [&](const auto& entry) { return entry.first.second < cutoff; });
   std::erase_if(group_candidates, [&](const auto& entry) { return entry.first.second < cutoff; });
-  std::erase_if(batches, [&](const auto& entry) { return (std::max)(entry.second.ping, entry.second.begin) < cutoff; });
+  std::erase_if(batches, [&](const auto& entry) { return (std::max)({entry.second.simulation, entry.second.ping, entry.second.begin}) < cutoff; });
   std::erase_if(open_phase, [](const auto& entry) { return !batches.contains(entry.second); });
 }
 }  // namespace nexus

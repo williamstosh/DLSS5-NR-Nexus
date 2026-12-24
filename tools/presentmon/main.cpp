@@ -188,7 +188,16 @@ void OnBuffer(PMTraceSession& session) {
     if (verified) {
       result = 'S';
     }
-    std::printf("NPM1 P %llu %llu %c %u %llu %d\n", key.first, key.second, result, displayed, (nr != native.end() && Submitted(nr->second) ? nr->second.hwnd : p.Hwnd), int(p.PresentMode));
+    std::printf("NPM1 P %llu %llu %c %u %llu %d", key.first, key.second, result, displayed, (nr != native.end() && Submitted(nr->second) ? nr->second.hwnd : p.Hwnd), int(p.PresentMode));
+    if (pcl_enabled && !multiple_senders && (result == 'D' || (reported.size() == 1 && reported.front().second))
+        && group != groups.end() && batches.contains(group->second.token)) {
+      const auto& g = group->second;
+      const auto& b = batches.at(g.token);
+      if (!b.invalid && !b.ambiguous_simulation && b.simulation && b.simulation <= key.second) {
+        std::printf(" %llu %llu %llu", g.token, b.simulation, g.input);
+      }
+    }
+    std::putchar('\n');
     if (replay_watermarks) {
       std::fprintf(stderr, "NPM1-WATERMARK %llu %llu %llu\n", key.first, key.second, watermark);
     }

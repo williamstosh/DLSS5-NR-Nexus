@@ -39,6 +39,10 @@ struct Metrics {
   std::optional<double> fps, one_percent_low, interval_p50_ms, interval_p95_ms, interval_p99_ms;
   // Cadence of typed, displayed base images, distinct from game-loop or simulation FPS.
   std::optional<double> displayed_base_fps, effective_multiplier, pcl_median_ms;
+  // PC Latency Stats: mean unique ping-to-simulation delay plus mean
+  // simulation-to-OS-display time for the selected output's actual frames.
+  std::optional<double> pcl_ms;
+  uint32_t pcl_input_samples = 0, pcl_output_samples = 0;
   // One real interval for a sampled trend, not a history reconstructed from repeated snapshots.
   uint64_t interval_begin_qpc = 0, interval_end_qpc = 0;
   std::optional<double> latest_interval_ms;
@@ -72,6 +76,7 @@ struct Display {
 
 struct Packet {
   uint64_t chain = 0, start = 0, hwnd = 0, newest = 0;
+  uint64_t pcl_token = 0, simulation = 0, input = 0;
   uint32_t expected = 0, received = 0;
   char outcome = 'U';
   Display first{};
@@ -173,13 +178,16 @@ class Aggregator {
 
     if (type == "P") {
       uint32_t mode = 0;
-      if (n != 8 || pending_.expected != pending_.received || fields[4].size() != 1) return failed();
+      if ((n != 8 && n != 11) || pending_.expected != pending_.received || fields[4].size() != 1) return failed();
       pending_ = {};
       pending_.outcome = fields[4][0];
       if ((pending_.outcome != 'S' && pending_.outcome != 'D' && pending_.outcome != 'U')
           || !Decimal(fields[2], &pending_.chain) || !Decimal(fields[3], &pending_.start) || !pending_.start
           || !Decimal(fields[5], &pending_.expected) || pending_.expected > MAX_DISPLAYS_PER_PRESENT
           || !Decimal(fields[6], &pending_.hwnd) || !Decimal(fields[7], &mode)) return failed();
+      if (n == 11 && (!Decimal(fields[8], &pending_.pcl_token) || !pending_.pcl_token
+          || !Decimal(fields[9], &pending_.simulation) || !pending_.simulation || pending_.simulation > pending_.start
+          || !Decimal(fields[10], &pending_.input) || pending_.input > pending_.start)) return failed();
       pending_.newest = pending_.start;
       // A registered COM identity can be a wrapper rather than the native ETW
       // swapchain. Retain window evidence (including conflicts), as well as the
@@ -344,6 +352,16 @@ class Aggregator {
       }
     };
     std::vector<uint64_t> intervals, latencies;
+    uint64_t last_input = 0;
+    std::vector<uint64_t> dropped_inputs;
+    double input_ticks = 0., display_ticks = 0.;
+    const auto note_input = [&](uint64_t sim, uint64_t input) {
+      if (input && input != last_input && sim >= input && input >= target_begin_qpc_) {
+        input_ticks += static_cast<double>(sim - input);
+        ++result.pcl_input_samples;
+        last_input = input;
+      }
+    };
     const auto begin_segment = [&]() {
       first_base = last_base = 0;
       base_intervals = 0;
@@ -375,6 +393,12 @@ class Aggregator {
         if (p.outcome == 'U') ++result.unresolved;
       }
       if (p.outcome != 'S' || !p.received) {
+        if (detailed && p.outcome == 'D' && p.input && p.input != last_input
+            && (dropped_inputs.empty() || dropped_inputs.back() != p.input)) {
+          dropped_inputs.push_back(p.input);
+        } else if (p.outcome != 'D') {
+          dropped_inputs.clear();
+        }
         reset_writer();
         if (p.outcome != 'D' || p.received) {
           incomplete_coverage = true;
@@ -501,6 +525,19 @@ class Aggregator {
         } else {
           active_token = 0;
         }
+        // FrameView's P2D endpoint is the OS flip, not a later scan/DPC.
+        // All correlated displayed phases use their originating simulation,
+        // but a latency ping contributes I2FS once, never once per generated frame.
+        if (detailed && p.simulation && d.token == p.pcl_token && d.os_stamp >= p.start
+            && p.simulation >= target_begin_qpc_ && (d.kind == 'G' || d.kind == 'B')) {
+          for (uint64_t input : dropped_inputs) {
+            if (input != p.input) note_input(p.simulation, input);
+          }
+          dropped_inputs.clear();
+          note_input(p.simulation, p.input);
+          display_ticks += static_cast<double>(d.os_stamp - p.simulation);
+          ++result.pcl_output_samples;
+        }
         ++result.displayed;
         if (d.hardware) ++result.hardware_displays;
         if (d.raw_kind != 'U') ++result.raw_role_displays;
@@ -564,6 +601,9 @@ class Aggregator {
     if (result.latest_complete_multiplier) result.latest_complete_group_source = group_source;
     result.pcl_samples = static_cast<uint32_t>(latencies.size());
     const auto ms = 1000.0 / static_cast<double>(frequency_);
+    if (result.pcl_input_samples && result.pcl_output_samples) {
+      result.pcl_ms = ms * (input_ticks / result.pcl_input_samples + display_ticks / result.pcl_output_samples);
+    }
     if (result.pcl_samples) {
       std::sort(latencies.begin(), latencies.end());
       const auto mid = latencies.size() / 2;

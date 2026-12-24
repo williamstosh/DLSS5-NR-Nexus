@@ -47,6 +47,23 @@ void Display(pm::Aggregator* a, uint64_t start, uint64_t display, char kind,
 
 int main() {
   pm::Aggregator a;
+  Start(&a);
+  Check(a.SubmitLine("NPM1 P 42 10000 S 1 700 1 4 8000 6000"), "tagged simulation captured for generated frame");
+  Display(&a, 10000, 20000, 'G', "H 0 1 41", 0, 42, " 4 1 2 15000");
+  Check(a.SubmitLine("NPM1 P 42 11000 S 1 700 1 4 8000 6000"), "same simulation for displayed base");
+  Display(&a, 11000, 24000, 'B', "H 0 1 42", 6000, 42, " 4 2 2 19000");
+  Check(a.SubmitLine("NPM1 P 42 25000 S 1 700 1 5 22000 0"), "subsequent simulation without input ping");
+  Display(&a, 25000, 32000, 'B', "H 0 1 43", 0, 42, " 5 1 1 28000");
+  const auto fg_pcl = a.Snapshot(33000);
+  Check(fg_pcl.pcl_input_samples == 1 && fg_pcl.pcl_output_samples == 3 && Near(fg_pcl.pcl_ms, 10.)
+            && Near(fg_pcl.pcl_median_ms, 18.),
+        "PCL averages input once plus OS display times for every phase, preserving distinct physical base latency");
+  Check(!a.Snapshot(33000, false).pcl_ms, "basic read skips PCL");
+  Start(&a);
+  Check(a.SubmitLine("NPM1 P 42 11000 D 0 700 1 1 8000 6000"), "ping landed on a discarded simulation");
+  Check(a.SubmitLine("NPM1 P 42 22000 S 1 700 1 2 18000 0"), "next displayed simulation");
+  Display(&a, 22000, 31000, 'B', "H 0 1 51", 0, 42, " 2 1 1 28000");
+  Check(Near(a.Snapshot(33000).pcl_ms, 22.), "extend discarded ping to next displayed simulation");
   a.Reset(123, 42);
   Check(!a.SubmitLine("NPM1 HELLO 1000000 999") && !a.Snapshot(10).attributed, "another filtered PID rejected");
   Start(&a);
