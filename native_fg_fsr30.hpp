@@ -265,7 +265,10 @@ inline void Install(HMODULE module) {
 inline void Sweep() {
   layers.Sweep();
   effects.Sweep();
-  RuntimeLock lock(runtime_mutex);
+  // A ReShade device callback may hold its device lock while another thread
+  // holds runtime_mutex inside NGX. Stale contexts can wait for the next scan.
+  RuntimeTryLock lock(runtime_mutex);
+  if (!lock.owns_lock()) return;
   std::erase_if(contexts, [](const auto& pair) {
     if (effects.Find(pair.second.module, pair.second.generation).module) return false;
     fg::input::route.Forget(Source::FSR_30_FG, pair.first);

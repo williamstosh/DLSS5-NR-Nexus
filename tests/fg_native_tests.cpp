@@ -4099,6 +4099,33 @@ int main(int argc, char** argv) {
 
 int RunNativeOwnerIdleTest() {
   try {
+    // Device creation can scan modules while a render thread owns the NR runtime.
+    // The scan must return; the next uncontended scan must still retire stale FG contexts.
+    {
+      constexpr uintptr_t stale_context = 0x14;
+      namespace ffx = native::native_fg_input::ffx;
+      namespace fsr30 = native::native_fg_input::fsr30;
+      bool deferred = false;
+      std::future<void> scan;
+      {
+        renodx::addons::dlss5::RuntimeLock render_lock(native::runtime_mutex);
+        ffx::contexts.emplace(stale_context, ffx::Context{});
+        fsr30::contexts.emplace(stale_context, fsr30::Context{});
+        scan = std::async(std::launch::async, [] {
+          ffx::Sweep();
+          fsr30::Sweep();
+        });
+        deferred = scan.wait_for(std::chrono::seconds(2)) == std::future_status::ready
+                   && ffx::contexts.contains(stale_context) && fsr30::contexts.contains(stale_context);
+      }
+      scan.get();
+      ffx::Sweep();
+      fsr30::Sweep();
+      Check(deferred, "native FG module sweep does not wait for the NR runtime in a device callback");
+      Check(!ffx::contexts.contains(stale_context) && !fsr30::contexts.contains(stale_context),
+            "next native FG module sweep retires both stale contexts");
+    }
+
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
