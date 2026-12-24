@@ -110,6 +110,31 @@ class Window {
   }
 
   WindowResult Prepare(const WindowFrameDx12* source, WindowReceiptDx12* receipt) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto result = PrepareSource(source, receipt);
+    if (frayxel_ && xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelWindowPrepare", TraceLoggingLevel(5),
+          TraceLoggingUInt32(static_cast<uint32_t>(result), "Result"),
+          TraceLoggingBool(source && source->enabled, "InputEnabled"),
+          TraceLoggingBool(source && source->media.identified, "Media"),
+          TraceLoggingBool(source && source->discontinuity, "Reset"),
+          TraceLoggingUInt64(source ? source->source_epoch : 0, "Epoch"),
+          TraceLoggingUInt64(source ? source->source_sequence : 0, "Sequence"),
+          TraceLoggingPointer(source ? source->complete_base : nullptr, "Base"),
+          TraceLoggingPointer(source ? source->producer_fence : nullptr, "SourceFence"),
+          TraceLoggingUInt64(source ? source->producer_value : 0, "SourceValue"),
+          TraceLoggingUInt32(maximum_, "Capacity"), TraceLoggingBool(session_->Unavailable(), "SessionUnavailable"),
+          TraceLoggingInt32(static_cast<int32_t>(status_.sdk_return_code), "LastResult"),
+          TraceLoggingBool(pending_.frame.enabled, "Queued"));
+    }
+    return result;
+#else
+    return PrepareSource(source, receipt);
+#endif
+  }
+
+ private:
+  WindowResult PrepareSource(const WindowFrameDx12* source, WindowReceiptDx12* receipt) noexcept {
     if (source == nullptr || receipt == nullptr) return WindowResult::INVALID_INPUT;
     if (frayxel_ && pending_.frame.enabled) {
       frayxel_->End(nullptr, 0, false);
@@ -251,6 +276,7 @@ class Window {
     return receipt->result = WindowResult::READY;
   }
 
+ public:
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept {
     if (flags & DXGI_PRESENT_TEST) return chain_->Present(sync, flags);
     if (!receipt) return E_POINTER;
@@ -351,6 +377,12 @@ class Window {
   }
 
   void Disable() noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (frayxel_ && xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelWindowDisable", TraceLoggingLevel(5),
+                        TraceLoggingBool(pending_.frame.enabled, "PreviouslyQueued"));
+    }
+#endif
     if (frayxel_) {
       frayxel_->End(nullptr, 0, false);
       frayxel_->Invalidate();
