@@ -232,7 +232,7 @@ struct Runtime {
     dlss_game_admitted_model = model;
     dlss_game_capability.reset();
     if (!model || !sdk_max || *sdk_max == UINT32_MAX) return;
-    const auto maximum = (std::min)({5u, *sdk_max, model_max});
+    const auto maximum = StreamlineMaximumGenerated(*sdk_max, model_max);
     dlss_game_capability = maximum ? Capability{Support::SUPPORTED, Reason::NONE, maximum,
         dynamic ? (*dynamic ? Support::SUPPORTED : Support::UNSUPPORTED) : Support::UNKNOWN}
         : Capability{Support::UNSUPPORTED, Reason::DEVICE_OR_RUNTIME};

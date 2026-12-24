@@ -48,6 +48,12 @@ struct Recommendation {
   uint32_t multiplier;
 };
 
+// The effective capacity cannot exceed either the admitted model or the SDK.
+// Streamline's public API supports at most five generated frames per base.
+constexpr uint32_t StreamlineMaximumGenerated(uint32_t sdk_maximum, uint32_t model_maximum = 5u) {
+  return (std::min)({5u, sdk_maximum, model_maximum});
+}
+
 constexpr bool Offers(Algorithm algorithm, Method method) {
   if (method == Method::FSR) return algorithm == Algorithm::FSR;
   if (algorithm == Algorithm::FSR) return false;

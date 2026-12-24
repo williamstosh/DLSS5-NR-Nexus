@@ -14,6 +14,7 @@
 #include <string_view>
 #include <utility>
 
+#include "../fg_route_recommendation.hpp"
 #include "dlss_mfg_live_rate.hpp"
 #include "xefg_streamline_host.hpp"
 #include "xefg_streamline_provider.hpp"
@@ -150,11 +151,13 @@ class Session {
     return frame;
   }
 
-  void UpdateRate(dlss_mfg::LiveRateStatus* rate, const Submission& submission, HRESULT result) const noexcept {
+  void UpdateRate(dlss_mfg::LiveRateStatus* rate, const Submission& submission, HRESULT result,
+                  uint32_t admitted_model_maximum = 5u) const noexcept {
     const auto& presentation = submission.host;
     const bool was_dynamic = rate->dynamic.enabled || rate->driver_override;
     rate->dynamic_supported = host.SupportsDynamic();
-    rate->device_max_generated = static_cast<uint8_t>((std::min)(host.MaximumInterpolations(), 5u));
+    rate->device_max_generated = static_cast<uint8_t>(
+        fg_route_recommendation::StreamlineMaximumGenerated(host.MaximumInterpolations(), admitted_model_maximum));
     rate->dynamic_capability_known = host.KnowsDynamicSupport();
     rate->capability_mark = 0xd6;
     rate->dynamic = presentation.dynamic;

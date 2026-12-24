@@ -79,6 +79,18 @@ void Run(Check check) {
   check(actual.StreamlineCapability(2).support == rec::Support::SUPPORTED
             && actual.StreamlineCapability(0).support == rec::Support::UNKNOWN,
         "private Streamline keeps its own installed model and marked SDK capability");
+  check(rec::StreamlineMaximumGenerated(5u, 1u) == 1u
+            && rec::StreamlineMaximumGenerated(1u, 5u) == 1u
+            && rec::StreamlineMaximumGenerated(0u, 5u) == 0u
+            && rec::StreamlineMaximumGenerated(7u, 7u) == 5u,
+        "effective Streamline capacity is bounded by the admitted model, the SDK and the public API limit");
+  actual.dlss->model = 1;
+  actual.dlss_rate->device_max_generated = static_cast<uint8_t>(rec::StreamlineMaximumGenerated(5u, 1u));
+  const rec::RouteCapabilities bounded{.streamline = actual.StreamlineCapability(1)};
+  check(rec::Check(rec::Algorithm::XESS, rec::Method::STREAMLINE, bounded, {.multiplier = 2}).support == rec::Support::SUPPORTED
+            && rec::Check(rec::Algorithm::XESS, rec::Method::STREAMLINE, bounded, {.multiplier = 3}).support == rec::Support::UNSUPPORTED,
+        "private XeSS reports its admitted 2x limit rather than the host's 6x limit");
+  actual.dlss->model = 2;
   actual.dlss_rate->capability_mark = 0;
   check(actual.StreamlineCapability(2).support == rec::Support::UNKNOWN,
       "private Streamline with an unmarked SDK capability remains unknown");

@@ -242,7 +242,7 @@ class Window {
     const auto result = session_->Present(chain_.Get(), sync, flags, frame.enabled ? &pending_ : nullptr, {}, &submission);
     const auto& actual = submission.host;
     if (lifecycle_) lifecycle_->Presented(result, xefg_ && submission.interpolated && actual.presented > 1);
-    session_->UpdateRate(&live_rate_.status, submission, result);
+    session_->UpdateRate(&live_rate_.status, submission, result, maximum_);
     if (frame.enabled) {
       // This is the SDK's presenting queue, also used for all reads and
       // rewrites of these slots. D3D12 DLSS-G orders that client queue; the
