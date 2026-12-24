@@ -394,6 +394,9 @@ class Stream {
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing_frequency_ = 0;
 #endif
+#if defined(NR_NEXUS_DEV_CONTROL)
+    traced_device_failure_ = false;
+#endif
     stream_space_ = space;
     kind_ = type;
     return true;
@@ -518,6 +521,28 @@ class Stream {
       recorded = api_.record(handle_, &input, &result);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (trace_enabled) {
+      if (recorded < 0 && !traced_device_failure_) {
+        // GetDevice may return a different COM face for wrapped commands,
+        // their input, and the creation queue, even on the same adapter.
+        const auto report = [&](ID3D12DeviceChild* child, const char* role) {
+          if (!child) return;
+          ComPtr<ID3D12Device> exposed;
+          if (FAILED(child->GetDevice(IID_PPV_ARGS(&exposed)))) return;
+          ComPtr<IUnknown> identity;
+          exposed.As(&identity);
+          const auto luid = exposed->GetAdapterLuid();
+          TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelDeviceFace", TraceLoggingLevel(5),
+                            TraceLoggingString(role, "Role"), TraceLoggingPointer(child, "Object"),
+                            TraceLoggingPointer(exposed.Get(), "Device"), TraceLoggingPointer(identity.Get(), "IUnknown"),
+                            TraceLoggingPointer(Native(exposed.Get()), "Unwrapped"),
+                            TraceLoggingUInt32(luid.LowPart, "LuidLow"), TraceLoggingInt32(luid.HighPart, "LuidHigh"));
+        };
+        report(lane_.Get(), "sdk_queue");
+        report(list, "record_list");
+        report(input.current, "sdk_input");
+        if (count) report(input.outputs[0], "sdk_output");
+        traced_device_failure_ = true;
+      }
       TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelSourceBatch", TraceLoggingLevel(5),
           TraceLoggingPointer(this, "Producer"),
           TraceLoggingUInt64(epoch_, "Epoch"), TraceLoggingUInt64(seq_, "Sequence"),
@@ -587,6 +612,9 @@ class Stream {
   D3D12_COMMAND_LIST_TYPE kind_ = D3D12_COMMAND_LIST_TYPE_DIRECT;
   DXGI_FORMAT verified_format_ = DXGI_FORMAT_UNKNOWN;
   bool typed_output_supported_ = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool traced_device_failure_ = false;
+#endif
   bool reset_ = true, unsealed_ = false;
 };
 }  // namespace renodx::addons::dlss5::temporal_backend::frayxel
