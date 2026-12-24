@@ -406,6 +406,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<ID3D12Resource> pending_application_color;
   FrontendSlot* unfenced_slot = nullptr;
   ComPtr<ID3D12Resource> unfenced_application, unfenced_physical;
+  bool host_gui_baked_color = false;
   HostGuiObservationDx12 host_gui_observation;
   HostGuiLeaseDx12 host_gui_capture;
 
@@ -468,6 +469,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       UINT vfg_size = sizeof(vfg_version);
       nvidia_vfg_output = SUCCEEDED(swapchain->GetPrivateData(backend::NVIDIA_VFG_PHYSICAL_OUTPUT, &vfg_size, &vfg_version))
           && vfg_size == sizeof(vfg_version) && vfg_version == backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION;
+      uint32_t baked_version = 0;
+      UINT baked_size = sizeof(baked_version);
+      host_gui_baked_color = SUCCEEDED(swapchain->GetPrivateData(backend::HOST_GUI_BAKED_COLOR_DXGI, &baked_size, &baked_version))
+          && baked_size == sizeof(baked_version) && baked_version == backend::HOST_GUI_BAKED_COLOR_DXGI_VERSION;
       if (require_nvidia_vfg && !nvidia_vfg_output) return;
       if (nvidia_vfg_output && functions.present == nullptr) return;
       if (nvidia_vfg_output) UpdateFullscreenMode(exclusive);
@@ -661,9 +666,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         .source = {.buffer_generation = generation.load(std::memory_order_relaxed), .application_attempt = application_attempt},
         .queue = reinterpret_cast<uintptr_t>(draw.queue), .application_color = reinterpret_cast<uintptr_t>(draw.complete_base),
         .buffer_index = draw.buffer_index};
-    // The filter consumes the composited B. An unfiltered clean scene and
-    // layer cannot describe that output, even at the same resolution.
-    if (video != nullptr) return 0;
+    // This producer consumes the complete B; the stock host GUI still
+    // draws into that application image, not an independent layer.
+    if (video != nullptr || host_gui_baked_color) return 0;
     if (draw.complete_base == nullptr || draw.queue == nullptr || host_gui_capture.reader != nullptr
         || description.Format != (nvidia_vfg_output ? application_format : PresentationFormat(application_format))) return 0;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
@@ -1384,7 +1389,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         frame.enabled = false;
         ready = false;
       }
-      if (nvidia_vfg_output || video != nullptr) {
+      if (nvidia_vfg_output || video != nullptr || host_gui_baked_color) {
         // Source callbacks can supply motion and timing but cannot replace
         // the resolved color or its producer with the original scene.
         frame.complete_base = complete_base;
@@ -1393,6 +1398,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         frame.producer_fence = fence.Get();
         frame.producer_value = slot.value;
         frame.color_space = color_space;
+        if (host_gui_baked_color) { frame.ui = nullptr; }
       }
       if (nvidia_vfg_output) {
         const bool supported_metadata = hdr_metadata_type == DXGI_HDR_METADATA_TYPE_NONE
@@ -1411,7 +1417,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         if ((flags & DXGI_PRESENT_RESTART) != 0) frame.discontinuity = true;
         const bool vfg_media = nvidia_vfg_output && frame.media.identified;
         // The host GUI observation describes this B. The source callback owns media timing and midpoint layers.
-        if (video != nullptr || !gui_drawn || vfg_media) {
+        if (video != nullptr || !gui_drawn || vfg_media || host_gui_baked_color) {
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else if (gui.ticket != 0 && host_gui_capture.ticket == gui.ticket && slot.host_gui.reader == nullptr
                    && gui.application_color == reinterpret_cast<uintptr_t>(application.Get()) && full_source

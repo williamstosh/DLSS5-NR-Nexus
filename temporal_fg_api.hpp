@@ -161,6 +161,10 @@ inline XeFGDx11CopyOrderControl TakeXeFGDx11CopyOrderControl(IDXGISwapChain4* pr
 // Without this opt-in, the D3D11 frontend supplies a separate pre-GUI scene.
 inline constexpr GUID HOST_GUI_COMPLETE_BASE_DXGI{0x622bf73a, 0x3c56, 0x4fa1, {0xa4, 0x05, 0x9b, 0x32, 0x22, 0x77, 0x35, 0xf0}};
 inline constexpr uint32_t HOST_GUI_COMPLETE_BASE_DXGI_VERSION = 1;
+// The installed producer consumes the fully composed closed B. A separate
+// clean scene and UI layer are neither needed nor admissible as model input.
+inline constexpr GUID HOST_GUI_BAKED_COLOR_DXGI{0x79b7c886, 0xe18b, 0x4894, {0xae, 0x19, 0x37, 0x47, 0x87, 0xd5, 0x5b, 0xd3}};
+inline constexpr uint32_t HOST_GUI_BAKED_COLOR_DXGI_VERSION = 1;
 
 // This owner submits all reads of the borrowed host GUI inputs on the frontend
 // queue before returning a Prepare receipt with a first-read fence.

@@ -505,6 +505,7 @@ class Frontend final : public IDXGISwapChain4 {
   bool vfg_clean_borrow = false, host_clean_allocation_failed = false;
   ComPtr<ID3D11Texture2D> host_gui_input;
   ComPtr<ID3D11ShaderResourceView> host_gui_input_view;
+  bool host_gui_baked_color = false;
   bool host_gui_needs_clean_scene = true;
   bool host_gui_reads_end_in_prepare = false;
   uint64_t host_gui_draw_attempt = 0;
@@ -713,6 +714,9 @@ class Frontend final : public IDXGISwapChain4 {
     } else if (window_functions.prepare != &NexusTemporalPrepareWindowDx12) {
       uint32_t version = 0;
       UINT size = sizeof(version);
+      host_gui_baked_color = SUCCEEDED(physical->GetPrivateData(HOST_GUI_BAKED_COLOR_DXGI, &size, &version))
+          && size == sizeof(version) && version == HOST_GUI_BAKED_COLOR_DXGI_VERSION;
+      size = sizeof(version);
       host_gui_needs_clean_scene = FAILED(physical->GetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI, &size, &version))
                                   || size != sizeof(version) || version != HOST_GUI_COMPLETE_BASE_DXGI_VERSION;
       size = sizeof(version);
@@ -1469,9 +1473,9 @@ class Frontend final : public IDXGISwapChain4 {
       return false;
     }
     host_gui_draw_attempt = application_attempt;
-    // Draw directly into the application base. The separate scene and layer
-    // would bypass the filter and may be on a different pixel grid.
-    if (video != nullptr) return false;
+    // Draw directly into the application base for a producer that consumes
+    // its already composited color. The ordinary host draw remains visible.
+    if (video != nullptr || host_gui_baked_color) return false;
     if (domain != nullptr) *domain = color_space;
     return true;
   }
@@ -1492,7 +1496,7 @@ class Frontend final : public IDXGISwapChain4 {
              || ((physical_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
                   || physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
                  && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) return false;
-    if (video != nullptr) {
+    if (video != nullptr || host_gui_baked_color) {
       host_gui_draw_attempt = application_attempt;
       return false;
     }
@@ -2059,6 +2063,16 @@ class Frontend final : public IDXGISwapChain4 {
           prepared = callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context);
         }
       }
+      if (host_gui_baked_color) {
+        // The source callback establishes identities and timing, not a
+        // second color or producer state for this already composited B.
+        input.complete_base = complete_base;
+        input.final_color = complete_base;
+        input.color_state = destination != nullptr ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COMMON;
+        input.producer_fence = producer_fence;
+        input.producer_value = producer_value;
+        input.ui = nullptr;
+      }
       if (video != nullptr) {
         // The full image already includes the host GUI. A partial redraw or a
         // separate application layer cannot describe the filtered output.
@@ -2075,7 +2089,13 @@ class Frontend final : public IDXGISwapChain4 {
         input.producer_fence = producer_fence;
         input.producer_value = producer_value;
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      bool producer_entered = false;
+#endif
       const auto prepare_window = [&] {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        producer_entered = true;
+#endif
         if (prepare_with_identity != nullptr) {
           prepare_with_identity(window_owner, &input, &pending_receipt,
               {pending_source.buffer_generation, pending_source.application_attempt});
@@ -2124,7 +2144,7 @@ class Frontend final : public IDXGISwapChain4 {
         if ((flags & DXGI_PRESENT_RESTART) != 0) {
           input.discontinuity = true;
         }
-        if (video != nullptr) {
+        if (video != nullptr || host_gui_baked_color) {
           prepare_window();
         } else if (host_gui_attempt == pending_source.application_attempt && full_source) {
           if (window_functions.prepare == &NexusTemporalPrepareWindowDx12) {
@@ -2158,6 +2178,21 @@ class Frontend final : public IDXGISwapChain4 {
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (timing != nullptr) {
         timing->prepare_end_qpc = xefg_stage_timing::Qpc();
+      }
+      if (host_gui_baked_color && xefg_stage_timing::Enabled()) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelDx11ProducerHandoff", TraceLoggingLevel(5),
+            TraceLoggingPointer(pending_source.application, "Frontend"),
+            TraceLoggingUInt64(pending_source.buffer_generation, "Generation"),
+            TraceLoggingUInt64(pending_source.application_attempt, "Attempt"),
+            TraceLoggingBool(prepared, "SourcePrepared"), TraceLoggingBool(input.enabled, "InputEnabled"),
+            TraceLoggingBool(producer_entered, "ProducerEntered"),
+            TraceLoggingBool(host_gui_draw_attempt == pending_source.application_attempt, "GuiDrawn"),
+            TraceLoggingBool(host_gui_attempt == pending_source.application_attempt, "SeparateGuiCaptured"),
+            TraceLoggingBool(full_source, "FullSource"), TraceLoggingBool(managed, "Managed"),
+            TraceLoggingBool(host_base, "HostBase"), TraceLoggingBool(input.ui != nullptr, "SeparateUi"),
+            TraceLoggingPointer(input.complete_base, "CompleteBase"), TraceLoggingPointer(input.final_color, "FinalColor"),
+            TraceLoggingUInt32(static_cast<uint32_t>(input.color_state), "ColorState"),
+            TraceLoggingUInt32(static_cast<uint32_t>(pending_receipt.result), "PrepareResult"));
       }
       if (window_functions.prepare == &NexusTemporalPrepareWindowDx12 && xefg_stage_timing::Enabled()) {
         // For this owner, the first-read receipt follows SDK Prepare, Execute and Signal.
