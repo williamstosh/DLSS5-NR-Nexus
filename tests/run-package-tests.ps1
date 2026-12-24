@@ -24,6 +24,9 @@ $taskCompanionPath = Join-Path (Split-Path $taskBinary -Parent) $taskCompanionNa
 $taskMonitorLock = Get-Content -LiteralPath (Join-Path $taskRoot 'tools/presentmon/upstream.lock.json') -Raw | ConvertFrom-Json
 $taskMonitorExe = 'NR-Nexus/monitor/nexus-presentmon.exe'
 $taskMonitorLicense = 'NR-Nexus/monitor/LICENSE-PresentMon.txt'
+$taskFrayxelLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/frayxel-lock.json') -Raw | ConvertFrom-Json
+$taskFrayxelDll = 'NR-Nexus/frayxel/frayxel_d3d12.dll'
+$taskFrayxelLicense = 'NR-Nexus/frayxel/LICENSE'
 $taskMonitorExePath = Join-Path (Split-Path $taskBinary -Parent) $taskMonitorExe
 # 仅在新项目的隔离输出下生成测试夹具；不替换真实输入或安装环境。
 . (Join-Path $PSScriptRoot 'test-support.ps1')
@@ -164,6 +167,7 @@ try {
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
+    $taskExpected += @($taskFrayxelDll, $taskFrayxelLicense)
     $taskExpected += @($taskXeFgExpected.Keys)
     $taskExpected += @($taskVfgExpected.Keys)
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
@@ -175,6 +179,7 @@ try {
         $taskEffectText -cnotmatch '(?m)#\s*include|^\s*pass\b') 'Invalid Present NR ordering marker.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
     $taskExpectedBinaries = @('Vulkan/Compatibility.ini', 'renodx-dlss5.addon64', 'dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName, $taskMonitorExe) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries += $taskFrayxelDll
     $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
@@ -244,6 +249,11 @@ try {
         $taskTemporalSummary.Depth.Missing -ceq 'fixed-plane' -and
         $taskTemporalSummary.Depth.ModelBundled -eq $false -and
         $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
+    foreach ($entry in @{ $taskFrayxelDll = $taskFrayxelLock.sha256; $taskFrayxelLicense = $taskFrayxelLock.licenseSha256 }.GetEnumerator()) {
+        $inputStream = $taskZip.GetEntry($entry.Key).Open()
+        try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($inputStream)) } finally { $inputStream.Dispose() }
+        Assert-Test ($hash -ceq $entry.Value) "Unexpected Frayxel asset: $($entry.Key)"
+    }
     $taskMonitorSummary = $taskTemporalSummary.PresentMon
     Assert-Test ($taskMonitorSummary.Version -ceq $taskMonitorLock.version -and
         $taskMonitorSummary.Commit -ceq $taskMonitorLock.commit -and
@@ -453,7 +463,7 @@ $taskMonitorFixture = Join-Path $taskOutput 'monitor-candidate'
 [void][IO.Directory]::CreateDirectory($taskMonitorFixture)
 $taskMonitorFixtureBinary = Join-Path $taskMonitorFixture 'renodx-dlss5.addon64'
 $taskCandidateDirectory = Split-Path $taskBinary -Parent
-foreach ($taskInput in @('renodx-dlss5.addon64', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)) {
+foreach ($taskInput in @('renodx-dlss5.addon64', $taskCompanionName, $taskFrayxelDll, $taskFrayxelLicense) + @($taskTemporalLock.redistributables | ForEach-Object package)) {
     Add-TestReadOnlyInputLink -Directory $taskOutput -Source (Join-Path $taskCandidateDirectory $taskInput) -Destination (Join-Path $taskMonitorFixture $taskInput)
 }
 $taskNegative.BinaryPath = $taskMonitorFixtureBinary
@@ -488,7 +498,7 @@ $taskFixture = Join-Path $taskOutput 'missing-quick-start-source'
 foreach ($taskDirectory in @('tools', 'host', 'distribution')) {
     [IO.Directory]::CreateDirectory((Join-Path $taskFixture $taskDirectory)) | Out-Null
 }
-foreach ($taskFile in @('tools/package.ps1', 'tools/local-core.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json',
+foreach ($taskFile in @('tools/package.ps1', 'tools/local-core.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json', 'host/frayxel-lock.json',
     'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $taskRoot $taskFile) -Destination (Join-Path $taskFixture $taskFile)
 }

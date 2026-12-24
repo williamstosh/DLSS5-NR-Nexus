@@ -121,6 +121,13 @@ try {
         # A clean ReShade installation searches the base directory for effects.
         & $taskCmake -E copy_if_different (Join-Path $taskRoot 'distribution/NR Nexus.fx') (Join-Path $taskBuild "$Configuration/NR Nexus.fx")
         if ($LASTEXITCODE -ne 0) { throw "NR Nexus.fx deployment failed: $LASTEXITCODE" }
+        $taskFrayxel = & (Join-Path $PSScriptRoot 'setup-frayxel.ps1')
+        $taskFrayxelDir = Resolve-NexusProjectPath -Root $taskRoot -Path (Join-Path $taskBuild "$Configuration/NR-Nexus/frayxel")
+        [void][IO.Directory]::CreateDirectory($taskFrayxelDir)
+        & $taskCmake -E copy_if_different $taskFrayxel (Join-Path $taskFrayxelDir 'frayxel_d3d12.dll')
+        if ($LASTEXITCODE -ne 0) { throw 'Frayxel runtime deployment failed.' }
+        & $taskCmake -E copy_if_different (Join-Path $taskRoot 'third_party/temporal/Frayxel/LICENSE') (Join-Path $taskFrayxelDir 'LICENSE')
+        if ($LASTEXITCODE -ne 0) { throw 'Frayxel license deployment failed.' }
         # The optional VFX wheel may be prepared after an otherwise up-to-date build.
         $taskVfxLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
         $taskVsr = $taskVfxLock.videoSuperResolution

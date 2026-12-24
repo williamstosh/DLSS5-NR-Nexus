@@ -1,0 +1,11 @@
+{
+  "sdkVersion": "0.8.1",
+  "revision": "c521d94e5938d9e748e6fac88414f76c2985f93e",
+  "archive": {
+    "url": "https://raw.githubusercontent.com/shiquc/Frayxel-Frame-Generation/c521d94e5938d9e748e6fac88414f76c2985f93e/packages/Frayxel-SDK-0.8.1-D3D12-win64.zip",
+    "sha256": "25F903D83629B5488B8F8951E44A3390D8A94F9458611D0BDFBB51ED838D2D1C"
+  },
+  "entry": "bin/x64/frayxel_d3d12.dll",
+  "sha256": "9F1662D03B877EC1F209044F492D76F17BCD29EB41F91A818CA42E0CE49C5552",
+  "licenseSha256": "0BCC5B82F1AFF5C8B380F990A13A3390D46C4EBDF8DC8756AB421E2F4A76148B"
+}

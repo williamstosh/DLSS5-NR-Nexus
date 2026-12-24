@@ -1,5 +1,10 @@
 # Third-party notices
 
+## Frayxel Frame Generation
+
+- Source: [shiquc/Frayxel-Frame-Generation](https://github.com/shiquc/Frayxel-Frame-Generation/tree/c521d94e5938d9e748e6fac88414f76c2985f93e). The production D3D12 SDK is v0.8.1; the archive and runtime hashes are recorded in [host/frayxel-lock.json](host/frayxel-lock.json).
+- License: MIT, Copyright (c) 2026 shiquc. The four original C ABI headers and [license](third_party/temporal/Frayxel/LICENSE) are preserved without modifications. The distribution includes the D3D12 runtime and license only; no models, demos or development tools.
+
 ## Intel PresentMon (portable display telemetry)
 
 - Source: [GameTechDev/PresentMon v2.6.1](https://github.com/GameTechDev/PresentMon/tree/v2.6.1), pinned to `95d0312ab564d89f4b98278a3501ba347259f6cb`.
