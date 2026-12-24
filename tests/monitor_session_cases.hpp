@@ -1720,6 +1720,54 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       const auto& unavailable = r::RefreshMonitorSnapshot(true).monitor;
       check(!unavailable.output_rates.accepted_output_fps && unavailable.summary.fps.empty(),
             "an unavailable legacy measurement withdraws the previous submission headline");
+      // A native shared Streamline group can have a real model recording
+      // and a driver submission count, but no exact SDK display-group delta.
+      // Consume the same-output real display group only when it agrees with
+      // the recorder's already identified model/count.
+      const auto saved_runtime_ui = r::present_streams.at(key).temporal_fg_ui;
+      const auto saved_application_time = r::present_streams.at(key).application_time_ns;
+      const auto publish_native = [&](std::optional<panel::DlssMfgChoice> model, bool stale = false) {
+        const addon::RuntimeLock lock(r::runtime_mutex);
+        auto& stream = r::present_streams.at(key);
+        stream.temporal_fg_owner = false;
+        stream.temporal_fg_ui = {.owner = panel::Owner::NEXUS_DLSS_MFG,
+            .dlss = model, .dlss_rate = backend::dlss_mfg::LiveRateStatus{.submitted = 2},
+            .dlss_game_streamline = true};
+        stream.application_time_ns = r::SteadyNowNs()
+            - (stale ? addon::output_framerate::PresenterCadence::STALE_NS + 1 : 0);
+      };
+      r::monitor_requested = true;
+      publish_native(panel::DlssMfgChoice{.model = 1, .multiplier = 2});
+      r::RefreshMonitorSnapshot(true);  // Rebind the real collector target to the game's owner.
+      measured.latest_complete_multiplier = 2;
+      set_measurement(measured);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm == "XeSS-FG",
+            "a complete native XeSS model recording and current matching displayed group confirm the model without an SDK group delta");
+      measured.latest_complete_multiplier = 3;
+      set_measurement(measured);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "a different measured group does not establish the recorded native model");
+      measured.latest_complete_multiplier = 2;
+      set_measurement(measured);
+      publish_native({});
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "display or driver submission alone cannot identify a native model");
+      publish_native(panel::DlssMfgChoice{.model = 1, .multiplier = 2}, true);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "expired native model evidence is not revived by a displayed count");
+      publish_native(panel::DlssMfgChoice{.model = 1, .multiplier = 2});
+      auto stale_model_display = measured;
+      stale_model_display.fresh = false;
+      set_measurement(stale_model_display);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "a stale display group cannot confirm the current native model");
+      {
+        const addon::RuntimeLock lock(r::runtime_mutex);
+        auto& stream = r::present_streams.at(key);
+        stream.temporal_fg_owner = true;
+        stream.temporal_fg_ui = saved_runtime_ui;
+        stream.application_time_ns = saved_application_time;
+      }
       pm::client::Stop();
       AcquireSRWLockExclusive(&feed.lock);
       feed.running = false;

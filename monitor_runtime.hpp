@@ -105,6 +105,7 @@ struct MonitorCadence {
   int64_t fsr_pacing_ns = 0;
   const char* fg_algorithm = nullptr;
   int64_t fg_algorithm_ns = 0;
+  uint32_t game_algorithm_multiplier = 0;
   struct VfgSample {
     uint64_t generation = 0;
     int64_t observed_ns = 0;
@@ -142,6 +143,7 @@ struct MonitorCadence {
     fsr_pacing_ns = 0;
     fg_algorithm = nullptr;
     fg_algorithm_ns = 0;
+    game_algorithm_multiplier = 0;
     vfg = {};
     xefg = {};
     pacing = {};
@@ -708,6 +710,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             // the selected menu model and accepted creation alone do not.
             using Owner = ui::independent_fg_panel::Owner;
             cadence.fg_algorithm = nullptr;
+            cadence.game_algorithm_multiplier = 0;
             const bool scheduled = actual.first_color_read_submitted && actual.generation_scheduled;
             switch (actual.owner) {
               case Owner::NEXUS_FSR:
@@ -757,11 +760,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 temporal_backend::dlss_mfg::LiveRateStatus{}));
             cadence.streamline_ns = stream->second.application_time_ns;
             // The shared-game observation only sets dlss after verified native
-            // evaluation or XeFG group evidence, not after a mere request.
-            if (actual.generated_submitted && actual.dlss
+            // execution or a complete XeFG recording on this output. Its model
+            // receipt is useful even when the SDK has no precise display count.
+            if (actual.dlss && actual.dlss->multiplier > 1
                 && actual.dlss->model < ui::independent_fg_panel::kDlssMfgModels.size()) {
               cadence.fg_algorithm = ui::independent_fg_panel::kDlssMfgModels[actual.dlss->model];
               cadence.fg_algorithm_ns = stream->second.application_time_ns;
+              cadence.game_algorithm_multiplier = actual.dlss->multiplier;
             }
           } else {
             cadence.ClearIndependentOutput();
@@ -857,6 +862,17 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                                             .detailed = true});
   }
   const auto& measured = external.metrics;
+  // Native Streamline may acknowledge the recording but omit its exact SDK
+  // display group. The same output's actual display receipt can confirm that
+  // recorded model/count, without upgrading a requested or submitted count.
+  if (!confirmed_algorithm && cadence.game_algorithm_multiplier > 1
+      && cadence.fg_algorithm && cadence.fg_algorithm_ns > 0
+      && now >= cadence.fg_algorithm_ns
+      && now - cadence.fg_algorithm_ns <= output_framerate::PresenterCadence::STALE_NS
+      && measured.fresh && measured.attributed && !measured.ambiguous
+      && measured.latest_complete_multiplier == cadence.game_algorithm_multiplier) {
+    confirmed_algorithm = cadence.fg_algorithm;
+  }
   output_rates.pcl_requested = external.requested;
   if (output_rates.pcl_requested && measured.fresh && measured.attributed) output_rates.pcl_ms = measured.pcl_ms;
   if (measured.state == presentmon::SourceState::DENIED || measured.state == presentmon::SourceState::FAILED) {
