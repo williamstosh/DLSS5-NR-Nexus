@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -85,6 +85,8 @@ $sources = [ordered]@{
     'standalone-camera'='standalone_camera_source_tests'
     'standalone-xefg'='standalone_xefg_owner_tests'
     'standalone-vfg'='standalone_vfg_window_tests'
+    'temporal-baked-gui-dx11'='temporal_fg_dx12_tests'
+    'temporal-baked-gui-dx12'='temporal_dxgi_frontend_tests'
     'standalone-depth-dx11'='standalone_depth_dx11_tests'
     'host-gui-dx12'='host_gui_dx12_tests'
     'temporal-submission'='temporal_guide_submission_tests'
@@ -105,7 +107,7 @@ $sources = [ordered]@{
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -notin @('vulkan-look-accumulation','dx11-present-native') -or $Suite -contains $_ })
@@ -446,10 +448,10 @@ foreach ($item in $Suite) {
         $arguments += "/I$ShaderIncludeDirectory"
         $link = @('d3d12.lib','dxgi.lib')
     }
-    if ($item -in @('standalone-vfg','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
+    if ($item -in @('standalone-vfg','standalone-xefg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
         $link += @('d3dcompiler.lib','user32.lib')
     }
-    if ($item -eq 'standalone-vfg') {
+    if ($item -in @('standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12')) {
         # The production DX11 frontend also compiles the shared FFX window entry points.
         $ffxApiInclude = [IO.Path]::GetFullPath($FidelityFxIncludeDirectory)
         $ffxSdk = Join-Path (Split-Path (Split-Path $ffxApiInclude -Parent) -Parent) 'sdk'
@@ -461,7 +463,7 @@ foreach ($item in $Suite) {
     }
     if ($item -in @('host-gui-dx12','standalone-xefg')) { $arguments += "/I$ShaderIncludeDirectory" }
     if ($item -eq 'lastgasp') { $arguments += "/I$HostRoot/external/json/include" }
-    if ($item -in @('standalone-xefg','standalone-vfg')) {
+    if ($item -in @('standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12')) {
         $intelSdkRoot = if ($NativeXeFgSdkRoot) { $NativeXeFgSdkRoot } else { Join-Path $SourceRoot '.local/temporal/intel-xess-v3.0.2' }
         if (-not (Test-Path -LiteralPath (Join-Path $intelSdkRoot 'inc/xess_fg/xefg_swapchain_d3d12.h'))) {
             throw "$item requires the pinned Intel XeSS public headers; prepare temporal dependencies first."
@@ -531,7 +533,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
-    if ($item -eq 'standalone-vfg') { $inputPaths += $vfgFfxLibraries }
+    if ($item -in @('standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12')) { $inputPaths += $vfgFfxLibraries }
     if ($item -eq 'foveated-nr' -or ($item -eq 'fg-native' -and $foveatedNrNative)) {
         $inputPaths += @('shaders/foveated_nr_probe.hlsl','shaders/foveated_nr_math.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
     }
@@ -987,6 +989,10 @@ foreach ($item in $Suite) {
                     }
                 }
             }
+        } elseif ($item -eq 'temporal-baked-gui-dx11') {
+            Invoke-TestProcess $exe $directory 'dx11-hdr-gui-baked' @('--dx11-hdr-gui-baked')
+        } elseif ($item -eq 'temporal-baked-gui-dx12') {
+            Invoke-TestProcess $exe $directory 'baked-gui' @('--baked-gui')
         } elseif ($item -eq 'temporal-media') {
             Invoke-TestProcess $exe $directory 'test' @('--cpu')
         } elseif ($item -eq 'temporal-opti-ffx') {
