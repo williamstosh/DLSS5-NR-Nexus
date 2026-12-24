@@ -344,6 +344,18 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     state->geometry = (state->anchor >= 0 && (initialize_geometry || state->apply_geometry || area_changed)
         ? PositionMonitorGeometry(previous, state->anchor, state->offset, work_pos, work_size, ui_scale)
         : ClampMonitorGeometry(previous, work_pos, work_size, ui_scale));
+    // The persisted geometry's base scale predates ImGui's global FontScale
+    // and DPI multipliers. Ensure three complete metric pairs fit in pixels,
+    // including padding and a potential vertical scrollbar.
+    const float minimum_width = (std::min)(work_size.x, (std::max)(320.f * ui_scale,
+        std::ceil(MeasureSummaryMetrics().Width(3) + ImGui::GetStyle().WindowPadding.x * 2.f
+            + ImGui::GetStyle().ScrollbarSize)));
+    if (state->geometry.size.x < minimum_width) {
+      state->geometry.size.x = minimum_width;
+      state->geometry = state->anchor >= 0
+          ? PositionMonitorGeometry(state->geometry, state->anchor, state->offset, work_pos, work_size, ui_scale)
+          : ClampMonitorGeometry(state->geometry, work_pos, work_size, ui_scale);
+    }
     const bool corrected = previous.position.x != state->geometry.position.x || previous.position.y != state->geometry.position.y
         || previous.size.x != state->geometry.size.x || previous.size.y != state->geometry.size.y
         || previous.ui_scale != state->geometry.ui_scale;
@@ -355,8 +367,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     ImGui::SetNextWindowSize(state->geometry.size,
                              geometry_applied ? ImGuiCond_Always : ImGuiCond_Appearing);
     ImGui::SetNextWindowSizeConstraints(
-        ImVec2((std::min)(320.f * ui_scale, work_size.x), (std::min)(120.f * ui_scale, work_size.y)),
-        work_size);
+        ImVec2(minimum_width, (std::min)(120.f * ui_scale, work_size.y)), work_size);
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoSavedSettings;
     if (fit_content) {
       flags |= ImGuiWindowFlags_NoScrollbar;
@@ -598,7 +609,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           }
         }
       }
-      const char* names[] = {"FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU", "1% LOW", "PCL"};
+      const char* names[] = {"FPS", "Displayed Frame Time", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU", "1% LOW", "PCL"};
       constexpr unsigned metric_count = static_cast<unsigned>(MonitorMetric::COUNT);
       constexpr uint32_t low_bit = 1u << static_cast<unsigned>(MonitorMetric::LOW_1PCT);
       constexpr uint32_t pcl_bit = 1u << static_cast<unsigned>(MonitorMetric::PCL);

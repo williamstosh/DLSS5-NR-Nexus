@@ -380,15 +380,62 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
       check(!has(ui::Tr("NR resolution")) && !has("67%"), "NR resolution is not a headline metric");
       if (width == 1000.f) {
         check(has("153") && has("6.6ms") && has("70.4ms") && has("100") && has("Streamline")
-                  && has(ui::Tr("Base")) && has("40") && has(ui::Tr("FT")) && has("10.2ms"),
+                  && has(ui::Tr("Base")) && has("40") && has(ui::Tr("DFT")) && has("10.2ms"),
               "a wide summary shows both full rows and the optional fourth column");
       } else if (width == 220.f) {
-        check(!has(ui::Tr("FT")) && !has(ui::Tr("Base")), "the fourth column yields to the three main columns");
+        check(!has(ui::Tr("DFT")) && !has(ui::Tr("Base")), "the fourth column yields to the three main columns");
       }
     }
   }
+  {
+    const auto saved_summary = summary_fields;
+    const float old_main = ImGui::GetStyle().FontScaleMain;
+    const float old_dpi = ImGui::GetStyle().FontScaleDpi;
+    const float saved_height = panel_height;
+    panel_height = 1400.f;
+    ImGui::GetStyle().FontScaleMain = 2.f;
+    ImGui::GetStyle().FontScaleDpi = 1.25f;
+    for (int language : {0, 13}) {
+      ui::SelectLanguage(language);
+      runtime::ui_language_choice = language + 1;
+      for (float width : {1000.f, 520.f, 320.f}) {
+        panel_width = width;
+        for (bool missing : {false, true}) {
+          summary_fields = saved_summary;
+          if (missing) {
+            summary_fields.fps = "0";
+            summary_fields.low.clear();
+            summary_fields.fg.clear();
+            summary_fields.pacing.clear();
+            summary_fields.pcl.clear();
+            summary_fields.gpu = "8.8ms";
+          }
+          frame(); frame();
+          const auto visible = [&](std::string_view value) {
+            return std::ranges::any_of(rendered_text, [&](const auto& item) {
+              return std::strstr(item.window->Name, "##nr_status_summary") && item.text == value
+                  && item.rect.Max.x <= item.window->InnerRect.Max.x + 1.f
+                  && item.rect.Max.y <= item.window->InnerRect.Max.y + 1.f;
+            });
+          };
+          check(visible(missing ? "0" : "153") && visible(missing ? "8.8ms" : "6.6ms")
+                    && visible(missing ? "—" : "70.4ms"),
+                "large global and DPI scale do not clip summary digits or true missing markers");
+          if (!missing) check(visible("100") && visible("4×") && visible("Streamline"),
+                              "all six primary metrics remain readable in the scaled settings panel");
+        }
+      }
+    }
+    summary_fields = saved_summary;
+    ImGui::GetStyle().FontScaleMain = old_main;
+    ImGui::GetStyle().FontScaleDpi = old_dpi;
+    panel_height = saved_height;
+    runtime::ui_language_choice = 1;
+    ui::SelectLanguage(0);
+    frame(); frame();
+  }
   ui::SelectLanguage(0);
-  check(ui::SummaryMetricColumns(1000.f) == 4 && ui::SummaryMetricColumns(190.f) == 3,
+  check(ui::SummaryMetricColumns(1000.f) == 4 && ui::SummaryMetricColumns(190.f) <= 3,
         "column count is determined by available width, independently of live readings");
   runtime::MonitorCadence cadence;
   ui::frame_metrics::Sample raw{.source = ui::frame_metrics::Source::PRESENT, .raw_interval_ms = 28.f,

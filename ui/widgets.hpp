@@ -277,37 +277,74 @@ inline SummaryMetricGeometry MeasureSummaryMetrics() {
       ImGui::CalcTextSize(Tr("NVIDIA driver")).x, ImGui::CalcTextSize(Tr("Intel SDK")).x,
       ImGui::CalcTextSize(Tr("Nexus pacing")).x, ImGui::CalcTextSize("AMD FSR").x});
   return {{(std::max)(pair("FPS", "9999"), pair("1%L", "9999")),
-      (std::max)(fg, pacing),
+      (std::max)(fg, (std::min)(pacing, font * 8.f)),
       (std::max)(pair("PCL", "999.9ms"), pair("NR", "999.9ms")),
-      (std::max)(pair("Base", "9999"), pair("FT", "999.9ms"))},
+      (std::max)(pair("Base", "9999"), pair("DFT", "999.9ms"))},
       fg, font * 1.15f, inner};
 }
 
-inline int SummaryMetricColumns(float available) {
+struct SummaryMetricLayout {
+  int columns = 3;
+  int groups = 3;
+  int lines = 2;
+  bool stacked = false;
+  float scale = 1.f;
+};
+
+inline float SummaryMetricBandWidth(const SummaryMetricGeometry& geometry, int columns, int groups) {
+  float widest = 0.f;
+  for (int first = 0; first < groups; first += columns) {
+    const int last = (std::min)(groups, first + columns);
+    float width = geometry.gap * (last - first - 1);
+    for (int col = first; col < last; ++col) width += geometry.widths[col];
+    widest = (std::max)(widest, width);
+  }
+  return widest;
+}
+
+inline SummaryMetricLayout PlanSummaryMetrics(float available) {
   const auto geometry = MeasureSummaryMetrics();
-  return available >= (std::max)(ImGui::GetFontSize() * 30.f, geometry.Width(4)) ? 4 : 3;
+  constexpr float min_scale = .82f;
+  if (available >= (std::max)(ImGui::GetFontSize() * 30.f, geometry.Width(4))) return {4, 4, 2, false, 1.f};
+  // Keep a full three-column monitor at normal widths. In an exceptionally
+  // narrow settings panel, flow the same groups onto the next band rather
+  // than cutting off digits or making the type illegibly small.
+  for (int columns : {3, 2, 1}) {
+    const float width = SummaryMetricBandWidth(geometry, columns, 3);
+    if (width * min_scale <= available) {
+      return {columns, 3, ((3 + columns - 1) / columns) * 2, false, (std::min)(1.f, available / width)};
+    }
+  }
+  // A single pair may not fit when the user uses very large global fonts.
+  // In that case its name and value occupy separate lines.
+  return {1, 3, 12, true, min_scale};
+}
+
+inline int SummaryMetricColumns(float available) {
+  return PlanSummaryMetrics(available).columns;
 }
 
 inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available) {
-  const int columns = SummaryMetricColumns(available);
-  auto geometry = MeasureSummaryMetrics();
+  const auto layout = PlanSummaryMetrics(available);
   StyleScope compact;
-  if (geometry.Width(columns) > available) {
-    compact.FontSize(ImGui::GetFontSize() * (std::max)(.72f, available / geometry.Width(columns)));
-    geometry = MeasureSummaryMetrics();
-  }
+  // PushFont takes the *unscaled* base size. Passing GetFontSize() applies
+  // ReShade's global font/DPI scaling a second time.
+  if (layout.scale < 1.f) compact.FontSize(BaseFontSize() * layout.scale);
+  const auto geometry = MeasureSummaryMetrics();
   const float limit = (std::max)(1.f, available);
-  const float fit = (std::min)(1.f, limit / geometry.Width(columns));
+  const float fit = (std::min)(1.f, limit / SummaryMetricBandWidth(geometry, layout.columns, layout.groups));
   std::array<float, 4> offsets{};
-  for (int index = 1; index < columns; ++index) {
-    offsets[index] = offsets[index - 1] + (geometry.widths[index - 1] + geometry.gap) * fit;
+  for (int index = 1; index < layout.groups; ++index) {
+    if (index % layout.columns != 0) offsets[index] = offsets[index - 1] + (geometry.widths[index - 1] + geometry.gap) * fit;
   }
   const auto origin = ImGui::GetCursorPos();
   const float line = ImGui::GetTextLineHeightWithSpacing();
   const auto cell = [&](int col, int row, const char* label, const std::string& value, const char* tip = nullptr) {
-    const ImVec2 at(origin.x + offsets[col], origin.y + row * line);
+    const int band = col / layout.columns;
+    const int row_offset = layout.stacked ? (band * 4 + row * 2) : (band * 2 + row);
+    const ImVec2 at(origin.x + offsets[col], origin.y + row_offset * line);
     const bool is_fg_number = col == 1 && row == 0 && !value.empty() && value.front() >= '0' && value.front() <= '9';
-    const float width = (is_fg_number ? geometry.fg_value_width : geometry.widths[col]) * fit;
+    const float width = layout.stacked ? limit : (is_fg_number ? geometry.fg_value_width : geometry.widths[col]) * fit;
     ImGui::SetCursorPos(at);
     ImGui::BeginGroup();
     const auto* name = CompactMetricLabel(label);
@@ -319,13 +356,18 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
       ImGui::TextUnformatted(name);
       ImGui::PopStyleColor();
     }
-    const float left = *name ? name_width + geometry.inner * fit : 0.f;
-    ImGui::SetCursorPos(ImVec2(at.x + (*name ? (std::max)(left, width - measured) : 0.f), at.y));
+    const float left = *name && !layout.stacked ? name_width + geometry.inner * fit : 0.f;
+    ImGui::SetCursorPos(ImVec2(at.x + (*name && !layout.stacked ? (std::max)(left, width - measured) : 0.f),
+                              at.y + (layout.stacked && *name ? line : 0.f)));
     const float space = (std::max)(0.f, width - left);
     ImGui::PushStyleColor(ImGuiCol_Text, *name && !value.empty() ? CurrentTheme().text_primary : CurrentTheme().text_secondary);
-    if (measured <= space) ImGui::TextUnformatted(display);
-    else if (space >= ImGui::CalcTextSize("...").x) ImGui::TextUnformatted(Ellipsize(display, space).c_str());
-    else ImGui::Dummy(ImVec2(0.f, ImGui::GetTextLineHeight()));
+    if (measured <= space || value.empty() || (value.front() >= '0' && value.front() <= '9')) {
+      ImGui::TextUnformatted(display);
+    } else {
+      // Textual statuses can be longer than a number. Keep a visible
+      // missing-count marker rather than presenting a clipped number.
+      ImGui::TextUnformatted(space >= ImGui::CalcTextSize("...").x ? Ellipsize(display, space).c_str() : "—");
+    }
     ImGui::PopStyleColor();
     ImGui::EndGroup();
     if (tip) ItemTooltip("%s", Tr(tip));
@@ -342,11 +384,11 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   cell(1, 1, "", fields.pacing, fields.fg_tip.c_str());
   cell(2, 0, "PCL", fields.pcl);
   cell(2, 1, "NR", fields.gpu, fields.gpu_tip);
-  if (columns == 4) {
+  if (layout.groups == 4) {
     cell(3, 0, "Base", fields.base);
-    cell(3, 1, "FT", fields.p95, "95% of displayed frame intervals are at or below this value (P95).");
+    cell(3, 1, "DFT", fields.p95, "Displayed Frame Time (P95): 95% of displayed frame intervals are at or below this value.");
   }
-  ImGui::SetCursorPos(ImVec2(origin.x, origin.y + line * 2.f));
+  ImGui::SetCursorPos(ImVec2(origin.x, origin.y + line * layout.lines));
   ImGui::Dummy(ImVec2(0.f, 0.f));
 }
 
@@ -369,7 +411,7 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
   const float title_width = (std::max)(1.f, available - action_width - gap);
   const float heading_height = ImGui::GetFrameHeight();
   const float height = ImGui::GetStyle().WindowPadding.y * 2.f + heading_height + ImGui::GetStyle().ItemSpacing.y
-      + ImGui::GetTextLineHeightWithSpacing() * 2.f;
+      + ImGui::GetTextLineHeightWithSpacing() * PlanSummaryMetrics(available).lines;
   char title[256];
   FormatCardTitle(title, sizeof(title), card);
   const char* short_title = title;
