@@ -1155,12 +1155,15 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && captured.settings.value(vfg_model.key, 0u) == 2u && runtime::kSetXeFGInterpolations.Get() == 1.f,
               "Frayxel quality round-trips with the DLSS MFG 6x request without changing the other engines");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=3\nNRDLSSMFGModel=3\n"
-                          "NRIndependentFGFrayxelQuality=2\nNRIndependentFG=1\nNRTemporalGuideEstimation=0\n").c_str(),
+                          "NRIndependentFGFrayxelQuality=2\nNRIndependentFG=1\nNRTemporalGuideEstimation=0\nNRDLSSMFGMultiplier=6\n").c_str(),
                         ui::ThemeId::CYBER_NEON);
         check(runtime::UsesFrayxelGenerator(runtime::kDlssMfgEngine)
                   && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
                   && runtime::frayxel_startup_quality.load() == 2u && !runtime::TemporalGuideEstimationEnabled(),
               "the Frayxel window adopts the selected quality with guide estimation disabled");
+        check(runtime::ReadFgRouteDemand(panel::Algorithm::FRAYXEL).multiplier == 6u
+                  && runtime::ReadFgRouteDemand(panel::Algorithm::FSR).multiplier == 2u,
+              "the installed five-algorithm demand cache independently preserves the Frayxel multiplier");
         runtime::kSetFrayxelQuality.Commit(1.f);
         check(runtime::frayxel_startup_quality.load() == 2u && runtime::kSetFrayxelQuality.Get() == 1.f,
               "changing the saved Frayxel quality does not change an installed window's quality");
