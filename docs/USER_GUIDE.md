@@ -219,6 +219,8 @@ Optical flow and depth estimation can remain off for VFG. The quality control ap
 
 **Frayxel (development preview).** Choose **Frayxel** under **FG algorithm**, enable frame generation and restart the game. Use **Nexus FG** for DX11 Bridge and Vulkan. With DX12, Nexus FG or compatible game inputs (DLSS-G, FSR FG, FSR 3.0 FG and XeSS-FG) can be selected. When the game owns Streamline, the compatible DLSS-G path retains its output session; the other supported inputs use Nexus Streamline output. Frayxel needs two consecutive complete color frames, so separate optical flow and depth estimation can remain off. **Frayxel quality** provides Standard (default), Balanced and Performance; restart to apply your choice. Start with Standard, then lower the quality if GPU generation time is too high. Nexus uses Streamline for output, including supported fixed and native Dynamic rates. The actual multiplier range follows the current window and device. This algorithm is not in the v2.1.0 release. The development target is RTX 20–50 series. On RTX 5090 D, Stray (DX11 Bridge, 4K HDR) displayed complete 3× groups in fixed mode and 2× groups selected by native Dynamic. RTX 20/30/40 hardware still needs player testing.
 
+**Testing on your GPU?** Note the game/API, GPU and driver, input, fixed rate or Dynamic cap, and the displayed rate and base FPS in the same scene. If possible, attach the Nexus diagnostic report plus a short FrameView capture while standing still and turning the camera.
+
 **Dynamic MFG**. With **NVIDIA Streamline** output on a compatible device, select **Dynamic** under **FG multiplier**. Streamline and a compatible NVIDIA driver select the rate for DLSS-G, XeSS-FG and NVIDIA VFG. Switch back to a fixed rate during play where supported. See the [v2.0.0 switch and latency measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en).
 
 - **Dynamic MFG** targets the current display’s refresh rate by default. You can set a different target in the NVIDIA app or RHI. With V-Sync active, Streamline ignores a custom target and aims near the refresh rate. The FPS limit controls the output ceiling separately.
@@ -1144,6 +1146,8 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项。旧版 RHI 的「NVIDIA VFG」是 Nexus 软件排帧；「NVIDIA DLSS MFG」中的 VFG 模型是 Streamline 排帧。两者不会相互替换，选软件 VFG 时保留 7×、8× 和 Auto 设置。
 
 **Frayxel（开发预览）。** 补帧算法选 **Frayxel**，开启补帧并重启游戏。DX11 Bridge 和 Vulkan 的补帧输入选 **Nexus FG**；DX12 可选 Nexus FG 或兼容的游戏原生输入（DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）。游戏自带 Streamline 的兼容 DLSS-G 路径保留原输出会话，其他受支持输入使用 Nexus Streamline 输出。Frayxel 只需要两张连续的完整颜色帧，可关闭独立光流和深度估算。「Frayxel 画质」可选标准（默认）、平衡、性能，切换后需重启。建议先用标准档；GPU 补帧耗时较高时，再尝试较低档位。由 Streamline 送显，支持的固定及原生动态倍率以当前窗口和设备能力为准。本算法尚未包含在 v2.1.0 正式版中，开发目标覆盖 RTX 20–50 系列。《迷失》（DX11 Bridge、4K HDR）已在 RTX 5090 D 实测：固定 3× 和原生动态选出的 2× 均完整显示。RTX 20/30/40 系列仍待对应显卡实测。
+
+**想反馈实测结果？** 请写明游戏与 API、显卡和驱动、补帧输入、固定倍率或动态上限，以及同场景的实显帧率和基础帧率。方便的话，附上 Nexus 诊断报告和一小段先静止、再转镜的 FrameView 记录。
 
 **动态多帧生成**。在兼容的设备上使用 **NVIDIA Streamline** 输出时，在**补帧倍率**中选**动态**。Streamline 与兼容的 NVIDIA 驱动会为 DLSS-G、XeSS-FG 和 NVIDIA VFG 选择倍率。受支持的路径可在游戏中切回固定档。参见 [v2.0.0 切档及延迟实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh)。
 
