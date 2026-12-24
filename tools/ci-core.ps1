@@ -429,8 +429,14 @@ try {
             Assert-TestArtifactPath $directory
             $resultPath = Join-Path $directory 'result.json'
             $inputsPath = Join-Path $directory 'inputs.json'
-            # Legacy config, constants and lifecycle runners do not all emit
-            # the current result and input manifests.
+            # Legacy runner receipts are validated by the same partial-All
+            # reader, including their original input/output hashes and logs.
+            if ($suite -cin @('config','constants','lifecycle') -and $partialAll -and
+                $directory -ieq (Read-ReleaseAllPassedSuite $partialAll $suite $partialVerified)) {
+                $ordinary[$suite] = $directory
+                $reusedSuites[$suite] = $directory
+                break
+            }
             $marker = Join-Path $directory 'artifact-lifecycle.json'
             if (!(Test-Path -LiteralPath $marker -PathType Leaf) -or
                 !(Test-Path -LiteralPath $resultPath -PathType Leaf) -or !(Test-Path -LiteralPath $inputsPath -PathType Leaf)) {

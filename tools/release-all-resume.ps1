@@ -106,6 +106,17 @@ function Test-ReleaseAllLog {
 function Test-ReleaseAllRunEvidence {
     param([string]$Directory, [string]$Suite, [string]$Commit)
     $path = Join-Path $Directory 'result.json'
+    if ($Suite -cin @('config','constants')) {
+        return (Test-ReleaseAllLog $Directory 'run.log' '^status=passed$')
+    }
+    if ($Suite -ceq 'preset-dialog') {
+        return (Test-ReleaseAllLog $Directory 'preset-dialog.stdout.log' '^[1-9][0-9]* checks, 0 failures; no dialog shown, no Explorer launched$')
+    }
+    if ($Suite -ceq 'lifecycle') {
+        $exit = Get-Content -LiteralPath (Join-Path $Directory 'host-exit.json') -Raw | ConvertFrom-Json -AsHashtable
+        return ($exit.exit_code -eq 0 -and
+            (Test-ReleaseAllLog $Directory 'host.stdout.log' '^[1-9][0-9]* checks, 0 failures; process exit naturally reclaims pinned DLLs$'))
+    }
     if ($Suite -ceq 'report') {
         return ((Test-ReleaseAllLog $Directory 'privacy.stdout.log' '^Report privacy and ZIP tests passed$') -and
             (Test-ReleaseAllLog $Directory 'upload-unit.stdout.log' '^Upload unit tests passed$') -and
@@ -145,6 +156,11 @@ function Test-ReleaseAllRunEvidence {
     if ($Suite -ceq 'update-lifecycle') {
         return (Test-ReleaseAllLog $Directory 'host-lifecycle.stdout.log' '^NR_RELEASE_PARITY online-update host_unload_nonblocking_rebuild_state=passed$')
     }
+    if ($Suite -ceq 'bridge-motion') {
+        return ($identity.cases -ccontains '' -and $identity.cases -ccontains 'ordinary-present-prequeue' -and
+            (Test-ReleaseAllLog $Directory 'warp.stdout.log' '^PASS motion GPU regression model_calls=[1-9][0-9]*$') -and
+            (Test-ReleaseAllLog $Directory 'warp-ordinary-present-prequeue.stdout.log' '^PASS case=ordinary-present-prequeue evidence=WARP\+MOCK dev=0 '))
+    }
     if ($Suite -ceq 'foveated-nr') {
         return (Test-ReleaseAllLog $Directory 'geometry-warp.stdout.log' '^PASS warp foveated guides ')
     }
@@ -166,7 +182,16 @@ function Read-ReleaseAllPassedSuite {
         $files = @(Get-ChildItem -LiteralPath $directory -Force -Recurse)
         if (@($files | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { return }
         $manifests = @($files | Where-Object { !$_.PSIsContainer -and $_.Name -like '*inputs.json' })
-        if (!$manifests.Count) { return }
+        if ($Suite -cin @('config','constants','preset-dialog')) {
+            # These existing runners record a path-to-SHA map, not inputs.json.
+            $map = Get-Content -LiteralPath (Join-Path $directory 'input-hashes.json') -Raw | ConvertFrom-Json -AsHashtable
+            $entries = @($map.GetEnumerator() | ForEach-Object { @{path=$_.Key;sha256=$_.Value} })
+            if (!(Test-ReleaseAllManifestInputs $entries $Verified $Origin)) { return }
+        } elseif (!$manifests.Count) { return }
+        if ($Suite -ceq 'lifecycle') {
+            $outputs = @(Get-Content -LiteralPath (Join-Path $directory 'outputs.json') -Raw | ConvertFrom-Json -AsHashtable)
+            if (!(Test-ReleaseAllManifestInputs $outputs $Verified $Origin)) { return }
+        }
         foreach ($manifest in $manifests) {
             $data = Get-Content -LiteralPath $manifest.FullName -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
             $entries = if ($data -is [Collections.IDictionary]) { $data['inputs'] } else { $data }
