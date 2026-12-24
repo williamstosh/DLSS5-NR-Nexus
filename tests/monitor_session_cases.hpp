@@ -1911,6 +1911,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
             "a stale Streamline receipt cannot confirm the active multiplier");
     }
     std::puts("PASS F11 Streamline groups evidence=MOCK dynamic driver-override base-only unknown stale");
+    std::puts("PASS Frayxel monitor evidence=MOCK actual-group base-only unknown stale");
     {
       const addon::RuntimeLock lock(r::runtime_mutex);
       r::present_streams.erase(key);

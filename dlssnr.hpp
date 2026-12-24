@@ -42270,6 +42270,10 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
       if (used && (!private_live || submitted)) {
         ImGui::TextWrapped("%s · %ux · Streamline", ui::Tr(panel::kDlssMfgModels.at(installed.model)),
                            vfg_group ? *actual.vfg_applied_multiplier : submitted.value_or(installed.multiplier));
+        if (installed.model == panel::kDlssMfgFrayxelModel) {
+          ui::RowLabel("Frayxel quality");
+          ImGui::TextUnformatted(ui::Tr(panel::kFrayxelQualityNames[frayxel_startup_quality.load(std::memory_order_acquire)]));
+        }
       } else if (base_only) {
         ImGui::TextWrapped("%s · 1x · %s", ui::Tr(panel::kDlssMfgModels.at(installed.model)), ui::Tr("Base frame only"));
       }

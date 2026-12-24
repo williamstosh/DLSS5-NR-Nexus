@@ -733,6 +733,10 @@ int main() {
         return 7;
       }
     }
+    for (const char* english : {"Frayxel", "Frayxel quality", "Standard", "Balanced", "Performance",
+                                "Frayxel uses consecutive color frames. Restart the game to apply the algorithm."}) {
+      if (!check_preset_translation(english)) return 7;
+    }
     for (const char* english : runtime_strings) {
       if (!check_preset_translation(english)) return 7;
       const bool technical_stage = std::string_view(english) == "Render"
@@ -787,6 +791,8 @@ int main() {
           {"Recorded working sizes", "已记录工作分辨率", "已記錄工作分辨率"},
           {"Last recorded model work: %ux%u", "最近记录的模型工作分辨率：%ux%u", "最近記錄的模型工作分辨率：%ux%u"},
           {"Quality", "画质", "畫質"},
+          {"Frayxel quality", "Frayxel 画质", "Frayxel 畫質"},
+          {"Standard", "标准", "標準"},
           {"Multi-Pass", "叠层", "疊層"},
           {"Advanced", "高级", "進階"},
           {"Manage profiles", "管理方案", "管理方案"},
