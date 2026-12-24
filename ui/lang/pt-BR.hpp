@@ -2511,6 +2511,7 @@ inline constexpr Translation kPtBr[] = {
     {"On", "Ligado"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "Modelo oficial: 1 passagem Render, modelo B, escala de 0.75, estilo padrão."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "Modelo oficial: 1 passagem Present, modelo B, escala de 0.67, estilo padrão."},
+    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "Modelo oficial: 1 passagem Present, modelo B, escala de 1.00, estilo padrão."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "Modelo oficial: Present A a 100% com estilo cinematográfico, depois Present B a 100% com estilo padrão; máscara de personagem 0.80 / 0.50."},
     {"Configured working ratio and current completed working dimensions when available.", "Escala de trabalho configurada e dimensões de trabalho da amostra atual concluída, quando disponíveis."},
 

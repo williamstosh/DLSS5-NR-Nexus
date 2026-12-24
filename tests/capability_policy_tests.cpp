@@ -151,18 +151,31 @@ int main() {
   check(capability::Query(vulkan_after).CanSubmit()
             && capability::Query(vulkan_after).working_sizes[0] == capability::Size{1920, 1080},
         "Vulkan native Present requires its own live consumer and output geometry");
-  for (const auto settings : {capability::EffectiveResolution{.follow_input = false, .scale = .67f},
-                              capability::EffectiveResolution{.follow_input = true, .scale = 1.f}}) {
-    vulkan.main_resolution = settings;
-    vulkan.mode = capability::GeometryMode::PREVIEW;
-    check(capability::Query(vulkan).configuration.reason == capability::Reason::INDEPENDENT_MODE_UNSUPPORTED,
-          "Vulkan rejects a new scaled or Follow Input request");
-    vulkan.mode = capability::GeometryMode::EXECUTION;
-    vulkan.applied_sizes = {{{861, 483}, {861, 483}}};
-    const auto legacy = capability::EvaluateGroup(vulkan, 0);
-    check(legacy.decision.CanSubmit() && legacy.working_sizes == inherited.working_sizes,
-          "Vulkan preserves full-size execution for a saved scaled or Follow Input request");
+  for (const auto mode : {capability::GeometryMode::PREVIEW, capability::GeometryMode::EXECUTION}) {
+    vulkan.mode = mode;
+    vulkan.main_resolution = {.follow_input = false, .scale = .67f};
+    const auto scaled_after = capability::EvaluateGroup(vulkan, 0);
+    check(scaled_after.decision.CanSubmit() && scaled_after.working_sizes[0] == capability::Size{1286, 723}
+              && scaled_after.working_sizes[1] == scaled_after.working_sizes[0],
+          "Vulkan After SR uses the rounded shared manual scale, independent of guide size");
+    vulkan_after.mode = mode;
+    vulkan_after.main_resolution = {.follow_input = false, .scale = .75f};
+    auto& present_geometry = vulkan_after.geometry[static_cast<unsigned>(stage::Stage::PRESENT)];
+    present_geometry = {.reference_width = 3840, .reference_height = 2160, .guide_width = 1920, .guide_height = 1080};
+    const auto scaled_present = capability::EvaluateGroup(vulkan_after, 0);
+    check(scaled_present.decision.CanSubmit() && scaled_present.working_sizes[0] == capability::Size{2880, 1620}
+              && scaled_present.working_sizes[1] == scaled_present.working_sizes[0]
+              && present_geometry.reference_width == 3840 && present_geometry.reference_height == 2160,
+          "Vulkan Present uses one model grid while preserving the full output reference");
   }
+  vulkan.main_resolution = {.follow_input = true, .scale = .67f};
+  vulkan.mode = capability::GeometryMode::PREVIEW;
+  check(capability::Query(vulkan).configuration.reason == capability::Reason::INDEPENDENT_MODE_UNSUPPORTED,
+        "Vulkan rejects a new Follow Input request");
+  vulkan.mode = capability::GeometryMode::EXECUTION;
+  const auto legacy = capability::EvaluateGroup(vulkan, 0);
+  check(legacy.decision.CanSubmit() && legacy.working_sizes == inherited.working_sizes,
+        "Vulkan preserves full-size execution for a saved Follow Input request");
   vulkan.main_resolution = {.follow_input = false, .scale = 1.f};
   vulkan.resolutions[0] = {.mode = 2, .scale = 1.f};
   vulkan.mode = capability::GeometryMode::PREVIEW;

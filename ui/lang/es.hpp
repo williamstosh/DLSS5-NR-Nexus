@@ -2511,6 +2511,7 @@ inline constexpr Translation kEs[] = {
     {"On", "Activado"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "Plantilla oficial: 1 pasada Render, modelo B, escala del 0.75, estilo predeterminado."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "Plantilla oficial: 1 pasada Present, modelo B, escala del 0.67, estilo predeterminado."},
+    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "Plantilla oficial: 1 pasada Present, modelo B, escala del 1.00, estilo predeterminado."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "Plantilla oficial: Present A al 100% con estilo cinematográfico, después Present B al 100% con estilo predeterminado; máscara de personaje 0.80 / 0.50."},
     {"Configured working ratio and current completed working dimensions when available.", "Escala de trabajo configurada y dimensiones de trabajo de la muestra actual completada, cuando estén disponibles."},
 

@@ -560,12 +560,14 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 | Preset | Per-axis scale | Meaning |
 | --- | --- | --- |
 | **100%** | **100%** | Uses the full reference size. Does not enable DLAA or change the game's DLSS setting. |
-| **67%** (default) | **67%** | Reduced NR working size. |
+| **67%** (Balanced on DirectX) | **67%** | Reduced NR working size. Balanced on Vulkan uses 100%. |
 | 58% | **58%** | Further reduced NR working size. |
 | 50% | **50%** | Half width and height: roughly one quarter of the reference pixel count. Read GPU cost separately. |
 | Follow input | Per-axis minimum of valid guides and reference size | Without valid guides, uses the saved scale. Selecting Follow input preserves that scale and does not change the game's DLSS mode. |
 
 Scale applies to width and height; 50% is about one quarter of the pixels. Render uses the available render region, Upscaled the DLSS output region and Present the presented frame. Follow input disables the slider while retaining its value. Read current actual size in settings and history in Diagnostics.
+
+**Vulkan manual working resolution (development version).** Compatible Present and Upscaled paths accept a shared manual scale of 33–100%. For example, 75% of a 3840×2160 output processes NR at 2880×1620 and returns the edit to the full 3840×2160 frame. Balanced remains at 100%. Follow input, independent pass sizes and mixed stages remain unavailable on Vulkan; an older saved Follow input request continues to run at full size. Reduced-resolution in-game performance and visual quality are pending validation.
 
 **Foveated NR** is available from v1.0.0 and off by default. Enable it to preserve more detail in a chosen area and reduce NR work toward the edges. The spatial controls are separate from working resolution.
 
@@ -586,7 +588,7 @@ Game testing verified Foveated NR at a fixed 67% scale in The Witcher 3 (DX12) a
 
 The top summary shows FPS / NR GPU / FG / NR resolution, with labels above values and wrapping in narrow panels. NR resolution shows Pass 1's current working scale. Hover for its dimensions and the reference size at that hook point. Other values provide their source and multiplier calculation on hover. Resolution controls keep a compact automatic status, while important pause and error states stay visible. The add-on estimates FPS internally, without an extra FPS program. Frame caps and other workloads can prevent reaching the target. Your game, FG and frame-cap settings still apply.
 
-Adaptive sizing supports one processing stage on native DX12, including compatible same-size XeFG / native FG chains. Cross-stage chains, FG chains with different sizes retain manual resolution; Vulkan uses full output resolution. Automatic sizing pauses without a reliable output-rate source and keeps a legal size. Dynamic FG also needs matching game-frame counts; while those are unavailable, it pauses quality trials and collects samples, and estimated output FPS can still be shown. Editing settings and GPU A/B comparisons pause it. Compare detail and transitions while moving the camera, and check the displayed FPS when using frame caps.
+Adaptive sizing supports one processing stage on native DX12, including compatible same-size XeFG / native FG chains. Cross-stage chains, FG chains with different sizes retain manual resolution; Vulkan uses the saved manual scale where supported, without automatic sizing. Automatic sizing pauses without a reliable output-rate source and keeps a legal size. Dynamic FG also needs matching game-frame counts; while those are unavailable, it pauses quality trials and collects samples, and estimated output FPS can still be shown. Editing settings and GPU A/B comparisons pause it. Compare detail and transitions while moving the camera, and check the displayed FPS when using frame caps.
 
 Eligible native DX11 Bridge post-SR outputs use the same adaptive switch. Third-party D3D12 SR outputs continue through the D3D12 path. Existing configurations with automatic sizing enabled start adjusting once a reliable output and ready levels are available. Turning it off restores the saved manual upper limit. Bridge Render and ordinary DX11 Present retain manual sizing. Experimental features work in ordinary builds without a diagnostic control channel.
 
@@ -785,7 +787,7 @@ In The Witcher 3, two 4K Upscaled passes with FG off have been tested in game. T
 | Upscaled → Present | **Experimental**, off by default: native DX12 with DLSS SR/DLAA, exactly two Upscaled → Present passes, RR and FG off. Requires current-frame source, submission and queue proof; excludes Pre-FG, XeFG and automatic FG fallback. Prefer supported combinations for normal use. |
 | Upscaled → Pre-FG, Render → Present, three-stage chain | **Not supported yet.** DX11 mixed Present chains are unavailable too. |
 | Ray Reconstruction | Render automatically uses compatible Upscaled routing. |
-| Vulkan | Upscaled uses full output size. Full-size Present is available in compatible windows. Mixed stages and independent sizes remain unavailable. |
+| Vulkan | Upscaled and compatible Present keep the full output size. The development version supports a shared 33–100% manual NR scale (reduced-size in-game validation pending). Mixed stages, independent sizes and Render remain unavailable. |
 
 <a id="en-native-prefg-resolution"></a>
 Native Pre-FG different-sized pairs remain **BLOCKED / NO-GO**, unavailable for player setups; keep the experiment off. This is separate from supported Render → Upscaled with FG.
@@ -1442,10 +1444,12 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 #### 基础分辨率与上采样
 
+**Vulkan 手动工作分辨率（开发版）。** 兼容的 Present 与 Upscaled 支持统一 33–100% 手动比例。例如 3840×2160 输出选择 75%，NR 在 2880×1620 处理，编辑结果回写完整 3840×2160 画面。均衡仍为 100%。Vulkan 暂不支持跟随输入、各 Pass 独立尺寸或混合阶段；旧配置保存的跟随输入继续按全尺寸执行。降分辨率实机性能和画质待验收。
+
 | 预设 | 单轴比例 | 含义 |
 | --- | --- | --- |
 | **100%** | **100%** | 完整比例基准尺寸，不会选择 DLAA 或更改游戏 DLSS 设置。 |
-| **67%**（默认） | **67%** | 降低 NR 工作分辨率。 |
+| **67%**（DirectX 均衡） | **67%** | 降低 NR 工作分辨率；Vulkan 均衡为 100%。 |
 | 58% | **58%** | 进一步降低尺寸。 |
 | 50% | **50%** | 宽高各半，约为基准像素数四分之一，GPU 成本另看测量。 |
 | Follow input／跟随输入 | 有效 Guide 与参考尺寸逐轴取较小值 | 缺少有效 Guide 时使用先前保存的比例；选择跟随不会改写该比例，也不会更改游戏 DLSS 模式。 |
@@ -1471,7 +1475,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 顶栏依次显示「帧率／NR GPU／帧生成／NR 分辨率」，标签在上、数值在下，窄面板自动换行。NR 分辨率显示第 1 层当前实际工作比例。悬停可查看实际尺寸及对应介入点的基准，其他数值可查看来源和倍率计算方法。分辨率区保留紧凑自动状态，关键暂停／错误仍直接显示。估算在插件内完成，无需额外安装或运行帧率程序。限帧或其他负载可能使目标无法达到，游戏、FG 和限帧仍按玩家设置运行。
 
-自适应分辨率面向原生 DX12 的单个处理阶段，包括兼容的 XeFG／原生 FG 同尺寸链。跨阶段链和 FG 异尺寸继续使用手动分辨率；Vulkan 使用全输出尺寸。缺少可靠帧率来源时暂停自动并保留合法尺寸。动态 FG 还需匹配的游戏帧计数；信息不足时暂停试探并等待采样，估算输出帧率仍可显示。更改设置或 GPU A/B 对比期间暂停自动。建议在游戏中比较转动视角时的细节和切档观感；使用限帧时，也可核对显示的帧率。
+自适应分辨率面向原生 DX12 的单个处理阶段，包括兼容的 XeFG／原生 FG 同尺寸链。跨阶段链和 FG 异尺寸继续使用手动分辨率；Vulkan 沿用受支持的手动比例，不进行自动调节。缺少可靠帧率来源时暂停自动并保留合法尺寸。动态 FG 还需匹配的游戏帧计数；信息不足时暂停试探并等待采样，估算输出帧率仍可显示。更改设置或 GPU A/B 对比期间暂停自动。建议在游戏中比较转动视角时的细节和切档观感；使用限帧时，也可核对显示的帧率。
 
 符合条件的原生 DX11 Bridge 超分后输出可使用同一个自适应开关；第三方工具提供的 D3D12 SR 输出仍沿 D3D12 路径工作。已经开启自动的旧配置会在取得可靠输出和可用档位后开始调节，关闭自动即可恢复保存的手动上限。Bridge 的渲染介入点和普通 DX11 Present 仍沿手动设置处理。实验功能可在普通构建中使用，无需诊断控制通道。
 
@@ -1670,7 +1674,7 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 | Upscaled → Present | **实验性**，默认关闭；仅原生 DX12、DLSS SR／DLAA、两层 Upscaled → Present，关闭 RR 与 FG。还需当前帧来源、提交和队列证明；排除 Pre-FG、XeFG 和自动 FG 回退。常规使用优先上方组合。 |
 | Upscaled → Pre-FG、Render → Present、三阶段链 | **暂不支持**，DX11 跨 Present 混合链也不支持。 |
 | Ray Reconstruction | Render 自动使用兼容的 Upscaled 路径。 |
-| Vulkan | Upscaled 使用完整输出尺寸。兼容窗口也支持完整输出尺寸的 Present。混合阶段与独立尺寸暂不支持。 |
+| Vulkan | Upscaled 与兼容窗口 Present 保持完整输出尺寸。开发版支持统一 33–100% 手动 NR 比例（降分辨率实机待验）。混合阶段、独立尺寸及 Render 暂不支持。 |
 
 <a id="zh-native-prefg-resolution"></a>
 原生 Pre-FG 两层不同尺寸保持 **BLOCKED／NO-GO**，不可用于玩家配置，保留默认关闭；它与已支持的 Render → Upscaled 配合 FG 是不同组合。

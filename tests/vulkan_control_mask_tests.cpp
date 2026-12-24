@@ -292,6 +292,8 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     addon::motion_scale_y_multiplier = 1.f;
     addon::stack_passes = 1;
     addon::hook_point = addon::kHookUpscaled;
+    addon::nr_follow_input_res = false;
+    addon::nr_resolution_scale = 1.f;
     addon::preset = 1;
     addon::intensity = 1.f;
     addon::transfer_strength = 1.f;
@@ -974,14 +976,17 @@ struct RecoveryMock {
   VkImage game_output;
   VkBuffer readback;
   VkDeviceSize marker_offset;
-  std::array<uint64_t, 7> handle_tokens{};
-  std::array<NVSDK_NGX_Parameter*, 7> create_parameters{};
+  std::array<uint64_t, 16> handle_tokens{};
+  std::array<NVSDK_NGX_Parameter*, 16> create_parameters{};
   const char* borrowed_create_key = nullptr;
   size_t creates = 0;
   std::vector<NVSDK_NGX_Handle*> releases;
   std::vector<RecoveryEvaluate> evaluates;
   const NVSDK_NGX_Handle* fail_handle = nullptr;
   capability::Size last_grid;
+  capability::Size output_grid;
+  capability::Size mask_grid;
+  NVSDK_NGX_ImageViewInfo_VK mask_image{};
   float present_test_red = -1.f;
   struct SpatialEvaluation {
     std::array<NVSDK_NGX_ImageViewInfo_VK, 4> images{};
@@ -1056,6 +1061,14 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateRecoveryFeature(
   mock.evaluates.push_back({handle, addon::GetInt(parameters, "DLSSNR.Reset", -1)});
   mock.last_grid = {.width = addon::GetUInt(parameters, "DLSSNR.InputWidth"),
                     .height = addon::GetUInt(parameters, "DLSSNR.InputHeight")};
+  mock.output_grid = {.width = addon::GetUInt(parameters, "DLSSNR.OutputWidth"),
+                      .height = addon::GetUInt(parameters, "DLSSNR.OutputHeight")};
+  mock.mask_grid = {.width = addon::GetUInt(parameters, "DLSSNR.ControlMaskSubrectWidth"),
+                    .height = addon::GetUInt(parameters, "DLSSNR.ControlMaskSubrectHeight")};
+  void* mask = nullptr;
+  const_cast<NVSDK_NGX_Parameter*>(parameters)->Get("DLSSNR.ControlMask", &mask);
+  mock.mask_image = mask != nullptr ? static_cast<const NVSDK_NGX_Resource_VK*>(mask)->Resource.ImageViewInfo
+                                    : NVSDK_NGX_ImageViewInfo_VK{};
   using reshade::api::resource_usage;
   const reshade::api::resource image{vk_test::ApiHandle(neural->Resource.ImageViewInfo.Image)};
   const reshade::api::resource_view view{vk_test::ApiHandle(neural->Resource.ImageViewInfo.ImageView)};
@@ -1218,6 +1231,9 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
   addon::enabled = true;
   addon::stack_passes = 2;
   addon::hook_point = addon::kHookPresent;
+  addon::nr_follow_input_res = false;
+  addon::nr_resolution_scale = .75f;
+  mock.observe_spatial = true;
   addon::present_guides = addon::kPresentGuidesNever;
   addon::temporal_guide_estimation_enabled = true;
   addon::control_mask_enabled = false;
@@ -1240,7 +1256,7 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
     std::fill_n(scene, 3, linear ? .5f : 429.f / 1023.f);  // 40 nits.
   }
   const size_t pixel_bytes = (linear ? 8 : 4);
-  auto pixel = CreateHostBuffer(context, pixel_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  auto pixel = CreateHostBuffer(context, 2 * pixel_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
   void* rgba = nullptr;
   vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
       context.device, pixel.memory, 0, pixel.size, 0, &rgba), "map Vulkan marker sample");
@@ -1298,12 +1314,33 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
     const auto current = (marker ? attachment : sampled);
     list.barrier(1, &image, &current, &copy);
     const VkBufferImageCopy first{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {1, 1, 1}};
+    auto last = first;
+    last.bufferOffset = pixel_bytes;
+    last.imageOffset = {static_cast<int32_t>(extent.width - 1), static_cast<int32_t>(extent.height - 1), 0};
+    const VkBufferImageCopy regions[]{first, last};
     context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
-        slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pixel.buffer, 1, &first);
+        slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pixel.buffer, 2, regions);
     list.barrier(1, &image, &copy, &sampled);
     SubmitAndWait(context);
     uint64_t sample = 0;
     std::memcpy(&sample, rgba, pixel_bytes);
+    Check(std::memcmp(rgba, static_cast<const uint8_t*>(rgba) + pixel_bytes, pixel_bytes) == 0,
+          "Vulkan marker uniform edit covers both corners of the full output");
+    if (!mock.evaluates.empty()) {
+      const capability::Size expected{24, 18};
+      Check(mock.last_grid == expected && mock.output_grid == expected,
+            "Vulkan Present evaluates 75 percent input and output grids");
+      for (size_t index = 0; index < 2; ++index) {
+        const auto& model_image = mock.spatial.images[index];
+        const auto desc = device.get_resource_desc({vk_test::ApiHandle(model_image.Image)});
+        Check(model_image.Width == expected.width && model_image.Height == expected.height
+                  && desc.texture.width == expected.width && desc.texture.height == expected.height,
+              "Vulkan Present proxy and neural images use the actual reduced grid");
+      }
+      const auto desc = device.get_resource_desc(image);
+      Check(desc.texture.width == extent.width && desc.texture.height == extent.height,
+            "Vulkan Present retains the original full output image size");
+    }
     return std::pair{mock.evaluates.size(), sample};
   };
   const auto original = render(Mode::MARKER);
@@ -1422,6 +1459,8 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   addon::hooks_enabled = false;
   addon::enabled = true;
   addon::stack_passes = 1;
+  addon::nr_follow_input_res = false;
+  addon::nr_resolution_scale = 1.f;
   addon::control_mask_enabled = false;
   addon::look_mode = true;
   addon::look_accumulation_mode = 1;
@@ -1632,6 +1671,8 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
   addon::hooks_enabled = false;
   addon::enabled = true;
   addon::stack_passes = (foveated ? 1 : hdr_zero_prefix ? 2 : 3);
+  addon::nr_follow_input_res = false;
+  addon::nr_resolution_scale = (hdr_zero_prefix ? .75f : 1.f);
   addon::chained_temporal_history = true;
   addon::workset_free_policy = 0;
   addon::control_mask_enabled = false;
@@ -2184,8 +2225,13 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
     addon::nr_resolution_scale = .67f;
     const auto frozen = addon::vk::UpscaledExecutionInput(true);
     addon::stack_passes = 3;
-    Check(submitted_frame(nullptr, false, &frozen) == NrDeclineReason::kCount
-              && mock.evaluates.size() == 2 && read_configuration().group.count == 2,
+    mock.observe_spatial = true;
+    addon::control_mask_enabled = true;
+    addon::direct_runtime_requirements.file_version = "310.9.16.0";
+    for (unsigned frame = 0; frame < 4; ++frame) {
+      submitted_frame(nullptr, false, &frozen);
+    }
+    Check(mock.evaluates.size() == 2 && read_configuration().group.count == 2,
           "an in-flight Vulkan recording uses the frozen group after live Pass settings change");
     addon::stack_passes = 2;
     addon::stage_source_api = capability::Api::DX12;
@@ -2201,9 +2247,26 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
     Check(observed.group.stage == stage_plan::Stage::UPSCALED && observed.group.begin == 0
               && observed.group.count == 2 && observed.recorded_passes == 2
               && observed.geometry.reference_width == width && observed.geometry.reference_height == height
-              && mock.evaluates.size() == 2 && mock.last_grid == capability::Size{width, height}
+              && mock.evaluates.size() == 2 && mock.last_grid == capability::Size{11, 11}
+              && mock.output_grid == mock.last_grid
               && addon::hook_point.load() == addon::kHookPresent && addon::nr_resolution_scale.load() == .67f,
-          "saved Present and 67 percent use the inherited full two-pass grid without rewriting intent");
+          "saved Present and 67 percent use the inherited reduced two-pass grid without rewriting intent");
+    for (size_t index = 0; index < mock.spatial.images.size(); ++index) {
+      const auto& view = mock.spatial.images[index];
+      const auto desc = device.get_resource_desc({vk_test::ApiHandle(view.Image)});
+      const auto size = index < 2 ? 11u : width;
+      Check(view.Width == size && view.Height == size && desc.texture.width == size && desc.texture.height == size,
+            "Vulkan After SR proxy and output use reduced dimensions, native guides retain their actual grid");
+    }
+    Check(mock.mask_image.Image != VK_NULL_HANDLE && mock.mask_image.ImageView != VK_NULL_HANDLE,
+          "Vulkan After SR binds the requested ControlMask");
+    const auto mask_desc = device.get_resource_desc({vk_test::ApiHandle(mock.mask_image.Image)});
+    Check(mock.mask_grid == mock.last_grid && mock.mask_image.Width == 11 && mock.mask_image.Height == 11
+              && mask_desc.texture.width == 11 && mask_desc.texture.height == 11,
+          "Vulkan After SR ControlMask uses reduced model dimensions in both NGX parameters and backing image");
+    Check(!unchanged_output() && std::memcmp(pixels, pixels + output_size - pixel_size, pixel_size) == 0,
+          "Vulkan After SR uniform edit covers the full source rectangle");
+    addon::control_mask_enabled = false;
 
     addon::pass_resolution_mode[0] = 2u;
     submitted_frame(nullptr, true);

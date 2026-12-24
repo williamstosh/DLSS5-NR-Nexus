@@ -1290,7 +1290,8 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
   } else {
     const char* recipes[] = {
       "Official template: 1 Render pass, model B, scale 0.75, Default style.",
-      "Official template: 1 Present pass, model B, scale 0.67, Default style.",
+      FullBalancedResolution(1) ? "Official template: 1 Present pass, model B, scale 1.00, Default style."
+                                : "Official template: 1 Present pass, model B, scale 0.67, Default style.",
       "Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50."};
     ui::ItemTooltip("%s\n%s\n%s%s%s%s%s", SlotLabel(index).c_str(),
                   ui::Tr(state.slots[index].populated

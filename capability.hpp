@@ -165,10 +165,9 @@ inline GroupEvaluation EvaluateGroup(const Input& input, uint32_t group_index) {
       .decision = {.pass = group.begin, .group = group_index},
       .output_count = static_cast<uint32_t>(std::popcount(input.required_roles)) * input.source_outputs};
   if (input.api == Api::VULKAN) {
-    // Vulkan records on the full SR output rectangle. A stored base size
-    // request can fall back to that rectangle, but cannot be newly submitted.
-    if (input.mode == GeometryMode::PREVIEW
-        && (input.main_resolution.follow_input || std::abs(input.main_resolution.scale - 1.f) > 0.00001f)) {
+    // A stored Follow guide request still uses the full output on Vulkan.
+    // Explicit fixed scales select only the NR model's working rectangle.
+    if (input.mode == GeometryMode::PREVIEW && input.main_resolution.follow_input) {
       evaluation.decision.status = Status::UNSUPPORTED;
       evaluation.decision.reason = Reason::INDEPENDENT_MODE_UNSUPPORTED;
       return evaluation;
@@ -179,7 +178,9 @@ inline GroupEvaluation EvaluateGroup(const Input& input, uint32_t group_index) {
                                .pass = pass, .group = group_index};
         return evaluation;
       }
-      evaluation.working_sizes[pass] = {.width = geometry.reference_width, .height = geometry.reference_height};
+      evaluation.working_sizes[pass] = (input.main_resolution.follow_input
+          ? Size{geometry.reference_width, geometry.reference_height}
+          : ResolveWorkingSize(input.main_resolution, geometry));
     }
     return evaluation;
   }

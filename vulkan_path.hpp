@@ -3076,8 +3076,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   geometry = {.reference_width = width, .reference_height = height};
   const auto evaluated = capability::EvaluateGroup(input, 0);
   if (!evaluated.decision.CanSubmit()) return NrDeclineReason::kStageResolutionBackend;
-  width = evaluated.working_sizes[group.begin].width;
-  height = evaluated.working_sizes[group.begin].height;
+  const auto requested_model_size = evaluated.working_sizes[group.begin];
   const auto visibility = (input.vulkan_present_route && output_x == 0 && output_y == 0
       && width == present_guides.width && height == present_guides.height ? present_guides.visibility : resource_view{});
 
@@ -3245,7 +3244,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (!spatial) {
     spatial_queue = VK_NULL_HANDLE;
   }
-  const auto model_size = (spatial ? compact : adaptive_resolution::Sizes::value_type{width, height});
+  const auto model_size = (spatial ? compact
+      : adaptive_resolution::Sizes::value_type{requested_model_size.width, requested_model_size.height});
   const uint32_t model_flags = (spatial ? feature.create_flags
       & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) : feature.create_flags);
   const auto current_units = FrameSourceUnits(static_cast<uint8_t>(hdr_mode), present_guides.color_space);
@@ -3296,7 +3296,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       created.use_id = next_use_id++;
       feature.worksets.push_back(created);
       std::ostringstream text;
-      text << "Vulkan NR workset " << width << 'x' << height << " (output format "
+      text << "Vulkan NR workset " << width << 'x' << height << " (NR " << model_size.width << 'x' << model_size.height
+           << ", output format "
            << static_cast<uint32_t>(output_desc.texture.format) << ", codec ";
       if (hdr_mode == 0) {
         text << "legacy";
@@ -3458,7 +3459,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     uint32_t image_width = width;
     uint32_t image_height = height;
     if (surface == kProxy || surface == kNeural || surface == kLookOutput
-        || surface == kSpatialDepth || surface == kSpatialMotion) {
+        || surface == kSpatialDepth || surface == kSpatialMotion || surface == kControlMask) {
       image_width = model_size.width;
       image_height = model_size.height;
     }
@@ -3641,10 +3642,14 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     return SpatialLayout::RESOURCE;
   }();
   bool record_spatial_monitor = false;
-  if (spatial_requested && monitor_requested.load(std::memory_order_relaxed) && group.count == 1
-      && group.stage == stage_plan::Stage::UPSCALED && shadow != nullptr && shadow->one_time_submit) {
+  // A single model evaluate has four timestamp endpoints. Present owns and
+  // flushes its immediate recording; a borrowed SR command buffer must be
+  // one-time and have a known queue before recording timestamps.
+  if (monitor_requested.load(std::memory_order_relaxed) && group.count == 1
+      && (input.vulkan_present_route ? immediate != nullptr : shadow != nullptr && shadow->one_time_submit)) {
     const auto now = SteadyNowNs();
-    if (auto queue = (spatial ? spatial_queue : BorrowedPrimaryQueue(device, command_buffer));
+    if (auto queue = (spatial ? spatial_queue : input.vulkan_present_route ? present_guides.look_queue
+                                                        : BorrowedPrimaryQueue(device, command_buffer));
         queue != VK_NULL_HANDLE && spatial_monitor.recording == nullptr && now >= spatial_monitor.next_sample_ns) {
       // A pool created for a different family may not be able to timestamp this queue.
       const auto native_owner = NativeWsiDeviceFor(device);
@@ -3673,13 +3678,17 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       }
     }
   }
-  if (spatial_requested && monitor_requested.load(std::memory_order_relaxed)) {
-    if (spatial_monitor.completed.valid
-        && (spatial_monitor.completed.identity.source_generation != feature.ngx.source_generation
-            || spatial_monitor.completed.passes[0].spatial.layout != spatial_layout)) {
+  if (monitor_requested.load(std::memory_order_relaxed)) {
+    const auto stale = [&](const gpu_timers::Stats& sample) {
+      return sample.identity.source_generation != feature.ngx.source_generation
+          || sample.identity.configuration_generation != configuration_generation.load(std::memory_order_relaxed)
+          || sample.passes[0].spatial.layout != spatial_layout
+          || sample.passes[0].width != model_size.width || sample.passes[0].height != model_size.height;
+    };
+    if (spatial_monitor.completed.valid && stale(spatial_monitor.completed)) {
       spatial_monitor.completed = {};
     }
-    if (spatial_monitor.pending.valid && spatial_monitor.pending.passes[0].spatial.layout != spatial_layout) {
+    if (spatial_monitor.pending.valid && stale(spatial_monitor.pending)) {
       spatial_monitor.pending.valid = false;
     }
   }
@@ -3795,8 +3804,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   } constants = {{width, height},
                  {width, height},
                  {0, 0},
-                 {width, height},
-                 {width, height},
+                 {model_size.width, model_size.height},
+                 {model_size.width, model_size.height},
                  std::max(0.0001f, paper_white_scale.load()),
                  0.f,
                  0.f,
@@ -3997,9 +4006,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       || motion_info.Format == VK_FORMAT_R16G16B16A16_SFLOAT
       || motion_info.Format == VK_FORMAT_R32G32B32A32_SFLOAT;
   const float mask_motion_scale_x = motion_scale_x * motion_scale_x_multiplier.load()
-      * static_cast<float>(width) / static_cast<float>(std::max(motion_width, 1u));
+      * static_cast<float>(model_size.width) / static_cast<float>(std::max(motion_width, 1u));
   const float mask_motion_scale_y = motion_scale_y * motion_scale_y_multiplier.load()
-      * static_cast<float>(height) / static_cast<float>(std::max(motion_height, 1u));
+      * static_cast<float>(model_size.height) / static_cast<float>(std::max(motion_height, 1u));
   const bool control_mask_motion_usable = control_mask_motion_format
       && motion_info.ImageView != 0 && motion_info.Image != 0
       && motion_info.SubresourceRange.layerCount == 1
@@ -4116,7 +4125,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       depth_range_recorded = true;
     }
     const ControlMaskConstants constants{
-        width, height, mask_parameters.mode, width / 2, height / 2,
+        model_size.width, model_size.height, mask_parameters.mode, model_size.width / 2, model_size.height / 2,
         mask_parameters.rgb[0], mask_parameters.rgb[1], mask_parameters.rgb[2],
         depth_base_x, depth_base_y, depth_usable ? render_width : 0u, depth_usable ? render_height : 0u,
         estimated_depth_requested ? 2u : (ResolveDepthInverted(feature.create_flags) ? 1u : 0u),
@@ -4219,7 +4228,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
             .sample_raster = raster, .displacement_raster = displacement,
             .sampled_region = (imported ? rect : temporal_guides::Rect{motion_x, motion_y, motion_width, motion_height}),
             .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
-            .full_source_size = {resource_width, resource_height}, .work_size = {width, height},
+            .full_source_size = {resource_width, resource_height}, .work_size = {look_width, look_height},
             .velocity_scale = (imported ? std::array{1.f, 1.f}
                 : std::array{motion_scale_x * motion_scale_x_multiplier.load(), motion_scale_y * motion_scale_y_multiplier.load()}),
             .current_jitter = feature.ngx.look_current_jitter, .previous_jitter = feature.ngx.look_previous_jitter});
@@ -4230,7 +4239,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
           mapping = look::MapAccumulationMotion({.origin = look_origin, .sample_raster = raster,
               .displacement_raster = displacement, .sampled_region = {motion_x, motion_y, motion_width, motion_height},
               .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
-              .full_source_size = {resource_width, resource_height}, .work_size = {width, height},
+              .full_source_size = {resource_width, resource_height}, .work_size = {look_width, look_height},
               .velocity_scale = {motion_scale_x * motion_scale_x_multiplier.load(),
                   motion_scale_y * motion_scale_y_multiplier.load()}, .current_jitter = seed, .previous_jitter = seed});
         }
@@ -4423,15 +4432,19 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         encode.codec.size[1] = model_size.height;
         dispatch(kSpatialEncode, ref_only, {views[kProxy]}, &encode, 28, model_groups_x, model_groups_y);
       } else {
-        dispatch(kLegacyEncode, ref_only, {views[kProxy]}, &constants, 20, groups_x, groups_y);
+        auto encode = constants;
+        encode.size[0] = model_size.width;
+        encode.size[1] = model_size.height;
+        dispatch(kLegacyEncode, ref_only, {views[kProxy]}, &encode, 20, model_groups_x, model_groups_y);
       }
     } else {
       const V6CodecConstants encode = MakeV6Constants(
-          *workset, width, height, width, height, 0, 0, width, height, width, height,
+          *workset, model_size.width, model_size.height, width, height, 0, 0,
+          model_size.width, model_size.height, model_size.width, model_size.height,
           frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding, v6_dark_gate,
           0.f);
       const resource_view encode_views[4] = {views[ref], views[ref], views[ref], scale_view};
-      dispatch(kEncodeV6, encode_views, {views[kProxy]}, &encode, 28, groups_x, groups_y);
+      dispatch(kEncodeV6, encode_views, {views[kProxy]}, &encode, 28, model_groups_x, model_groups_y);
     }
     transition(kProxy, resource_usage::shader_resource);
     transition(kNeural, resource_usage::unordered_access);
@@ -4445,9 +4458,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     bool pass_control_mask_eligible = control_mask_eligible;
     if (pass_control_mask_eligible) {
       dispatch_control_mask(mask_parameters);
-      control_mask_vk = ImageResource(views[kControlMask], images[kControlMask], width, height, false,
+      control_mask_vk = ImageResource(views[kControlMask], images[kControlMask], model_size.width, model_size.height, false,
                                       VK_FORMAT_R8G8B8A8_UNORM);
-      SetControlMaskParameters(nr, &control_mask_vk, width, height, mask_parameters.blend_mode);
+      SetControlMaskParameters(nr, &control_mask_vk, model_size.width, model_size.height, mask_parameters.blend_mode);
       slot.control_mask_bound = true;
       if (!control_mask_active_logged.exchange(true, std::memory_order_relaxed)) {
         Log(reshade::log::level::info,
@@ -4582,7 +4595,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       }
     } else {
       const V6CodecConstants resolve = MakeV6Constants(
-          *workset, width, height, width, height, 0, 0, width, height, width, height,
+          *workset, width, height, width, height, 0, 0,
+          model_size.width, model_size.height, model_size.width, model_size.height,
           frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding,
           v6_dark_gate, chroma_clamp_stops.load(std::memory_order_relaxed), brightness);
       dispatch(kResolveV6, resolve_views, {views[write]}, &resolve, 28, groups_x, groups_y);
@@ -4651,7 +4665,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     sample.height = height;
     sample.state = gpu_timers::SampleState::VALID;
     sample.valid = true;
-    std::memcpy(sample.path, "postSR", sizeof("postSR"));
+    if (input.vulkan_present_route) {
+      std::memcpy(sample.path, "present", sizeof("present"));
+    } else {
+      std::memcpy(sample.path, "postSR", sizeof("postSR"));
+    }
     sample.passes[0] = {.id = group.begin, .model = feature.slots[0].nr_preset,
         .width = model_size.width, .height = model_size.height, .output_width = model_size.width, .output_height = model_size.height,
         .state = gpu_timers::SampleState::VALID,

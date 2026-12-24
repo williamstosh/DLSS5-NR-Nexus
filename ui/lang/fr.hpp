@@ -2511,6 +2511,7 @@ inline constexpr Translation kFr[] = {
     {"On", "Activé"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "Modèle officiel : 1 passe Render, modèle B, échelle de 0.75, style par défaut."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "Modèle officiel : 1 passe Present, modèle B, échelle de 0.67, style par défaut."},
+    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "Modèle officiel : 1 passe Present, modèle B, échelle de 1.00, style par défaut."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "Modèle officiel : Present A à 100% avec le style Cinématique, puis Present B à 100% avec le style Par défaut ; Masque personnages 0,80 / 0,50."},
     {"Configured working ratio and current completed working dimensions when available.", "Échelle de travail configurée et dimensions de travail actuelles issues d’un échantillon terminé, si disponibles."},
 

@@ -2511,6 +2511,7 @@ inline constexpr Translation kIt[] = {
     {"On", "Attivato"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "Modello ufficiale: 1 passaggio Render, modello B, scala 0.75, stile predefinito."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "Modello ufficiale: 1 passaggio Present, modello B, scala 0.67, stile predefinito."},
+    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "Modello ufficiale: 1 passaggio Present, modello B, scala 1.00, stile predefinito."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "Modello ufficiale: Present A al 100% con stile cinematografico, poi Present B al 100% con stile predefinito; maschera personaggio 0.80 / 0.50."},
     {"Configured working ratio and current completed working dimensions when available.", "Scala di lavoro configurata e dimensioni di lavoro del campione attuale completato, se disponibili."},
 

@@ -2511,6 +2511,7 @@ inline constexpr Translation kKo[] = {
     {"On", "켬"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "공식 템플릿: Render 1패스, 모델 B, 배율 0.75, 기본 스타일."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "공식 템플릿: Present 1패스, 모델 B, 배율 0.67, 기본 스타일."},
+    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "공식 템플릿: Present 1패스, 모델 B, 배율 1.00, 기본 스타일."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "공식 템플릿: Present A 100% 시네마틱 스타일, 이어서 Present B 100% 기본 스타일; 캐릭터 마스크 0.80 / 0.50."},
     {"Configured working ratio and current completed working dimensions when available.", "설정된 작업 배율과, 확인 가능한 경우 현재 완료된 샘플의 작업 크기입니다."},
 

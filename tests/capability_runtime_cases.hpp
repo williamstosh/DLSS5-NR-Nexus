@@ -369,8 +369,9 @@ runtime::d3d12_swapchain_seen = false;
         "The profile cannot request Present when the actual Vulkan output window is not prepared.");
   runtime::temporal_vulkan_present_ready = true;
   profile::state.slots[1].overrides["NRResolutionScale"] = .67f;
-  Check(!profile::SlotAvailable(1, &error),
-        "The explicit incompatible Vulkan resolution override is kept and rejected rather than rewritten.");
+  Check(profile::SlotAvailable(1, &error) && profile::SlotDisplayAvailable(1, &error)
+            && profile::slot_display_cache[1].settings["NRResolutionScale"] == .67f,
+        "The explicit Vulkan manual scale override remains available without rewriting the official template.");
   profile::state.slots[1].overrides.clear();
   runtime::stage_source_api = cap::Api::DX12;
   profile::SlotDisplayAvailable(1, &error);
@@ -417,9 +418,16 @@ runtime::d3d12_swapchain_seen = false;
   auto scaled = inherited;
   scaled["NRResolutionScale"] = .67f;
   const auto scaled_result = runtime::QueryConfigurationCapability(scaled);
-  Check(!scaled_result.CanSubmit() && scaled_result.configuration.reason == cap::Reason::INDEPENDENT_MODE_UNSUPPORTED,
-        "Vulkan rejects a base working size the executor does not consume.");
-  reject_unchanged(scaled);
+  Check(scaled_result.CanSubmit() && runtime::ValidateConfigurationCapability(scaled, &error)
+            && scaled_result.working_sizes[0] == cap::Size{1715, 965}
+            && scaled_result.working_sizes[1] == scaled_result.working_sizes[0],
+        "Vulkan accepts a shared manual working scale within the recorded full output reference.");
+  auto follow_input = scaled;
+  follow_input["NRFollowInputRes"] = true;
+  const auto follow_result = runtime::QueryConfigurationCapability(follow_input);
+  Check(!follow_result.CanSubmit() && follow_result.configuration.reason == cap::Reason::INDEPENDENT_MODE_UNSUPPORTED,
+        "Vulkan rejects a new Follow Input request while retaining manual scale.");
+  reject_unchanged(follow_input);
   auto render = inherited;
   render["NRHookPoint"] = 1u;
   const auto render_result = runtime::QueryConfigurationCapability(render);

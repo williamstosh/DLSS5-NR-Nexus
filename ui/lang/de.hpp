@@ -2511,6 +2511,7 @@ inline constexpr Translation kDe[] = {
     {"On", "Ein"},
     {"Official template: 1 Render pass, model B, scale 0.75, Default style.", "Offizielle Vorlage: 1 Render-Durchlauf, Modell B, Skalierung 0.75, Standardstil."},
     {"Official template: 1 Present pass, model B, scale 0.67, Default style.", "Offizielle Vorlage: 1 Present-Durchlauf, Modell B, Skalierung 0.67, Standardstil."},
+    {"Official template: 1 Present pass, model B, scale 1.00, Default style.", "Offizielle Vorlage: 1 Present-Durchlauf, Modell B, Skalierung 1.00, Standardstil."},
     {"Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.", "Offizielle Vorlage: Present A mit 100% im Cinematic-Stil, dann Present B mit 100% im Standardstil; Charaktermaske 0.80 / 0.50."},
     {"Configured working ratio and current completed working dimensions when available.", "Konfiguriertes Arbeitsverhältnis und, sofern verfügbar, aktuelle abgeschlossene Arbeitsabmessungen."},
 
