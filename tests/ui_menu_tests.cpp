@@ -1688,19 +1688,38 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(keys_match(default_keys),
             "fresh and host-only INIs start with the new seven shortcuts and both cycles off");
       check(runtime::ui_runtime_monitor_state.minimal && !runtime::ui_runtime_monitor_state.detailed
-                && !runtime::ui_runtime_monitor_state.trends,
-            "fresh and host-only INIs default to the minimal monitor without trends");
+                && !runtime::ui_runtime_monitor_state.trends
+                && runtime::ui_runtime_monitor_state.background_opacity == 0.f,
+            "fresh and host-only INIs default to the transparent minimal monitor without trends");
       runtime::LoadConfiguration();
       check(keys_match(default_keys), "new shortcuts survive a second production load");
-      check(runtime::ui_runtime_monitor_state.minimal, "new minimal monitor preference survives a second load");
+      check(runtime::ui_runtime_monitor_state.minimal && runtime::ui_runtime_monitor_state.background_opacity == 0.f,
+            "new transparent minimal monitor preference survives a second load");
     }
     load_monitor_session("UiMonitorDetailed=1\nUiMonitorTrends=1\n");
     check(!runtime::ui_runtime_monitor_state.minimal && runtime::ui_runtime_monitor_state.detailed
-              && runtime::ui_runtime_monitor_state.trends,
+              && runtime::ui_runtime_monitor_state.trends && runtime::ui_runtime_monitor_state.background_opacity == .8f,
           "legacy detailed and trends preferences remain unchanged without a new mode key");
     load_monitor_session("UiMonitorMinimal=1\nUiMonitorTrends=1\n");
     check(runtime::ui_runtime_monitor_state.minimal && runtime::ui_runtime_monitor_state.trends
-              && !runtime::ui_runtime_monitor_state.detailed, "saved minimal view keeps its optional trends");
+              && !runtime::ui_runtime_monitor_state.detailed && runtime::ui_runtime_monitor_state.background_opacity == 0.f,
+          "saved minimal view without a saved opacity defaults to transparent and keeps optional trends");
+    for (const float saved_opacity : {0.f, .35f, .8f, 1.f}) {
+      load_monitor_session("UiMonitorMinimal=1\nUiMonitorOpacity=" + std::to_string(saved_opacity) + "\n");
+      check(std::abs(runtime::ui_runtime_monitor_state.background_opacity - saved_opacity) < .001f,
+            "existing minimal monitor retains each explicitly saved opacity");
+      runtime::CycleMonitorMode();
+      check(std::abs(runtime::ui_runtime_monitor_state.background_opacity - saved_opacity) < .001f,
+            "F8 changes view without overwriting the shared opacity preference");
+    }
+    load_monitor_session("UiMonitorDetailed=1\nUiMonitorTrends=1\nUiMonitorOpacity=0.65\n");
+    runtime::RestoreMonitorModeDefaults();
+    float reset_opacity = 1.f;
+    check(runtime::ui_runtime_monitor_state.minimal && !runtime::ui_runtime_monitor_state.trends
+              && runtime::ui_runtime_monitor_state.background_opacity == 0.f
+              && reshade::get_config_value(nullptr, runtime::kConfigSection, "UiMonitorOpacity", reset_opacity)
+              && reset_opacity == 0.f,
+          "explicit monitor reset selects and persists transparent minimal defaults");
     load_monitor_session("NRToggleKey=0\nNRCustomCycleKey=121\nNRMonitorModeKey=843\n"
                          "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=1\n");
     const std::array<unsigned, 7> partial_old = {0, VK_F3, 0, VK_F10, VK_F11, 843, VK_F7};
@@ -1874,9 +1893,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           "malformed persisted monitor settings are sanitized without disabling the UI");
   }
   load_theme_case("", ui::ThemeId::CYBER_NEON);
-  check(runtime::ui_runtime_monitor_state.background_opacity == .8f
+  check(runtime::ui_runtime_monitor_state.background_opacity == 0.f
             && !runtime::ui_runtime_monitor_state.trends && runtime::ui_runtime_monitor_state.anchor == -1,
-        "absent monitor settings retain safe defaults and the existing custom geometry model");
+        "fresh monitor settings use transparent minimal defaults and the existing custom geometry model");
 }
 
 int main() {

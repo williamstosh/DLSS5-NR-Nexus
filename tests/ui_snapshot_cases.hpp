@@ -149,7 +149,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           .monitor_minimal = true});
       scenarios.push_back({.id = std::string("r5-monitor-minimal-scaled") + suffix, .action = "r5-monitor",
           .language = language, .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
-          .font_scale = 2.f, .font_dpi = 1.25f, .monitor_minimal = true});
+          .monitor_opacity = ui::kDefaultMinimalBackgroundOpacity, .font_scale = 2.f, .font_dpi = 1.25f, .monitor_minimal = true});
       scenarios.push_back({.id = std::string("r5-monitor-scaled-missing") + suffix, .action = "r5-monitor", .language = language,
           .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
           .font_scale = 2.f, .font_dpi = 1.25f, .missing_metrics = true});

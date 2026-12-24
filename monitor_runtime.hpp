@@ -1770,12 +1770,14 @@ inline void RestoreMonitorModeDefaults() {
   state.minimal = true;
   state.detailed = false;
   state.trends = false;
+  state.background_opacity = ui::kDefaultMinimalBackgroundOpacity;
   state.fit_content = state.auto_fit;
   ui_monitor_geometry_dirty = true;
   monitor_settings_epoch.fetch_add(1);
   configuration::Set(nullptr, kConfigSection, "UiMonitorMinimal", state.minimal);
   configuration::Set(nullptr, kConfigSection, "UiMonitorDetailed", state.detailed);
   configuration::Set(nullptr, kConfigSection, "UiMonitorTrends", state.trends);
+  configuration::Set(nullptr, kConfigSection, "UiMonitorOpacity", state.background_opacity);
 }
 
 inline void PrepareMonitorHistory(bool record_history) {

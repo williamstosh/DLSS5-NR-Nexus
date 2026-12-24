@@ -42923,7 +42923,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
 
       if (ui::SectionHeader("Runtime monitor", nullptr, "Restore monitor defaults",
                             AnyModified({kMonitorSettings}) || !ui_runtime_monitor_state.minimal
-                                || ui_runtime_monitor_state.detailed || ui_runtime_monitor_state.trends, &reset)) {
+                                || ui_runtime_monitor_state.detailed || ui_runtime_monitor_state.trends
+                                || ui_runtime_monitor_state.background_opacity != ui::kDefaultMinimalBackgroundOpacity, &reset)) {
         ToggleSetting(text, kSetMonitorKeepVisible, "Keep monitor visible after closing the menu",
             CurrentShortcutTip(text, "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", kSetMonitorKey).c_str());
         DrawSectionMonitorSettings();
@@ -43616,7 +43617,7 @@ inline void LoadConfiguration() {
   }
   const auto global_version_raw = ReadPresentRestoreRaw("ConfigVersion");
   for (const auto* key : {"ProfileGameId", "ProfileBalancedInitialized", "UiTheme", "UiLanguage", "UiMode",
-                          "UiMonitorDetailed", "UiMonitorTrends", "UiMonitorMinimal", "UiMonitorVisible"}) {
+                          "UiMonitorDetailed", "UiMonitorTrends", "UiMonitorMinimal", "UiMonitorVisible", "UiMonitorOpacity"}) {
     if (ReadPresentRestoreRaw(key)) {
       section_has_settings = true;
     }
@@ -43639,13 +43640,17 @@ inline void LoadConfiguration() {
     configuration::Set(nullptr, kConfigSection, "UiMonitorMinimal", true);
   }
   if (monitor_state.minimal) monitor_state.detailed = false;
-  monitor_state.background_opacity = .8f;
+  const float default_monitor_opacity = (monitor_state.minimal ? ui::kDefaultMinimalBackgroundOpacity : .8f);
+  monitor_state.background_opacity = default_monitor_opacity;
   monitor_state.trends = false;
   monitor_state.history_seconds = 30;
   monitor_state.trend_mask = 0x7f;
   monitor_state.anchor = -1;
   monitor_state.offset = {};
-  configuration::Get(nullptr, kConfigSection, "UiMonitorOpacity", monitor_state.background_opacity);
+  if (!configuration::Get(nullptr, kConfigSection, "UiMonitorOpacity", monitor_state.background_opacity)
+      && monitor_state.minimal) {
+    configuration::Set(nullptr, kConfigSection, "UiMonitorOpacity", default_monitor_opacity);
+  }
   configuration::Get(nullptr, kConfigSection, "UiMonitorTrends", monitor_state.trends);
   configuration::Get(nullptr, kConfigSection, "UiMonitorHistorySeconds", monitor_state.history_seconds);
   configuration::Get(nullptr, kConfigSection, "UiMonitorTrendMask", monitor_state.trend_mask);
@@ -43653,7 +43658,7 @@ inline void LoadConfiguration() {
   configuration::Get(nullptr, kConfigSection, "UiMonitorOffsetX", monitor_state.offset.x);
   configuration::Get(nullptr, kConfigSection, "UiMonitorOffsetY", monitor_state.offset.y);
   monitor_state.background_opacity = (std::isfinite(monitor_state.background_opacity)
-      ? std::clamp(monitor_state.background_opacity, 0.f, 1.f) : .8f);
+      ? std::clamp(monitor_state.background_opacity, 0.f, 1.f) : default_monitor_opacity);
   if (monitor_state.history_seconds != 10 && monitor_state.history_seconds != 30 && monitor_state.history_seconds != 60) {
     monitor_state.history_seconds = 30;
   }

@@ -115,6 +115,8 @@ struct MonitorGeometry {
   ImVec2 work_size = ImVec2(0.f, 0.f);
 };
 
+inline constexpr float kDefaultMinimalBackgroundOpacity = 0.f;
+
 struct MonitorState {
   bool open = false;
   bool pin = false;  // Locks movement/resizing while editing.
