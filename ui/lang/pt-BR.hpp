@@ -2575,6 +2575,8 @@ inline constexpr Translation kPtBr[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "Taxa de quadros indisponível: aguardando novas amostras deste runtime."},
     {"NR: %.1f ms GPU per completed stage group.", "NR: %.1f ms de GPU por grupo de estágios concluído."},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "Tempo de GPU medido para o grupo de estágios atual concluído. Compare configurações com GPU A/B; os FPS gerais também dependem do jogo e dos limites de quadros."},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "95% dos intervalos entre quadros exibidos são menores ou iguais a esse valor (P95)."},
     {"Frame interval (ms)", "Intervalo entre quadros (ms)"},
     {"Control mask", "Máscara de controle"},
     {"Control mask settings", "Configurações da máscara de controle"},

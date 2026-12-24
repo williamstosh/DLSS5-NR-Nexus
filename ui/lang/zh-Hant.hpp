@@ -2576,6 +2576,8 @@ inline constexpr Translation kZhHant[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "幀率無法取得：正在等待此執行階段的新樣本。"},
     {"NR: %.1f ms GPU per completed stage group.", "NR：每個已完成階段群組的 GPU 耗時為 %.1f ms。"},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "目前已完成階段群組的實測 GPU 耗時。使用 GPU A/B 比較設定；整體幀率還取決於遊戲與幀率限制。"},
+    {"FT", "幀時"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "95% 的實際顯示影格間隔不超過此值（P95），並非瞬時或平均幀時。"},
     {"Frame interval (ms)", "影格間隔（ms）"},
     {"Control mask", "控制遮罩"},
     {"Control mask settings", "控制遮罩設定"},

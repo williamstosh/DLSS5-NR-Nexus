@@ -250,41 +250,83 @@ inline const char* CompactMetricLabel(const char* key) {
   return translated;
 }
 
-inline int SummaryMetricColumns(float available) {
-  const float gap = (std::max)(ImGui::GetStyle().ItemSpacing.x, ImGui::GetFontSize() * 1.4f);
-  const auto width = [](const char* label, const char* sample) {
-    return ImGui::CalcTextSize(CompactMetricLabel(label)).x + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(sample).x;
+struct SummaryMetricGeometry {
+  std::array<float, 4> widths;
+  float fg_value_width;
+  float gap;
+  float inner;
+
+  float Width(int columns) const {
+    float total = gap * (columns - 1);
+    for (int index = 0; index < columns; ++index) total += widths[index];
+    return total;
+  }
+};
+
+// Use the intrinsic widths of the four meaningful pairs rather than spreading
+// their labels and values across the whole window. A pacing name belongs to
+// its own row and must not stretch the numeric multiplier to its right edge.
+inline SummaryMetricGeometry MeasureSummaryMetrics() {
+  const float font = ImGui::GetFontSize();
+  const float inner = font * .45f;
+  const auto pair = [&](const char* label, const char* sample) {
+    return ImGui::CalcTextSize(CompactMetricLabel(label)).x + inner + ImGui::CalcTextSize(sample).x;
   };
-  const float minimum = (std::max)({width("FPS", "999"), width("FG", "8×"),
-      ImGui::CalcTextSize("Streamline").x, width("PCL", "999.9ms"), width("P95", "99.9ms"), width("Base", "999")});
-  return available >= (std::max)(ImGui::GetFontSize() * 31.f, minimum * 4.f + gap * 3.f) ? 4 : 3;
+  const float fg = pair("FG", "8×");
+  const float pacing = (std::max)({ImGui::CalcTextSize(Tr("Streamline")).x,
+      ImGui::CalcTextSize(Tr("NVIDIA driver")).x, ImGui::CalcTextSize(Tr("Intel SDK")).x,
+      ImGui::CalcTextSize(Tr("Nexus pacing")).x, ImGui::CalcTextSize("AMD FSR").x});
+  return {{(std::max)(pair("FPS", "9999"), pair("1%L", "9999")),
+      (std::max)(fg, pacing),
+      (std::max)(pair("PCL", "999.9ms"), pair("NR", "999.9ms")),
+      (std::max)(pair("Base", "9999"), pair("FT", "999.9ms"))},
+      fg, font * 1.15f, inner};
+}
+
+inline int SummaryMetricColumns(float available) {
+  const auto geometry = MeasureSummaryMetrics();
+  return available >= (std::max)(ImGui::GetFontSize() * 30.f, geometry.Width(4)) ? 4 : 3;
 }
 
 inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available) {
-  const float gap = (std::max)(ImGui::GetStyle().ItemSpacing.x, ImGui::GetFontSize() * 1.4f);
   const int columns = SummaryMetricColumns(available);
-  const float pitch = (available + gap) / columns;
-  const float width = (std::clamp)(pitch - gap, 1.f, ImGui::GetFontSize() * 9.f);
+  auto geometry = MeasureSummaryMetrics();
   StyleScope compact;
-  const float pair = ImGui::CalcTextSize("PCL 99.9ms").x;
-  if (pair > width) compact.FontSize((std::max)(ImGui::GetFontSize() * .7f, ImGui::GetFontSize() * width / pair));
+  if (geometry.Width(columns) > available) {
+    compact.FontSize(ImGui::GetFontSize() * (std::max)(.72f, available / geometry.Width(columns)));
+    geometry = MeasureSummaryMetrics();
+  }
+  const float limit = (std::max)(1.f, available);
+  const float fit = (std::min)(1.f, limit / geometry.Width(columns));
+  std::array<float, 4> offsets{};
+  for (int index = 1; index < columns; ++index) {
+    offsets[index] = offsets[index - 1] + (geometry.widths[index - 1] + geometry.gap) * fit;
+  }
   const auto origin = ImGui::GetCursorPos();
   const float line = ImGui::GetTextLineHeightWithSpacing();
   const auto cell = [&](int col, int row, const char* label, const std::string& value, const char* tip = nullptr) {
-    const ImVec2 at(origin.x + col * pitch, origin.y + row * line);
+    const ImVec2 at(origin.x + offsets[col], origin.y + row * line);
+    const bool is_fg_number = col == 1 && row == 0 && !value.empty() && value.front() >= '0' && value.front() <= '9';
+    const float width = (is_fg_number ? geometry.fg_value_width : geometry.widths[col]) * fit;
     ImGui::SetCursorPos(at);
     ImGui::BeginGroup();
     const auto* name = CompactMetricLabel(label);
     const auto* display = value.empty() ? "—" : value.c_str();
     const float measured = ImGui::CalcTextSize(display).x;
     const float name_width = ImGui::CalcTextSize(name).x;
-    if (*name) ImGui::TextUnformatted(name);
-    const float left = *name ? name_width + ImGui::GetStyle().ItemInnerSpacing.x : 0.f;
+    if (*name) {
+      ImGui::PushStyleColor(ImGuiCol_Text, CurrentTheme().text_secondary);
+      ImGui::TextUnformatted(name);
+      ImGui::PopStyleColor();
+    }
+    const float left = *name ? name_width + geometry.inner * fit : 0.f;
     ImGui::SetCursorPos(ImVec2(at.x + (*name ? (std::max)(left, width - measured) : 0.f), at.y));
     const float space = (std::max)(0.f, width - left);
+    ImGui::PushStyleColor(ImGuiCol_Text, *name && !value.empty() ? CurrentTheme().text_primary : CurrentTheme().text_secondary);
     if (measured <= space) ImGui::TextUnformatted(display);
     else if (space >= ImGui::CalcTextSize("...").x) ImGui::TextUnformatted(Ellipsize(display, space).c_str());
     else ImGui::Dummy(ImVec2(0.f, ImGui::GetTextLineHeight()));
+    ImGui::PopStyleColor();
     ImGui::EndGroup();
     if (tip) ItemTooltip("%s", Tr(tip));
     else if (measured > space) ItemTooltip("%s", display);
@@ -302,7 +344,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   cell(2, 1, "NR", fields.gpu, fields.gpu_tip);
   if (columns == 4) {
     cell(3, 0, "Base", fields.base);
-    cell(3, 1, "P95", fields.p95, "Frame interval (ms)");
+    cell(3, 1, "FT", fields.p95, "95% of displayed frame intervals are at or below this value (P95).");
   }
   ImGui::SetCursorPos(ImVec2(origin.x, origin.y + line * 2.f));
   ImGui::Dummy(ImVec2(0.f, 0.f));

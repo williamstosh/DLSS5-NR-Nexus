@@ -2575,6 +2575,8 @@ inline constexpr Translation kEs[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "Frecuencia de fotogramas no disponible: esperando muestras nuevas de este entorno."},
     {"NR: %.1f ms GPU per completed stage group.", "NR: %.1f ms de GPU por grupo de etapas completado."},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "Tiempo de GPU medido del grupo de etapas actual completado. Compara configuraciones con GPU A/B; los FPS totales también dependen del juego y de los límites de fotogramas."},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "El 95 % de los intervalos entre fotogramas mostrados no supera este valor (P95)."},
     {"Frame interval (ms)", "Intervalo entre fotogramas (ms)"},
     {"Control mask", "Máscara de control"},
     {"Control mask settings", "Ajustes de la máscara de control"},

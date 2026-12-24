@@ -380,10 +380,10 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
       check(!has(ui::Tr("NR resolution")) && !has("67%"), "NR resolution is not a headline metric");
       if (width == 1000.f) {
         check(has("153") && has("6.6ms") && has("70.4ms") && has("100") && has("Streamline")
-                  && has(ui::Tr("Base")) && has("40") && has("P95") && has("10.2ms"),
+                  && has(ui::Tr("Base")) && has("40") && has(ui::Tr("FT")) && has("10.2ms"),
               "a wide summary shows both full rows and the optional fourth column");
       } else if (width == 220.f) {
-        check(!has("P95") && !has(ui::Tr("Base")), "the fourth column yields to the three main columns");
+        check(!has(ui::Tr("FT")) && !has(ui::Tr("Base")), "the fourth column yields to the three main columns");
       }
     }
   }

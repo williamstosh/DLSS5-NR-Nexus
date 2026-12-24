@@ -2575,6 +2575,8 @@ inline constexpr Translation kSl[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "Hitrost sličic ni na voljo: čakanje na sveže vzorce tega izvajalnega okolja."},
     {"NR: %.1f ms GPU per completed stage group.", "NR: %.1f ms časa GPU na dokončano skupino stopenj."},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "Izmerjeni čas GPU za trenutno dokončano skupino stopenj. Primerjajte nastavitve z GPU A/B; skupni FPS so odvisni tudi od igre in omejitev sličic."},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "95 % intervalov med prikazanimi sličicami je manjših ali enakih tej vrednosti (P95)."},
     {"Frame interval (ms)", "Interval sličic (ms)"},
     {"Control mask", "Nadzorna maska"},
     {"Control mask settings", "Nastavitve nadzorne maske"},

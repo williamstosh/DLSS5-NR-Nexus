@@ -2575,6 +2575,8 @@ inline constexpr Translation kTh[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "ไม่มีข้อมูลอัตราเฟรม: กำลังรอตัวอย่างใหม่ของรันไทม์นี้"},
     {"NR: %.1f ms GPU per completed stage group.", "NR: เวลา GPU %.1f ms ต่อกลุ่มขั้นตอนที่เสร็จสมบูรณ์"},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "เวลา GPU ที่วัดได้ของกลุ่มขั้นตอนปัจจุบันที่เสร็จสมบูรณ์ เปรียบเทียบการตั้งค่าด้วย GPU A/B; FPS โดยรวมยังขึ้นอยู่กับเกมและการจำกัดเฟรม"},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "95% ของช่วงเวลาระหว่างเฟรมที่แสดงจริงมีค่าไม่เกินค่านี้ (P95)"},
     {"Frame interval (ms)", "ช่วงเวลาระหว่างเฟรม (ms)"},
     {"Control mask", "มาสก์ควบคุม"},
     {"Control mask settings", "การตั้งค่ามาสก์ควบคุม"},

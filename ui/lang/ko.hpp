@@ -2575,6 +2575,8 @@ inline constexpr Translation kKo[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "프레임 속도를 사용할 수 없음: 이 런타임의 새 샘플을 기다리는 중입니다."},
     {"NR: %.1f ms GPU per completed stage group.", "NR: 완료된 단계 그룹당 GPU %.1f ms."},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "현재 완료된 단계 그룹의 실측 GPU 시간입니다. GPU A/B로 구성을 비교하세요. 전체 FPS는 게임과 프레임 제한의 영향도 받습니다."},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "실제 표시된 프레임 간격의 95%가 이 값 이하입니다(P95)."},
     {"Frame interval (ms)", "프레임 간격 (ms)"},
     {"Control mask", "컨트롤 마스크"},
     {"Control mask settings", "컨트롤 마스크 설정"},

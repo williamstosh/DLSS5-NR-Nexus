@@ -2575,6 +2575,8 @@ inline constexpr Translation kBg[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "Кадровата честота не е налична: изчакват се нови проби за тази среда."},
     {"NR: %.1f ms GPU per completed stage group.", "NR: %.1f ms GPU време за завършена група етапи."},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "Измерено GPU време за текущата завършена група етапи. Сравнявайте конфигурации с GPU A/B; общите FPS зависят и от играта и ограниченията на кадрите."},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "95% от интервалите между реално показаните кадри са равни или по-малки от тази стойност (P95)."},
     {"Frame interval (ms)", "Интервал между кадрите (ms)"},
     {"Control mask", "Контролна маска"},
     {"Control mask settings", "Настройки на контролната маска"},

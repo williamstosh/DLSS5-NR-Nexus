@@ -2575,6 +2575,8 @@ inline constexpr Translation kFr[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "Fréquence d’images indisponible : en attente de nouveaux échantillons pour cet environnement."},
     {"NR: %.1f ms GPU per completed stage group.", "NR : %.1f ms GPU par groupe d’étapes terminé."},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "Temps GPU mesuré pour le groupe d’étapes actuel terminé. Comparez les configurations avec GPU A/B ; la fréquence globale dépend aussi du jeu et des limites d’images par seconde."},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "95 % des intervalles entre les images affichées sont inférieurs ou égaux à cette valeur (P95)."},
     {"Frame interval (ms)", "Intervalle entre images (ms)"},
     {"Control mask", "Masque de contrôle"},
     {"Control mask settings", "Réglages du masque de contrôle"},

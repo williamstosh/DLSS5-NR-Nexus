@@ -2575,6 +2575,8 @@ inline constexpr Translation kIt[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "Frequenza fotogrammi non disponibile: in attesa di nuovi campioni per questo runtime."},
     {"NR: %.1f ms GPU per completed stage group.", "NR: %.1f ms GPU per gruppo di fasi completato."},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "Tempo GPU misurato per il gruppo di fasi corrente completato. Confronta le configurazioni con GPU A/B; gli FPS complessivi dipendono anche dal gioco e dai limiti dei fotogrammi."},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "Il 95% degli intervalli tra fotogrammi visualizzati non supera questo valore (P95)."},
     {"Frame interval (ms)", "Intervallo tra fotogrammi (ms)"},
     {"Control mask", "Maschera di controllo"},
     {"Control mask settings", "Impostazioni della maschera di controllo"},

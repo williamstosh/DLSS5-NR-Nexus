@@ -2575,6 +2575,8 @@ inline constexpr Translation kTr[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "Kare hızı kullanılamıyor: bu çalışma zamanı için yeni örnekler bekleniyor."},
     {"NR: %.1f ms GPU per completed stage group.", "NR: tamamlanan aşama grubu başına %.1f ms GPU süresi."},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "Geçerli tamamlanmış aşama grubu için ölçülen GPU süresi. Yapılandırmaları GPU A/B ile karşılaştırın; genel FPS, oyuna ve kare sınırlarına da bağlıdır."},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "Görüntülenen kare aralıklarının %95'i bu değere eşit veya daha düşüktür (P95)."},
     {"Frame interval (ms)", "Kare aralığı (ms)"},
     {"Control mask", "Kontrol maskesi"},
     {"Control mask settings", "Kontrol maskesi ayarları"},

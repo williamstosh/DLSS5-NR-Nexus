@@ -2575,6 +2575,8 @@ inline constexpr Translation kRu[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "Частота кадров недоступна: ожидание свежих выборок для этой среды."},
     {"NR: %.1f ms GPU per completed stage group.", "NR: %.1f мс GPU на завершённую группу этапов."},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "Измеренное время GPU для текущей завершённой группы этапов. Сравнивайте конфигурации с GPU A/B; общие FPS также зависят от игры и ограничений частоты кадров."},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "95% интервалов между отображёнными кадрами не превышают это значение (P95)."},
     {"Frame interval (ms)", "Интервал между кадрами (мс)"},
     {"Control mask", "Управляющая маска"},
     {"Control mask settings", "Настройки управляющей маски"},

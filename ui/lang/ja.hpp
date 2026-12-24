@@ -2575,6 +2575,8 @@ inline constexpr Translation kJa[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "フレームレート取得不可：このランタイムの新しいサンプルを待機中です。"},
     {"NR: %.1f ms GPU per completed stage group.", "NR：完了したステージグループごとに GPU %.1f ms。"},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "現在の完了したステージグループの実測 GPU 時間です。GPU A/B で設定を比較してください。全体の FPS はゲームやフレームレート制限にも依存します。"},
+    {"FT", "FT"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "実際に表示されたフレームの間隔の95%がこの値以下です（P95）。"},
     {"Frame interval (ms)", "フレーム間隔 (ms)"},
     {"Control mask", "コントロールマスク"},
     {"Control mask settings", "コントロールマスク設定"},

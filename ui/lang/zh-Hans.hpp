@@ -2585,6 +2585,8 @@ inline constexpr Translation kZhHans[] = {
     {"Frame rate unavailable: waiting for fresh samples for this runtime.", "帧率不可用：正在等待此运行时的新样本。"},
     {"NR: %.1f ms GPU per completed stage group.", "NR：每个已完成阶段组的 GPU 耗时为 %.1f ms。"},
     {"Measured GPU time for the current completed stage group. Compare configurations using GPU A/B; overall FPS also depends on the game and frame limits.", "当前已完成阶段组的实测 GPU 耗时。使用 GPU A/B 比较配置；整体帧率还取决于游戏和帧率限制。"},
+    {"FT", "帧时"},
+    {"95% of displayed frame intervals are at or below this value (P95).", "95%的实显帧间隔不超过此值（P95），并非瞬时或平均帧时。"},
     {"Frame interval (ms)", "帧间隔（ms）"},
     {"Control mask", "控制遮罩"},
     {"Control mask settings", "控制遮罩设置"},
