@@ -75,12 +75,14 @@ class Window {
     if (FAILED(queue_->GetDevice(IID_PPV_ARGS(&device_))) || FAILED(info.factory->QueryInterface(IID_PPV_ARGS(&factory)))
         || FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))
         || (frayxel_quality_ < 0 && !buffers_->processor.Initialize(device_.Get(), shader))) return WindowResult::FAILED;
-    for (auto& slot : buffers_->slots) {
-      slot.inputs.reserve(7);
-      if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
-          || FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
-                                               IID_PPV_ARGS(&slot.commands)))
-          || FAILED(slot.commands->Close())) return WindowResult::FAILED;
+    if (frayxel_quality_ < 0) {
+      for (auto& slot : buffers_->slots) {
+        slot.inputs.reserve(7);
+        if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
+            || FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                                 IID_PPV_ARGS(&slot.commands)))
+            || FAILED(slot.commands->Close())) return WindowResult::FAILED;
+      }
     }
     if (frayxel_quality_ >= 0) {
       if (!info.library_path || xefg_) return WindowResult::INVALID_INPUT;

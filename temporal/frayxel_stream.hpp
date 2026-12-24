@@ -318,6 +318,7 @@ class Stream {
                                                                               : FXRT_STANDARD;
     const FxRtConfig config{sizeof(config), FXRT_FLOW, variant, 0, nullptr, options, FX_LUMA_FLOAT16};
     if (api_.create(lane_.Get(), &config, 0, &handle_) != FXRT_OK || !handle_) return false;
+    verified_format_ = DXGI_FORMAT_UNKNOWN;
     stream_space_ = space;
     kind_ = type;
     return true;
@@ -376,9 +377,14 @@ class Stream {
         || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || count > capacity_) return false;
     const auto fmt = Typed(desc.Format);
     const auto output_format = fmt == DXGI_FORMAT_B8G8R8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_UNORM : fmt;
-    uint32_t in_flags = 0, out_flags = 0;
-    if (api_.queryFormat(handle_, fmt, &in_flags) != FXRT_OK || !(in_flags & FX_FORMAT_INPUT)
-        || (count && (api_.queryFormat(handle_, output_format, &out_flags) != FXRT_OK || !(out_flags & FX_FORMAT_OUTPUT)))) return false;
+    if (fmt != verified_format_) {
+      uint32_t input_flags = 0, output_flags = 0;
+      if (api_.queryFormat(handle_, fmt, &input_flags) != FXRT_OK || !(input_flags & FX_FORMAT_INPUT)
+          || api_.queryFormat(handle_, output_format, &output_flags) != FXRT_OK) return false;
+      typed_output_supported_ = (output_flags & FX_FORMAT_OUTPUT) != 0;
+      verified_format_ = fmt;
+    }
+    if (count && !typed_output_supported_) return false;
     const auto index = static_cast<uint32_t>(&s - slots_.data());
     FxRtInput12 input{.structSize = sizeof(input), .flags = reset_ ? FXRT_RESET_BEFORE : 0u, .multiplier = count ? count + 1 : 2u, .outputMask = count ? (1u << count) - 1 : 0, .frameId = ++serial_, .timestampNs = timestamp_, .slot = index, .commands = list, .current = base};
     for (uint32_t i = 0; i < count; ++i) {
@@ -434,6 +440,8 @@ class Stream {
   int quality_ = 0;
   DXGI_COLOR_SPACE_TYPE space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, stream_space_ = DXGI_COLOR_SPACE_CUSTOM;
   D3D12_COMMAND_LIST_TYPE kind_ = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  DXGI_FORMAT verified_format_ = DXGI_FORMAT_UNKNOWN;
+  bool typed_output_supported_ = false;
   bool reset_ = true, unsealed_ = false;
 };
 }  // namespace renodx::addons::dlss5::temporal_backend::frayxel
