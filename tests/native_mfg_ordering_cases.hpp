@@ -263,6 +263,24 @@ inline int Run() {
       Check(submission::ResourceReleasable(&use),
             "Retired borrowed recording no longer owns its Frayxel slot");
     }
+    {
+      using native::native_game_frayxel::PhaseSettlement;
+      using native::native_game_frayxel::SettlePhase;
+      using native::native_game_frayxel::CanDiscardSdkRecording;
+      using Proof = submission::SubmissionProofState;
+      const auto canceled = SettlePhase(true, false, Proof::kUnsubmitted);
+      Check(canceled == PhaseSettlement::DISCARDED
+                && SettlePhase(false, false, Proof::kUnsubmitted) == PhaseSettlement::WAITING,
+            "Only a closed never-forwarded SDK recording can be canceled");
+      Check(!CanDiscardSdkRecording(canceled, false, true)
+                && !CanDiscardSdkRecording(canceled, true, false)
+                && CanDiscardSdkRecording(canceled, true, true),
+            "Canceled first phase frees the next real history turn only after all borrowed uses retire");
+      Check(SettlePhase(true, true, Proof::kInFlight) == PhaseSettlement::SUBMITTED
+                && SettlePhase(true, true, Proof::kComplete) == PhaseSettlement::SUBMITTED
+                && !CanDiscardSdkRecording(PhaseSettlement::SUBMITTED, true, true),
+            "A mixed submitted/canceled group seals its actual GPU work rather than canceling a submitted SDK slot");
+    }
 
     auto backbuffer = gpu.Texture();
     auto hudless = gpu.Texture();

@@ -13,6 +13,16 @@ namespace sl_output = temporal_backend::standalone_xefg::streamline;
 struct Phase {
   std::shared_ptr<submission::RecordingStatus> recording;
 };
+enum class PhaseSettlement { WAITING, DISCARDED, SUBMITTED };
+constexpr PhaseSettlement SettlePhase(bool closed, bool submitted, submission::SubmissionProofState proof) {
+  if (proof == submission::SubmissionProofState::kComplete || proof == submission::SubmissionProofState::kInFlight) {
+    return PhaseSettlement::SUBMITTED;
+  }
+  return closed && !submitted ? PhaseSettlement::DISCARDED : PhaseSettlement::WAITING;
+}
+constexpr bool CanDiscardSdkRecording(PhaseSettlement first, bool all_recordings_retired, bool later_gpu_complete) {
+  return first == PhaseSettlement::DISCARDED && all_recordings_retired && later_gpu_complete;
+}
 struct Group {
   output_framerate::OutputIdentity output;
   uint64_t epoch = 0, sequence = 0, frame_id = 0;
@@ -69,31 +79,51 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
   if (received != group->count && !group->failed) return false;
   accepted &= received == group->count;
   std::array<submission::SubmissionFact, 5> proofs;
+  uint32_t submitted_count = 0;
+  PhaseSettlement first = PhaseSettlement::WAITING;
+  bool later_gpu_complete = true;
   for (uint32_t i = 0; i < received; ++i) {
     const auto& phase = group->phases[i];
     if (!phase.recording) return false;
-    proofs[i] = submission::NativeRecordingReceipt(*phase.recording, &phase);
-    if ((proofs[i].state != submission::SubmissionProofState::kComplete
-        && proofs[i].state != submission::SubmissionProofState::kInFlight)) return false;
+    auto proof = submission::NativeRecordingReceipt(*phase.recording, &phase);
+    const auto settlement = SettlePhase(phase.recording->closed.load(), phase.recording->submitted.load(), proof.state);
+    if (i == 0) { first = settlement; }
+    if (settlement == PhaseSettlement::WAITING) return false;
+    if (settlement == PhaseSettlement::DISCARDED) {
+      accepted = false;
+      continue;
+    }
+    if (i != 0) { later_gpu_complete &= proof.state == submission::SubmissionProofState::kComplete; }
+    proofs[submitted_count++] = std::move(proof);
   }
-  auto* first = proofs.front().fence.fence;
+  if (group->producing && s.stream && first == PhaseSettlement::DISCARDED) {
+    if (!CanDiscardSdkRecording(first, Group::Retired(group.get()), later_gpu_complete)) return false;
+    // The SDK history was never executed. Cancel the unsubmitted slot and
+    // recover on the next real frame instead of reporting a fake GPU fence.
+    if (!s.stream->DiscardUnsubmitted()) return false;
+    s.history_region.reset();
+    s.confirmed_multiplier = 0;
+    return true;
+  }
+  if (submitted_count == 0) return !group->producing;
+  auto* first_fence = proofs.front().fence.fence;
   if (!s.queue) {
-    s.queue = QueueForReceipt(first, s.device.Get());
+    s.queue = QueueForReceipt(first_fence, s.device.Get());
     if (!s.queue) return false;
   }
   // For the ordinary case all phases share one real evaluator completion
   // fence. For split recordings, join their already-forwarded Signals.
-  ID3D12Fence* fence = first;
+  ID3D12Fence* fence = first_fence;
   uint64_t value = 0;
   bool mixed = false;
-  for (uint32_t i = 0; i < received; ++i) {
+  for (uint32_t i = 0; i < submitted_count; ++i) {
     mixed |= proofs[i].fence.fence != fence;
     value = std::max(value, proofs[i].value);
   }
   if (group->producing && s.stream) {
     if (mixed) {
       if (!s.join && FAILED(s.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.join)))) return false;
-      for (uint32_t i = 0; i < received; ++i) {
+      for (uint32_t i = 0; i < submitted_count; ++i) {
         if (FAILED(s.queue->Wait(proofs[i].fence.fence, proofs[i].value))) return false;
       }
       if (FAILED(s.queue->Signal(s.join.Get(), ++s.join_value))) return false;
