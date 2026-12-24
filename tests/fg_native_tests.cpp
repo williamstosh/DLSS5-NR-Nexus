@@ -1554,8 +1554,8 @@ int main(int argc, char** argv) {
       feature.nr_use[0] = use_id;
       native::vk::live_nr_features.fetch_add(1, std::memory_order_relaxed);
       feature.worksets.push_back({});
-      feature.worksets.back().images[0] = {11};
-      feature.worksets.back().views[0] = {21};
+      feature.worksets.back().scratch[0].images[0] = {11};
+      feature.worksets.back().scratch[0].views[0] = {21};
       feature.worksets.back().use_id = use_id;
       auto& history = feature.look_history[0];
       history.buffers[0] = {.image = {31}, .view = {41}, .tags = {32}, .tag_view = {42}};
