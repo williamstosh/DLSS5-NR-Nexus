@@ -967,7 +967,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       summary->fg_tip = ui::Tr(independent_fg && *independent_fg != temporal_backend::WindowResult::READY
           ? IndependentFgStatusText(*independent_fg) : "FG output rate is unknown");
-    } else if (!independent && fg_requested && !native_off && !output_rate.dynamic && multiplier[0] == 0) {
+    } else if (!independent && fg_requested && !native_off && !output_rate.dynamic && multiplier[0] == 0 && multiplier_detail[0] == 0) {
       summary->fg = ui::Tr("Pending confirmation");
       summary->fg_tip = std::string(ui::Tr("Independent frame generation")) + "\n" + ui::Tr("FG output rate is unknown");
     }

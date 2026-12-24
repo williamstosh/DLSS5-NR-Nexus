@@ -251,26 +251,27 @@ inline const char* CompactMetricLabel(const char* key) {
 }
 
 inline int SummaryMetricColumns(float available) {
-  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const float gap = (std::max)(ImGui::GetStyle().ItemSpacing.x, ImGui::GetFontSize() * 1.4f);
   const auto width = [](const char* label, const char* sample) {
     return ImGui::CalcTextSize(CompactMetricLabel(label)).x + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(sample).x;
   };
   const float minimum = (std::max)({width("FPS", "999"), width("FG", "8×"),
       ImGui::CalcTextSize("Streamline").x, width("PCL", "999.9ms"), width("P95", "99.9ms"), width("Base", "999")});
-  return available >= minimum * 4.f + gap * 3.f ? 4 : 3;
+  return available >= (std::max)(ImGui::GetFontSize() * 31.f, minimum * 4.f + gap * 3.f) ? 4 : 3;
 }
 
 inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available) {
-  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const float gap = (std::max)(ImGui::GetStyle().ItemSpacing.x, ImGui::GetFontSize() * 1.4f);
   const int columns = SummaryMetricColumns(available);
-  const float width = (std::max)(1.f, (available - gap * (columns - 1)) / columns);
+  const float pitch = (available + gap) / columns;
+  const float width = (std::clamp)(pitch - gap, 1.f, ImGui::GetFontSize() * 9.f);
   StyleScope compact;
   const float pair = ImGui::CalcTextSize("PCL 99.9ms").x;
   if (pair > width) compact.FontSize((std::max)(ImGui::GetFontSize() * .7f, ImGui::GetFontSize() * width / pair));
   const auto origin = ImGui::GetCursorPos();
   const float line = ImGui::GetTextLineHeightWithSpacing();
   const auto cell = [&](int col, int row, const char* label, const std::string& value, const char* tip = nullptr) {
-    const ImVec2 at(origin.x + col * (width + gap), origin.y + row * line);
+    const ImVec2 at(origin.x + col * pitch, origin.y + row * line);
     ImGui::SetCursorPos(at);
     ImGui::BeginGroup();
     const auto* name = CompactMetricLabel(label);

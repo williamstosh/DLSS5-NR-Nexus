@@ -1844,15 +1844,15 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
               && rate::Read(output_b, now + rate::Stream::STALE_NS + 1).declared_multiplier == 0,
           "the declaration is neither global nor indefinite");
     const auto summary = refresh_while_locked();
-    check(summary.summary.fg == "3x" && summary.summary.fg_tip.find("Declared 3x") != std::string::npos
+    check(summary.summary.fg != "3x" && summary.summary.fg_tip.find("Declared 3x") != std::string::npos
               && summary.monitor.summary.fg == summary.summary.fg,
-          "the selected live native declaration survives a busy NR runtime without a fabricated FPS");
+          "native requested/declared rates survive in diagnostics without becoming the achieved headline");
     rate::ReleaseNativeFeature(feature);
-    check(refresh_while_locked().summary.fg != "3x", "releasing the matching feature removes the compact declaration");
+    check(refresh_while_locked().summary.fg_tip.find("Declared 3x") == std::string::npos, "releasing the matching feature removes the declared diagnostic");
     declare();
     const auto forwarded = rate::BeginNativeOutputPresent(output_b);
     rate::ObserveNativePresent(output_b, true, now, false, forwarded.binding, std::nullopt, {.call = forwarded.serial});
-    check(refresh_while_locked().summary.fg != "3x", "the same output forwarding raw clears the prior worker declaration");
+    check(refresh_while_locked().summary.fg_tip.find("Declared 3x") == std::string::npos, "the same output forwarding raw clears the prior worker declaration");
     constexpr uint32_t viewport = 59;
     rate::BindNativeOutput(output_b, viewport);
     rate::ObserveNativeOptions(viewport, 1, 1, 4, output_b);

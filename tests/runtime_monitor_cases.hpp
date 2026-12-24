@@ -85,8 +85,8 @@ void RunRuntimeMonitorCases(const Check& check) {
   }
   ui::SelectLanguage(0);
   summary_frame(1600.f, 13.f);
-  const float metric_width = (summary_window->WorkRect.GetWidth() - ImGui::GetStyle().ItemSpacing.x * 3.f) / 4.f;
-  io.AddMousePosEvent(summary_window->WorkRect.Min.x + 2.f * (metric_width + ImGui::GetStyle().ItemSpacing.x) + 4.f,
+  const float pitch = (summary_window->WorkRect.GetWidth() + (std::max)(ImGui::GetStyle().ItemSpacing.x, ui::BodyFontSize() * 1.4f)) / 4.f;
+  io.AddMousePosEvent(summary_window->WorkRect.Min.x + 2.f * pitch + 4.f,
                       summary_window->Pos.y + summary_window->WindowPadding.y + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y + ImGui::GetTextLineHeightWithSpacing() + 4.f);
   std::string tooltip_log;
   for (int tick = 0; tick < 60; ++tick) tooltip_log = summary_frame(1600.f, 13.f);

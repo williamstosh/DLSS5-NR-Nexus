@@ -598,7 +598,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           }
         }
       }
-      const char* names[] = {"Displayed output FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU", "1% LOW", "PCL"};
+      const char* names[] = {"FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU", "1% LOW", "PCL"};
       constexpr unsigned metric_count = static_cast<unsigned>(MonitorMetric::COUNT);
       constexpr uint32_t low_bit = 1u << static_cast<unsigned>(MonitorMetric::LOW_1PCT);
       constexpr uint32_t pcl_bit = 1u << static_cast<unsigned>(MonitorMetric::PCL);
