@@ -125,6 +125,124 @@ void CheckInherited() {
 }
 }  // namespace
 
+namespace {
+struct VulkanNrInitReceipt {
+  unsigned variant = 0;
+  VkInstance instance = nullptr;
+  VkPhysicalDevice physical = nullptr;
+  VkDevice device = nullptr;
+  PFN_vkGetInstanceProcAddr instance_proc = nullptr;
+  PFN_vkGetDeviceProcAddr device_proc = nullptr;
+};
+VulkanNrInitReceipt vk_nr_init_receipt;
+PFN_vkVoidFunction VKAPI_CALL FixtureVulkanInstanceProc(VkInstance, const char*) { return nullptr; }
+}  // namespace
+
+// Export only in the test executable under the exact runtime names. These
+// functions deliberately do not call Vulkan or create an NGX feature.
+#pragma comment(linker, "/EXPORT:NVSDK_NGX_VULKAN_Init_Ext=NexusFixtureVkInitExt")
+#pragma comment(linker, "/EXPORT:NVSDK_NGX_VULKAN_Init_Ext2=NexusFixtureVkInitExt2")
+#pragma comment(linker, "/EXPORT:NVSDK_NGX_VULKAN_CreateFeature1=NexusFixtureVkCreate")
+#pragma comment(linker, "/EXPORT:NVSDK_NGX_VULKAN_EvaluateFeature=NexusFixtureVkEvaluate")
+#pragma comment(linker, "/EXPORT:NVSDK_NGX_VULKAN_ReleaseFeature=NexusFixtureVkRelease")
+#pragma comment(linker, "/EXPORT:NVSDK_NGX_VULKAN_Shutdown1=NexusFixtureVkShutdown")
+extern "C" NVSDK_NGX_Result NVSDK_CONV NexusFixtureVkInitExt(
+    unsigned long long, const wchar_t*, VkInstance instance, VkPhysicalDevice physical, VkDevice device,
+    NVSDK_NGX_Version, const NVSDK_NGX_Parameter*) {
+  vk_nr_init_receipt = {.variant = 1, .instance = instance, .physical = physical, .device = device};
+  return NVSDK_NGX_Result_Success;
+}
+extern "C" NVSDK_NGX_Result NVSDK_CONV NexusFixtureVkInitExt2(
+    unsigned long long, const wchar_t*, VkInstance instance, VkPhysicalDevice physical, VkDevice device,
+    PFN_vkGetInstanceProcAddr instance_proc, PFN_vkGetDeviceProcAddr device_proc,
+    NVSDK_NGX_Version, const NVSDK_NGX_Parameter*) {
+  vk_nr_init_receipt = {.variant = 2, .instance = instance, .physical = physical,
+      .device = device, .instance_proc = instance_proc, .device_proc = device_proc};
+  return NVSDK_NGX_Result_Success;
+}
+extern "C" NVSDK_NGX_Result NVSDK_CONV NexusFixtureVkCreate(
+    VkDevice, VkCommandBuffer, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**) {
+  return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+}
+extern "C" NVSDK_NGX_Result NVSDK_CONV NexusFixtureVkEvaluate(
+    VkCommandBuffer, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback) {
+  return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+}
+extern "C" NVSDK_NGX_Result NVSDK_CONV NexusFixtureVkRelease(NVSDK_NGX_Handle*) {
+  return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+}
+extern "C" NVSDK_NGX_Result NVSDK_CONV NexusFixtureVkShutdown(VkDevice) {
+  return NVSDK_NGX_Result_Success;
+}
+
+namespace {
+void CheckVulkanNrDispatchSelection() {
+  namespace vk = runtime::vk;
+  using renodx::addons::dlss5::NrDeclineReason;
+  const auto saved_runtime = vk::runtime;
+  const auto saved_api = runtime::direct_api;
+  const auto saved_load = runtime::direct_load_state;
+  const auto saved_result = runtime::last_result.load();
+  const auto saved_borrow = runtime::control_mask_use_core_context.exchange(false);
+  runtime::direct_api = {.module = GetModuleHandleW(nullptr)};
+  runtime::direct_load_state = runtime::DirectLoadState::Ready;
+  const auto device = reinterpret_cast<VkDevice>(uintptr_t{0xCA9130});
+  const auto layer_instance = reinterpret_cast<VkInstance>(uintptr_t{0xCA9131});
+  const auto layer_physical = reinterpret_cast<VkPhysicalDevice>(uintptr_t{0xCA9132});
+  const auto observed_instance = reinterpret_cast<VkInstance>(uintptr_t{0xCA9133});
+  const auto observed_physical = reinterpret_cast<VkPhysicalDevice>(uintptr_t{0xCA9134});
+  auto owner = std::make_shared<vk::NativeWsiDevice>();
+  owner->dispatch.instance = layer_instance;
+  owner->dispatch.physical = layer_physical;
+  owner->dispatch.device = device;
+  owner->dispatch.instance_proc = FixtureVulkanInstanceProc;
+  {
+    std::unique_lock lock(vk::native_wsi_mutex);
+    vk::native_wsi_devices.emplace(device, owner);
+  }
+  {
+    std::lock_guard lock(vk::context_mutex);
+    vk::device_contexts.emplace(device, std::pair{observed_instance, observed_physical});
+  }
+  {
+    renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+    vk::runtime = {};
+    vk_nr_init_receipt = {};
+    Check(vk::EnsureRuntime(device, false) == NrDeclineReason::kCount
+              && vk_nr_init_receipt.variant == 2 && vk_nr_init_receipt.instance == layer_instance
+              && vk_nr_init_receipt.physical == layer_physical && vk_nr_init_receipt.device == device
+              && vk_nr_init_receipt.instance_proc == FixtureVulkanInstanceProc
+              && vk_nr_init_receipt.device_proc == vk::NativeDeviceProc && !vk::runtime.present_owned,
+          "Inline NR uses exact next-layer dispatch when captured, without adopting Present ownership.");
+    vk::runtime = {};
+    vk_nr_init_receipt = {};
+    Check(vk::EnsureRuntime(device, true) == NrDeclineReason::kCount
+              && vk_nr_init_receipt.variant == 2 && vk::runtime.present_owned,
+          "Existing Present-owned initialization retains next-layer dispatch and ownership.");
+  }
+  {
+    std::unique_lock lock(vk::native_wsi_mutex);
+    vk::native_wsi_devices.erase(device);
+  }
+  {
+    renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+    vk::runtime = {};
+    vk_nr_init_receipt = {};
+    Check(vk::EnsureRuntime(device, false) == NrDeclineReason::kCount
+              && vk_nr_init_receipt.variant == 1 && vk_nr_init_receipt.instance == observed_instance
+              && vk_nr_init_receipt.physical == observed_physical && !vk::runtime.present_owned,
+          "Inline NR retains the device-matched observed-context Init when no next-layer dispatch exists.");
+    vk::runtime = saved_runtime;
+    runtime::direct_api = saved_api;
+    runtime::direct_load_state = saved_load;
+    runtime::last_result = saved_result;
+    runtime::control_mask_use_core_context = saved_borrow;
+  }
+  std::lock_guard lock(vk::context_mutex);
+  vk::device_contexts.erase(device);
+}
+}  // namespace
+
 extern "C" __declspec(dllexport) void ReShadeLogMessage(void*, int, const char* message) {
   std::cout << "production: " << message << '\n';
 }
@@ -816,6 +934,7 @@ int main(int argc, char** argv) {
       runtime::LoadConfiguration();
     }
     if (test_case == "capability-ui") {
+      CheckVulkanNrDispatchSelection();
 #include "capability_runtime_cases.hpp"
     }
     if (test_case == "profiles") {
