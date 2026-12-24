@@ -596,6 +596,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   ui::MonitorOutputRates output_rates{.sdk_estimate = MonitorSdkOutputEstimate(output_rate)};
   std::optional<MonitorStreamlineGroup> streamline;
+  const auto fsr_applied = [](const auto& receipt) {
+    using temporal_backend::ffx_pacing::Result;
+    return receipt && (receipt->result == Result::APPLIED || receipt->result == Result::UNCHANGED);
+  };
+  bool fsr_pacing = false;
   bool sdk_headline = false;
   bool read_accepted_dxgi = false;
   std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
@@ -621,6 +626,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       if (observation.independent_attached && (observation.mfg ? vk::VulkanFgRequested() : EstimatedIndependentFgEnabled())) {
         output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
                         .independent_attached = true};
+        fsr_pacing = !observation.mfg && observation.generated_submitted && fsr_applied(observation.ffx_pacing);
         if (observation.mfg && observation.mfg_live_rate) {
           streamline = MonitorStreamlineGroup::FromRate(observation.mfg_rate);
           sdk_headline = true;
@@ -643,6 +649,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             }
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
             const auto& actual = stream->second.temporal_fg_ui;
+            fsr_pacing = actual.owner == ui::independent_fg_panel::Owner::NEXUS_FSR && actual.generated_submitted
+                && fsr_applied(stream->second.temporal_ffx_pacing);
             cadence.streamline = MonitorStreamlineGroup::FromIndependent(
                 actual, stream->second.temporal_fg_status == temporal_backend::WindowResult::DISABLED);
             const bool dlss_mfg = cadence.streamline.has_value();
@@ -699,6 +707,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             cadence.independent_registration = independent_registration;
             cadence.independent_rates.output = output;
             const auto& actual = stream->second.temporal_fg_ui;
+            fsr_pacing = actual.owner == ui::independent_fg_panel::Owner::NEXUS_FSR && actual.generated_submitted
+                && fsr_applied(stream->second.temporal_ffx_pacing);
             cadence.streamline = MonitorStreamlineGroup::FromRate(actual.dlss_rate.value_or(
                 temporal_backend::dlss_mfg::LiveRateStatus{}));
             cadence.streamline_ns = stream->second.application_time_ns;
@@ -870,7 +880,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     fields.pcl = number(3, measured.pcl_ms);
     fields.pacing = (pacing_owner && *pacing_owner != temporal_backend::PacingOwner::UNCONFIRMED
         ? ui::Tr(ui::XeFGPacingOwnerLabel(*pacing_owner))
-        : streamline && !streamline->disabled && (streamline->submitted || streamline->delivered) ? "Streamline" : "");
+        : streamline && !streamline->disabled && (streamline->submitted || streamline->delivered) ? "Streamline" : fsr_pacing ? "AMD FSR" : "");
   };
   const auto refresh_cadence = [&] {
     update_display_fields(cached.summary);

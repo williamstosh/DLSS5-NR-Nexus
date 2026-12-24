@@ -1067,13 +1067,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             : "Synthetic monitor — layout preview");
         window_evidence.now_ns = 60'000'000'000LL;
         window_evidence.summary = {.resolution = "Synthetic global dimensions (raw evidence only)",
-            .gpu = "3.6 ms", .fps = "60.0", .fg = "Off", .gpu_reference = true};
-        for (unsigned metric = 0; metric < 7; ++metric) {
+            .gpu = "12.4ms", .fps = "120", .fg = "3x", .gpu_reference = true,
+            .low = "100", .pacing = "Streamline", .pcl = "70.4ms", .base = "40", .p95 = "10.2ms"};
+        for (unsigned metric = 0; metric < static_cast<unsigned>(ui::MonitorMetric::COUNT); ++metric) {
           auto& series = window_history->series[metric];
           for (int tick = 0; tick < 600; ++tick) {
             const int64_t time = 100'000'000LL * (tick + 1);
             const bool valid = tick < 440 || tick > 460;
-            const float value = (metric == 0 ? 60.f : (metric == 1 ? 16.7f : 1.f + metric * .25f))
+            const float value = (metric == 0 ? 120.f : metric == 1 ? 8.3f : metric == 7 ? 100.f : metric == 8 ? 70.4f : 1.f + metric * .25f)
                 * (1.f + .12f * std::sin(tick * .12f));
             series.Add(time, value, valid, metric == 2 && tick < 400);
             if (tick % 63 == 0 && valid) {
@@ -1089,7 +1090,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             .geometry = {.position = ImVec2(690.f, 30.f), .size = ImVec2(scenario.monitor_width, 1000.f),
                          .ui_scale = scenario.font / 13.f, .valid = true},
             .detailed = scenario.monitor_detailed, .background_opacity = scenario.monitor_opacity,
-            .trends = scenario.monitor_trends, .history_seconds = 30, .apply_geometry = true, .fit_content = true};
+            .trends = scenario.monitor_trends, .history_seconds = 30, .trend_mask = 0x1ff, .apply_geometry = true, .fit_content = true};
       }
     } else if (scenario.action == "r3-fixed-scale") {
       runtime::nr_follow_input_res = false;
