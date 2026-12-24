@@ -164,6 +164,8 @@ DEV 的 `NRNexusXeFGGpu` 提供者还可核对下列输入事件。采集方式�
 
 ### Streamline 分相画面取证（DEV）
 
+DEV 采集启用现有 `NRNexusXeFGGpu` ETW provider（Verbose）后，`FrayxelSourceBatch` 每个实际录制帧组报告源编号、请求插帧数、SDK 状态、输出掩码及前后真实帧 ID。零输出表示只更新历史。用 `Epoch/Sequence` 对接对应 `StandaloneXeFGStreamline`，再按同一物理输出核对驱动与显示事件；SDK 掩码仅描述已录制的图像。
+
 DEV `status.state.streamline` 仅报告当前独立 DXGI 输出的新鲜回执，`submitted_multiplier` 为最近完整的驱动异步提交组倍率，`sdk_group_multiplier` 为 SDK 当组回报（1 为仅基础帧，未确认为 null）。F11 优先显示提交组，在提示中区分来源。DEV 事件 `StandaloneXeFGStreamline` 的 `SubmittedToken` 和 `SubmittedMultiplier` 指向前一组，游戏原生输出用 `NativeGameMfgSubmission` 的同名字段。计数为 0 表示本次无可用样本。`dynamic` 包括驱动动态模式，`driver_dynamic` 来自设备的动态控制状态（查询不可用时为 null），`startup_maximum` 记录私有插件启动时读取的 Nexus 上限（0 表示未提供），`reflex_limit_us` 为应用的 Reflex 间隔（可能沿用游戏设置），`reflex_limit_refused` 标明附加限制被拒绝。`tensor_requested` 表示请求 XeSS-FG 的 Tensor Core 加速，`tensor_active` 仅在同组记录到内核启动且 SDK 确认生成输出时为真。游戏侧的 `state.output_framerate.sdk_group_multiplier` 单独来自当前输出的 Streamline 状态，只有一次查询间隔覆盖单个已知基础帧时才显示组倍率。两者均不替代帧率窗口内的 `observed_multiplier`，实际送显仍须核对 ETW。
 
 [phase_capture.py](phase_capture.py) 供受保护的 CaptureScript 在独立画质时段调用。先按上文核实 DEV 候选、场景、前台窗口及设置，在封存目标前写入 `phase_capture.sha256`（该模块的 SHA-256）和 `phase_capture.steps`。每步指定唯一的 `name`、`phase_frames`（1–12 个源帧组），可同时指定 `phase_x`、`phase_y`，默认截取中心 192×96 区域。`continuous=true` 为连续慢转，省略或为 `false` 时急转。仅限《女鬼桥》DX11／DX12 和《迷失》已验证进档的 3840×2160 客户区。采集会转镜、增加 GPU 拷贝和管道传输，避开性能和延迟对比时段。

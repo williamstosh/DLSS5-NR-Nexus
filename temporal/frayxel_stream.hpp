@@ -16,6 +16,9 @@
 
 #include "../third_party/temporal/Frayxel/frayxel_rt_d3d12.h"
 #include "frayxel_bgra.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
 #include "xefg_streamline_provider.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::frayxel {
@@ -408,6 +411,17 @@ class Stream {
       recorded = phases_(handle_, &input, &empty, &result);
     } else
       recorded = api_.record(handle_, &input, &result);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelSourceBatch", TraceLoggingLevel(5),
+          TraceLoggingUInt64(epoch_, "Epoch"), TraceLoggingUInt64(seq_, "Sequence"),
+          TraceLoggingUInt64(input.frameId, "FrameId"), TraceLoggingUInt64(previous_id_, "ExpectedPrevious"),
+          TraceLoggingUInt64(result.previousId, "PreviousId"), TraceLoggingUInt64(result.currentId, "CurrentId"),
+          TraceLoggingUInt32(count, "RequestedPhases"), TraceLoggingUInt32(result.validMask, "ValidMask"),
+          TraceLoggingInt32(recorded, "SdkResult"), TraceLoggingBool(reset_, "Reset"),
+          TraceLoggingUInt32(index, "Slot"), TraceLoggingUInt32(static_cast<uint32_t>(fmt), "Format"));
+    }
+#endif
     if (recorded != FXRT_OK && recorded != FXRT_WARMUP && recorded != FXRT_HISTORY_ONLY) return false;
     id_ = input.frameId;
     s.retained = base;
