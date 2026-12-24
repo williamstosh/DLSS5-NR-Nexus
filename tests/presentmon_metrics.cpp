@@ -64,6 +64,13 @@ int main() {
   Check(a.SubmitLine("NPM1 P 42 22000 S 1 700 1 2 18000 0"), "next displayed simulation");
   Display(&a, 22000, 31000, 'B', "H 0 1 51", 0, 42, " 2 1 1 28000");
   Check(Near(a.Snapshot(33000).pcl_ms, 22.), "extend discarded ping to next displayed simulation");
+  Start(&a);
+  Check(a.SubmitLine("NPM1 P 42 11000 D 0 700 1 1 8000 6000"), "discard before unlinked shown content");
+  Present(&a, 15000, 'S', 1);
+  Display(&a, 15000, 17000, 'U');
+  Check(a.SubmitLine("NPM1 P 42 22000 S 1 700 1 2 18000 0"), "later attributable simulation");
+  Display(&a, 22000, 31000, 'B', "H 0 1 51", 0, 42, " 2 1 1 28000");
+  Check(!a.Snapshot(33000).pcl_ms, "do not carry an input beyond its first real, unattributable output");
   a.Reset(123, 42);
   Check(!a.SubmitLine("NPM1 HELLO 1000000 999") && !a.Snapshot(10).attributed, "another filtered PID rejected");
   Start(&a);

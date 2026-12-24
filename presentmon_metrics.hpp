@@ -537,6 +537,10 @@ class Aggregator {
           note_input(p.simulation, p.input);
           display_ticks += static_cast<double>(d.os_stamp - p.simulation);
           ++result.pcl_output_samples;
+        } else if (!dropped_inputs.empty() && d.kind != 'R') {
+          // This was the next shown content, but its simulation is unavailable.
+          // Carrying the discarded ping farther would attribute it to a different frame.
+          dropped_inputs.clear();
         }
         ++result.displayed;
         if (d.hardware) ++result.hardware_displays;
