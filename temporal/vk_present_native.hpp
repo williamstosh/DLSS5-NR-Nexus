@@ -237,6 +237,9 @@ inline uint32_t RecordNativePresentGuides(
   const bool fg = VulkanFgGuidesRequested();
   const bool mixed_observation = mixed_configuration != 0
       && mixed_configuration == configuration_generation.load(std::memory_order_relaxed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (mixed_observation) ++dev_mixed_association.attempts;
+#endif
   const bool mixed_prefix = mixed_observation && mixed_source_success && prefix != nullptr
       && prefix->configuration == mixed_configuration
       && prefix->source_generation != 0 && prefix->source_generation == feature.source_generation
@@ -361,6 +364,9 @@ inline uint32_t RecordNativePresentGuides(
   diagnose_depth(has_owner);
 #endif
   if (!has_owner) return 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (mixed_observation) ++dev_mixed_association.owners;
+#endif
   if (mixed_observation) EnsureMixedColorObservers(api);
   std::shared_lock calls(owner->calls);
   if (!owner->accepting) return 0;
@@ -382,11 +388,21 @@ inline uint32_t RecordNativePresentGuides(
   if (intermediate) {
     for (auto& image : owner->images) {
       if (!image.acquire_id || image.acquire_id == image.presented_acquire) continue;
-      if (slot) return 0;
+      if (slot) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (mixed_observation) ++dev_mixed_association.acquire_misses;
+#endif
+        return 0;
+      }
       slot = &image;
     }
   }
-  if (!slot || !slot->acquire_id || slot->acquire_id == slot->presented_acquire) return 0;
+  if (!slot || !slot->acquire_id || slot->acquire_id == slot->presented_acquire) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (mixed_observation) ++dev_mixed_association.acquire_misses;
+#endif
+    return 0;
+  }
   const auto motion = get_resource(NVSDK_NGX_Parameter_MotionVectors);
   const auto depth = get_resource(NVSDK_NGX_Parameter_Depth);
   if (!mixed_observation && motion == nullptr && depth == nullptr) return 0;
@@ -423,6 +439,12 @@ inline uint32_t RecordNativePresentGuides(
   record.proof = std::make_shared<GuideSubmitProof>();
   record.proof->expected = owner->device.game_queue;
   guide_submissions.Register(commands, record.proof);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (mixed_observation) {
+    ++dev_mixed_association.records;
+    if (mixed_prefix) ++dev_mixed_association.completed_prefixes;
+  }
+#endif
   if (!mixed_source_success || (!fg && !nr && !dlaa)) return 0;
   const auto snapshot = [&](const NVSDK_NGX_ImageViewInfo_VK* input, uint32_t index, uint32_t x, uint32_t y,
                              uint32_t width, uint32_t height) {

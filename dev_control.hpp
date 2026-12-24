@@ -629,6 +629,12 @@ inline Json Snapshot(bool include_spatial = false) {
           {"source_sequence", group.source_sequence}, {"recorded_ns", group.recorded_ns},
           {"reference_size", {group.width, group.height}}, {"grids", grids}});
     }
+    const auto& mixed = vk::dev_mixed_association;
+    state["vulkan_mixed_association"] = {{"attempts", mixed.attempts.load()}, {"owners", mixed.owners.load()},
+        {"acquire_misses", mixed.acquire_misses.load()}, {"records", mixed.records.load()},
+        {"completed_prefixes", mixed.completed_prefixes.load()}, {"queries", mixed.queries.load()},
+        {"exact", mixed.exact.load()}, {"unique", mixed.unique.load()}, {"competing", mixed.competing.load()},
+        {"incomplete", mixed.incomplete.load()}, {"overwritten", mixed.overwritten.load()}};
     state["vulkan_stage_execution"] = {{"groups", groups}, {"native_sr_consumed", vk::dev_render_consumed},
         {"present_write_submitted", vk::dev_present_submitted.load(std::memory_order_relaxed)},
         {"evidence", "recorded_group_and_accepted_downstream_events_not_physical_display"}};

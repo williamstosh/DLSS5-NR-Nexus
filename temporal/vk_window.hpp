@@ -63,6 +63,14 @@ struct PresentDepthSampler {
   }
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct DevMixedAssociation {
+  std::atomic_uint64_t attempts{0}, owners{0}, acquire_misses{0}, records{0}, completed_prefixes{0};
+  std::atomic_uint64_t queries{0}, exact{0}, unique{0}, competing{0}, incomplete{0}, overwritten{0};
+};
+inline DevMixedAssociation dev_mixed_association;
+#endif
+
 struct PresentNativeRecording {
   reshade::api::device* api = nullptr;
   std::shared_ptr<GuideSubmitProof> proof;
@@ -113,6 +121,9 @@ struct PresentSlot {
 // associated merely because another NR prefix succeeded.
 inline const PresentNativeRecording* SubmittedMixedPrefix(const PresentSlot& slot,
     uint64_t configuration, uint32_t required_passes) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++dev_mixed_association.queries;
+#endif
   if (slot.acquire_id == 0 || slot.acquire_id == slot.presented_acquire) return nullptr;
   const MixedColorTransfer* newest_transfer = nullptr;
   uint64_t transfer_submit = 0;
@@ -145,19 +156,42 @@ inline const PresentNativeRecording* SubmittedMixedPrefix(const PresentSlot& slo
       newest_prefix = submitted;
     }
   }
-  if (newest != nullptr) return newest;
+  if (newest != nullptr) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++dev_mixed_association.exact;
+#endif
+    return newest;
+  }
   const PresentNativeRecording* unique = nullptr;
   for (const auto& record : slot.native_guides) {
     if (record->acquire != slot.acquire_id || record->mixed_configuration != configuration
         || record->proof->latest.load(std::memory_order_acquire) == 0) continue;
-    if (unique != nullptr) return nullptr;
+    if (unique != nullptr) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++dev_mixed_association.competing;
+#endif
+      return nullptr;
+    }
     unique = record.get();
   }
   if (unique == nullptr || !unique->intermediate || !unique->mixed_source_success || !unique->mixed_prefix
       || unique->mixed_prefix->configuration != configuration
       || unique->mixed_prefix->completed_passes != required_passes
-      || unique->mixed_prefix->source_generation == 0 || unique->mixed_prefix->source_sequence == 0
-      || transfer_submit > unique->proof->latest.load(std::memory_order_acquire)) return nullptr;
+      || unique->mixed_prefix->source_generation == 0 || unique->mixed_prefix->source_sequence == 0) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++dev_mixed_association.incomplete;
+#endif
+    return nullptr;
+  }
+  if (transfer_submit > unique->proof->latest.load(std::memory_order_acquire)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++dev_mixed_association.overwritten;
+#endif
+    return nullptr;
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++dev_mixed_association.unique;
+#endif
   return unique;
 }
 
