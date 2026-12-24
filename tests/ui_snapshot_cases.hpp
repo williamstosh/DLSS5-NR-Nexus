@@ -126,7 +126,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     for (int language : {1, 14}) {
       const auto suffix = language == 14 ? "-zh" : "-en";
       scenarios.push_back({.id = std::string("r5-monitor-centered") + suffix, .action = "r5-monitor-centered",
-          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 28.f,
+          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 36.f,
           .monitor_passes = 2, .monitor_width = 1185.f});
       scenarios.push_back({.id = std::string("r5-monitor-scaled") + suffix, .action = "r5-monitor", .language = language,
           .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,

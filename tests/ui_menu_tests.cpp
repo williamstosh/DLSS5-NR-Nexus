@@ -2149,7 +2149,7 @@ int main() {
           ImGui::SetNextWindowFocus();
         }
         ui::DrawRuntimeMonitor(*monitor_fixture, &synthetic_monitor_state, nullptr,
-            !synthetic_monitor_standalone, synthetic_monitor_standalone);
+            !synthetic_monitor_standalone, synthetic_monitor_standalone || synthetic_monitor_summary_width > 0.f);
         ImGui::TextWrapped("Synthetic window evidence fixture; no game execution, internal network or GPU performance claim.");
         runtime::DrawModernLayout(nullptr, renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()), monitor_fixture->card);
         ImGui::EndChild();
