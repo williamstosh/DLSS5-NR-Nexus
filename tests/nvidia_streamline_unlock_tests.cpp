@@ -44,13 +44,18 @@ int main(int argc, char** argv) {
   }
   nvidia_streamline_unlock_cases::RunLockedBinaries(Check, provider.data(), provider.size(),
                                                     plugin.data(), plugin.size());
-  if (argc > 2) {
-    std::vector<uint8_t> ota;
-    if (!ReadAll(std::filesystem::path(argv[2]), ota)) {
-      std::fprintf(stderr, "unlock test cannot read the OTA provider at %s\n", argv[2]);
+  for (int index = 2; index < argc; ++index) {
+    std::vector<uint8_t> extra;
+    if (!ReadAll(std::filesystem::path(argv[index]), extra)) {
+      std::fprintf(stderr, "unlock test cannot read the extra runtime at %s\n", argv[index]);
       return 2;
     }
-    nvidia_streamline_unlock_cases::RunOtaProviderBinaries(Check, ota.data(), ota.size());
+    if (!nvidia_streamline_unlock_cases::RunExtraRuntimeImage(Check, extra.data(), extra.size())) {
+      std::fprintf(stderr, "unlock test does not recognize the extra runtime %s\n", argv[index]);
+      ++checks;
+      ++failures;
+      std::fprintf(stderr, "FAIL: extra runtime image identity matches a known fixture\n");
+    }
   }
   std::printf("nvidia_unlock checks=%u failures=%u\n", checks, failures);
   return failures == 0 ? 0 : 1;

@@ -3,8 +3,10 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <string>
 #include <vector>
 
 #include "../temporal/nvidia_streamline_unlock.hpp"
@@ -71,6 +73,90 @@ inline bool LoadImageLayout(const uint8_t* file, size_t file_size, std::vector<u
   return true;
 }
 
+// A copied layout keeps the absolute pointers of its source vector; rebase
+// them so mutation copies exercise the same descriptor paths as loaded images.
+inline bool RelocateImageLayout(std::vector<uint8_t>& image, const uint8_t* previous_base) {
+  if (!previous_base || image.size() < sizeof(IMAGE_DOS_HEADER)) return false;
+  IMAGE_DOS_HEADER dos{};
+  std::memcpy(&dos, image.data(), sizeof(dos));
+  if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0
+      || static_cast<size_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > image.size()) return false;
+  IMAGE_NT_HEADERS64 nt{};
+  std::memcpy(&nt, image.data() + dos.e_lfanew, sizeof(nt));
+  if (nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+  const auto& reloc = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+  if (reloc.VirtualAddress > image.size() || reloc.Size > image.size() - reloc.VirtualAddress) return false;
+  const int64_t delta = static_cast<int64_t>(reinterpret_cast<uintptr_t>(image.data()))
+                      - static_cast<int64_t>(reinterpret_cast<uintptr_t>(previous_base));
+  if (delta == 0) return true;
+  size_t offset = 0;
+  while (offset + sizeof(IMAGE_BASE_RELOCATION) <= reloc.Size) {
+    IMAGE_BASE_RELOCATION block{};
+    std::memcpy(&block, image.data() + reloc.VirtualAddress + offset, sizeof(block));
+    if (block.SizeOfBlock < sizeof(block) || block.SizeOfBlock > reloc.Size - offset
+        || (block.SizeOfBlock & 1u) != 0) return false;
+    const size_t count = (block.SizeOfBlock - sizeof(block)) / sizeof(uint16_t);
+    for (size_t index = 0; index < count; ++index) {
+      uint16_t entry = 0;
+      std::memcpy(&entry, image.data() + reloc.VirtualAddress + offset + sizeof(block) + index * sizeof(entry), sizeof(entry));
+      const uint32_t type = entry >> 12;
+      if (type == IMAGE_REL_BASED_ABSOLUTE) continue;
+      const uint64_t at = uint64_t{block.VirtualAddress} + (entry & 0xFFFu);
+      if (type != IMAGE_REL_BASED_DIR64 || at + sizeof(uint64_t) > image.size()) return false;
+      uint64_t value = 0;
+      std::memcpy(&value, image.data() + at, sizeof(value));
+      value = static_cast<uint64_t>(static_cast<int64_t>(value) + delta);
+      std::memcpy(image.data() + at, &value, sizeof(value));
+    }
+    offset += block.SizeOfBlock;
+  }
+  return true;
+}
+
+inline bool PeHeaderOffset(const std::vector<uint8_t>& image, uint32_t& nt_offset) {
+  if (image.size() < sizeof(IMAGE_DOS_HEADER)) return false;
+  IMAGE_DOS_HEADER dos{};
+  std::memcpy(&dos, image.data(), sizeof(dos));
+  if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0
+      || static_cast<size_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > image.size()) return false;
+  nt_offset = static_cast<uint32_t>(dos.e_lfanew);
+  return true;
+}
+
+inline bool FirstExecutableSection(const std::vector<uint8_t>& image, uint32_t& rva, uint32_t& virtual_size) {
+  uint32_t nt_offset = 0;
+  if (!PeHeaderOffset(image, nt_offset)) return false;
+  IMAGE_NT_HEADERS64 nt{};
+  std::memcpy(&nt, image.data() + nt_offset, sizeof(nt));
+  const size_t section_offset = size_t{nt_offset} + offsetof(IMAGE_NT_HEADERS64, OptionalHeader)
+                              + nt.FileHeader.SizeOfOptionalHeader;
+  if (section_offset > image.size()
+      || size_t{nt.FileHeader.NumberOfSections} * sizeof(IMAGE_SECTION_HEADER) > image.size() - section_offset) {
+    return false;
+  }
+  const auto* sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(image.data() + section_offset);
+  for (uint32_t index = 0; index < nt.FileHeader.NumberOfSections; ++index) {
+    const auto& section = sections[index];
+    if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+    if (section.VirtualAddress >= image.size() || section.Misc.VirtualSize > image.size() - section.VirtualAddress) return false;
+    rva = section.VirtualAddress;
+    virtual_size = section.Misc.VirtualSize;
+    return virtual_size != 0;
+  }
+  return false;
+}
+
+inline bool FlipAllAsciiPattern(std::vector<uint8_t>& image, const char* needle) {
+  const size_t length = std::strlen(needle);
+  bool found = false;
+  for (size_t offset = 0; offset + length <= image.size(); ++offset) {
+    if (std::memcmp(image.data() + offset, needle, length) != 0) continue;
+    image[offset] = static_cast<uint8_t>(image[offset] ^ 0x01);
+    found = true;
+  }
+  return found;
+}
+
 template <class Check>
 void RunPolicy(Check&& check) {
   char digest[65]{};
@@ -126,142 +212,352 @@ void RunPolicy(Check&& check) {
   check(!detail::BuildTemporalFatbin(bad_image, scratch, sizeof(scratch), output, sizeof(output), output_size)
             && output_size == 0,
         "temporal rebuild refuses an unrelated source buffer");
+  check(detail::kProviderProfiles[2].temporal == &detail::kTemporal3109
+            && detail::kProviderProfiles[3].temporal == &detail::kTemporalLegacy
+            && detail::kTemporalLegacy.output_fatbin_bytes == 127200u,
+        "temporal profile table pairs 310.9 and legacy payloads");
+}
+
+template <class Check>
+void RunExactProviderBinaries(Check&& check, const uint8_t* file, size_t file_size,
+                              size_t profile_index, uint32_t expected_last_field) {
+  const auto& profile = detail::kProviderProfiles[profile_index];
+  char message[192]{};
+  const auto expect = [&](bool condition, const char* suffix) {
+    std::snprintf(message, sizeof(message), "%s: %s", profile.name, suffix);
+    check(condition, message);
+  };
+  expect(detail::Sha256Equals(file, file_size, profile.sha256), "file identity matches the exact profile");
+  std::vector<uint8_t> image;
+  expect(LoadImageLayout(file, file_size, image), "file maps to a PE image layout");
+  if (image.empty()) return;
+  detail::ParsedImage parsed{};
+  expect(detail::ParseImage(image.data(), image.size(), parsed), "mapped provider image parses");
+  uint64_t code_hash = 0;
+  expect(detail::ExecutableCodeHash(parsed, code_hash) && code_hash == profile.code_hash,
+         "mapped executable code hash matches the profile");
+  detail::ProviderPlan plan{};
+  const bool inspected = detail::InspectProviderImage(parsed, plan);
+  bool has_last_field = false;
+  for (uint32_t index = 0; index < plan.fatbin_field_count; ++index) {
+    if (plan.fatbin_fields[index] == expected_last_field) has_last_field = true;
+  }
+  expect(inspected && plan.profile == &profile && plan.temporal == profile.temporal
+             && plan.arch1_rva == profile.arch1_rva && plan.arch2_rva == profile.arch2_rva
+             && plan.gate_rva == profile.gate_rva && plan.gate_target_rva == profile.gate_target_rva
+             && plan.fatbin_rva == profile.fatbin_rva && plan.fatbin_field_count == 8 && has_last_field
+             && plan.code_hash == profile.code_hash,
+         "patch plan resolves profiles gates and all eight temporal descriptors");
+
+  std::vector<uint8_t> scratch(detail::kSm89RawBytes);
+  std::vector<uint8_t> output(detail::kOutputFatbinBytes);
+  uint32_t output_size = 0;
+  bool rebuilt_ok = false;
+  if (inspected && plan.temporal != nullptr) {
+    const uint8_t* source = image.data() + profile.fatbin_rva;
+    const bool rebuilt = detail::BuildTemporalFatbin(source, scratch.data(), scratch.size(),
+        output.data(), output.size(), output_size, *plan.temporal);
+    rebuilt_ok = rebuilt && output_size == profile.temporal->output_fatbin_bytes
+        && detail::Sha256Equals(output.data(), output_size, profile.temporal->output_fatbin_sha256);
+    const auto& other = plan.temporal == &detail::kTemporal3109 ? detail::kTemporalLegacy : detail::kTemporal3109;
+    uint32_t wrong_size = 1;
+    const bool wrong_accepted = detail::BuildTemporalFatbin(source, scratch.data(), scratch.size(),
+        output.data(), output.size(), wrong_size, other);
+    expect(!wrong_accepted && wrong_size == 0, "wrong temporal profile rejects this fatbin");
+  }
+  expect(rebuilt_ok, "temporal rebuild reproduces the profile output digest");
+
+  const auto rejects = [&](const auto& mutate, const char* suffix) {
+    auto copy = image;
+    const bool rebased = RelocateImageLayout(copy, image.data());
+    mutate(copy);
+    detail::ParsedImage tampered{};
+    detail::ProviderPlan rejected{};
+    expect(rebased && detail::ParseImage(copy.data(), copy.size(), tampered)
+               && !detail::InspectProviderImage(tampered, rejected), suffix);
+  };
+  rejects([&](auto& bytes) { bytes[profile.arch1_rva + 2] = 0x91; },
+          "changed first architecture compare is rejected");
+  rejects([&](auto& bytes) { bytes[profile.arch2_rva + 1] = 0x91; },
+          "changed second architecture compare is rejected");
+  rejects([&](auto& bytes) { bytes[profile.gate_rva + 2] = 0x90; },
+          "changed count-validator branch is rejected");
+  rejects([&](auto& bytes) { bytes[profile.gate_target_rva] = 0x42; },
+          "changed count-validator target is rejected");
+  rejects([&](auto& bytes) { bytes[profile.fatbin_rva + 1024] ^= 0x55; },
+          "changed temporal fatbin payload is rejected");
+  if (plan.fatbin_field_count == 8) {
+    rejects([&](auto& bytes) {
+      const uint64_t zero = 0;
+      std::memcpy(bytes.data() + plan.fatbin_fields[0] - 8, &zero, sizeof(zero));
+    }, "changed temporal descriptor name is rejected");
+    rejects([&](auto& bytes) {
+      if (!FlipAllAsciiPattern(bytes, "NVSDK_NGX_D3D12_PopulateDeviceParameters_Impl")) bytes[0] ^= 0x01;
+    }, "changed provider export identity is rejected");
+  } else {
+    expect(false, "temporal descriptor fields are available for mutation checks");
+  }
+
+  auto structural = image;
+  bool structural_ok = RelocateImageLayout(structural, image.data());
+  uint32_t nt_offset = 0, exec_rva = 0, exec_size = 0;
+  structural_ok = structural_ok && PeHeaderOffset(structural, nt_offset)
+      && FirstExecutableSection(structural, exec_rva, exec_size);
+  if (structural_ok) {
+    structural[nt_offset + 8] ^= 0x01;
+    structural[exec_rva] ^= 0x01;
+  }
+  detail::ParsedImage structural_parsed{};
+  detail::ProviderPlan structural_plan{};
+  uint64_t structural_hash = 0;
+  const bool structural_inspected = structural_ok
+      && detail::ParseImage(structural.data(), structural.size(), structural_parsed)
+      && detail::InspectProviderImage(structural_parsed, structural_plan);
+  bool structural_last_field = false;
+  if (structural_inspected) {
+    for (uint32_t index = 0; index < structural_plan.fatbin_field_count; ++index) {
+      if (structural_plan.fatbin_fields[index] == expected_last_field) structural_last_field = true;
+    }
+    detail::ExecutableCodeHash(structural_parsed, structural_hash);
+  }
+  expect(structural_inspected && structural_plan.profile == nullptr
+             && structural_plan.temporal == profile.temporal
+             && structural_plan.arch1_rva == profile.arch1_rva
+             && structural_plan.arch2_rva == profile.arch2_rva
+             && structural_plan.gate_rva == profile.gate_rva
+             && structural_plan.gate_target_rva == profile.gate_target_rva
+             && structural_plan.fatbin_rva == profile.fatbin_rva
+             && structural_plan.fatbin_field_count == 8 && structural_last_field
+             && structural_hash != profile.code_hash,
+         "non-structural identity change uses the structural provider contract");
+}
+
+template <class Check>
+void RunPluginStructuralVariants(Check&& check, const std::vector<uint8_t>& image,
+                                 const detail::PluginPlan& plan) {
+  if (plan.ceiling_rva == 0) return;
+  const auto inspect_mutated = [&](const auto& mutate, detail::PluginPlan& result) {
+    auto copy = image;
+    const bool rebased = RelocateImageLayout(copy, image.data());
+    mutate(copy);
+    detail::ParsedImage parsed{};
+    result = {};
+    return rebased && detail::ParseImage(copy.data(), copy.size(), parsed)
+        && detail::InspectPluginImage(parsed, result);
+  };
+  detail::PluginPlan plan3{};
+  const bool accepted3 = inspect_mutated([&](auto& bytes) {
+    bytes[plan.ceiling_rva + 1] = 0x03;
+  }, plan3);
+  check(accepted3 && plan3.profile == nullptr && plan3.ceiling_rva == plan.ceiling_rva
+            && plan3.compiled_maximum == 3,
+        "compiled bound 3 plugin uses the structural ceiling contract without raising the bound");
+  detail::PluginPlan plan1{};
+  const bool accepted1 = inspect_mutated([&](auto& bytes) {
+    bytes[plan.ceiling_rva + 1] = 0x01;
+  }, plan1);
+  check(!accepted1, "compiled bound 1 plugin is left unpatched");
+  detail::PluginPlan missing_export{};
+  const bool accepted_missing_export = inspect_mutated([&](auto& bytes) {
+    uint32_t nt_offset = 0;
+    if (PeHeaderOffset(bytes, nt_offset)) bytes[nt_offset + 8] ^= 0x01;
+    if (!FlipAllAsciiPattern(bytes, "slGetPluginFunction")) bytes[0] ^= 0x01;
+  }, missing_export);
+  check(!accepted_missing_export, "structural plugin without the Streamline plugin export is rejected");
+}
+
+template <class Check>
+void RunExactPluginBinaries(Check&& check, const uint8_t* file, size_t file_size, size_t profile_index) {
+  const auto& profile = detail::kPluginProfiles[profile_index];
+  char message[192]{};
+  const auto expect = [&](bool condition, const char* suffix) {
+    std::snprintf(message, sizeof(message), "%s: %s", profile.name, suffix);
+    check(condition, message);
+  };
+  expect(detail::Sha256Equals(file, file_size, profile.sha256), "file identity matches the exact profile");
+  std::vector<uint8_t> image;
+  expect(LoadImageLayout(file, file_size, image), "file maps to a PE image layout");
+  if (image.empty()) return;
+  detail::ParsedImage parsed{};
+  expect(detail::ParseImage(image.data(), image.size(), parsed), "mapped plugin image parses");
+  uint64_t code_hash = 0;
+  expect(detail::ExecutableCodeHash(parsed, code_hash) && code_hash == profile.code_hash,
+         "mapped executable code hash matches the profile");
+  detail::PluginPlan plan{};
+  const bool inspected = detail::InspectPluginImage(parsed, plan);
+  expect(inspected && plan.profile == &profile && plan.ceiling_rva == profile.ceiling_rva
+             && plan.compiled_maximum == 5 && plan.code_hash == profile.code_hash,
+         "patch plan resolves the compiled ceiling clamp");
+  expect(detail::InspectPluginImage(parsed), "plugin bool inspection agrees with the exact plan");
+
+  const auto rejects = [&](const auto& mutate, const char* suffix) {
+    auto copy = image;
+    const bool rebased = RelocateImageLayout(copy, image.data());
+    mutate(copy);
+    detail::ParsedImage tampered{};
+    detail::PluginPlan rejected{};
+    expect(rebased && detail::ParseImage(copy.data(), copy.size(), tampered)
+               && !detail::InspectPluginImage(tampered, rejected), suffix);
+  };
+  rejects([&](auto& bytes) { bytes[profile.ceiling_rva + 9] = 0xd2; },
+          "changed plugin frame-ceiling clamp is rejected");
+
+  auto structural = image;
+  bool structural_ok = RelocateImageLayout(structural, image.data());
+  uint32_t nt_offset = 0, exec_rva = 0, exec_size = 0;
+  structural_ok = structural_ok && PeHeaderOffset(structural, nt_offset)
+      && FirstExecutableSection(structural, exec_rva, exec_size);
+  if (structural_ok) {
+    structural[nt_offset + 8] ^= 0x01;
+    structural[exec_rva] ^= 0x01;
+  }
+  detail::ParsedImage structural_parsed{};
+  detail::PluginPlan structural_plan{};
+  uint64_t structural_hash = 0;
+  const bool structural_inspected = structural_ok
+      && detail::ParseImage(structural.data(), structural.size(), structural_parsed)
+      && detail::InspectPluginImage(structural_parsed, structural_plan);
+  if (structural_inspected) detail::ExecutableCodeHash(structural_parsed, structural_hash);
+  expect(structural_inspected && structural_plan.profile == nullptr
+             && structural_plan.ceiling_rva == profile.ceiling_rva && structural_plan.compiled_maximum == 5
+             && structural_hash != profile.code_hash,
+         "non-structural identity change uses the structural plugin contract");
+  if (profile_index == 0) RunPluginStructuralVariants(check, image, plan);
+}
+
+struct UnsupportedProviderFixture {
+  const char* label;
+  const char* sha256;
+  uint32_t timestamp;
+  uint32_t image_size;
+  bool dlssg_export_identity;
+};
+
+inline constexpr UnsupportedProviderFixture kUnsupportedProviderFixtures[] = {
+    {"310.2.0-ota", "245FDF1DF96E46A2303A46EC837063E662136E279E9AF60B217798EA7366D385", 0x67933382u, 7704576u, true},
+    {"310.3.0-ota", "A66EE91714A7F023B10100802CCF279D4A26BF73575D7AC7A5C8770663887B9F", 0x6894F612u, 7708672u, true},
+    {"310.5.0-ota", "40D78B506C5C4DD81DB972C6622D74578658C89BC411730505D6D89EAD0D6E95", 0x692DF130u, 7622656u, true},
+    {"310.5.2-ota", "DA924C3AB1809285851609545DA239EFAA1718D2458C3713C1A12E9DEFDF9002", 0x69614BC9u, 7622656u, true},
+    {"310.6.0-ota", "83230804A087272C6D7EB4C805AC5925CE1188C70F150CC8DBD5CD843F53946A", 0x69A9E69Cu, 7606272u, true},
+    {"driver-store-ngx-runtime-310.2.1",
+     "938085E985749F5B6AF3D621B6AAC7E60493F01A906F4866AABE43D1AF92DAF6", 0x67D089B2u, 9474048u, false},
+};
+
+template <class Check>
+void RunUnsupportedProviderBinaries(Check&& check, const uint8_t* file, size_t file_size,
+                                    const UnsupportedProviderFixture& fixture) {
+  char message[192]{};
+  const auto expect = [&](bool condition, const char* suffix) {
+    std::snprintf(message, sizeof(message), "%s: %s", fixture.label, suffix);
+    check(condition, message);
+  };
+  expect(detail::Sha256Equals(file, file_size, fixture.sha256), "file identity matches the unsupported fixture");
+  std::vector<uint8_t> image;
+  expect(LoadImageLayout(file, file_size, image), "file maps to a PE image layout");
+  if (image.empty()) return;
+  detail::ParsedImage parsed{};
+  expect(detail::ParseImage(image.data(), image.size(), parsed), "mapped image parses");
+  if (fixture.dlssg_export_identity && parsed.base != nullptr) {
+    expect(parsed.nt.FileHeader.TimeDateStamp == fixture.timestamp
+               && parsed.nt.OptionalHeader.SizeOfImage == fixture.image_size,
+           "PE timestamp and image size match the local build");
+    bool populate = false, direct_sr = false;
+    expect(detail::HasExport(parsed, "NVSDK_NGX_D3D12_PopulateDeviceParameters_Impl", populate) && populate
+               && detail::HasExport(parsed, "NVSDK_NGX_DirectSR_Create", direct_sr) && !direct_sr,
+           "module carries the DLSS-G provider export identity");
+  } else if (parsed.base != nullptr) {
+    bool populate = false, direct_sr = false;
+    expect(detail::HasExport(parsed, "NVSDK_NGX_D3D12_PopulateDeviceParameters_Impl", populate) && !populate
+               && detail::HasExport(parsed, "NVSDK_NGX_DirectSR_Create", direct_sr) && !direct_sr,
+           "NGX runtime module lacks the DLSS-G provider export identity");
+  }
+  detail::ProviderPlan plan{};
+  expect(!detail::InspectProviderImage(parsed, plan),
+         fixture.dlssg_export_identity
+             ? "pre-310.7 provider without a multi-frame count gate is not patched"
+             : "non-provider NGX runtime module is not patched");
+}
+
+inline constexpr uint32_t kProviderLastFields[] = {0x6765F8u, 0x6765F8u, 0x6740B8u, 0x6820C8u};
+static_assert(sizeof(kProviderLastFields) / sizeof(kProviderLastFields[0])
+              == sizeof(detail::kProviderProfiles) / sizeof(detail::kProviderProfiles[0]));
+
+template <class Check>
+bool RunExtraRuntimeImage(Check&& check, const uint8_t* file, size_t file_size) {
+  for (size_t index = 0; index < sizeof(detail::kProviderProfiles) / sizeof(detail::kProviderProfiles[0]); ++index) {
+    if (!detail::Sha256Equals(file, file_size, detail::kProviderProfiles[index].sha256)) continue;
+    RunExactProviderBinaries(check, file, file_size, index, kProviderLastFields[index]);
+    return true;
+  }
+  for (size_t index = 0; index < sizeof(detail::kPluginProfiles) / sizeof(detail::kPluginProfiles[0]); ++index) {
+    if (!detail::Sha256Equals(file, file_size, detail::kPluginProfiles[index].sha256)) continue;
+    RunExactPluginBinaries(check, file, file_size, index);
+    return true;
+  }
+  for (const auto& fixture : kUnsupportedProviderFixtures) {
+    if (!detail::Sha256Equals(file, file_size, fixture.sha256)) continue;
+    RunUnsupportedProviderBinaries(check, file, file_size, fixture);
+    return true;
+  }
+  return false;
 }
 
 template <class Check>
 void RunLockedBinaries(Check&& check, const uint8_t* provider, size_t provider_size,
                        const uint8_t* plugin, size_t plugin_size) {
-  check(detail::Sha256Equals(provider, provider_size, detail::kProviderSha256),
-        "provider lock identity is the supported DLSS-G 310.9.16 build");
-  check(detail::Sha256Equals(plugin, plugin_size, detail::kPluginSha256),
-        "plugin lock identity is the supported Streamline 2.14.16 build");
-  std::vector<uint8_t> provider_image, plugin_image;
-  check(LoadImageLayout(provider, provider_size, provider_image), "provider file maps to a PE image layout");
-  check(LoadImageLayout(plugin, plugin_size, plugin_image), "plugin file maps to a PE image layout");
-  if (provider_image.empty() || plugin_image.empty()) return;
-
-  detail::ParsedImage parsed_provider{}, parsed_plugin{};
-  check(detail::ParseImage(provider_image.data(), provider_image.size(), parsed_provider),
-        "mapped provider image parses");
-  check(detail::ParseImage(plugin_image.data(), plugin_image.size(), parsed_plugin),
-        "mapped plugin image parses");
-  uint64_t provider_code_hash = 0, plugin_code_hash = 0;
-  check(detail::ExecutableCodeHash(parsed_provider, provider_code_hash)
-            && provider_code_hash == detail::kProviderProfiles[0].code_hash,
-        "mapped provider code hash identifies the SDK 310.9.16 profile");
-  check(detail::ExecutableCodeHash(parsed_plugin, plugin_code_hash)
-            && plugin_code_hash == detail::kPluginCodeHash,
-        "mapped plugin code hash identifies the Streamline 2.14.16 profile");
-  detail::ProviderPlan plan{};
-  const bool provider_inspected = detail::InspectProviderImage(parsed_provider, plan);
-  bool has_temporal_descriptor = false;
-  for (uint32_t index = 0; index < plan.fatbin_field_count; ++index) {
-    if (plan.fatbin_fields[index] == 0x6765F8u) has_temporal_descriptor = true;
-  }
-  check(provider_inspected && plan.profile == &detail::kProviderProfiles[0]
-            && plan.fatbin_field_count == 8 && plan.fatbin_rva == 0x6A2A20u && has_temporal_descriptor,
-        "provider patch plan resolves both architecture gates, the count validator and all eight temporal descriptors");
-  check(detail::InspectPluginImage(parsed_plugin), "plugin patch plan resolves the compiled frame ceiling clamp");
-
-  if (plan.fatbin_field_count != 0) {
-    std::vector<uint8_t> scratch(detail::kSm89RawBytes);
-    std::vector<uint8_t> output(detail::kOutputFatbinBytes);
-    uint32_t output_size = 0;
-    const uint8_t* src = provider_image.data() + plan.fatbin_rva;
-    const bool rebuilt = detail::BuildTemporalFatbin(src, scratch.data(),
-        scratch.size(), output.data(), output.size(), output_size);
-    check(rebuilt && output_size == detail::kOutputFatbinBytes
-              && detail::Sha256Equals(output.data(), output_size, detail::kOutputFatbinSha256),
-          "temporal rebuild reproduces the verified 127504-byte fatbin digest");
-
-    const auto rejects = [&](const auto& mutate, const char* message) {
-      auto copy = provider_image;
-      mutate(copy);
-      detail::ParsedImage tampered{};
-      detail::ProviderPlan rejected{};
-      check(detail::ParseImage(copy.data(), copy.size(), tampered)
-                && !detail::InspectProviderImage(tampered, rejected), message);
-    };
-    rejects([](auto& image) { image[detail::kArch1Rva + 2] = 0x91; }, "changed first architecture compare is rejected");
-    rejects([](auto& image) { image[detail::kArch2Rva + 1] = 0x91; }, "changed second architecture compare is rejected");
-    rejects([](auto& image) { image[detail::kGateRva + 2] = 0x90; }, "changed count-validator branch is rejected");
-    rejects([](auto& image) { image[detail::kGateTargetRva] = 0x42; }, "changed count-validator target is rejected");
-    rejects([&](auto& image) { image[plan.fatbin_rva + 1024] ^= 0x55; }, "changed temporal fatbin payload is rejected");
-    auto field_copy = provider_image;
-    uint64_t unrelated = 0;
-    std::memcpy(&unrelated, provider_image.data() + plan.fatbin_fields[1], sizeof(unrelated));
-    std::memcpy(field_copy.data() + plan.fatbin_fields[0], &unrelated, sizeof(unrelated));
-    detail::ParsedImage field_parsed{};
-    detail::ProviderPlan field_rejected{};
-    check(detail::ParseImage(field_copy.data(), field_copy.size(), field_parsed)
-              && !detail::InspectProviderImage(field_parsed, field_rejected),
-          "one redirected temporal descriptor is rejected");
-    auto timestamp_copy = provider_image;
-    timestamp_copy[0x3c + 8] ^= 0x01;
-    detail::ParsedImage timestamp_parsed{};
-    detail::ProviderPlan timestamp_rejected{};
-    check(detail::ParseImage(timestamp_copy.data(), timestamp_copy.size(), timestamp_parsed)
-              && !detail::InspectProviderImage(timestamp_parsed, timestamp_rejected),
-          "provider PE identity change is rejected");
-  }
-
-  auto tampered_plugin = plugin_image;
-  tampered_plugin[detail::kPluginCeilingRva + 9] = 0xd2;
-  detail::ParsedImage tampered_parsed{};
-  check(detail::ParseImage(tampered_plugin.data(), tampered_plugin.size(), tampered_parsed)
-            && !detail::InspectPluginImage(tampered_parsed),
-        "changed plugin frame-ceiling clamp is rejected");
-}
-
-template <class Check>
-void RunOtaProviderBinaries(Check&& check, const uint8_t* provider, size_t provider_size) {
-  check(detail::Sha256Equals(provider, provider_size, detail::kOtaProviderSha256),
-        "driver OTA provider identity is the supported DLSS-G 310.9.16 OTA build");
-  std::vector<uint8_t> image;
-  check(LoadImageLayout(provider, provider_size, image), "OTA provider file maps to a PE image layout");
-  if (image.empty()) return;
-  detail::ParsedImage parsed{};
-  check(detail::ParseImage(image.data(), image.size(), parsed), "mapped OTA provider image parses");
-  uint64_t code_hash = 0;
-  check(detail::ExecutableCodeHash(parsed, code_hash) && code_hash == detail::kProviderProfiles[1].code_hash,
-        "mapped OTA provider code hash identifies the OTA 310.9.16 profile");
-  detail::ProviderPlan plan{};
-  const bool inspected = detail::InspectProviderImage(parsed, plan);
-  bool has_temporal_descriptor = false;
-  for (uint32_t index = 0; index < plan.fatbin_field_count; ++index) {
-    if (plan.fatbin_fields[index] == 0x6765F8u) has_temporal_descriptor = true;
-  }
-  check(inspected && plan.profile == &detail::kProviderProfiles[1]
-            && plan.fatbin_field_count == 8 && plan.fatbin_rva == 0x6A2A20u && has_temporal_descriptor,
-        "OTA provider patch plan resolves the shifted gates, count validator and all eight temporal descriptors");
-  const detail::ProviderProfile& profile = detail::kProviderProfiles[1];
-  if (plan.fatbin_field_count == 0 || plan.profile != &profile) return;
-  std::vector<uint8_t> scratch(detail::kSm89RawBytes);
-  std::vector<uint8_t> output(detail::kOutputFatbinBytes);
-  uint32_t output_size = 0;
-  check(detail::BuildTemporalFatbin(image.data() + plan.fatbin_rva, scratch.data(), scratch.size(),
-                                    output.data(), output.size(), output_size)
-            && output_size == detail::kOutputFatbinBytes
-            && detail::Sha256Equals(output.data(), output_size, detail::kOutputFatbinSha256),
-        "OTA temporal rebuild reproduces the verified 127504-byte fatbin digest");
-  const auto rejects = [&](const auto& mutate, const char* message) {
-    auto copy = image;
-    mutate(copy);
-    detail::ParsedImage tampered{};
-    detail::ProviderPlan rejected{};
-    check(detail::ParseImage(copy.data(), copy.size(), tampered)
-              && !detail::InspectProviderImage(tampered, rejected), message);
+  RunExactProviderBinaries(check, provider, provider_size, 0, kProviderLastFields[0]);
+  const auto& plugin_profile = detail::kPluginProfiles[0];
+  char message[192]{};
+  const auto plugin_expect = [&](bool condition, const char* suffix) {
+    std::snprintf(message, sizeof(message), "%s: %s", plugin_profile.name, suffix);
+    check(condition, message);
   };
-  rejects([&](auto& bytes) { bytes[profile.arch1_rva + 2] = 0x91; },
-          "changed OTA first architecture compare is rejected");
-  rejects([&](auto& bytes) { bytes[profile.arch2_rva + 1] = 0x91; },
-          "changed OTA second architecture compare is rejected");
-  rejects([&](auto& bytes) { bytes[profile.gate_rva + 2] = 0x90; },
-          "changed OTA count-validator branch is rejected");
-  rejects([&](auto& bytes) { bytes[profile.gate_target_rva] = 0x42; },
-          "changed OTA count-validator target is rejected");
-  rejects([&](auto& bytes) { bytes[0x2000] ^= 0x01; },
-          "an unknown provider code identity is rejected");
+  plugin_expect(detail::Sha256Equals(plugin, plugin_size, plugin_profile.sha256),
+                "lock identity is the supported Streamline build");
+  std::vector<uint8_t> plugin_image;
+  plugin_expect(LoadImageLayout(plugin, plugin_size, plugin_image), "plugin file maps to a PE image layout");
+  if (plugin_image.empty()) return;
+  uint64_t plugin_code_hash = 0;
+  detail::ParsedImage parsed_plugin{};
+  detail::PluginPlan plugin_plan{};
+  const bool inspected = detail::ParseImage(plugin_image.data(), plugin_image.size(), parsed_plugin)
+      && detail::ExecutableCodeHash(parsed_plugin, plugin_code_hash)
+      && plugin_code_hash == plugin_profile.code_hash
+      && detail::InspectPluginImage(parsed_plugin, plugin_plan) && plugin_plan.profile == &plugin_profile
+      && plugin_plan.ceiling_rva == plugin_profile.ceiling_rva && plugin_plan.compiled_maximum == 5
+      && plugin_plan.code_hash == plugin_profile.code_hash;
+  plugin_expect(inspected, "patch plan resolves the compiled frame-ceiling clamp");
+  if (!inspected) return;
+  auto tampered_plugin = plugin_image;
+  const bool rebased = RelocateImageLayout(tampered_plugin, plugin_image.data());
+  tampered_plugin[plugin_profile.ceiling_rva + 9] = 0xd2;
+  detail::ParsedImage tampered_parsed{};
+  detail::PluginPlan tampered_plan{};
+  plugin_expect(rebased && detail::ParseImage(tampered_plugin.data(), tampered_plugin.size(), tampered_parsed)
+                    && !detail::InspectPluginImage(tampered_parsed, tampered_plan),
+                "changed plugin frame-ceiling clamp is rejected");
+
+  auto structural = plugin_image;
+  bool structural_ok = RelocateImageLayout(structural, plugin_image.data());
+  uint32_t nt_offset = 0, exec_rva = 0, exec_size = 0;
+  structural_ok = structural_ok && PeHeaderOffset(structural, nt_offset)
+      && FirstExecutableSection(structural, exec_rva, exec_size);
+  if (structural_ok) {
+    structural[nt_offset + 8] ^= 0x01;
+    structural[exec_rva] ^= 0x01;
+  }
+  detail::ParsedImage structural_parsed{};
+  detail::PluginPlan structural_plan{};
+  uint64_t structural_hash = 0;
+  const bool structural_inspected = structural_ok
+      && detail::ParseImage(structural.data(), structural.size(), structural_parsed)
+      && detail::InspectPluginImage(structural_parsed, structural_plan);
+  if (structural_inspected) detail::ExecutableCodeHash(structural_parsed, structural_hash);
+  plugin_expect(structural_inspected && structural_plan.profile == nullptr
+                    && structural_plan.ceiling_rva == plugin_profile.ceiling_rva
+                    && structural_plan.compiled_maximum == 5 && structural_hash != plugin_profile.code_hash,
+                "non-structural identity change uses the structural plugin contract");
+  RunPluginStructuralVariants(check, plugin_image, plugin_plan);
 }
 
 }  // namespace nvidia_streamline_unlock_cases

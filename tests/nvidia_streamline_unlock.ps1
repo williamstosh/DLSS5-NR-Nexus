@@ -3,6 +3,7 @@
 param(
     [switch]$BuildOnly,
     [string[]]$ExtraProvider,
+    [string[]]$ExtraPlugin,
     [string]$OutputDirectory = (Join-Path $PSScriptRoot ('../tmp/tests/nvidia-streamline-unlock-' + [guid]::NewGuid().ToString('N'))),
     [string]$VcVars64
 )
@@ -44,13 +45,15 @@ try {
     }
     $hashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'hashes.json') -Encoding utf8
     if (-not $BuildOnly) {
-        $extraProviders = @()
+        $extraFiles = @()
         if ($ExtraProvider) {
-            $extraProviders = @($ExtraProvider | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $extraFiles += @($ExtraProvider | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         }
-        if ($extraProviders.Count -gt 1) { throw 'unlock test accepts one additional provider image' }
+        if ($ExtraPlugin) {
+            $extraFiles += @($ExtraPlugin | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        }
         $testArguments = @('"' + $sdk + '"')
-        if ($extraProviders.Count -eq 1) { $testArguments += '"' + $extraProviders[0] + '"' }
+        foreach ($path in $extraFiles) { $testArguments += '"' + $path + '"' }
         $lines = Invoke-TestProcess -Executable $exe -Directory $output -Name 'unlock' -Arguments $testArguments
         $lines | Where-Object { $_ -match '^(nvidia_unlock |FAIL: )' }
         if (@($lines | Where-Object { $_ -match '^FAIL: ' }).Count -gt 0) { throw 'unlock profile checks failed' }

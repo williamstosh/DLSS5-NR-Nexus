@@ -4,39 +4,57 @@
  * Shared in-memory unlock for NVIDIA's DLSS-G runtime on Ada (RTX 40).
  *
  * NVIDIA's signed DLSS-G provider and Streamline DLSS-G plugin limit Ada to
- * one generated frame per base even though the same binaries already carry the
- * multi-frame code path and the sm_89 interpolation kernel. Three in-memory
- * decisions block it on RTX 40:
+ * one generated frame per base even though the multi-frame code path and the
+ * sm_89 interpolation kernel are already present. Three in-memory decisions
+ * block it on RTX 40:
  *
- *   nvngx_dlssg.dll (DLSS-G 310.9.16, PE 0x6AB69977; SDK and driver OTA
- *   builds, each matched by PE timestamp, image size and executable code hash)
- *     - two compares against the Blackwell NVAPI architecture id 0x1b0:
- *       advertise five generated frames, and enable the execution flag;
- *     - a count/index validator that keeps the five-frame profile bound only
- *       when the execution flag is set;
- *     - a 0.5 blend constant in the Ada interpolation PTX: with more than one
- *       generated frame every frame lands at the temporal midpoint until that
- *       weight comes from the kernel's temporal parameter.
- *   sl.dlss_g.dll (Streamline 2.14.16, PE 0x6AC513F6)
- *     - a clamp lowering the plugin's compiled five-frame ceiling to the NGX
- *       device value cached at startup.
+ *   nvngx_dlssg.dll (DLSS-G providers)
+ *     - the architecture gate (compare against Blackwell NVAPI id 0x1b0):
+ *       advertise five generated frames and enable the execution flag;
+ *     - the count/index validator that keeps the five-frame profile bound only
+ *       when the execution flag is set; DLSS-G 310.1-310.6 has no such gate
+ *       and stays at its native 2x limit (never patched here);
+ *     - the 0.5 blend constant in the Ada interpolation PTX: with more than
+ *       one generated frame every frame lands at the temporal midpoint until
+ *       that weight comes from the kernel's temporal parameter.
+ *       Verified payloads: 310.9.x named descriptors (Kernel_EstimateIntermMvecs
+ *       Scatter / EstimateIntermMvecsScatter) and 310.7/310.8 legacy
+ *       main_kernel / dlfg_kernel.
+ *   sl.dlss_g.dll (Streamline DLSS-G plugins)
+ *     - the compiled ceiling clamp (`mov edx, N; cmp ecx, edx; cmovb edx, ecx`)
+ *       that lowers the wrapper's five-frame limit to the NGX device value
+ *       cached at startup. Turning the cmov destination into edx preserves the
+ *       compiled bound; compiled 5 allows 6x and compiled 3 preserves up to 4x,
+ *       while compiled 1 is never patched and the immediate is never raised.
+ *
+ * Exact builds verified against local images (DLSS-G 310.9.16 SDK/OTA, 310.9.0
+ * OTA, 310.7.129 OTA; Streamline 2.14.16/2.14.0/2.12.129/2.11.0) are matched
+ * by PE timestamp, image size, executable code hash and exact sites. Any other
+ * provider/plugin build is admitted only through the complete structural
+ * contract: provider export identity, unique architecture compare pair, unique
+ * count gate and branch target, unique temporal fatbin payload digest and all
+ * eight descriptor fields; plugin export identity and unique ceiling clamp.
+ * Version metadata alone never authorizes a patch, and ambiguity or an unknown
+ * build is rejected with its identity reported. Dynamic MFG remains governed
+ * by the runtime's slDLSSGGetState capability bit (DLSS-G >= 310.9.1 and
+ * Streamline >= 2.14.0 are the reference version minimums; VSync+Dynamic needs
+ * >= 2.14.1, and the Nexus host never invents capability from this patch).
  *
  * Every edit is made to the mapped image only; NVIDIA verifies Authenticode
- * before mapping, and no file on disk is changed. Profiles are pinned to exact
- * PE identities, executable code hashes, instruction bytes, payload digests
- * and descriptor names. An unknown provider or plugin build is rejected, never
- * pattern-guessed, and its identity is reported. Streamline may load, unload
+ * before mapping, and no file on disk is changed. Streamline may load, unload
  * and reload provider or plugin copies during initialization; module slots
  * follow those notifications so a reload at the same base is patched again.
- * Only a system whose every NVIDIA CUDA device is sm_89 is armed, so RTX 50
- * native code and pre-Ada devices are left untouched. Nothing is published
- * into Nexus capability reporting: the runtime itself answers slDLSSGGetState
- * with the unlocked maximum, and Nexus continues to trust only that real
- * report.
+ * Non-notification module enumeration holds a temporary loader reference;
+ * loader-notification callbacks and the bounded process-lifetime fatbin
+ * allocations are intentionally left as documented boundaries. Only a system
+ * whose every NVIDIA CUDA device is sm_89 is armed, so RTX 50 native code and
+ * pre-Ada devices are left untouched. Nothing is published into Nexus
+ * capability reporting: the runtime itself answers slDLSSGGetState with the
+ * unlocked maximum, and Nexus continues to trust only that real report.
  *
- * The midpoint technique and the exact 310.9.16 profile constants follow
- * dashdogy/MFG-Unlocker (MIT) and mavismmg/MFGAdaUnlock-RenoDx (MIT); see
- * THIRD_PARTY_NOTICES.md. This implementation is independent and fail-closed.
+ * The midpoint technique and the profile constants follow dashdogy/MFG-Unlocker
+ * (MIT) and mavismmg/MFGAdaUnlock-RenoDx (MIT); see THIRD_PARTY_NOTICES.md.
+ * This implementation is independent and fail-closed.
  */
 #pragma once
 
@@ -427,43 +445,11 @@ inline bool HasExport(const ParsedImage& image, const char* name, bool& found) n
 // ----------------------------------------------------------- profile tables
 inline constexpr char kProviderSha256[] = "8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7";
 inline constexpr char kOtaProviderSha256[] = "CADEE1AA6DB3907BABDC3285DA2AEBC4553D92B89C38BA3EAE8ABD8BBA1BEA72";
+inline constexpr char kProvider31090Sha256[] = "C64928FDB7C48A57722EA8EEF2662171EDC323473ADEA66C29A206A23F1A2BED";
+inline constexpr char kProvider3107129Sha256[] = "20C18281E88F376BD6A0C1AB5ECFCB6F1BED931B928F956299D3489703B84CC3";
 inline constexpr uint32_t kProviderTimestamp = 0x6AB69977u;
 inline constexpr uint32_t kProviderImageSize = 7618560u;  // 0x744000
 inline constexpr uint32_t kProviderFatbinRva = 0x6A2A20u;
-
-struct ProviderProfile {
-  const char* name;
-  uint32_t timestamp;
-  uint32_t image_size;
-  uint64_t code_hash;
-  uint32_t arch1_rva;
-  uint32_t arch2_rva;
-  uint32_t gate_rva;
-  uint32_t gate_target_rva;
-};
-
-// Two DLSS-G 310.9.16 builds ship with the same PE timestamp and image size:
-// the Streamline 2.14.16 SDK redistributable and the driver OTA package. The
-// OTA build carries its gate bodies 0x10/0x20 bytes later, so every address is
-// pinned per build and confirmed by the executable code hash.
-inline constexpr ProviderProfile kProviderProfiles[] = {
-    {"310.9.16-sdk", kProviderTimestamp, kProviderImageSize, 0x271265bff0e6ceb7ull,
-     0x16952u, 0x36395u, 0x626b2u, 0x627bdu},
-    {"310.9.16-ota", kProviderTimestamp, kProviderImageSize, 0xdd8907b9b05a303full,
-     0x16962u, 0x363b5u, 0x626d2u, 0x627ddu},
-};
-inline constexpr uint8_t kArch1Before[] = {0x81, 0xfd, 0xb0, 0x01, 0x00, 0x00};
-inline constexpr uint8_t kArch2Before[] = {0x3d, 0xb0, 0x01, 0x00, 0x00};
-inline constexpr uint8_t kGateBefore[] = {0x84, 0xd2, 0x0f, 0x84, 0x03, 0x01, 0x00, 0x00,
-                                          0xbe, 0x05, 0x00, 0x00, 0x00};
-inline constexpr uint8_t kGateTargetBytes[] = {0x41, 0x83, 0xf8, 0x01};
-inline constexpr uint8_t kGateAfter[] = {0xeb, 0x04};
-
-// SDK build addresses kept as named constants for the test vectors.
-inline constexpr uint32_t kArch1Rva = kProviderProfiles[0].arch1_rva;
-inline constexpr uint32_t kArch2Rva = kProviderProfiles[0].arch2_rva;
-inline constexpr uint32_t kGateRva = kProviderProfiles[0].gate_rva;
-inline constexpr uint32_t kGateTargetRva = kProviderProfiles[0].gate_target_rva;
 
 inline constexpr uint32_t kSourceFatbinBytes = 98704u;
 inline constexpr char kSourceFatbinSha256[] = "FBA7599CC9CDC1EED947AD5ADB94436052E8C17AD7FD268C2590AB36A0C731E9";
@@ -492,16 +478,233 @@ inline constexpr char kTemporalInput[] =
 inline constexpr char kCurrToPrev[] = "%f136";
 inline constexpr char kPrevToCurr[] = "%f134";
 
+// DLSS-G 310.7/310.8 (legacy descriptor and PTX names); 310.9.1 keeps the 310.9
+// payload and names above. Keep each payload's exact digest and header contract.
+inline constexpr uint32_t kLegacySourceFatbinBytes = 98408u;
+inline constexpr char kLegacySourceFatbinSha256[] = "5A8E0284AAB8AC14FC82B0504BBEEF25D2FCE1D13A1C11D8BDB3F91FEE8145FC";
+inline constexpr uint32_t kLegacySm120EntryBytes = 28128u;
+inline constexpr uint32_t kLegacySm120PayloadBytes = 28024u;
+inline constexpr uint32_t kLegacySm120CompressedBytes = 28017u;
+inline constexpr uint32_t kLegacySm120RawBytes = 90490u;
+inline constexpr uint32_t kLegacySm89PayloadBytes = 30384u;
+inline constexpr uint32_t kLegacySm89CompressedBytes = 30379u;
+inline constexpr uint32_t kLegacySm89RawBytes = 99362u;
+inline constexpr char kLegacyPtxSha256[] = "46C05996A2EF199BBE39378681734ED5EE757655DE70410D9900D85BA91222F1";
+inline constexpr uint32_t kLegacyOutputFatbinBytes = 127200u;
+inline constexpr char kLegacyOutputFatbinSha256[] = "19FB3CD5500BFD1FC88F96C36B381E096D6AB1DFC7B1DB02A04D40A00849104B";
+inline constexpr char kLegacyTemporalEntryName[] = "main_kernel";
+inline constexpr char kLegacyTemporalDescriptorName[] = "dlfg_kernel";
+inline constexpr char kLegacyTemporalInput[] =
+    "ld.param.f32 %f134, [main_kernel_param_0+32];\r\n"
+    "mov.f32 %f135, 0f3F800000;\r\n"
+    "sub.ftz.f32 %f136, %f135, %f134;\r\n";
+
+struct TemporalProfile {
+  const char* name;
+  const char* descriptor_name;
+  const char* entry_name;
+  const char* temporal_input;
+  uint32_t source_fatbin_bytes;
+  const char* source_fatbin_sha256;
+  uint32_t sm120_entry_bytes;
+  uint32_t sm120_payload_bytes;
+  uint32_t sm120_compressed_bytes;
+  uint32_t sm120_raw_bytes;
+  uint32_t sm89_header_bytes;
+  uint32_t sm89_payload_bytes;
+  uint32_t sm89_compressed_bytes;
+  uint32_t sm89_raw_bytes;
+  const char* ptx_sha256;
+  uint32_t output_fatbin_bytes;
+  const char* output_fatbin_sha256;
+};
+
+inline constexpr TemporalProfile kTemporal3109{
+    "310.9", kTemporalDescriptorName, kTemporalEntryName, kTemporalInput,
+    kSourceFatbinBytes, kSourceFatbinSha256,
+    kSm120EntryBytes, 28040u, 28040u, kSm120RawBytes,
+    kSm89HeaderBytes, kSm89PayloadBytes, kSm89CompressedBytes, kSm89RawBytes,
+    kPtxSha256, kOutputFatbinBytes, kOutputFatbinSha256};
+inline constexpr TemporalProfile kTemporalLegacy{
+    "310.7-legacy", kLegacyTemporalDescriptorName, kLegacyTemporalEntryName, kLegacyTemporalInput,
+    kLegacySourceFatbinBytes, kLegacySourceFatbinSha256,
+    kLegacySm120EntryBytes, kLegacySm120PayloadBytes, kLegacySm120CompressedBytes, kLegacySm120RawBytes,
+    kSm89HeaderBytes, kLegacySm89PayloadBytes, kLegacySm89CompressedBytes, kLegacySm89RawBytes,
+    kLegacyPtxSha256, kLegacyOutputFatbinBytes, kLegacyOutputFatbinSha256};
+inline constexpr const TemporalProfile* kTemporalProfiles[] = {&kTemporal3109, &kTemporalLegacy};
+
+struct ProviderProfile {
+  const char* name;
+  const char* sha256;
+  uint32_t timestamp;
+  uint32_t image_size;
+  uint64_t code_hash;
+  uint32_t arch1_rva;
+  uint32_t arch2_rva;
+  uint32_t gate_rva;
+  uint32_t gate_target_rva;
+  uint32_t fatbin_rva;
+  const TemporalProfile* temporal;
+};
+
+// Exact builds verified against local images: SDK and OTA 310.9.16 share a PE
+// timestamp and image size but differ in code hash, gate addresses and body
+// layout; 310.9.0 uses the 310.9 temporal payload at another fatbin RVA; 310.7.129
+// uses the legacy main_kernel payload. Other builds sharing the complete
+// structural contract are inspected without a version-only shortcut below.
+inline constexpr ProviderProfile kProviderProfiles[] = {
+    {"310.9.16-sdk", kProviderSha256, kProviderTimestamp, kProviderImageSize, 0x271265bff0e6ceb7ull,
+     0x16952u, 0x36395u, 0x626b2u, 0x627bdu, kProviderFatbinRva, &kTemporal3109},
+    {"310.9.16-ota", kOtaProviderSha256, kProviderTimestamp, kProviderImageSize, 0xdd8907b9b05a303full,
+     0x16962u, 0x363b5u, 0x626d2u, 0x627ddu, kProviderFatbinRva, &kTemporal3109},
+    {"310.9.0-ota", kProvider31090Sha256, 0x6A8745ADu, 7565312u, 0xbe345258bca023c6ull,
+     0x16872u, 0x35e6fu, 0x618f2u, 0x619fdu, 0x6977A0u, &kTemporal3109},
+    {"310.7.129-ota", kProvider3107129Sha256, 0x6A7FB2C9u, 7622656u, 0x3bd61c418cacd0d1ull,
+     0x1a99cu, 0x39ecfu, 0x65762u, 0x6586du, 0x6a52e0u, &kTemporalLegacy},
+};
+inline constexpr uint8_t kArch1Before[] = {0x81, 0xfd, 0xb0, 0x01, 0x00, 0x00};
+inline constexpr uint8_t kArch2Before[] = {0x3d, 0xb0, 0x01, 0x00, 0x00};
+inline constexpr uint8_t kBlackwellImmediate[] = {0xb0, 0x01, 0x00, 0x00};
+inline constexpr uint8_t kGateBefore[] = {0x84, 0xd2, 0x0f, 0x84, 0x03, 0x01, 0x00, 0x00,
+                                          0xbe, 0x05, 0x00, 0x00, 0x00};
+inline constexpr uint8_t kGateTargetBytes[] = {0x41, 0x83, 0xf8, 0x01};
+inline constexpr uint8_t kGateAfter[] = {0xeb, 0x04};
+
+// SDK build addresses kept as named constants for the test vectors.
+inline constexpr uint32_t kArch1Rva = kProviderProfiles[0].arch1_rva;
+inline constexpr uint32_t kArch2Rva = kProviderProfiles[0].arch2_rva;
+inline constexpr uint32_t kGateRva = kProviderProfiles[0].gate_rva;
+inline constexpr uint32_t kGateTargetRva = kProviderProfiles[0].gate_target_rva;
+
 inline constexpr char kPluginSha256[] = "3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F";
+inline constexpr char kPlugin2140Sha256[] = "73B8A78A275B5A3DB58038A4FF701A1FB4049DB5C379EAB9473A09FA856BA84E";
+inline constexpr char kPlugin212129Sha256[] = "EE12FB6825564A024709EC7A41A110E43479C45A08B7C1E85892F4BF2B2640CA";
+inline constexpr char kPlugin2110Sha256[] = "86E55063193A5C82D804ACB2DCD843D4F285CF78AE6A6E58CB156ED654F04342";
 inline constexpr uint32_t kPluginTimestamp = 0x6AC513F6u;
 inline constexpr uint32_t kPluginImageSize = 643072u;  // 0x9D000
 inline constexpr uint64_t kPluginCodeHash = 0xc65031e00e065c12ull;
 inline constexpr uint32_t kPluginCeilingRva = 0x59602u;
 inline constexpr uint8_t kPluginCeilingBefore[] = {0xba, 0x05, 0x00, 0x00, 0x00, 0x3b, 0xca, 0x0f, 0x42, 0xd1};
+inline constexpr uint8_t kPluginCeiling3Before[] = {0xba, 0x03, 0x00, 0x00, 0x00, 0x3b, 0xca, 0x0f, 0x42, 0xd1};
 inline constexpr uint8_t kPluginPatchedByte = 0xd2;
 
+struct PluginProfile {
+  const char* name;
+  const char* sha256;
+  uint32_t timestamp;
+  uint32_t image_size;
+  uint64_t code_hash;
+  uint32_t ceiling_rva;
+};
+
+// Verified Streamline DLSS-G wrapper builds. All four compile the ceiling
+// clamp with mov edx, 5. Newer or older wrappers with the same unique clamp
+// instruction are handled structurally (compiled 5 keeps 6x, compiled 3
+// preserves at most 4x); compiled bounds 1 or other values are left unpatched
+// and the compiled immediate is never raised implicitly.
+inline constexpr PluginProfile kPluginProfiles[] = {
+    {"2.14.16", kPluginSha256, kPluginTimestamp, kPluginImageSize, kPluginCodeHash, kPluginCeilingRva},
+    {"2.14.0", kPlugin2140Sha256, 0x6A8DB8C8u, 638976u, 0x32c874e22811b4cbull, 0x59512u},
+    {"2.12.129", kPlugin212129Sha256, 0x6A80BE60u, 618496u, 0x8476633d01f4247eull, 0x57ccau},
+    {"2.11.0", kPlugin2110Sha256, 0x69C2CC92u, 573440u, 0x1f90d0c8dbc661e7ull, 0x5236fu},
+};
+
+inline bool ExecutableSectionContains(const ParsedImage& image, uint32_t rva, size_t size) noexcept {
+  if (size == 0) return false;
+  for (uint32_t index = 0; index < image.section_count; ++index) {
+    const auto& section = image.sections[index];
+    if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+    uint32_t section_rva = 0;
+    size_t section_size = 0;
+    if (!SectionRange(image, section, section_rva, section_size)) continue;
+    if (rva >= section_rva && rva - section_rva <= section_size && size <= section_size - (rva - section_rva)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Structural fallback used when the exact build table has no entry. It accepts
+// only the complete reviewed provider contract: the export identity is checked
+// separately, the executable image holds exactly one 6-byte and one 5-byte
+// compare against the Blackwell architecture id, and the unique count-validator
+// pattern targets the reviewed count==1 check. Newer 310.x builds that keep
+// this shape do not need a new literal profile; ambiguity or any changed byte
+// refuses the module.
+inline bool ScanGenericArchSites(const ParsedImage& image, uint32_t& arch1_rva, uint32_t& arch2_rva) noexcept {
+  uint32_t wide = 0, narrow = 0;
+  size_t wide_count = 0, narrow_count = 0;
+  for (uint32_t index = 0; index < image.section_count; ++index) {
+    const auto& section = image.sections[index];
+    if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+    uint32_t section_rva = 0;
+    size_t section_size = 0;
+    if (!SectionRange(image, section, section_rva, section_size)) continue;
+    if (!RangeReadable(image.base + section_rva, section_size)) return false;
+    const auto* bytes = image.base + section_rva;
+    for (size_t offset = 0; offset < section_size; ++offset) {
+      if (offset + sizeof(kArch2Before) <= section_size && bytes[offset] == 0x3d
+          && std::memcmp(bytes + offset + 1, kBlackwellImmediate, sizeof(kBlackwellImmediate)) == 0) {
+        if (++narrow_count != 1) return false;
+        narrow = section_rva + static_cast<uint32_t>(offset);
+      }
+      if (offset + sizeof(kArch1Before) <= section_size && bytes[offset] == 0x81
+          && bytes[offset + 1] >= 0xf8 && bytes[offset + 1] <= 0xff
+          && std::memcmp(bytes + offset + 2, kBlackwellImmediate, sizeof(kBlackwellImmediate)) == 0) {
+        if (++wide_count != 1) return false;
+        wide = section_rva + static_cast<uint32_t>(offset);
+      }
+    }
+  }
+  if (wide_count != 1 || narrow_count != 1) return false;
+  arch1_rva = wide;
+  arch2_rva = narrow;
+  return true;
+}
+
+inline bool ScanGenericGateSite(const ParsedImage& image, uint32_t& gate_rva, uint32_t& target_rva) noexcept {
+  uint32_t matched = 0;
+  if (CountExecPattern(image, kGateBefore, sizeof(kGateBefore), UINT32_MAX, matched) != 1) return false;
+  int32_t displacement = 0;
+  if (!RangeBytes(image, matched + 4, sizeof(displacement), reinterpret_cast<uint8_t*>(&displacement))) return false;
+  const int64_t target = static_cast<int64_t>(matched) + 8 + static_cast<int64_t>(displacement);
+  if (target <= 0 || target > static_cast<int64_t>(UINT32_MAX)) return false;
+  const auto target32 = static_cast<uint32_t>(target);
+  if (!ExecutableSectionContains(image, target32, sizeof(kGateTargetBytes))
+      || !BytesMatch(image, target32, kGateTargetBytes, sizeof(kGateTargetBytes))) return false;
+  gate_rva = matched;
+  target_rva = target32;
+  return true;
+}
+
+inline bool ExactProviderSitesMatch(const ParsedImage& image, const ProviderProfile& profile) noexcept {
+  if (!BytesMatch(image, profile.arch1_rva, kArch1Before, sizeof(kArch1Before))
+      || !BytesMatch(image, profile.arch2_rva, kArch2Before, sizeof(kArch2Before))
+      || !BytesMatch(image, profile.gate_rva, kGateBefore, sizeof(kGateBefore))
+      || !BytesMatch(image, profile.gate_target_rva, kGateTargetBytes, sizeof(kGateTargetBytes))) return false;
+  int32_t displacement = 0;
+  if (!RangeBytes(image, profile.gate_rva + 4, sizeof(displacement),
+                  reinterpret_cast<uint8_t*>(&displacement))) return false;
+  if (static_cast<uint64_t>(profile.gate_rva) + 8 + static_cast<int64_t>(displacement)
+      != profile.gate_target_rva) return false;
+  uint32_t matched = 0;
+  if (CountExecPattern(image, kArch1Before, sizeof(kArch1Before), profile.arch1_rva, matched) != 1
+      || matched != profile.arch1_rva) return false;
+  if (CountExecPattern(image, kArch2Before, sizeof(kArch2Before), profile.arch2_rva, matched) != 1
+      || matched != profile.arch2_rva) return false;
+  if (CountExecPattern(image, kGateBefore, sizeof(kGateBefore), profile.gate_rva, matched) != 1
+      || matched != profile.gate_rva) return false;
+  return true;
+}
+
 struct ProviderPlan {
-  const ProviderProfile* profile = nullptr;
+  const ProviderProfile* profile = nullptr;  // exact table match, or nullptr for the structural contract
+  const TemporalProfile* temporal = nullptr;
+  uint64_t code_hash = 0;
+  uint32_t arch1_rva = 0;
+  uint32_t arch2_rva = 0;
+  uint32_t gate_rva = 0;
+  uint32_t gate_target_rva = 0;
   uint32_t fatbin_rva = 0;
   std::array<uint32_t, 8> fatbin_fields{};
   uint32_t fatbin_field_count = 0;
@@ -509,9 +712,8 @@ struct ProviderPlan {
 
 inline bool InspectProviderImage(const ParsedImage& image, ProviderPlan& plan) noexcept {
   plan = {};
-  if (image.base == nullptr || image.bytes != kProviderImageSize
-      || image.nt.FileHeader.TimeDateStamp != kProviderTimestamp
-      || image.nt.OptionalHeader.SizeOfImage != kProviderImageSize) return false;
+  if (image.base == nullptr || image.bytes < sizeof(IMAGE_NT_HEADERS64)
+      || image.nt.OptionalHeader.SizeOfImage != image.bytes) return false;
   uint64_t code_hash = 0;
   if (!ExecutableCodeHash(image, code_hash)) return false;
   const ProviderProfile* profile = nullptr;
@@ -523,26 +725,23 @@ inline bool InspectProviderImage(const ParsedImage& image, ProviderPlan& plan) n
       break;
     }
   }
-  if (profile == nullptr) return false;
   bool populate = false, direct_sr = false;
   if (!HasExport(image, "NVSDK_NGX_D3D12_PopulateDeviceParameters_Impl", populate) || !populate
       || !HasExport(image, "NVSDK_NGX_DirectSR_Create", direct_sr) || direct_sr) return false;
-  if (!BytesMatch(image, profile->arch1_rva, kArch1Before, sizeof(kArch1Before))
-      || !BytesMatch(image, profile->arch2_rva, kArch2Before, sizeof(kArch2Before))
-      || !BytesMatch(image, profile->gate_rva, kGateBefore, sizeof(kGateBefore))
-      || !BytesMatch(image, profile->gate_target_rva, kGateTargetBytes, sizeof(kGateTargetBytes))) return false;
-  int32_t displacement = 0;
-  if (!RangeBytes(image, profile->gate_rva + 4, sizeof(displacement),
-                  reinterpret_cast<uint8_t*>(&displacement))) return false;
-  if (static_cast<uint64_t>(profile->gate_rva) + 8 + static_cast<int64_t>(displacement)
-      != profile->gate_target_rva) return false;
-  uint32_t matched = 0;
-  if (CountExecPattern(image, kArch1Before, sizeof(kArch1Before), profile->arch1_rva, matched) != 1
-      || matched != profile->arch1_rva) return false;
-  if (CountExecPattern(image, kArch2Before, sizeof(kArch2Before), profile->arch2_rva, matched) != 1
-      || matched != profile->arch2_rva) return false;
-  if (CountExecPattern(image, kGateBefore, sizeof(kGateBefore), profile->gate_rva, matched) != 1
-      || matched != profile->gate_rva) return false;
+  if (profile != nullptr) {
+    if (profile->temporal == nullptr || !ExactProviderSitesMatch(image, *profile)) return false;
+    plan.profile = profile;
+    plan.temporal = profile->temporal;
+    plan.arch1_rva = profile->arch1_rva;
+    plan.arch2_rva = profile->arch2_rva;
+    plan.gate_rva = profile->gate_rva;
+    plan.gate_target_rva = profile->gate_target_rva;
+    plan.fatbin_rva = profile->fatbin_rva;
+  } else {
+    if (!ScanGenericArchSites(image, plan.arch1_rva, plan.arch2_rva)
+        || !ScanGenericGateSite(image, plan.gate_rva, plan.gate_target_rva)) return false;
+  }
+  plan.code_hash = code_hash;
 
   const uintptr_t base_address = reinterpret_cast<uintptr_t>(image.base);
   for (uint32_t index = 0; index < image.section_count; ++index) {
@@ -559,14 +758,31 @@ inline bool InspectProviderImage(const ParsedImage& image, ProviderPlan& plan) n
       std::memcpy(&value, bytes + offset, sizeof(value));
       if (value < base_address) continue;
       const uint64_t fatbin_rva64 = value - base_address;
-      if (image.bytes < kSourceFatbinBytes || fatbin_rva64 > image.bytes - kSourceFatbinBytes) continue;
+      if (fatbin_rva64 > image.bytes || image.bytes - fatbin_rva64 < 16) continue;
       const uint32_t fatbin_rva = static_cast<uint32_t>(fatbin_rva64);
       const auto* fatbin = image.base + fatbin_rva;
-      if (ReadU32(fatbin) != 0xBA55ED50u || ReadU16(fatbin + 6) != 16u
-          || ReadU64(fatbin + 8) + 16u != kSourceFatbinBytes) continue;
-      if (!RangeReadable(fatbin, kSourceFatbinBytes)
-          || !Sha256Equals(fatbin, kSourceFatbinBytes, kSourceFatbinSha256)) continue;
-      if (fatbin_rva != kProviderFatbinRva) return false;
+      if (!RangeReadable(fatbin, 16)) continue;
+      if (ReadU32(fatbin) != 0xBA55ED50u || ReadU16(fatbin + 6) != 16u) continue;
+      const uint64_t declared = ReadU64(fatbin + 8);
+      if (declared > 0xFFFFFFFFull - 16u) continue;
+      const uint64_t total = declared + 16u;
+      if (total > image.bytes) continue;
+      const TemporalProfile* matched_temporal = nullptr;
+      for (const TemporalProfile* candidate : kTemporalProfiles) {
+        if (candidate->source_fatbin_bytes != total) continue;
+        if (fatbin_rva64 > image.bytes - candidate->source_fatbin_bytes) continue;
+        if (!RangeReadable(fatbin, candidate->source_fatbin_bytes)) continue;
+        if (!Sha256Equals(fatbin, candidate->source_fatbin_bytes, candidate->source_fatbin_sha256)) continue;
+        matched_temporal = candidate;
+        break;
+      }
+      if (matched_temporal == nullptr) continue;
+      if (profile != nullptr) {
+        if (fatbin_rva != profile->fatbin_rva || matched_temporal != profile->temporal) return false;
+      } else if (plan.fatbin_field_count != 0
+                 && (plan.temporal != matched_temporal || plan.fatbin_rva != fatbin_rva)) {
+        return false;
+      }
       const uint32_t field_rva = section_rva + static_cast<uint32_t>(offset);
       if (field_rva < 8) continue;
       const uint32_t descriptor_rva = field_rva - 8;
@@ -576,22 +792,26 @@ inline bool InspectProviderImage(const ParsedImage& image, ProviderPlan& plan) n
       if (!SafeRead(image.base + descriptor_rva, name_pointer)
           || !SafeRead(image.base + descriptor_rva + 0x18, entry_pointer)
           || !SafeRead(image.base + descriptor_rva + 0x10, supplied_size)) continue;
-      if (!ImageStringEquals(image, name_pointer, kTemporalDescriptorName)
-          || !ImageStringEquals(image, entry_pointer, kTemporalEntryName)) continue;
-      if (supplied_size != 0 && supplied_size != kSourceFatbinBytes) continue;
-      if (plan.fatbin_field_count != 0 && plan.fatbin_rva != fatbin_rva) return false;
+      if (!ImageStringEquals(image, name_pointer, matched_temporal->descriptor_name)
+          || !ImageStringEquals(image, entry_pointer, matched_temporal->entry_name)) continue;
+      if (supplied_size != 0 && supplied_size != matched_temporal->source_fatbin_bytes) continue;
+      if (profile == nullptr && plan.fatbin_field_count == 0) {
+        plan.temporal = matched_temporal;
+        plan.fatbin_rva = fatbin_rva;
+      }
       bool duplicate = false;
       for (uint32_t field = 0; field < plan.fatbin_field_count; ++field) {
         if (plan.fatbin_fields[field] == field_rva) { duplicate = true; break; }
       }
       if (duplicate) continue;
       if (plan.fatbin_field_count == plan.fatbin_fields.size()) return false;
-      plan.fatbin_rva = fatbin_rva;
       plan.fatbin_fields[plan.fatbin_field_count++] = field_rva;
     }
   }
-  if (plan.fatbin_field_count == 0) return false;
-  plan.profile = profile;
+  if (plan.fatbin_field_count != plan.fatbin_fields.size() || plan.temporal == nullptr) return false;
+  if (profile != nullptr && (plan.temporal != profile->temporal || plan.fatbin_rva != profile->fatbin_rva)) {
+    return false;
+  }
   return true;
 }
 
@@ -639,45 +859,57 @@ inline bool DecompressNvidiaLz(const uint8_t* input, size_t input_size,
   return input_offset == input_size && output_offset == output_size;
 }
 
-// Writes the exact rebuilt 310.9.16 temporal fatbin. Scratch must hold
-// kSm89RawBytes decompressed PTX bytes; output must hold kOutputFatbinBytes.
+// Rewrites the temporal interpolation kernel's PTX and truncates the fatbin
+// after the sm_89 PTX entry. Scratch must hold profile.sm89_raw_bytes bytes;
+// output must hold profile.output_fatbin_bytes bytes.
 inline bool BuildTemporalFatbin(const uint8_t* source, uint8_t* scratch, size_t scratch_size,
-                                uint8_t* output, size_t output_capacity, uint32_t& output_size) noexcept {
+                                uint8_t* output, size_t output_capacity, uint32_t& output_size,
+                                const TemporalProfile& profile) noexcept {
   output_size = 0;
-  if (!source || !scratch || !output || scratch_size < kSm89RawBytes || output_capacity < kOutputFatbinBytes) return false;
+  if (!source || !scratch || !output || scratch_size < profile.sm89_raw_bytes
+      || output_capacity < profile.output_fatbin_bytes) return false;
+  if (profile.sm89_header_bytes != kSm89HeaderBytes
+      || profile.sm120_entry_bytes != kSm89HeaderBytes + profile.sm120_payload_bytes) return false;
+  const uint32_t sm89_offset = 16u + profile.sm120_entry_bytes;
+  if (profile.sm89_raw_bytes == 0 || profile.source_fatbin_bytes < sm89_offset + profile.sm89_header_bytes
+      || profile.temporal_input == nullptr || profile.temporal_input[0] == '\0') return false;
   if (ReadU32(source) != 0xBA55ED50u || ReadU16(source + 6) != 16u
-      || ReadU64(source + 8) + 16u != kSourceFatbinBytes) return false;
-  if (!Sha256Equals(source, kSourceFatbinBytes, kSourceFatbinSha256)) return false;
+      || ReadU64(source + 8) + 16u != profile.source_fatbin_bytes) return false;
+  if (!Sha256Equals(source, profile.source_fatbin_bytes, profile.source_fatbin_sha256)) return false;
   const uint8_t* const sm120 = source + 16;
-  const uint8_t* const sm89 = source + kSm89Offset;
-  if (ReadU16(sm120) != 1 || ReadU32(sm120 + 4) != 104 || ReadU64(sm120 + 8) != 28040
-      || ReadU32(sm120 + 16) != 28040 || ReadU32(sm120 + 28) != 120
-      || ReadU64(sm120 + 40) != 0x2041 || ReadU64(sm120 + 56) != kSm120RawBytes) return false;
-  if (ReadU16(sm89) != 1 || ReadU32(sm89 + 4) != kSm89HeaderBytes || ReadU64(sm89 + 8) != kSm89PayloadBytes
-      || ReadU32(sm89 + 16) != kSm89CompressedBytes || ReadU32(sm89 + 28) != 89
-      || ReadU64(sm89 + 40) != 0x2041 || ReadU64(sm89 + 56) != kSm89RawBytes) return false;
-  if (!DecompressNvidiaLz(sm89 + kSm89HeaderBytes, kSm89CompressedBytes, scratch, kSm89RawBytes)) return false;
-  if (!Sha256Equals(scratch, kSm89RawBytes, kPtxSha256)) return false;
+  const uint8_t* const sm89 = source + sm89_offset;
+  if (ReadU16(sm120) != 1 || ReadU32(sm120 + 4) != kSm89HeaderBytes
+      || ReadU64(sm120 + 8) != profile.sm120_payload_bytes
+      || ReadU32(sm120 + 16) != profile.sm120_compressed_bytes || ReadU32(sm120 + 28) != 120
+      || ReadU64(sm120 + 40) != 0x2041 || ReadU64(sm120 + 56) != profile.sm120_raw_bytes) return false;
+  if (ReadU16(sm89) != 1 || ReadU32(sm89 + 4) != profile.sm89_header_bytes
+      || ReadU64(sm89 + 8) != profile.sm89_payload_bytes
+      || ReadU32(sm89 + 16) != profile.sm89_compressed_bytes || ReadU32(sm89 + 28) != 89
+      || ReadU64(sm89 + 40) != 0x2041 || ReadU64(sm89 + 56) != profile.sm89_raw_bytes) return false;
+  if (!DecompressNvidiaLz(sm89 + profile.sm89_header_bytes, profile.sm89_compressed_bytes,
+                          scratch, profile.sm89_raw_bytes)) return false;
+  if (!Sha256Equals(scratch, profile.sm89_raw_bytes, profile.ptx_sha256)) return false;
 
   const char* const text = reinterpret_cast<const char*>(scratch);
   constexpr size_t label_length = sizeof(kJoinLabel) - 1;
+  const size_t raw_size = profile.sm89_raw_bytes;
   size_t label = SIZE_MAX;
-  for (size_t offset = 0; offset + label_length <= kSm89RawBytes; ++offset) {
+  for (size_t offset = 0; offset + label_length <= raw_size; ++offset) {
     if (std::memcmp(text + offset, kJoinLabel, label_length) != 0) continue;
     if (label != SIZE_MAX) return false;
     label = offset;
   }
   if (label == SIZE_MAX) return false;
   size_t insertion = label + label_length;
-  while (insertion < kSm89RawBytes && text[insertion] != '\n') ++insertion;
-  if (insertion >= kSm89RawBytes) return false;
+  while (insertion < raw_size && text[insertion] != '\n') ++insertion;
+  if (insertion >= raw_size) return false;
   ++insertion;
 
   std::array<size_t, kTemporalMidpointCount> midpoints{};
   size_t midpoint_count = 0;
   constexpr size_t midpoint_length = sizeof(kMidpointBits) - 1;
   constexpr size_t mul_length = sizeof(kMulPrefix) - 1;
-  for (size_t offset = 0; offset + midpoint_length < kSm89RawBytes; ++offset) {
+  for (size_t offset = 0; offset + midpoint_length < raw_size; ++offset) {
     if (std::memcmp(text + offset, kMidpointBits, midpoint_length) != 0 || text[offset + midpoint_length] != ';') continue;
     size_t line = offset;
     while (line > 0 && text[line - 1] != '\n') --line;
@@ -687,16 +919,16 @@ inline bool BuildTemporalFatbin(const uint8_t* source, uint8_t* scratch, size_t 
   }
   if (midpoint_count != kTemporalMidpointCount || midpoints[0] <= insertion) return false;
 
-  std::memcpy(output, source, kSm89Offset + kSm89HeaderBytes);
-  size_t destination = kSm89Offset + kSm89HeaderBytes;
+  std::memcpy(output, source, sm89_offset + profile.sm89_header_bytes);
+  size_t destination = sm89_offset + profile.sm89_header_bytes;
   const auto append = [&](const void* bytes, size_t count) noexcept -> bool {
-    if (count > kOutputFatbinBytes - destination) return false;
+    if (count > profile.output_fatbin_bytes - destination) return false;
     if (count != 0) std::memcpy(output + destination, bytes, count);
     destination += count;
     return true;
   };
-  constexpr size_t temporal_input_size = sizeof(kTemporalInput) - 1;
-  if (!append(scratch, insertion) || !append(kTemporalInput, temporal_input_size)) return false;
+  const size_t temporal_input_size = std::strlen(profile.temporal_input);
+  if (!append(scratch, insertion) || !append(profile.temporal_input, temporal_input_size)) return false;
   size_t source_offset = insertion;
   for (size_t index = 0; index < midpoint_count; ++index) {
     const size_t marker = midpoints[index];
@@ -705,37 +937,104 @@ inline bool BuildTemporalFatbin(const uint8_t* source, uint8_t* scratch, size_t 
     if (!append(scale, 5)) return false;
     source_offset = marker + midpoint_length;
   }
-  if (!append(scratch + source_offset, kSm89RawBytes - source_offset)) return false;
+  if (!append(scratch + source_offset, raw_size - source_offset)) return false;
 
-  const size_t ptx_size = destination - (kSm89Offset + kSm89HeaderBytes);
+  const size_t ptx_size = destination - (sm89_offset + profile.sm89_header_bytes);
   const size_t padded = (ptx_size + 7u) & ~size_t{7u};
-  const size_t final_size = kSm89Offset + kSm89HeaderBytes + padded;
-  if (final_size != kOutputFatbinBytes || padded > kOutputFatbinBytes - (kSm89Offset + kSm89HeaderBytes)) return false;
+  const size_t final_size = sm89_offset + profile.sm89_header_bytes + padded;
+  if (final_size != profile.output_fatbin_bytes
+      || padded > profile.output_fatbin_bytes - (sm89_offset + profile.sm89_header_bytes)) return false;
   std::memset(output + destination, 0, padded - ptx_size);
   const uint64_t padded64 = padded, flags = 0x41u, zero64 = 0;
   const uint32_t zero32 = 0;
-  uint8_t* const header = output + kSm89Offset;
+  uint8_t* const header = output + sm89_offset;
   std::memcpy(header + 8, &padded64, sizeof(padded64));
   std::memcpy(header + 16, &zero32, sizeof(zero32));
   std::memcpy(header + 40, &flags, sizeof(flags));
   std::memcpy(header + 56, &zero64, sizeof(zero64));
   const uint64_t outer = final_size - 16u;
   std::memcpy(output + 8, &outer, sizeof(outer));
-  if (!Sha256Equals(output, final_size, kOutputFatbinSha256)) return false;
+  if (!Sha256Equals(output, final_size, profile.output_fatbin_sha256)) return false;
   output_size = static_cast<uint32_t>(final_size);
   return true;
 }
 
-inline bool InspectPluginImage(const ParsedImage& image) noexcept {
-  if (image.base == nullptr || image.bytes != kPluginImageSize
-      || image.nt.FileHeader.TimeDateStamp != kPluginTimestamp
-      || image.nt.OptionalHeader.SizeOfImage != kPluginImageSize) return false;
+// Default helper for the 310.9 temporal payload (SDK and driver OTA builds).
+inline bool BuildTemporalFatbin(const uint8_t* source, uint8_t* scratch, size_t scratch_size,
+                                uint8_t* output, size_t output_capacity, uint32_t& output_size) noexcept {
+  return BuildTemporalFatbin(source, scratch, scratch_size, output, output_capacity, output_size, kTemporal3109);
+}
+
+// The plugin's compiled ceiling clamp is `mov edx, 5; cmp ecx, edx; cmovb
+// edx, ecx`. Turning only the cmov destination into edx (ModRM D1 -> D2) stops
+// it lowering the compiled maximum while leaving the immediate as the hard
+// bound. Compiled bounds 5 and 3 are recognized uniquely; 1 is not patched.
+inline bool ScanGenericPluginCeiling(const ParsedImage& image, uint32_t& ceiling_rva,
+                                     uint32_t& compiled_maximum) noexcept {
+  uint32_t matched5 = 0, matched3 = 0;
+  const size_t count5 = CountExecPattern(image, kPluginCeilingBefore, sizeof(kPluginCeilingBefore),
+                                         UINT32_MAX, matched5);
+  const size_t count3 = CountExecPattern(image, kPluginCeiling3Before, sizeof(kPluginCeiling3Before),
+                                         UINT32_MAX, matched3);
+  if (count5 == 1 && count3 == 0) {
+    ceiling_rva = matched5;
+    compiled_maximum = 5;
+    return true;
+  }
+  if (count3 == 1 && count5 == 0) {
+    ceiling_rva = matched3;
+    compiled_maximum = 3;
+    return true;
+  }
+  return false;
+}
+
+struct PluginPlan {
+  const PluginProfile* profile = nullptr;  // exact table match, or nullptr for the structural contract
+  uint32_t ceiling_rva = 0;
+  uint32_t compiled_maximum = 0;
   uint64_t code_hash = 0;
-  if (!ExecutableCodeHash(image, code_hash) || code_hash != kPluginCodeHash) return false;
-  if (!BytesMatch(image, kPluginCeilingRva, kPluginCeilingBefore, sizeof(kPluginCeilingBefore))) return false;
-  uint32_t matched = 0;
-  return CountExecPattern(image, kPluginCeilingBefore, sizeof(kPluginCeilingBefore), kPluginCeilingRva, matched) == 1
-      && matched == kPluginCeilingRva;
+};
+
+inline bool InspectPluginImage(const ParsedImage& image, PluginPlan& plan) noexcept {
+  plan = {};
+  if (image.base == nullptr || image.bytes < sizeof(IMAGE_NT_HEADERS64)
+      || image.nt.OptionalHeader.SizeOfImage != image.bytes) return false;
+  uint64_t code_hash = 0;
+  if (!ExecutableCodeHash(image, code_hash)) return false;
+  const PluginProfile* profile = nullptr;
+  for (const auto& candidate : kPluginProfiles) {
+    if (candidate.timestamp == image.nt.FileHeader.TimeDateStamp
+        && candidate.image_size == static_cast<uint32_t>(image.bytes)
+        && candidate.code_hash == code_hash) {
+      profile = &candidate;
+      break;
+    }
+  }
+  if (profile != nullptr) {
+    if (!BytesMatch(image, profile->ceiling_rva, kPluginCeilingBefore, sizeof(kPluginCeilingBefore))) return false;
+    uint32_t matched = 0;
+    if (CountExecPattern(image, kPluginCeilingBefore, sizeof(kPluginCeilingBefore), profile->ceiling_rva, matched) != 1
+        || matched != profile->ceiling_rva) return false;
+    plan.profile = profile;
+    plan.ceiling_rva = profile->ceiling_rva;
+    plan.compiled_maximum = 5;
+    plan.code_hash = code_hash;
+    return true;
+  }
+  bool plugin_export = false;
+  if (!HasExport(image, "slGetPluginFunction", plugin_export) || !plugin_export) return false;
+  uint32_t ceiling = 0, compiled = 0;
+  if (!ScanGenericPluginCeiling(image, ceiling, compiled)) return false;
+  plan.ceiling_rva = ceiling;
+  plan.compiled_maximum = compiled;
+  plan.code_hash = code_hash;
+  return true;
+}
+
+inline bool InspectPluginImage(const ParsedImage& image) noexcept {
+  PluginPlan plan{};
+  return InspectPluginImage(image, plan);
 }
 
 // ------------------------------------------------------------- platform
@@ -963,6 +1262,11 @@ struct ModuleSlot {
   std::atomic<uint32_t> identity_timestamp{0};
   std::atomic<uint32_t> identity_size{0};
   std::atomic<uint64_t> identity_hash{0};
+  // Written code sites: provider arch1 compare + count gate; plugin ceiling
+  // clamp in site1. Stored so an exact or structural patch can be verified
+  // without re-deriving a profile on rescan.
+  std::atomic<uint32_t> patched_site1{0};
+  std::atomic<uint32_t> patched_site2{0};
 };
 inline std::array<ModuleSlot, 32> g_slots{};
 
@@ -1017,6 +1321,8 @@ inline void ReleaseSlot(ModuleSlot& slot) noexcept {
   slot.outcome.store(kOutcomePending, std::memory_order_release);
   slot.stage.store(0, std::memory_order_release);
   slot.allocation = nullptr;
+  slot.patched_site1.store(0, std::memory_order_relaxed);
+  slot.patched_site2.store(0, std::memory_order_relaxed);
   slot.base.store(0, std::memory_order_release);  // base is the claim word; clear last
 }
 
@@ -1029,8 +1335,11 @@ inline void MarkRejected(ModuleSlot& slot, HMODULE module, uint8_t kind, uint8_t
 }
 
 inline void MarkPatched(ModuleSlot& slot, HMODULE module, uint8_t kind, uint64_t identity_hash,
-                        void* allocation, const wchar_t* path, size_t path_length) noexcept {
+                        uint32_t site1_rva, uint32_t site2_rva, void* allocation,
+                        const wchar_t* path, size_t path_length) noexcept {
   slot.identity_hash.store(identity_hash, std::memory_order_relaxed);
+  slot.patched_site1.store(site1_rva, std::memory_order_relaxed);
+  slot.patched_site2.store(site2_rva, std::memory_order_relaxed);
   slot.allocation = allocation;
   slot.stage.store(0, std::memory_order_release);
   slot.outcome.store(kOutcomePatched, std::memory_order_release);
@@ -1103,23 +1412,16 @@ inline ModuleSlot* PrepareSlot(HMODULE module, uint8_t kind) noexcept {
     bool still_owned = false;
     if (outcome == kOutcomePatched && current_kind == kind) {
       ParsedImage image{};
-      if (MappedImage(module, image)) {
+      const uint32_t site1 = existing->patched_site1.load(std::memory_order_relaxed);
+      const uint32_t site2 = existing->patched_site2.load(std::memory_order_relaxed);
+      if (site1 != 0 && MappedImage(module, image)) {
         if (kind == kKindPlugin) {
           uint8_t byte = 0;
-          still_owned = RangeBytes(image, kPluginCeilingRva + 9, 1, &byte) && byte == kPluginPatchedByte;
+          still_owned = RangeBytes(image, site1 + 9, 1, &byte) && byte == kPluginPatchedByte;
         } else {
-          const ProviderProfile* profile = nullptr;
-          for (const auto& candidate : kProviderProfiles) {
-            if (candidate.code_hash == existing->identity_hash.load(std::memory_order_relaxed)) {
-              profile = &candidate;
-              break;
-            }
-          }
-          if (profile != nullptr) {
-            const uint8_t arch = 0x90;
-            still_owned = BytesMatch(image, profile->arch1_rva + 2, &arch, 1)
-                && BytesMatch(image, profile->gate_rva + 2, kGateAfter, sizeof(kGateAfter));
-          }
+          uint8_t arch = 0;
+          still_owned = site2 != 0 && RangeBytes(image, site1 + 2, 1, &arch) && arch == 0x90
+              && BytesMatch(image, site2 + 2, kGateAfter, sizeof(kGateAfter));
         }
       }
     }
@@ -1140,6 +1442,8 @@ inline ModuleSlot* PrepareSlot(HMODULE module, uint8_t kind) noexcept {
     candidate.identity_timestamp.store(0, std::memory_order_relaxed);
     candidate.identity_size.store(0, std::memory_order_relaxed);
     candidate.identity_hash.store(0, std::memory_order_relaxed);
+    candidate.patched_site1.store(0, std::memory_order_relaxed);
+    candidate.patched_site2.store(0, std::memory_order_relaxed);
     candidate.kind.store(kind, std::memory_order_release);
     return &candidate;
   }
@@ -1173,15 +1477,17 @@ inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size
   if (scratch == nullptr || output == nullptr) {
     if (scratch != nullptr) VirtualFree(scratch, 0, MEM_RELEASE);
     if (output != nullptr) VirtualFree(output, 0, MEM_RELEASE);
-    slot->identity_hash.store(plan.profile->code_hash, std::memory_order_relaxed);
+    slot->identity_hash.store(plan.code_hash, std::memory_order_relaxed);
     MarkRejected(*slot, module, kKindProvider, 2, path, path_length);
     return false;
   }
   uint32_t rebuilt_size = 0;
-  if (!BuildTemporalFatbin(image.base + plan.fatbin_rva, scratch, kSm89RawBytes, output, kOutputFatbinBytes, rebuilt_size)) {
+  if (plan.temporal == nullptr
+      || !BuildTemporalFatbin(image.base + plan.fatbin_rva, scratch, kSm89RawBytes, output, kOutputFatbinBytes,
+                              rebuilt_size, *plan.temporal)) {
     VirtualFree(scratch, 0, MEM_RELEASE);
     VirtualFree(output, 0, MEM_RELEASE);
-    slot->identity_hash.store(plan.profile->code_hash, std::memory_order_relaxed);
+    slot->identity_hash.store(plan.code_hash, std::memory_order_relaxed);
     MarkRejected(*slot, module, kKindProvider, 3, path, path_length);
     return false;
   }
@@ -1189,16 +1495,15 @@ inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size
   DWORD ignored = 0;
   if (!VirtualProtect(output, rebuilt_size, PAGE_READONLY, &ignored)) {
     VirtualFree(output, 0, MEM_RELEASE);
-    slot->identity_hash.store(plan.profile->code_hash, std::memory_order_relaxed);
+    slot->identity_hash.store(plan.code_hash, std::memory_order_relaxed);
     MarkRejected(*slot, module, kKindProvider, 4, path, path_length);
     return false;
   }
 
-  const ProviderProfile& profile = *plan.profile;
   std::array<CodeEdit, 3> edits{};
-  edits[0] = {.rva = profile.arch1_rva + 2, .before = {0xb0}, .after = {0x90}, .size = 1};
-  edits[1] = {.rva = profile.arch2_rva + 1, .before = {0xb0}, .after = {0x90}, .size = 1};
-  edits[2] = {.rva = profile.gate_rva + 2, .before = {0x0f, 0x84},
+  edits[0] = {.rva = plan.arch1_rva + 2, .before = {0xb0}, .after = {0x90}, .size = 1};
+  edits[1] = {.rva = plan.arch2_rva + 1, .before = {0xb0}, .after = {0x90}, .size = 1};
+  edits[2] = {.rva = plan.gate_rva + 2, .before = {0x0f, 0x84},
               .after = {kGateAfter[0], kGateAfter[1]}, .size = 2};
   size_t applied = 0;
   for (; applied < edits.size(); ++applied) {
@@ -1215,7 +1520,7 @@ inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size
   if (applied != edits.size()) {
     rollback_code(applied);
     VirtualFree(output, 0, MEM_RELEASE);
-    slot->identity_hash.store(profile.code_hash, std::memory_order_relaxed);
+    slot->identity_hash.store(plan.code_hash, std::memory_order_relaxed);
     MarkRejected(*slot, module, kKindProvider, 5, path, path_length);
     return false;
   }
@@ -1244,11 +1549,12 @@ inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size
     } else {
       g_unrecovered.store(true, std::memory_order_release);
     }
-    slot->identity_hash.store(profile.code_hash, std::memory_order_relaxed);
+    slot->identity_hash.store(plan.code_hash, std::memory_order_relaxed);
     MarkRejected(*slot, module, kKindProvider, 6, path, path_length);
     return false;
   }
-  MarkPatched(*slot, module, kKindProvider, profile.code_hash, output, path, path_length);
+  MarkPatched(*slot, module, kKindProvider, plan.code_hash, plan.arch1_rva, plan.gate_rva, output,
+              path, path_length);
   return true;
 }
 
@@ -1263,19 +1569,20 @@ inline bool TryPatchPlugin(HMODULE module, const wchar_t* path = nullptr, size_t
   }
   slot->identity_timestamp.store(image.nt.FileHeader.TimeDateStamp, std::memory_order_relaxed);
   slot->identity_size.store(static_cast<uint32_t>(image.bytes), std::memory_order_relaxed);
-  if (!InspectPluginImage(image)) {
+  PluginPlan plan;
+  if (!InspectPluginImage(image, plan)) {
     uint64_t code_hash = 0;
     if (ExecutableCodeHash(image, code_hash)) slot->identity_hash.store(code_hash, std::memory_order_relaxed);
     MarkRejected(*slot, module, kKindPlugin, 1, path, path_length);
     return false;
   }
-  slot->identity_hash.store(kPluginCodeHash, std::memory_order_relaxed);
-  const CodeEdit edit{.rva = kPluginCeilingRva + 9, .before = {0xd1}, .after = {kPluginPatchedByte}, .size = 1};
+  slot->identity_hash.store(plan.code_hash, std::memory_order_relaxed);
+  const CodeEdit edit{.rva = plan.ceiling_rva + 9, .before = {0xd1}, .after = {kPluginPatchedByte}, .size = 1};
   if (!ApplyCodeEdit(module, edit)) {
     MarkRejected(*slot, module, kKindPlugin, 2, path, path_length);
     return false;
   }
-  MarkPatched(*slot, module, kKindPlugin, kPluginCodeHash, nullptr, path, path_length);
+  MarkPatched(*slot, module, kKindPlugin, plan.code_hash, plan.ceiling_rva, 0, nullptr, path, path_length);
   return true;
 }
 

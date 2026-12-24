@@ -477,11 +477,15 @@ Toolkit, driver, compiler and CUDA runtime DLLs are not included.
 ### Ada (RTX 40) DLSS-G / Streamline multiplier unlock profiles
 
 `temporal/nvidia_streamline_unlock.hpp` is an independent compatibility
-implementation that rewrites in-memory decisions in NVIDIA DLSS-G 310.9.16 and
-Streamline 2.14.16 on Ada (RTX 40) systems: the provider architecture compares
-and frame-count validator, the Ada temporal midpoint PTX weights, and the
-plugin's compiled frame-count ceiling. The technique and the exact 310.9.16
-profile constants follow the public work of
+implementation that rewrites in-memory decisions in NVIDIA DLSS-G providers
+and Streamline DLSS-G plugins on Ada (RTX 40) systems: the provider architecture
+compares and frame-count validator, the Ada temporal midpoint PTX weights, and
+the plugin's compiled frame-count ceiling. It pins verified local builds
+(DLSS-G 310.9.16 SDK/OTA, 310.9.0 OTA, 310.7.129 OTA; Streamline
+2.14.16/2.14.0/2.12.129/2.11.0) and admits other builds only through the
+reviewed structural contract; DLSS-G 310.1-310.6 has no multi-frame count gate
+and is not patched. The technique, the exact profile constants and the
+structural/version boundaries follow the public work of
 [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker/tree/14215c6298733dfbde3e5a536b863e9da462e0da)
 ([MIT](https://github.com/dashdogy/MFG-Unlocker/blob/14215c6298733dfbde3e5a536b863e9da462e0da/LICENSE),
 Copyright (c) 2026 Michael Robles) and
