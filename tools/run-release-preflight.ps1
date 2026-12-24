@@ -297,6 +297,10 @@ try {
         @{directory=$all;fgDirectory=$fgDirectory;setup=$setup} | ConvertTo-Json | Set-Content -LiteralPath $originPath -Encoding utf8
         $differentFg = $fgDirectory -ne $originalFg
         $differentUi = $uiDirectory -ne $originalUi
+        # A refreshed suite replaces the old origin, including when All
+        # itself had reused it. Verify and report only the selected suite.
+        if ($differentFg) { [void]$partialAllSuites.Remove('fg-native') }
+        if ($differentUi) { [void]$partialAllSuites.Remove('ui') }
         $verified = @{}
         $checkoutEquivalent = @{}
         $pairReaderPath = Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'
