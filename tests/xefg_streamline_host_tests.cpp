@@ -24,6 +24,7 @@
 #include "../adapter_identity.hpp"
 #include "../temporal/standalone_vfg_display_vrr.hpp"
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
+#include "../temporal/nvidia_pre_ada_admission.hpp"
 #include "xefg_streamline_provider_hooks.hpp"
 #endif
 
@@ -40,16 +41,19 @@ std::atomic_uint32_t sdk_errors{0};
 
 void PrintUnlockStatus(const char* stage, uint32_t maximum, bool dynamic_supported, bool dynamic_known) {
   const auto status = nvidia_unlock::Snapshot();
-  std::printf("unlock %s platform=%d ada_only=%d reason=%s adapter=%d active_sm=%d.%d matches=%u conflict=%d "
+  std::printf("unlock %s platform=%d ada_only=%d pre_ada=%d target_sm=%u reason=%s adapter=%d active_sm=%d.%d matches=%u conflict=%d "
               "notification=%d provider=%u/%u plugin=%u/%u temporal=%u/%u "
-              "unrestored=%d host_max=%u dynamic=%d/%d\n",
-      stage, status.initialized ? 1 : 0, status.ada_only ? 1 : 0,
+              "unrestored=%d host_max=%u dynamic=%d/%d hooks=%d/%u/%u/%u\n",
+      stage, status.initialized ? 1 : 0, status.ada_only ? 1 : 0, status.pre_ada ? 1 : 0,
+      static_cast<unsigned>(status.target_sm),
       nvidia_unlock::detail::PlatformReasonName(status.reason), status.adapter_observed ? 1 : 0,
       status.active_adapter_major, status.active_adapter_minor, status.active_adapter_matches,
       status.adapter_conflict ? 1 : 0, status.notification_registered ? 1 : 0,
       status.provider_patched, status.provider_rejected, status.plugin_patched, status.plugin_rejected,
       status.midpoint_patched, status.midpoint_failed, status.unrestored ? 1 : 0, maximum,
-      dynamic_supported ? 1 : 0, dynamic_known ? 1 : 0);
+      dynamic_supported ? 1 : 0, dynamic_known ? 1 : 0,
+      status.pre_ada_arch_hook ? 1 : 0, status.pre_ada_support_hooks, status.pre_ada_requirements_hooks,
+      status.pre_ada_init_hooks);
 }
 
 void PrintUnlockModules() {
@@ -169,6 +173,11 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
     nvidia_unlock::SetLogSink(+[](bool warning, const char* message) noexcept {
       std::fprintf(stderr, "unlock %s: %s\n", warning ? "warning" : "info", message != nullptr ? message : "");
     });
+#if defined(XEFG_STREAMLINE_TEST_PROVIDER)
+    nvidia_unlock::SetActivationSink(+[](uint8_t target_sm) noexcept {
+      nvidia_unlock::pre_ada::Arm(target_sm);
+    });
+#endif
     const auto observed_adapter = device->GetAdapterLuid();
     nvidia_unlock::ObserveAdapter(observed_adapter);
     nvidia_unlock::Initialize();
@@ -619,6 +628,17 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
   check(source.Close(), "Host shutdown");
   valid &= source.BeginSubmit(1, 90) == S_FALSE;
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
+  if (unlock) {
+    const auto before = nvidia_unlock::Snapshot();
+    if (before.pre_ada) {
+      nvidia_unlock::pre_ada::Uninstall();
+      const auto after = nvidia_unlock::Snapshot();
+      valid &= !after.pre_ada_arch_hook && after.pre_ada_support_hooks == 0
+          && after.pre_ada_requirements_hooks == 0 && after.pre_ada_init_hooks == 0;
+      std::printf("unlock after_uninstall hooks=%d/%u/%u/%u\n", after.pre_ada_arch_hook ? 1 : 0,
+          after.pre_ada_support_hooks, after.pre_ada_requirements_hooks, after.pre_ada_init_hooks);
+    }
+  }
   provider.Close();
   if (!hooks.Detach()) return 7;
 #endif
@@ -666,6 +686,21 @@ int wmain(int argc, wchar_t** argv) {
       nvidia_unlock::detail::g_platform.store(nvidia_unlock::detail::kPlatformAda, std::memory_order_release);
       nvidia_unlock::detail::g_platform_source.store(nvidia_unlock::detail::kSourceForced, std::memory_order_release);
       nvidia_unlock::detail::g_platform_reason.store(nvidia_unlock::detail::kReasonAdaOnly, std::memory_order_release);
+      unlock = true;
+#endif
+#if defined(XEFG_STREAMLINE_TEST_PROVIDER)
+    } else if (option == L"--unlock-force-ampere-test" || option == L"--unlock-force-turing-test") {
+      // Test-only: run the pre-Ada kernel preparation and admission hooks on
+      // a newer GPU by selecting the target family explicitly.
+      const uint8_t target = option == L"--unlock-force-ampere-test"
+          ? nvidia_unlock::detail::kTargetSmAmpere : nvidia_unlock::detail::kTargetSmTuring;
+      nvidia_unlock::detail::g_platform_target.store(target, std::memory_order_release);
+      nvidia_unlock::detail::g_platform.store(nvidia_unlock::detail::kPlatformPreAda, std::memory_order_release);
+      nvidia_unlock::detail::g_platform_source.store(nvidia_unlock::detail::kSourceForced, std::memory_order_release);
+      nvidia_unlock::detail::g_platform_reason.store(
+          target == nvidia_unlock::detail::kTargetSmAmpere
+              ? nvidia_unlock::detail::kReasonAmpereOnly : nvidia_unlock::detail::kReasonTuringOnly,
+          std::memory_order_release);
       unlock = true;
 #endif
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)

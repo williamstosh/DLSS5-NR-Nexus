@@ -44,6 +44,7 @@ int main(int argc, char** argv) {
   }
   nvidia_streamline_unlock_cases::RunLockedBinaries(Check, provider.data(), provider.size(),
                                                     plugin.data(), plugin.size());
+  nvidia_streamline_unlock_cases::RunPreAdaPreparation(Check, (sdk / "nvngx_dlssg.dll").c_str());
   for (int index = 2; index < argc; ++index) {
     std::vector<uint8_t> extra;
     if (!ReadAll(std::filesystem::path(argv[index]), extra)) {

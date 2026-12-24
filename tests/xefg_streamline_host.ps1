@@ -9,6 +9,8 @@ param(
     [switch]$RateSweep,
     [switch]$Unlock,
     [switch]$ForceAdaUnlockTest,
+    [switch]$ForceAmpereUnlockTest,
+    [switch]$ForceTuringUnlockTest,
     [switch]$DebugLayer,
     [switch]$BuildOnly,
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
@@ -80,6 +82,8 @@ try {
         if ($RateSweep) { $options += '--rate-sweep' }
         if ($Unlock) { $options += '--unlock' }
         if ($ForceAdaUnlockTest) { $options += '--unlock-force-ada-test' }
+        if ($ForceAmpereUnlockTest) { $options += '--unlock-force-ampere-test' }
+        if ($ForceTuringUnlockTest) { $options += '--unlock-force-turing-test' }
         Invoke-TestProcess -Executable $exe -Directory $output -Name 'host' -Arguments $options |
             Where-Object { $_ -match '^(host |unlock |adapter |ngx_loaded |mode=|D3D12 messages=)' }
     }

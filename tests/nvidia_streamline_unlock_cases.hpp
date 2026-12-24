@@ -345,6 +345,76 @@ void RunPolicy(Check&& check) {
           "a second adapter cannot replace a non-Ada first observation");
   }
 
+  check(detail::AllDevicesAreAmpere(ampere.data(), ampere.size())
+            && detail::AllDevicesAreTuring(turing.data(), turing.size())
+            && detail::AllDevicesArePreAda(ampere.data(), ampere.size())
+            && detail::AllDevicesArePreAda(turing.data(), turing.size())
+            && !detail::AllDevicesAreAmpere(turing.data(), turing.size())
+            && !detail::AllDevicesAreTuring(ampere.data(), ampere.size())
+            && !detail::AllDevicesArePreAda(ada.data(), ada.size())
+            && !detail::AllDevicesArePreAda(nullptr, 0),
+        "pre-Ada device families are classified independently from Ada");
+  {
+    const auto pre_ampere_luid = adapter_luid(0x4444);
+    const auto pre_turing_luid = adapter_luid(0x5555);
+    const std::array pre_ada_cuda{
+        cuda_device(pre_ampere_luid, 8, 6), cuda_device(pre_turing_luid, 7, 5),
+        cuda_device(blackwell_luid, 12, 0)};
+    const auto amp = detail::ResolveActiveAdapter(pre_ampere_luid, pre_ada_cuda.data(), pre_ada_cuda.size());
+    const auto tur = detail::ResolveActiveAdapter(pre_turing_luid, pre_ada_cuda.data(), pre_ada_cuda.size());
+    const auto bw = detail::ResolveActiveAdapter(blackwell_luid, pre_ada_cuda.data(), pre_ada_cuda.size());
+    check(amp.kind == detail::ActiveAdapterKind::kAmpere && amp.capability.major == 8 && amp.capability.minor == 6
+              && tur.kind == detail::ActiveAdapterKind::kTuring && tur.capability.major == 7
+              && tur.capability.minor == 5 && bw.kind == detail::ActiveAdapterKind::kNonAda,
+          "active LUID resolves Ampere and Turing devices independently on a mixed system");
+    check(std::strcmp(detail::PlatformReasonName(detail::kReasonAmpereOnly), "ampere-only") == 0
+              && std::strcmp(detail::PlatformReasonName(detail::kReasonTuringOnly), "turing-only") == 0
+              && std::strcmp(detail::PlatformReasonName(detail::kReasonMixedPreAda), "mixed-pre-ada-family") == 0
+              && std::strcmp(detail::PlatformReasonName(detail::kReasonActiveAdapterAmpere),
+                              "active-adapter-ampere") == 0
+              && std::strcmp(detail::PlatformReasonName(detail::kReasonActiveAdapterTuring),
+                              "active-adapter-turing") == 0,
+          "pre-Ada platform reasons have stable log names");
+
+    detail::PlatformState pre_state{};
+    detail::ApplyLegacyPlatform(pre_state, false, detail::kReasonAmpereOnly, detail::kTargetSmAmpere);
+    check(pre_state.resolved && !pre_state.ada && pre_state.pre_ada_sm == detail::kTargetSmAmpere
+              && detail::StateTargetSm(pre_state) == detail::kTargetSmAmpere
+              && pre_state.reason == detail::kReasonAmpereOnly,
+          "legacy pre-Ada fallback arms one Ampere family before a device is observed");
+    detail::ActiveAdapterResolution tur_resolution{};
+    tur_resolution.kind = detail::ActiveAdapterKind::kTuring;
+    tur_resolution.capability = detail::DeviceCapability{7, 5};
+    tur_resolution.matches = 1;
+    detail::ApplyAdapterObservation(pre_state, pre_turing_luid, tur_resolution);
+    check(pre_state.resolved && !pre_state.ada && pre_state.pre_ada_sm == detail::kTargetSmTuring
+              && pre_state.reason == detail::kReasonActiveAdapterTuring && pre_state.active_known
+              && pre_state.active.major == 7 && pre_state.active.minor == 5,
+          "an observed Turing adapter selects the sm_75 target and overrides an unarmed legacy choice");
+    detail::ApplyAdapterObservation(pre_state, ada_luid, detail::ActiveAdapterResolution{});
+    check(pre_state.conflict && !detail::StateTargetActive(pre_state)
+              && pre_state.reason == detail::kReasonAdapterConflict,
+          "a contradictory adapter after an unpatched pre-Ada selection fails closed");
+
+    detail::PlatformState mixed_pre_ada{};
+    detail::ApplyLegacyPlatform(mixed_pre_ada, false, detail::kReasonMixedPreAda, 0);
+    check(mixed_pre_ada.resolved && !detail::StateTargetActive(mixed_pre_ada)
+              && mixed_pre_ada.reason == detail::kReasonMixedPreAda,
+          "a mixed Turing + Ampere device list does not arm one process-wide target");
+  }
+  {
+    const std::array<uint8_t, 24> requirement_record{
+        0xC7, 0x44, 0x24, 0x10, 0x0B, 0x00, 0x00, 0x00,
+        0xC7, 0x44, 0x24, 0x14, 0x90, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    check(detail::FindRequirementsArchitectureImm(requirement_record.data(), requirement_record.size()) == 12,
+          "pre-Ada provider requirements record resolves the Ada minimum immediate");
+    auto ambiguous = requirement_record;
+    ambiguous[0] = 0x00;
+    check(detail::FindRequirementsArchitectureImm(ambiguous.data(), ambiguous.size()) == SIZE_MAX,
+          "requirements record without the frame-generation feature store is rejected");
+  }
+
   const auto path_contains = [](const wchar_t* path, const wchar_t* needle) {
     return detail::NameContains(path, std::wcslen(path), needle);
   };
@@ -408,6 +478,13 @@ void RunExactProviderBinaries(Check&& check, const uint8_t* file, size_t file_si
              && plan.fatbin_rva == profile.fatbin_rva && plan.fatbin_field_count == 8 && has_last_field
              && plan.code_hash == profile.code_hash,
          "patch plan resolves profiles gates and all eight temporal descriptors");
+  detail::ProviderPlan pre_ada_plan{};
+  expect(detail::InspectPreAdaProviderImage(parsed, pre_ada_plan)
+             && pre_ada_plan.profile == &profile && pre_ada_plan.arch1_rva == profile.arch1_rva
+             && pre_ada_plan.arch2_rva == profile.arch2_rva && pre_ada_plan.gate_rva == profile.gate_rva
+             && pre_ada_plan.gate_target_rva == profile.gate_target_rva
+             && pre_ada_plan.code_hash == profile.code_hash,
+         "pre-Ada inspection binds the same export identity and gate sites without the Ada temporal digest");
 
   std::vector<uint8_t> scratch(detail::kSm89RawBytes);
   std::vector<uint8_t> output(detail::kOutputFatbinBytes);
@@ -718,6 +795,41 @@ void RunLockedBinaries(Check&& check, const uint8_t* provider, size_t provider_s
                     && structural_plan.compiled_maximum == 5 && structural_hash != plugin_profile.code_hash,
                 "non-structural identity change uses the structural plugin contract");
   RunPluginStructuralVariants(check, plugin_image, plugin_plan);
+}
+
+// CPU-only but executes the real provider preparation on the locked provider
+// mapped into this process (the file is unchanged on disk). The Ampere target
+// is forced because the suite is expected to run on any development GPU.
+template <class Check>
+void RunPreAdaPreparation(Check&& check, const wchar_t* provider_path) {
+  detail::g_platform_target.store(detail::kTargetSmAmpere, std::memory_order_release);
+  detail::g_platform.store(detail::kPlatformPreAda, std::memory_order_release);
+  detail::g_platform_source.store(detail::kSourceForced, std::memory_order_release);
+  detail::g_platform_reason.store(detail::kReasonAmpereOnly, std::memory_order_release);
+  // The locked provider's DllMain needs an NGX runtime; DONT_RESOLVE maps the
+  // same PE image (and export table) without running it for this CPU check.
+  HMODULE module = LoadLibraryExW(provider_path, nullptr,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);
+  if (module == nullptr) module = LoadLibraryExW(provider_path, nullptr, DONT_RESOLVE_DLL_REFERENCES);
+  check(module != nullptr, "pre-Ada preparation: locked provider image maps");
+  if (module == nullptr) return;
+  detail::ParsedImage image{};
+  const bool mapped = detail::MappedImage(module, image) && image.base != nullptr;
+  detail::ProviderPlan pre_plan{};
+  const bool inspected = mapped && detail::InspectPreAdaProviderImage(image, pre_plan);
+  const bool patched = detail::TryPatchProvider(module, provider_path, std::wcslen(provider_path));
+  const bool bytes_patched = inspected
+      && image.base[pre_plan.arch1_rva + 2] == 0x60 && image.base[pre_plan.arch2_rva + 1] == 0x60
+      && image.base[pre_plan.gate_rva + 2] == 0xEB && image.base[pre_plan.gate_rva + 3] == 0x04;
+  const auto* gate = reinterpret_cast<const uint8_t*>(GetProcAddress(module, "NVSDK_NGX_GetGPUArchitecture"));
+  // The Ampere profile lowers the provider minimum to its native id 0x170.
+  const bool minimum_lowered = gate != nullptr && gate[0] == 0xB8 && gate[5] == 0xC3
+      && gate[1] == 0x70 && gate[2] == 0x01 && gate[3] == 0x00 && gate[4] == 0x00;
+  const auto status = unlock::Snapshot();
+  check(patched && bytes_patched && minimum_lowered
+            && status.provider_patched == 1 && status.midpoint_patched == 1
+            && status.provider_rejected == 0 && status.midpoint_failed == 0,
+        "pre-Ada preparation retargets the locked provider, lowers the minimum and commits the multi-frame gate");
 }
 
 }  // namespace nvidia_streamline_unlock_cases
