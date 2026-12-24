@@ -59,3 +59,18 @@ RTX 5090 D, Stray, DX11 Bridge, 3840 × 2160 HDR, one NR pass, Standard Frayxel.
 | Native Dynamic | Camera pan | 104 × (1 + 1) | 116.00 / 57.52 | 9.73 ms | 0.554 ms | 39.08 ms |
 
 The driver reported native Dynamic enabled and selected 2× throughout this capture. It is not a fixed-vs-Dynamic cost comparison: the fixed sample above generated a different number of frames per base. GPU timing covers completed SDK batches. PCL here is the matched input-to-base-display measurement, not GPU generation time or a click-to-photon measurement. Captures: `fixed3e`, `dynamic3a`.
+
+### Four actual backends, one game scene
+
+Stray, Steam build 12863654; RTX 5090 D, 4K HDR, same save, one NR pass, fixed 3×, the same Streamline output and frame cap. Each row is a separate run of the same instrumented binaries. Values are **still / camera pan**. Every algorithm produced **194 / 69 complete physical 3× groups** in the two measured windows.
+
+| Algorithm | Display FPS | 1% low (FPS) | P95 interval (ms) | Median input-to-base PCL (ms) | Whole-board power (W) | Peak board memory (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Frayxel | 116.08 / 116.05 | 98.22 / 73.74 | 9.23 / 9.42 | 53.39 / 52.23 | 396 / 394 | 14,449 / 14,467 |
+| DLSS-G | 116.08 / 115.99 | 92.61 / 65.43 | 9.53 / 9.77 | 61.34 / 82.89 | 453 / 451 | 15,184 / 15,202 |
+| XeSS-FG | 116.09 / 116.17 | 87.23 / 61.62 | 9.50 / 9.32 | 62.74 / 79.71 | 462 / 461 | 15,969 / 15,988 |
+| NVIDIA VFG | 116.07 / 116.10 | 100.43 / 72.15 | 9.29 / 9.25 | 56.34 / 72.72 | 424 / 422 | 17,577 / 17,596 |
+
+FrameView was recorded concurrently. It reported 3× on every captured row of each run. The independent physical reduction links the NVIDIA frame group and display scan, rather than inferring the ratio from aggregate FPS. The ordinary (non-instrumented) Frayxel build was also run: FrameView recorded 592 / 219 displayed rows, all at 3×, averaging 116.070 / 116.041 FPS. Physical display yielded 194 / 69 complete groups and 116.075 / 116.037 FPS in the matching scene windows.
+
+These are complete player routes, not an isolated interpolation-kernel comparison. DLSS-G and XeSS-FG used the existing guide estimation required by their Stray configuration; Frayxel and VFG used color only. Steam's manifest hashes differed across launches although the build ID, save, game and driver configuration, host binaries and display mode matched. Board memory and power are totals, not memory allocated or power consumed by the algorithm alone. The physical PCL medians use 23–24 still samples and 10 pan samples per run; the short pan window is not a broad latency ranking. Frayxel's completed SDK batches averaged 0.775 / 0.864 ms. No equivalent completed GPU timer was exposed for the other three in this capture.
