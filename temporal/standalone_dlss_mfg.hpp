@@ -153,6 +153,17 @@ class Window {
           TraceLoggingUInt32(failure.provider.disabled, "FailureDisabled"),
           TraceLoggingBool(failure.provider.feature_bound, "FailureFeatureBound"),
           TraceLoggingBool(failure.provider.incomplete, "FailureIncomplete"),
+          TraceLoggingBool(failure.provider.callbacks_retired, "FailureCallbacksRetired"),
+          TraceLoggingUInt32(failure.provider.recorded_mask, "FailureRecordedMask"),
+          TraceLoggingUInt64(failure.provider.backbuffer_frame_id, "FailureFrameId"),
+          TraceLoggingUInt32(failure.token, "FailureToken"),
+          TraceLoggingUInt32(failure.presented, "FailureReported"),
+          TraceLoggingUInt32(failure.status, "FailureStatus"),
+          TraceLoggingBool(failure.state_valid, "FailureStateValid"),
+          TraceLoggingBool(failure.reset, "FailureReset"),
+          TraceLoggingUInt64(failure.input_value, "FailureInputValue"),
+          TraceLoggingBool(frayxel_recovery_pending_, "RecoveryPending"),
+          TraceLoggingHResult(frayxel_recovery_result_, "RecoveryResult"),
           TraceLoggingInt32(static_cast<int32_t>(status_.sdk_return_code), "LastResult"),
           TraceLoggingBool(pending_.frame.enabled, "Queued"));
     }
@@ -173,6 +184,26 @@ class Window {
     *receipt = {.result = WindowResult::WARMING, .backend_sequence = ++status_.backend_sequence,
                 .source_epoch = source->source_epoch, .source_sequence = source->source_sequence,
                 .color_version = source->color_version};
+    if (frayxel_recovery_pending_ && source->enabled && frayxel_->InputsRetired()) {
+      // A partial accepted host group must never be replayed. Retire its
+      // real feature once the actual GPU readers have retired, then seed a
+      // new temporal history on the next original B of the same writer.
+      frayxel_recovery_pending_ = false;
+      frayxel_->Invalidate();
+      const auto result = session_->ReopenReleasedProvider();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      frayxel_recovery_result_ = result;
+      if (xefg_stage_timing::Enabled()) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelBindingRecovery", TraceLoggingLevel(5),
+                          TraceLoggingUInt64(source->source_epoch, "Epoch"),
+                          TraceLoggingUInt64(source->source_sequence, "Sequence"),
+                          TraceLoggingBool(true, "InputsRetired"),
+                          TraceLoggingBool(session_->provider.BindingRetired(), "BindingRetired"),
+                          TraceLoggingHResult(result, "Result"));
+      }
+#endif
+      if (FAILED(result)) status_.sdk_return_code = result;
+    }
     if (!source->enabled || source->media.identified || (!frayxel_ && (source->motion == nullptr || source->depth == nullptr))
         || source->source_epoch == 0 || source->source_sequence == 0 || session_->Unavailable()
         || FAILED(static_cast<HRESULT>(status_.sdk_return_code))) {
@@ -336,8 +367,37 @@ class Window {
         auto* reader = actual.input_fence && actual.input_value ? actual.input_fence.Get() : fence_.Get();
         const auto value = actual.input_fence && actual.input_value ? actual.input_value : SUCCEEDED(sealed) ? slot.fence_value : 0;
         const bool valid = frayxel_->ValidGroup();
-        const bool retired = frayxel_->End(reader, value, result == S_OK && actual.result == sl::Result::eOk);
+        const auto& provider = submission.provider;
+        const bool accepted = result == S_OK && actual.result == sl::Result::eOk
+            && (!provider.incomplete || provider.callbacks_retired) && provider.rejected == 0;
+        const bool retired = frayxel_->End(reader, value, accepted);
         submission.interpolated &= fx_recorded && valid && retired;
+        if (submission.interpolated) frayxel_recovery_attempted_ = false;
+        if (!frayxel_recovery_attempted_ && retired && SUCCEEDED(sealed) && result == S_OK
+            && actual.enabled && actual.state_valid && actual.status == 0 && actual.result == sl::Result::eOk
+            && actual.activation_result == sl::Result::eOk && session_->Unavailable()
+            && provider.incomplete && !provider.callbacks_retired && provider.feature_bound
+            && provider.rejected == 0 && provider.evaluations != 0 && provider.requested_phases != 0) {
+          // Only one retirement/recreation attempt without a subsequent
+          // confirmed group. Repeated incomplete groups are not success or
+          // a reason to reallocate the Streamline feature every frame.
+          frayxel_recovery_pending_ = frayxel_recovery_attempted_ = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+          frayxel_recovery_result_ = E_PENDING;
+          if (xefg_stage_timing::Enabled()) {
+            TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelBindingQuarantine", TraceLoggingLevel(5),
+                              TraceLoggingUInt64(frame.source_epoch, "Epoch"),
+                              TraceLoggingUInt64(frame.source_sequence, "Sequence"),
+                              TraceLoggingUInt32(actual.token, "Token"),
+                              TraceLoggingUInt32(actual.presented, "Reported"),
+                              TraceLoggingUInt32(provider.requested_phases, "RequestedPhases"),
+                              TraceLoggingUInt32(provider.recorded_mask, "RecordedMask"),
+                              TraceLoggingPointer(reader, "ConsumerFence"),
+                              TraceLoggingUInt64(value, "ConsumerValue"),
+                              TraceLoggingBool(actual.input_fence && actual.input_value, "StreamlineFence"));
+          }
+#endif
+        }
         status_.gpu_memory_bytes = frayxel_->ImageBytes();
         if (!retired) status_.sdk_return_code = E_FAIL;
         if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -524,8 +584,11 @@ class Window {
   ComPtr<ID3D12Resource> frayxel_base_;
   D3D12_RESOURCE_STATES frayxel_base_state_ = D3D12_RESOURCE_STATE_PRESENT;
   uint32_t maximum_ = 0;
+  bool frayxel_recovery_pending_ = false;
+  bool frayxel_recovery_attempted_ = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool traced_failure_geometry_ = false;
+  HRESULT frayxel_recovery_result_ = S_FALSE;
 #endif
   LiveRate live_rate_;
   std::optional<LiveRateStatus> published_rate_;

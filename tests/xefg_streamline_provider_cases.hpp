@@ -314,6 +314,30 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
       inspect(1, 100, 0);
       inspect(2, 73, 0);
       finish_dynamic();
+      // The driver may report fewer physical frames than it requested
+      // from NGX. A second callback can already be in flight at End.
+      begin_dynamic(2);
+      inspect(1, 100, 0);
+      std::exception_ptr late_error;
+      std::thread late([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        try {
+          inspect(2, 73, 0);
+        } catch (...) {
+          late_error = std::current_exception();
+        }
+      });
+      const auto reduced = provider.End(2);
+      late.join();
+      if (late_error) std::rethrow_exception(late_error);
+      check(reduced.incomplete && reduced.callbacks_retired && reduced.evaluations == 2
+                && reduced.requested_phases == 2 && reduced.recorded_mask == 3 && calls == 2,
+            "fewer displayed frames wait for every requested phase but do not confirm a complete group");
+      begin_dynamic(2);
+      inspect(1, 100, 0);
+      inspect(2, 73, 0);
+      finish_dynamic();
+
       begin_dynamic(0);
       const auto base_only = provider.End(1);
       check(!base_only.incomplete && !base_only.evaluations && !base_only.requested_phases
@@ -359,7 +383,7 @@ void Run(const Check& check, bool hardware, bool debug_layer) {
       d3d12_test::Check(Provider::OnCreate(list, fg, NVSDK_NGX_Result_Success, handle), "replace the invalid feature");
       inspect(1, 100, 0);
       const auto short_group = provider.End(2);
-      check(short_group.incomplete && short_group.requested_phases == 2 && short_group.evaluations == 1
+      check(short_group.incomplete && !short_group.callbacks_retired && short_group.requested_phases == 2 && short_group.evaluations == 1
                 && !short_group.rejected && short_group.recorded_mask == 1 && !provider.Begin(batch),
             "a complete mask for the presentation count still fails if NGX requested more phases");
       d3d12_test::Check(Provider::OnRelease(handle), "retire the short group binding");

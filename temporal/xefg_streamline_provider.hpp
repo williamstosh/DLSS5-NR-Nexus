@@ -5,6 +5,7 @@
 #include <nvsdk_ngx_defs_dlssg.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -73,6 +74,7 @@ struct ProviderReceipt {
   uint32_t rejected = 0;
   bool feature_bound = false;
   bool incomplete = false;
+  bool callbacks_retired = false;
   uint32_t requested_phases = 0;
   bool rate_changed = false;
   bool packed_output = false;
@@ -180,23 +182,38 @@ class Provider {
       receipt_.incomplete = true;
     } else {
       const uint32_t expected = presented - 1;
+      // A physical count can be smaller than the batch requested by NGX.
+      // Once the evaluator gives us its phase count, wait for those distinct
+      // callbacks too; the display count alone does not retire their inputs.
       binding_.changed.wait_for(lock, std::chrono::milliseconds(100), [&] {
-        return receipt_.evaluations >= expected || binding_.owner != this;
+        return receipt_.evaluations >= (std::max)(expected, receipt_.requested_phases) || binding_.owner != this;
       });
+      const auto requested = receipt_.requested_phases;
       receipt_.incomplete = receipt_.evaluations != expected || received_mask_ != ((1u << expected) - 1u)
-                            || (expected != 0 && receipt_.requested_phases != expected);
+                            || (expected != 0 && requested != expected);
     }
     // A bounded producer may still be returning its borrowed phase. Do not
     // invalidate the caller's context or reuse a CUDA bank during that call.
     binding_.changed.wait(lock, [this] { return !acquiring_; });
+    const auto requested = receipt_.requested_phases;
+    receipt_.callbacks_retired = presented != 0 && presented <= batch_.images.size() + 1
+        && requested >= presented - 1 && receipt_.rejected == 0
+        && receipt_.evaluations == requested && received_mask_ == ((1u << requested) - 1u);
     // BackbufferFrameID is optional and absent on some SL versions. On
     // timeout only a real Release can rule out a stale callback arriving
     // in the middle of the next Present for this handle.
-    if (binding_.owner == this) binding_.incomplete = !native_inference_ && receipt_.incomplete;
+    if (binding_.owner == this) binding_.incomplete = !native_inference_ && receipt_.incomplete && !receipt_.callbacks_retired;
     recording_ = nullptr;
     batch_ = {};
     receipt_.feature_bound = (binding_.owner == this);
     return receipt_;
+  }
+
+  // A real NGX Release (not a successful Present or a fence alone) makes
+  // it safe to accept callbacks for a replacement feature.
+  bool BindingRetired() const noexcept {
+    std::lock_guard lock(binding_.mutex);
+    return binding_.owner != this;
   }
 
   // The owner drains GPU use of the immutable upload before Close.

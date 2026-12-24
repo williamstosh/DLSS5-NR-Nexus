@@ -254,6 +254,13 @@ class Stream {
     return true;
   }
 
+  // The app continues presenting B while an incomplete SL binding is
+  // quarantined. Do not stall the render queue or reuse its borrowed slots.
+  bool InputsRetired() noexcept {
+    return !unsealed_ && !active_ && Collect()
+        && std::none_of(slots_.begin(), slots_.end(), [](const Slot& s) { return s.reader != nullptr; });
+  }
+
   bool Drain() noexcept {
     if (unsealed_ || Recorded()) return false;
     for (const auto& slot : slots_)

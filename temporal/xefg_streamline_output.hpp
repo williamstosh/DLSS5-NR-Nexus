@@ -72,6 +72,9 @@ class Session {
     HRESULT present_result = E_PENDING;
     sl::Result activation_result = sl::Result::eOk;
     ProviderReceipt provider;
+    uint32_t token = 0, presented = 0, status = 0;
+    bool state_valid = false, reset = false;
+    uint64_t input_value = 0;
   };
   FailureEvidence FirstFailure() const noexcept {
     std::lock_guard lock(failure_mutex_);
@@ -231,6 +234,17 @@ class Session {
     }
     return hr;
   }
+  // The color producer calls this only after the recorded GPU inputs have
+  // retired. Preserve quarantine until the runtime actually releases its
+  // old NGX binding, even when slFreeResources returns success.
+  HRESULT ReopenReleasedProvider() noexcept {
+    const auto result = Disable();
+    if (FAILED(result)) return result;
+    if (!provider.BindingRetired() || host.ColorOnlyRejected()) return E_FAIL;
+    unavailable_.store(false, std::memory_order_release);
+    return S_OK;
+  }
+
   virtual HRESULT Close() noexcept { return host.Close(); }
 
   virtual HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags, const Inputs* inputs,
@@ -326,7 +340,8 @@ class Session {
           TraceLoggingBool(batch.phases.acquire != nullptr, "OnDemand"),
           TraceLoggingUInt32(recorded.requested_phases, "RequestedPhases"),
           TraceLoggingBool(recorded.feature_bound, "FeatureBound"), TraceLoggingUInt64(recorded.backbuffer_frame_id, "FrameId"),
-          TraceLoggingBool(recorded.incomplete, "Incomplete"), TraceLoggingBool(submission->interpolated, "Confirmed"),
+          TraceLoggingBool(recorded.incomplete, "Incomplete"), TraceLoggingBool(recorded.callbacks_retired, "CallbacksRetired"),
+          TraceLoggingBool(submission->interpolated, "Confirmed"),
           TraceLoggingUInt32(recorded.evaluations, "Evaluations"), TraceLoggingUInt32(recorded.recorded_mask, "RecordedMask"),
           TraceLoggingUInt32(recorded.rejected, "Rejected"), TraceLoggingUInt32(recorded.disabled, "Disabled"),
           TraceLoggingString(recorded.disabled_by, "DisabledBy"),
@@ -369,7 +384,8 @@ class Session {
     // guides can recover on the next source, as can a memory warning.
     const bool failed_activation = presentation.activation_result != sl::Result::eOk
                                    && presentation.activation_result != sl::Result::eWarnOutOfVRAM;
-    if (!failed_activation && (!requested || bound) && !receipt.incomplete && receipt.rejected == 0) return;
+    if (!failed_activation && (!requested || bound) && receipt.rejected == 0
+        && (!receipt.incomplete || receipt.callbacks_retired)) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     {
       std::lock_guard lock(failure_mutex_);
@@ -377,7 +393,9 @@ class Session {
         failure_ = {.reason = failed_activation ? "Activation" : !bound ? "BatchUnbound"
                               : receipt.rejected ? (*receipt.rejected_by ? receipt.rejected_by : "Rejected") : "IncompleteBatch",
                     .stage = presentation.stage, .present_result = result,
-                    .activation_result = presentation.activation_result, .provider = receipt};
+                    .activation_result = presentation.activation_result, .provider = receipt,
+                    .token = presentation.token, .presented = presentation.presented, .status = presentation.status,
+                    .state_valid = presentation.state_valid, .reset = presentation.reset, .input_value = presentation.input_value};
       }
     }
 #endif

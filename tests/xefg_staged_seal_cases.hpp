@@ -138,6 +138,11 @@ void Run(const Check& check) {
     live.CompleteProvider(true, true, {}, refused, S_OK, 4);
     check(!live.Unavailable() && live.TakeRejectedInterpolations() == 4 && live.TakeRejectedInterpolations() == 0,
         "a refused live rate that sent only B yields one recoverable refusal");
+    Session retired;
+    retired.CompleteProvider(true, true, {.evaluations = 2, .recorded_mask = 3, .feature_bound = true,
+                                           .incomplete = true, .callbacks_retired = true, .requested_phases = 2},
+                             {.presented = 2, .tagged = true, .enabled = true, .state_valid = true}, S_OK, 2, true);
+    check(!retired.Unavailable(), "a physically incomplete group with every callback retired does not disable the session");
     live.CompleteProvider(true, true, {.incomplete = true}, refused, S_OK, 4);
     check(live.Unavailable(), "a late-provider hazard remains a terminal failure");
   }
