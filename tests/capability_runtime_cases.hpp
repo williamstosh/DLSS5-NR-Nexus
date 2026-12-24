@@ -354,6 +354,29 @@ runtime::d3d12_swapchain_seen = false;
             && !preloaded.execution_proven && vk::runtime.device == nullptr
             && runtime::ValidateConfigurationCapability(recover_present, &error),
         "Preloaded Vulkan NR and a prepared Present window permit recovery before the first Evaluate.");
+  const auto saved_defaults = profile::defaults_snapshot;
+  const auto saved_slot = profile::state.slots[1];
+  const auto saved_display = profile::slot_display_cache[1];
+  const auto saved_validator = profile::capability_validator;
+  profile::defaults_snapshot = profile::Snapshot(true);
+  profile::state.slots[1] = {.populated = true, .template_version = profile::data::TEMPLATE_VERSION};
+  profile::capability_validator = runtime::ValidateConfigurationCapability;
+  Check(profile::SlotAvailable(1, &error) && profile::SlotDisplayAvailable(1, &error)
+            && profile::slot_display_cache[1].settings["NRResolutionScale"] == 1.f,
+        "Vulkan Balanced can actually be selected before NR initializes and requests full working resolution.");
+  profile::state.slots[1].overrides["NRResolutionScale"] = .67f;
+  Check(!profile::SlotAvailable(1, &error),
+        "The explicit incompatible Vulkan resolution override is kept and rejected rather than rewritten.");
+  profile::state.slots[1].overrides.clear();
+  runtime::stage_source_api = cap::Api::DX12;
+  profile::SlotDisplayAvailable(1, &error);
+  Check(profile::slot_display_cache[1].settings["NRResolutionScale"] == .67f,
+        "The cached Balanced recipe follows API changes instead of retaining the Vulkan adjustment.");
+  runtime::stage_source_api = cap::Api::VULKAN;
+  profile::defaults_snapshot = saved_defaults;
+  profile::state.slots[1] = saved_slot;
+  profile::slot_display_cache[1] = saved_display;
+  profile::capability_validator = saved_validator;
   runtime::temporal_vulkan_present_ready = false;
   Check(!runtime::ValidateConfigurationCapability(recover_present, &error),
         "A preloaded runtime alone cannot authorize an unavailable Present output route.");

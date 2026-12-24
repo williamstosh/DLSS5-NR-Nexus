@@ -371,6 +371,16 @@ int wmain(int argc, wchar_t** argv) {
               && lite["NRResolutionScale"] == 0.75f && lite["NRFollowInputRes"] == false, "Lite recipe");
     Check(balanced["NRHookPoint"] == 2 && balanced["NRPreset"] == 2 && balanced["NRPasses"] == 1
               && balanced["NRResolutionScale"] == 0.67f && balanced["NRFollowInputRes"] == false, "Balanced recipe");
+    auto vk_balanced_expected = balanced;
+    vk_balanced_expected["NRResolutionScale"] = 1.f;
+    Check(profiles::Template(1, defaults, true) == vk_balanced_expected,
+          "The Vulkan Balanced recipe differs only in the executor's supported full working resolution.");
+    auto explicit_balanced = state.slots[1];
+    explicit_balanced.overrides["NRResolutionScale"] = .67f;
+    Check(profiles::Resolve(1, explicit_balanced, defaults, Validate, true)["NRResolutionScale"] == .67f,
+          "An explicit official profile override is preserved on Vulkan; incompatible requests are validated at application.");
+    Check(profiles::Resolve(4, state.slots[4], defaults, Validate, true) == state.slots[4].snapshot,
+          "Vulkan's Balanced adaptation never changes the user's custom snapshots.");
     Check(maximum["NRHookPoint"] == 2 && maximum["NRPreset"] == 1 && maximum["NRPass2Preset"] == 2
               && maximum["NRPasses"] == 2 && maximum["NRFollowInputRes"] == false, "Max candidate");
     Check(maximum["NRResolutionScale"] == 1.f && maximum["NRStyle"] == 2u

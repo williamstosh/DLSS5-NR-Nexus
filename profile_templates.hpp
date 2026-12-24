@@ -25,7 +25,7 @@ inline constexpr float kBalancedResolutionScale = 0.67f;
 
 // Development candidates, not a claim of measured image quality. Runtime supplies
 // actual registered Setting fallbacks for the Slot-managed fields only.
-inline Json Template(std::size_t index, const Json& registered_defaults) {
+inline Json Template(std::size_t index, const Json& registered_defaults, bool full_balanced_resolution = false) {
   if (index >= 3 || !registered_defaults.is_object()) throw std::invalid_argument("Invalid official template input.");
   for (const auto key : {"NRHookPoint", "NRPresentGuides", "NRPasses", "NRPreset", "NRPass2Preset", "NRFollowInputRes", "NRResolutionScale",
                          "NRStyle", "NRAutoMask", "NRSkinStructure", "NRPass2Stage", "NRPass2ResolutionMode",
@@ -39,7 +39,8 @@ inline Json Template(std::size_t index, const Json& registered_defaults) {
   settings["NRPasses"] = (index == 2 ? 2u : 1u);
   settings["NRPreset"] = (index == 2 ? 1u : kBalancedPreset);
   settings["NRFollowInputRes"] = false;
-  settings["NRResolutionScale"] = (index == 0 ? 0.75f : index == 2 ? 1.f : kBalancedResolutionScale);
+  // Vulkan's current NR executor consumes the full output rectangle.
+  settings["NRResolutionScale"] = (index == 0 ? .75f : index == 2 || full_balanced_resolution ? 1.f : kBalancedResolutionScale);
   settings["NRStyle"] = (index == 2 ? 2u : 0u);  // Default, Natural=1, Cinematic=2.
   if (index == 2) {
     settings["NRAutoMask"] = true;
@@ -59,7 +60,8 @@ inline Json Template(std::size_t index, const Json& registered_defaults) {
 
 // Validation is mandatory at the application boundary as well as at disk IO.
 // Template version is provenance; explicit overrides win when defaults/templates change.
-inline Json Resolve(std::size_t index, const Slot& slot, const Json& registered_defaults, const Validator& validator) {
+inline Json Resolve(std::size_t index, const Slot& slot, const Json& registered_defaults, const Validator& validator,
+                    bool full_balanced_resolution = false) {
   if (index >= SLOT_IDS.size() || !slot.populated) throw std::invalid_argument("Cannot resolve an invalid or empty Slot.");
   if (slot.template_version > TEMPLATE_VERSION) throw std::invalid_argument("This profile requires a newer template version.");
   std::string error;
@@ -68,7 +70,7 @@ inline Json Resolve(std::size_t index, const Slot& slot, const Json& registered_
       || !internal::ValidateSettings(slot.snapshot, validator, &error)) throw std::invalid_argument(error);
   Json settings;
   if (index < 3) {
-    settings = Template(index, registered_defaults);
+    settings = Template(index, registered_defaults, full_balanced_resolution);
     settings.update(slot.overrides);
   } else {
     settings = slot.snapshot;

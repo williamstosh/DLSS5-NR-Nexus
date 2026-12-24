@@ -62,6 +62,18 @@ struct UndoState {
 inline data::State state;
 inline Json defaults_snapshot = Json::object();
 inline Json observed_snapshot = Json::object();
+
+inline bool FullBalancedResolution(std::size_t index) {
+  return index == 1 && CurrentExecutionApi() == capability::Api::VULKAN;
+}
+
+inline Json OfficialTemplate(std::size_t index) {
+  return data::Template(index, defaults_snapshot, FullBalancedResolution(index));
+}
+
+inline Json ResolveSlot(std::size_t index, const data::Slot& slot) {
+  return data::Resolve(index, slot, defaults_snapshot, Validate, FullBalancedResolution(index));
+}
 inline UndoState undo;
 inline int active = -1;
 inline bool loaded = false;
@@ -455,7 +467,7 @@ inline void Observe() {
   if (current == observed_snapshot) return;
   auto& slot = state.slots[active];
   if (active < 3) {
-    const auto base = data::Template(active, defaults_snapshot);
+    const auto base = OfficialTemplate(active);
     for (const auto& [key, value] : current.items()) {
       if (observed_snapshot.contains(key) && observed_snapshot[key] == value) continue;
       if (base.contains(key) && base[key] == value) slot.overrides.erase(key);
@@ -589,7 +601,7 @@ inline void ExecuteAction(bool persist = true) {
   auto slot = state.slots[index];
   if (action == Action::RESTORE) slot.overrides = Json::object();
   try {
-    target = data::Resolve(index, slot, defaults_snapshot, Validate);
+    target = ResolveSlot(index, slot);
   } catch (const std::exception& exception) {
     notice = exception.what();
     return;
@@ -647,7 +659,7 @@ inline bool TryInitializeBalanced(FirstInstallEvidence evidence,
   Json target;
   std::string error;
   try {
-    target = data::Resolve(1, state.slots[1], defaults_snapshot, Validate);
+    target = ResolveSlot(1, state.slots[1]);
     if (!ValidateSnapshot(target, &error) || !supported(target, &error)) return false;
   } catch (const std::exception& exception) {
     notice = exception.what();
@@ -694,7 +706,7 @@ inline void Request(Action action, int index = -1) {
 inline bool SlotAvailable(int index, std::string* error) {
   if (index < 0 || index >= 6 || !state.slots[index].populated) return false;
   try {
-    const auto settings = data::Resolve(index, state.slots[index], defaults_snapshot, Validate);
+    const auto settings = ResolveSlot(index, state.slots[index]);
     return ValidateSnapshot(settings, error);
   } catch (const std::exception& exception) {
     if (error != nullptr) {
@@ -711,6 +723,7 @@ struct SlotDisplayCache {
   std::string error;
   bool ready = false;
   bool valid = false;
+  bool full_balanced_resolution = false;
   uint64_t rebuilds = 0;
 };
 inline std::array<SlotDisplayCache, 6> slot_display_cache;
@@ -721,17 +734,19 @@ inline bool SlotDisplayAvailable(int index, std::string* error) {
   if (index < 0 || index >= 6 || !state.slots[index].populated) return false;
   const auto& slot = state.slots[index];
   auto& cached = slot_display_cache[index];
+  const bool full_balanced_resolution = FullBalancedResolution(index);
   if (!cached.ready || cached.source.populated != slot.populated
       || cached.source.template_version != slot.template_version
       || cached.source.overrides != slot.overrides || cached.source.snapshot != slot.snapshot
-      || cached.defaults != defaults_snapshot) {
+      || cached.defaults != defaults_snapshot || cached.full_balanced_resolution != full_balanced_resolution) {
     cached.ready = true;
     cached.source = slot;
     cached.defaults = defaults_snapshot;
+    cached.full_balanced_resolution = full_balanced_resolution;
     cached.error.clear();
     ++cached.rebuilds;
     try {
-      cached.settings = data::Resolve(index, slot, defaults_snapshot, Validate);
+      cached.settings = data::Resolve(index, slot, defaults_snapshot, Validate, full_balanced_resolution);
       cached.valid = ValidateSnapshotFields(cached.settings, &cached.error);
     } catch (const std::exception& exception) {
       cached.valid = false;
@@ -977,7 +992,7 @@ inline void Tick() {
           for (int index = 0; index < 3; ++index) {
             auto& slot = reset.detached.slots[index];
             slot.overrides = Json::object();
-            slot.snapshot = data::Template(index, defaults_snapshot);
+            slot.snapshot = OfficialTemplate(index);
             slot.template_version = data::TEMPLATE_VERSION;
           }
         }
@@ -1479,7 +1494,7 @@ inline bool DrawQuick() {
       for (int i = 0; i < 3; ++i) {
         if (ImGui::MenuItem(ui::Tr(labels[i]))) {
           try {
-            Assign(creating, data::Template(i, defaults_snapshot));
+            Assign(creating, OfficialTemplate(i));
             if (!save_failed && state.slots[creating].populated) {
               Request(Action::SWITCH, creating);
             }
@@ -1616,7 +1631,7 @@ inline void DrawCustomTools() {
   if (source >= 0) copy_official = source;
   if (ui::ActionButton(ui::Tr("Copy official profile to slot"), "copy_official_slot")) {
     try {
-      Assign(edit_index, data::Template(copy_official, defaults_snapshot));
+      Assign(edit_index, OfficialTemplate(copy_official));
     } catch (const std::exception& exception) {
       notice = exception.what();
     }
