@@ -2399,7 +2399,17 @@ inline bool PrepareIndependentWindow(
   const auto entry = std::ranges::find_if(present_streams, [chain](const auto& item) {
     return item.second.temporal_frontend == reinterpret_cast<uintptr_t>(chain);
   });
-  if (entry == present_streams.end()) return false;
+  if (entry == present_streams.end()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire)) && trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "FrayxelFrontendNoOwner", TraceLoggingLevel(5),
+          TraceLoggingPointer(chain, "Frontend"), TraceLoggingBool(bridge_frame != nullptr, "DX11"),
+          TraceLoggingUInt64(present_streams.size(), "RegisteredStreams"));
+    }
+#endif
+    return false;
+  }
   auto& stream = entry->second;
   stream.prepared_fg_motion = {};
   // Only video frontends have the v6 tail. The submitted frame owns this
@@ -2433,6 +2443,25 @@ inline bool PrepareIndependentWindow(
     };
     const bool matches = (source_frame != nullptr ? matches_closed_color(*source_frame, source_frame->closed_color)
         : bridge_frame != nullptr && matches_closed_color(*bridge_frame, bridge_frame->shared_color));
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (frayxel_application && trace::Enabled()) {
+      const auto emit = [&](const auto& candidate, ID3D12Resource* closed) {
+        TraceLoggingWrite(trace::Provider(), "FrayxelFrontendInput", TraceLoggingLevel(5),
+            TraceLoggingBool(matches, "Matched"), TraceLoggingBool(bridge_frame != nullptr, "DX11"),
+            TraceLoggingUInt64(source.frontend, "ObservedFrontend"), TraceLoggingPointer(candidate.application, "Frontend"),
+            TraceLoggingUInt64(source.application_color, "ObservedColor"),
+            TraceLoggingPointer(renodx::utils::directx::NativeIdentity(candidate.application_color), "ApplicationColor"),
+            TraceLoggingUInt64(source.buffer_generation, "ObservedGeneration"), TraceLoggingUInt64(candidate.buffer_generation, "Generation"),
+            TraceLoggingUInt64(source.application_attempt, "ObservedAttempt"), TraceLoggingUInt64(candidate.application_attempt, "Attempt"),
+            TraceLoggingUInt64(source.source_epoch, "Epoch"), TraceLoggingUInt64(source.source_sequence, "Sequence"),
+            TraceLoggingBool(source.complete_scene, "Closed"), TraceLoggingPointer(closed, "ClosedColor"),
+            TraceLoggingPointer(candidate.producer_fence, "ProducerFence"), TraceLoggingUInt64(candidate.producer_value, "ProducerValue"));
+      };
+      if (source_frame) { emit(*source_frame, source_frame->closed_color); }
+      else if (bridge_frame) { emit(*bridge_frame, bridge_frame->shared_color); }
+    }
+#endif
     if (!matches) return false;
     frame->color_version = source.application_attempt;
     frame->source_time_ns = stream.application_time_ns;
