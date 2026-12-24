@@ -161,6 +161,7 @@
 #include "host_gui_dx12.hpp"
 #include "temporal/dynamic_fg_policy.hpp"
 #include "temporal/nvidia_streamline_unlock.hpp"
+#include "temporal/nvidia_pre_ada_admission.hpp"
 #include "temporal/standalone_vfg_async_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
 #include "temporal/standalone_dlss_mfg.hpp"
@@ -4970,13 +4971,19 @@ inline void RefreshNvidiaStreamlineUnlock(bool initialize) {
         } catch (...) {
         }
       });
+      unlock::SetActivationSink(+[](uint8_t target_sm) noexcept {
+        unlock::pre_ada::Arm(target_sm);
+      });
     }
     unlock::Initialize();
   }
+  // Retries a failed Detours install and covers modules loaded before arming.
+  unlock::pre_ada::EnsureInstalled();
   if (unlock::LogPending()) unlock::FlushLog();
 }
 
 inline void ShutdownNvidiaStreamlineUnlock() {
+  temporal_backend::nvidia_unlock::pre_ada::Uninstall();
   temporal_backend::nvidia_unlock::Shutdown();
 }
 

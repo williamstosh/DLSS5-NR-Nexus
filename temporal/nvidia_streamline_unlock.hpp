@@ -1,7 +1,9 @@
 /*
  * Copyright (C) 2026. SPDX-License-Identifier: MIT
  *
- * Shared in-memory unlock for NVIDIA's DLSS-G runtime on Ada (RTX 40).
+ * Shared in-memory unlock for NVIDIA's DLSS-G runtime on Ada (RTX 40) and,
+ * with the admission hooks in nvidia_pre_ada_admission.hpp, on pre-Ada targets
+ * sm_86 (RTX 30 Ampere) and sm_75 (RTX 20 Turing).
  *
  * NVIDIA's signed DLSS-G provider and Streamline DLSS-G plugin limit Ada to
  * one generated frame per base even though the multi-frame code path and the
@@ -48,17 +50,26 @@
  * loader-notification callbacks and the bounded process-lifetime fatbin
  * allocations are intentionally left as documented boundaries. Arming follows
  * the adapter the process actually renders on: a single observed adapter whose
- * LUID resolves to a CUDA device with compute capability sm_89 (Ada) arms the
- * rewrite, while another adapter, a non-Ada/ambiguous match or a later
- * contradictory adapter fails closed. On mixed systems (RTX 40 + RTX 50,
- * RTX 40 + RTX 20/30, NVIDIA + other-vendor iGPU) the game's active adapter
- * decides; RTX 50 native code and pre-Ada devices are left untouched. Before
- * any adapter is observed (modules loaded before the first device), the legacy
- * check still requires every CUDA device to be sm_89 so existing behavior is
- * preserved.
- * Nothing is published into Nexus
- * capability reporting: the runtime itself answers slDLSSGGetState with the
- * unlocked maximum, and Nexus continues to trust only that real report.
+ * LUID resolves to a CUDA device with compute capability sm_89 (Ada), sm_86
+ * (Ampere) or sm_75 (Turing) arms the matching rewrite, while another adapter,
+ * a non-matching/ambiguous adapter or a later contradictory adapter fails
+ * closed. On mixed systems (RTX 40 + RTX 50, RTX 40 + RTX 20/30,
+ * RTX 30 + RTX 20, NVIDIA + other-vendor iGPU) the game's active adapter
+ * decides; RTX 50 native code is left untouched and a mixed Turing + Ampere
+ * device list never arms one process-wide target. Before any adapter is
+ * observed (modules loaded before the first device), the legacy check requires
+ * every CUDA device to be sm_89 (Ada) or one pre-Ada family.
+ *
+ * For pre-Ada targets the provider path additionally retargets the sm_89 PTX
+ * payloads to sm_86/sm_75 through the vendored MIT preparation headers in
+ * nvidia_pre_ada/, hides the superseded cubins, selects the structural PTX
+ * endpoint, lowers the minimum-architecture export and applies the temporal
+ * correction to the retargeted interpolation kernel. The architecture compare
+ * is lowered to the Turing id (0x160), and the runtime admission answers are
+ * installed by the Detours hooks in nvidia_pre_ada_admission.hpp (included
+ * only by the addon and the native fixture). Nothing is published into Nexus
+ * capability reporting: the runtime itself answers slDLSSGGetState including
+ * bIsDynamicMFGSupported, and Nexus continues to trust only that real report.
  *
  * The midpoint technique and the profile constants follow dashdogy/MFG-Unlocker
  * (MIT) and mavismmg/MFGAdaUnlock-RenoDx (MIT); see THIRD_PARTY_NOTICES.md.
@@ -77,6 +88,12 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <vector>
+
+#include "nvidia_pre_ada/ampere/architecture.hpp"
+#include "nvidia_pre_ada/ampere/midpoint.hpp"
+#include "nvidia_pre_ada/ampere/provider.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::nvidia_unlock {
 
@@ -824,6 +841,45 @@ inline bool InspectProviderImage(const ParsedImage& image, ProviderPlan& plan) n
   return true;
 }
 
+// Pre-Ada providers are retargeted and temporally corrected by the vendored
+// structural preparation, so this inspection only binds the reviewed export
+// identity and architecture/count gate sites. It deliberately does not require
+// the Ada temporal fatbin digest, which belongs to the Ada-only rewrite.
+inline bool InspectPreAdaProviderImage(const ParsedImage& image, ProviderPlan& plan) noexcept {
+  plan = {};
+  if (image.base == nullptr || image.bytes < sizeof(IMAGE_NT_HEADERS64)
+      || image.nt.OptionalHeader.SizeOfImage != image.bytes) return false;
+  uint64_t code_hash = 0;
+  if (!ExecutableCodeHash(image, code_hash)) return false;
+  const ProviderProfile* profile = nullptr;
+  for (const auto& candidate : kProviderProfiles) {
+    if (candidate.timestamp == image.nt.FileHeader.TimeDateStamp
+        && candidate.image_size == static_cast<uint32_t>(image.bytes)
+        && candidate.code_hash == code_hash) {
+      profile = &candidate;
+      break;
+    }
+  }
+  bool populate = false, direct_sr = false;
+  if (!HasExport(image, "NVSDK_NGX_D3D12_PopulateDeviceParameters_Impl", populate) || !populate
+      || !HasExport(image, "NVSDK_NGX_DirectSR_Create", direct_sr) || direct_sr) return false;
+  if (profile != nullptr) {
+    if (!ExactProviderSitesMatch(image, *profile)) return false;
+    plan.profile = profile;
+    plan.temporal = profile->temporal;
+    plan.arch1_rva = profile->arch1_rva;
+    plan.arch2_rva = profile->arch2_rva;
+    plan.gate_rva = profile->gate_rva;
+    plan.gate_target_rva = profile->gate_target_rva;
+    plan.fatbin_rva = profile->fatbin_rva;
+  } else {
+    if (!ScanGenericArchSites(image, plan.arch1_rva, plan.arch2_rva)
+        || !ScanGenericGateSite(image, plan.gate_rva, plan.gate_target_rva)) return false;
+  }
+  plan.code_hash = code_hash;
+  return true;
+}
+
 inline bool DecompressNvidiaLz(const uint8_t* input, size_t input_size,
                                uint8_t* output, size_t output_size) noexcept {
   if (!input || !output || input_size == 0 || output_size == 0) return false;
@@ -1078,6 +1134,36 @@ inline bool AllDevicesAreAda(const DeviceCapability* devices, size_t count) noex
   return ClassifyDeviceList(devices, count) == DeviceListClass::kAdaOnly;
 }
 
+// RTX 30 (Ampere consumer/datacenter workstation) is sm_86; RTX 20 (Turing)
+// is sm_75. A process-wide kernel preparation targets one SM family, so a
+// legacy decision before the first device requires every CUDA device to belong
+// to the same pre-Ada family.
+inline bool AllDevicesAreAmpere(const DeviceCapability* devices, size_t count) noexcept {
+  if (devices == nullptr || count == 0) return false;
+  for (size_t index = 0; index < count; ++index) {
+    if (devices[index].major != 8 || devices[index].minor != 6) return false;
+  }
+  return true;
+}
+
+inline bool AllDevicesAreTuring(const DeviceCapability* devices, size_t count) noexcept {
+  if (devices == nullptr || count == 0) return false;
+  for (size_t index = 0; index < count; ++index) {
+    if (devices[index].major != 7 || devices[index].minor != 5) return false;
+  }
+  return true;
+}
+
+inline bool AllDevicesArePreAda(const DeviceCapability* devices, size_t count) noexcept {
+  if (devices == nullptr || count == 0) return false;
+  for (size_t index = 0; index < count; ++index) {
+    const bool ampere = devices[index].major == 8 && devices[index].minor == 6;
+    const bool turing = devices[index].major == 7 && devices[index].minor == 5;
+    if (!ampere && !turing) return false;
+  }
+  return true;
+}
+
 enum PlatformReason : uint8_t {
   kReasonUnavailable = 0,
   kReasonCudaInitFailed,
@@ -1091,6 +1177,11 @@ enum PlatformReason : uint8_t {
   kReasonActiveAdapterNoMatch,
   kReasonActiveAdapterAmbiguous,
   kReasonAdapterConflict,
+  kReasonAmpereOnly,
+  kReasonTuringOnly,
+  kReasonMixedPreAda,
+  kReasonActiveAdapterAmpere,
+  kReasonActiveAdapterTuring,
 };
 
 inline std::atomic_uint8_t g_platform_reason{kReasonUnavailable};
@@ -1112,6 +1203,11 @@ inline const char* PlatformReasonName(uint8_t reason) noexcept {
     case kReasonActiveAdapterNoMatch: return "active-adapter-no-cuda-match";
     case kReasonActiveAdapterAmbiguous: return "active-adapter-ambiguous";
     case kReasonAdapterConflict: return "adapter-conflict";
+    case kReasonAmpereOnly: return "ampere-only";
+    case kReasonTuringOnly: return "turing-only";
+    case kReasonMixedPreAda: return "mixed-pre-ada-family";
+    case kReasonActiveAdapterAmpere: return "active-adapter-ampere";
+    case kReasonActiveAdapterTuring: return "active-adapter-turing";
     case kReasonUnavailable:
     default: return "no-cuda-driver";
   }
@@ -1151,6 +1247,8 @@ enum class ActiveAdapterKind : uint8_t {
   kAmbiguous,
   kInvalidLuid,
   kUnavailable,
+  kAmpere,
+  kTuring,
 };
 
 struct ActiveAdapterResolution {
@@ -1200,8 +1298,15 @@ inline ActiveAdapterResolution ResolveActiveAdapter(const LUID& adapter,
     return result;
   }
   result.capability = matched;
-  result.kind = (matched.major == 8 && matched.minor == 9)
-      ? ActiveAdapterKind::kAda : ActiveAdapterKind::kNonAda;
+  if (matched.major == 8 && matched.minor == 9) {
+    result.kind = ActiveAdapterKind::kAda;
+  } else if (matched.major == 8 && matched.minor == 6) {
+    result.kind = ActiveAdapterKind::kAmpere;
+  } else if (matched.major == 7 && matched.minor == 5) {
+    result.kind = ActiveAdapterKind::kTuring;
+  } else {
+    result.kind = ActiveAdapterKind::kNonAda;
+  }
   return result;
 }
 
@@ -1284,8 +1389,18 @@ inline CudaSnapshot QueryCudaDevices() noexcept {
             }
           }
           snapshot.list_class = ClassifyDeviceList(capabilities.data(), static_cast<size_t>(count));
-          snapshot.failure_reason = snapshot.list_class == DeviceListClass::kAdaOnly ? kReasonAdaOnly
-              : snapshot.list_class == DeviceListClass::kMixedAda ? kReasonMixedAda : kReasonNonAda;
+          if (snapshot.list_class == DeviceListClass::kAdaOnly) {
+            snapshot.failure_reason = kReasonAdaOnly;
+          } else if (AllDevicesAreAmpere(capabilities.data(), static_cast<size_t>(count))) {
+            snapshot.failure_reason = kReasonAmpereOnly;
+          } else if (AllDevicesAreTuring(capabilities.data(), static_cast<size_t>(count))) {
+            snapshot.failure_reason = kReasonTuringOnly;
+          } else if (AllDevicesArePreAda(capabilities.data(), static_cast<size_t>(count))) {
+            snapshot.failure_reason = kReasonMixedPreAda;
+          } else {
+            snapshot.failure_reason = snapshot.list_class == DeviceListClass::kMixedAda
+                ? kReasonMixedAda : kReasonNonAda;
+          }
         }
       }
     }
@@ -1444,10 +1559,13 @@ inline bool UnpublishFatbinField(HMODULE module, uint32_t field_rva, void* repla
 }
 
 // -------------------------------------------------------------- bookkeeping
-constexpr uint8_t kPlatformUnknown = 0, kPlatformDetecting = 1, kPlatformAda = 2, kPlatformOther = 3;
+constexpr uint8_t kPlatformUnknown = 0, kPlatformDetecting = 1, kPlatformAda = 2, kPlatformOther = 3,
+                  kPlatformPreAda = 4;
+constexpr uint8_t kTargetSmNone = 0, kTargetSmTuring = 75, kTargetSmAmpere = 86, kTargetSmAda = 89;
 constexpr uint8_t kSourceNone = 0, kSourceLegacy = 1, kSourceAdapter = 2, kSourceForced = 3;
 
 inline std::atomic_uint8_t g_platform{kPlatformUnknown};
+inline std::atomic_uint8_t g_platform_target{kTargetSmNone};
 inline std::atomic_uint8_t g_platform_source{kSourceNone};
 inline std::atomic_bool g_adapter_observed{false};
 inline std::atomic_bool g_adapter_latched{false};
@@ -1469,15 +1587,20 @@ inline std::atomic_uint32_t g_logged_generation{0};
 inline std::atomic_bool g_platform_logged{false};
 inline std::atomic_bool g_conflict_logged{false};
 using LogSink = void (*)(bool warning, const char* message) noexcept;
+using ActivationSink = void (*)(uint8_t target_sm) noexcept;
 inline std::atomic<LogSink> g_log_sink{nullptr};
+inline std::atomic<ActivationSink> g_activation_sink{nullptr};
+inline std::atomic_uint8_t g_activation_notified{kTargetSmNone};
 inline void* g_notification_cookie = nullptr;
 
 // Pure process-lifetime platform decision. Legacy is the pre-device fallback
-// (every CUDA device sm_89); the first observed adapter LUID is authoritative,
-// and any later different adapter LUID is a conflict that fails closed.
+// (every CUDA device sm_89, or every device one pre-Ada family); the first
+// observed adapter LUID is authoritative, and any later different adapter LUID
+// is a conflict that fails closed.
 struct PlatformState {
   bool resolved = false;
   bool ada = false;
+  uint8_t pre_ada_sm = 0;  // kTargetSmAmpere or kTargetSmTuring while a pre-Ada target is armed
   uint8_t source = kSourceNone;
   bool adapter_observed = false;
   bool adapter_latched = false;
@@ -1490,12 +1613,30 @@ struct PlatformState {
   bool patched = false;
 };
 
-inline void ApplyLegacyPlatform(PlatformState& state, bool ada_only, uint8_t reason) noexcept {
+inline bool StateTargetActive(const PlatformState& state) noexcept {
+  return state.ada || state.pre_ada_sm != 0;
+}
+
+inline uint8_t StateTargetSm(const PlatformState& state) noexcept {
+  if (state.ada) return kTargetSmAda;
+  return state.pre_ada_sm;
+}
+
+inline void SetStateTarget(PlatformState& state, uint8_t target_sm) noexcept {
+  state.ada = target_sm == kTargetSmAda;
+  state.pre_ada_sm = (target_sm == kTargetSmAmpere || target_sm == kTargetSmTuring) ? target_sm : 0;
+}
+
+inline void ApplyLegacyPlatform(PlatformState& state, bool ada_only, uint8_t reason,
+                                uint8_t pre_ada_sm = 0) noexcept {
   if (state.source == kSourceForced || state.source == kSourceAdapter || state.resolved) return;
   state.resolved = true;
   state.ada = ada_only;
+  state.pre_ada_sm = (ada_only || (pre_ada_sm != kTargetSmAmpere && pre_ada_sm != kTargetSmTuring)) ? 0 : pre_ada_sm;
   state.source = kSourceLegacy;
-  state.reason = ada_only ? kReasonAdaOnly : reason;
+  state.reason = ada_only ? kReasonAdaOnly
+      : state.pre_ada_sm == kTargetSmAmpere ? kReasonAmpereOnly
+      : state.pre_ada_sm == kTargetSmTuring ? kReasonTuringOnly : reason;
 }
 
 inline void ApplyAdapterObservation(PlatformState& state, const LUID& adapter,
@@ -1506,9 +1647,9 @@ inline void ApplyAdapterObservation(PlatformState& state, const LUID& adapter,
     // A later contradictory adapter cannot replace an already selected program.
     // Before patching, fail closed; after patching, stop further patches.
     state.conflict = true;
-    if (!state.ada || !state.patched) {
+    if (!StateTargetActive(state) || !state.patched) {
       state.resolved = true;
-      state.ada = false;
+      SetStateTarget(state, 0);
       state.source = kSourceAdapter;
       state.reason = kReasonAdapterConflict;
     }
@@ -1519,26 +1660,38 @@ inline void ApplyAdapterObservation(PlatformState& state, const LUID& adapter,
   state.matches = resolution.matches;
   const auto latch = [&] {
     state.adapter_latched = true;
-    if (resolution.kind == ActiveAdapterKind::kAda || resolution.kind == ActiveAdapterKind::kNonAda) {
+    if (resolution.kind == ActiveAdapterKind::kAda || resolution.kind == ActiveAdapterKind::kNonAda
+        || resolution.kind == ActiveAdapterKind::kAmpere || resolution.kind == ActiveAdapterKind::kTuring) {
       state.active = resolution.capability;
       state.active_known = true;
     }
   };
+  const auto target = [&](uint8_t target_sm) {
+    latch();
+    state.resolved = true;
+    SetStateTarget(state, target_sm);
+    state.source = kSourceAdapter;
+  };
   switch (resolution.kind) {
     case ActiveAdapterKind::kAda:
-      latch();
-      state.resolved = true;
-      state.ada = true;
-      state.source = kSourceAdapter;
+      target(kTargetSmAda);
       state.reason = kReasonActiveAdapterAda;
+      break;
+    case ActiveAdapterKind::kAmpere:
+      target(kTargetSmAmpere);
+      state.reason = kReasonActiveAdapterAmpere;
+      break;
+    case ActiveAdapterKind::kTuring:
+      target(kTargetSmTuring);
+      state.reason = kReasonActiveAdapterTuring;
       break;
     case ActiveAdapterKind::kNonAda:
       latch();
-      if (state.ada && state.patched) {
+      if (StateTargetActive(state) && state.patched) {
         state.conflict = true;
       } else {
         state.resolved = true;
-        state.ada = false;
+        SetStateTarget(state, 0);
         state.source = kSourceAdapter;
         state.reason = kReasonActiveAdapterNonAda;
       }
@@ -1547,12 +1700,12 @@ inline void ApplyAdapterObservation(PlatformState& state, const LUID& adapter,
     case ActiveAdapterKind::kAmbiguous:
       // A non-CUDA / ambiguous adapter does not lock the selection: a helper
       // device on another vendor can appear before the game's NVIDIA device.
-      // It still withdraws an unpatched legacy Ada decision so nothing is
+      // It still withdraws an unpatched legacy target decision so nothing is
       // patched while the active adapter is unidentified.
       state.active_known = false;
-      if (state.ada && state.patched) break;
+      if (StateTargetActive(state) && state.patched) break;
       state.resolved = true;
-      state.ada = false;
+      SetStateTarget(state, 0);
       state.source = kSourceAdapter;
       state.reason = resolution.kind == ActiveAdapterKind::kNoMatch
           ? kReasonActiveAdapterNoMatch : kReasonActiveAdapterAmbiguous;
@@ -1561,9 +1714,25 @@ inline void ApplyAdapterObservation(PlatformState& state, const LUID& adapter,
     case ActiveAdapterKind::kInvalidLuid:
     default:
       // Without a usable per-adapter CUDA identity the legacy decision stays
-      // in force; a missing optional CUDA export does not disable pure Ada.
+      // in force; a missing optional CUDA export does not disable a pure target.
       state.matches = 0;
       break;
+  }
+}
+
+// Calls the registered admission-hook installer once per armed target and
+// runs any loaded-module scan requested by the same state change.
+inline void NotifyActivationSink() noexcept {
+  const uint8_t sm = g_platform_target.load(std::memory_order_acquire);
+  const auto sink = g_activation_sink.load(std::memory_order_acquire);
+  if (sink == nullptr) return;
+  if (sm != kTargetSmAmpere && sm != kTargetSmTuring && sm != kTargetSmAda) return;
+  uint8_t expected = g_activation_notified.load(std::memory_order_relaxed);
+  while (expected != sm) {
+    if (g_activation_notified.compare_exchange_weak(expected, sm, std::memory_order_acq_rel)) {
+      sink(sm);
+      return;
+    }
   }
 }
 
@@ -1587,6 +1756,9 @@ struct ModuleSlot {
   // without re-deriving a profile on rescan.
   std::atomic<uint32_t> patched_site1{0};
   std::atomic<uint32_t> patched_site2{0};
+  // Architecture compare low byte written by the provider patch (0x90 Ada,
+  // 0x60 pre-Ada); used to verify ownership on rescan without a profile.
+  std::atomic_uint8_t patched_arch{0};
 };
 inline std::array<ModuleSlot, 32> g_slots{};
 
@@ -1643,6 +1815,7 @@ inline void ReleaseSlot(ModuleSlot& slot) noexcept {
   slot.allocation = nullptr;
   slot.patched_site1.store(0, std::memory_order_relaxed);
   slot.patched_site2.store(0, std::memory_order_relaxed);
+  slot.patched_arch.store(0, std::memory_order_relaxed);
   slot.base.store(0, std::memory_order_release);  // base is the claim word; clear last
 }
 
@@ -1656,11 +1829,12 @@ inline void MarkRejected(ModuleSlot& slot, HMODULE module, uint8_t kind, uint8_t
 
 inline void MarkPatched(ModuleSlot& slot, HMODULE module, uint8_t kind, uint64_t identity_hash,
                         uint32_t site1_rva, uint32_t site2_rva, void* allocation,
-                        const wchar_t* path, size_t path_length) noexcept {
+                        const wchar_t* path, size_t path_length, uint8_t expected_arch = 0) noexcept {
   g_patched_any.store(true, std::memory_order_release);
   slot.identity_hash.store(identity_hash, std::memory_order_relaxed);
   slot.patched_site1.store(site1_rva, std::memory_order_relaxed);
   slot.patched_site2.store(site2_rva, std::memory_order_relaxed);
+  slot.patched_arch.store(expected_arch, std::memory_order_relaxed);
   slot.allocation = allocation;
   slot.stage.store(0, std::memory_order_release);
   slot.outcome.store(kOutcomePatched, std::memory_order_release);
@@ -1741,7 +1915,9 @@ inline ModuleSlot* PrepareSlot(HMODULE module, uint8_t kind) noexcept {
           still_owned = RangeBytes(image, site1 + 9, 1, &byte) && byte == kPluginPatchedByte;
         } else {
           uint8_t arch = 0;
-          still_owned = site2 != 0 && RangeBytes(image, site1 + 2, 1, &arch) && arch == 0x90
+          const uint8_t expected_arch = existing->patched_arch.load(std::memory_order_relaxed);
+          still_owned = site2 != 0 && expected_arch != 0
+              && RangeBytes(image, site1 + 2, 1, &arch) && arch == expected_arch
               && BytesMatch(image, site2 + 2, kGateAfter, sizeof(kGateAfter));
         }
       }
@@ -1765,6 +1941,7 @@ inline ModuleSlot* PrepareSlot(HMODULE module, uint8_t kind) noexcept {
     candidate.identity_hash.store(0, std::memory_order_relaxed);
     candidate.patched_site1.store(0, std::memory_order_relaxed);
     candidate.patched_site2.store(0, std::memory_order_relaxed);
+    candidate.patched_arch.store(0, std::memory_order_relaxed);
     candidate.kind.store(kind, std::memory_order_release);
     return &candidate;
   }
@@ -1772,12 +1949,155 @@ inline ModuleSlot* PrepareSlot(HMODULE module, uint8_t kind) noexcept {
   return nullptr;
 }
 
+inline void PreAdaKernelLog(const char* message, bool warning) noexcept {
+  if (message == nullptr) return;
+  char text[768]{};
+  std::snprintf(text, sizeof(text), "Streamline MFG unlock: pre-Ada kernel: %s", message);
+  if (const auto sink = g_log_sink.load(std::memory_order_acquire)) {
+    try {
+      sink(warning, text);
+    } catch (...) {
+    }
+  }
+}
+
+inline void PreAdaAdmissionLog(const char* message, bool warning) noexcept {
+  if (message == nullptr) return;
+  char text[768]{};
+  std::snprintf(text, sizeof(text), "Streamline MFG unlock: pre-Ada: %s", message);
+  if (const auto sink = g_log_sink.load(std::memory_order_acquire)) {
+    try {
+      sink(warning, text);
+    } catch (...) {
+    }
+  }
+}
+
+// The provider's own requirements records store the frame-generation minimum
+// architecture as one `mov dword [rsp+disp], imm32` next to the feature id.
+// Matching the two exact eight-byte stores mirrors the reviewed pre-Ada
+// admission work (dashdogy/MFG-Unlocker, mavismmg/MFGAdaUnlock-RenoDx); an
+// absent or ambiguous shape is left untouched.
+inline size_t FindRequirementsArchitectureImm(const uint8_t* code, size_t size) noexcept {
+  if (code == nullptr || size < 8) return SIZE_MAX;
+  size_t found = SIZE_MAX;
+  unsigned architectures = 0;
+  for (size_t i = 0; i + 8 <= size; ++i) {
+    if (code[i] != 0xC7 || code[i + 1] != 0x44 || code[i + 2] != 0x24) continue;
+    const uint32_t value = static_cast<uint32_t>(code[i + 4]) | (static_cast<uint32_t>(code[i + 5]) << 8)
+        | (static_cast<uint32_t>(code[i + 6]) << 16) | (static_cast<uint32_t>(code[i + 7]) << 24);
+    if (value != 0x190 && value != 0x170 && value != 0x160) continue;
+    ++architectures;
+    const uint8_t feature_disp = static_cast<uint8_t>(code[i + 3] - 4);
+    for (size_t j = 0; j + 8 <= i; ++j) {
+      if (code[j] == 0xC7 && code[j + 1] == 0x44 && code[j + 2] == 0x24 && code[j + 3] == feature_disp
+          && code[j + 4] == 0x0B && code[j + 5] == 0 && code[j + 6] == 0 && code[j + 7] == 0) {
+        found = i + 4;
+      }
+    }
+  }
+  return architectures == 1 ? found : SIZE_MAX;
+}
+
+inline void LowerPreAdaRequirementsRecords(HMODULE module) noexcept {
+  for (const char* name : {"NVSDK_NGX_D3D11_GetFeatureRequirements", "NVSDK_NGX_D3D12_GetFeatureRequirements",
+                           "NVSDK_NGX_VULKAN_GetFeatureRequirements"}) {
+    auto* code = reinterpret_cast<uint8_t*>(GetProcAddress(module, name));
+    if (code == nullptr) continue;
+    DWORD64 image = 0;
+    const auto* function = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(code), &image, nullptr);
+    if (function == nullptr || image != reinterpret_cast<DWORD64>(module)) continue;
+    const uint64_t offset = reinterpret_cast<DWORD64>(code) - image;
+    if (function->EndAddress <= offset) continue;
+    const size_t size = (std::min)(static_cast<size_t>(function->EndAddress - offset), size_t{0x600});
+    uint8_t buffer[0x600]{};
+    if (size < 8 || !SafeCopy(buffer, code, size)) continue;
+    const size_t at = FindRequirementsArchitectureImm(buffer, size);
+    if (at == SIZE_MAX || at + 4 > size) continue;
+    uint32_t record = 0;
+    std::memcpy(&record, buffer + at, sizeof(record));
+    if (record != 0x190) continue;
+    const CodeEdit edit{.rva = static_cast<uint32_t>(offset + at),
+                        .before = {0x90, 0x01, 0x00, 0x00},
+                        .after = {0x60, 0x01, 0x00, 0x00}, .size = 4};
+    ApplyCodeEdit(module, edit);
+  }
+}
+
+// Provider preparation for pre-Ada targets: retarget the sm_89 PTX payloads
+// (and hide their cubins), apply the temporal (midpoint) correction to the
+// retargeted interpolation kernel, then lower the multi-frame gate to the
+// Turing architecture id (0x160) so 3x-6x are advertised. Every committed step
+// is rolled back if a later one fails. The provider must still be pristine
+// for the initial inspection; the vendored preparation owns the kernel edits.
+inline bool PreparePreAdaProvider(HMODULE module, ModuleSlot& slot, const ProviderPlan& plan,
+                                  const wchar_t* path, size_t path_length) noexcept {
+  const uint8_t sm = g_platform_target.load(std::memory_order_acquire);
+  if (sm != kTargetSmTuring && sm != kTargetSmAmpere) {
+    MarkRejected(slot, module, kKindProvider, 7, path, path_length);
+    return false;
+  }
+  mfgunlock::ampere::architecture::Configure(sm == kTargetSmTuring
+      ? mfgunlock::ampere::Architecture::kTuring : mfgunlock::ampere::Architecture::kAmpere);
+  mfgunlock::ampere::provider::g_startup_log_observer.store(&PreAdaKernelLog, std::memory_order_relaxed);
+  slot.identity_hash.store(plan.code_hash, std::memory_order_relaxed);
+  if (!mfgunlock::ampere::provider::PrepareProvider(module)) {
+    MarkRejected(slot, module, kKindProvider, 7, path, path_length);
+    return false;
+  }
+  std::vector<mfgunlock::ampere::midpoint::Patch> patches;
+  void* allocation = nullptr;
+  std::string detail;
+  if (!mfgunlock::ampere::midpoint::Apply(module, patches, allocation, detail)) {
+    char line[512]{};
+    std::snprintf(line, sizeof(line), "temporal correction unavailable: %s", detail.c_str());
+    PreAdaKernelLog(line, true);
+    const bool provider_restored = mfgunlock::ampere::provider::RestoreProvider(module);
+    bool temporal_restored = true;
+    if (allocation != nullptr || !patches.empty()) {
+      temporal_restored = mfgunlock::ampere::midpoint::Restore(patches, allocation);
+    }
+    if (!provider_restored || !temporal_restored) g_unrecovered.store(true, std::memory_order_release);
+    MarkRejected(slot, module, kKindProvider, 8, path, path_length);
+    return false;
+  }
+  std::array<CodeEdit, 3> edits{};
+  edits[0] = {.rva = plan.arch1_rva + 2, .before = {0xb0}, .after = {0x60}, .size = 1};
+  edits[1] = {.rva = plan.arch2_rva + 1, .before = {0xb0}, .after = {0x60}, .size = 1};
+  edits[2] = {.rva = plan.gate_rva + 2, .before = {0x0f, 0x84},
+              .after = {kGateAfter[0], kGateAfter[1]}, .size = 2};
+  size_t applied = 0;
+  for (; applied < edits.size(); ++applied) {
+    if (!ApplyCodeEdit(module, edits[applied])) break;
+  }
+  if (applied != edits.size()) {
+    bool code_restored = true;
+    while (applied-- > 0) {
+      if (!RestoreCodeEdit(module, edits[applied])) code_restored = false;
+    }
+    const bool temporal_restored = mfgunlock::ampere::midpoint::Restore(patches, allocation);
+    const bool provider_restored = mfgunlock::ampere::provider::RestoreProvider(module);
+    if (!code_restored || !temporal_restored || !provider_restored) {
+      g_unrecovered.store(true, std::memory_order_release);
+    }
+    MarkRejected(slot, module, kKindProvider, 9, path, path_length);
+    return false;
+  }
+  LowerPreAdaRequirementsRecords(module);
+  MarkPatched(slot, module, kKindProvider, plan.code_hash, plan.arch1_rva, plan.gate_rva, allocation,
+              path, path_length, 0x60);
+  return true;
+}
+
 // TryPatchProvider/TryPatchPlugin require their module to stay mapped for the
 // whole call: either a loader-notification callback (loader lock held) or a
 // ScopedModuleReference taken by the caller before path-based classification.
 inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size_t path_length = 0) noexcept {
-  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
-      || g_adapter_conflict.load(std::memory_order_acquire)) return false;
+  const uint8_t platform = g_platform.load(std::memory_order_acquire);
+  const bool ada = platform == kPlatformAda;
+  const uint8_t pre_ada_sm = platform == kPlatformPreAda ? g_platform_target.load(std::memory_order_acquire) : 0;
+  const bool pre_ada = pre_ada_sm == kTargetSmAmpere || pre_ada_sm == kTargetSmTuring;
+  if ((!ada && !pre_ada) || g_adapter_conflict.load(std::memory_order_acquire)) return false;
   ModuleSlot* slot = PrepareSlot(module, kKindProvider);
   if (slot == nullptr) return false;
   ParsedImage image;
@@ -1788,12 +2108,14 @@ inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size
   slot->identity_timestamp.store(image.nt.FileHeader.TimeDateStamp, std::memory_order_relaxed);
   slot->identity_size.store(static_cast<uint32_t>(image.bytes), std::memory_order_relaxed);
   ProviderPlan plan;
-  if (!InspectProviderImage(image, plan)) {
+  const bool inspected = pre_ada ? InspectPreAdaProviderImage(image, plan) : InspectProviderImage(image, plan);
+  if (!inspected) {
     uint64_t code_hash = 0;
     if (ExecutableCodeHash(image, code_hash)) slot->identity_hash.store(code_hash, std::memory_order_relaxed);
     MarkRejected(*slot, module, kKindProvider, 1, path, path_length);
     return false;
   }
+  if (pre_ada) return PreparePreAdaProvider(module, *slot, plan, path, path_length);
   uint8_t* scratch = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSm89RawBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
   uint8_t* output = static_cast<uint8_t*>(VirtualAlloc(nullptr, kOutputFatbinBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
   if (scratch == nullptr || output == nullptr) {
@@ -1876,12 +2198,13 @@ inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size
     return false;
   }
   MarkPatched(*slot, module, kKindProvider, plan.code_hash, plan.arch1_rva, plan.gate_rva, output,
-              path, path_length);
+              path, path_length, 0x90);
   return true;
 }
 
 inline bool TryPatchPlugin(HMODULE module, const wchar_t* path = nullptr, size_t path_length = 0) noexcept {
-  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
+  const uint8_t platform = g_platform.load(std::memory_order_acquire);
+  if ((platform != kPlatformAda && platform != kPlatformPreAda)
       || g_adapter_conflict.load(std::memory_order_acquire)) return false;
   ModuleSlot* slot = PrepareSlot(module, kKindPlugin);
   if (slot == nullptr) return false;
@@ -1951,8 +2274,9 @@ inline void CALLBACK OnDllNotification(ULONG reason, const DllNotificationData* 
     HandleUnloaded(module, path, path_length);
     return;
   }
-  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
-      || g_adapter_conflict.load(std::memory_order_acquire)) return;
+  const uint8_t platform = g_platform.load(std::memory_order_acquire);
+  const bool pre_ada = platform == kPlatformPreAda;
+  if ((platform != kPlatformAda && !pre_ada) || g_adapter_conflict.load(std::memory_order_acquire)) return;
   const wchar_t* path = nullptr;
   size_t path_length = 0;
   const auto pick = [&](const auto& predicate) noexcept {
@@ -1968,6 +2292,15 @@ inline void CALLBACK OnDllNotification(ULONG reason, const DllNotificationData* 
     }
     return false;
   };
+  if (pre_ada) {
+    // Loader-notification dispatch runs under the loader lock. Only the
+    // single-byte plugin ceiling clamp belongs there; provider kernel
+    // preparation is deferred to the LoadLibrary hook or the safe scan.
+    if (pick([](const wchar_t* text, size_t length) noexcept { return IsPluginPath(text, length); })) {
+      TryPatchPlugin(module, path, path_length);
+    }
+    return;
+  }
   if (pick([](const wchar_t* text, size_t length) noexcept { return IsProviderPath(text, length); })) {
     TryPatchProvider(module, path, path_length);
   } else if (pick([](const wchar_t* text, size_t length) noexcept { return IsPluginPath(text, length); })) {
@@ -2009,7 +2342,8 @@ inline void InspectScannedModule(HMODULE module) noexcept {
 }
 
 inline void ScanLoadedModules() noexcept {
-  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
+  const uint8_t platform = g_platform.load(std::memory_order_acquire);
+  if ((platform != kPlatformAda && platform != kPlatformPreAda)
       || g_adapter_conflict.load(std::memory_order_acquire)) return;
   const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
   if (snapshot != INVALID_HANDLE_VALUE) {
@@ -2037,8 +2371,9 @@ inline bool LogPending() noexcept {
 inline PlatformState ReadPlatformStateLocked() noexcept {
   PlatformState state{};
   const uint8_t platform = g_platform.load(std::memory_order_acquire);
-  state.resolved = platform == kPlatformAda || platform == kPlatformOther;
+  state.resolved = platform == kPlatformAda || platform == kPlatformPreAda || platform == kPlatformOther;
   state.ada = platform == kPlatformAda;
+  state.pre_ada_sm = platform == kPlatformPreAda ? g_platform_target.load(std::memory_order_acquire) : 0;
   state.source = g_platform_source.load(std::memory_order_acquire);
   if (state.source == kSourceNone && state.resolved) state.source = kSourceForced;
   state.adapter_observed = g_adapter_observed.load(std::memory_order_acquire);
@@ -2057,7 +2392,11 @@ inline PlatformState ReadPlatformStateLocked() noexcept {
 
 // Caller holds g_platform_mutex.
 inline void PublishPlatformStateLocked(const PlatformState& state) noexcept {
-  const uint8_t platform = state.resolved ? (state.ada ? kPlatformAda : kPlatformOther) : kPlatformUnknown;
+  const uint8_t target = state.resolved ? StateTargetSm(state) : kTargetSmNone;
+  const uint8_t platform = !state.resolved ? kPlatformUnknown
+      : state.ada ? kPlatformAda
+      : state.pre_ada_sm != 0 ? kPlatformPreAda : kPlatformOther;
+  g_platform_target.store(target, std::memory_order_release);
   g_platform.store(platform, std::memory_order_release);
   g_platform_source.store(state.source, std::memory_order_release);
   g_platform_reason.store(state.reason, std::memory_order_relaxed);
@@ -2078,7 +2417,8 @@ inline void PublishPlatformStateLocked(const PlatformState& state) noexcept {
 // one-time scan once the platform is armed. Returns whether the caller must
 // run ScanLoadedModules outside the mutex.
 inline bool PrepareArmedLocked() noexcept {
-  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
+  const uint8_t platform = g_platform.load(std::memory_order_acquire);
+  if ((platform != kPlatformAda && platform != kPlatformPreAda)
       || g_adapter_conflict.load(std::memory_order_acquire)) return false;
   if (!g_notification_registered.load(std::memory_order_acquire)) RegisterNotification();
   return !g_scan_done.exchange(true, std::memory_order_acq_rel);
@@ -2087,9 +2427,25 @@ inline bool PrepareArmedLocked() noexcept {
 inline void ApplyLegacySnapshot(PlatformState& state, const CudaSnapshot& snapshot) noexcept {
   SetPlatformDetection(snapshot.failure_reason, snapshot.count, snapshot.ada_count,
                        snapshot.other_major, snapshot.other_minor);
+  uint8_t pre_ada_sm = 0;
+  if (snapshot.queried && snapshot.count != 0) {
+    size_t ampere = 0, turing = 0;
+    for (uint32_t index = 0; index < snapshot.count; ++index) {
+      const auto& capability = snapshot.devices[index].capability;
+      if (capability.major == 8 && capability.minor == 6) ++ampere;
+      else if (capability.major == 7 && capability.minor == 5) ++turing;
+    }
+    if (ampere == snapshot.count) pre_ada_sm = kTargetSmAmpere;
+    else if (turing == snapshot.count) pre_ada_sm = kTargetSmTuring;
+  }
   ApplyLegacyPlatform(state, snapshot.queried && snapshot.list_class == DeviceListClass::kAdaOnly,
-                      snapshot.failure_reason);
+                      snapshot.failure_reason, pre_ada_sm);
 }
+
+inline std::atomic_bool g_pre_ada_arch_hook{false};
+inline std::atomic_uint32_t g_pre_ada_support_hooks{0};
+inline std::atomic_uint32_t g_pre_ada_requirements_hooks{0};
+inline std::atomic_uint32_t g_pre_ada_init_hooks{0};
 
 }  // namespace detail
 
@@ -2098,6 +2454,16 @@ inline void SetLogSink(void (*sink)(bool warning, const char* message) noexcept)
   detail::g_platform_logged.store(false, std::memory_order_release);
   detail::g_conflict_logged.store(false, std::memory_order_release);
   detail::g_generation.fetch_add(1, std::memory_order_release);
+}
+
+// Installs runtime admission hooks (NVAPI architecture answer, Streamline
+// dlss_g admission, NGX feature requirements) once a target is armed. The
+// sink must be registered before providers or Streamline load; it is invoked
+// after the platform mutex is released so it may call the loader and Detours.
+inline void SetActivationSink(void (*sink)(uint8_t target_sm) noexcept) noexcept {
+  detail::g_activation_sink.store(sink, std::memory_order_release);
+  detail::g_activation_notified.store(detail::kTargetSmNone, std::memory_order_release);
+  detail::NotifyActivationSink();
 }
 
 inline void Initialize() noexcept {
@@ -2116,6 +2482,7 @@ inline void Initialize() noexcept {
       scan_now = detail::PrepareArmedLocked();
     }
   }
+  detail::NotifyActivationSink();
   if (scan_now) detail::ScanLoadedModules();
 }
 
@@ -2131,7 +2498,7 @@ inline void ObserveAdapter(const LUID& adapter) noexcept {
     std::lock_guard lock(detail::g_platform_mutex);
     auto state = detail::ReadPlatformStateLocked();
     if (state.source == detail::kSourceForced) return;
-    const bool was_ada = state.ada;
+    const uint8_t was_target = detail::StateTargetSm(state);
     bool changed = false;
     detail::CudaSnapshot snapshot{};
     bool snapshot_ready = false;
@@ -2162,11 +2529,12 @@ inline void ObserveAdapter(const LUID& adapter) noexcept {
       changed = true;
     }
     if (changed) {
-      if (state.ada && !was_ada) detail::g_scan_done.store(false, std::memory_order_release);
+      if (detail::StateTargetSm(state) != was_target) detail::g_scan_done.store(false, std::memory_order_release);
       detail::PublishPlatformStateLocked(state);
     }
     scan_now = detail::PrepareArmedLocked();
   }
+  detail::NotifyActivationSink();
   if (scan_now) detail::ScanLoadedModules();
 }
 
@@ -2187,6 +2555,12 @@ inline void Shutdown() noexcept {
 struct Status {
   bool initialized = false;
   bool ada_only = false;
+  bool pre_ada = false;
+  uint8_t target_sm = 0;
+  bool pre_ada_arch_hook = false;
+  uint32_t pre_ada_support_hooks = 0;
+  uint32_t pre_ada_requirements_hooks = 0;
+  uint32_t pre_ada_init_hooks = 0;
   uint8_t reason = detail::kReasonUnavailable;
   uint8_t source = detail::kSourceNone;
   bool adapter_observed = false;
@@ -2220,8 +2594,16 @@ struct Status {
 inline Status Snapshot() noexcept {
   const uint8_t platform = detail::g_platform.load(std::memory_order_acquire);
   Status status{};
-  status.initialized = platform == detail::kPlatformAda || platform == detail::kPlatformOther;
+  status.initialized = platform == detail::kPlatformAda || platform == detail::kPlatformPreAda
+      || platform == detail::kPlatformOther;
   status.ada_only = platform == detail::kPlatformAda;
+  status.pre_ada = platform == detail::kPlatformPreAda;
+  status.target_sm = (status.ada_only || status.pre_ada)
+      ? detail::g_platform_target.load(std::memory_order_acquire) : 0;
+  status.pre_ada_arch_hook = detail::g_pre_ada_arch_hook.load(std::memory_order_acquire);
+  status.pre_ada_support_hooks = detail::g_pre_ada_support_hooks.load(std::memory_order_relaxed);
+  status.pre_ada_requirements_hooks = detail::g_pre_ada_requirements_hooks.load(std::memory_order_relaxed);
+  status.pre_ada_init_hooks = detail::g_pre_ada_init_hooks.load(std::memory_order_relaxed);
   status.reason = detail::g_platform_reason.load(std::memory_order_relaxed);
   status.source = detail::g_platform_source.load(std::memory_order_acquire);
   status.adapter_observed = detail::g_adapter_observed.load(std::memory_order_acquire);
@@ -2304,39 +2686,45 @@ inline void FlushLog() noexcept {
     return;
   }
   const bool active_reason = status.reason == detail::kReasonActiveAdapterAda
+      || status.reason == detail::kReasonActiveAdapterAmpere
+      || status.reason == detail::kReasonActiveAdapterTuring
       || status.reason == detail::kReasonActiveAdapterNonAda
       || status.reason == detail::kReasonActiveAdapterNoMatch
       || status.reason == detail::kReasonActiveAdapterAmbiguous
       || status.reason == detail::kReasonAdapterConflict;
-  if (!status.ada_only) {
+  if (!status.ada_only && !status.pre_ada) {
     if (!detail::g_platform_logged.exchange(true, std::memory_order_acq_rel)) {
       const char* reason_name = detail::PlatformReasonName(status.reason);
       if (status.adapter_observed && (active_reason || status.adapter_conflict)) {
         if (status.active_adapter_sm_known) {
           std::snprintf(message, sizeof(message),
                         "Streamline MFG unlock: inactive (reason=%s active_luid=%08X:%08X active_sm=%d.%d; "
-                        "the active render adapter must resolve to one sm_89 Ada device; native runtime behavior unchanged)",
+                        "the active render adapter must resolve to one sm_89 Ada, sm_86 Ampere or sm_75 Turing device; "
+                        "native runtime behavior unchanged)",
                         reason_name, static_cast<unsigned long>(status.adapter.HighPart),
                         static_cast<unsigned long>(status.adapter.LowPart),
                         status.active_adapter_major, status.active_adapter_minor);
         } else {
           std::snprintf(message, sizeof(message),
                         "Streamline MFG unlock: inactive (reason=%s active_luid=%08X:%08X cuda_matches=%u; "
-                        "the active render adapter must resolve to one sm_89 Ada device; native runtime behavior unchanged)",
+                        "the active render adapter must resolve to one sm_89 Ada, sm_86 Ampere or sm_75 Turing device; "
+                        "native runtime behavior unchanged)",
                         reason_name, static_cast<unsigned long>(status.adapter.HighPart),
                         static_cast<unsigned long>(status.adapter.LowPart), status.active_adapter_matches);
         }
-      } else if (status.reason == detail::kReasonMixedAda || status.reason == detail::kReasonNonAda) {
+      } else if (status.reason == detail::kReasonMixedAda || status.reason == detail::kReasonNonAda
+                 || status.reason == detail::kReasonMixedPreAda) {
         std::snprintf(message, sizeof(message),
                       "Streamline MFG unlock: inactive (reason=%s cuda_devices=%u ada_sm89=%u first_other_sm=%d.%d; "
-                      "an Ada-only RTX 40 platform is required because the rewrite is process-wide; native runtime behavior unchanged)",
+                      "one RTX architecture family is required because the rewrite is process-wide; "
+                      "native runtime behavior unchanged)",
                       reason_name, detail::g_platform_device_count.load(std::memory_order_relaxed),
                       detail::g_platform_ada_count.load(std::memory_order_relaxed),
                       detail::g_platform_other_major.load(std::memory_order_relaxed),
                       detail::g_platform_other_minor.load(std::memory_order_relaxed));
       } else {
         std::snprintf(message, sizeof(message),
-                      "Streamline MFG unlock: inactive (reason=%s; an Ada-only RTX 40 platform was not detected; "
+                      "Streamline MFG unlock: inactive (reason=%s; an Ada, Ampere or Turing platform was not detected; "
                       "native runtime behavior unchanged)", reason_name);
       }
       sink(false, message);
@@ -2345,12 +2733,21 @@ inline void FlushLog() noexcept {
   }
   detail::g_platform_logged.store(true, std::memory_order_release);
   int used = std::snprintf(message, sizeof(message),
-                           "Streamline MFG unlock [Ada]: platform=ada-only notification=%d provider=%u patched/%u rejected "
+                           "Streamline MFG unlock [%s]: platform=%s notification=%d provider=%u patched/%u rejected "
                            "plugin=%u patched/%u rejected temporal=%u patched/%u failed unrestored=%d source=%s",
+                           status.ada_only ? "Ada" : (status.target_sm == detail::kTargetSmAmpere ? "Ampere" : "Turing"),
+                           status.ada_only ? "ada-only" : "pre-ada",
                            status.notification_registered ? 1 : 0, status.provider_patched, status.provider_rejected,
                            status.plugin_patched, status.plugin_rejected, status.midpoint_patched,
                            status.midpoint_failed, status.unrestored ? 1 : 0,
                            detail::PlatformReasonName(status.reason));
+  if (used > 0 && static_cast<size_t>(used) + 160 < sizeof(message) && status.pre_ada) {
+    used += std::snprintf(message + used, sizeof(message) - static_cast<size_t>(used),
+                          " target_sm=%u hooks(arch=%d support=%u requirements=%u init=%u)",
+                          static_cast<unsigned>(status.target_sm), status.pre_ada_arch_hook ? 1 : 0,
+                          status.pre_ada_support_hooks, status.pre_ada_requirements_hooks,
+                          status.pre_ada_init_hooks);
+  }
   if (used > 0 && static_cast<size_t>(used) + 96 < sizeof(message) && status.adapter_observed) {
     used += std::snprintf(message + used, sizeof(message) - static_cast<size_t>(used),
                           " active_luid=%08X:%08X%s", static_cast<unsigned long>(status.adapter.HighPart),

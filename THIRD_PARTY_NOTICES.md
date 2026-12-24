@@ -498,3 +498,48 @@ logging are written for Nexus, and neither project's source, binaries or
 runtime assets are bundled or invoked. The SDK and driver OTA provider copies
 are matched only by their verified identities; NVIDIA binaries remain under
 their own licenses and are not modified on disk.
+
+### Pre-Ada (RTX 20/30) DLSS-G provider kernel preparation
+
+`temporal/nvidia_pre_ada/ampere/` vendors the MIT-licensed provider
+preparation headers from
+[nefh/MFGAmpereUnlock-RenoDx](https://github.com/nefh/MFGAmpereUnlock-RenoDx)
+as distributed in
+[mavismmg/MFGAdaUnlock-RenoDx](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/tree/9376e5839b6cb8aacc0f1566787e0f333f9c75d7)
+(`src/addons/mfgunlock/ampere`, source revision noted in each file as
+`3c70c8b`). The files retarget the DLSS-G provider's sm_89 PTX payloads to
+sm_86/sm_75 for the driver's JIT, hide the superseded cubins, select the
+structural PTX endpoint, lower the provider minimum architecture and rebuild
+the temporal interpolation kernel from its own parameter. Nexus changes are
+limited to routing the optional log observer instead of ReShade logging,
+removing the unused ReShade compatibility include and exposing a per-provider
+rollback entry point (`RestoreProvider`). The accompanying
+`temporal/nvidia_pre_ada_admission.hpp` adds Nexus's own Detours admission
+hooks and policy; the runtime admission sequence follows the same reference
+project's pre-Ada work. The full MIT license for the vendored headers:
+
+```text
+MIT License
+
+Copyright (c) 2026 ImDreamt
+Copyright (c) 2026 mavismmg
+Copyright (c) 2026 nefh
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
