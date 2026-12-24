@@ -395,10 +395,51 @@ void RunNvidiaVfgFrontend() {
   std::cout << "PASS WARP NVIDIA VFG frontend BGRA, B-only, TEST, I/B retry, Present1, GUI, Resize and short-read retirement\n";
 }
 
+void RunBakedGuiFrontend() {
+  d3d12_test::Gpu gpu(false, 64, 64);
+  const auto window = CreateWindowExW(0, L"STATIC", L"Nexus baked GUI frontend fixture", WS_OVERLAPPEDWINDOW,
+                                     CW_USEDEFAULT, CW_USEDEFAULT, 96, 104, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  d3d12_test::Check(window != nullptr, "baked GUI fixture window");
+  const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window_owner(window, &DestroyWindow);
+  ShowWindow(window, SW_SHOWNOACTIVATE);
+  using d3d12_test::Check;
+  const DXGI_SWAP_CHAIN_DESC1 desc{.Width = 64, .Height = 64, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+      .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
+  temporal_vfg_frontend_test::FrontendFixture fixture(gpu, window, desc, true);
+  fixture.admit_interpolation = true;
+  auto& app = fixture.application;
+  auto source = fixture.ApplicationBuffer(app->GetCurrentBackBufferIndex());
+  const backend::HostGuiDrawDx12 draw{.frontend = app.Get(), .queue = gpu.queue.Get(),
+      .complete_base = source.Get(), .buffer_index = app->GetCurrentBackBufferIndex()};
+  Check(dxgi::ObserveHostGuiDx12(&draw) == 0,
+        "baked color producer requests the ordinary host GUI draw, never a separate layer");
+  // The ordinary draw has written distinct player-visible pixels into B.
+  std::vector<uint8_t> composed(desc.Width * desc.Height * 4u, 0x40);
+  for (size_t i = 0; i < composed.size(); i += 4) {
+    composed[i] = i < 16u * 4u ? 0xe0 : 0x20;
+    composed[i + 3] = 0xff;
+  }
+  fixture.Upload(source.Get(), composed);
+  Check(app->Present(0, 0) == S_OK && fixture.prepares == 1
+            && fixture.submitted_result == backend::WindowResult::READY && fixture.prepared_frame.enabled
+            && fixture.prepared_frame.final_color == fixture.prepared_frame.complete_base
+            && fixture.prepared_frame.ui == nullptr && fixture.prepared_frame.color_state == D3D12_RESOURCE_STATE_PRESENT
+            && fixture.prepared_frame.producer_value == fixture.last_closed_color_value
+            && fixture.submitted_base == composed,
+        "the actual full closed DX12 input includes the ordinary GUI pixels and their producer transaction");
+  std::cout << "PASS WARP baked GUI frontend exact composed B, no auxiliary layer, valid producer receipt\n";
+}
+
 int wmain(int argc, wchar_t** argv) {
   try {
     if (argc == 2 && std::wstring_view{argv[1]} == L"--nvidia-vfg") {
       RunNvidiaVfgFrontend();
+      return 0;
+    }
+    if (argc == 2 && std::wstring_view{argv[1]} == L"--baked-gui") {
+      RunBakedGuiFrontend();
       return 0;
     }
     const bool resize_buffers1_only = argc == 3 && std::wstring_view{argv[2]} == L"--resize-buffers1";
