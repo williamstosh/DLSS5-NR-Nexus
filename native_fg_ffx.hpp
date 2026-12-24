@@ -165,7 +165,8 @@ inline bool Consume(uint64_t generation, void* context, const Header* descriptio
       .jittered = (entry.flags & api::JITTERED_MOTION) != 0,
       .reset = description->type == sdk::DISPATCH_PREPARE_V2 && request.reset};
   frame.prepared = true;
-  return frame.Complete();
+  return frame.Complete() || (frame.prepared
+      && UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire)));
 }
 
 inline uint32_t Configure(HMODULE module, api::DispatchApiFn original, void** context, const Header* description) {

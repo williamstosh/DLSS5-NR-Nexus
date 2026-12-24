@@ -172,7 +172,7 @@ inline fg_route_recommendation::RouteCapabilities ReadFgRouteCapabilities(
   };
   const auto input = fg::input::route.Selected();
   const bool dx12 = actual.route_api == Api::DX12;
-  const auto model = algorithm == Algorithm::DLSS ? 0u : algorithm == Algorithm::VFG ? 2u : 1u;
+  const auto model = algorithm == Algorithm::DLSS ? 0u : algorithm == Algorithm::VFG ? 2u : algorithm == Algorithm::FRAYXEL ? 3u : 1u;
   if (!panel::SupportsInputRoute(input, dx12, panel::Engine::NVIDIA_DLSS_MFG, model))
     caps.streamline = unsupported(Reason::INPUT);
   else if (actual.scrgb && !(dx12 && input == fg::input::Source::DLSS_G))
@@ -517,7 +517,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     auto& stream = entry->second;
     const auto& pair = stream.temporal_source.pair;
     const bool fg_guides = stream.temporal_fg_owner && EffectiveIndependentFgEnabled()
-        && !WriterUsesVfg(stream.temporal_fg_ui)
+        && !WriterUsesColorOnly(stream.temporal_fg_ui)
         && stream.temporal_frontend == reinterpret_cast<uintptr_t>(captured.frontend);
     const bool video_guides = video::UsesGuides() && video::Attached(captured.frontend)
         && stream.standalone_source.Matches(reinterpret_cast<uintptr_t>(captured.frontend), application_color,
@@ -776,13 +776,16 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       && pending_fg_startup_algorithm.load(std::memory_order_acquire) != UINT32_MAX
       ? ReadRetiredStreamlineTrial(frontend) : std::nullopt;
   const bool vfg_window = installed_engine == kNvidiaVfgEngine || (installed_choice && installed_choice->model == 2);
-  const bool requested = own_window ? (vfg_window ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
+  const bool frayxel_window = installed_engine == kDlssMfgEngine && installed_choice
+      && installed_choice->model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
+  const bool color_only = vfg_window || frayxel_window;
+  const bool requested = own_window ? (color_only ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
                                                    : EffectiveIndependentFgEnabled()) : RequestedIndependentFgEnabled();
 #if defined(NR_NEXUS_DA2_RESEARCH)
   if (module != nullptr && api == reshade::api::device_api::d3d12
       && TemporalGuideEstimationEnabled()
       && !temporal_resource_device_installed.load(std::memory_order_acquire)
-      && ((own_window && requested && !vfg_window) || ExternalIndependentFgGuideFeedEnabled()
+      && ((own_window && requested && !color_only) || ExternalIndependentFgGuideFeedEnabled()
           || EffectiveNativeDlaaEnabled()
           || (enabled.load(std::memory_order_relaxed)
               && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional))) {
@@ -859,7 +862,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   bool capture_pre_effects = false;
   bool camera_hooks_ready = api != reshade::api::device_api::d3d12;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> dx12_guide_queue;
-  if (api == reshade::api::device_api::d3d12 && own_window && requested && !vfg_window) {
+  if (api == reshade::api::device_api::d3d12 && own_window && requested && !color_only) {
     auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
       const bool guide_hooks_ready = InstallQueueCompletionHooks(native_queue);
@@ -1206,7 +1209,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         stream.standalone_camera_frames = {};
         stream.standalone_depth_sources = {};
         if (TemporalGuideEstimationEnabled() && api == reshade::api::device_api::d3d12
-            && ((stream.temporal_fg_owner && !vfg_window) || stream.temporal_provider_consumer || dlaa_consumer
+            && ((stream.temporal_fg_owner && !color_only) || stream.temporal_provider_consumer || dlaa_consumer
                 || (nr_present && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional))
             && body_delivery.guides.body_readback == nullptr) {
           auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
@@ -1245,7 +1248,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                        ? stream.temporal_delivery.context : stream.standalone_guides.context);
       stream.temporal_media_ticket = temporal_media::early_dx11::Observe(
           stream.temporal_media_source, stream.temporal_source.pair, stream.temporal_source_new,
-          space == reshade::api::color_space::srgb && (nr_guides || stream.temporal_fg_owner),
+          space == reshade::api::color_space::srgb && (nr_guides || (stream.temporal_fg_owner && !color_only)),
           guide_context, &stream.temporal_media_route);
     }
     const auto sequence = stream.temporal_source.pair.current.source.sequence;
@@ -1265,7 +1268,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
     namespace camera_source = temporal_backend::standalone_camera_source;
     const auto camera_queue = camera_source::SourceIdentity(queue);
-    if (stream.temporal_fg_owner && !vfg_window && (installed_engine == 1 || installed_engine == kDlssMfgEngine)
+    if (stream.temporal_fg_owner && !color_only && (installed_engine == 1 || installed_engine == kDlssMfgEngine)
         && stream.temporal_source_new && !stream.temporal_media_source.associated) {
       std::shared_ptr<StandaloneCameraQueueOrder> camera_order;
       std::unique_lock<std::mutex> camera_submission;
@@ -1427,7 +1430,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.standalone_camera_token = 0;
       stream.standalone_camera_frames = {};
     }
-    const bool fg_guides = stream.temporal_fg_owner && !vfg_window;
+    const bool fg_guides = stream.temporal_fg_owner && !color_only;
     capture_pre_effects = (fg_guides || video_guides) && stream.temporal_source_new
                           && api == reshade::api::device_api::d3d11
                           && !stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence);
@@ -1583,13 +1586,24 @@ enum class StandaloneSourceTurn : uint8_t { NORMAL, BEFORE_NR, EARLY_GUIDES };
 
 // The frame-generation protocol owns the guide pair. Produce the common
 // normalized M/D once on the application's queue, before Present NR reads it.
-inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue, temporal_backend::FrameDx12 frame) {
+inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue, temporal_backend::FrameDx12 frame, bool color_only) {
   using namespace native_fg_input;
   const auto lease = fg::input::route.Current();
   if (!lease || lease.frontend != stream.temporal_frontend || !stream.temporal_fg_owner) return;
   const auto previous = std::exchange(stream.native_input, {});
-  auto packet = batch.Take(lease, stream.standalone_source.application_color);
+  auto packet = batch.Take(lease, stream.standalone_source.application_color, color_only);
   if (!packet || !stream.standalone_source.complete_scene || stream.temporal_media_source.associated) return;
+  if (color_only) {
+    // The closed application backbuffer is the color input. A matching
+    // intercepted provider token authorizes the native-input handoff;
+    // the provider's guide textures are not read by this producer.
+    stream.native_input = {.lease = lease, .epoch = frame.source_generation,
+        .sequence = frame.source_sequence, .token = *packet->token, .ready = true};
+    stream.temporal_game_reset |= (packet->parameters && packet->parameters->reset)
+        || lease != previous.lease || previous.epoch != frame.source_generation
+        || previous.sequence + 1 != frame.source_sequence;
+    return;
+  }
   const auto& params = *packet->parameters;
   const auto& motion = packet->motion;
   const auto& depth = packet->depth;
@@ -1710,7 +1724,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const bool early_guides = turn == StandaloneSourceTurn::EARLY_GUIDES;
   if (api != reshade::api::device_api::d3d12 && (!bridged || !before_nr)) return;
   const bool dlaa_requested = EffectiveNativeDlaaEnabled();
-  const bool fg_requested = EffectiveIndependentFgEnabled();
+  const bool fg_requested = IndependentFgEnabledForEngine(independent_fg_startup_engine.load(std::memory_order_acquire));
   const bool video_guides = early_guides && video::UsesGuides()
       && video::Attached(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()));
   const bool game_input = !bridged && fg::input::route.Selected() != fg::input::Source::NEXUS;
@@ -1738,8 +1752,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const auto entry = present_streams.find(swapchain);
   if (entry == present_streams.end()) return;
   auto& stream = entry->second;
-  const bool fg_guides = stream.temporal_fg_owner && !WriterUsesVfg(stream.temporal_fg_ui);
-  if (!before_nr && !video_guides && WriterUsesVfg(stream.temporal_fg_ui)) return;
+  const bool frayxel = stream.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG
+      && stream.temporal_fg_ui.dlss && stream.temporal_fg_ui.dlss->model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
+  const bool fg_guides = stream.temporal_fg_owner && !WriterUsesVfg(stream.temporal_fg_ui) && !frayxel;
+  const bool native_color = frayxel && game_input && early_guides && stream.temporal_fg_owner;
+  if (!before_nr && !video_guides && !native_color && (WriterUsesVfg(stream.temporal_fg_ui) || frayxel)) return;
   const auto application_attempt = CurrentOrdinaryPresentAttempt(swapchain);
   const auto owner = ordinary_present_attempts.find(swapchain);
   const bool xefg = stream.temporal_frontend != 0
@@ -1772,7 +1789,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   if (early_guides) {
     if (!application_attempt || owner == ordinary_present_attempts.end() || owner->second.attempt != application_attempt
         || owner->second.output != stream.application_output || !owner->second.pre_effects_full_color
-        || (!video_guides && (!fg_guides || stream.temporal_frontend == 0))
+        || (!video_guides && ((!fg_guides && !native_color) || stream.temporal_frontend == 0))
         || (video_guides && !stream.standalone_source.complete_scene)
         || stream.temporal_media_source.associated) return;
   }
@@ -1791,8 +1808,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   if (!before_nr && !stream.temporal_fg_owner && !stream.temporal_provider_consumer && !video_guides) return;
   const auto& pair = stream.temporal_source.pair;
   const auto sequence = pair.current.source.sequence;
-  if (stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence)
-      || stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) return;
+  if (!native_color && (stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence)
+      || stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence))) return;
   const auto space = (pair.current.encoding == temporal_guides::Encoding::PQ      ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                       : pair.current.encoding == temporal_guides::Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                                                                                   : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
@@ -1823,13 +1840,13 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous,
       .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
       .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
-  if (game_input && early_guides && fg_guides) {
+  if (game_input && early_guides && (fg_guides || native_color)) {
     queue->flush_immediate_command_list();
     fg::xefg::WithOrdinaryPresentCommit(owner->second.event_access, [&]() {
-      SubmitGameFgGuides(stream, native_queue, frame);
+      SubmitGameFgGuides(stream, native_queue, frame, native_color);
       return stream.native_input.Matches(stream.temporal_frontend, stream.temporal_epoch, sequence);
     });
-    if (!video_guides || stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) return;
+    if (native_color || !video_guides || stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) return;
   }
   auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false,
       before_nr || (video_guides && !fg_guides)) : nullptr);
@@ -2448,6 +2465,36 @@ inline bool PrepareIndependentWindow(
                                                      frame->color_version, stream.temporal_delivery.nr_workload};
       chain->SetPrivateData(temporal_backend::NVIDIA_VFG_NR_WORKLOAD_DXGI, sizeof(size), &size);
     }
+    frame->enabled = true;
+    return true;
+  }
+  const bool frayxel = stream.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG
+      && stream.temporal_fg_ui.dlss && stream.temporal_fg_ui.dlss->model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
+  if (frayxel) {
+    if (!IndependentFgEnabledForEngine(kDlssMfgEngine) || OtherFgOwnsTemporalOutput(stream.application_output)
+        || stream.temporal_source_pending || !temporal_guides::Known(stream.temporal_source.pair.current)
+        || !frame->complete_base) return false;
+    const auto& pair = stream.temporal_source.pair;
+    const auto match = [&](const auto* source, ID3D12Resource* closed_color) {
+      if (!source || !closed_color || !source->producer_fence || !source->producer_value
+          || source->producer_fence->GetCompletedValue() == UINT64_MAX) return false;
+      auto identity = stream.standalone_source;
+      identity.complete_scene = true; // The frontend closed and fenced this actual full base.
+      return identity.Matches(reinterpret_cast<uintptr_t>(source->application),
+          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source->application_color)),
+          source->buffer_generation, source->application_attempt, stream.temporal_epoch, pair.current.source.sequence);
+    };
+    if ((source_frame ? !match(source_frame, source_frame->closed_color)
+                       : !bridge_frame || !match(bridge_frame, bridge_frame->shared_color))
+        || (fg::input::route.Selected() != fg::input::Source::NEXUS
+            && !stream.native_input.Matches(stream.temporal_frontend, stream.temporal_epoch, pair.current.source.sequence))) return false;
+    if (prepare_receipt) { prepare_receipt->pre_effects_not_read = true; }
+    BindTemporalWindowBase(&stream, frame);
+    frame->source_time_ns = stream.application_time_ns;
+    frame->frame_time_ms = stream.application_interval_ms;
+    frame->discontinuity = stream.temporal_game_reset || !pair.continuous;
+    frame->media.identified = stream.temporal_media_source.associated;
+    apply_video_edit();
     frame->enabled = true;
     return true;
   }
@@ -4217,7 +4264,9 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
       if (info->observer_context) creation = *static_cast<const DxgiMfgCreation*>(info->observer_context);
     }
     const auto& legacy = creation.legacy;
-    if (legacy || dlss_mfg_startup.load(std::memory_order_acquire).model == 1) {
+    const auto model = (legacy ? 1u : dlss_mfg_startup.load(std::memory_order_acquire).model);
+    const bool frayxel = model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
+    if (model == 1u) {
       if (fg::xefg::HasExternalReceiver(info->window)) return WindowResult::EXTERNAL_PENDING;
       if (fg::xefg::OwnsStream() || !RetryStandaloneXeFGRetirements()) return WindowResult::FAILED;
       const auto assets = std::filesystem::path(info->library_path).parent_path().lexically_normal().make_preferred();
@@ -4243,7 +4292,7 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
     using namespace dlss_mfg;
     using DynamicReader = WindowRead<DynamicOptions>;
     using LimitReader = WindowRead<std::optional<uint32_t>>;
-    auto session = NexusStreamlineSession::Acquire(info->library_path, info->queue, !xefg, DeviceScoped, true,
+    auto session = NexusStreamlineSession::Acquire(info->library_path, info->queue, !xefg && !frayxel, DeviceScoped, true,
         legacy ? DynamicReader{&LegacyMfgWindow::Dynamic, legacy.get()} : DynamicReader{&ReadDlssMfgDynamic},
         VulkanBridge ? dlss_mfg_dynamic_maximum.load(std::memory_order_relaxed) : 0u, legacy);
     if (legacy) legacy->session = session;
@@ -4262,13 +4311,13 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
     // The installed writer owns the rate independently of the selected game-input adapter.
     const WindowRead<uint32_t> read_rate = legacy ? WindowRead<uint32_t>{&LegacyMfgWindow::Rate, legacy.get()}
         : WindowRead<uint32_t>{+[]() noexcept { return dlss_mfg_multiplier.load(std::memory_order_relaxed); }};
-    const uint32_t installed_model = xefg ? 1u : 0u;
+    const uint32_t installed_model = model;
     auto window = std::make_unique<dlss_mfg::Window>(session, Resolve, read_rate() - 1, read_rate,
         std::move(bridge.evidence), bridge.resolve_context, std::move(xefg),
         +[](IUnknown* object) noexcept {
           renodx::utils::directx::NativeFromReShadeProxy(&object);
           return object;
-        }, tensor, legacy);
+        }, tensor, legacy, frayxel ? static_cast<int>(frayxel_startup_quality.load(std::memory_order_relaxed)) : -1);
     if (legacy) legacy->window_created = true;
     auto native = *info;
     renodx::utils::directx::NativeFromReShadeProxy(&native.queue);
@@ -4830,7 +4879,9 @@ inline HRESULT CreateIndependentDxgiRoute(
   const bool use_vfg = independent && (engine == kNvidiaVfgEngine || (dlss_mfg && dlss_model == 2));
   const bool use_xefg = independent && engine == 1;
   const bool guided_mfg = native_dlss || (dlss_mfg && dlss_model == 1);
+  const bool frayxel = dlss_mfg && dlss_model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
   const bool guided = use_xefg || guided_mfg;
+  const bool window_mfg = guided_mfg || frayxel;
   const auto game_sl = (dlss_mfg && !use_vfg && fg::input::route.Selected() == fg::input::Source::DLSS_G
       ? sl_game::Lookup(sl_game::INTERPOSER) : nullptr);
   const auto report = [&](const char* outcome, const std::filesystem::path& provider = {}, const char* match = nullptr) {
@@ -4872,8 +4923,8 @@ inline HRESULT CreateIndependentDxgiRoute(
     if (const auto route = route_retirement(RecheckStandaloneXeFGWindowRetirement(request->window)); route != S_OK) return route;
     if (!independent && !use_video) return decline(Startup::NOT_REQUESTED);
     if (independent && !AllowsFgInput(fg::input::route.Selected())) return decline(Startup::UNSUPPORTED);
-    if (dlss_mfg && !use_vfg && !guided) return decline(Startup::UNSUPPORTED);
-    if (dlss_mfg && !use_vfg && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
+    if (dlss_mfg && !use_vfg && !window_mfg) return decline(Startup::UNSUPPORTED);
+    if (guided_mfg && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
         && fg::input::route.Selected() == fg::input::Source::DLSS_G) {
       const auto& sync = StreamlineStartupProfile().vsync;
       fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain* chain) noexcept -> std::optional<uint32_t> {
@@ -4944,7 +4995,7 @@ inline HRESULT CreateIndependentDxgiRoute(
     if (const auto provider = creation_provider(request->call_origin); !provider.empty()) {
       return decline(Startup::EXTERNAL_PENDING, provider, "direct_call_origin");
     }
-    const bool fsr30_input = guided_mfg && fg::input::route.Selected() == fg::input::Source::FSR_30_FG;
+    const bool fsr30_input = window_mfg && fg::input::route.Selected() == fg::input::Source::FSR_30_FG;
     std::array<void*, 24> stack{};
     const auto depth = CaptureStackBackTrace(1, fsr30_input ? static_cast<DWORD>(stack.size()) : 12, stack.data(), nullptr);
     for (auto position = stack.begin(); position != stack.begin() + depth; ++position) {
@@ -4985,6 +5036,10 @@ inline HRESULT CreateIndependentDxgiRoute(
       if ((from_streamline(request->call_origin)
               || std::any_of(stack.begin(), stack.begin() + depth, from_streamline))
           && fg::native_options::GameHasMfgProvider(request->call_origin, {stack.data(), depth})) {
+        // A game-owned Streamline swapchain is not another private output.
+        // Its external model callback must have a Frayxel producer before we
+        // can claim that the game's generated frames are ours.
+        if (frayxel) return decline(Startup::UNSUPPORTED, L"sl.interposer.dll", "game_streamline_frayxel");
         if (!native_dlss) {
           const auto request = dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
           RuntimeLock runtime_lock(runtime_mutex);
@@ -5030,8 +5085,8 @@ inline HRESULT CreateIndependentDxgiRoute(
       }
       if (fg::xefg::HasExternalReceiver(request->window)) return decline(Startup::EXTERNAL_PENDING);
       library = VfgSdkDirectory(module->assets);
-    } else if (guided_mfg) {
-      if (!native_dlss && (!std::filesystem::exists(module->assets / INDEPENDENT_XEFG_DX12_DLL)
+    } else if (window_mfg) {
+      if (!native_dlss && !frayxel && (!std::filesystem::exists(module->assets / INDEPENDENT_XEFG_DX12_DLL)
           || !std::filesystem::exists(module->assets / INDEPENDENT_XELL_DX12_DLL))) return decline(Startup::MISSING_COMPONENTS);
       library = std::move(streamline.directory);
     } else {
@@ -5043,7 +5098,7 @@ inline HRESULT CreateIndependentDxgiRoute(
       }
     }
     const auto& functions = (direct_video ? video::kDirectWindowFunctions
-        : guided_mfg ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions
+        : window_mfg ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions
         : use_vfg ? kStandaloneVfgWindowFunctions : module->window);
     if (functions.create == nullptr || functions.prepare == nullptr || functions.present == nullptr) {
       return decline(Startup::MISSING_COMPONENTS);
@@ -5096,11 +5151,11 @@ inline HRESULT CreateIndependentDxgiRoute(
       }
       result = create_frontend12(&create, &owner, output);
     } else {
-      if (!use_vfg && ((guided || direct_video) ? module->create_configured_frontend11 == nullptr
+      if (!use_vfg && ((guided || frayxel || direct_video) ? module->create_configured_frontend11 == nullptr
                                                 : module->create_frontend11 == nullptr)) {
         return decline(Startup::MISSING_COMPONENTS);
       }
-      if (guided && fg::xefg::HasExternalReceiver(request->window)) {
+      if ((guided || frayxel) && fg::xefg::HasExternalReceiver(request->window)) {
         return decline(Startup::EXTERNAL_PENDING, L"libxess_fg.dll", "registered_external_xefg_hwnd");
       }
       Microsoft::WRL::ComPtr<ID3D11Device> device;
@@ -5129,7 +5184,7 @@ inline HRESULT CreateIndependentDxgiRoute(
         create.window.observer_context = filter->Direct();
       }
       auto dx11_functions = functions;
-      if (guided_mfg) dx11_functions.create = &CreateStandaloneDlssMfg<false>;
+      if (window_mfg) dx11_functions.create = &CreateStandaloneDlssMfg<false>;
       if (use_xefg && GetProcAddress(module->image, SUPPORTS_XEFG_HANDOFF_DX11) != nullptr) {
         dx11_functions.create = xe_create.operator()<StandaloneXeFGHandoff::DX11>();
       } else if (use_xefg) {
@@ -5145,10 +5200,10 @@ inline HRESULT CreateIndependentDxgiRoute(
           }
         };
         result = create_vfg_frontend11(&create, &dx11_functions, prepare_metadata, &owner, output);
-      } else if (guided && module->create_configured_frontend_with_receipt11 != nullptr) {
+      } else if ((guided || frayxel) && module->create_configured_frontend_with_receipt11 != nullptr) {
         result = module->create_configured_frontend_with_receipt11(&create, &dx11_functions, &PrepareIndependentDx11Frame,
                                                                    &owner, output);
-      } else if (guided || direct_video) {
+      } else if (guided || frayxel || direct_video) {
         result = module->create_configured_frontend11(&create, &dx11_functions, &owner, output);
       } else {
         result = module->create_frontend11(&create, &owner, output);
@@ -5177,16 +5232,18 @@ inline HRESULT CreateIndependentDxgiRoute(
       return decline(Startup::FAILED);
     }
     if (legacy && !fallback && registered == S_OK) legacy->attached.store(true, std::memory_order_release);
-    if (SUCCEEDED(registered) && dx12 && guided) {
+    if (SUCCEEDED(registered) && dx12 && (guided || frayxel)) {
       fg::input::route.Attach(reinterpret_cast<uintptr_t>(*output), reinterpret_cast<uintptr_t>(request->window));
     }
-    if (guided) {
+    if (guided || (frayxel && fg::input::route.Selected() != fg::input::Source::NEXUS)) {
       if (queue != nullptr) {
         auto* native = queue.Get();
         renodx::utils::directx::NativeFromReShadeProxy(&native);
         GuardHook([&] { InstallQueueCompletionHooks(native); });
       }
-      standalone_xefg_frontend.store(reinterpret_cast<uintptr_t>(*output), std::memory_order_release);
+      if (guided) {
+        standalone_xefg_frontend.store(reinterpret_cast<uintptr_t>(*output), std::memory_order_release);
+      }
     }
     report(queue != nullptr ? "attached_dx12" : "attached_dx11");
     // A host may unregister the add-on while an application still owns the

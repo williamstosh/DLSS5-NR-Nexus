@@ -325,10 +325,11 @@ class VulkanMfg {
           }
           [[fallthrough]];
         case 0:
+        case ui::independent_fg_panel::kDlssMfgFrayxelModel:
           library = std::move(streamline.directory);
           create.functions = kDlssMfgFunctions;
           create.functions.create = &CreateStandaloneDlssMfg<false, Resolve, true>;
-          // Both guided models seal their source reads on the export queue.
+          // Common Streamline models seal source reads on the export queue.
           create.callbacks.submitted = Submitted<false>;
           break;
         case ui::independent_fg_panel::kDlssMfgVfgModel:
@@ -702,7 +703,7 @@ class VulkanMfg {
     const auto& input = *self->current_;
     const auto& source = input.source;
     if (source.media_identified || !source.source_epoch || !source.source_sequence) return false;
-    if (!self->vfg_) {
+    if (!self->vfg_ && self->installed_model_ != ui::independent_fg_panel::kDlssMfgFrayxelModel) {
       const auto* data = input.GenerationGuides();
       if (!data || !output->complete_base || input.frame_ms <= 0.f) return false;
       // XeFG upsamples the guide grid itself. Convert UV to pixels of

@@ -522,7 +522,8 @@ inline bool VulkanFgRequested() noexcept {
 }
 
 inline bool VulkanFgGuidesRequested() noexcept {
-  return VulkanFgRequested() && !UsesVfgGenerator(independent_fg_startup_engine.load(std::memory_order_acquire));
+  const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
+  return VulkanFgRequested() && !UsesVfgGenerator(engine) && !UsesFrayxelGenerator(engine);
 }
 
 struct VulkanOutput {

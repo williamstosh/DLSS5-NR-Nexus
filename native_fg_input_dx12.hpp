@@ -103,6 +103,9 @@ inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESO
 inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
                      uint32_t x, uint32_t y, uint32_t width, uint32_t height,
                      bool through_present, ID3D12GraphicsCommandList* commands) {
+  // The Frayxel producer uses the already closed real color. Do not clone
+  // native guides or HUD layers just to discard them at the handoff.
+  if (UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire))) return {};
   if (!resource || state == UINT32_MAX) return {};
   renodx::utils::directx::NativeFromReShadeProxy(&resource);
   auto shape = resource->GetDesc();
@@ -191,7 +194,7 @@ struct Batch {
     return frames.emplace_back(Frame{.token = token});
   }
 
-  std::optional<Frame> Take(const Lease& owner, uintptr_t color) {
+  std::optional<Frame> Take(const Lease& owner, uintptr_t color, bool color_only = false) {
     if (owner != lease) return std::nullopt;
     auto recorded = std::exchange(frames, {});
     const auto target = std::exchange(present_id, {});
@@ -213,7 +216,11 @@ struct Batch {
       if (!match->hudless.texture) match->hudless = std::move(legacy->hudless);
       if (!match->ui.texture) match->ui = std::move(legacy->ui);
     }
-    if (!match->Complete()) return std::nullopt;
+    if (color_only) {
+      // A submitted protocol frame or explicit SetPresentId must still
+      // identify the source. Its motion/depth payload is immaterial.
+      if (!match->prepared && !target) return std::nullopt;
+    } else if (!match->Complete()) return std::nullopt;
     last = match->token;
     return std::move(*match);
   }
@@ -297,8 +304,13 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
   auto& frame = batch.For(owner, index);
   frame.parameters.reset();
   frame.prepared = false;
-  if (!success || values.structType != sl::Constants::s_structType || values.structVersion < sl::kStructVersion1
-      || values.motionVectors3D == sl::eTrue || values.cameraMotionIncluded == sl::eFalse
+  if (!success || values.structType != sl::Constants::s_structType || values.structVersion < sl::kStructVersion1) return;
+  if (UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire))) {
+    frame.prepared = true;
+    frame.parameters = Parameters{.reset = values.reset == sl::eTrue};
+    return;
+  }
+  if (values.motionVectors3D == sl::eTrue || values.cameraMotionIncluded == sl::eFalse
       || values.depthInverted == sl::eInvalid || values.motionVectorsJittered == sl::eInvalid) return;
   frame.parameters = Parameters{.scale_x = values.mvecScale.x, .scale_y = values.mvecScale.y,
       .jitter_x = values.jitterOffset.x, .jitter_y = values.jitterOffset.y,
