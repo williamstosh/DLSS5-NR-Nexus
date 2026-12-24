@@ -2028,6 +2028,7 @@ int main() {
       const auto* fps = find_text(fields.fps);
       const auto* low = find_text(fields.low);
       const auto* base = find_text(fields.base);
+      const auto* pcl_label = find_text("PCL");
       const auto* pcl = find_text(fields.pcl);
       const auto* nr = find_text(fields.gpu);
       const auto* dft = find_text(fields.p95);
@@ -2035,13 +2036,19 @@ int main() {
       const auto* multiplier = find_text(fg);
       const auto* algorithm = find_text(fields.algorithm);
       const auto* pacing = find_text(fields.pacing);
-      check(window && first && fps && low && base && pcl && nr && dft && fg_label
+      check(window && first && fps && low && base && pcl_label && pcl && nr && dft && fg_label
                 && multiplier && algorithm && pacing, "all centered metric text items are present");
       const auto aligned = [](float a, float b) { return std::abs(a - b) <= 2.f; };
-      const float content_center = window->Pos.x + (window->Size.x - window->ScrollbarSizes.x) * .5f;
-      const float band_center = (first->rect.Min.x + multiplier->rect.Max.x) * .5f;
-      check(aligned(content_center, band_center) && aligned(first->rect.Min.y, fg_label->rect.Min.y),
-            "the full three-column metric band is centered in the actual window content");
+      const float content_left = window->Pos.x + window->WindowPadding.x;
+      const float content_right = window->Pos.x + window->Size.x - window->WindowPadding.x - window->ScrollbarSizes.x;
+      const float left_margin = first->rect.Min.x - content_left;
+      const float right_margin = content_right - multiplier->rect.Max.x;
+      const float first_gap = pcl_label->rect.Min.x - fps->rect.Max.x;
+      const float second_gap = fg_label->rect.Min.x - pcl->rect.Max.x;
+      check(aligned(left_margin, right_margin) && aligned(first_gap, second_gap)
+                && aligned(first->rect.Min.y, fg_label->rect.Min.y)
+                && first_gap >= left_margin * 2.f - 2.f && second_gap >= right_margin * 2.f - 2.f,
+            "the three compact metric groups share the actual width with balanced margins and gutters");
       check(aligned(fps->rect.Max.x, low->rect.Max.x) && aligned(fps->rect.Max.x, base->rect.Max.x)
                 && aligned(pcl->rect.Max.x, nr->rect.Max.x) && aligned(pcl->rect.Max.x, dft->rect.Max.x),
             "the numeric readings of the first and second groups share their right edges");

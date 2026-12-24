@@ -33,6 +33,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     float font_scale = 1.f;
     float font_dpi = 1.f;
     bool missing_metrics = false;
+    float summary_width = 0.f;
   };
   const char* pages[] = {"quality", "multipass", "diagnostics", "advanced", "frame-generation"};
   std::vector<Scenario> scenarios;
@@ -127,7 +128,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto suffix = language == 14 ? "-zh" : "-en";
       scenarios.push_back({.id = std::string("r5-monitor-centered") + suffix, .action = "r5-monitor-centered",
           .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 18.f,
-          .monitor_passes = 2, .monitor_width = 1185.f, .font_scale = 2.f});
+          .monitor_passes = 2, .monitor_width = 1185.f, .monitor_opacity = 1.f, .font_scale = 2.f, .summary_width = 1970.f});
+      scenarios.push_back({.id = std::string("r5-monitor-responsive-medium") + suffix, .action = "r5-monitor-centered",
+          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 18.f,
+          .monitor_passes = 2, .monitor_width = 810.f, .monitor_opacity = 1.f, .font_scale = 1.5f, .summary_width = 1000.f});
+      scenarios.push_back({.id = std::string("r5-monitor-responsive-compact") + suffix, .action = "r5-monitor-centered",
+          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 18.f,
+          .monitor_passes = 2, .monitor_width = 430.f, .monitor_opacity = 1.f, .summary_width = 450.f});
       scenarios.push_back({.id = std::string("r5-monitor-scaled") + suffix, .action = "r5-monitor", .language = language,
           .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
           .font_scale = 2.f, .font_dpi = 1.25f});
@@ -1092,7 +1099,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             .gpu = "12.4ms", .fps = "120", .fg = "3x", .gpu_reference = true,
             .low = "100", .pacing = "Streamline", .pcl = "70.4ms", .base = "40", .p95 = "10.2ms", .algorithm = "XeSS-FG"};
         if (scenario.action == "r5-monitor-centered") {
-          synthetic_monitor_summary_width = 1970.f;
+          synthetic_monitor_summary_width = scenario.summary_width;
           window_evidence.card.id = ui::CardId::kActive;
           window_evidence.current_conclusion = ui::Tr("NR running normally");
           window_evidence.summary.fps = "116";

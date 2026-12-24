@@ -332,13 +332,21 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   const float limit = (std::max)(1.f, available);
   const float fit = (std::min)(1.f, limit / SummaryMetricBandWidth(geometry, layout.columns, layout.groups));
   std::array<float, 3> offsets{};
+  std::array<float, 3> boundaries{};
   for (int first = 0; first < layout.groups; first += layout.columns) {
     const int last = (std::min)(layout.groups, first + layout.columns);
-    float band_width = (last - first - 1) * geometry.gap;
+    const int count = last - first;
+    float band_width = (count - 1) * geometry.gap;
     for (int col = first; col < last; ++col) band_width += geometry.widths[col];
-    offsets[first] = layout.stacked ? 0.f : (std::max)(0.f, (limit - band_width * fit) * .5f);
-    for (int col = first + 1; col < last; ++col) {
-      offsets[col] = offsets[col - 1] + (geometry.widths[col - 1] + geometry.gap) * fit;
+    // Share surplus horizontal space between groups, not between individual
+    // labels and readings. Compact pairs retain their natural width even on
+    // a large status panel, while each group occupies its share of the band.
+    const float extra = layout.stacked ? 0.f : (std::max)(0.f, limit - band_width * fit) / count;
+    float x = 0.f;
+    for (int col = first; col < last; ++col) {
+      offsets[col] = x + extra * .5f;
+      boundaries[col] = x - geometry.gap * fit * .5f;
+      x += geometry.widths[col] * fit + extra + geometry.gap * fit;
     }
   }
   const auto origin = ImGui::GetCursorPos();
@@ -351,7 +359,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   const float font = ImGui::GetFontSize();
   for (int col = 1; col < layout.groups; ++col) {
     if (col % layout.columns == 0) continue;
-    const float x = screen_origin.x + offsets[col] - geometry.gap * fit * .5f;
+    const float x = screen_origin.x + boundaries[col];
     const float y = screen_origin.y + (col / layout.columns) * 3.f * line;
     draw->AddLine(ImVec2(x, y + font * .12f), ImVec2(x, y + 3.f * line - font * .30f), divider);
   }
