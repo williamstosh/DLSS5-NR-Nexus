@@ -70,6 +70,7 @@
 #include <cwctype>
 #include <sl.h>
 #include <sl_dlss.h>
+#include <sl_dlss_d.h>
 #include <bcrypt.h>
 // NTSTATUS comes from bcrypt.h; the adapter identity (NrRuntimeRequirements).
 #include <d3dkmthk.h>
@@ -618,6 +619,9 @@ struct FeatureState {
   std::weak_ptr<native_dlaa::StreamDx12::Output> waiting_dlaa_output;
   sr::Binding sr_binding;
   bool game_sr_evaluated = false;
+  // Only a consistently attributable native handle can be revoked by SL Off.
+  bool game_sr_origin_observed = false;
+  std::optional<uint64_t> game_sr_streamline_origin;
   uint64_t sr_sequence = 0;
   // A refresh may follow a delivered reuse, so keep one adjacent result.
   std::array<EditReuseMonitorFrame, 2> edit_reuse_monitor;
@@ -1862,11 +1866,16 @@ struct StreamlineOutputContext {
   bool camera_source_observed = false;
   bool camera_source_dx11 = false;
   bool native_sr_observed = false;
+  sl::Feature sr_feature = sl::kFeatureCommon;
+  std::optional<uint32_t> sr_viewport;
   StreamlineDx12GuideStates* guide_states = nullptr;
 };
 inline thread_local StreamlineOutputContext streamline_output_context;
-// Latest observed public SR viewport per feature; +1 reserves zero for unknown.
-inline std::array<std::atomic<uint64_t>, 2> streamline_sr_viewport{};
+// Public SR sources are guarded by runtime_mutex. Cache invalidation is event-driven.
+inline std::unordered_set<uint64_t> streamline_sr_viewports;
+inline std::unordered_set<uint64_t> streamline_sr_disabled_viewports;
+enum class StreamlineSrEvent { ENABLED, DISABLED, RELEASED };
+inline std::atomic<uint64_t> streamline_sr_revision{1};
 
 struct StreamlineOutputScope {
   StreamlineOutputContext previous = streamline_output_context;
@@ -4931,7 +4940,9 @@ inline PFun_slSetConstants* real_streamline_set_constants = nullptr;
 // sl.dlss_d (DLSS-RR).  Each detour calls its own plugin's original.
 inline decltype(&slFreeResources) real_streamline_free[2] = {};
 // detour_guard records, in kStreamlineHooks order.
-inline detour_guard::Record streamline_records[6];
+inline PFun_slDLSSSetOptions* real_streamline_dlss_options = nullptr;
+inline PFun_slDLSSDSetOptions* real_streamline_dlssd_options = nullptr;
+inline detour_guard::Record streamline_records[8];
 
 inline frame_contract_log::DeferredWrite frame_contract_writer;
 
@@ -24113,12 +24124,94 @@ inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
   features[handle] = state;
 }
 
+inline void ObservePublicStreamlineSr(sl::Feature feature, uint32_t viewport, bool active) {
+  struct Cache {
+    uint64_t revision = 0;
+    std::unordered_map<uint64_t, bool> states;
+    std::optional<uint64_t> last_key;
+    bool last_active = false;
+  };
+  thread_local Cache cache;
+  const auto key = StreamlineStreamKey(feature, viewport);
+  auto revision = streamline_sr_revision.load(std::memory_order_acquire);
+  if (cache.revision == revision) {
+    if (cache.last_key == key && cache.last_active == active) return;
+    if (const auto found = cache.states.find(key); found != cache.states.end() && found->second == active) {
+      cache.last_key = key;
+      cache.last_active = active;
+      return;
+    }
+  } else {
+    cache.states.clear();
+    cache.last_key.reset();
+    cache.revision = revision;
+  }
+  RuntimeLock lock(runtime_mutex);
+  // An outer SDK Evaluate may return success without invoking SR in Off mode.
+  const bool confirmed = active && !streamline_sr_disabled_viewports.contains(key);
+  const bool changed = confirmed ? streamline_sr_viewports.insert(key).second : streamline_sr_viewports.erase(key) != 0;
+  if (changed) streamline_sr_revision.fetch_add(1, std::memory_order_release);
+  revision = streamline_sr_revision.load(std::memory_order_relaxed);
+  if (cache.revision != revision) {
+    cache.states.clear();
+    cache.revision = revision;
+  }
+  cache.states[key] = active;
+  cache.last_key = key;
+  cache.last_active = active;
+}
+
+inline void UpdateStreamlineSrViewport(sl::Feature feature, uint32_t viewport, StreamlineSrEvent event) {
+  const auto key = StreamlineStreamKey(feature, viewport);
+  thread_local std::optional<uint64_t> last_key;
+  thread_local StreamlineSrEvent last_event = StreamlineSrEvent::RELEASED;
+  thread_local uint64_t last_revision = 0;
+  if (last_key == key && last_event == event && last_revision == streamline_sr_revision.load(std::memory_order_acquire)) return;
+  RuntimeLock lock(runtime_mutex);
+  bool changed = event == StreamlineSrEvent::DISABLED
+      ? streamline_sr_disabled_viewports.insert(key).second : streamline_sr_disabled_viewports.erase(key) != 0;
+  if (event != StreamlineSrEvent::ENABLED) {
+    changed |= streamline_sr_viewports.erase(key) != 0;
+    for (auto& [handle, contract] : create_contracts) {
+      if (contract.game_sr_streamline_origin == key && contract.game_sr_evaluated) {
+        contract.game_sr_evaluated = false;
+        changed = true;
+      }
+    }
+  }
+  if (changed) streamline_sr_revision.fetch_add(1, std::memory_order_release);
+  last_key = key;
+  last_event = event;
+  last_revision = streamline_sr_revision.load(std::memory_order_relaxed);
+}
+
 inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
                                     NVSDK_NGX_Result result) {
   RuntimeLock lock(runtime_mutex);
   if (const auto source = create_contracts.find(handle); source != create_contracts.end()) {
-    source->second.game_sr_evaluated = NVSDK_NGX_SUCCEED(result);
-    streamline_output_context.native_sr_observed = true;
+    auto& contract = source->second;
+    const bool was_evaluated = contract.game_sr_evaluated;
+    contract.game_sr_evaluated = NVSDK_NGX_SUCCEED(result);
+    auto& calling = streamline_output_context;
+    if (contract.source_feature == kFeatureDlss || contract.source_feature == kFeatureDlssd) {
+      calling.native_sr_observed = true;
+      std::optional<uint64_t> origin;
+      const auto feature = contract.source_feature == kFeatureDlss ? sl::kFeatureDLSS : sl::kFeatureDLSS_RR;
+      if (calling.sr_feature == feature && calling.sr_viewport) {
+        origin = StreamlineStreamKey(feature, *calling.sr_viewport);
+      }
+      if (contract.game_sr_evaluated) {
+        if (!contract.game_sr_origin_observed) {
+          contract.game_sr_origin_observed = true;
+          contract.game_sr_streamline_origin = origin;
+        } else if (contract.game_sr_streamline_origin != origin) {
+          contract.game_sr_streamline_origin.reset();
+        }
+      }
+      if (contract.game_sr_streamline_origin && contract.game_sr_evaluated != was_evaluated) {
+        streamline_sr_revision.fetch_add(1, std::memory_order_release);
+      }
+    }
     sr::ObserveEvaluation(source->second.sr_binding, parameters, result);
   }
 }
@@ -29334,9 +29427,25 @@ inline sl::Result HookedStreamlineEvaluate(
         : sl::Result::eErrorInvalidParameter;
   }
   const EvaluateChainScope chain_scope;
-  const bool observe_output = (feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR)
-      && !vulkan_device_seen.load() && output_framerate::HasRegisteredPresentOutputs();
+  const bool sr_call = (feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR)
+      && !vulkan_device_seen.load();
+  const bool observe_output = sr_call && output_framerate::HasRegisteredPresentOutputs();
   const StreamlineOutputScope output_scope(observe_output ? inputs : nullptr, observe_output ? num_inputs : 0, frame);
+  if (sr_call) {
+    auto& context = streamline_output_context;
+    context.sr_feature = feature;
+    context.sr_viewport = context.viewport;
+    if (!observe_output) {
+      // Before the first window registration only identify the viewport; do
+      // not adopt unregistered output resources for the guide pipeline.
+      bool ambiguous = false;
+      VisitStreamlineLocalTags(inputs, num_inputs, [&](uint32_t viewport) {
+        ambiguous |= context.sr_viewport && *context.sr_viewport != viewport;
+        context.sr_viewport = viewport;
+      }, [](const sl::ResourceTag&) {});
+      if (ambiguous) context.sr_viewport.reset();
+    }
+  }
   const screenshot::EvaluationScope capture_scope;
   ++intercepted_streamline_evaluations;
   if (feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR) {
@@ -29411,14 +29520,11 @@ inline sl::Result HookedStreamlineEvaluate(
   if (result == sl::Result::eOk) {
     GuardHook([&] { ConfirmAdaptiveSourceOutput(streamline_output_context); });
   }
-  if (observe_output && streamline_output_context.viewport) {
-    auto& observed = streamline_sr_viewport[feature == sl::kFeatureDLSS_RR ? 1 : 0];
-    uint64_t token = uint64_t{*streamline_output_context.viewport} + 1;
-    if (result == sl::Result::eOk && !streamline_output_context.native_sr_observed) {
-      if (observed.load(std::memory_order_relaxed) != token) observed.store(token, std::memory_order_relaxed);
-    } else {
-      observed.compare_exchange_strong(token, 0, std::memory_order_relaxed);
-    }
+  if (sr_call && streamline_output_context.sr_viewport) {
+    GuardHook([&] {
+      ObservePublicStreamlineSr(feature, *streamline_output_context.sr_viewport,
+          result == sl::Result::eOk && !streamline_output_context.native_sr_observed);
+    });
   }
   // With NR off, only the confirmed inner SR evaluate lends native guides.
   // The fallback's synthetic viewport handle carries no SR sequence receipt.
@@ -29716,10 +29822,27 @@ inline sl::Result HookedStreamlineFreeResources(
   }
   const auto result = ngx_serial::Serialized(real_streamline_free[Plugin])(feature, viewport);
   if (result == sl::Result::eOk && (feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR)) {
-    auto& observed = streamline_sr_viewport[feature == sl::kFeatureDLSS_RR ? 1 : 0];
-    uint64_t token = uint64_t{static_cast<uint32_t>(viewport)} + 1;
-    observed.compare_exchange_strong(token, 0, std::memory_order_relaxed);
+    CallbackScope callback_scope;
+    if (callback_scope) GuardHook([&] {
+      UpdateStreamlineSrViewport(feature, static_cast<uint32_t>(viewport), StreamlineSrEvent::RELEASED);
+    });
     output_framerate::ReleaseNativeViewport(static_cast<uint32_t>(viewport), false);
+  }
+  return result;
+}
+
+template <typename Options, sl::Feature Feature, auto* Real>
+inline sl::Result HookedStreamlineSrOptions(const sl::ViewportHandle& viewport, const Options& options) {
+  CallbackScope callback_scope;
+  const bool observed = callback_scope && options.structType == Options::s_structType && options.structVersion >= sl::kStructVersion1
+      && options.mode < sl::DLSSMode::eCount;
+  const auto mode = observed ? options.mode : sl::DLSSMode::eOff;
+  const auto result = (*Real)(viewport, options);
+  if (observed && result == sl::Result::eOk) {
+    GuardHook([&] {
+      UpdateStreamlineSrViewport(Feature, static_cast<uint32_t>(viewport),
+          mode == sl::DLSSMode::eOff ? StreamlineSrEvent::DISABLED : StreamlineSrEvent::ENABLED);
+    });
   }
   return result;
 }
@@ -29766,11 +29889,18 @@ inline const detour_guard::Hook kStreamlineHooks[] = {
      &streamline_records[4]},
     {"slSetConstants", reinterpret_cast<void**>(&real_streamline_set_constants),
      reinterpret_cast<void*>(&HookedStreamlineSetConstants), &streamline_records[5]},
+    {"slDLSSSetOptions", reinterpret_cast<void**>(&real_streamline_dlss_options),
+     reinterpret_cast<void*>(&HookedStreamlineSrOptions<sl::DLSSOptions, sl::kFeatureDLSS, &real_streamline_dlss_options>),
+     &streamline_records[6]},
+    {"slDLSSDSetOptions", reinterpret_cast<void**>(&real_streamline_dlssd_options),
+     reinterpret_cast<void*>(&HookedStreamlineSrOptions<sl::DLSSDOptions, sl::kFeatureDLSS_RR, &real_streamline_dlssd_options>),
+     &streamline_records[7]},
 };
 // The plugin that implements each kStreamlineHooks entry.
 inline constexpr const wchar_t* kStreamlineHookPlugins[] = {
     L"sl.common.dll", L"sl.common.dll", L"sl.common.dll",
     L"sl.dlss.dll",   L"sl.dlss_d.dll", L"sl.common.dll",
+    L"sl.dlss.dll",   L"sl.dlss_d.dll",
 };
 inline NgxHookRetry streamline_retry;
 // The sl.common image already judged unhookable (no gateway, not Streamline
@@ -29827,12 +29957,12 @@ inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
   void* resolved[std::size(kStreamlineHooks)] = {};
   static std::atomic_bool logged_gateway_fault{false};
   for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
-    const bool is_free = i == 3 || i == 4;
-    HMODULE plugin = is_free ? GetModuleHandleW(kStreamlineHookPlugins[i]) : common;
+    const bool feature_plugin = i == 3 || i == 4 || i == 6 || i == 7;
+    HMODULE plugin = feature_plugin ? GetModuleHandleW(kStreamlineHookPlugins[i]) : common;
     void* active_function = i == 0 ? active_evaluate : nullptr;
-    if (is_free && active_evaluate != nullptr) {
+    if (feature_plugin && active_evaluate != nullptr) {
       active_function = StreamlineFeatureLookupSeh(
-          lookup, i == 3 ? sl::kFeatureDLSS : sl::kFeatureDLSS_RR, kStreamlineHooks[i].name);
+          lookup, i == 3 || i == 6 ? sl::kFeatureDLSS : sl::kFeatureDLSS_RR, kStreamlineHooks[i].name);
       if (active_function != nullptr) {
         plugin = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -29900,7 +30030,7 @@ inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
   // Marker so a crash during installation is identifiable from the log.
   Log(reshade::log::level::info,
       "installing Streamline hooks into the common plugin's API implementation"
-      " and the DLSS plugins' slFreeResources (sl.interposer.dll is not"
+      " and the DLSS plugins' resource/option functions (sl.interposer.dll is not"
       " detoured)...");
   size_t failed = 0;
   detour_guard::AttachAll(kStreamlineHooks, &failed);
@@ -29929,7 +30059,7 @@ inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
   for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
     std::string& list = *kStreamlineHooks[i].real != nullptr ? live : missing;
     list += (list.empty() ? "" : ", ") + std::string(kStreamlineHooks[i].name);
-    if (i == 3 || i == 4) list += " (" + NarrowPath(kStreamlineHookPlugins[i]) + ")";
+    if (i == 3 || i == 4 || i == 6 || i == 7) list += " (" + NarrowPath(kStreamlineHookPlugins[i]) + ")";
   }
   Log(reshade::log::level::info,
       std::string("Streamline hooks installed in ")
@@ -34439,7 +34569,8 @@ inline void RecreateFeaturesLocked() {
   processed_outputs.clear();
   processed_render_outputs.clear();
   streamline_viewports.clear();
-  for (auto& observed : streamline_sr_viewport) observed.store(0, std::memory_order_relaxed);
+  streamline_sr_viewports.clear();
+  streamline_sr_revision.fetch_add(1, std::memory_order_release);
   native_tag_source::Reset();
   if (direct_api.module == nullptr) direct_load_state = DirectLoadState::Unknown;
   direct_runtime_failed = false;
@@ -36118,8 +36249,10 @@ inline capability::Result QueryConfigurationCapability(const presets::Json& valu
       observed_rr |= source.source_feature == kFeatureDlssd;
     }
     if (!observed_dlss && !observed_rr && input.api == capability::Api::DX12) {
-      observed_dlss = streamline_sr_viewport[0].load(std::memory_order_relaxed) != 0;
-      observed_rr = streamline_sr_viewport[1].load(std::memory_order_relaxed) != 0;
+      for (const auto key : streamline_sr_viewports) {
+        observed_dlss |= (key >> 32) == sl::kFeatureDLSS;
+        observed_rr |= (key >> 32) == sl::kFeatureDLSS_RR;
+      }
       if (observed_dlss || observed_rr) input.backend = capability::Backend::STREAMLINE_FALLBACK;
     }
   }
@@ -36677,8 +36810,13 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
   std::array<std::string, 8> reasons;
   std::array<const char*, 8> tips{};
   for (int i = 0; i < count && i < static_cast<int>(disabled.size()); ++i) {
-    disabled[i] = !CanChooseSetting(setting, static_cast<float>(stored_values.empty() ? i : stored_values[i]), &reasons[i]);
+    const auto value = stored_values.empty() ? static_cast<uint32_t>(i) : stored_values[i];
+    disabled[i] = !CanChooseSetting(setting, static_cast<float>(value), &reasons[i]);
     tips[i] = (disabled[i] ? reasons[i].c_str() : option_tips.empty() ? items[i] : option_tips[i]);
+    if (!disabled[i] && &setting == &kSetHookPoint && value != kHookPresent) {
+      reasons[i] = std::string(ui::Tr(tips[i])) + "\n" + ui::Tr(capability::ReasonText(capability::Reason::NONE));
+      tips[i] = reasons[i].c_str();
+    }
   }
   const char* control_id = (IsStageSetting(setting) ? "##stage_value" : "##value");
   if (text.modern) {
@@ -45598,7 +45736,9 @@ inline bool Shutdown(bool proof_gated) {
     processed_render_outputs.clear();
     synthetic_handles.clear();
     streamline_viewports.clear();
-    for (auto& observed : streamline_sr_viewport) observed.store(0, std::memory_order_relaxed);
+    streamline_sr_viewports.clear();
+    streamline_sr_disabled_viewports.clear();
+    streamline_sr_revision.fetch_add(1, std::memory_order_release);
     streamline_handle_keys.clear();
     direct_runtime_sha256.clear();
     direct_runtime_reference_match = false;

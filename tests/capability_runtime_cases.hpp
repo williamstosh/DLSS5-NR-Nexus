@@ -48,6 +48,126 @@ const auto observe_capability_source = [&](bool rr) {
         "Successful game SR restores After SR eligibility with NR disabled.");
   runtime::enabled = was_enabled;
 }
+{
+  // Real SetOptions detours with synthetic originals, never a game/runtime call.
+  constexpr uint32_t v1 = 0xCA9201, v2 = 0xCA9202;
+  const auto saved_context = runtime::streamline_output_context;
+  const auto saved_options = runtime::real_streamline_dlss_options;
+  const auto saved_rr_options = runtime::real_streamline_dlssd_options;
+  runtime::real_streamline_dlss_options = +[](const sl::ViewportHandle&, const sl::DLSSOptions&) { return sl::Result::eOk; };
+  runtime::real_streamline_dlssd_options = +[](const sl::ViewportHandle&, const sl::DLSSDOptions&) { return sl::Result::eOk; };
+  sl::DLSSOptions options;
+  sl::DLSSDOptions rr_options;
+  const auto request = [&](uint32_t viewport, sl::DLSSMode mode) {
+    options.mode = mode;
+    return runtime::HookedStreamlineSrOptions<sl::DLSSOptions, sl::kFeatureDLSS,
+        &runtime::real_streamline_dlss_options>(sl::ViewportHandle(viewport), options);
+  };
+  const auto rr_off = [&](uint32_t viewport) {
+    rr_options.mode = sl::DLSSMode::eOff;
+    return runtime::HookedStreamlineSrOptions<sl::DLSSDOptions, sl::kFeatureDLSS_RR,
+        &runtime::real_streamline_dlssd_options>(sl::ViewportHandle(viewport), rr_options);
+  };
+  const auto active = [](sl::Feature feature, uint32_t viewport) {
+    renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+    return runtime::streamline_sr_viewports.contains(runtime::StreamlineStreamKey(feature, viewport));
+  };
+  runtime::ObservePublicStreamlineSr(sl::kFeatureDLSS, v1, true);
+  runtime::ObservePublicStreamlineSr(sl::kFeatureDLSS, v2, true);
+  runtime::ObservePublicStreamlineSr(sl::kFeatureDLSS_RR, v1, true);
+  Check(request(v1, sl::DLSSMode::eOff) == sl::Result::eOk
+            && !active(sl::kFeatureDLSS, v1) && active(sl::kFeatureDLSS, v2) && active(sl::kFeatureDLSS_RR, v1),
+        "Successful regular SL Off revokes only its exact viewport and feature.");
+  runtime::ObservePublicStreamlineSr(sl::kFeatureDLSS, v1, true);
+  Check(!active(sl::kFeatureDLSS, v1),
+        "A successful outer Evaluate in a confirmed Off mode may be a no-op and cannot restore public SR.");
+  runtime::real_streamline_dlss_options = +[](const sl::ViewportHandle&, const sl::DLSSOptions&) {
+    return sl::Result::eErrorInvalidParameter;
+  };
+  Check(request(v2, sl::DLSSMode::eOff) == sl::Result::eErrorInvalidParameter && active(sl::kFeatureDLSS, v2),
+        "Failed SL Off preserves the previously observed source.");
+  runtime::real_streamline_dlss_options = +[](const sl::ViewportHandle&, const sl::DLSSOptions&) { return sl::Result::eOk; };
+  Check(request(v1, sl::DLSSMode::eDLAA) == sl::Result::eOk && !active(sl::kFeatureDLSS, v1),
+        "Selecting DLAA does not claim source execution before Evaluate succeeds.");
+  runtime::ObservePublicStreamlineSr(sl::kFeatureDLSS, v1, true);
+  Check(active(sl::kFeatureDLSS, v1), "Actual DLAA Evaluate restores the previously revoked viewport.");
+  Check(rr_off(v1) == sl::Result::eOk && !active(sl::kFeatureDLSS_RR, v1)
+            && active(sl::kFeatureDLSS, v1) && active(sl::kFeatureDLSS, v2),
+        "RR Off does not revoke regular DLSS viewports.");
+
+  runtime::ObserveGameSrEvaluation(capability_source, nullptr, NVSDK_NGX_Result_Fail);
+  const Json after{{"NRPasses", 1u}, {"NRHookPoint", 0u}};
+  const Json present{{"NRPasses", 1u}, {"NRHookPoint", 2u}};
+  Check(runtime::QueryConfigurationCapability(after).CanSubmit(),
+        "A remaining public SL viewport keeps After SR available.");
+  request(v1, sl::DLSSMode::eOff);
+  request(v2, sl::DLSSMode::eOff);
+  Check(runtime::QueryConfigurationCapability(after).configuration.reason == cap::Reason::GAME_SR_UNOBSERVED
+            && runtime::QueryConfigurationCapability(present).CanSubmit(),
+        "After SR becomes unavailable after all confirmed SL sources turn Off; Present remains independent.");
+  request(v1, sl::DLSSMode::eDLAA);
+  Check(runtime::QueryConfigurationCapability(after).configuration.reason == cap::Reason::GAME_SR_UNOBSERVED,
+        "Merely selecting SL DLAA does not make After SR available.");
+  runtime::ObservePublicStreamlineSr(sl::kFeatureDLSS, v1, true);
+  Check(runtime::QueryConfigurationCapability(after).CanSubmit(),
+        "Successful DLAA evaluation makes After SR available again.");
+  runtime::ObserveGameSrEvaluation(capability_source, nullptr, NVSDK_NGX_Result_Success);
+
+  const auto* owned = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9211});
+  const auto* other = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9212});
+  const auto* shared = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9213});
+  const auto* direct = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9214});
+  const auto seed = [&](const NVSDK_NGX_Handle* handle) {
+    renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+    auto& source = runtime::create_contracts[handle];
+    source.source_generation = 1;
+    source.source_type_confirmed = true;
+    source.source_feature = runtime::kFeatureDlss;
+    source.input_width = source.output_width = 1920;
+    source.input_height = source.output_height = 1080;
+  };
+  const auto evaluate = [&](const NVSDK_NGX_Handle* handle, std::optional<uint32_t> viewport) {
+    runtime::streamline_output_context = {};
+    if (viewport) {
+      runtime::streamline_output_context.sr_viewport = viewport;
+      runtime::streamline_output_context.sr_feature = sl::kFeatureDLSS;
+    }
+    runtime::ObserveGameSrEvaluation(handle, nullptr, NVSDK_NGX_Result_Success);
+  };
+  for (const auto* handle : {owned, other, shared, direct}) seed(handle);
+  evaluate(owned, v1);
+  evaluate(other, v2);
+  evaluate(shared, v1);
+  evaluate(shared, v2);
+  evaluate(direct, {});
+  evaluate(direct, v1);
+  runtime::streamline_output_context = {};
+  Check(runtime::create_contracts.at(owned).game_sr_evaluated
+            && runtime::create_contracts.at(owned).input_width == runtime::create_contracts.at(owned).output_width,
+        "A successful native same-resolution DLAA call is valid source evidence.");
+  Check(request(v1, sl::DLSSMode::eOff) == sl::Result::eOk
+            && runtime::create_contracts.contains(owned) && !runtime::create_contracts.at(owned).game_sr_evaluated
+            && runtime::create_contracts.at(other).game_sr_evaluated
+            && runtime::create_contracts.at(shared).game_sr_evaluated
+            && runtime::create_contracts.at(direct).game_sr_evaluated,
+        "Off revokes an exclusively bound native retained handle, not another viewport, shared or direct NGX.");
+  evaluate(owned, v1);
+  Check(runtime::create_contracts.at(owned).game_sr_evaluated,
+        "A genuine subsequent native Evaluate restores source eligibility despite the retained handle.");
+  Check(request(v1, sl::DLSSMode::eOff) == sl::Result::eOk
+            && !runtime::create_contracts.at(owned).game_sr_evaluated,
+        "Repeated Off after a new successful Evaluate is not hidden by the event cache.");
+  for (const auto* handle : {owned, other, shared, direct}) {
+    renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+    runtime::create_contracts.erase(handle);
+  }
+  runtime::UpdateStreamlineSrViewport(sl::kFeatureDLSS, v1, runtime::StreamlineSrEvent::RELEASED);
+  runtime::UpdateStreamlineSrViewport(sl::kFeatureDLSS, v2, runtime::StreamlineSrEvent::RELEASED);
+  runtime::UpdateStreamlineSrViewport(sl::kFeatureDLSS_RR, v1, runtime::StreamlineSrEvent::RELEASED);
+  runtime::streamline_output_context = saved_context;
+  runtime::real_streamline_dlss_options = saved_options;
+  runtime::real_streamline_dlssd_options = saved_rr_options;
+}
 for (auto& observed : runtime::stage_telemetry) {
   observed.width = 1920;
   observed.height = 1080;
