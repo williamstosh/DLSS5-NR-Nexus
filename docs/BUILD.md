@@ -117,6 +117,7 @@ see [Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) for
 [CI](../.github/workflows/ci.yml) checks source version and diff formatting on branches and PRs; full software release preflight runs locally. Version tags trigger the
 [release workflow](../.github/workflows/release.yml). It verifies a successful branch check on the identical source tree, builds cleanly from the tag, checks the version, development-diagnostic isolation, package and DLL/ZIP SHA-256, and prepares a release draft.
 The Windows ZIP includes NR-Nexus-Quick-Start.txt; the complete player guide is on the Wiki. Licenses are in licenses/ and the package version is in NR-Nexus/VERSION.txt.
+For an unpublished local package, use the usual package command with `-LocalDevelopment` (and `-LocalSourceCommit <full build commit>` when packaging a previously frozen binary). The PE version stays unchanged; the ZIP name and installed VERSION.txt identify the local build separately from a tagged release. RHI Core manifests retain the actual base version.
 
 ### Publishing player documentation
 
@@ -223,6 +224,7 @@ Runtime DLL、模型和游戏资源另行获取。
 安装以[最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)为准；较早正式版与预发布的功能变化统一查阅 [Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases)。
 [CI](../.github/workflows/ci.yml) 在分支和 PR 上检查源码版本与改动格式，完整软件发布预检在本地完成。版本 Tag 触发[发布工作流](../.github/workflows/release.yml)，核对同一完整源码树的分支检查后，按 Tag 干净构建，检查版本、开发诊断隔离、安装包及 DLL／ZIP SHA-256，再准备发布草稿。
 Windows 主包含 NR-Nexus-Quick-Start.txt 快速上手，完整玩家手册位于 Wiki。许可文件在 licenses/，版本记录在 NR-Nexus/VERSION.txt。
+未发布的本地包使用原打包命令加 `-LocalDevelopment`；若沿用已冻结构建，另传 `-LocalSourceCommit <构建源码完整提交号>`。PE 版本不变，ZIP 名及游戏内 VERSION.txt 明确区分本地开发包和已打 Tag 的发行包；RHI Core 清单仍使用真实基础版本。
 
 ### 玩家文档发布
 

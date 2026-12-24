@@ -12,6 +12,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+& (Join-Path $PSScriptRoot 'test-package-identity.ps1')
 $taskRoot = Split-Path -Parent $PSScriptRoot
 $taskPackage = Join-Path $taskRoot 'tools/package.ps1'
 $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path

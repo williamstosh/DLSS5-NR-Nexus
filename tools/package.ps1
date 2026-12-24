@@ -9,10 +9,14 @@ param(
     [string]$XeFgStreamlineDirectory = '.local/xefg-streamline',
     [string]$DlssNrArchivePath = (Join-Path $PSScriptRoot '../tmp/release-package/dlssnr-runtime.zip'),
     [switch]$RhiCore,
-    [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
+    [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath,
+    [switch]$LocalDevelopment,
+    [string]$LocalSourceCommit
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'package-identity.ps1')
+Assert-PackageIdentityMode ([bool]$LocalDevelopment) $ExpectedTag $LocalSourceCommit ($env:CI -in 'true','1' -or $env:GITHUB_ACTIONS -in 'true','1')
 if ($RhiCore -and -not $PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) { throw 'RHI packaging requires the pinned VFG/VSR inputs.' }
 $taskRoot = Split-Path -Parent $PSScriptRoot
 $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
@@ -53,6 +57,15 @@ $taskBytes = Read-ReleaseDll $taskBinary
 $taskVersion = & (Join-Path $PSScriptRoot 'check-version.ps1') -BinaryPath $taskBinary -ExpectedTag $ExpectedTag
 $taskCommit = & git --no-optional-locks -C $taskRoot rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Cannot identify source commit.' }
+if ($LocalSourceCommit) {
+    $taskDonorCommit = & git --no-optional-locks -C $taskRoot rev-parse --verify "$LocalSourceCommit^{commit}"
+    if ($LASTEXITCODE -ne 0 -or $taskDonorCommit -cne $LocalSourceCommit) { throw 'Cannot identify local donor source commit.' }
+    $taskDonorVersion = & git --no-optional-locks -C $taskRoot show "${LocalSourceCommit}:version.h"
+    if ($LASTEXITCODE -ne 0 -or $taskDonorVersion -cnotcontains ('#define NR_NEXUS_VERSION "' + $taskVersion.Version + '"')) {
+        throw 'Local donor source version differs from the verified PE version.'
+    }
+}
+$taskPackageIdentity = New-PackageIdentity $taskVersion $taskCommit ([bool]$LocalDevelopment) $LocalSourceCommit
 $taskLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/lock.json') -Raw | ConvertFrom-Json
 
 function Assert-PinnedRepository {
@@ -396,10 +409,10 @@ $taskStreamlineNotices = foreach ($taskHeader in @(
     if ($taskNotice) { "include/$taskHeader`n$($taskNotice.Value)" }
 }
 $taskFiles['licenses/Streamline/NOTICE.txt'] = [Text.Encoding]::UTF8.GetBytes(($taskStreamlineNotices -join "`n`n") + "`n")
-$taskFiles['NR-Nexus/VERSION.txt'] = [Text.Encoding]::UTF8.GetBytes("Version: $($taskVersion.Version)`nTag: $($taskVersion.Tag)`nSource: $taskCommit`n")
+$taskFiles['NR-Nexus/VERSION.txt'] = [Text.Encoding]::UTF8.GetBytes($taskPackageIdentity.Record)
 
 # 仅从显式白名单创建归档，不递归复制构建目录或游戏运行环境。
-$taskArchive = Join-Path $taskOutput ($taskVersion.ArchiveStem + '-windows-x64.zip')
+$taskArchive = Join-Path $taskOutput ($taskPackageIdentity.ArchiveStem + '-windows-x64.zip')
 $taskChecksum = $taskArchive + '.sha256'
 if ((Test-Path -LiteralPath $taskArchive) -or (Test-Path -LiteralPath $taskChecksum)) {
     throw 'Refusing to overwrite an existing package or checksum.'
@@ -514,7 +527,7 @@ if ($RhiCore) {
 }
 [pscustomobject]@{
     Version = $taskVersion.Version
-    Tag = $taskVersion.Tag
+    Tag = $taskPackageIdentity.Tag
     ArchivePath = $taskArchive
     ChecksumPath = $taskChecksum
     RhiAssets = $taskRhiAssets
