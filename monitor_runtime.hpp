@@ -85,7 +85,7 @@ struct MonitorCadence {
   unsigned samples = 0;
   int64_t first_ns = 0;
   int64_t last_ns = 0;
-  int64_t formatted_ns = 0;
+  std::optional<double> formatted_display_rate;
   std::string text;
   ui::frame_metrics::Sample selected;
   uint64_t recorded_interval = 0;
@@ -158,6 +158,7 @@ struct MonitorCadence {
 
   void FormatRate(const output_framerate::Snapshot& output, const ui::frame_metrics::Sample& frame_sample,
                   std::optional<double> rate = {}, bool independent = false) {
+    formatted_display_rate.reset();
     text.clear();
     fps_label = "Game FPS";
     fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
@@ -196,7 +197,10 @@ struct MonitorCadence {
   // Keep the previous source's own label if display events are missing, stale, or ambiguous.
   bool ApplyDisplayMeasurement(const presentmon::Metrics& measurement) {
     if (!measurement.attributed || !measurement.fresh || !measurement.fps) return false;
-    FormatRate({}, {}, measurement.fps);
+    if (formatted_display_rate != measurement.fps) {
+      FormatRate({}, {}, measurement.fps);
+      formatted_display_rate = measurement.fps;
+    }
     fps_tip = measurement.hardware_only ? "PresentMon: hardware display timing" : "PresentMon: OS display timing";
     return true;
   }
@@ -259,13 +263,7 @@ inline void UpdateMonitorCadence(reshade::api::effect_runtime* runtime) {
       selected = cadence.selected;
     }
   }
-  const bool changed = selected.source != cadence.selected.source || selected.valid != cadence.selected.valid;
   cadence.selected = selected;
-  const auto output = output_framerate::Read(cadence.output, now);
-  if (changed || now - cadence.formatted_ns >= kMonitorRefreshNs) {
-    cadence.FormatRate(output, selected);
-    cadence.formatted_ns = now;
-  }
 }
 
 inline uint64_t MonitorSnapshotKey(const output_framerate::OutputIdentity& output = {}) {
@@ -597,6 +595,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   ui::MonitorOutputRates output_rates{.sdk_estimate = MonitorSdkOutputEstimate(output_rate)};
   std::optional<MonitorStreamlineGroup> streamline;
   bool sdk_headline = false;
+  bool read_accepted_dxgi = false;
   std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
   output_framerate::OutputIdentity headline_output;
   uint64_t headline_generation = 0;
@@ -741,18 +740,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         output_rates.accepted_output_owner = true;
         headline_output = output;
         headline_generation = native->application_generation;
-        std::shared_ptr<temporal_backend::client::Module> module;
-        {
-          std::shared_lock lock(temporal_backend::client::modules.mutex);
-          module = temporal_backend::client::modules.current;
-        }
-        double rate = 0.;
-        // This reads an owner publication, not the SDK or swapchain.
-        if (module != nullptr && module->accepted_output_dxgi != nullptr
-            && module->accepted_output_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),
-                nullptr, native->application_generation, false, &rate)) {
-          output_rates.accepted_output_fps = rate;
-        }
+        read_accepted_dxgi = true;
       }
     }
   }
@@ -775,13 +763,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (cadence.pacing.frontend != 0) {
     pacing_owner = cadence.pacing.owner;
   }
-  monitor_cadence.FormatHeadlineRate(output_rate, cached.frame, output_rates.accepted_output_fps,
-      output_rates.accepted_output_owner, headline_output, headline_generation, now);
-  if (sdk_headline && output_rates.accepted_output_owner) {
-    monitor_cadence.fps_tip = output_framerate::SourceText(output_framerate::Source::INDEPENDENT_STREAMLINE);
-  }
   presentmon::client::Reading external;
-  if (need_monitor && monitor_requested.load(std::memory_order_relaxed) && owner != nullptr) {
+  if (need_monitor && monitor_requested.load(std::memory_order_relaxed) && owner != nullptr
+      && cadence.owner == owner && cadence.epoch == epoch) {
     const auto hwnd = reinterpret_cast<uintptr_t>(owner->get_hwnd());
     // App proxy addresses and Vulkan handles do not identify the native DXGI writer.
     if (cadence.native_registration != cadence.output_registration) {
@@ -801,7 +785,32 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (measured.state == presentmon::SourceState::DENIED || measured.state == presentmon::SourceState::FAILED) {
     output_rates.collector_error = measured.status_code;
   }
-  if (cadence.ApplyDisplayMeasurement(measured)) output_rates.displayed = *measured.fps;
+  const bool measured_display = cadence.ApplyDisplayMeasurement(measured);
+  if (measured_display) {
+    output_rates.displayed = *measured.fps;
+    // The accepted-submission publication has its own clock and locks. Do
+    // not enter that fallback while current display evidence covers this HUD.
+    cadence.headline_rate.reset();
+  } else {
+    if (read_accepted_dxgi) {
+      std::shared_ptr<temporal_backend::client::Module> module;
+      {
+        std::shared_lock lock(temporal_backend::client::modules.mutex);
+        module = temporal_backend::client::modules.current;
+      }
+      double rate = 0.;
+      if (module != nullptr && module->accepted_output_dxgi != nullptr
+          && module->accepted_output_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),
+              nullptr, headline_generation, false, &rate)) {
+        output_rates.accepted_output_fps = rate;
+      }
+    }
+    cadence.FormatHeadlineRate(output_rate, cached.frame, output_rates.accepted_output_fps,
+        output_rates.accepted_output_owner, headline_output, headline_generation, now);
+    if (sdk_headline && output_rates.accepted_output_owner) {
+      cadence.fps_tip = output_framerate::SourceText(output_framerate::Source::INDEPENDENT_STREAMLINE);
+    }
+  }
   const auto displayed_multiplier = measured.fresh && measured.attributed ? measured.latest_complete_multiplier : std::nullopt;
   const bool displayed_group_changed = displayed_multiplier != cached.displayed_multiplier;
   cached.displayed_multiplier = displayed_multiplier;
@@ -900,7 +909,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     summary->fg_tip = ui::Tr(independent ? "Submitted FPS" : output_framerate::SourceText(output_rate.source));
     if (output_rates.vfg_applied_multiplier || output_rates.xefg_applied_multiplier) {
       summary->fg_tip = std::string(ui::Tr("FG multiplier"))
-          + "\n" + ui::Tr("Physically accepted FPS") + ": "
+          + "\n" + ui::Tr(measured_display ? cadence.fps_label : "Physically accepted FPS") + ": "
           + (cadence.text.empty() ? ui::Tr("Pending confirmation") : cadence.text);
     }
     if (multiplier_detail[0] != 0) summary->fg_tip += std::string("\n") + multiplier_detail;

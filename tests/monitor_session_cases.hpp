@@ -1620,6 +1620,121 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
           && confirmed.monitor.output_rates.accepted_multiplier == 0.
           && !confirmed.monitor.output_rates.accepted_output_fps,
           "a VFG submission confirms the mode; async intake ratio is ignored and physical FPS is separately pending");
+    {
+      // Exercise the real snapshot path with a synthetic publication for the
+      // current HUD target. No sidecar, DXGI calls or real window is needed.
+      namespace pm = addon::presentmon;
+      static unsigned accepted_reads = 0;
+      static bool accepted_available = true;
+      static uintptr_t expected_frontend;
+      static uint64_t expected_generation;
+      expected_frontend = output_a.swapchain;
+      expected_generation = r::present_streams.at(key).temporal_fg_cadence.application_generation;
+      auto module = std::make_shared<backend::client::Module>();
+      module->accepted_output_dxgi = +[](IDXGISwapChain4* frontend, HWND hwnd, uint64_t generation, bool attached, double* fps) noexcept {
+        ++accepted_reads;
+        if (!accepted_available || reinterpret_cast<uintptr_t>(frontend) != expected_frontend
+            || hwnd != nullptr || generation != expected_generation || attached || fps == nullptr) return false;
+        *fps = 93.;
+        return true;
+      };
+      std::shared_ptr<backend::client::Module> saved_module;
+      {
+        std::unique_lock lock(backend::client::modules.mutex);
+        saved_module = std::exchange(backend::client::modules.current, std::move(module));
+      }
+      const auto saved_window = std::exchange(runtime_a->window, reinterpret_cast<HWND>(&runtime_a->window));
+      const bool saved_requested = r::monitor_requested.exchange(true);
+      const bool saved_detail = std::exchange(r::ui_runtime_monitor_state.detailed, true);
+      const auto epoch = r::monitor_history_epoch.load();
+      auto& feed = pm::client::internal::state;
+      AcquireSRWLockExclusive(&feed.lock);
+      const bool idle = !feed.running;
+      // In this offscreen fixture there is no worker; supply the same value
+      // that it would publish under this lock and prevent spawning a helper.
+      if (idle) feed.running = true;
+      ReleaseSRWLockExclusive(&feed.lock);
+      check(idle, "monitor fallback fixture runs without an active collector");
+      pm::client::Observe({.hwnd = reinterpret_cast<uintptr_t>(runtime_a->window), .epoch = epoch, .detailed = true});
+      const auto set_measurement = [&](const pm::Metrics& metrics) {
+        AcquireSRWLockExclusive(&feed.lock);
+        feed.reading = {.metrics = metrics, .requested = true};
+        ReleaseSRWLockExclusive(&feed.lock);
+      };
+      pm::Metrics measured{.state = pm::SourceState::READY, .attributed = true, .fresh = true,
+                           .hardware_only = true, .chain = output_a.swapchain, .fps = 116.,
+                           .pcl_median_ms = 32., .latest_complete_multiplier = 2};
+      accepted_reads = 0;
+      accepted_available = true;
+      set_measurement(measured);
+      const auto& displayed = r::RefreshMonitorSnapshot(true).monitor;
+      check(accepted_reads == 0 && displayed.output_rates.accepted_output_owner
+                && !displayed.output_rates.accepted_output_fps
+                && displayed.output_rates.displayed == 116.
+                && displayed.output_rates.pcl_median_ms == 32.
+                && displayed.summary.fps == "116" && displayed.summary.fg == "2x"
+                && std::string_view(displayed.summary.fps_tip) == "PresentMon: hardware display timing",
+            "current PM display FPS and PCL bypass the independent accepted-rate callback");
+      measured.hardware_only = false;
+      set_measurement(measured);
+      const auto& os = r::RefreshMonitorSnapshot(true).monitor;
+      check(accepted_reads == 0 && os.summary.fps == "116"
+                && std::string_view(os.summary.fps_tip) == "PresentMon: OS display timing",
+            "repeated display rate bypasses fallback and still updates the timing source label");
+      const auto expect_fallback = [&] {
+        const auto reads = accepted_reads;
+        const auto& fallback = r::RefreshMonitorSnapshot(true).monitor;
+        check(accepted_reads == reads + 1 && fallback.output_rates.accepted_output_fps == 93.
+                  && fallback.summary.fps == "93"
+                  && std::string_view(fallback.summary.fps_label) == "Submitted FPS"
+                  && std::string_view(fallback.summary.fps_tip) == "Physically accepted FPS",
+              "missing, stale or retargeted display evidence immediately reads the owned submission fallback");
+      };
+      set_measurement({.state = pm::SourceState::READY, .attributed = true, .fresh = true});
+      expect_fallback();
+      set_measurement(measured);
+      check(r::RefreshMonitorSnapshot(true).summary.fps == "116", "a fresh PM publication resumes immediately");
+      auto stale = measured;
+      stale.fresh = false;
+      set_measurement(stale);
+      expect_fallback();
+      auto unmatched = measured;
+      unmatched.attributed = false;
+      set_measurement(unmatched);
+      expect_fallback();
+      set_measurement(measured);
+      check(r::RefreshMonitorSnapshot(true).summary.fps == "116", "current target can regain the display reading");
+      // The same HWND in another output epoch must not keep the old display
+      // FPS. Observe clears the old publication before using any fallback.
+      r::monitor_history_epoch = epoch + 1;
+      r::monitor_cadence.epoch = epoch + 1;
+      expect_fallback();
+      measured.fps = 108.;
+      set_measurement(measured);
+      const auto reads = accepted_reads;
+      check(r::RefreshMonitorSnapshot(true).summary.fps == "108" && accepted_reads == reads,
+            "a fresh publication for the new epoch again avoids the API read");
+      r::monitor_requested = false;
+      expect_fallback();
+      accepted_available = false;
+      const auto& unavailable = r::RefreshMonitorSnapshot(true).monitor;
+      check(!unavailable.output_rates.accepted_output_fps && unavailable.summary.fps.empty(),
+            "an unavailable legacy measurement withdraws the previous submission headline");
+      pm::client::Stop();
+      AcquireSRWLockExclusive(&feed.lock);
+      feed.running = false;
+      ReleaseSRWLockExclusive(&feed.lock);
+      r::monitor_history_epoch = epoch;
+      r::monitor_cadence.epoch = epoch;
+      r::monitor_requested = saved_requested;
+      r::ui_runtime_monitor_state.detailed = saved_detail;
+      runtime_a->window = saved_window;
+      {
+        std::unique_lock lock(backend::client::modules.mutex);
+        backend::client::modules.current = std::move(saved_module);
+      }
+      std::puts("PASS F11 display-priority fallback callback-count zero current/stale/unknown/retarget");
+    }
     status = {.availability = backend::VfgAvailability::READY, .multiplier = 3, .generation = 2};
     publish();
     check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Pending confirmation"),
