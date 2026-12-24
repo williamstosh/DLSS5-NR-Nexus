@@ -17,6 +17,24 @@ from project_temp import project_temporary_directory
 
 
 class SteamLaunchTests(unittest.TestCase):
+    def test_window_scene_recovers_owned_hwnd_before_any_input(self):
+        with project_temporary_directory() as temporary:
+            session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            session.cfg = {"steam_scene": "window", "load_timeout": 15}
+            session.out = Path(temporary)
+            session.status = {}
+            session.refresh_startup_window = Mock(side_effect=[True, False, True])
+            session.activate = Mock(side_effect=[steam_game.desktop.WindowDestroyed("startup HWND lost"), None])
+            session.verify_module = Mock()
+            session.capture_hold = Mock()
+            with patch.object(steam_game.time, "sleep"):
+                session.smoke()
+            self.assertEqual(session.activate.call_count, 2)
+            self.assertTrue(all(c.kwargs == {"startup_observation": True} for c in session.activate.call_args_list))
+            self.assertTrue(all(c.kwargs == {"require_title": True} for c in session.refresh_startup_window.call_args_list))
+            session.verify_module.assert_called_once()
+            session.capture_hold.assert_called_once()
+
     def test_cyberpunk_window_uses_steam_and_protects_settings_and_saves(self):
         with project_temporary_directory() as temporary:
             root = Path(temporary)

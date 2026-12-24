@@ -710,8 +710,23 @@ class SteamSession(runner.Session):
                     slot=5, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
 
     def smoke(self):
+        # Steam window-only launches may replace the initial HWND before any
+        # input. Rebind only the already verified process, using the existing
+        # startup observation and load deadline.
+        if self.cfg["steam_scene"] == "window":
+            deadline = time.monotonic() + self.cfg["load_timeout"]
+            while time.monotonic() < deadline:
+                if self.refresh_startup_window(require_title=True):
+                    try:
+                        self.activate(startup_observation=True)
+                        break
+                    except desktop.WindowDestroyed:
+                        pass
+                time.sleep(min(.25, max(0, deadline - time.monotonic())))
+            else:
+                raise TimeoutError("The owned Steam game did not retain its startup window")
         # BG3 observes and may rebind its initial Vulkan HWND before any input.
-        if self.cfg["steam_scene"] != "continue-save":
+        elif self.cfg["steam_scene"] != "continue-save":
             self.activate()
         if self.cfg["steam_scene"] == "main-title":
             import luto_scene
