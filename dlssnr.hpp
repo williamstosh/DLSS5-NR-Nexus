@@ -5858,8 +5858,9 @@ inline std::string ComputeRuntimeSha256(const std::filesystem::path& path) {
 // runtime, one for the NGX core, and one per device rebuild.
 //
 // What the NR runtime's version resource declares and what this system has,
-// read once at load by ReadNrRuntimeRequirements.  Zero or empty means "could
-// not be read", which every consumer treats as unknown.
+// read once at load by ReadNrRuntimeRequirements (the GPU identity is also
+// re-read for the device that adopts the direct runtime).  Zero or empty means
+// "could not be read", which every consumer treats as unknown.
 struct NrRuntimeRequirements {
   std::string file_version;      // "310.8.0.0"
   bool dual_models = false;
@@ -6081,6 +6082,58 @@ inline void PublishNgxLoaderSymbols() {
 // Any value that cannot be read stays zero/empty and every consumer treats
 // that as "unknown", never as a verdict.  Makes loader calls, so it runs from
 // the prime, with no runtime_mutex held.
+inline bool NrRuntimeGpuOlder(bool reference_match, const NrRuntimeRequirements& requirements) noexcept {
+  return reference_match && requirements.nvidia_device_id != 0 && !requirements.blackwell_gpu;
+}
+
+// Only a successful kernel read of an NVIDIA adapter yields a GPU identity;
+// every other outcome stays unknown so no consumer can make a generation claim.
+inline void ApplyNrRuntimeDeviceIdentity(NrRuntimeRequirements& requirements, bool adapter_read,
+                                         uint32_t vendor_id, uint32_t device_id) noexcept {
+  if (!adapter_read || vendor_id != 0x10DE) {
+    requirements.nvidia_device_id = 0;
+    requirements.blackwell_gpu = false;
+    return;
+  }
+  requirements.nvidia_device_id = device_id;
+  requirements.blackwell_gpu = device_id >= 0x2900;
+}
+
+// Reads the PCI ids for this exact D3D12 device's adapter LUID. Called both
+// when the runtime's declarations are first read and again when the direct
+// runtime adopts a device, so a prime with no device (D3D11 bridge/Vulkan) or
+// a different device cannot freeze another adapter's generation.
+inline void ReadNrRuntimeDeviceIdentity(NrRuntimeRequirements& requirements, ID3D12Device* device) {
+  if (requirements.gpu_architecture.find("Blackwell") == std::string::npos || device == nullptr) return;
+  D3DKMT_OPENADAPTERFROMLUID open = {.AdapterLuid = device->GetAdapterLuid()};
+  D3DKMT_QUERY_DEVICE_IDS ids = {};
+  bool adapter_read = false;
+  if (D3DKMTOpenAdapterFromLuid(&open) == 0) {
+    const D3DKMT_QUERYADAPTERINFO query = {
+        .hAdapter = open.hAdapter,
+        .Type = KMTQAITYPE_PHYSICALADAPTERDEVICEIDS,
+        .pPrivateDriverData = &ids,
+        .PrivateDriverDataSize = sizeof(ids),
+    };
+    adapter_read = D3DKMTQueryAdapterInfo(&query) == 0;
+    const D3DKMT_CLOSEADAPTER close = {.hAdapter = open.hAdapter};
+    D3DKMTCloseAdapter(&close);
+  }
+  // 0x10DE is NVIDIA's PCI vendor id; WARP and other software adapters
+  // carry Microsoft's (0x1414).
+  ApplyNrRuntimeDeviceIdentity(requirements, adapter_read, ids.DeviceIds.VendorID, ids.DeviceIds.DeviceID);
+  if (!adapter_read) {
+    // One-shot: an unreadable adapter stays "unknown" for every consumer,
+    // never a verdict - the same contract as every other field here.
+    static std::atomic_bool logged_adapter_query_failure{false};
+    if (!logged_adapter_query_failure.exchange(true, std::memory_order_relaxed)) {
+      Log(reshade::log::level::info,
+          "the D3D12 device's adapter could not be identified by its LUID,"
+          " so the NR runtime's GPU claim stays unverified");
+    }
+  }
+}
+
 inline NrRuntimeRequirements ReadNrRuntimeRequirements(const std::filesystem::path& runtime,
                                                        ID3D12Device* device) {
   NrRuntimeRequirements requirements;
@@ -6174,45 +6227,15 @@ inline NrRuntimeRequirements ReadNrRuntimeRequirements(const std::filesystem::pa
   // redirected CreateDXGIFactory1, re-entering the interposer from a
   // device-init path, and the device's own adapter is the one NR will
   // actually run on - strictly more correct than a first-match enumeration
-  // on a multi-GPU system.
+  // on a multi-GPU system.  UpdateDirectRuntimeDeviceIdentity re-reads it for
+  // the device that actually adopts the direct runtime.
   //
   // Read through the kernel thunks by the device's adapter LUID, no DXGI at
   // all.  From v8.0.0 through v8.0.2 this asked the D3D12 device for
   // IDXGIDevice, an interface only a D3D10/11 device implements, so it failed
   // on every D3D12 device (every v8 field log: "did not yield its DXGI
   // adapter") and the GPU-generation advice (ENV-04/05) could never fire.
-  if (requirements.gpu_architecture.find("Blackwell") != std::string::npos
-      && device != nullptr) {
-    D3DKMT_OPENADAPTERFROMLUID open = {.AdapterLuid = device->GetAdapterLuid()};
-    D3DKMT_QUERY_DEVICE_IDS ids = {};
-    bool adapter_read = false;
-    if (D3DKMTOpenAdapterFromLuid(&open) == 0) {
-      const D3DKMT_QUERYADAPTERINFO query = {
-          .hAdapter = open.hAdapter,
-          .Type = KMTQAITYPE_PHYSICALADAPTERDEVICEIDS,
-          .pPrivateDriverData = &ids,
-          .PrivateDriverDataSize = sizeof(ids),
-      };
-      adapter_read = D3DKMTQueryAdapterInfo(&query) == 0;
-      const D3DKMT_CLOSEADAPTER close = {.hAdapter = open.hAdapter};
-      D3DKMTCloseAdapter(&close);
-    }
-    // 0x10DE is NVIDIA's PCI vendor id; WARP and other software adapters
-    // carry Microsoft's (0x1414).
-    if (adapter_read && ids.DeviceIds.VendorID == 0x10DE) {
-      requirements.nvidia_device_id = ids.DeviceIds.DeviceID;
-      if (ids.DeviceIds.DeviceID >= 0x2900) requirements.blackwell_gpu = true;
-    } else if (!adapter_read) {
-      // One-shot: an unreadable adapter stays "unknown" for every consumer,
-      // never a verdict - the same contract as every other field here.
-      static std::atomic_bool logged_adapter_query_failure{false};
-      if (!logged_adapter_query_failure.exchange(true, std::memory_order_relaxed)) {
-        Log(reshade::log::level::info,
-            "the D3D12 device's adapter could not be identified by its LUID,"
-            " so the NR runtime's GPU claim stays unverified");
-      }
-    }
-  }
+  ReadNrRuntimeDeviceIdentity(requirements, device);
 
   char text[320] = {};
   int length = snprintf(text, sizeof(text), "NR runtime declares file version %s",
@@ -6346,8 +6369,9 @@ inline void* StreamlineFeatureLookupSeh(PFun_slGetFeatureFunction* lookup,
 // missed.
 // `device` is the D3D12 device the NR runtime will be initialized for, read
 // once for the requirements' GPU identity (see ReadNrRuntimeRequirements);
-// null leaves that identity "unknown", which every consumer treats as no
-// verdict.
+// null leaves that identity "unknown" until UpdateDirectRuntimeDeviceIdentity
+// reads the device that actually adopts the direct runtime, which every
+// consumer treats as no verdict.
 inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = false,
                                   bool wait_for_prime = true, bool for_vulkan = false) {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
@@ -6806,9 +6830,7 @@ inline bool LoadDirectApi(std::optional<bool> private_runtime = std::nullopt) {
   // ENV-05: only the reference build is KNOWN to be Blackwell-only.  Patched
   // builds that run on RTX 30/40 can keep the declaration they were made
   // from, so for them the adapter check is logged and never becomes a claim.
-  nr_gpu_older.store(direct_runtime_reference_match
-                         && direct_runtime_requirements.nvidia_device_id != 0
-                         && !direct_runtime_requirements.blackwell_gpu,
+  nr_gpu_older.store(NrRuntimeGpuOlder(direct_runtime_reference_match, direct_runtime_requirements),
                      std::memory_order_relaxed);
   // ENV-06: until rc11 every build was "signed runtime" - a community patch
   // is by construction no longer NVIDIA's signed file - and a runtime the
@@ -6854,6 +6876,34 @@ inline bool LoadDirectApi(std::optional<bool> private_runtime = std::nullopt) {
         "NRControlMaskUseCoreContext: borrowing the successful host SR Core context; no Init/Shutdown or caller identity patch");
   }
   return true;
+}
+
+// Runs under runtime_mutex after LoadDirectApi adopted the direct runtime for
+// `device`. The prime may have read the runtime with no D3D12 device (D3D11
+// bridge/Vulkan route) or with another device; the GPU-generation advice must
+// describe the device NR actually initializes for.
+inline void UpdateDirectRuntimeDeviceIdentity(ID3D12Device* device) {
+  if (device == nullptr) return;
+  const uint32_t previous_id = direct_runtime_requirements.nvidia_device_id;
+  const bool previous_blackwell = direct_runtime_requirements.blackwell_gpu;
+  ReadNrRuntimeDeviceIdentity(direct_runtime_requirements, device);
+  nr_gpu_older.store(NrRuntimeGpuOlder(direct_runtime_reference_match, direct_runtime_requirements),
+                     std::memory_order_relaxed);
+  if (previous_id == direct_runtime_requirements.nvidia_device_id
+      && previous_blackwell == direct_runtime_requirements.blackwell_gpu) return;
+  if (direct_runtime_requirements.gpu_architecture.find("Blackwell") == std::string::npos) return;
+  const LUID luid = device->GetAdapterLuid();
+  char text[240] = {};
+  std::snprintf(text, sizeof(text),
+                "NR runtime GPU identity for active device LUID %08lX:%08lX: NVIDIA GPU device 0x%04X (%s)",
+                static_cast<unsigned long>(static_cast<uint32_t>(luid.HighPart)),
+                static_cast<unsigned long>(luid.LowPart),
+                direct_runtime_requirements.nvidia_device_id,
+                direct_runtime_requirements.blackwell_gpu
+                    ? "Blackwell or newer"
+                    : direct_runtime_requirements.nvidia_device_id != 0 ? "older than Blackwell"
+                                                                        : "not an NVIDIA hardware adapter");
+  Log(reshade::log::level::info, text);
 }
 
 inline void ReleaseLookMotionView(ID3D12Resource** view) {
@@ -8260,6 +8310,7 @@ inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list,
     device->Release();
     return false;
   }
+  UpdateDirectRuntimeDeviceIdentity(device);
   // Old handles and retirements above still use the old allocator/release
   // pair. Publish a new provider only after their complete, non-replayable proof.
   if (!parameter_runtime_ready || !provider_matches) {

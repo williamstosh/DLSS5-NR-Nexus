@@ -495,6 +495,27 @@ int main(int argc, char** argv) {
     if (test_case == "fg-route-selection") {
       native_streamline_capability_cases::Run(Check);
       nvidia_streamline_unlock_cases::RunPolicy(Check);
+      {
+        runtime::NrRuntimeRequirements declared;
+        declared.gpu_architecture = "NVSDK_NGX_GPU_Arch_Blackwell2";
+        runtime::ApplyNrRuntimeDeviceIdentity(declared, true, 0x10DE, 0x2684);
+        Check(declared.nvidia_device_id == 0x2684 && !declared.blackwell_gpu
+                  && runtime::NrRuntimeGpuOlder(true, declared)
+                  && !runtime::NrRuntimeGpuOlder(false, declared),
+              "Ada device is reported as earlier than a Blackwell-declared runtime");
+        runtime::ApplyNrRuntimeDeviceIdentity(declared, true, 0x10DE, 0x2B87);
+        Check(declared.nvidia_device_id == 0x2B87 && declared.blackwell_gpu
+                  && !runtime::NrRuntimeGpuOlder(true, declared),
+              "Blackwell device clears the earlier-generation advice");
+        runtime::ApplyNrRuntimeDeviceIdentity(declared, true, 0x8086, 0xFFFF);
+        Check(declared.nvidia_device_id == 0 && !declared.blackwell_gpu
+                  && !runtime::NrRuntimeGpuOlder(true, declared),
+              "non-NVIDIA device leaves the runtime GPU identity unknown");
+        runtime::ApplyNrRuntimeDeviceIdentity(declared, false, 0x10DE, 0x2B87);
+        Check(declared.nvidia_device_id == 0 && !declared.blackwell_gpu
+                  && !runtime::NrRuntimeGpuOlder(true, declared),
+              "unreadable adapter stays unknown");
+      }
       namespace cfg = renodx::addons::dlss5::fg_route_config;
       namespace rec = renodx::addons::dlss5::fg_route_recommendation;
       namespace demand = renodx::addons::dlss5::fg_route_demand;
