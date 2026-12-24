@@ -17,8 +17,10 @@ struct Group {
   output_framerate::OutputIdentity output;
   uint64_t epoch = 0, sequence = 0, frame_id = 0;
   const void* source = nullptr;
+  native_game_xefg::Region base_region;
+  ComPtr<ID3D12Resource> crop;
   uint32_t count = 0, expected = 1;
-  bool producing = false, generated = false, failed = false;
+  bool producing = false, generated = false, failed = false, reset = false;
   std::array<Phase, 5> phases;
 
   static bool Retired(void* context) noexcept {
@@ -35,6 +37,8 @@ struct Session {
   ComPtr<ID3D12Fence> join;
   uint64_t join_value = 0;
   ComPtr<ID3D12Resource> disable;
+  std::array<ComPtr<ID3D12Resource>, 3> crops;
+  std::optional<native_game_xefg::Region> history_region;
   std::unique_ptr<producer::Stream> stream;
   std::shared_ptr<Group> current, pending;
   std::vector<std::shared_ptr<Group>> observed;
@@ -97,6 +101,8 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
       value = s.join_value;
     }
     if (!s.stream->End(fence, value, accepted && !group->failed, group, &Group::Retired)) return false;
+    if (accepted && !group->failed) { s.history_region = group->base_region; }
+    else { s.history_region.reset(); }
     if (accepted && group->generated && !group->failed) {
       s.confirmed_output = group->output;
       s.confirmed_epoch = group->epoch;
@@ -234,16 +240,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   auto* interpolated = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
   auto* real = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal);
   auto* flags = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
-  const auto full = [&](ID3D12Resource* image, const auto& region_keys) {
-    if (!image || !base) return false;
-    const auto desc = image->GetDesc();
-    const auto src = base->GetDesc();
-    const auto region = native_game_xefg::ReadRegion(parameters, desc, region_keys, native_game_xefg::FullRegion(desc));
-    return native_game_xefg::SimpleTexture(desc) && desc.Width == src.Width && desc.Height == src.Height
-        && temporal_backend::fg_ui_composition::FormatFamily(desc.Format)
-            == temporal_backend::fg_ui_composition::FormatFamily(src.Format)
-        && region && *region == native_game_xefg::FullRegion(desc);
-  };
+  using namespace native_game_xefg;
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   constexpr std::array base_region{NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,
       NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,
       NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight};
@@ -256,12 +255,35 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   constexpr std::array real_region{NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseX,
       NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectWidth,
       NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight};
-  const bool geometry = base && interpolated && flags
+  const auto src = base ? base->GetDesc() : D3D12_RESOURCE_DESC{};
+  const auto dst = interpolated ? interpolated->GetDesc() : D3D12_RESOURCE_DESC{};
+  const auto base_full = FullRegion(src);
+  const auto legacy = ReadRegion(parameters, src, legacy_region, base_full);
+  const auto window = legacy ? ReadRegion(parameters, src, base_region, *legacy) : std::nullopt;
+  const auto output_window = window ? OutputRegion(parameters, dst, *window, *legacy, interp_region) : std::nullopt;
+  const auto real_window = real && window ? OutputRegion(parameters, real->GetDesc(), *window, *legacy, real_region) : std::nullopt;
+  const auto compatible = [&](const D3D12_RESOURCE_DESC& desc) {
+    return SimpleTexture(desc) && temporal_backend::fg_ui_composition::FormatFamily(src.Format)
+        == temporal_backend::fg_ui_composition::FormatFamily(desc.Format);
+  };
+  const bool separate_real = real && base && !renodx::utils::directx::SameNativeObject(real, base);
+  const bool only_inside = (GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_EvalFlags)
+                            & NVSDK_NGX_DLSSG_EvalFlags_UpdateOnlyInsideExtents) != 0;
+  const auto output_outside = window && output_window
+      ? OutputOutsideRegion(base_full, *window, FullRegion(dst), *output_window, only_inside)
+      : OutsideRegion::Unsupported;
+  const auto real_outside = separate_real
+      ? (window && real_window ? OutputOutsideRegion(base_full, *window, FullRegion(real->GetDesc()), *real_window, only_inside)
+                              : OutsideRegion::Unsupported)
+      : OutsideRegion::Unchanged;
+  const auto delivery = ChoosePhaseColourDelivery(output_outside, real_outside, phase, flags != nullptr);
+  const bool geometry = base && interpolated && flags && window && output_window && compatible(dst)
       && !renodx::utils::directx::SameNativeObject(base, interpolated)
-      && (!real || !renodx::utils::directx::SameNativeObject(real, interpolated))
+      && (!real || (!renodx::utils::directx::SameNativeObject(real, interpolated)
+                    && real_window && compatible(real->GetDesc()) && (separate_real || *real_window == *window)))
       && flags->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && flags->GetDesc().Width >= sizeof(uint32_t)
-      && full(base, base_region) && full(base, legacy_region) && full(interpolated, interp_region)
-      && (!real || full(real, real_region));
+      && delivery != PhaseColourDelivery::Unsupported
+      && (phase == 1 || group.base_region == *window);
 
   auto& marker = group.phases[phase - 1];
   marker.recording = submission::ObserveRecording(list, nullptr, true);
@@ -269,6 +291,26 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   submission::TrackUse(list, &marker, submission::UseKind::kProvider);
   ++group.expected;
   if (phase == 1 && geometry && s.stream && !s.pending && count <= s.stream->Capacity()) {
+    group.base_region = *window;
+    // A cropped game-owned viewport passes the actual image rectangle to
+    // Frayxel. The reusable crop is owned until every borrowed read retires.
+    if (*window != base_full) {
+      auto slot = std::ranges::find_if(s.crops, [](const auto& image) {
+        return !image || submission::ResourceReleasable(image.Get());
+      });
+      if (slot == s.crops.end()) return {};
+      if (*slot) {
+        const auto desc = (*slot)->GetDesc();
+        if (desc.Width != window->width || desc.Height != window->height || desc.Format != src.Format) slot->Reset();
+      }
+      if (!*slot) {
+        ID3D12Resource* image = nullptr;
+        if (!CreateScratchTexture(s.device.Get(), window->width, window->height, src.Format, D3D12_RESOURCE_FLAG_NONE,
+                read, &image, L"NR Nexus Frayxel viewport")) return {};
+        slot->Attach(image);
+      }
+      group.crop = *slot;
+    }
     if (!s.disable) {
       constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_UPLOAD};
       constexpr D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 8,
@@ -291,8 +333,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         const auto space = (color == reshade::api::color_space::hdr10_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                          : color == reshade::api::color_space::scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                          : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-        const bool reset = source.temporal_game_reset;
-        group.producing = s.stream->Begin(epoch, group.sequence, source.application_time_ns, space, reset, true);
+        group.reset = source.temporal_game_reset || !s.history_region || *s.history_region != *window;
+        group.producing = s.stream->Begin(epoch, group.sequence, source.application_time_ns, space, group.reset, true);
         group.generated = group.producing;
         if (group.producing) { s.pending = s.current; }
       }
@@ -306,29 +348,49 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   }
   // The provider's complete color includes the player's NR edit and game UI.
   // FXFG's native HUD protection owns those pixels; do not compose them twice.
-  auto image = s.stream->Acquire({.list = list, .base = base, .output = interpolated,
-      .count = count, .index = phase, .reset = source.temporal_game_reset});
-  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  auto* selected = image.image ? image.image : base;
-  submission::TrackUse(list, selected);
-  submission::TrackUse(list, interpolated);
-  if (selected != interpolated) {
-    if (image.footprint) {
-      const D3D12_TEXTURE_COPY_LOCATION from{.pResource = image.image, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-          .PlacedFootprint = *image.footprint};
-      const D3D12_TEXTURE_COPY_LOCATION to{.pResource = interpolated, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-      Transition(list, image.image, image.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      Transition(list, interpolated, write, D3D12_RESOURCE_STATE_COPY_DEST);
-      list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-      Transition(list, interpolated, D3D12_RESOURCE_STATE_COPY_DEST, write);
-      Transition(list, image.image, D3D12_RESOURCE_STATE_COPY_SOURCE, image.state);
-    } else {
-      fg_service::CopyColor(list, interpolated, write, selected,
-          image.image ? image.state : read);
+  auto* input = group.crop ? group.crop.Get() : base;
+  if (group.crop) {
+    submission::TrackUse(list, group.crop.Get());
+    if (phase == 1) {
+      fg_service::CopyColor(list, input, read, base, read, window->x, window->y, 0, 0, window->width, window->height);
     }
   }
-  if (real && !renodx::utils::directx::SameNativeObject(real, base)) { fg_service::CopyColor(list, real, write, base, read); }
+  sl_output::PhaseOutput image;
+  if (delivery == PhaseColourDelivery::Interpolate) {
+    image = s.stream->Acquire({.list = list, .base = input, .output = interpolated,
+        .count = count, .index = phase, .reset = group.reset});
+  }
+  const auto copy_base = [&](ID3D12Resource* target, const Region& region, OutsideRegion outside) {
+    if (outside == OutsideRegion::CopyBase) {
+      fg_service::CopyColor(list, target, write, base, read, 0, 0, 0, 0, base_full.width, base_full.height);
+    } else {
+      fg_service::CopyColor(list, target, write, base, read, window->x, window->y,
+          region.x, region.y, region.width, region.height);
+    }
+  };
+  if (delivery == PhaseColourDelivery::Interpolate) {
+    if (!image.image) {
+      copy_base(interpolated, *output_window, output_outside);
+    } else if (image.image != interpolated) {
+      if (output_outside == OutsideRegion::CopyBase) { copy_base(interpolated, *output_window, output_outside); }
+      if (image.footprint) {
+        submission::TrackUse(list, image.image);
+        submission::TrackUse(list, interpolated);
+        const D3D12_TEXTURE_COPY_LOCATION from{.pResource = image.image, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint = *image.footprint};
+        const D3D12_TEXTURE_COPY_LOCATION to{.pResource = interpolated, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        Transition(list, image.image, image.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Transition(list, interpolated, write, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyTextureRegion(&to, output_window->x, output_window->y, 0, &from, nullptr);
+        Transition(list, interpolated, D3D12_RESOURCE_STATE_COPY_DEST, write);
+        Transition(list, image.image, D3D12_RESOURCE_STATE_COPY_SOURCE, image.state);
+      } else {
+        fg_service::CopyColor(list, interpolated, write, image.image, image.state, 0, 0,
+            output_window->x, output_window->y, output_window->width, output_window->height);
+      }
+    }
+  }
+  if (separate_real) { copy_base(real, *real_window, real_outside); }
   submission::TrackUse(list, flags);
   submission::TrackUse(list, s.disable.Get());
   list->CopyBufferRegion(flags, 0, s.disable.Get(), image.image ? 0 : 4, sizeof(uint32_t));
