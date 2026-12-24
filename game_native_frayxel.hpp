@@ -306,7 +306,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       if (!*slot) {
         ID3D12Resource* image = nullptr;
         if (!CreateScratchTexture(s.device.Get(), window->width, window->height, src.Format, D3D12_RESOURCE_FLAG_NONE,
-                read, &image, L"NR Nexus Frayxel viewport")) return {};
+                read, &image, L"" NR_NEXUS_NAME " Frayxel viewport")) return {};
         slot->Attach(image);
       }
       group.crop = *slot;

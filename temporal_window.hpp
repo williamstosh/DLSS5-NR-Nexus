@@ -1055,6 +1055,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           } else {
             if (actual.dlss_rate && actual.dlss_rate->delivered > 1) actual.dlss_rate->delivered = 0;
             actual.generated_submitted = false;
+            if (native_frayxel) {
+              // The game's own warmup/discovery output is real, but the
+              // selected external producer has no completed group yet.
+              actual.generation_scheduled = false;
+              actual.consumed_input.reset();
+            }
           }
         } else {
           actual.dlss.reset();
