@@ -31,3 +31,16 @@ Steady 6× SDR GPU time (20 measured frames after warmup, identical alternating 
 At 4K, Standard spends about 0.464 ms on optical flow and 0.539 ms on five-phase composition; Balanced, 0.259 and 0.564 ms; Performance, 0.146 and 0.416 ms. The measured whole batch includes SDK history copy and other recorded work. It excludes source upload, readback, queue wait time, CPU submission, Streamline and monitor display. SDK internal images after all three slots are initialized: 181.5, 146.4 and 62.8 MiB respectively; excludes caller-owned input and output images. There is no implication that the complete game will see these same costs.
 
 Quality on this synthetic input is consistent with using Standard as the quality-first default, Balanced as a full-resolution reduced-cost profile and Performance as a half-resolution motion option. Game-scene visual comparison remains separate from this deterministic pixel oracle, and other GPUs require corresponding real-machine evidence.
+
+## Streamline display in a real game
+
+RTX 5090 D, Stray, DX11 Bridge, 3840 × 2160 HDR, one NR pass, Standard Frayxel. Complete physical base/interpolation groups were linked by Streamline markers, per-frame NVIDIA flip requests and display events. FPS and the 1% low describe the displayed frames, not application submissions.
+
+| Mode | Scene | Complete displayed groups | FPS / 1% low | P95 interval | Mean generation GPU time | Median PCL |
+|---|---|---:|---:|---:|---:|---:|
+| Fixed 3× | Still | 194 × (1 base + 2 generated) | 116.07 / 99.98 | 9.29 ms | 0.774 ms | 75.61 ms |
+| Fixed 3× | Camera pan | 69 × (1 + 2) | 116.07 / 65.00 | 9.66 ms | 0.864 ms | 58.45 ms |
+| Native Dynamic | Still | 291 × (1 + 1) | 116.06 / 99.35 | 9.20 ms | 0.544 ms | 40.33 ms |
+| Native Dynamic | Camera pan | 104 × (1 + 1) | 116.00 / 57.52 | 9.73 ms | 0.554 ms | 39.08 ms |
+
+The driver reported native Dynamic enabled and selected 2× throughout this capture. It is not a fixed-vs-Dynamic cost comparison: the fixed sample above generated a different number of frames per base. GPU timing covers completed SDK batches. PCL here is the matched input-to-base-display measurement, not GPU generation time or a click-to-photon measurement. Captures: `fixed3e`, `dynamic3a`.
