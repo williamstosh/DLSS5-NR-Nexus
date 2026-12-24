@@ -32,6 +32,68 @@ class ProtectedFilesTests(unittest.TestCase):
         with self.source.open("ab") as output:
             output.write(b"released")
 
+    def test_restorable_settings_allows_writes_replacement_and_new_config(self):
+        second = self.root / "settings.ini"
+        second.write_bytes(b"original settings")
+        absent = self.root / "NewPlayer" / "system.xml"
+        original_mtime = self.source.stat().st_mtime_ns
+        with guard.restorable_settings([self.source, second, absent], self.backups):
+            self.source.write_bytes(b"ordinary overwrite")
+            replacement = self.root / "settings.new"
+            replacement.write_bytes(b"atomic game update")
+            replacement.replace(second)
+            absent.parent.mkdir()
+            absent.write_bytes(b"created by game")
+            self.assertEqual(second.read_bytes(), b"atomic game update")
+        self.assertEqual(self.source.read_bytes(), self.payload)
+        self.assertEqual(self.source.stat().st_mtime_ns, original_mtime)
+        self.assertEqual(second.read_bytes(), b"original settings")
+        self.assertFalse(absent.exists())
+        self.assertTrue(absent.parent.is_dir())
+        after = json.loads((self.backups / "after.json").read_text())
+        self.assertTrue(all(e["restored"] for e in after))
+        self.assertFalse(after[1]["identity_same"])
+
+    def test_restorable_settings_restores_deleted_file_on_body_failure(self):
+        absent = self.root / "first.ini"
+        with self.assertRaisesRegex(RuntimeError, "body interrupted"):
+            with guard.restorable_settings([self.source, absent], self.backups):
+                self.source.unlink()
+                absent.write_bytes(b"created")
+                raise RuntimeError("body interrupted")
+        self.assertEqual(self.source.read_bytes(), self.payload)
+        self.assertFalse(absent.exists())
+        self.assertTrue(all(e["restored"] for e in
+                            json.loads((self.backups / "after.json").read_text())))
+
+    def test_restorable_settings_defers_restore_if_exit_confirmation_is_interrupted(self):
+        def interrupted():
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            with guard.restorable_settings([self.source], self.backups, before_restore=interrupted):
+                self.source.write_bytes(b"game still owns this file")
+        self.assertEqual(self.source.read_bytes(), b"game still owns this file")
+        manifest = json.loads((self.backups / "before.json").read_text())
+        self.assertEqual(Path(manifest[0]["backup_path"]).read_bytes(), self.payload)
+        self.assertFalse(json.loads((self.backups / "after.json").read_text())[0]["restored"])
+
+    def test_restorable_settings_preserves_backup_if_other_writer_prevents_restore(self):
+        writer = None
+        try:
+            with self.assertRaisesRegex(RuntimeError, "recovery incomplete"):
+                with guard.restorable_settings([self.source], self.backups):
+                    writer = self.source.open("wb")
+                    writer.write(b"concurrent changes")
+                    writer.flush()
+        finally:
+            if writer is not None:
+                writer.close()
+        self.assertEqual(self.source.read_bytes(), b"concurrent changes")
+        manifest = json.loads((self.backups / "before.json").read_text())
+        self.assertEqual(Path(manifest[0]["backup_path"]).read_bytes(), self.payload)
+        self.assertFalse(json.loads((self.backups / "after.json").read_text())[0]["restored"])
+
     def test_reads_allowed_writes_deletes_and_renames_denied(self):
         with ProtectedFiles([self.source], self.backups):
             self.assertEqual(self.source.read_bytes(), self.payload)

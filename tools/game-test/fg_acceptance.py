@@ -259,6 +259,26 @@ def verify_restoration(run, receipt, result):
                 raise RuntimeError('Runner-owned temporary script mod was not removed')
         elif file_sha256(entry['path']) != entry['sha256'].lower():
             raise RuntimeError('Protected original changed')
+    settings = run / 'restorable-settings'
+    if settings.exists():
+        before = json.loads((settings / 'before.json').read_text(encoding='utf-8'))
+        after = json.loads((settings / 'after.json').read_text(encoding='utf-8'))
+        restored = {e['path']: e for e in after}
+        if len(restored) != len(after) or len(before) != len(after):
+            raise RuntimeError('Incomplete configuration recovery record')
+        for entry in before:
+            path = Path(entry['path'])
+            key = str(path).replace('\\', '/').casefold()
+            if not restored.get(entry['path'], {}).get('restored'):
+                raise RuntimeError('Game configuration recovery not verified')
+            if entry['status'] == 'existing':
+                if file_sha256(entry['backup_path']) != entry['sha256'].lower():
+                    raise RuntimeError('Game configuration backup changed')
+                if key not in outer and file_sha256(path) != entry['sha256'].lower():
+                    raise RuntimeError('Game configuration original changed')
+            elif entry['status'] != 'absent' or (key not in outer and path.exists()):
+                raise RuntimeError('Game configuration absence not restored')
+        guard += before
     for entry in receipt['original_files'] + receipt.get('isolated_addons', []):
         key = str(Path(entry['path'])).replace('\\', '/').casefold()
         expected = retained.get(key, entry)

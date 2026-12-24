@@ -92,8 +92,10 @@ class MonitorTests(unittest.TestCase):
 
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        import guard
         self.stack.enter_context(mock.patch.dict(
-            sys.modules, guard=types.SimpleNamespace(ProtectedFiles=FakeProtectedFiles)))
+            sys.modules, guard=types.SimpleNamespace(ProtectedFiles=FakeProtectedFiles,
+                restorable_settings=guard.restorable_settings, snapshot_updates=guard.snapshot_updates)))
         self.popen = mock.Mock(side_effect=self.launch_worker)
         # Replace the module, not subprocess.Popen globally (other tests may need it).
         self.runner.subprocess = types.SimpleNamespace(
@@ -294,6 +296,35 @@ class MonitorTests(unittest.TestCase):
         final = self.run_and_read()
         self.assertEqual(final["result"], "failed")
         self.assert_recovered_under_guard()
+
+    def test_worker_failure_restores_writable_configuration_after_owned_game_exit(self):
+        config = Path(self.cfg['executable']).parent / 'ReShade.ini'
+        new_config = Path(self.cfg['profile']) / 'first.settings'
+        config.write_bytes(b'original contents')
+        self.cfg.update(steam_scene='window', lock_files=[], restorable_files=[str(config), str(new_config)],
+                        steam=str(self.root / "steam.exe"), app_id="1")
+        self.publish_owned = True
+        self.worker_result = None
+
+        def launch(*args, **kwargs):
+            config.write_bytes(b'normal settings persistent write')
+            new_config.write_bytes(b'first launch configuration')
+            return self.launch_worker(*args, **kwargs)
+
+        def stop(owner):
+            self.assertEqual(config.read_bytes(), b'normal settings persistent write')
+            self.assertTrue(new_config.exists())
+            self.stop_owned(owner)
+
+        self.popen.side_effect = launch
+        self.desktop.terminate.side_effect = stop
+        final = self.run_and_read()
+        self.assertEqual(final['result'], 'failed')
+        self.assert_recovered_under_guard()
+        self.assertEqual(config.read_bytes(), b'original contents')
+        self.assertFalse(new_config.exists())
+        self.assertTrue(all(entry['restored'] for entry in
+            json.loads((self.out / 'restorable-settings/after.json').read_text())))
 
     def test_timeout_stops_worker_and_owned_process_under_guard(self):
         self.publish_owned = True

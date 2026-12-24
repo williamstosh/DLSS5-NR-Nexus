@@ -183,10 +183,17 @@ def protected_game_files(cfg):
     if cfg.get('steam_scene'):
         return [Path(path) for path in cfg['lock_files']]
     profile = Path(cfg['profile'])
-    protected = [p for p in (profile / cfg['save_dir']).iterdir() if p.is_file()]
-    protected += list(profile.glob('*.settings*'))
-    protected += list(Path(cfg['executable']).parent.glob('*.ini'))
-    return protected
+    return [p for p in (profile / cfg['save_dir']).iterdir() if p.is_file()]
+
+
+def restorable_game_files(cfg):
+    if cfg.get('steam_scene'):
+        return [Path(path) for path in cfg.get('restorable_files', [])]
+    profile = Path(cfg['profile'])
+    binary = Path(cfg['executable']).parent
+    return list(dict.fromkeys([*profile.glob('*.settings*'), *binary.glob('*.ini'),
+                               binary / 'ReShade.ini']))
+
 
 def wait_for_fixture_exit(cfg, out, not_before=0):
     waiting = False
@@ -197,7 +204,8 @@ def wait_for_fixture_exit(cfg, out, not_before=0):
             continue
         try:
             if (not process_inventory(cfg['executable']) and not process_inventory('CrashReporter.exe')
-                    and (not cfg.get('luto_launcher') or not process_inventory(cfg['luto_launcher']))):
+                    and (not cfg.get('luto_launcher') or not process_inventory(cfg['luto_launcher']))
+                    and not any(process_inventory(path) for path in cfg.get('restore_wait_executables', []))):
                 return
         except Exception as error:
             # An unreadable inventory cannot authorize release of the locks.
@@ -322,26 +330,36 @@ def bg3_external_addon_config(cfg, out):
         dump(out / 'external-addon-restored.json', dict(path=str(path), sha256=sha(path), restored=True))
 
 @contextmanager
-def protected_game_run(cfg, out, protected):
-    from guard import ProtectedFiles, snapshot_updates
+def protected_game_run(cfg, out, protected, verify_exit=None):
+    from guard import ProtectedFiles, snapshot_updates, restorable_settings
 
+    restorable = restorable_game_files(cfg)
     fixture = cfg.get('update_preferences_fixture')
     if fixture:
         config, backup = Path(fixture['path']), Path(fixture['backup'])
-        protected.remove(config)
+        # This specific configuration belongs to the acceptance wrapper,
+        # which observes the test write before doing its own restoration.
+        restorable.remove(config)
         protected.append(backup)
+    overlap = set(protected) & set(restorable)
+    if overlap:
+        raise ValueError(f'Configuration cannot be both locked and restorable: {overlap}')
+    def before_restore():
+        if verify_exit is not None:
+            verify_exit()
+        launched = (out / 'startup-pending.json').exists() or (out / 'owned-process.json').exists()
+        if fixture or (launched and (restorable or cfg.get('luto_launcher'))):
+            wait_for_fixture_exit(cfg, out)
+
     with (bg3_external_addon_config(cfg, out), ProtectedFiles(protected, out / 'protected') as guard,
-          snapshot_updates(cfg.get('snapshot_files'), out / 'mutable-files')):
+          snapshot_updates(cfg.get('snapshot_files'), out / 'mutable-files'),
+          restorable_settings(restorable, out / 'restorable-settings', before_restore=before_restore)):
         if fixture:
             backup_entry = next(entry for entry in guard.manifest if Path(entry['path']) == backup)
             if (backup_entry['sha256'] != fixture['original_sha256']
                     or sha(independent_fixture_file(config)) != fixture['initial_sha256']):
                 raise ValueError('Update preferences fixture hash changed before launch')
-        try:
-            yield guard
-        finally:
-            if fixture or (cfg.get('luto_launcher') and (out / 'startup-pending.json').exists()):
-                wait_for_fixture_exit(cfg, out)
+        yield guard
 
 def resolve_target(game, platform, save, addon_absent_control=False, target_path=None, control_backend='script'):
     if not re.fullmatch(r'[a-z0-9-]+', game) or not re.fullmatch(r'[a-z0-9-]+', platform):
@@ -1839,7 +1857,8 @@ def finish_artifacts(out, final, *, collectors_stopped, game_exited, originals_r
     if not all(checks.values()):
         return output_lifecycle.finish_game_capture(out, status, **checks)
     retained = list(out.glob('hdr-*.png')) + list(out.glob('addon-menu-*.png'))
-    retained += [out / 'crash-evidence', out / 'hang-evidence', out / 'hang-evidence-manual', out / 'model-pair']
+    retained += [out / 'crash-evidence', out / 'hang-evidence', out / 'hang-evidence-manual',
+                 out / 'model-pair', out / 'restorable-settings']
     retained += [out / name for name in (
         'script-bridge-endpoint.json', 'script-bridge-state.json', 'script-log-start.json',
         'script-log-diagnostic.json', 'scriptslog-delta.txt') if (out / name).exists()]
@@ -1918,6 +1937,11 @@ def run_attempt(cfg, out):
     hang_capture_reason = None
     crashes_before = crash_reports(cfg)
     final = dict(result='failed', started=stamp())
+
+    def verify_restore_exit():
+        if child is not None and (not game_exited or not capture_process_stopped or child.poll() is None):
+            raise RuntimeError('Game configuration restoration deferred: process exit is unconfirmed')
+
     try:
         mod_lease, mod_files = stage_script_mod(
             cfg, source / 'mods' / 'modNRNexusTestBridge')
@@ -1927,7 +1951,7 @@ def run_attempt(cfg, out):
             dump(out / 'temporary-mod.json', dict(time=stamp(), name='modNRNexusTestBridge',
                 installed_by_runner=mod_lease.owned,
                 files=[dict(path=str(path), sha256=sha(path)) for path in mod_files]))
-        with protected_game_run(cfg, out, protected) as guard:
+        with protected_game_run(cfg, out, protected, verify_exit=verify_restore_exit) as guard:
             dump(out / 'protected-files.json', guard.manifest)
             freeze_logs(cfg, out / 'logs-before')
             crash_evidence.configurations(cfg, out / 'deployment-config')

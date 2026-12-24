@@ -57,17 +57,23 @@ class UpdatePreferencesFixtureTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             path.write_bytes(b'unexpected write')
 
-    def test_default_config_remains_read_only(self):
+    def test_default_config_is_writable_and_restored(self):
         with runner.protected_game_run(self.cfg, self.root / 'default', runner.protected_game_files(self.cfg)):
-            self.assert_write_denied(self.config)
+            self.config.write_bytes(b'game saved settings')
+            self.other.write_bytes(b'game saved add-on settings')
+            self.settings.write_bytes(b'game saved graphics')
+            self.assert_write_denied(self.save)
+        self.assertEqual(self.config.read_bytes(), b'test preferences\r\n')
+        self.assertTrue(all(path.read_bytes() == b'original bytes\r\n'
+                            for path in (self.other, self.settings, self.save)))
 
-    def test_only_fixture_writable_and_original_files_locked_until_process_exit(self):
+    def test_fixture_config_owned_by_wrapper_and_other_settings_restored_after_exit(self):
         self.cfg['update_preferences_fixture'] = self.validate()
         out = self.root / 'attempt'
         observations = iter([[], [{'ProcessId': 42}], [], []])
 
         def inventory(_):
-            for path in self.protected:
+            for path in (self.backup, self.save):
                 self.assert_write_denied(path)
             return next(observations)
 
@@ -75,8 +81,10 @@ class UpdatePreferencesFixtureTests(unittest.TestCase):
               mock.patch.object(runner.time, 'sleep') as sleep,
               mock.patch('builtins.print')):
             with runner.protected_game_run(self.cfg, out, runner.protected_game_files(self.cfg)) as guard:
-                self.assertEqual({Path(entry['path']) for entry in guard.manifest}, set(self.protected))
+                self.assertEqual({Path(entry['path']) for entry in guard.manifest}, {self.backup, self.save})
                 self.config.write_bytes(b'flushed preferences\r\n')
+                self.other.write_bytes(b'game updated settings')
+                self.settings.write_bytes(b'game updated graphics')
             sleep.assert_called_once_with(2)
         self.assertEqual(self.config.read_bytes(), b'flushed preferences\r\n')
         self.assertTrue(all(path.read_bytes() == b'original bytes\r\n' for path in self.protected))

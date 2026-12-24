@@ -385,6 +385,38 @@ class CaptureScriptVerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'cleanup was not verified'):
                 fg_acceptance.verify_restoration(run, receipt, result)
 
+    def test_restoration_checks_writable_configuration_receipts(self):
+        with tempfile.TemporaryDirectory(dir=fg_acceptance.ROOT / 'tmp') as directory:
+            root = Path(directory)
+            run = root / 'run'
+            run.mkdir()
+            settings = run / 'restorable-settings'
+            settings.mkdir()
+            path, absent = root / 'settings.ini', root / 'new.ini'
+            backup = settings / 'original.bin'
+            path.write_bytes(b'original')
+            backup.write_bytes(b'original')
+            record = [dict(path=str(path), backup_path=str(backup), status='existing',
+                           sha256=hashlib.sha256(b'original').hexdigest()),
+                      dict(path=str(absent), status='absent')]
+            fg_acceptance.dump(run / 'protected-files.json', [])
+            fg_acceptance.dump(settings / 'before.json', record)
+            fg_acceptance.dump(settings / 'after.json', [dict(path=e['path'], restored=True) for e in record])
+            receipt = dict(restored=True, original_files=[])
+            result = dict(guard='verified_original_hashes_and_released')
+            self.assertEqual(len(fg_acceptance.verify_restoration(run, receipt, result)), 2)
+            absent.write_bytes(b'not removed')
+            with self.assertRaisesRegex(RuntimeError, 'absence not restored'):
+                fg_acceptance.verify_restoration(run, receipt, result)
+            absent.unlink()
+            path.write_bytes(b'not restored')
+            with self.assertRaisesRegex(RuntimeError, 'original changed'):
+                fg_acceptance.verify_restoration(run, receipt, result)
+            path.write_bytes(b'original')
+            fg_acceptance.dump(settings / 'after.json', [dict(path=e['path'], restored=False) for e in record])
+            with self.assertRaisesRegex(RuntimeError, 'recovery not verified'):
+                fg_acceptance.verify_restoration(run, receipt, result)
+
     def make_run(self, root):
         run = root / 'run'
         run.mkdir()

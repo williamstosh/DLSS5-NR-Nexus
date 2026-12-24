@@ -28,7 +28,9 @@ PROFILES = {
         "app_id": "1174180", "install_dir": "Red Dead Redemption 2", "exe": "RDR2.exe",
         "scenes": ("window",),
         "documents_dir": "Rockstar Games/Red Dead Redemption 2",
-        "document_patterns": ("Settings/system.xml", "Profiles/*/ProfileSettings", "Profiles/*/SRDR*"),
+        "document_patterns": ("Profiles/*/SRDR*",),
+        "document_config_paths": ("Settings/system.xml",),
+        "document_config_patterns": ("Profiles/*/ProfileSettings",),
         "snapshot_patterns": ("Profiles/*/cfg.dat", "Profiles/*/cloudsave*.dat", "Profiles/*/Player"),
     },
     "skyrim-se": {
@@ -36,7 +38,9 @@ PROFILES = {
         "direct_steam_environment": True, "direct_window_titles": ("skyrim", "skyrim special edition",
                                                                   "the elder scrolls v: skyrim special edition"),
         "scenes": ("window",), "documents_dir": "My Games/Skyrim Special Edition",
-        "document_patterns": ("*.ini", "Saves/*.ess", "Saves/*.skse", "Saves/*.bak"),
+        "document_patterns": ("Saves/*.ess", "Saves/*.skse", "Saves/*.bak"),
+        "document_config_paths": ("Skyrim.ini", "SkyrimPrefs.ini"),
+        "document_config_patterns": ("*.ini",),
     },
     "cyberpunk2077": {
         "app_id": "1091500", "install_dir": "Cyberpunk 2077", "exe": "bin/x64/Cyberpunk2077.exe",
@@ -919,7 +923,9 @@ def resolve_target(args):
         raise FileNotFoundError("Registered Steam executable missing")
     install, exe, manifest, build_id = discover_install(steam, profile)
     binary = exe.parent
-    protected = [str(path) for path in sorted(binary.glob("*.ini"))]
+    protected = []
+    restorable = list(dict.fromkeys(str(path) for path in
+                    [*sorted(binary.glob("*.ini")), binary / "ReShade.ini"]))
     savedir = (Path(os.environ["LOCALAPPDATA"]) / profile["save_dir"]
                if profile.get("save_dir") else None)
     save_glob = profile.get("save_glob", "*/Slots/Slot_*/Data.sav")
@@ -963,7 +969,7 @@ def resolve_target(args):
     cfg = dict(game=args.game, platform="steam", steam_scene=args.scene, app_id=profile["app_id"],
                control_backend="desktop", scenario="smoke", executable=str(exe), install=str(install),
                steam=str(steam / "steam.exe"), steam_args=args.launch_arg, steam_build_id=build_id,
-               manifest_sha256=runner.sha(manifest), lock_files=protected,
+               manifest_sha256=runner.sha(manifest), lock_files=protected, restorable_files=restorable,
                logs=["ReShade.log", "OptiScaler.log", "RenoDX-DLSS5-crash.log"],
                required_module=primary, addon_sha256=expected[primary], module_sha256=expected,
                candidate_dir=str(args.candidate_dir.resolve()) if args.candidate_dir else None,
@@ -981,7 +987,8 @@ def resolve_target(args):
             raise ValueError("The Bridge Curse profile supplies its fixed renderer argument")
         cfg["steam_args"] = list(profile["steam_arguments"])
         settings = Path(os.environ["LOCALAPPDATA"]) / "TBC/Saved/Config/WindowsNoEditor"
-        cfg["lock_files"].extend(str(path) for path in sorted(settings.glob("*.ini")))
+        cfg["restorable_files"].extend(str(path) for path in
+                    [*sorted(settings.glob("*.ini")), settings / "GameUserSettings.ini", settings / "Engine.ini"])
         if savedir is not None:
             cloud_index = savedir / "steam_autocloud.vdf"
             if cloud_index.is_file():
@@ -1024,6 +1031,19 @@ def resolve_target(args):
         game_documents = documents / profile["documents_dir"]
         cfg["lock_files"].extend(str(path) for pattern in profile["document_patterns"]
                                  for path in sorted(game_documents.glob(pattern)) if path.is_file())
+        cfg["restorable_files"].extend(str(game_documents / path)
+                                       for path in profile.get("document_config_paths", ()))
+        cfg["restorable_files"].extend(str(path) for pattern in profile.get("document_config_patterns", ())
+                                       for path in sorted(game_documents.glob(pattern)) if path.is_file())
+        if args.game == "rdr2":
+            # Rockstar can write ProfileSettings during the post-game cloud
+            # sync, after RDR2.exe itself has exited.
+            launcher = install / "PlayRDR2.exe"
+            if launcher.is_file():
+                cfg["restore_wait_executables"] = [str(launcher)]
+            cfg["restorable_files"].extend(str(path / "ProfileSettings")
+                                           for path in sorted((game_documents / "Profiles").glob("*"))
+                                           if path.is_dir())
         if "snapshot_patterns" in profile:
             cfg["snapshot_files"] = [str(path) for pattern in profile["snapshot_patterns"]
                                      for path in sorted(game_documents.glob(pattern)) if path.is_file()]
@@ -1035,9 +1055,7 @@ def resolve_target(args):
         game_dir = Path("CD Projekt Red/Cyberpunk 2077")
         settings = Path(os.environ["LOCALAPPDATA"]) / game_dir / "UserSettings.json"
         save_tree = Path(os.environ["USERPROFILE"]) / "Saved Games" / game_dir
-        if not settings.is_file() or not save_tree.is_dir():
-            raise ValueError("Cyberpunk 2077 settings or save directory missing")
-        cfg["lock_files"].append(str(settings))
+        cfg["restorable_files"].append(str(settings))
         cfg["lock_files"].extend(str(path) for path in sorted(save_tree.rglob("*")) if path.is_file())
     if args.game == "luto":
         if args.launch_arg:
@@ -1049,7 +1067,7 @@ def resolve_target(args):
         if not saves or not all((settings / name).is_file() for name in ("GameUserSettings.ini", "Engine.ini")):
             raise ValueError("Luto requires existing user saves and configuration")
         cfg.update(luto_launcher=str(launcher), luto_settings=str(settings))
-        cfg["lock_files"].extend(str(path) for path in sorted(settings.glob("*.ini")))
+        cfg["restorable_files"].extend(str(path) for path in sorted(settings.glob("*.ini")))
         cfg["lock_files"].extend(str(path) for path in sorted(savedir.iterdir())
                                  if path.is_file() and path not in saves)
     if args.game == "bg3-vulkan":
@@ -1063,11 +1081,11 @@ def resolve_target(args):
             raise ValueError("BG3 registered launcher escaped its Steam installation")
         data = Path(os.environ["LOCALAPPDATA"]) / "Larian Studios/Baldur's Gate 3"
         profiles = data / "PlayerProfiles"
-        graphics = (data / "graphicSettings.lsx").resolve(strict=True)
+        graphics = data / "graphicSettings.lsx"
         cfg.update(bg3_launcher=str(launcher), bg3_profiles=str(profiles),
                    bg3_steam_logs={name: value["path"] for name, value in bg3_steam.log_start(cfg["steam"]).items()},
                    startup_timeout=55, load_timeout=66, run_timeout=198 + args.capture_seconds)
-        cfg["lock_files"].append(str(graphics))
+        cfg["restorable_files"].append(str(graphics))
         saves = sorted(profiles.glob("*/Savegames/Story/*/*.lsv"))
         if args.scene == "continue-save":
             selected = args.save_name
@@ -1110,7 +1128,8 @@ def resolve_target(args):
             raise ValueError("Mafia's installed player-save files are missing")
         modules = [binary / name for name in ("dxgi.dll", "renodx-mafiade.addon64", "nvngx_dlssnr.dll")
                    if (binary / name).is_file()]
-        cfg["lock_files"].extend(str(path) for path in [*saves, *modules])
+        cfg["restorable_files"].extend(str(path) for path in saves if path.suffix.casefold() == ".cfg")
+        cfg["lock_files"].extend(str(path) for path in [*saves, *modules] if path.suffix.casefold() != ".cfg")
         cfg.update(startup_timeout=55, run_timeout=90 + args.capture_seconds)
     if args.game == "forest":
         import forest_scene
@@ -1119,9 +1138,10 @@ def resolve_target(args):
         settings = source / "SonsGameSettings.cfg"
         save_tree = source / "Saves"
         saves = sorted(path for path in save_tree.rglob("*") if path.is_file())
-        if not settings.is_file() or not saves:
+        if args.scene != "window" and (not settings.is_file() or not saves):
             raise ValueError("Forest installed settings or protected save tree missing")
-        cfg["lock_files"].extend(str(path) for path in [settings, *saves])
+        cfg["restorable_files"].append(str(settings))
+        cfg["lock_files"].extend(str(path) for path in saves)
         cfg.update(forest_save_root=str(save_tree), forest_engine_log=str(source / "Player.log"),
                    load_timeout=115, run_timeout=205 + args.capture_seconds)
         if args.scene == "day-00":
@@ -1140,8 +1160,7 @@ def resolve_target(args):
         source = Path(os.environ["LOCALAPPDATA"]) / "Pal7/Saved"
         config = source / "Config/WindowsNoEditor/GameUserSettings.ini"
         cfg.update(pal7_engine_log=str(source / "Logs/Pal7.log"), startup_timeout=70)
-        if config.is_file():
-            cfg["lock_files"].append(str(config))
+        cfg["restorable_files"].append(str(config))
         if args.scene == "continue-103":
             save = pal7_scene.latest_continue_save(savedir)
             reference_dir = args.reference_dir or runner.ROOT / ".local/game-test/pal7-reference"
@@ -1156,6 +1175,7 @@ def resolve_target(args):
     if args.capture_script:
         script = runner.capture_script_path(args.capture_script)
         cfg.update(capture_script=str(script), capture_script_sha256=runner.sha(script))
+    cfg["restorable_files"] = list(dict.fromkeys(cfg["restorable_files"]))
     return cfg
 
 

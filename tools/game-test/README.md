@@ -4,6 +4,8 @@
 
 ## 按游戏选择入口
 
+公共 runner 先备份并核对实际已知的游戏配置（含游戏目录 INI），允许游戏及 ReShade 正常保存、替换配置和首次生成缺失配置，保留现有存档、插件及固定场景输入的原保护。退出本次游戏、worker 和采集进程后恢复原配置内容及时间；原先不存在的已登记配置恢复为不存在。启动／退出异常沿用所属进程恢复流程，未确认退出或存在其他写入者时保留备份、报告恢复未完成。每次运行的 restorable-settings/before.json、after.json 和 backup/ 记录原始及恢复结果，protected-files.json 仍记录只读锁定的文件。云同步元数据单独观察，不强制回写。
+
 采用 `-applaunch` 和本次随机标识启动时，须能读取 Steam 的 `console_log.txt`。启动到期时若 Steam 仍在处理同一请求，worker 和 watchdog 单独计算准备时间，最多自动等待 300 秒。查看 `startup-pending.json` 的 `steam_preparation`。超限或已识别请求的归属不明时，父进程保持文件保护、继续复核并提示 `HUMAN_INTERVENTION_REQUIRED`，见 `steam-intervention-required.json`。若日志持续不可读且无法核实子进程，保护会持续到人工介入，请勿终止 runner。日志中的操作进度不能作为游戏进程归属凭据。直接创建子进程的入口沿用原时限。
 
 - **赛博朋克 2077 Steam**：`./tools/game-test/run-steam-game.ps1 -Game cyberpunk2077 -Scene window -Preflight`。
@@ -12,7 +14,7 @@
   已实测预检、窗口及插件加载、启动采集、正常退出与文件恢复核验。若 REDEngine 报告队列新出现本次进程的崩溃目录，结果记为失败，`crashes` 仅记录目录名。
 - **巫师3 Steam／DX12**：继续使用下文的 `tools/run-game-test.ps1` 或 `tools/run-fg-acceptance.ps1`。
   支持精确存档、脚本桥进场、指定时段自动采集和受保护退出。
-- **RDR2 / Skyrim Special Edition（Steam 窗口）**：分别用 `./tools/game-test/run-steam-game.ps1 -Game rdr2 -Scene window -Preflight` 或 `-Game skyrim-se`，预检通过后移除 `-Preflight`。须已按测试计划部署候选；RDR2 经 Steam 启动并验证启动标记，Skyrim SE 从正在运行的 Steam 环境直接启动并绑定 `SkyrimSE.exe`。只验证游戏窗口和候选模块，不代表已进档或已验证 NR。沿用受保护流程，备份核对已存在的游戏配置与存档；不变更普通缓存目录。RDR2 锁定 `system.xml`、`ProfileSettings` 与已有 `SRDR*` 剧情存档。`cfg.dat`、`cloudsave*.dat`、`Player` 允许 Rockstar 更新；启动前的副本及退出时的哈希核对在该次运行的 `mutable-files/`，不自动回写旧版本。
+- **RDR2 / Skyrim Special Edition（Steam 窗口）**：分别用 `./tools/game-test/run-steam-game.ps1 -Game rdr2 -Scene window -Preflight` 或 `-Game skyrim-se`，预检通过后移除 `-Preflight`。须已按测试计划部署候选；RDR2 经 Steam 启动并验证启动标记，Skyrim SE 从正在运行的 Steam 环境直接启动并绑定 `SkyrimSE.exe`。只验证游戏窗口和候选模块，不代表已进档或已验证 NR。沿用受保护流程，备份核对已存在的游戏配置与存档；不变更普通缓存目录。RDR2 允许正常写入 `system.xml`、`ProfileSettings`，确认游戏及已登记的 PlayRDR2.exe 同步进程退出后恢复；已有 `SRDR*` 剧情存档仍锁定保护。`cfg.dat`、`cloudsave*.dat`、`Player` 允许 Rockstar 更新；启动前的副本及退出时的哈希核对在该次运行的 `mutable-files/`，不自动回写旧版本。
 - **Stray Steam／DX11**：使用 [run-steam-game.ps1](run-steam-game.ps1)。它将原先成功的
   Steam 直发启动参数和死城视觉导航迁入同一套保护／采集流程。`window` 验证本次实际启动、
   前台窗口和模块绑定，不操作菜单。`dead-city` 进入死城一档，`inside-wall-slot-2` 进入墙内二档。
@@ -697,7 +699,7 @@ NR 编辑复用静态对照使用 PowerShell 入口的 `-NrEditReuse 0|1`（逐�
 
 直接 wrapper 入口可省略 -Python；工具会优先使用仓库的 .local/game-compare-venv/Scripts/python.exe，并忽略 WindowsApps 占位符，也可显式用 -Python $pythonPath -TargetPath 指定目标配置。-OutputRoot 指定输出目录，-RestoreInstallation 控制完整恢复。普通 smoke／menu／calibrate 入口为 tools/run-game-test.ps1，继续接受原 -Game/-Platform/-Scenario/-Save/-CaptureHoldSeconds/-Retries/-Preflight 参数，需要自动采集时附加 -CaptureScript 指向 tools/ 或 tmp/ 下的 Python 脚本。-Preflight 解析目标并打印本地配置；默认脚本后端不构建 OCR，也不启动或安装游戏。
 
-在线更新偏好落盘验收使用 `tools/run-fg-acceptance.ps1 -UpdatePreferencesPath <本仓库 tmp/ 或 artifacts/ 下的 JSON> -RestoreInstallation`，并传入本轮正常游戏测试参数。JSON 包含 `AutoCheck`、`DownloadDirectory` 和 `NextAutoCheckUtc`。ReShade 在原路径保存本轮临时 `ReShade.ini`，原件备份、存档及其他受保护配置持只读共享锁。游戏和崩溃报告器退出后，`acceptance-*/receipt.json` 的 `update_preferences.test_configuration` 记录保存后的更新段和整份临时配置 SHA-256，随后 wrapper 恢复并校验原文件。
+在线更新偏好落盘验收使用 `tools/run-fg-acceptance.ps1 -UpdatePreferencesPath <本仓库 tmp/ 或 artifacts/ 下的 JSON> -RestoreInstallation`，并传入本轮正常游戏测试参数。JSON 包含 `AutoCheck`、`DownloadDirectory` 和 `NextAutoCheckUtc`。ReShade 在原路径保存本轮临时 `ReShade.ini`，原件备份及存档持只读共享锁；其他普通配置允许正常写入并在退出后恢复。游戏和崩溃报告器退出后，`acceptance-*/receipt.json` 的 `update_preferences.test_configuration` 记录保存后的更新段和整份临时配置 SHA-256，随后 wrapper 恢复并校验原文件。
 
 `-IsolateOverlayKey` 将本轮 ReShade 叠加层热键临时切到 F7，并在结束后恢复。游戏菜单、存档和退出由脚本桥处理；采集脚本需要开关叠加层时使用对应热键，并在完成采集前确认面板已关闭。
 

@@ -1,8 +1,9 @@
-"""Windows file protection for explicitly enumerated, existing files.
+"""Windows protection and restoration for explicitly enumerated game files.
 
 Only listed files are protected. Callers must keep their parent directories
-stable and stop game processes before leaving the context. Backups are never
-automatically restored; partial backups are retained if setup fails.
+stable and stop game processes before leaving either context. ProtectedFiles
+preserves immutable input; restorable_settings permits ordinary game writes
+and restores the original configuration. Partial backups survive failures.
 """
 
 import ctypes
@@ -16,6 +17,9 @@ import stat
 
 
 GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+DELETE = 0x00010000
+CREATE_NEW = 1
 FILE_SHARE_READ = 0x00000001
 FILE_SHARE_WRITE = 0x00000002
 FILE_SHARE_DELETE = 0x00000004
@@ -59,6 +63,18 @@ if os.name == "nt":
                                 wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
                                 ctypes.c_void_p]
     _kernel.ReadFile.restype = wintypes.BOOL
+    _kernel.WriteFile.argtypes = _kernel.ReadFile.argtypes
+    _kernel.WriteFile.restype = wintypes.BOOL
+    _kernel.SetEndOfFile.argtypes = [wintypes.HANDLE]
+    _kernel.SetEndOfFile.restype = wintypes.BOOL
+    _kernel.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    _kernel.FlushFileBuffers.restype = wintypes.BOOL
+    _kernel.SetFileTime.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                   ctypes.POINTER(wintypes.FILETIME)]
+    _kernel.SetFileTime.restype = wintypes.BOOL
+    _kernel.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                  ctypes.c_void_p, wintypes.DWORD]
+    _kernel.SetFileInformationByHandle.restype = wintypes.BOOL
 
 
 def _plain_path(path, *, file=False):
@@ -251,3 +267,145 @@ class ProtectedFiles:
         finally:
             self._release()
         return False
+
+def _config_handle(path, access, disposition):
+    # Restoration is performed through the verified, exclusive file handle,
+    # never through a path reopened after an independent hash check.
+    _plain_path(path)
+    handle = _kernel.CreateFileW(str(path), access, 0, None, disposition,
+                                 FILE_FLAG_OPEN_REPARSE_POINT, None)
+    if handle == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = _FileInfo()
+        if not _kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if info.attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) or info.links != 1:
+            raise ValueError(f"Expected an independent plain game configuration: {path}")
+        _plain_path(path, file=True)
+        return handle
+    except BaseException:
+        _kernel.CloseHandle(handle)
+        raise
+
+
+def _restore_config(entry):
+    path = _plain_path(entry["path"])
+    exists = path.exists()
+    if entry["status"] == "absent":
+        if exists:
+            handle = _config_handle(path, DELETE | GENERIC_READ, OPEN_EXISTING)
+            try:
+                # Mark the identity we actually hold, not a subsequent
+                # pathname that another process might have replaced.
+                observed, _ = _stream(handle)
+                delete = ctypes.c_ubyte(1)
+                if not _kernel.SetFileInformationByHandle(handle, 4, ctypes.byref(delete), 1):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                _kernel.CloseHandle(handle)
+            if path.exists():
+                raise RuntimeError(f"New configuration was recreated during recovery: {path}")
+        else:
+            observed = None
+        return dict(path=str(path), observed_sha256=observed, restored=True, status="absent")
+
+    backup = Path(entry["backup_path"])
+    if _backup_hash(backup) != entry["sha256"] or backup.stat().st_size != entry["size"]:
+        raise RuntimeError(f"Game configuration backup changed: {backup}")
+    if not exists:
+        # The configuration and its directory existed before this run.
+        # Recreate only that original path if the game removed it.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _plain_path(path.parent)
+    handle = _config_handle(path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING if exists else CREATE_NEW)
+    try:
+        observed, size = _stream(handle)
+        if (observed, size) != (entry["sha256"], entry["size"]):
+            if not _kernel.SetFilePointerEx(handle, 0, None, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+            with backup.open("rb") as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    count = wintypes.DWORD()
+                    if (not _kernel.WriteFile(handle, chunk, len(chunk), ctypes.byref(count), None)
+                            or count.value != len(chunk)):
+                        raise OSError(f"Could not restore all configuration bytes: {path}")
+            if not _kernel.SetEndOfFile(handle) or not _kernel.FlushFileBuffers(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        if _stream(handle) != (entry["sha256"], entry["size"]):
+            raise RuntimeError(f"Configuration restoration hash mismatch: {path}")
+        # FILETIME is a 100 ns offset from 1601, not the POSIX epoch.
+        written = entry["mtime_ns"] // 100 + 116444736000000000
+        ft = wintypes.FILETIME(written & 0xffffffff, written >> 32)
+        if not _kernel.SetFileTime(handle, None, None, ctypes.byref(ft)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _FileInfo()
+        if not _kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if ((info.written.dwHighDateTime << 32) | info.written.dwLowDateTime) != written:
+            raise RuntimeError(f"Configuration restoration timestamp mismatch: {path}")
+    finally:
+        _kernel.CloseHandle(handle)
+    current = path.stat()
+    return dict(path=str(path), observed_sha256=observed, restored=True, status="restored",
+                identity_same=(current.st_dev, current.st_ino) == tuple(entry["identity"]))
+
+
+@contextmanager
+def restorable_settings(paths, directory, before_restore=None):
+    """Back up explicitly identified game settings; permit normal game writes.
+
+    Unlike mutable cloud/launcher metadata, these settings are restored to the
+    exact pre-run contents (or absence). The caller owns process exit recovery.
+    """
+    if not paths:
+        try:
+            yield
+        finally:
+            if before_restore is not None:
+                before_restore()
+        return
+    directory = _plain_path(directory)
+    directory.mkdir(parents=True, exist_ok=False)
+    paths = list(dict.fromkeys(_plain_path(p) for p in paths))
+    existing = []
+    absent = []
+    for path in paths:
+        try:
+            info = _plain_path(path, file=True).stat()
+        except FileNotFoundError:
+            absent.append(dict(path=str(path), status="absent"))
+            continue
+        if info.st_nlink != 1:
+            raise ValueError(f"Expected an independent game configuration: {path}")
+        existing.append(path)
+    # The original read locks are held only during this verified snapshot.
+    with ProtectedFiles(existing, directory / "backup") as snapshot:
+        entries = []
+        for item in snapshot.manifest:
+            info = Path(item["path"]).stat()
+            entries.append(dict(item, status="existing", mtime_ns=info.st_mtime_ns,
+                                identity=[info.st_dev, info.st_ino]))
+        entries += absent
+        (directory / "before.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
+    try:
+        yield
+    finally:
+        try:
+            if before_restore is not None:
+                before_restore()
+        except BaseException as error:
+            pending = [dict(path=item["path"], restored=False, error=repr(error)) for item in entries]
+            (directory / "after.json").write_text(json.dumps(pending, indent=2), encoding="utf-8")
+            raise
+        results = []
+        errors = []
+        for item in entries:
+            try:
+                results.append(_restore_config(item))
+            except Exception as error:
+                results.append(dict(path=item["path"], restored=False, error=repr(error)))
+                errors.append(error)
+        (directory / "after.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+        if errors:
+            raise RuntimeError(f"Game configuration recovery incomplete; originals: {directory}") from errors[0]

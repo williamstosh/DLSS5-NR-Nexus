@@ -61,10 +61,12 @@ class SteamLaunchTests(unittest.TestCase):
                 self.assertEqual(cfg["executable"], str(exe))
                 self.assertEqual(cfg["steam_args"], [])
                 self.assertFalse(cfg.get("direct_steam_environment"))
-                self.assertCountEqual(cfg["lock_files"], list(map(str, protected)))
+                self.assertCountEqual(cfg["lock_files"], list(map(str, [
+                    slot / "sav.dat", slot / "metadata.9.json", binary / "renodx-dlss5.addon64"])))
+                self.assertCountEqual(cfg["restorable_files"], list(map(str, [settings, binary / "ReShade.ini"])))
                 settings.unlink()
-                with self.assertRaisesRegex(ValueError, "settings"):
-                    steam_game.resolve_target(args)
+                fresh = steam_game.resolve_target(args)
+                self.assertIn(str(settings), fresh["restorable_files"])
 
     def test_rdr2_and_skyrim_window_profiles_bind_the_game_and_protect_existing_user_files(self):
         cases = [("rdr2", "1174180", "Red Dead Redemption 2", "RDR2.exe", "Rockstar Games/Red Dead Redemption 2",
@@ -76,8 +78,14 @@ class SteamLaunchTests(unittest.TestCase):
                 root = Path(temporary)
                 steam, docs = root / "Steam", root / "Redirected Documents"
                 binary = steam / "steamapps/common" / install_dir
-                protected = [binary / "renodx-dlss5.addon64", binary / "ReShade.ini",
-                             *(docs / docs_dir / relative for relative in files)]
+                locked = [binary / "renodx-dlss5.addon64",
+                          *(docs / docs_dir / relative for relative in files
+                            if relative.endswith(("SRDR30000", ".ess", ".skse")))]
+                settings = [binary / "ReShade.ini",
+                            *(docs / docs_dir / relative for relative in files
+                              if relative.endswith(("system.xml", "ProfileSettings", ".ini")))]
+                new_config = docs / docs_dir / "Skyrim.ini" if game == "skyrim-se" else None
+                protected = locked + settings
                 mutable = ([docs / docs_dir / "Profiles/test" / name for name in
                             ("cfg.dat", "cloudsavedata.dat", "cloudsavebackup.dat", "Player")] if game == "rdr2" else [])
                 cache = docs / docs_dir / "Settings/cache.bin"
@@ -94,21 +102,26 @@ class SteamLaunchTests(unittest.TestCase):
                 self.assertEqual(cfg["executable"], str(binary / exe))
                 self.assertEqual(cfg["app_id"], app_id)
                 self.assertEqual(bool(cfg.get("direct_steam_environment")), game == "skyrim-se")
-                self.assertCountEqual(cfg["lock_files"], list(map(str, protected)))
+                self.assertCountEqual(cfg["lock_files"], list(map(str, locked)))
+                self.assertCountEqual(cfg["restorable_files"],
+                                      list(map(str, settings + ([new_config] if new_config else []))))
                 self.assertCountEqual(cfg.get("snapshot_files", []), list(map(str, mutable)))
                 self.assertEqual(steam_game.PROFILES[game]["scenes"], ("window",))
                 if mutable:
                     out = root / "run"
                     # A running launcher may have a writable handle even before the game starts.
-                    with mutable[0].open("ab") as launcher, steam_game.runner.protected_game_run(cfg, out, protected):
+                    with mutable[0].open("ab") as launcher, steam_game.runner.protected_game_run(cfg, out, locked):
                         launcher.write(b"new"); launcher.flush()
                         new_index = mutable[1].with_suffix(".new")
                         new_index.write_bytes(b"new index")
                         new_index.replace(mutable[1])
                         mutable[2].unlink()
-                        for original in protected:
+                        for original in locked:
                             with self.assertRaises(PermissionError):
                                 original.open("ab").close()
+                        for setting in settings:
+                            setting.write_bytes(b"game writes normally")
+                    self.assertTrue(all(p.read_bytes() == b"" for p in settings))
                     before = json.loads((out / "mutable-files/before.json").read_bytes())
                     self.assertTrue(all(Path(e["backup_path"]).read_bytes() == b"" for e in before))
                     after = {Path(e["path"]): e["status"] for e in
