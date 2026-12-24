@@ -17,6 +17,7 @@
 #include "dlss_mfg_live_rate.hpp"
 #include "legacy_xefg_handoff.hpp"
 #include "dlss_mfg_xefg.hpp"
+#include "frayxel_stream.hpp"
 #include "standalone_xefg_present_adapter.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dlss_mfg {
@@ -38,9 +39,9 @@ class Window {
          WindowRead<uint32_t> read_rate,
          std::shared_ptr<sl_output::Session::OutputEvidence> evidence = {}, void* resolve_context = nullptr,
          std::shared_ptr<sdk::Runtime> xefg = {}, sdk::tensor::NativeInterface native = nullptr,
-         bool tensor_requested = false, std::shared_ptr<WindowLifecycle> lifecycle = {})
+         bool tensor_requested = false, std::shared_ptr<WindowLifecycle> lifecycle = {}, int frayxel_quality = -1)
       : session_(std::move(session)), resolve_(resolve), resolve_context_(resolve_context), startup_multiplier_(interpolations + 1),
-        read_rate_(read_rate), output_evidence_(std::move(evidence)), xefg_(std::move(xefg)), native_(native), lifecycle_(std::move(lifecycle)) {
+        read_rate_(read_rate), output_evidence_(std::move(evidence)), xefg_(std::move(xefg)), native_(native), lifecycle_(std::move(lifecycle)), frayxel_quality_(frayxel_quality) {
     live_rate_.status.tensor_requested = xefg_ && tensor_requested;
   }
 
@@ -73,7 +74,7 @@ class Window {
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(queue_->GetDevice(IID_PPV_ARGS(&device_))) || FAILED(info.factory->QueryInterface(IID_PPV_ARGS(&factory)))
         || FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))
-        || !buffers_->processor.Initialize(device_.Get(), shader)) return WindowResult::FAILED;
+        || (frayxel_quality_ < 0 && !buffers_->processor.Initialize(device_.Get(), shader))) return WindowResult::FAILED;
     for (auto& slot : buffers_->slots) {
       slot.inputs.reserve(7);
       if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
@@ -81,14 +82,24 @@ class Window {
                                                IID_PPV_ARGS(&slot.commands)))
           || FAILED(slot.commands->Close())) return WindowResult::FAILED;
     }
+    if (frayxel_quality_ >= 0) {
+      if (!info.library_path || xefg_) return WindowResult::INVALID_INPUT;
+      frayxel_ = std::make_unique<frayxel::Stream>();
+      const auto path = std::filesystem::path(info.library_path).parent_path() / L"frayxel" / L"frayxel_d3d12.dll";
+      if (!frayxel_->Initialize(queue_.Get(), path, frayxel_quality_, native_)) return WindowResult::FAILED;
+    }
     ComPtr<IDXGISwapChain1> proxy;
     const auto hr = session_->Create(factory.Get(), queue_.Get(), info.window, info.description, info.fullscreen,
                                      restrict_output, &proxy);
     if (FAILED(hr) || FAILED(proxy.As(&chain_))) return WindowResult::FAILED;
     maximum_ = session_->host.MaximumInterpolations();
     if (xefg_) maximum_ = std::min(maximum_, XeFgModel::Capacity(*xefg_));
+    if (frayxel_) {
+      if (FAILED(session_->host.PrepareColorOnly())) return WindowResult::FAILED;
+      maximum_ = std::min(maximum_, frayxel_->Capacity());
+    }
     startup_multiplier_ = session_->ConfiguredMultiplier(startup_multiplier_, maximum_);
-    if (session_->provider.NativeInference() == static_cast<bool>(xefg_) || startup_multiplier_ - 1 > maximum_
+    if (session_->provider.NativeInference() == (xefg_ != nullptr || frayxel_ != nullptr) || startup_multiplier_ - 1 > maximum_
         || !session_->host.Supports(*info.description, info.color_space, startup_multiplier_ - 1)) {
       return WindowResult::INVALID_INPUT;
     }
@@ -98,11 +109,15 @@ class Window {
 
   WindowResult Prepare(const WindowFrameDx12* source, WindowReceiptDx12* receipt) noexcept {
     if (source == nullptr || receipt == nullptr) return WindowResult::INVALID_INPUT;
+    if (frayxel_ && pending_.frame.enabled) {
+      frayxel_->End(nullptr, 0, false);
+      frayxel_base_.Reset();
+    }
     pending_ = {};
     *receipt = {.result = WindowResult::WARMING, .backend_sequence = ++status_.backend_sequence,
                 .source_epoch = source->source_epoch, .source_sequence = source->source_sequence,
                 .color_version = source->color_version};
-    if (!source->enabled || source->media.identified || source->motion == nullptr || source->depth == nullptr
+    if (!source->enabled || source->media.identified || (!frayxel_ && (source->motion == nullptr || source->depth == nullptr))
         || source->source_epoch == 0 || source->source_sequence == 0 || session_->Unavailable()
         || FAILED(static_cast<HRESULT>(status_.sdk_return_code))) {
       live_rate_.RecordFixed(false);
@@ -119,6 +134,7 @@ class Window {
     // The frontend presents B normally until the player selects another rate.
     if (multiplier == 0) return receipt->result;
 
+    if (frayxel_) return PrepareFrayxel(*source, receipt, multiplier, control.options);
     guides::FrameInputs resolved;
     resolved.complete_base = {.texture = source->complete_base != nullptr ? source->complete_base
                                       : source->ui == nullptr ? source->final_color : nullptr,
@@ -241,7 +257,7 @@ class Window {
     sl_output::Submission submission;
     const auto result = session_->Present(chain_.Get(), sync, flags, frame.enabled ? &pending_ : nullptr, {}, &submission);
     const auto& actual = submission.host;
-    if (lifecycle_) lifecycle_->Presented(result, xefg_ && submission.interpolated && actual.presented > 1);
+    if (lifecycle_) lifecycle_->Presented(result, (xefg_ || frayxel_) && submission.interpolated && actual.presented > 1);
     session_->UpdateRate(&live_rate_.status, submission, result, maximum_);
     if (frame.enabled) {
       // This is the SDK's presenting queue, also used for all reads and
@@ -249,7 +265,32 @@ class Window {
       // input-consumption fence is required for a different writer queue.
       // Seal the same queue tail before releasing or reusing inputs on CPU.
       auto& slot = buffers_->slots[next_slot_];
+      // If SL chose 1x it can legitimately omit Evaluate. Advance Frayxel's
+      // history on the real B, without generating images or enabling fallback.
+      bool fx_recorded = false;
+      if (frayxel_) {
+        fx_recorded = frayxel_->Recorded();
+        if (!fx_recorded && result == S_OK && actual.result == sl::Result::eOk && frayxel_base_) {
+          frayxel_->TrackBase(frayxel_base_.Get(), frayxel_base_state_);
+        }
+      }
       const auto sealed = Seal(&slot, receipt);
+      if (frayxel_) {
+        auto* reader = actual.input_fence && actual.input_value ? actual.input_fence.Get() : fence_.Get();
+        const auto value = actual.input_fence && actual.input_value ? actual.input_value : SUCCEEDED(sealed) ? slot.fence_value : 0;
+        const bool valid = frayxel_->ValidGroup();
+        const bool retired = frayxel_->End(reader, value, result == S_OK && actual.result == sl::Result::eOk);
+        submission.interpolated &= fx_recorded && valid && retired;
+        status_.gpu_memory_bytes = frayxel_->ImageBytes();
+        if (!retired) status_.sdk_return_code = E_FAIL;
+        if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+          // The borrowed command list may already have been submitted; only
+          // the real B can be retried, never the same Frayxel history update.
+          pending_ = {};
+          frayxel_base_.Reset();
+          frayxel_->Invalidate();
+        }
+      }
       if (xefg_ && slot.previous && slot.requested && SUCCEEDED(sealed)) {
         // The same queue tail protects both inputs. The earlier source's
         // original signal precedes the reads from this interpolation pair.
@@ -308,6 +349,11 @@ class Window {
   }
 
   void Disable() noexcept {
+    if (frayxel_) {
+      frayxel_->End(nullptr, 0, false);
+      frayxel_->Invalidate();
+      frayxel_base_.Reset();
+    }
     pending_ = {};
     previous_ = nullptr;
     live_rate_.RecordFixed(false);
@@ -327,7 +373,8 @@ class Window {
     const auto stopped = session_->Disable();
     // A failed signal never extended fence_value_ through the last submit.
     const auto sealed = unfenced_ ? Seal(unfenced_, nullptr) : S_OK;
-    const auto drained = FAILED(sealed) ? sealed : Wait(fence_value_);
+    auto drained = FAILED(sealed) ? sealed : Wait(fence_value_);
+    if (SUCCEEDED(drained) && frayxel_ && !frayxel_->Drain()) drained = E_FAIL;
     status_.sdk_return_code = FAILED(stopped) ? stopped : drained;
     if (SUCCEEDED(drained)) {
       for (auto& slot : buffers_->slots) {
@@ -343,6 +390,33 @@ class Window {
   const WindowStatusDx12& Status() const noexcept { return status_; }
 
  private:
+  WindowResult PrepareFrayxel(const WindowFrameDx12& source, WindowReceiptDx12* receipt, uint32_t multiplier,
+                              DynamicOptions dynamic) noexcept {
+    auto* base = source.complete_base ? source.complete_base : !source.ui ? source.final_color : nullptr;
+    if (!base || multiplier <= 1 || multiplier - 1 > maximum_) return receipt->result = WindowResult::INVALID_INPUT;
+    if ((source.producer_fence && (!source.producer_value || FAILED(queue_->Wait(source.producer_fence, source.producer_value))))
+        || (!source.producer_fence && source.producer_value)) return receipt->result = WindowResult::FAILED;
+    if (!frayxel_->Begin(source.source_epoch, source.source_sequence,
+                         source.source_time_ns > 0 ? static_cast<uint64_t>(source.source_time_ns) : 0,
+                         source.color_space, source.discontinuity, source.do_not_wait)) return receipt->result;
+    if (++present_id_ == 0) ++present_id_;
+    frayxel_base_ = base;
+    frayxel_base_state_ = source.color_state;
+    session_->BeginFrame(source.source_epoch, source.source_sequence, false);
+    session_->BeginSubmit(source.source_epoch, source.source_sequence);
+    pending_.frame = {.base = {.texture = base, .state = source.color_state},
+        .source_epoch = source.source_epoch, .source_sequence = source.source_sequence, .color_version = source.color_version,
+        .present_id = present_id_, .interpolations = multiplier-1, .color_space = source.color_space,
+        .enabled = true, .color_only = true, .dynamic = dynamic};
+    pending_.frame.constants.resetHistory = source.discontinuity ? 1 : 0;
+    pending_.dynamic_snapshot = true;
+    pending_.phases = {.context = frayxel_.get(), .acquire = +[](void* ptr, const sl_output::PhaseRequest& req) noexcept {
+      return static_cast<frayxel::Stream*>(ptr)->Acquire(req);
+    }};
+    ++status_.prepared_sources;
+    return receipt->result = WindowResult::READY;
+  }
+
   HRESULT Wait(uint64_t value) const noexcept {
     if (!value) return S_OK;
     const auto completed = fence_->GetCompletedValue();
@@ -382,6 +456,10 @@ class Window {
   std::shared_ptr<sdk::Runtime> xefg_;
   sdk::tensor::NativeInterface native_;
   std::shared_ptr<WindowLifecycle> lifecycle_;
+  int frayxel_quality_ = -1;
+  std::unique_ptr<frayxel::Stream> frayxel_;
+  ComPtr<ID3D12Resource> frayxel_base_;
+  D3D12_RESOURCE_STATES frayxel_base_state_ = D3D12_RESOURCE_STATE_PRESENT;
   uint32_t maximum_ = 0;
   LiveRate live_rate_;
   std::optional<LiveRateStatus> published_rate_;

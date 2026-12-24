@@ -1,0 +1,439 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <utility>
+
+#include "../third_party/temporal/Frayxel/frayxel_rt_d3d12.h"
+#include "frayxel_bgra.hpp"
+#include "xefg_streamline_provider.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::frayxel {
+using Microsoft::WRL::ComPtr;
+namespace sl_output = standalone_xefg::streamline;
+using NativeInterface = IUnknown* (*)(IUnknown*) noexcept;
+
+// No present or pacing code belongs here. The first real phase request records
+// the entire optical-flow batch on SL's ordered list. Later ordinals consume
+// those same images; a new multiplier never advances temporal history twice.
+class Stream {
+ public:
+  Stream() = default;
+  Stream(const Stream&) = delete;
+  Stream& operator=(const Stream&) = delete;
+  ~Stream() {
+    if (!Drain() && device_ && SUCCEEDED(device_->GetDeviceRemovedReason())) {
+      // Device work without a completion token still owns the descriptor
+      // heaps, SDK module and images; releasing them here would race the GPU.
+      for (auto& slot : slots_) slot.Detach();
+      bgra_.Detach();
+      lane_.Detach();
+      work_fence_.Detach();
+      owner_.Detach();
+      device_.Detach();
+      return;
+    }
+    if (handle_) api_.destroy(handle_);
+    if (module_) FreeLibrary(module_);
+  }
+
+  bool Initialize(ID3D12CommandQueue* queue, const std::filesystem::path& dll, int quality,
+                  NativeInterface native = nullptr) noexcept {
+    if (!queue || !dll.is_absolute() || quality < 0 || quality > 2 || module_) return false;
+    native_ = native;
+    owner_ = Native(queue);
+    if (!owner_ || FAILED(owner_->GetDevice(IID_PPV_ARGS(&device_)))) return false;
+    quality_ = quality;
+    module_ = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module_) return false;
+    const auto get = reinterpret_cast<FxRtGetApi12Fn>(GetProcAddress(module_, "fxGetRealtimeApiD3D12"));
+    phases_ = reinterpret_cast<FxRtRecordPhases12Fn>(GetProcAddress(module_, "fxRecordPhasesD3D12"));
+    api_.structSize = sizeof(api_);
+    FxRtCaps caps{sizeof(caps)};
+    if (!get || get(FXRT_ABI_V2, &api_) != FXRT_OK || api_.abiVersion != FXRT_ABI_V2
+        || api_.getCaps(owner_.Get(), &caps) != FXRT_OK || !(caps.flags & FXRT_CAP_FLOW)) return false;
+    capacity_ = std::min<uint32_t>(FX_MAX_OUTPUTS, caps.maxFlowMultiplier ? caps.maxFlowMultiplier - 1 : 0);
+    return capacity_ && SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&work_fence_)));
+  }
+
+  uint32_t Capacity() const noexcept { return capacity_; }
+  uint64_t ImageBytes() const noexcept { return handle_ ? api_.imageBytes(handle_) : 0; }
+  bool Recorded() const noexcept { return active_ && active_->recorded; }
+  bool ValidGroup() const noexcept {
+    return active_ && active_->count && active_->recorded && active_->valid == ((1u << active_->count) - 1);
+  }
+  void Invalidate() noexcept { previous_epoch_ = previous_seq_ = previous_id_ = 0; }
+  bool Begin(uint64_t epoch, uint64_t seq, uint64_t time_ns, DXGI_COLOR_SPACE_TYPE space,
+             bool reset, bool nonblocking = false) noexcept {
+    if (!capacity_ || active_ || !seq || !epoch || !Collect()) return false;
+    const auto free = [&]() -> Slot* {
+      for (uint32_t i = 0; i < slots_.size(); ++i) {
+        auto& s = slots_[(next_ + i) % slots_.size()];
+        if (!s.reader && !s.recorded) return &s;
+      }
+      return nullptr;
+    };
+    auto* slot = free();
+    if (!slot && !nonblocking) {
+      const auto& oldest = slots_[next_];
+      if (!Wait(oldest.reader.Get(), oldest.value) || !Collect()) return false;
+      slot = free();
+    }
+    if (!slot) return false;
+    active_ = slot;
+    next_ = (static_cast<uint32_t>(slot - slots_.data()) + 1) % slots_.size();
+    slot->count = slot->valid = 0;
+    slot->attempted = false;
+    epoch_ = epoch;
+    seq_ = seq;
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+    timestamp_ = time_ns ? time_ns : static_cast<uint64_t>(now);
+    space_ = space;
+    reset_ = reset || epoch != previous_epoch_ || seq != previous_seq_ + 1 || !previous_id_;
+    return true;
+  }
+
+  sl_output::PhaseOutput Acquire(const sl_output::PhaseRequest& request) noexcept {
+    if (!active_ || !request.list || !request.base || !request.output || !request.index
+        || request.index > request.count || request.count > capacity_) return {};
+    auto* list = Native(request.list);
+    auto* base = Native(request.base);
+    if (!list || !base) return {};
+    if (!active_->attempted) {
+      reset_ |= request.reset;
+      const auto desc = base->GetDesc();
+      if (!Configure(list->GetType(), space_) || !Record(list, base, desc, request.reset ? 0 : request.count)) return {};
+    }
+    const auto bit = 1u << (request.index - 1);
+    if (request.reset || request.count != active_->count || !(active_->valid & bit)) return {};
+    auto& image = active_->images[request.index - 1];
+    if (active_->bgra) {
+      // BGRA textures do not have portable typed UAV stores. Write pixels
+      // in display byte order, then let the provider copy the padded rows.
+      const auto packed = bgra_.Pack(device_.Get(), list, *active_, request.index - 1, image.Get());
+      return packed;
+    }
+    return {.image = image.Get(), .state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+  }
+
+  // If native Dynamic selects only a real frame it may issue no Evaluate at
+  // all. In that case record a zero-output history update for this same B,
+  // ordered between the prior SL read and the next app present using fences.
+  bool TrackBase(ID3D12Resource* image, D3D12_RESOURCE_STATES state) noexcept {
+    if (!active_ || active_->attempted || !image) return false;
+    image = Native(image);
+    if (!image || !Configure(handle_ ? kind_ : owner_->GetDesc().Type, space_)) return false;
+    auto& s = *active_;
+    if (s.allocator && s.allocator_type != kind_) {
+      s.commands.Reset();
+      s.allocator.Reset();
+    }
+    if (!s.allocator) {
+      if (FAILED(device_->CreateCommandAllocator(kind_, IID_PPV_ARGS(&s.allocator)))
+          || FAILED(device_->CreateCommandList(0, kind_, s.allocator.Get(), nullptr, IID_PPV_ARGS(&s.commands)))
+          || FAILED(s.commands->Close())) return false;
+      s.allocator_type = kind_;
+    }
+    if (FAILED(s.allocator->Reset()) || FAILED(s.commands->Reset(s.allocator.Get(), nullptr))) return false;
+    const bool separate = lane_.Get() != owner_.Get();
+    // Cross-queue handoff of render-target/present states is only valid on
+    // the direct queue. Stage the ordered copy there when its state is not
+    // legal on a compute list.
+    const bool needs_direct_copy = separate && state != D3D12_RESOURCE_STATE_COMMON
+                                   && state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    auto* input = image;
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (needs_direct_copy) {
+      if (!StageOnOwner(s, image, state, &input)) {
+        s.commands->Close();
+        return false;
+      }
+    } else {
+      Barrier(s.commands.Get(), image, state, read);
+    }
+    const bool staged = Record(s.commands.Get(), input, input->GetDesc(), 0);
+    if (!needs_direct_copy) Barrier(s.commands.Get(), image, read, state);
+    if (FAILED(s.commands->Close()) || !staged) {
+      if (s.recorded) CancelUnsubmitted();
+      return false;
+    }
+    if (separate) {
+      if (FAILED(owner_->Signal(work_fence_.Get(), ++work_value_)) || FAILED(lane_->Wait(work_fence_.Get(), work_value_))) {
+        CancelUnsubmitted();
+        return false;
+      }
+    }
+    if (last_reader_ && FAILED(lane_->Wait(last_reader_.Get(), last_value_))) {
+      CancelUnsubmitted();
+      return false;
+    }
+    ID3D12CommandList* lists[]{s.commands.Get()};
+    lane_->ExecuteCommandLists(1, lists);
+    if (FAILED(lane_->Signal(work_fence_.Get(), ++work_value_))) {
+      unsealed_ = true;
+      return false;
+    }
+    if (!End(work_fence_.Get(), work_value_, true)) return false;
+    return !separate || SUCCEEDED(owner_->Wait(work_fence_.Get(), work_value_));
+  }
+
+  bool End(ID3D12Fence* submitted, uint64_t value, bool accepted, std::shared_ptr<void> hold = {},
+           bool (*retirement_ready)(void*) noexcept = nullptr) noexcept {
+    if (!active_) return true;
+    auto& s = *active_;
+    if (!s.recorded && !s.auxiliary) {
+      active_ = nullptr;
+      Invalidate();
+      return true;
+    }
+    if (!submitted || !value) {
+      unsealed_ = true;
+      Invalidate();
+      return false;
+    }
+    const auto index = static_cast<uint32_t>(&s - slots_.data());
+    if (s.recorded && api_.submitted(handle_, index, submitted, value) != FXRT_OK) {
+      unsealed_ = true;
+      Invalidate();
+      return false;
+    }
+    s.hold = std::move(hold);
+    s.retirement_ready = retirement_ready;
+    s.reader = submitted;
+    s.value = value;
+    last_reader_ = submitted;
+    last_value_ = value;
+    if (accepted && s.recorded) {
+      previous_epoch_ = epoch_;
+      previous_seq_ = seq_;
+      previous_id_ = id_;
+    } else
+      Invalidate();
+    active_ = nullptr;
+    unsealed_ = false;
+    return true;
+  }
+
+  bool Drain() noexcept {
+    if (unsealed_ || Recorded()) return false;
+    for (const auto& slot : slots_)
+      if (!Wait(slot.reader.Get(), slot.value)) return false;
+    return Collect() && std::none_of(slots_.begin(), slots_.end(), [](const Slot& s) { return s.reader != nullptr; });
+  }
+
+ private:
+  struct Slot : BgraSlot {
+    std::array<ComPtr<ID3D12Resource>, FX_MAX_OUTPUTS> images;
+    ComPtr<ID3D12Resource> typed, owner_copy, retained, owner_source;
+    std::shared_ptr<void> hold;
+    bool (*retirement_ready)(void*) noexcept = nullptr;
+    ComPtr<ID3D12CommandAllocator> allocator, base_allocator;
+    ComPtr<ID3D12GraphicsCommandList> commands, base_commands;
+    ComPtr<ID3D12Fence> reader;
+    uint64_t value = 0;
+    D3D12_COMMAND_LIST_TYPE allocator_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    uint32_t count = 0, valid = 0;
+    bool bgra = false, attempted = false, recorded = false, auxiliary = false;
+    void Detach() noexcept {
+      for (auto& image : images) image.Detach();
+      typed.Detach();
+      owner_copy.Detach();
+      retained.Detach();
+      owner_source.Detach();
+      allocator.Detach();
+      base_allocator.Detach();
+      commands.Detach();
+      base_commands.Detach();
+      reader.Detach();
+      BgraSlot::Detach();
+    }
+  };
+  template <class T>
+  T* Native(T* object) const noexcept { return object && native_ ? static_cast<T*>(native_(object)) : object; }
+  static bool Wait(ID3D12Fence* f, uint64_t value) noexcept {
+    if (!f) return value == 0;
+    const uint64_t completed = f->GetCompletedValue();
+    return completed != UINT64_MAX && (completed >= value || SUCCEEDED(f->SetEventOnCompletion(value, nullptr)));
+  }
+  bool Collect() noexcept {
+    for (uint32_t i = 0; i < slots_.size(); ++i) {
+      auto& s = slots_[i];
+      if (!s.reader) continue;
+      if (s.retirement_ready && !s.retirement_ready(s.hold.get())) continue;
+      const auto completed = s.reader->GetCompletedValue();
+      if (completed == UINT64_MAX) return false;
+      if (completed < s.value) continue;
+      const int result = s.recorded ? api_.retire(handle_, i) : FXRT_OK;
+      if (result == FXRT_NOT_READY) continue;
+      if (result != FXRT_OK) return false;
+      s.reader.Reset();
+      s.retained.Reset();
+      s.owner_source.Reset();
+      s.value = 0;
+      s.recorded = s.auxiliary = false;
+      s.hold.reset();
+      s.retirement_ready = nullptr;
+    }
+    return true;
+  }
+  bool Configure(D3D12_COMMAND_LIST_TYPE type, DXGI_COLOR_SPACE_TYPE space) noexcept {
+    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return false;
+    if (handle_ && kind_ == type && stream_space_ == space) return true;
+    if (handle_) {
+      if (!Drain()) return false;
+      api_.destroy(handle_);
+      handle_ = nullptr;
+      Invalidate();
+      reset_ = true;
+    }
+    // The SDK queries device, command-list class and timestamp frequency
+    // from this queue; it does not execute any phase lists. SL owns those.
+    // A like-typed local lane submits history-only updates if SL skips 1x.
+    if (owner_->GetDesc().Type == type)
+      lane_ = owner_;
+    else if (!lane_ || lane_->GetDesc().Type != type) {
+      const D3D12_COMMAND_QUEUE_DESC desc{.Type = type};
+      if (FAILED(device_->CreateCommandQueue(&desc, IID_PPV_ARGS(&lane_)))) return false;
+    }
+    uint32_t options = quality_ == 2 ? FXRT_HALF_FLOW : 0;
+    if (space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+      options |= FXRT_HDR10_PQ;
+    else if (space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+      options |= FXRT_SCRGB;
+    else if (space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+      return false;
+    const uint32_t variant = quality_ == 2 ? FXRT_PERFORMANCE : quality_ == 1 ? FXRT_BALANCED
+                                                                              : FXRT_STANDARD;
+    const FxRtConfig config{sizeof(config), FXRT_FLOW, variant, 0, nullptr, options, FX_LUMA_FLOAT16};
+    if (api_.create(lane_.Get(), &config, 0, &handle_) != FXRT_OK || !handle_) return false;
+    stream_space_ = space;
+    kind_ = type;
+    return true;
+  }
+
+  bool StageOnOwner(Slot& s, ID3D12Resource* image, D3D12_RESOURCE_STATES state,
+                    ID3D12Resource** input) noexcept {
+    const auto desc = image->GetDesc();
+    if (!Texture(device_.Get(), s.owner_copy, desc.Width, desc.Height, Typed(desc.Format),
+                 D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) return false;
+    if (!s.base_allocator && (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.base_allocator))) || FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.base_allocator.Get(), nullptr, IID_PPV_ARGS(&s.base_commands))) || FAILED(s.base_commands->Close()))) return false;
+    if (FAILED(s.base_allocator->Reset()) || FAILED(s.base_commands->Reset(s.base_allocator.Get(), nullptr))) return false;
+    CopyInput(s.base_commands.Get(), image, state, s.owner_copy.Get());
+    if (FAILED(s.base_commands->Close())) return false;
+    ID3D12CommandList* lists[]{s.base_commands.Get()};
+    owner_->ExecuteCommandLists(1, lists);
+    s.owner_source = image;
+    *input = s.owner_copy.Get();
+    return true;
+  }
+  static DXGI_FORMAT Typed(DXGI_FORMAT format) noexcept {
+    switch (format) {
+      case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:   return DXGI_FORMAT_R8G8B8A8_UNORM;
+      case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+      case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:   return DXGI_FORMAT_B8G8R8A8_UNORM;
+      case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
+      case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+      default:                                return format;
+    }
+  }
+  static bool Texture(ID3D12Device* device, ComPtr<ID3D12Resource>& image, UINT64 w, UINT h, DXGI_FORMAT fmt,
+                      D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initial) noexcept {
+    if (image) {
+      const auto d = image->GetDesc();
+      if (d.Width == w && d.Height == h && d.Format == fmt && d.Flags == flags) return true;
+    }
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+    const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = w, .Height = h, .DepthOrArraySize = 1, .MipLevels = 1, .Format = fmt, .SampleDesc = {1, 0}, .Flags = flags};
+    return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial, nullptr, IID_PPV_ARGS(&image)));
+  }
+  static void CopyInput(ID3D12GraphicsCommandList* list, ID3D12Resource* from, D3D12_RESOURCE_STATES state,
+                        ID3D12Resource* to) noexcept {
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    Barrier(list, from, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Barrier(list, to, read, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyResource(to, from);
+    Barrier(list, to, D3D12_RESOURCE_STATE_COPY_DEST, read);
+    Barrier(list, from, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+  }
+
+  bool Record(ID3D12GraphicsCommandList* list, ID3D12Resource* base, const D3D12_RESOURCE_DESC& desc, uint32_t count) noexcept {
+    auto& s = *active_;
+    s.attempted = true;
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+        || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || count > capacity_) return false;
+    const auto fmt = Typed(desc.Format);
+    const auto output_format = fmt == DXGI_FORMAT_B8G8R8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_UNORM : fmt;
+    uint32_t in_flags = 0, out_flags = 0;
+    if (api_.queryFormat(handle_, fmt, &in_flags) != FXRT_OK || !(in_flags & FX_FORMAT_INPUT)
+        || (count && (api_.queryFormat(handle_, output_format, &out_flags) != FXRT_OK || !(out_flags & FX_FORMAT_OUTPUT)))) return false;
+    const auto index = static_cast<uint32_t>(&s - slots_.data());
+    FxRtInput12 input{.structSize = sizeof(input), .flags = reset_ ? FXRT_RESET_BEFORE : 0u, .multiplier = count ? count + 1 : 2u, .outputMask = count ? (1u << count) - 1 : 0, .frameId = ++serial_, .timestampNs = timestamp_, .slot = index, .commands = list, .current = base};
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!Texture(device_.Get(), s.images[i], desc.Width, desc.Height, output_format,
+                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return false;
+      input.outputs[i] = s.images[i].Get();
+    }
+    if (fmt != desc.Format || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+      if (!Texture(device_.Get(), s.typed, desc.Width, desc.Height, fmt, D3D12_RESOURCE_FLAG_NONE,
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) return false;
+      CopyInput(list, base, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.typed.Get());
+      s.retained = base;
+      s.auxiliary = true;
+      input.current = s.typed.Get();
+    }
+    FxRtResult result{sizeof(result)};
+    int recorded;
+    if (!count && phases_) {
+      input.multiplier = input.outputMask = 0;
+      const FxRtPhases empty{};
+      recorded = phases_(handle_, &input, &empty, &result);
+    } else
+      recorded = api_.record(handle_, &input, &result);
+    if (recorded != FXRT_OK && recorded != FXRT_WARMUP && recorded != FXRT_HISTORY_ONLY) return false;
+    id_ = input.frameId;
+    s.retained = base;
+    s.recorded = true;
+    s.count = count;
+    s.bgra = fmt != output_format;
+    s.valid = recorded == FXRT_OK && !reset_ && result.previousId == previous_id_ && result.currentId == id_ ? result.validMask : 0;
+    return true;
+  }
+  void CancelUnsubmitted() noexcept {
+    if (!active_ || !active_->recorded) return;
+    api_.cancel(handle_, static_cast<uint32_t>(active_ - slots_.data()));
+    active_->recorded = false;
+    Invalidate();
+  }
+  NativeInterface native_ = nullptr;
+  HMODULE module_ = nullptr;
+  FxRtApi12 api_{};
+  FxRtRecordPhases12Fn phases_ = nullptr;
+  FxRtStream12* handle_ = nullptr;
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12CommandQueue> owner_, lane_;
+  ComPtr<ID3D12Fence> work_fence_, last_reader_;
+  BgraPacker bgra_;
+  std::array<Slot, FXRT_SLOT_COUNT> slots_{};
+  Slot* active_ = nullptr;
+  uint64_t epoch_ = 0, seq_ = 0, timestamp_ = 0, previous_epoch_ = 0, previous_seq_ = 0, previous_id_ = 0, id_ = 0, serial_ = 0;
+  uint64_t work_value_ = 0, last_value_ = 0;
+  uint32_t capacity_ = 0, next_ = 0;
+  int quality_ = 0;
+  DXGI_COLOR_SPACE_TYPE space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, stream_space_ = DXGI_COLOR_SPACE_CUSTOM;
+  D3D12_COMMAND_LIST_TYPE kind_ = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  bool reset_ = true, unsealed_ = false;
+};
+}  // namespace renodx::addons::dlss5::temporal_backend::frayxel
