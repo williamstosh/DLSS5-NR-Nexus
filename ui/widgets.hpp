@@ -338,7 +338,19 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     if (index % layout.columns != 0) offsets[index] = offsets[index - 1] + (geometry.widths[index - 1] + geometry.gap) * fit;
   }
   const auto origin = ImGui::GetCursorPos();
+  const auto screen_origin = ImGui::GetCursorScreenPos();
   const float line = ImGui::GetTextLineHeightWithSpacing();
+  // Dividers occupy existing gutters; they do not change group widths or
+  // input geometry. Only adjacent groups in the same two-row band are divided.
+  auto* draw = ImGui::GetWindowDrawList();
+  const auto divider = ImGui::GetColorU32(ImGuiCol_Border, .8f);
+  const float font = ImGui::GetFontSize();
+  for (int col = 1; col < layout.groups; ++col) {
+    if (col % layout.columns == 0) continue;
+    const float x = screen_origin.x + offsets[col] - geometry.gap * fit * .5f;
+    const float y = screen_origin.y + (col / layout.columns) * 2.f * line;
+    draw->AddLine(ImVec2(x, y + font * .12f), ImVec2(x, y + 2.f * line - font * .30f), divider);
+  }
   const auto cell = [&](int col, int row, const char* label, const std::string& value, const char* tip = nullptr) {
     const int band = col / layout.columns;
     const int row_offset = layout.stacked ? (band * 4 + row * 2) : (band * 2 + row);
