@@ -124,3 +124,16 @@ The same two-pass configuration with the ordinary product binaries and fixed 3×
 With a true game-owned DX12 DLSS-G input at fixed 3×, two independent OCR reads confirmed the real pause menu and two confirmed its disappearance. The paused interval had no NGX evaluator groups. On return, the first reset group seeded only the current source frame: the SDK received zero phase requests, generated no valid image, and accepted this frame as new history. The stable windows before and after the pause each had 163 fully matched 3× display groups. Capture: `w3pause3b`.
 
 The game stopped calling NGX rather than explicitly toggling `NotRenderingGameFrames` or `DLSSG.EnableInterp` during this test. Those explicit flags and signed/unsigned values are exercised in the native ordering fixture; they were not observed changing in this game.
+
+## Generated images during actual camera movement
+
+Stray, 4K HDR10, RTX 5090 D, fixed 3×. Each backend ran the same save and camera script with the same developer build. A readback captured the same central 192 × 96 region of the 10-bit output for each real image and the two intermediate images. The group counts below require the producing backend, GPU completion and the complete physical display group to match. Consecutive groups supply both real endpoints of a pair. The first two numeric columns are **slow pan / fast pan**; the other counts combine both speeds.
+
+| Algorithm | Matched 3× groups | Generated samples with both endpoints | Copies of either real endpoint | Identical adjacent generated samples | Expected order / tie / reverse |
+|---|---:|---:|---:|---:|---:|
+| Frayxel | 4 / 4 | 6 / 6 | 0 | 0 | 6 / 0 / 0 |
+| DLSS-G | 4 / 4 | 6 / 6 | 0 | 0 | 6 / 0 / 0 |
+| XeSS-FG | 4 / 4 | 6 / 6 | 0 | 0 | 6 / 0 / 0 |
+| NVIDIA VFG | 4 / 4 | 6 / 6 | 2 | 0 | 6 / 0 / 0 |
+
+Order compares the two possible assignments of the intermediate images to the earlier and later real endpoints using mean absolute RGB code-value difference. This detects repeated frames and phase reversals in this region and sample; it does not score optical-flow accuracy, HUD artifacts, whole-frame HDR appearance or perceived smoothness. The synthetic GPU tests above use known intermediate ground truth. Captures: `qfx3c`, `qdlss3`, `qxess3`, `qvfg3`.
