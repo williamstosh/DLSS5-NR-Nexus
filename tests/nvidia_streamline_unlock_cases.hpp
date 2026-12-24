@@ -808,9 +808,7 @@ void RunPreAdaPreparation(Check&& check, const wchar_t* provider_path) {
   detail::g_platform_reason.store(detail::kReasonAmpereOnly, std::memory_order_release);
   // The locked provider's DllMain needs an NGX runtime; DONT_RESOLVE maps the
   // same PE image (and export table) without running it for this CPU check.
-  HMODULE module = LoadLibraryExW(provider_path, nullptr,
-      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);
-  if (module == nullptr) module = LoadLibraryExW(provider_path, nullptr, DONT_RESOLVE_DLL_REFERENCES);
+  HMODULE module = LoadLibraryExW(provider_path, nullptr, DONT_RESOLVE_DLL_REFERENCES);
   check(module != nullptr, "pre-Ada preparation: locked provider image maps");
   if (module == nullptr) return;
   detail::ParsedImage image{};

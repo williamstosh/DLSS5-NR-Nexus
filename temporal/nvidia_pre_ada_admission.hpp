@@ -790,7 +790,45 @@ inline bool DetachNgxVulkanAt(size_t index, void** target) noexcept {
 // Explicit add-on unload only. Provider/plugin image edits stay in memory as
 // documented process-lifetime edits; the entry-point hooks must not outlive
 // this module.
+// Runs under the loader lock from the unlock module's unload notification:
+// only atomics and plain stores, no loader or heap calls. A module mapped
+// again at this base is claimed and hooked anew by the LoadLibrary hook.
+inline void OnModuleUnloaded(uintptr_t base) noexcept {
+  if (base == 0) return;
+  const auto decrement = [](std::atomic_uint32_t& value) noexcept {
+    uint32_t current = value.load(std::memory_order_relaxed);
+    while (current != 0 && !value.compare_exchange_weak(current, current - 1,
+                                                        std::memory_order_acq_rel)) {
+    }
+  };
+  for (auto& slot : g_interposers) {
+    if (slot.module.load(std::memory_order_acquire) != base) continue;
+    if (slot.support_hooked.exchange(false, std::memory_order_acq_rel)) {
+      decrement(detail_unlock::g_pre_ada_support_hooks);
+    }
+    if (slot.init_hooked.exchange(false, std::memory_order_acq_rel)) {
+      decrement(detail_unlock::g_pre_ada_init_hooks);
+    }
+    slot.support_retried.store(false, std::memory_order_release);
+    slot.real_support = nullptr;
+    slot.real_init = nullptr;
+    slot.module.store(0, std::memory_order_release);
+  }
+  for (auto& slot : g_ngx_hooks) {
+    if (slot.module.load(std::memory_order_acquire) != base) continue;
+    if (slot.hooked.exchange(false, std::memory_order_acq_rel)) {
+      decrement(detail_unlock::g_pre_ada_requirements_hooks);
+    }
+    slot.name = nullptr;
+    slot.kind = kNgxKindNone;
+    slot.real = nullptr;
+    slot.module.store(0, std::memory_order_release);
+  }
+  detail_unlock::g_generation.fetch_add(1, std::memory_order_release);
+}
+
 inline void Uninstall() noexcept {
+  detail_unlock::g_unload_sink.store(nullptr, std::memory_order_release);
   g_in_load_handler = true;
   for (size_t index = 0; index < g_ngx_hooks.size(); ++index) {
     auto& slot = g_ngx_hooks[index];
@@ -850,6 +888,7 @@ inline void Uninstall() noexcept {
 inline bool Arm(uint8_t target_sm) noexcept {
   if (target_sm != detail_unlock::kTargetSmTuring && target_sm != detail_unlock::kTargetSmAmpere) return false;
   if (!PreAdaArmed()) return false;
+  detail_unlock::g_unload_sink.store(&OnModuleUnloaded, std::memory_order_release);
   mfgunlock::ampere::architecture::Configure(target_sm == detail_unlock::kTargetSmTuring
       ? mfgunlock::ampere::Architecture::kTuring : mfgunlock::ampere::Architecture::kAmpere);
   bool changed = EnsureLoadLibraryHooks();

@@ -1588,8 +1588,10 @@ inline std::atomic_bool g_platform_logged{false};
 inline std::atomic_bool g_conflict_logged{false};
 using LogSink = void (*)(bool warning, const char* message) noexcept;
 using ActivationSink = void (*)(uint8_t target_sm) noexcept;
+using UnloadSink = void (*)(uintptr_t base) noexcept;
 inline std::atomic<LogSink> g_log_sink{nullptr};
 inline std::atomic<ActivationSink> g_activation_sink{nullptr};
+inline std::atomic<UnloadSink> g_unload_sink{nullptr};
 inline std::atomic_uint8_t g_activation_notified{kTargetSmNone};
 inline void* g_notification_cookie = nullptr;
 
@@ -2234,6 +2236,9 @@ inline bool TryPatchPlugin(HMODULE module, const wchar_t* path = nullptr, size_t
 
 inline void HandleUnloaded(HMODULE module, const wchar_t* path, size_t path_length) noexcept {
   if (module == nullptr) return;
+  if (const auto sink = g_unload_sink.load(std::memory_order_acquire)) {
+    sink(reinterpret_cast<uintptr_t>(module));
+  }
   ModuleSlot* slot = FindSlot(reinterpret_cast<uintptr_t>(module));
   if (slot == nullptr) return;
   const uint8_t kind = slot->kind.load(std::memory_order_acquire);
@@ -2464,6 +2469,12 @@ inline void SetActivationSink(void (*sink)(uint8_t target_sm) noexcept) noexcept
   detail::g_activation_sink.store(sink, std::memory_order_release);
   detail::g_activation_notified.store(detail::kTargetSmNone, std::memory_order_release);
   detail::NotifyActivationSink();
+}
+
+// Optional notification for modules that carry Detours entry-point hooks so
+// an unloaded and reloaded image can be hooked again at the same base.
+inline void SetUnloadSink(void (*sink)(uintptr_t base) noexcept) noexcept {
+  detail::g_unload_sink.store(sink, std::memory_order_release);
 }
 
 inline void Initialize() noexcept {
