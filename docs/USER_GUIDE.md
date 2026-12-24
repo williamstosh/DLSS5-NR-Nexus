@@ -306,6 +306,22 @@ At 4K with multiple NR passes, VFG can display more frames while reducing the ga
 
 **Advanced SDK override.** To use a separate SDK installation, set an absolute path to the SDK root or the directory containing `nvvfx`. Nexus checks the `NR_NEXUS_VFG_SDK_DIR` launch environment variable first, then `NRIndependentVFGSdkDirectory` under `[RenoDX.DLSS5]` in the game's `ReShade.ini`. With neither override set, it uses the bundled runtime.
 
+<a id="en-rtx20-30"></a>
+##### RTX 20/30 Streamline frame generation (experimental, not hardware-verified)
+
+Development builds include an experimental NVIDIA Streamline compatibility path for GeForce RTX 20 (Turing) and RTX 30 (Ampere) systems, enabling **DLSS-G** and **XeSS-FG** with **NVIDIA Streamline** output. It does not add new frame-generation inputs or APIs. This path is not part of a published release, and neither fixed-multiplier multi-frame generation nor native Dynamic MFG has been verified on RTX 20/30 hardware.
+
+| Item | Current scope |
+| --- | --- |
+| Algorithms | DLSS-G and XeSS-FG with **NVIDIA Streamline** output. **NVIDIA VFG remains unsupported on RTX 20/30** for both Streamline and Nexus output: the bundled VFG model provides only Ada/Blackwell kernels with no PTX fallback, so its 7×–8× Nexus output also stays limited to Ada/Blackwell. |
+| Fixed multiplier | Target range **2×–6×**, limited by the range the runtime and selected model actually report. Streamline allows at most five generated frames per base frame; Nexus does not offer a multiplier higher than the runtime reports. |
+| Native Dynamic MFG | Depends on the actual installed runtime, DLSS-G provider and NVIDIA driver capability. Nexus uses only the runtime's reported support and maximum; this compatibility path does not create Dynamic capability. Fixed-rate generation, dynamic-maximum changes and switching between fixed and Dynamic are not hardware-verified on RTX 20/30. |
+| Inputs and APIs | Existing rules are unchanged: **DX12** supports **Nexus FG** and the detected game inputs (native DLSS-G, FSR FG, FSR 3.0 FG, XeSS-FG); **DX11 Bridge** and **Vulkan** continue to accept only **Nexus FG** as input. DX12 and DX11 Bridge use the shared D3D12 Streamline output path. Vulkan uses only the Streamline output routes Nexus already has and was not separately verified for this path. |
+| GPU ownership | The active rendering adapter decides. On a mixed system (RTX 20/30 with RTX 40/50 or another vendor's iGPU), the game must actually render on the RTX 20/30 adapter. If a mixed-family system initializes the game's own Streamline before creating the graphics device, the plugin may decide before the active target is known. |
+| Offline checks | Verified offline coverage includes DLSS-G 310.9.16 (SDK/OTA), 310.9.0 OTA and 310.7.129 OTA, with other 310.7+ builds admitted only through the reviewed structural contract; DLSS-G 310.1–310.6 is not patched, and providers such as 310.2/310.3 without a resolvable temporal descriptor are rejected. Streamline 2.14.16 is the bundled runtime; the plugin ceiling profiles also cover 2.14.0, 2.12.129 and 2.11.0. CPU/offline checks passed, and forced sm_86/sm_75 target runs in an RTX 5090 D test fixture (simulated target architecture, not RTX 20/30 hardware) reported a 5-generated-frame ceiling, patched provider and plugin, and passed 2×/4× generated-frame phase and display-submission checks. Forced RTX 40 and native RTX 50 regressions also passed. |
+
+**Community verification and feedback.** On a real RTX 20 or RTX 30 system, first confirm the game renders on that GPU, use a DX12 game with native DLSS-G or XeSS-FG, and prefer the latest DLSS-G 310.9.x provider with the bundled Streamline 2.14.16. In `ReShade.log`, look for the `Streamline MFG unlock [Ampere/Turing]` line showing `target_sm=86` or `target_sm=75`, and for `pre-Ada kernel: provider prepared: target sm_86` or `sm_75`. When reporting a result, include the exact GPU and driver version, Windows version, game and API, selected input/algorithm/output, requested and actually displayed multiplier (with base and displayed FPS), whether the mode was fixed or Dynamic, NR settings, and the `Streamline MFG unlock`, `pre-Ada kernel`, provider/plugin patch or rejection lines from `ReShade.log`. If a provider is rejected, include its timestamp, size, code and stage. See [Feedback](../README.md#en-feedback).
+
 <a id="en-multipass"></a>
 #### Multi-Pass: combine up to four passes
 
@@ -1204,6 +1220,22 @@ VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输�
 在 4K 多 Pass NR 下，VFG 可能让屏幕显示更多帧，同时降低游戏基础帧率并推迟游戏帧出屏。若画面不够连贯或操作变迟缓，可尝试降低倍率，并在同一场景与关闭独立帧生成时对照。
 
 **高级 SDK 路径覆盖。** 使用另行安装的 SDK 时，填写 SDK 根目录或 `nvvfx` 所在父目录的绝对路径。Nexus 优先使用游戏启动环境变量 `NR_NEXUS_VFG_SDK_DIR`，其次是游戏的 `ReShade.ini` 中 `[RenoDX.DLSS5]` 下的 `NRIndependentVFGSdkDirectory`，两项均未设置时使用包内运行时。
+
+<a id="zh-rtx20-30"></a>
+##### RTX 20／30 的 Streamline 兼容路径（实验性，未实机验收）
+
+开发构建已接入面向 GeForce RTX 20（Turing）和 RTX 30（Ampere）的 NVIDIA Streamline 实验性兼容路径，可让 **DLSS-G** 与 **XeSS-FG** 使用 **NVIDIA Streamline** 输出。该路径不新增补帧输入方式或图形 API。它尚未随正式版发布；固定倍率多帧生成、原生 Dynamic MFG 及固定／动态切换均尚未在 RTX 20／30 实机验收。
+
+| 项目 | 当前范围 |
+| --- | --- |
+| 补帧算法 | 使用 **NVIDIA Streamline** 输出的 DLSS-G 和 XeSS-FG。**RTX 20／30 仍不支持 NVIDIA VFG**（Streamline 与 Nexus 输出均不支持）：随包 VFG 模型只提供 Ada／Blackwell 内核且无 PTX 回退，独立 Nexus 输出的 7×–8× 因此也仅限 Ada／Blackwell。 |
+| 固定倍率 | 目标范围 **2×–6×**，实际档位受运行库与所选模型真实汇报的范围限制。Streamline 每张基础帧最多允许生成 5 帧；Nexus 不会提供高于运行时回报的倍率。 |
+| 原生 Dynamic MFG | 取决于实际安装的运行库、DLSS-G provider 与 NVIDIA 驱动能力。Nexus 只采用运行时真实汇报的支持状态和上限；该兼容路径不会创造动态能力。固定倍率、动态上限调整及固定与动态互相切换均未在 RTX 20／30 实机验收。 |
+| 输入与 API | 沿用现有规则：**DX12** 支持 **Nexus FG** 及已识别的游戏原生输入（原生 DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）；**DX11 Bridge** 和 **Vulkan** 仍只接受 **Nexus FG** 输入。DX12 与 DX11 Bridge 共用 D3D12 Streamline 输出路径；Vulkan 仅使用 Nexus 已有的 Streamline 输出路径，该路径未单独验证。 |
+| 设备归属 | 由实际负责渲染的适配器决定。在混卡环境（RTX 20／30 与 RTX 40／50 或其他厂商集显混装）中，游戏必须实际在 RTX 20／30 上渲染。若混合家族系统在创建设备前就初始化游戏自带 Streamline，插件可能在活跃目标确定前完成判断。 |
+| 离线验证结果 | 已验证的离线覆盖包括 DLSS-G 310.9.16（SDK／OTA）、310.9.0 OTA 和 310.7.129 OTA；其他 310.7+ 构建仅通过既审核的结构契约准入。DLSS-G 310.1–310.6 不补丁；310.2／310.3 等无法解析时域描述符的 provider 会被拒绝。随包运行库为 Streamline 2.14.16，插件编译上限配置同时覆盖 2.14.0、2.12.129 和 2.11.0。CPU／离线测试通过；在 RTX 5090 D 测试机上强制 sm_86／sm_75 目标的夹具（模拟目标架构，并非 RTX 20／30 硬件）汇报 5 张生成帧上限，provider 与 plugin 均已补丁，并通过 2×／4× 生成帧相位与送显提交检查；强制 RTX 40 与原生 RTX 50 回归也通过。 |
+
+**社区验证与反馈。** 在真实 RTX 20 或 RTX 30 机器上，请先确认游戏确实在该显卡上渲染，使用支持原生 DLSS-G 或 XeSS-FG 的 DX12 游戏，并优先使用最新的 DLSS-G 310.9.x provider 与随包 Streamline 2.14.16。在 `ReShade.log` 中查找 `Streamline MFG unlock [Ampere/Turing]` 行的 `target_sm=86` 或 `target_sm=75`，以及 `pre-Ada kernel: provider prepared: target sm_86` 或 `sm_75`。反馈结果时请附：具体 GPU 型号与驱动版本、Windows 版本、游戏与图形 API、所选输入／算法／输出方式、请求与界面实际显示的倍率（以及基础帧率和输出帧率）、固定或动态模式、NR 设置，以及 `ReShade.log` 中 `Streamline MFG unlock`、`pre-Ada kernel`、provider／plugin 补丁或拒绝日志；若 provider 被拒绝，请包含时间戳、大小、代码和阶段。反馈入口见[问题反馈](../README.md#zh-feedback)。
 
 <a id="zh-multipass"></a>
 #### 叠层：组合最多四层

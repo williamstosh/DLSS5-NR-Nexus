@@ -47,7 +47,7 @@ The Witcher 3 — Velen · Crookback Bog
 | Feature | What you can use it for |
 | --- | --- |
 | **DLSS Neural Rendering (NR)** | Tune lighting, colour and detail in compatible games. Apply NR before upscaling (**Render**), after it (**Upscaled**) or to the final image (**Present**). Present can work in games without native temporal upscaling; when game motion is missing, optional NVIDIA or AMD optical flow can estimate it. [Processing options](docs/USER_GUIDE.md#en-present) · [Compatibility](#en-compatibility) |
-| **Frame generation & native Dynamic MFG** | Add frame generation with **Nexus FG**, even when NR is off, or replace compatible DX12 games’ frame generation while keeping their original input. Choose **XeSS-FG, NVIDIA VFG, DLSS-G or AMD FSR FG** as the algorithm. With **NVIDIA Streamline** output, compatible sessions can use **Dynamic** for DLSS-G, XeSS-FG and VFG, or choose a fixed rate. VFG works with color frames alone; game and Nexus multipliers do not stack. Frame generation starts off. [Setup and output choices](docs/USER_GUIDE.md#en-frame-generation) · [v2.0.0 measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en) |
+| **Frame generation & native Dynamic MFG** | Add frame generation with **Nexus FG**, even when NR is off, or replace compatible DX12 games’ frame generation while keeping their original input. Choose **XeSS-FG, NVIDIA VFG, DLSS-G or AMD FSR FG** as the algorithm. With **NVIDIA Streamline** output, compatible sessions can use **Dynamic** for DLSS-G, XeSS-FG and VFG, or choose a fixed rate. VFG works with color frames alone; game and Nexus multipliers do not stack. Development builds add an experimental Streamline path for **RTX 20/30 DLSS-G and XeSS-FG** (fixed target 2×–6×, Dynamic depends on the runtime and driver, not hardware-verified; VFG remains unsupported on RTX 20/30). Frame generation starts off. [Setup and output choices](docs/USER_GUIDE.md#en-frame-generation) · [RTX 20/30 notes](docs/USER_GUIDE.md#en-rtx20-30) · [v2.0.0 measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en) |
 | **DLSS Super Resolution** | Keep the original upscaler selected in the game and replace supported FSR or XeSS with DLSS, or adjust native DLSS. Choose a model preset, set a render ratio per game quality mode or use one ratio for all, and check the actual render size and DLSS version. [Supported inputs and settings](docs/USER_GUIDE.md#en-unified-sr) |
 | **Multi-pass NR and A/B models** | Set up to four passes on supported paths. Choose the model, look and result controls for each pass, or inherit settings from Pass 1. For example, use a Natural base and add a Cinematic second pass. A compatible NR runtime lets you mix A and B models. [Two-pass example](docs/USER_GUIDE.md#en-two-pass-example) |
 | **Local picture controls** | Use Foveated NR to preserve more detail in a chosen area. Region masks can soften the NR effect in distant or fast-moving areas. [Working resolution and Foveated NR](docs/USER_GUIDE.md#en-resolution) · [Region masks](docs/USER_GUIDE.md#en-region-mask) |
@@ -148,6 +148,8 @@ Choose an NR runtime for your GPU before installing Nexus. This series-level ove
 
 In principle, a community runtime that preserves the NGX interfaces and behavior Nexus needs can use the existing add-on without changes. Check the actual models, stages and combinations. Architecture code and series labels do not establish validation for every GPU and game. This project has [limited runtime and automated validation](docs/USER_GUIDE.md#en-paths), rather than a complete RTX 20/30/40/50 matrix; openNR also makes no CUDA/Vulkan backend compatibility claim.
 
+**RTX 20/30 Streamline frame generation (experimental, development builds).** Development builds include an experimental NVIDIA Streamline compatibility path for **DLSS-G** and **XeSS-FG** on GeForce RTX 20/30. The fixed-rate target is **2×–6×**, limited by the range reported by the actual runtime and model. **Native Dynamic MFG depends on the actual installed runtime and NVIDIA driver capability**; fixed-rate generation, dynamic-maximum changes and switching between fixed and Dynamic have **not** been verified on RTX 20/30 hardware. Existing input and API rules are unchanged: DX12 supports **Nexus FG** and detected game inputs (native DLSS-G, FSR FG, FSR 3.0 FG, XeSS-FG); DX11 Bridge and Vulkan accept only **Nexus FG**. DX12 and DX11 Bridge share the D3D12 Streamline output path; Vulkan was not separately verified for this path. **NVIDIA VFG remains unsupported on RTX 20/30** (including its 7×–8× Nexus output): the bundled model contains only Ada/Blackwell kernels with no PTX fallback. On mixed systems the active rendering adapter decides. Offline CPU checks passed, and forced sm_86/sm_75 target fixtures on an RTX 5090 D (simulated target architecture, not RTX 20/30 hardware) reported a 5-generated-frame ceiling, patched provider and plugin, and passing 2×/4× generated-frame phase and display-submission checks. Offline profile/structural checks cover DLSS-G 310.9.16 (SDK/OTA), 310.9.0 OTA and 310.7.129 OTA; 310.1–310.6 is not patched, and providers such as 310.2/310.3 without a resolvable temporal descriptor are rejected. This path is not part of a published release. See [RTX 20/30 scope, offline results and community verification steps](docs/USER_GUIDE.md#en-rtx20-30).
+
 #### Graphics APIs and feature combinations
 
 | Setup | What to know when choosing |
@@ -171,6 +173,7 @@ See [Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) for
 
 [Report a problem](https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/issues) with the game/API, GPU/driver,
 add-on and runtime versions, processing location, models/pass count, FG setup, SDR/HDR mode and reproduction steps.
+For RTX 20/30 Streamline results, also include the exact GPU and driver, DLSS-G provider and Streamline runtime versions, requested and actually displayed multiplier (and base/displayed FPS), fixed or Dynamic mode, and the `Streamline MFG unlock` / `pre-Ada kernel` lines from `ReShade.log` (with provider timestamp, size, code and stage if rejected). See [RTX 20/30 details](docs/USER_GUIDE.md#en-rtx20-30).
 
 **I'm having issues...** previews diagnostics and saves a local ZIP, excluding screenshots by default.
 Text/JSON are automatically redacted; review attachments for private paths, secrets and personal image content
@@ -349,7 +352,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 | 能力 | 玩家用途 |
 | --- | --- |
 | **DLSS 神经渲染（NR）** | 在兼容游戏中调整光影、色彩和细节。可在超分前（**Render**）、超分后（**Upscaled**）或最终画面（**Present**）处理。没有原生时域超分的游戏也可尝试 Present；缺少游戏运动数据时，可用 NVIDIA 或 AMD 光流估算。[处理位置与设置](docs/USER_GUIDE.md#zh-present) · [兼容性](#zh-compatibility) |
-| **补帧与原生动态倍率** | 用 **Nexus FG** 为游戏添加补帧，关闭 NR 也能用；兼容的 DX12 游戏还可保留原生输入、替换补帧。算法可选 **XeSS-FG、NVIDIA VFG、DLSS-G 或 AMD FSR FG**。使用 **NVIDIA Streamline** 输出时，兼容会话中的 DLSS-G、XeSS-FG 和 VFG 可选**动态**或固定倍率。VFG 只需要颜色帧；两套倍率不会叠加。补帧默认关闭。[设置与输出选择](docs/USER_GUIDE.md#zh-frame-generation) · [v2.0.0 实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh) |
+| **补帧与原生动态倍率** | 用 **Nexus FG** 为游戏添加补帧，关闭 NR 也能用；兼容的 DX12 游戏还可保留原生输入、替换补帧。算法可选 **XeSS-FG、NVIDIA VFG、DLSS-G 或 AMD FSR FG**。使用 **NVIDIA Streamline** 输出时，兼容会话中的 DLSS-G、XeSS-FG 和 VFG 可选**动态**或固定倍率。VFG 只需要颜色帧；两套倍率不会叠加。开发构建已接入 **RTX 20／30 的 DLSS-G、XeSS-FG Streamline 实验性路径**（固定目标 2×–6×，动态取决于运行库与驱动，未实机验收；RTX 20／30 仍不支持 VFG）。补帧默认关闭。[设置与输出选择](docs/USER_GUIDE.md#zh-frame-generation) · [RTX 20／30 说明](docs/USER_GUIDE.md#zh-rtx20-30) · [v2.0.0 实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh) |
 | **DLSS 超分** | 游戏内保留原超分选项，可将支持的 FSR 或 XeSS 超分换成 DLSS，也可调整原生 DLSS。可选模型预设，按游戏画质档位分别设置渲染比例，或让各档共用一个比例，并查看实际渲染分辨率与 DLSS 版本。[支持范围与操作](docs/USER_GUIDE.md#zh-unified-sr) |
 | **NR 叠层与 A／B 模型** | 兼容路径最多支持四层。每层可独立选择模型、外观和结果调整，也可沿用第 1 层设置。例如，先用自然风格打底，再叠一层电影风格。兼容的 NR 运行库可混用 A／B 模型。[两层示例](docs/USER_GUIDE.md#zh-two-pass-example) |
 | **局部画质控制** | 用「中心画质优先」在选定区域保留更多细节，也可用区域遮罩减弱远处或快速移动区域的 NR 效果。[工作分辨率与中心画质优先](docs/USER_GUIDE.md#zh-resolution) · [区域遮罩](docs/USER_GUIDE.md#zh-region-mask) |
@@ -450,6 +453,8 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 
 只要社区 Runtime 保持 Nexus 所需的 NGX 接口和行为兼容，原则上可沿用现有插件主体；实际仍须确认模型、处理位置和功能组合。上游架构代码与系列标签不是全型号、全游戏验证。本项目已有[限定范围的运行与自动化验证](docs/USER_GUIDE.md#zh-paths)，尚未完成 RTX 20／30／40／50 全系列兼容矩阵；openNR 也未声明其 CUDA／Vulkan 后端兼容。
 
+**RTX 20／30 的 Streamline 补帧（实验性，开发构建）。** 开发构建已接入面向 GeForce RTX 20／30 的 NVIDIA Streamline 实验性兼容路径，支持 **DLSS-G** 与 **XeSS-FG**。固定倍率目标为 **2×–6×**，实际档位受真实运行库与模型汇报的范围限制。**原生 Dynamic MFG 取决于实际安装的运行库与 NVIDIA 驱动能力**；固定倍率、动态上限调整及固定／动态切换均**尚未**在 RTX 20／30 实机验收。现有输入与 API 规则不变：DX12 支持 **Nexus FG** 及已识别的游戏原生输入（原生 DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）；DX11 Bridge 与 Vulkan 仍只接受 **Nexus FG**。DX12 与 DX11 Bridge 共用 D3D12 Streamline 输出路径；Vulkan 未对此路径单独验证。**RTX 20／30 仍不支持 NVIDIA VFG**（包括独立 Nexus 的 7×–8× 输出）：随包模型只包含 Ada／Blackwell 内核，无 PTX 回退。混卡环境由实际渲染适配器决定。CPU／离线检查已通过；在 RTX 5090 D 上强制 sm_86／sm_75 目标的夹具（模拟目标架构，并非 RTX 20／30 硬件）汇报 5 张生成帧上限、provider 与 plugin 均已补丁，并通过 2×／4× 生成帧相位与送显提交检查。离线配置／结构检查覆盖 DLSS-G 310.9.16（SDK／OTA）、310.9.0 OTA 与 310.7.129 OTA；310.1–310.6 不补丁，310.2／310.3 等无法解析时域描述符的 provider 会被拒绝。该路径尚未随正式版发布。详见 [RTX 20／30 范围、离线结果与社区验证步骤](docs/USER_GUIDE.md#zh-rtx20-30)。
+
 #### 图形 API 与功能组合
 
 | 使用情况 | 选择时需要了解 |
@@ -472,6 +477,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 
 [反馈问题](https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/issues)时，请提供游戏／API、显卡／驱动、
 插件与 Runtime 版本、处理位置、模型／层数、FG 配置、SDR/HDR 模式及复现步骤。
+反馈 RTX 20／30 的 Streamline 结果时，请另附具体 GPU 与驱动、DLSS-G provider 与 Streamline 运行库版本、请求及界面实际显示的倍率（含基础帧率和输出帧率）、固定或动态模式，以及 `ReShade.log` 中的 `Streamline MFG unlock`／`pre-Ada kernel` 日志；provider 被拒绝时请包含时间戳、大小、代码与阶段。详见 [RTX 20／30 说明](docs/USER_GUIDE.md#zh-rtx20-30)。
 
 **我遇到了问题...** 可预览诊断并保存本地 ZIP，截图默认排除。文本／JSON 会自动脱敏；
 分享前仍请检查附件中的私人路径、密钥和图像个人信息。诊断包为可选项，本地保存不会上传。
