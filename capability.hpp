@@ -26,7 +26,7 @@ enum class Reason : uint8_t {
   NONE, ENVIRONMENT_UNKNOWN, RUNTIME_UNAVAILABLE, BACKEND_UNSUPPORTED, PLAN_REJECTED,
   INVALID_PLAN, INVALID_RESOLUTION, INDEPENDENT_MODE_UNSUPPORTED, GROUP_SIZE_MISMATCH,
   DIMENSIONS_UNKNOWN, FG_OFF_REQUIRED, FG_OWNS_INPUT, B1_FRAME_PROOF_REQUIRED,
-  NATIVE_PREFG_BLOCKED, MODEL_UNCONFIRMED,
+  NATIVE_PREFG_BLOCKED, MODEL_UNCONFIRMED, GAME_SR_UNOBSERVED,
 };
 
 struct Resolution {
@@ -143,6 +143,7 @@ inline constexpr const char* ReasonText(Reason reason) {
     case Reason::B1_FRAME_PROOF_REQUIRED: return "B1 requires current-frame source, submission and queue proof";
     case Reason::NATIVE_PREFG_BLOCKED: return "Native Pre-FG independent sizes remain experimental and BLOCKED / NO-GO";
     case Reason::MODEL_UNCONFIRMED: return "Model B requires an identified compatible NR runtime";
+    case Reason::GAME_SR_UNOBSERVED: return "No game upscaling source has been confirmed. Enable game DLSS or use Present.";
   }
   return "Unknown capability reason";
 }
@@ -294,8 +295,8 @@ inline Result Query(const Input& input) {
   }
   if (!input.game_source_known) {
     for (uint32_t pass = 0; pass < plan.pass_count; ++pass) {
-      if (plan.requested[pass] == stage_plan::Stage::RENDER) {
-        return reject(Status::NEEDS_PROOF, Reason::ENVIRONMENT_UNKNOWN, pass);
+      if (plan.effective[pass] != stage_plan::Stage::PRESENT) {
+        return reject(Status::NEEDS_PROOF, Reason::GAME_SR_UNOBSERVED, pass);
       }
     }
   }

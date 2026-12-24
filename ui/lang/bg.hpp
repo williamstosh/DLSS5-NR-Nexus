@@ -2435,6 +2435,7 @@ inline constexpr Translation kBg[] = {
     {"Current limits", "Текущи ограничения"},
     {"Current conclusion", "Текущо заключение"},
     {"Configuration is eligible; execution is a separate proof", "Конфигурацията е допустима; изпълнението трябва да се докаже отделно"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "Не е потвърден източник за мащабиране от играта. Включете DLSS в играта или изберете Present."},
     {"API, backend or runtime has not been identified", "API, бекендът или средата за изпълнение не са идентифицирани"},
     {"NR runtime is unavailable", "Средата за изпълнение на NR не е налична"},
     {"This API/backend route is not supported by this capability contract", "Този маршрут на API/бекенда не се поддържа от договора за възможностите"},

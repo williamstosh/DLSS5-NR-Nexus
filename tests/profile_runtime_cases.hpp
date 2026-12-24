@@ -49,6 +49,7 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
       runtime::last_source_plan = source_plan;
       runtime::stage_source_rr = source_rr;
       runtime::created_feature_ids.erase(reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9102}));
+      runtime::create_contracts.erase(reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9102}));
     }
   } capability_environment_guard;
   runtime::d3d12_swapchain_seen = true;
@@ -59,6 +60,10 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
     const auto* source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9102});
     runtime::created_feature_ids[source] = runtime::kFeatureDlss;
+    runtime::create_contracts[source].source_generation = 1;
+    runtime::create_contracts[source].source_type_confirmed = true;
+    runtime::create_contracts[source].source_feature = runtime::created_feature_ids[source];
+    runtime::create_contracts[source].game_sr_evaluated = true;
     runtime::EvaluationStagePlan(source);
   }
   unsigned sequence = 0;

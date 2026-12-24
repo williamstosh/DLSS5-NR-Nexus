@@ -2436,6 +2436,7 @@ inline constexpr Translation kZhHant[] = {
     {"Current limits", "目前限制"},
     {"Current conclusion", "目前結論"},
     {"Configuration is eligible; execution is a separate proof", "設定符合條件；實際執行仍須另行證明"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "尚未確認遊戲的超解析度來源。請開啟遊戲內 DLSS 或選擇 Present。"},
     {"API, backend or runtime has not been identified", "尚未識別 API、後端或執行階段"},
     {"NR runtime is unavailable", "NR 執行階段無法使用"},
     {"This API/backend route is not supported by this capability contract", "此 API／後端路徑不受目前能力契約支援"},

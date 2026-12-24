@@ -617,6 +617,7 @@ struct FeatureState {
   ID3D12Device* source_recording_device12 = nullptr;
   std::weak_ptr<native_dlaa::StreamDx12::Output> waiting_dlaa_output;
   sr::Binding sr_binding;
+  bool game_sr_evaluated = false;
   uint64_t sr_sequence = 0;
   // A refresh may follow a delivered reuse, so keep one adjacent result.
   std::array<EditReuseMonitorFrame, 2> edit_reuse_monitor;
@@ -1860,9 +1861,12 @@ struct StreamlineOutputContext {
   std::shared_ptr<StreamlineCameraFrame> camera;
   bool camera_source_observed = false;
   bool camera_source_dx11 = false;
+  bool native_sr_observed = false;
   StreamlineDx12GuideStates* guide_states = nullptr;
 };
 inline thread_local StreamlineOutputContext streamline_output_context;
+// Latest observed public SR viewport per feature; +1 reserves zero for unknown.
+inline std::array<std::atomic<uint64_t>, 2> streamline_sr_viewport{};
 
 struct StreamlineOutputScope {
   StreamlineOutputContext previous = streamline_output_context;
@@ -24112,6 +24116,8 @@ inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_
                                     NVSDK_NGX_Result result) {
   RuntimeLock lock(runtime_mutex);
   if (const auto source = create_contracts.find(handle); source != create_contracts.end()) {
+    source->second.game_sr_evaluated = NVSDK_NGX_SUCCEED(result);
+    streamline_output_context.native_sr_observed = true;
     sr::ObserveEvaluation(source->second.sr_binding, parameters, result);
   }
 }
@@ -29404,6 +29410,15 @@ inline sl::Result HookedStreamlineEvaluate(
   if (result == sl::Result::eOk) {
     GuardHook([&] { ConfirmAdaptiveSourceOutput(streamline_output_context); });
   }
+  if (observe_output && streamline_output_context.viewport) {
+    auto& observed = streamline_sr_viewport[feature == sl::kFeatureDLSS_RR ? 1 : 0];
+    uint64_t token = uint64_t{*streamline_output_context.viewport} + 1;
+    if (result == sl::Result::eOk && !streamline_output_context.native_sr_observed) {
+      if (observed.load(std::memory_order_relaxed) != token) observed.store(token, std::memory_order_relaxed);
+    } else {
+      observed.compare_exchange_strong(token, 0, std::memory_order_relaxed);
+    }
+  }
   // With NR off, only the confirmed inner SR evaluate lends native guides.
   // The fallback's synthetic viewport handle carries no SR sequence receipt.
   if (!enabled.load(std::memory_order_relaxed)) return result;
@@ -29700,6 +29715,9 @@ inline sl::Result HookedStreamlineFreeResources(
   }
   const auto result = ngx_serial::Serialized(real_streamline_free[Plugin])(feature, viewport);
   if (result == sl::Result::eOk && (feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR)) {
+    auto& observed = streamline_sr_viewport[feature == sl::kFeatureDLSS_RR ? 1 : 0];
+    uint64_t token = uint64_t{static_cast<uint32_t>(viewport)} + 1;
+    observed.compare_exchange_strong(token, 0, std::memory_order_relaxed);
     output_framerate::ReleaseNativeViewport(static_cast<uint32_t>(viewport), false);
   }
   return result;
@@ -34418,6 +34436,7 @@ inline void RecreateFeaturesLocked() {
   processed_outputs.clear();
   processed_render_outputs.clear();
   streamline_viewports.clear();
+  for (auto& observed : streamline_sr_viewport) observed.store(0, std::memory_order_relaxed);
   native_tag_source::Reset();
   if (direct_api.module == nullptr) direct_load_state = DirectLoadState::Unknown;
   direct_runtime_failed = false;
@@ -36064,10 +36083,7 @@ inline capability::Result QueryConfigurationCapability(const presets::Json& valu
   input.backend = (input.api == capability::Api::DX11
       ? (Dx11NativeRoute() ? capability::Backend::DX11_BRIDGE : capability::Backend::STREAMLINE_FALLBACK)
       : input.api == capability::Api::UNKNOWN ? capability::Backend::UNKNOWN : capability::Backend::NATIVE);
-  if (input.api == capability::Api::DX12 && !last_source_plan.source_released
-      && synthetic_handles.contains(last_source_plan.source_handle)) {
-    input.backend = capability::Backend::STREAMLINE_FALLBACK;
-  }
+
   vk::ConfigurationFacts vulkan_configuration;
   if (input.api == capability::Api::VULKAN) {
     vulkan_configuration = vk::ReadConfigurationFactsLocked();
@@ -36085,11 +36101,26 @@ inline capability::Result QueryConfigurationCapability(const presets::Json& valu
   input.xefg_enabled = fg::xefg::Enabled();
   input.auto_fg_fallback = auto_fg_fallback_active.load();
   input.native_prefg_resolution_experiment = experimental_native_prefg_resolution.load();
-  input.game_source_known = last_source_plan.source_handle != nullptr && !last_source_plan.source_released
-      && (last_source_plan.source_feature == kFeatureDlss || last_source_plan.source_feature == kFeatureDlssd);
+  bool observed_dlss = false, observed_rr = false;
   if (input.api == capability::Api::VULKAN) {
-    input.game_source_known = vulkan_configuration.source != nullptr && vulkan_configuration.source_generation != 0;
+    for (const auto& [handle, source] : vk::features) {
+      if (!source.ngx.game_sr_evaluated) continue;
+      observed_dlss |= source.id == kFeatureDlss;
+      observed_rr |= source.id == kFeatureDlssd;
+    }
+  } else {
+    for (const auto& [handle, source] : create_contracts) {
+      if (!source.game_sr_evaluated || SourceExecutionApi(handle) != input.api) continue;
+      observed_dlss |= source.source_feature == kFeatureDlss;
+      observed_rr |= source.source_feature == kFeatureDlssd;
+    }
+    if (!observed_dlss && !observed_rr && input.api == capability::Api::DX12) {
+      observed_dlss = streamline_sr_viewport[0].load(std::memory_order_relaxed) != 0;
+      observed_rr = streamline_sr_viewport[1].load(std::memory_order_relaxed) != 0;
+      if (observed_dlss || observed_rr) input.backend = capability::Backend::STREAMLINE_FALLBACK;
+    }
   }
+  input.game_source_known = observed_dlss || observed_rr;
   stage_plan::Configuration config{
       .pass_count = static_cast<uint32_t>(number("NRPasses", stack_passes.load())),
       .hook_point = static_cast<uint32_t>(number("NRHookPoint", hook_point.load()))};
@@ -36101,7 +36132,7 @@ inline capability::Result QueryConfigurationCapability(const presets::Json& valu
         .scale = static_cast<float>(number((prefix + "ResolutionScale").c_str(), pass_resolution_scale[pass - 1].load()))};
   }
   auto stage_capabilities = CurrentStageCapabilities(input.api,
-      input.api == capability::Api::VULKAN ? vulkan_configuration.ray_reconstruction : stage_source_rr.load());
+      observed_rr && !observed_dlss);
   stage_capabilities.mixed_dx12 &= input.backend != capability::Backend::STREAMLINE_FALLBACK;
   stage_capabilities.present_available &= !present_unusable.load();
   input.plan = stage_plan::Build(config, stage_capabilities);
@@ -36286,12 +36317,19 @@ struct StageEditRequest {
 inline StageEditRequest stage_edit_request;
 
 inline bool CanChooseSetting(const Setting& setting, float value, std::string* reason = nullptr) {
-  if (!IsCapabilitySetting(setting.key) || std::abs(value - setting.Get()) < 0.00001f) return true;
+  if (!IsCapabilitySetting(setting.key)) return true;
+  if (std::abs(value - setting.Get()) < 0.00001f) {
+    return !IsStageSetting(setting) || ValidateConfigurationCapability({}, reason);
+  }
   // Recovery to inherited sizes is always available, even before device discovery.
   if (std::string_view(setting.key).ends_with("ResolutionMode") && value == 0.f) return true;
   if (IsStageSetting(setting)) {
     const auto changes = ProposedStageValues(setting, value);
-    return !changes.empty() && ValidateConfigurationCapability(changes, reason);
+    if (changes.empty()) {
+      if (reason != nullptr) ValidateConfigurationCapability({{setting.key, value}}, reason);
+      return false;
+    }
+    return ValidateConfigurationCapability(changes, reason);
   }
   return ValidateConfigurationCapability({{setting.key, value}}, reason);
 }
@@ -36659,6 +36697,10 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
     if (changed) {
       index = clicked;
     }
+  }
+  if (&setting == &kSetHookPoint && index >= 0 && index < count && disabled[index]
+      && reasons[index] == ui::Tr(capability::ReasonText(capability::Reason::GAME_SR_UNOBSERVED))) {
+    ImGui::TextWrapped("%s", reasons[index].c_str());
   }
   if (changed) {
     const float choice = static_cast<float>(stored_values.empty() ? index : stored_values[index]);
@@ -39376,6 +39418,7 @@ inline void DrawSectionHookPoint(const ui::PanelText& text, reshade::api::effect
       " input is still noisy).  Present: on the finished frame the game"
       " presents, after its own post-processing and HUD.",
       ui::text::kHookTips, kHookValues);
+
   const auto plan = RequestedStagePlan();
   if (!plan.valid || plan.requested[0] != plan.effective[0]) {
     ImGui::TextWrapped("%s: %s", text.Tr(ui::text::kRequestedStage),
@@ -45552,6 +45595,7 @@ inline bool Shutdown(bool proof_gated) {
     processed_render_outputs.clear();
     synthetic_handles.clear();
     streamline_viewports.clear();
+    for (auto& observed : streamline_sr_viewport) observed.store(0, std::memory_order_relaxed);
     streamline_handle_keys.clear();
     direct_runtime_sha256.clear();
     direct_runtime_reference_match = false;

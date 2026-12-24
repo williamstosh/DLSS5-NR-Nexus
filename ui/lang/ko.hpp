@@ -2435,6 +2435,7 @@ inline constexpr Translation kKo[] = {
     {"Current limits", "현재 제한"},
     {"Current conclusion", "현재 결론"},
     {"Configuration is eligible; execution is a separate proof", "설정은 사용 가능하지만 실행 여부는 별도로 입증해야 합니다"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "게임의 업스케일링 소스가 확인되지 않았습니다. 게임에서 DLSS를 활성화하거나 Present를 사용하세요."},
     {"API, backend or runtime has not been identified", "API, 백엔드 또는 런타임이 식별되지 않았습니다"},
     {"NR runtime is unavailable", "NR 런타임을 사용할 수 없습니다"},
     {"This API/backend route is not supported by this capability contract", "이 API/백엔드 경로는 이 기능 계약에서 지원되지 않습니다"},

@@ -1959,6 +1959,10 @@ int main() {
     runtime::native_fg_public_off = true;
     const auto* menu_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9103});
     runtime::created_feature_ids[menu_source] = runtime::kFeatureDlss;
+    runtime::create_contracts[menu_source].source_generation = 1;
+    runtime::create_contracts[menu_source].source_type_confirmed = true;
+    runtime::create_contracts[menu_source].source_feature = runtime::created_feature_ids[menu_source];
+    runtime::create_contracts[menu_source].game_sr_evaluated = true;
     runtime::EvaluationStagePlan(menu_source);
     runtime::last_input_width = runtime::last_output_width = 3840;
     runtime::last_input_height = runtime::last_output_height = 2160;

@@ -2435,6 +2435,7 @@ inline constexpr Translation kEs[] = {
     {"Current limits", "Límites actuales"},
     {"Current conclusion", "Conclusión actual"},
     {"Configuration is eligible; execution is a separate proof", "La configuración cumple los requisitos; la ejecución debe demostrarse por separado"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "No se ha confirmado una fuente de reescalado del juego. Activa DLSS en el juego o usa Present."},
     {"API, backend or runtime has not been identified", "No se ha identificado la API, el backend ni el entorno de ejecución"},
     {"NR runtime is unavailable", "El entorno de ejecución de NR no está disponible"},
     {"This API/backend route is not supported by this capability contract", "Esta ruta de API/backend no está admitida por este contrato de capacidades"},

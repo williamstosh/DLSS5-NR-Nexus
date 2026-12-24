@@ -2435,6 +2435,7 @@ inline constexpr Translation kDe[] = {
     {"Current limits", "Aktuelle Grenzen"},
     {"Current conclusion", "Aktuelles Fazit"},
     {"Configuration is eligible; execution is a separate proof", "Konfiguration ist zulässig; die Ausführung muss separat nachgewiesen werden"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "Keine Upscaling-Quelle des Spiels bestätigt. Aktiviere DLSS im Spiel oder wähle Present."},
     {"API, backend or runtime has not been identified", "API, Backend oder Laufzeitumgebung wurden nicht identifiziert"},
     {"NR runtime is unavailable", "Die NR-Laufzeitumgebung ist nicht verfügbar"},
     {"This API/backend route is not supported by this capability contract", "Dieser API-/Backend-Pfad wird von diesem Fähigkeitsvertrag nicht unterstützt"},

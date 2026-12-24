@@ -23,11 +23,31 @@ runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOff;
 runtime::native_fg_public_off = true;
 const auto* capability_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9101});
 const auto observe_capability_source = [&](bool rr) {
-  renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
-  runtime::created_feature_ids[capability_source] = (rr ? runtime::kFeatureDlssd : runtime::kFeatureDlss);
-  runtime::EvaluationStagePlan(capability_source);
+  {
+    renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+    runtime::created_feature_ids[capability_source] = (rr ? runtime::kFeatureDlssd : runtime::kFeatureDlss);
+    runtime::create_contracts[capability_source].source_generation = 1;
+    runtime::create_contracts[capability_source].source_type_confirmed = true;
+    runtime::create_contracts[capability_source].source_feature = runtime::created_feature_ids[capability_source];
+    runtime::EvaluationStagePlan(capability_source);
+  }
+  runtime::ObserveGameSrEvaluation(capability_source, nullptr, NVSDK_NGX_Result_Success);
 };
-observe_capability_source(false);
+{
+  const Json after{{"NRPasses", 1u}, {"NRHookPoint", 0u}};
+  const Json present{{"NRPasses", 1u}, {"NRHookPoint", 2u}};
+  observe_capability_source(false);
+  const bool was_enabled = runtime::enabled.exchange(false);
+  runtime::ObserveGameSrEvaluation(capability_source, nullptr, NVSDK_NGX_Result_Fail);
+  Check(runtime::QueryConfigurationCapability(after).configuration.reason == cap::Reason::GAME_SR_UNOBSERVED,
+        "Failed game SR removes After SR eligibility with NR itself disabled.");
+  Check(runtime::QueryConfigurationCapability(present).CanSubmit(),
+        "Present remains eligible without confirmed game SR.");
+  runtime::ObserveGameSrEvaluation(capability_source, nullptr, NVSDK_NGX_Result_Success);
+  Check(runtime::QueryConfigurationCapability(after).CanSubmit(),
+        "Successful game SR restores After SR eligibility with NR disabled.");
+  runtime::enabled = was_enabled;
+}
 for (auto& observed : runtime::stage_telemetry) {
   observed.width = 1920;
   observed.height = 1080;
@@ -107,10 +127,14 @@ const auto reject_unchanged = [&](const Json& settings) {
     }
     const auto unknown = runtime::QueryConfigurationCapability(render_request);
     Check(unknown.configuration.status == cap::Status::NEEDS_PROOF
-              && unknown.configuration.reason == cap::Reason::ENVIRONMENT_UNKNOWN,
+              && unknown.configuration.reason == cap::Reason::GAME_SR_UNOBSERVED,
           "Released game source leaves Render waiting for source evidence after internal planning.");
     Check(runtime::ValidateConfigurationCapability(present_request, &error),
           "Missing game source does not block one / two Present passes.");
+    auto after_request = render_request;
+    after_request["NRHookPoint"] = 0u;
+    Check(runtime::QueryConfigurationCapability(after_request).configuration.reason == cap::Reason::GAME_SR_UNOBSERVED,
+          "After SR also waits for a confirmed game source following release.");
     reject_unchanged(render_request);
     observe_capability_source(false);
   }
@@ -405,6 +429,9 @@ runtime::d3d12_swapchain_seen = false;
       .geometry = {.reference_width = 2560, .reference_height = 1440},
       .group = {.stage = plan::Stage::UPSCALED, .begin = 0, .count = 2},
       .recorded_passes = 2};
+  auto& vk_source = vk::features[vk::configuration_facts.source];
+  vk_source.id = runtime::kFeatureDlssd;
+  vk_source.ngx.game_sr_evaluated = true;
   const auto recorded = runtime::QueryConfigurationCapability(inherited);
   Check(recorded.CanSubmit() && !recorded.execution_proven
             && recorded.working_sizes[0] == cap::Size{2560, 1440}
@@ -435,10 +462,12 @@ runtime::d3d12_swapchain_seen = false;
             && render_result.working_sizes[0] == cap::Size{2560, 1440},
         "Vulkan RR configuration describes its existing effective Upscaled fallback.");
   vk::configuration_facts.ray_reconstruction = false;
+  vk_source.id = runtime::kFeatureDlss;
   const auto unavailable_render = runtime::QueryConfigurationCapability(render);
   Check(!unavailable_render.CanSubmit() && unavailable_render.configuration.reason == cap::Reason::BACKEND_UNSUPPORTED,
         "Vulkan DLSS still cannot submit an unimplemented Render operation.");
   vk::configuration_facts.ray_reconstruction = true;
+  vk_source.id = runtime::kFeatureDlssd;
   auto present = inherited;
   present["NRHookPoint"] = 2u;
   const auto present_result = runtime::QueryConfigurationCapability(present);
@@ -452,10 +481,11 @@ runtime::d3d12_swapchain_seen = false;
   const auto unrecorded = runtime::QueryConfigurationCapability(inherited);
   Check(unrecorded.CanSubmit() && unrecorded.working_sizes[0] == cap::Size{} && unrecorded.working_sizes[1] == cap::Size{},
         "Vulkan geometry without a recorded pass leaves both working sizes unknown.");
+  vk::features.erase(reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9105}));
   vk::configuration_facts = {};
   const auto released = runtime::QueryConfigurationCapability(inherited);
   const auto released_render = runtime::QueryConfigurationCapability(render);
-  Check(released.CanSubmit() && released.working_sizes[0] == cap::Size{} && released.working_sizes[1] == cap::Size{}
+  Check(!released.CanSubmit() && released.configuration.reason == cap::Reason::GAME_SR_UNOBSERVED
             && released_render.configuration.status == cap::Status::UNSUPPORTED
             && released_render.configuration.reason == cap::Reason::BACKEND_UNSUPPORTED,
         "Cleared Vulkan facts leave working sizes and the source unknown despite the earlier D3D observation.");
@@ -468,6 +498,7 @@ runtime::d3d12_swapchain_seen = false;
   {
     renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
     runtime::RegisterCreatedFeatureLocked(restored_source, runtime::kFeatureDlss, &restored_parameters);
+    runtime::create_contracts[restored_source].game_sr_evaluated = true;
     runtime::EvaluationStagePlan(restored_source);
   }
   const auto restored_present = runtime::QueryConfigurationCapability(present);

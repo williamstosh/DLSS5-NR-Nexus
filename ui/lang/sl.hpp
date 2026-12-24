@@ -2435,6 +2435,7 @@ inline constexpr Translation kSl[] = {
     {"Current limits", "Trenutne omejitve"},
     {"Current conclusion", "Trenutni sklep"},
     {"Configuration is eligible; execution is a separate proof", "Konfiguracija je ustrezna; izvajanje je treba dokazati ločeno"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "Vir povečave v igri še ni potrjen. Vklopite DLSS v igri ali izberite Present."},
     {"API, backend or runtime has not been identified", "API, zaledje ali izvajalno okolje ni prepoznano"},
     {"NR runtime is unavailable", "Izvajalno okolje NR ni na voljo"},
     {"This API/backend route is not supported by this capability contract", "Ta pot API/zaledja ni podprta v okviru te pogodbe zmožnosti"},

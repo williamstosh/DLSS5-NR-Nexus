@@ -2435,6 +2435,7 @@ inline constexpr Translation kFr[] = {
     {"Current limits", "Limites actuelles"},
     {"Current conclusion", "Conclusion actuelle"},
     {"Configuration is eligible; execution is a separate proof", "La configuration est admissible ; l’exécution doit être prouvée séparément"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "Aucune source de mise à l’échelle du jeu confirmée. Activez DLSS dans le jeu ou utilisez Present."},
     {"API, backend or runtime has not been identified", "L’API, le backend ou l’environnement d’exécution n’a pas été identifié"},
     {"NR runtime is unavailable", "L’environnement d’exécution NR est indisponible"},
     {"This API/backend route is not supported by this capability contract", "Cette voie API/backend n’est pas prise en charge par ce contrat de capacités"},

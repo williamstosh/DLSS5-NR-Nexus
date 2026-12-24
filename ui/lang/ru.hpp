@@ -2435,6 +2435,7 @@ inline constexpr Translation kRu[] = {
     {"Current limits", "Текущие ограничения"},
     {"Current conclusion", "Текущий вывод"},
     {"Configuration is eligible; execution is a separate proof", "Конфигурация допустима; выполнение требует отдельного подтверждения"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "Источник масштабирования игры не подтверждён. Включите DLSS в игре или выберите Present."},
     {"API, backend or runtime has not been identified", "API, бэкенд или среда выполнения не определены"},
     {"NR runtime is unavailable", "Среда выполнения NR недоступна"},
     {"This API/backend route is not supported by this capability contract", "Этот маршрут API/бэкенда не поддерживается данным контрактом возможностей"},

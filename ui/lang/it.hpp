@@ -2435,6 +2435,7 @@ inline constexpr Translation kIt[] = {
     {"Current limits", "Limiti attuali"},
     {"Current conclusion", "Conclusione attuale"},
     {"Configuration is eligible; execution is a separate proof", "La configurazione è idonea; l’esecuzione deve essere dimostrata separatamente"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "Nessuna sorgente di upscaling del gioco confermata. Attiva DLSS nel gioco o usa Present."},
     {"API, backend or runtime has not been identified", "API, backend o ambiente di esecuzione non identificati"},
     {"NR runtime is unavailable", "L’ambiente di esecuzione NR non è disponibile"},
     {"This API/backend route is not supported by this capability contract", "Questo percorso API/backend non è supportato da questo contratto di capacità"},

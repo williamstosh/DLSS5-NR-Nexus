@@ -28,6 +28,21 @@ int main() {
       .plan = stage::Build({.pass_count = 3}),
       .main_resolution = {.follow_input = true, .scale = .5f},
       .resolutions = {{{.mode = 2, .scale = .5f}}}};
+  {
+    auto current = input;
+    current.game_source_known = false;
+    current.plan = stage::Build({.pass_count = 1, .hook_point = 0});
+    check(capability::Query(current).configuration.reason == capability::Reason::GAME_SR_UNOBSERVED,
+          "After SR is unavailable until a game source is confirmed");
+    current.plan = stage::Build({.pass_count = 1, .hook_point = 1});
+    check(capability::Query(current).configuration.reason == capability::Reason::GAME_SR_UNOBSERVED,
+          "Before SR is unavailable until a game source is confirmed");
+    current.plan = stage::Build({.pass_count = 1, .hook_point = 2});
+    check(capability::Query(current).CanSubmit(), "Present is independent of game SR");
+    current.game_source_known = true;
+    current.plan = stage::Build({.pass_count = 1, .hook_point = 0});
+    check(capability::Query(current).CanSubmit(), "After SR becomes eligible after source confirmation");
+  }
   auto& geometry = input.geometry[static_cast<unsigned>(stage::Stage::UPSCALED)];
   geometry = {.reference_width = 1920, .reference_height = 1080};
   const auto preview = capability::EvaluateGroup(input, 0);

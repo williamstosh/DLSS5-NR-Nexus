@@ -2435,6 +2435,7 @@ inline constexpr Translation kTh[] = {
     {"Current limits", "ข้อจำกัดปัจจุบัน"},
     {"Current conclusion", "ข้อสรุปปัจจุบัน"},
     {"Configuration is eligible; execution is a separate proof", "การตั้งค่าผ่านเงื่อนไข แต่ต้องมีหลักฐานยืนยันการทำงานแยกต่างหาก"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "ยังไม่ยืนยันแหล่งอัปสเกลจากเกม เปิด DLSS ในเกมหรือใช้ Present"},
     {"API, backend or runtime has not been identified", "ยังไม่สามารถระบุ API แบ็กเอนด์ หรือสภาพแวดล้อมการทำงานได้"},
     {"NR runtime is unavailable", "สภาพแวดล้อมการทำงาน NR ไม่พร้อมใช้งาน"},
     {"This API/backend route is not supported by this capability contract", "เส้นทาง API/แบ็กเอนด์นี้ไม่รองรับตามขอบเขตความสามารถนี้"},

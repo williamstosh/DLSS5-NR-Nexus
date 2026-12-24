@@ -2435,6 +2435,7 @@ inline constexpr Translation kJa[] = {
     {"Current limits", "現在の制限"},
     {"Current conclusion", "現在の結論"},
     {"Configuration is eligible; execution is a separate proof", "設定は適用可能ですが、実行には別個の証明が必要です"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "ゲームのアップスケーリングがまだ確認されていません。ゲーム内の DLSS を有効にするか、Present を使用してください。"},
     {"API, backend or runtime has not been identified", "API、バックエンド、またはランタイムを特定できません"},
     {"NR runtime is unavailable", "NR ランタイムを利用できません"},
     {"This API/backend route is not supported by this capability contract", "この API／バックエンド経路は、この機能契約ではサポートされていません"},

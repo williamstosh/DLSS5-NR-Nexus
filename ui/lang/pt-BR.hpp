@@ -2435,6 +2435,7 @@ inline constexpr Translation kPtBr[] = {
     {"Current limits", "Limites atuais"},
     {"Current conclusion", "Conclusão atual"},
     {"Configuration is eligible; execution is a separate proof", "A configuração é elegível; a execução precisa de comprovação separada"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "Nenhuma fonte de upscaling do jogo foi confirmada. Ative DLSS no jogo ou use Present."},
     {"API, backend or runtime has not been identified", "API, backend ou runtime não identificado"},
     {"NR runtime is unavailable", "O runtime de NR não está disponível"},
     {"This API/backend route is not supported by this capability contract", "Esta rota de API/backend não é compatível com este contrato de capacidades"},

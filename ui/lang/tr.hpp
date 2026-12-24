@@ -2435,6 +2435,7 @@ inline constexpr Translation kTr[] = {
     {"Current limits", "Geçerli sınırlar"},
     {"Current conclusion", "Geçerli sonuç"},
     {"Configuration is eligible; execution is a separate proof", "Yapılandırma uygun; çalıştırıldığı ayrıca kanıtlanmalıdır"},
+    {"No game upscaling source has been confirmed. Enable game DLSS or use Present.", "Oyunun ölçek yükseltme kaynağı doğrulanmadı. Oyunda DLSS’yi etkinleştirin veya Present kullanın."},
     {"API, backend or runtime has not been identified", "API, arka uç veya çalışma ortamı tanımlanmadı"},
     {"NR runtime is unavailable", "NR çalışma ortamı kullanılamıyor"},
     {"This API/backend route is not supported by this capability contract", "Bu API/arka uç yolu, bu yetenek sözleşmesi kapsamında desteklenmiyor"},

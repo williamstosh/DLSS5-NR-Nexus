@@ -40,6 +40,7 @@
     const auto saved_mode = runtime::pass_resolution_mode[0].load();
     const auto saved_source = runtime::last_source_plan;
     const auto saved_rr = runtime::stage_source_rr.load();
+    const auto saved_contracts = std::move(runtime::create_contracts);
     const auto* game_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9102});
     runtime::PresentStream internal_present;
     runtime::features.emplace(internal_present.Handle(), runtime::FeatureState{});
@@ -57,6 +58,10 @@
             runtime::ForgetSourceHandleLocked(game_source);
           } else {
             runtime::created_feature_ids[game_source] = (source == 1 ? runtime::kFeatureDlssd : runtime::kFeatureDlss);
+            runtime::create_contracts[game_source].source_generation = 1;
+            runtime::create_contracts[game_source].source_type_confirmed = true;
+            runtime::create_contracts[game_source].source_feature = runtime::created_feature_ids[game_source];
+            runtime::create_contracts[game_source].game_sr_evaluated = true;
             runtime::EvaluationStagePlan(game_source);
           }
           runtime::EvaluationStagePlan(internal_present.Handle(), false);
@@ -95,6 +100,7 @@
       runtime::ForgetSourceHandleLocked(internal_present.Handle());
       runtime::last_source_plan = saved_source;
       runtime::stage_source_rr = saved_rr;
+      runtime::create_contracts = saved_contracts;
     }
     runtime::hook_point = saved_hook;
     runtime::stack_passes = saved_count;
