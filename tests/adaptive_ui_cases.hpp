@@ -60,10 +60,21 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     uint64_t get_completed_fence_value(reshade::api::fence fence) const override { throw std::logic_error("unsupported output fixture operation"); }
     bool wait(reshade::api::fence fence, uint64_t value, uint64_t timeout = UINT64_MAX) override { throw std::logic_error("unsupported output fixture operation"); }
     bool signal(reshade::api::fence fence, uint64_t value) override { throw std::logic_error("unsupported output fixture operation"); }
-    bool get_property(reshade::api::device_properties property, void*) const override {
-      // No live adapter is attached to the offscreen menu.
-      if (property == reshade::api::device_properties::vendor_id
-          || property == reshade::api::device_properties::adapter_luid) return false;
+    bool adapter_identity_available = false;
+    LUID adapter_luid{};
+    uint32_t adapter_vendor_id = 0;
+    bool get_property(reshade::api::device_properties property, void* value) const override {
+      // No live adapter is attached to the offscreen menu unless a test sets one.
+      if (property == reshade::api::device_properties::vendor_id) {
+        if (!adapter_identity_available || value == nullptr) return false;
+        *static_cast<uint32_t*>(value) = adapter_vendor_id;
+        return true;
+      }
+      if (property == reshade::api::device_properties::adapter_luid) {
+        if (!adapter_identity_available || value == nullptr) return false;
+        *static_cast<LUID*>(value) = adapter_luid;
+        return true;
+      }
       throw std::logic_error("unsupported output fixture operation");
     }
     uint64_t get_resource_view_gpu_address(reshade::api::resource_view view) const override { throw std::logic_error("unsupported output fixture operation"); }

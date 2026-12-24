@@ -146,6 +146,10 @@ void Collect(const std::string& mode) {
   }
   const auto summary = Json::parse(flow::summary);
   Require(summary["diagnostics"]["extension_version"] == 2, "diagnostics extension version 2");
+  Require(summary["system"]["gpu"] == "" && summary["system"]["driver"] == ""
+              && summary["diagnostics"]["gpu_source"] == "unavailable_no_selected_runtime_device_adapter_luid"
+              && summary["diagnostics"]["render_adapter"]["status"] == "unavailable",
+          "an unidentified runtime adapter never borrows the first hardware adapter");
   for (const auto* field : {"nr", "native_fg", "xefg", "colour", "performance", "permissions"}) {
     Require(summary["diagnostics"].contains(field), "diagnostic extension field");
   }
@@ -324,6 +328,38 @@ void TestSelectedReportDiagnostics() {
                 && support.find("log_lines_basis: process session diagnostics") != std::string::npos,
             "text support report uses selected measurements and labels process log observations");
   }
+  // The report identifies the selected runtime device's adapter by LUID. WARP
+  // differs from the first hardware adapter on this machine, so reporting its
+  // description proves the adapter was not chosen by first-match enumeration.
+  LUID report_luid{};
+  uint32_t report_vendor_id = 0;
+  std::string report_gpu;
+  {
+    IDXGIFactory4* factory = nullptr;
+    Require(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory != nullptr, "report adapter factory");
+    IDXGIAdapter1* adapter = nullptr;
+    Require(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))) && adapter != nullptr, "report WARP adapter");
+    DXGI_ADAPTER_DESC1 desc{};
+    Require(SUCCEEDED(adapter->GetDesc1(&desc)), "report WARP adapter description");
+    report_luid = desc.AdapterLuid;
+    report_vendor_id = desc.VendorId;
+    report_gpu = report::Utf8(desc.Description);
+    adapter->Release();
+    factory->Release();
+  }
+  const auto resolved_report_adapter = runtime::ResolveReportAdapter(report_luid);
+  Require(resolved_report_adapter.resolved && resolved_report_adapter.gpu == report_gpu
+              && resolved_report_adapter.vendor_id == report_vendor_id && resolved_report_adapter.software,
+          "report adapter resolution follows the device LUID");
+  LUID missing_luid{};
+  missing_luid.HighPart = 0x7FFFFFFF;
+  const auto unresolved_report_adapter = runtime::ResolveReportAdapter(missing_luid);
+  Require(!unresolved_report_adapter.resolved && unresolved_report_adapter.gpu.empty()
+              && unresolved_report_adapter.driver.empty(),
+          "unknown adapter LUID resolves unavailable without an enumeration fallback");
+  runtime_a.device.adapter_identity_available = true;
+  runtime_a.device.adapter_luid = report_luid;
+  runtime_a.device.adapter_vendor_id = report_vendor_id;
   // The actual Collect action freezes before starting its real worker. Hold its
   // existing screenshot wait, replace the selected output, then release the wait.
   flow::typed_capture = true;
@@ -363,6 +399,12 @@ void TestSelectedReportDiagnostics() {
   Require(summary["diagnostics"]["colour"]["effective_domain"].is_null(),
           "no output-colour ownership cannot be filled from the global colour cache");
   Require(summary["card"]["basis"] == "selected_output_at_request", "JSON primary card preserves request scope");
+  Require(summary["system"]["gpu"] == report::RedactText(report_gpu, report::SystemRedaction())
+              && summary["diagnostics"]["gpu_source"] == "selected_runtime_device_adapter_luid"
+              && summary["diagnostics"]["render_adapter"]["status"] == "collected"
+              && summary["diagnostics"]["render_adapter"]["software"] == true
+              && summary["diagnostics"]["render_adapter"]["luid"].is_string(),
+          "report GPU is the selected runtime device adapter, not the first hardware adapter");
   for (const auto& item : flow::items) {
     if (item.entry == "support-report.txt") {
       const auto support = Read(item.file);

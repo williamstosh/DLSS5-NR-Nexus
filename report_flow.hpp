@@ -296,6 +296,60 @@ inline void AppendSelectedReportDiagnostics(nlohmann::json& diagnostics, const R
                                 {"counters", "cumulative_session_counts_not_rates"}};
 }
 
+struct ReportAdapterResolution {
+  bool resolved = false;
+  std::string gpu;
+  std::string driver;
+  uint32_t vendor_id = 0;
+  uint32_t device_id = 0;
+  bool software = false;
+};
+
+// Resolve the adapter the selected runtime device uses, by its adapter LUID.
+// Never falls back to the first enumerated hardware adapter: on a mixed-GPU
+// machine that is often the adapter the game does not render on.
+inline ReportAdapterResolution ResolveReportAdapter(const LUID& luid) {
+  ReportAdapterResolution result;
+  if ((luid.LowPart == 0 && luid.HighPart == 0)
+      || !renodx::utils::directx::Initialize()
+      || renodx::utils::directx::pCreateDXGIFactory1 == nullptr) return result;
+  IDXGIFactory4* factory = nullptr;
+  if (FAILED(renodx::utils::directx::pCreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
+    return result;
+  }
+  IDXGIAdapter1* adapter = nullptr;
+  if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) && adapter != nullptr) {
+    DXGI_ADAPTER_DESC1 desc{};
+    if (SUCCEEDED(adapter->GetDesc1(&desc))
+        && desc.AdapterLuid.LowPart == luid.LowPart && desc.AdapterLuid.HighPart == luid.HighPart) {
+      result.resolved = true;
+      result.gpu = report::Utf8(desc.Description);
+      result.vendor_id = desc.VendorId;
+      result.device_id = desc.DeviceId;
+      result.software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+      LARGE_INTEGER umd{};
+      if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd))) {
+        char text[64];
+        const auto high = static_cast<uint32_t>(umd.HighPart);
+        const auto low = static_cast<uint32_t>(umd.LowPart);
+        // NVIDIA's public number is the last five digits: 32.0.15.8129 is 581.29.
+        if (desc.VendorId == 0x10DE) {
+          const uint32_t nvidia = (HIWORD(low) % 10) * 10000 + LOWORD(low);
+          std::snprintf(text, sizeof(text), "%u.%02u (%u.%u.%u.%u)", nvidia / 100, nvidia % 100,
+                        HIWORD(high), LOWORD(high), HIWORD(low), LOWORD(low));
+        } else {
+          std::snprintf(text, sizeof(text), "%u.%u.%u.%u", HIWORD(high), LOWORD(high),
+                        HIWORD(low), LOWORD(low));
+        }
+        result.driver = text;
+      }
+    }
+    adapter->Release();
+  }
+  factory->Release();
+  return result;
+}
+
 // The worker's first job: the F5 capture, then everything the review lists.
 inline void RunReportCaptureJob() {
   using issue_report::Step;
@@ -519,38 +573,21 @@ inline void RunReportCaptureJob() {
     }
     field(key, object + "}");
   }
-  // The machine: first hardware adapter, its driver, the OS build, ReShade.
+  // The machine: the adapter of the runtime device the report was requested
+  // from, resolved by its adapter LUID. Do not infer it from the first
+  // enumerated hardware adapter on a mixed-GPU machine.
   std::string gpu;
   std::string driver;
-  if (renodx::utils::directx::Initialize() && renodx::utils::directx::pCreateDXGIFactory1 != nullptr) {
-    IDXGIFactory1* factory = nullptr;
-    if (SUCCEEDED(renodx::utils::directx::pCreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-      IDXGIAdapter1* adapter = nullptr;
-      for (UINT index = 0; gpu.empty() && factory->EnumAdapters1(index, &adapter) != DXGI_ERROR_NOT_FOUND;
-           ++index) {
-        DXGI_ADAPTER_DESC1 desc{};
-        LARGE_INTEGER umd{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
-          gpu = report::Utf8(desc.Description);
-          if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd))) {
-            char text[64];
-            const auto high = static_cast<uint32_t>(umd.HighPart);
-            const auto low = static_cast<uint32_t>(umd.LowPart);
-            // NVIDIA's public number is the last five digits: 32.0.15.8129 is 581.29.
-            if (desc.VendorId == 0x10DE) {
-              const uint32_t nvidia = (HIWORD(low) % 10) * 10000 + LOWORD(low);
-              std::snprintf(text, sizeof(text), "%u.%02u (%u.%u.%u.%u)", nvidia / 100, nvidia % 100,
-                            HIWORD(high), LOWORD(high), HIWORD(low), LOWORD(low));
-            } else {
-              std::snprintf(text, sizeof(text), "%u.%u.%u.%u", HIWORD(high), LOWORD(high),
-                            HIWORD(low), LOWORD(low));
-            }
-            driver = text;
-          }
-        }
-        adapter->Release();
-      }
-      factory->Release();
+  std::string gpu_source = "unavailable_no_selected_runtime_device_adapter_luid";
+  ReportAdapterResolution resolved_adapter;
+  if (snapshot.render_adapter.available) {
+    resolved_adapter = ResolveReportAdapter(snapshot.render_adapter.luid);
+    if (resolved_adapter.resolved) {
+      gpu = resolved_adapter.gpu;
+      driver = resolved_adapter.driver;
+      gpu_source = "selected_runtime_device_adapter_luid";
+    } else {
+      gpu_source = "unavailable_selected_runtime_device_adapter_luid_not_resolved";
     }
   }
   std::string os;
@@ -593,7 +630,34 @@ inline void RunReportCaptureJob() {
   diagnostics["availability"] = {{"gpu", gpu.empty() ? "unavailable" : "collected"},
       {"driver", driver.empty() ? "unavailable" : "collected"}, {"os", os.empty() ? "unavailable" : "collected"},
       {"reshade", reshade_version.empty() ? "unavailable" : "collected"}};
-  diagnostics["gpu_source"] = "first_hardware_adapter_not_verified_render_device";
+  diagnostics["gpu_source"] = gpu_source;
+  {
+    nlohmann::json render_adapter = {
+        {"basis", "selected_runtime_device_adapter_luid"},
+        {"status", "unavailable"},
+        {"luid", nullptr},
+        {"vendor_id", nullptr},
+    };
+    if (snapshot.render_adapter.available) {
+      char luid_text[24];
+      std::snprintf(luid_text, sizeof(luid_text), "%08lX:%08lX",
+                    static_cast<unsigned long>(static_cast<uint32_t>(snapshot.render_adapter.luid.HighPart)),
+                    static_cast<unsigned long>(snapshot.render_adapter.luid.LowPart));
+      render_adapter["luid"] = luid_text;
+      if (resolved_adapter.resolved) {
+        render_adapter["status"] = "collected";
+        render_adapter["vendor_id"] = resolved_adapter.vendor_id;
+        render_adapter["device_id"] = resolved_adapter.device_id;
+        render_adapter["software"] = resolved_adapter.software;
+      } else {
+        render_adapter["status"] = "unavailable_not_resolved";
+        if (snapshot.render_adapter.vendor_id != 0) {
+          render_adapter["vendor_id"] = snapshot.render_adapter.vendor_id;
+        }
+      }
+    }
+    diagnostics["render_adapter"] = std::move(render_adapter);
+  }
   diagnostics["snapshot"] = "selected_output_frozen_at_request_process_counters_independent_not_a_frame_capture";
   diagnostics["card_basis"] = ReportCardBasis(snapshot.output.selected);
   diagnostics["nr"] = {{"status", NrStateName(verdict.state)}, {"hook", verdict.path}, {"sizes_basis", "selected_complete_gpu_group_or_unknown"}, {"passes", snapshot.output.plan.pass_count}, {"input_width", inputs.input_width}, {"input_height", inputs.input_height}, {"output_width", inputs.output_width}, {"output_height", inputs.output_height}, {"resource_details", "unavailable_not_traced"}};

@@ -41756,10 +41756,21 @@ struct ReportOutputObservation {
   bool fps_comparable = false;
 };
 
+// The adapter of the runtime device the report was requested from; unavailable
+// when the runtime or device exposes no adapter LUID. Reports resolve it by
+// LUID instead of enumerating the first hardware adapter, because a mixed-GPU
+// machine often enumerates another adapter first.
+struct ReportRenderAdapter {
+  bool available = false;
+  LUID luid{};
+  uint32_t vendor_id = 0;
+};
+
 struct ReportDiagnosticsSnapshot {
   ReportOutputObservation output;
   ui::CardInputs card{.starting = true};
   ui::CardInputs session;
+  ReportRenderAdapter render_adapter;
 };
 
 inline constexpr const char* ReportCardBasis(bool selected) {
@@ -41770,9 +41781,10 @@ inline constexpr const char* ReportCardBasis(bool selected) {
 // screenshot while the requesting runtime is replaced or destroyed.
 inline ReportDiagnosticsSnapshot CopyReportDiagnostics(const output_framerate::OutputIdentity& output,
     const stage_plan::Plan& plan, int64_t now, const gpu_comparison::Identity& settings, const ui::CardInputs& session,
-    const std::optional<fg::xefg::StatusSnapshot>& xefg = {}) {
+    const std::optional<fg::xefg::StatusSnapshot>& xefg = {}, ReportRenderAdapter render_adapter = {}) {
   ReportDiagnosticsSnapshot snapshot;
   snapshot.session = session;
+  snapshot.render_adapter = render_adapter;
   snapshot.card = ProjectSelectedCardInputs(session, plan.At(stage_plan::Stage::PRESENT).count != 0, nullptr);
   if (!output_framerate::IsCurrentOutput(output)) return snapshot;
   auto& observed = snapshot.output;
@@ -41854,7 +41866,20 @@ inline ReportDiagnosticsSnapshot CaptureReportDiagnostics(reshade::api::effect_r
   const auto xefg = fg::xefg::ReadStatus(output, selected.ambiguous);
   const auto now = SteadyNowNs();
   const auto session = CollectCardInputs(ComputeNrVerdict(CollectSessionFunnelInputs()), now);
-  return CopyReportDiagnostics(output, RequestedStagePlan(), now, settings, session, xefg);
+  ReportRenderAdapter render_adapter;
+  if (const auto* device = runtime != nullptr ? runtime->get_device() : nullptr; device != nullptr) {
+    LUID luid{};
+    uint32_t vendor_id = 0;
+    if (device->get_property(reshade::api::device_properties::adapter_luid, &luid)
+        && (luid.LowPart != 0 || luid.HighPart != 0)) {
+      render_adapter.available = true;
+      render_adapter.luid = luid;
+      if (device->get_property(reshade::api::device_properties::vendor_id, &vendor_id)) {
+        render_adapter.vendor_id = vendor_id;
+      }
+    }
+  }
+  return CopyReportDiagnostics(output, RequestedStagePlan(), now, settings, session, xefg, render_adapter);
 }
 
 inline std::string BuildSupportReport(const ReportDiagnosticsSnapshot& snapshot) {
