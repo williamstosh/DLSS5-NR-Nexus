@@ -2487,6 +2487,8 @@ inline constexpr Translation kTr[] = {
     {"NR resolution", "NR çözünürlüğü"},
     {"NR GPU", "NR GPU"},
     {"ReShade FPS", "ReShade kare hızı"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "Kare üretimi"},
     {"Stage", "Aşama"},
     {"Execution confirmed", "Yürütme doğrulandı"},

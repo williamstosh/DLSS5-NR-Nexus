@@ -2487,6 +2487,8 @@ inline constexpr Translation kSl[] = {
     {"NR resolution", "Ločljivost NR"},
     {"NR GPU", "GPU za NR"},
     {"ReShade FPS", "FPS za ReShade"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "Ustvarjanje sličic"},
     {"Stage", "Stopnja"},
     {"Execution confirmed", "Izvajanje potrjeno"},

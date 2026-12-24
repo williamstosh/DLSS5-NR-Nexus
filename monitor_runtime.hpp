@@ -824,6 +824,16 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     if (valid && cadence.recorded_interval != measured.interval_end_qpc) {
       cadence.recorded_interval = measured.interval_end_qpc;
       cadence.recorded_hardware = measured.hardware_only;
+      const auto record_optional = [&](ui::MonitorMetric metric, const std::optional<double>& reading) {
+        if (ui_runtime_monitor_state.trend_mask & (1u << static_cast<unsigned>(metric))) {
+          monitor_history.values.Add(metric, now, static_cast<float>(reading.value_or(0.)), reading.has_value(), false, true);
+        } else {
+          auto& series = monitor_history.values.series[static_cast<size_t>(metric)];
+          if (series.count && series.At(series.count - 1).valid) monitor_history.values.Add(metric, now, 0.f, false);
+        }
+      };
+      record_optional(ui::MonitorMetric::LOW_1PCT, measured.one_percent_low);
+      record_optional(ui::MonitorMetric::PCL, measured.pcl_median_ms);
       monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, static_cast<float>(*measured.latest_interval_ms));
       monitor_history.values.Add(ui::MonitorMetric::FPS, now, static_cast<float>(*measured.fps), true, false, true);
     }

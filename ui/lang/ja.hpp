@@ -2487,6 +2487,8 @@ inline constexpr Translation kJa[] = {
     {"NR resolution", "NR 解像度"},
     {"NR GPU", "NR GPU"},
     {"ReShade FPS", "ReShade フレームレート"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "フレーム生成"},
     {"Stage", "ステージ"},
     {"Execution confirmed", "実行確認済み"},

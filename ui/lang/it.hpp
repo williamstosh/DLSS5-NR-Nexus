@@ -2487,6 +2487,8 @@ inline constexpr Translation kIt[] = {
     {"NR resolution", "Risoluzione NR"},
     {"NR GPU", "GPU NR"},
     {"ReShade FPS", "FPS di ReShade"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "Generazione di fotogrammi"},
     {"Stage", "Fase"},
     {"Execution confirmed", "Esecuzione confermata"},

@@ -2487,6 +2487,8 @@ inline constexpr Translation kPtBr[] = {
     {"NR resolution", "Resolução NR"},
     {"NR GPU", "GPU de NR"},
     {"ReShade FPS", "FPS do ReShade"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "Geração de quadros"},
     {"Stage", "Etapa"},
     {"Execution confirmed", "Execução confirmada"},

@@ -12,7 +12,7 @@
 
 namespace renodx::addons::dlss5::ui {
 
-enum class MonitorMetric : unsigned { FPS, INTERVAL, GPU, PASS_1, PASS_2, PASS_3, PASS_4, COUNT };
+enum class MonitorMetric : unsigned { FPS, INTERVAL, GPU, PASS_1, PASS_2, PASS_3, PASS_4, LOW_1PCT, PCL, COUNT };
 
 struct MonitorPoint {
   int64_t time_ns = 0;
@@ -89,14 +89,14 @@ struct MonitorHistory {
   }
 
   void ClearGpu() {
-    for (size_t metric = static_cast<size_t>(MonitorMetric::GPU); metric < series.size(); ++metric) {
+    for (size_t metric = static_cast<size_t>(MonitorMetric::GPU); metric <= static_cast<size_t>(MonitorMetric::PASS_4); ++metric) {
       series[metric].begin = series[metric].count = 0;
     }
     ++generation;
   }
 
   void ClearCadence() {
-    for (auto metric : {MonitorMetric::FPS, MonitorMetric::INTERVAL}) {
+    for (auto metric : {MonitorMetric::FPS, MonitorMetric::INTERVAL, MonitorMetric::LOW_1PCT, MonitorMetric::PCL}) {
       auto& values = series[static_cast<size_t>(metric)];
       values.begin = values.count = 0;
     }

@@ -2490,6 +2490,8 @@ inline constexpr Translation kZhHans[] = {
     {"NR resolution", "NR 分辨率"},
     {"NR GPU", "NR GPU"},
     {"ReShade FPS", "ReShade 帧率"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "帧生成"},
     {"Stage", "阶段"},
     {"Execution confirmed", "执行已确认"},

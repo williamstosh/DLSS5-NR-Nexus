@@ -2487,6 +2487,8 @@ inline constexpr Translation kBg[] = {
     {"NR resolution", "NR резолюция"},
     {"NR GPU", "GPU на NR"},
     {"ReShade FPS", "FPS на ReShade"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "Генериране на кадри"},
     {"Stage", "Етап"},
     {"Execution confirmed", "Изпълнението е потвърдено"},

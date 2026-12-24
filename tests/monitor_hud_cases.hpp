@@ -444,11 +444,11 @@ void RunMonitorHudCases(const Check& check) {
       state.apply_geometry = true;
       for (int seconds : {10, 30, 60}) {
         state.history_seconds = seconds;
-        for (unsigned metric = 0; metric < 7; ++metric) {
+        for (unsigned metric = 0; metric < static_cast<unsigned>(ui::MonitorMetric::COUNT); ++metric) {
           state.trend_mask = 1u << metric;
           frame(); frame();
           const char* names[] = {"FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU",
-                                 "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU"};
+                                 "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU", "1% LOW", "PCL"};
           check(output.find(names[metric]) != std::string::npos && state.trends
                     && (window->Flags & ImGuiWindowFlags_NoInputs) == ImGuiWindowFlags_NoInputs,
                 "every metric supports independent 10/30/60 second passive trends at each background opacity");

@@ -206,7 +206,7 @@ inline bool CanConnectMonitorPoints(const MonitorPoint& previous, const MonitorP
   if (metric == MonitorMetric::FPS || metric == MonitorMetric::INTERVAL) {
     max_gap = 200'000'000LL;
   }
-  if (metric == MonitorMetric::FPS && current.output_rate) {
+  if ((metric == MonitorMetric::FPS || metric == MonitorMetric::LOW_1PCT || metric == MonitorMetric::PCL) && current.output_rate) {
     max_gap = 2'000'000'000LL;
   }
   return previous.valid && current.valid && previous.reference == current.reference
@@ -634,12 +634,17 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           }
         }
       }
-      const char* names[] = {"Displayed output FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU"};
-      const unsigned metric_count = 3u + (std::min)(inputs.pass_count, 4u);
+      const char* names[] = {"Displayed output FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU", "1% LOW", "PCL"};
+      constexpr unsigned metric_count = static_cast<unsigned>(MonitorMetric::COUNT);
+      constexpr uint32_t low_bit = 1u << static_cast<unsigned>(MonitorMetric::LOW_1PCT);
+      constexpr uint32_t pcl_bit = 1u << static_cast<unsigned>(MonitorMetric::PCL);
+      const uint32_t original_metrics = (1u << (3u + (std::min)(inputs.pass_count, 4u))) - 1u;
       const ImVec4 colors[] = {CurrentTheme().accent, CurrentTheme().good, CurrentTheme().accent,
-          CurrentTheme().good, CurrentTheme().warn, CurrentTheme().text_primary, CurrentTheme().text_secondary};
+          CurrentTheme().good, CurrentTheme().warn, CurrentTheme().text_primary, CurrentTheme().text_secondary,
+          CurrentTheme().warn, CurrentTheme().accent};
       if (interactive) {
         for (unsigned metric = 0; metric < metric_count; ++metric) {
+          if (((original_metrics | low_bit | pcl_bit) & (1u << metric)) == 0) continue;
           if (metric != 0) SameLineIfFits(ImGui::CalcTextSize(Tr(names[metric])).x + ImGui::GetFrameHeight()
               + ImGui::GetStyle().ItemInnerSpacing.x);
           bool selected = (state->trend_mask & (1u << metric)) != 0;
@@ -657,13 +662,13 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         return point.valid && point.time_ns >= begin_ns && point.time_ns <= inputs.now_ns
             && std::isfinite(point.value) && std::isfinite(point.low) && std::isfinite(point.high);
       };
-      const auto plot = [&](unsigned first, unsigned end, const char* unit) {
-        const uint32_t mask = ((1u << end) - (1u << first)) & state->trend_mask;
+      const auto plot = [&](uint32_t group, const char* unit) {
+        const uint32_t mask = group & state->trend_mask;
         if (mask == 0) return;
         float maximum = 0.f;
         bool available = false;
         bool first_label = true;
-        for (unsigned metric = first; metric < end; ++metric) {
+        for (unsigned metric = 0; metric < metric_count; ++metric) {
           if ((mask & (1u << metric)) == 0) continue;
           bool reference = false;
           if (inputs.history != nullptr) {
@@ -685,7 +690,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         const ImVec2 origin = ImGui::GetCursorScreenPos();
         const ImVec2 size((std::max)(1.f, ImGui::GetContentRegionAvail().x), font * 6.f);
         ImGui::Dummy(size);
-        if (first == 0) ItemTooltip("PresentMon: %s / %s", Tr("Displayed output FPS"), Tr("Frame interval (ms)"));
+        if (group & 1u) ItemTooltip("PresentMon: %s / %s", Tr("Displayed output FPS"), Tr("Frame interval (ms)"));
         ImDrawList* draw = ImGui::GetWindowDrawList();
         const ImVec2 edge(origin.x + size.x, origin.y + size.y);
         draw->AddRectFilled(origin, edge, ImGui::GetColorU32(ImGuiCol_ChildBg), 3.f);
@@ -710,10 +715,10 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         draw->PushClipRect(ImVec2(left, top), ImVec2(right + 1.f, bottom + 1.f), true);
         const ImDrawListFlags draw_flags = draw->Flags;
         draw->Flags &= ~ImDrawListFlags_AntiAliasedLines;
-        // Bound the mesh for long windows with all seven curves. Display columns
+        // Bound the mesh for long windows with all enabled curves. Display columns
         // retain raw extrema and split at every gap or reference transition.
         const float column_width = (std::max)(1.f, (right - left) / 256.f);
-        for (unsigned metric = first; metric < end; ++metric) {
+        for (unsigned metric = 0; metric < metric_count; ++metric) {
           if ((mask & (1u << metric)) == 0) continue;
           const auto& series = inputs.history->series[metric];
           const ImU32 color = ImGui::GetColorU32(colors[metric]);
@@ -769,9 +774,9 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         draw->Flags = draw_flags;
         draw->PopClipRect();
       };
-      plot(0, 1, "FPS");
-      plot(1, 2, "ms");
-      plot(2, metric_count, "ms");
+      plot(1u | low_bit, "FPS");
+      plot(2u | pcl_bit, "ms");
+      plot(original_metrics & ~3u, "ms");
     }
     if (!inline_mode) {
       if (!inputs.current_limit.empty()) {

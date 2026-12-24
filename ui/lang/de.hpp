@@ -2487,6 +2487,8 @@ inline constexpr Translation kDe[] = {
     {"NR resolution", "NR-Auflösung"},
     {"NR GPU", "NR GPU"},
     {"ReShade FPS", "ReShade-FPS"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "Bildgenerierung"},
     {"Stage", "Stufe"},
     {"Execution confirmed", "Ausführung bestätigt"},

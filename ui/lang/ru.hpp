@@ -2487,6 +2487,8 @@ inline constexpr Translation kRu[] = {
     {"NR resolution", "Разрешение NR"},
     {"NR GPU", "GPU NR"},
     {"ReShade FPS", "FPS ReShade"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "Генерация кадров"},
     {"Stage", "Этап"},
     {"Execution confirmed", "Выполнение подтверждено"},

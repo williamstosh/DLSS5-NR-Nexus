@@ -2487,6 +2487,8 @@ inline constexpr Translation kTh[] = {
     {"NR resolution", "ความละเอียด NR"},
     {"NR GPU", "GPU ของ NR"},
     {"ReShade FPS", "อัตราเฟรม ReShade"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "การสร้างเฟรม"},
     {"Stage", "ขั้นตอน"},
     {"Execution confirmed", "ยืนยันการทำงานแล้ว"},

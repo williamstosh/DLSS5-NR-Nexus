@@ -2488,6 +2488,8 @@ inline constexpr Translation kZhHant[] = {
     {"NR resolution", "NR 解析度"},
     {"NR GPU", "NR GPU"},
     {"ReShade FPS", "ReShade 幀率"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "影格生成"},
     {"Stage", "階段"},
     {"Execution confirmed", "執行已確認"},

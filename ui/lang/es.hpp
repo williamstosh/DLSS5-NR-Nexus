@@ -2487,6 +2487,8 @@ inline constexpr Translation kEs[] = {
     {"NR resolution", "Resolución NR"},
     {"NR GPU", "GPU de NR"},
     {"ReShade FPS", "FPS de ReShade"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "Generación de fotogramas"},
     {"Stage", "Etapa"},
     {"Execution confirmed", "Ejecución confirmada"},

@@ -2487,6 +2487,8 @@ inline constexpr Translation kKo[] = {
     {"NR resolution", "NR 해상도"},
     {"NR GPU", "NR GPU"},
     {"ReShade FPS", "ReShade 프레임률"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "프레임 생성"},
     {"Stage", "단계"},
     {"Execution confirmed", "실행 확인됨"},

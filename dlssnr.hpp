@@ -43635,7 +43635,7 @@ inline void LoadConfiguration() {
   if (monitor_state.history_seconds != 10 && monitor_state.history_seconds != 30 && monitor_state.history_seconds != 60) {
     monitor_state.history_seconds = 30;
   }
-  monitor_state.trend_mask &= 0x7f;
+  monitor_state.trend_mask &= (1u << static_cast<unsigned>(ui::MonitorMetric::COUNT)) - 1u;
   monitor_state.anchor = std::clamp(monitor_state.anchor, -1, 8);
   monitor_state.offset.x = (std::isfinite(monitor_state.offset.x) ? std::clamp(monitor_state.offset.x, -16384.f, 16384.f) : 0.f);
   monitor_state.offset.y = (std::isfinite(monitor_state.offset.y) ? std::clamp(monitor_state.offset.y, -16384.f, 16384.f) : 0.f);

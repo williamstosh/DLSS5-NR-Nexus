@@ -2487,6 +2487,8 @@ inline constexpr Translation kFr[] = {
     {"NR resolution", "Résolution NR"},
     {"NR GPU", "GPU NR"},
     {"ReShade FPS", "IPS ReShade"},
+    {"1% LOW", "1% LOW"},
+    {"PCL", "PCL"},
     {"FG", "Génération d’images"},
     {"Stage", "Étape"},
     {"Execution confirmed", "Exécution confirmée"},
