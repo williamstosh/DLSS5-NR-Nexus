@@ -118,6 +118,20 @@ class Window {
     const auto result = PrepareSource(source, receipt);
     if (frayxel_ && xefg_stage_timing::Enabled()) {
       const auto failure = session_->FirstFailure();
+      if (*failure.reason && !traced_failure_geometry_) {
+        static constexpr const char* roles[]{"Backbuffer", "Interpolated", "Real"};
+        for (uint32_t i = 0; i < failure.provider.shapes.size(); ++i) {
+          const auto& shape = failure.provider.shapes[i];
+          TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelSessionFailureGeometry", TraceLoggingLevel(5),
+              TraceLoggingString(roles[i], "Role"), TraceLoggingString(failure.reason, "Failure"),
+              TraceLoggingUInt64(shape.width, "Width"), TraceLoggingUInt32(shape.height, "Height"),
+              TraceLoggingUInt32(shape.format, "Format"), TraceLoggingUInt32(shape.mip_levels, "Mips"),
+              TraceLoggingUInt32(shape.layers, "Layers"), TraceLoggingUInt32(shape.samples, "Samples"),
+              TraceLoggingUInt32(shape.x, "X"), TraceLoggingUInt32(shape.y, "Y"),
+              TraceLoggingUInt32(shape.rect_width, "RectWidth"), TraceLoggingUInt32(shape.rect_height, "RectHeight"));
+        }
+        traced_failure_geometry_ = true;
+      }
       TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelWindowPrepare", TraceLoggingLevel(5),
           TraceLoggingUInt32(static_cast<uint32_t>(result), "Result"),
           TraceLoggingBool(source && source->enabled, "InputEnabled"),
@@ -510,6 +524,9 @@ class Window {
   ComPtr<ID3D12Resource> frayxel_base_;
   D3D12_RESOURCE_STATES frayxel_base_state_ = D3D12_RESOURCE_STATE_PRESENT;
   uint32_t maximum_ = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool traced_failure_geometry_ = false;
+#endif
   LiveRate live_rate_;
   std::optional<LiveRateStatus> published_rate_;
   uint32_t present_id_ = 0;

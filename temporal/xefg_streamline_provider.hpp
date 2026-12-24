@@ -79,6 +79,12 @@ struct ProviderReceipt {
 #if defined(NR_NEXUS_DEV_CONTROL)
   const char* disabled_by = "";
   const char* rejected_by = "";
+  struct ColorShape {
+    uint64_t width = 0;
+    uint32_t height = 0, format = 0, mip_levels = 0, layers = 0, samples = 0;
+    uint32_t x = 0, y = 0, rect_width = 0, rect_height = 0;
+  };
+  std::array<ColorShape, 3> shapes{};
 #endif
 };
 
@@ -407,7 +413,29 @@ class Provider {
         || (copy_real && !full_rect(NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseX,
                           NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseY,
                           NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectWidth,
-                          NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight))) return reject("ColorShapeOrRegion");
+                          NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight))) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto shape = [&](ID3D12Resource* image, const char* x, const char* y, const char* w, const char* h) {
+      if (!image) return ProviderReceipt::ColorShape{};
+      const auto size = image->GetDesc();
+      return ProviderReceipt::ColorShape{size.Width, size.Height, static_cast<uint32_t>(size.Format),
+          size.MipLevels, size.DepthOrArraySize, size.SampleDesc.Count, number(x), number(y), number(w), number(h)};
+    };
+    if (!receipt.rejected) {
+      receipt.shapes = {
+          shape(base, NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX,
+                NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth,
+                NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight),
+          shape(output, NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseX,
+                NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth,
+                NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight),
+          shape(real, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseX,
+                NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectWidth,
+                NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight)};
+    }
+#endif
+      return reject("ColorShapeOrRegion");
+    }
     if (disable != nullptr) {
       const auto buffer = disable->GetDesc();
       if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || buffer.Width < sizeof(uint32_t)) return reject("DisableBuffer");
