@@ -58,7 +58,7 @@ The game overlay supports multiple languages and themes. See the [player Wiki](h
 
 | Method | Steps |
 | --- | --- |
-| **RHI (recommended)** | Download [RHI](https://github.com/RankFTW/RHI/releases/latest), select the game, install full Add-on ReShade if needed, select NR Nexus under Neural Rendering, then Install. |
+| **RHI (recommended)** | Download [RHI 2.9.7.2+](https://github.com/RankFTW/RHI/releases/latest), select the game, install full Add-on ReShade if needed, then install NR Nexus under Neural Rendering. Matching runtime files are reused for later updates. |
 | **Manual** | Download the [full Windows x64 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets) and follow the included quick-start instructions or [player Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#english). |
 
 Open ReShade with **Home** (usually), then **Add-ons → NR Nexus**. Start with Balanced; compare NR with **F6**, toggle frame generation with **F7**, and open the monitor with **F10** (fresh-install defaults). Existing key bindings remain unchanged.
@@ -146,7 +146,7 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 
 | 方式 | 操作 |
 | --- | --- |
-| **RHI（推荐）** | 下载 [RHI](https://github.com/RankFTW/RHI/releases/latest)，选中游戏，按需安装完整 Add-on 版 ReShade，在神经渲染方案中选 NR Nexus，再点击安装。 |
+| **RHI（推荐）** | 下载 [RHI 2.9.7.2+](https://github.com/RankFTW/RHI/releases/latest)，选中游戏，按需安装完整 Add-on 版 ReShade，再安装神经渲染方案 NR Nexus。后续更新复用匹配的运行库。 |
 | **手动安装** | 下载[完整 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，按包内快速上手或[玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#简体中文)操作。 |
 
 通常按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**。建议从均衡起步；默认快捷键 **F6** 比较 NR 开／关，**F7** 切换补帧，**F10** 打开监视器。已有快捷键保持原设置。

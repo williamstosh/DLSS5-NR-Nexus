@@ -2,7 +2,7 @@
 
 [English](#english) · [简体中文](#简体中文) · [Wiki Home](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
-**Current stable: v2.0.0.** This guide includes the latest development features, marked Preview or Development build. [Stable v2.0.0 manual snapshot](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.0.0/docs/USER_GUIDE.md).
+**Version: v2.1.0.** Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.0.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.0.0/docs/USER_GUIDE.md).
 
 ## English
 
@@ -34,7 +34,7 @@ Use Windows x64 and check the [GPU and driver requirements](https://github.com/w
 3. In **Neural Rendering**, choose **NR Nexus** under **Method**. Leave **NR Nexus Version** on **Latest** and click **Install**. If you're replacing another NR method or an old manual copy, back it up and remove it before installing.
 4. For automatic updates, keep **Latest** and enable **Automatic updates → Components** in RHI settings. For a manual version change, exit the game and pick the desired release in **NR Nexus Version**; RHI replaces both the add-on and its companion folder. A numbered release stays pinned until you return to **Latest**. For RHI-managed removal or rollback, use the same game's RHI controls. [Official RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
-RHI 2.9.7.2 supports installing `NR Nexus.fx`. If RHI leaves an existing player-managed shader folder unchanged, the optional manual step below installs the effect. For Vulkan games installed through RHI, skip the ZIP's Vulkan scripts.
+RHI 2.9.7.2 or later uses the full package for a cold install and reuses matching runtime files for smaller Core updates. It also supports installing `NR Nexus.fx`. If RHI leaves an existing player-managed shader folder unchanged, the optional manual step below installs the effect. For Vulkan games installed through RHI, skip the ZIP's Vulkan scripts.
 
 #### 2. Install, upgrade or remove manually (alternative)
 
@@ -66,7 +66,7 @@ RHI 2.9.7.2 supports installing `NR Nexus.fx`. If RHI leaves an existing player-
 ### Quick start
 
 1. Open ReShade, select **NR Nexus → Quality** and enable **Neural Rendering**. **F6** toggles NR for comparison.
-2. A fresh install uses **Balanced: Present, model B, one pass at 67%** on compatible DirectX paths. Vulkan in v2.0.0 runs at 100%; the development preview supports 67%. Existing settings are retained. Check the selected profile and actual parameters, then compare the picture. For manual troubleshooting, save your current setup and use **one pass, Auto and Upscaled**, keeping look and advanced compatibility defaults. This troubleshooting route requires compatible DLSS SR or DLAA output.
+2. A fresh install uses **Balanced: Present, model B, one pass at 67%** on compatible DirectX and Vulkan paths. Existing settings are retained. Check the selected profile and actual parameters, then compare the picture. For manual troubleshooting, save your current setup and use **one pass, Auto and Upscaled**, keeping look and advanced compatibility defaults. This troubleshooting route requires compatible DLSS SR or DLAA output.
 3. Return to gameplay and read the top status. If waiting, runtime or resource issues appear, click through to **Diagnostics** and follow the reason.
 4. Compare the same scene stationary and moving. **Model styling** changes generation; **Adjust NR's look** controls its resulting light, colour and detail.
 5. Save favourite settings to a **custom profile**; use the runtime monitor to watch NR GPU cost while playing.
@@ -220,7 +220,7 @@ Optical flow and depth estimation can remain off for VFG. The quality control ap
 
 - **Dynamic MFG** targets the current display’s refresh rate by default. You can set a different target in the NVIDIA app or RHI. With V-Sync active, Streamline ignores a custom target and aims near the refresh rate. The FPS limit controls the output ceiling separately.
 - **Dynamic MFG maximum** can request a lower ceiling where supported. The driver may deliver base frames alone. When you switch, a few groups can exceed the new maximum. Some Vulkan games read the maximum only at startup. Restart the game if the new value does not take effect.
-- The runtime monitor shows the last complete group submitted by the driver when available. In the PresentMon development build, it can prefer a measured complete display group where the frame types are attributable. The tooltip identifies the source, including Streamline when used. **View this window's FG diagnostics** can show both counts; the top-level **Diagnostics** page shows the current group's model and pending status. The driver finishes asynchronously, so the counts can refer to adjacent groups. **Base frame only** means 1×. The display can still drop frames.
+- The runtime monitor prefers an attributable complete displayed frame group; when unavailable, it can report the last confirmed driver-submitted group with its source. The tooltip identifies the source, including Streamline when used. **View this window's FG diagnostics** can show both counts; the top-level **Diagnostics** page shows the current group's model and pending status. The driver finishes asynchronously, so the counts can refer to adjacent groups. **Base frame only** means 1×. The display can still drop frames.
 - A driver override from NVIDIA App or RHI can remain active over a fixed choice. Clear that override and restart to return control to Nexus. If native dynamic mode is unavailable, Nexus uses the saved fixed rate.
 
 With G-SYNC and V-Sync active, Reflex can keep output just below the refresh rate, about 116 FPS on a 120 Hz display. Start with the extra limit **Off**. In Dynamic MFG, Nexus defers to automatic VRR limiting when you select the matching Reflex preset. A lower limit or a startup driver cap can hold the multiplier at **1×** below your target. Check the top-level **Diagnostics** page for a 1× limit warning or Reflex limit refusal, and check **Current limit setting** on the frame generation page. To remove a saved driver cap, choose **Turn off the driver limit** there and restart the game.
@@ -285,7 +285,7 @@ The Intel engine needs compatible camera and motion inputs for the current game 
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
-The runtime monitor labels FPS by source. **Submitted FPS** counts base and generated frames accepted on the current presentation chain, or uses the current Intel report for external XeFG. A dash means no valid sample yet; zero means a valid interval contained no new submissions. **Game FPS** measures the game's Present cadence. The development build adds **Displayed output FPS** from attributable PresentMon display events. See [the monitor](#en-diagnostics) for the distinction between the three rates.
+The runtime monitor labels FPS by source. **Submitted FPS** counts base and generated frames accepted on the current presentation chain, or uses the current Intel report for external XeFG. A dash means no valid sample yet; zero means a valid interval contained no new submissions. **Game FPS** measures the game's Present cadence. The monitor measures **Displayed output FPS** from attributable PresentMon display events. See [the monitor](#en-diagnostics) for the distinction between the three rates.
 
 With independent XeSS-FG, **Frame generation** shows **Displayed frame intervals** when Windows provides enough feedback while the panel is open. P50 and P95 use adjacent display timestamps from base and generated frames.
 
@@ -311,16 +311,16 @@ At 4K with multiple NR passes, VFG can display more frames while reducing the ga
 **Advanced SDK override.** To use a separate SDK installation, set an absolute path to the SDK root or the directory containing `nvvfx`. Nexus checks the `NR_NEXUS_VFG_SDK_DIR` launch environment variable first, then `NRIndependentVFGSdkDirectory` under `[RenoDX.DLSS5]` in the game's `ReShade.ini`. With neither override set, it uses the bundled runtime.
 
 <a id="en-rtx20-30"></a>
-##### RTX 20/30/40 Streamline MFG (preview)
+##### RTX 20/30/40 Streamline MFG (experimental)
 
-The upcoming development build expands Streamline multi-frame generation to earlier RTX cards. See the [GPU and feature matrix](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#english).
+v2.1.0 expands experimental Streamline multi-frame generation compatibility to earlier RTX cards. See the [GPU and feature matrix](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#english).
 
 | GPU | Algorithms | Fixed multiplier | Native Dynamic |
 | --- | --- | --- | --- |
 | RTX 40 | DLSS-G, XeSS-FG, NVIDIA VFG | Expanded, based on actual session support | Pending GPU validation |
 | RTX 30 / 20 | DLSS-G, XeSS-FG | 2×–6× target | Pending GPU validation |
 
-On RTX 20/30, NVIDIA VFG remains unavailable. Offline checks passed, but these preview paths need community real-machine validation. If you test a development build, record actual displayed FPS, base FPS, multiplier, game/API, runtime and driver; [send a compatibility result](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#submit-your-compatibility-results).
+On RTX 20/30, NVIDIA VFG remains unavailable. Offline checks passed, but these experimental paths need community real-machine validation. If you test them, record actual displayed FPS, base FPS, multiplier, game/API, runtime and driver; [send a compatibility result](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#submit-your-compatibility-results).
 
 <a id="en-multipass"></a>
 #### Multi-Pass: combine up to four passes
@@ -370,7 +370,7 @@ Run a pass at a smaller size and reconstruct to output to trade detail against c
 
 Inherit base uses Quality/Pass 1, **not the previous pass's scale**. Follow input uses available guides, falling back to saved scale without them. Upsampling is shared. For two Present + FG passes at 67%, set the base scale to 67% and Pass 2 to inherit the base. If an older setup has Pass 2 fixed at 100%, after choosing the base scale or two passes, click **Let other passes inherit base resolution** in the confirmation dialog to apply the changes together. Cancel leaves settings unchanged; Undo/Redo reverses or reapplies the whole action. Alternatively, first set Pass 2 to inherit the base and then change the base scale; the saved independent scale is retained.
 
-DX11/DX12 support separate sizes across Render/Upscaled and two different-sized passes within Render or Upscaled. Ordinary Present pairs with matching actual sizes (for example, both fixed at 50%) can be used with FG; different sizes require an explicit confirmed FG Off declaration, and unknown or enabled FG is rejected. On DX11/DX12, three or more in one stage require equal actual sizes. Pre-FG pairs with different sizes are **not supported yet**. Vulkan’s development version supports up to four passes in order: Before SR on native DLSS input, After SR on its output, and Present on the final frame. Stages can be skipped or repeated. For a mixed chain ending at Present, the earlier passes and either direct color delivery or a unique native SR association for that same base frame must be confirmed; see [compatibility and validation](#en-paths).
+DX11/DX12 support separate sizes across Render/Upscaled and two different-sized passes within Render or Upscaled. Ordinary Present pairs with matching actual sizes (for example, both fixed at 50%) can be used with FG; different sizes require an explicit confirmed FG Off declaration, and unknown or enabled FG is rejected. On DX11/DX12, three or more in one stage require equal actual sizes. Pre-FG pairs with different sizes are **not supported yet**. Vulkan supports up to four passes in order: Before SR on native DLSS input, After SR on its output, and Present on the final frame. Stages can be skipped or repeated. For a mixed chain ending at Present, the earlier passes and either direct color delivery or a unique native SR association for that same base frame must be confirmed; see [compatibility and validation](#en-paths).
 
 <a id="en-presets"></a>
 #### Profiles: save, switch and share
@@ -387,7 +387,7 @@ Quality provides six per-game **Profile Slots**: three official and three custom
 | Undo | Use the offered Undo profile operation; imports have separate Undo last import. |
 | Manage more files | Open Manage profiles, search/select a file, then view, rename, copy or delete. |
 
-Official starting points are **Lite: Render, B, one pass at 75%; Balanced: Present, B, one pass at 67% (including compatible Vulkan output in the development version); Max: Present A → Present B, two passes at 100%**. Max uses **Cinematic** style on Pass 1 and the default style on Pass 2, with character masking enabled on both passes and skin values **0.80 / 0.50**. Tune them further to taste. Compatible new empty configurations can start with Balanced automatically; existing settings are retained.
+Official starting points are **Lite: Render, B, one pass at 75%; Balanced: Present, B, one pass at 67% (including compatible Vulkan output); Max: Present A → Present B, two passes at 100%**. Max uses **Cinematic** style on Pass 1 and the default style on Pass 2, with character masking enabled on both passes and skin values **0.80 / 0.50**. Tune them further to taste. Compatible new empty configurations can start with Balanced automatically; existing settings are retained.
 
 **Save/export:** Select Save profile and enter a name; the default scope is Quality + Multi-Pass. Save profile to library writes locally; Copy share text copies it. For another file, expand Export file, choose a path and select Export profile file. Replacement requires confirmation. Direct Slot export uses its saved content, including official-Slot personal changes.
 
@@ -411,14 +411,14 @@ Read NR status, reasons, dimensions, GPU cost and reporting here. Address status
 ##### Persistent performance HUD
 
 - The default monitor key is **F10** on a fresh install or after resetting to defaults; rebind under **Advanced → Hotkeys & screenshots**. The monitor title shows the actual binding. It starts hidden on first use, then remembers this game's latest visibility choice across launches. **Advanced → Runtime monitor** controls whether it remains visible after closing the main menu.
-- **F8** cycles monitor views; it can also be rebound or unbound. In v2.0.0 the modes are Compact, Details, Compact + Trends, and Details + Trends. **Development preview:** adds Minimal at the end of the cycle. Conflicts are reported without suppressing game or Steam input.
+- **F8** cycles monitor views; it can also be rebound or unbound. The cycle is Compact, Details, Compact + Trends, Details + Trends, and Minimal. Conflicts are reported without suppressing game or Steam input.
 - It accepts no gameplay mouse/keyboard input. Press **Home** to open ReShade, then move, resize or lock position/size. Dragging saves a custom position.
-- **Compact/Details** show NR state, GPU cost, FPS and FG status; Details adds pass costs and issues. **Minimal (development preview)** shows running status and the three metric groups, without the execution chain; it is the default for fresh installs and monitor/default resets. Existing mode preferences are retained. Use F8 or the Minimal button to change modes; Trends remains an independent option. Changing the view or trends fits content once. Manual resizing retains your size preference; **Fit to content** recalculates it on demand. The pass chain shows stage, configured model and actual size. Each view can show optional **Trends** for the last **10/30/60 seconds**; select FPS, frame interval (ms), NR GPU or individual pass GPU curves. In the development build, independently toggle 1% LOW on the FPS chart and PCL on the frame-interval chart.
+- **Compact/Details** show NR state, GPU cost, FPS and FG status; Details adds pass costs and issues. **Minimal** shows running status and the three metric groups, without the execution chain; it is the default for fresh installs and monitor/default resets. Existing mode preferences are retained. Use F8 or the Minimal button to change modes; Trends remains an independent option. Changing the view or trends fits content once. Manual resizing retains your size preference; **Fit to content** recalculates it on demand. The pass chain shows stage, configured model and actual size. Each view can show optional **Trends** for the last **10/30/60 seconds**; select FPS, frame interval (ms), NR GPU or individual pass GPU curves. Independently toggle 1% LOW on the FPS chart and PCL on the frame-interval chart.
 - Changing hook point, pass count, model or working ratio starts a new trend segment while retaining earlier valid history. Gaps remain empty and old GPU samples are never presented as current for the new configuration.
-- Hover over FPS to see its source. In released builds, FPS may reflect the provider's submitted output, while the FPS trend follows the game's Present cadence. GPU curves use completed timing samples in **50 ms** buckets that preserve peaks and leave missing data empty.
-- **Development build: compact metrics.** The settings status bar and performance HUD use adaptive widths and theme-coordinated numeric colors. They share three groups: FPS / 1% low / base FPS; PCL / NR GPU time / DFT; FG multiplier / active algorithm / active pacing method. DFT means the 95th-percentile displayed frame time: 95% of displayed intervals are at or below it, not an instantaneous or average value. Hover over FG for requested, submitted or window-average multipliers when no output group has been confirmed. Conflicting driver-submission and SDK-presented counts remain separately identified there. Hover over FPS for its source; submitted FPS is distinct from measured display FPS. Missing measurements show a dash. 1% low requires at least 100 measured intervals. PCL combines average input sampling delay and simulation-to-OS-display time across attributable frames, including generated ones; NR measures GPU work only.
+- Hover over FPS to see its source. FPS and its trend prioritize attributable display measurements; when unavailable, the monitor identifies the game or submitted-frame source. GPU curves use completed timing samples in **50 ms** buckets that preserve peaks and leave missing data empty.
+- **Compact metrics.** The settings status bar and performance HUD use adaptive widths and theme-coordinated numeric colors. They share three groups: FPS / 1% low / base FPS; PCL / NR GPU time / DFT; FG multiplier / active algorithm / active pacing method. DFT means the 95th-percentile displayed frame time: 95% of displayed intervals are at or below it, not an instantaneous or average value. Hover over FG for requested, submitted or window-average multipliers when no output group has been confirmed. Conflicting driver-submission and SDK-presented counts remain separately identified there. Hover over FPS for its source; submitted FPS is distinct from measured display FPS. Missing measurements show a dash. 1% low requires at least 100 measured intervals. PCL combines average input sampling delay and simulation-to-OS-display time across attributable frames, including generated ones; NR measures GPU work only.
 - This development collector ships with NR Nexus in `NR-Nexus/monitor/` and runs only when the monitor requests it. No background service or separate PresentMon installation is needed. If Windows denies ETW access (for example, Win32 error 5), or the helper is missing, the monitor can still show labeled game/submission data; displayed measurements are unavailable. Keep the entire NR-Nexus folder when updating. ETW access may require administrator permissions or membership in Windows' Performance Log Users group; if access is restricted, check with your system administrator.
-- Under **Advanced → Runtime monitor**, set **background opacity from 0–100%**. In the v2.1.0 development build, new Minimal monitors and monitor/default resets start at 0% (transparent); existing saved opacity is retained, and changing views keeps the current opacity. Only backgrounds fade; text and graphs stay clear. The monitor's **Position** menu shares nine anchors, custom placement, Fit to content and reset with Advanced; Advanced also offers horizontal/vertical offsets in UI pixels. Dragging switches back to a custom position.
+- Under **Advanced → Runtime monitor**, set **background opacity from 0–100%**. New Minimal monitors and monitor/default resets start at 0% (transparent); existing saved opacity is retained, and changing views keeps the current opacity. Only backgrounds fade; text and graphs stay clear. The monitor's **Position** menu shares nine anchors, custom placement, Fit to content and reset with Advanced; Advanced also offers horizontal/vertical offsets in UI pixels. Dragging switches back to a custom position.
 
 Across stages, NR GPU shows a **reference sum** only when every stage group has recent valid samples with matching configuration, device, source, display conditions and queue. Each stage group's total span is counted once, including its shared work. This describes recent cost rather than same-frame end-to-end latency. Otherwise, read individual pass data; missing measurements and passes that did not run are shown separately.
 
@@ -576,7 +576,7 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 | Preset | Per-axis scale | Meaning |
 | --- | --- | --- |
 | **100%** | **100%** | Uses the full reference size. Does not enable DLAA or change the game's DLSS setting. |
-| **67%** (Balanced) | **67%** | Reduced NR working size, including compatible Vulkan in the development version. |
+| **67%** (Balanced) | **67%** | Reduced NR working size, including compatible Vulkan. |
 | 58% | **58%** | Further reduced NR working size. |
 | 50% | **50%** | Half width and height: roughly one quarter of the reference pixel count. Read GPU cost separately. |
 | Follow input | Per-axis minimum of valid guides and reference size | Without valid guides, uses the saved scale. Selecting Follow input preserves that scale and does not change the game's DLSS mode. |
@@ -585,7 +585,7 @@ Scale applies to width and height; 50% is about one quarter of the pixels. Rende
 
 <a id="en-vulkan-manual-resolution"></a>
 
-**Vulkan manual working resolution (preview).** Choose 33–100% for each of up to four NR passes. Balanced uses 67%, matching DirectX. For the 3840×2160 stage, a 75% pass processes at 2880×1620 and a 50% pass at 1920×1080, while the final output remains 4K.
+**Vulkan manual working resolution.** Choose 33–100% for each of up to four NR passes. Balanced uses 67%, matching DirectX. For the 3840×2160 stage, a 75% pass processes at 2880×1620 and a 50% pass at 1920×1080, while the final output remains 4K.
 
 | Stage | Resolution reference |
 | --- | --- |
@@ -595,7 +595,7 @@ Scale applies to width and height; 50% is about one quarter of the pixels. Rende
 
 Stages can be combined in render order. Inherit uses Pass 1; new Follow input is unavailable on Vulkan. When DLSS Ray Reconstruction is enabled, Render runs after SR. Mixed-stage chains ending in Present require the earlier NR stages and game frame association to succeed; FG-owned inputs do not support these mixed chains. [Vulkan compatibility and tested combinations](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#graphics-api-compatibility).
 
-**GPU cost in Baldur’s Gate 3:** same 3840×2160 HDR scene, one Present NR pass using Model B, median of five separate GPU timing samples at each setting. Vulkan Balanced now uses 67% in the development version.
+**GPU cost in Baldur’s Gate 3:** same 3840×2160 HDR scene, one Present NR pass using Model B, median of five separate GPU timing samples at each setting. Vulkan Balanced now uses 67%.
 
 | Working scale | Actual model size | Whole NR pass GPU time | Model GPU time | Whole pass reduction vs 100% |
 | --- | --- | ---: | ---: | ---: |
@@ -823,7 +823,7 @@ In The Witcher 3, x2 edit reuse has been tested on selected 4K Upscaled and HDR1
 | DirectX: Upscaled → Present | **Experimental**, off by default: native DX12 with DLSS SR/DLAA, exactly two Upscaled → Present passes, RR and FG off. Requires current-frame source, submission and queue proof; excludes Pre-FG, XeFG and automatic FG fallback. Prefer supported combinations for normal use. |
 | DirectX: Upscaled → Pre-FG, Render → Present, three-stage chain | **Not supported yet.** DX11 mixed Present chains are unavailable too. |
 | Ray Reconstruction | Render automatically uses compatible Upscaled routing. |
-| Vulkan | Preview: native DLSS Render, After SR, and compatible Present; up to four passes in stage order, each 33–100%. See [tested combinations](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#graphics-api-compatibility). |
+| Vulkan | Native DLSS Render, After SR, and compatible Present; up to four passes in stage order, each 33–100%. See [tested combinations](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#graphics-api-compatibility). |
 
 <a id="en-native-prefg-resolution"></a>
 For native Pre-FG, use equal working sizes; for different sizes, choose a supported Render → Upscaled chain.
@@ -852,7 +852,7 @@ UI Composition and other UI Modes retain their existing compatibility routes wit
 
 **NR cost meter** defaults on; **GPU stage profiling** defaults off in Detailed diagnostics. DX12/DX11 Bridge show per-pass location, configured model, working/output size and GPU cost, plus Encode, model evaluation (NGX), Resolve and stage total.
 
-GPU time describes NR work; hover over monitor FPS for its current source. In the development build, attributable PresentMon display measurements take priority. See the [performance HUD](#en-diagnostics) above for the cross-stage **reference sum** and individual pass data. FG, CPU limits and caps affect overall FPS; compare smoothness in gameplay. Without reliable bottleneck evidence, a without-NR FPS estimate stays hidden. Look is included in Resolve, and NGX includes boundary operations. Readings must be fresh, completed and match settings. Model labels reflect compatibility-resolved configuration; internal runtime networks offer no readback.
+GPU time describes NR work; hover over monitor FPS for its current source. Attributable PresentMon display measurements take priority. See the [performance HUD](#en-diagnostics) above for the cross-stage **reference sum** and individual pass data. FG, CPU limits and caps affect overall FPS; compare smoothness in gameplay. Without reliable bottleneck evidence, a without-NR FPS estimate stays hidden. Look is included in Resolve, and NGX includes boundary operations. Readings must be fresh, completed and match settings. Model labels reflect compatibility-resolved configuration; internal runtime networks offer no readback.
 
 GPU A/B collects 16 valid samples, with a 1-second settling period at start/rebuild and 10-second timeout. It shows median, variation and B−A, accepting one pass's actual size change. Keep scene, location, models, FG, HDR and other settings constant; recapture after changes during collection or a scene change.
 
@@ -929,7 +929,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 [玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) 是现行在线手册。本文件是其版本化发布来源。
 
-**当前正式版：v2.0.0。** 手册已覆盖最新开发能力，标为「预览／开发版」的功能尚未随当前正式版发布。[v2.0.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.0.0/docs/USER_GUIDE.md)。
+**版本：v2.1.0。** 实验性能力及待社区实机验证的硬件在相应章节标注。[v2.0.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.0.0/docs/USER_GUIDE.md)。
 
 从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[最新正式版下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
@@ -957,7 +957,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 3. 打开**神经渲染**，在**方案**中选择 **NR Nexus**，将 **NR Nexus Version** 保持为 **Latest**，点击**安装**。如要替换其他 NR 方案或原有手动安装，先备份并移除旧插件。
 4. 自动更新：保持 **Latest**，在 RHI 设置开启**自动更新 → 组件**。手动换版：退出游戏，在 **NR Nexus Version** 选择目标版本，RHI 会一并替换插件和配套文件夹。手选具体版本会锁定，直到切回 **Latest**。需要卸载或回退时，用同一游戏的 RHI 管理选项。[RHI 官方指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
-RHI 2.9.7.2 已支持安装 `NR Nexus.fx`。如果 RHI 保留了已有的玩家管理着色器文件夹，可按下方手动步骤安装该效果。Vulkan 游戏使用 RHI 安装时，无需运行主包里的 Vulkan 脚本。
+RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹配运行库并下载较小 Core 包，也支持安装 `NR Nexus.fx`。如果 RHI 保留了已有的玩家管理着色器文件夹，可按下方手动步骤安装该效果。Vulkan 游戏使用 RHI 安装时，无需运行主包里的 Vulkan 脚本。
 
 #### 2. 手动安装、升级或卸载（次选）
 
@@ -989,7 +989,7 @@ RHI 2.9.7.2 已支持安装 `NR Nexus.fx`。如果 RHI 保留了已有的玩家�
 ### 快速上手
 
 1. 打开 ReShade 覆盖层，选择 **NR Nexus → 画质**，开启**神经渲染**。默认 **F6** 可比较 NR 关／开。
-2. 全新安装默认使用**均衡：Present、B 模型、1 层**。兼容 DirectX 路径为 67%，v2.0.0 正式版的 Vulkan 实际按 100% 执行，开发预览支持 67%；已有设置保留。先查看选中的方案和实际参数，直接比较画面。需要手动排查时，再保存当前方案并改用 **1 层、Auto 模型、Upscaled（超分后）**，保留外观和高级兼容默认值；这条排查路径需要兼容的 DLSS SR 或 DLAA 输出。
+2. 全新安装默认使用**均衡：Present、B 模型、1 层**。兼容 DirectX 和 Vulkan 路径均为 67%；已有设置保留。先查看选中的方案和实际参数，直接比较画面。需要手动排查时，再保存当前方案并改用 **1 层、Auto 模型、Upscaled（超分后）**，保留外观和高级兼容默认值；这条排查路径需要兼容的 DLSS SR 或 DLAA 输出。
 3. 回到正常游玩画面，查看顶部状态；若提示等待、缺少运行时或资源，点击状态进入**诊断**，按提示处理。
 4. 比较同一场景的静止和移动画面。想改变生成风格，调整**模型风格**；想控制生成后的亮暗、颜色和细节，开启**调整 NR 的外观**。
 5. 将喜欢的配置存入**自定义方案**；打开运行监视器，边玩边看 NR GPU 开销。
@@ -1143,7 +1143,7 @@ VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项�
 
 - **动态多帧生成**默认以当前显示器刷新率为目标。可在 NVIDIA App 或 RHI 中另设目标。垂直同步生效时，Streamline 会忽略自定义动态目标，改用接近刷新率的目标。帧率上限单独限制输出。
 - **动态多帧生成倍率上限**可在支持时收紧最高倍率。驱动可以只送出基础帧。切换时，少数组可能短暂超过新上限。部分 Vulkan 游戏只在启动时读取上限，调整后若未生效，请重启游戏。
-- 运行监视器会显示驱动最近完整提交的一组。PresentMon 开发版在帧型可明确归属时，可以优先显示实测完整显示帧组。提示会标明读数来源，包括回退到 Streamline 的情况。**查看本窗补帧诊断**可同时显示两种读数；顶级**诊断**页显示当前帧组的模型及待确认状态。驱动异步提交，两者可能相隔一组。**仅基础帧**即 1×。提交后，显示环节仍可能丢帧。
+- 监视器优先显示可归属的实测完整显示帧组；缺少实显帧组时，也可报告最近确认的驱动提交帧组，并标明数据来源。提示会标明读数来源，包括回退到 Streamline 的情况。**查看本窗补帧诊断**可同时显示两种读数；顶级**诊断**页显示当前帧组的模型及待确认状态。驱动异步提交，两者可能相隔一组。**仅基础帧**即 1×。提交后，显示环节仍可能丢帧。
 - NVIDIA App 或 RHI 的驱动覆盖在选回固定档后仍可能生效。要交回 Nexus 控制，请清除该覆盖并重启游戏。原生动态不可用时沿用已保存的固定档。
 
 G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷新率的位置，例如 120 Hz 屏幕约为 116 FPS。建议先**关闭**额外限帧。使用动态倍率时，若选择了匹配当前屏幕的 Reflex 预设，Nexus 会交给 VRR 自动限帧。更低的上限或启动时已有的驱动限帧可能使倍率停在 **1×**，达不到目标帧率。请在顶级**诊断**页查看 1× 限帧警告或 Reflex 限帧被拒绝的提示，并在补帧页查看**本局限帧设置**。如需移除已有的驱动上限，在补帧页选**关闭驱动限帧**并重启游戏。
@@ -1208,7 +1208,7 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
-运行监视器按取数来源标注帧率。**提交帧率**统计当前呈现链接纳的基础帧和插帧；使用 OptiScaler 等外部 XeFG 时可读取当前 Intel 回报。尚无有效样本时显示横线，有效采样期间未接纳新帧则显示 0。**游戏帧率**反映游戏的 Present 节奏。开发版增加基于 PresentMon 已归属显示事件的**显示输出帧率**。三种帧率的区别见[监视器](#zh-diagnostics)。
+运行监视器按取数来源标注帧率。**提交帧率**统计当前呈现链接纳的基础帧和插帧；使用 OptiScaler 等外部 XeFG 时可读取当前 Intel 回报。尚无有效样本时显示横线，有效采样期间未接纳新帧则显示 0。**游戏帧率**反映游戏的 Present 节奏。监视器根据 PresentMon 已归属显示事件统计**显示输出帧率**。三种帧率的区别见[监视器](#zh-diagnostics)。
 
 使用独立 XeSS-FG 时，打开**补帧**页并取得足够的 Windows 显示反馈后，可以查看**实显帧间隔**。P50 和 P95 根据基础帧和插帧的相邻出屏时间计算。
 
@@ -1234,16 +1234,16 @@ VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输�
 **高级 SDK 路径覆盖。** 使用另行安装的 SDK 时，填写 SDK 根目录或 `nvvfx` 所在父目录的绝对路径。Nexus 优先使用游戏启动环境变量 `NR_NEXUS_VFG_SDK_DIR`，其次是游戏的 `ReShade.ini` 中 `[RenoDX.DLSS5]` 下的 `NRIndependentVFGSdkDirectory`，两项均未设置时使用包内运行时。
 
 <a id="zh-rtx20-30"></a>
-##### RTX 20／30／40 的 Streamline 多帧生成（预览）
+##### RTX 20／30／40 的 Streamline 多帧生成（实验性）
 
-开发版扩展早期 RTX 显卡的 Streamline 多帧生成能力，见[显卡与功能兼容表](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#简体中文)。
+v2.1.0 扩展早期 RTX 显卡的实验性 Streamline 多帧生成能力，见[显卡与功能兼容表](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#简体中文)。
 
 | 显卡 | 补帧算法 | 固定倍率 | 原生动态倍率 |
 | --- | --- | --- | --- |
 | RTX 40 | DLSS-G、XeSS-FG、NVIDIA VFG | 按实际会话能力扩展 | 待显卡实测 |
 | RTX 30／20 | DLSS-G、XeSS-FG | 目标 2×–6× | 待显卡实测 |
 
-RTX 20／30 暂不支持 NVIDIA VFG。离线检查已通过，期待社区实机反馈。测试开发版时请记录实显帧率、基础帧率、倍率、游戏与 API、运行库及驱动，[提交兼容性结果](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#提交兼容性反馈)。
+RTX 20／30 暂不支持 NVIDIA VFG。离线检查已通过，期待社区实机反馈。测试时请记录实显帧率、基础帧率、倍率、游戏与 API、运行库及驱动，[提交兼容性结果](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#提交兼容性反馈)。
 
 <a id="zh-multipass"></a>
 #### 叠层：组合最多四层
@@ -1293,7 +1293,7 @@ A/B 示例需要 310.9.16.0，其他兼容运行时也可使用同模型两层�
 
 “继承基础”取画质页／第 1 层，**不是上一层比例**。“跟随输入”使用可用引导尺寸，缺少引导时用保存比例；上采样全链共享。要在 Present + FG 使用两层 67%，将基础比例设为 67%，第 2 层设为继承基础。若旧设置的第 2 层固定为 100%，选择基础比例或两层后，在确认框中点击“让其他层继承基础分辨率”，即可统一应用；取消不会更改设置，撤销／重做作用于整次操作。也可先手动将第 2 层设为继承基础，再更改基础比例；独立比例的保存值会保留。
 
-DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render 或 Upscaled 阶段的两层不同尺寸。普通 Present 两层实际尺寸相同时（例如均固定为 50%）可配合 FG；尺寸不同时需插件明确确认 FG 已关闭，未知或开启时会拒绝。DX11／DX12 同阶段三层以上要求实际工作尺寸一致。Pre-FG 两层不同尺寸**暂不支持**。Vulkan 开发版最多四层，按超分前（游戏原生 DLSS 输入）、超分后（DLSS 输出）、Present（呈现画面）的顺序执行；可跳过某个阶段，也可在同一阶段执行多层。跨阶段链以 Present 收尾时，须确认前组全部成功，并逐帧验证直接颜色交付或唯一原生超分基础帧关联。见[兼容范围与验证进展](#zh-paths)。
+DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render 或 Upscaled 阶段的两层不同尺寸。普通 Present 两层实际尺寸相同时（例如均固定为 50%）可配合 FG；尺寸不同时需插件明确确认 FG 已关闭，未知或开启时会拒绝。DX11／DX12 同阶段三层以上要求实际工作尺寸一致。Pre-FG 两层不同尺寸**暂不支持**。Vulkan 最多四层，按超分前（游戏原生 DLSS 输入）、超分后（DLSS 输出）、Present（呈现画面）的顺序执行；可跳过某个阶段，也可在同一阶段执行多层。跨阶段链以 Present 收尾时，须确认前组全部成功，并逐帧验证直接颜色交付或唯一原生超分基础帧关联。见[兼容范围与验证进展](#zh-paths)。
 
 <a id="zh-presets"></a>
 #### 方案管理：保存、切换与分享
@@ -1310,7 +1310,7 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 | 撤销 | 使用可用的“撤销方案操作”；导入还有独立的“撤销上次导入”。 |
 | 管理更多文件 | 点“管理方案”，搜索并选中文件，再查看、重命名、复制或删除。 |
 
-官方起点为**轻量：Render、B、1 层、75%；均衡：Present、B、1 层、67%（开发版兼容的 Vulkan 输出同样适用）；极致：Present A → Present B、2 层，均为 100%**。极致第 1 层使用**电影感**、第 2 层使用默认风格；两层分别启用角色遮罩，角色／皮肤为 **0.80／0.50**。名称便于选择，可继续调整；兼容的新建空配置可自动采用均衡，已有设置保留。
+官方起点为**轻量：Render、B、1 层、75%；均衡：Present、B、1 层、67%（兼容 Vulkan 输出同样适用）；极致：Present A → Present B、2 层，均为 100%**。极致第 1 层使用**电影感**、第 2 层使用默认风格；两层分别启用角色遮罩，角色／皮肤为 **0.80／0.50**。名称便于选择，可继续调整；兼容的新建空配置可自动采用均衡，已有设置保留。
 
 **保存／导出：** 在方案库点“保存方案”，输入名称；默认范围“画质＋叠层”。点“保存方案到方案库”写入本地，或“复制分享文本”。另存时展开“导出文件”，选路径后再点“导出方案文件”；覆盖须确认。槽位直接导出使用其已保存内容，包括官方槽的个人修改。
 
@@ -1334,14 +1334,14 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 ##### 常驻性能 HUD
 
 - 新装或主动恢复默认后，按 **F10** 显示／隐藏监视器，在**高级 → 快捷键与截图**可改绑定，监视器标题显示实际按键。首次默认隐藏；之后按本游戏记住最近的显示选择，下次启动自动恢复。关闭主菜单后是否常驻由**高级 → 运行时监视器**控制。
-- **F8** 循环切换监视器视图，可改绑或取消。v2.0.0 为精简、详细、精简＋趋势、详细＋趋势；**开发预览**新增最简，放在循环末尾。F8 与宿主快捷键冲突时会提示，不会屏蔽游戏或 Steam 输入。
+- **F8** 循环切换监视器视图，可改绑或取消。顺序为精简、详细、精简＋趋势、详细＋趋势、最简。F8 与宿主快捷键冲突时会提示，不会屏蔽游戏或 Steam 输入。
 - 游戏中不接收鼠标或键盘输入；按 **Home** 打开 ReShade 主菜单后可拖动、缩放、锁定位置与尺寸。拖动后记忆自定义位置。
-- **精简／详细（Compact／Details）**显示 NR 状态、GPU 开销、帧率和 FG 状态；详细视图增加逐层开销与异常。**最简（开发预览）**只保留运行状态和三组指标，隐藏执行链；新装及恢复监视器／高级／全部默认时默认最简，已有模式保留。按 F8 或「最简」按钮切换，趋势仍可单独开启。切换视图或趋势时自动适应一次，手动缩放后保留尺寸偏好；也可主动点击**适应内容**。逐层链显示渲染、超分后、呈现等位置、模型配置和实际尺寸。视图均可选开**趋势（Trends）**，查看最近 **10／30／60 秒**，并选择帧率、帧间隔（ms）、NR GPU 或各 Pass GPU 曲线。 开发版还可分别开启 1% LOW 与 PCL：前者与帧率同图，后者与帧间隔同图。
-- 悬停帧率可查看数据来源。已发布版本的帧率可能取自补帧提供方的提交计数，而帧率趋势采用游戏的 Present 节奏。GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
-- **开发版：紧凑指标。** 设置页顶部状态栏和性能监视器按容器宽度自适应，数字颜色与当前主题协调。三组为：帧率／1% LOW／基础帧，PCL／NR GPU 耗时／帧间隔（DFT），补帧倍率／当前生效算法／当前送显方式；95% 的实显帧间隔不超过此值（P95），并非瞬时或平均帧时。倍率尚无帧组确认时，悬停补帧可查看请求值、提交倍率或窗口平均值；驱动提交和 SDK 的呈现计数冲突时，也在这里分别标明；悬停帧率可查看实显或提交来源。缺少有效样本显示「—」；1% LOW 至少需要 100 个有效间隔。PCL 合并平均输入采样延迟和模拟开始至系统显示的时长，包括可归属的生成帧；NR 仅指 GPU 工作耗时。
-- 开发版将采集器随 NR Nexus 放在 `NR-Nexus/monitor/`，只在监视器请求时运行，无需常驻服务或另装 PresentMon。若 Windows 拒绝 ETW 权限（例如 Win32 错误 5）或缺少采集器，监视器仍可显示带来源标注的游戏／提交数据，显示实测值为空。更新时请保留完整 NR-Nexus 目录。ETW 可能需要管理员权限或加入 Windows 的 Performance Log Users（性能日志用户）组；权限受限时请联系系统管理员。
+- **精简／详细（Compact／Details）**显示 NR 状态、GPU 开销、帧率和 FG 状态；详细视图增加逐层开销与异常。**最简**只保留运行状态和三组指标，隐藏执行链；新装及恢复监视器／高级／全部默认时默认最简，已有模式保留。按 F8 或「最简」按钮切换，趋势仍可单独开启。切换视图或趋势时自动适应一次，手动缩放后保留尺寸偏好；也可主动点击**适应内容**。逐层链显示渲染、超分后、呈现等位置、模型配置和实际尺寸。视图均可选开**趋势（Trends）**，查看最近 **10／30／60 秒**，并选择帧率、帧间隔（ms）、NR GPU 或各 Pass GPU 曲线。还可分别开启 1% LOW 与 PCL：前者与帧率同图，后者与帧间隔同图。
+- 悬停帧率可查看数据来源。帧率与趋势优先采用可归属的实显数据；缺少实显测量时标注游戏或提交帧率来源。GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
+- **紧凑指标。** 设置页顶部状态栏和性能监视器按容器宽度自适应，数字颜色与当前主题协调。三组为：帧率／1% LOW／基础帧，PCL／NR GPU 耗时／帧间隔（DFT），补帧倍率／当前生效算法／当前送显方式；95% 的实显帧间隔不超过此值（P95），并非瞬时或平均帧时。倍率尚无帧组确认时，悬停补帧可查看请求值、提交倍率或窗口平均值；驱动提交和 SDK 的呈现计数冲突时，也在这里分别标明；悬停帧率可查看实显或提交来源。缺少有效样本显示「—」；1% LOW 至少需要 100 个有效间隔。PCL 合并平均输入采样延迟和模拟开始至系统显示的时长，包括可归属的生成帧；NR 仅指 GPU 工作耗时。
+- 采集器随 NR Nexus 放在 `NR-Nexus/monitor/`，只在监视器请求时运行，无需常驻服务或另装 PresentMon。若 Windows 拒绝 ETW 权限（例如 Win32 错误 5）或缺少采集器，监视器仍可显示带来源标注的游戏／提交数据，显示实测值为空。更新时请保留完整 NR-Nexus 目录。ETW 可能需要管理员权限或加入 Windows 的 Performance Log Users（性能日志用户）组；权限受限时请联系系统管理员。
 - 切换介入点、Pass 数量、模型或工作比例时，趋势会记录新的配置代次并保留前一段有效历史；无效区间显示为空缺，不把旧 GPU 样本当作当前配置。
-- **高级 → 运行时监视器**可设置 **0–100% 背景不透明度**。v2.1.0 开发版的新装最简监视器及恢复监视器／默认设置时为 0%（透明），已有不透明度偏好保留，切换视图不改变当前不透明度。仅背景变淡，文字和曲线保持清晰。监视器内的**位置**菜单与高级页共用九宫格、自定义、适应内容和重置操作；高级页还可用水平／垂直偏移微调（UI 像素）。拖动会切回自定义位置。
+- **高级 → 运行时监视器**可设置 **0–100% 背景不透明度**。新装最简监视器及恢复监视器／默认设置时为 0%（透明），已有不透明度偏好保留，切换视图不改变当前不透明度。仅背景变淡，文字和曲线保持清晰。监视器内的**位置**菜单与高级页共用九宫格、自定义、适应内容和重置操作；高级页还可用水平／垂直偏移微调（UI 像素）。拖动会切回自定义位置。
 
 跨阶段的 NR GPU 仅在所有阶段组都有近期有效样本，且配置、设备、来源、显示条件与队列一致时显示 **参考合计**。每个阶段组的总耗时只计一次，包含组内共用开销；它是近期成本参考，并非同一帧的端到端延迟。条件不足时查看独立 Pass 数据；缺测与未运行分别显示。
 
@@ -1498,7 +1498,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 <a id="zh-vulkan-manual-resolution"></a>
 
-**Vulkan 手动工作分辨率（预览）。** 最多四层各选 33–100%；均衡与 DirectX 一致为 67%。以 3840×2160 阶段为例，75% 的 NR 在 2880×1620 处理，50% 在 1920×1080 处理，最终输出仍是 4K。
+**Vulkan 手动工作分辨率。** 最多四层各选 33–100%；均衡与 DirectX 一致为 67%。以 3840×2160 阶段为例，75% 的 NR 在 2880×1620 处理，50% 在 1920×1080 处理，最终输出仍是 4K。
 
 | 处理位置 | 工作尺寸基准 |
 | --- | --- |
@@ -1508,7 +1508,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 可按渲染阶段顺序组合；继承以第 1 层为准，Vulkan 暂不支持新设跟随输入。开启 DLSS 光线重建时，Render 在超分后处理。跨阶段接续到呈现，需确认前面 NR 层均完成且属于同一游戏基础帧；FG 接管输入不支持此跨阶段链。见[已测试的 Vulkan 组合](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#图形-api-兼容性)。
 
-**《博德之门3》GPU 开销：** 同一 3840×2160 HDR 场景，Present 单层 NR 使用 Model B，各设置独立采集五个 GPU 计时样本，取中位数。开发版 Vulkan 均衡默认 67%。
+**《博德之门3》GPU 开销：** 同一 3840×2160 HDR 场景，Present 单层 NR 使用 Model B，各设置独立采集五个 GPU 计时样本，取中位数。Vulkan 均衡默认 67%。
 
 | 工作比例 | 实际送模尺寸 | NR 整层 GPU 耗时 | 模型 GPU 耗时 | 整层耗时较 100% 下降 |
 | --- | --- | ---: | ---: | ---: |
@@ -1521,7 +1521,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 预设 | 单轴比例 | 含义 |
 | --- | --- | --- |
 | **100%** | **100%** | 完整比例基准尺寸，不会选择 DLAA 或更改游戏 DLSS 设置。 |
-| **67%**（均衡） | **67%** | 降低 NR 工作分辨率，开发版兼容的 Vulkan 输出同样适用。 |
+| **67%**（均衡） | **67%** | 降低 NR 工作分辨率，兼容的 Vulkan 输出同样适用。 |
 | 58% | **58%** | 进一步降低尺寸。 |
 | 50% | **50%** | 宽高各半，约为基准像素数四分之一，GPU 成本另看测量。 |
 | Follow input／跟随输入 | 有效 Guide 与参考尺寸逐轴取较小值 | 缺少有效 Guide 时使用先前保存的比例；选择跟随不会改写该比例，也不会更改游戏 DLSS 模式。 |
@@ -1746,7 +1746,7 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 | DirectX：Upscaled → Present | **实验性**，默认关闭；仅原生 DX12、DLSS SR／DLAA、两层 Upscaled → Present，关闭 RR 与 FG。还需当前帧来源、提交和队列证明；排除 Pre-FG、XeFG 和自动 FG 回退。常规使用优先上方组合。 |
 | DirectX：Upscaled → Pre-FG、Render → Present、三阶段链 | **暂不支持**，DX11 跨 Present 混合链也不支持。 |
 | Ray Reconstruction | Render 自动使用兼容的 Upscaled 路径。 |
-| Vulkan | 预览：原生 DLSS 超分前、超分后和兼容的呈现；最多四层按阶段组合，独立 33–100%。见[实测组合](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#图形-api-兼容性)。 |
+| Vulkan | 原生 DLSS 超分前、超分后和兼容的呈现；最多四层按阶段组合，独立 33–100%。见[实测组合](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#图形-api-兼容性)。 |
 
 <a id="zh-native-prefg-resolution"></a>
 原生 Pre-FG 使用相同工作尺寸；若要使用不同尺寸，选择支持的 Render → Upscaled 组合。
@@ -1775,7 +1775,7 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 
 **NR 开销计量**默认开，**GPU 分阶段计时**默认关，可在详细诊断开启。DX12／DX11 Bridge 支持查看各层位置、模型配置、工作／输出尺寸和 GPU 耗时，及 Encode、模型求值（NGX）、Resolve、阶段总耗时。
 
-GPU 时间描述 NR 工作；悬停监视器帧率可查看当前来源。开发版优先显示可归属的 PresentMon 实测数据。跨阶段的 **参考合计**与独立 Pass 数据见上方[性能 HUD](#zh-diagnostics)说明。FG、CPU 瓶颈和限帧影响整体 FPS，整体流畅度在游戏中比较；目前不显示缺少可靠瓶颈依据的“无 NR FPS”估算。Look 已含于 Resolve，NGX 含边界操作；读数须新鲜、已完成且匹配当前配置。模型标签是兼容规则解析后的配置，运行时内部网络不提供回读。
+GPU 时间描述 NR 工作；悬停监视器帧率可查看当前来源。优先显示可归属的 PresentMon 实测数据。跨阶段的 **参考合计**与独立 Pass 数据见上方[性能 HUD](#zh-diagnostics)说明。FG、CPU 瓶颈和限帧影响整体 FPS，整体流畅度在游戏中比较；目前不显示缺少可靠瓶颈依据的“无 NR FPS”估算。Look 已含于 Resolve，NGX 含边界操作；读数须新鲜、已完成且匹配当前配置。模型标签是兼容规则解析后的配置，运行时内部网络不提供回读。
 
 GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 秒超时；显示中位数、波动和 B−A，只接受一层实际尺寸变化。场景、位置、模型、FG、HDR 和其他设置保持相同；采集中改设置或换场景需重新采集。
 
