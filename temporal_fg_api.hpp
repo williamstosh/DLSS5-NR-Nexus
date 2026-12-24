@@ -282,6 +282,11 @@ inline constexpr uint32_t NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION = 1;
 // capture unwritable until the model history and its recorded reads release it.
 inline constexpr GUID NVIDIA_VFG_DX11_CLEAN_BORROW{0x4f532b38, 0xe10e, 0x4e3e, {0x9c, 0x24, 0xfc, 0xdf, 0x3b, 0xbc, 0x72, 0xc0}};
 inline constexpr uint32_t NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION = 1;
+// Only the asynchronous VFG owner advertises that a matching, successful
+// WARMING Prepare receipt with GUI input fences its final read of the
+// submitted GUI layer; later interpolation reads the retained snapshot.
+inline constexpr GUID NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI{0x481fe0b9, 0x24c5, 0x40b5, {0xad, 0xf1, 0xec, 0xea, 0x10, 0x47, 0xbf, 0x8d}};
+inline constexpr uint32_t NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI_VERSION = 1;
 inline constexpr GUID NVIDIA_VFG_RETRY_DXGI{0x96fe864f, 0xe21f, 0x451a, {0x89, 0x6f, 0x64, 0x26, 0x88, 0x9b, 0xee, 0x4c}};
 // Switching from an unsynchronized retry to a synchronized one requires dropping ALLOW_TEARING.
 inline constexpr UINT NVIDIA_VFG_RETRY_PACING_FLAGS = DXGI_PRESENT_DO_NOT_WAIT | DXGI_PRESENT_ALLOW_TEARING;
@@ -589,6 +594,14 @@ using AcquireHostGuiLayerFrontendDx11Fn = bool (*)(IDXGISwapChain4*, ID3D11Textu
 using CaptureBorrowedHostGuiFrontendDx11Fn = bool (*)(
     IDXGISwapChain4*, ID3D11Texture2D*, ID3D11Texture2D*, HostGuiDeviceIdentityDx11, uint64_t) noexcept;
 using ReleaseHostGuiLayerFrontendDx11Fn = bool (*)(IDXGISwapChain4*, uint64_t, bool) noexcept;
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct HostGuiLayerRefusalsDx11 {
+  uint64_t registry_busy = 0, frontend_busy = 0, ineligible = 0, writer_active = 0, unfenced = 0;
+  uint64_t not_allocated = 0, coarse_reader_pending = 0, precise_reader_pending = 0, managed_reader_pending = 0;
+  uint64_t view_failed = 0, other = 0;
+};
+using ReadHostGuiLayerRefusalsDx11Fn = void (*)(HostGuiLayerRefusalsDx11*) noexcept;
+#endif
 // Called by the first callback of the actual GUI draw, before capture is
 // attempted. Rendered GUI and delivery of its separate layer are distinct.
 using ObserveHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, DXGI_COLOR_SPACE_TYPE*) noexcept;

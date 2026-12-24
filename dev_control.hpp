@@ -722,6 +722,19 @@ inline Json Execute(const Json& request) {
     response["ok"] = true;
     response["status"] = (*action == "status" ? "observed" : "applied");
     response["reason"] = "monitor_render_probe";
+    temporal_backend::HostGuiLayerRefusalsDx11 refusals;
+    std::shared_ptr<temporal_backend::client::Module> temporal_module;
+    {
+      std::shared_lock module_lock(temporal_backend::client::modules.mutex, std::try_to_lock);
+      if (module_lock.owns_lock()) {
+        temporal_module = temporal_backend::client::modules.current;
+      }
+    }
+    const bool refusals_available = temporal_module != nullptr
+        && temporal_module->read_host_gui_layer_refusals11 != nullptr;
+    if (refusals_available) {
+      temporal_module->read_host_gui_layer_refusals11(&refusals);
+    }
     response["probe"] = {{"enabled", requested_mode != MonitorRenderProbeMode::OFF},
         {"mode", requested_mode == MonitorRenderProbeMode::NO_DRAW ? "no_draw"
             : requested_mode == MonitorRenderProbeMode::PRIVATE_GUI ? "private_gui" : "normal"},
@@ -729,6 +742,14 @@ inline Json Execute(const Json& request) {
         {"private_layer_draws", host_gui_dx11::private_layer_draws.load(std::memory_order_relaxed)},
         {"direct_layer_captures", host_gui_dx11::direct_layer_captures.load(std::memory_order_relaxed)},
         {"direct_layer_composites", host_gui_dx11::direct_layer_composites.load(std::memory_order_relaxed)},
+        {"refusals_available", refusals_available},
+        {"refusal_registry_busy", refusals.registry_busy}, {"refusal_frontend_busy", refusals.frontend_busy},
+        {"refusal_ineligible", refusals.ineligible}, {"refusal_writer_active", refusals.writer_active},
+        {"refusal_unfenced", refusals.unfenced}, {"refusal_not_allocated", refusals.not_allocated},
+        {"refusal_coarse_reader_pending", refusals.coarse_reader_pending},
+        {"refusal_precise_reader_pending", refusals.precise_reader_pending},
+        {"refusal_managed_reader_pending", refusals.managed_reader_pending},
+        {"refusal_view_failed", refusals.view_failed}, {"refusal_other", refusals.other},
         {"monitor_requested", monitor_requested.load()}, {"frames", totals.frames},
         {"draw_frames", totals.draw_frames}, {"skipped_frames", totals.skipped_frames},
         {"prep_wall_ns", totals.prep_wall_ns}, {"draw_wall_ns", totals.draw_wall_ns},

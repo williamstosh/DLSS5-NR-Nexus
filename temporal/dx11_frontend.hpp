@@ -62,6 +62,21 @@ struct CallbackLease {
 static std::shared_mutex frontends_mutex;
 static std::map<const IDXGISwapChain4*, CallbackRegistration*> frontends;
 static std::atomic_uint64_t host_gui_cookie_sequence{0};
+enum class HostGuiAcquireRefusal {
+  REGISTRY_BUSY, FRONTEND_BUSY, INELIGIBLE, WRITER_ACTIVE, UNFENCED, NOT_ALLOCATED,
+  COARSE_READER_PENDING, PRECISE_READER_PENDING, MANAGED_READER_PENDING, VIEW_FAILED, OTHER, COUNT
+};
+#if defined(NR_NEXUS_DEV_CONTROL)
+static std::array<std::atomic_uint64_t, static_cast<size_t>(HostGuiAcquireRefusal::COUNT)> host_gui_acquire_refusals{};
+#endif
+inline bool RefuseHostGuiLayer(HostGuiAcquireRefusal reason) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  host_gui_acquire_refusals[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+#else
+  (void)reason;
+#endif
+  return false;
+}
 
 struct ApplicationBuffer {
   ComPtr<ID3D11Texture2D> texture;
@@ -501,6 +516,11 @@ class Frontend final : public IDXGISwapChain4 {
   VideoHostRecording host_video;
   SharedScene host_gui_scene, host_gui_layer;
   ComPtr<ID3D11ShaderResourceView> host_gui_layer_view;
+  struct {
+    ID3D12Resource* image = nullptr;
+    ComPtr<ID3D12Fence> fence;
+    uint64_t value = 0;
+  } host_gui_snapshot_read;
   // A host writer can outlive a failed capture or a concurrent resize. Its
   // cookie must remain reserved until that writer stops accessing the layer.
   std::atomic_uint64_t active_host_gui_cookie{0};
@@ -510,6 +530,7 @@ class Frontend final : public IDXGISwapChain4 {
   SharedScene* host_clean_capture = nullptr;
   SharedScene* unfenced_host_clean = nullptr;
   bool vfg_clean_borrow = false, host_clean_allocation_failed = false;
+  bool vfg_gui_snapshot_receipt = false;
   ComPtr<ID3D11Texture2D> host_gui_input;
   ComPtr<ID3D11ShaderResourceView> host_gui_input_view;
   bool host_gui_needs_clean_scene = true;
@@ -713,6 +734,9 @@ class Frontend final : public IDXGISwapChain4 {
       vfg_clean_borrow = metadata_prepare
           && SUCCEEDED(physical->GetPrivateData(NVIDIA_VFG_DX11_CLEAN_BORROW, &size, &version))
           && size == sizeof(version) && version == NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION;
+      size = sizeof(version);
+      vfg_gui_snapshot_receipt = SUCCEEDED(physical->GetPrivateData(NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI, &size, &version))
+          && size == sizeof(version) && version == NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI_VERSION;
       BOOL exclusive = FALSE;
       if (physical->GetFullscreenState(&exclusive, nullptr) == S_OK) {
         fullscreen.Windowed = !exclusive;
@@ -912,6 +936,7 @@ class Frontend final : public IDXGISwapChain4 {
     host_gui_draw_attempt = 0;
     host_gui_attempt = 0;
     host_gui_ready_value = 0;
+    host_gui_snapshot_read = {};
     host_gui_borrow_clean = nullptr;
     host_clean_capture = nullptr;
     pre_effects_attempt = 0;
@@ -1502,19 +1527,33 @@ class Frontend final : public IDXGISwapChain4 {
 
   bool AcquireHostGuiLayer(ID3D11Texture2D* scene, HostGuiLayerDx11* output) {
     std::unique_lock lock(frame_mutex, std::try_to_lock);
-    if (!lock.owns_lock() || frame_active || resizing || pending || !nvidia_vfg_output || video != nullptr
-        || host_gui_draw_attempt != application_attempt || !HostGuiSceneCompatible(scene)
-        || active_host_gui_cookie.load(std::memory_order_relaxed) != 0 || unfenced_gui
-        || host_gui_layer.image11 == nullptr || host_gui_layer.image12 == nullptr || host_gui_layer.target == nullptr) return false;
+    using Refusal = HostGuiAcquireRefusal;
+    if (!lock.owns_lock() || frame_active || resizing || pending) return RefuseHostGuiLayer(Refusal::FRONTEND_BUSY);
+    if (!nvidia_vfg_output || video != nullptr || host_gui_draw_attempt != application_attempt
+        || !HostGuiSceneCompatible(scene)) return RefuseHostGuiLayer(Refusal::INELIGIBLE);
+    if (active_host_gui_cookie.load(std::memory_order_relaxed) != 0) return RefuseHostGuiLayer(Refusal::WRITER_ACTIVE);
+    if (unfenced_gui) return RefuseHostGuiLayer(Refusal::UNFENCED);
+    if (host_gui_layer.image11 == nullptr || host_gui_layer.image12 == nullptr
+        || host_gui_layer.target == nullptr) return RefuseHostGuiLayer(Refusal::NOT_ALLOCATED);
     // Do not move the old copy's GPU wait ahead of the host GUI draws. If its
     // reader is still busy, the private-layer copy route retains that overlap.
-    const auto completed = completed12->GetCompletedValue();
-    if (completed == UINT64_MAX || completed < host_gui_layer.read_completed
-        || FAILED(host_gui_layer.RetireReader(true))) return false;
+    const bool precise = host_gui_snapshot_read.image == host_gui_layer.image12.Get()
+                         && host_gui_snapshot_read.fence != nullptr && host_gui_snapshot_read.value != 0;
+    auto* read_fence = (precise ? host_gui_snapshot_read.fence.Get() : completed12.Get());
+    const auto completed = read_fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return RefuseHostGuiLayer(Refusal::OTHER);
+    if (completed < (precise ? host_gui_snapshot_read.value : host_gui_layer.read_completed)) {
+      return RefuseHostGuiLayer(precise ? Refusal::PRECISE_READER_PENDING : Refusal::COARSE_READER_PENDING);
+    }
+    if (FAILED(host_gui_layer.RetireReader(true))) return RefuseHostGuiLayer(Refusal::MANAGED_READER_PENDING);
     if (host_gui_layer_view == nullptr
-        && FAILED(device11->CreateShaderResourceView(host_gui_layer.image11.Get(), nullptr, &host_gui_layer_view))) return false;
+        && FAILED(device11->CreateShaderResourceView(host_gui_layer.image11.Get(), nullptr, &host_gui_layer_view))) {
+      return RefuseHostGuiLayer(Refusal::VIEW_FAILED);
+    }
     const auto cookie = host_gui_cookie_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (cookie == 0) return false;
+    if (cookie == 0) return RefuseHostGuiLayer(Refusal::OTHER);
+    // The caller may overwrite the image even if this draw never publishes.
+    host_gui_snapshot_read = {};
     host_gui_borrow_generation = generation;
     host_gui_borrow_attempt = application_attempt;
     host_gui_borrow_clean = nullptr;
@@ -1620,6 +1659,7 @@ class Frontend final : public IDXGISwapChain4 {
       host_gui_borrow_clean = capture;
       return true;
     }
+    host_gui_snapshot_read = {};
     if (use_fp16_layer) {
       CopyUnpredicated(host_gui_layer.image11.Get(), layer);
     } else {
@@ -2160,11 +2200,10 @@ class Frontend final : public IDXGISwapChain4 {
       }
       const auto prepare_window = [&] {
         if (prepare_with_identity != nullptr) {
-          prepare_with_identity(window_owner, &input, &pending_receipt,
+          return prepare_with_identity(window_owner, &input, &pending_receipt,
               {pending_source.buffer_generation, pending_source.application_attempt});
-        } else {
-          window_functions.prepare(window_owner, &input, &pending_receipt);
         }
+        return window_functions.prepare(window_owner, &input, &pending_receipt);
       };
       if (nvidia_vfg_output) {
         input.complete_base = complete_base;
@@ -2199,7 +2238,24 @@ class Frontend final : public IDXGISwapChain4 {
             return result;
           }
         }
-        prepare_window();
+        if (input.ui != nullptr && input.ui == host_gui_layer.image12.Get()) {
+          host_gui_snapshot_read = {};
+        }
+        const auto owner_result = prepare_window();
+        // The async owner copies the exact GUI to its private snapshot before
+        // a successful WARMING receipt. Preserve this fence before Present
+        // replaces first_read_value with the subsequent B copy's receipt.
+        if (vfg_gui_snapshot_receipt && queued_gui_read && input.enabled && input.premultiplied_ui
+            && !input.media.identified && input.ui == host_gui_layer.image12.Get()
+            && input.source_epoch != 0 && input.source_sequence != 0
+            && input.color_version == pending_source.application_attempt
+            && owner_result == WindowResult::WARMING && pending_receipt.result == WindowResult::WARMING
+            && pending_receipt.source_epoch == input.source_epoch && pending_receipt.source_sequence == input.source_sequence
+            && pending_receipt.color_version == input.color_version && pending_receipt.first_color_read_submitted
+            && pending_receipt.first_read_fence != nullptr && pending_receipt.first_read_value != 0) {
+          host_gui_snapshot_read = {.image = input.ui, .fence = pending_receipt.first_read_fence,
+                                    .value = pending_receipt.first_read_value};
+        }
       } else if (managed && (host_base || !prepared || !input.enabled || !full_source)) {
         input.enabled = false;
         prepare_window();
@@ -3035,19 +3091,20 @@ extern "C" __declspec(dllexport) bool NexusTemporalAcquireHostGuiLayerFrontendDx
     IDXGISwapChain4* frontend, ID3D11Texture2D* scene,
     renodx::addons::dlss5::temporal_backend::HostGuiLayerDx11* output) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
-  if (output == nullptr) return false;
+  if (output == nullptr) return RefuseHostGuiLayer(HostGuiAcquireRefusal::OTHER);
   *output = {};
-  if (frontend == nullptr) return false;
+  if (frontend == nullptr) return RefuseHostGuiLayer(HostGuiAcquireRefusal::OTHER);
   try {
     Microsoft::WRL::ComPtr<Frontend> owner;
     {
       std::shared_lock lock(frontends_mutex, std::try_to_lock);
-      if (!lock.owns_lock() || !frontends.contains(frontend)) return false;
+      if (!lock.owns_lock()) return RefuseHostGuiLayer(HostGuiAcquireRefusal::REGISTRY_BUSY);
+      if (!frontends.contains(frontend)) return RefuseHostGuiLayer(HostGuiAcquireRefusal::OTHER);
       owner = static_cast<Frontend*>(frontend);
     }
     return owner->AcquireHostGuiLayer(scene, output);
   } catch (...) {
-    return false;
+    return RefuseHostGuiLayer(HostGuiAcquireRefusal::OTHER);
   }
 }
 
@@ -3087,6 +3144,27 @@ extern "C" __declspec(dllexport) bool NexusTemporalReleaseHostGuiLayerFrontendDx
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+extern "C" __declspec(dllexport) void NexusTemporalReadHostGuiLayerRefusalsDx11(
+    renodx::addons::dlss5::temporal_backend::HostGuiLayerRefusalsDx11* output) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
+  if (output == nullptr) return;
+  const auto count = [](HostGuiAcquireRefusal reason) {
+    return host_gui_acquire_refusals[static_cast<size_t>(reason)].load(std::memory_order_relaxed);
+  };
+  *output = {
+      .registry_busy = count(HostGuiAcquireRefusal::REGISTRY_BUSY),
+      .frontend_busy = count(HostGuiAcquireRefusal::FRONTEND_BUSY),
+      .ineligible = count(HostGuiAcquireRefusal::INELIGIBLE),
+      .writer_active = count(HostGuiAcquireRefusal::WRITER_ACTIVE),
+      .unfenced = count(HostGuiAcquireRefusal::UNFENCED),
+      .not_allocated = count(HostGuiAcquireRefusal::NOT_ALLOCATED),
+      .coarse_reader_pending = count(HostGuiAcquireRefusal::COARSE_READER_PENDING),
+      .precise_reader_pending = count(HostGuiAcquireRefusal::PRECISE_READER_PENDING),
+      .managed_reader_pending = count(HostGuiAcquireRefusal::MANAGED_READER_PENDING),
+      .view_failed = count(HostGuiAcquireRefusal::VIEW_FAILED),
+      .other = count(HostGuiAcquireRefusal::OTHER)};
+}
+
 extern "C" __declspec(dllexport) void NexusTemporalMarkDx11GuiComposite(
     IDXGISwapChain4* frontend, ID3D11DeviceContext* context, bool begin) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend;
