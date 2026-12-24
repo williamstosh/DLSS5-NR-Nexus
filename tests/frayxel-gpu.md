@@ -85,3 +85,9 @@ The next two Stray runs differed in only one persisted Nexus setting: native Dyn
 | Native Dynamic, actual 2× | 116.08 / 116.06 | 95.46 / 63.91 | 42.76 / 38.62 | 0.544 / 0.555 | 532.20 / 527.41 |
 
 At matched output, Dynamic used 0.31 W less in the still window and 1.01 W more during the pan. The approximately 140 W gap seen when comparing **3× fixed to 2× Dynamic** was not reproduced at matched 2×. This is a short, scene-specific comparison; it does not characterize other games, architectures or multiplier transitions.
+
+### Real NR and maximum settings during native Dynamic
+
+In the same Stray save, changing the native Dynamic maximum 6× → 2× → 6× updated the live Nexus setting. All 1,392 matched game/SDK/display groups across the five short periods were 2×. Because the driver was already choosing 2×, this run shows continuity through a cap edit, not that the low cap suppressed a higher chosen rate.
+
+A separate on/off/on run exercised the actual NR toggle. Successful NR source frames advanced from 2,416 to 2,694, stayed at 2,700 throughout the off window, and then advanced from 2,816 to 3,094 after re-enabling. Stationary board power followed 532.5 → 239.9 → 531.9 W (15 samples per window). Native Dynamic stayed on and all 835 matched static/motion groups displayed the expected 2×. The earlier test’s integer off request was rejected; these figures come from the corrected Boolean toggle and measured NR work.
