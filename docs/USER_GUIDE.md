@@ -567,7 +567,19 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 
 Scale applies to width and height; 50% is about one quarter of the pixels. Render uses the available render region, Upscaled the DLSS output region and Present the presented frame. Follow input disables the slider while retaining its value. Read current actual size in settings and history in Diagnostics.
 
-**Vulkan manual working resolution (development version).** Each of up to four passes accepts a manual scale of 33–100%, relative to its stage. Before SR (Render) uses the active color input size of the game’s native NGX DLSS evaluation; After SR (Upscaled) and compatible Present windows use their respective output sizes. For a 3840×2160 output, Pass 1 at 75% processes NR at 2880×1620, Pass 2 at 50% at 1920×1080, and both return their edits to the full 3840×2160 frame. Inherit uses Pass 1's working scale, not the preceding pass's. Balanced remains at 100%. Ray Reconstruction still runs requested Render passes after upscaling. New Follow input requests remain unavailable; an older saved main Follow input request continues to run at full size. Baldur’s Gate 3 verified native Render at 100% and 67%, Render → After SR at 75% and 50% respectively, and independently sized 75%/50% pairs in After SR and Present. Broader performance and visual quality are pending validation. Render alone and Render → After SR use the game’s native DLSS input, not an arbitrary offscreen image. If Present follows Render, After SR or both, its passes run only after all earlier passes succeeded. Direct writing to the acquired swapchain image or an exact full-color CopyImage/BlitImage transfer (including v2/KHR variants) takes priority. For normal game post-processing, the new fallback associates a single successful, full-size native SR source with the same unique window and acquisition and an actual submission on the expected queue. Ambiguous or failed sources, an incomplete prefix or an observed later unrelated whole-image transfer prevent fallback. This establishes the same base frame, not pixel-for-pixel shader transfer. FG-owned inputs do not support these mixed paths. The previous Baldur’s Gate 3 After SR → Present run stopped after the After SR pass; the new association path and other mixed chains ending at Present still await in-game verification.
+<a id="en-vulkan-manual-resolution"></a>
+
+**Vulkan manual working resolution (development version).** Each of up to four passes accepts a manual scale of 33–100%, relative to its stage. Before SR (Render) uses the active color input size of the game’s native NGX DLSS evaluation; After SR (Upscaled) and compatible Present windows use their respective output sizes. For a 3840×2160 output, Pass 1 at 75% processes NR at 2880×1620, Pass 2 at 50% at 1920×1080, and both return their edits to the full 3840×2160 frame. Inherit uses Pass 1's working scale, not the preceding pass's. Balanced remains at 100%. Ray Reconstruction still runs requested Render passes after upscaling. New Follow input requests remain unavailable; an older saved main Follow input request continues to run at full size. Baldur’s Gate 3 verified native Render at 100% and 67%, Render → After SR and After SR → Present at 75% and 50% respectively, and independently sized 75%/50% pairs in each of After SR and Present. Broader performance and visual quality are pending validation. Render alone and Render → After SR use the game’s native DLSS input, not an arbitrary offscreen image. If Present follows Render, After SR or both, its passes run only after all earlier passes succeeded. Direct writing to the acquired swapchain image or an exact full-color CopyImage/BlitImage transfer (including v2/KHR variants) takes priority. For normal game post-processing, the new fallback associates a single successful, full-size native SR source with the same unique window and acquisition and an actual submission on the expected queue. Ambiguous or failed sources, an incomplete prefix or an observed later unrelated whole-image transfer prevent fallback. This establishes the same base frame, not pixel-for-pixel shader transfer. FG-owned inputs do not support these mixed paths. The follow-up Baldur’s Gate 3 run verified both passes at After SR 75% → Present 50% across all 540 recorded base frames, with each Present group submitted. An on-screen HDR test also confirmed the original SR color passed through the game’s post-processing and the Present NR edit appeared on the displayed image. This does not equate the pre- and post-processing pixels. Direct Render → Present and three-stage chains have not yet been verified in-game.
+
+**GPU cost in Baldur’s Gate 3:** same 3840×2160 HDR scene, one Present NR pass using Model B, median of five separate GPU timing samples at each setting. Balanced on Vulkan still defaults to 100%.
+
+| Working scale | Actual model size | Whole NR pass GPU time | Model GPU time | Whole pass reduction vs 100% |
+| --- | --- | ---: | ---: | ---: |
+| 100% | 3840×2160 | 4.654 ms | 4.285 ms | — |
+| 75% | 2880×1620 | 2.854 ms | 2.514 ms | 38.7% |
+| 67% | 2573×1447 | 2.543 ms | 2.217 ms | 45.4% |
+
+These figures measure NR processing in this scene, not total game frame time or FPS. The in-game After SR timing did not return a new measurement in this run; the previous real-hardware native NGX relative-HDR test remains separate.
 
 **Foveated NR** is available from v1.0.0 and off by default. Enable it to preserve more detail in a chosen area and reduce NR work toward the edges. The spatial controls are separate from working resolution.
 
@@ -787,7 +799,7 @@ In The Witcher 3, two 4K Upscaled passes with FG off have been tested in game. T
 | Upscaled → Present | **Experimental**, off by default: native DX12 with DLSS SR/DLAA, exactly two Upscaled → Present passes, RR and FG off. Requires current-frame source, submission and queue proof; excludes Pre-FG, XeFG and automatic FG fallback. Prefer supported combinations for normal use. |
 | Upscaled → Pre-FG, Render → Present, three-stage chain | **Not supported yet.** DX11 mixed Present chains are unavailable too. |
 | Ray Reconstruction | Render automatically uses compatible Upscaled routing. |
-| Vulkan | Development version: Render edits the native NGX DLSS input before SR; RR keeps its After SR fallback. Render, After SR and compatible Present can form ordered chains of up to four passes. A Present suffix needs every earlier pass to succeed and either exact color delivery or an unambiguous, actually submitted native SR association for the same base frame through normal post-processing. New Follow input requests are unsupported. Baldur’s Gate 3 verified native Render, Render → After SR, and independent double passes in After SR and Present. Mixed chains ending at Present still await in-game validation. |
+| Vulkan | Development version: Render edits the native NGX DLSS input before SR; RR keeps its After SR fallback. Render, After SR and compatible Present can form ordered chains of up to four passes. A Present suffix needs every earlier pass to succeed and either exact color delivery or an unambiguous, actually submitted native SR association for the same base frame through normal post-processing. New Follow input requests are unsupported. Baldur’s Gate 3 verified native Render, Render → After SR, After SR → Present, and independent double passes in both After SR and Present. The mixed After SR → Present path passed an HDR display-image test; direct Render → Present and three-stage chains remain untested in-game. |
 
 <a id="en-native-prefg-resolution"></a>
 Native Pre-FG different-sized pairs remain **BLOCKED / NO-GO**, unavailable for player setups; keep the experiment off. This is separate from supported Render → Upscaled with FG.
@@ -1444,7 +1456,19 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 #### 基础分辨率与上采样
 
-**Vulkan 手动工作分辨率（开发版）。** 最多四层可各选 33–100% 的手动比例，基准取该层所在阶段的尺寸。超分前（Render）以游戏原生 NGX DLSS 求值时实际读取的颜色输入区域为准；超分后（Upscaled）及兼容窗口的 Present 各以本阶段输出尺寸为准。例如 3840×2160 输出，第 1 层选择 75% 时 NR 在 2880×1620 处理，第 2 层选择 50% 时在 1920×1080 处理，各层编辑结果均回写完整 3840×2160 画面。继承以第 1 层为准，而非上一层。均衡仍为 100%。光线重建仍将所选 Render 层放在超分后执行。Vulkan 暂不支持新设跟随输入；旧配置主层保存的跟随输入继续按全尺寸执行。《博德之门3》已实机验证原生 Render 的 100% 和 67%、Render → 超分后分别为 75% 和 50%，以及超分后、Present 两个阶段各自的 75%／50% 独立尺寸双层。广泛的性能和画质仍待验收。单用 Render 或接续超分后阶段时，Render 处理的是游戏原生 DLSS 输入，并非任选一个离屏图像。若从 Render、超分后或两者接续到 Present，先前各层必须全部成功。优先使用直接写入本次获取的交换链图像，或已确认的完整色彩 CopyImage／BlitImage（含 v2／KHR 版本）传递。对于游戏正常后处理，新增回退路径要求唯一成功的全尺寸原生超分来源，匹配唯一窗口、本次图像获取以及预期队列的实际提交。来源冲突或失败、前组不完整、已观测到后续无关的整图传递时，拒绝该回退。它确认同一基础帧关联，并非证明任意着色器逐像素传递。由 FG 接管输入的路径不支持这些跨阶段链。《博德之门3》此前的超分后 → Present 实测止于超分后，新增关联路径和其他以 Present 收尾的跨阶段链仍待实机验证。
+<a id="zh-vulkan-manual-resolution"></a>
+
+**Vulkan 手动工作分辨率（开发版）。** 最多四层可各选 33–100% 的手动比例，基准取该层所在阶段的尺寸。超分前（Render）以游戏原生 NGX DLSS 求值时实际读取的颜色输入区域为准；超分后（Upscaled）及兼容窗口的 Present 各以本阶段输出尺寸为准。例如 3840×2160 输出，第 1 层选择 75% 时 NR 在 2880×1620 处理，第 2 层选择 50% 时在 1920×1080 处理，各层编辑结果均回写完整 3840×2160 画面。继承以第 1 层为准，而非上一层。均衡仍为 100%。光线重建仍将所选 Render 层放在超分后执行。Vulkan 暂不支持新设跟随输入；旧配置主层保存的跟随输入继续按全尺寸执行。《博德之门3》已实机验证原生 Render 的 100% 和 67%、Render → 超分后及超分后 → Present 两种跨阶段 75%／50% 处理，以及超分后、Present 各自的 75%／50% 独立尺寸双层。广泛的性能和画质仍待验收。单用 Render 或接续超分后阶段时，Render 处理的是游戏原生 DLSS 输入，并非任选一个离屏图像。若从 Render、超分后或两者接续到 Present，先前各层必须全部成功。优先使用直接写入本次获取的交换链图像，或已确认的完整色彩 CopyImage／BlitImage（含 v2／KHR 版本）传递。对于游戏正常后处理，新增回退路径要求唯一成功的全尺寸原生超分来源，匹配唯一窗口、本次图像获取以及预期队列的实际提交。来源冲突或失败、前组不完整、已观测到后续无关的整图传递时，拒绝该回退。它确认同一基础帧关联，并非证明任意着色器逐像素传递。由 FG 接管输入的路径不支持这些跨阶段链。《博德之门3》复测超分后 75% → Present 50%，采集的 540 张基础帧均完成两层处理，后组均实际提交；HDR 游戏画面测试同时确认原生超分的颜色经游戏正常后处理到达显示，Present NR 的编辑也出现在画面中。这里确认的是同一基础帧的传递，并非前后逐像素一致。直接 Render → Present 以及三阶段串联仍未实测。
+
+**《博德之门3》GPU 开销：** 同一 3840×2160 HDR 场景，Present 单层 NR 使用 Model B，各设置独立采集五个 GPU 计时样本，取中位数。Vulkan 均衡方案仍默认 100%。
+
+| 工作比例 | 实际送模尺寸 | NR 整层 GPU 耗时 | 模型 GPU 耗时 | 整层耗时较 100% 下降 |
+| --- | --- | ---: | ---: | ---: |
+| 100% | 3840×2160 | 4.654 ms | 4.285 ms | — |
+| 75% | 2880×1620 | 2.854 ms | 2.514 ms | 38.7% |
+| 67% | 2573×1447 | 2.543 ms | 2.217 ms | 45.4% |
+
+数据反映本场 NR 处理的 GPU 开销，并非游戏总帧时间或帧率。本轮超分后未获得新的有效实机 GPU 计时；此前真实硬件 Native NGX 的相对 HDR 测试另有独立证据。
 
 | 预设 | 单轴比例 | 含义 |
 | --- | --- | --- |
@@ -1674,7 +1698,7 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 | Upscaled → Present | **实验性**，默认关闭；仅原生 DX12、DLSS SR／DLAA、两层 Upscaled → Present，关闭 RR 与 FG。还需当前帧来源、提交和队列证明；排除 Pre-FG、XeFG 和自动 FG 回退。常规使用优先上方组合。 |
 | Upscaled → Pre-FG、Render → Present、三阶段链 | **暂不支持**，DX11 跨 Present 混合链也不支持。 |
 | Ray Reconstruction | Render 自动使用兼容的 Upscaled 路径。 |
-| Vulkan | 开发版：Render 在超分前处理原生 NGX DLSS 输入；光线重建（RR）仍回落到超分后。Render、超分后、兼容窗口的 Present 可按顺序组合，总计最多四层。接续 Present 时，须确认前组全部成功，并确认确切颜色交付，或正常游戏后处理后的同一基础帧与唯一实际提交的原生超分来源相符。暂不支持新设跟随输入。《博德之门3》已实机验证原生 Render、Render → 超分后，以及超分后和 Present 的独立尺寸双层；以 Present 收尾的跨阶段链仍待实机验证。 |
+| Vulkan | 开发版：Render 在超分前处理原生 NGX DLSS 输入；光线重建（RR）仍回落到超分后。Render、超分后、兼容窗口的 Present 可按顺序组合，总计最多四层。接续 Present 时，须确认前组全部成功，并确认确切颜色交付，或正常游戏后处理后的同一基础帧与唯一实际提交的原生超分来源相符。暂不支持新设跟随输入。《博德之门3》已实机验证原生 Render、Render → 超分后、超分后 → Present，以及超分后和 Present 的独立尺寸双层。超分后 → Present 的 HDR 游戏画面已验证；直接 Render → Present 和三阶段串联尚未实测。 |
 
 <a id="zh-native-prefg-resolution"></a>
 原生 Pre-FG 两层不同尺寸保持 **BLOCKED／NO-GO**，不可用于玩家配置，保留默认关闭；它与已支持的 Render → Upscaled 配合 FG 是不同组合。
