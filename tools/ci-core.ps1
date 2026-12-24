@@ -110,8 +110,8 @@ function Resume-CoreParityFinalization {
             throw "Missing prior ordinary suite: $suite."
         }
         if ($state.sourceCommit -cne $previous) {
-            if (!$Partial -or $state.sourceCommit -cne $Partial.commit -or
-                $dir -ine (Read-ReleaseAllPassedSuite $Partial $suite $hashes)) {
+            if (!$Partial -or $dir -ine (Read-ReleaseAllPassedSuite $Partial $suite $hashes) -or
+                $state.sourceCommit -cne (Get-ReleaseAllSuiteOrigin $Partial $suite).commit) {
                 throw "Unverified prior source for ordinary suite: $suite."
             }
         } else {
@@ -149,8 +149,10 @@ function Resume-CoreParityFinalization {
             Assert-TestArtifactPath $variant.path
             $state = Get-Content -LiteralPath (Join-Path $variant.path 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
             $expected = $previous
-            if ($suite -ceq 'update' -and $variant.mode -ceq 'Off' -and $Partial -and
-                $off -ieq (Read-ReleaseAllPassedSuite $Partial $suite $hashes)) { $expected = $Partial.commit }
+            if ($variant.mode -ceq 'Off' -and $Partial -and
+                $off -ieq (Read-ReleaseAllPassedSuite $Partial $suite $hashes)) {
+                $expected = (Get-ReleaseAllSuiteOrigin $Partial $suite).commit
+            }
             if ($state.status -cne 'Passed' -or $state.sourceCommit -cne $expected) {
                 throw "Missing exact completed Core receipt: $suite $($variant.mode)."
             }
@@ -175,9 +177,10 @@ function Resume-CoreParityFinalization {
             $builds[$suite] = $pair
         } else {
             $offContext = $previousContext
-            if ($suite -ceq 'update' -and $Partial -and $off -ieq (Read-ReleaseAllPassedSuite $Partial $suite $hashes)) {
-                $partialTree = (& git --no-optional-locks -C $Repository rev-parse "$($Partial.commit)^{tree}").Trim()
-                $offContext = Get-ReleaseUiPriorBuildContext $CurrentContext @{commit=$Partial.commit;tree=$partialTree}
+            if ($Partial -and $off -ieq (Read-ReleaseAllPassedSuite $Partial $suite $hashes)) {
+                $suiteOrigin = Get-ReleaseAllSuiteOrigin $Partial $suite
+                $partialTree = (& git --no-optional-locks -C $Repository rev-parse "$($suiteOrigin.commit)^{tree}").Trim()
+                $offContext = Get-ReleaseUiPriorBuildContext $CurrentContext @{commit=$suiteOrigin.commit;tree=$partialTree}
             }
             $pair = Assert-ReleaseParityBuildPair $suite $off $on $previousContext $offContext $reader.runnerHashes
             Assert-ReleaseUiCompilerIdentity $pair.Off $compiler
@@ -401,8 +404,9 @@ try {
     $summary['lookAccumulation']['receipt'] = Get-CoreCaseReceipt 'look-accumulation' $accumulationLog         '^PASS NR edit accumulation: CPU motion/publication and [1-9][0-9]* WARP shader cases\. No NGX or game\.$'
     function Get-CoreOrdinaryContext([string]$Suite, [string]$Directory, $DefaultContext) {
         if ($partialAll -and $Directory -ieq (Read-ReleaseAllPassedSuite $partialAll $Suite $partialVerified)) {
-            $tree = (& git --no-optional-locks -C $repo rev-parse "$($partialAll.commit)^{tree}").Trim()
-            return Get-ReleaseUiPriorBuildContext $DefaultContext @{commit=$partialAll.commit;tree=$tree}
+            $suiteOrigin = Get-ReleaseAllSuiteOrigin $partialAll $Suite
+            $tree = (& git --no-optional-locks -C $repo rev-parse "$($suiteOrigin.commit)^{tree}").Trim()
+            return Get-ReleaseUiPriorBuildContext $DefaultContext @{commit=$suiteOrigin.commit;tree=$tree}
         }
         return $DefaultContext
     }
@@ -438,10 +442,12 @@ try {
             $buildEvidenceContext = $buildContext
             $sourceMatched = $state.sourceCommit -ceq $summary.sourceCommit
             $verifiedPartialSuite = $false
-            if (!$sourceMatched -and $partialAll -and $state.sourceCommit -ceq $partialAll.commit -and
+            if (!$sourceMatched -and $partialAll -and
                 $directory -ieq (Read-ReleaseAllPassedSuite $partialAll $suite $partialVerified)) {
-                $priorTree = (& git --no-optional-locks -C $repo rev-parse "$($partialAll.commit)^{tree}").Trim()
-                $buildEvidenceContext = Get-ReleaseUiPriorBuildContext $buildContext @{commit=$partialAll.commit;tree=$priorTree}
+                $suiteOrigin = Get-ReleaseAllSuiteOrigin $partialAll $suite
+                if ($state.sourceCommit -cne $suiteOrigin.commit) { throw "Unverified partial suite source: $suite." }
+                $priorTree = (& git --no-optional-locks -C $repo rev-parse "$($suiteOrigin.commit)^{tree}").Trim()
+                $buildEvidenceContext = Get-ReleaseUiPriorBuildContext $buildContext @{commit=$suiteOrigin.commit;tree=$priorTree}
                 $sourceMatched = $true
                 $verifiedPartialSuite = $true
             }
