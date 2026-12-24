@@ -2091,7 +2091,8 @@
     "present_handoff_capture": "Bounded original and final BB ROI readback for an owned protected run.",
     "upscaled_replay_capture": "Bounded readback of accepted native Upscaled source planes for matched offline replay.",
     "fg_execution_observation": "Bounded SR, submission and FG SDK CPU observations.",
-    "native_ui_alpha_preflight": "UI alpha observation."
+    "native_ui_alpha_preflight": "UI alpha observation.",
+    "monitor_render_probe": "DEV-only monitor preparation and ImGui CPU timing, with reversible no-draw isolation."
   },
   "testCommands": {
     "sr_output_marker": "Reads shared SR state, size queries, runtime evidence and provider counters. Only the bounded diagnostic marker writes to SR or NR output for image attribution.",

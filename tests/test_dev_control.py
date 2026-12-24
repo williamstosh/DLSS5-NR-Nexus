@@ -64,6 +64,29 @@ class ClientTests(unittest.TestCase):
         self.assertNotEqual(*[r['id'] for r in self.transport.requests])
         self.assertEqual(dev.NamedPipeTransport(42).path, r'\\.\pipe\nr-nexus-dev-42')
 
+    def test_monitor_render_probe_actions_and_mode(self):
+        client = self.client()
+        client.monitor_render_probe()
+        client.monitor_render_probe('start', mode='normal')
+        client.monitor_render_probe('set', mode='no_draw')
+        client.monitor_render_probe('reset')
+        client.monitor_render_probe('stop')
+        requests = self.transport.requests
+        self.assertTrue(all(r['op'] == 'monitor_render_probe' for r in requests))
+        self.assertEqual([(r['action'], r.get('mode')) for r in requests],
+                         [('status', None), ('start', 'normal'), ('set', 'no_draw'),
+                          ('reset', None), ('stop', None)])
+        for action, mode in [('start', None), ('set', 'invalid'), ('stop', 'normal'), ('other', None)]:
+            with self.assertRaises(ValueError):
+                client.monitor_render_probe(action, mode=mode)
+        self.assertEqual(len(requests), 5)
+        argv = ['dev_control.py', '--pid', '42', '--process-created', '123',
+                'monitor-render-probe', 'start', 'no_draw']
+        with (mock.patch.object(dev, 'Client', return_value=client),
+              mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO())):
+            self.assertEqual(dev.main(), 0)
+        self.assertEqual(requests[-1]['mode'], 'no_draw')
+
     def test_hdr_roi_capture_cli_and_read_only_status(self):
         client = self.client()
         args = ['dev_control.py', '--pid', '42', '--process-created', '123', 'hdr-roi-capture']

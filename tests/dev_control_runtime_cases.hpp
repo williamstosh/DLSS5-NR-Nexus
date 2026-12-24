@@ -1882,6 +1882,85 @@
     timers::stage_stats[1] = saved_latest;
     runtime::stage_telemetry[1].last_evaluate = saved_evaluate;
   }
+  {
+    // Use the real selected monitor callback, not a separate rendering substitute.
+    const bool saved_requested = runtime::monitor_requested.exchange(true);
+    const bool saved_interactive = runtime::hud_overlay_open.exchange(false);
+    const auto saved_monitor = runtime::ui_runtime_monitor_state;
+    runtime::ui_runtime_monitor_state.detailed = true;
+    runtime::ui_runtime_monitor_state.trends = false;
+    const auto saved_window = std::exchange(output_runtime.window, reinterpret_cast<HWND>(&output_runtime.window));
+    ImGui::GetIO().DisplaySize = ImVec2(1280.f, 720.f);
+    const auto frame = [&] {
+      ImGui::NewFrame();
+      runtime::DrawIndependentMonitor(&output_runtime);
+      runtime::DrawIndependentMonitor(&output_runtime);  // Same ImGui frame must not be counted twice.
+      ImGui::Render();
+      return ImGui::GetDrawData()->TotalVtxCount;
+    };
+    const auto command = [&](const char* action, const char* mode = nullptr) {
+      Json request{{"id", "monitor-probe-" + std::to_string(++serial)}, {"op", "monitor_render_probe"}, {"action", action}};
+      if (mode != nullptr) request["mode"] = mode;
+      const auto writes = configuration_writes;
+      const auto reply = control::Execute(request);
+      check(configuration_writes == writes && runtime::monitor_requested.load(),
+            "monitor probe commands do not persist settings or alter monitor visibility");
+      check(reply["state"]["pid"] == GetCurrentProcessId() && reply["state"]["process_created"].is_string(),
+            "monitor probe replies bind the process identity");
+      return reply;
+    };
+    frame();  // Stabilize initial ImGui geometry with the probe disabled.
+    check(command("status")["probe"]["enabled"] == false, "monitor render diagnostic is disabled by default");
+    check(!command("set", "no_draw")["ok"].get<bool>() && !command("start", "invalid")["ok"].get<bool>(),
+          "headless mode needs a valid start request");
+    const auto started = command("start", "normal");
+    check(started["ok"] && started["probe"]["enabled"] == true
+              && started["probe"]["mode"] == "normal" && started["probe"]["frames"] == 0,
+          "normal starts a clean diagnostic window");
+    const auto normal_vertices = frame();
+    const auto normal = command("status")["probe"];
+    check(normal["frames"] == 1 && normal["draw_frames"] == 1 && normal["skipped_frames"] == 0
+              && normal["prep_wall_ns"].get<uint64_t>() > 0 && normal["draw_wall_ns"].get<uint64_t>() > 0
+              && normal["cpu_samples"] == 1 && normal["cycle_samples"] == 1
+              && normal["draw_thread_cycles"].get<uint64_t>() > 0 && normal["missed_samples"] == 0,
+          "the normal mode measures the actual monitor draw once per ImGui frame");
+    const auto received_before = runtime::monitor_cadence.samples;
+    check(command("set", "no_draw")["probe"]["frames"] == 1, "set preserves the cumulative measurement");
+    const auto headless_vertices = frame();
+    const auto headless = command("status")["probe"];
+    check(normal_vertices > headless_vertices && headless["frames"] == 2 && headless["draw_frames"] == 1
+              && headless["skipped_frames"] == 1 && headless["draw_wall_ns"] == normal["draw_wall_ns"]
+              && headless["draw_thread_cycles"] == normal["draw_thread_cycles"]
+              && headless["prep_wall_ns"].get<uint64_t>() > normal["prep_wall_ns"].get<uint64_t>()
+              && runtime::monitor_cadence.samples == received_before + 1,
+          "headless executes normal monitor preparation but omits ImGui geometry and draw time");
+    auto& feed = renodx::addons::dlss5::presentmon::client::internal::state;
+    AcquireSRWLockShared(&feed.lock);
+    const auto target = feed.target;
+    const auto heartbeat = feed.heartbeat;
+    ReleaseSRWLockShared(&feed.lock);
+    check(target.hwnd == reinterpret_cast<uintptr_t>(output_runtime.window) && target.detailed
+              && heartbeat != 0 && runtime::monitor_cadence.owner == &output_runtime,
+          "headless keeps the real monitor owner and collector heartbeat");
+    check(command("reset")["probe"]["frames"] == 0, "reset clears counters without leaving headless mode");
+    frame();
+    const auto reset = command("status")["probe"];
+    check(reset["mode"] == "no_draw" && reset["frames"] == 1 && reset["skipped_frames"] == 1
+              && reset["draw_wall_ns"] == 0 && reset["draw_thread_cpu_100ns"] == 0
+              && reset["draw_thread_cycles"] == 0 && reset["missed_samples"] == 0,
+          "a pure headless arm records no render-call cost");
+    const auto stopped = command("stop")["probe"];
+    check(stopped["enabled"] == false && stopped["mode"] == "normal" && stopped["frames"] == 1,
+          "stop returns to normal draw and preserves the final receipt");
+    check(frame() > headless_vertices && command("status")["probe"] == stopped,
+          "normal ImGui rendering resumes without continued measurement");
+    renodx::addons::dlss5::presentmon::client::Stop();
+    output_runtime.window = saved_window;
+    runtime::monitor_requested = saved_requested;
+    runtime::hud_overlay_open = saved_interactive;
+    runtime::ui_runtime_monitor_state = saved_monitor;
+    std::puts("PASS DEV monitor render probe actual callback normal/no_draw/reset/stop and collector heartbeat");
+  }
   Json receipt{{"scope", "CPU production configuration and status adapters with synthetic ReShade cache; no GPU, NGX or game"},
       {"checks", checks}, {"configuration_writes", configuration_writes}, {"final", control::Snapshot()}};
   std::ofstream("dev-control-runtime.json") << receipt.dump(2);

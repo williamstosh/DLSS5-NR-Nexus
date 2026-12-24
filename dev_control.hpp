@@ -671,6 +671,69 @@ inline Json Execute(const Json& request) {
   if (*operation == "dlss_mfg_phase_probe") {
     return dlss_mfg_phase_probe::Execute(request, ProcessIdentityState(), queue_tracking_active.load());
   }
+  if (*operation == "monitor_render_probe") {
+    Json response{{"id", *id}, {"ok", false}, {"status", "rejected"}, {"reason", "invalid_probe_request"},
+        {"state", ProcessIdentityState()}};
+    if (last_request.is_object() && last_request["id"] == *id) {
+      if (request == last_request) return last_receipt;
+      response["reason"] = "request_id_reused";
+      return response;
+    }
+    const auto action = request.find("action");
+    const auto mode = request.find("mode");
+    if (action == request.end() || !action->is_string()) return response;
+    const bool change_mode = *action == "start" || *action == "set";
+    if (change_mode) {
+      if (request.size() != 4 || mode == request.end() || !mode->is_string()
+          || (*mode != "normal" && *mode != "no_draw")) return response;
+    } else if (request.size() != 3 || (*action != "status" && *action != "stop" && *action != "reset")) {
+      return response;
+    }
+    auto& probe = monitor_render_probe;
+    std::unique_lock lock(probe.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      response["reason"] = "probe_busy";
+      return response;
+    }
+    const auto previous = probe.control.load(std::memory_order_relaxed);
+    auto requested_mode = static_cast<MonitorRenderProbeMode>(previous & 3u);
+    if (*action == "set" && requested_mode == MonitorRenderProbeMode::OFF) {
+      response["reason"] = "probe_not_running";
+      return response;
+    }
+    if (change_mode) {
+      requested_mode = (*mode == "no_draw" ? MonitorRenderProbeMode::NO_DRAW : MonitorRenderProbeMode::NORMAL);
+    } else if (*action == "stop") {
+      requested_mode = MonitorRenderProbeMode::OFF;
+    }
+    if (*action == "start" || *action == "reset") {
+      probe.totals = {};
+      probe.missed_samples.store(0, std::memory_order_relaxed);
+    }
+    if (*action != "status") {
+      probe.control.store(((previous & ~uint64_t{3}) + 4) | static_cast<uint64_t>(requested_mode), std::memory_order_release);
+    }
+    const auto totals = probe.totals;
+    const auto missed = probe.missed_samples.load(std::memory_order_relaxed);
+    lock.unlock();
+    response["ok"] = true;
+    response["status"] = (*action == "status" ? "observed" : "applied");
+    response["reason"] = "monitor_render_probe";
+    response["probe"] = {{"enabled", requested_mode != MonitorRenderProbeMode::OFF},
+        {"mode", requested_mode == MonitorRenderProbeMode::NO_DRAW ? "no_draw" : "normal"},
+        {"monitor_requested", monitor_requested.load()}, {"frames", totals.frames},
+        {"draw_frames", totals.draw_frames}, {"skipped_frames", totals.skipped_frames},
+        {"prep_wall_ns", totals.prep_wall_ns}, {"draw_wall_ns", totals.draw_wall_ns},
+        {"prep_thread_cpu_100ns", totals.prep_thread_cpu_100ns}, {"draw_thread_cpu_100ns", totals.draw_thread_cpu_100ns},
+        {"prep_thread_cycles", totals.prep_thread_cycles}, {"draw_thread_cycles", totals.draw_thread_cycles},
+        {"cpu_samples", totals.cpu_samples}, {"cycle_samples", totals.cycle_samples},
+        {"missed_samples", missed}};
+    if (*action != "status") {
+      last_request = request;
+      last_receipt = response;
+    }
+    return response;
+  }
   if (*operation == "online_update") {
     if (last_request.is_object() && last_request["id"] == *id) {
       if (request == last_request) return last_receipt;

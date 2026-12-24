@@ -320,6 +320,23 @@ class Client:
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
+    def monitor_render_probe(self, action='status', *, mode=None, deadline=None):
+        """Measure the selected monitor callback, optionally omitting only its ImGui rendering."""
+        if action not in ('start', 'set', 'status', 'stop', 'reset'):
+            raise ValueError('Unknown monitor render probe action')
+        if action in ('start', 'set'):
+            if mode not in ('normal', 'no_draw'):
+                raise ValueError('start/set require mode normal or no_draw')
+        elif mode is not None:
+            raise ValueError('mode applies only to start/set')
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        request = dict(id=str(uuid.uuid4()), op='monitor_render_probe', action=action)
+        if mode is not None:
+            request['mode'] = mode
+        if action == 'status':
+            return self._request(request, deadline)
+        return self._mutation(request, deadline)
+
     def reset_nr(self, *, deadline=None):
         """Request the UI-equivalent NR reset; model and GPU completion require later observations."""
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
@@ -489,7 +506,7 @@ def main():
     parser.add_argument('--start-on-real-guides', action='store_true',
                         help='Wait up to 60 seconds for a Present with confirmed real guides')
     parser.add_argument('op', choices=('status', 'set', 'online-update', 'reset-nr', 'inline-restore-roi', 'present-handoff-capture',
-                                       'upscaled-replay-capture', 'sr-output-marker', 'hdr-roi-capture'))
+                                       'upscaled-replay-capture', 'sr-output-marker', 'hdr-roi-capture', 'monitor-render-probe'))
     parser.add_argument('key', nargs='?')
     parser.add_argument('value', nargs='?', help='JSON typed value')
     args = parser.parse_args()
@@ -532,6 +549,13 @@ def main():
                     parser.error('this online-update action accepts no value')
                 options[field] = json.loads(args.value)
             response = client.online_update(args.key or 'status', **options)
+        elif args.op == 'monitor-render-probe':
+            if args.query_id is not None or args.confirm:
+                parser.error('monitor-render-probe accepts an action and mode for start/set only')
+            try:
+                response = client.monitor_render_probe(args.key or 'status', mode=args.value)
+            except ValueError as error:
+                parser.error(str(error))
         elif args.op == 'inline-restore-roi':
             if not args.key or args.value is not None or args.query_id or args.confirm:
                 parser.error('inline-restore-roi requires one output directory and no setting or confirmation')

@@ -1641,6 +1641,26 @@ inline void PrepareMonitorHistory(bool record_history) {
   gpu_timers::monitor_events.enabled = record_history;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+enum class MonitorRenderProbeMode : uint64_t { OFF, NORMAL, NO_DRAW };
+struct MonitorRenderProbeTotals {
+  uint64_t frames = 0, draw_frames = 0, skipped_frames = 0;
+  uint64_t prep_wall_ns = 0, draw_wall_ns = 0;
+  uint64_t prep_thread_cpu_100ns = 0, draw_thread_cpu_100ns = 0;
+  uint64_t prep_thread_cycles = 0, draw_thread_cycles = 0;
+  uint64_t cpu_samples = 0, cycle_samples = 0;
+};
+struct MonitorRenderProbe {
+  std::shared_mutex mutex;
+  // Low bits select the mode; the remainder identifies the measurement
+  // boundary. Completed frames from before a control change are not counted.
+  std::atomic<uint64_t> control{0};
+  MonitorRenderProbeTotals totals;
+  std::atomic<uint64_t> missed_samples{0};
+};
+inline MonitorRenderProbe monitor_render_probe;
+#endif
+
 inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool menu) {
   if (shutting_down.load() || !monitor_requested.load()) return;
   const auto* owner = monitor_runtime.load();
@@ -1653,6 +1673,29 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
     monitor_snapshot.attempted_ns = 0;
   }
   if (ui_monitor_drawn_frame == ImGui::GetFrameCount()) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto probe_control = monitor_render_probe.control.load(std::memory_order_acquire);
+  const auto probe_mode = static_cast<MonitorRenderProbeMode>(probe_control & 3u);
+  const bool probe_active = probe_mode != MonitorRenderProbeMode::OFF;
+  const bool probe_no_draw = probe_mode == MonitorRenderProbeMode::NO_DRAW;
+  struct ProbeClock {
+    uint64_t wall_ns = 0, thread_cpu_100ns = 0, thread_cycles = 0;
+    bool cpu_valid = false, cycles_valid = false;
+  };
+  const auto read_probe_clock = [&] {
+    ProbeClock sample;
+    if (probe_active) {
+      sample.wall_ns = SteadyNowNs();
+      FILETIME created{}, exited{}, kernel{}, user{};
+      sample.cpu_valid = GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user) != FALSE;
+      sample.thread_cpu_100ns = ((uint64_t{kernel.dwHighDateTime} << 32) | kernel.dwLowDateTime)
+          + ((uint64_t{user.dwHighDateTime} << 32) | user.dwLowDateTime);
+      sample.cycles_valid = QueryThreadCycleTime(GetCurrentThread(), &sample.thread_cycles) != FALSE;
+    }
+    return sample;
+  };
+  const auto prep_begin = read_probe_clock();
+#endif
   RefreshUiLanguage();
   const bool record_history = ui_runtime_monitor_state.trends;
   PrepareMonitorHistory(record_history);
@@ -1683,9 +1726,20 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   monitor_snapshot.monitor.hotkey = (MonitorKeyConflict(binding) ? "" : VirtualKeyName(binding));
   const auto mode_binding = monitor_mode_key.load();
   monitor_snapshot.monitor.mode_hotkey = (MonitorModeKeyConflict(mode_binding) ? "" : VirtualKeyName(mode_binding));
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (!probe_no_draw && interactive && !ui_monitor_was_interactive) ImGui::SetNextWindowFocus();
+  ui_monitor_was_interactive = interactive && !probe_no_draw;
+  const auto draw_begin = read_probe_clock();
+  ui::MonitorActions actions;
+  if (!probe_no_draw) {
+    actions = ui::DrawRuntimeMonitor(snapshot.monitor, &ui_runtime_monitor_state, nullptr, interactive, true);
+  }
+  const auto draw_end = read_probe_clock();
+#else
   if (interactive && !ui_monitor_was_interactive) ImGui::SetNextWindowFocus();
   ui_monitor_was_interactive = interactive;
   const auto actions = ui::DrawRuntimeMonitor(snapshot.monitor, &ui_runtime_monitor_state, nullptr, interactive, true);
+#endif
   if (ui_monitor_hidden_requests != 0) {
     const auto extent = ImGui::GetIO().DisplaySize;
     const auto size = ui_runtime_monitor_state.geometry.size;
@@ -1710,4 +1764,39 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
       || ui_monitor_saved_pin != ui_runtime_monitor_state.pin
       || ui_monitor_saved_detailed != ui_runtime_monitor_state.detailed;
   SaveMonitorSettings();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (probe_active) {
+    const auto prep_end = read_probe_clock();
+    std::unique_lock lock(monitor_render_probe.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      monitor_render_probe.missed_samples.fetch_add(1, std::memory_order_relaxed);
+    } else if (monitor_render_probe.control.load(std::memory_order_relaxed) == probe_control) {
+      auto& totals = monitor_render_probe.totals;
+      ++totals.frames;
+      if (probe_no_draw) {
+        ++totals.skipped_frames;
+      } else {
+        ++totals.draw_frames;
+        totals.draw_wall_ns += draw_end.wall_ns - draw_begin.wall_ns;
+      }
+      totals.prep_wall_ns += draw_begin.wall_ns - prep_begin.wall_ns + prep_end.wall_ns - draw_end.wall_ns;
+      if (prep_begin.cpu_valid && draw_begin.cpu_valid && draw_end.cpu_valid && prep_end.cpu_valid) {
+        ++totals.cpu_samples;
+        totals.prep_thread_cpu_100ns += draw_begin.thread_cpu_100ns - prep_begin.thread_cpu_100ns
+            + prep_end.thread_cpu_100ns - draw_end.thread_cpu_100ns;
+        if (!probe_no_draw) {
+          totals.draw_thread_cpu_100ns += draw_end.thread_cpu_100ns - draw_begin.thread_cpu_100ns;
+        }
+      }
+      if (prep_begin.cycles_valid && draw_begin.cycles_valid && draw_end.cycles_valid && prep_end.cycles_valid) {
+        ++totals.cycle_samples;
+        totals.prep_thread_cycles += draw_begin.thread_cycles - prep_begin.thread_cycles
+            + prep_end.thread_cycles - draw_end.thread_cycles;
+        if (!probe_no_draw) {
+          totals.draw_thread_cycles += draw_end.thread_cycles - draw_begin.thread_cycles;
+        }
+      }
+    }
+  }
+#endif
 }
