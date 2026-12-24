@@ -1038,6 +1038,37 @@ inline void MarkPatched(ModuleSlot& slot, HMODULE module, uint8_t kind, uint64_t
   g_generation.fetch_add(1, std::memory_order_release);
 }
 
+// Toolhelp snapshot entries and GetModuleHandleW results do not hold a loader
+// reference. A transient NGX provider or Streamline plug-in can unmap (and its
+// base be reused) between enumeration and inspection. Callers outside the
+// loader lock hold one temporary reference across path lookup, inspection and
+// publication; loader-notification callbacks run under the loader lock and
+// must not take or drop references there.
+class ScopedModuleReference {
+ public:
+  explicit ScopedModuleReference(HMODULE module) noexcept {
+    HMODULE retained = nullptr;
+    if (module != nullptr
+        && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                              reinterpret_cast<LPCWSTR>(module), &retained)
+        && retained == module) {
+      module_ = retained;
+    } else if (retained != nullptr) {
+      FreeLibrary(retained);
+    }
+  }
+  ~ScopedModuleReference() {
+    if (module_ != nullptr) FreeLibrary(module_);
+  }
+  ScopedModuleReference(const ScopedModuleReference&) = delete;
+  ScopedModuleReference& operator=(const ScopedModuleReference&) = delete;
+  explicit operator bool() const noexcept { return module_ != nullptr; }
+  HMODULE get() const noexcept { return module_; }
+
+ private:
+  HMODULE module_ = nullptr;
+};
+
 inline bool MappedImage(HMODULE module, ParsedImage& image) noexcept {
   image = {};
   if (module == nullptr) return false;
@@ -1116,6 +1147,9 @@ inline ModuleSlot* PrepareSlot(HMODULE module, uint8_t kind) noexcept {
   return nullptr;
 }
 
+// TryPatchProvider/TryPatchPlugin require their module to stay mapped for the
+// whole call: either a loader-notification callback (loader lock held) or a
+// ScopedModuleReference taken by the caller before path-based classification.
 inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size_t path_length = 0) noexcept {
   if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return false;
   ModuleSlot* slot = PrepareSlot(module, kKindProvider);
@@ -1261,6 +1295,10 @@ inline void HandleUnloaded(HMODULE module, const wchar_t* path, size_t path_leng
 }
 
 inline void CALLBACK OnDllNotification(ULONG reason, const DllNotificationData* data, void*) noexcept {
+  // Runs with the loader lock held: the notifying module stays mapped for this
+  // callback, and taking/dropping loader references here could deadlock. Keep
+  // this path allocation- and loader-API-free; non-notification discovery in
+  // ScanLoadedModules holds the temporary module reference instead.
   constexpr ULONG kLoaded = 1, kUnloaded = 2;
   if (data == nullptr || data->loaded.base == nullptr || (reason != kLoaded && reason != kUnloaded)) return;
   const auto* full = data->loaded.full_name;
@@ -1320,28 +1358,40 @@ inline bool RegisterNotification() noexcept {
   return true;
 }
 
+// Resolves a module handle obtained from a snapshot or GetModuleHandleW only
+// after acquiring a loader reference. The reference pins the image for path
+// lookup and patching; a handle whose base was unmapped or reused before the
+// reference was acquired fails to resolve (or resolves to a different base)
+// and is skipped rather than reading or patching a stale image.
+inline void InspectScannedModule(HMODULE module) noexcept {
+  ScopedModuleReference retained(module);
+  if (!retained) return;
+  const HMODULE live = retained.get();
+  wchar_t path[1024]{};
+  const DWORD length = GetModuleFileNameW(live, path, static_cast<DWORD>(std::size(path)));
+  if (length == 0 || length >= std::size(path)) return;
+  if (IsProviderPath(path, length)) {
+    TryPatchProvider(live, path, length);
+  } else if (IsPluginPath(path, length)) {
+    TryPatchPlugin(live, path, length);
+  }
+}
+
 inline void ScanLoadedModules() noexcept {
   if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return;
   const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
   if (snapshot != INVALID_HANDLE_VALUE) {
     MODULEENTRY32W entry{};
     entry.dwSize = sizeof(entry);
-    wchar_t path[1024]{};
     if (Module32FirstW(snapshot, &entry)) {
       do {
-        const DWORD length = GetModuleFileNameW(entry.hModule, path, static_cast<DWORD>(std::size(path)));
-        if (length == 0 || length >= std::size(path)) continue;
-        if (IsProviderPath(path, length)) {
-          TryPatchProvider(entry.hModule, path, length);
-        } else if (IsPluginPath(path, length)) {
-          TryPatchPlugin(entry.hModule, path, length);
-        }
+        InspectScannedModule(entry.hModule);
       } while (Module32NextW(snapshot, &entry));
     }
     CloseHandle(snapshot);
   }
-  if (const HMODULE provider = GetModuleHandleW(L"nvngx_dlssg.dll")) TryPatchProvider(provider);
-  if (const HMODULE plugin = GetModuleHandleW(L"sl.dlss_g.dll")) TryPatchPlugin(plugin);
+  if (const HMODULE provider = GetModuleHandleW(L"nvngx_dlssg.dll")) InspectScannedModule(provider);
+  if (const HMODULE plugin = GetModuleHandleW(L"sl.dlss_g.dll")) InspectScannedModule(plugin);
 }
 
 inline bool LogPending() noexcept {
