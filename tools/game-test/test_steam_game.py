@@ -17,6 +17,29 @@ from project_temp import project_temporary_directory
 
 
 class SteamLaunchTests(unittest.TestCase):
+    def test_bg3_launch_passes_explicit_skip_launcher_to_steam_once(self):
+        import bg3_steam
+        with project_temporary_directory() as temporary:
+            session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            session.out = Path(temporary)
+            launcher = session.out / "Launcher/LariLauncher.exe"
+            session.cfg = dict(executable=str(session.out / "bin/bg3.exe"),
+                               bg3_launcher=str(launcher), steam="steam.exe", app_id="1086940",
+                               startup_timeout=55, steam_args=["--skip-launcher"])
+            with (
+                patch.object(steam_game.runner, "process_inventory", return_value=[]),
+                patch.object(bg3_steam, "log_start", return_value={"console": "marker"}),
+                patch.object(steam_game.subprocess, "Popen") as launch_process,
+                patch.object(steam_game, "wait_for_launch_process", return_value=(None, 0)),
+            ):
+                with self.assertRaisesRegex(TimeoutError, "Steam did not produce"):
+                    session.launch()
+            command = ["steam.exe", "-applaunch", "1086940", "--skip-launcher"]
+            launch_process.assert_called_once()
+            self.assertEqual(launch_process.call_args.args[0], command)
+            pending = json.loads((session.out / "startup-pending.json").read_text(encoding="utf8"))
+            self.assertEqual(pending["command"], command)
+
     def test_window_scene_recovers_owned_hwnd_before_any_input(self):
         with project_temporary_directory() as temporary:
             session = steam_game.SteamSession.__new__(steam_game.SteamSession)

@@ -55,11 +55,15 @@ class LauncherBinding:
             self.lifetime = desktop.retain_process_lifetime(self.handles, pid, path)
 
 
-def read_receipt(console, process, steam, launcher, binding=None):
+def read_receipt(console, process, steam, launcher, binding=None, *, launch_args=()):
     """An exact request, one Steam action and two logs must describe the same leaf."""
     rows = messages(console)
+    args = tuple(launch_args)
+    if args not in ((), ("--skip-launcher",)):
+        return None
+    suffix = r'\s+"?--skip-launcher"?' if args else ''
     cli_pattern = re.compile(r'^ExecCommandLine:\s+"?"?' + re.escape(str(steam))
-                             + r'"?\s+-applaunch\s+1086940"?$', re.I)
+                             + r'"?\s+-applaunch\s+1086940' + suffix + r'"?$', re.I)
     candidates = [i for i, row in enumerate(rows) if row.startswith("ExecCommandLine:") and APPID in row]
     if len(candidates) != 1 or not cli_pattern.fullmatch(rows[candidates[0]]):
         return None
@@ -94,7 +98,8 @@ def find_owned(cfg, launch, binding):
     launcher_path, exe = Path(cfg["bg3_launcher"]), Path(cfg["executable"])
     markers = launch["bg3_broker"]
     chain = read_receipt(log_delta(markers["console_log.txt"]), log_delta(markers["gameprocess_log.txt"]),
-                         Path(cfg["steam"]), launcher_path, binding)
+                         Path(cfg["steam"]), launcher_path, binding,
+                         launch_args=cfg.get("steam_args", ()))
     if not chain:
         return None
     parent_pid, pid = chain["launcher_pid"], chain["leaf_pid"]

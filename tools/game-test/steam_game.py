@@ -361,7 +361,7 @@ class SteamSession(runner.Session):
             if any(runner.process_inventory(path) for path in related):
                 raise RuntimeError("BG3 launcher or DirectX process is already running")
             self.bg3_before_logs = set(Path(self.cfg["executable"]).parent.glob("network.*.log"))
-            argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"]]
+            argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"], *self.cfg["steam_args"]]
             proof = dict(bg3_broker=bg3_steam.log_start(self.cfg["steam"]))
         elif self.cfg.get("steam_uri"):
             argv = [self.cfg["steam"], self.cfg["steam_uri"]]
@@ -1074,8 +1074,8 @@ def resolve_target(args):
         import bg3_scene
         import bg3_steam
 
-        if args.launch_arg:
-            raise ValueError("The verified BG3 launch relies on the already configured Steam options")
+        if args.launch_arg not in ([], ["--skip-launcher"]):
+            raise ValueError("BG3 supports only the verified one-time --skip-launcher option")
         launcher = (install / "Launcher/LariLauncher.exe").resolve(strict=True)
         if not launcher.is_file() or not launcher.is_relative_to(install):
             raise ValueError("BG3 registered launcher escaped its Steam installation")

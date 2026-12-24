@@ -40,6 +40,17 @@ class SteamBg3ReceiptTests(unittest.TestCase):
         more = stamped('GameAction [AppID 1086940, ActionID 101] : LaunchApp changed task to CreatingProcess with ""')
         self.assertIsNone(bg.read_receipt(CONSOLE + "\n" + more, PROCESS, STEAM, LAUNCHER))
 
+    def test_one_time_skip_launcher_requires_the_exact_recorded_flag(self):
+        explicit = CONSOLE.replace(" -applaunch 1086940", " -applaunch 1086940 --skip-launcher", 1)
+        self.assertEqual(bg.read_receipt(explicit, PROCESS, STEAM, LAUNCHER,
+                                        launch_args=["--skip-launcher"]),
+                         dict(steam_action=99, launcher_pid=49, leaf_pid=14))
+        self.assertIsNone(bg.read_receipt(explicit, PROCESS, STEAM, LAUNCHER))
+        self.assertIsNone(bg.read_receipt(CONSOLE, PROCESS, STEAM, LAUNCHER,
+                                          launch_args=["--skip-launcher"]))
+        self.assertIsNone(bg.read_receipt(explicit.replace("--skip-launcher", "-vulkan", 1),
+                                          PROCESS, STEAM, LAUNCHER, launch_args=["--skip-launcher"]))
+
     def test_win32_native_parentage_is_independent_of_the_steam_text(self):
         cfg = {"steam": str(STEAM), "executable": str(VULKAN), "bg3_launcher": str(LAUNCHER)}
         start = {"after": 100, "bg3_broker": {name: name for name in bg.LOGS}}
