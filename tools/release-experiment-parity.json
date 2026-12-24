@@ -2086,7 +2086,8 @@
     "AutoCheck": { "catalogs": ["ini"], "purpose": "Startup release checks in the independent RenoDX.DLSS5.Update section." },
     "DownloadDirectory": { "catalogs": ["ini"], "purpose": "Player-selected release ZIP directory, independent of image presets." },
     "NextAutoCheckUtc": { "catalogs": ["ini"], "purpose": "Persisted startup check cooldown in complete UTC Unix seconds." },
-    "NRIndependentVFGSdkDirectory": { "catalogs": ["ini"], "purpose": "Optional override of the bundled NVIDIA Maxine SDK root." }
+    "NRIndependentVFGSdkDirectory": { "catalogs": ["ini"], "purpose": "Optional override of the bundled NVIDIA Maxine SDK root." },
+    "UiMonitorMinimal": { "catalogs": ["ini"], "purpose": "Persist the player's minimal runtime monitor display mode; it does not change rendering, generation or delivery." }
   },
   "diagnosticCommands": {
     "status": "Snapshot readout.",
