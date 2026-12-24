@@ -119,6 +119,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                              .monitor_detailed = count >= 3, .monitor_trends = count == 2});
       }
     }
+    scenarios.push_back({.id = "r5-monitor-2-narrow-en", .action = "r5-monitor", .language = 1,
+                         .width = 2100.f, .monitor_passes = 2, .monitor_width = 360.f, .monitor_trends = true});
+    scenarios.push_back({.id = "r5-monitor-2-wide-zh", .action = "r5-monitor", .language = 14,
+                         .width = 2100.f, .monitor_passes = 2, .monitor_width = 1100.f, .monitor_trends = true});
     for (int language : {1, 14}) {
       const auto suffix = language == 14 ? "-zh" : "-en";
       scenarios.push_back({.id = std::string("r5-monitor-scaled") + suffix, .action = "r5-monitor", .language = language,
