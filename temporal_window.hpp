@@ -928,6 +928,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (previous_application != 0 && now > previous_application) {
       stream.application_interval_ms = static_cast<float>(now - previous_application) / 1'000'000.f;
     }
+    stream.temporal_application_color_space = space;
     namespace panel = ui::independent_fg_panel;
 
     const bool external_native = output_framerate::NativeMode(output).value_or(0) != 0;
@@ -996,10 +997,16 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         const auto schedule = output_framerate::Read(output, now);
         const auto startup_model = dlss_mfg_startup.load(std::memory_order_acquire).model;
         const bool native_xefg = startup_model == 1;
+        const bool native_frayxel = startup_model == panel::kDlssMfgFrayxelModel;
         if (applied && actual.owner == panel::Owner::NEXUS_DLSS_MFG) {
           if (native_xefg) {
             if (const auto model_capacity = native_game_xefg::AdmittedCapacity(stream)) {
               actual.ObserveNativeStreamlineCapability(1u, applied->max_generated, applied->dynamic_supported, *model_capacity);
+            }
+          } else if (native_frayxel) {
+            if (const auto model_capacity = native_game_frayxel::AdmittedCapacity(stream)) {
+              actual.ObserveNativeStreamlineCapability(panel::kDlssMfgFrayxelModel, applied->max_generated,
+                  applied->dynamic_supported, *model_capacity);
             }
           } else if (startup_model == 0) {
             actual.ObserveNativeStreamlineCapability(0u, applied->max_generated, applied->dynamic_supported);
@@ -1037,12 +1044,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         actual.generated_displayed = false;
         actual.consumed_input = (actual.generation_scheduled || actual.generated_submitted
             ? std::optional(fg::input::Source::DLSS_G) : std::nullopt);
-        if (native_xefg) {
-          const auto direct = native_game_xefg::RecordedMultiplier(stream,
-              applied && applied->multiplier > 1 ? applied->history_epoch : 0, schedule.sdk_group_multiplier, now);
+        if (native_xefg || native_frayxel) {
+          const auto direct = (native_xefg ? native_game_xefg::RecordedMultiplier(stream,
+              applied && applied->multiplier > 1 ? applied->history_epoch : 0, schedule.sdk_group_multiplier, now)
+              : native_game_frayxel::RecordedMultiplier(stream,
+              applied && applied->multiplier > 1 ? applied->history_epoch : 0, schedule.sdk_group_multiplier, now));
           actual.dlss.reset();
           if (direct) {
-            actual.dlss = panel::DlssMfgChoice{.model = 1, .multiplier = *direct};
+            actual.dlss = panel::DlssMfgChoice{.model = startup_model, .multiplier = *direct};
           } else {
             if (actual.dlss_rate && actual.dlss_rate->delivered > 1) actual.dlss_rate->delivered = 0;
             actual.generated_submitted = false;
@@ -4924,7 +4933,7 @@ inline HRESULT CreateIndependentDxgiRoute(
     if (!independent && !use_video) return decline(Startup::NOT_REQUESTED);
     if (independent && !AllowsFgInput(fg::input::route.Selected())) return decline(Startup::UNSUPPORTED);
     if (dlss_mfg && !use_vfg && !window_mfg) return decline(Startup::UNSUPPORTED);
-    if (guided_mfg && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
+    if (window_mfg && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
         && fg::input::route.Selected() == fg::input::Source::DLSS_G) {
       const auto& sync = StreamlineStartupProfile().vsync;
       fg::native_options::ConfigureGameMfg(+[](IDXGISwapChain* chain) noexcept -> std::optional<uint32_t> {
@@ -4934,7 +4943,7 @@ inline HRESULT CreateIndependentDxgiRoute(
             || size != sizeof(receipt) || receipt.outcome != Startup::GAME_DLSS_MFG) return std::nullopt;
         if (!IndependentFgEnabledForEngine(kDlssMfgEngine)) return 0u;
         const auto installed = dlss_mfg_startup.load(std::memory_order_acquire);
-        return (installed.model == 0
+        return (installed.model == 0 || installed.model == ui::independent_fg_panel::kDlssMfgFrayxelModel
                     || native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity)
             ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : installed.multiplier;
       }, +[](IDXGISwapChain* chain, const output_framerate::OutputIdentity& output,
@@ -4958,7 +4967,7 @@ inline HRESULT CreateIndependentDxgiRoute(
           return std::nullopt;
         }
         const auto model = dlss_mfg_startup.load(std::memory_order_acquire);
-        return (model.model == 0
+        return (model.model == 0 || model.model == ui::independent_fg_panel::kDlssMfgFrayxelModel
                     || native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity)
             ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : model.multiplier;
       }, &ReadDlssMfgDynamic, &ReadStreamlineReflexLimit,
@@ -5036,11 +5045,9 @@ inline HRESULT CreateIndependentDxgiRoute(
       if ((from_streamline(request->call_origin)
               || std::any_of(stack.begin(), stack.begin() + depth, from_streamline))
           && fg::native_options::GameHasMfgProvider(request->call_origin, {stack.data(), depth})) {
-        // A game-owned Streamline swapchain is not another private output.
-        // Its external model callback must have a Frayxel producer before we
-        // can claim that the game's generated frames are ours.
-        if (frayxel) return decline(Startup::UNSUPPORTED, L"sl.interposer.dll", "game_streamline_frayxel");
-        if (!native_dlss) {
+        // Frayxel uses the game's existing NGX evaluation queue and an
+        // independently observed post-submit fence, never another writer.
+        if (!native_dlss && !frayxel) {
           const auto request = dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
           RuntimeLock runtime_lock(runtime_mutex);
           const auto tensor_asset = (standalone_xefg_tensor_core.load(std::memory_order_relaxed)
@@ -5056,7 +5063,7 @@ inline HRESULT CreateIndependentDxgiRoute(
       }
       // DLSS-G input and generation share the game's Streamline session.
       // A late provider can still be confirmed by its first accepted Present.
-      if (native_dlss) return decline(Startup::EXTERNAL_PENDING, L"sl.interposer.dll", "await_game_dlssg");
+      if (native_dlss || frayxel) return decline(Startup::EXTERNAL_PENDING, L"sl.interposer.dll", "await_game_dlssg");
     }
     auto create_frontend12 = module->create_frontend12;
     CreateConfiguredFrontendWithReceiptDx11Fn create_vfg_frontend11 = nullptr;
@@ -5382,6 +5389,7 @@ inline void OnTemporalHostUnload() {
   {
     RuntimeLock lock(runtime_mutex);
     native_game_xefg::Shutdown();
+    native_game_frayxel::Shutdown();
   }
   std::shared_ptr<temporal_backend::client::Module> module;
   {

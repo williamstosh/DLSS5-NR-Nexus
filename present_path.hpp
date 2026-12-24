@@ -807,6 +807,7 @@ struct PresentStream {
   output_framerate::OutputIdentity application_output;
   native_fg_input::Receipt native_input;
   uint64_t application_sequence = 0;
+  reshade::api::color_space temporal_application_color_space = reshade::api::color_space::unknown;
   uint8_t temporal_guide_sources = 0;
   int64_t application_time_ns = 0;
   float application_interval_ms = 0.f;
@@ -4930,9 +4931,11 @@ inline uint64_t PresentColourVersion(PresentStream& stream, const void* backbuff
 #include "native_fg_tag_source.hpp"
 #include "fg_native.hpp"
 #include "game_native_xefg.hpp"
+#include "game_native_frayxel.hpp"
 
 inline void ObserveNativeGameXeFGCreate(const NVSDK_NGX_Handle* handle, ID3D12GraphicsCommandList* list) {
-  if (!native_game_xefg::active || !list || !fg::native_options::LastNativeCreateFromGameMfg()) return;
+  if ((!native_game_xefg::active && !UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire)))
+      || !list || !fg::native_options::LastNativeCreateFromGameMfg()) return;
   native_game_xefg::CreatedFeature feature;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&feature.device)))) return;
   feature.output = fg::native_options::ActivePresentOutput();
@@ -4942,17 +4945,20 @@ inline void ObserveNativeGameXeFGCreate(const NVSDK_NGX_Handle* handle, ID3D12Gr
 inline void ReleaseNativeGameXeFG(const NVSDK_NGX_Handle* handle) {
   native_game_xefg::created_features.erase(handle);
   native_game_xefg::Release(handle);
+  native_game_frayxel::Release(handle);
 }
 
 inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
     const void* source_identity, const output_framerate::OutputIdentity& owner) {
-  if (independent_fg_startup_engine.load(std::memory_order_acquire) != kDlssMfgEngine
-      || dlss_mfg_startup.load(std::memory_order_acquire).model != 1) return {};
+  if (independent_fg_startup_engine.load(std::memory_order_acquire) != kDlssMfgEngine) return {};
+  const auto model = dlss_mfg_startup.load(std::memory_order_acquire).model;
+  const bool frayxel = model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
+  if (model != 1 && !frayxel) return {};
   RuntimeLock lock(runtime_mutex);
   uint32_t phase = 1;
   GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &phase);
-  if (phase != 1) {
+  if (phase != 1 && !frayxel) {
     const auto previous = native_game_xefg::sessions.find(handle);
     if (previous != native_game_xefg::sessions.end()) {
       const auto& group = *previous->second;
@@ -4997,6 +5003,13 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   // Only the outer game Evaluate reaches this adapter. The first phase
   // selects the recorder even if this group then falls back to native NGX.
   if (phase == 1) native_game_xefg::BeginGroup(handle, output);
+  if (frayxel) {
+    if (!IndependentFgEnabledForEngine(kDlssMfgEngine) || fg::input::route.Selected() != fg::input::Source::DLSS_G
+        || fg::xefg::OwnsStream() || !output) return {};
+    const auto applied = fg::native_options::ReadGameMfgAppliedOptions(output);
+    if (!applied || applied->multiplier < 2 || !applied->history_epoch) return {};
+    return native_game_frayxel::Evaluate(list, handle, parameters, source_identity, output, applied->history_epoch);
+  }
   if (phase == 1 && (!IndependentFgEnabledForEngine(kDlssMfgEngine)
       || fg::input::route.Selected() != fg::input::Source::DLSS_G || fg::xefg::OwnsStream())) return decline();
   if (!InstallCommandListStateHooks(list)) return decline();

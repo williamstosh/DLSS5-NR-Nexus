@@ -144,6 +144,11 @@ struct RecordingStatus {
   bool completed_healthy = false;
   size_t completed_submission_count = 0;
   bool completed_native_forward = false;
+  // An external GPU recorder must give the SDK the exact Signal receipt,
+  // even after a one-time native recording has been pruned.
+  bool retain_native_receipt = false;
+  FenceRef completed_fence;
+  uint64_t completed_fence_value = 0;
   std::vector<const void*> completed_uses;
 };
 
@@ -674,6 +679,11 @@ inline size_t PruneCompletedGenerations(
           generation.status->completed_submission_count = generation.submissions.size();
           generation.status->completed_native_forward = std::ranges::all_of(
               generation.submissions, &GenerationSubmission::healthy_native_forward);
+          if (generation.status->retain_native_receipt && generation.status->completed_native_forward
+              && generation.submissions.size() == 1) {
+            generation.status->completed_fence = generation.submissions.front().fence;
+            generation.status->completed_fence_value = generation.submissions.front().value;
+          }
         }
       }
       for (const void* use : generation.uses) {
@@ -742,14 +752,17 @@ inline std::shared_ptr<RecordingStatus> ObserveRecordingLocked(uint64_t identity
   return generation.status;
 }
 
-inline std::shared_ptr<RecordingStatus> ObserveRecording(ID3D12CommandList* list, RecordingOwner* owner = nullptr) {
+inline std::shared_ptr<RecordingStatus> ObserveRecording(ID3D12CommandList* list, RecordingOwner* owner = nullptr,
+                                                         bool retain_native_receipt = false) {
   if (list == nullptr) return {};
   std::lock_guard lock(tracker_mutex);
   const auto identity = ListIdentity(list, true);
   auto& state = tracked_lists[identity];
   state.current_observed = true;
   if (owner != nullptr) *owner = state.generations[state.current].owner;
-  return ObserveRecordingLocked(identity, state);
+  auto status = ObserveRecordingLocked(identity, state);
+  status->retain_native_receipt |= retain_native_receipt;
+  return status;
 }
 
 inline std::shared_ptr<RecordingStatus> TrackSceneWrite(ID3D12CommandList* list, uint64_t resource_generation,
@@ -943,6 +956,32 @@ inline SubmissionFact ReadSubmission(const GenerationSubmission& submission) {
                       : completed >= submission.value ? SubmissionProofState::kComplete
                                                       : SubmissionProofState::kInFlight);
   return {.state = state, .fence = submission.fence, .value = submission.value, .completed_value = completed};
+}
+
+// A native SDK needs the exact healthy single-execution Signal, rather
+// than a later queue's value or a boolean that merely proves completion.
+inline SubmissionFact NativeRecordingReceipt(const RecordingStatus& status, const void* use) {
+  std::lock_guard lock(tracker_mutex);
+  if (!status.commands_closed.load() || !status.submitted.load()) return {};
+  if (status.completed_healthy && status.completed_native_forward && status.completed_submission_count == 1
+      && !status.completed_fence.empty() && status.completed_fence_value
+      && std::ranges::find(status.completed_uses, use) != status.completed_uses.end()) {
+    const auto last = status.completed_fence->GetCompletedValue();
+    if (last != UINT64_MAX && last >= status.completed_fence_value) {
+      return {.state = SubmissionProofState::kComplete, .fence = status.completed_fence,
+              .value = status.completed_fence_value, .completed_value = last};
+    }
+    return {};
+  }
+  const auto list = tracked_lists.find(status.list);
+  if (list == tracked_lists.end()) return {};
+  const auto recording = list->second.generations.find(status.generation);
+  if (recording == list->second.generations.end()) return {};
+  const auto& generation = recording->second;
+  if (generation.unreserved_submissions || generation.submissions.size() != 1
+      || !generation.submissions.front().healthy_native_forward
+      || std::ranges::find(generation.uses, use) == generation.uses.end()) return {};
+  return ReadSubmission(generation.submissions.front());
 }
 
 // The exact observed generation, not a later replay or another frame, is

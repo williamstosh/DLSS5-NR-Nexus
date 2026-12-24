@@ -249,6 +249,21 @@ inline int Run() {
     Check(native::InstallQueueCompletionHooks(gpu.queue.Get()), "Legacy MFG queue completion hooks");
     Check(native::InstallCommandListStateHooks(gpu.list.Get()), "Legacy MFG producer state hooks");
 
+    {
+      uint8_t use = 0;
+      submission::TrackUse(gpu.list.Get(), &use, submission::UseKind::kProvider);
+      const auto receipt = submission::ObserveRecording(gpu.list.Get(), nullptr, true);
+      Check(submission::NativeRecordingReceipt(*receipt, &use).state == submission::SubmissionProofState::kUnsubmitted,
+            "Frayxel cannot discover its evaluator queue before the actual submission");
+      gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
+      const auto proof = submission::NativeRecordingReceipt(*receipt, &use);
+      Check(proof.state == submission::SubmissionProofState::kComplete && proof.value != 0
+                && native::native_game_frayxel::QueueForReceipt(proof.fence.fence, gpu.device.Get()).Get() == gpu.queue.Get(),
+            "Actual native queue receipt remains available after the borrowed recording was reset and pruned");
+      Check(submission::ResourceReleasable(&use),
+            "Retired borrowed recording no longer owns its Frayxel slot");
+    }
+
     auto backbuffer = gpu.Texture();
     auto hudless = gpu.Texture();
     gpu.Write(backbuffer.Get(), 64);
