@@ -32,6 +32,7 @@ struct TextItem {
   std::string text;
   ImRect rect;
   ImGuiWindow* window;
+  ImU32 text_color = 0;
 };
 std::vector<TextItem> rendered_text;
 std::vector<std::string> tooltip_text;
@@ -89,7 +90,8 @@ inline void ObservedTextUnformatted(const char* begin, const char* end = nullptr
   TextUnformatted(begin, end);
   rendered_text.push_back({.text = (end == nullptr ? std::string(begin) : std::string(begin, end)),
                            .rect = ImRect(GetItemRectMin(), GetItemRectMax()),
-                           .window = GetCurrentWindow()});
+                           .window = GetCurrentWindow(),
+                           .text_color = GetColorU32(ImGuiCol_Text)});
 }
 inline void ObservedText(const char* fmt, ...) {
   va_list args;
@@ -2055,6 +2057,16 @@ int main() {
       check(aligned(fg_label->rect.Min.x, algorithm->rect.Min.x) && aligned(fg_label->rect.Min.x, pacing->rect.Min.x)
                 && multiplier->rect.Max.x + 2.f >= (std::max)(algorithm->rect.Max.x, pacing->rect.Max.x),
             "the multiplier reaches the third group's right edge and its text rows stay left aligned");
+      const auto& theme = ui::CurrentTheme();
+      const auto value_color = ImGui::GetColorU32(theme.MetricValueColor());
+      const auto label_color = ImGui::GetColorU32(theme.text_secondary);
+      check(fps->text_color == value_color && low->text_color == value_color && base->text_color == value_color
+                && pcl->text_color == value_color && nr->text_color == value_color && dft->text_color == value_color
+                && multiplier->text_color == value_color && first->text_color == label_color
+                && pcl_label->text_color == label_color && fg_label->text_color == label_color
+                && algorithm->text_color == ImGui::GetColorU32(theme.text_primary)
+                && pacing->text_color == ImGui::GetColorU32(theme.text_primary),
+            "actual rendered measurements use the theme-tinted value color, not labels or algorithm text");
     };
     const auto frame = [&](const ui::StatusCard* diagnostic_case = nullptr) {
       items.clear();

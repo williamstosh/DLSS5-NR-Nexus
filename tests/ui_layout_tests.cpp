@@ -91,6 +91,8 @@ int main() {
     check(contrast(palette.text_primary, palette.node_selected) >= 4.5f,
           "selected processing node retains readable text");
     for (const ImVec4 background : {palette.bg_window, palette.bg_card}) {
+      check(contrast(palette.MetricValueColor(), background) >= 4.5f,
+            "theme-tinted monitor digits retain normal-text contrast on panels and cards");
       for (const ImVec4 status : {palette.good, palette.warn, palette.bad, palette.idle}) {
         check(contrast(status, background) >= 3.f, "semantic status indicators contrast with panel and card");
       }

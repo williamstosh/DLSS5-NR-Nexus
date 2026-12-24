@@ -363,6 +363,8 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     const float y = screen_origin.y + (col / layout.columns) * 3.f * line;
     draw->AddLine(ImVec2(x, y + font * .12f), ImVec2(x, y + 3.f * line - font * .30f), divider);
   }
+  const auto& theme = CurrentTheme();
+  const ImVec4 metric_value_color = theme.MetricValueColor();
   const auto cell = [&](int col, int row, const char* label, const std::string& value, const char* tip = nullptr) {
     const int band = col / layout.columns;
     const int row_offset = layout.stacked ? (band * 6 + row * 2) : (band * 3 + row);
@@ -383,7 +385,10 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     ImGui::SetCursorPos(ImVec2(at.x + (*name && !layout.stacked ? (std::max)(left, width - measured) : 0.f),
                               at.y + (layout.stacked && *name ? line : 0.f)));
     const float space = (std::max)(0.f, width - left);
-    ImGui::PushStyleColor(ImGuiCol_Text, !value.empty() && value != "—" ? CurrentTheme().text_primary : CurrentTheme().text_secondary);
+    const bool missing = value.empty() || value == "—";
+    const bool numeric = !missing && *name && value.front() >= '0' && value.front() <= '9';
+    const ImVec4 text_color = (missing ? theme.text_secondary : numeric ? metric_value_color : theme.text_primary);
+    ImGui::PushStyleColor(ImGuiCol_Text, text_color);
     if (measured <= space || value.empty() || (value.front() >= '0' && value.front() <= '9')) {
       ImGui::TextUnformatted(display);
     } else {

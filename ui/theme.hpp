@@ -89,6 +89,16 @@ struct ThemeTokens {
   float control_rounding = tokens::kRadiusControl;
   float card_rounding = tokens::kRadiusCard;
   float row_gap = tokens::kRowGap;
+
+  // Instrument readings borrow the theme hue without competing with the
+  // full-strength action accent or semantic warning/success colors.
+  constexpr ImVec4 MetricValueColor() const {
+    constexpr float accent_weight = .65f;
+    return ImVec4(text_primary.x + (accent.x - text_primary.x) * accent_weight,
+                  text_primary.y + (accent.y - text_primary.y) * accent_weight,
+                  text_primary.z + (accent.z - text_primary.z) * accent_weight,
+                  text_primary.w);
+  }
 };
 
 // Immutable palettes, shared geometry. Theme changes select a table entry;

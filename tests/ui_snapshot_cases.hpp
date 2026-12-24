@@ -142,6 +142,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
           .font_scale = 2.f, .font_dpi = 1.25f, .missing_metrics = true});
     }
+    for (const auto& theme : ui::kThemes) {
+      if (theme.id == ui::ThemeId::TACTICAL_AMBER) continue; // The existing responsive scenarios cover it.
+      scenarios.push_back({.id = std::string("r5-monitor-theme-") + theme.slug, .action = "r5-monitor-centered",
+          .theme = theme.id, .language = 14, .width = 2100.f, .font = 18.f,
+          .monitor_passes = 2, .monitor_width = 810.f, .monitor_opacity = 1.f, .font_scale = 1.5f, .summary_width = 1000.f});
+    }
     scenarios.push_back({.id = "foveated-monitor-en", .action = "r5-monitor-foveated-center", .language = 1,
                          .width = 2100.f, .monitor_passes = 1, .monitor_width = 520.f, .monitor_detailed = true});
     scenarios.push_back({.id = "foveated-monitor-zh", .action = "r5-monitor-foveated-retry", .language = 14,
@@ -4059,7 +4065,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     && value_visible(scenario.missing_metrics ? "8.8ms" : "12.4ms")
                     && value_visible(scenario.missing_metrics ? "—" : "70.4ms"),
                 "scaled narrow HUD preserves full numeric readings and true missing markers");
-          if (!scenario.missing_metrics) {
+          if (scenario.missing_metrics) {
+            const auto& theme = ui::CurrentTheme();
+            const auto value_color = ImGui::GetColorU32(theme.MetricValueColor());
+            const auto missing_color = ImGui::GetColorU32(theme.text_secondary);
+            const auto colored = [&](std::string_view value, ImU32 color) {
+              return std::ranges::any_of(rendered_text, [&](const auto& text) {
+                return text.window == monitor && text.text == value && text.text_color == color;
+              });
+            };
+            check(colored("0", value_color) && colored("8.8ms", value_color) && colored("—", missing_color),
+                  "real zero and valid time remain tinted, while missing readings use secondary text");
+          } else {
             check(value_visible("100") && value_visible("3×") && value_visible("XeSS-FG")
                       && value_visible("Streamline") && value_visible("40") && value_visible("10.2ms"),
                   "scaled narrow HUD displays every core metric, algorithm and pacing method");
