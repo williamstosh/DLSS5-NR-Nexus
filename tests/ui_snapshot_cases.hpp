@@ -125,6 +125,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                          .width = 2100.f, .monitor_passes = 2, .monitor_width = 1100.f, .monitor_trends = true});
     for (int language : {1, 14}) {
       const auto suffix = language == 14 ? "-zh" : "-en";
+      scenarios.push_back({.id = std::string("r5-monitor-centered") + suffix, .action = "r5-monitor-centered",
+          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 28.f,
+          .monitor_passes = 2, .monitor_width = 1185.f});
       scenarios.push_back({.id = std::string("r5-monitor-scaled") + suffix, .action = "r5-monitor", .language = language,
           .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
           .font_scale = 2.f, .font_dpi = 1.25f});
@@ -509,6 +512,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto profile_state_before = profile::state;
     monitor_fixture = nullptr;
     synthetic_monitor_standalone = false;
+    synthetic_monitor_summary_width = 0.f;
     hud_fixture = false;
     independent_hud_fixture = false;
     runtime::monitor_requested = false;
@@ -1087,6 +1091,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         window_evidence.summary = {.resolution = "Synthetic global dimensions (raw evidence only)",
             .gpu = "12.4ms", .fps = "120", .fg = "3x", .gpu_reference = true,
             .low = "100", .pacing = "Streamline", .pcl = "70.4ms", .base = "40", .p95 = "10.2ms", .algorithm = "XeSS-FG"};
+        if (scenario.action == "r5-monitor-centered") {
+          synthetic_monitor_summary_width = 1970.f;
+          window_evidence.card.id = ui::CardId::kActive;
+          window_evidence.current_conclusion = ui::Tr("NR running normally");
+          window_evidence.summary.fps = "116";
+          window_evidence.summary.low = "107";
+          window_evidence.summary.pcl = "45.6ms";
+          window_evidence.summary.base = "39";
+          window_evidence.summary.p95 = "8.9ms";
+          window_evidence.summary.algorithm = "NVIDIA VFG";
+        }
         if (scenario.missing_metrics) {
           window_evidence.summary.fps = "0";
           window_evidence.summary.low.clear();
@@ -1120,6 +1135,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                          .ui_scale = scenario.font / 13.f, .valid = true},
             .detailed = scenario.monitor_detailed, .background_opacity = scenario.monitor_opacity,
             .trends = scenario.monitor_trends, .history_seconds = 30, .trend_mask = 0x1ff, .apply_geometry = true, .fit_content = true};
+        if (scenario.action == "r5-monitor-centered") {
+          synthetic_monitor_state.geometry.position = ImVec2(40.f, 380.f);
+        }
       }
     } else if (scenario.action == "r3-fixed-scale") {
       runtime::nr_follow_input_res = false;
@@ -4014,6 +4032,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "round-five synthetic monitor fits selected content after one Fit command");
         check(monitor->DC.CursorMaxPos.x <= monitor->InnerRect.Max.x + 1.f,
               "round-five synthetic monitor has no horizontal overflow");
+        if (scenario.action == "r5-monitor-centered") {
+          check_summary_alignment(monitor, window_evidence.summary);
+          const auto summary = std::ranges::find_if(rendered_text, [](const auto& text) {
+            return std::strstr(text.window->Name, "##nr_status_summary") != nullptr;
+          });
+          check(summary != rendered_text.end(), "the wide status summary is actually rendered");
+          check_summary_alignment(summary->window, window_evidence.summary);
+        }
         if (scenario.font_scale > 1.f) {
           const auto value_visible = [&](std::string_view value) {
             return std::ranges::any_of(rendered_text, [&](const auto& text) {
@@ -4030,6 +4056,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             check(value_visible("100") && value_visible("3×") && value_visible("XeSS-FG")
                       && value_visible("Streamline") && value_visible("40") && value_visible("10.2ms"),
                   "scaled narrow HUD displays every core metric, algorithm and pacing method");
+            check_summary_alignment(monitor, window_evidence.summary);
           }
         }
         check(synthetic_monitor_state.detailed == scenario.monitor_detailed
@@ -5376,6 +5403,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     monitor_fixture = nullptr;
     synthetic_monitor_standalone = false;
+    synthetic_monitor_summary_width = 0.f;
     update_fixture = nullptr;
     hud_fixture = false;
     independent_hud_fixture = false;

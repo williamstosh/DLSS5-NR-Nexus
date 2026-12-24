@@ -382,6 +382,13 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
       check(has("153") && has("6.6ms") && has("70.4ms") && has("100") && has("Streamline")
                 && has("XeSS-FG") && has(ui::Tr("Base")) && has("40") && has(ui::Tr("DFT")) && has("10.2ms"),
             "all nine metrics survive wide, narrow and flowing compact layouts");
+      if (width == 1000.f && (language == 0 || language == 13)) {
+        const auto summary = std::ranges::find_if(rendered_text, [](const auto& text) {
+          return std::strstr(text.window->Name, "##nr_status_summary") != nullptr;
+        });
+        check(summary != rendered_text.end(), "wide status card is actually rendered");
+        check_summary_alignment(summary->window, summary_fields);
+      }
     }
   }
   {

@@ -252,7 +252,6 @@ inline const char* CompactMetricLabel(const char* key) {
 
 struct SummaryMetricGeometry {
   std::array<float, 3> widths;
-  float fg_value_width;
   float gap;
   float inner;
 
@@ -263,8 +262,8 @@ struct SummaryMetricGeometry {
   }
 };
 
-// Each group has intrinsic width. Long algorithm and pacing names have their
-// own rows and must not stretch the numeric multiplier to the right edge.
+// Each group has intrinsic width, including its longest ordinary status text.
+// Numeric values share the group's right edge while status text stays left aligned.
 inline SummaryMetricGeometry MeasureSummaryMetrics() {
   const float font = ImGui::GetFontSize();
   const float inner = font * .45f;
@@ -280,7 +279,7 @@ inline SummaryMetricGeometry MeasureSummaryMetrics() {
   return {{(std::max)({pair("FPS", "9999"), pair("1%L", "9999"), pair("Base", "9999")}),
       (std::max)({pair("PCL", "999.9ms"), pair("NR", "999.9ms"), pair("DFT", "999.9ms")}),
       (std::max)({fg, algorithm, (std::min)(pacing, font * 8.f)})},
-      fg, font * 1.15f, inner};
+      font * 1.15f, inner};
 }
 
 struct SummaryMetricLayout {
@@ -333,8 +332,14 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   const float limit = (std::max)(1.f, available);
   const float fit = (std::min)(1.f, limit / SummaryMetricBandWidth(geometry, layout.columns, layout.groups));
   std::array<float, 3> offsets{};
-  for (int index = 1; index < layout.groups; ++index) {
-    if (index % layout.columns != 0) offsets[index] = offsets[index - 1] + (geometry.widths[index - 1] + geometry.gap) * fit;
+  for (int first = 0; first < layout.groups; first += layout.columns) {
+    const int last = (std::min)(layout.groups, first + layout.columns);
+    float band_width = (last - first - 1) * geometry.gap;
+    for (int col = first; col < last; ++col) band_width += geometry.widths[col];
+    offsets[first] = layout.stacked ? 0.f : (std::max)(0.f, (limit - band_width * fit) * .5f);
+    for (int col = first + 1; col < last; ++col) {
+      offsets[col] = offsets[col - 1] + (geometry.widths[col - 1] + geometry.gap) * fit;
+    }
   }
   const auto origin = ImGui::GetCursorPos();
   const auto screen_origin = ImGui::GetCursorScreenPos();
@@ -354,8 +359,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     const int band = col / layout.columns;
     const int row_offset = layout.stacked ? (band * 6 + row * 2) : (band * 3 + row);
     const ImVec2 at(origin.x + offsets[col], origin.y + row_offset * line);
-    const bool is_fg_number = col == 2 && row == 0 && !value.empty() && value.front() >= '0' && value.front() <= '9';
-    const float width = layout.stacked ? limit : (is_fg_number ? geometry.fg_value_width : geometry.widths[col]) * fit;
+    const float width = layout.stacked ? limit : geometry.widths[col] * fit;
     ImGui::SetCursorPos(at);
     ImGui::BeginGroup();
     const auto* name = CompactMetricLabel(label);
@@ -371,7 +375,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     ImGui::SetCursorPos(ImVec2(at.x + (*name && !layout.stacked ? (std::max)(left, width - measured) : 0.f),
                               at.y + (layout.stacked && *name ? line : 0.f)));
     const float space = (std::max)(0.f, width - left);
-    ImGui::PushStyleColor(ImGuiCol_Text, *name && !value.empty() ? CurrentTheme().text_primary : CurrentTheme().text_secondary);
+    ImGui::PushStyleColor(ImGuiCol_Text, !value.empty() && value != "—" ? CurrentTheme().text_primary : CurrentTheme().text_secondary);
     if (measured <= space || value.empty() || (value.front() >= '0' && value.front() <= '9')) {
       ImGui::TextUnformatted(display);
     } else {
@@ -453,7 +457,7 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
     ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), monitor_hotkey.empty() ? "" : " · ", monitor_hotkey.c_str(),
         Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
     ImGui::SetCursorPos(ImVec2(heading_at.x, heading_at.y + heading_height + ImGui::GetStyle().ItemSpacing.y));
-    DrawStatusMetrics(fields, available);
+    DrawStatusMetrics(fields, ImGui::GetContentRegionAvail().x);
   }
   ImGui::EndChild();
   return details;

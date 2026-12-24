@@ -2015,6 +2015,40 @@ int main() {
     reshade::api::effect_runtime* overlay_runtime_fixture = nullptr;
     ui::MonitorState synthetic_monitor_state;
     bool synthetic_monitor_standalone = false;
+    float synthetic_monitor_summary_width = 0.f;
+    const auto check_summary_alignment = [&](const ImGuiWindow* window, const ui::StatusSummaryFields& fields) {
+      const auto find_text = [&](std::string_view value) -> const TextItem* {
+        const auto item = std::ranges::find_if(rendered_text, [&](const auto& text) {
+          return text.window == window && text.text == value;
+        });
+        return item == rendered_text.end() ? nullptr : &*item;
+      };
+      const std::string fg = fields.fg.substr(0, fields.fg.size() - 1) + "×";
+      const auto* first = find_text(ui::CompactMetricLabel("FPS"));
+      const auto* fps = find_text(fields.fps);
+      const auto* low = find_text(fields.low);
+      const auto* base = find_text(fields.base);
+      const auto* pcl = find_text(fields.pcl);
+      const auto* nr = find_text(fields.gpu);
+      const auto* dft = find_text(fields.p95);
+      const auto* fg_label = find_text(ui::CompactMetricLabel("FG"));
+      const auto* multiplier = find_text(fg);
+      const auto* algorithm = find_text(fields.algorithm);
+      const auto* pacing = find_text(fields.pacing);
+      check(window && first && fps && low && base && pcl && nr && dft && fg_label
+                && multiplier && algorithm && pacing, "all centered metric text items are present");
+      const auto aligned = [](float a, float b) { return std::abs(a - b) <= 2.f; };
+      const float content_center = window->Pos.x + (window->Size.x - window->ScrollbarSizes.x) * .5f;
+      const float band_center = (first->rect.Min.x + multiplier->rect.Max.x) * .5f;
+      check(aligned(content_center, band_center) && aligned(first->rect.Min.y, fg_label->rect.Min.y),
+            "the full three-column metric band is centered in the actual window content");
+      check(aligned(fps->rect.Max.x, low->rect.Max.x) && aligned(fps->rect.Max.x, base->rect.Max.x)
+                && aligned(pcl->rect.Max.x, nr->rect.Max.x) && aligned(pcl->rect.Max.x, dft->rect.Max.x),
+            "the numeric readings of the first and second groups share their right edges");
+      check(aligned(fg_label->rect.Min.x, algorithm->rect.Min.x) && aligned(fg_label->rect.Min.x, pacing->rect.Min.x)
+                && multiplier->rect.Max.x + 2.f >= (std::max)(algorithm->rect.Max.x, pacing->rect.Max.x),
+            "the multiplier reaches the third group's right edge and its text rows stay left aligned");
+    };
     const auto frame = [&](const ui::StatusCard* diagnostic_case = nullptr) {
       items.clear();
       overflow_origins.clear();
@@ -2098,7 +2132,9 @@ int main() {
         ui::SetTheme(runtime::ui_theme_choice.load());
         ui::StyleScope theme;
         ui::PushPanelTheme(theme);
-        ImGui::BeginChild("##r3_window_evidence", ImVec2(io.DisplaySize.x >= 1200.f ? 650.f : 0.f, 0.f));
+        const float summary_width = synthetic_monitor_summary_width > 0.f ? synthetic_monitor_summary_width
+            : (io.DisplaySize.x >= 1200.f ? 650.f : 0.f);
+        ImGui::BeginChild("##r3_window_evidence", ImVec2(summary_width, 0.f));
         auto fields = monitor_fixture->summary;
         if (fields.fps.empty()) {
           fields.resolution = monitor_fixture->passes[0].actual_size;
@@ -2108,6 +2144,7 @@ int main() {
         if (ui::DrawStatusSummary(monitor_fixture->card, monitor_fixture->recent.partial ? 1u : 0u, fields)) {
           synthetic_monitor_state.open = !synthetic_monitor_state.open;
         }
+        snapshot_regions.insert_or_assign("status_summary", ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
         if (io.DisplaySize.x >= 1200.f && synthetic_monitor_state.open && !synthetic_monitor_state.geometry.valid) {
           ImGui::SetNextWindowFocus();
         }
