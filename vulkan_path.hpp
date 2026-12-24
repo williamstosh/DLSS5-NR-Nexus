@@ -2524,12 +2524,15 @@ inline void ForgetCommandList(reshade::api::command_list* cmd_list) {
 inline NrDeclineReason EnsureRuntime(VkDevice device, bool present_owned) {
   if (runtime.device == device) return NrDeclineReason::kCount;
   if (runtime.failed || !LoadDirectApi()) return NrDeclineReason::kNrRuntimeUnavailable;
-  const auto next = (present_owned ? NativeWsiDeviceFor(device) : nullptr);
+  const auto resolve = [](const char* name) { return GetProcAddress(direct_api.module, name); };
+  const auto init_with_dispatch = reinterpret_cast<InitExt2Fn>(resolve("NVSDK_NGX_VULKAN_Init_Ext2"));
+  // NGX can record initialization barriers on its own command buffers, which
+  // have no ReShade command_list. Use the matching next-layer dispatch for
+  // either NR route when supported, so private SDK work stays below add-ons.
+  const auto next = (present_owned || init_with_dispatch != nullptr ? NativeWsiDeviceFor(device) : nullptr);
   const auto [instance, physical] = (next != nullptr
       ? std::pair{next->dispatch.instance, next->dispatch.physical} : ContextFor(device));
   if (instance == nullptr || physical == nullptr) return NrDeclineReason::kVkNrPending;
-  const auto resolve = [](const char* name) { return GetProcAddress(direct_api.module, name); };
-  const auto init_with_dispatch = reinterpret_cast<InitExt2Fn>(resolve("NVSDK_NGX_VULKAN_Init_Ext2"));
   runtime.init = reinterpret_cast<DirectInitVkFn>(resolve("NVSDK_NGX_VULKAN_Init_Ext"));
   runtime.create = reinterpret_cast<Create1Fn>(resolve("NVSDK_NGX_VULKAN_CreateFeature1"));
   runtime.evaluate = reinterpret_cast<EvaluateFn>(resolve("NVSDK_NGX_VULKAN_EvaluateFeature"));
