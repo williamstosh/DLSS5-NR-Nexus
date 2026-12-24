@@ -1857,7 +1857,10 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     rate::BindNativeOutput(output_b, viewport);
     rate::ObserveNativeOptions(viewport, 1, 1, 4, output_b);
     declare();
-    check(refresh_while_locked().summary.fg == "3x", "a current SDK declaration has priority over an unconfirmed 4x request");
+    const auto& declared = refresh_while_locked().summary;
+    check(declared.fg != "3x" && declared.fg_tip.find("Declared 3x") != std::string::npos
+              && declared.fg_tip.find("Requested 4x") == std::string::npos,
+          "current SDK declaration wins over the request in diagnostics, not as an achieved count");
     rate::ObserveNativeOptions(viewport, 1, 3, 4, output_b);
     declare();
     check(refresh_while_locked().summary.fg == "Dynamic", "variable multiplier is not labeled as a static worker count");

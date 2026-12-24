@@ -426,9 +426,9 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
   check(monitor_for({.fg_off = true}).summary.fg == ui::Tr("Not enabled"), "confirmed disabled FG has a distinct value");
   const auto& observed = monitor_for({.available = true, .source = rate::Source::NATIVE_STATE, .fps = 153.,
       .observed_multiplier = 3.99});
-  check(observed.summary.fg == "4x" && observed.summary.fps.empty()
+  check(observed.summary.fg == "—" && observed.summary.fps.empty()
             && observed.output_rates.sdk_estimate == 153. && observed.output_rates.displayed == 0.,
-        "SDK evidence reports the FG multiplier and estimate while game cadence and displayed FPS remain unmeasured");
+        "a fractional SDK window estimate is not rounded into the current submitted or displayed group");
   check(observed.summary.fg_tip.find("Observed") != std::string::npos,
         "FG estimation and source details remain discoverable in its tooltip");
   const auto saved_route = runtime::ui_fg_route;

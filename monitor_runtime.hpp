@@ -707,8 +707,6 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             cadence.independent_registration = independent_registration;
             cadence.independent_rates.output = output;
             const auto& actual = stream->second.temporal_fg_ui;
-            fsr_pacing = actual.owner == ui::independent_fg_panel::Owner::NEXUS_FSR && actual.generated_submitted
-                && fsr_applied(stream->second.temporal_ffx_pacing);
             cadence.streamline = MonitorStreamlineGroup::FromRate(actual.dlss_rate.value_or(
                 temporal_backend::dlss_mfg::LiveRateStatus{}));
             cadence.streamline_ns = stream->second.application_time_ns;
@@ -756,8 +754,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
     }
   }
-  // Outside a Nexus writer a fixed game's SDK may only offer a window
-  // average. Keep that estimate and its source label until a group is known.
+  const bool confirmed_streamline_pacing = streamline && !streamline->disabled && (streamline->submitted || streamline->delivered);
+  // A native SDK count identifies the group size, not the pacing implementation.
   if (!output_rates.independent_attached && !streamline
       && (output_rate.dynamic || output_rate.sdk_group_multiplier != 0)) {
     streamline = MonitorStreamlineGroup{output_rate.sdk_group_multiplier, output_rate.dynamic};
@@ -880,7 +878,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     fields.pcl = number(3, measured.pcl_ms);
     fields.pacing = (pacing_owner && *pacing_owner != temporal_backend::PacingOwner::UNCONFIRMED
         ? ui::Tr(ui::XeFGPacingOwnerLabel(*pacing_owner))
-        : streamline && !streamline->disabled && (streamline->submitted || streamline->delivered) ? "Streamline" : fsr_pacing ? "AMD FSR" : "");
+        : confirmed_streamline_pacing ? "Streamline" : fsr_pacing ? "AMD FSR" : "");
   };
   const auto refresh_cadence = [&] {
     update_display_fields(cached.summary);
@@ -938,12 +936,6 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       std::snprintf(multiplier, sizeof(multiplier), "%ux", applied);
     } else if (observed_multiplier > 0.) {
       std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Observed ~%.1fx"), observed_multiplier);
-      const double rounded = std::round(observed_multiplier);
-      if (std::abs(observed_multiplier - rounded) < .05) {
-        std::snprintf(multiplier, sizeof(multiplier), "%.0fx", rounded);
-      } else {
-        std::snprintf(multiplier, sizeof(multiplier), "%.1fx", observed_multiplier);
-      }
     } else if (output_rate.dynamic && !independent) {
       summary->fg = ui::Tr("Dynamic");
     } else if (!independent && output_rate.declared_multiplier > 1) {
@@ -958,7 +950,6 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
           + "\n" + ui::Tr(measured_display ? cadence.fps_label : "Physically accepted FPS") + ": "
           + (cadence.text.empty() ? ui::Tr("Pending confirmation") : cadence.text);
     }
-    if (multiplier_detail[0] != 0) summary->fg_tip += std::string("\n") + multiplier_detail;
     if (output_rates.xefg_base_only && independent_fg != temporal_backend::WindowResult::DISABLED) {
       summary->fg = ui::Tr("Base frames only");
     } else if (independent && multiplier[0] == 0) {
@@ -971,6 +962,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       summary->fg = ui::Tr("Pending confirmation");
       summary->fg_tip = std::string(ui::Tr("Independent frame generation")) + "\n" + ui::Tr("FG output rate is unknown");
     }
+    if (multiplier_detail[0] != 0) summary->fg_tip += std::string("\n") + multiplier_detail;
   };
   refresh_cadence();
   const auto key = MonitorSnapshotKey(output);
