@@ -48,6 +48,7 @@ struct MonitorSnapshot {
   int64_t attempted_ns = 0;
   int64_t valid_until_ns = INT64_MAX;
   bool complete = false;
+  bool chain_available = false;
   uint64_t refreshes = 0;
   uint64_t deferred = 0;
 };
@@ -59,6 +60,7 @@ inline int ui_monitor_drawn_frame = -1;
 inline uint64_t ui_monitor_hidden_requests = 0;
 inline bool ui_monitor_was_interactive = false;
 inline bool ui_monitor_saved_detailed = false;
+inline bool ui_monitor_saved_minimal = false;
 inline uint64_t ui_monitor_save_batches = 0;
 
 struct MonitorHistoryRuntime {
@@ -530,6 +532,7 @@ inline void InvalidateMonitorDisplay(const std::optional<fg::xefg::StatusSnapsho
   cached.summary = {};
   cached.summary.fg = "—";
   cached.complete = false;
+  cached.chain_available = false;
   cached.valid_until_ns = INT64_MAX;
 }
 
@@ -576,7 +579,7 @@ inline ui::MonitorOutputRates ReadIndependentMonitorRates(const output_framerate
 }
 
 inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
-    const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr) {
+    const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr, bool include_chain = true) {
   auto& cached = monitor_snapshot;
   auto now = SteadyNowNs();
   auto& cadence = monitor_cadence;
@@ -1075,7 +1078,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       || cached.xefg_status != card_status;
   const bool edit_reuse_changed = need_monitor && cached.edit_reuse_revision
       != present_edit_reuse_monitor_revision.load(std::memory_order_acquire);
-  if (!changed && !display_measurement_changed && !edit_reuse_changed && (!need_monitor || cached.complete)
+  if (!changed && !display_measurement_changed && !edit_reuse_changed && (!need_monitor || (cached.complete && (!include_chain || cached.chain_available)))
       && now <= cached.valid_until_ns && now >= cached.attempted_ns
       && now - cached.attempted_ns < kMonitorRefreshNs) {
     if (group_changed || displayed_group_changed) {
@@ -1543,7 +1546,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         break;
       }
     }
-    for (uint32_t pass = 0; pass < plan.pass_count; ++pass) {
+    // Pass rows are presentation text. The minimal HUD keeps the shared
+    // measurement and status evidence without constructing the execution chain.
+    for (uint32_t pass = 0; include_chain && pass < plan.pass_count; ++pass) {
       auto& row = monitor.passes[pass];
       const auto stage = static_cast<size_t>(plan.effective[pass]);
       row.requested_stage = ui::StageDisplayName(plan.requested[pass]);
@@ -1692,6 +1697,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     cached.valid_until_ns = (std::min)(cached.valid_until_ns, delivery.accepted_ns + gpu_timers::internal::kSampleAgeNs);
   }
   cached.complete = need_monitor;
+  cached.chain_available = need_monitor && include_chain;
   ++cached.refreshes;
   return cached;
 }
@@ -1704,7 +1710,7 @@ inline ui::StatusCard CurrentOutputCard(reshade::api::effect_runtime* runtime,
         {.verdict = ComputeNrVerdict(CollectFunnelInputs(std::nullopt))}, false, nullptr));
   }
   UpdateMonitorCadence(runtime);
-  return RefreshMonitorSnapshot(monitor_requested.load(), &xefg).card;
+  return RefreshMonitorSnapshot(monitor_requested.load(), &xefg, !ui_runtime_monitor_state.minimal).card;
 }
 
 inline void SaveMonitorVisibility() {
@@ -1744,6 +1750,7 @@ inline void SaveMonitorSettings() {
   }
   configuration::Set(nullptr, kConfigSection, "UiMonitorPinned", state.pin);
   configuration::Set(nullptr, kConfigSection, "UiMonitorDetailed", state.detailed);
+  configuration::Set(nullptr, kConfigSection, "UiMonitorMinimal", state.minimal);
   configuration::Set(nullptr, kConfigSection, "UiMonitorAutoFit", state.auto_fit);
   configuration::Set(nullptr, kConfigSection, "UiMonitorOpacity", state.background_opacity);
   configuration::Set(nullptr, kConfigSection, "UiMonitorTrends", state.trends);
@@ -1755,6 +1762,20 @@ inline void SaveMonitorSettings() {
   ui_monitor_geometry_dirty = false;
   ui_monitor_saved_pin = state.pin;
   ui_monitor_saved_detailed = state.detailed;
+  ui_monitor_saved_minimal = state.minimal;
+}
+
+inline void RestoreMonitorModeDefaults() {
+  auto& state = ui_runtime_monitor_state;
+  state.minimal = true;
+  state.detailed = false;
+  state.trends = false;
+  state.fit_content = state.auto_fit;
+  ui_monitor_geometry_dirty = true;
+  monitor_settings_epoch.fetch_add(1);
+  configuration::Set(nullptr, kConfigSection, "UiMonitorMinimal", state.minimal);
+  configuration::Set(nullptr, kConfigSection, "UiMonitorDetailed", state.detailed);
+  configuration::Set(nullptr, kConfigSection, "UiMonitorTrends", state.trends);
 }
 
 inline void PrepareMonitorHistory(bool record_history) {
@@ -1845,7 +1866,7 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
     // A hidden swapchain's last image can be stretched when its window first appears.
     if (IsWindow(window) && !IsWindowVisible(window)) {
       // Keep the monitor state warm without drawing.
-      RefreshMonitorSnapshot(true);
+      RefreshMonitorSnapshot(true, nullptr, !ui_runtime_monitor_state.minimal);
       if (++ui_monitor_hidden_requests == 1) {
         const auto extent = ImGui::GetIO().DisplaySize;
         std::ostringstream message;
@@ -1855,7 +1876,7 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
       return;
     }
   }
-  const auto& snapshot = RefreshMonitorSnapshot(true);
+  const auto& snapshot = RefreshMonitorSnapshot(true, nullptr, interactive || !ui_runtime_monitor_state.minimal);
   ui_monitor_drawn_frame = ImGui::GetFrameCount();
   ui::SetTheme(ui_theme_choice.load());
   ui_runtime_monitor_state.open = true;
@@ -1901,7 +1922,8 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   }
   ui_monitor_geometry_dirty |= actions.geometry_changed || actions.settings_changed
       || ui_monitor_saved_pin != ui_runtime_monitor_state.pin
-      || ui_monitor_saved_detailed != ui_runtime_monitor_state.detailed;
+      || ui_monitor_saved_detailed != ui_runtime_monitor_state.detailed
+      || ui_monitor_saved_minimal != ui_runtime_monitor_state.minimal;
   SaveMonitorSettings();
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (probe_active) {

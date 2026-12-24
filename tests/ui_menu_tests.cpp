@@ -1687,9 +1687,20 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       load_theme_case(ini, ui::ThemeId::CYBER_NEON);
       check(keys_match(default_keys),
             "fresh and host-only INIs start with the new seven shortcuts and both cycles off");
+      check(runtime::ui_runtime_monitor_state.minimal && !runtime::ui_runtime_monitor_state.detailed
+                && !runtime::ui_runtime_monitor_state.trends,
+            "fresh and host-only INIs default to the minimal monitor without trends");
       runtime::LoadConfiguration();
       check(keys_match(default_keys), "new shortcuts survive a second production load");
+      check(runtime::ui_runtime_monitor_state.minimal, "new minimal monitor preference survives a second load");
     }
+    load_monitor_session("UiMonitorDetailed=1\nUiMonitorTrends=1\n");
+    check(!runtime::ui_runtime_monitor_state.minimal && runtime::ui_runtime_monitor_state.detailed
+              && runtime::ui_runtime_monitor_state.trends,
+          "legacy detailed and trends preferences remain unchanged without a new mode key");
+    load_monitor_session("UiMonitorMinimal=1\nUiMonitorTrends=1\n");
+    check(runtime::ui_runtime_monitor_state.minimal && runtime::ui_runtime_monitor_state.trends
+              && !runtime::ui_runtime_monitor_state.detailed, "saved minimal view keeps its optional trends");
     load_monitor_session("NRToggleKey=0\nNRCustomCycleKey=121\nNRMonitorModeKey=843\n"
                          "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=1\n");
     const std::array<unsigned, 7> partial_old = {0, VK_F3, 0, VK_F10, VK_F11, 843, VK_F7};

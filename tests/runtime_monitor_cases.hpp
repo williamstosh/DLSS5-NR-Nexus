@@ -237,12 +237,12 @@ void RunRuntimeMonitorCases(const Check& check) {
   draw();
   check(state.geometry.position.x == moved.x && state.geometry.size.x == resized.x,
         "geometry remains stable on the following frame");
-  for (unsigned mode = 0; mode < 4; ++mode) {
+  for (unsigned mode = 0; mode < 5; ++mode) {
     ui::AdvanceMonitorMode(&state);
     draw(); draw();
     check(!state.auto_fit && state.geometry.position.x == moved.x && state.geometry.position.y == moved.y
               && state.geometry.size.x == resized.x && state.geometry.size.y == resized.y,
-          "all four F8 views retain manual position and size after real ImGui layout");
+          "all five F8 views retain manual position and size after real ImGui layout");
   }
   state.pin = true;
   draw();
@@ -353,13 +353,14 @@ void RunRuntimeMonitorCases(const Check& check) {
   check(ui::HotkeyConflict(bindings, {true, true, true, true}, 0), "duplicate enabled hotkeys conflict");
   check(!ui::HotkeyConflict(bindings, {true, true, false, true}, 0), "disabled duplicates do not conflict");
   ui::MonitorState mode{.auto_fit = true};
-  const bool expected_detailed[] = {true, false, true, false};
-  const bool expected_trends[] = {false, true, true, false};
-  for (unsigned index = 0; index < 4; ++index) {
+  const bool expected_detailed[] = {true, false, true, false, false};
+  const bool expected_trends[] = {false, true, true, false, false};
+  const bool expected_minimal[] = {false, false, false, true, false};
+  for (unsigned index = 0; index < 5; ++index) {
     ui::AdvanceMonitorMode(&mode);
     check(mode.detailed == expected_detailed[index] && mode.trends == expected_trends[index]
-              && mode.fit_content && mode.auto_fit,
-          "F8 monitor mode cycle visits compact, detail, trends and detail-trends in order");
+              && mode.minimal == expected_minimal[index] && mode.fit_content && mode.auto_fit,
+          "F8 monitor mode cycle preserves four existing modes and adds minimal");
   }
   check(ui::MonitorModeIndex(mode) == 0, "F8 monitor mode cycle returns to compact without changing F11 state");
   mode.auto_fit = mode.fit_content = false;

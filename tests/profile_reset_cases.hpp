@@ -217,12 +217,19 @@
       prepare(selected);
       const auto before = profile::state;
       const auto running = config_values();
+      runtime::ui_runtime_monitor_state.minimal = false;
+      runtime::ui_runtime_monitor_state.detailed = true;
+      runtime::ui_runtime_monitor_state.trends = true;
       profile::RequestReset(target);
       Check(profile::Resetting() && config_values() == running, "RequestReset is nonblocking and does not apply configuration.");
       profile::Request(profile::Action::SWITCH, (selected + 1) % 6);
       Check(profile::pending_action == profile::Action::NONE, "Profile actions cannot enter a pending reset transaction.");
       settle();
       verify_reset(target, before, running);
+      Check(runtime::ui_runtime_monitor_state.minimal == (target == 2)
+                && runtime::ui_runtime_monitor_state.detailed == (target != 2)
+                && runtime::ui_runtime_monitor_state.trends == (target != 2),
+            "Only restoring Advanced defaults changes the independent monitor view.");
     }
   }
 
@@ -320,6 +327,9 @@
   const auto library_bytes = slot_bytes(library_path);
   const auto before_full = profile::state;
   const auto running_full = config_values();
+  runtime::ui_runtime_monitor_state.minimal = false;
+  runtime::ui_runtime_monitor_state.detailed = true;
+  runtime::ui_runtime_monitor_state.trends = true;
   profile::RequestReset(3);
   profile::Tick();
   wait_worker();
@@ -327,6 +337,10 @@
   Check(disk().selected.empty(), "Detached manifest is atomically published before Apply.");
   settle();
   verify_reset(3, before_full, running_full);
+  Check(runtime::ui_runtime_monitor_state.minimal && !runtime::ui_runtime_monitor_state.detailed
+            && !runtime::ui_runtime_monitor_state.trends,
+        "Restoring all defaults selects the minimal monitor.");
+  Check(!full_defaults.settings.contains("UiMonitorMinimal"), "Quality profiles do not own the independent monitor view.");
 
   // The two optional profile actions are independent and share the same
   // protected reset transaction. Exercise all four checkbox combinations.

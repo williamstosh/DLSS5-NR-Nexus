@@ -34,6 +34,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     float font_dpi = 1.f;
     bool missing_metrics = false;
     float summary_width = 0.f;
+    bool monitor_minimal = false;
   };
   const char* pages[] = {"quality", "multipass", "diagnostics", "advanced", "frame-generation"};
   std::vector<Scenario> scenarios;
@@ -138,10 +139,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       scenarios.push_back({.id = std::string("r5-monitor-scaled") + suffix, .action = "r5-monitor", .language = language,
           .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
           .font_scale = 2.f, .font_dpi = 1.25f});
+      scenarios.push_back({.id = std::string("r5-monitor-minimal-wide") + suffix, .action = "r5-monitor-centered",
+          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 18.f,
+          .monitor_passes = 2, .monitor_width = 1185.f, .monitor_opacity = 1.f, .font_scale = 2.f, .summary_width = 1970.f,
+          .monitor_minimal = true});
+      scenarios.push_back({.id = std::string("r5-monitor-minimal-compact") + suffix, .action = "r5-monitor-centered",
+          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 18.f,
+          .monitor_passes = 2, .monitor_width = 430.f, .monitor_opacity = 1.f, .summary_width = 450.f,
+          .monitor_minimal = true});
+      scenarios.push_back({.id = std::string("r5-monitor-minimal-scaled") + suffix, .action = "r5-monitor",
+          .language = language, .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
+          .font_scale = 2.f, .font_dpi = 1.25f, .monitor_minimal = true});
       scenarios.push_back({.id = std::string("r5-monitor-scaled-missing") + suffix, .action = "r5-monitor", .language = language,
           .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
           .font_scale = 2.f, .font_dpi = 1.25f, .missing_metrics = true});
     }
+    scenarios.push_back({.id = "r5-monitor-minimal-trends-en", .action = "r5-monitor-centered",
+        .theme = ui::ThemeId::TACTICAL_AMBER, .language = 1, .width = 2100.f, .font = 18.f,
+        .monitor_passes = 2, .monitor_width = 810.f, .monitor_trends = true, .monitor_opacity = 1.f,
+        .font_scale = 1.5f, .summary_width = 1000.f, .monitor_minimal = true});
     for (const auto& theme : ui::kThemes) {
       if (theme.id == ui::ThemeId::TACTICAL_AMBER) continue; // The existing responsive scenarios cover it.
       scenarios.push_back({.id = std::string("r5-monitor-theme-") + theme.slug, .action = "r5-monitor-centered",
@@ -1146,7 +1162,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         synthetic_monitor_state = {.open = true,
             .geometry = {.position = ImVec2(690.f, 30.f), .size = ImVec2(scenario.monitor_width, 1000.f),
                          .ui_scale = scenario.font / 13.f, .valid = true},
-            .detailed = scenario.monitor_detailed, .background_opacity = scenario.monitor_opacity,
+            .detailed = scenario.monitor_detailed, .minimal = scenario.monitor_minimal,
+            .background_opacity = scenario.monitor_opacity,
             .trends = scenario.monitor_trends, .history_seconds = 30, .trend_mask = 0x1ff, .apply_geometry = true, .fit_content = true};
         if (scenario.action == "r5-monitor-centered") {
           synthetic_monitor_state.geometry.position = ImVec2(40.f, 380.f);
@@ -4084,9 +4101,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           }
         }
         check(synthetic_monitor_state.detailed == scenario.monitor_detailed
+                  && synthetic_monitor_state.minimal == scenario.monitor_minimal
                   && synthetic_monitor_state.trends == scenario.monitor_trends
                   && synthetic_monitor_state.background_opacity == scenario.monitor_opacity,
               "synthetic snapshot preserves independent detail, trend and background controls");
+        if (scenario.monitor_minimal) {
+          check(std::ranges::none_of(rendered_text, [&](const auto& text) {
+            return text.window == monitor && (text.text.starts_with(ui::Tr("Observed working size"))
+                || text.text.starts_with(ui::Tr("GPU cost")) || text.text == ui::Tr("Execution chain"));
+          }), "minimal screenshot contains no execution chain rows");
+        }
         if (scenario.monitor_trends) {
           float pass_bottom = 0.f;
           float trend_top = panel_height;
@@ -4106,8 +4130,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               found_trend = true;
             }
           }
-          check(found_pass && found_trend && pass_bottom <= trend_top,
-                "synthetic capture positions trends below the last pass summary");
+          check(found_trend && (scenario.monitor_minimal ? !found_pass : found_pass && pass_bottom <= trend_top),
+                "synthetic capture preserves optional trends and positions them after any pass summary");
         }
         if (scenario.action == "r5-monitor-position") {
           click(find("monitor_position"));
@@ -4966,7 +4990,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           monitor->Pos.x + monitor->Size.x, monitor->Pos.y + monitor->Size.y};
       entry["regions"] = regions;
       entry["monitor"] = {{"synthetic", true}, {"passes", scenario.monitor_passes},
-          {"detailed", scenario.monitor_detailed}, {"trends", scenario.monitor_trends},
+          {"detailed", scenario.monitor_detailed}, {"minimal", scenario.monitor_minimal}, {"trends", scenario.monitor_trends},
           {"background_opacity", scenario.monitor_opacity}, {"history_seconds", 30}};
     }
     if (long_page) entry["checks"]["zero_scroll"] = true;

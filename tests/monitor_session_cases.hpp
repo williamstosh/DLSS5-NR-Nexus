@@ -1043,6 +1043,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   preserve(r::ui_runtime_monitor_state);
   preserve(r::ui_monitor_geometry_dirty);
   preserve(r::ui_monitor_saved_pin);
+  preserve(r::ui_monitor_saved_minimal);
   preserve(r::ui_fg_route);
   for (auto& signature : r::model_adjustment_notice_signatures) preserve_atomic(signature);
   preserve(r::profile_ui::writable);
@@ -1280,19 +1281,22 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     }
     r::monitor_mode_key = VK_F8;
     const bool visible = r::monitor_requested.load();
-    for (unsigned mode = 0; mode < 4; ++mode) {
+    for (unsigned mode = 0; mode < 5; ++mode) {
       const auto before = ui::MonitorModeIndex(r::ui_runtime_monitor_state);
       r::CycleMonitorMode();
-      check(ui::MonitorModeIndex(r::ui_runtime_monitor_state) == (before + 1u) % 4u
+      check(ui::MonitorModeIndex(r::ui_runtime_monitor_state) == (before + 1u) % 5u
                 && r::monitor_requested.load() == visible, "production mode cycle preserves F11 visibility");
       bool detailed = !r::ui_runtime_monitor_state.detailed;
+      bool minimal = !r::ui_runtime_monitor_state.minimal;
       bool trends = !r::ui_runtime_monitor_state.trends;
       bool auto_fit = !r::ui_runtime_monitor_state.auto_fit;
       reshade::get_config_value(nullptr, r::kConfigSection, "UiMonitorDetailed", detailed);
+      reshade::get_config_value(nullptr, r::kConfigSection, "UiMonitorMinimal", minimal);
       reshade::get_config_value(nullptr, r::kConfigSection, "UiMonitorTrends", trends);
       reshade::get_config_value(nullptr, r::kConfigSection, "UiMonitorAutoFit", auto_fit);
       check(detailed == r::ui_runtime_monitor_state.detailed && trends == r::ui_runtime_monitor_state.trends
-                && auto_fit == r::ui_runtime_monitor_state.auto_fit, "each F8 mode persists existing detailed, trends and fit preferences");
+                && minimal == r::ui_runtime_monitor_state.minimal && auto_fit == r::ui_runtime_monitor_state.auto_fit,
+            "each F8 mode persists detailed, minimal, trends and fit preferences");
     }
   }
   // The mode action intentionally persists. Keep this isolated input test
@@ -2041,6 +2045,15 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   check(exact_cost.card.nr_gpu_ms == 1.25f && exact_cost.card.nr_present_ms == 0.f
             && exact_cost.summary.gpu == "1.2ms",
         "single-stage monitor cost comes from its current completed group, never retained global cost");
+  r::monitor_snapshot.attempted_ns = 0;
+  const auto minimal_snapshot = r::RefreshMonitorSnapshot(true, nullptr, false);
+  check(minimal_snapshot.complete && !minimal_snapshot.chain_available && minimal_snapshot.monitor.pass_count == 1
+            && minimal_snapshot.monitor.passes[0].requested_size.empty()
+            && minimal_snapshot.summary.gpu == exact_cost.summary.gpu,
+        "minimal HUD skips pass text preparation while preserving measured NR and pass count");
+  const auto restored_chain = r::RefreshMonitorSnapshot(true);
+  check(restored_chain.chain_available && restored_chain.monitor.passes[0].gpu_cost == "1.250 ms",
+        "restoring the chain immediately refreshes the pass rows");
   const auto saved_measured = measured;
   {
     const auto requested = r::preset.load();

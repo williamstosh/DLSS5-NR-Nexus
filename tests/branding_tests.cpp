@@ -556,6 +556,9 @@ int main() {
       "Lock",
       "Unlock",
       "Compact",
+      "Minimal",
+      "Hide execution chain",
+      "Show execution chain",
       "Details",
       "Diagnostics",
       "Close",
@@ -592,7 +595,7 @@ int main() {
       "Configured working ratio and current completed working dimensions when available.",
   };
   const char* monitor_v2_strings[] = {
-      "Restore monitor visibility default",
+      "Restore monitor defaults",
       "Interface & notifications",
       "Game fixes & compatibility",
       "Development & maintenance",

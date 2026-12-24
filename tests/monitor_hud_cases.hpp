@@ -182,7 +182,7 @@ void RunMonitorHudCases(const Check& check) {
   }
   ui::SelectLanguage(0);
   state = {.open = true, .detailed = false};
-  check(!ui::MonitorState{}.detailed, "new monitor sessions default to the compact dashboard");
+  check(!ui::MonitorState{}.detailed, "compact dashboard fixture initializes without detail");
   frame();
   check(output.find("Open the menu to edit the monitor.") == std::string::npos
             && output.find("F11") == std::string::npos && output.find("Home") == std::string::npos,
@@ -282,9 +282,9 @@ void RunMonitorHudCases(const Check& check) {
         "editing exposes mode and pin settings");
   const auto click_tool = [&](unsigned index) {
     const char* labels[] = {state.pin ? "Unlock" : "Lock", state.detailed ? "Compact" : "Details",
-                            "Diagnostics", "Close", "Fit to content", "Trends"};
+                            "Diagnostics", "Close", "Fit to content", "Trends", state.minimal ? "Compact" : "Minimal"};
     const char* ids[] = {"###monitor_pin", "###monitor_details", "###status_open_diagnostics", "###status_close",
-                         "###monitor_fit", "###monitor_trends"};
+                         "###monitor_fit", "###monitor_trends", "###monitor_minimal"};
     ImVec2 target = window->DC.CursorStartPos;
     {
       ui::StyleScope theme;
@@ -406,6 +406,34 @@ void RunMonitorHudCases(const Check& check) {
   state.fit_content = true;
   frame();
   check(state.trends && state.detailed && !state.fit_content, "trends also combine with detailed mode");
+  check(click_tool(6).settings_changed && state.minimal && !state.detailed && state.trends,
+        "manual minimal mode preserves its independent trend preference");
+  check(output.find("Execution chain") == std::string::npos
+            && output.find("Transformer") == std::string::npos
+            && output.find("Trends") != std::string::npos,
+        "minimal trends show history controls but no execution chain");
+  check(click_tool(5).settings_changed && !state.trends, "minimal trends can be turned off");
+  interactive = false;
+  frame(); frame();
+  const auto minimal_height = state.geometry.size.y;
+  const auto minimal_vertices = window->DrawList->VtxBuffer.Size;
+  check(output.find("Confirmed source frames") != std::string::npos
+            && output.find("153") != std::string::npos && output.find("3×") != std::string::npos
+            && output.find("Execution chain") == std::string::npos,
+        "passive minimal preserves status and actual metrics without any pass drawing");
+  ui::AdvanceMonitorMode(&state);
+  frame(); frame();
+  check(!state.minimal && output.find("Execution chain") != std::string::npos
+            && state.geometry.size.y > minimal_height && window->DrawList->VtxBuffer.Size > minimal_vertices,
+        "F8 restores execution chain and minimal mode actually submits fewer vertices and fits lower");
+  interactive = true;
+  frame(); frame();
+  check(click_tool(6).settings_changed && state.minimal, "manual minimal entry works from compact");
+  check(click_tool(1).settings_changed && state.detailed && !state.minimal,
+        "the details tool restores the execution chain directly from minimal");
+  state.trends = true;
+  state.fit_content = true;
+  frame();
 
   auto history = std::make_unique<ui::MonitorHistory>();
   inputs.now_ns = 60'000'000'000LL;

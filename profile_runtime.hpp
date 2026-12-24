@@ -1047,6 +1047,7 @@ inline void Tick() {
       } else if (Snapshot() != state.last_applied) {
         reset.error = "Reset failed: applied settings did not match the saved reset snapshot.";
       } else {
+        if (reset.target == 2 || reset.target == 3) RestoreMonitorModeDefaults();
         reset_notice = (reset.clear_custom ? "Defaults restored." : "Defaults restored; custom profiles were kept.");
         finish(false);
         return;

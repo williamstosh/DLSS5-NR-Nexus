@@ -120,6 +120,7 @@ struct MonitorState {
   bool pin = false;  // Locks movement/resizing while editing.
   MonitorGeometry geometry;
   bool detailed = false;  // The caller persists this together with pin and geometry.
+  bool minimal = false;
   float background_opacity = .8f;
   bool trends = false;
   int history_seconds = 30;
@@ -131,6 +132,7 @@ struct MonitorState {
   bool layout_initialized = false;
   bool last_interactive = false;
   bool last_detailed = false;
+  bool last_minimal = false;
   bool last_trends = false;
   bool raw_evidence = false;
   bool auto_fit = false;
@@ -138,14 +140,15 @@ struct MonitorState {
 };
 
 inline unsigned MonitorModeIndex(const MonitorState& state) {
-  return (state.detailed ? 1u : 0u) + (state.trends ? 2u : 0u);
+  return state.minimal ? 4u : (state.detailed ? 1u : 0u) + (state.trends ? 2u : 0u);
 }
 
 inline void AdvanceMonitorMode(MonitorState* state) {
   if (state == nullptr) return;
-  const unsigned next = (MonitorModeIndex(*state) + 1u) % 4u;
+  const unsigned next = (MonitorModeIndex(*state) + 1u) % 5u;
   state->detailed = next == 1u || next == 3u;
-  state->trends = next >= 2u;
+  state->minimal = next == 4u;
+  state->trends = next == 2u || next == 3u;
   state->fit_content = state->auto_fit;
 }
 
@@ -288,7 +291,8 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
   bool visible = true;
   bool geometry_applied = false;
   const bool view_changed = state->layout_initialized
-      && (state->last_detailed != state->detailed || state->last_trends != state->trends);
+      && (state->last_detailed != state->detailed || state->last_minimal != state->minimal
+          || state->last_trends != state->trends);
   const bool context_changed = state->layout_initialized && state->last_interactive != interactive;
   bool fit_content = state->fit_content || (view_changed && state->auto_fit) || context_changed;
   bool preserve_height = context_changed && !state->auto_fit && !state->fit_content;
@@ -309,7 +313,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       } else if (standalone) {
         const float count = static_cast<float>(std::clamp(inputs.pass_count, 1u, 4u));
         float adjustment_height = 0.f;
-        for (unsigned i = 0; i < (std::min)(inputs.pass_count, 4u); ++i) {
+        for (unsigned i = 0; !state->minimal && i < (std::min)(inputs.pass_count, 4u); ++i) {
           const auto& pass = inputs.passes[i];
           if (!pass.requested_stage.empty() && !pass.effective_stage.empty()
               && pass.requested_stage != pass.effective_stage) {
@@ -324,7 +328,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
                                            : ImVec2(work_pos.x + gap, work_pos.y + gap),
                            .size = ImVec2((std::min)((state->detailed ? 620.f : 480.f) * ui_scale,
                                                      side ? (right ? right_space : left_space) : work_size.x),
-                                         ((state->detailed ? 340.f + 156.f * count : 132.f + 62.f * count)
+                                         ((state->minimal ? 132.f : state->detailed ? 340.f + 156.f * count : 132.f + 62.f * count)
                                              + adjustment_height) * ui_scale),
                            .ui_scale = ui_scale, .valid = true};
       } else {
@@ -418,6 +422,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         actions.settings_changed |= pin_changed;
         if (tool(state->detailed ? "Compact" : "Details", "###monitor_details", "Detailed monitor")) {
           state->detailed = !state->detailed;
+          state->minimal = false;
           fit_content |= state->auto_fit;
           preserve_height = false;
           actions.settings_changed = true;
@@ -435,6 +440,14 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         }
         if (tool("Trends", "###monitor_trends", "Show performance history")) {
           state->trends = !state->trends;
+          fit_content |= state->auto_fit;
+          preserve_height = false;
+          actions.settings_changed = true;
+        }
+        if (tool(state->minimal ? "Compact" : "Minimal", "###monitor_minimal",
+                 state->minimal ? "Show execution chain" : "Hide execution chain")) {
+          state->minimal = !state->minimal;
+          state->detailed = false;
           fit_content |= state->auto_fit;
           preserve_height = false;
           actions.settings_changed = true;
@@ -486,7 +499,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       ImGui::TextWrapped("%s | %s", Tr(text::kEditReuseMonitorRequested), inputs.edit_reuse_effective.c_str());
       if (!inputs.edit_reuse_reason.empty()) ImGui::TextWrapped("%s", inputs.edit_reuse_reason.c_str());
     }
-    if (!inline_mode) {
+    if (!inline_mode && !state->minimal) {
       ImGui::SeparatorText(Tr("Execution chain"));
       const unsigned count = (std::min)(inputs.pass_count, 4u);
       if (count == 0) {
@@ -589,7 +602,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         ImGui::PopID();
       }
       if (pass_table) ImGui::EndTable();
-    } else {
+    } else if (inline_mode && !state->minimal) {
       field("Stage", inputs.summary.stage);
     }
     if (!inline_mode && state->trends) {
@@ -765,7 +778,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       }
     }
     // Passive gameplay submits no disclosure controls; edit mode owns raw evidence.
-    const bool raw_evidence = !inline_mode && state->detailed && interactive
+    const bool raw_evidence = !inline_mode && !state->minimal && state->detailed && interactive
         && ImGui::CollapsingHeader((std::string(Tr("Raw evidence")) + "###monitor_raw_evidence").c_str(),
                                    ImGuiTreeNodeFlags_NoAutoOpenOnLog);
     if (raw_evidence != state->raw_evidence) {
@@ -917,6 +930,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     state->layout_initialized = true;
     state->last_interactive = interactive;
     state->last_detailed = state->detailed;
+    state->last_minimal = state->minimal;
     state->last_trends = state->trends;
     ImGui::End();
   }

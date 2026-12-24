@@ -42465,6 +42465,7 @@ inline void CycleMonitorMode() {
   ui_monitor_geometry_dirty = true;
   monitor_settings_epoch.fetch_add(1);
   configuration::Set(nullptr, kConfigSection, "UiMonitorDetailed", state.detailed);
+  configuration::Set(nullptr, kConfigSection, "UiMonitorMinimal", state.minimal);
   configuration::Set(nullptr, kConfigSection, "UiMonitorTrends", state.trends);
   configuration::Set(nullptr, kConfigSection, "UiMonitorAutoFit", state.auto_fit);
 }
@@ -42920,13 +42921,17 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       }
       if (reset) ResetSettings({kHotkeySettings});
 
-      if (ui::SectionHeader("Runtime monitor", nullptr, "Restore monitor visibility default",
-                            AnyModified({kMonitorSettings}), &reset)) {
+      if (ui::SectionHeader("Runtime monitor", nullptr, "Restore monitor defaults",
+                            AnyModified({kMonitorSettings}) || !ui_runtime_monitor_state.minimal
+                                || ui_runtime_monitor_state.detailed || ui_runtime_monitor_state.trends, &reset)) {
         ToggleSetting(text, kSetMonitorKeepVisible, "Keep monitor visible after closing the menu",
             CurrentShortcutTip(text, "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", kSetMonitorKey).c_str());
         DrawSectionMonitorSettings();
       }
-      if (reset) ResetSettings({kMonitorSettings});
+      if (reset) {
+        ResetSettings({kMonitorSettings});
+        RestoreMonitorModeDefaults();
+      }
 
       if (ui::SectionHeader("Interface & notifications", nullptr, nullptr, false, &reset)) {
         DrawSectionTheme();
@@ -43610,7 +43615,8 @@ inline void LoadConfiguration() {
     }
   }
   const auto global_version_raw = ReadPresentRestoreRaw("ConfigVersion");
-  for (const auto* key : {"ProfileGameId", "ProfileBalancedInitialized", "UiTheme", "UiLanguage", "UiMode"}) {
+  for (const auto* key : {"ProfileGameId", "ProfileBalancedInitialized", "UiTheme", "UiLanguage", "UiMode",
+                          "UiMonitorDetailed", "UiMonitorTrends", "UiMonitorMinimal", "UiMonitorVisible"}) {
     if (ReadPresentRestoreRaw(key)) {
       section_has_settings = true;
     }
@@ -43627,6 +43633,12 @@ inline void LoadConfiguration() {
   ui_runtime_monitor_state.detailed = false;
   configuration::Get(nullptr, kConfigSection, "UiMonitorDetailed", ui_runtime_monitor_state.detailed);
   auto& monitor_state = ui_runtime_monitor_state;
+  const bool new_monitor = first_install_evidence == profile_ui::FirstInstallEvidence::PROVEN_EMPTY;
+  monitor_state.minimal = new_monitor;
+  if (!configuration::Get(nullptr, kConfigSection, "UiMonitorMinimal", monitor_state.minimal) && new_monitor) {
+    configuration::Set(nullptr, kConfigSection, "UiMonitorMinimal", true);
+  }
+  if (monitor_state.minimal) monitor_state.detailed = false;
   monitor_state.background_opacity = .8f;
   monitor_state.trends = false;
   monitor_state.history_seconds = 30;
@@ -43657,6 +43669,7 @@ inline void LoadConfiguration() {
   monitor_state.measured_height = 0.f;
   ui_monitor_saved_pin = ui_runtime_monitor_state.pin;
   ui_monitor_saved_detailed = ui_runtime_monitor_state.detailed;
+  ui_monitor_saved_minimal = ui_runtime_monitor_state.minimal;
   RefreshHostOverlayHotkey(nullptr);
   const std::array binding_settings = {&kSetToggleKey, &kSetScreenshotKey, &kSetOfficialCycleKey,
       &kSetCustomCycleKey, &kSetMonitorKey, &kSetMonitorModeKey, &kSetFgToggleKey};
