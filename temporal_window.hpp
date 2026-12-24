@@ -4756,18 +4756,42 @@ inline uint32_t InitialDxgiEngine(const temporal_dxgi::FactoryRequest& request, 
   if (initial->demand.software_auto || initial->demand.multiplier > 6) return standalone;
   using Host = temporal_backend::standalone_xefg::streamline::Host;
   if (!Host::AcceptsFormat(request.description->Format)) return standalone;
+  LUID adapter_luid{};
+  bool adapter_known = false;
+  uint32_t vendor = 0;
   Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
   Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-  if (SUCCEEDED(request.device_or_queue->QueryInterface(IID_PPV_ARGS(&dxgi)))) dxgi->GetAdapter(&adapter);
-  else if (request.factory && SUCCEEDED(request.device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))) {
+  if (SUCCEEDED(request.device_or_queue->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
+    if (SUCCEEDED(dxgi->GetAdapter(&adapter)) && adapter) {
+      DXGI_ADAPTER_DESC desc{};
+      if (SUCCEEDED(adapter->GetDesc(&desc))) {
+        adapter_luid = desc.AdapterLuid;
+        vendor = desc.VendorId;
+        adapter_known = true;
+      }
+    }
+  } else if (request.factory && SUCCEEDED(request.device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))) {
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
-    if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && SUCCEEDED(request.factory->QueryInterface(IID_PPV_ARGS(&factory))))
-      factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter));
+    if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && SUCCEEDED(request.factory->QueryInterface(IID_PPV_ARGS(&factory)))) {
+      adapter_luid = device->GetAdapterLuid();
+      if (SUCCEEDED(factory->EnumAdapterByLuid(adapter_luid, IID_PPV_ARGS(&adapter))) && adapter) {
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(adapter->GetDesc(&desc))) {
+          vendor = desc.VendorId;
+          adapter_known = true;
+        }
+      }
+    }
   }
-  DXGI_ADAPTER_DESC desc{};
-  if (adapter && SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId && desc.VendorId != 0x10de) return standalone;
+  if (adapter_known) {
+    // DXGI's VendorId can be rewritten by third-party mods; the kernel adapter
+    // object reports the real PCI vendor for this exact LUID.
+    const auto ids = adapter_identity::QueryDeviceIds(adapter_luid);
+    if (ids.valid) vendor = ids.vendor;
+    if (vendor && vendor != 0x10de) return standalone;
+  }
   std::shared_lock lock(temporal_backend::client::modules.mutex);
   if (const auto& module = temporal_backend::client::modules.current; module && !module->assets.empty()) {
     const auto dir = module->assets / L"streamline";

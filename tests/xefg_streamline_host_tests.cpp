@@ -21,6 +21,7 @@
 
 #include "../temporal/xefg_streamline_host.hpp"
 #include "../temporal/nvidia_streamline_unlock.hpp"
+#include "../adapter_identity.hpp"
 #include "../temporal/standalone_vfg_display_vrr.hpp"
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
 #include "xefg_streamline_provider_hooks.hpp"
@@ -184,6 +185,12 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
   std::printf("host hr=%08X stage=%s sl=%d max=%u thread=%lu\n", static_cast<unsigned>(created),
       source.LastStage(), static_cast<int>(source.LastResult()), source.MaximumInterpolations(), GetCurrentThreadId());
   std::printf("ngx_loaded before_create=%d after_create=%d\n", ngx_loaded, GetModuleHandleW(L"_nvngx.dll") != nullptr);
+  if (unlock) {
+    const auto kernel_ids = renodx::addons::dlss5::adapter_identity::QueryDeviceIds(device->GetAdapterLuid());
+    std::printf("unlock adapter-kmt valid=%d vendor=%04X device=%04X dxgi_vendor=%04X dxgi_device=%04X\n",
+        kernel_ids.valid ? 1 : 0, kernel_ids.vendor, kernel_ids.device,
+        adapter_desc.VendorId, adapter_desc.DeviceId);
+  }
   if (unlock) {
     nvidia_unlock::FlushLog();
     PrintUnlockStatus("after_create", source.MaximumInterpolations(), source.SupportsDynamic(), source.KnowsDynamicSupport());

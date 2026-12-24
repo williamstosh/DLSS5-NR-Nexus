@@ -19,6 +19,7 @@
 #include "fg_source_wait.hpp"
 #include "standalone_xefg_dx12.hpp"
 #include "standalone_xefg_dynamic_environment.hpp"
+#include "../adapter_identity.hpp"
 #include "../fg_native_reflex.hpp"
 #include "../temporal_backend_api.hpp"
 #include "../temporal_depth_policy.hpp"
@@ -884,8 +885,13 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         nvidia_hardware = SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device)))
             && SUCCEEDED(factory.As(&factory4))
             && SUCCEEDED(factory4->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))
-            && SUCCEEDED(adapter->GetDesc1(&description)) && description.VendorId == 0x10de
+            && SUCCEEDED(adapter->GetDesc1(&description))
             && (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0;
+        if (nvidia_hardware) {
+          // Reject a DXGI VendorId rewritten by a wrapper for another vendor.
+          const auto ids = adapter_identity::QueryDeviceIds(device->GetAdapterLuid());
+          nvidia_hardware = adapter_identity::EffectiveVendor(ids.valid, ids.vendor, description.VendorId) == 0x10de;
+        }
       }
       runtime = sdk::Runtime::Load(options.paths, InitialCompatibilityCapacity(requested, nvidia_hardware, can_handoff));
       if (runtime == nullptr) return WindowResult::FAILED;

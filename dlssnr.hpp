@@ -55,6 +55,7 @@
 #include <vector>
 
 #include "debug.hpp"
+#include "adapter_identity.hpp"
 #include "fg_frame.hpp"
 #include "frame_contract_log.hpp"
 
@@ -72,8 +73,6 @@
 #include <sl_dlss.h>
 #include <sl_dlss_d.h>
 #include <bcrypt.h>
-// NTSTATUS comes from bcrypt.h; the adapter identity (NrRuntimeRequirements).
-#include <d3dkmthk.h>
 #include <shellapi.h>
 
 #include <deps/imgui/imgui.h>
@@ -6105,23 +6104,11 @@ inline void ApplyNrRuntimeDeviceIdentity(NrRuntimeRequirements& requirements, bo
 // a different device cannot freeze another adapter's generation.
 inline void ReadNrRuntimeDeviceIdentity(NrRuntimeRequirements& requirements, ID3D12Device* device) {
   if (requirements.gpu_architecture.find("Blackwell") == std::string::npos || device == nullptr) return;
-  D3DKMT_OPENADAPTERFROMLUID open = {.AdapterLuid = device->GetAdapterLuid()};
-  D3DKMT_QUERY_DEVICE_IDS ids = {};
-  bool adapter_read = false;
-  if (D3DKMTOpenAdapterFromLuid(&open) == 0) {
-    const D3DKMT_QUERYADAPTERINFO query = {
-        .hAdapter = open.hAdapter,
-        .Type = KMTQAITYPE_PHYSICALADAPTERDEVICEIDS,
-        .pPrivateDriverData = &ids,
-        .PrivateDriverDataSize = sizeof(ids),
-    };
-    adapter_read = D3DKMTQueryAdapterInfo(&query) == 0;
-    const D3DKMT_CLOSEADAPTER close = {.hAdapter = open.hAdapter};
-    D3DKMTCloseAdapter(&close);
-  }
+  const auto ids = adapter_identity::QueryDeviceIds(device->GetAdapterLuid());
+  const bool adapter_read = ids.valid;
   // 0x10DE is NVIDIA's PCI vendor id; WARP and other software adapters
   // carry Microsoft's (0x1414).
-  ApplyNrRuntimeDeviceIdentity(requirements, adapter_read, ids.DeviceIds.VendorID, ids.DeviceIds.DeviceID);
+  ApplyNrRuntimeDeviceIdentity(requirements, adapter_read, ids.vendor, ids.device);
   if (!adapter_read) {
     // One-shot: an unreadable adapter stays "unknown" for every consumer,
     // never a verdict - the same contract as every other field here.
@@ -38465,6 +38452,37 @@ struct FrameGenerationWindow {
   temporal_backend::VfgPacingDxgi vfg_pacing;
 };
 
+struct DisplayAdapterIdentity {
+  bool has_luid = false;
+  LUID luid{};
+  bool has_vendor = false;
+  uint32_t vendor = 0;
+};
+
+// Prefer the kernel adapter object's PCI vendor for this device's exact LUID;
+// ReShade/DXGI vendor properties remain the fallback when it is unavailable.
+inline DisplayAdapterIdentity ReadDisplayAdapterIdentity(const reshade::api::device* device) {
+  DisplayAdapterIdentity result{};
+  if (device == nullptr) return result;
+  uint32_t vendor = 0;
+  if (device->get_property(reshade::api::device_properties::vendor_id, &vendor) && vendor != 0) {
+    result.has_vendor = true;
+    result.vendor = vendor;
+  }
+  LUID luid{};
+  if (device->get_property(reshade::api::device_properties::adapter_luid, &luid)
+      && (luid.LowPart != 0 || luid.HighPart != 0)) {
+    result.has_luid = true;
+    result.luid = luid;
+    const auto ids = adapter_identity::QueryDeviceIds(luid);
+    if (ids.valid) {
+      result.has_vendor = true;
+      result.vendor = ids.vendor;
+    }
+  }
+  return result;
+}
+
 inline FrameGenerationWindow ReadFrameGenerationWindow(reshade::api::effect_runtime* runtime,
                                                        const output_framerate::OutputIdentity& output, int64_t now) {
   namespace panel = ui::independent_fg_panel;
@@ -38537,8 +38555,8 @@ inline FrameGenerationWindow ReadFrameGenerationWindow(reshade::api::effect_runt
     }
   }
   if (display_device && actual.current_output) {
-    uint32_t vendor = 0;
-    actual.nonnvidia = display_device->get_property(reshade::api::device_properties::vendor_id, &vendor) && vendor && vendor != 0x10de;
+    const auto identity = ReadDisplayAdapterIdentity(display_device);
+    actual.nonnvidia = identity.has_vendor && identity.vendor != 0x10de;
   }
   return window;
 }
@@ -38549,12 +38567,11 @@ inline size_t AvailableDlssMfgModes(const reshade::api::device* display_device) 
   // A device with a known limit only offers multipliers it can present.
   size_t mfg_modes = panel::kDlssMfgMultipliers.size();
   if (display_device) {
-    uint32_t vendor = 0;
-    LUID luid{};
-    if (display_device->get_property(reshade::api::device_properties::vendor_id, &vendor) && vendor && vendor != 0x10DE) {
+    const auto identity = ReadDisplayAdapterIdentity(display_device);
+    if (identity.has_vendor && identity.vendor != 0x10DE) {
       mfg_modes = 0;
-    } else if (display_device->get_property(reshade::api::device_properties::adapter_luid, &luid)) {
-      if (const auto limit = temporal_backend::standalone_xefg::streamline::Host::KnownMaximum(luid)) {
+    } else if (identity.has_luid) {
+      if (const auto limit = temporal_backend::standalone_xefg::streamline::Host::KnownMaximum(identity.luid)) {
         mfg_modes = std::min<size_t>(mfg_modes, *limit);
       }
     }

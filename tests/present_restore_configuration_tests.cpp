@@ -577,6 +577,15 @@ int main(int argc, char** argv) {
                 && Read("NRIndependentFGBackend") == "1" && Read("NRIndependentXeFGHighMultiplierPacing") == "1"
                 && Read("NRDLSSMFGMultiplier") == "3" && Read("NRIndependentXeFGDynamic") == "1",
             "cold production reload retains explicit Intel SDK selection without changing either rate group");
+      {
+        using renodx::addons::dlss5::adapter_identity::EffectiveVendor;
+        const LUID zero_luid{};
+        Check(EffectiveVendor(true, 0x8086, 0x10DE) == 0x8086
+                  && EffectiveVendor(true, 0, 0x10DE) == 0x10DE
+                  && EffectiveVendor(false, 0x8086, 0x10DE) == 0x10DE
+                  && !renodx::addons::dlss5::adapter_identity::QueryDeviceIds(zero_luid).valid,
+              "kernel adapter vendor overrides a spoofed fallback and a zero LUID is rejected");
+      }
     }
     if (test_case == "future-global" || test_case == "malformed-global") {
       namespace updater = renodx::addons::dlss5::update;
