@@ -606,8 +606,9 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       const ImVec4 colors[] = {CurrentTheme().accent, CurrentTheme().good, CurrentTheme().accent,
           CurrentTheme().good, CurrentTheme().warn, CurrentTheme().text_primary, CurrentTheme().text_secondary,
           CurrentTheme().warn, CurrentTheme().accent};
+      constexpr unsigned legend_order[] = {0, 7, 8, 1, 2, 3, 4, 5, 6};
       if (interactive) {
-        for (unsigned metric = 0; metric < metric_count; ++metric) {
+        for (unsigned metric : legend_order) {
           if (((original_metrics | low_bit | pcl_bit) & (1u << metric)) == 0) continue;
           if (metric != 0) SameLineIfFits(ImGui::CalcTextSize(Tr(names[metric])).x + ImGui::GetFrameHeight()
               + ImGui::GetStyle().ItemInnerSpacing.x);
@@ -632,7 +633,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         float maximum = 0.f;
         bool available = false;
         bool first_label = true;
-        for (unsigned metric = 0; metric < metric_count; ++metric) {
+        for (unsigned metric : legend_order) {
           if ((mask & (1u << metric)) == 0) continue;
           bool reference = false;
           if (inputs.history != nullptr) {
