@@ -68,6 +68,11 @@ inline bool Capturing() noexcept {
   return internal::state.accepting.load(std::memory_order_acquire);
 }
 
+inline void Decline(std::string_view reason) noexcept {
+  std::unique_lock lock(internal::state.mutex);
+  if (internal::state.accepting.load(std::memory_order_relaxed)) internal::Stop("failed", reason);
+}
+
 // The current backbuffer is the right endpoint. Its predecessor is the B
 // from the preceding group, only when epoch and source sequence are contiguous.
 inline void Record(uint64_t epoch, uint64_t sequence, uint32_t count, uint32_t index,
@@ -147,7 +152,7 @@ inline void Record(uint64_t epoch, uint64_t sequence, uint32_t count, uint32_t i
         || group.recordings[index - 1]) return Stop("failed", "inconsistent_phase");
     // Register before recording any copy. Reset without execution can
     // retire a resource, but cannot supply valid pixels.
-    group.recordings[index - 1] = submission::ObserveRecording(list);
+    group.recordings[index - 1] = submission::ObserveRecording(list, nullptr, true);
     submission::TrackUse(list, b.buffer.Get());
     const auto copy = [&](ID3D12Resource* image, D3D12_RESOURCE_STATES before, uint32_t plane) {
       D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -283,8 +288,24 @@ inline nlohmann::json Execute(const nlohmann::json& request, const nlohmann::jso
     auto& groups = extra["records"] = Json::array();
     for (uint32_t i = 0; i < b.groups; ++i) {
       const auto& g = b.records[i];
-      groups.push_back({{"epoch", g.epoch}, {"sequence", g.sequence}, {"count", g.count}, {"mask", g.mask}, {"first", g.first}});
+      Json recordings = Json::array();
+      for (uint32_t phase = 0; phase < g.count; ++phase) {
+        const auto& recording = g.recordings[phase];
+        if (!recording) {
+          recordings.push_back(nullptr);
+          continue;
+        }
+        const auto proof = submission::NativeRecordingReceipt(*recording, b.buffer.Get());
+        recordings.push_back({{"list", recording->list}, {"generation", recording->generation},
+                              {"commands_closed", recording->commands_closed.load()}, {"submitted", recording->submitted.load()},
+                              {"retired_recording", recording->closed.load()}, {"proof", static_cast<uint32_t>(proof.state)},
+                              {"fence", reinterpret_cast<uintptr_t>(proof.fence.fence)}, {"fence_value", proof.value},
+                              {"completed_value", proof.completed_value}});
+      }
+      groups.push_back({{"epoch", g.epoch}, {"sequence", g.sequence}, {"count", g.count}, {"mask", g.mask}, {"first", g.first},
+                        {"recordings", std::move(recordings)}});
     }
+    extra["readback_retired"] = submission::ResourceReleasable(b.buffer.Get());
   } else {
     return reject("invalid_action");
   }

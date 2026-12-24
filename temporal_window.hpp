@@ -4049,7 +4049,27 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
              }, native_inference_)) return DXGI_ERROR_UNSUPPORTED;
 #if defined(NR_NEXUS_DEV_CONTROL)
       provider.capturing = &dlss_mfg_phase_probe::Capturing;
-      provider.phase_probe = &dlss_mfg_phase_probe::Record;
+      provider.phase_probe = +[](uint64_t epoch, uint64_t sequence, uint32_t count, uint32_t index,
+                                  ID3D12GraphicsCommandList* list, ID3D12Resource* base, ID3D12Resource* output) noexcept {
+        // Private SL NGX callbacks return before the normal game's state-hook
+        // setup. Arm the existing recording observers on the actual evaluator
+        // face before issuing any DEV readback copies.
+        try {
+          auto* native = static_cast<ID3D12GraphicsCommandList*>(native_game_frayxel::NativeFace(list));
+          if (!native || !queue_tracking_active.load(std::memory_order_acquire)
+              || !InstallCommandListStateHooks(native) || !InstallNativeCmdReset(native)
+              || (*reinterpret_cast<void***>(native))[kNativeCmdCloseSlot]
+                  != phase_probe_native_close_target.load(std::memory_order_acquire)) {
+            dlss_mfg_phase_probe::Decline("recording_hooks_unavailable");
+            return;
+          }
+          dlss_mfg_phase_probe::Record(epoch, sequence, count, index, native,
+              static_cast<ID3D12Resource*>(native_game_frayxel::NativeFace(base)),
+              static_cast<ID3D12Resource*>(native_game_frayxel::NativeFace(output)));
+        } catch (...) {
+          dlss_mfg_phase_probe::Decline("recording_hook_failed");
+        }
+      };
 #endif
       if (dynamic_source_) {
         const auto& profile = StreamlineStartupProfile();

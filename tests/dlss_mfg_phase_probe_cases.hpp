@@ -52,11 +52,16 @@ inline void RunDlssMfgPhaseProbeCases() {
   phase(10, 2, 2, 0x11, 0x33);
   gpu.Submit();
   phase(11, 1, 1, 0x44, 0x55);
-  require(!probe::Capturing() && request("status")["capture"]["phase"] == "draining" && !request("read").at("ok").get<bool>(),
-          "Never read the queued second group early");
+  const auto queued = request("status")["capture"];
+  require(!probe::Capturing() && queued["phase"] == "draining" && !request("read").at("ok").get<bool>()
+              && !queued["readback_retired"].get<bool>() && queued["records"][0]["recordings"][0]["submitted"].get<bool>()
+              && !queued["records"][1]["recordings"][0]["submitted"].get<bool>(),
+          "Never read the queued second group early; distinguish actual recording submit receipts");
   gpu.Submit();
   const auto status = request("status").at("capture");
-  require(status["phase"] == "ready" && status["x"] == 32 && status["y"] == 16 && status["planes"] == 5
+  require(status["phase"] == "ready" && status["readback_retired"].get<bool>()
+              && status["records"][1]["recordings"][0]["retired_recording"].get<bool>()
+              && status["x"] == 32 && status["y"] == 16 && status["planes"] == 5
               && status["records"][0]["mask"] == 3 && status["records"][1]["mask"] == 1,
           "Capture the actual 3x-to-2x phase counts and center ROI");
   for (uint32_t plane = 0; plane < 5; ++plane) {

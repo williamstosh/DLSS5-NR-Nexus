@@ -24626,6 +24626,9 @@ inline std::mutex native_cmd_reset_mutex;
 inline std::atomic<void*> native_cmd_reset_target{nullptr};
 inline std::atomic_bool native_cmd_reset_updates_shadow{false};
 inline void* real_native_cmd_close = nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline std::atomic<void*> phase_probe_native_close_target{nullptr};
+#endif
 inline constexpr uint32_t kNativeCmdCloseSlot = 9;
 inline void* real_cmd_clear_state = nullptr;
 inline void* real_cmd_set_pipeline_state = nullptr;
@@ -25615,6 +25618,9 @@ inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list
   cmd_hooks_on_reshade_proxy.store(
       renodx::utils::directx::NativeFromReShadeProxy(&native_list),
       std::memory_order_relaxed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  phase_probe_native_close_target.store(native_table[kNativeCmdCloseSlot], std::memory_order_release);
+#endif
   cmd_hooks_installed = true;
   native_cmd_reset_updates_shadow.store(native_reset, std::memory_order_release);
 
@@ -25734,6 +25740,9 @@ inline void UnhookCommandListStateHooks() {
     native_cmd_reset_updates_shadow.store(false, std::memory_order_release);
     cmd_hooks_installed = false;
     cmd_hooks_attempted = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    phase_probe_native_close_target.store(nullptr, std::memory_order_release);
+#endif
     real_cmd_reset = nullptr;
     real_native_cmd_close = nullptr;
     real_cmd_clear_state = nullptr;
