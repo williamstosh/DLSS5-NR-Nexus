@@ -110,6 +110,14 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
   if (!s.queue) {
     s.queue = QueueForReceipt(first_fence, s.device.Get());
     if (!s.queue) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "FrayxelNativeQueue", TraceLoggingLevel(5),
+          TraceLoggingUInt64(group->output.swapchain, "Output"), TraceLoggingPointer(s.queue.Get(), "Queue"),
+          TraceLoggingPointer(first_fence, "ProducerFence"), TraceLoggingUInt64(proofs.front().value, "Value"));
+    }
+#endif
   }
   // For the ordinary case all phases share one real evaluator completion
   // fence. For split recordings, join their already-forwarded Signals.
@@ -131,6 +139,17 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
       value = s.join_value;
     }
     if (!s.stream->End(fence, value, accepted && !group->failed, group, &Group::Retired)) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "FrayxelNativeGroup", TraceLoggingLevel(5),
+          TraceLoggingUInt64(group->output.swapchain, "Output"), TraceLoggingUInt64(group->epoch, "Epoch"),
+          TraceLoggingUInt64(group->sequence, "Sequence"), TraceLoggingUInt64(group->frame_id, "FrameId"),
+          TraceLoggingUInt32(group->count, "RequestedPhases"), TraceLoggingUInt32(submitted_count, "SubmittedPhases"),
+          TraceLoggingBool(accepted && !group->failed, "Accepted"), TraceLoggingBool(group->generated, "Generated"),
+          TraceLoggingPointer(fence, "CompletionFence"), TraceLoggingUInt64(value, "CompletionValue"));
+    }
+#endif
     if (accepted && !group->failed) { s.history_region = group->base_region; }
     else { s.history_region.reset(); }
     if (accepted && group->generated && !group->failed) {
@@ -139,6 +158,10 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
       s.confirmed_sequence = group->sequence;
       s.confirmed_multiplier = group->count + 1;
       s.confirmed_ns = SteadyNowNs();
+      static std::atomic_bool logged{false};
+      if (!logged.exchange(true)) {
+        LogPresent(reshade::log::level::info, "original Streamline output: Frayxel recorded all requested phases on the game evaluator");
+      }
     }
   }
   return true;
