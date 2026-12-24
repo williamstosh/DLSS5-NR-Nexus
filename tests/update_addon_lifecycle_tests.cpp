@@ -37,12 +37,6 @@ using namespace std::chrono_literals;
 struct VulkanDevice final : nr::test::vk::DeviceApiStubs {
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(this); }
   reshade::api::device_api get_api() const override { return reshade::api::device_api::vulkan; }
-  bool get_property(reshade::api::device_properties property, void* data) const override {
-    // This host fixture has no physical Vulkan adapter. The production
-    // initialization now asks for its LUID; model that SDK query as unavailable.
-    if (property == reshade::api::device_properties::adapter_luid) return false;
-    return nr::test::vk::DeviceApiStubs::get_property(property, data);
-  }
 };
 
 constexpr Event VULKAN_DEVICE_EVENTS[] = {

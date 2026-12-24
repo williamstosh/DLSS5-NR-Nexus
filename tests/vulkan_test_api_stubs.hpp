@@ -45,7 +45,13 @@ class DeviceApiStubs : public reshade::api::device {
     virtual uint64_t get_completed_fence_value(fence fence) const { throw std::logic_error("unsupported ReShade Vulkan device method"); }
     virtual bool wait(fence fence, uint64_t value, uint64_t timeout = UINT64_MAX) { throw std::logic_error("unsupported ReShade Vulkan device method"); }
     virtual bool signal(fence fence, uint64_t value) { throw std::logic_error("unsupported ReShade Vulkan device method"); }
-    virtual bool get_property(device_properties property, void *data) const { throw std::logic_error("unsupported ReShade Vulkan device method"); }
+    virtual bool get_property(device_properties property, void *data) const {
+        // Generic synthetic devices do not model adapter identity. A real
+        // ReShade property query reports false when that identity is unavailable.
+        if (property == device_properties::adapter_luid ||
+            property == device_properties::vendor_id) return false;
+        throw std::logic_error("unsupported ReShade Vulkan device method");
+    }
     virtual uint64_t get_resource_view_gpu_address(resource_view view) const { throw std::logic_error("unsupported ReShade Vulkan device method"); }
     virtual void get_acceleration_structure_size(acceleration_structure_type type, acceleration_structure_build_flags flags, uint32_t input_count, const acceleration_structure_build_input *inputs, uint64_t *out_size, uint64_t *out_build_scratch_size, uint64_t *out_update_scratch_size) const { throw std::logic_error("unsupported ReShade Vulkan device method"); }
     virtual bool get_pipeline_shader_group_handles(pipeline pipeline, uint32_t first, uint32_t count, void *out_handles) { throw std::logic_error("unsupported ReShade Vulkan device method"); }
