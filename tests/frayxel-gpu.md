@@ -92,6 +92,8 @@ In the same Stray save, changing the native Dynamic maximum 6× → 2× → 6× 
 
 The Witcher 3 supplied the complementary case: the driver was already generating **3×** in native Dynamic before lowering the cap. With live maxima **6× → 2× → 6×**, 164 complete 3× groups, 165 complete 2× groups, and 161 complete 3× groups reached the display. All 490 matched a native submission and a Frayxel SDK batch. Separate successful driver-state reads reported Dynamic enabled throughout (19 / 19 / 18 observations). The corresponding display rates were 104.10 / 69.94 / 102.43 FPS and each window had 24 matched PCL samples. Capture: `w3fxcap`. This establishes a binding cap and its release on this game-owned session, not on every game or GPU.
 
+After adding the game-owned NGX history and pause handling, the ordinary product build again displayed 92 complete 6× groups (116.03 FPS, 1% low 94.65; 26 PCL observations, `w3finalprod6`). With the same compiled source the instrumented build repeated the native Dynamic cap test: 164 complete 3× groups, 165 complete 2× groups, then 162 complete 3× groups; all 491 were tied to their native submissions and Frayxel batches (`w3finalcap`).
+
 A separate on/off/on run exercised the actual NR toggle. Successful NR source frames advanced from 2,416 to 2,694, stayed at 2,700 throughout the off window, and then advanced from 2,816 to 3,094 after re-enabling. Stationary board power followed 532.5 → 239.9 → 531.9 W (15 samples per window). Native Dynamic stayed on and all 835 matched static/motion groups displayed the expected 2×. The earlier test’s integer off request was rejected; these figures come from the corrected Boolean toggle and measured NR work.
 
 
