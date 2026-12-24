@@ -316,7 +316,7 @@ try {
             $unchangedSource = Read-ReleaseAllPassedSuite $partialAllOrigin $suite $verified
             if (!$unchangedSource -or $unchangedSource -ine $dir) { throw "Unusable resumed All suite: $dir" }
             foreach ($manifest in Get-ChildItem -LiteralPath $dir -Filter '*inputs.json' -File -Recurse) {
-                $partialManifestPaths[$manifest.FullName] = $true
+                $partialManifestPaths[$manifest.FullName] = Get-ReleaseAllSuiteOrigin $partialAllOrigin $suite
                 $inputFiles += $manifest
             }
         }
@@ -332,8 +332,9 @@ try {
                 }
                 if ($verified[$inputRecord.path] -ne $inputRecord.sha256) {
                     if ($inputRecord.path -ieq $pairReaderPath -and $inputRecord.sha256 -in $pairReaderHashes) { continue }
-                    if ($partialManifestPaths[$file.FullName] -and $inputRecord.path -ieq $partialAllOrigin.runnerPath -and
-                        $inputRecord.sha256 -in $partialAllOrigin.runnerHashes) { continue }
+                    $manifestOrigin = $partialManifestPaths[$file.FullName]
+                    if ($manifestOrigin -and $inputRecord.path -ieq $manifestOrigin.runnerPath -and
+                        $inputRecord.sha256 -in $manifestOrigin.runnerHashes) { continue }
                     # A branch checkout can turn the same committed LF input
                     # into CRLF. Accept only these exact blob-derived bytes;
                     # external dependencies and other changes still fail.

@@ -1,8 +1,10 @@
 # Reuse completed child suites of a failed, ordinary Software Suite all.
 function Get-ReleaseAllResumeOrigin {
-    param([string]$Checkpoint, [string]$Repository, [hashtable]$Setup)
+    param([string]$Checkpoint, [string]$Repository, [hashtable]$Setup, [hashtable]$Visited = @{})
     $Checkpoint = [IO.Path]::GetFullPath($Checkpoint)
     Assert-TestArtifactPath $Checkpoint
+    if ($Visited.ContainsKey($Checkpoint)) { throw "Cyclic partial All receipt: $Checkpoint" }
+    $Visited[$Checkpoint] = $true
     $run = Get-Content -LiteralPath (Join-Path $Checkpoint 'result.json') -Raw | ConvertFrom-Json -AsHashtable
     $setupReceipt = Get-Content -LiteralPath (Join-Path $Checkpoint 'all-origin.json') -Raw | ConvertFrom-Json -AsHashtable
     $all = Join-Path $Checkpoint 'all'
@@ -28,10 +30,6 @@ function Get-ReleaseAllResumeOrigin {
         $_ -cnotmatch '^(README\.md|docs/(USER_GUIDE\.md|releases/[^/]+\.md)|tests/[^/]+\.(cpp|hpp)|dlssnr\.hpp|ui/independent_fg_panel\.hpp|ui/lang/zh-(Hans|Hant)\.hpp)$' -and
         $_ -cnotin @('tools/release-all-resume.ps1','tools/run-tests.ps1','tools/run-release-preflight.ps1','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1')
     }).Count) { throw 'Partial All resume does not cover changes outside the tested fixtures, frame generation UI or reviewed runners.' }
-    $compiled = Get-Content -LiteralPath (Join-Path $all 'update/result.json') -Raw | ConvertFrom-Json -AsHashtable
-    if ($compiled.buildIdentity.source.commit -cne $previous -or $compiled.buildIdentity.mode -cne 'Off' -or
-        $compiled.buildIdentity.softwareOnly -ne $true) { throw 'The prior All compiler receipt is not ordinary Software.' }
-    Assert-ReleaseUiCompilerIdentity $compiled.buildIdentity (Get-ReleaseUiCompilerIdentity)
     # Only the reviewed opt-in resume wiring may differ in the previous
     # run-tests manifest; do not exempt subsequent changes to that runner.
     $activation = [string](& git --no-optional-locks -C $Repository log -1 --diff-filter=A --format=%H HEAD -- tools/release-all-resume.ps1)
@@ -50,7 +48,38 @@ function Get-ReleaseAllResumeOrigin {
             }
         }
     }
-    return @{path=$all;commit=$previous;runnerPath=(Join-Path $Repository 'tools/run-tests.ps1');runnerHashes=$runnerHashes}
+    $origin = @{path=$all;commit=$previous;runnerPath=(Join-Path $Repository 'tools/run-tests.ps1');runnerHashes=$runnerHashes}
+    $resumePath = Join-Path $all 'resumed-suites.json'
+    if (Test-Path -LiteralPath $resumePath -PathType Leaf) {
+        $resume = Get-Content -LiteralPath $resumePath -Raw | ConvertFrom-Json -AsHashtable
+        if (!$resume.checkpoint -or !$resume.suites) { throw 'Partial All has an incomplete resume record.' }
+        $origin.parent = Get-ReleaseAllResumeOrigin $resume.checkpoint $Repository $Setup $Visited
+        & git --no-optional-locks -C $Repository merge-base --is-ancestor $origin.parent.commit $previous
+        if ($LASTEXITCODE -ne 0) { throw 'Partial All ancestor is later than the resuming source.' }
+        $origin.resumed = $resume.suites
+    }
+    $compilerOrigin = Get-ReleaseAllSuiteOrigin $origin 'update'
+    $compiled = Get-Content -LiteralPath (Join-Path $compilerOrigin.path 'update/result.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($compiled.buildIdentity.source.commit -cne $compilerOrigin.commit -or $compiled.buildIdentity.mode -cne 'Off' -or
+        $compiled.buildIdentity.softwareOnly -ne $true) { throw 'The prior All compiler receipt is not ordinary Software.' }
+    Assert-ReleaseUiCompilerIdentity $compiled.buildIdentity (Get-ReleaseUiCompilerIdentity)
+    return $origin
+}
+
+# Retain the actual origin and its commit even when several All runs reused
+# the same suite. A resume record can only point into its verified predecessor.
+function Get-ReleaseAllSuiteOrigin {
+    param([hashtable]$Origin, [string]$Suite)
+    if (!$Origin) { return }
+    if ($Origin.resumed -and $Origin.resumed.ContainsKey($Suite)) {
+        $source = Get-ReleaseAllSuiteOrigin $Origin.parent $Suite
+        if (!$source -or $Origin.resumed[$Suite] -ine (Join-Path $source.path $Suite) -or
+            (Test-Path -LiteralPath (Join-Path $Origin.path $Suite))) {
+            throw "Invalid reused All suite origin: $Suite"
+        }
+        return $source
+    }
+    return $Origin
 }
 
 function Test-ReleaseAllManifestInputs {
@@ -125,6 +154,7 @@ function Test-ReleaseAllRunEvidence {
 function Read-ReleaseAllPassedSuite {
     param([hashtable]$Origin, [string]$Suite, [hashtable]$Verified)
     if (!$Origin) { return }
+    $Origin = Get-ReleaseAllSuiteOrigin $Origin $Suite
     $directory = Join-Path $Origin.path $Suite
     Assert-TestArtifactPath $directory
     $marker = Join-Path $directory 'artifact-lifecycle.json'
