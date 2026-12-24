@@ -136,6 +136,12 @@
   const auto expected = data::Template(1, profile::defaults_snapshot);
   const auto saved_api = runtime::stage_source_api.exchange(renodx::addons::dlss5::capability::Api::VULKAN);
   const bool saved_present_ready = runtime::temporal_vulkan_present_ready.exchange(true);
+  const auto saved_vk_runtime = runtime::vk::runtime;
+  // The actual profile Apply path validates the native runtime independently
+  // of the synthetic first-install support callback.
+  runtime::vk::runtime = {.device = reinterpret_cast<VkDevice>(uintptr_t{0xCA9108})};
+  Check(runtime::QueryConfigurationCapability(expected).CanSubmit(),
+        "Synthetic Vulkan runtime and Present window can accept the actual Balanced target.");
   Check(profile::TryInitializeBalanced(Evidence::PROVEN_EMPTY, supported), "Proven clean Vulkan first install begins durable preparation.");
   Check(profile::active == -1 && profile::Snapshot() == original, "No association or real apply before storage completion.");
   profile::Request(profile::Action::SWITCH, 0);
@@ -144,6 +150,7 @@
   Check(profile::active == 1 && profile::Snapshot() == expected && profile::state.last_applied == expected
             && disk().selected == "official_balanced" && disk().last_applied == expected,
         "Vulkan first install really applies the unified 67% Balanced and persists a matching association.");
+  runtime::vk::runtime = saved_vk_runtime;
   runtime::temporal_vulkan_present_ready = saved_present_ready;
   runtime::stage_source_api = saved_api;
   Check(profile::undo.available && profile::undo.configuration, "First install retains existing transactional Undo.");
