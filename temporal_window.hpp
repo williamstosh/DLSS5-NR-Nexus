@@ -67,7 +67,7 @@ inline std::optional<ui::independent_fg_panel::DlssMfgChoice> InstalledMfgChoice
   UINT bytes = sizeof(value);
   return frontend && engine == kDlssMfgEngine
       && frontend->GetPrivateData(kIndependentFrontendMfgChoice, &bytes, &value) == S_OK && bytes == sizeof(value)
-      && value.model <= 2 ? std::optional(value) : std::nullopt;
+      && value.model < ui::independent_fg_panel::kDlssMfgModels.size() ? std::optional(value) : std::nullopt;
 }
 
 inline temporal_backend::dynamic_fg::Options ConfiguredXeFGDynamic() noexcept {
@@ -79,7 +79,8 @@ inline temporal_backend::dynamic_fg::Options ConfiguredXeFGDynamic() noexcept {
 
 inline fg_route_recommendation::Demand ReadFgRouteDemand(fg_route_recommendation::Algorithm algorithm) {
   thread_local uint64_t cached_revision = UINT64_MAX;
-  thread_local std::array<fg_route_recommendation::Demand, 4> demands{};
+  thread_local std::array<fg_route_recommendation::Demand,
+      static_cast<size_t>(fg_route_recommendation::Algorithm::FRAYXEL) + 1> demands{};
   if (cached_revision != fg_route_state.revision.load(std::memory_order_acquire)) {
     const std::shared_lock lock(fg_route_state.mutex);
     const auto& intent = fg_route_state.intent;
