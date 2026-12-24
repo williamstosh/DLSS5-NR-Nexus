@@ -1149,6 +1149,14 @@ int Run() {
       capture.motion.state = NATIVE_INPUT_STATE;
       capture.depth.resource = wrapper_depth.Get();
       capture.depth.state = NATIVE_INPUT_STATE;
+      // Public SR evidence is observed at the outer Evaluate boundary; the
+      // direct native source remains eligible until its own evaluation fails.
+      native::ObservePublicStreamlineSr(sl::kFeatureDLSS, capture.viewport, true);
+      Check(native::QueryConfigurationCapability(render).CanSubmit(),
+            "a public fallback cannot replace a still-observed native Render source");
+      native::ObserveGameSrEvaluation(sr, &evaluation, NVSDK_NGX_Result_Fail);
+      Check(native::QueryConfigurationCapability(render).configuration.reason == addon::capability::Reason::BACKEND_UNSUPPORTED,
+            "the public fallback supplies capability once native SR is no longer observed");
       const auto record_fallback = [&] {
         const addon::RuntimeLock lock(native::runtime_mutex);
         return native::ProcessStreamlineInline(gpu.list.Get(), sl::kFeatureDLSS, capture);
