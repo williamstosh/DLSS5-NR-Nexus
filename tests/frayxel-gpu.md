@@ -91,3 +91,18 @@ At matched output, Dynamic used 0.31 W less in the still window and 1.01 W more 
 In the same Stray save, changing the native Dynamic maximum 6× → 2× → 6× updated the live Nexus setting. All 1,392 matched game/SDK/display groups across the five short periods were 2×. Because the driver was already choosing 2×, this run shows continuity through a cap edit, not that the low cap suppressed a higher chosen rate.
 
 A separate on/off/on run exercised the actual NR toggle. Successful NR source frames advanced from 2,416 to 2,694, stayed at 2,700 throughout the off window, and then advanced from 2,816 to 3,094 after re-enabling. Stationary board power followed 532.5 → 239.9 → 531.9 W (15 samples per window). Native Dynamic stayed on and all 835 matched static/motion groups displayed the expected 2×. The earlier test’s integer off request was rejected; these figures come from the corrected Boolean toggle and measured NR work.
+
+
+### Inputs owned by the game
+
+The following DX12 captures used the original game integration as the input, the actual Frayxel SDK as the producer and the existing Streamline output. The middle column counts only complete **3× groups** whose corrected physical display times all fall inside the sample window. The next column additionally requires an unambiguous native input, original resource owner, SDK and display chain. The two cohorts have slightly different window-edge coverage.
+
+| Game / actual input | Complete physical 3× groups | Full source-to-display matches | Display FPS / 1% low | Matched PCL samples |
+|---|---:|---:|---:|---:|
+| The Witcher 3 / native XeSS-FG | 164 | 163 | 103.94 / 85.29 | 24 |
+| The Witcher 3 / native FSR FG (FFX API) | 165 | 164 | 103.89 / 87.85 | 26 |
+| Like a Dragon: Infinite Wealth / native FSR 3.0 FG | 192 | 192 | 115.94 / 67.01 | 24 |
+
+The Witcher 3 probes verified the selected FG switch, while the native per-frame SDK events independently identified XeSS-FG versus FFX API. In Like a Dragon the native legacy FSR 3.0 callbacks, input ownership, Frayxel GPU completion and physical scan matched for all 192 base and 384 generated images. The first Like a Dragon run had native presents only. Those were not counted: the successful rerun followed the fix that retires actual Streamline callbacks independently of how many images ultimately reach the display.
+
+Captures: `w3fxxess3`, `w3fxfsrapi3x`, `lad8-product-v2`. These source-specific results do not certify a different game's integration or an untested GPU generation.
