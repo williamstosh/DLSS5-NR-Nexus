@@ -604,6 +604,32 @@ inline Json Snapshot(bool include_spatial = false) {
   if (!native_evaluate.is_null()) {
     state["edit_reuse"]["native_evaluate"] = std::move(native_evaluate);
   }
+  if (include_spatial && stage_source_api.load(std::memory_order_relaxed) == capability::Api::VULKAN) {
+    // The Vulkan query pool is tied to its native recording and submission,
+    // not to the DXGI timer rings. Poll never waits for a live recording.
+    auto& monitor = vk::spatial_monitor;
+    monitor.Poll(now);
+    const auto& sample = monitor.completed;
+    const auto& pass = sample.passes[0];
+    const bool current = FreshGpuSample(sample, now)
+        && sample.identity.configuration_generation == configuration
+        && sample.identity.source_generation == vk::configuration_facts.source_generation
+        && sample.identity.device_session == gpu_timers::device_session;
+    const auto& proof = monitor.recording;
+    state["vulkan_nr_gpu"] = {
+        {"pool_attempted", monitor.attempted}, {"pool_available", monitor.pool != VK_NULL_HANDLE},
+        {"recording_pending", proof != nullptr}, {"recording_submitted", proof != nullptr && proof->latest.load() != 0},
+        {"recording_retired", proof != nullptr && proof->recording_ended.load()},
+        {"recording_has_timestamps", monitor.pending.samples != 0},
+        {"completion", {{"current", current}, {"recorded_ns", current ? Json(sample.recorded_ns) : Json(nullptr)},
+            {"source_generation", current ? Json(sample.identity.source_generation) : Json(nullptr)},
+            {"path", current ? Json(sample.path) : Json(nullptr)},
+            {"output_size", current ? Json::array({sample.width, sample.height}) : Json(nullptr)},
+            {"model_size", current ? Json::array({pass.width, pass.height}) : Json(nullptr)},
+            {"model_request", current ? Json(pass.model) : Json(nullptr)},
+            {"total_us", current && sample.total_us != 0 ? Json(sample.total_us) : Json(nullptr)},
+            {"eval_us", current && sample.total_us != 0 ? Json(sample.eval_us) : Json(nullptr)}}}};
+  }
 #if defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
   const auto probe = fg_output_probe::CopySnapshot();
   const auto& native_probe = probe.native;

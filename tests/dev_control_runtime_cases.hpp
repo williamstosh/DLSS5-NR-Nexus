@@ -1883,6 +1883,40 @@
     runtime::stage_telemetry[1].last_evaluate = saved_evaluate;
   }
   {
+    namespace addon = renodx::addons::dlss5;
+    namespace timers = addon::gpu_timers;
+    const auto saved = addon::vk::spatial_monitor;
+    const auto saved_facts = addon::vk::configuration_facts;
+    const auto old_api = runtime::stage_source_api.exchange(addon::capability::Api::VULKAN);
+    const bool old_enabled = runtime::enabled.exchange(true);
+    auto& monitor = addon::vk::spatial_monitor;
+    monitor = {};
+    addon::vk::configuration_facts.source_generation = 487;
+    auto& completed = monitor.completed;
+    completed = {.total_us = 2030, .eval_us = 1800, .width = 3840, .height = 2160, .valid = true,
+        .state = timers::SampleState::VALID, .recorded_ns = runtime::SteadyNowNs()};
+    completed.measured_ns = completed.recorded_ns;
+    std::strcpy(completed.path, "present");
+    completed.identity.configuration_generation = runtime::configuration_generation.load();
+    completed.identity.device_session = timers::device_session;
+    completed.identity.source_generation = 487;
+    completed.passes[0] = {.id = 0, .model = 1, .width = 2573, .height = 1447, .state = timers::SampleState::VALID};
+    check(!control::Snapshot().contains("vulkan_nr_gpu"), "the ordinary DEV status remains compact");
+    const auto sample = control::Snapshot(true)["vulkan_nr_gpu"]["completion"];
+    check(sample["current"] && sample["total_us"] == 2030 && sample["eval_us"] == 1800
+            && sample["output_size"] == Json::array({3840, 2160})
+            && sample["model_size"] == Json::array({2573, 1447}),
+        "Vulkan spatial status exposes a distinct completed native timer and model grid");
+    ++addon::vk::configuration_facts.source_generation;
+    const auto stale = control::Snapshot(true)["vulkan_nr_gpu"]["completion"];
+    check(!stale["current"].get<bool>() && stale["total_us"].is_null(),
+        "a stale Vulkan source cannot provide a current GPU cost");
+    monitor = saved;
+    addon::vk::configuration_facts = saved_facts;
+    runtime::stage_source_api = old_api;
+    runtime::enabled = old_enabled;
+  }
+  {
     // Use the real selected monitor callback, not a separate rendering substitute.
     const bool saved_requested = runtime::monitor_requested.exchange(true);
     const bool saved_interactive = runtime::hud_overlay_open.exchange(false);
