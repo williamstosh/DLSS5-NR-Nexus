@@ -1,5 +1,9 @@
 # NR Nexus — User Guide / 玩家指南
 
+> **Versioned reference: v2.0.0.** The current player guide and compatibility tables are maintained in the [official Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki).
+>
+> **v2.0.0 版本存档。** 最新玩家手册及兼容性表请见[官方 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)。
+
 [English](#english) · [简体中文](#简体中文) · [README](../README.md)
 
 ## English

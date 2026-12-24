@@ -1,0 +1,225 @@
+# NR Nexus — Build and packaging / 构建与打包
+
+[English](#english) · [简体中文](#简体中文) · [Player Wiki / 玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
+
+This page documents the public source and build workflow for v2.0.0. See the Wiki for player installation.
+
+## English
+
+### Developer build
+
+For developers: use Windows x64, Git, PowerShell 7, Visual Studio 2022's C++
+tools **including CMake**, **MSVC 14.44**, and **Windows SDK 10.0.26100.0**.
+The shader toolchain needs FXC from that SDK, DXC 1.9.2602 or later and Slang
+2026.14.1 or later. The setup command below obtains the pinned DXC/Slang builds
+and copies the SDK's FXC; downloads and SHA-256 values are in
+[host/tools.lock.json](../host/tools.lock.json).
+
+```powershell
+git clone --branch dev https://github.com/williamstosh/RenoDX-DLSSNR-Nexus.git
+cd RenoDX-DLSSNR-Nexus
+pwsh ./tools/setup-build-tools.ps1
+pwsh ./tools/setup-host.ps1
+pwsh ./tools/setup-vulkan-headers.ps1
+pwsh ./tools/setup-temporal.ps1
+pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
+```
+
+On the development branch, use a D-drive checkout for the fixed temporal dependency preparation.
+[host/temporal-lock.json](../host/temporal-lock.json) pins the frame generation and optical flow inputs.
+The output is **`build/Release/renodx-dlss5.addon64`**. This checkout places the companion DLL and assets in **`build/Release/NR-Nexus/`**.
+
+The Windows ZIP includes the XeSS-FG Tensor Core component and the NVIDIA Streamline runtime. Tensor Core acceleration is on by default for compatible NVIDIA RTX systems, and Nexus recommends Streamline output where supported. The following steps are for local builds. Standard XeSS-FG uses the bundled Intel runtime and needs neither component. From your source checkout, run the setup for the mode you want. Tensor builds `xefg_cuda_layers.fatbin` locally from the project's CUDA source. Streamline extracts the **NVIDIA Streamline SDK 2.14.16** runtime (including DLSS-G and Reflex) and preserves its notices. To use an existing official Streamline ZIP, pass `-Archive <path>`.
+
+```powershell
+pwsh ./tools/setup-xefg-tensor.ps1
+pwsh ./tools/setup-xefg-streamline.ps1
+pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
+pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
+```
+
+For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. This checkout stages `NR-Nexus/xefg_cuda_layers.fatbin` and `NR-Nexus/streamline/`. A Windows ZIP built from this checkout includes both verified components directly from their setup directories. No separate staging step is needed for packaging.
+
+For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP. Use `-DlssNrArchivePath` to reuse a matching NR source archive.
+
+The example includes NVIDIA VFG and VSR using the same optional NVIDIA VFX wheel as the tag build. The packager checks the wheel's SHA-256 against [host/nvidia-vfg-lock.json](../host/nvidia-vfg-lock.json). Omit the wheel download and `-NvidiaVfgWheelPath` to package without both components.
+
+```powershell
+pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source
+$nrArchive = 'tmp/release-package/dlssnr-runtime.zip'
+if (-not (Test-Path -LiteralPath $nrArchive)) {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $nrArchive) -Force | Out-Null
+    $nr = (Get-Content -Raw host/dlssnr-runtime-lock.json | ConvertFrom-Json).archive
+    Invoke-WebRequest -Uri $nr.url -OutFile $nrArchive
+}
+$wheel = (Get-Content -Raw host/nvidia-vfg-lock.json | ConvertFrom-Json).wheel
+$wheelPath = Join-Path (Split-Path -Parent $nrArchive) $wheel.filename
+if (-not (Test-Path -LiteralPath $wheelPath)) {
+    Invoke-WebRequest -Uri $wheel.url -OutFile $wheelPath
+}
+pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive -NvidiaVfgWheelPath $wheelPath
+```
+
+For a local build without a ZIP, the wheel is optional at compile time. To stage VSR, extract `nvvfx/libs/nvngx_vsr.dll` from that wheel under `.local/temporal/nvidia-vfx-python-<wheel.version>/`, preserving the subfolders. Rerun `tools/build.ps1` as above. It checks the DLL's SHA-256 before copying it to `build/Release/NR-Nexus/`.
+
+The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. If the lock changes, run setup with a fresh `-WorkDirectory` and pass its `stage` subfolder to `tools/package.ps1` via `-ReShadePackageDirectory`. Keep companion files in their package layout when testing. The package includes the FG provider. DA2 is retained for source research only. `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` prepares its separately pinned test inputs.
+
+Run software regressions with `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`.
+Vulkan tests prepare pinned, SHA-256-checked public headers under `.local/`.
+`SoftwareOnly` compiles this native GPU case without running it; omit that switch
+to execute it. Software tests need no NGX SDK library; explicit native NGX cases
+require the SDK library and runtime paths. For the D3D11 final Present color
+regression, use the opt-in suite `dx11-present-native` with
+`-NativeReShadeHostPath`, `-NativeNgxSdkLibraryDirectory`, `-NativeNgxRuntimePath` and
+`-NativeNgxProjectIdPath`. Use a separate, project-owned full ReShade Add-on
+DLL, not a game installation.
+
+For an offscreen view of the production menu, run `pwsh ./tools/preview-ui.ps1`
+with a Python containing NumPy/Pillow (`-PythonExecutable <python.exe>`).
+Open `artifacts/ui-snapshots/latest/index.html` locally. Quick/Full previews,
+scene selection and checked documentation-image updates share the same ImGui
+capture source; see the [snapshot workflow](UI_SNAPSHOTS.md).
+
+[host/lock.json](../host/lock.json) pins RenoDX and its dependencies;
+[host/renodx-compat.patch](../host/renodx-compat.patch) supplies the required host
+interfaces. Setup fetches these public sources and links this checkout as
+`src/addons/dlss5`; an arbitrary upstream checkout is not a substitute.
+
+Shader discovery is limited to this project's `shaders/` directory; place new
+shaders there as well. Historical bytecode under `tmp/`, `build/` or other
+directories is excluded from the add-on's shader inputs. Root changes refresh
+that target's generated shader cache; repeated configuration preserves incremental outputs.
+After building, run
+`pwsh ./tests/run-shader-input-tests.ps1` to check input isolation, incremental
+updates and old-cache migration; no game or NVIDIA Runtime is required.
+If an older host reports a `CMakeLists.txt` compatibility-input mismatch, apply the new build entry from
+the project root:
+
+```powershell
+git -C .local/renodx apply --include=CMakeLists.txt (Resolve-Path host/renodx-compat.patch)
+```
+
+Replace `.local/renodx` for a custom host location. Newly initialized hosts
+already include this change.
+
+Setup creates new directories and refuses overwrites. On an initialized
+checkout, reuse the prepared host/tools and rerun the build. Existing shader
+tools can be supplied with `-ToolRoot <shader-tool-directory>`. For a different
+host location, use setup's `-HostRoot <new-directory>` and build's
+`-RenodxRoot <same-directory>`. Vendor SDK/runtime terms still apply; runtime
+DLLs, models and game assets are obtained separately.
+
+<a id="automated-builds-and-releases"></a>
+
+#### Versions and releases
+
+[version.h](../version.h) defines the add-on version; Git commits identify the source.
+`dev.N` and optional `rc.N` identify pre-releases. Use the [latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest) for installation;
+see [Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) for earlier stable and pre-release feature changes.
+[CI](../.github/workflows/ci.yml) checks source version and diff formatting on branches and PRs; full software release preflight runs locally. Version tags trigger the
+[release workflow](../.github/workflows/release.yml). It verifies a successful branch check on the identical source tree, builds cleanly from the tag, checks the version, development-diagnostic isolation, package and DLL/ZIP SHA-256, and prepares a release draft.
+After extracting the Windows ZIP, open `NR-Nexus-Guide·玩家指南.html` in your browser. It includes this README and the User Guide in English and Chinese, with images embedded. Online comparisons and downloads still need a connection. Find the licenses in `licenses/` and the package version in `NR-Nexus/VERSION.txt`.
+
+## 简体中文
+
+本文档说明 v2.0.0 公开源码的构建与打包流程，玩家安装使用见 Wiki。
+
+### 开发者构建
+
+开发者需准备 Windows x64、Git、PowerShell 7、Visual Studio 2022 C++ 工具
+（**含 CMake**）、**MSVC 14.44** 和 **Windows SDK 10.0.26100.0**。
+着色器工具链需要该 SDK 的 FXC、DXC 1.9.2602 或更新版本，以及 Slang 2026.14.1
+或更新版本。下列初始化命令获取固定版本的 DXC／Slang 并复制 SDK 的 FXC；
+下载地址及 SHA-256 固定于 [host/tools.lock.json](../host/tools.lock.json)。
+
+```powershell
+git clone --branch dev https://github.com/williamstosh/RenoDX-DLSSNR-Nexus.git
+cd RenoDX-DLSSNR-Nexus
+pwsh ./tools/setup-build-tools.ps1
+pwsh ./tools/setup-host.ps1
+pwsh ./tools/setup-vulkan-headers.ps1
+pwsh ./tools/setup-temporal.ps1
+pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
+```
+
+开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](../host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
+当前源码的产物为 **`build/Release/renodx-dlss5.addon64`**，配套 DLL 和资源位于 **`build/Release/NR-Nexus/`**。
+
+Windows 主包已包含 XeSS-FG 的 Tensor Core 组件和 NVIDIA Streamline 运行库。在兼容的 NVIDIA RTX 显卡上默认开启 Tensor Core 加速；支持 NVIDIA Streamline 输出时会优先推荐。下列步骤用于本地构建。普通 XeSS-FG 使用随包的 Intel 运行库，两者都不需要。在相应版本的源码目录按所需功能准备。Tensor 脚本从项目 CUDA 源码在本地编译 `xefg_cuda_layers.fatbin`。Streamline 脚本从 **NVIDIA Streamline SDK 2.14.16** 提取运行库（含 DLSS-G 和 Reflex）并保留许可文件。若已有官方 Streamline ZIP，可用 `-Archive <路径>` 指定。
+
+```powershell
+pwsh ./tools/setup-xefg-tensor.ps1
+pwsh ./tools/setup-xefg-streamline.ps1
+pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline
+pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
+```
+
+只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。当前源码会将组件放在 `NR-Nexus/xefg_cuda_layers.fatbin` 和 `NR-Nexus/streamline/`。从当前源码制作 Windows ZIP 时，打包脚本直接读取准备脚本核验过的两项组件，无需先手动放入构建目录。
+
+首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。已有相同的 NR 源归档时，可用 `-DlssNrArchivePath` 指定，无需重下。
+
+下面的示例与按 Tag 构建时使用同一个可选 NVIDIA VFX wheel，同时打包 NVIDIA VFG 和 VSR。打包脚本按 [host/nvidia-vfg-lock.json](../host/nvidia-vfg-lock.json) 核对 wheel 的 SHA-256。若无需这两个组件，可省略 wheel 下载步骤和 `-NvidiaVfgWheelPath` 参数。
+
+```powershell
+pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source
+$nrArchive = 'tmp/release-package/dlssnr-runtime.zip'
+if (-not (Test-Path -LiteralPath $nrArchive)) {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $nrArchive) -Force | Out-Null
+    $nr = (Get-Content -Raw host/dlssnr-runtime-lock.json | ConvertFrom-Json).archive
+    Invoke-WebRequest -Uri $nr.url -OutFile $nrArchive
+}
+$wheel = (Get-Content -Raw host/nvidia-vfg-lock.json | ConvertFrom-Json).wheel
+$wheelPath = Join-Path (Split-Path -Parent $nrArchive) $wheel.filename
+if (-not (Test-Path -LiteralPath $wheelPath)) {
+    Invoke-WebRequest -Uri $wheel.url -OutFile $wheelPath
+}
+pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive -NvidiaVfgWheelPath $wheelPath
+```
+
+只在本地编译时无需 wheel。如要直接在构建目录部署 VSR，请从上述 wheel 中将 `nvvfx/libs/nvngx_vsr.dll` 按原有子目录解压到 `.local/temporal/nvidia-vfx-python-<wheel.version>/`，再按前文命令运行 `tools/build.ps1`。脚本核对 DLL 的 SHA-256 后，将它放入 `build/Release/NR-Nexus/`。
+
+准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。锁定输入变化时，可用 `-WorkDirectory` 指定新目录运行准备命令，再通过 `-ReShadePackageDirectory` 将其 `stage` 子目录传给 `tools/package.ps1`。测试时保持包内伴随文件布局。包内含 FG 组件。DA2 仅保留源码供研究，可用 `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` 准备独立锁定的测试输入。
+
+软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
+Vulkan 测试会在 `.local/` 准备固定且校验 SHA-256 的公开头文件；`SoftwareOnly`
+只编译该原生 GPU 用例，省略此开关才能运行。软件测试不需要 NGX SDK 库，
+显式原生 NGX 用例才需要指定 SDK 库及 Runtime。D3D11 最终 Present 画面回归用例
+`dx11-present-native` 需显式选择，并指定 `-NativeReShadeHostPath`、
+`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxProjectIdPath`；
+请使用项目内独立的 ReShade 完整 Add-on DLL，不直接使用游戏内安装文件。
+
+开发时可用 `pwsh ./tools/preview-ui.ps1` 离屏查看生产菜单，Python 需 NumPy／Pillow
+（可传 `-PythonExecutable <python.exe>`）。直接打开 `artifacts/ui-snapshots/latest/index.html`。
+Quick／Full、指定场景及经检查的文档配图更新共用真实 ImGui 捕获，见[快照工作流](UI_SNAPSHOTS.md)。
+
+[host/lock.json](../host/lock.json) 固定 RenoDX 宿主及依赖，
+[host/renodx-compat.patch](../host/renodx-compat.patch) 补齐所需宿主接口。
+初始化获取这些公开源码，并将本仓库链接为 `src/addons/dlss5`；
+任意上游检出不能直接替代兼容宿主。
+
+构建只从本项目的 `shaders/` 发现着色器输入，新增 Shader 也应放在该目录。
+`tmp/`、`build/` 和其他目录中的历史字节码不会参与插件着色器构建。
+首次接管或更换输入根时会自动重建该目标的生成 Shader 缓存，同根重配保留增量产物。
+完成构建后，可运行 `pwsh ./tests/run-shader-input-tests.ps1` 检查输入隔离、增量更新和旧缓存迁移；无需游戏或 NVIDIA Runtime。
+若旧宿主在构建时提示 `CMakeLists.txt` 兼容输入不匹配，可从项目根目录补上新增的构建入口：
+
+```powershell
+git -C .local/renodx apply --include=CMakeLists.txt (Resolve-Path host/renodx-compat.patch)
+```
+
+自定义宿主位置时替换命令中的 `.local/renodx`；新初始化的宿主已包含该改动。
+
+初始化仅创建新目录，拒绝覆盖。已初始化的检出复用现有宿主／工具，只需重新构建；
+也可用 `-ToolRoot <shader-tool-directory>` 指定现有着色器工具。
+自定义宿主位置时，向初始化传 `-HostRoot <new-directory>`，向构建传
+`-RenodxRoot <same-directory>`。厂商 SDK／Runtime 仍适用各自许可，
+Runtime DLL、模型和游戏资源另行获取。
+
+<a id="自动构建与发布"></a>
+
+#### 版本与发布
+
+[version.h](../version.h) 定义插件版本，Git Commit 标识源码。`dev.N` 和可选的 `rc.N` 为预发布版本；
+安装以[最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)为准；较早正式版与预发布的功能变化统一查阅 [Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases)。
+[CI](../.github/workflows/ci.yml) 在分支和 PR 上检查源码版本与改动格式，完整软件发布预检在本地完成。版本 Tag 触发[发布工作流](../.github/workflows/release.yml)，核对同一完整源码树的分支检查后，按 Tag 干净构建，检查版本、开发诊断隔离、安装包及 DLL／ZIP SHA-256，再准备发布草稿。
+解压 Windows 主包后，双击 `NR-Nexus-Guide·玩家指南.html`，即可离线阅读中英文 README 和玩家指南，配图已内嵌。在线对比和下载仍需联网。许可文件在 `licenses/`，版本记录在 `NR-Nexus/VERSION.txt`。
