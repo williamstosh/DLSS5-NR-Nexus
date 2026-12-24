@@ -421,8 +421,9 @@ void RunBakedGuiFrontend() {
   Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer)))
             && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader)))
             && SUCCEEDED(gpu.queue->Signal(producer.Get(), 1)), "actual host GUI producer receipt");
-  Check(!dxgi::PublishHostGuiDx12(ticket, {.draw = draw, .clean_fx = clean.Get(), .layer = layer.Get(),
-            .producer_fence = producer.Get(), .reader_fence = reader.Get(), .value = 1}),
+  const backend::HostGuiFrameDx12 gui{.draw = draw, .clean_fx = clean.Get(), .layer = layer.Get(),
+            .producer_fence = producer.Get(), .reader_fence = reader.Get(), .value = 1};
+  Check(!dxgi::PublishHostGuiDx12(ticket, &gui),
         "the baked-color owner does not acquire a separate GUI read lease");
   // The ordinary draw has written distinct player-visible pixels into B.
   std::vector<uint8_t> composed(desc.Width * desc.Height * 4u, 0x40);
