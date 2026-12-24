@@ -1949,8 +1949,14 @@
               && reset["draw_wall_ns"] == 0 && reset["draw_thread_cpu_100ns"] == 0
               && reset["draw_thread_cycles"] == 0 && reset["missed_samples"] == 0,
           "a pure headless arm records no render-call cost");
+    const auto old_path = command("start", "private_gui");
+    check(old_path["ok"] && old_path["probe"]["mode"] == "private_gui"
+              && renodx::addons::dlss5::host_gui_dx11::force_private_layer.load(),
+          "private GUI arm holds only the host layer borrow off");
+    check(frame() > headless_vertices && command("status")["probe"]["draw_frames"] == 1,
+          "private GUI arm still emits the complete monitor");
     const auto stopped = command("stop")["probe"];
-    check(stopped["enabled"] == false && stopped["mode"] == "normal" && stopped["frames"] == 1,
+    check(stopped["enabled"] == false && stopped["mode"] == "normal" && stopped["frames"] == 1 && !renodx::addons::dlss5::host_gui_dx11::force_private_layer.load(),
           "stop returns to normal draw and preserves the final receipt");
     check(frame() > headless_vertices && command("status")["probe"] == stopped,
           "normal ImGui rendering resumes without continued measurement");

@@ -325,8 +325,8 @@ class Client:
         if action not in ('start', 'set', 'status', 'stop', 'reset'):
             raise ValueError('Unknown monitor render probe action')
         if action in ('start', 'set'):
-            if mode not in ('normal', 'no_draw'):
-                raise ValueError('start/set require mode normal or no_draw')
+            if mode not in ('normal', 'no_draw', 'private_gui'):
+                raise ValueError('start/set require mode normal, no_draw or private_gui')
         elif mode is not None:
             raise ValueError('mode applies only to start/set')
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout

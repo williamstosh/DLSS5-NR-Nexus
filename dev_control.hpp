@@ -685,7 +685,7 @@ inline Json Execute(const Json& request) {
     const bool change_mode = *action == "start" || *action == "set";
     if (change_mode) {
       if (request.size() != 4 || mode == request.end() || !mode->is_string()
-          || (*mode != "normal" && *mode != "no_draw")) return response;
+          || (*mode != "normal" && *mode != "no_draw" && *mode != "private_gui")) return response;
     } else if (request.size() != 3 || (*action != "status" && *action != "stop" && *action != "reset")) {
       return response;
     }
@@ -702,7 +702,8 @@ inline Json Execute(const Json& request) {
       return response;
     }
     if (change_mode) {
-      requested_mode = (*mode == "no_draw" ? MonitorRenderProbeMode::NO_DRAW : MonitorRenderProbeMode::NORMAL);
+      requested_mode = (*mode == "no_draw" ? MonitorRenderProbeMode::NO_DRAW
+          : *mode == "private_gui" ? MonitorRenderProbeMode::PRIVATE_GUI : MonitorRenderProbeMode::NORMAL);
     } else if (*action == "stop") {
       requested_mode = MonitorRenderProbeMode::OFF;
     }
@@ -711,6 +712,8 @@ inline Json Execute(const Json& request) {
       probe.missed_samples.store(0, std::memory_order_relaxed);
     }
     if (*action != "status") {
+      host_gui_dx11::force_private_layer.store(requested_mode == MonitorRenderProbeMode::PRIVATE_GUI,
+          std::memory_order_release);
       probe.control.store(((previous & ~uint64_t{3}) + 4) | static_cast<uint64_t>(requested_mode), std::memory_order_release);
     }
     const auto totals = probe.totals;
@@ -720,7 +723,12 @@ inline Json Execute(const Json& request) {
     response["status"] = (*action == "status" ? "observed" : "applied");
     response["reason"] = "monitor_render_probe";
     response["probe"] = {{"enabled", requested_mode != MonitorRenderProbeMode::OFF},
-        {"mode", requested_mode == MonitorRenderProbeMode::NO_DRAW ? "no_draw" : "normal"},
+        {"mode", requested_mode == MonitorRenderProbeMode::NO_DRAW ? "no_draw"
+            : requested_mode == MonitorRenderProbeMode::PRIVATE_GUI ? "private_gui" : "normal"},
+        {"direct_layer_draws", host_gui_dx11::direct_layer_draws.load(std::memory_order_relaxed)},
+        {"private_layer_draws", host_gui_dx11::private_layer_draws.load(std::memory_order_relaxed)},
+        {"direct_layer_captures", host_gui_dx11::direct_layer_captures.load(std::memory_order_relaxed)},
+        {"direct_layer_composites", host_gui_dx11::direct_layer_composites.load(std::memory_order_relaxed)},
         {"monitor_requested", monitor_requested.load()}, {"frames", totals.frames},
         {"draw_frames", totals.draw_frames}, {"skipped_frames", totals.skipped_frames},
         {"prep_wall_ns", totals.prep_wall_ns}, {"draw_wall_ns", totals.draw_wall_ns},

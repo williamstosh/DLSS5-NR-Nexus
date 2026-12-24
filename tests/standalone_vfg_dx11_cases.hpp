@@ -928,7 +928,16 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
       .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0},
       .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET};
   ComPtr<ID3D11Texture2D> layer;
-  Check(device->CreateTexture2D(&layer_desc, nullptr, &layer) == S_OK, "DX11 VFG prepares a separate GUI texture");
+  ComPtr<ID3D11RenderTargetView> layer_target;
+  Check(device->CreateTexture2D(&layer_desc, nullptr, &layer) == S_OK
+            && device->CreateRenderTargetView(layer.Get(), nullptr, &layer_target) == S_OK,
+        "DX11 VFG prepares a separate GUI texture");
+  backend::HostGuiLayerDx11 unavailable;
+  Check(NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr)
+            && !NexusTemporalAcquireHostGuiLayerFrontendDx11(frontend.Get(), application.Get(), &unavailable)
+            && unavailable.cookie == 0 && unavailable.layer == nullptr && unavailable.target == nullptr && unavailable.view == nullptr,
+        "DX11 VFG the first host GUI draw uses the private layer");
+  context->ClearRenderTargetView(layer_target.Get(), pre_effects.data());
   context->ClearRenderTargetView(view.Get(), final_color.data());
   Check(NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), application.Get(), layer.Get())
             && fence_context->Wait(gate11.Get(), 1) == S_OK,
@@ -960,6 +969,161 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
             && test.input_read->GetCompletedValue() == 1,
         "DX11 VFG finishes the real B after releasing its gate");
   expect_closed_color(PACKED_BLUE);
+
+  if (metadata_prepare) {
+    struct Loan {
+      uint64_t cookie = 0;
+      ComPtr<ID3D11Texture2D> layer;
+      ComPtr<ID3D11RenderTargetView> target;
+      ComPtr<ID3D11ShaderResourceView> view;
+    };
+    const auto acquire = [&] {
+      backend::HostGuiLayerDx11 output;
+      const bool obtained = NexusTemporalAcquireHostGuiLayerFrontendDx11(frontend.Get(), application.Get(), &output);
+      Loan loan{.cookie = output.cookie};
+      loan.layer.Attach(output.layer);
+      loan.target.Attach(output.target);
+      loan.view.Attach(output.view);
+      if (obtained) {
+        Check(loan.cookie != 0 && loan.layer != nullptr && loan.target != nullptr && loan.view != nullptr,
+              "DX11 VFG acquire transfers three valid shared-layer views");
+      } else {
+        Check(loan.cookie == 0 && loan.layer == nullptr && loan.target == nullptr && loan.view == nullptr,
+              "DX11 VFG refused acquire transfers no references");
+      }
+      return loan;
+    };
+    Check(NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr), "DX11 VFG direct GUI observe");
+    auto direct = acquire();
+    Check(direct.cookie != 0 && acquire().cookie == 0
+              && !NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), application.Get(), layer.Get()),
+          "DX11 VFG exactly one owner may write the existing shared layer");
+    ComPtr<ID3D11Resource> render_resource, sample_resource;
+    direct.target->GetResource(&render_resource);
+    direct.view->GetResource(&sample_resource);
+    D3D11_TEXTURE2D_DESC direct_description{};
+    direct.layer->GetDesc(&direct_description);
+    Check(render_resource.Get() == direct.layer.Get() && sample_resource.Get() == direct.layer.Get(),
+          "DX11 VFG direct GUI target and sample view refer to one texture");
+    Check(direct_description.Width == 8 && direct_description.Height == 8
+              && direct_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && direct_description.SampleDesc.Count == 1
+              && direct_description.ArraySize == 1 && direct_description.MipLevels == 1,
+          "DX11 VFG direct render target is the exact full-size FP16 shared image");
+    auto* const shared_ui = test.prepared.ui;
+    context->ClearRenderTargetView(view.Get(), final_color.data());
+    constexpr std::array gui_color{0.f, 0.5f, 0.f, 0.5f};
+    context->ClearRenderTargetView(direct.target.Get(), gui_color.data());
+    Check(!NexusTemporalCaptureBorrowedHostGuiFrontendDx11(frontend.Get(), application.Get(), direct.layer.Get(), nullptr,
+                                                           direct.cookie + 1)
+              && !NexusTemporalCaptureBorrowedHostGuiFrontendDx11(frontend.Get(), application.Get(), layer.Get(), nullptr,
+                                                                 direct.cookie)
+              && NexusTemporalCaptureBorrowedHostGuiFrontendDx11(frontend.Get(), application.Get(), direct.layer.Get(), nullptr,
+                                                                direct.cookie),
+          "DX11 VFG direct capture requires the exact writer and texture");
+
+    // A real D3D11 read of the shared GUI (the host composite's dependency)
+    // follows Capture. The D3D12 owner's input fence must not bypass it.
+    auto staging_description = layer_desc;
+    staging_description.Usage = D3D11_USAGE_STAGING;
+    staging_description.BindFlags = 0;
+    staging_description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> compositor_read;
+    Check(device->CreateTexture2D(&staging_description, nullptr, &compositor_read) == S_OK,
+          "DX11 VFG direct compositor read fixture");
+    const auto signal_composite = [](ID3D12Fence* fence) { fence->Signal(2); };
+    const std::unique_ptr<ID3D12Fence, decltype(signal_composite)> release_composite(gate12.Get(), signal_composite);
+    test.input_read.Reset();
+    test.base_read.Reset();
+    Check(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&test.input_read)) == S_OK
+              && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&test.base_read)) == S_OK
+              && fence_context->Wait(gate11.Get(), 2) == S_OK,
+          "DX11 VFG holds the direct host composite after clean capture");
+    context->CopyResource(compositor_read.Get(), direct.layer.Get());
+    context->ClearRenderTargetView(view.Get(), repaint.data());
+    Check(NexusTemporalReleaseHostGuiLayerFrontendDx11(frontend.Get(), direct.cookie, true)
+              && !NexusTemporalReleaseHostGuiLayerFrontendDx11(frontend.Get(), direct.cookie, true)
+              && frontend->Present(0, 0) == S_OK && test.prepared.ui == shared_ui
+              && test.prepared.producer_value < test.source.producer_value
+              && test.prepared.final_color != test.prepared.complete_base
+              && test.input_read->SetEventOnCompletion(1, input_ready.get()) == S_OK
+              && WaitForSingleObject(input_ready.get(), 25) == WAIT_TIMEOUT
+              && test.base_read->GetCompletedValue() == 0,
+          "DX11 VFG publishes a direct GUI only after the actual D3D11 composite commands");
+    Check(NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr) && acquire().cookie == 0,
+          "DX11 VFG pending D3D12 reader declines direct writer without waiting");
+    Check(gate12->Signal(2) == S_OK && WaitForSingleObject(input_ready.get(), 1000) == WAIT_OBJECT_0,
+          "DX11 VFG direct consumer reaches its producer after the host composite");
+    expect_closed_color(PACKED_BLUE);
+    auto* const clean = test.prepared.final_color;
+    auto clean_transfer = gpu->CreateTextureTransfer(clean);
+    auto ui_transfer = gpu->CreateTextureTransfer(shared_ui);
+    gpu->Transition(clean, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu->RecordTextureReadback(clean, clean_transfer);
+    gpu->Transition(clean, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu->Transition(shared_ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu->RecordTextureReadback(shared_ui, ui_transfer);
+    gpu->Transition(shared_ui, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu->Submit();
+    const auto clean_pixels = gpu->ReadTexture(clean_transfer);
+    const auto ui_pixels = gpu->ReadTexture(ui_transfer);
+    constexpr std::array<uint16_t, 4> gui_half{0, 0x3800, 0, 0x3800};
+    Check(clean_pixels.size() == 64 * sizeof(PACKED_GREEN) && ui_pixels.size() == 64 * sizeof(gui_half),
+          "DX11 VFG direct clean and FP16 GUI readback extents");
+    for (size_t pixel = 0; pixel < 64; ++pixel) {
+      Check(std::memcmp(clean_pixels.data() + pixel * sizeof(PACKED_GREEN), &PACKED_GREEN, sizeof(PACKED_GREEN)) == 0
+                && std::memcmp(ui_pixels.data() + pixel * sizeof(gui_half), gui_half.data(), sizeof(gui_half)) == 0,
+            "DX11 VFG direct shared layer and pre-composite clean are bit exact on D3D12");
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(context->Map(compositor_read.Get(), 0, D3D11_MAP_READ, 0, &mapped) == S_OK,
+          "DX11 VFG host's actual D3D11 GUI read has retired");
+    bool exact_host_read = true;
+    for (size_t y = 0; y < 8; ++y) {
+      const auto* row = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+      for (size_t x = 0; x < 8; ++x) {
+        exact_host_read &= std::memcmp(row + x * sizeof(gui_half), gui_half.data(), sizeof(gui_half)) == 0;
+      }
+    }
+    context->Unmap(compositor_read.Get(), 0);
+    Check(exact_host_read, "DX11 VFG both APIs consumed the same exact FP16 GUI");
+
+    auto cancelled = acquire();
+    Check(cancelled.cookie != 0 && cancelled.layer == direct.layer
+              && !NexusTemporalReleaseHostGuiLayerFrontendDx11(frontend.Get(), direct.cookie, true)
+              && NexusTemporalCaptureBorrowedHostGuiFrontendDx11(frontend.Get(), application.Get(), cancelled.layer.Get(), nullptr,
+                                                                cancelled.cookie)
+              && !NexusTemporalReleaseHostGuiLayerFrontendDx11(frontend.Get(), cancelled.cookie, false)
+              && frontend->Present(0, 0) == S_OK && test.prepared.ui == nullptr
+              && test.prepared.final_color == test.prepared.complete_base,
+          "DX11 VFG abandoned direct capture delivers only complete B and rejects old cookies");
+    gpu->Submit();
+    Check(NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr), "DX11 VFG new attempt after abandonment");
+    auto stale = acquire();
+    Check(stale.cookie != 0 && NexusTemporalCaptureBorrowedHostGuiFrontendDx11(frontend.Get(), application.Get(),
+                                                                               stale.layer.Get(), nullptr, stale.cookie),
+          "DX11 VFG cancelled writer does not permanently reserve the shared layer");
+    current.Reset();
+    view.Reset();
+    application.Reset();
+    physical_buffer.Reset();
+    Check(frontend->ResizeBuffers(2, 8, 8, FORMAT, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == S_OK
+              && frontend->GetBuffer(0, IID_PPV_ARGS(&application)) == S_OK
+              && NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr)
+              && acquire().cookie == 0
+              && !NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), application.Get(), layer.Get())
+              && !NexusTemporalReleaseHostGuiLayerFrontendDx11(frontend.Get(), stale.cookie, true),
+          "DX11 VFG resize retains resource ownership until the old writer ends but abandons old publication");
+    auto renewed = acquire();
+    Check(renewed.cookie != 0 && renewed.layer == stale.layer
+              && !NexusTemporalReleaseHostGuiLayerFrontendDx11(frontend.Get(), renewed.cookie, true),
+          "DX11 VFG retained shared layer can be borrowed again under the new generation");
+    application.Reset();
+    Check(frontend->ResizeBuffers(2, 16, 8, FORMAT, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == S_OK
+              && frontend->GetBuffer(0, IID_PPV_ARGS(&application)) == S_OK
+              && NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr) && acquire().cookie == 0,
+          "DX11 VFG new shared-layer extent returns to the first-capture private route");
+    std::cout << "PASS DX11 VFG direct host GUI shared-layer ownership and composite ordering evidence=WARP+MOCK\n";
+  }
 
   UINT physical_presents = 0;
   Check(test.physical->GetLastPresentCount(&physical_presents) == S_OK && physical_presents == 0,
