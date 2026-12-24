@@ -106,6 +106,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
 #endif
   }
   // This optional lane cannot make the add-on fail to initialize.
+  nr::internal::RefreshNvidiaStreamlineUnlock(true);
   nr::internal::frame_contract_writer.Start(reshade_module);
   return true;
 }
@@ -127,6 +128,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
     nr::internal::OnTemporalHostUnload();
     nr::internal::vk::StopPresentWindowAcceptedOutputSampling();
     nr::update::OnHostUnload();
+    nr::internal::ShutdownNvidiaStreamlineUnlock();
   }
   nr::internal::vk::UnregisterDeviceEvents();
   if (!terminating) nr::internal::vk::UninstallContextHooks();

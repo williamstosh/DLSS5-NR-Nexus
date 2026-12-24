@@ -161,6 +161,7 @@
 #include "host_gui_dx11.hpp"
 #include "host_gui_dx12.hpp"
 #include "temporal/dynamic_fg_policy.hpp"
+#include "temporal/nvidia_streamline_unlock.hpp"
 #include "temporal/standalone_vfg_async_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
 #include "temporal/standalone_dlss_mfg.hpp"
@@ -4956,6 +4957,28 @@ inline void Log(reshade::log::level level, const std::string& message) {
   const ColdCpuTraceScope cold_trace("Log.emit_callback_output");
 #endif
   reshade::log::message(level, (NR_NEXUS_NAME ": " + message).c_str());
+}
+
+inline void RefreshNvidiaStreamlineUnlock(bool initialize) {
+  namespace unlock = temporal_backend::nvidia_unlock;
+  if (initialize) {
+    static std::atomic_bool sink_installed{false};
+    if (!sink_installed.exchange(true, std::memory_order_acq_rel)) {
+      unlock::SetLogSink(+[](bool warning, const char* message) noexcept {
+        try {
+          Log(warning ? reshade::log::level::warning : reshade::log::level::info,
+              message != nullptr ? message : "Streamline MFG unlock: no detail");
+        } catch (...) {
+        }
+      });
+    }
+    unlock::Initialize();
+  }
+  if (unlock::LogPending()) unlock::FlushLog();
+}
+
+inline void ShutdownNvidiaStreamlineUnlock() {
+  temporal_backend::nvidia_unlock::Shutdown();
 }
 
 // The legacy scalar readers receive only a current complete StageGroup cost
@@ -30359,6 +30382,7 @@ inline void OnHostPresentTail(reshade::api::command_queue*, reshade::api::swapch
 inline void OnInitDevice(reshade::api::device* device) {
   const bool d3d12_device =
       device != nullptr && device->get_api() == reshade::api::device_api::d3d12;
+  RefreshNvidiaStreamlineUnlock(true);
   if (device != nullptr && !bridge_creating_device
       && !present_fx::tail_registered.load(std::memory_order_acquire)) {
     std::scoped_lock lock(present_fx::tail_registration_mutex);
@@ -30500,6 +30524,7 @@ inline void OnInitDevice(reshade::api::device* device) {
 // foreign tool's present callback can evaluate.  Under DX11Source=off the
 // first D3D12 swapchain also runs the device half held back at init_device.
 inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/) {
+  RefreshNvidiaStreamlineUnlock(false);
   ConfigureOrdinaryPresentOwner();
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);
   if (!temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) fg::native_options::Poll();
@@ -34116,6 +34141,7 @@ inline void OnPresent(
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
   if (shutting_down.load(std::memory_order_acquire)) return;
+  RefreshNvidiaStreamlineUnlock(false);
   const auto api = (swapchain != nullptr && swapchain->get_device() != nullptr
       ? swapchain->get_device()->get_api() : reshade::api::device_api{});
   if (api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12) {

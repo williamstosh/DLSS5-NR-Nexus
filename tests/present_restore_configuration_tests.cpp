@@ -30,6 +30,7 @@
 
 #include <dlssnr.hpp>
 #include "native_streamline_capability_cases.hpp"
+#include "nvidia_streamline_unlock_cases.hpp"
 
 #define NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
 #include "adaptive_ui_cases.hpp"
@@ -493,6 +494,7 @@ int main(int argc, char** argv) {
     runtime::LoadConfiguration();
     if (test_case == "fg-route-selection") {
       native_streamline_capability_cases::Run(Check);
+      nvidia_streamline_unlock_cases::RunPolicy(Check);
       namespace cfg = renodx::addons::dlss5::fg_route_config;
       namespace rec = renodx::addons::dlss5::fg_route_recommendation;
       namespace demand = renodx::addons::dlss5::fg_route_demand;

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../temporal/xefg_streamline_host.hpp"
+#include "../temporal/nvidia_streamline_unlock.hpp"
 #include "../temporal/standalone_vfg_display_vrr.hpp"
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
 #include "xefg_streamline_provider_hooks.hpp"
@@ -29,13 +30,84 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using namespace renodx::addons::dlss5::temporal_backend;
 namespace host = standalone_xefg::streamline;
+namespace nvidia_unlock = renodx::addons::dlss5::temporal_backend::nvidia_unlock;
 
 constexpr UINT WIDTH = 1280;
 constexpr UINT HEIGHT = 720;
 constexpr UINT BUF_COUNT = 3;
 std::atomic_uint32_t sdk_errors{0};
 
-int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, bool color_only, bool rate_sweep) {
+void PrintUnlockStatus(const char* stage, uint32_t maximum, bool dynamic_supported, bool dynamic_known) {
+  const auto status = nvidia_unlock::Snapshot();
+  std::printf("unlock %s platform=%d ada_only=%d notification=%d provider=%u/%u plugin=%u/%u temporal=%u/%u "
+              "unrestored=%d host_max=%u dynamic=%d/%d\n",
+      stage, status.initialized ? 1 : 0, status.ada_only ? 1 : 0, status.notification_registered ? 1 : 0,
+      status.provider_patched, status.provider_rejected, status.plugin_patched, status.plugin_rejected,
+      status.midpoint_patched, status.midpoint_failed, status.unrestored ? 1 : 0, maximum,
+      dynamic_supported ? 1 : 0, dynamic_known ? 1 : 0);
+}
+
+void PrintUnlockModules() {
+  const uint32_t trace_count = nvidia_unlock::ModuleTraceCount();
+  for (uint32_t index = 0; index < trace_count; ++index) {
+    nvidia_unlock::detail::ModuleTrace trace;
+    if (!nvidia_unlock::ModuleTraceAt(index, trace)) continue;
+    std::printf("unlock trace[%u] base=%p kind=%s outcome=%s stage=%u path=%ls\n", index,
+        reinterpret_cast<const void*>(trace.base), trace.kind == 1 ? "provider" : "plugin",
+        trace.outcome == 1 ? "patched" : trace.outcome == 2 ? "rejected" : trace.outcome == 3 ? "unloaded" : "pending",
+        static_cast<unsigned>(trace.stage), trace.path_length != 0 ? trace.path : L"-");
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<const void*>(trace.base), &memory, sizeof(memory)) == sizeof(memory)
+        && memory.AllocationBase == reinterpret_cast<const void*>(trace.base) && memory.State == MEM_COMMIT
+        && memory.Type == MEM_IMAGE) {
+      const auto* bytes = reinterpret_cast<const uint8_t*>(trace.base);
+      if (trace.kind == 1) {
+        std::printf("unlock trace-bytes[%u] arch1_sdk=%02X arch1_ota=%02X gate_sdk=%02X%02X gate_ota=%02X%02X\n",
+            index, bytes[0x16952u + 2u], bytes[0x16962u + 2u], bytes[0x626B2u + 2u], bytes[0x626B2u + 3u],
+            bytes[0x626D2u + 2u], bytes[0x626D2u + 3u]);
+      } else {
+        std::printf("unlock trace-bytes[%u] ceiling=%02X\n", index, bytes[0x59602u + 9u]);
+      }
+    } else {
+      std::printf("unlock trace-bytes[%u] unmapped\n", index);
+    }
+  }
+  const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+  if (snapshot == INVALID_HANDLE_VALUE) return;
+  MODULEENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  wchar_t path[1024]{};
+  if (Module32FirstW(snapshot, &entry)) {
+    do {
+      const DWORD length = GetModuleFileNameW(entry.hModule, path, static_cast<DWORD>(std::size(path)));
+      if (length == 0 || length >= std::size(path)) continue;
+      const std::wstring_view view(path, length);
+      if (view.find(L"nvngx") == std::wstring_view::npos && view.find(L"NGX") == std::wstring_view::npos
+          && view.find(L"dlss_g") == std::wstring_view::npos && view.find(L"dlssg") == std::wstring_view::npos) continue;
+      std::printf("unlock module base=%p size=%u path=%ls\n", static_cast<void*>(entry.modBaseAddr),
+                  entry.modBaseSize, path);
+      if (view.find(L"\\models\\dlssg\\") != std::wstring_view::npos && entry.modBaseSize == 7618560) {
+        const auto* image = reinterpret_cast<const uint8_t*>(entry.modBaseAddr);
+        uint64_t fatbin = 0, fatbin_field = 0;
+        std::memcpy(&fatbin_field, image + 0x6765F8, sizeof(fatbin_field));
+        std::memcpy(&fatbin, image + 0x6A2A20 + 8, sizeof(fatbin));
+        std::printf("unlock provider-bytes sdk(arch1=%02X arch2=%02X gate=%02X%02X) "
+                    "ota(arch1=%02X arch2=%02X gate=%02X%02X) fatbin_field=%p fatbin=%p\n",
+                    image[0x16952 + 2], image[0x36395 + 1], image[0x626B2 + 2], image[0x626B2 + 3],
+                    image[0x16962 + 2], image[0x363B5 + 1], image[0x626D2 + 2], image[0x626D2 + 3],
+                    reinterpret_cast<const void*>(fatbin_field), reinterpret_cast<const void*>(image + 0x6A2A20));
+      }
+      if (view.find(L"sl_dlss_g_") != std::wstring_view::npos && entry.modBaseSize == 643072) {
+        const auto* image = reinterpret_cast<const uint8_t*>(entry.modBaseAddr);
+        std::printf("unlock plugin-bytes ceiling=%02X\n", image[0x59602 + 9]);
+      }
+    } while (Module32NextW(snapshot, &entry));
+  }
+  CloseHandle(snapshot);
+}
+
+int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, bool color_only, bool rate_sweep,
+        bool unlock) {
   const auto check = [](HRESULT hr, const char* name) {
     if (FAILED(hr)) {
       std::fprintf(stderr, "%s HRESULT=%08X\n", name, static_cast<unsigned>(hr));
@@ -88,6 +160,14 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
   host::Host source;
   ComPtr<IDXGISwapChain1> swapchain;
   const bool ngx_loaded = GetModuleHandleW(L"_nvngx.dll") != nullptr;
+  if (unlock) {
+    nvidia_unlock::SetLogSink(+[](bool warning, const char* message) noexcept {
+      std::fprintf(stderr, "unlock %s: %s\n", warning ? "warning" : "info", message != nullptr ? message : "");
+    });
+    nvidia_unlock::Initialize();
+    nvidia_unlock::FlushLog();
+    PrintUnlockStatus("before_create", 0, false, false);
+  }
   const auto created = source.Create(directory, factory.Get(), queue.Get(), window.get(), &desc, nullptr, nullptr,
       &swapchain, +[](sl::LogType type, const char* message) {
         if (type == sl::LogType::eError) ++sdk_errors;
@@ -98,6 +178,11 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
   std::printf("host hr=%08X stage=%s sl=%d max=%u thread=%lu\n", static_cast<unsigned>(created),
       source.LastStage(), static_cast<int>(source.LastResult()), source.MaximumInterpolations(), GetCurrentThreadId());
   std::printf("ngx_loaded before_create=%d after_create=%d\n", ngx_loaded, GetModuleHandleW(L"_nvngx.dll") != nullptr);
+  if (unlock) {
+    nvidia_unlock::FlushLog();
+    PrintUnlockStatus("after_create", source.MaximumInterpolations(), source.SupportsDynamic(), source.KnowsDynamicSupport());
+    PrintUnlockModules();
+  }
   if (FAILED(created) || !host::Host::Owned() || source.MaximumInterpolations() < 3) return 3;
   if (color_only) check(source.PrepareColorOnly(), "PrepareColorOnly");
   const auto luid = device->GetAdapterLuid();
@@ -553,13 +638,21 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
 
 int wmain(int argc, wchar_t** argv) {
   if (argc < 2) return 1;
-  bool visible = false, debug = false, color_only = false, rate_sweep = false;
+  bool visible = false, debug = false, color_only = false, rate_sweep = false, unlock = false;
   for (int i = 2; i < argc; ++i) {
     const std::wstring_view option(argv[i]);
     if (option == L"--foreground") {
       visible = true;
     } else if (option == L"--debug") {
       debug = true;
+    } else if (option == L"--unlock") {
+      unlock = true;
+#if defined(XEFG_STREAMLINE_TEST_FORCE_ADA)
+    } else if (option == L"--unlock-force-ada-test") {
+      // Test-only: exercise the in-memory edit path on a non-Ada development GPU.
+      nvidia_unlock::detail::g_platform.store(nvidia_unlock::detail::kPlatformAda, std::memory_order_release);
+      unlock = true;
+#endif
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
     } else if (option == L"--rate-sweep") {
       rate_sweep = true;
@@ -575,7 +668,7 @@ int wmain(int argc, wchar_t** argv) {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   try {
-    return Run(std::filesystem::absolute(argv[1]), visible, debug, color_only, rate_sweep);
+    return Run(std::filesystem::absolute(argv[1]), visible, debug, color_only, rate_sweep, unlock);
   } catch (HRESULT) {
     return 9;
   }

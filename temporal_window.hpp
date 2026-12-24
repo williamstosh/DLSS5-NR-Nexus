@@ -3984,6 +3984,10 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
             ? driver_game_settings::StreamlineStartupScope::Request(
                   StreamlineStartupProfile(), FixedLimit()().has_value(), requested_startup_maximum_) : 0u;
         const auto initial = initial_admission;
+        if (creating) {
+          temporal_backend::nvidia_unlock::Initialize();
+          temporal_backend::nvidia_unlock::FlushLog();
+        }
         const auto result = !creating
             ? host.Recreate(factory, queue, window, description, fullscreen, restrict_output, &proxy)
             : host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,

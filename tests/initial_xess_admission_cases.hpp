@@ -87,6 +87,15 @@ void Run(Check&& check) {
   check(probe.CheckState(state, display) == Reason::NONE, "unwritten dynamic support is pending");
   state.bIsDynamicMFGSupported = sl::eTrue;
   check(probe.CheckState(state, display) == Reason::NONE, "reported dynamic support keeps SL");
+  probe.demand = {.multiplier = 6};
+  check(probe.CheckState(state, display) == Reason::NONE,
+        "an unlocked five-slot Streamline runtime admits fixed 6x");
+  probe.demand = {.dynamic = true, .multiplier = 6};
+  check(probe.CheckState(state, display) == Reason::NONE,
+        "an unlocked five-slot Streamline runtime admits dynamic 6x");
+  probe.demand = {.multiplier = 7};
+  check(probe.CheckState(state, display) == Reason::MULTIPLIER,
+        "the Streamline public five-phase limit still rejects 7x");
   display.Width = 128;
   check(probe.CheckState(state, display) == Reason::FORMAT, "actual small window is excluded");
   display.Width = 0;

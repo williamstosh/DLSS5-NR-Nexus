@@ -1,0 +1,1514 @@
+/*
+ * Copyright (C) 2026. SPDX-License-Identifier: MIT
+ *
+ * Shared in-memory unlock for NVIDIA's DLSS-G runtime on Ada (RTX 40).
+ *
+ * NVIDIA's signed DLSS-G provider and Streamline DLSS-G plugin limit Ada to
+ * one generated frame per base even though the same binaries already carry the
+ * multi-frame code path and the sm_89 interpolation kernel. Three in-memory
+ * decisions block it on RTX 40:
+ *
+ *   nvngx_dlssg.dll (DLSS-G 310.9.16, PE 0x6AB69977; SDK and driver OTA
+ *   builds, each matched by PE timestamp, image size and executable code hash)
+ *     - two compares against the Blackwell NVAPI architecture id 0x1b0:
+ *       advertise five generated frames, and enable the execution flag;
+ *     - a count/index validator that keeps the five-frame profile bound only
+ *       when the execution flag is set;
+ *     - a 0.5 blend constant in the Ada interpolation PTX: with more than one
+ *       generated frame every frame lands at the temporal midpoint until that
+ *       weight comes from the kernel's temporal parameter.
+ *   sl.dlss_g.dll (Streamline 2.14.16, PE 0x6AC513F6)
+ *     - a clamp lowering the plugin's compiled five-frame ceiling to the NGX
+ *       device value cached at startup.
+ *
+ * Every edit is made to the mapped image only; NVIDIA verifies Authenticode
+ * before mapping, and no file on disk is changed. Profiles are pinned to exact
+ * PE identities, executable code hashes, instruction bytes, payload digests
+ * and descriptor names. An unknown provider or plugin build is rejected, never
+ * pattern-guessed, and its identity is reported. Streamline may load, unload
+ * and reload provider or plugin copies during initialization; module slots
+ * follow those notifications so a reload at the same base is patched again.
+ * Only a system whose every NVIDIA CUDA device is sm_89 is armed, so RTX 50
+ * native code and pre-Ada devices are left untouched. Nothing is published
+ * into Nexus capability reporting: the runtime itself answers slDLSSGGetState
+ * with the unlocked maximum, and Nexus continues to trust only that real
+ * report.
+ *
+ * The midpoint technique and the exact 310.9.16 profile constants follow
+ * dashdogy/MFG-Unlocker (MIT) and mavismmg/MFGAdaUnlock-RenoDx (MIT); see
+ * THIRD_PARTY_NOTICES.md. This implementation is independent and fail-closed.
+ */
+#pragma once
+
+#include <windows.h>
+#include <tlhelp32.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace renodx::addons::dlss5::temporal_backend::nvidia_unlock {
+
+namespace detail {
+
+// ---------------------------------------------------------------- SHA-256
+struct Sha256 {
+  uint32_t state[8];
+  uint64_t bytes = 0;
+  uint8_t block[64]{};
+  size_t used = 0;
+};
+
+inline uint32_t RotateRight(uint32_t value, unsigned shift) noexcept {
+  return (value >> shift) | (value << (32u - shift));
+}
+
+inline void Sha256Init(Sha256& context) noexcept {
+  constexpr uint32_t initial[8]{0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                                0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+  std::memcpy(context.state, initial, sizeof(initial));
+  context.bytes = 0;
+  context.used = 0;
+}
+
+inline void Sha256Transform(Sha256& context, const uint8_t* data) noexcept {
+  constexpr uint32_t constants[64]{
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+  uint32_t words[64];
+  for (size_t index = 0; index < 16; ++index) {
+    words[index] = static_cast<uint32_t>(data[index * 4]) << 24
+                 | static_cast<uint32_t>(data[index * 4 + 1]) << 16
+                 | static_cast<uint32_t>(data[index * 4 + 2]) << 8
+                 | static_cast<uint32_t>(data[index * 4 + 3]);
+  }
+  for (size_t index = 16; index < 64; ++index) {
+    const uint32_t a = words[index - 15], b = words[index - 2];
+    const uint32_t s0 = RotateRight(a, 7) ^ RotateRight(a, 18) ^ (a >> 3);
+    const uint32_t s1 = RotateRight(b, 17) ^ RotateRight(b, 19) ^ (b >> 10);
+    words[index] = words[index - 16] + s0 + words[index - 7] + s1;
+  }
+  uint32_t a = context.state[0], b = context.state[1], c = context.state[2], d = context.state[3];
+  uint32_t e = context.state[4], f = context.state[5], g = context.state[6], h = context.state[7];
+  for (size_t index = 0; index < 64; ++index) {
+    const uint32_t s1 = RotateRight(e, 6) ^ RotateRight(e, 11) ^ RotateRight(e, 25);
+    const uint32_t choice = (e & f) ^ (~e & g);
+    const uint32_t temp1 = h + s1 + choice + constants[index] + words[index];
+    const uint32_t s0 = RotateRight(a, 2) ^ RotateRight(a, 13) ^ RotateRight(a, 22);
+    const uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
+    const uint32_t temp2 = s0 + majority;
+    h = g; g = f; f = e; e = d + temp1;
+    d = c; c = b; b = a; a = temp1 + temp2;
+  }
+  context.state[0] += a; context.state[1] += b; context.state[2] += c; context.state[3] += d;
+  context.state[4] += e; context.state[5] += f; context.state[6] += g; context.state[7] += h;
+}
+
+inline void Sha256Update(Sha256& context, const void* data, size_t size) noexcept {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  context.bytes += size;
+  if (context.used != 0) {
+    const size_t take = (std::min)(sizeof(context.block) - context.used, size);
+    std::memcpy(context.block + context.used, bytes, take);
+    context.used += take;
+    bytes += take;
+    size -= take;
+    if (context.used == sizeof(context.block)) {
+      Sha256Transform(context, context.block);
+      context.used = 0;
+    }
+  }
+  while (size >= sizeof(context.block)) {
+    Sha256Transform(context, bytes);
+    bytes += sizeof(context.block);
+    size -= sizeof(context.block);
+  }
+  if (size != 0) {
+    std::memcpy(context.block, bytes, size);
+    context.used = size;
+  }
+}
+
+inline void Sha256Final(Sha256& context, uint8_t digest[32]) noexcept {
+  const uint64_t bits = context.bytes * 8;
+  const uint8_t one = 0x80;
+  Sha256Update(context, &one, 1);
+  const uint8_t zero = 0;
+  while (context.used != 56) Sha256Update(context, &zero, 1);
+  uint8_t length[8];
+  for (size_t index = 0; index < 8; ++index) length[index] = static_cast<uint8_t>(bits >> (56 - index * 8));
+  Sha256Update(context, length, 8);
+  for (size_t index = 0; index < 8; ++index) {
+    digest[index * 4 + 0] = static_cast<uint8_t>(context.state[index] >> 24);
+    digest[index * 4 + 1] = static_cast<uint8_t>(context.state[index] >> 16);
+    digest[index * 4 + 2] = static_cast<uint8_t>(context.state[index] >> 8);
+    digest[index * 4 + 3] = static_cast<uint8_t>(context.state[index]);
+  }
+}
+
+inline void Sha256Hex(const void* data, size_t size, char digest[65]) noexcept {
+  Sha256 context;
+  Sha256Init(context);
+  Sha256Update(context, data, size);
+  uint8_t raw[32];
+  Sha256Final(context, raw);
+  constexpr char digits[] = "0123456789ABCDEF";
+  for (size_t index = 0; index < 32; ++index) {
+    digest[index * 2] = digits[raw[index] >> 4];
+    digest[index * 2 + 1] = digits[raw[index] & 15];
+  }
+  digest[64] = '\0';
+}
+
+inline bool Sha256Equals(const void* data, size_t size, const char* expected_upper) noexcept {
+  char digest[65];
+  Sha256Hex(data, size, digest);
+  return std::memcmp(digest, expected_upper, 64) == 0;
+}
+
+// ------------------------------------------------------------ image helpers
+__declspec(noinline) inline bool SafeCopy(void* destination, const void* source, size_t bytes) noexcept {
+  if (!destination || !source || bytes == 0) return false;
+  __try {
+    std::memcpy(destination, source, bytes);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+template <typename T>
+inline bool SafeRead(const void* address, T& value) noexcept {
+  return SafeCopy(&value, address, sizeof(T));
+}
+
+inline uint16_t ReadU16(const uint8_t* bytes) noexcept {
+  uint16_t value = 0;
+  std::memcpy(&value, bytes, sizeof(value));
+  return value;
+}
+inline uint32_t ReadU32(const uint8_t* bytes) noexcept {
+  uint32_t value = 0;
+  std::memcpy(&value, bytes, sizeof(value));
+  return value;
+}
+inline uint64_t ReadU64(const uint8_t* bytes) noexcept {
+  uint64_t value = 0;
+  std::memcpy(&value, bytes, sizeof(value));
+  return value;
+}
+
+struct ParsedImage {
+  const uint8_t* base = nullptr;
+  size_t bytes = 0;
+  IMAGE_NT_HEADERS64 nt{};
+  const IMAGE_SECTION_HEADER* sections = nullptr;
+  uint32_t section_count = 0;
+};
+
+inline bool ParseImage(const uint8_t* base, size_t bytes, ParsedImage& image) noexcept {
+  image = {};
+  if (!base || bytes < sizeof(IMAGE_DOS_HEADER)) return false;
+  IMAGE_DOS_HEADER dos{};
+  if (!SafeRead(base, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0
+      || static_cast<size_t>(dos.e_lfanew) > bytes - sizeof(IMAGE_NT_HEADERS64)) return false;
+  const auto* nt_address = base + dos.e_lfanew;
+  IMAGE_NT_HEADERS64 nt{};
+  if (!SafeRead(nt_address, nt) || nt.Signature != IMAGE_NT_SIGNATURE
+      || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC
+      || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64
+      || nt.FileHeader.NumberOfSections == 0 || nt.FileHeader.NumberOfSections > 96) return false;
+  const size_t section_offset = static_cast<size_t>(dos.e_lfanew) + offsetof(IMAGE_NT_HEADERS64, OptionalHeader)
+                                + nt.FileHeader.SizeOfOptionalHeader;
+  const size_t section_bytes = size_t{nt.FileHeader.NumberOfSections} * sizeof(IMAGE_SECTION_HEADER);
+  if (section_offset > bytes || section_bytes > bytes - section_offset) return false;
+  if (nt.OptionalHeader.SizeOfImage < sizeof(IMAGE_NT_HEADERS64)
+      || nt.OptionalHeader.SizeOfImage > bytes) return false;
+  image.base = base;
+  image.bytes = nt.OptionalHeader.SizeOfImage;
+  image.nt = nt;
+  image.sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(base + section_offset);
+  image.section_count = nt.FileHeader.NumberOfSections;
+  return true;
+}
+
+inline bool RangeReadable(const void* address, size_t size) noexcept {
+  if (!address || size == 0) return false;
+  uintptr_t current = reinterpret_cast<uintptr_t>(address);
+  const uintptr_t end = current + size;
+  if (end < current) return false;
+  while (current < end) {
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(current), &memory, sizeof(memory)) != sizeof(memory)
+        || memory.State != MEM_COMMIT) return false;
+    const DWORD protection = memory.Protect & 0xFFu;
+    if (protection == 0 || protection == PAGE_NOACCESS || (memory.Protect & PAGE_GUARD) != 0) return false;
+    const uintptr_t region_end = reinterpret_cast<uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+    if (region_end <= current) return false;
+    current = region_end < end ? region_end : end;
+  }
+  return true;
+}
+
+// FNV-1a 64 over executable sections after undoing DIR64 relocations to the
+// preferred image base. The value is independent of the load address and
+// matches the executable identities published for the reference profiles.
+inline bool ExecutableCodeHash(const ParsedImage& image, uint64_t& hash) noexcept {
+  hash = 0xcbf29ce484222325ull;
+  if (image.base == nullptr) return false;
+  const auto& reloc_directory = image.nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+  if (reloc_directory.VirtualAddress > image.bytes
+      || reloc_directory.Size > image.bytes - reloc_directory.VirtualAddress) return false;
+  size_t scratch_size = 0;
+  for (uint32_t index = 0; index < image.section_count; ++index) {
+    const auto& section = image.sections[index];
+    if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+    if (section.VirtualAddress > image.bytes
+        || section.Misc.VirtualSize > image.bytes - section.VirtualAddress) return false;
+    scratch_size = (std::max)(scratch_size, size_t{section.Misc.VirtualSize});
+  }
+  if (scratch_size == 0) return true;
+  auto* scratch = static_cast<uint8_t*>(VirtualAlloc(nullptr, scratch_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  if (scratch == nullptr) return false;
+  const uint64_t delta = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image.base))
+                       - image.nt.OptionalHeader.ImageBase;
+  bool ok = true;
+  for (uint32_t section_index = 0; section_index < image.section_count && ok; ++section_index) {
+    const auto& section = image.sections[section_index];
+    if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+    const size_t section_size = section.Misc.VirtualSize;
+    if (!SafeCopy(scratch, image.base + section.VirtualAddress, section_size)) {
+      ok = false;
+      break;
+    }
+    size_t offset = 0;
+    while (offset + sizeof(IMAGE_BASE_RELOCATION) <= reloc_directory.Size) {
+      IMAGE_BASE_RELOCATION block{};
+      if (!SafeRead(image.base + reloc_directory.VirtualAddress + offset, block)
+          || block.SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) || block.SizeOfBlock > reloc_directory.Size - offset
+          || (block.SizeOfBlock & 1u) != 0) {
+        ok = false;
+        break;
+      }
+      const size_t entries = (block.SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+      for (size_t index = 0; index < entries; ++index) {
+        uint16_t entry = 0;
+        if (!SafeRead(image.base + reloc_directory.VirtualAddress + offset + sizeof(IMAGE_BASE_RELOCATION)
+                          + index * sizeof(uint16_t), entry)) {
+          ok = false;
+          break;
+        }
+        const uint64_t at = uint64_t{block.VirtualAddress} + (entry & 0x0FFFu);
+        if (at < section.VirtualAddress || at >= uint64_t{section.VirtualAddress} + section_size) continue;
+        const uint16_t type = entry >> 12;
+        if (type == IMAGE_REL_BASED_ABSOLUTE) continue;
+        const uint64_t inside = at - section.VirtualAddress;
+        if (type != IMAGE_REL_BASED_DIR64 || inside + sizeof(uint64_t) > section_size) {
+          ok = false;
+          break;
+        }
+        uint64_t value = 0;
+        std::memcpy(&value, scratch + inside, sizeof(value));
+        value -= delta;
+        std::memcpy(scratch + inside, &value, sizeof(value));
+      }
+      if (!ok) break;
+      offset += block.SizeOfBlock;
+    }
+    if (!ok) break;
+    for (size_t index = 0; index < section_size; ++index) {
+      hash ^= scratch[index];
+      hash *= 0x100000001b3ull;
+    }
+  }
+  VirtualFree(scratch, 0, MEM_RELEASE);
+  return ok;
+}
+
+inline bool RvaInImage(const ParsedImage& image, uint32_t rva, size_t size) noexcept {
+  return rva <= image.bytes && size <= image.bytes - rva;
+}
+
+inline bool SectionRange(const ParsedImage& image, const IMAGE_SECTION_HEADER& section,
+                         uint32_t& rva, size_t& size) noexcept {
+  if (section.VirtualAddress >= image.bytes) return false;
+  const size_t requested = (std::max)(size_t{section.Misc.VirtualSize}, size_t{section.SizeOfRawData});
+  rva = section.VirtualAddress;
+  size = (std::min)(requested, image.bytes - rva);
+  return size != 0;
+}
+
+inline bool RangeBytes(const ParsedImage& image, uint32_t rva, size_t size, uint8_t* out) noexcept {
+  if (!RvaInImage(image, rva, size)) return false;
+  return SafeCopy(out, image.base + rva, size);
+}
+
+inline bool BytesMatch(const ParsedImage& image, uint32_t rva, const uint8_t* expected, size_t size) noexcept {
+  uint8_t actual[16]{};
+  if (size > sizeof(actual) || !RangeBytes(image, rva, size, actual)) return false;
+  return std::memcmp(actual, expected, size) == 0;
+}
+
+inline size_t CountExecPattern(const ParsedImage& image, const uint8_t* pattern, size_t pattern_size,
+                               uint32_t ignored_rva, uint32_t& matched_rva) noexcept {
+  size_t count = 0;
+  matched_rva = 0;
+  for (uint32_t index = 0; index < image.section_count; ++index) {
+    const auto& section = image.sections[index];
+    if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+    uint32_t rva = 0;
+    size_t size = 0;
+    if (!SectionRange(image, section, rva, size) || !RangeReadable(image.base + rva, size)) return 8;
+    const auto* bytes = image.base + rva;
+    for (size_t offset = 0; offset + pattern_size <= size; ++offset) {
+      if (std::memcmp(bytes + offset, pattern, pattern_size) != 0) continue;
+      if (rva + offset == ignored_rva || count == 0) matched_rva = rva + static_cast<uint32_t>(offset);
+      ++count;
+      if (count > 4) return count;
+    }
+  }
+  return count;
+}
+
+inline bool ImageStringEquals(const ParsedImage& image, uint64_t address, const char* expected) noexcept {
+  const uintptr_t base = reinterpret_cast<uintptr_t>(image.base);
+  if (address < base) return false;
+  const uintptr_t end = base + image.bytes;
+  if (end < base || address >= end) return false;
+  const size_t length = std::strlen(expected);
+  if (length + 1 > end - address) return false;
+  char buffer[64]{};
+  if (length + 1 > sizeof(buffer) || !SafeCopy(buffer, reinterpret_cast<const void*>(address), length + 1)) return false;
+  return std::memcmp(buffer, expected, length + 1) == 0;
+}
+
+inline bool HasExport(const ParsedImage& image, const char* name, bool& found) noexcept {
+  found = false;
+  const auto& directory = image.nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+  if (!directory.VirtualAddress) return true;
+  if (directory.VirtualAddress >= image.bytes
+      || directory.Size > image.bytes - directory.VirtualAddress
+      || directory.Size < sizeof(IMAGE_EXPORT_DIRECTORY)) return false;
+  IMAGE_EXPORT_DIRECTORY exports{};
+  if (!SafeCopy(&exports, image.base + directory.VirtualAddress, sizeof(exports))) return false;
+  if (exports.NumberOfNames > 4096 || exports.NumberOfFunctions > 65536) return false;
+  if (!RvaInImage(image, exports.AddressOfNames, size_t{exports.NumberOfNames} * sizeof(uint32_t))) return false;
+  for (uint32_t index = 0; index < exports.NumberOfNames; ++index) {
+    uint32_t name_rva = 0;
+    if (!SafeCopy(&name_rva, image.base + exports.AddressOfNames + index * sizeof(uint32_t), sizeof(name_rva))) return false;
+    if (name_rva >= image.bytes || image.bytes - name_rva < 2) continue;
+    char buffer[96]{};
+    size_t used = 0;
+    const size_t limit = (std::min)(sizeof(buffer) - 1, image.bytes - name_rva);
+    while (used < limit) {
+      uint8_t value = 0;
+      if (!SafeRead(image.base + name_rva + used, value)) return false;
+      buffer[used++] = static_cast<char>(value);
+      if (value == 0) break;
+    }
+    buffer[limit] = '\0';
+    if (std::strcmp(buffer, name) != 0) continue;
+    found = true;
+    break;
+  }
+  return true;
+}
+
+// ----------------------------------------------------------- profile tables
+inline constexpr char kProviderSha256[] = "8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7";
+inline constexpr char kOtaProviderSha256[] = "CADEE1AA6DB3907BABDC3285DA2AEBC4553D92B89C38BA3EAE8ABD8BBA1BEA72";
+inline constexpr uint32_t kProviderTimestamp = 0x6AB69977u;
+inline constexpr uint32_t kProviderImageSize = 7618560u;  // 0x744000
+inline constexpr uint32_t kProviderFatbinRva = 0x6A2A20u;
+
+struct ProviderProfile {
+  const char* name;
+  uint32_t timestamp;
+  uint32_t image_size;
+  uint64_t code_hash;
+  uint32_t arch1_rva;
+  uint32_t arch2_rva;
+  uint32_t gate_rva;
+  uint32_t gate_target_rva;
+};
+
+// Two DLSS-G 310.9.16 builds ship with the same PE timestamp and image size:
+// the Streamline 2.14.16 SDK redistributable and the driver OTA package. The
+// OTA build carries its gate bodies 0x10/0x20 bytes later, so every address is
+// pinned per build and confirmed by the executable code hash.
+inline constexpr ProviderProfile kProviderProfiles[] = {
+    {"310.9.16-sdk", kProviderTimestamp, kProviderImageSize, 0x271265bff0e6ceb7ull,
+     0x16952u, 0x36395u, 0x626b2u, 0x627bdu},
+    {"310.9.16-ota", kProviderTimestamp, kProviderImageSize, 0xdd8907b9b05a303full,
+     0x16962u, 0x363b5u, 0x626d2u, 0x627ddu},
+};
+inline constexpr uint8_t kArch1Before[] = {0x81, 0xfd, 0xb0, 0x01, 0x00, 0x00};
+inline constexpr uint8_t kArch2Before[] = {0x3d, 0xb0, 0x01, 0x00, 0x00};
+inline constexpr uint8_t kGateBefore[] = {0x84, 0xd2, 0x0f, 0x84, 0x03, 0x01, 0x00, 0x00,
+                                          0xbe, 0x05, 0x00, 0x00, 0x00};
+inline constexpr uint8_t kGateTargetBytes[] = {0x41, 0x83, 0xf8, 0x01};
+inline constexpr uint8_t kGateAfter[] = {0xeb, 0x04};
+
+// SDK build addresses kept as named constants for the test vectors.
+inline constexpr uint32_t kArch1Rva = kProviderProfiles[0].arch1_rva;
+inline constexpr uint32_t kArch2Rva = kProviderProfiles[0].arch2_rva;
+inline constexpr uint32_t kGateRva = kProviderProfiles[0].gate_rva;
+inline constexpr uint32_t kGateTargetRva = kProviderProfiles[0].gate_target_rva;
+
+inline constexpr uint32_t kSourceFatbinBytes = 98704u;
+inline constexpr char kSourceFatbinSha256[] = "FBA7599CC9CDC1EED947AD5ADB94436052E8C17AD7FD268C2590AB36A0C731E9";
+inline constexpr uint32_t kSm120EntryBytes = 28144u;
+inline constexpr uint32_t kSm89Offset = 16u + kSm120EntryBytes;
+inline constexpr uint32_t kSm89HeaderBytes = 104u;
+inline constexpr uint32_t kSm120RawBytes = 90732u;
+inline constexpr uint32_t kSm89CompressedBytes = 30402u;
+inline constexpr uint32_t kSm89PayloadBytes = 30408u;
+inline constexpr uint32_t kSm89RawBytes = 99626u;
+inline constexpr char kPtxSha256[] = "D1EB7A60C57915238AA228511DA16386F95AAAA5A0D1C1B7903F1DA8FB9519B4";
+inline constexpr uint32_t kOutputFatbinBytes = 127504u;
+inline constexpr char kOutputFatbinSha256[] = "579ACF3317ED39B45AC0ABBC70F4DC812A53AE0F8B11E528B7B5542681E8BEF4";
+inline constexpr size_t kTemporalMidpointCount = 104;
+inline constexpr size_t kTemporalDirectionCount = kTemporalMidpointCount / 2;
+inline constexpr char kTemporalEntryName[] = "Kernel_EstimateIntermMvecsScatter";
+inline constexpr char kTemporalDescriptorName[] = "EstimateIntermMvecsScatter";
+inline constexpr char kTemporalParameter[] = "Kernel_EstimateIntermMvecsScatter_param_0";
+inline constexpr char kJoinLabel[] = "$L__BB0_3:";
+inline constexpr char kMidpointBits[] = "0f3F000000";
+inline constexpr char kMulPrefix[] = "mul.ftz.f32 ";
+inline constexpr char kTemporalInput[] =
+    "ld.param.f32 %f134, [Kernel_EstimateIntermMvecsScatter_param_0+32];\r\n"
+    "mov.f32 %f135, 0f3F800000;\r\n"
+    "sub.ftz.f32 %f136, %f135, %f134;\r\n";
+inline constexpr char kCurrToPrev[] = "%f136";
+inline constexpr char kPrevToCurr[] = "%f134";
+
+inline constexpr char kPluginSha256[] = "3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F";
+inline constexpr uint32_t kPluginTimestamp = 0x6AC513F6u;
+inline constexpr uint32_t kPluginImageSize = 643072u;  // 0x9D000
+inline constexpr uint64_t kPluginCodeHash = 0xc65031e00e065c12ull;
+inline constexpr uint32_t kPluginCeilingRva = 0x59602u;
+inline constexpr uint8_t kPluginCeilingBefore[] = {0xba, 0x05, 0x00, 0x00, 0x00, 0x3b, 0xca, 0x0f, 0x42, 0xd1};
+inline constexpr uint8_t kPluginPatchedByte = 0xd2;
+
+struct ProviderPlan {
+  const ProviderProfile* profile = nullptr;
+  uint32_t fatbin_rva = 0;
+  std::array<uint32_t, 8> fatbin_fields{};
+  uint32_t fatbin_field_count = 0;
+};
+
+inline bool InspectProviderImage(const ParsedImage& image, ProviderPlan& plan) noexcept {
+  plan = {};
+  if (image.base == nullptr || image.bytes != kProviderImageSize
+      || image.nt.FileHeader.TimeDateStamp != kProviderTimestamp
+      || image.nt.OptionalHeader.SizeOfImage != kProviderImageSize) return false;
+  uint64_t code_hash = 0;
+  if (!ExecutableCodeHash(image, code_hash)) return false;
+  const ProviderProfile* profile = nullptr;
+  for (const auto& candidate : kProviderProfiles) {
+    if (candidate.timestamp == image.nt.FileHeader.TimeDateStamp
+        && candidate.image_size == static_cast<uint32_t>(image.bytes)
+        && candidate.code_hash == code_hash) {
+      profile = &candidate;
+      break;
+    }
+  }
+  if (profile == nullptr) return false;
+  bool populate = false, direct_sr = false;
+  if (!HasExport(image, "NVSDK_NGX_D3D12_PopulateDeviceParameters_Impl", populate) || !populate
+      || !HasExport(image, "NVSDK_NGX_DirectSR_Create", direct_sr) || direct_sr) return false;
+  if (!BytesMatch(image, profile->arch1_rva, kArch1Before, sizeof(kArch1Before))
+      || !BytesMatch(image, profile->arch2_rva, kArch2Before, sizeof(kArch2Before))
+      || !BytesMatch(image, profile->gate_rva, kGateBefore, sizeof(kGateBefore))
+      || !BytesMatch(image, profile->gate_target_rva, kGateTargetBytes, sizeof(kGateTargetBytes))) return false;
+  int32_t displacement = 0;
+  if (!RangeBytes(image, profile->gate_rva + 4, sizeof(displacement),
+                  reinterpret_cast<uint8_t*>(&displacement))) return false;
+  if (static_cast<uint64_t>(profile->gate_rva) + 8 + static_cast<int64_t>(displacement)
+      != profile->gate_target_rva) return false;
+  uint32_t matched = 0;
+  if (CountExecPattern(image, kArch1Before, sizeof(kArch1Before), profile->arch1_rva, matched) != 1
+      || matched != profile->arch1_rva) return false;
+  if (CountExecPattern(image, kArch2Before, sizeof(kArch2Before), profile->arch2_rva, matched) != 1
+      || matched != profile->arch2_rva) return false;
+  if (CountExecPattern(image, kGateBefore, sizeof(kGateBefore), profile->gate_rva, matched) != 1
+      || matched != profile->gate_rva) return false;
+
+  const uintptr_t base_address = reinterpret_cast<uintptr_t>(image.base);
+  for (uint32_t index = 0; index < image.section_count; ++index) {
+    const auto& section = image.sections[index];
+    if ((section.Characteristics & IMAGE_SCN_MEM_READ) == 0
+        || (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
+    uint32_t section_rva = 0;
+    size_t section_size = 0;
+    if (!SectionRange(image, section, section_rva, section_size)
+        || !RangeReadable(image.base + section_rva, section_size)) continue;
+    const auto* bytes = image.base + section_rva;
+    for (size_t offset = 0; offset + sizeof(uint64_t) <= section_size; offset += sizeof(uint64_t)) {
+      uint64_t value = 0;
+      std::memcpy(&value, bytes + offset, sizeof(value));
+      if (value < base_address) continue;
+      const uint64_t fatbin_rva64 = value - base_address;
+      if (image.bytes < kSourceFatbinBytes || fatbin_rva64 > image.bytes - kSourceFatbinBytes) continue;
+      const uint32_t fatbin_rva = static_cast<uint32_t>(fatbin_rva64);
+      const auto* fatbin = image.base + fatbin_rva;
+      if (ReadU32(fatbin) != 0xBA55ED50u || ReadU16(fatbin + 6) != 16u
+          || ReadU64(fatbin + 8) + 16u != kSourceFatbinBytes) continue;
+      if (!RangeReadable(fatbin, kSourceFatbinBytes)
+          || !Sha256Equals(fatbin, kSourceFatbinBytes, kSourceFatbinSha256)) continue;
+      if (fatbin_rva != kProviderFatbinRva) return false;
+      const uint32_t field_rva = section_rva + static_cast<uint32_t>(offset);
+      if (field_rva < 8) continue;
+      const uint32_t descriptor_rva = field_rva - 8;
+      if (!RvaInImage(image, descriptor_rva, 48)) continue;
+      uint64_t name_pointer = 0, entry_pointer = 0;
+      uint32_t supplied_size = 0;
+      if (!SafeRead(image.base + descriptor_rva, name_pointer)
+          || !SafeRead(image.base + descriptor_rva + 0x18, entry_pointer)
+          || !SafeRead(image.base + descriptor_rva + 0x10, supplied_size)) continue;
+      if (!ImageStringEquals(image, name_pointer, kTemporalDescriptorName)
+          || !ImageStringEquals(image, entry_pointer, kTemporalEntryName)) continue;
+      if (supplied_size != 0 && supplied_size != kSourceFatbinBytes) continue;
+      if (plan.fatbin_field_count != 0 && plan.fatbin_rva != fatbin_rva) return false;
+      bool duplicate = false;
+      for (uint32_t field = 0; field < plan.fatbin_field_count; ++field) {
+        if (plan.fatbin_fields[field] == field_rva) { duplicate = true; break; }
+      }
+      if (duplicate) continue;
+      if (plan.fatbin_field_count == plan.fatbin_fields.size()) return false;
+      plan.fatbin_rva = fatbin_rva;
+      plan.fatbin_fields[plan.fatbin_field_count++] = field_rva;
+    }
+  }
+  if (plan.fatbin_field_count == 0) return false;
+  plan.profile = profile;
+  return true;
+}
+
+inline bool DecompressNvidiaLz(const uint8_t* input, size_t input_size,
+                               uint8_t* output, size_t output_size) noexcept {
+  if (!input || !output || input_size == 0 || output_size == 0) return false;
+  size_t input_offset = 0, output_offset = 0;
+  while (input_offset < input_size) {
+    const uint8_t token = input[input_offset++];
+    size_t literal = token >> 4;
+    if (literal == 15) {
+      uint8_t extension = 0;
+      do {
+        if (input_offset >= input_size) return false;
+        extension = input[input_offset++];
+        if (literal > SIZE_MAX - extension) return false;
+        literal += extension;
+      } while (extension == 0xFF);
+    }
+    if (literal > input_size - input_offset || literal > output_size - output_offset) return false;
+    std::memcpy(output + output_offset, input + input_offset, literal);
+    input_offset += literal;
+    output_offset += literal;
+    if (input_offset == input_size) break;
+    if (input_size - input_offset < 2) return false;
+    const size_t distance = size_t{input[input_offset]} | (size_t{input[input_offset + 1]} << 8);
+    input_offset += 2;
+    if (distance == 0 || distance > output_offset) return false;
+    size_t match = 4 + (token & 0x0F);
+    if ((token & 0x0F) == 15) {
+      uint8_t extension = 0;
+      do {
+        if (input_offset >= input_size) return false;
+        extension = input[input_offset++];
+        if (match > SIZE_MAX - extension) return false;
+        match += extension;
+      } while (extension == 0xFF);
+    }
+    if (match > output_size - output_offset) return false;
+    for (size_t index = 0; index < match; ++index) {
+      output[output_offset + index] = output[output_offset + index - distance];
+    }
+    output_offset += match;
+  }
+  return input_offset == input_size && output_offset == output_size;
+}
+
+// Writes the exact rebuilt 310.9.16 temporal fatbin. Scratch must hold
+// kSm89RawBytes decompressed PTX bytes; output must hold kOutputFatbinBytes.
+inline bool BuildTemporalFatbin(const uint8_t* source, uint8_t* scratch, size_t scratch_size,
+                                uint8_t* output, size_t output_capacity, uint32_t& output_size) noexcept {
+  output_size = 0;
+  if (!source || !scratch || !output || scratch_size < kSm89RawBytes || output_capacity < kOutputFatbinBytes) return false;
+  if (ReadU32(source) != 0xBA55ED50u || ReadU16(source + 6) != 16u
+      || ReadU64(source + 8) + 16u != kSourceFatbinBytes) return false;
+  if (!Sha256Equals(source, kSourceFatbinBytes, kSourceFatbinSha256)) return false;
+  const uint8_t* const sm120 = source + 16;
+  const uint8_t* const sm89 = source + kSm89Offset;
+  if (ReadU16(sm120) != 1 || ReadU32(sm120 + 4) != 104 || ReadU64(sm120 + 8) != 28040
+      || ReadU32(sm120 + 16) != 28040 || ReadU32(sm120 + 28) != 120
+      || ReadU64(sm120 + 40) != 0x2041 || ReadU64(sm120 + 56) != kSm120RawBytes) return false;
+  if (ReadU16(sm89) != 1 || ReadU32(sm89 + 4) != kSm89HeaderBytes || ReadU64(sm89 + 8) != kSm89PayloadBytes
+      || ReadU32(sm89 + 16) != kSm89CompressedBytes || ReadU32(sm89 + 28) != 89
+      || ReadU64(sm89 + 40) != 0x2041 || ReadU64(sm89 + 56) != kSm89RawBytes) return false;
+  if (!DecompressNvidiaLz(sm89 + kSm89HeaderBytes, kSm89CompressedBytes, scratch, kSm89RawBytes)) return false;
+  if (!Sha256Equals(scratch, kSm89RawBytes, kPtxSha256)) return false;
+
+  const char* const text = reinterpret_cast<const char*>(scratch);
+  constexpr size_t label_length = sizeof(kJoinLabel) - 1;
+  size_t label = SIZE_MAX;
+  for (size_t offset = 0; offset + label_length <= kSm89RawBytes; ++offset) {
+    if (std::memcmp(text + offset, kJoinLabel, label_length) != 0) continue;
+    if (label != SIZE_MAX) return false;
+    label = offset;
+  }
+  if (label == SIZE_MAX) return false;
+  size_t insertion = label + label_length;
+  while (insertion < kSm89RawBytes && text[insertion] != '\n') ++insertion;
+  if (insertion >= kSm89RawBytes) return false;
+  ++insertion;
+
+  std::array<size_t, kTemporalMidpointCount> midpoints{};
+  size_t midpoint_count = 0;
+  constexpr size_t midpoint_length = sizeof(kMidpointBits) - 1;
+  constexpr size_t mul_length = sizeof(kMulPrefix) - 1;
+  for (size_t offset = 0; offset + midpoint_length < kSm89RawBytes; ++offset) {
+    if (std::memcmp(text + offset, kMidpointBits, midpoint_length) != 0 || text[offset + midpoint_length] != ';') continue;
+    size_t line = offset;
+    while (line > 0 && text[line - 1] != '\n') --line;
+    if (offset - line < mul_length || std::memcmp(text + line, kMulPrefix, mul_length) != 0) continue;
+    if (midpoint_count == midpoints.size()) return false;
+    midpoints[midpoint_count++] = offset;
+  }
+  if (midpoint_count != kTemporalMidpointCount || midpoints[0] <= insertion) return false;
+
+  std::memcpy(output, source, kSm89Offset + kSm89HeaderBytes);
+  size_t destination = kSm89Offset + kSm89HeaderBytes;
+  const auto append = [&](const void* bytes, size_t count) noexcept -> bool {
+    if (count > kOutputFatbinBytes - destination) return false;
+    if (count != 0) std::memcpy(output + destination, bytes, count);
+    destination += count;
+    return true;
+  };
+  constexpr size_t temporal_input_size = sizeof(kTemporalInput) - 1;
+  if (!append(scratch, insertion) || !append(kTemporalInput, temporal_input_size)) return false;
+  size_t source_offset = insertion;
+  for (size_t index = 0; index < midpoint_count; ++index) {
+    const size_t marker = midpoints[index];
+    if (marker < source_offset || !append(scratch + source_offset, marker - source_offset)) return false;
+    const char* scale = index < kTemporalDirectionCount ? kCurrToPrev : kPrevToCurr;
+    if (!append(scale, 5)) return false;
+    source_offset = marker + midpoint_length;
+  }
+  if (!append(scratch + source_offset, kSm89RawBytes - source_offset)) return false;
+
+  const size_t ptx_size = destination - (kSm89Offset + kSm89HeaderBytes);
+  const size_t padded = (ptx_size + 7u) & ~size_t{7u};
+  const size_t final_size = kSm89Offset + kSm89HeaderBytes + padded;
+  if (final_size != kOutputFatbinBytes || padded > kOutputFatbinBytes - (kSm89Offset + kSm89HeaderBytes)) return false;
+  std::memset(output + destination, 0, padded - ptx_size);
+  const uint64_t padded64 = padded, flags = 0x41u, zero64 = 0;
+  const uint32_t zero32 = 0;
+  uint8_t* const header = output + kSm89Offset;
+  std::memcpy(header + 8, &padded64, sizeof(padded64));
+  std::memcpy(header + 16, &zero32, sizeof(zero32));
+  std::memcpy(header + 40, &flags, sizeof(flags));
+  std::memcpy(header + 56, &zero64, sizeof(zero64));
+  const uint64_t outer = final_size - 16u;
+  std::memcpy(output + 8, &outer, sizeof(outer));
+  if (!Sha256Equals(output, final_size, kOutputFatbinSha256)) return false;
+  output_size = static_cast<uint32_t>(final_size);
+  return true;
+}
+
+inline bool InspectPluginImage(const ParsedImage& image) noexcept {
+  if (image.base == nullptr || image.bytes != kPluginImageSize
+      || image.nt.FileHeader.TimeDateStamp != kPluginTimestamp
+      || image.nt.OptionalHeader.SizeOfImage != kPluginImageSize) return false;
+  uint64_t code_hash = 0;
+  if (!ExecutableCodeHash(image, code_hash) || code_hash != kPluginCodeHash) return false;
+  if (!BytesMatch(image, kPluginCeilingRva, kPluginCeilingBefore, sizeof(kPluginCeilingBefore))) return false;
+  uint32_t matched = 0;
+  return CountExecPattern(image, kPluginCeilingBefore, sizeof(kPluginCeilingBefore), kPluginCeilingRva, matched) == 1
+      && matched == kPluginCeilingRva;
+}
+
+// ------------------------------------------------------------- platform
+struct DeviceCapability {
+  int major = 0;
+  int minor = 0;
+};
+
+inline bool AllDevicesAreAda(const DeviceCapability* devices, size_t count) noexcept {
+  if (devices == nullptr || count == 0) return false;
+  for (size_t index = 0; index < count; ++index) {
+    if (devices[index].major != 8 || devices[index].minor != 9) return false;
+  }
+  return true;
+}
+
+using CuInit = int(WINAPI*)(unsigned int);
+using CuDeviceGetCount = int(WINAPI*)(int*);
+using CuDeviceGet = int(WINAPI*)(int*, int);
+using CuDeviceComputeCapability = int(WINAPI*)(int*, int*, int);
+
+inline bool DetectAdaOnlyPlatform() noexcept {
+  HMODULE cuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (cuda == nullptr) return false;
+  const auto initialize = reinterpret_cast<CuInit>(GetProcAddress(cuda, "cuInit"));
+  const auto get_count = reinterpret_cast<CuDeviceGetCount>(GetProcAddress(cuda, "cuDeviceGetCount"));
+  const auto get_device = reinterpret_cast<CuDeviceGet>(GetProcAddress(cuda, "cuDeviceGet"));
+  const auto get_capability = reinterpret_cast<CuDeviceComputeCapability>(GetProcAddress(cuda, "cuDeviceComputeCapability"));
+  bool ada = false;
+  if (initialize && get_count && get_device && get_capability && initialize(0) == 0) {
+    int count = 0;
+    if (get_count(&count) == 0 && count > 0 && count <= 64) {
+      std::array<DeviceCapability, 64> devices{};
+      bool complete = true;
+      for (int ordinal = 0; ordinal < count; ++ordinal) {
+        int device = 0;
+        if (get_device(&device, ordinal) != 0
+            || get_capability(&devices[ordinal].major, &devices[ordinal].minor, device) != 0) {
+          complete = false;
+          break;
+        }
+      }
+      ada = complete && AllDevicesAreAda(devices.data(), static_cast<size_t>(count));
+    }
+  }
+  FreeLibrary(cuda);
+  return ada;
+}
+
+inline bool NameContains(const wchar_t* text, size_t length, const wchar_t* needle) noexcept {
+  if (!text || !needle || *needle == L'\0') return false;
+  size_t needle_length = 0;
+  while (needle[needle_length] != L'\0') ++needle_length;
+  if (needle_length > length) return false;
+  for (size_t start = 0; start + needle_length <= length; ++start) {
+    size_t index = 0;
+    for (; index < needle_length; ++index) {
+      wchar_t value = text[start + index];
+      if (value >= L'A' && value <= L'Z') value = static_cast<wchar_t>(value - L'A' + L'a');
+      if (value != needle[index]) break;
+    }
+    if (index == needle_length) return true;
+  }
+  return false;
+}
+
+inline bool IsProviderPath(const wchar_t* path, size_t length) noexcept {
+  return NameContains(path, length, L"nvngx_dlssg") || NameContains(path, length, L"\\models\\dlssg\\");
+}
+
+inline bool IsPluginPath(const wchar_t* path, size_t length) noexcept {
+  return NameContains(path, length, L"sl.dlss_g") || NameContains(path, length, L"\\models\\sl_dlss_g_");
+}
+
+struct UnicodeName {
+  USHORT length = 0;
+  USHORT maximum = 0;
+  wchar_t* buffer = nullptr;
+};
+
+struct DllLoadedData {
+  ULONG flags = 0;
+  const UnicodeName* full_name = nullptr;
+  const UnicodeName* base_name = nullptr;
+  void* base = nullptr;
+  ULONG image_size = 0;
+};
+
+union DllNotificationData {
+  DllLoadedData loaded;
+  DllLoadedData unloaded;
+};
+
+using DllNotificationFunction = void(CALLBACK*)(ULONG, const DllNotificationData*, void*);
+using LdrRegisterDllNotificationFn = LONG(NTAPI*)(ULONG, DllNotificationFunction, void*, void**);
+using LdrUnregisterDllNotificationFn = LONG(NTAPI*)(void*);
+
+// ------------------------------------------------------------ patch engine
+struct CodeEdit {
+  uint32_t rva;
+  std::array<uint8_t, 4> before{};
+  std::array<uint8_t, 4> after{};
+  uint8_t size = 0;
+};
+
+inline bool ApplyCodeEdit(HMODULE module, const CodeEdit& edit) noexcept {
+  if (module == nullptr || edit.size == 0 || edit.size > edit.before.size()) return false;
+  uint8_t* const address = reinterpret_cast<uint8_t*>(module) + edit.rva;
+  MEMORY_BASIC_INFORMATION memory{};
+  if (VirtualQuery(address, &memory, sizeof(memory)) != sizeof(memory)
+      || memory.AllocationBase != module || memory.State != MEM_COMMIT || memory.Type != MEM_IMAGE) return false;
+  const auto offset = static_cast<size_t>(address - static_cast<uint8_t*>(memory.BaseAddress));
+  if (offset >= memory.RegionSize || edit.size > memory.RegionSize - offset) return false;
+  const DWORD old_protection = memory.Protect & 0xFFu;
+  if (old_protection != PAGE_EXECUTE_READ && old_protection != PAGE_EXECUTE) return false;
+  if (std::memcmp(address, edit.before.data(), edit.size) != 0) return false;
+  DWORD changed = 0;
+  if (!VirtualProtect(address, edit.size, PAGE_EXECUTE_READWRITE, &changed)) return false;
+  std::memcpy(address, edit.after.data(), edit.size);
+  FlushInstructionCache(GetCurrentProcess(), address, edit.size);
+  DWORD ignored = 0;
+  const bool protected_again = VirtualProtect(address, edit.size, memory.Protect, &ignored) != FALSE;
+  bool applied = protected_again && std::memcmp(address, edit.after.data(), edit.size) == 0;
+  if (applied) return true;
+  // Roll back only our own replacement bytes.
+  DWORD rollback_change = 0;
+  if (VirtualProtect(address, edit.size, PAGE_EXECUTE_READWRITE, &rollback_change)) {
+    std::memcpy(address, edit.before.data(), edit.size);
+    FlushInstructionCache(GetCurrentProcess(), address, edit.size);
+    DWORD rollback_ignored = 0;
+    VirtualProtect(address, edit.size, memory.Protect, &rollback_ignored);
+  }
+  return false;
+}
+
+inline bool RestoreCodeEdit(HMODULE module, const CodeEdit& edit) noexcept {
+  CodeEdit reverse = edit;
+  reverse.before = edit.after;
+  reverse.after = edit.before;
+  return ApplyCodeEdit(module, reverse);
+}
+
+inline bool PublishFatbinField(HMODULE module, uint32_t field_rva, uintptr_t expected, void* replacement,
+                               bool& replacement_visible) noexcept {
+  replacement_visible = false;
+  if (module == nullptr || replacement == nullptr) return false;
+  auto* slot = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(module) + field_rva);
+  MEMORY_BASIC_INFORMATION memory{};
+  if (VirtualQuery(slot, &memory, sizeof(memory)) != sizeof(memory)
+      || memory.AllocationBase != module || memory.State != MEM_COMMIT || memory.Type != MEM_IMAGE) return false;
+  const auto offset = static_cast<size_t>(reinterpret_cast<uint8_t*>(slot) - static_cast<uint8_t*>(memory.BaseAddress));
+  if (offset > memory.RegionSize || sizeof(void*) > memory.RegionSize - offset) return false;
+  uintptr_t current = 0;
+  if (!SafeRead(slot, current) || current != expected) return false;
+  DWORD old_protection = 0;
+  if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protection)) return false;
+  void* observed = InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot), replacement,
+                                                     reinterpret_cast<void*>(expected));
+  if (observed != reinterpret_cast<void*>(expected)) {
+    DWORD ignored = 0;
+    VirtualProtect(slot, sizeof(void*), memory.Protect, &ignored);
+    replacement_visible = observed == replacement;
+    return replacement_visible;
+  }
+  DWORD ignored = 0;
+  const bool protected_again = VirtualProtect(slot, sizeof(void*), memory.Protect, &ignored) != FALSE;
+  uintptr_t published = 0;
+  const bool visible = SafeRead(slot, published) && published == reinterpret_cast<uintptr_t>(replacement);
+  replacement_visible = visible;
+  if (protected_again && visible) return true;
+  // Roll back if the replacement became visible.
+  DWORD rollback_change = 0;
+  if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &rollback_change)) {
+    InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot), reinterpret_cast<void*>(expected), replacement);
+    DWORD rollback_ignored = 0;
+    VirtualProtect(slot, sizeof(void*), memory.Protect, &rollback_ignored);
+  }
+  return false;
+}
+
+inline bool UnpublishFatbinField(HMODULE module, uint32_t field_rva, void* replacement, uintptr_t expected) noexcept {
+  auto* slot = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(module) + field_rva);
+  MEMORY_BASIC_INFORMATION memory{};
+  if (VirtualQuery(slot, &memory, sizeof(memory)) != sizeof(memory)
+      || memory.AllocationBase != module || memory.State != MEM_COMMIT || memory.Type != MEM_IMAGE) return false;
+  uintptr_t current = 0;
+  if (!SafeRead(slot, current) || current != reinterpret_cast<uintptr_t>(replacement)) return false;
+  DWORD old_protection = 0;
+  if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protection)) return false;
+  void* observed = InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot),
+                                                     reinterpret_cast<void*>(expected), replacement);
+  DWORD ignored = 0;
+  const bool protected_again = VirtualProtect(slot, sizeof(void*), memory.Protect, &ignored) != FALSE;
+  uintptr_t restored = 0;
+  return observed == replacement && protected_again && SafeRead(slot, restored) && restored == expected;
+}
+
+// -------------------------------------------------------------- bookkeeping
+constexpr uint8_t kPlatformUnknown = 0, kPlatformDetecting = 1, kPlatformAda = 2, kPlatformOther = 3;
+
+inline std::atomic_uint8_t g_platform{kPlatformUnknown};
+inline std::atomic_bool g_notification_registered{false};
+inline std::atomic_bool g_scan_done{false};
+inline std::atomic_bool g_unrecovered{false};
+inline std::atomic_uint32_t g_record_failures{0};
+inline std::atomic_uint32_t g_generation{0};
+inline std::atomic_uint32_t g_logged_generation{0};
+inline std::atomic_bool g_platform_logged{false};
+using LogSink = void (*)(bool warning, const char* message) noexcept;
+inline std::atomic<LogSink> g_log_sink{nullptr};
+inline void* g_notification_cookie = nullptr;
+
+constexpr uint8_t kKindProvider = 1, kKindPlugin = 2;
+constexpr uint8_t kOutcomePending = 0, kOutcomePatched = 1, kOutcomeRejected = 2, kTraceUnloaded = 3;
+
+// One slot per currently loaded module this code has examined. Unloaded
+// modules are forgotten so a reload at the same base is examined again;
+// rejected builds stay recorded only while their module remains mapped.
+struct ModuleSlot {
+  std::atomic<uintptr_t> base{0};
+  std::atomic<uint8_t> kind{0};
+  std::atomic<uint8_t> outcome{kOutcomePending};
+  std::atomic<uint8_t> stage{0};
+  void* allocation = nullptr;  // published temporal fatbin, owned for process lifetime
+  std::atomic<uint32_t> identity_timestamp{0};
+  std::atomic<uint32_t> identity_size{0};
+  std::atomic<uint64_t> identity_hash{0};
+};
+inline std::array<ModuleSlot, 32> g_slots{};
+
+// Tiny diagnostic trail for the last module decisions (test tooling and
+// failure triage). Fixed-size and lock-free so it is safe under the loader
+// lock.
+struct ModuleTrace {
+  uintptr_t base = 0;
+  uint32_t image_size = 0;
+  uint8_t kind = 0;     // 1 provider, 2 plugin
+  uint8_t outcome = 0;  // 1 patched, 2 rejected, 3 unloaded
+  uint8_t stage = 0;    // 0 ok; failing step for rejected modules
+  uint8_t reserved = 0;
+  uint32_t path_length = 0;
+  wchar_t path[160]{};
+};
+inline std::array<ModuleTrace, 64> g_trace{};
+inline std::atomic_uint32_t g_trace_count{0};
+
+inline void RecordTrace(HMODULE module, uint8_t kind, uint8_t outcome, uint8_t stage,
+                        const wchar_t* path = nullptr, size_t path_length = 0) noexcept {
+  const uint32_t index = g_trace_count.fetch_add(1, std::memory_order_acq_rel);
+  if (index >= g_trace.size()) return;
+  MEMORY_BASIC_INFORMATION memory{};
+  const uint32_t image_size = VirtualQuery(module, &memory, sizeof(memory)) == sizeof(memory)
+      ? static_cast<uint32_t>(memory.RegionSize) : 0;
+  ModuleTrace entry{};
+  entry.base = reinterpret_cast<uintptr_t>(module);
+  entry.image_size = image_size;
+  entry.kind = kind;
+  entry.outcome = outcome;
+  entry.stage = stage;
+  if (path != nullptr && path_length != 0) {
+    const size_t copy = (std::min)(path_length, std::size(entry.path) - 1);
+    for (size_t position = 0; position < copy; ++position) entry.path[position] = path[position];
+    entry.path[copy] = L'\0';
+    entry.path_length = static_cast<uint32_t>(copy);
+  }
+  g_trace[index] = entry;
+}
+
+inline ModuleSlot* FindSlot(uintptr_t base) noexcept {
+  if (base == 0) return nullptr;
+  for (auto& slot : g_slots) {
+    if (slot.base.load(std::memory_order_acquire) == base) return &slot;
+  }
+  return nullptr;
+}
+
+inline void ReleaseSlot(ModuleSlot& slot) noexcept {
+  slot.kind.store(0, std::memory_order_release);
+  slot.outcome.store(kOutcomePending, std::memory_order_release);
+  slot.stage.store(0, std::memory_order_release);
+  slot.allocation = nullptr;
+  slot.base.store(0, std::memory_order_release);  // base is the claim word; clear last
+}
+
+inline void MarkRejected(ModuleSlot& slot, HMODULE module, uint8_t kind, uint8_t stage,
+                         const wchar_t* path, size_t path_length) noexcept {
+  slot.stage.store(stage, std::memory_order_release);
+  slot.outcome.store(kOutcomeRejected, std::memory_order_release);
+  RecordTrace(module, kind, kOutcomeRejected, stage, path, path_length);
+  g_generation.fetch_add(1, std::memory_order_release);
+}
+
+inline void MarkPatched(ModuleSlot& slot, HMODULE module, uint8_t kind, uint64_t identity_hash,
+                        void* allocation, const wchar_t* path, size_t path_length) noexcept {
+  slot.identity_hash.store(identity_hash, std::memory_order_relaxed);
+  slot.allocation = allocation;
+  slot.stage.store(0, std::memory_order_release);
+  slot.outcome.store(kOutcomePatched, std::memory_order_release);
+  RecordTrace(module, kind, kOutcomePatched, 0, path, path_length);
+  g_generation.fetch_add(1, std::memory_order_release);
+}
+
+inline bool MappedImage(HMODULE module, ParsedImage& image) noexcept {
+  image = {};
+  if (module == nullptr) return false;
+  MEMORY_BASIC_INFORMATION memory{};
+  if (VirtualQuery(module, &memory, sizeof(memory)) != sizeof(memory)
+      || memory.AllocationBase != module || memory.State != MEM_COMMIT || memory.Type != MEM_IMAGE) return false;
+  IMAGE_DOS_HEADER dos{};
+  if (!SafeRead(module, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0
+      || dos.e_lfanew > 0x100000) return false;
+  IMAGE_NT_HEADERS64 nt{};
+  if (!SafeRead(reinterpret_cast<const uint8_t*>(module) + dos.e_lfanew, nt)
+      || nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC
+      || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64
+      || nt.OptionalHeader.SizeOfImage < sizeof(IMAGE_NT_HEADERS64)
+      || nt.OptionalHeader.SizeOfImage > 256u * 1024u * 1024u) return false;
+  return ParseImage(reinterpret_cast<const uint8_t*>(module), nt.OptionalHeader.SizeOfImage, image);
+}
+
+// Returns a claimed slot when the module should be examined, or nullptr when
+// the module is already handled, is being handled, or no slot is free. A stale
+// record is dropped when its module was unloaded or its patched bytes are
+// gone, so a reload at the same base is patched again. A published temporal
+// fatbin is never freed here: descriptor tables in a mapped image may still
+// reference it until that module is unmapped, and the buffer is small.
+inline ModuleSlot* PrepareSlot(HMODULE module, uint8_t kind) noexcept {
+  const auto base = reinterpret_cast<uintptr_t>(module);
+  if (base == 0) return nullptr;
+  if (ModuleSlot* existing = FindSlot(base)) {
+    const uint8_t current_kind = existing->kind.load(std::memory_order_acquire);
+    const uint8_t outcome = existing->outcome.load(std::memory_order_acquire);
+    if (current_kind == 0 || outcome == kOutcomePending) return nullptr;
+    bool still_owned = false;
+    if (outcome == kOutcomePatched && current_kind == kind) {
+      ParsedImage image{};
+      if (MappedImage(module, image)) {
+        if (kind == kKindPlugin) {
+          uint8_t byte = 0;
+          still_owned = RangeBytes(image, kPluginCeilingRva + 9, 1, &byte) && byte == kPluginPatchedByte;
+        } else {
+          const ProviderProfile* profile = nullptr;
+          for (const auto& candidate : kProviderProfiles) {
+            if (candidate.code_hash == existing->identity_hash.load(std::memory_order_relaxed)) {
+              profile = &candidate;
+              break;
+            }
+          }
+          if (profile != nullptr) {
+            const uint8_t arch = 0x90;
+            still_owned = BytesMatch(image, profile->arch1_rva + 2, &arch, 1)
+                && BytesMatch(image, profile->gate_rva + 2, kGateAfter, sizeof(kGateAfter));
+          }
+        }
+      }
+    }
+    if (still_owned) return nullptr;
+    ReleaseSlot(*existing);
+  }
+  for (auto& candidate : g_slots) {
+    uintptr_t expected = 0;
+    if (!candidate.base.compare_exchange_strong(expected, base, std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+      if (expected == base) return nullptr;
+      continue;
+    }
+    candidate.kind.store(0, std::memory_order_release);
+    candidate.outcome.store(kOutcomePending, std::memory_order_release);
+    candidate.stage.store(0, std::memory_order_release);
+    candidate.allocation = nullptr;
+    candidate.identity_timestamp.store(0, std::memory_order_relaxed);
+    candidate.identity_size.store(0, std::memory_order_relaxed);
+    candidate.identity_hash.store(0, std::memory_order_relaxed);
+    candidate.kind.store(kind, std::memory_order_release);
+    return &candidate;
+  }
+  g_record_failures.fetch_add(1, std::memory_order_relaxed);
+  return nullptr;
+}
+
+inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size_t path_length = 0) noexcept {
+  if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return false;
+  ModuleSlot* slot = PrepareSlot(module, kKindProvider);
+  if (slot == nullptr) return false;
+  ParsedImage image;
+  if (!MappedImage(module, image)) {
+    ReleaseSlot(*slot);
+    return false;
+  }
+  slot->identity_timestamp.store(image.nt.FileHeader.TimeDateStamp, std::memory_order_relaxed);
+  slot->identity_size.store(static_cast<uint32_t>(image.bytes), std::memory_order_relaxed);
+  ProviderPlan plan;
+  if (!InspectProviderImage(image, plan)) {
+    uint64_t code_hash = 0;
+    if (ExecutableCodeHash(image, code_hash)) slot->identity_hash.store(code_hash, std::memory_order_relaxed);
+    MarkRejected(*slot, module, kKindProvider, 1, path, path_length);
+    return false;
+  }
+  uint8_t* scratch = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSm89RawBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  uint8_t* output = static_cast<uint8_t*>(VirtualAlloc(nullptr, kOutputFatbinBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  if (scratch == nullptr || output == nullptr) {
+    if (scratch != nullptr) VirtualFree(scratch, 0, MEM_RELEASE);
+    if (output != nullptr) VirtualFree(output, 0, MEM_RELEASE);
+    slot->identity_hash.store(plan.profile->code_hash, std::memory_order_relaxed);
+    MarkRejected(*slot, module, kKindProvider, 2, path, path_length);
+    return false;
+  }
+  uint32_t rebuilt_size = 0;
+  if (!BuildTemporalFatbin(image.base + plan.fatbin_rva, scratch, kSm89RawBytes, output, kOutputFatbinBytes, rebuilt_size)) {
+    VirtualFree(scratch, 0, MEM_RELEASE);
+    VirtualFree(output, 0, MEM_RELEASE);
+    slot->identity_hash.store(plan.profile->code_hash, std::memory_order_relaxed);
+    MarkRejected(*slot, module, kKindProvider, 3, path, path_length);
+    return false;
+  }
+  VirtualFree(scratch, 0, MEM_RELEASE);
+  DWORD ignored = 0;
+  if (!VirtualProtect(output, rebuilt_size, PAGE_READONLY, &ignored)) {
+    VirtualFree(output, 0, MEM_RELEASE);
+    slot->identity_hash.store(plan.profile->code_hash, std::memory_order_relaxed);
+    MarkRejected(*slot, module, kKindProvider, 4, path, path_length);
+    return false;
+  }
+
+  const ProviderProfile& profile = *plan.profile;
+  std::array<CodeEdit, 3> edits{};
+  edits[0] = {.rva = profile.arch1_rva + 2, .before = {0xb0}, .after = {0x90}, .size = 1};
+  edits[1] = {.rva = profile.arch2_rva + 1, .before = {0xb0}, .after = {0x90}, .size = 1};
+  edits[2] = {.rva = profile.gate_rva + 2, .before = {0x0f, 0x84},
+              .after = {kGateAfter[0], kGateAfter[1]}, .size = 2};
+  size_t applied = 0;
+  for (; applied < edits.size(); ++applied) {
+    if (!ApplyCodeEdit(module, edits[applied])) break;
+  }
+  const auto rollback_code = [&](size_t count) noexcept {
+    bool restored = true;
+    while (count-- > 0) {
+      if (!RestoreCodeEdit(module, edits[count])) restored = false;
+    }
+    if (!restored) g_unrecovered.store(true, std::memory_order_release);
+    return restored;
+  };
+  if (applied != edits.size()) {
+    rollback_code(applied);
+    VirtualFree(output, 0, MEM_RELEASE);
+    slot->identity_hash.store(profile.code_hash, std::memory_order_relaxed);
+    MarkRejected(*slot, module, kKindProvider, 5, path, path_length);
+    return false;
+  }
+
+  const uintptr_t base_address = reinterpret_cast<uintptr_t>(module);
+  const uintptr_t original_fatbin = base_address + plan.fatbin_rva;
+  uint32_t published = 0;
+  bool visible_allocation = false;
+  for (uint32_t index = 0; index < plan.fatbin_field_count; ++index) {
+    bool visible = false;
+    if (PublishFatbinField(module, plan.fatbin_fields[index], original_fatbin, output, visible)) {
+      ++published;
+      continue;
+    }
+    visible_allocation = visible;
+    break;
+  }
+  if (published != plan.fatbin_field_count) {
+    bool rolled_back = true;
+    for (uint32_t index = 0; index < published; ++index) {
+      if (!UnpublishFatbinField(module, plan.fatbin_fields[index], output, original_fatbin)) rolled_back = false;
+    }
+    rollback_code(edits.size());
+    if (rolled_back && !visible_allocation) {
+      VirtualFree(output, 0, MEM_RELEASE);
+    } else {
+      g_unrecovered.store(true, std::memory_order_release);
+    }
+    slot->identity_hash.store(profile.code_hash, std::memory_order_relaxed);
+    MarkRejected(*slot, module, kKindProvider, 6, path, path_length);
+    return false;
+  }
+  MarkPatched(*slot, module, kKindProvider, profile.code_hash, output, path, path_length);
+  return true;
+}
+
+inline bool TryPatchPlugin(HMODULE module, const wchar_t* path = nullptr, size_t path_length = 0) noexcept {
+  if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return false;
+  ModuleSlot* slot = PrepareSlot(module, kKindPlugin);
+  if (slot == nullptr) return false;
+  ParsedImage image;
+  if (!MappedImage(module, image)) {
+    ReleaseSlot(*slot);
+    return false;
+  }
+  slot->identity_timestamp.store(image.nt.FileHeader.TimeDateStamp, std::memory_order_relaxed);
+  slot->identity_size.store(static_cast<uint32_t>(image.bytes), std::memory_order_relaxed);
+  if (!InspectPluginImage(image)) {
+    uint64_t code_hash = 0;
+    if (ExecutableCodeHash(image, code_hash)) slot->identity_hash.store(code_hash, std::memory_order_relaxed);
+    MarkRejected(*slot, module, kKindPlugin, 1, path, path_length);
+    return false;
+  }
+  slot->identity_hash.store(kPluginCodeHash, std::memory_order_relaxed);
+  const CodeEdit edit{.rva = kPluginCeilingRva + 9, .before = {0xd1}, .after = {kPluginPatchedByte}, .size = 1};
+  if (!ApplyCodeEdit(module, edit)) {
+    MarkRejected(*slot, module, kKindPlugin, 2, path, path_length);
+    return false;
+  }
+  MarkPatched(*slot, module, kKindPlugin, kPluginCodeHash, nullptr, path, path_length);
+  return true;
+}
+
+inline void HandleUnloaded(HMODULE module, const wchar_t* path, size_t path_length) noexcept {
+  if (module == nullptr) return;
+  ModuleSlot* slot = FindSlot(reinterpret_cast<uintptr_t>(module));
+  if (slot == nullptr) return;
+  const uint8_t kind = slot->kind.load(std::memory_order_acquire);
+  if (kind == 0) return;
+  // The code edits disappear with the unmapped image, so nothing is restored.
+  // A published fatbin allocation is intentionally not freed: descriptor
+  // tables could still reference it until the image is unmapped, and the
+  // loader lock offers no safe reclamation point. Bounded by provider loads.
+  ReleaseSlot(*slot);
+  RecordTrace(module, kind, kTraceUnloaded, 0, path, path_length);
+  g_generation.fetch_add(1, std::memory_order_release);
+}
+
+inline void CALLBACK OnDllNotification(ULONG reason, const DllNotificationData* data, void*) noexcept {
+  constexpr ULONG kLoaded = 1, kUnloaded = 2;
+  if (data == nullptr || data->loaded.base == nullptr || (reason != kLoaded && reason != kUnloaded)) return;
+  const auto* full = data->loaded.full_name;
+  const auto* base = data->loaded.base_name;
+  const auto matches = [](const UnicodeName* name, auto&& predicate) noexcept {
+    return name != nullptr && name->buffer != nullptr && name->length != 0
+        && (name->length & 1u) == 0 && predicate(name->buffer, size_t{name->length} / sizeof(wchar_t));
+  };
+  const auto module = static_cast<HMODULE>(data->loaded.base);
+  if (reason == kUnloaded) {
+    const wchar_t* path = nullptr;
+    size_t path_length = 0;
+    if (matches(full, [](const wchar_t*, size_t) noexcept { return true; })) {
+      path = full->buffer;
+      path_length = size_t{full->length} / sizeof(wchar_t);
+    } else if (matches(base, [](const wchar_t*, size_t) noexcept { return true; })) {
+      path = base->buffer;
+      path_length = size_t{base->length} / sizeof(wchar_t);
+    }
+    HandleUnloaded(module, path, path_length);
+    return;
+  }
+  if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return;
+  const wchar_t* path = nullptr;
+  size_t path_length = 0;
+  const auto pick = [&](const auto& predicate) noexcept {
+    if (matches(full, predicate)) {
+      path = full->buffer;
+      path_length = size_t{full->length} / sizeof(wchar_t);
+      return true;
+    }
+    if (matches(base, predicate)) {
+      path = base->buffer;
+      path_length = size_t{base->length} / sizeof(wchar_t);
+      return true;
+    }
+    return false;
+  };
+  if (pick([](const wchar_t* text, size_t length) noexcept { return IsProviderPath(text, length); })) {
+    TryPatchProvider(module, path, path_length);
+  } else if (pick([](const wchar_t* text, size_t length) noexcept { return IsPluginPath(text, length); })) {
+    TryPatchPlugin(module, path, path_length);
+  }
+}
+
+inline bool RegisterNotification() noexcept {
+  if (g_notification_registered.load(std::memory_order_acquire)) return true;
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto register_notification = ntdll
+      ? reinterpret_cast<LdrRegisterDllNotificationFn>(GetProcAddress(ntdll, "LdrRegisterDllNotification")) : nullptr;
+  if (!register_notification) return false;
+  void* cookie = nullptr;
+  const LONG status = register_notification(0, &OnDllNotification, nullptr, &cookie);
+  if (status < 0 || cookie == nullptr) return false;
+  g_notification_cookie = cookie;
+  g_notification_registered.store(true, std::memory_order_release);
+  return true;
+}
+
+inline void ScanLoadedModules() noexcept {
+  if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return;
+  const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+  if (snapshot != INVALID_HANDLE_VALUE) {
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    wchar_t path[1024]{};
+    if (Module32FirstW(snapshot, &entry)) {
+      do {
+        const DWORD length = GetModuleFileNameW(entry.hModule, path, static_cast<DWORD>(std::size(path)));
+        if (length == 0 || length >= std::size(path)) continue;
+        if (IsProviderPath(path, length)) {
+          TryPatchProvider(entry.hModule, path, length);
+        } else if (IsPluginPath(path, length)) {
+          TryPatchPlugin(entry.hModule, path, length);
+        }
+      } while (Module32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+  }
+  if (const HMODULE provider = GetModuleHandleW(L"nvngx_dlssg.dll")) TryPatchProvider(provider);
+  if (const HMODULE plugin = GetModuleHandleW(L"sl.dlss_g.dll")) TryPatchPlugin(plugin);
+}
+
+inline bool LogPending() noexcept {
+  return g_generation.load(std::memory_order_acquire) != g_logged_generation.load(std::memory_order_acquire)
+      || !g_platform_logged.load(std::memory_order_acquire);
+}
+
+}  // namespace detail
+
+inline void SetLogSink(void (*sink)(bool warning, const char* message) noexcept) noexcept {
+  detail::g_log_sink.store(sink, std::memory_order_release);
+  detail::g_platform_logged.store(false, std::memory_order_release);
+  detail::g_generation.fetch_add(1, std::memory_order_release);
+}
+
+inline void Initialize() noexcept {
+  uint8_t expected = detail::kPlatformUnknown;
+  if (detail::g_platform.compare_exchange_strong(expected, detail::kPlatformDetecting,
+                                                 std::memory_order_acq_rel, std::memory_order_acquire)) {
+    const bool ada = detail::DetectAdaOnlyPlatform();
+    if (ada) detail::RegisterNotification();
+    detail::g_platform.store(ada ? detail::kPlatformAda : detail::kPlatformOther, std::memory_order_release);
+    detail::g_generation.fetch_add(1, std::memory_order_release);
+  } else if (expected == detail::kPlatformDetecting) {
+    return;
+  }
+  if (detail::g_platform.load(std::memory_order_acquire) != detail::kPlatformAda) return;
+  if (!detail::g_notification_registered.load(std::memory_order_acquire)) detail::RegisterNotification();
+  if (!detail::g_scan_done.exchange(true, std::memory_order_acq_rel)) detail::ScanLoadedModules();
+}
+
+inline void Shutdown() noexcept {
+  if (detail::g_notification_registered.load(std::memory_order_acquire) && detail::g_notification_cookie != nullptr) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto unregister_notification = ntdll
+        ? reinterpret_cast<detail::LdrUnregisterDllNotificationFn>(GetProcAddress(ntdll, "LdrUnregisterDllNotification"))
+        : nullptr;
+    if (unregister_notification && unregister_notification(detail::g_notification_cookie) >= 0) {
+      detail::g_notification_cookie = nullptr;
+      detail::g_notification_registered.store(false, std::memory_order_release);
+      detail::g_scan_done.store(false, std::memory_order_release);
+    }
+  }
+}
+
+struct Status {
+  bool initialized = false;
+  bool ada_only = false;
+  bool notification_registered = false;
+  bool unrestored = false;
+  uint32_t provider_patched = 0;
+  uint32_t provider_rejected = 0;
+  uint32_t plugin_patched = 0;
+  uint32_t plugin_rejected = 0;
+  uint32_t midpoint_patched = 0;
+  uint32_t midpoint_failed = 0;
+  uint32_t record_failures = 0;
+  uint32_t rejected_provider_timestamp = 0;
+  uint32_t rejected_provider_size = 0;
+  uint64_t rejected_provider_hash = 0;
+  uint32_t rejected_provider_stage = 0;
+  uint32_t rejected_plugin_timestamp = 0;
+  uint32_t rejected_plugin_size = 0;
+  uint64_t rejected_plugin_hash = 0;
+  uint32_t rejected_plugin_stage = 0;
+};
+
+// Counts describe modules that are currently mapped: transient copies that
+// were unloaded no longer appear.
+inline Status Snapshot() noexcept {
+  const uint8_t platform = detail::g_platform.load(std::memory_order_acquire);
+  Status status{};
+  status.initialized = platform == detail::kPlatformAda || platform == detail::kPlatformOther;
+  status.ada_only = platform == detail::kPlatformAda;
+  status.notification_registered = detail::g_notification_registered.load(std::memory_order_acquire);
+  status.unrestored = detail::g_unrecovered.load(std::memory_order_acquire);
+  status.record_failures = detail::g_record_failures.load(std::memory_order_relaxed);
+  for (const auto& slot : detail::g_slots) {
+    const uintptr_t base = slot.base.load(std::memory_order_acquire);
+    if (base == 0) continue;
+    const uint8_t kind = slot.kind.load(std::memory_order_acquire);
+    const uint8_t outcome = slot.outcome.load(std::memory_order_acquire);
+    const uint8_t stage = slot.stage.load(std::memory_order_acquire);
+    if (outcome == detail::kOutcomePatched) {
+      if (kind == detail::kKindProvider) {
+        ++status.provider_patched;
+        ++status.midpoint_patched;
+      } else if (kind == detail::kKindPlugin) {
+        ++status.plugin_patched;
+      }
+    } else if (outcome == detail::kOutcomeRejected) {
+      if (kind == detail::kKindProvider) {
+        ++status.provider_rejected;
+        if (stage >= 2) ++status.midpoint_failed;
+        if (status.rejected_provider_hash == 0 && status.rejected_provider_size == 0) {
+          status.rejected_provider_timestamp = slot.identity_timestamp.load(std::memory_order_relaxed);
+          status.rejected_provider_size = slot.identity_size.load(std::memory_order_relaxed);
+          status.rejected_provider_hash = slot.identity_hash.load(std::memory_order_relaxed);
+          status.rejected_provider_stage = stage;
+        }
+      } else if (kind == detail::kKindPlugin) {
+        ++status.plugin_rejected;
+        if (status.rejected_plugin_hash == 0 && status.rejected_plugin_size == 0) {
+          status.rejected_plugin_timestamp = slot.identity_timestamp.load(std::memory_order_relaxed);
+          status.rejected_plugin_size = slot.identity_size.load(std::memory_order_relaxed);
+          status.rejected_plugin_hash = slot.identity_hash.load(std::memory_order_relaxed);
+          status.rejected_plugin_stage = stage;
+        }
+      }
+    }
+  }
+  return status;
+}
+
+inline uint32_t ModuleTraceCount() noexcept {
+  return (std::min)(detail::g_trace_count.load(std::memory_order_acquire),
+                    static_cast<uint32_t>(detail::g_trace.size()));
+}
+
+inline bool ModuleTraceAt(uint32_t index, detail::ModuleTrace& entry) noexcept {
+  if (index >= ModuleTraceCount()) return false;
+  entry = detail::g_trace[index];
+  return true;
+}
+
+inline bool LogPending() noexcept {
+  return detail::g_log_sink.load(std::memory_order_acquire) != nullptr
+      && (detail::g_generation.load(std::memory_order_acquire) != detail::g_logged_generation.load(std::memory_order_acquire)
+          || !detail::g_platform_logged.load(std::memory_order_acquire));
+}
+
+inline void FlushLog() noexcept {
+  if (!LogPending()) return;
+  const auto sink = detail::g_log_sink.load(std::memory_order_acquire);
+  const uint32_t generation = detail::g_generation.load(std::memory_order_acquire);
+  detail::g_logged_generation.store(generation, std::memory_order_release);
+  if (sink == nullptr) return;
+  const Status status = Snapshot();
+  char message[512]{};
+  if (!status.initialized) {
+    std::snprintf(message, sizeof(message), "Streamline MFG unlock: initializing");
+    detail::g_platform_logged.store(true, std::memory_order_release);
+    sink(false, message);
+    return;
+  }
+  if (!status.ada_only) {
+    if (!detail::g_platform_logged.exchange(true, std::memory_order_acq_rel)) {
+      std::snprintf(message, sizeof(message),
+                    "Streamline MFG unlock: inactive (an Ada-only RTX 40 platform was not detected; native runtime behavior unchanged)");
+      sink(false, message);
+    }
+    return;
+  }
+  detail::g_platform_logged.store(true, std::memory_order_release);
+  int used = std::snprintf(message, sizeof(message),
+                           "Streamline MFG unlock [Ada]: platform=ada-only notification=%d provider=%u patched/%u rejected "
+                           "plugin=%u patched/%u rejected temporal=%u patched/%u failed unrestored=%d",
+                           status.notification_registered ? 1 : 0, status.provider_patched, status.provider_rejected,
+                           status.plugin_patched, status.plugin_rejected, status.midpoint_patched,
+                           status.midpoint_failed, status.unrestored ? 1 : 0);
+  if (used > 0 && static_cast<size_t>(used) + 128 < sizeof(message) && status.provider_rejected != 0) {
+    std::snprintf(message + used, sizeof(message) - static_cast<size_t>(used),
+                  "; rejected provider build ts=0x%08X size=%u code=0x%016llX stage=%u",
+                  status.rejected_provider_timestamp, status.rejected_provider_size,
+                  static_cast<unsigned long long>(status.rejected_provider_hash), status.rejected_provider_stage);
+  }
+  sink(!status.notification_registered || status.unrestored, message);
+}
+
+}  // namespace renodx::addons::dlss5::temporal_backend::nvidia_unlock

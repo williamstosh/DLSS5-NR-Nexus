@@ -473,3 +473,24 @@ The package also contains `NR-Nexus/xefg_cuda_layers.fatbin`,
 device code compiled from the MIT-licensed CUDA source credited above
 with the compiler identified in `host/xefg-tensor-lock.json`. The CUDA
 Toolkit, driver, compiler and CUDA runtime DLLs are not included.
+
+### Ada (RTX 40) DLSS-G / Streamline multiplier unlock profiles
+
+`temporal/nvidia_streamline_unlock.hpp` is an independent compatibility
+implementation that rewrites in-memory decisions in NVIDIA DLSS-G 310.9.16 and
+Streamline 2.14.16 on Ada (RTX 40) systems: the provider architecture compares
+and frame-count validator, the Ada temporal midpoint PTX weights, and the
+plugin's compiled frame-count ceiling. The technique and the exact 310.9.16
+profile constants follow the public work of
+[dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker/tree/14215c6298733dfbde3e5a536b863e9da462e0da)
+([MIT](https://github.com/dashdogy/MFG-Unlocker/blob/14215c6298733dfbde3e5a536b863e9da462e0da/LICENSE),
+Copyright (c) 2026 Michael Robles) and
+[mavismmg/MFGAdaUnlock-RenoDx](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/tree/9376e5839b6cb8aacc0f1566787e0f333f9c75d7)
+([MIT](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/blob/9376e5839b6cb8aacc0f1566787e0f333f9c75d7/LICENSE),
+Copyright (c) 2026 ImDreamt); the complete MIT license texts appear above.
+This implementation is original: PE identity and executable-code hash checks,
+module lifecycle, descriptor scanning, fatbin reconstruction, rollback and
+logging are written for Nexus, and neither project's source, binaries or
+runtime assets are bundled or invoked. The SDK and driver OTA provider copies
+are matched only by their verified identities; NVIDIA binaries remain under
+their own licenses and are not modified on disk.
