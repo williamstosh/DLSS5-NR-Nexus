@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'offline-readme.ps1')
 $taskRoot = [IO.Path]::GetFullPath($SourceRoot)
 $taskUtf8 = [Text.UTF8Encoding]::new($false, $true)
-$taskRepository = 'https://github.com/williamstosh/RenoDX-DLSSNR-Nexus'
+$taskRepository = 'https://github.com/williamstosh/DLSS5-NR-Nexus'
 # PowerShell ships Markdig; no package restore or network is needed.
 $null = ConvertFrom-Markdown -InputObject '# NR Nexus'
 $taskBuilder = [Markdig.MarkdownPipelineBuilder]::new()

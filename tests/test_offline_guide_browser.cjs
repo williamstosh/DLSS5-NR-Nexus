@@ -1,4 +1,4 @@
-// Run after packaging: node tests/test_offline_guide_browser.cjs <extracted HTML>
+// Optional legacy HTML check: node tests/test_offline_guide_browser.cjs <generated HTML>
 // Reuses the comparison tests' local Playwright installation; never downloads.
 'use strict';
 const assert = require('node:assert/strict');
@@ -9,7 +9,7 @@ const root = path.resolve(__dirname, '..');
 
 async function main() {
   const input = process.argv[2];
-  assert(input, 'Pass the HTML extracted from the Windows ZIP.');
+  assert(input, 'Pass the separately generated full-guide HTML.');
   let playwright;
   try { playwright = require('playwright'); } catch (error) {
     if (error.code !== 'MODULE_NOT_FOUND') throw error;
@@ -61,10 +61,10 @@ async function main() {
     }
     for (const [selector, target] of [
       ['header a[href="#readme-english"]', 'readme-english'],
-      ['#readme-en a[href="#guide-en-multipass"]', 'guide-en-multipass'],
+      ['#guide-en a[href="#guide-en-multipass"]', 'guide-en-multipass'],
       ['#guide-en a[href="#guide-contents"]', 'guide-contents'],
       ['header a[href="#readme-简体中文"]', 'readme-简体中文'],
-      ['#readme a[href="#guide-zh-multipass"]', 'guide-zh-multipass']
+      ['#guide a[href="#guide-zh-multipass"]', 'guide-zh-multipass']
     ]) {
       await page.locator(selector).first().click();
       assert.equal(await page.evaluate(() => decodeURIComponent(location.hash.slice(1))), target); checks++;

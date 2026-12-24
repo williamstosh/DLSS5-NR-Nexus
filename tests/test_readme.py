@@ -33,7 +33,7 @@ class ReadmeTests(unittest.TestCase):
     def test_navigation_order_and_scene_selection(self):
         zh = self.text.index("## 简体中文")
         en = self.text.index("## English")
-        self.assertLess(zh, en)
+        self.assertLess(en, zh)
         expected = [
             "zh-index", "zh-comparisons", "zh-features", "zh-install", "zh-compatibility",
             "zh-feedback", "zh-build", "zh-sources", "en-index", "en-comparisons",
@@ -45,16 +45,17 @@ class ReadmeTests(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)), "duplicate explicit or generated anchors")
         self.assertIn("/releases/latest", self.text)
         self.assertNotIn("docs/GAME_COMPARISONS.md", self.text)
-        self.assertIn("更多场景", self.text)
-        self.assertLess(self.text.index('<a id="zh-comparisons">'), self.text.index('<a id="zh-features">'))
-        self.assertLess(self.text.index('<a id="en-comparisons">'), self.text.index('<a id="en-features">'))
+        self.assertIn("更多实机场景", self.text)
+        self.assertLess(self.text.index('<a id="zh-features">'), self.text.index('<a id="zh-comparisons">'))
+        self.assertLess(self.text.index('<a id="en-features">'), self.text.index('<a id="en-comparisons">'))
         for language in ("zh", "en"):
             positions = [self.text.index(f'<a id="{language}-{key}">') for key in
-                         ("comparisons", "features", "interface", "install", "compatibility", "feedback", "build", "sources")]
+                         ("features", "comparisons", "interface", "install", "compatibility", "feedback", "build", "sources")]
             self.assertEqual(positions, sorted(positions))
 
     def test_all_relative_links_and_anchors_resolve(self):
-        docs = {"README.md": self.text, "docs/USER_GUIDE.md": GUIDE.read_text(encoding="utf-8")}
+        docs = {"README.md": self.text, "docs/USER_GUIDE.md": GUIDE.read_text(encoding="utf-8"),
+                "docs/BUILD.md": (ROOT / "docs/BUILD.md").read_text(encoding="utf-8")}
         for source, text in docs.items():
             for target in re.findall(r"\[[^\]]*\]\(([^\s)]+)\)", text):
                 if re.match(r"(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", target):
@@ -66,12 +67,13 @@ class ReadmeTests(unittest.TestCase):
                     target_text = resolved.read_text(encoding="utf-8")
                     self.assertIn(unquote(fragment), anchors(target_text), f"broken anchor in {source}: {target}")
 
-    def test_readme_images_are_paired_and_guide_references_stay_unchanged(self):
-        for name in ("overview-zh.webp", "overview.webp"):
-            self.assertIn(f"docs/images/ui/{name}", self.text)
-            path = ROOT / "docs/images/ui" / name
-            self.assertTrue(path.is_file())
-            self.assertGreater(path.stat().st_size, 0)
+    def test_readme_routes_to_wiki_and_preserves_guide_images(self):
+        wiki = "https://github.com/williamstosh/DLSS5-NR-Nexus/wiki"
+        self.assertIn(wiki, self.text)
+        self.assertIn(f"{wiki}/Compatibility", self.text)
+        self.assertIn(f"{wiki}/Game-Compatibility", self.text)
+        self.assertNotIn("NR-Nexus-Guide·玩家指南.html", self.text)
+        self.assertNotIn("docs/USER_GUIDE.md", self.text)
         ui_dir = ROOT / "docs/images/ui"
         expected = {f"{name}{suffix}.webp" for name in ("quality", "multipass", "presets") for suffix in ("", "-zh")}
         guide = GUIDE.read_text(encoding="utf-8")

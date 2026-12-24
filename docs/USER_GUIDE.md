@@ -1,8 +1,12 @@
 # NR Nexus — User Guide / 玩家指南
 
-[English](#english) · [简体中文](#简体中文) · [README](../README.md)
+[English](#english) · [简体中文](#简体中文) · [Wiki Home](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
+
+**Current stable: v2.0.0.** This guide includes the latest development features, marked Preview or Development build. [Stable v2.0.0 manual snapshot](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.0.0/docs/USER_GUIDE.md).
 
 ## English
+
+The [player Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) is the current online manual. This file is its versioned publication source.
 
 Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [Latest stable downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
@@ -16,21 +20,21 @@ Images are reviewed offscreen previews with example states and numbers. See each
 - [Parameter reference](#en-parameters)
 - [Troubleshooting and reset](#en-status)
 - [Advanced diagnostics and special compatibility](#en-compatibility)
-- [中文目录](#zh-contents) · [Back to README](../README.md)
+- [中文目录](#zh-contents) · [Wiki Home](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). Use full Add-on ReShade only in single-player games that permit mods. Keep only one active NR add-on per game.
+Use Windows x64 and check the [GPU and driver requirements](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#en-gpu). Use full Add-on ReShade only in single-player games that permit mods. Keep only one active NR add-on per game.
 
 #### 1. Install and update with RHI (recommended)
 
-1. On Windows 10 or 11 x64, download and run `RHI-Setup.exe` from [RHI Releases](https://github.com/RankFTW/RHI/releases/latest). Use RHI 2.9.7.1 or newer. If prompted, install the [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) or Windows App Runtime 2.5. In RHI's first-run ReShade setup, choose **Manage it for me** if you want RHI to install and maintain ReShade.
+1. On Windows 10 or 11 x64, download and run `RHI-Setup.exe` from [RHI Releases](https://github.com/RankFTW/RHI/releases/latest). Use RHI 2.9.7.2 or newer. If prompted, install the [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) or Windows App Runtime 2.5. In RHI's first-run ReShade setup, choose **Manage it for me** if you want RHI to install and maintain ReShade.
 2. Close the game and select it in RHI. Verify the game's graphics API in its settings if it offers both DirectX and Vulkan. If ReShade is missing, click **Install** on the **ReShade** card; RHI installs the full Add-on build for the selected API. Keep a compatible full Add-on host if you manage it yourself.
 3. In **Neural Rendering**, choose **NR Nexus** under **Method**. Leave **NR Nexus Version** on **Latest** and click **Install**. If you're replacing another NR method or an old manual copy, back it up and remove it before installing.
 4. For automatic updates, keep **Latest** and enable **Automatic updates → Components** in RHI settings. For a manual version change, exit the game and pick the desired release in **NR Nexus Version**; RHI replaces both the add-on and its companion folder. A numbered release stays pinned until you return to **Latest**. For RHI-managed removal or rollback, use the same game's RHI controls. [Official RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
-RHI 2.9.7.1 does not install `NR Nexus.fx`. An RHI-only installation uses the default Present NR effect order. To set a custom order, follow the optional manual step below. For Vulkan games installed through RHI, skip the ZIP's Vulkan scripts.
+RHI 2.9.7.2 supports installing `NR Nexus.fx`. If RHI leaves an existing player-managed shader folder unchanged, the optional manual step below installs the effect. For Vulkan games installed through RHI, skip the ZIP's Vulkan scripts.
 
 #### 2. Install, upgrade or remove manually (alternative)
 
@@ -45,7 +49,7 @@ RHI 2.9.7.1 does not install `NR Nexus.fx`. An RHI-only installation uses the de
 
 **Optional: [set a custom effect order](#en-present).** Copy the ZIP's `reshade-shaders/` folder as-is next to the game EXE, merging it with any existing folder. Keep one copy of `NR Nexus.fx` in `reshade-shaders/Shaders/`. If it does not appear in ReShade, add that `Shaders` folder under **Settings → Effect search paths** and reload effects. On **Home**, drag **NR Nexus (Drag to Set NR Position)** to the desired position, then check it. Leave it unchecked for the default order.
 
-**After either installation:** Open **Home → Add-ons → NR Nexus**. Use **Version & about/Diagnostics** to verify the loaded version. Open the runtime monitor to see active NR and frame generation. Check your [current shortcuts](#en-capture) if the monitor does not open. Enable **Optical flow estimation** only for features that need estimated motion. For an offline copy, open `NR-Nexus-Guide·玩家指南.html` from the main ZIP.
+**After either installation:** Open **Home → Add-ons → NR Nexus**. Use **Version & about/Diagnostics** to verify the loaded version. Open the runtime monitor to see active NR and frame generation. Check your [current shortcuts](#en-capture) if the monitor does not open. Enable **Optical flow estimation** only for features that need estimated motion. The main ZIP includes NR-Nexus-Quick-Start.txt; the [player Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) contains the full manual.
 
 #### Built-in update checks for manual installations
 
@@ -210,7 +214,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **NVIDIA VFG with Streamline.** On compatible DX11 Bridge, DX12 or Vulkan windows, turn off the game’s own FG, select **Nexus FG**, then select **NVIDIA VFG** with **NVIDIA Streamline** output. Enable frame generation and restart. The live multiplier range depends on the current output.
 
-Optical flow and depth estimation can remain off for VFG. The quality control applies to both output methods. Older RHI versions call software VFG “NVIDIA VFG” (backend 2); “NVIDIA DLSS MFG” with the VFG model selects Streamline (backend 3, model 2). These are distinct: selecting software VFG preserves its 7×/8× and Auto settings.
+Optical flow and depth estimation can remain off for VFG. The quality control applies to both output methods. In older RHI versions, “NVIDIA VFG” means Nexus software output, while “NVIDIA DLSS MFG” with the VFG model means Streamline output. These are distinct: selecting software VFG preserves its 7×/8× and Auto settings.
 
 **Dynamic MFG**. With **NVIDIA Streamline** output on a compatible device, select **Dynamic** under **FG multiplier**. Streamline and a compatible NVIDIA driver select the rate for DLSS-G, XeSS-FG and NVIDIA VFG. Switch back to a fixed rate during play where supported. See the [v2.0.0 switch and latency measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en).
 
@@ -240,7 +244,7 @@ Turn on **Frame generation** in Nexus, then restart after changing its input, al
 **Use the game’s native FG inputs (DX12).** Input tells Nexus where to get motion and depth. The algorithm generates the extra frames; the output method schedules them. With **Nexus FG** input, leave the game’s own FG off.
 
 1. Enable FG in the game. In Nexus choose XeSS-FG or DLSS-G, then the matching detected game input: DLSS-G (Streamline 2), FSR FG (FidelityFX API), FSR 3.0 FG (older SDK) or XeSS-FG.
-2. Turn on **Frame generation**, set **FG multiplier** and restart to apply the selected engine and input. The two multipliers do not stack, and optical flow estimation is unnecessary for this input. With **NVIDIA DLSS MFG** and compatible **DLSS-G** input, either model can use the game's own Streamline output and retain game-controlled Reflex. The DLSS-G model keeps the game's original generation and lets Nexus control the multiplier; the XeSS-FG model uses Intel to generate the extra frames. With other supported inputs, NVIDIA DLSS MFG uses Nexus's bundled Streamline output. With **standalone Intel XeSS-FG** and DLSS-G input, the game keeps its Streamline session and Nexus uses another pacing mode.
+2. Turn on **Frame generation**, set **FG multiplier** and restart to apply the selected engine and input. The two multipliers do not stack, and optical flow estimation is unnecessary for this input. With **NVIDIA Streamline** output and compatible **DLSS-G** input, either algorithm can use the game's own Streamline output and retain game-controlled Reflex. The DLSS-G model keeps the game's original generation and lets Nexus control the multiplier; the XeSS-FG model uses Intel to generate the extra frames. With other supported inputs, Nexus uses its bundled Streamline output. With **standalone Intel XeSS-FG** and DLSS-G input, the game keeps its Streamline session and Nexus uses another pacing mode.
 3. Check **This window** for the input and engine in use. With no matching motion and depth after handover, Nexus shows base frames only. To switch back, choose **Nexus FG**, turn off the game's frame generation and restart.
 
 All four game inputs have been tested with Intel XeSS-FG at 3× on DX12. DX11 and Vulkan accept only **Nexus FG** as input. AMD FSR and NVIDIA VFG engines also require **Nexus FG**.
@@ -265,7 +269,7 @@ At 3×–6×, explicit **Intel SDK** requires SDK pacing; explicit **Nexus pacin
 
 
 
-**FG multiplier** shows the choices for the selected engine. AMD FSR uses 2×, standalone Intel XeSS-FG uses 2×–6×, and NVIDIA VFG uses 2×–8×, subject to compatibility. NVIDIA DLSS MFG uses the range above. With standalone Intel XeSS-FG on DX11 Bridge or DX12, change the rate during play without changing input; Auto can also choose 5× or 6×. DX11 Bridge uses Nexus FG; DX12 also supports the four game inputs listed above. **This window** shows the last confirmed output; the game may briefly show only base frames or resume the earlier rate if the new rate is refused. Restart to change engines.
+**FG multiplier** shows the choices for the selected engine. AMD FSR uses 2×, standalone Intel XeSS-FG uses 2×–6×, and NVIDIA VFG uses 2×–8×, subject to compatibility. NVIDIA Streamline uses the multiplier range supported by the active algorithm and session. With standalone Intel XeSS-FG on DX11 Bridge or DX12, change the rate during play without changing input; Auto can also choose 5× or 6×. DX11 Bridge uses Nexus FG; DX12 also supports the four game inputs listed above. **This window** shows the last confirmed output; the game may briefly show only base frames or resume the earlier rate if the new rate is refused. Restart to change engines.
 
 For independent XeSS-FG, start with V-Sync enabled and a cap 3–4 FPS below the refresh rate (116–117 FPS at 120 Hz).
 
@@ -294,7 +298,7 @@ The standalone NVIDIA VFG engine uses two consecutive color frames to generate i
 
 1. [Install the main ZIP](#en-install) and keep `nvidia-vfg/nvvfx/libs` inside the matching companion folder beside the add-on. The runtime and model are included. VFG needs no separate SDK or manual path.
 2. In **Frame generation**, select **NVIDIA VFG**, then select **Nexus pacing** under **Output method**. Enable frame generation and restart.
-3. Choose **FG multiplier** (`NRIndependentVFGMultiplier`, default **2×**) and **NVIDIA VFG model** (`NRIndependentVFGModel`), with **Low (0)**, **Medium (1, default)** or **High (2)**. Initial runtime validation covers 2×–4×. Check **This window** for the active settings.
+3. Choose **FG multiplier** (`NRIndependentVFGMultiplier`, default **2×**) and **NVIDIA VFG model** (`NRIndependentVFGModel`), with **Low (0)**, **Medium (1, default)** or **High (2)**. Check **This window** for the active settings.
 
 **Dynamic multiplier.** Select **Dynamic** in the VFG or XeSS-FG multiplier row. Each backend remembers its own maximum and fixed choice; neither automatically chooses below **2×**. Leave **Target output FPS** at **Auto** or enter a value. The target guides multiplier selection unless you turn on **Use target as Nexus cap**, which defaults to off for each backend. Auto links only to a verified output reference. If a driver limit is already configured or confirmed in use, Nexus does not add a linked limit. The original independent limit is saved and returns when you turn off linkage or select a fixed multiplier. Leave linkage off when limiting FPS in the driver or RTSS. **This window** shows the confirmed multiplier or reports when only game frames are being delivered. XeSS-FG uses its existing 2× route at 2× and the chosen high-multiplier pacing at higher settings. Select a fixed multiplier to exit.
 
@@ -307,20 +311,16 @@ At 4K with multiple NR passes, VFG can display more frames while reducing the ga
 **Advanced SDK override.** To use a separate SDK installation, set an absolute path to the SDK root or the directory containing `nvvfx`. Nexus checks the `NR_NEXUS_VFG_SDK_DIR` launch environment variable first, then `NRIndependentVFGSdkDirectory` under `[RenoDX.DLSS5]` in the game's `ReShade.ini`. With neither override set, it uses the bundled runtime.
 
 <a id="en-rtx20-30"></a>
-##### RTX 20/30 Streamline frame generation (experimental, not hardware-verified)
+##### RTX 20/30/40 Streamline MFG (preview)
 
-Development builds include an experimental NVIDIA Streamline compatibility path for GeForce RTX 20 (Turing) and RTX 30 (Ampere) systems, enabling **DLSS-G** and **XeSS-FG** with **NVIDIA Streamline** output. It does not add new frame-generation inputs or APIs. This path is not part of a published release, and neither fixed-multiplier multi-frame generation nor native Dynamic MFG has been verified on RTX 20/30 hardware.
+The upcoming development build expands Streamline multi-frame generation to earlier RTX cards. See the [GPU and feature matrix](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#english).
 
-| Item | Current scope |
-| --- | --- |
-| Algorithms | DLSS-G and XeSS-FG with **NVIDIA Streamline** output. **NVIDIA VFG remains unsupported on RTX 20/30** for both Streamline and Nexus output: the bundled VFG model provides only Ada/Blackwell kernels with no PTX fallback, so its 7×–8× Nexus output also stays limited to Ada/Blackwell. |
-| Fixed multiplier | Target range **2×–6×**, limited by the range the runtime and selected model actually report. Streamline allows at most five generated frames per base frame; Nexus does not offer a multiplier higher than the runtime reports. |
-| Native Dynamic MFG | Depends on the actual installed runtime, DLSS-G provider and NVIDIA driver capability. Nexus uses only the runtime's reported support and maximum; this compatibility path does not create Dynamic capability. Fixed-rate generation, dynamic-maximum changes and switching between fixed and Dynamic are not hardware-verified on RTX 20/30. |
-| Inputs and APIs | Existing rules are unchanged: **DX12** supports **Nexus FG** and the detected game inputs (native DLSS-G, FSR FG, FSR 3.0 FG, XeSS-FG); **DX11 Bridge** and **Vulkan** continue to accept only **Nexus FG** as input. DX12 and DX11 Bridge use the shared D3D12 Streamline output path. Vulkan uses only the Streamline output routes Nexus already has and was not separately verified for this path. |
-| GPU ownership | The active rendering adapter decides. On a mixed system (RTX 20/30 with RTX 40/50 or another vendor's iGPU), the game must actually render on the RTX 20/30 adapter. If a mixed-family system initializes the game's own Streamline before creating the graphics device, the plugin may decide before the active target is known. |
-| Offline checks | Verified offline coverage includes DLSS-G 310.9.16 (SDK/OTA), 310.9.0 OTA and 310.7.129 OTA, with other 310.7+ builds admitted only through the reviewed structural contract; DLSS-G 310.1–310.6 is not patched, and providers such as 310.2/310.3 without a resolvable temporal descriptor are rejected. Streamline 2.14.16 is the bundled runtime; the plugin ceiling profiles also cover 2.14.0, 2.12.129 and 2.11.0. CPU/offline checks passed, and forced sm_86/sm_75 target runs in an RTX 5090 D test fixture (simulated target architecture, not RTX 20/30 hardware) reported a 5-generated-frame ceiling, patched provider and plugin, and passed 2×/4× generated-frame phase and display-submission checks. Forced RTX 40 and native RTX 50 regressions also passed. |
+| GPU | Algorithms | Fixed multiplier | Native Dynamic |
+| --- | --- | --- | --- |
+| RTX 40 | DLSS-G, XeSS-FG, NVIDIA VFG | Expanded, based on actual session support | Pending GPU validation |
+| RTX 30 / 20 | DLSS-G, XeSS-FG | 2×–6× target | Pending GPU validation |
 
-**Community verification and feedback.** On a real RTX 20 or RTX 30 system, first confirm the game renders on that GPU, use a DX12 game with native DLSS-G or XeSS-FG, and prefer the latest DLSS-G 310.9.x provider with the bundled Streamline 2.14.16. In `ReShade.log`, look for the `Streamline MFG unlock [Ampere/Turing]` line showing `target_sm=86` or `target_sm=75`, and for `pre-Ada kernel: provider prepared: target sm_86` or `sm_75`. When reporting a result, include the exact GPU and driver version, Windows version, game and API, selected input/algorithm/output, requested and actually displayed multiplier (with base and displayed FPS), whether the mode was fixed or Dynamic, NR settings, and the `Streamline MFG unlock`, `pre-Ada kernel`, provider/plugin patch or rejection lines from `ReShade.log`. If a provider is rejected, include its timestamp, size, code and stage. See [Feedback](../README.md#en-feedback).
+On RTX 20/30, NVIDIA VFG remains unavailable. Offline checks passed, but these preview paths need community real-machine validation. If you test a development build, record actual displayed FPS, base FPS, multiplier, game/API, runtime and driver; [send a compatibility result](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#submit-your-compatibility-results).
 
 <a id="en-multipass"></a>
 #### Multi-Pass: combine up to four passes
@@ -456,7 +456,7 @@ Settings are grouped into **Hotkeys & screenshots, Runtime monitor, Interface & 
 
 The screenshot shortcut (default **F3**) captures NR off/on, normally under **DLSS5 Screenshots** in ReShade's base directory. Mixed-stage chains do not yet support same-frame final-image comparisons; use F6 or model buffers. See [capture reference](#en-capture).
 
-With explicitly identified NR OFF/ON screenshots, the separate [in-game comparison tool](GAME_COMPARISONS.md#english) creates a labeled static image and a local interactive preview. It does not change the game or capture feature. Candidates require human review before publication.
+With explicitly identified NR OFF/ON screenshots, the separate [in-game comparison tool](GAME_COMPARISONS.md#english) creates a labeled static image and a local interactive preview. It does not change the game or capture feature.
 
 Keep compatibility defaults for normal picture tuning. For specific HDR, depth, motion or Present issues, read [advanced compatibility](#en-compatibility).
 
@@ -585,7 +585,15 @@ Scale applies to width and height; 50% is about one quarter of the pixels. Rende
 
 <a id="en-vulkan-manual-resolution"></a>
 
-**Vulkan manual working resolution (development version).** Each of up to four passes accepts a manual scale of 33–100%, relative to its stage. Before SR (Render) uses the active color input size of the game’s native NGX DLSS evaluation; After SR (Upscaled) and compatible Present windows use their respective output sizes. For a 3840×2160 output, Pass 1 at 75% processes NR at 2880×1620, Pass 2 at 50% at 1920×1080, and both return their edits to the full 3840×2160 frame. Inherit uses Pass 1's working scale, not the preceding pass's. Balanced uses 67%, matching DirectX. Ray Reconstruction still runs requested Render passes after upscaling. New Follow input requests remain unavailable; an older saved main Follow input request continues to run at full size. Baldur’s Gate 3 verified native Render at 100% and 67%, Render → After SR and After SR → Present at 75% and 50% respectively, and independently sized 75%/50% pairs in each of After SR and Present. Broader performance and visual quality are pending validation. Render alone and Render → After SR use the game’s native DLSS input, not an arbitrary offscreen image. If Present follows Render, After SR or both, its passes run only after all earlier passes succeeded. Direct writing to the acquired swapchain image or an exact full-color CopyImage/BlitImage transfer (including v2/KHR variants) takes priority. For normal game post-processing, the new fallback associates a single successful, full-size native SR source with the same unique window and acquisition and an actual submission on the expected queue. Ambiguous or failed sources, an incomplete prefix or an observed later unrelated whole-image transfer prevent fallback. This establishes the same base frame, not pixel-for-pixel shader transfer. FG-owned inputs do not support these mixed paths. The follow-up Baldur’s Gate 3 run verified both passes at After SR 75% → Present 50% across all 540 recorded base frames, with each Present group submitted. An on-screen HDR test also confirmed the original SR color passed through the game’s post-processing and the Present NR edit appeared on the displayed image. This does not equate the pre- and post-processing pixels. Direct Render → Present and three-stage chains have not yet been verified in-game.
+**Vulkan manual working resolution (preview).** Choose 33–100% for each of up to four NR passes. Balanced uses 67%, matching DirectX. For the 3840×2160 stage, a 75% pass processes at 2880×1620 and a 50% pass at 1920×1080, while the final output remains 4K.
+
+| Stage | Resolution reference |
+| --- | --- |
+| Render (before SR) | Game's native DLSS input region |
+| After SR | Upscaled output |
+| Present | Final window output |
+
+Stages can be combined in render order. Inherit uses Pass 1; new Follow input is unavailable on Vulkan. When DLSS Ray Reconstruction is enabled, Render runs after SR. Mixed-stage chains ending in Present require the earlier NR stages and game frame association to succeed; FG-owned inputs do not support these mixed chains. [Vulkan compatibility and tested combinations](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#graphics-api-compatibility).
 
 **GPU cost in Baldur’s Gate 3:** same 3840×2160 HDR scene, one Present NR pass using Model B, median of five separate GPU timing samples at each setting. Vulkan Balanced now uses 67% in the development version.
 
@@ -752,7 +760,7 @@ Final presentation captures the same frame before and after Present NR, without 
 | No visible change after enabling | Compare the same gameplay scene with F6. Check that NR is running and model strength and any enabled result-adjustment strength are not zero; Render/Upscaled also need compatible DLSS SR/DLAA. Follow [Quick start](#en-start) to check a single pass before restoring your combination. |
 | NR off | Enable Neural Rendering or press F6. |
 | Starting/waiting for DLSS | Return to gameplay briefly. Render/Upscaled need compatible DLSS SR/DLAA; read persistent reasons. |
-| Missing runtime/unsupported GPU | Check DLL search locations and runtime in [installation](#en-install), then [GPU compatibility](../README.md#en-gpu). |
+| Missing runtime/unsupported GPU | Check DLL search locations and runtime in [installation](#en-install), then [GPU compatibility](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#en-gpu). |
 | Partly active/skipping/failure | Expand the reason; after fixing it, Reset NR feature and clear failure latch rebuilds runtime state. |
 | B unavailable | Check for loaded 310.9.16.0; use Auto/A with other compatible versions. |
 | Grey result sliders | Enable result edits, disable extra-pass result inheritance or read the unavailable reason. |
@@ -801,7 +809,7 @@ Native DLSS FG **Pre-FG Present x2** uses the same switch. Select Present and en
 
 Render and Upscaled use FP16 scRGB. Eligible fixed-resolution Upscaled x2 works with native DLSS Frame Generation and uses the same Quality switch. NR writes back to the game's SR output, and the game feeds FG through its usual path. XeFG Present x2 uses one pass and a single backbuffer, with FP16 scRGB or HDR10/PQ under its existing conditions. Open the runtime monitor to see the x2 request, its effective state, and why NR is running every frame or keeping the original image.
 
-In The Witcher 3, two 4K Upscaled passes with FG off have been tested in game. The standard v0.6.0 candidate also verified 4K single-pass Upscaled refresh and reuse with native DLSS FG on. Offline tests cover same-resolution multi-pass behavior when only the FG declaration changes. Multi-pass with FG on, mixed working resolutions and multi-pass Render still need in-game testing. Ordinary scRGB Present has been tested offline on real hardware with the NVIDIA Runtime and still needs in-game validation. Edit reuse was observed with a single HDR10/PQ XeFG backbuffer in a static Witcher 3 scene. The frame-rate benefit still needs validation. If you notice ghosting, brightness jumps or stutter, turn off x2 to compare per-frame NR.
+In The Witcher 3, x2 edit reuse has been tested on selected 4K Upscaled and HDR10/PQ configurations. It is experimental; if you see ghosting, brightness jumps or stutter, disable x2 and compare per-frame NR.
 
 <a id="en-paths"></a>
 #### Compatible combinations
@@ -809,18 +817,18 @@ In The Witcher 3, two 4K Upscaled passes with FG off have been tested in game. T
 | Combination | Current scope |
 | --- | --- |
 | DX11/DX12 Render → Upscaled | Supports per-pass model/look/results with native DLSS FG/MFG or XeFG; requires compatible DLSS SR/DLAA. Stage hand-offs add synchronisation cost. |
-| Independent sizes | 0.2.0 supports across Render/Upscaled and two passes within Render or Upscaled; three or more in one stage need equal actual sizes. |
-| Ordinary Present different-sized pair | 0.2.0 requires confirmed FG off; excludes Pre-FG, mixed Present and unknown/enabled FG. DX11 adds synchronisation cost. |
+| Independent sizes | DirectX supports across Render/Upscaled and two passes within Render or Upscaled; three or more in one stage need equal actual sizes. |
+| Ordinary Present different-sized pair | Requires confirmed FG off; excludes Pre-FG, mixed Present and unknown/enabled FG. DX11 adds synchronisation cost. |
 | Native Pre-FG different-sized pair | **Not supported yet.** Use equal sizes or supported Render/Upscaled chains. |
 | Upscaled → Present | **Experimental**, off by default: native DX12 with DLSS SR/DLAA, exactly two Upscaled → Present passes, RR and FG off. Requires current-frame source, submission and queue proof; excludes Pre-FG, XeFG and automatic FG fallback. Prefer supported combinations for normal use. |
 | Upscaled → Pre-FG, Render → Present, three-stage chain | **Not supported yet.** DX11 mixed Present chains are unavailable too. |
 | Ray Reconstruction | Render automatically uses compatible Upscaled routing. |
-| Vulkan | Development version: Render edits the native NGX DLSS input before SR; RR keeps its After SR fallback. Render, After SR and compatible Present can form ordered chains of up to four passes. A Present suffix needs every earlier pass to succeed and either exact color delivery or an unambiguous, actually submitted native SR association for the same base frame through normal post-processing. New Follow input requests are unsupported. Baldur’s Gate 3 verified native Render, Render → After SR, After SR → Present, and independent double passes in both After SR and Present. The mixed After SR → Present path passed an HDR display-image test; direct Render → Present and three-stage chains remain untested in-game. |
+| Vulkan | Preview: native DLSS Render, After SR, and compatible Present; up to four passes in stage order, each 33–100%. See [tested combinations](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#graphics-api-compatibility). |
 
 <a id="en-native-prefg-resolution"></a>
 Native Pre-FG different-sized pairs remain **BLOCKED / NO-GO**, unavailable for player setups; keep the experiment off. This is separate from supported Render → Upscaled with FG.
 
-Dual models, different-sized pairs and mixed stages have targeted GPU/automated coverage; Witcher 3 DX12 HDR has short Render → Upscaled A/B-combination gameplay checks. 0.2.0 layout/monitor have offscreen interface checks; game input, long-term stability and quality need checking per game.
+See the [GPU and API compatibility matrix](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility) and [game results](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility) for tested paths.
 
 #### Present depth, motion and FG
 
@@ -915,9 +923,13 @@ For troubleshooting, close the game and set `EnableHooks=0` under `[RenoDX.DLSS5
 
 Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception NRSdrBlackRestore and unknown keys; check these separately for a specific issue. Review [privacy](#en-diagnostics) before sharing reports.
 
-[English contents](#contents) · [中文目录](#zh-contents) · [Back to README](../README.md)
+[English contents](#contents) · [中文目录](#zh-contents) · [Wiki Home](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
 ## 简体中文
+
+[玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) 是现行在线手册。本文件是其版本化发布来源。
+
+**当前正式版：v2.0.0。** 手册已覆盖最新开发能力，标为「预览／开发版」的功能尚未随当前正式版发布。[v2.0.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.0.0/docs/USER_GUIDE.md)。
 
 从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[最新正式版下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
@@ -931,21 +943,21 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 - [参数参考](#zh-parameters)
 - [常见问题与恢复默认](#zh-status)
 - [高级诊断与特殊兼容性](#zh-compatibility)
-- [English contents](#contents) · [返回 README](../README.md)
+- [English contents](#contents) · [返回 Wiki 首页](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。完整 Add-on ReShade 仅用于允许模组的单机游戏。同一游戏只保留一套生效的 NR 插件。
+需要 Windows x64。请核对[显卡与驱动要求](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#zh-gpu)。完整 Add-on ReShade 仅用于允许模组的单机游戏。同一游戏只保留一套生效的 NR 插件。
 
 #### 1. 通过 RHI 安装和更新（首选）
 
-1. 在 Windows 10／11 x64 打开 [RHI 官方发行页](https://github.com/RankFTW/RHI/releases/latest)，下载并运行 `RHI-Setup.exe`，使用 2.9.7.1 或更新版本。若提示缺少组件，安装 [.NET 10 桌面运行时（x64）](https://dotnet.microsoft.com/download/dotnet/10.0)或 Windows App Runtime 2.5。RHI 首次询问 ReShade 管理方式时，选择**自动管理**，即可交给 RHI 安装和维护 ReShade。
+1. 在 Windows 10／11 x64 打开 [RHI 官方发行页](https://github.com/RankFTW/RHI/releases/latest)，下载并运行 `RHI-Setup.exe`，使用 2.9.7.2 或更新版本。若提示缺少组件，安装 [.NET 10 桌面运行时（x64）](https://dotnet.microsoft.com/download/dotnet/10.0)或 Windows App Runtime 2.5。RHI 首次询问 ReShade 管理方式时，选择**自动管理**，即可交给 RHI 安装和维护 ReShade。
 2. 退出游戏，在 RHI 选中游戏。如果游戏同时有 DirectX 和 Vulkan 版本，先在游戏设置中核对图形 API。尚无 ReShade 时，在 **ReShade** 卡片点**安装**，RHI 会按所选 API 安装完整 Add-on 版；若由你自行管理，则可保留已兼容的完整 Add-on 版。
 3. 打开**神经渲染**，在**方案**中选择 **NR Nexus**，将 **NR Nexus Version** 保持为 **Latest**，点击**安装**。如要替换其他 NR 方案或原有手动安装，先备份并移除旧插件。
 4. 自动更新：保持 **Latest**，在 RHI 设置开启**自动更新 → 组件**。手动换版：退出游戏，在 **NR Nexus Version** 选择目标版本，RHI 会一并替换插件和配套文件夹。手选具体版本会锁定，直到切回 **Latest**。需要卸载或回退时，用同一游戏的 RHI 管理选项。[RHI 官方指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
-RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持自定义 Present NR 在 ReShade 特效中的顺序，默认顺序照常生效。Vulkan 游戏使用 RHI 安装时，无需运行主包里的 Vulkan 脚本。
+RHI 2.9.7.2 已支持安装 `NR Nexus.fx`。如果 RHI 保留了已有的玩家管理着色器文件夹，可按下方手动步骤安装该效果。Vulkan 游戏使用 RHI 安装时，无需运行主包里的 Vulkan 脚本。
 
 #### 2. 手动安装、升级或卸载（次选）
 
@@ -960,7 +972,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 
 **可选：[自定义特效顺序](#zh-present)。** 将主包的 `reshade-shaders/` 文件夹原样复制到游戏 EXE 所在目录，已有同名文件夹就合并。`NR Nexus.fx` 留在 `reshade-shaders/Shaders/` 里，只保留一份。如果列表里没出现该特效，在 ReShade 的**设置 → 特效搜索路径**加入这个 `Shaders` 文件夹，再重新加载特效。 在**主页**把 **NR Nexus (Drag to Set NR Position)** 拖到所需位置，再勾选。保持未勾选即使用默认顺序。
 
-**安装完成后：** 按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**。通过**版本与关于／诊断**核对加载版本，打开运行监视器查看 NR 和补帧状态。若按键没有打开监视器，请核对[当前快捷键](#zh-capture)。只在功能需要估算运动时开启**光流估算**。离线指南见主包里的 `NR-Nexus-Guide·玩家指南.html`。
+**安装完成后：** 按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**。通过**版本与关于／诊断**核对加载版本，打开运行监视器查看 NR 和补帧状态。若按键没有打开监视器，请核对[当前快捷键](#zh-capture)。只在功能需要估算运动时开启**光流估算**。主包提供 NR-Nexus-Quick-Start.txt 快速上手，完整内容见[玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)。
 
 #### 手动安装的内置更新检查
 
@@ -1125,7 +1137,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **使用 Streamline 输出 NVIDIA VFG。** 在兼容的 DX11 Bridge、DX12 或 Vulkan 窗口，关闭游戏自身补帧，输入选择 **Nexus FG**，算法选择 **NVIDIA VFG**，输出方式选择 **NVIDIA Streamline**。开启补帧并重启。游戏内可调倍率取决于当前输出能力。
 
-VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项。旧版 RHI 的「NVIDIA VFG」（后端 2）是软件输出；「NVIDIA DLSS MFG」的 VFG 模型（后端 3、模型 2）是 Streamline 输出。两者不会相互替换，选软件 VFG 时保留 7×、8× 和 Auto 设置。
+VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项。旧版 RHI 的「NVIDIA VFG」是 Nexus 软件排帧；「NVIDIA DLSS MFG」中的 VFG 模型是 Streamline 排帧。两者不会相互替换，选软件 VFG 时保留 7×、8× 和 Auto 设置。
 
 **动态多帧生成**。在兼容的设备上使用 **NVIDIA Streamline** 输出时，在**补帧倍率**中选**动态**。Streamline 与兼容的 NVIDIA 驱动会为 DLSS-G、XeSS-FG 和 NVIDIA VFG 选择倍率。受支持的路径可在游戏中切回固定档。参见 [v2.0.0 切档及延迟实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh)。
 
@@ -1155,7 +1167,7 @@ G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷
 **使用游戏的原生补帧输入（DX12）。** 输入决定从哪里获取运动矢量和深度，算法生成插帧，输出方式负责排帧。选择 **Nexus FG** 输入时，关闭游戏自带补帧。
 
 1. 在游戏内开启补帧。在 Nexus 中选择 XeSS-FG 或 DLSS-G，再选检测到的对应输入：DLSS-G（Streamline 2）、FSR FG（FidelityFX API）、FSR 3.0 FG（旧版 SDK）或 XeSS-FG。
-2. 开启**补帧**、选择**补帧倍率**，重启以应用所选引擎与输入。两边的倍率不叠加，此类输入无需光流估算。**NVIDIA DLSS MFG** 接兼容的游戏原生 **DLSS-G** 时，两种模型均可沿用游戏的 Streamline 和由游戏控制的 Reflex。选 DLSS-G 模型会保留游戏原有生成，倍率由 Nexus 控制；选 XeSS-FG 模型才改用 Intel 生成插帧。其他已支持输入使用 Nexus 自带的 Streamline 输出。**独立 Intel XeSS-FG** 接 DLSS-G 时，Streamline 保持由游戏使用，Nexus 走其他排帧方式。
+2. 开启**补帧**、选择**补帧倍率**，重启以应用所选引擎与输入。两边的倍率不叠加，此类输入无需光流估算。选择 **NVIDIA Streamline** 输出并接兼容的游戏原生 **DLSS-G** 时，两种算法均可沿用游戏的 Streamline 和由游戏控制的 Reflex。选 DLSS-G 模型会保留游戏原有生成，倍率由 Nexus 控制；选 XeSS-FG 模型才改用 Intel 生成插帧。其他已支持输入使用 Nexus 自带的 Streamline 输出。**独立 Intel XeSS-FG** 接 DLSS-G 时，Streamline 保持由游戏使用，Nexus 走其他排帧方式。
 3. 查看**本局**显示的实际输入和引擎。接管后，如果当帧缺少匹配的运动矢量和深度，就只显示基础帧。要换回原来的模式，选择 **Nexus FG**，关闭游戏内补帧并重启。
 
 DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vulkan 仅支持 **Nexus FG** 输入；使用 AMD FSR 或 NVIDIA VFG 引擎时，输入也只能是 **Nexus FG**。
@@ -1180,7 +1192,7 @@ DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹
 
 
 
-**补帧倍率**按所选引擎显示。AMD FSR 固定 2×，独立 Intel XeSS-FG 可选 2×–6×，NVIDIA VFG 可选 2×–8×；实际可用档位取决于兼容性。NVIDIA DLSS MFG 的倍率见上文。独立 Intel XeSS-FG 在 DX11 Bridge 和 DX12 可在游玩中切换倍率，无需更改补帧输入，自动倍率也能选择 5×、6×。DX11 Bridge 使用 Nexus FG，DX12 也支持上面列出的四种游戏输入。**本局**显示最近确认的输出；切换中可能短暂只显示基础帧，新档被拒绝时可恢复上一个倍率。更换引擎仍需重启。
+**补帧倍率**按所选引擎显示。AMD FSR 固定 2×，独立 Intel XeSS-FG 可选 2×–6×，NVIDIA VFG 可选 2×–8×；实际可用档位取决于兼容性。NVIDIA Streamline 按当前算法和会话支持的倍率范围工作。独立 Intel XeSS-FG 在 DX11 Bridge 和 DX12 可在游玩中切换倍率，无需更改补帧输入，自动倍率也能选择 5×、6×。DX11 Bridge 使用 Nexus FG，DX12 也支持上面列出的四种游戏输入。**本局**显示最近确认的输出；切换中可能短暂只显示基础帧，新档被拒绝时可恢复上一个倍率。更换引擎仍需重启。
 
 独立 XeSS-FG 建议开启垂直同步，将驱动或 RTSS 上限设为比刷新率低 3–4 FPS（120 Hz 可先试 116–117 FPS）。
 
@@ -1209,7 +1221,7 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 1. 按[安装说明](#zh-install)放好主包，在插件旁对应版本的配套文件夹内保留 `nvidia-vfg/nvvfx/libs` 目录结构。主包已带运行库和模型，不用另装 SDK 或手填路径。
 2. 在「补帧」选择 **NVIDIA VFG** 算法，再在下方的「输出方式」选择 **Nexus 排帧**，开启补帧并重启。
-3. 设置**补帧倍率**（`NRIndependentVFGMultiplier`，默认 **2×**）和 **NVIDIA VFG 模型**（`NRIndependentVFGModel`）。模型可选**低（0）**、**中（1，默认）**或**高（2）**。首轮运行验证覆盖 2×–4×。在**本局**查看实际生效的设置。
+3. 设置**补帧倍率**（`NRIndependentVFGMultiplier`，默认 **2×**）和 **NVIDIA VFG 模型**（`NRIndependentVFGModel`）。模型可选**低（0）**、**中（1，默认）**或**高（2）**。在**本局**查看实际生效的设置。
 
 **动态倍率。** 在 VFG 或 XeSS-FG 的**补帧倍率**中选择**动态**。两个后端各自记住最高倍率和固定档，最低自动选择 **2×**。**目标输出帧率**可手填，也可留为**自动**。它只影响选档，开启**同时用作 Nexus 限帧**才会联动限帧。各后端的开关默认关闭。自动只采用已确认的输出参考。驱动已配置或确认正在限帧时，Nexus 不会叠加联动限帧。原独立上限会保留，关掉联动或返回固定倍率后继续使用。用驱动或 RTSS 限帧时，请关闭联动。**本局**显示已确认的倍率，也会提示暂时只交付基础帧。XeSS-FG 在 2× 沿用原 2× 路径，更高倍率沿用所选高倍排帧方案。选择固定档即可退出动态。
 
@@ -1222,20 +1234,16 @@ VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输�
 **高级 SDK 路径覆盖。** 使用另行安装的 SDK 时，填写 SDK 根目录或 `nvvfx` 所在父目录的绝对路径。Nexus 优先使用游戏启动环境变量 `NR_NEXUS_VFG_SDK_DIR`，其次是游戏的 `ReShade.ini` 中 `[RenoDX.DLSS5]` 下的 `NRIndependentVFGSdkDirectory`，两项均未设置时使用包内运行时。
 
 <a id="zh-rtx20-30"></a>
-##### RTX 20／30 的 Streamline 兼容路径（实验性，未实机验收）
+##### RTX 20／30／40 的 Streamline 多帧生成（预览）
 
-开发构建已接入面向 GeForce RTX 20（Turing）和 RTX 30（Ampere）的 NVIDIA Streamline 实验性兼容路径，可让 **DLSS-G** 与 **XeSS-FG** 使用 **NVIDIA Streamline** 输出。该路径不新增补帧输入方式或图形 API。它尚未随正式版发布；固定倍率多帧生成、原生 Dynamic MFG 及固定／动态切换均尚未在 RTX 20／30 实机验收。
+开发版扩展早期 RTX 显卡的 Streamline 多帧生成能力，见[显卡与功能兼容表](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#简体中文)。
 
-| 项目 | 当前范围 |
-| --- | --- |
-| 补帧算法 | 使用 **NVIDIA Streamline** 输出的 DLSS-G 和 XeSS-FG。**RTX 20／30 仍不支持 NVIDIA VFG**（Streamline 与 Nexus 输出均不支持）：随包 VFG 模型只提供 Ada／Blackwell 内核且无 PTX 回退，独立 Nexus 输出的 7×–8× 因此也仅限 Ada／Blackwell。 |
-| 固定倍率 | 目标范围 **2×–6×**，实际档位受运行库与所选模型真实汇报的范围限制。Streamline 每张基础帧最多允许生成 5 帧；Nexus 不会提供高于运行时回报的倍率。 |
-| 原生 Dynamic MFG | 取决于实际安装的运行库、DLSS-G provider 与 NVIDIA 驱动能力。Nexus 只采用运行时真实汇报的支持状态和上限；该兼容路径不会创造动态能力。固定倍率、动态上限调整及固定与动态互相切换均未在 RTX 20／30 实机验收。 |
-| 输入与 API | 沿用现有规则：**DX12** 支持 **Nexus FG** 及已识别的游戏原生输入（原生 DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）；**DX11 Bridge** 和 **Vulkan** 仍只接受 **Nexus FG** 输入。DX12 与 DX11 Bridge 共用 D3D12 Streamline 输出路径；Vulkan 仅使用 Nexus 已有的 Streamline 输出路径，该路径未单独验证。 |
-| 设备归属 | 由实际负责渲染的适配器决定。在混卡环境（RTX 20／30 与 RTX 40／50 或其他厂商集显混装）中，游戏必须实际在 RTX 20／30 上渲染。若混合家族系统在创建设备前就初始化游戏自带 Streamline，插件可能在活跃目标确定前完成判断。 |
-| 离线验证结果 | 已验证的离线覆盖包括 DLSS-G 310.9.16（SDK／OTA）、310.9.0 OTA 和 310.7.129 OTA；其他 310.7+ 构建仅通过既审核的结构契约准入。DLSS-G 310.1–310.6 不补丁；310.2／310.3 等无法解析时域描述符的 provider 会被拒绝。随包运行库为 Streamline 2.14.16，插件编译上限配置同时覆盖 2.14.0、2.12.129 和 2.11.0。CPU／离线测试通过；在 RTX 5090 D 测试机上强制 sm_86／sm_75 目标的夹具（模拟目标架构，并非 RTX 20／30 硬件）汇报 5 张生成帧上限，provider 与 plugin 均已补丁，并通过 2×／4× 生成帧相位与送显提交检查；强制 RTX 40 与原生 RTX 50 回归也通过。 |
+| 显卡 | 补帧算法 | 固定倍率 | 原生动态倍率 |
+| --- | --- | --- | --- |
+| RTX 40 | DLSS-G、XeSS-FG、NVIDIA VFG | 按实际会话能力扩展 | 待显卡实测 |
+| RTX 30／20 | DLSS-G、XeSS-FG | 目标 2×–6× | 待显卡实测 |
 
-**社区验证与反馈。** 在真实 RTX 20 或 RTX 30 机器上，请先确认游戏确实在该显卡上渲染，使用支持原生 DLSS-G 或 XeSS-FG 的 DX12 游戏，并优先使用最新的 DLSS-G 310.9.x provider 与随包 Streamline 2.14.16。在 `ReShade.log` 中查找 `Streamline MFG unlock [Ampere/Turing]` 行的 `target_sm=86` 或 `target_sm=75`，以及 `pre-Ada kernel: provider prepared: target sm_86` 或 `sm_75`。反馈结果时请附：具体 GPU 型号与驱动版本、Windows 版本、游戏与图形 API、所选输入／算法／输出方式、请求与界面实际显示的倍率（以及基础帧率和输出帧率）、固定或动态模式、NR 设置，以及 `ReShade.log` 中 `Streamline MFG unlock`、`pre-Ada kernel`、provider／plugin 补丁或拒绝日志；若 provider 被拒绝，请包含时间戳、大小、代码和阶段。反馈入口见[问题反馈](../README.md#zh-feedback)。
+RTX 20／30 暂不支持 NVIDIA VFG。离线检查已通过，期待社区实机反馈。测试开发版时请记录实显帧率、基础帧率、倍率、游戏与 API、运行库及驱动，[提交兼容性结果](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#提交兼容性反馈)。
 
 <a id="zh-multipass"></a>
 #### 叠层：组合最多四层
@@ -1371,7 +1379,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 截图快捷键（默认 **F3**）可截取 NR 关／开对比，通常存入 ReShade 基础目录 **DLSS5 Screenshots**。跨阶段链暂不支持同帧最终画面对比，使用 F6 比较或模型缓冲捕获。完整选项见[截图参考](#zh-capture)。
 
-已有明确 NR OFF／ON 截图时，可用独立的[实机画面对比工具](GAME_COMPARISONS.md#简体中文)生成带标签的静态图与本地拖动预览。此工具不改变游戏或截图功能，候选须人工审核后才可公开。
+已有明确 NR OFF／ON 截图时，可用独立的[实机画面对比工具](GAME_COMPARISONS.md#简体中文)生成带标签的静态图与本地拖动预览。此工具不改变游戏或截图功能。
 
 普通调色保留高级兼容默认值；有具体 HDR、深度、运动或 Present 问题时再查[高级兼容性](#zh-compatibility)。
 
@@ -1490,7 +1498,15 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 <a id="zh-vulkan-manual-resolution"></a>
 
-**Vulkan 手动工作分辨率（开发版）。** 最多四层可各选 33–100% 的手动比例，基准取该层所在阶段的尺寸。超分前（Render）以游戏原生 NGX DLSS 求值时实际读取的颜色输入区域为准；超分后（Upscaled）及兼容窗口的 Present 各以本阶段输出尺寸为准。例如 3840×2160 输出，第 1 层选择 75% 时 NR 在 2880×1620 处理，第 2 层选择 50% 时在 1920×1080 处理，各层编辑结果均回写完整 3840×2160 画面。继承以第 1 层为准，而非上一层。均衡与 DirectX 一致，为 67%。光线重建仍将所选 Render 层放在超分后执行。Vulkan 暂不支持新设跟随输入；旧配置主层保存的跟随输入继续按全尺寸执行。《博德之门3》已实机验证原生 Render 的 100% 和 67%、Render → 超分后及超分后 → Present 两种跨阶段 75%／50% 处理，以及超分后、Present 各自的 75%／50% 独立尺寸双层。广泛的性能和画质仍待验收。单用 Render 或接续超分后阶段时，Render 处理的是游戏原生 DLSS 输入，并非任选一个离屏图像。若从 Render、超分后或两者接续到 Present，先前各层必须全部成功。优先使用直接写入本次获取的交换链图像，或已确认的完整色彩 CopyImage／BlitImage（含 v2／KHR 版本）传递。对于游戏正常后处理，新增回退路径要求唯一成功的全尺寸原生超分来源，匹配唯一窗口、本次图像获取以及预期队列的实际提交。来源冲突或失败、前组不完整、已观测到后续无关的整图传递时，拒绝该回退。它确认同一基础帧关联，并非证明任意着色器逐像素传递。由 FG 接管输入的路径不支持这些跨阶段链。《博德之门3》复测超分后 75% → Present 50%，采集的 540 张基础帧均完成两层处理，后组均实际提交；HDR 游戏画面测试同时确认原生超分的颜色经游戏正常后处理到达显示，Present NR 的编辑也出现在画面中。这里确认的是同一基础帧的传递，并非前后逐像素一致。直接 Render → Present 以及三阶段串联仍未实测。
+**Vulkan 手动工作分辨率（预览）。** 最多四层各选 33–100%；均衡与 DirectX 一致为 67%。以 3840×2160 阶段为例，75% 的 NR 在 2880×1620 处理，50% 在 1920×1080 处理，最终输出仍是 4K。
+
+| 处理位置 | 工作尺寸基准 |
+| --- | --- |
+| 超分前（Render） | 游戏原生 DLSS 输入区域 |
+| 超分后（Upscaled） | 超分后的输出尺寸 |
+| 呈现（Present） | 游戏窗口最终输出尺寸 |
+
+可按渲染阶段顺序组合；继承以第 1 层为准，Vulkan 暂不支持新设跟随输入。开启 DLSS 光线重建时，Render 在超分后处理。跨阶段接续到呈现，需确认前面 NR 层均完成且属于同一游戏基础帧；FG 接管输入不支持此跨阶段链。见[已测试的 Vulkan 组合](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#图形-api-兼容性)。
 
 **《博德之门3》GPU 开销：** 同一 3840×2160 HDR 场景，Present 单层 NR 使用 Model B，各设置独立采集五个 GPU 计时样本，取中位数。开发版 Vulkan 均衡默认 67%。
 
@@ -1667,7 +1683,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 | 开启后看不出变化 | 先用 F6 在同一游玩场景比较，检查状态是否正在运行、模型强度或已开启的结果调整强度是否为 0；Render／Upscaled 还需兼容 DLSS SR／DLAA。先按[快速上手](#zh-start)排查单层设置，再恢复自己的组合。 |
 | NR 关闭 | 开启 Neural Rendering 或按 F6。 |
 | 启动／等待 DLSS | 回到游玩画面稍候，Render／Upscaled 需兼容 DLSS SR／DLAA；持续等待看诊断原因。 |
-| 缺运行时／不支持 GPU | 按[安装步骤](#zh-install)检查 DLL 搜索位置、Runtime 和[显卡兼容性](../README.md#zh-gpu)。 |
+| 缺运行时／不支持 GPU | 按[安装步骤](#zh-install)检查 DLL 搜索位置、Runtime 和[显卡兼容性](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#zh-gpu)。 |
 | 部分运行／跳过／失败 | 展开原因，处理后用“重置 NR Feature 并清除失败锁存”重建运行状态。 |
 | B 不可选 | 检查是否加载 310.9.16.0；其他兼容版本用 Auto／A。 |
 | 结果滑块灰色 | 开启结果调整，额外层关闭结果继承，或查看不可用原因。 |
@@ -1716,7 +1732,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 
 Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled x2 可与原生 DLSS FG 同时运行，继续使用画质页的同一个开关。NR 在游戏 SR 输出上写回编辑，游戏随后按原流程交给 FG。XeFG 的 Present x2 使用单层和单 Backbuffer，可在既有条件下使用 FP16 scRGB 或 HDR10/PQ。可打开运行监视器，查看 x2 请求、生效状态，以及逐帧处理或保留原画的原因。
 
-《巫师 3》已实机验证关闭 FG 的 4K 双层 Upscaled。使用 v0.6.0 普通构建候选也验证了原生 DLSS FG 开启时的 4K 单层 Upscaled 刷新与复用。同尺寸多层随 FG 声明变化的验证来自离线测试。开启 FG 的多层实机、异尺寸实机和多层 Render 仍待验。普通 scRGB Present 已用真实 GPU 和 NVIDIA Runtime 离线验证，游戏内表现仍待验收。XeFG 单 Backbuffer 的 HDR10/PQ 已在《巫师 3》静态场景确认隔帧调用，其帧率收益仍待验证。若在自己的场景看到拖影、明暗跳变或感到卡顿，可关闭 x2 比较逐帧效果。
+《巫师 3》部分 4K 超分后和 HDR10／PQ 场景已验证隔帧编辑复用 x2。此功能仍为实验性；若出现拖影、明暗跳变或卡顿，关闭 x2 对比逐帧 NR。
 
 <a id="zh-paths"></a>
 #### 可用组合
@@ -1724,18 +1740,18 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 | 组合 | 当前范围 |
 | --- | --- |
 | DX11／DX12 Render → Upscaled | 支持逐层模型／外观／结果，可与原生 DLSS FG／MFG 或 XeFG 并用；需兼容 DLSS SR／DLAA，跨阶段交接有额外同步成本。 |
-| 独立尺寸 | 0.2.0 支持跨 Render／Upscaled，以及同一 Render 或 Upscaled 的两层；同阶段三层以上实际尺寸一致。 |
-| 普通 Present 两层不同尺寸 | 0.2.0 需确认 FG 关闭，排除 Pre-FG、混合 Present 和未知／开启的 FG；DX11 增加同步成本。 |
+| 独立尺寸 | DirectX 支持跨 Render／Upscaled，以及同一 Render 或 Upscaled 的两层；同阶段三层以上实际尺寸一致。 |
+| 普通 Present 两层不同尺寸 | 需确认 FG 关闭，排除 Pre-FG、混合 Present 和未知／开启的 FG；DX11 增加同步成本。 |
 | 原生 Pre-FG 两层不同尺寸 | **暂不支持**，使用同尺寸或已支持的 Render／Upscaled 链。 |
 | Upscaled → Present | **实验性**，默认关闭；仅原生 DX12、DLSS SR／DLAA、两层 Upscaled → Present，关闭 RR 与 FG。还需当前帧来源、提交和队列证明；排除 Pre-FG、XeFG 和自动 FG 回退。常规使用优先上方组合。 |
 | Upscaled → Pre-FG、Render → Present、三阶段链 | **暂不支持**，DX11 跨 Present 混合链也不支持。 |
 | Ray Reconstruction | Render 自动使用兼容的 Upscaled 路径。 |
-| Vulkan | 开发版：Render 在超分前处理原生 NGX DLSS 输入；光线重建（RR）仍回落到超分后。Render、超分后、兼容窗口的 Present 可按顺序组合，总计最多四层。接续 Present 时，须确认前组全部成功，并确认确切颜色交付，或正常游戏后处理后的同一基础帧与唯一实际提交的原生超分来源相符。暂不支持新设跟随输入。《博德之门3》已实机验证原生 Render、Render → 超分后、超分后 → Present，以及超分后和 Present 的独立尺寸双层。超分后 → Present 的 HDR 游戏画面已验证；直接 Render → Present 和三阶段串联尚未实测。 |
+| Vulkan | 预览：原生 DLSS 超分前、超分后和兼容的呈现；最多四层按阶段组合，独立 33–100%。见[实测组合](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#图形-api-兼容性)。 |
 
 <a id="zh-native-prefg-resolution"></a>
 原生 Pre-FG 两层不同尺寸保持 **BLOCKED／NO-GO**，不可用于玩家配置，保留默认关闭；它与已支持的 Render → Upscaled 配合 FG 是不同组合。
 
-双模型、两层不同尺寸和混合阶段已有定向 GPU／自动化覆盖，巫师3 DX12 HDR 的 Render → Upscaled 有短时 A/B 组合实测。0.2.0 新布局／监视器已做离屏界面检查，真实游戏输入、长期稳定性和画质需按游戏确认。
+实测范围见[显卡与 API 兼容表](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#简体中文)和[游戏兼容性](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#简体中文)。
 
 #### Present 深度、运动与 FG
 
@@ -1830,4 +1846,4 @@ ROI、单次 HDR、120 次 HDR Present 和 P0 捕获生成额外数据，可能�
 
 全部恢复保留启动支持策略 EnableHooks／DX11Source／ForeignNr、兼容例外 NRSdrBlackRestore 和未识别键，需按具体故障单独检查。分享报告前按[隐私说明](#zh-diagnostics)复查。
 
-[中文目录](#zh-contents) · [English contents](#contents) · [返回 README](../README.md)
+[中文目录](#zh-contents) · [English contents](#contents) · [返回 Wiki 首页](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
