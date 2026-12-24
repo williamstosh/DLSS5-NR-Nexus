@@ -55,7 +55,7 @@ struct MonitorRecentHealth {
 
 struct MonitorOutputRates {
   double displayed = 0.;
-  std::optional<double> pcl_median_ms;
+  std::optional<double> pcl_ms;
   bool pcl_requested = false;
   uint32_t collector_error = 0;
   std::optional<double> accepted_output_fps;
@@ -463,48 +463,12 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     ImGui::TextWrapped("%s", conclusion);
     ImGui::PopStyleColor();
     const float font = ImGui::GetFontSize();
-    const float metric_available = ImGui::GetContentRegionAvail().x;
-    const char* fg_value = inputs.summary.fg.c_str();
-    const char* pacing = nullptr;
-    if (inputs.fg_pacing_owner) {
-      pacing = Tr(XeFGPacingOwnerLabel(*inputs.fg_pacing_owner));
-      if (inputs.summary.fg.empty()) {
-        fg_value = pacing;
-        pacing = nullptr;
-      } else if (inputs.summary.fg == pacing) {
-        pacing = nullptr;
-      }
-    }
-    const int metric_columns = SummaryMetricColumns(inputs.summary, metric_available);
-    if (ImGui::BeginTable("monitor_dashboard", metric_columns, ImGuiTableFlags_SizingStretchSame)) {
-      const auto metric = [](const char* label, const char* value, const char* tip) {
-        ImGui::TableNextColumn();
-        DrawSummaryMetric(label, value, tip, ImGui::GetContentRegionAvail().x);
-      };
-      metric(inputs.summary.fps_label, inputs.summary.fps.c_str(), inputs.summary.fps_tip);
-      metric("NR GPU", inputs.summary.gpu.c_str(), inputs.summary.gpu_tip);
-      metric("FG", fg_value, inputs.summary.fg_tip.c_str());
-      if (pacing != nullptr) {
-        const float left = ImGui::GetCursorPosX();
-        const float width = ImGui::GetContentRegionAvail().x;
-        const float text_width = ImGui::CalcTextSize(pacing, nullptr, false, width).x;
-        ImGui::SetCursorPosX(left + (std::max)(0.f, (width - text_width) * .5f));
-        ImGui::PushTextWrapPos(left + width);
-        ImGui::TextUnformatted(pacing);
-        ImGui::PopTextWrapPos();
-      }
-      ImGui::EndTable();
-    }
+    DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x);
     const auto field = [](const char* label, const std::string& value) {
       ImGui::TextWrapped("%s: %s", Tr(label), value.empty() ? Tr("Pending confirmation") : value.c_str());
     };
-    if (state->detailed && inputs.output_rates.pcl_requested) {
-      if (const auto pcl = inputs.output_rates.pcl_median_ms) ImGui::Text("PCL: %.1f ms", *pcl);
-      else ImGui::TextUnformatted("PCL: —");
-      if (inputs.output_rates.collector_error) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("PresentMon: Win32 %u", inputs.output_rates.collector_error);
-      }
+    if (state->detailed && inputs.output_rates.collector_error) {
+      ImGui::TextDisabled("PresentMon: Win32 %u", inputs.output_rates.collector_error);
     }
     if (!inputs.dlaa.empty()) field("DLAA", inputs.dlaa);
     if (!inputs.edit_reuse_effective.empty()) {

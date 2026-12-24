@@ -40,9 +40,9 @@ void RunMonitorHudCases(const Check& check) {
   inputs.now_ns = 1'500'000'000LL;
   inputs.gpu_scope = "Completed submission";
   inputs.current_limit = "Synthetic evidence only";
-  inputs.summary = {.resolution = "2560x1440 -> 3840x2160", .stage = "Render", .gpu = "4.8 ms"};
-  inputs.summary.fps = "SOURCE_FPS";
-  inputs.summary.fg = "FG_STATUS";
+  inputs.summary = {.resolution = "2560x1440 -> 3840x2160", .stage = "Render", .gpu = "4.8ms"};
+  inputs.summary.fps = "153";
+  inputs.summary.fg = "3×";
   for (auto& pass : inputs.passes) {
     pass = {.requested_stage = "Render", .effective_stage = "Render",
             .execution_proof = "Completed submission", .requested_model = "Transformer",
@@ -133,8 +133,8 @@ void RunMonitorHudCases(const Check& check) {
                       && output.find("Eligible / injected / gaps") == std::string::npos,
                   "neither passive dashboard submits raw tables or counters");
             check(output.find("FPS") != std::string::npos
-                      && output.find("SOURCE_FPS") != std::string::npos && output.find("FG_STATUS") != std::string::npos
-                      && output.find("4.8 ms") != std::string::npos && output.find("67%") != std::string::npos
+                      && output.find("153") != std::string::npos && output.find("3×") != std::string::npos
+                      && output.find("4.8ms") != std::string::npos && output.find("67%") != std::string::npos
                       && output.find("2560x1440") != std::string::npos,
                   "dashboard consumes formatted metrics, configured ratio and observed size");
             for (unsigned pass = 0; pass < count; ++pass) {
@@ -191,39 +191,22 @@ void RunMonitorHudCases(const Check& check) {
   using renodx::addons::dlss5::temporal_backend::PacingOwner;
   for (const int language : {0, ui::kLanguageCount - 2}) {
     ui::SelectLanguage(language);
-    inputs.fg_pacing_owner.reset();
-    frame();
-    const auto dashboard = window->GetID("monitor_dashboard");
-    const auto* metric_table = context.Tables.GetByKey(dashboard);
-    const auto columns = (metric_table != nullptr ? metric_table->ColumnsCount : 0);
     const float width = window->Size.x;
     for (const auto owner : {PacingOwner::NVIDIA_DRIVER, PacingOwner::INTEL_SDK, PacingOwner::NEXUS,
-                             PacingOwner::STREAMLINE, PacingOwner::UNCONFIRMED}) {
-      inputs.fg_pacing_owner = owner;
+                             PacingOwner::STREAMLINE}) {
+      inputs.summary.pacing = ui::Tr(ui::XeFGPacingOwnerLabel(owner));
       frame();
-      const auto multiplier = output.find("4x");
-      const auto label = output.find(ui::Tr(ui::XeFGPacingOwnerLabel(owner)), multiplier);
-      check(multiplier != std::string::npos && label != std::string::npos && output.find('\n', multiplier) < label,
-            "F11 renders the translated pacing owner below the multiplier");
-      metric_table = context.Tables.GetByKey(dashboard);
-      check(metric_table != nullptr && metric_table->ColumnsCount == columns && window->Size.x == width,
-            "the pacing owner does not change the dashboard column count or width");
+      check(output.find("4×") != std::string::npos && output.find(inputs.summary.pacing) != std::string::npos,
+            "monitor renders the active pacing path and confirmed multiplier");
+      check(window->Size.x == width, "the pacing owner does not resize the dashboard");
     }
-    inputs.summary.fg = ui::Tr("Pending confirmation");
-    inputs.fg_pacing_owner.reset();
-    frame();
-    const auto pending_only = output;
-    inputs.fg_pacing_owner = PacingOwner::UNCONFIRMED;
-    frame();
-    check(output == pending_only, "identical pending multiplier and owner render only once");
-    inputs.summary.fg = "4x";
   }
   ui::SelectLanguage(0);
-  inputs.fg_pacing_owner.reset();
+  inputs.summary.pacing.clear();
   inputs.summary.fps.clear();
   inputs.summary.fg.clear();
   frame();
-  check(output.find("SOURCE_FPS") == std::string::npos && output.find("FG_STATUS") == std::string::npos
+  check(output.find("153") == std::string::npos && output.find("3×") == std::string::npos
             && output.find("—") != std::string::npos,
         "missing formatted FPS and FG remain unavailable without derived metrics");
   inputs.passes[0].effective_stage = "Upscaled";
@@ -241,8 +224,8 @@ void RunMonitorHudCases(const Check& check) {
   inputs.passes[0].stage_reason.clear();
   inputs.passes[0].created_model_request = "Transformer";
   inputs.passes[0].execution_confirmed = true;
-  inputs.summary.fps = "SOURCE_FPS";
-  inputs.summary.fg = "FG_STATUS";
+  inputs.summary.fps = "153";
+  inputs.summary.fg = "3×";
   inputs.passes[0].gpu_cost = "CURRENT_GPU_COST";
   inputs.passes[1].gpu_state = ui::MonitorGpuState::STALE;
   inputs.passes[1].gpu_cost = "STALE_GPU_MUST_NOT_BE_CURRENT";

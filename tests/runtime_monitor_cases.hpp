@@ -64,7 +64,7 @@ void RunRuntimeMonitorCases(const Check& check) {
     ImGui::Render();
     check(log.find(fields.gpu) != std::string::npos,
           "NR GPU remains visible at all supported summary widths");
-    check(log.find(fields.fps) != std::string::npos && log.find(fields.fg) != std::string::npos,
+    check(log.find(fields.fps) != std::string::npos && log.find("4×") != std::string::npos,
           "FPS and FG remain visible alongside NR GPU at every supported width");
     check(log.find(fields.stage) == std::string::npos && log.find(fields.resolution) == std::string::npos,
           "compact status keeps three metrics while the monitor holds execution details");
@@ -85,9 +85,9 @@ void RunRuntimeMonitorCases(const Check& check) {
   }
   ui::SelectLanguage(0);
   summary_frame(1600.f, 13.f);
-  const float metric_width = (summary_window->InnerRect.GetWidth() - ImGui::GetStyle().ItemSpacing.x * 2.f) / 3.f;
-  io.AddMousePosEvent(summary_window->Pos.x + summary_window->WindowPadding.x + metric_width + ImGui::GetStyle().ItemSpacing.x + 5.f,
-                      summary_window->Pos.y + summary_window->WindowPadding.y + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y + 5.f);
+  const float metric_width = (summary_window->WorkRect.GetWidth() - ImGui::GetStyle().ItemSpacing.x * 3.f) / 4.f;
+  io.AddMousePosEvent(summary_window->WorkRect.Min.x + 2.f * (metric_width + ImGui::GetStyle().ItemSpacing.x) + 4.f,
+                      summary_window->Pos.y + summary_window->WindowPadding.y + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y + ImGui::GetTextLineHeightWithSpacing() + 4.f);
   std::string tooltip_log;
   for (int tick = 0; tick < 60; ++tick) tooltip_log = summary_frame(1600.f, 13.f);
   const auto help = tooltip_log.find("GPU evidence help");
@@ -270,7 +270,7 @@ void RunRuntimeMonitorCases(const Check& check) {
             && output.find(inputs.edit_reuse_effective) != std::string::npos
             && output.find(inputs.edit_reuse_reason) != std::string::npos
             && output.find(ui::Tr(ui::text::kEditReuseMonitorActive)) == std::string::npos
-            && output.find("NR GPU") != std::string::npos,
+            && output.find("NR") != std::string::npos,
         "the monitor displays the x2 request, original frame and HDR10 reason alongside its existing metrics");
   const auto card = inputs.card;
   inputs.card.id = ui::CardId::kStreamlineSetting;
@@ -313,7 +313,7 @@ void RunRuntimeMonitorCases(const Check& check) {
   ImGui::LogFinish();
   check(ImGui::GetCursorPosY() - start < 350.f, "narrow disclosure leaves space for parameters");
   check(output.find("Confirmed source frames") != std::string::npos
-        && output.find("NR GPU") != std::string::npos
+        && output.find("NR") != std::string::npos
         && output.find("Created model request") == std::string::npos
         && output.find("Observed working size") == std::string::npos, "narrow mode shows only key summary");
   ImGui::End();

@@ -1857,7 +1857,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               && runtime::ui_runtime_monitor_state.anchor == 8
               && runtime::ui_runtime_monitor_state.offset.x == 0.f
               && runtime::ui_runtime_monitor_state.offset.y == 0.f
-              && runtime::ui_runtime_monitor_state.trend_mask == 0x7f,
+              && runtime::ui_runtime_monitor_state.trend_mask == 0x1ff,
           "malformed persisted monitor settings are sanitized without disabling the UI");
   }
   load_theme_case("", ui::ThemeId::CYBER_NEON);

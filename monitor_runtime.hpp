@@ -86,6 +86,8 @@ struct MonitorCadence {
   int64_t first_ns = 0;
   int64_t last_ns = 0;
   std::optional<double> formatted_display_rate;
+  std::array<std::optional<double>, 4> metric_values{};
+  std::array<std::string, 4> metric_text{};
   std::string text;
   ui::frame_metrics::Sample selected;
   uint64_t recorded_interval = 0;
@@ -764,7 +766,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     pacing_owner = cadence.pacing.owner;
   }
   presentmon::client::Reading external;
-  if (need_monitor && monitor_requested.load(std::memory_order_relaxed) && owner != nullptr
+  if (need_monitor && (monitor_requested.load(std::memory_order_relaxed) || hud_overlay_open.load(std::memory_order_relaxed)) && owner != nullptr
       && cadence.owner == owner && cadence.epoch == epoch) {
     const auto hwnd = reinterpret_cast<uintptr_t>(owner->get_hwnd());
     // App proxy addresses and Vulkan handles do not identify the native DXGI writer.
@@ -777,11 +779,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     }
     const auto native_chain = output_rates.independent_attached ? 0 : cadence.native_address;
     external = presentmon::client::Observe({.chain = native_chain, .hwnd = hwnd, .epoch = epoch,
-                                            .detailed = ui_runtime_monitor_state.detailed || ui_runtime_monitor_state.trends});
+                                            .detailed = true});
   }
   const auto& measured = external.metrics;
-  output_rates.pcl_requested = external.requested && ui_runtime_monitor_state.detailed;
-  if (output_rates.pcl_requested && measured.fresh && measured.attributed) output_rates.pcl_median_ms = measured.pcl_median_ms;
+  output_rates.pcl_requested = external.requested;
+  if (output_rates.pcl_requested && measured.fresh && measured.attributed) output_rates.pcl_ms = measured.pcl_ms;
   if (measured.state == presentmon::SourceState::DENIED || measured.state == presentmon::SourceState::FAILED) {
     output_rates.collector_error = measured.status_code;
   }
@@ -833,7 +835,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         }
       };
       record_optional(ui::MonitorMetric::LOW_1PCT, measured.one_percent_low);
-      record_optional(ui::MonitorMetric::PCL, measured.pcl_median_ms);
+      record_optional(ui::MonitorMetric::PCL, measured.pcl_ms);
       monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, static_cast<float>(*measured.latest_interval_ms));
       monitor_history.values.Add(ui::MonitorMetric::FPS, now, static_cast<float>(*measured.fps), true, false, true);
     }
@@ -850,7 +852,33 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       || previous_rates.xefg_applied_multiplier != output_rates.xefg_applied_multiplier
       || previous_rates.xefg_base_only != output_rates.xefg_base_only
       || (previous_rates.accepted_multiplier > 0.) != (output_rates.accepted_multiplier > 0.);
+  const auto update_display_fields = [&](ui::StatusSummaryFields& fields) {
+    const bool current = measured.fresh && measured.attributed && !measured.ambiguous;
+    const auto number = [&](size_t index, const std::optional<double>& reading) -> const std::string& {
+      const auto value = current ? reading : std::nullopt;
+      if (value != cadence.metric_values[index]) {
+        cadence.metric_values[index] = value;
+        char text[32]{};
+        if (value) std::snprintf(text, sizeof(text), index >= 2 ? "%.1fms" : "%.0f", *value);
+        cadence.metric_text[index] = text;
+      }
+      return cadence.metric_text[index];
+    };
+    fields.low = number(0, measured.one_percent_low);
+    fields.base = number(1, measured.displayed_base_fps);
+    fields.p95 = number(2, measured.interval_p95_ms);
+    fields.pcl = number(3, measured.pcl_ms);
+    fields.pacing = (pacing_owner && *pacing_owner != temporal_backend::PacingOwner::UNCONFIRMED
+        ? ui::Tr(ui::XeFGPacingOwnerLabel(*pacing_owner))
+        : streamline && !streamline->disabled && (streamline->submitted || streamline->delivered) ? "Streamline" : "");
+  };
   const auto refresh_cadence = [&] {
+    update_display_fields(cached.summary);
+    cached.monitor.summary.low = cached.summary.low;
+    cached.monitor.summary.base = cached.summary.base;
+    cached.monitor.summary.p95 = cached.summary.p95;
+    cached.monitor.summary.pcl = cached.summary.pcl;
+    cached.monitor.summary.pacing = cached.summary.pacing;
     cached.summary.fps = cached.monitor.summary.fps = monitor_cadence.text;
     cached.summary.fps_label = cached.monitor.summary.fps_label = monitor_cadence.fps_label;
     cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;
@@ -909,10 +937,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     } else if (output_rate.dynamic && !independent) {
       summary->fg = ui::Tr("Dynamic");
     } else if (!independent && output_rate.declared_multiplier > 1) {
-      std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.declared_multiplier);
       std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Declared %ux"), output_rate.declared_multiplier);
     } else if (!independent && output_rate.requested_multiplier > 1) {
-      std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.requested_multiplier);
       std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Requested %ux"), output_rate.requested_multiplier);
     }
     if (multiplier[0] != 0) summary->fg = multiplier;
@@ -1236,6 +1262,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   summary.fps_label = monitor_cadence.fps_label;
   summary.fps_tip = monitor_cadence.fps_tip;
   summary.stage = execution;
+  update_display_fields(summary);
   summarize_fg(&summary, independent_fg);
   summary.gpu_reference = gpu_total.reference;
   if (gpu_total.reference) {

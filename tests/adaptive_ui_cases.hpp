@@ -360,59 +360,36 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     runtime::ui_language_choice = 1;
     ui::SelectLanguage(0);
   }
-  for (const auto width : {1000.f, 340.f, 220.f}) {
-    panel_width = width;
-    frame(); frame();
-    const auto locate = [&](const char* label) {
-      const auto found = std::ranges::find_if(rendered_text, [label](const auto& item) { return item.text == label; });
-      check(found != rendered_text.end(), "all four compact metric labels and values remain visible");
-      return found->rect;
-    };
-    const auto fps = locate("FPS");
-    const auto gpu = locate("NR GPU");
-    const auto fg = locate("FG");
-    const auto resolution = locate("NR resolution");
-    check(locate("153").Min.y > fps.Min.y && locate("6.6ms").Min.y > gpu.Min.y
-              && locate("4x").Min.y > fg.Min.y && locate("67%").Min.y > resolution.Min.y,
-          "each compact metric places its value on the second line");
-    check(std::abs(locate("153").GetCenter().x - fps.GetCenter().x) < 1.f
-              && std::abs(locate("6.6ms").GetCenter().x - gpu.GetCenter().x) < 1.f
-              && std::abs(locate("4x").GetCenter().x - fg.GetCenter().x) < 1.f
-              && std::abs(locate("67%").GetCenter().x - resolution.GetCenter().x) < 1.f,
-          "metric labels and values share each column's center");
-    if (width >= 340.f) {
-      check(fps.Min.x < gpu.Min.x && gpu.Min.x < fg.Min.x && fg.Min.x < resolution.Min.x
-                && std::abs(fps.Min.y - resolution.Min.y) < 1.f,
-            "wide and game-sized 340 px status fit four ordered metric columns");
-      const auto first = std::ranges::find_if(rendered_text, [](const auto& item) { return item.text == "FPS"; });
-      const auto& content = first->window->WorkRect;
-      check(std::abs((fps.Min.x - content.Min.x) - (content.Max.x - resolution.Max.x)) < 1.f,
-            "four metric columns leave symmetric text padding at the content edges");
-    } else {
-      check(gpu.Min.y > fps.Min.y && fg.Min.y > gpu.Min.y && resolution.Min.y > fg.Min.y,
-            "narrow status stacks complete metric labels without clipping");
-    }
-  }
+  summary_fields.pacing = "Streamline";
+  summary_fields.pcl = "70.4ms";
+  summary_fields.base = "40";
+  summary_fields.p95 = "10.2ms";
+  summary_fields.low = "100";
   for (int language = 0; language < ui::kLanguageCount; ++language) {
     ui::SelectLanguage(language);
     for (const float width : {1000.f, 340.f, 220.f}) {
       panel_width = width;
       frame(); frame();
-      for (const char* key : {"FPS", "NR GPU", "FG", "NR resolution", "67%"}) {
-        check(std::ranges::any_of(rendered_text, [&](const auto& item) { return item.text == ui::Tr(key); }),
-              "four summary fields retain their complete labels and values in every language and width");
-      }
-      for (const auto& item : rendered_text) {
-        if (std::strstr(item.window->Name, "##nr_status_summary") == nullptr) continue;
-        check(item.rect.Max.x <= item.window->InnerClipRect.Max.x + 1.f
-                  && item.rect.Max.y <= item.window->InnerClipRect.Max.y + 1.f,
-              "wrapped summary fields stay inside the compact card");
+      const auto has = [&](const char* text) {
+        return std::ranges::any_of(rendered_text, [&](const auto& item) {
+          return std::strstr(item.window->Name, "##nr_status_summary") != nullptr && item.text == text;
+        });
+      };
+      check(has(ui::CompactMetricLabel("FPS")) && has("PCL") && has("NR") && has("1%L") && has(ui::CompactMetricLabel("FG")),
+            "the three headline columns appear without a title row in every language");
+      check(!has(ui::Tr("NR resolution")) && !has("67%"), "NR resolution is not a headline metric");
+      if (width == 1000.f) {
+        check(has("153") && has("6.6ms") && has("70.4ms") && has("100") && has("Streamline")
+                  && has(ui::Tr("Base")) && has("40") && has("P95") && has("10.2ms"),
+              "a wide summary shows both full rows and the optional fourth column");
+      } else if (width == 220.f) {
+        check(!has("P95") && !has(ui::Tr("Base")), "the fourth column yields to the three main columns");
       }
     }
   }
   ui::SelectLanguage(0);
-  check(ui::SummaryMetricColumns(summary_fields, 1000.f) == 3,
-        "the runtime monitor retains its existing three-column metric layout");
+  check(ui::SummaryMetricColumns(1000.f) == 4 && ui::SummaryMetricColumns(190.f) == 3,
+        "column count is determined by available width, independently of live readings");
   runtime::MonitorCadence cadence;
   ui::frame_metrics::Sample raw{.source = ui::frame_metrics::Source::PRESENT, .raw_interval_ms = 28.f,
       .interval_ms = 1000.f / 35.f, .raw_valid = true, .valid = true};

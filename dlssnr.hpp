@@ -3272,7 +3272,7 @@ inline void ToggleMonitor() {
   monitor_visibility_dirty = true;
   if (previous) {
     gpu_timers::monitor_events.enabled = false;
-    presentmon::client::Stop();
+    if (!hud_overlay_open.load(std::memory_order_relaxed)) presentmon::client::Stop();
   }
   monitor_observation_epoch.fetch_add(1);
   monitor_history_epoch.fetch_add(1);
@@ -32257,6 +32257,7 @@ inline bool OnReshadeOpenOverlay(reshade::api::effect_runtime* runtime,
     monitor_requested = true;
   }
   if (!open && !monitor_keep_visible.load()) {
+    presentmon::client::Stop();
     monitor_requested = false;
     gpu_timers::monitor_events.enabled = false;
     monitor_history_epoch.fetch_add(1);
@@ -32959,6 +32960,8 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
       line << " group=" << *m.latest_complete_multiplier << " group_source=" << evidence;
     }
     if (m.pcl_median_ms) line << " matched_pcl_ms=" << *m.pcl_median_ms;
+    if (m.pcl_ms) line << " pcl_ms=" << *m.pcl_ms << " pcl_inputs=" << m.pcl_input_samples
+                       << " pcl_outputs=" << m.pcl_output_samples;
     line << ']';
   }
   line << " frame_ms[avg="

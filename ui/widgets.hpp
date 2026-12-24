@@ -238,46 +238,73 @@ struct StatusSummaryFields {
   const char* stage_tip = "Execution evidence for the current chain. A requested stage is not proof of execution.";
   const char* gpu_tip = "Recent valid NR GPU time. Shows — when no measurement is available.";
   bool gpu_reference = false;
+  std::string low, pacing, pcl, base, p95;
 };
 
-inline void DrawSummaryMetric(const char* label, const char* value, const char* tip, float width) {
-  const float left = ImGui::GetCursorPosX();
-  const char* title = Tr(label);
-  const char* value_text = (*value == '\0' ? "—" : value);
-  ImGui::BeginGroup();
-  ImGui::PushTextWrapPos(left + width);
-  ImGui::SetCursorPosX(left + (width - ImGui::CalcTextSize(title, nullptr, false, width).x) * .5f);
-  ImGui::TextUnformatted(title);
-  ImGui::SetCursorPosX(left + (width - ImGui::CalcTextSize(value_text, nullptr, false, width).x) * .5f);
-  ImGui::TextUnformatted(value_text);
-  ImGui::PopTextWrapPos();
-  ImGui::EndGroup();
-  ItemTooltip("%s\n%s", Tr(label), tip != nullptr ? Tr(tip) : "");
+// Reserve representative widths instead of measuring live values: the fourth
+// column appears only when it fits without moving as the numbers change.
+inline const char* CompactMetricLabel(const char* key) {
+  const char* translated = Tr(key);
+  if ((std::string_view(key) == "FG" || std::string_view(key) == "FPS")
+      && ImGui::CalcTextSize(translated).x > ImGui::CalcTextSize("WWW").x) return key;
+  return translated;
 }
 
-inline int SummaryMetricColumns(const StatusSummaryFields& fields, float available, bool include_resolution = false,
-                                const char* fg_value = nullptr) {
-  const char* labels[] = {fields.fps_label, "NR GPU", "FG", "NR resolution"};
-  const char* values[] = {fields.fps.c_str(), fields.gpu.c_str(), (fg_value != nullptr ? fg_value : fields.fg.c_str()),
-                          fields.resolution_ratio.c_str()};
-  float widest = 0.f;
-  float total = 0.f;
-  const int count = (include_resolution ? 4 : 3);
-  for (int index = 0; index < count; ++index) {
-    const float width = (std::max)(ImGui::CalcTextSize(Tr(labels[index])).x,
-        ImGui::CalcTextSize(*values[index] == '\0' ? "—" : values[index]).x);
-    widest = (std::max)(widest, width);
-    total += width;
+inline int SummaryMetricColumns(float available) {
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const auto width = [](const char* label, const char* sample) {
+    return ImGui::CalcTextSize(CompactMetricLabel(label)).x + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(sample).x;
+  };
+  const float minimum = (std::max)({width("FPS", "999"), width("FG", "8×"),
+      ImGui::CalcTextSize("Streamline").x, width("PCL", "999.9ms"), width("P95", "99.9ms"), width("Base", "999")});
+  return available >= minimum * 4.f + gap * 3.f ? 4 : 3;
+}
+
+inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available) {
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const int columns = SummaryMetricColumns(available);
+  const float width = (std::max)(1.f, (available - gap * (columns - 1)) / columns);
+  StyleScope compact;
+  const float pair = ImGui::CalcTextSize("PCL 99.9ms").x;
+  if (pair > width) compact.FontSize((std::max)(ImGui::GetFontSize() * .7f, ImGui::GetFontSize() * width / pair));
+  const auto origin = ImGui::GetCursorPos();
+  const float line = ImGui::GetTextLineHeightWithSpacing();
+  const auto cell = [&](int col, int row, const char* label, const std::string& value, const char* tip = nullptr) {
+    const ImVec2 at(origin.x + col * (width + gap), origin.y + row * line);
+    ImGui::SetCursorPos(at);
+    ImGui::BeginGroup();
+    const auto* name = CompactMetricLabel(label);
+    const auto* display = value.empty() ? "—" : value.c_str();
+    const float measured = ImGui::CalcTextSize(display).x;
+    const float name_width = ImGui::CalcTextSize(name).x;
+    if (*name) ImGui::TextUnformatted(name);
+    const float left = *name ? name_width + ImGui::GetStyle().ItemInnerSpacing.x : 0.f;
+    ImGui::SetCursorPos(ImVec2(at.x + (*name ? (std::max)(left, width - measured) : 0.f), at.y));
+    const float space = (std::max)(0.f, width - left);
+    if (measured <= space) ImGui::TextUnformatted(display);
+    else if (space >= ImGui::CalcTextSize("...").x) ImGui::TextUnformatted(Ellipsize(display, space).c_str());
+    else ImGui::Dummy(ImVec2(0.f, ImGui::GetTextLineHeight()));
+    ImGui::EndGroup();
+    if (tip) ItemTooltip("%s", Tr(tip));
+    else if (measured > space) ItemTooltip("%s", display);
+  };
+  cell(0, 0, "FPS", fields.fps, fields.fps_tip);
+  cell(0, 1, "1%L", fields.low, "1% LOW");
+  const auto& fg = fields.fg;
+  if (fg.size() > 1 && fg.back() == 'x' && fg.front() >= '0' && fg.front() <= '9') {
+    cell(1, 0, "FG", fg.substr(0, fg.size() - 1) + "×", fields.fg_tip.c_str());
+  } else {
+    cell(1, 0, "FG", fg, fields.fg_tip.c_str());
   }
-  if (include_resolution) {
-    const float gap = ImGui::GetStyle().ItemSpacing.x;
-    if (available >= total + gap * 3.f) return 4;
-    return (available >= widest * 2.f + gap ? 2 : 1);
+  cell(1, 1, "", fields.pacing, fields.fg_tip.c_str());
+  cell(2, 0, "PCL", fields.pcl);
+  cell(2, 1, "NR", fields.gpu, fields.gpu_tip);
+  if (columns == 4) {
+    cell(3, 0, "Base", fields.base);
+    cell(3, 1, "P95", fields.p95, "Frame interval (ms)");
   }
-  const float spacing = ImGui::GetStyle().ItemSpacing.x * 2.f + ImGui::GetStyle().CellPadding.x * 6.f;
-  if (available >= widest * 3.f + spacing) return 3;
-  if (fg_value != nullptr && available < widest * 2.f + spacing) return 1;
-  return 2;
+  ImGui::SetCursorPos(ImVec2(origin.x, origin.y + line * 2.f));
+  ImGui::Dummy(ImVec2(0.f, 0.f));
 }
 
 // Only the compact child participates in settings layout. The caller opens
@@ -297,36 +324,9 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
   const float action_width = (std::min)(available, ImGui::CalcTextSize(monitor_label.c_str()).x
       + ImGui::GetStyle().FramePadding.x * 2.f);
   const float title_width = (std::max)(1.f, available - action_width - gap);
-  const int columns = SummaryMetricColumns(fields, available, true);
-  const float field_width = (available - gap * (columns - 1)) / columns;
-  const char* names[] = {fields.fps_label, "NR GPU", "FG", "NR resolution"};
-  const std::string* values[] = {&fields.fps, &fields.gpu, &fields.fg, &fields.resolution_ratio};
-  const char* tips[] = {fields.fps_tip, fields.gpu_tip, fields.fg_tip.c_str(), fields.resolution_tip.c_str()};
-  std::array<float, 4> widths{};
-  widths.fill(field_width);
-  if (columns == 4) {
-    float total = gap * 3.f;
-    for (int index = 0; index < 4; ++index) {
-      widths[index] = (std::max)(ImGui::CalcTextSize(Tr(names[index])).x,
-          ImGui::CalcTextSize(values[index]->empty() ? "—" : values[index]->c_str()).x);
-      total += widths[index];
-    }
-    for (auto& width : widths) {
-      width += (available - total) / 4.f;
-    }
-  }
-  std::array<float, 4> row_heights{};
-  for (int index = 0; index < 4; ++index) {
-    row_heights[index / columns] = (std::max)(row_heights[index / columns],
-        ImGui::CalcTextSize(Tr(names[index]), nullptr, false, widths[index]).y
-            + ImGui::CalcTextSize(values[index]->empty() ? "—" : values[index]->c_str(), nullptr, false, widths[index]).y
-            + ImGui::GetStyle().ItemSpacing.y * 2.f);
-  }
   const float heading_height = ImGui::GetFrameHeight();
-  float height = ImGui::GetStyle().WindowPadding.y * 2.f + heading_height + ImGui::GetStyle().ItemSpacing.y;
-  for (const auto row_height : row_heights) {
-    height += row_height;
-  }
+  const float height = ImGui::GetStyle().WindowPadding.y * 2.f + heading_height + ImGui::GetStyle().ItemSpacing.y
+      + ImGui::GetTextLineHeightWithSpacing() * 2.f;
   char title[256];
   FormatCardTitle(title, sizeof(title), card);
   const char* short_title = title;
@@ -357,17 +357,8 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
     details = ImGui::Button((monitor_label + "###status_details").c_str(), ImVec2(action_width, 0.f));
     ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), monitor_hotkey.empty() ? "" : " · ", monitor_hotkey.c_str(),
         Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
-    float metric_y = heading_at.y + heading_height + ImGui::GetStyle().ItemSpacing.y;
-    float metric_x = heading_at.x;
-    for (int index = 0; index < 4; ++index) {
-      if (index % columns == 0) {
-        metric_x = heading_at.x;
-        if (index != 0) metric_y += row_heights[index / columns - 1];
-      }
-      ImGui::SetCursorPos(ImVec2(metric_x, metric_y));
-      DrawSummaryMetric(names[index], values[index]->c_str(), tips[index], widths[index]);
-      metric_x += widths[index] + gap;
-    }
+    ImGui::SetCursorPos(ImVec2(heading_at.x, heading_at.y + heading_height + ImGui::GetStyle().ItemSpacing.y));
+    DrawStatusMetrics(fields, available);
   }
   ImGui::EndChild();
   return details;

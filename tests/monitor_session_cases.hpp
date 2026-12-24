@@ -1663,7 +1663,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       };
       pm::Metrics measured{.state = pm::SourceState::READY, .attributed = true, .fresh = true,
                            .hardware_only = true, .chain = output_a.swapchain, .fps = 116.,
-                           .pcl_median_ms = 32., .latest_complete_multiplier = 2};
+                           .pcl_ms = 32., .latest_complete_multiplier = 2};
       accepted_reads = 0;
       accepted_available = true;
       set_measurement(measured);
@@ -1671,7 +1671,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       check(accepted_reads == 0 && displayed.output_rates.accepted_output_owner
                 && !displayed.output_rates.accepted_output_fps
                 && displayed.output_rates.displayed == 116.
-                && displayed.output_rates.pcl_median_ms == 32.
+                && displayed.output_rates.pcl_ms == 32.
                 && displayed.summary.fps == "116" && displayed.summary.fg == "2x"
                 && std::string_view(displayed.summary.fps_tip) == "PresentMon: hardware display timing",
             "current PM display FPS and PCL bypass the independent accepted-rate callback");
