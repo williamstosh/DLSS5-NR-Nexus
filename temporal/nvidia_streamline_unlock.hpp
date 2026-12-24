@@ -46,10 +46,16 @@
  * follow those notifications so a reload at the same base is patched again.
  * Non-notification module enumeration holds a temporary loader reference;
  * loader-notification callbacks and the bounded process-lifetime fatbin
- * allocations are intentionally left as documented boundaries. Only a system
- * whose every NVIDIA CUDA device is sm_89 is armed: the rewrite is
- * process-wide, so RTX 50 native code and pre-Ada devices are left untouched
- * and mixed-CUDA systems stay inactive with the detected reason logged.
+ * allocations are intentionally left as documented boundaries. Arming follows
+ * the adapter the process actually renders on: a single observed adapter whose
+ * LUID resolves to a CUDA device with compute capability sm_89 (Ada) arms the
+ * rewrite, while another adapter, a non-Ada/ambiguous match or a later
+ * contradictory adapter fails closed. On mixed systems (RTX 40 + RTX 50,
+ * RTX 40 + RTX 20/30, NVIDIA + other-vendor iGPU) the game's active adapter
+ * decides; RTX 50 native code and pre-Ada devices are left untouched. Before
+ * any adapter is observed (modules loaded before the first device), the legacy
+ * check still requires every CUDA device to be sm_89 so existing behavior is
+ * preserved.
  * Nothing is published into Nexus
  * capability reporting: the runtime itself answers slDLSSGGetState with the
  * unlocked maximum, and Nexus continues to trust only that real report.
@@ -70,6 +76,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace renodx::addons::dlss5::temporal_backend::nvidia_unlock {
 
@@ -1079,6 +1086,11 @@ enum PlatformReason : uint8_t {
   kReasonNonAda,
   kReasonMixedAda,
   kReasonAdaOnly,
+  kReasonActiveAdapterAda,
+  kReasonActiveAdapterNonAda,
+  kReasonActiveAdapterNoMatch,
+  kReasonActiveAdapterAmbiguous,
+  kReasonAdapterConflict,
 };
 
 inline std::atomic_uint8_t g_platform_reason{kReasonUnavailable};
@@ -1095,6 +1107,11 @@ inline const char* PlatformReasonName(uint8_t reason) noexcept {
     case kReasonNoDevices: return "no-cuda-devices";
     case kReasonCudaInitFailed: return "cuda-init-failed";
     case kReasonQueryFailed: return "cuda-query-failed";
+    case kReasonActiveAdapterAda: return "active-adapter-ada";
+    case kReasonActiveAdapterNonAda: return "active-adapter-non-ada";
+    case kReasonActiveAdapterNoMatch: return "active-adapter-no-cuda-match";
+    case kReasonActiveAdapterAmbiguous: return "active-adapter-ambiguous";
+    case kReasonAdapterConflict: return "adapter-conflict";
     case kReasonUnavailable:
     default: return "no-cuda-driver";
   }
@@ -1109,67 +1126,174 @@ inline void SetPlatformDetection(uint8_t reason, uint32_t count = 0, uint32_t ad
   g_platform_other_minor.store(other_minor, std::memory_order_relaxed);
 }
 
+inline bool LuidEqual(const LUID& left, const LUID& right) noexcept {
+  return left.LowPart == right.LowPart && left.HighPart == right.HighPart;
+}
+
+inline bool LuidZero(const LUID& luid) noexcept {
+  return luid.LowPart == 0 && luid.HighPart == 0;
+}
+
+// One CUDA device as reported by cuDeviceGetLuid/cuDeviceComputeCapability.
+// node_mask is the CUdevice's single-node mask; anything other than 1 cannot
+// identify one adapter unambiguously.
+struct CudaDeviceInfo {
+  LUID luid{};
+  uint32_t node_mask = 0;
+  DeviceCapability capability{};
+  bool luid_valid = false;
+};
+
+enum class ActiveAdapterKind : uint8_t {
+  kAda = 0,
+  kNonAda,
+  kNoMatch,
+  kAmbiguous,
+  kInvalidLuid,
+  kUnavailable,
+};
+
+struct ActiveAdapterResolution {
+  ActiveAdapterKind kind = ActiveAdapterKind::kUnavailable;
+  DeviceCapability capability{};
+  uint32_t matches = 0;
+};
+
+// Resolve the observed render adapter by its exact LUID. A missing CUDA LUID,
+// duplicate match or multi-node device fails closed instead of guessing.
+inline ActiveAdapterResolution ResolveActiveAdapter(const LUID& adapter,
+    const CudaDeviceInfo* devices, size_t count) noexcept {
+  ActiveAdapterResolution result{};
+  if (LuidZero(adapter)) {
+    result.kind = ActiveAdapterKind::kInvalidLuid;
+    return result;
+  }
+  if (devices == nullptr || count == 0) {
+    result.kind = ActiveAdapterKind::kNoMatch;
+    return result;
+  }
+  bool all_luids = true;
+  uint32_t matches = 0;
+  DeviceCapability matched{};
+  bool multi_node = false;
+  for (size_t index = 0; index < count; ++index) {
+    if (!devices[index].luid_valid) {
+      all_luids = false;
+      continue;
+    }
+    if (!LuidEqual(devices[index].luid, adapter)) continue;
+    ++matches;
+    matched = devices[index].capability;
+    if (devices[index].node_mask != 1) multi_node = true;
+  }
+  result.matches = matches;
+  if (!all_luids) {
+    result.kind = ActiveAdapterKind::kUnavailable;
+    return result;
+  }
+  if (matches == 0) {
+    result.kind = ActiveAdapterKind::kNoMatch;
+    return result;
+  }
+  if (matches > 1 || multi_node) {
+    result.kind = ActiveAdapterKind::kAmbiguous;
+    return result;
+  }
+  result.capability = matched;
+  result.kind = (matched.major == 8 && matched.minor == 9)
+      ? ActiveAdapterKind::kAda : ActiveAdapterKind::kNonAda;
+  return result;
+}
+
 using CuInit = int(WINAPI*)(unsigned int);
 using CuDeviceGetCount = int(WINAPI*)(int*);
 using CuDeviceGet = int(WINAPI*)(int*, int);
 using CuDeviceComputeCapability = int(WINAPI*)(int*, int*, int);
+using CuDeviceGetLuid = int(WINAPI*)(char*, unsigned int*, int);
 
-inline bool DetectAdaOnlyPlatform() noexcept {
-  SetPlatformDetection(kReasonUnavailable);
+constexpr size_t kMaxCudaDevices = 64;
+
+struct CudaSnapshot {
+  bool queried = false;
+  bool luids_complete = false;
+  uint8_t failure_reason = kReasonUnavailable;
+  uint32_t count = 0;
+  uint32_t ada_count = 0;
+  int other_major = 0;
+  int other_minor = 0;
+  DeviceListClass list_class = DeviceListClass::kEmpty;
+  std::array<CudaDeviceInfo, kMaxCudaDevices> devices{};
+};
+
+inline CudaSnapshot QueryCudaDevices() noexcept {
+  CudaSnapshot snapshot{};
   HMODULE cuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-  if (cuda == nullptr) return false;
+  if (cuda == nullptr) return snapshot;
   const auto initialize = reinterpret_cast<CuInit>(GetProcAddress(cuda, "cuInit"));
   const auto get_count = reinterpret_cast<CuDeviceGetCount>(GetProcAddress(cuda, "cuDeviceGetCount"));
   const auto get_device = reinterpret_cast<CuDeviceGet>(GetProcAddress(cuda, "cuDeviceGet"));
   const auto get_capability = reinterpret_cast<CuDeviceComputeCapability>(GetProcAddress(cuda, "cuDeviceComputeCapability"));
-  bool ada = false;
+  const auto get_luid = reinterpret_cast<CuDeviceGetLuid>(GetProcAddress(cuda, "cuDeviceGetLuid"));
   if (initialize && get_count && get_device && get_capability) {
     if (initialize(0) != 0) {
-      SetPlatformDetection(kReasonCudaInitFailed);
+      snapshot.failure_reason = kReasonCudaInitFailed;
     } else {
       int count = 0;
       if (get_count(&count) != 0 || count <= 0) {
-        SetPlatformDetection(kReasonNoDevices);
-      } else if (count > 64) {
-        SetPlatformDetection(kReasonQueryFailed);
+        snapshot.failure_reason = kReasonNoDevices;
+      } else if (static_cast<size_t>(count) > snapshot.devices.size()) {
+        snapshot.failure_reason = kReasonQueryFailed;
       } else {
-        std::array<DeviceCapability, 64> devices{};
         bool complete = true;
+        bool luids = get_luid != nullptr;
         for (int ordinal = 0; ordinal < count; ++ordinal) {
           int device = 0;
+          auto& entry = snapshot.devices[static_cast<size_t>(ordinal)];
           if (get_device(&device, ordinal) != 0
-              || get_capability(&devices[ordinal].major, &devices[ordinal].minor, device) != 0) {
+              || get_capability(&entry.capability.major, &entry.capability.minor, device) != 0) {
             complete = false;
             break;
           }
-        }
-        if (!complete) {
-          SetPlatformDetection(kReasonQueryFailed);
-        } else {
-          uint32_t ada_count = 0;
-          int other_major = 0;
-          int other_minor = 0;
-          for (int ordinal = 0; ordinal < count; ++ordinal) {
-            if (devices[ordinal].major == 8 && devices[ordinal].minor == 9) {
-              ++ada_count;
-            } else if (other_major == 0 && other_minor == 0) {
-              other_major = devices[ordinal].major;
-              other_minor = devices[ordinal].minor;
+          if (get_luid != nullptr) {
+            char bytes[sizeof(LUID)]{};
+            unsigned int nodes = 0;
+            if (get_luid(bytes, &nodes, device) == 0 && nodes != 0) {
+              std::memcpy(&entry.luid, bytes, sizeof(LUID));
+              entry.node_mask = nodes;
+              entry.luid_valid = true;
+            } else {
+              luids = false;
             }
           }
-          const auto list_class = ClassifyDeviceList(devices.data(), static_cast<size_t>(count));
-          const uint8_t reason = list_class == DeviceListClass::kAdaOnly ? kReasonAdaOnly
-                                 : list_class == DeviceListClass::kMixedAda ? kReasonMixedAda
-                                                                            : kReasonNonAda;
-          SetPlatformDetection(reason, static_cast<uint32_t>(count), ada_count, other_major, other_minor);
-          ada = list_class == DeviceListClass::kAdaOnly;
+        }
+        if (!complete) {
+          snapshot.failure_reason = kReasonQueryFailed;
+        } else {
+          snapshot.queried = true;
+          snapshot.luids_complete = luids;
+          snapshot.count = static_cast<uint32_t>(count);
+          std::array<DeviceCapability, kMaxCudaDevices> capabilities{};
+          for (int ordinal = 0; ordinal < count; ++ordinal) {
+            const auto& capability = snapshot.devices[static_cast<size_t>(ordinal)].capability;
+            capabilities[static_cast<size_t>(ordinal)] = capability;
+            if (capability.major == 8 && capability.minor == 9) {
+              ++snapshot.ada_count;
+            } else if (snapshot.other_major == 0 && snapshot.other_minor == 0) {
+              snapshot.other_major = capability.major;
+              snapshot.other_minor = capability.minor;
+            }
+          }
+          snapshot.list_class = ClassifyDeviceList(capabilities.data(), static_cast<size_t>(count));
+          snapshot.failure_reason = snapshot.list_class == DeviceListClass::kAdaOnly ? kReasonAdaOnly
+              : snapshot.list_class == DeviceListClass::kMixedAda ? kReasonMixedAda : kReasonNonAda;
         }
       }
     }
   }
   FreeLibrary(cuda);
-  return ada;
+  return snapshot;
 }
+
 
 inline bool NameContains(const wchar_t* text, size_t length, const wchar_t* needle) noexcept {
   if (!text || !needle || *needle == L'\0') return false;
@@ -1321,8 +1445,21 @@ inline bool UnpublishFatbinField(HMODULE module, uint32_t field_rva, void* repla
 
 // -------------------------------------------------------------- bookkeeping
 constexpr uint8_t kPlatformUnknown = 0, kPlatformDetecting = 1, kPlatformAda = 2, kPlatformOther = 3;
+constexpr uint8_t kSourceNone = 0, kSourceLegacy = 1, kSourceAdapter = 2, kSourceForced = 3;
 
 inline std::atomic_uint8_t g_platform{kPlatformUnknown};
+inline std::atomic_uint8_t g_platform_source{kSourceNone};
+inline std::atomic_bool g_adapter_observed{false};
+inline std::atomic_bool g_adapter_latched{false};
+inline std::atomic_uint32_t g_adapter_luid_low{0};
+inline std::atomic_int32_t g_adapter_luid_high{0};
+inline std::atomic_bool g_adapter_conflict{false};
+inline std::atomic_bool g_adapter_sm_known{false};
+inline std::atomic<int> g_adapter_sm_major{0};
+inline std::atomic<int> g_adapter_sm_minor{0};
+inline std::atomic_uint32_t g_adapter_matches{0};
+inline std::atomic_bool g_patched_any{false};
+inline std::mutex g_platform_mutex;
 inline std::atomic_bool g_notification_registered{false};
 inline std::atomic_bool g_scan_done{false};
 inline std::atomic_bool g_unrecovered{false};
@@ -1330,9 +1467,105 @@ inline std::atomic_uint32_t g_record_failures{0};
 inline std::atomic_uint32_t g_generation{0};
 inline std::atomic_uint32_t g_logged_generation{0};
 inline std::atomic_bool g_platform_logged{false};
+inline std::atomic_bool g_conflict_logged{false};
 using LogSink = void (*)(bool warning, const char* message) noexcept;
 inline std::atomic<LogSink> g_log_sink{nullptr};
 inline void* g_notification_cookie = nullptr;
+
+// Pure process-lifetime platform decision. Legacy is the pre-device fallback
+// (every CUDA device sm_89); the first observed adapter LUID is authoritative,
+// and any later different adapter LUID is a conflict that fails closed.
+struct PlatformState {
+  bool resolved = false;
+  bool ada = false;
+  uint8_t source = kSourceNone;
+  bool adapter_observed = false;
+  bool adapter_latched = false;
+  LUID adapter{};
+  bool conflict = false;
+  uint8_t reason = kReasonUnavailable;
+  DeviceCapability active{};
+  bool active_known = false;
+  uint32_t matches = 0;
+  bool patched = false;
+};
+
+inline void ApplyLegacyPlatform(PlatformState& state, bool ada_only, uint8_t reason) noexcept {
+  if (state.source == kSourceForced || state.source == kSourceAdapter || state.resolved) return;
+  state.resolved = true;
+  state.ada = ada_only;
+  state.source = kSourceLegacy;
+  state.reason = ada_only ? kReasonAdaOnly : reason;
+}
+
+inline void ApplyAdapterObservation(PlatformState& state, const LUID& adapter,
+    const ActiveAdapterResolution& resolution) noexcept {
+  if (state.source == kSourceForced || LuidZero(adapter)) return;
+  if (state.adapter_latched) {
+    if (LuidEqual(state.adapter, adapter)) return;
+    // A later contradictory adapter cannot replace an already selected program.
+    // Before patching, fail closed; after patching, stop further patches.
+    state.conflict = true;
+    if (!state.ada || !state.patched) {
+      state.resolved = true;
+      state.ada = false;
+      state.source = kSourceAdapter;
+      state.reason = kReasonAdapterConflict;
+    }
+    return;
+  }
+  state.adapter_observed = true;
+  state.adapter = adapter;
+  state.matches = resolution.matches;
+  const auto latch = [&] {
+    state.adapter_latched = true;
+    if (resolution.kind == ActiveAdapterKind::kAda || resolution.kind == ActiveAdapterKind::kNonAda) {
+      state.active = resolution.capability;
+      state.active_known = true;
+    }
+  };
+  switch (resolution.kind) {
+    case ActiveAdapterKind::kAda:
+      latch();
+      state.resolved = true;
+      state.ada = true;
+      state.source = kSourceAdapter;
+      state.reason = kReasonActiveAdapterAda;
+      break;
+    case ActiveAdapterKind::kNonAda:
+      latch();
+      if (state.ada && state.patched) {
+        state.conflict = true;
+      } else {
+        state.resolved = true;
+        state.ada = false;
+        state.source = kSourceAdapter;
+        state.reason = kReasonActiveAdapterNonAda;
+      }
+      break;
+    case ActiveAdapterKind::kNoMatch:
+    case ActiveAdapterKind::kAmbiguous:
+      // A non-CUDA / ambiguous adapter does not lock the selection: a helper
+      // device on another vendor can appear before the game's NVIDIA device.
+      // It still withdraws an unpatched legacy Ada decision so nothing is
+      // patched while the active adapter is unidentified.
+      state.active_known = false;
+      if (state.ada && state.patched) break;
+      state.resolved = true;
+      state.ada = false;
+      state.source = kSourceAdapter;
+      state.reason = resolution.kind == ActiveAdapterKind::kNoMatch
+          ? kReasonActiveAdapterNoMatch : kReasonActiveAdapterAmbiguous;
+      break;
+    case ActiveAdapterKind::kUnavailable:
+    case ActiveAdapterKind::kInvalidLuid:
+    default:
+      // Without a usable per-adapter CUDA identity the legacy decision stays
+      // in force; a missing optional CUDA export does not disable pure Ada.
+      state.matches = 0;
+      break;
+  }
+}
 
 constexpr uint8_t kKindProvider = 1, kKindPlugin = 2;
 constexpr uint8_t kOutcomePending = 0, kOutcomePatched = 1, kOutcomeRejected = 2, kTraceUnloaded = 3;
@@ -1424,6 +1657,7 @@ inline void MarkRejected(ModuleSlot& slot, HMODULE module, uint8_t kind, uint8_t
 inline void MarkPatched(ModuleSlot& slot, HMODULE module, uint8_t kind, uint64_t identity_hash,
                         uint32_t site1_rva, uint32_t site2_rva, void* allocation,
                         const wchar_t* path, size_t path_length) noexcept {
+  g_patched_any.store(true, std::memory_order_release);
   slot.identity_hash.store(identity_hash, std::memory_order_relaxed);
   slot.patched_site1.store(site1_rva, std::memory_order_relaxed);
   slot.patched_site2.store(site2_rva, std::memory_order_relaxed);
@@ -1542,7 +1776,8 @@ inline ModuleSlot* PrepareSlot(HMODULE module, uint8_t kind) noexcept {
 // whole call: either a loader-notification callback (loader lock held) or a
 // ScopedModuleReference taken by the caller before path-based classification.
 inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size_t path_length = 0) noexcept {
-  if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return false;
+  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
+      || g_adapter_conflict.load(std::memory_order_acquire)) return false;
   ModuleSlot* slot = PrepareSlot(module, kKindProvider);
   if (slot == nullptr) return false;
   ParsedImage image;
@@ -1646,7 +1881,8 @@ inline bool TryPatchProvider(HMODULE module, const wchar_t* path = nullptr, size
 }
 
 inline bool TryPatchPlugin(HMODULE module, const wchar_t* path = nullptr, size_t path_length = 0) noexcept {
-  if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return false;
+  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
+      || g_adapter_conflict.load(std::memory_order_acquire)) return false;
   ModuleSlot* slot = PrepareSlot(module, kKindPlugin);
   if (slot == nullptr) return false;
   ParsedImage image;
@@ -1715,7 +1951,8 @@ inline void CALLBACK OnDllNotification(ULONG reason, const DllNotificationData* 
     HandleUnloaded(module, path, path_length);
     return;
   }
-  if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return;
+  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
+      || g_adapter_conflict.load(std::memory_order_acquire)) return;
   const wchar_t* path = nullptr;
   size_t path_length = 0;
   const auto pick = [&](const auto& predicate) noexcept {
@@ -1772,7 +2009,8 @@ inline void InspectScannedModule(HMODULE module) noexcept {
 }
 
 inline void ScanLoadedModules() noexcept {
-  if (g_platform.load(std::memory_order_acquire) != kPlatformAda) return;
+  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
+      || g_adapter_conflict.load(std::memory_order_acquire)) return;
   const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
   if (snapshot != INVALID_HANDLE_VALUE) {
     MODULEENTRY32W entry{};
@@ -1793,28 +2031,143 @@ inline bool LogPending() noexcept {
       || !g_platform_logged.load(std::memory_order_acquire);
 }
 
+// Caller holds g_platform_mutex. The platform decision is mirrored into
+// lock-free atomics because OnDllNotification runs under the loader lock and
+// must only read atomics.
+inline PlatformState ReadPlatformStateLocked() noexcept {
+  PlatformState state{};
+  const uint8_t platform = g_platform.load(std::memory_order_acquire);
+  state.resolved = platform == kPlatformAda || platform == kPlatformOther;
+  state.ada = platform == kPlatformAda;
+  state.source = g_platform_source.load(std::memory_order_acquire);
+  if (state.source == kSourceNone && state.resolved) state.source = kSourceForced;
+  state.adapter_observed = g_adapter_observed.load(std::memory_order_acquire);
+  state.adapter_latched = g_adapter_latched.load(std::memory_order_acquire);
+  state.adapter.LowPart = g_adapter_luid_low.load(std::memory_order_relaxed);
+  state.adapter.HighPart = g_adapter_luid_high.load(std::memory_order_relaxed);
+  state.conflict = g_adapter_conflict.load(std::memory_order_acquire);
+  state.reason = g_platform_reason.load(std::memory_order_relaxed);
+  state.active_known = g_adapter_sm_known.load(std::memory_order_relaxed);
+  state.active.major = g_adapter_sm_major.load(std::memory_order_relaxed);
+  state.active.minor = g_adapter_sm_minor.load(std::memory_order_relaxed);
+  state.matches = g_adapter_matches.load(std::memory_order_relaxed);
+  state.patched = g_patched_any.load(std::memory_order_acquire);
+  return state;
+}
+
+// Caller holds g_platform_mutex.
+inline void PublishPlatformStateLocked(const PlatformState& state) noexcept {
+  const uint8_t platform = state.resolved ? (state.ada ? kPlatformAda : kPlatformOther) : kPlatformUnknown;
+  g_platform.store(platform, std::memory_order_release);
+  g_platform_source.store(state.source, std::memory_order_release);
+  g_platform_reason.store(state.reason, std::memory_order_relaxed);
+  g_adapter_observed.store(state.adapter_observed, std::memory_order_release);
+  g_adapter_latched.store(state.adapter_latched, std::memory_order_release);
+  g_adapter_luid_low.store(state.adapter.LowPart, std::memory_order_relaxed);
+  g_adapter_luid_high.store(state.adapter.HighPart, std::memory_order_relaxed);
+  g_adapter_conflict.store(state.conflict, std::memory_order_release);
+  g_adapter_sm_known.store(state.active_known, std::memory_order_relaxed);
+  g_adapter_sm_major.store(state.active.major, std::memory_order_relaxed);
+  g_adapter_sm_minor.store(state.active.minor, std::memory_order_relaxed);
+  g_adapter_matches.store(state.matches, std::memory_order_relaxed);
+  g_platform_logged.store(false, std::memory_order_release);
+  g_generation.fetch_add(1, std::memory_order_release);
+}
+
+// Caller holds g_platform_mutex. Registers the notification and claims the
+// one-time scan once the platform is armed. Returns whether the caller must
+// run ScanLoadedModules outside the mutex.
+inline bool PrepareArmedLocked() noexcept {
+  if (g_platform.load(std::memory_order_acquire) != kPlatformAda
+      || g_adapter_conflict.load(std::memory_order_acquire)) return false;
+  if (!g_notification_registered.load(std::memory_order_acquire)) RegisterNotification();
+  return !g_scan_done.exchange(true, std::memory_order_acq_rel);
+}
+
+inline void ApplyLegacySnapshot(PlatformState& state, const CudaSnapshot& snapshot) noexcept {
+  SetPlatformDetection(snapshot.failure_reason, snapshot.count, snapshot.ada_count,
+                       snapshot.other_major, snapshot.other_minor);
+  ApplyLegacyPlatform(state, snapshot.queried && snapshot.list_class == DeviceListClass::kAdaOnly,
+                      snapshot.failure_reason);
+}
+
 }  // namespace detail
 
 inline void SetLogSink(void (*sink)(bool warning, const char* message) noexcept) noexcept {
   detail::g_log_sink.store(sink, std::memory_order_release);
   detail::g_platform_logged.store(false, std::memory_order_release);
+  detail::g_conflict_logged.store(false, std::memory_order_release);
   detail::g_generation.fetch_add(1, std::memory_order_release);
 }
 
 inline void Initialize() noexcept {
-  uint8_t expected = detail::kPlatformUnknown;
-  if (detail::g_platform.compare_exchange_strong(expected, detail::kPlatformDetecting,
-                                                 std::memory_order_acq_rel, std::memory_order_acquire)) {
-    const bool ada = detail::DetectAdaOnlyPlatform();
-    if (ada) detail::RegisterNotification();
-    detail::g_platform.store(ada ? detail::kPlatformAda : detail::kPlatformOther, std::memory_order_release);
-    detail::g_generation.fetch_add(1, std::memory_order_release);
-  } else if (expected == detail::kPlatformDetecting) {
-    return;
+  bool scan_now = false;
+  {
+    std::lock_guard lock(detail::g_platform_mutex);
+    auto state = detail::ReadPlatformStateLocked();
+    if (state.source == detail::kSourceForced
+        || state.source == detail::kSourceAdapter || state.resolved) {
+      scan_now = detail::PrepareArmedLocked();
+    } else {
+      detail::g_platform.store(detail::kPlatformDetecting, std::memory_order_release);
+      const detail::CudaSnapshot snapshot = detail::QueryCudaDevices();
+      detail::ApplyLegacySnapshot(state, snapshot);
+      detail::PublishPlatformStateLocked(state);
+      scan_now = detail::PrepareArmedLocked();
+    }
   }
-  if (detail::g_platform.load(std::memory_order_acquire) != detail::kPlatformAda) return;
-  if (!detail::g_notification_registered.load(std::memory_order_acquire)) detail::RegisterNotification();
-  if (!detail::g_scan_done.exchange(true, std::memory_order_acq_rel)) detail::ScanLoadedModules();
+  if (scan_now) detail::ScanLoadedModules();
+}
+
+// Record the adapter LUID of an actual D3D12/Vulkan/ReShade device. Called from
+// device creation and Streamline session creation before providers load. The
+// first observed adapter is authoritative; a later different LUID is a
+// process-lifetime conflict and fails closed. Zero LUIDs are ignored so a
+// missing property never replaces the legacy check.
+inline void ObserveAdapter(const LUID& adapter) noexcept {
+  if (detail::LuidZero(adapter)) return;
+  bool scan_now = false;
+  {
+    std::lock_guard lock(detail::g_platform_mutex);
+    auto state = detail::ReadPlatformStateLocked();
+    if (state.source == detail::kSourceForced) return;
+    const bool was_ada = state.ada;
+    bool changed = false;
+    detail::CudaSnapshot snapshot{};
+    bool snapshot_ready = false;
+    if (!state.resolved) {
+      snapshot = detail::QueryCudaDevices();
+      snapshot_ready = true;
+      detail::g_platform.store(detail::kPlatformDetecting, std::memory_order_release);
+      detail::ApplyLegacySnapshot(state, snapshot);
+      changed = true;
+    }
+    if (state.adapter_latched) {
+      if (!detail::LuidEqual(state.adapter, adapter)) {
+        detail::ApplyAdapterObservation(state, adapter, {});
+        changed = true;
+      }
+    } else {
+      if (!snapshot_ready) {
+        snapshot = detail::QueryCudaDevices();
+        snapshot_ready = true;
+      }
+      detail::ActiveAdapterResolution resolution{};
+      if (!snapshot.luids_complete) {
+        resolution.kind = detail::ActiveAdapterKind::kUnavailable;
+      } else {
+        resolution = detail::ResolveActiveAdapter(adapter, snapshot.devices.data(), snapshot.count);
+      }
+      detail::ApplyAdapterObservation(state, adapter, resolution);
+      changed = true;
+    }
+    if (changed) {
+      if (state.ada && !was_ada) detail::g_scan_done.store(false, std::memory_order_release);
+      detail::PublishPlatformStateLocked(state);
+    }
+    scan_now = detail::PrepareArmedLocked();
+  }
+  if (scan_now) detail::ScanLoadedModules();
 }
 
 inline void Shutdown() noexcept {
@@ -1834,6 +2187,15 @@ inline void Shutdown() noexcept {
 struct Status {
   bool initialized = false;
   bool ada_only = false;
+  uint8_t reason = detail::kReasonUnavailable;
+  uint8_t source = detail::kSourceNone;
+  bool adapter_observed = false;
+  bool adapter_conflict = false;
+  bool active_adapter_sm_known = false;
+  int active_adapter_major = 0;
+  int active_adapter_minor = 0;
+  uint32_t active_adapter_matches = 0;
+  LUID adapter{};
   bool notification_registered = false;
   bool unrestored = false;
   uint32_t provider_patched = 0;
@@ -1860,6 +2222,16 @@ inline Status Snapshot() noexcept {
   Status status{};
   status.initialized = platform == detail::kPlatformAda || platform == detail::kPlatformOther;
   status.ada_only = platform == detail::kPlatformAda;
+  status.reason = detail::g_platform_reason.load(std::memory_order_relaxed);
+  status.source = detail::g_platform_source.load(std::memory_order_acquire);
+  status.adapter_observed = detail::g_adapter_observed.load(std::memory_order_acquire);
+  status.adapter_conflict = detail::g_adapter_conflict.load(std::memory_order_acquire);
+  status.active_adapter_sm_known = detail::g_adapter_sm_known.load(std::memory_order_relaxed);
+  status.active_adapter_major = detail::g_adapter_sm_major.load(std::memory_order_relaxed);
+  status.active_adapter_minor = detail::g_adapter_sm_minor.load(std::memory_order_relaxed);
+  status.active_adapter_matches = detail::g_adapter_matches.load(std::memory_order_relaxed);
+  status.adapter.LowPart = detail::g_adapter_luid_low.load(std::memory_order_relaxed);
+  status.adapter.HighPart = detail::g_adapter_luid_high.load(std::memory_order_relaxed);
   status.notification_registered = detail::g_notification_registered.load(std::memory_order_acquire);
   status.unrestored = detail::g_unrecovered.load(std::memory_order_acquire);
   status.record_failures = detail::g_record_failures.load(std::memory_order_relaxed);
@@ -1924,18 +2296,37 @@ inline void FlushLog() noexcept {
   detail::g_logged_generation.store(generation, std::memory_order_release);
   if (sink == nullptr) return;
   const Status status = Snapshot();
-  char message[512]{};
+  char message[768]{};
   if (!status.initialized) {
     std::snprintf(message, sizeof(message), "Streamline MFG unlock: initializing");
     detail::g_platform_logged.store(true, std::memory_order_release);
     sink(false, message);
     return;
   }
+  const bool active_reason = status.reason == detail::kReasonActiveAdapterAda
+      || status.reason == detail::kReasonActiveAdapterNonAda
+      || status.reason == detail::kReasonActiveAdapterNoMatch
+      || status.reason == detail::kReasonActiveAdapterAmbiguous
+      || status.reason == detail::kReasonAdapterConflict;
   if (!status.ada_only) {
     if (!detail::g_platform_logged.exchange(true, std::memory_order_acq_rel)) {
-      const uint8_t reason = detail::g_platform_reason.load(std::memory_order_relaxed);
-      const char* reason_name = detail::PlatformReasonName(reason);
-      if (reason == detail::kReasonMixedAda || reason == detail::kReasonNonAda) {
+      const char* reason_name = detail::PlatformReasonName(status.reason);
+      if (status.adapter_observed && (active_reason || status.adapter_conflict)) {
+        if (status.active_adapter_sm_known) {
+          std::snprintf(message, sizeof(message),
+                        "Streamline MFG unlock: inactive (reason=%s active_luid=%08X:%08X active_sm=%d.%d; "
+                        "the active render adapter must resolve to one sm_89 Ada device; native runtime behavior unchanged)",
+                        reason_name, static_cast<unsigned long>(status.adapter.HighPart),
+                        static_cast<unsigned long>(status.adapter.LowPart),
+                        status.active_adapter_major, status.active_adapter_minor);
+        } else {
+          std::snprintf(message, sizeof(message),
+                        "Streamline MFG unlock: inactive (reason=%s active_luid=%08X:%08X cuda_matches=%u; "
+                        "the active render adapter must resolve to one sm_89 Ada device; native runtime behavior unchanged)",
+                        reason_name, static_cast<unsigned long>(status.adapter.HighPart),
+                        static_cast<unsigned long>(status.adapter.LowPart), status.active_adapter_matches);
+        }
+      } else if (status.reason == detail::kReasonMixedAda || status.reason == detail::kReasonNonAda) {
         std::snprintf(message, sizeof(message),
                       "Streamline MFG unlock: inactive (reason=%s cuda_devices=%u ada_sm89=%u first_other_sm=%d.%d; "
                       "an Ada-only RTX 40 platform is required because the rewrite is process-wide; native runtime behavior unchanged)",
@@ -1955,10 +2346,17 @@ inline void FlushLog() noexcept {
   detail::g_platform_logged.store(true, std::memory_order_release);
   int used = std::snprintf(message, sizeof(message),
                            "Streamline MFG unlock [Ada]: platform=ada-only notification=%d provider=%u patched/%u rejected "
-                           "plugin=%u patched/%u rejected temporal=%u patched/%u failed unrestored=%d",
+                           "plugin=%u patched/%u rejected temporal=%u patched/%u failed unrestored=%d source=%s",
                            status.notification_registered ? 1 : 0, status.provider_patched, status.provider_rejected,
                            status.plugin_patched, status.plugin_rejected, status.midpoint_patched,
-                           status.midpoint_failed, status.unrestored ? 1 : 0);
+                           status.midpoint_failed, status.unrestored ? 1 : 0,
+                           detail::PlatformReasonName(status.reason));
+  if (used > 0 && static_cast<size_t>(used) + 96 < sizeof(message) && status.adapter_observed) {
+    used += std::snprintf(message + used, sizeof(message) - static_cast<size_t>(used),
+                          " active_luid=%08X:%08X%s", static_cast<unsigned long>(status.adapter.HighPart),
+                          static_cast<unsigned long>(status.adapter.LowPart),
+                          status.adapter_conflict ? " conflict=1" : "");
+  }
   if (used > 0 && static_cast<size_t>(used) + 128 < sizeof(message) && status.provider_rejected != 0) {
     std::snprintf(message + used, sizeof(message) - static_cast<size_t>(used),
                   "; rejected provider build ts=0x%08X size=%u code=0x%016llX stage=%u",
@@ -1966,6 +2364,14 @@ inline void FlushLog() noexcept {
                   static_cast<unsigned long long>(status.rejected_provider_hash), status.rejected_provider_stage);
   }
   sink(!status.notification_registered || status.unrestored, message);
+  if (status.adapter_conflict && !detail::g_conflict_logged.exchange(true, std::memory_order_acq_rel)) {
+    std::snprintf(message, sizeof(message),
+                  "Streamline MFG unlock: adapter conflict after arming (active_luid=%08X:%08X); "
+                  "no further modules are patched",
+                  static_cast<unsigned long>(status.adapter.HighPart),
+                  static_cast<unsigned long>(status.adapter.LowPart));
+    sink(true, message);
+  }
 }
 
 }  // namespace renodx::addons::dlss5::temporal_backend::nvidia_unlock

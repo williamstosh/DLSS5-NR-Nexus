@@ -30433,6 +30433,12 @@ inline void OnHostPresentTail(reshade::api::command_queue*, reshade::api::swapch
 inline void OnInitDevice(reshade::api::device* device) {
   const bool d3d12_device =
       device != nullptr && device->get_api() == reshade::api::device_api::d3d12;
+  if (device != nullptr) {
+    LUID adapter{};
+    if (device->get_property(reshade::api::device_properties::adapter_luid, &adapter)) {
+      temporal_backend::nvidia_unlock::ObserveAdapter(adapter);
+    }
+  }
   RefreshNvidiaStreamlineUnlock(true);
   if (device != nullptr && !bridge_creating_device
       && !present_fx::tail_registered.load(std::memory_order_acquire)) {

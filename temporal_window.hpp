@@ -3917,6 +3917,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       Microsoft::WRL::ComPtr<ID3D12Device> device;
       if (queue == nullptr || FAILED(queue->QueryInterface(IID_PPV_ARGS(&display)))
           || FAILED(display->GetDevice(IID_PPV_ARGS(&device)))) return DXGI_ERROR_UNSUPPORTED;
+      temporal_backend::nvidia_unlock::ObserveAdapter(device->GetAdapterLuid());
       const bool creating = !host.Initialized();
       std::shared_ptr<temporal_backend::sl_game::Bindings> game;
       if (creating && allow_game_) {

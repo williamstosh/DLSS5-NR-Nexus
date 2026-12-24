@@ -195,8 +195,155 @@ void RunPolicy(Check&& check) {
         "platform detection distinguishes Ada-only, non-Ada, mixed and empty CUDA device lists");
   check(std::strcmp(detail::PlatformReasonName(detail::kReasonMixedAda), "mixed-ada-other") == 0
             && std::strcmp(detail::PlatformReasonName(detail::kReasonNonAda), "non-ada") == 0
-            && std::strcmp(detail::PlatformReasonName(detail::kReasonUnavailable), "no-cuda-driver") == 0,
+            && std::strcmp(detail::PlatformReasonName(detail::kReasonUnavailable), "no-cuda-driver") == 0
+            && std::strcmp(detail::PlatformReasonName(detail::kReasonActiveAdapterAda), "active-adapter-ada") == 0
+            && std::strcmp(detail::PlatformReasonName(detail::kReasonActiveAdapterNonAda), "active-adapter-non-ada") == 0
+            && std::strcmp(detail::PlatformReasonName(detail::kReasonActiveAdapterNoMatch), "active-adapter-no-cuda-match") == 0
+            && std::strcmp(detail::PlatformReasonName(detail::kReasonActiveAdapterAmbiguous), "active-adapter-ambiguous") == 0
+            && std::strcmp(detail::PlatformReasonName(detail::kReasonAdapterConflict), "adapter-conflict") == 0,
         "platform refusal reasons have stable log names");
+
+  const auto adapter_luid = [](uint32_t low, int32_t high = 0) {
+    LUID value{};
+    value.LowPart = low;
+    value.HighPart = high;
+    return value;
+  };
+  const auto cuda_device = [](LUID value, int major, int minor, uint32_t nodes = 1, bool valid = true) {
+    return detail::CudaDeviceInfo{.luid = value, .node_mask = nodes,
+                                  .capability = detail::DeviceCapability{major, minor}, .luid_valid = valid};
+  };
+  const auto ada_luid = adapter_luid(0x1111);
+  const auto blackwell_luid = adapter_luid(0x2222);
+  const auto missing_luid = adapter_luid(0x3333);
+  const std::array mixed_cuda{
+      cuda_device(ada_luid, 8, 9), cuda_device(blackwell_luid, 12, 0)};
+  {
+    const auto ada_resolution = detail::ResolveActiveAdapter(ada_luid, mixed_cuda.data(), mixed_cuda.size());
+    check(ada_resolution.kind == detail::ActiveAdapterKind::kAda && ada_resolution.matches == 1
+              && ada_resolution.capability.major == 8 && ada_resolution.capability.minor == 9,
+          "active adapter LUID selects its Ada CUDA device on a mixed RTX 40 + RTX 50 system");
+    const auto blackwell_resolution = detail::ResolveActiveAdapter(blackwell_luid, mixed_cuda.data(), mixed_cuda.size());
+    check(blackwell_resolution.kind == detail::ActiveAdapterKind::kNonAda && blackwell_resolution.matches == 1
+              && blackwell_resolution.capability.major == 12 && blackwell_resolution.capability.minor == 0,
+          "active Blackwell adapter stays non-Ada on a mixed RTX 40 + RTX 50 system");
+    const auto missing = detail::ResolveActiveAdapter(missing_luid, mixed_cuda.data(), mixed_cuda.size());
+    check(missing.kind == detail::ActiveAdapterKind::kNoMatch && missing.matches == 0,
+          "an installed Ada GPU does not arm an adapter with another LUID");
+    check(detail::ResolveActiveAdapter(LUID{}, mixed_cuda.data(), mixed_cuda.size()).kind
+              == detail::ActiveAdapterKind::kInvalidLuid,
+          "a zero adapter LUID is rejected");
+    const std::array duplicate{cuda_device(ada_luid, 8, 9), cuda_device(ada_luid, 8, 9)};
+    check(detail::ResolveActiveAdapter(ada_luid, duplicate.data(), duplicate.size()).kind
+              == detail::ActiveAdapterKind::kAmbiguous,
+          "a LUID reported by two CUDA devices fails closed");
+    const std::array multi_node{cuda_device(ada_luid, 8, 9, 3)};
+    check(detail::ResolveActiveAdapter(ada_luid, multi_node.data(), multi_node.size()).kind
+              == detail::ActiveAdapterKind::kAmbiguous,
+          "a multi-node CUDA device fails closed");
+    const std::array unknown_luid{cuda_device(ada_luid, 8, 9, 1, false)};
+    check(detail::ResolveActiveAdapter(ada_luid, unknown_luid.data(), unknown_luid.size()).kind
+              == detail::ActiveAdapterKind::kUnavailable,
+          "an unread CUDA LUID keeps the legacy decision instead of guessing");
+  }
+  {
+    const auto resolution = [](detail::ActiveAdapterKind kind, int major = 0, int minor = 0) {
+      detail::ActiveAdapterResolution value{};
+      value.kind = kind;
+      value.capability = detail::DeviceCapability{major, minor};
+      return value;
+    };
+    detail::PlatformState mixed_state{};
+    detail::ApplyLegacyPlatform(mixed_state, false, detail::kReasonMixedAda);
+    check(mixed_state.resolved && !mixed_state.ada && mixed_state.source == detail::kSourceLegacy,
+          "legacy mixed CUDA list starts inactive before a device is observed");
+    detail::ApplyAdapterObservation(mixed_state, ada_luid, resolution(detail::ActiveAdapterKind::kAda, 8, 9));
+    check(mixed_state.resolved && mixed_state.ada && mixed_state.source == detail::kSourceAdapter
+              && mixed_state.reason == detail::kReasonActiveAdapterAda && mixed_state.active_known
+              && mixed_state.active.major == 8 && mixed_state.active.minor == 9,
+          "an observed Ada adapter arms a mixed RTX 40 + RTX 50 system");
+    detail::ApplyAdapterObservation(mixed_state, blackwell_luid, resolution(detail::ActiveAdapterKind::kNonAda, 12, 0));
+    check(mixed_state.conflict && !mixed_state.ada
+              && mixed_state.reason == detail::kReasonAdapterConflict,
+          "a later contradictory adapter before patching fails closed");
+
+    detail::PlatformState blackwell_state{};
+    detail::ApplyLegacyPlatform(blackwell_state, false, detail::kReasonMixedAda);
+    detail::ApplyAdapterObservation(blackwell_state, blackwell_luid,
+        resolution(detail::ActiveAdapterKind::kNonAda, 12, 0));
+    check(blackwell_state.resolved && !blackwell_state.ada && !blackwell_state.conflict
+              && blackwell_state.reason == detail::kReasonActiveAdapterNonAda && blackwell_state.active_known
+              && blackwell_state.active.major == 12 && blackwell_state.active.minor == 0,
+          "an observed Blackwell adapter leaves RTX 50 native behavior untouched");
+
+    detail::PlatformState missing_state{};
+    detail::ApplyLegacyPlatform(missing_state, false, detail::kReasonMixedAda);
+    detail::ApplyAdapterObservation(missing_state, missing_luid, resolution(detail::ActiveAdapterKind::kNoMatch));
+    check(missing_state.resolved && !missing_state.ada && !missing_state.adapter_latched
+              && missing_state.reason == detail::kReasonActiveAdapterNoMatch,
+          "an adapter with no matching CUDA device stays inactive without locking the selection");
+    detail::ApplyAdapterObservation(missing_state, ada_luid, resolution(detail::ActiveAdapterKind::kAda, 8, 9));
+    check(missing_state.ada && !missing_state.conflict && missing_state.adapter_latched
+              && missing_state.reason == detail::kReasonActiveAdapterAda,
+          "an unmatched adapter does not block a later Ada CUDA match");
+
+    detail::PlatformState hybrid_legacy{};
+    detail::ApplyLegacyPlatform(hybrid_legacy, true, detail::kReasonAdaOnly);
+    detail::ApplyAdapterObservation(hybrid_legacy, missing_luid, resolution(detail::ActiveAdapterKind::kNoMatch));
+    check(!hybrid_legacy.ada && !hybrid_legacy.conflict && !hybrid_legacy.adapter_latched
+              && hybrid_legacy.reason == detail::kReasonActiveAdapterNoMatch,
+          "an unmatched active adapter withdraws an unpatched legacy Ada decision");
+    detail::ApplyAdapterObservation(hybrid_legacy, ada_luid, resolution(detail::ActiveAdapterKind::kAda, 8, 9));
+    check(hybrid_legacy.ada && !hybrid_legacy.conflict && hybrid_legacy.adapter_latched,
+          "a later Ada device after an unmatched helper device arms the unlock");
+
+    detail::PlatformState ambiguous_state{};
+    detail::ApplyLegacyPlatform(ambiguous_state, false, detail::kReasonMixedAda);
+    detail::ApplyAdapterObservation(ambiguous_state, missing_luid, resolution(detail::ActiveAdapterKind::kAmbiguous));
+    check(ambiguous_state.resolved && !ambiguous_state.ada && !ambiguous_state.adapter_latched
+              && ambiguous_state.reason == detail::kReasonActiveAdapterAmbiguous,
+          "an ambiguous CUDA match fails closed without locking a later distinct adapter");
+
+    detail::PlatformState patched_hybrid{};
+    detail::ApplyLegacyPlatform(patched_hybrid, true, detail::kReasonAdaOnly);
+    patched_hybrid.patched = true;
+    detail::ApplyAdapterObservation(patched_hybrid, missing_luid, resolution(detail::ActiveAdapterKind::kNoMatch));
+    check(patched_hybrid.ada && !patched_hybrid.conflict && !patched_hybrid.adapter_latched,
+          "an already patched legacy decision is not withdrawn by an unmatched adapter");
+
+    detail::PlatformState unpatched_legacy{};
+    detail::ApplyLegacyPlatform(unpatched_legacy, true, detail::kReasonAdaOnly);
+    detail::ApplyAdapterObservation(unpatched_legacy, blackwell_luid,
+        resolution(detail::ActiveAdapterKind::kNonAda, 12, 0));
+    check(unpatched_legacy.resolved && !unpatched_legacy.ada
+              && unpatched_legacy.reason == detail::kReasonActiveAdapterNonAda,
+          "an authoritative non-Ada adapter overrides an unpatched legacy Ada decision");
+
+    detail::PlatformState patched_legacy{};
+    detail::ApplyLegacyPlatform(patched_legacy, true, detail::kReasonAdaOnly);
+    patched_legacy.patched = true;
+    detail::ApplyAdapterObservation(patched_legacy, blackwell_luid,
+        resolution(detail::ActiveAdapterKind::kNonAda, 12, 0));
+    check(patched_legacy.ada && patched_legacy.conflict,
+          "a contradiction after patching stops further patches without claiming a rollback");
+
+    detail::PlatformState patched_ada{};
+    detail::ApplyLegacyPlatform(patched_ada, false, detail::kReasonMixedAda);
+    detail::ApplyAdapterObservation(patched_ada, ada_luid, resolution(detail::ActiveAdapterKind::kAda, 8, 9));
+    patched_ada.patched = true;
+    detail::ApplyAdapterObservation(patched_ada, blackwell_luid, detail::ActiveAdapterResolution{});
+    check(patched_ada.ada && patched_ada.conflict,
+          "a second adapter after an Ada patch is recorded as a conflict");
+
+    detail::PlatformState conflicting_other{};
+    detail::ApplyLegacyPlatform(conflicting_other, false, detail::kReasonMixedAda);
+    detail::ApplyAdapterObservation(conflicting_other, blackwell_luid,
+        resolution(detail::ActiveAdapterKind::kNonAda, 12, 0));
+    detail::ApplyAdapterObservation(conflicting_other, ada_luid, detail::ActiveAdapterResolution{});
+    check(conflicting_other.resolved && !conflicting_other.ada && conflicting_other.conflict
+              && conflicting_other.reason == detail::kReasonAdapterConflict,
+          "a second adapter cannot replace a non-Ada first observation");
+  }
 
   const auto path_contains = [](const wchar_t* path, const wchar_t* needle) {
     return detail::NameContains(path, std::wcslen(path), needle);

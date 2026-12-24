@@ -39,9 +39,13 @@ std::atomic_uint32_t sdk_errors{0};
 
 void PrintUnlockStatus(const char* stage, uint32_t maximum, bool dynamic_supported, bool dynamic_known) {
   const auto status = nvidia_unlock::Snapshot();
-  std::printf("unlock %s platform=%d ada_only=%d notification=%d provider=%u/%u plugin=%u/%u temporal=%u/%u "
+  std::printf("unlock %s platform=%d ada_only=%d reason=%s adapter=%d active_sm=%d.%d matches=%u conflict=%d "
+              "notification=%d provider=%u/%u plugin=%u/%u temporal=%u/%u "
               "unrestored=%d host_max=%u dynamic=%d/%d\n",
-      stage, status.initialized ? 1 : 0, status.ada_only ? 1 : 0, status.notification_registered ? 1 : 0,
+      stage, status.initialized ? 1 : 0, status.ada_only ? 1 : 0,
+      nvidia_unlock::detail::PlatformReasonName(status.reason), status.adapter_observed ? 1 : 0,
+      status.active_adapter_major, status.active_adapter_minor, status.active_adapter_matches,
+      status.adapter_conflict ? 1 : 0, status.notification_registered ? 1 : 0,
       status.provider_patched, status.provider_rejected, status.plugin_patched, status.plugin_rejected,
       status.midpoint_patched, status.midpoint_failed, status.unrestored ? 1 : 0, maximum,
       dynamic_supported ? 1 : 0, dynamic_known ? 1 : 0);
@@ -164,6 +168,8 @@ int Run(const std::filesystem::path& directory, bool visible, bool debug_layer, 
     nvidia_unlock::SetLogSink(+[](bool warning, const char* message) noexcept {
       std::fprintf(stderr, "unlock %s: %s\n", warning ? "warning" : "info", message != nullptr ? message : "");
     });
+    const auto observed_adapter = device->GetAdapterLuid();
+    nvidia_unlock::ObserveAdapter(observed_adapter);
     nvidia_unlock::Initialize();
     nvidia_unlock::FlushLog();
     PrintUnlockStatus("before_create", 0, false, false);
@@ -651,6 +657,8 @@ int wmain(int argc, wchar_t** argv) {
     } else if (option == L"--unlock-force-ada-test") {
       // Test-only: exercise the in-memory edit path on a non-Ada development GPU.
       nvidia_unlock::detail::g_platform.store(nvidia_unlock::detail::kPlatformAda, std::memory_order_release);
+      nvidia_unlock::detail::g_platform_source.store(nvidia_unlock::detail::kSourceForced, std::memory_order_release);
+      nvidia_unlock::detail::g_platform_reason.store(nvidia_unlock::detail::kReasonAdaOnly, std::memory_order_release);
       unlock = true;
 #endif
 #if defined(XEFG_STREAMLINE_TEST_PROVIDER)
