@@ -501,20 +501,33 @@ int main(int argc, char** argv) {
         runtime::ApplyNrRuntimeDeviceIdentity(declared, true, 0x10DE, 0x2684);
         Check(declared.nvidia_device_id == 0x2684 && !declared.blackwell_gpu
                   && runtime::NrRuntimeGpuOlder(true, declared)
-                  && !runtime::NrRuntimeGpuOlder(false, declared),
+                  && !runtime::NrRuntimeGpuOlder(false, declared)
+                  && declared.adapter_identity_known && declared.adapter_vendor_id == 0x10DE,
               "Ada device is reported as earlier than a Blackwell-declared runtime");
         runtime::ApplyNrRuntimeDeviceIdentity(declared, true, 0x10DE, 0x2B87);
         Check(declared.nvidia_device_id == 0x2B87 && declared.blackwell_gpu
                   && !runtime::NrRuntimeGpuOlder(true, declared),
               "Blackwell device clears the earlier-generation advice");
         runtime::ApplyNrRuntimeDeviceIdentity(declared, true, 0x8086, 0xFFFF);
-        Check(declared.nvidia_device_id == 0 && !declared.blackwell_gpu
-                  && !runtime::NrRuntimeGpuOlder(true, declared),
-              "non-NVIDIA device leaves the runtime GPU identity unknown");
+        {
+          const auto advice = runtime::NrStartAdviceFor(declared, false);
+          Check(declared.nvidia_device_id == 0 && !declared.blackwell_gpu
+                    && !runtime::NrRuntimeGpuOlder(true, declared)
+                    && declared.adapter_identity_known && declared.adapter_vendor_id == 0x8086
+                    && advice.find("0x8086") != std::string::npos
+                    && advice.find("not NVIDIA") != std::string::npos,
+                "non-NVIDIA device leaves the runtime GPU identity unknown and names the active adapter");
+        }
         runtime::ApplyNrRuntimeDeviceIdentity(declared, false, 0x10DE, 0x2B87);
-        Check(declared.nvidia_device_id == 0 && !declared.blackwell_gpu
-                  && !runtime::NrRuntimeGpuOlder(true, declared),
-              "unreadable adapter stays unknown");
+        {
+          const auto advice = runtime::NrStartAdviceFor(declared, false);
+          Check(declared.nvidia_device_id == 0 && !declared.blackwell_gpu
+                    && !runtime::NrRuntimeGpuOlder(true, declared)
+                    && !declared.adapter_identity_known && declared.adapter_vendor_id == 0
+                    && advice.find("0x10DE") == std::string::npos
+                    && advice.find("not NVIDIA") == std::string::npos,
+                "unreadable adapter stays unknown");
+        }
       }
       namespace cfg = renodx::addons::dlss5::fg_route_config;
       namespace rec = renodx::addons::dlss5::fg_route_recommendation;

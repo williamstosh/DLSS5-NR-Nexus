@@ -5871,6 +5871,11 @@ struct NrRuntimeRequirements {
   // on, and whether that adapter is Blackwell.
   uint32_t nvidia_device_id = 0;
   bool blackwell_gpu = false;
+  // PCI vendor of the served device's adapter from the kernel adapter object,
+  // so a non-NVIDIA active adapter (for example a hybrid iGPU) is named
+  // instead of being blamed on the NVIDIA driver or runtime build.
+  uint32_t adapter_vendor_id = 0;
+  bool adapter_identity_known = false;
 
   bool DriverBelowMinimum() const {
     return driver_x100 != 0 && minimum_driver_x100 != 0 && driver_x100 < minimum_driver_x100;
@@ -5940,19 +5945,26 @@ inline bool logged_nr_create_advice = false;
 
 // What to do when the NR runtime did not start (Init or the feature 18
 // create failed), from what it declares: the GPU generation first, then a
-// driver below the declared minimum, and only then the build itself.  A
-// driver that meets the minimum is no longer blamed (ENV-04), and an
-// unreadable value keeps the old two-way advice.
-inline std::string NrStartAdvice() {
-  const NrRuntimeRequirements& declared = direct_runtime_requirements;
+// non-NVIDIA active adapter, then a driver below the declared minimum, and
+// only then the build itself.  A driver that meets the minimum is no longer
+// blamed (ENV-04), and an unreadable value keeps the old two-way advice.
+inline std::string NrStartAdviceFor(const NrRuntimeRequirements& declared, bool gpu_older) {
   char text[320] = {};
-  if (nr_gpu_older.load(std::memory_order_relaxed)) {
+  if (gpu_older) {
     snprintf(text, sizeof(text),
              "this runtime build declares %s and this system's NVIDIA GPU"
              " (device 0x%04X) is an earlier generation, so a driver update"
              " cannot help: use an nvngx_dlssnr.dll build that supports this"
              " GPU and restart",
              declared.gpu_architecture.c_str(), declared.nvidia_device_id);
+  } else if (declared.adapter_identity_known && declared.adapter_vendor_id != 0
+             && declared.adapter_vendor_id != 0x10DE) {
+    snprintf(text, sizeof(text),
+             "the active D3D12 device's adapter reports PCI vendor 0x%04X, not"
+             " NVIDIA; this NVIDIA NR runtime requires an NVIDIA adapter, so a"
+             " driver update or another runtime build cannot help: run the game"
+             " on the NVIDIA adapter and restart",
+             declared.adapter_vendor_id);
   } else if (declared.DriverBelowMinimum()) {
     snprintf(text, sizeof(text),
              "NVIDIA driver %u.%02u is below the %u.%02u this runtime declares:"
@@ -5973,6 +5985,10 @@ inline std::string NrStartAdvice() {
              " reference build (sha256 in the addon README) and restart");
   }
   return text;
+}
+
+inline std::string NrStartAdvice() {
+  return NrStartAdviceFor(direct_runtime_requirements, nr_gpu_older.load(std::memory_order_relaxed));
 }
 
 // What a reader sees.  An empty snapshot when nothing has been published, so
@@ -6089,6 +6105,8 @@ inline bool NrRuntimeGpuOlder(bool reference_match, const NrRuntimeRequirements&
 // every other outcome stays unknown so no consumer can make a generation claim.
 inline void ApplyNrRuntimeDeviceIdentity(NrRuntimeRequirements& requirements, bool adapter_read,
                                          uint32_t vendor_id, uint32_t device_id) noexcept {
+  requirements.adapter_identity_known = adapter_read;
+  requirements.adapter_vendor_id = adapter_read ? vendor_id : 0;
   if (!adapter_read || vendor_id != 0x10DE) {
     requirements.nvidia_device_id = 0;
     requirements.blackwell_gpu = false;
@@ -6247,6 +6265,9 @@ inline NrRuntimeRequirements ReadNrRuntimeRequirements(const std::filesystem::pa
   if (requirements.nvidia_device_id != 0) {
     append("; NVIDIA GPU device 0x%04X (%s)", requirements.nvidia_device_id,
            requirements.nvidia_device_id >= 0x2900 ? "Blackwell or newer" : "older than Blackwell");
+  } else if (requirements.adapter_identity_known && requirements.adapter_vendor_id != 0
+             && requirements.adapter_vendor_id != 0x10DE) {
+    append("; active adapter PCI vendor 0x%04X (not NVIDIA)", requirements.adapter_vendor_id);
   }
   append("; declarations only - the runtime's start line says whether NR started");
   Log(reshade::log::level::info, text);
@@ -6873,23 +6894,37 @@ inline void UpdateDirectRuntimeDeviceIdentity(ID3D12Device* device) {
   if (device == nullptr) return;
   const uint32_t previous_id = direct_runtime_requirements.nvidia_device_id;
   const bool previous_blackwell = direct_runtime_requirements.blackwell_gpu;
+  const uint32_t previous_vendor = direct_runtime_requirements.adapter_vendor_id;
+  const bool previous_vendor_known = direct_runtime_requirements.adapter_identity_known;
   ReadNrRuntimeDeviceIdentity(direct_runtime_requirements, device);
   nr_gpu_older.store(NrRuntimeGpuOlder(direct_runtime_reference_match, direct_runtime_requirements),
                      std::memory_order_relaxed);
   if (previous_id == direct_runtime_requirements.nvidia_device_id
-      && previous_blackwell == direct_runtime_requirements.blackwell_gpu) return;
+      && previous_blackwell == direct_runtime_requirements.blackwell_gpu
+      && previous_vendor == direct_runtime_requirements.adapter_vendor_id
+      && previous_vendor_known == direct_runtime_requirements.adapter_identity_known) return;
   if (direct_runtime_requirements.gpu_architecture.find("Blackwell") == std::string::npos) return;
   const LUID luid = device->GetAdapterLuid();
   char text[240] = {};
-  std::snprintf(text, sizeof(text),
-                "NR runtime GPU identity for active device LUID %08lX:%08lX: NVIDIA GPU device 0x%04X (%s)",
-                static_cast<unsigned long>(static_cast<uint32_t>(luid.HighPart)),
-                static_cast<unsigned long>(luid.LowPart),
-                direct_runtime_requirements.nvidia_device_id,
-                direct_runtime_requirements.blackwell_gpu
-                    ? "Blackwell or newer"
-                    : direct_runtime_requirements.nvidia_device_id != 0 ? "older than Blackwell"
-                                                                        : "not an NVIDIA hardware adapter");
+  if (direct_runtime_requirements.adapter_identity_known
+      && direct_runtime_requirements.adapter_vendor_id != 0
+      && direct_runtime_requirements.adapter_vendor_id != 0x10DE) {
+    std::snprintf(text, sizeof(text),
+                  "NR runtime GPU identity for active device LUID %08lX:%08lX: adapter PCI vendor 0x%04X (not NVIDIA)",
+                  static_cast<unsigned long>(static_cast<uint32_t>(luid.HighPart)),
+                  static_cast<unsigned long>(luid.LowPart),
+                  direct_runtime_requirements.adapter_vendor_id);
+  } else {
+    std::snprintf(text, sizeof(text),
+                  "NR runtime GPU identity for active device LUID %08lX:%08lX: NVIDIA GPU device 0x%04X (%s)",
+                  static_cast<unsigned long>(static_cast<uint32_t>(luid.HighPart)),
+                  static_cast<unsigned long>(luid.LowPart),
+                  direct_runtime_requirements.nvidia_device_id,
+                  direct_runtime_requirements.blackwell_gpu
+                      ? "Blackwell or newer"
+                      : direct_runtime_requirements.nvidia_device_id != 0 ? "older than Blackwell"
+                                                                          : "not an NVIDIA hardware adapter");
+  }
   Log(reshade::log::level::info, text);
 }
 
