@@ -962,7 +962,7 @@
         ["temporal/standalone_xefg_pacing_policy.hpp", "bool WaitForPacingTarget("],
         ["temporal/software_flip_queue.hpp", "Decision BeforePresent("],
         ["temporal/display_cadence_dxgi.hpp", "RenewIntervals(HWND window, uint64_t generation)"],
-        ["ui/runtime_monitor.hpp", "pacing = Tr(XeFGPacingOwnerLabel(*inputs.fg_pacing_owner));"]
+        ["monitor_runtime.hpp", "ui::Tr(ui::XeFGPacingOwnerLabel(*pacing_owner))"]
       ],
       "cases": [
         {
@@ -1083,8 +1083,8 @@
         ["fg_xefg.hpp", "inline HRESULT ForwardProxyPresent("],
         ["dlssnr.hpp", "CompleteDriverSettings();"],
         ["output_framerate.hpp", "native.state_group_multiplier = applications == 1"],
-        ["monitor_runtime.hpp", "const auto count = streamline->submitted ? streamline->submitted : streamline->delivered;"],
-        ["monitor_runtime.hpp", "if (count == 1 && streamline->delivered == 1)"],
+        ["monitor_runtime.hpp", "if (streamline->delivered && (!streamline->submitted || streamline->submitted == streamline->delivered))"],
+        ["monitor_runtime.hpp", "if (streamline->delivered == 1) summary->fg_tip +="],
         ["ui/independent_fg_panel.hpp", "inline constexpr uint32_t kDlssMfgVfgModel = 2u;"],
         ["dlssnr.hpp", "dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgVfgModel"],
         ["dlssnr.hpp", "dlss_mfg_startup.store("],
@@ -1791,7 +1791,7 @@
         ["dlssnr.hpp", "native_tag_source::Scope> tag_source"],
         ["dlssnr.hpp", "hooks_ready = InstallCommandListStateHooks(tag_list.get()) && InstallMixedPresentCopyHooks(tag_list.get())"],
         ["dlssnr.hpp", "tag_source.emplace(tag_list.get()"],
-        ["dlssnr.hpp", "detour_guard::AttachAll(kStreamlineHooks,"],
+        ["dlssnr.hpp", "detour_guard::AttachAll(pending, &failed);"],
         ["dlssnr.hpp", "prefg_hudless = RunNativePreFg("],
         ["fg_native.hpp", "native_tag_source::CurrentFrame(hudless, list"],
         ["fg_native.hpp", "fg::native_options::CurrentPresentFrame(owner->native_output_identity, backbuffer)"],
