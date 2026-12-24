@@ -250,6 +250,54 @@ inline int Run() {
     Check(native::InstallCommandListStateHooks(gpu.list.Get()), "Legacy MFG producer state hooks");
 
     {
+      // Exercise the exact third-party Streamline COM contract against a
+      // real device exposed through stacked ReShade/Streamline mock faces.
+      struct Proxy final : IUnknown {
+        IUnknown* base;
+        const GUID retrieval;
+        ULONG refs = 1, queries = 0;
+        Proxy(IUnknown* base, const GUID& retrieval) : base(base), retrieval(retrieval) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+          if (!out) return E_POINTER;
+          *out = nullptr;
+          if (iid == IID_IUnknown) {
+            AddRef();
+            *out = static_cast<IUnknown*>(this);
+            return S_OK;
+          }
+          if (iid != retrieval) return E_NOINTERFACE;
+          ++queries;
+          base->AddRef();
+          *out = base;
+          return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+        ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+      };
+      static constexpr GUID STREAMLINE_BASE = {
+          0xADEC44E2, 0x61F0, 0x45C3, {0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF}};
+      constexpr auto RESHADE_BASE = __uuidof(renodx::utils::directx::ReShadeRetrieveBaseInterface);
+      using native::native_game_frayxel::NativeFace;
+      using native::native_game_frayxel::OnDevice;
+      Proxy inner(gpu.device.Get(), RESHADE_BASE);
+      Proxy streamline(&inner, STREAMLINE_BASE);
+      Proxy outer(&streamline, RESHADE_BASE);
+      const auto before = gpu.device->AddRef();
+      gpu.device->Release();
+      Check(NativeFace(&outer) == gpu.device.Get() && outer.refs == 1 && streamline.refs == 1 && inner.refs == 1
+                && outer.queries == 1 && streamline.queries == 1 && inner.queries == 1,
+            "Nested game Streamline/ReShade faces resolve to the actual device with balanced proxy references");
+      const auto after = gpu.device->AddRef();
+      gpu.device->Release();
+      Check(before == after && NativeFace(gpu.device.Get()) == gpu.device.Get()
+                && NativeFace(nullptr) == nullptr && OnDevice(gpu.list.Get(), gpu.device.Get())
+                && OnDevice(gpu.queue.Get(), gpu.device.Get()),
+            "Actual game SDK queue/list retain canonical native device identity and references");
+      Proxy other(gpu.queue.Get(), STREAMLINE_BASE);
+      Check(!renodx::utils::directx::SameNativeObject(NativeFace(&other), NativeFace(&outer)),
+            "A different COM object never aliases the admitted canonical device");
+    }
+    {
       uint8_t use = 0;
       submission::TrackUse(gpu.list.Get(), &use, submission::UseKind::kProvider);
       const auto receipt = submission::ObserveRecording(gpu.list.Get(), nullptr, true);
