@@ -217,7 +217,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 Optical flow and depth estimation can remain off for VFG. The quality control applies to both output methods. In older RHI versions, “NVIDIA VFG” means Nexus software output, while “NVIDIA DLSS MFG” with the VFG model means Streamline output. These are distinct: selecting software VFG preserves its 7×/8× and Auto settings.
 
-**Frayxel (development preview).** Choose **Nexus FG** input and **Frayxel** under **FG algorithm**, enable frame generation and restart the game. **Frayxel quality** provides Standard (default), Balanced and Performance; restart to apply your choice. Start with Standard, then lower the quality if GPU generation time is too high. Nexus uses Streamline for output, including supported fixed and native Dynamic rates. The actual multiplier range follows the current window and device. This algorithm is not in the v2.1.0 release. The development target is RTX 20–50 series; game/API coverage, older RTX hardware and comparative performance await verification.
+**Frayxel (development preview).** Choose **Frayxel** under **FG algorithm**, enable frame generation and restart the game. Use **Nexus FG** for DX11 Bridge and Vulkan. With DX12, Nexus FG or compatible game inputs (DLSS-G, FSR FG, FSR 3.0 FG and XeSS-FG) can be selected. When the game owns Streamline, the compatible DLSS-G path retains its output session; the other supported inputs use Nexus Streamline output. Frayxel needs two consecutive complete color frames, so separate optical flow and depth estimation can remain off. **Frayxel quality** provides Standard (default), Balanced and Performance; restart to apply your choice. Start with Standard, then lower the quality if GPU generation time is too high. Nexus uses Streamline for output, including supported fixed and native Dynamic rates. The actual multiplier range follows the current window and device. This algorithm is not in the v2.1.0 release. The development target is RTX 20–50 series; game/API coverage, older RTX hardware and comparative performance await verification.
 
 **Dynamic MFG**. With **NVIDIA Streamline** output on a compatible device, select **Dynamic** under **FG multiplier**. Streamline and a compatible NVIDIA driver select the rate for DLSS-G, XeSS-FG and NVIDIA VFG. Switch back to a fixed rate during play where supported. See the [v2.0.0 switch and latency measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en).
 
@@ -248,7 +248,7 @@ Turn on **Frame generation** in Nexus, then restart after changing its input, al
 
 1. Enable FG in the game. In Nexus choose XeSS-FG or DLSS-G, then the matching detected game input: DLSS-G (Streamline 2), FSR FG (FidelityFX API), FSR 3.0 FG (older SDK) or XeSS-FG.
 2. Turn on **Frame generation**, set **FG multiplier** and restart to apply the selected engine and input. The two multipliers do not stack, and optical flow estimation is unnecessary for this input. With **NVIDIA Streamline** output and compatible **DLSS-G** input, either algorithm can use the game's own Streamline output and retain game-controlled Reflex. The DLSS-G model keeps the game's original generation and lets Nexus control the multiplier; the XeSS-FG model uses Intel to generate the extra frames. With other supported inputs, Nexus uses its bundled Streamline output. With **standalone Intel XeSS-FG** and DLSS-G input, the game keeps its Streamline session and Nexus uses another pacing mode.
-3. Check **This window** for the input and engine in use. With no matching motion and depth after handover, Nexus shows base frames only. To switch back, choose **Nexus FG**, turn off the game's frame generation and restart.
+3. Check **This window** for the input and engine in use. For models that need motion and depth, Nexus shows base frames only if those inputs are missing after handover. To switch back, choose **Nexus FG**, turn off the game's frame generation and restart.
 
 All four game inputs have been tested with Intel XeSS-FG at 3× on DX12. DX11 and Vulkan accept only **Nexus FG** as input. AMD FSR and NVIDIA VFG engines also require **Nexus FG**.
 
@@ -1143,7 +1143,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项。旧版 RHI 的「NVIDIA VFG」是 Nexus 软件排帧；「NVIDIA DLSS MFG」中的 VFG 模型是 Streamline 排帧。两者不会相互替换，选软件 VFG 时保留 7×、8× 和 Auto 设置。
 
-**Frayxel（开发预览）。** 补帧输入选 **Nexus FG**，补帧算法选 **Frayxel**，开启补帧并重启游戏。「Frayxel 画质」可选标准（默认）、平衡、性能，切换后需重启。建议先用标准档；GPU 补帧耗时较高时，再尝试较低档位。由 Streamline 送显，支持的固定及原生动态倍率以当前窗口和设备能力为准。本算法尚未包含在 v2.1.0 正式版中，开发目标覆盖 RTX 20–50 系列；游戏/API 覆盖、旧款 RTX 显卡及性能对比待验证。
+**Frayxel（开发预览）。** 补帧算法选 **Frayxel**，开启补帧并重启游戏。DX11 Bridge 和 Vulkan 的补帧输入选 **Nexus FG**；DX12 可选 Nexus FG 或兼容的游戏原生输入（DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）。游戏自带 Streamline 的兼容 DLSS-G 路径保留原输出会话，其他受支持输入使用 Nexus Streamline 输出。Frayxel 只需要两张连续的完整颜色帧，可关闭独立光流和深度估算。「Frayxel 画质」可选标准（默认）、平衡、性能，切换后需重启。建议先用标准档；GPU 补帧耗时较高时，再尝试较低档位。由 Streamline 送显，支持的固定及原生动态倍率以当前窗口和设备能力为准。本算法尚未包含在 v2.1.0 正式版中，开发目标覆盖 RTX 20–50 系列；游戏/API 覆盖、旧款 RTX 显卡及性能对比待验证。
 
 **动态多帧生成**。在兼容的设备上使用 **NVIDIA Streamline** 输出时，在**补帧倍率**中选**动态**。Streamline 与兼容的 NVIDIA 驱动会为 DLSS-G、XeSS-FG 和 NVIDIA VFG 选择倍率。受支持的路径可在游戏中切回固定档。参见 [v2.0.0 切档及延迟实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh)。
 
@@ -1174,7 +1174,7 @@ G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷
 
 1. 在游戏内开启补帧。在 Nexus 中选择 XeSS-FG 或 DLSS-G，再选检测到的对应输入：DLSS-G（Streamline 2）、FSR FG（FidelityFX API）、FSR 3.0 FG（旧版 SDK）或 XeSS-FG。
 2. 开启**补帧**、选择**补帧倍率**，重启以应用所选引擎与输入。两边的倍率不叠加，此类输入无需光流估算。选择 **NVIDIA Streamline** 输出并接兼容的游戏原生 **DLSS-G** 时，两种算法均可沿用游戏的 Streamline 和由游戏控制的 Reflex。选 DLSS-G 模型会保留游戏原有生成，倍率由 Nexus 控制；选 XeSS-FG 模型才改用 Intel 生成插帧。其他已支持输入使用 Nexus 自带的 Streamline 输出。**独立 Intel XeSS-FG** 接 DLSS-G 时，Streamline 保持由游戏使用，Nexus 走其他排帧方式。
-3. 查看**本局**显示的实际输入和引擎。接管后，如果当帧缺少匹配的运动矢量和深度，就只显示基础帧。要换回原来的模式，选择 **Nexus FG**，关闭游戏内补帧并重启。
+3. 查看**本局**显示的实际输入和引擎。对于需要运动与深度的算法，接管后如果当帧缺少匹配的输入，就只显示基础帧。要换回原来的模式，选择 **Nexus FG**，关闭游戏内补帧并重启。
 
 DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vulkan 仅支持 **Nexus FG** 输入；使用 AMD FSR 或 NVIDIA VFG 引擎时，输入也只能是 **Nexus FG**。
 

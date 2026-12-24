@@ -42255,6 +42255,10 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
       if (base_only) ImGui::TextWrapped("1x · %s", ui::Tr("Base frame only"));
       else if (actual.dlss && (!variable || live->delivered == actual.dlss->multiplier)) {
         ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(actual.dlss->model), actual.dlss->multiplier);
+        if (actual.dlss->model == panel::kDlssMfgFrayxelModel) {
+          ui::RowLabel("Frayxel quality");
+          ImGui::TextUnformatted(ui::Tr(panel::kFrayxelQualityNames[frayxel_startup_quality.load(std::memory_order_acquire)]));
+        }
       }
       const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
       if (!base_only && (!actual.dlss || (variable ? live->delivered != actual.dlss->multiplier

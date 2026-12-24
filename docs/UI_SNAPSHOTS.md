@@ -42,6 +42,8 @@ VSR 的 Quick 场景 `video-sr-en` 演示从 1920×1080 放大到 3840×2160，`
 
 `frame-generation-dlss-mfg-vfg-en` 和 `frame-generation-dlss-mfg-vfg-zh` 在估算关闭时选择 NVIDIA VFG，核对画质和固定倍率的保存、独立 VFG 控件的隐藏，以及合成 Streamline 回执确认 4×、拒绝 6× 时的显示。F11 场景另核对过期的排帧回执不会被算作当前成功组。
 
+`frame-generation-frayxel-en` 和 `frame-generation-frayxel-zh` 核对 Frayxel 的纯颜色帧输入、独立画质档位、与 VFG 间切换保留各自档位及共用 Streamline 倍率；合成窗口回执确认 Frayxel 4×，不冒充游戏实显。
+
 `frame-generation-vfg-en` 和 `frame-generation-vfg-zh` 是 NVIDIA VFG 的 Quick 场景。估算关闭时，通过补帧页修改并回读倍率和模型。场景用合成 DX12 窗口核对所请求、已保存和本局生效的值，以及缺少 Maxine 运行库时的提示。
 
 `foveated-monitor-en` 与 `foveated-monitor-zh` 验证 F11 详细视图把选中的工作比例、实际送模尺寸与当前布局分列。使用合成的已完成状态分别核对中心采样和回落常规布局；真实工作尺寸另由原生阶段夹具验证。

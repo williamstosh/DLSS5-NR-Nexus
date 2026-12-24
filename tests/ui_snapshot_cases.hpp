@@ -61,6 +61,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       scenarios.push_back({.id = "frame-generation-dlss-mfg-vfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-dlss-mfg-vfg", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
+      scenarios.push_back({.id = "frame-generation-frayxel" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+                           .action = "frame-generation-frayxel", .language = language,
+                           .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
       scenarios.push_back({.id = "frame-generation-f11" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-f11", .language = language});
       scenarios.push_back({.id = "motion-estimator" + suffix, .action = "motion-estimator", .language = language,
@@ -480,7 +483,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
-    const bool fg_mfg_vfg_snapshot = scenario.action == "frame-generation-dlss-mfg-vfg";
+    const bool fg_mfg_frayxel_snapshot = scenario.action == "frame-generation-frayxel";
+    const bool fg_mfg_vfg_snapshot = fg_mfg_frayxel_snapshot || scenario.action == "frame-generation-dlss-mfg-vfg";
     const bool fg_dlss_mfg_snapshot = fg_mfg_vfg_snapshot || scenario.action == "frame-generation-dlss-mfg";
     const bool fg_vfg_snapshot = scenario.action == "frame-generation-vfg";
     const bool fg_monitor_snapshot = scenario.action == "frame-generation-f11";
@@ -2739,6 +2743,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(items.contains(action) && !items.contains(scope), "documentation shows the always-visible FG output choice");
       }
       interaction = "DLSS MFG VFG, estimation Off, High quality and 4x saved, synthetic Streamline group";
+      if (fg_mfg_frayxel_snapshot) {
+        select_route(fg_panel::Algorithm::FRAYXEL, "NVIDIA Streamline");
+        choose_setting(window, runtime::kSetFrayxelQuality, "Standard");
+        check(wait_for_fg_disk(0u, &fg_panel::Settings::frayxel_quality),
+              "Frayxel returns to its original quality through the player control");
+        {
+          const auto* key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& stream = runtime::present_streams.at(key);
+          auto& active = stream.temporal_fg_ui;
+          active.dlss = fg_panel::DlssMfgChoice{fg_panel::kDlssMfgFrayxelModel, 4};
+          active.vfg_loaded_model.reset();
+          active.vfg_applied_multiplier.reset();
+          stream.temporal_vfg_pacing = {};
+          stream.temporal_fg_status_ns = runtime::SteadyNowNs();
+        }
+        fg_native->rate->capability_mark = 0xd6;
+        fg_native->rate->device_max_generated = 5;
+        fg_native->rate->dynamic_capability_known = true;
+        fg_native->rate->dynamic_supported = true;
+        fg_native->rate->delivered = 4;
+        fit_settings_page();
+        check_streamline_diagnostics({{"Frayxel · 4x · Streamline", true}});
+        interaction = "Frayxel, estimation Off, Standard quality and 4x saved, synthetic Streamline group";
+      }
     } else if (fg_dlss_mfg_snapshot) {
       fit_settings_page();
       check(fg_native && fg_native->live_rate_reads != 0,
@@ -5034,6 +5063,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      {"current_engine", "AMD FSR"}, {"xefg_multiplier", 3}, {"observed_display", false}};
     } else if (fg_mfg_vfg_snapshot) {
       entry["checks"]["dlss_mfg_vfg_color_only_quality_and_group"] = true;
+      if (fg_mfg_frayxel_snapshot) entry["checks"]["frayxel_quality_and_actual_group"] = true;
     } else if (fg_dlss_mfg_snapshot) {
       entry["checks"]["dlss_mfg_model_and_multiplier_live_choices"] = true;
       entry["checks"]["driver_profile_ui_mock_roundtrip_and_independent_limits"] = true;
