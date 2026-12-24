@@ -126,8 +126,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     for (int language : {1, 14}) {
       const auto suffix = language == 14 ? "-zh" : "-en";
       scenarios.push_back({.id = std::string("r5-monitor-centered") + suffix, .action = "r5-monitor-centered",
-          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 36.f,
-          .monitor_passes = 2, .monitor_width = 1185.f});
+          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 18.f,
+          .monitor_passes = 2, .monitor_width = 1185.f, .font_scale = 2.f});
       scenarios.push_back({.id = std::string("r5-monitor-scaled") + suffix, .action = "r5-monitor", .language = language,
           .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
           .font_scale = 2.f, .font_dpi = 1.25f});
@@ -1080,7 +1080,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
       }
       monitor_fixture = &window_evidence;
-      synthetic_monitor_standalone = scenario.font_scale > 1.f;
+      synthetic_monitor_standalone = scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered";
       synthetic_monitor_state.open = true;
       if (round_five_monitor) {
         window_evidence.hotkey = runtime::VirtualKeyName(static_cast<unsigned>(runtime::kSetMonitorKey.fallback));
@@ -4040,7 +4040,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           check(summary != rendered_text.end(), "the wide status summary is actually rendered");
           check_summary_alignment(summary->window, window_evidence.summary);
         }
-        if (scenario.font_scale > 1.f) {
+        if (scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered") {
           const auto value_visible = [&](std::string_view value) {
             return std::ranges::any_of(rendered_text, [&](const auto& text) {
               return text.window == monitor && text.text == value && text.rect.Min.x >= monitor->InnerRect.Min.x - 1.f
