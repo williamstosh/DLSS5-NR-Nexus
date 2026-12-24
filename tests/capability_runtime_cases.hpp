@@ -673,6 +673,141 @@ runtime::d3d12_swapchain_seen = false;
             && released_render.configuration.reason == cap::Reason::GAME_SR_UNOBSERVED,
         "Cleared Vulkan facts leave working sizes and the source unknown despite the earlier D3D observation.");
 
+  {
+    // Drive the actual outer Streamline and inner Vulkan NGX callbacks.  No
+    // Vulkan, NVIDIA runtime or device call is made by these mock originals.
+    struct FrameToken final : sl::FrameToken {
+      operator uint32_t() const override { return 1; }
+    } frame;
+    constexpr uint32_t v1 = 0xCA9301, v2 = 0xCA9302;
+    const auto* owned = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9311});
+    const auto* other = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9312});
+    const auto* shared = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9313});
+    const auto* direct = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9314});
+    const auto* rr = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9315});
+    const bool saved_seen = runtime::vulkan_device_seen.exchange(true);
+    const bool saved_enabled = runtime::enabled.exchange(false);
+    const bool saved_installed = runtime::streamline_hooks_installed.exchange(false);
+    const auto saved_tick = runtime::last_present_steady_ns.exchange(runtime::SteadyNowNs());
+    const auto saved_owed = runtime::lifecycle_tick_owed_ns.exchange(0);
+    const bool was_present = runtime::temporal_vulkan_present_ready.exchange(true);
+    const auto saved_context = runtime::streamline_output_context;
+    const auto saved_evaluate = runtime::real_streamline_evaluate;
+    const auto saved_options = runtime::real_streamline_dlss_options;
+    const auto saved_rr_options = runtime::real_streamline_dlssd_options;
+    const auto saved_free = runtime::real_streamline_free[0];
+    static const NVSDK_NGX_Handle* mock_handle = nullptr;
+    static bool mock_invokes_native = true;
+    static NVSDK_NGX_Result mock_result = NVSDK_NGX_Result_Success;
+    runtime::real_streamline_evaluate = +[](sl::Feature, const sl::FrameToken&,
+        const sl::BaseStructure**, uint32_t, sl::CommandBuffer*) {
+      if (mock_invokes_native) {
+        vk::EvaluateBody(VK_NULL_HANDLE, mock_handle, nullptr, 0, [] { return mock_result; });
+      }
+      return sl::Result::eOk;
+    };
+    runtime::real_streamline_dlss_options = +[](const sl::ViewportHandle&, const sl::DLSSOptions&) { return sl::Result::eOk; };
+    runtime::real_streamline_dlssd_options = +[](const sl::ViewportHandle&, const sl::DLSSDOptions&) { return sl::Result::eOk; };
+    runtime::real_streamline_free[0] = +[](sl::Feature, const sl::ViewportHandle&) { return sl::Result::eOk; };
+    const auto seed = [&](const NVSDK_NGX_Handle* handle, NVSDK_NGX_Feature id = runtime::kFeatureDlss) {
+      auto& source = vk::features[handle];
+      source.id = id;
+      source.ngx.source_generation = 1;
+      source.ngx.input_width = source.ngx.output_width = 1920;
+      source.ngx.input_height = source.ngx.output_height = 1080;
+    };
+    const auto native = [&](const NVSDK_NGX_Handle* handle) {
+      return vk::EvaluateBody(VK_NULL_HANDLE, handle, nullptr, 0, [] { return mock_result; });
+    };
+    const auto sl_evaluate = [&](const NVSDK_NGX_Handle* handle, uint32_t viewport_id, sl::Feature id = sl::kFeatureDLSS) {
+      mock_handle = handle;
+      const sl::ViewportHandle viewport(viewport_id);
+      const sl::BaseStructure* inputs[] = {&viewport};
+      return runtime::HookedStreamlineEvaluate(id, frame, inputs, 1, nullptr);
+    };
+    const auto request = [&](uint32_t viewport_id, sl::DLSSMode mode) {
+      sl::DLSSOptions options{};
+      options.mode = mode;
+      return runtime::HookedStreamlineSrOptions<sl::DLSSOptions, sl::kFeatureDLSS,
+          &runtime::real_streamline_dlss_options>(sl::ViewportHandle(viewport_id), options);
+    };
+    seed(owned);
+    Check(NVSDK_NGX_SUCCEED(native(owned)) && vk::features.at(owned).ngx.game_sr_evaluated
+              && !vk::features.at(owned).ngx.game_sr_origin_observed,
+          "A pre-hook Vulkan native SR success establishes execution, not direct/SL ownership.");
+    runtime::streamline_hooks_installed = true;
+    Check(sl_evaluate(owned, v1) == sl::Result::eOk
+              && vk::features.at(owned).ngx.game_sr_streamline_origin == runtime::StreamlineStreamKey(sl::kFeatureDLSS, v1)
+              && runtime::QueryConfigurationCapability(inherited).CanSubmit()
+              && runtime::QueryConfigurationCapability(render).CanSubmit(),
+          "Actual SL outer plus Vulkan native same-size DLAA success establishes exact viewport and both SR hook points.");
+    Check(request(v1, sl::DLSSMode::eOff) == sl::Result::eOk && vk::features.contains(owned)
+              && !vk::features.at(owned).ngx.game_sr_evaluated
+              && runtime::QueryConfigurationCapability(inherited).configuration.reason == cap::Reason::GAME_SR_UNOBSERVED
+              && runtime::QueryConfigurationCapability(render).configuration.reason == cap::Reason::GAME_SR_UNOBSERVED
+              && runtime::QueryConfigurationCapability(present).CanSubmit(),
+          "Successful SL Off revokes retained Vulkan handle without changing Present capability.");
+    mock_invokes_native = false;
+    Check(sl_evaluate(owned, v1) == sl::Result::eOk && !vk::features.at(owned).ngx.game_sr_evaluated,
+          "Vulkan outer-only successful SL evaluation is not a native SR execution receipt.");
+    Check(request(v1, sl::DLSSMode::eDLAA) == sl::Result::eOk && !vk::features.at(owned).ngx.game_sr_evaluated,
+          "Vulkan On does not restore SR until genuine native evaluation.");
+    mock_invokes_native = true;
+    Check(sl_evaluate(owned, v1) == sl::Result::eOk && vk::features.at(owned).ngx.game_sr_evaluated
+              && runtime::QueryConfigurationCapability(inherited).CanSubmit(),
+          "Vulkan native Evaluate restores the previously revoked exact source.");
+    runtime::real_streamline_dlss_options = +[](const sl::ViewportHandle&, const sl::DLSSOptions&) {
+      return sl::Result::eErrorInvalidParameter;
+    };
+    Check(request(v1, sl::DLSSMode::eOff) == sl::Result::eErrorInvalidParameter && vk::features.at(owned).ngx.game_sr_evaluated,
+          "A failed Vulkan SL Off request preserves confirmed execution.");
+    runtime::real_streamline_dlss_options = +[](const sl::ViewportHandle&, const sl::DLSSOptions&) { return sl::Result::eOk; };
+
+    for (const auto* handle : {other, shared, direct}) seed(handle);
+    seed(rr, runtime::kFeatureDlssd);
+    sl_evaluate(other, v2);
+    sl_evaluate(shared, v1);
+    sl_evaluate(shared, v2);
+    native(direct);
+    sl_evaluate(direct, v1);
+    sl_evaluate(rr, v1, sl::kFeatureDLSS_RR);
+    Check(request(v1, sl::DLSSMode::eOff) == sl::Result::eOk
+              && !vk::features.at(owned).ngx.game_sr_evaluated
+              && vk::features.at(other).ngx.game_sr_evaluated && vk::features.at(shared).ngx.game_sr_evaluated
+              && vk::features.at(direct).ngx.game_sr_evaluated && vk::features.at(rr).ngx.game_sr_evaluated,
+          "Vulkan exact SL Off preserves unrelated, shared, direct and RR native sources.");
+    Check(runtime::HookedStreamlineFreeResources<0>(sl::kFeatureDLSS, sl::ViewportHandle(v2)) == sl::Result::eOk
+              && vk::features.contains(other) && !vk::features.at(other).ngx.game_sr_evaluated
+              && vk::features.at(shared).ngx.game_sr_evaluated,
+          "Successful SL Free revokes identity even when Vulkan native handle is retained.");
+    sl::DLSSDOptions rr_options{};
+    rr_options.mode = sl::DLSSMode::eOff;
+    Check(runtime::HookedStreamlineSrOptions<sl::DLSSDOptions, sl::kFeatureDLSS_RR,
+              &runtime::real_streamline_dlssd_options>(sl::ViewportHandle(v1), rr_options) == sl::Result::eOk
+              && !vk::features.at(rr).ngx.game_sr_evaluated && vk::features.at(direct).ngx.game_sr_evaluated,
+          "Vulkan RR Off revokes only its exact native feature/viewport.");
+    mock_result = NVSDK_NGX_Result_Fail;
+    sl_evaluate(direct, v1);
+    Check(!vk::features.at(direct).ngx.game_sr_evaluated,
+          "Native Vulkan failed execution revokes even when the outer SL original returns success.");
+    for (const auto* handle : {owned, other, shared, direct, rr}) vk::features.erase(handle);
+    mock_result = NVSDK_NGX_Result_Success;
+    runtime::UpdateStreamlineSrViewport(sl::kFeatureDLSS, v1, runtime::StreamlineSrEvent::RELEASED);
+    runtime::UpdateStreamlineSrViewport(sl::kFeatureDLSS, v2, runtime::StreamlineSrEvent::RELEASED);
+    runtime::UpdateStreamlineSrViewport(sl::kFeatureDLSS_RR, v1, runtime::StreamlineSrEvent::RELEASED);
+    runtime::real_streamline_free[0] = saved_free;
+    runtime::real_streamline_dlss_options = saved_options;
+    runtime::real_streamline_dlssd_options = saved_rr_options;
+    runtime::real_streamline_evaluate = saved_evaluate;
+    runtime::streamline_output_context = saved_context;
+    runtime::temporal_vulkan_present_ready = was_present;
+    runtime::lifecycle_tick_owed_ns = saved_owed;
+    runtime::last_present_steady_ns = saved_tick;
+    runtime::streamline_hooks_installed = saved_installed;
+    runtime::enabled = saved_enabled;
+    runtime::vulkan_device_seen = saved_seen;
+  }
+
   vk::configuration_facts = saved_vulkan_facts;
   vk::runtime = saved_vulkan_runtime;
   runtime::direct_load_state = saved_direct_load_state;

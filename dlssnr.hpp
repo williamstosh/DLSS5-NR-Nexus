@@ -2092,6 +2092,7 @@ inline HMODULE hooked_ngx_module = nullptr;
 // Atomic: read as InstallStreamlineHooks' fast path on the present thread,
 // written under runtime_mutex (install) and in UnhookInstalledDetours.
 inline std::atomic_bool streamline_hooks_installed = false;
+inline std::atomic_bool streamline_sr_lifecycle_hooks_complete{false};
 // `inside_direct_call` moved to direct_call.hpp in v6.8.0 and is now
 // DirectCallScope / InsideDirectCall().  It is private there: the seven
 // hand-managed set/clear pairs it used to have leaked the fence on any
@@ -24161,58 +24162,44 @@ inline void ObservePublicStreamlineSr(sl::Feature feature, uint32_t viewport, bo
   cache.last_active = active;
 }
 
-inline void UpdateStreamlineSrViewport(sl::Feature feature, uint32_t viewport, StreamlineSrEvent event) {
-  const auto key = StreamlineStreamKey(feature, viewport);
-  thread_local std::optional<uint64_t> last_key;
-  thread_local StreamlineSrEvent last_event = StreamlineSrEvent::RELEASED;
-  thread_local uint64_t last_revision = 0;
-  if (last_key == key && last_event == event && last_revision == streamline_sr_revision.load(std::memory_order_acquire)) return;
-  RuntimeLock lock(runtime_mutex);
-  bool changed = event == StreamlineSrEvent::DISABLED
-      ? streamline_sr_disabled_viewports.insert(key).second : streamline_sr_disabled_viewports.erase(key) != 0;
-  if (event != StreamlineSrEvent::ENABLED) {
-    changed |= streamline_sr_viewports.erase(key) != 0;
-    for (auto& [handle, contract] : create_contracts) {
-      if (contract.game_sr_streamline_origin == key && contract.game_sr_evaluated) {
-        contract.game_sr_evaluated = false;
-        changed = true;
+// Caller holds runtime_mutex.  Direct NGX and Vulkan use the same exact
+// public-feature/viewport ownership, but an Evaluate before its observer was
+// attached cannot establish that the native handle was used directly.
+inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NGX_Feature id,
+                                                const NVSDK_NGX_Parameter* parameters,
+                                                NVSDK_NGX_Result result, bool direct_origin_observable) {
+  const bool was_evaluated = contract->game_sr_evaluated;
+  const auto previous_origin = contract->game_sr_streamline_origin;
+  contract->game_sr_evaluated = NVSDK_NGX_SUCCEED(result);
+  auto& calling = streamline_output_context;
+  if (id == kFeatureDlss || id == kFeatureDlssd) {
+    calling.native_sr_observed = true;
+    std::optional<uint64_t> origin;
+    const auto feature = id == kFeatureDlss ? sl::kFeatureDLSS : sl::kFeatureDLSS_RR;
+    if (calling.sr_feature == feature && calling.sr_viewport) {
+      origin = StreamlineStreamKey(feature, *calling.sr_viewport);
+    }
+    if (contract->game_sr_evaluated && (origin || direct_origin_observable)) {
+      if (!contract->game_sr_origin_observed) {
+        contract->game_sr_origin_observed = true;
+        contract->game_sr_streamline_origin = origin;
+      } else if (contract->game_sr_streamline_origin != origin) {
+        contract->game_sr_streamline_origin.reset();
       }
     }
+    if (contract->game_sr_streamline_origin != previous_origin
+        || (contract->game_sr_streamline_origin && contract->game_sr_evaluated != was_evaluated)) {
+      streamline_sr_revision.fetch_add(1, std::memory_order_release);
+    }
   }
-  if (changed) streamline_sr_revision.fetch_add(1, std::memory_order_release);
-  last_key = key;
-  last_event = event;
-  last_revision = streamline_sr_revision.load(std::memory_order_relaxed);
+  sr::ObserveEvaluation(contract->sr_binding, parameters, result);
 }
 
 inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
                                     NVSDK_NGX_Result result) {
   RuntimeLock lock(runtime_mutex);
   if (const auto source = create_contracts.find(handle); source != create_contracts.end()) {
-    auto& contract = source->second;
-    const bool was_evaluated = contract.game_sr_evaluated;
-    contract.game_sr_evaluated = NVSDK_NGX_SUCCEED(result);
-    auto& calling = streamline_output_context;
-    if (contract.source_feature == kFeatureDlss || contract.source_feature == kFeatureDlssd) {
-      calling.native_sr_observed = true;
-      std::optional<uint64_t> origin;
-      const auto feature = contract.source_feature == kFeatureDlss ? sl::kFeatureDLSS : sl::kFeatureDLSS_RR;
-      if (calling.sr_feature == feature && calling.sr_viewport) {
-        origin = StreamlineStreamKey(feature, *calling.sr_viewport);
-      }
-      if (contract.game_sr_evaluated) {
-        if (!contract.game_sr_origin_observed) {
-          contract.game_sr_origin_observed = true;
-          contract.game_sr_streamline_origin = origin;
-        } else if (contract.game_sr_streamline_origin != origin) {
-          contract.game_sr_streamline_origin.reset();
-        }
-      }
-      if (contract.game_sr_streamline_origin && contract.game_sr_evaluated != was_evaluated) {
-        streamline_sr_revision.fetch_add(1, std::memory_order_release);
-      }
-    }
-    sr::ObserveEvaluation(source->second.sr_binding, parameters, result);
+    ObserveNativeGameSrEvaluationLocked(&source->second, source->second.source_feature, parameters, result, true);
   }
 }
 
@@ -28812,6 +28799,37 @@ inline bool OwnsNr() noexcept {
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
 #include "vulkan_path.hpp"
 
+inline void UpdateStreamlineSrViewport(sl::Feature feature, uint32_t viewport, StreamlineSrEvent event) {
+  const auto key = StreamlineStreamKey(feature, viewport);
+  thread_local std::optional<uint64_t> last_key;
+  thread_local StreamlineSrEvent last_event = StreamlineSrEvent::RELEASED;
+  thread_local uint64_t last_revision = 0;
+  if (last_key == key && last_event == event && last_revision == streamline_sr_revision.load(std::memory_order_acquire)) return;
+  RuntimeLock lock(runtime_mutex);
+  bool changed = event == StreamlineSrEvent::DISABLED
+      ? streamline_sr_disabled_viewports.insert(key).second : streamline_sr_disabled_viewports.erase(key) != 0;
+  if (event != StreamlineSrEvent::ENABLED) {
+    changed |= streamline_sr_viewports.erase(key) != 0;
+    const auto invalidate = [&](FeatureState* contract) {
+      if (contract->game_sr_streamline_origin == key && contract->game_sr_evaluated) {
+        contract->game_sr_evaluated = false;
+        changed = true;
+      }
+    };
+    for (auto& [handle, contract] : create_contracts) {
+      invalidate(&contract);
+    }
+    for (auto& [handle, feature_state] : vk::features) {
+      invalidate(&feature_state.ngx);
+    }
+  }
+  if (changed) streamline_sr_revision.fetch_add(1, std::memory_order_release);
+  last_key = key;
+  last_event = event;
+  last_revision = streamline_sr_revision.load(std::memory_order_relaxed);
+}
+
+
 }  // namespace internal
 }  // namespace renodx::addons::dlss5
 
@@ -29403,7 +29421,8 @@ inline sl::Result HookedStreamlineEvaluate(
   const auto forward = [&] {
 #if defined(NR_NEXUS_DEV_CONTROL)
     fg::native_options::frame_source::EvaluateCall observation(
-        edit_reuse_enabled.load() && edit_reuse_fg_experiment.load(), feature, frame, num_inputs, command_buffer);
+        !vulkan_device_seen.load(std::memory_order_relaxed)
+            && edit_reuse_enabled.load() && edit_reuse_fg_experiment.load(), feature, frame, num_inputs, command_buffer);
     const auto result = ngx_serial::Serialized(real_streamline_evaluate)(feature, frame, inputs, num_inputs, command_buffer);
     observation.Finish(result);
     return result;
@@ -29426,18 +29445,18 @@ inline sl::Result HookedStreamlineEvaluate(
         ? forward()
         : sl::Result::eErrorInvalidParameter;
   }
-  const EvaluateChainScope chain_scope;
-  const bool sr_call = (feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR)
-      && !vulkan_device_seen.load();
-  const bool observe_output = sr_call && output_framerate::HasRegisteredPresentOutputs();
+  const bool vulkan = vulkan_device_seen.load(std::memory_order_relaxed);
+  const bool sr_call = feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR;
+  if (vulkan && !sr_call) return forward();
+  const bool observe_output = sr_call && !vulkan && output_framerate::HasRegisteredPresentOutputs();
   const StreamlineOutputScope output_scope(observe_output ? inputs : nullptr, observe_output ? num_inputs : 0, frame);
   if (sr_call) {
     auto& context = streamline_output_context;
     context.sr_feature = feature;
     context.sr_viewport = context.viewport;
     if (!observe_output) {
-      // Before the first window registration only identify the viewport; do
-      // not adopt unregistered output resources for the guide pipeline.
+      // Vulkan and pre-window DX only identify the viewport.  Never read
+      // Vulkan resource tags as COM objects or adopt unregistered outputs.
       bool ambiguous = false;
       VisitStreamlineLocalTags(inputs, num_inputs, [&](uint32_t viewport) {
         ambiguous |= context.sr_viewport && *context.sr_viewport != viewport;
@@ -29446,6 +29465,10 @@ inline sl::Result HookedStreamlineEvaluate(
       if (ambiguous) context.sr_viewport.reset();
     }
   }
+  // Vulkan already performs NR and records source completion in its native
+  // NGX Evaluate.  The outer call supplies provenance only.
+  if (vulkan) return forward();
+  const EvaluateChainScope chain_scope;
   const screenshot::EvaluationScope capture_scope;
   ++intercepted_streamline_evaluations;
   if (feature == sl::kFeatureDLSS || feature == sl::kFeatureDLSS_RR) {
@@ -29602,7 +29625,7 @@ inline sl::Result HookedStreamlineSetTag(
     uint32_t num_tags,
     sl::CommandBuffer* command_buffer) {
   CallbackScope callback_scope;
-  if (!callback_scope) {
+  if (!callback_scope || vulkan_device_seen.load(std::memory_order_relaxed)) {
     return real_streamline_set_tag(viewport, tags, num_tags, command_buffer);
   }
   ++intercepted_streamline_tag_calls;
@@ -29649,7 +29672,7 @@ inline sl::Result HookedStreamlineSetTagForFrame(
     uint32_t num_tags,
     sl::CommandBuffer* command_buffer) {
   CallbackScope callback_scope;
-  if (!callback_scope) {
+  if (!callback_scope || vulkan_device_seen.load(std::memory_order_relaxed)) {
     return real_streamline_set_tag_for_frame(
         frame, viewport, tags, num_tags, command_buffer);
   }
@@ -29909,16 +29932,23 @@ inline uint64_t streamline_unhookable_image = 0;
 
 inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
   if (temporal_backend::standalone_xefg::streamline::Host::PrivateOnly()) return;
-  // A Vulkan process: the Streamline layer's tags are Vulkan handles, which
-  // the fallback cannot read; NR on Vulkan reaches Streamline's DLSS through
-  // the NGX Vulkan exports (vulkan_path.hpp).  Hooks installed before the
-  // Vulkan device appeared pass through (ToStreamlineResourceRef).
+  const bool vulkan = vulkan_device_seen.load(std::memory_order_relaxed);
+  const bool observe_vulkan_sr = vulkan && streamline_escalation_allowed.load(std::memory_order_relaxed);
   if (!hooks_enabled.load(std::memory_order_acquire)
-      || !streamline_hooks_enabled.load(std::memory_order_acquire)
-      || Dx11SourceOffDefers() || vulkan_device_seen.load(std::memory_order_relaxed)) {
+      || (!streamline_hooks_enabled.load(std::memory_order_acquire) && !observe_vulkan_sr)
+      || Dx11SourceOffDefers()) {
     return;
   }
-  if (streamline_hooks_installed.load(std::memory_order_relaxed)) return;
+  const bool installed = streamline_hooks_installed.load(std::memory_order_relaxed);
+  if (installed && (!vulkan || streamline_sr_lifecycle_hooks_complete.load(std::memory_order_relaxed))) return;
+  if (vulkan && allow_active_plugin_lookup) {
+    // Reuse the existing device/module discovery.  No extra loader query on
+    // every Present, including games that never load Streamline or RR.
+    static std::atomic_uint64_t last_scan{UINT64_MAX};
+    const auto scan = module_scans.load(std::memory_order_relaxed);
+    if (last_scan.load(std::memory_order_relaxed) == scan
+        || last_scan.exchange(scan, std::memory_order_relaxed) == scan) return;
+  }
   // Discovery without runtime_mutex (GetModuleHandleW takes the loader lock;
   // see the locking note in InstallHooks); the gateways are plain name
   // lookups returning static function addresses.  The attach runs under the
@@ -29957,6 +29987,7 @@ inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
   void* resolved[std::size(kStreamlineHooks)] = {};
   static std::atomic_bool logged_gateway_fault{false};
   for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
+    if (vulkan && (i == 1 || i == 5)) continue;
     const bool feature_plugin = i == 3 || i == 4 || i == 6 || i == 7;
     HMODULE plugin = feature_plugin ? GetModuleHandleW(kStreamlineHookPlugins[i]) : common;
     void* active_function = i == 0 ? active_evaluate : nullptr;
@@ -30022,18 +30053,26 @@ inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
   RuntimeTryLock lock(runtime_mutex);
   if (!lock.owns_lock()) return;
   if (shutting_down.load(std::memory_order_acquire)) return;
-  if (streamline_hooks_installed.load(std::memory_order_relaxed)) return;
+  const bool already_installed = streamline_hooks_installed.load(std::memory_order_relaxed);
+  if (already_installed && !vulkan) return;
   if (present_generation < streamline_retry.next_attempt_present) return;
+  std::vector<detour_guard::Hook> pending;
   for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
-    *kStreamlineHooks[i].real = resolved[i];
+    // On Vulkan, SR execution remains exclusively on the native NGX route.
+    // Attach only its outer identity, successful options and Free events.
+    if (vulkan && (i == 1 || i == 2 || i == 5)) continue;
+    const auto& hook = kStreamlineHooks[i];
+    if (*hook.real != nullptr || resolved[i] == nullptr) continue;
+    *hook.real = resolved[i];
+    pending.push_back(hook);
   }
-  // Marker so a crash during installation is identifiable from the log.
+  if (pending.empty()) return;
   Log(reshade::log::level::info,
-      "installing Streamline hooks into the common plugin's API implementation"
-      " and the DLSS plugins' resource/option functions (sl.interposer.dll is not"
-      " detoured)...");
+      vulkan ? "installing Streamline SR lifecycle observation for native Vulkan (no DX tags/fallback)..."
+             : "installing Streamline hooks into the common plugin's API implementation"
+               " and the DLSS plugins' resource/option functions (sl.interposer.dll is not detoured)...");
   size_t failed = 0;
-  detour_guard::AttachAll(kStreamlineHooks, &failed);
+  detour_guard::AttachAll(pending, &failed);
   if (real_streamline_evaluate == nullptr) {
     // Without the evaluate the layer has nothing to add; whatever else took
     // comes off again, and the attempt is retried on the shared schedule.
@@ -30054,6 +30093,9 @@ inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
     return;
   }
   streamline_hooks_installed.store(true, std::memory_order_relaxed);
+  streamline_sr_lifecycle_hooks_complete.store(
+      real_streamline_dlss_options && real_streamline_dlssd_options
+          && real_streamline_free[0] && real_streamline_free[1], std::memory_order_relaxed);
   std::string live;
   std::string missing;
   for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
@@ -30065,7 +30107,7 @@ inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
       std::string("Streamline hooks installed in ")
           + (active_evaluate != nullptr ? "the active common plugin: " : "sl.common.dll: ") + live
           + (missing.empty() ? std::string() : "; not detoured: " + missing)
-          + "; NGX/Streamline deduplication armed");
+          + (vulkan ? "; native Vulkan SR lifecycle observation armed" : "; NGX/Streamline deduplication armed"));
   if (failed != 0) {
     hook_surface.partial.fetch_add(1, std::memory_order_relaxed);
     Log(reshade::log::level::warning,
@@ -45403,6 +45445,7 @@ inline void UnhookInstalledDetours(bool keep_d3d12_source_hooks = false) {
       NoteDetourRemoval(detour_guard::Detach(hook));
     }
     streamline_hooks_installed.store(false, std::memory_order_relaxed);
+    streamline_sr_lifecycle_hooks_complete.store(false, std::memory_order_relaxed);
   }
   if (!keep_d3d12_source_hooks && ngx_any_hooked.load(std::memory_order_relaxed)) {
     for (int s = 0; s < kMaxNgxSlots; ++s) {

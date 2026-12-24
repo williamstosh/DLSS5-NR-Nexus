@@ -5631,8 +5631,8 @@ inline NVSDK_NGX_Result EvaluateBody(
   {
     RuntimeLock lock(runtime_mutex);
     if (const auto feature = features.find(handle); feature != features.end()) {
-      feature->second.ngx.game_sr_evaluated = NVSDK_NGX_SUCCEED(result);
-      sr::ObserveEvaluation(feature->second.ngx.sr_binding, parameters, result);
+      ObserveNativeGameSrEvaluationLocked(&feature->second.ngx, feature->second.id, parameters, result,
+          streamline_hooks_installed.load(std::memory_order_relaxed));
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (render_consumed && render_evaluated) ++dev_render_consumed;
 #endif
