@@ -454,6 +454,26 @@ runtime::d3d12_swapchain_seen = false;
             && four_result.working_sizes[2] == four_result.working_sizes[0]
             && four_result.working_sizes[3] == cap::Size{1600, 900},
         "Vulkan four pass mode 0 inherits Pass 1 while mode 2 uses the full reference.");
+  {
+    const bool was_present = runtime::temporal_vulkan_present_ready.exchange(true);
+    const auto was_fg = runtime::native_fg_declaration.exchange(runtime::NativeFgDeclaration::kOff);
+    const bool was_fg_off = runtime::native_fg_public_off.exchange(true);
+    const bool was_owner = runtime::native_fg_owns.exchange(false);
+    auto mixed = four;
+    mixed["NRPass3Stage"] = 3u;
+    const auto pending = runtime::QueryConfigurationCapability(mixed);
+    Check(pending.CanSubmit() && !pending.execution_proven && pending.group_count == 2
+              && pending.groups[0].CanSubmit() && pending.groups[1].reason == cap::Reason::B1_FRAME_PROOF_REQUIRED
+              && runtime::ValidateConfigurationCapability(mixed, &error),
+          "Vulkan configuration admits the four-pass mixed request before a per-acquisition source proof.");
+    runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOn;
+    Check(!runtime::QueryConfigurationCapability(mixed).CanSubmit(),
+          "Vulkan mixed configuration remains unavailable with native FG On.");
+    runtime::native_fg_declaration = was_fg;
+    runtime::native_fg_public_off = was_fg_off;
+    runtime::native_fg_owns = was_owner;
+    runtime::temporal_vulkan_present_ready = was_present;
+  }
   auto follow_pass = four;
   follow_pass["NRPass3ResolutionMode"] = 1u;
   const auto follow_pass_result = runtime::QueryConfigurationCapability(follow_pass);

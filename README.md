@@ -153,7 +153,7 @@ In principle, a community runtime that preserves the NGX interfaces and behavior
 | Setup | What to know when choosing |
 | --- | --- |
 | **DX12/DX11 Bridge** | Offers Render/Upscaled and compatible Present paths. See [Multi-Pass](docs/USER_GUIDE.md#en-multipass) for per-pass stage and working-resolution combinations. |
-| **Vulkan** | Upscaled on DLSS output and compatible Present windows support a separate manual NR scale for each of up to four passes in the development version (reduced-size in-game validation pending). The full output size remains unchanged. |
+| **Vulkan** | Upscaled on DLSS output and compatible Present windows support a separate manual NR scale for each of up to four passes in the development version (reduced-size in-game validation pending). The full output size remains unchanged. An experimental After SR → Present chain requires a direct write to the acquired swapchain image or a proven full-color CopyImage/BlitImage transfer to it, with per-frame source and queue proof. Arbitrary shader post-processing and Render remain unverified or unsupported, respectively. |
 | **DLSS Ray Reconstruction** | When Render is selected, NR processes the RR output at Upscaled. |
 | **Present** | Includes the game's HUD, menus and maps. Ordinary Present NR runs before ReShade effects by default. Drag [NR Nexus](docs/USER_GUIDE.md#en-present) in the effects list to change its position. |
 | **Models A/B** | B requires the specifically recognized **310.9.16.0** runtime. An incompatible saved B choice falls back to A while retaining the saved choice. |
@@ -455,7 +455,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 | 使用情况 | 选择时需要了解 |
 | --- | --- |
 | **DX12／DX11 Bridge** | 提供 Render／Upscaled 及兼容的 Present 路径；逐层阶段与工作分辨率的可选组合见[叠层指南](docs/USER_GUIDE.md#zh-multipass)。 |
-| **Vulkan** | 开发版支持 DLSS 输出的 Upscaled 及兼容窗口 Present 的最多四层独立手动 NR 比例（降分辨率实机待验）；完整输出尺寸保持不变。 |
+| **Vulkan** | 开发版支持 DLSS 输出的 Upscaled 及兼容窗口 Present 的最多四层独立手动 NR 比例（降分辨率实机待验）；完整输出尺寸保持不变。实验性超分后 → Present 跨阶段链需要直接写入本次获取的交换链图像，或确认通过 CopyImage／BlitImage 完整传递色彩至该图像，并逐帧确认来源及队列。任意后处理着色器传递尚未证实，Render 暂不支持。 |
 | **DLSS Ray Reconstruction** | 选择 Render 时，NR 在 Upscaled 位置处理 RR 输出。 |
 | **Present** | 处理的画面包含游戏 HUD、菜单和地图。普通 Present NR 默认在 ReShade 特效前执行，可在特效列表拖动 [NR Nexus](docs/USER_GUIDE.md#zh-present) 调整位置。 |
 | **A/B 模型** | B 需要精确识别的 **310.9.16.0** Runtime；不兼容运行时上的已保存 B 选择会回退 A，原选择保留。 |

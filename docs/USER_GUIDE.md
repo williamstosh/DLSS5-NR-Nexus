@@ -354,7 +354,7 @@ Run a pass at a smaller size and reconstruct to output to trade detail against c
 
 Inherit base uses Quality/Pass 1, **not the previous pass's scale**. Follow input uses available guides, falling back to saved scale without them. Upsampling is shared. For two Present + FG passes at 67%, set the base scale to 67% and Pass 2 to inherit the base. If an older setup has Pass 2 fixed at 100%, after choosing the base scale or two passes, click **Let other passes inherit base resolution** in the confirmation dialog to apply the changes together. Cancel leaves settings unchanged; Undo/Redo reverses or reapplies the whole action. Alternatively, first set Pass 2 to inherit the base and then change the base scale; the saved independent scale is retained.
 
-DX11/DX12 support separate sizes across Render/Upscaled and two different-sized passes within Render or Upscaled. Ordinary Present pairs with matching actual sizes (for example, both fixed at 50%) can be used with FG; different sizes require an explicit confirmed FG Off declaration, and unknown or enabled FG is rejected. On DX11/DX12, three or more in one stage require equal actual sizes. Pre-FG pairs with different sizes are **not supported yet**. The Vulkan development version supports up to four independent manual sizes in one compatible Present or Upscaled stage; see [compatibility](#en-paths).
+DX11/DX12 support separate sizes across Render/Upscaled and two different-sized passes within Render or Upscaled. Ordinary Present pairs with matching actual sizes (for example, both fixed at 50%) can be used with FG; different sizes require an explicit confirmed FG Off declaration, and unknown or enabled FG is rejected. On DX11/DX12, three or more in one stage require equal actual sizes. Pre-FG pairs with different sizes are **not supported yet**. The Vulkan development version supports up to four independent manual sizes in one compatible Present or Upscaled stage; a development-only After SR → Present chain is also selectable for direct swapchain writes or proven full-color image transfers, pending mixed-path game validation; see [compatibility](#en-paths).
 
 <a id="en-presets"></a>
 #### Profiles: save, switch and share
@@ -567,7 +567,7 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 
 Scale applies to width and height; 50% is about one quarter of the pixels. Render uses the available render region, Upscaled the DLSS output region and Present the presented frame. Follow input disables the slider while retaining its value. Read current actual size in settings and history in Diagnostics.
 
-**Vulkan manual working resolution (development version).** Compatible Present and Upscaled paths accept independent manual scales of 33–100% for up to four passes in one stage. For a 3840×2160 output, Pass 1 at 75% processes NR at 2880×1620, Pass 2 at 50% at 1920×1080, and both return their edits to the full 3840×2160 frame. Inherit uses Pass 1's working scale, not the preceding pass's. Balanced remains at 100%. New Follow input requests, mixed stages and Render remain unavailable on Vulkan; an older saved main Follow input request continues to run at full size. Reduced-resolution in-game performance and visual quality are pending validation.
+**Vulkan manual working resolution (development version).** Compatible Present and Upscaled paths accept independent manual scales of 33–100% for up to four passes in one stage. For a 3840×2160 output, Pass 1 at 75% processes NR at 2880×1620, Pass 2 at 50% at 1920×1080, and both return their edits to the full 3840×2160 frame. Inherit uses Pass 1's working scale, not the preceding pass's. Balanced remains at 100%. New Follow input requests and Render remain unavailable on Vulkan; an older saved main Follow input request continues to run at full size. Same-stage 100%, 75% and 67% processing has been exercised in Baldur’s Gate 3; broader performance and visual quality are pending validation. The experimental After SR → Present chain allows up to four passes total, only when SR writes directly to the acquired swapchain image or a full-color CopyImage/BlitImage transfer (including v2/KHR variants) from the SR output to that image is observed, with the exact source, acquisition and actual same-queue submission confirmed for each frame. A selectable configuration is not proof of execution. Private offscreen SR outputs without such a proven transfer, including arbitrary shader post-processing, remain unconfirmed. FG-owned input paths are not supported; mixed-path in-game validation is pending.
 
 **Foveated NR** is available from v1.0.0 and off by default. Enable it to preserve more detail in a chosen area and reduce NR work toward the edges. The spatial controls are separate from working resolution.
 
@@ -787,7 +787,7 @@ In The Witcher 3, two 4K Upscaled passes with FG off have been tested in game. T
 | Upscaled → Present | **Experimental**, off by default: native DX12 with DLSS SR/DLAA, exactly two Upscaled → Present passes, RR and FG off. Requires current-frame source, submission and queue proof; excludes Pre-FG, XeFG and automatic FG fallback. Prefer supported combinations for normal use. |
 | Upscaled → Pre-FG, Render → Present, three-stage chain | **Not supported yet.** DX11 mixed Present chains are unavailable too. |
 | Ray Reconstruction | Render automatically uses compatible Upscaled routing. |
-| Vulkan | Upscaled and compatible Present keep the full output size. The development version supports up to four independent 33–100% manual NR scales in one stage (reduced-size in-game validation pending). Follow input, mixed stages and Render remain unavailable. |
+| Vulkan | Upscaled and compatible Present keep the full output size. The development version supports up to four independent 33–100% manual NR scales in one stage (same-stage reduced-size path exercised in Baldur’s Gate 3; performance and quality pending). Experimental After SR → Present requires a direct swapchain write or a proven full-color CopyImage/BlitImage transfer and per-frame proof. Unproven offscreen/shader transfers remain unconfirmed; Follow input and Render are not supported. Mixed-path game validation pending. |
 
 <a id="en-native-prefg-resolution"></a>
 Native Pre-FG different-sized pairs remain **BLOCKED / NO-GO**, unavailable for player setups; keep the experiment off. This is separate from supported Render → Upscaled with FG.
@@ -1241,7 +1241,7 @@ A/B 示例需要 310.9.16.0，其他兼容运行时也可使用同模型两层�
 
 “继承基础”取画质页／第 1 层，**不是上一层比例**。“跟随输入”使用可用引导尺寸，缺少引导时用保存比例；上采样全链共享。要在 Present + FG 使用两层 67%，将基础比例设为 67%，第 2 层设为继承基础。若旧设置的第 2 层固定为 100%，选择基础比例或两层后，在确认框中点击“让其他层继承基础分辨率”，即可统一应用；取消不会更改设置，撤销／重做作用于整次操作。也可先手动将第 2 层设为继承基础，再更改基础比例；独立比例的保存值会保留。
 
-DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render 或 Upscaled 阶段的两层不同尺寸。普通 Present 两层实际尺寸相同时（例如均固定为 50%）可配合 FG；尺寸不同时需插件明确确认 FG 已关闭，未知或开启时会拒绝。DX11／DX12 同阶段三层以上要求实际工作尺寸一致。Pre-FG 两层不同尺寸**暂不支持**。Vulkan 开发版支持兼容的 Present 或 Upscaled 单阶段最多四层独立手动尺寸，详见[兼容性表](#zh-paths)。
+DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render 或 Upscaled 阶段的两层不同尺寸。普通 Present 两层实际尺寸相同时（例如均固定为 50%）可配合 FG；尺寸不同时需插件明确确认 FG 已关闭，未知或开启时会拒绝。DX11／DX12 同阶段三层以上要求实际工作尺寸一致。Pre-FG 两层不同尺寸**暂不支持**。Vulkan 开发版支持兼容的 Present 或 Upscaled 单阶段最多四层独立手动尺寸；直接写入交换链图像或能确认完整色彩传递的实验性超分后 → Present 链也可选，跨阶段实机待验，详见[兼容性表](#zh-paths)。
 
 <a id="zh-presets"></a>
 #### 方案管理：保存、切换与分享
@@ -1444,7 +1444,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 #### 基础分辨率与上采样
 
-**Vulkan 手动工作分辨率（开发版）。** 兼容的 Present 与 Upscaled 单阶段最多支持四层独立 33–100% 手动比例。例如 3840×2160 输出，第 1 层选择 75% 时 NR 在 2880×1620 处理，第 2 层选择 50% 时在 1920×1080 处理，各层编辑结果均回写完整 3840×2160 画面。继承以第 1 层为准，而非上一层。均衡仍为 100%。Vulkan 暂不支持新设跟随输入、混合阶段或 Render；旧配置主层保存的跟随输入继续按全尺寸执行。降分辨率实机性能和画质待验收。
+**Vulkan 手动工作分辨率（开发版）。** 兼容的 Present 与 Upscaled 单阶段最多支持四层独立 33–100% 手动比例。例如 3840×2160 输出，第 1 层选择 75% 时 NR 在 2880×1620 处理，第 2 层选择 50% 时在 1920×1080 处理，各层编辑结果均回写完整 3840×2160 画面。继承以第 1 层为准，而非上一层。均衡仍为 100%。Vulkan 暂不支持新设跟随输入或 Render；旧配置主层保存的跟随输入继续按全尺寸执行。博德之门3 已验证同阶段 100%、75% 和 67% 处理链路，广泛的性能和画质仍待验收。实验性超分后 → Present 跨阶段链总计最多四层，仅在超分直接写入本次获取的交换链图像，或观察到从超分输出经 CopyImage／BlitImage（含 v2／KHR 版本）完整传递色彩至该图像，且逐帧确认确切来源、图像获取及同队列实际提交时执行。可选配置不代表已实际处理。缺少上述传递证明的私有离屏超分输出，包括任意后处理着色器传递，仍未确认；由 FG 接管输入的路径不支持该链路。跨阶段实机待验。
 
 | 预设 | 单轴比例 | 含义 |
 | --- | --- | --- |
@@ -1674,7 +1674,7 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 | Upscaled → Present | **实验性**，默认关闭；仅原生 DX12、DLSS SR／DLAA、两层 Upscaled → Present，关闭 RR 与 FG。还需当前帧来源、提交和队列证明；排除 Pre-FG、XeFG 和自动 FG 回退。常规使用优先上方组合。 |
 | Upscaled → Pre-FG、Render → Present、三阶段链 | **暂不支持**，DX11 跨 Present 混合链也不支持。 |
 | Ray Reconstruction | Render 自动使用兼容的 Upscaled 路径。 |
-| Vulkan | Upscaled 与兼容窗口 Present 保持完整输出尺寸。开发版支持单阶段最多四层独立 33–100% 手动 NR 比例（降分辨率实机待验）。跟随输入、混合阶段及 Render 暂不支持。 |
+| Vulkan | Upscaled 与兼容窗口 Present 保持完整输出尺寸。开发版支持单阶段最多四层独立 33–100% 手动 NR 比例（博德之门3 同阶段降尺寸链路已验，性能及画质待验）。实验性超分后 → Present 需直接写入交换链图像或确认通过 CopyImage／BlitImage 完整传递色彩，并逐帧确认。未经证明的离屏／着色器传递仍待确认；跟随输入及 Render 暂不支持。跨阶段实机待验。 |
 
 <a id="zh-native-prefg-resolution"></a>
 原生 Pre-FG 两层不同尺寸保持 **BLOCKED／NO-GO**，不可用于玩家配置，保留默认关闭；它与已支持的 Render → Upscaled 配合 FG 是不同组合。

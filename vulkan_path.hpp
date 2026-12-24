@@ -2890,8 +2890,9 @@ inline void SampleScale(reshade::api::command_list* cmd, reshade::api::device* a
   sample = {true, guarded, workset, cmd, false};
 }
 
-inline capability::Input UpscaledExecutionInput(bool ray_reconstruction) {
+inline capability::Input UpscaledExecutionInput(bool ray_reconstruction, uint64_t* configuration = nullptr) {
   std::shared_lock lock(present_restore_configuration.mutex);
+  if (configuration != nullptr) *configuration = configuration_generation.load(std::memory_order_relaxed);
   capability::Input input{
       .api = capability::Api::VULKAN,
       .backend = capability::Backend::NATIVE,
@@ -2903,13 +2904,20 @@ inline capability::Input UpscaledExecutionInput(bool ray_reconstruction) {
     // preview can report the unsupported insertion point independently.
     input.plan.groups[0].stage = stage_plan::Stage::UPSCALED;
     std::fill_n(input.plan.effective.begin(), input.plan.pass_count, stage_plan::Stage::UPSCALED);
-    for (uint32_t pass = 1; pass < input.plan.pass_count; ++pass) {
-      input.resolutions[pass - 1] = {.mode = pass_resolution_mode[pass - 1].load(),
-                                     .scale = pass_resolution_scale[pass - 1].load()};
-    }
+  }
+  for (uint32_t pass = 1; pass < input.plan.pass_count; ++pass) {
+    input.resolutions[pass - 1] = {.mode = pass_resolution_mode[pass - 1].load(),
+                                   .scale = pass_resolution_scale[pass - 1].load()};
   }
   return input;
 }
+
+struct NrGroupReceipt {
+  uint64_t configuration = 0;
+  uint64_t source_generation = 0;
+  uint64_t source_sequence = 0;
+  uint32_t completed_passes = 0;
+};
 
 struct PresentGuideEvidence {
   enum class Depth { UNAVAILABLE, NATIVE, ESTIMATED };
@@ -2951,10 +2959,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  capability::Input input,
                                  reshade::api::command_list* immediate = nullptr,
                                  PresentGuideEvidence present_guides = {},
-                                 bool* evaluated_model = nullptr) {
-  if (evaluated_model != nullptr) {
-    *evaluated_model = false;
-  }
+                                 bool* evaluated_model = nullptr,
+                                 NrGroupReceipt* group_receipt = nullptr,
+                                 uint64_t expected_configuration = 0) {
+  if (evaluated_model != nullptr) *evaluated_model = false;
+  if (group_receipt != nullptr) *group_receipt = {};
   using namespace reshade::api;
   command_list* cmd = immediate;
   if (cmd == nullptr) {
@@ -3003,7 +3012,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     stage_source_rr.store(configuration_facts.ray_reconstruction, std::memory_order_relaxed);
     stage_source_api.store(capability::Api::VULKAN, std::memory_order_relaxed);
   }
-  if (!input.plan.valid) return NrDeclineReason::kStagePlanUnavailable;
+  if (!input.plan.valid || (expected_configuration != 0
+      && expected_configuration != configuration_generation.load(std::memory_order_relaxed))) {
+    return NrDeclineReason::kStagePlanUnavailable;
+  }
+  const uint64_t stage_configuration = configuration_generation.load(std::memory_order_relaxed);
   if (extension_state.load(std::memory_order_relaxed) == 2) {
     return NrDeclineReason::kVkExtensionMissing;
   }
@@ -3093,10 +3106,14 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (width == 0 || height == 0) {
     return NrDeclineReason::kNgxOutputGeometry;
   }
-  const auto& group = input.plan.groups[0];
+  const auto requested_stage = input.vulkan_present_route ? stage_plan::Stage::PRESENT : stage_plan::Stage::UPSCALED;
+  uint32_t group_index = 0;
+  while (group_index < input.plan.group_count && input.plan.groups[group_index].stage != requested_stage) ++group_index;
+  if (group_index >= input.plan.group_count) return NrDeclineReason::kStagePlanUnavailable;
+  const auto& group = input.plan.groups[group_index];
   auto& geometry = input.geometry[static_cast<size_t>(group.stage)];
   geometry = {.reference_width = width, .reference_height = height};
-  const auto evaluated = capability::EvaluateGroup(input, 0);
+  const auto evaluated = capability::EvaluateGroup(input, group_index);
   if (!evaluated.decision.CanSubmit()) return NrDeclineReason::kStageResolutionBackend;
   std::array<capability::Size, kMaxNrPasses> pass_grids{};
   for (uint32_t pass = 0; pass < group.count; ++pass) {
@@ -3371,7 +3388,14 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const uint32_t stack = group.count;
   // Explicit zero strength on an HDR frame: nothing is recorded and the
   // game's output passes through bit-identical (ChainActive).
-  if (hdr_mode != 0 && !ChainActive(*workset, stack)) {
+  const auto complete_group = [&] {
+    if (group_receipt != nullptr && stage_configuration == configuration_generation.load(std::memory_order_relaxed)) {
+      *group_receipt = {.configuration = stage_configuration, .source_generation = feature.ngx.source_generation,
+          .source_sequence = feature.ngx.sr_sequence, .completed_passes = stack};
+    }
+  };
+  if (hdr_mode != 0 && !ChainActive(*workset, stack, nullptr, group.begin)) {
+    complete_group();
     return NrDeclineReason::kZeroStrengthPassthrough;
   }
 
@@ -3417,12 +3441,13 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         return false;
       }
     }
-    const uint32_t requested = (pass == 0 || pass_preset[pass - 1].load() == 0
-                                   ? preset.load() : pass_preset[pass - 1].load());
+    const uint32_t logical_pass = group.begin + pass;
+    const uint32_t requested = (logical_pass == 0 || pass_preset[logical_pass - 1].load() == 0
+                                   ? preset.load() : pass_preset[logical_pass - 1].load());
     slot.nr_preset = nr_model::ResolvePreset(requested, 0, direct_runtime_requirements.dual_models);
     if (requested != 0 && requested != slot.nr_preset) {
       Log(reshade::log::level::warning,
-          "NR Vulkan pass " + std::to_string(pass + 1) + " unsupported preset "
+          "NR Vulkan pass " + std::to_string(logical_pass + 1) + " unsupported preset "
               + std::to_string(requested) + "; using A (Legacy), saved selection preserved");
     }
     const auto size = pass_grids[pass];
@@ -3442,7 +3467,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     last_result = static_cast<uint32_t>(result);
     char text[160];
     snprintf(text, sizeof(text), "NR feature 18 create on Vulkan (%ux%u, stack pass %u): 0x%08x",
-             size.width, size.height, pass + 1, static_cast<uint32_t>(result));
+             size.width, size.height, logical_pass + 1, static_cast<uint32_t>(result));
     if (NVSDK_NGX_FAILED(result) || slot.handle == nullptr) {
       slot.handle = nullptr;
       slot.failed = true;
@@ -3458,7 +3483,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     }
     Log(reshade::log::level::info, text);
     Log(reshade::log::level::info,
-        "NR Vulkan pass " + std::to_string(pass + 1) + " requested network="
+        "NR Vulkan pass " + std::to_string(logical_pass + 1) + " requested network="
             + nr_model::PresetName(slot.nr_preset) + " (runtime confirmation unavailable)");
     nr_feature_ever_ready.store(true, std::memory_order_relaxed);
     live_nr_features.fetch_add(1, std::memory_order_relaxed);
@@ -3669,7 +3694,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     guide_submissions.Register(command_buffer, workset->spatial_use);
   }
   // Edit Compose runs in the same raster as the model, before full-frame resolve.
-  const auto result_settings = LookSettingsSnapshots(true);
+  const auto result_settings = LookSettingsSnapshots(true, false, group.begin);
   if (edit_trace_enabled.load()) {
     static std::atomic_bool logged{false};
     if (!logged.exchange(true)) {
@@ -4213,7 +4238,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     chain_exit = result_shapes[pass]
         && result_settings[pass].accumulation == result_settings[0].accumulation
         && result_settings[pass].accumulation_ms == result_settings[0].accumulation_ms
-        && (hdr_mode == 0 || PassTransferStrength(pass) > 0.f || PassColorStrength(pass) > 0.f);
+        && (hdr_mode == 0 || PassTransferStrength(group.begin + pass) > 0.f || PassColorStrength(group.begin + pass) > 0.f);
   }
   if (chain_exit && look_chain_exit.handle == 0) {
     shader_desc shader = {__vk_look_chain_exit.data(), __vk_look_chain_exit.size(), "main"};
@@ -4233,6 +4258,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   float final_color = 0.f;
   bool any_look_shaped = false;
   uint32_t recorded_passes = 0;
+  uint32_t completed_passes = 0;
   uint64_t look_definition = 14695981039346656037ull;
   const auto dispatch_look = [&](uint32_t pass, Surface ref, const look::Settings& look_settings,
                                  bool look_shape, bool look_bands, bool mask_bound, bool endpoint, bool spatial_only) {
@@ -4466,8 +4492,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     const Surface write =
         hdr_mode != 0 ? ((pass & 1) != 0 ? kWorkB : kWorkA) : ((pass & 1) != 0 ? kStack1 : kStack0);
     const bool to_output = hdr_mode == 0 && pass + 1 == passes;
-    final_transfer = PassTransferStrength(pass);
-    final_color = PassColorStrength(pass);
+    final_transfer = PassTransferStrength(group.begin + pass);
+    final_color = PassColorStrength(group.begin + pass);
     if (hdr_mode != 0 && final_transfer <= 0.f && final_color <= 0.f) {
       // Explicit zero-strength pass: the running image carried across
       // exactly, keeping the ping-pong parity of later passes.
@@ -4477,6 +4503,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       // The HDR commit can still sample the original after a zero-strength pass.
       transition(ref, resource_usage::shader_resource);
       transition(write, resource_usage::shader_resource);
+      ++completed_passes;
       continue;
     }
     // 2c. Encode the running image into the proxy (v6: the divisor texel at
@@ -4515,7 +4542,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     NVSDK_NGX_Parameter* const nr = slot.parameters;
     NVSDK_NGX_Resource_VK control_mask_vk{};
     const ControlMaskParameters mask_parameters =
-        ResolveControlMaskParameters(pass);
+        ResolveControlMaskParameters(group.begin + pass);
     const bool pass_control_mask_eligible = control_mask_surface_ready[pass];
     if (pass_control_mask_eligible) {
       dispatch_control_mask(mask_parameters);
@@ -4577,7 +4604,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       nr->Set("DLSSNR.JitterOffsetX", 0.f);
       nr->Set("DLSSNR.JitterOffsetY", 0.f);
     }
-    SetModelParameters(slot, pass, chain_reset_epoch, model_flags,
+    SetModelParameters(slot, group.begin + pass, chain_reset_epoch, model_flags,
         (spatial && !spatial_history_ready ? 1 : frame_reset), false);
     NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     TrackRecordedUse(cmd, feature.nr_use[pass]);
@@ -4665,6 +4692,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       dispatch(kResolveV6, resolve_views, {scratch_view(write)}, &resolve, 28, groups_x, groups_y);
     }
     if (!to_output) transition(write, resource_usage::shader_resource);
+    ++completed_passes;
   }
 
   // Vulkan has no restore-target gate: NR records inside the game's own
@@ -4721,6 +4749,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // Make the output's writes visible to what the game records next.
   barrier(output_image, resource_usage::unordered_access, resource_usage::unordered_access);
   RestoreComputeState(cmd);
+  if (completed_passes == stack) complete_group();
   if (record_spatial_monitor && recorded_passes == 1) {
     auto& sample = spatial_monitor.pending;
     if (sample.samples != 0) spatial_monitor.Mark(command_buffer, 3);
@@ -5326,8 +5355,14 @@ inline NVSDK_NGX_Result EvaluateBody(
     native_contract.declared_output_height = feature->second.ngx.declared_output_height;
     native_contract.output_subrects_enabled = feature->second.ngx.output_subrects_enabled;
   }
+  uint64_t stage_configuration = 0;
+  const auto input = nr_requested ? UpscaledExecutionInput(ray_reconstruction, &stage_configuration) : capability::Input{};
+  const bool mixed_present = nr_requested && input.plan.valid && input.plan.mixed
+      && input.plan.At(stage_plan::Stage::PRESENT).count != 0;
   uint32_t captured = 0;
-  GuardHook([&] { captured = RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags); });
+  if (!mixed_present || !nr_requested) {
+    GuardHook([&] { captured = RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags); });
+  }
   if (!nr_requested) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
@@ -5338,7 +5373,6 @@ inline NVSDK_NGX_Result EvaluateBody(
         "first Vulkan DLSS evaluate intercepted (slot=" + std::to_string(slot) + ")");
   }
   GuardHook([&] {
-    const auto input = UpscaledExecutionInput(ray_reconstruction);
     if (input.plan.valid && input.plan.requested[0] == stage_plan::Stage::PRESENT) {
       VkDevice evaluating_device = VK_NULL_HANDLE;
       {
@@ -5369,7 +5403,13 @@ inline NVSDK_NGX_Result EvaluateBody(
             "No compatible Vulkan Present route for this device; NR uses the existing Upscaled hook point");
       }
     }
-    const NrDeclineReason decline = ProcessNr(command_buffer, handle, parameters, input);
+    NrGroupReceipt group_receipt;
+    const NrDeclineReason decline = ProcessNr(command_buffer, handle, parameters, input, nullptr, {}, nullptr,
+        mixed_present ? &group_receipt : nullptr, mixed_present ? stage_configuration : 0);
+    if (mixed_present) {
+      RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags,
+          group_receipt.completed_passes != 0 ? &group_receipt : nullptr);
+    }
     if (decline == NrDeclineReason::kStagePlanUnavailable) {
       StagePlanAdmitted(input.plan);
     } else if (decline != NrDeclineReason::kCount) {
@@ -5551,6 +5591,7 @@ inline void HookModules(const Candidates& candidates) {
 
 // UnhookInstalledDetours' Vulkan half.  Fully re-armable.
 inline void Unhook() {
+  UninstallMixedColorObservers();
   UninstallContextHooks();
   {
     std::lock_guard install(barrier_install_mutex);
@@ -5615,6 +5656,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (!image_events_registered.exchange(true)) {
     reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginTrackedRenderPass);
     reshade::register_event<reshade::addon_event::end_render_pass>(OnEndTrackedRenderPass);
+    reshade::register_event<reshade::addon_event::destroy_resource>(OnMixedColorResourceDestroyed);
     reshade::register_event<reshade::addon_event::execute_secondary_command_list>(
         OnExecuteSecondaryImageStates);
   }
@@ -5649,6 +5691,7 @@ inline void UnregisterDeviceEvents() {
   if (image_events_registered.exchange(false)) {
     reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginTrackedRenderPass);
     reshade::unregister_event<reshade::addon_event::end_render_pass>(OnEndTrackedRenderPass);
+    reshade::unregister_event<reshade::addon_event::destroy_resource>(OnMixedColorResourceDestroyed);
     reshade::unregister_event<reshade::addon_event::execute_secondary_command_list>(
         OnExecuteSecondaryImageStates);
   }

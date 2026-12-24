@@ -1,17 +1,246 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+// Observe actual Vulkan color transfers only for a selected mixed chain.
+// The callbacks follow the application's native record call, not a possibly
+// intercepted add-on pre-copy event. No command, fence or wait is inserted.
+inline std::atomic_uint64_t mixed_color_configuration{UINT64_MAX};
+inline std::mutex mixed_color_observer_mutex;
+inline std::atomic_bool mixed_color_observers_attempted{false};
+inline std::mutex mixed_color_lifetimes_mutex;
+inline std::unordered_map<VkDevice, std::unordered_map<VkImage, std::vector<std::weak_ptr<std::atomic_bool>>>> mixed_color_lifetimes;
+inline PFN_vkCmdCopyImage real_mixed_color_copy = nullptr;
+inline PFN_vkCmdBlitImage real_mixed_color_blit = nullptr;
+inline PFN_vkCmdCopyImage2 real_mixed_color_copy2[2]{};
+inline PFN_vkCmdBlitImage2 real_mixed_color_blit2[2]{};
+inline detour_guard::Record mixed_color_records[6];
+inline thread_local uint32_t mixed_color_depth = 0;
+
+inline bool WholeColorLevel(const VkImageSubresourceLayers& subresource) {
+  return subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT && subresource.mipLevel == 0
+      && subresource.baseArrayLayer == 0 && subresource.layerCount == 1;
+}
+
+inline bool WholeColorBox(VkOffset3D offset, VkExtent3D size, VkExtent2D extent) {
+  return offset.x == 0 && offset.y == 0 && offset.z == 0 && size.depth == 1
+      && size.width == extent.width && size.height == extent.height;
+}
+
+inline void ObserveMixedColorTransfer(VkCommandBuffer commands, VkImage source, VkImage destination,
+    const VkImageSubresourceLayers& src_layer, VkOffset3D src_offset, VkExtent3D src_size,
+    const VkImageSubresourceLayers& dst_layer, VkOffset3D dst_offset, VkExtent3D dst_size) {
+  if (source == VK_NULL_HANDLE || destination == VK_NULL_HANDLE || source == destination
+      || !WholeColorLevel(src_layer) || !WholeColorLevel(dst_layer)) return;
+  const auto configuration = mixed_color_configuration.load(std::memory_order_acquire);
+  if (configuration != configuration_generation.load(std::memory_order_relaxed)
+      || runtime_lock::State::HeldByThisThread() || InsideDirectCall()) return;
+  VkDevice device = VK_NULL_HANDLE;
+  {
+    std::shared_lock lock(command_lists_mutex);
+    const auto found = command_lists.find(commands);
+    if (found != command_lists.end() && found->second.device != nullptr) {
+      device = reinterpret_cast<VkDevice>(found->second.device->get_native());
+    }
+  }
+  if (device == VK_NULL_HANDLE) return;
+  std::shared_ptr<PresentWindow> owner;
+  {
+    std::shared_lock lock(present_windows.mutex);
+    for (const auto& [_, window] : present_windows.windows) {
+      if (window->device.device != device || !WholeColorBox(dst_offset, dst_size, window->extent)) continue;
+      if (std::ranges::find_if(window->images, [&](const auto& slot) { return slot.image == destination; }) != window->images.end()) {
+        owner = window;
+        break;
+      }
+    }
+  }
+  if (owner == nullptr) return;
+  std::shared_lock calls(owner->calls);
+  if (!owner->accepting) return;
+  std::unique_lock lock(owner->native_guides_mutex);
+  const auto found = std::ranges::find_if(owner->images, [&](const auto& slot) { return slot.image == destination; });
+  if (found == owner->images.end() || found->acquire_id == 0 || found->acquire_id == found->presented_acquire) return;
+  auto& slot = *found;
+  MixedColorTransfer transfer{.acquire = slot.acquire_id, .configuration = configuration};
+  const bool full_source = WholeColorBox(src_offset, src_size, owner->extent);
+  bool has_prefix = false;
+  for (const auto& candidate : slot.native_guides) {
+    if (candidate->acquire != slot.acquire_id || !candidate->mixed_prefix
+        || candidate->mixed_prefix->configuration != configuration) continue;
+    has_prefix = true;
+    if (full_source && candidate->prefix_color == source && candidate->prefix_color_live != nullptr
+        && candidate->prefix_color_live->load(std::memory_order_acquire)) {
+      transfer.prefixes.push_back(candidate->proof);
+    }
+  }
+  if (!has_prefix) return;
+  transfer.proof = std::make_shared<GuideSubmitProof>();
+  transfer.proof->expected = owner->device.game_queue;
+  guide_submissions.Register(commands, transfer.proof);
+  slot.mixed_transfers.push_back(std::move(transfer));
+}
+
+// A resource destroyed after its recorded copy still has that exact copy
+// receipt. Revocation prevents a reused VkImage handle from lending it to
+// a later, unrelated copy.
+inline void OnMixedColorResourceDestroyed(reshade::api::device* api, reshade::api::resource resource) {
+  if (api == nullptr || api->get_api() != reshade::api::device_api::vulkan
+      || mixed_color_configuration.load(std::memory_order_acquire) == UINT64_MAX) return;
+  const auto device = reinterpret_cast<VkDevice>(api->get_native());
+  const auto image = reinterpret_cast<VkImage>(resource.handle);
+  std::lock_guard lock(mixed_color_lifetimes_mutex);
+  const auto owner = mixed_color_lifetimes.find(device);
+  if (owner == mixed_color_lifetimes.end()) return;
+  const auto found = owner->second.find(image);
+  if (found == owner->second.end()) return;
+  for (const auto& ref : found->second) {
+    if (const auto live = ref.lock()) live->store(false, std::memory_order_release);
+  }
+  owner->second.erase(found);
+  if (owner->second.empty()) mixed_color_lifetimes.erase(owner);
+}
+
+struct MixedColorCall {
+  bool outermost = mixed_color_depth++ == 0;
+  ~MixedColorCall() { --mixed_color_depth; }
+};
+
+template <typename Region>
+inline void ObserveMixedCopyRegions(VkCommandBuffer commands, VkImage source, VkImage destination,
+    uint32_t count, const Region* regions) {
+  if (regions == nullptr || mixed_color_configuration.load(std::memory_order_relaxed)
+      != configuration_generation.load(std::memory_order_relaxed)) return;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto& r = regions[i];
+    ObserveMixedColorTransfer(commands, source, destination,
+        r.srcSubresource, r.srcOffset, r.extent, r.dstSubresource, r.dstOffset, r.extent);
+  }
+}
+
+template <typename Region>
+inline void ObserveMixedBlitRegions(VkCommandBuffer commands, VkImage source, VkImage destination,
+    uint32_t count, const Region* regions) {
+  if (regions == nullptr || mixed_color_configuration.load(std::memory_order_relaxed)
+      != configuration_generation.load(std::memory_order_relaxed)) return;
+  const auto box = [](const VkOffset3D (&offsets)[2]) {
+    const VkOffset3D origin{std::min(offsets[0].x, offsets[1].x), std::min(offsets[0].y, offsets[1].y),
+        std::min(offsets[0].z, offsets[1].z)};
+    const VkExtent3D size{static_cast<uint32_t>(std::max(offsets[0].x, offsets[1].x) - origin.x),
+        static_cast<uint32_t>(std::max(offsets[0].y, offsets[1].y) - origin.y),
+        static_cast<uint32_t>(std::max(offsets[0].z, offsets[1].z) - origin.z)};
+    return std::pair{origin, size};
+  };
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto& r = regions[i];
+    const auto [src, src_size] = box(r.srcOffsets);
+    const auto [dst, dst_size] = box(r.dstOffsets);
+    ObserveMixedColorTransfer(commands, source, destination,
+        r.srcSubresource, src, src_size, r.dstSubresource, dst, dst_size);
+  }
+}
+
+inline void VKAPI_CALL HookedMixedColorCopy(VkCommandBuffer commands, VkImage source, VkImageLayout source_layout,
+    VkImage destination, VkImageLayout destination_layout, uint32_t count, const VkImageCopy* regions) {
+  const MixedColorCall scope;
+  const CallbackScope callback;
+  real_mixed_color_copy(commands, source, source_layout, destination, destination_layout, count, regions);
+  if (callback && scope.outermost) GuardHook([&] { ObserveMixedCopyRegions(commands, source, destination, count, regions); });
+}
+
+inline void VKAPI_CALL HookedMixedColorBlit(VkCommandBuffer commands, VkImage source, VkImageLayout source_layout,
+    VkImage destination, VkImageLayout destination_layout, uint32_t count, const VkImageBlit* regions, VkFilter filter) {
+  const MixedColorCall scope;
+  const CallbackScope callback;
+  real_mixed_color_blit(commands, source, source_layout, destination, destination_layout, count, regions, filter);
+  if (callback && scope.outermost) GuardHook([&] { ObserveMixedBlitRegions(commands, source, destination, count, regions); });
+}
+
+template <size_t Slot>
+inline void VKAPI_CALL HookedMixedColorCopy2(VkCommandBuffer commands, const VkCopyImageInfo2* info) {
+  const MixedColorCall scope;
+  const CallbackScope callback;
+  real_mixed_color_copy2[Slot](commands, info);
+  if (callback && scope.outermost && info != nullptr) GuardHook([&] {
+    ObserveMixedCopyRegions(commands, info->srcImage, info->dstImage, info->regionCount, info->pRegions);
+  });
+}
+
+template <size_t Slot>
+inline void VKAPI_CALL HookedMixedColorBlit2(VkCommandBuffer commands, const VkBlitImageInfo2* info) {
+  const MixedColorCall scope;
+  const CallbackScope callback;
+  real_mixed_color_blit2[Slot](commands, info);
+  if (callback && scope.outermost && info != nullptr) GuardHook([&] {
+    ObserveMixedBlitRegions(commands, info->srcImage, info->dstImage, info->regionCount, info->pRegions);
+  });
+}
+
+inline const detour_guard::Hook kMixedColorHooks[]{
+    {"vkCmdCopyImage", reinterpret_cast<void**>(&real_mixed_color_copy), reinterpret_cast<void*>(&HookedMixedColorCopy), &mixed_color_records[0]},
+    {"vkCmdBlitImage", reinterpret_cast<void**>(&real_mixed_color_blit), reinterpret_cast<void*>(&HookedMixedColorBlit), &mixed_color_records[1]},
+    {"vkCmdCopyImage2", reinterpret_cast<void**>(&real_mixed_color_copy2[0]), reinterpret_cast<void*>(&HookedMixedColorCopy2<0>), &mixed_color_records[2]},
+    {"vkCmdCopyImage2KHR", reinterpret_cast<void**>(&real_mixed_color_copy2[1]), reinterpret_cast<void*>(&HookedMixedColorCopy2<1>), &mixed_color_records[3]},
+    {"vkCmdBlitImage2", reinterpret_cast<void**>(&real_mixed_color_blit2[0]), reinterpret_cast<void*>(&HookedMixedColorBlit2<0>), &mixed_color_records[4]},
+    {"vkCmdBlitImage2KHR", reinterpret_cast<void**>(&real_mixed_color_blit2[1]), reinterpret_cast<void*>(&HookedMixedColorBlit2<1>), &mixed_color_records[5]},
+};
+
+inline void EnsureMixedColorObservers(reshade::api::device* api) {
+  if (mixed_color_observers_attempted.load(std::memory_order_acquire) || api == nullptr) return;
+  std::lock_guard lock(mixed_color_observer_mutex);
+  if (mixed_color_observers_attempted.load(std::memory_order_relaxed)) return;
+  const auto device = reinterpret_cast<VkDevice>(api->get_native());
+  // NextDeviceLink captured ReShade's downstream dispatch during device
+  // creation. Observe the transfer after it actually reaches that layer.
+  const auto owner = NativeWsiDeviceFor(device);
+  const auto proc = (owner != nullptr ? owner->dispatch.device_proc : nullptr);
+  if (proc == nullptr) return;
+  real_mixed_color_copy = reinterpret_cast<PFN_vkCmdCopyImage>(proc(device, "vkCmdCopyImage"));
+  real_mixed_color_blit = reinterpret_cast<PFN_vkCmdBlitImage>(proc(device, "vkCmdBlitImage"));
+  real_mixed_color_copy2[0] = reinterpret_cast<PFN_vkCmdCopyImage2>(proc(device, "vkCmdCopyImage2"));
+  real_mixed_color_copy2[1] = reinterpret_cast<PFN_vkCmdCopyImage2>(proc(device, "vkCmdCopyImage2KHR"));
+  real_mixed_color_blit2[0] = reinterpret_cast<PFN_vkCmdBlitImage2>(proc(device, "vkCmdBlitImage2"));
+  real_mixed_color_blit2[1] = reinterpret_cast<PFN_vkCmdBlitImage2>(proc(device, "vkCmdBlitImage2KHR"));
+  if (real_mixed_color_copy2[0] == real_mixed_color_copy2[1]) real_mixed_color_copy2[1] = nullptr;
+  if (real_mixed_color_blit2[0] == real_mixed_color_blit2[1]) real_mixed_color_blit2[1] = nullptr;
+  const size_t resolved = std::count_if(std::begin(kMixedColorHooks), std::end(kMixedColorHooks),
+      [](const auto& hook) { return *hook.real != nullptr; });
+  size_t failures = 0;
+  const auto attached = detour_guard::AttachAll(kMixedColorHooks, &failures);
+  mixed_color_observers_attempted.store(attached != 0 || failures != 0, std::memory_order_release);
+  if (attached != 0 || failures != 0) {
+    Log(attached == resolved ? reshade::log::level::info : reshade::log::level::warning,
+        "Vulkan mixed NR color transfer observers: resolved=" + std::to_string(resolved)
+            + " attached=" + std::to_string(attached) + " failed=" + std::to_string(failures));
+  }
+}
+
+inline void UninstallMixedColorObservers() {
+  std::lock_guard lock(mixed_color_observer_mutex);
+  mixed_color_configuration.store(UINT64_MAX, std::memory_order_release);
+  {
+    std::lock_guard lifetimes(mixed_color_lifetimes_mutex);
+    mixed_color_lifetimes.clear();
+  }
+  for (const auto& hook : kMixedColorHooks) {
+    if (hook.record->target != nullptr) NoteDetourRemoval(detour_guard::Detach(hook));
+  }
+  mixed_color_observers_attempted = false;
+}
+
 // This helper is included inside vk after the active Present owner is known.
 inline uint32_t RecordNativePresentGuides(
     VkCommandBuffer commands, const NVSDK_NGX_Parameter* parameters,
-    const FeatureState& feature, uint32_t create_flags) {
+    const FeatureState& feature, uint32_t create_flags, const NrGroupReceipt* prefix = nullptr) {
   using namespace reshade::api;
   const auto policy = present_guides.load(std::memory_order_relaxed);
   const bool fg = VulkanFgGuidesRequested();
-  const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
+  const bool mixed_prefix = prefix != nullptr && prefix->configuration == configuration_generation.load(std::memory_order_relaxed)
+      && prefix->source_generation != 0 && prefix->source_sequence != 0 && prefix->completed_passes != 0;
+  const bool nr = enabled.load(std::memory_order_relaxed)
+      && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix)
       && policy != kPresentGuidesNever && temporal_vulkan_present_ready.load(std::memory_order_relaxed);
   const bool dlaa = EffectiveNativeDlaaEnabled();
-  if (!fg && !nr && !dlaa) return 0;
+  if (!fg && !nr && !dlaa && !mixed_prefix) return 0;
 
   auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
   const auto get_resource = [&](const char* name) -> const NVSDK_NGX_ImageViewInfo_VK* {
@@ -105,10 +334,11 @@ inline uint32_t RecordNativePresentGuides(
         slot = &*image;
         break;
       }
-      if ((fg || nr) && window->extent.width == output->Width && window->extent.height == output->Height) {
+      if ((fg || nr || mixed_prefix) && window->extent.width == output->Width && window->extent.height == output->Height) {
         ++matching_outputs;
         const auto route = window->Output();
-        if (route.dxgi && ((fg && route.fg) || (nr && route.video))) {
+        if ((route.dxgi && ((fg && route.fg) || (nr && route.video)))
+            || (mixed_prefix && window->CanPresentNr())) {
           owner = window;
         }
       }
@@ -119,12 +349,13 @@ inline uint32_t RecordNativePresentGuides(
     // A retired window can outlive its borrowed DXGI presenter. Read the
     // installed route while the registry still protects that presenter.
     has_owner = owner != nullptr && owner->device.game_queue != VK_NULL_HANDLE
-        && ((nr && owner->CanPresentNr()) || (fg && owner->Output().fg) || (dlaa && owner->dlaa_color));
+        && (((nr || mixed_prefix) && owner->CanPresentNr()) || (fg && owner->Output().fg) || (dlaa && owner->dlaa_color));
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   diagnose_depth(has_owner);
 #endif
   if (!has_owner) return 0;
+  if (mixed_prefix) EnsureMixedColorObservers(api);
   std::shared_lock calls(owner->calls);
   if (!owner->accepting) return 0;
   // Sub-view output must never supply whole-window motion or depth.
@@ -165,9 +396,25 @@ inline uint32_t RecordNativePresentGuides(
   record.acquire = slot->acquire_id;
   record.intermediate = intermediate;
   record.guides = {};
+  record.mixed_prefix.reset();
+  record.prefix_color = VK_NULL_HANDLE;
+  record.prefix_color_live.reset();
+  if (mixed_prefix) {
+    record.mixed_prefix = *prefix;
+    record.prefix_color = output->Image;
+    record.prefix_color_live = std::make_shared<std::atomic_bool>(true);
+    {
+      std::lock_guard lifetimes(mixed_color_lifetimes_mutex);
+      auto& entries = mixed_color_lifetimes[native][output->Image];
+      std::erase_if(entries, [](const auto& ref) { return ref.expired(); });
+      entries.emplace_back(record.prefix_color_live);
+    }
+    mixed_color_configuration.store(prefix->configuration, std::memory_order_release);
+  }
   record.proof = std::make_shared<GuideSubmitProof>();
   record.proof->expected = owner->device.game_queue;
   guide_submissions.Register(commands, record.proof);
+  if (!fg && !nr && !dlaa) return 0;
   const auto snapshot = [&](const NVSDK_NGX_ImageViewInfo_VK* input, uint32_t index, uint32_t x, uint32_t y,
                              uint32_t width, uint32_t height) {
     if (input == nullptr || width == 0 || height == 0 || x > input->Width || width > input->Width - x

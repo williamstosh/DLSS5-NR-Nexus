@@ -225,7 +225,43 @@ int main() {
   check(capability::Query(vulkan).configuration.reason == capability::Reason::BACKEND_UNSUPPORTED,
         "Vulkan manual sizes do not permit Render");
   vulkan.plan = stage::Build({.pass_count = 2, .stages = {3u}});
-  check(!capability::Query(vulkan).CanSubmit(), "Vulkan manual sizes do not permit mixed stages");
+  check(!capability::Query(vulkan).CanSubmit(), "A planner-rejected mixed route cannot be revived by manual sizes.");
+  for (uint32_t count = 2; count <= 4; ++count) {
+    for (uint32_t split = 1; split < count; ++split) {
+      auto mixed = vulkan;
+      stage::Configuration config{.pass_count = count};
+      config.stages[split - 1] = 3;
+      mixed.plan = stage::Build(config, {.mixed_dx12 = false, .mixed_vulkan = true});
+      mixed.vulkan_present_route = true;
+      mixed.fg = capability::Fg::OFF;
+      mixed.geometry[static_cast<unsigned>(stage::Stage::UPSCALED)] = {.reference_width = 3840, .reference_height = 2160};
+      mixed.geometry[static_cast<unsigned>(stage::Stage::PRESENT)] = {.reference_width = 2560, .reference_height = 1440};
+      const auto pending = capability::Query(mixed);
+      check(pending.CanSubmit() && !pending.execution_proven && pending.group_count == 2
+                && pending.groups[0].CanSubmit() && pending.groups[1].status == capability::Status::NEEDS_PROOF
+                && pending.groups[1].reason == capability::Reason::B1_FRAME_PROOF_REQUIRED
+                && pending.groups[1].pass == split,
+            "Vulkan mixed configuration is eligible without claiming a current frame proof");
+      mixed.b1_frame_proven = true;
+      const auto proven = capability::Query(mixed);
+      check(proven.CanSubmit() && proven.groups[1].CanSubmit() && !proven.execution_proven,
+            "An explicit per-frame prefix proof admits the suffix but is not completed execution");
+      mixed.b1_frame_proven = false;
+      for (const auto fg : {capability::Fg::ON, capability::Fg::UNKNOWN}) {
+        mixed.fg = fg;
+        mixed.fg_owns_input = true;
+        check(capability::Query(mixed).configuration.reason == capability::Reason::FG_OWNS_INPUT,
+              "Vulkan mixed path refuses an FG-owned input");
+      }
+      mixed.fg = capability::Fg::ON;
+      mixed.fg_owns_input = false;
+      check(capability::Query(mixed).configuration.reason == capability::Reason::FG_OWNS_INPUT,
+            "Vulkan mixed path refuses a declared native FG On");
+      mixed.fg = capability::Fg::OFF;
+      mixed.vulkan_present_route = false;
+      check(!capability::Query(mixed).CanSubmit(), "Vulkan mixed path requires a real Present route");
+    }
+  }
 
   capability::Input streamline{
       .api = capability::Api::DX12,

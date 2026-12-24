@@ -3688,6 +3688,7 @@ inline stage_plan::Capabilities CurrentStageCapabilities(capability::Api api, bo
           || (experimental_present_chain.load() && (fg::xefg::Enabled() || mixed_present_fg_seen.load() || native_fg_owns.load()
               || native_fg_declaration.load() == NativeFgDeclaration::kOn)),
       .mixed_present_dx12 = experimental_present_chain.load() && !D3D11OnlySession(),
+      .mixed_vulkan = api == capability::Api::VULKAN,
   };
 }
 
@@ -36152,7 +36153,7 @@ inline capability::Result QueryConfigurationCapability(const presets::Json& valu
   if (input.api == capability::Api::VULKAN) {
     input.geometry = {};
     if (vulkan_configuration.recorded_passes != 0) {
-      input.geometry[static_cast<size_t>(stage_plan::Stage::UPSCALED)] = {
+      input.geometry[static_cast<size_t>(vulkan_configuration.group.stage)] = {
           .reference_width = vulkan_configuration.geometry.reference_width,
           .reference_height = vulkan_configuration.geometry.reference_height};
     }

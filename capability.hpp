@@ -288,9 +288,13 @@ inline Result Query(const Input& input) {
     covered += group.count;
   }
   if (covered != plan.pass_count) return reject(Status::UNSUPPORTED, Reason::INVALID_PLAN);
-  if (native_vk && (plan.mixed || (plan.groups[0].stage != stage_plan::Stage::UPSCALED
-      && (plan.groups[0].stage != stage_plan::Stage::PRESENT || !input.vulkan_present_route)))) {
-    return reject(Status::UNSUPPORTED, Reason::BACKEND_UNSUPPORTED);
+  if (native_vk) {
+    for (uint32_t index = 0; index < plan.group_count; ++index) {
+      if (plan.groups[index].stage == stage_plan::Stage::RENDER
+          || (plan.groups[index].stage == stage_plan::Stage::PRESENT && !input.vulkan_present_route)) {
+        return reject(Status::UNSUPPORTED, Reason::BACKEND_UNSUPPORTED, plan.groups[index].begin, index);
+      }
+    }
   }
   if (streamline && (plan.mixed || plan.groups[0].stage == stage_plan::Stage::RENDER)) {
     return reject(Status::UNSUPPORTED, Reason::BACKEND_UNSUPPORTED);
@@ -310,7 +314,8 @@ inline Result Query(const Input& input) {
   if (plan.mixed && input.fg_owns_input) return reject(Status::UNSUPPORTED, Reason::FG_OWNS_INPUT);
   const auto present = plan.At(stage_plan::Stage::PRESENT);
   const bool b1 = mixed && present.count != 0;
-  if (b1 && (!native_dx12 || plan.pass_count != 2 || plan.groups[0].stage != stage_plan::Stage::UPSCALED)) {
+  if (b1 && ((!native_dx12 && !native_vk) || (!native_vk && plan.pass_count != 2)
+      || plan.groups[0].stage != stage_plan::Stage::UPSCALED)) {
     return reject(Status::UNSUPPORTED, Reason::BACKEND_UNSUPPORTED);
   }
   for (uint32_t pass = 0; pass < plan.pass_count; ++pass) {
@@ -328,8 +333,11 @@ inline Result Query(const Input& input) {
     if (!evaluation.decision.CanSubmit() && result.configuration.CanSubmit()) result.configuration = evaluation.decision;
   }
   result.group_count = plan.group_count;
-  if (b1) {
-    Decision decision{.pass = present.begin, .group = plan.group_count - 1};
+  if (b1 && (!native_vk || result.configuration.CanSubmit())) {
+    auto decision = native_vk ? result.groups[plan.group_count - 1]
+                              : Decision{.pass = present.begin, .group = plan.group_count - 1};
+    decision.pass = present.begin;
+    decision.group = plan.group_count - 1;
     if (input.fg_owns_input || input.xefg_enabled || input.auto_fg_fallback || input.fg == Fg::ON) {
       decision.status = Status::UNSUPPORTED;
       decision.reason = Reason::FG_OWNS_INPUT;
@@ -338,7 +346,11 @@ inline Result Query(const Input& input) {
       decision.reason = Reason::B1_FRAME_PROOF_REQUIRED;
     }
     result.groups[decision.group] = decision;
-    if (!decision.CanSubmit()) result.configuration = decision;
+    // Vulkan admits the configuration before its first mixed frame. The
+    // Present executor must still prove the prefix for each acquisition.
+    if (!decision.CanSubmit() && !(native_vk && decision.reason == Reason::B1_FRAME_PROOF_REQUIRED)) {
+      result.configuration = decision;
+    }
   }
   result.execution_proven = result.CanSubmit() && input.current_execution_proven;
   return result;

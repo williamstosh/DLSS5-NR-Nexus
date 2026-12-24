@@ -29,6 +29,7 @@ struct Capabilities {
   bool present_available = true;
   bool fg_owns_input = false;
   bool mixed_present_dx12 = false;
+  bool mixed_vulkan = false;
 };
 
 struct Group {
@@ -66,7 +67,7 @@ inline constexpr const char* ReasonText(Reason reason) {
   switch (reason) {
     case Reason::NONE: return "Requested stages available";
     case Reason::BACKWARD_STAGE: return "A later pass cannot run at an earlier stage";
-    case Reason::UNSUPPORTED_BACKEND: return "Cross-stage passes require native DX11/DX12 DLSS SR/DLAA";
+    case Reason::UNSUPPORTED_BACKEND: return "Cross-stage passes require a compatible native SR path";
     case Reason::MIXED_PRESENT: return "Cross-stage Present execution is not validated";
     case Reason::FG_OWNS_INPUT: return "Frame generation owns the NR input path";
     case Reason::RR_AFTER: return "Ray Reconstruction runs Render passes after upscaling";
@@ -104,7 +105,7 @@ inline Plan Build(const Configuration& config, const Capabilities& caps = {}) {
   }
   if (!plan.valid) return plan;
   if (plan.mixed) {
-    if (!caps.mixed_dx12 && !caps.mixed_dx11) {
+    if (!caps.mixed_dx12 && !caps.mixed_dx11 && !caps.mixed_vulkan) {
       plan.reason = Reason::UNSUPPORTED_BACKEND;
     } else if (plan.requested[plan.pass_count - 1] == Stage::PRESENT) {
       // B1 is an opt-in two-pass SR/DLAA route. Per-frame source and queue
@@ -112,13 +113,16 @@ inline Plan Build(const Configuration& config, const Capabilities& caps = {}) {
       const bool b1 = caps.mixed_present_dx12 && caps.mixed_dx12
           && caps.present_available && !caps.ray_reconstruction
           && plan.pass_count == 2 && plan.requested[0] == Stage::UPSCALED;
-      if (b1) {
+      const bool vulkan = caps.mixed_vulkan && caps.present_available && plan.requested[0] == Stage::UPSCALED;
+      if (b1 || vulkan) {
         if (caps.fg_owns_input) {
           plan.reason = Reason::FG_OWNS_INPUT;
         }
       } else {
         plan.reason = Reason::MIXED_PRESENT;
       }
+    } else if (caps.mixed_vulkan && !caps.mixed_dx12 && !caps.mixed_dx11) {
+      plan.reason = Reason::UNSUPPORTED_BACKEND;
     } else if (caps.fg_owns_input) {
       plan.reason = Reason::FG_OWNS_INPUT;
     }
@@ -162,7 +166,7 @@ inline Configuration ProposeStageTail(const Configuration& before, Configuration
       candidate.stages[index - 1] = remaining % 4;
       remaining /= 4;
     }
-    const auto plan = Build(candidate, {.mixed_present_dx12 = true});
+    const auto plan = Build(candidate, {.mixed_present_dx12 = true, .mixed_vulkan = true});
     if (!plan.valid) continue;
     std::array<uint32_t, 3> score{};
     for (uint32_t index = first; index < config.pass_count; ++index) {

@@ -1782,7 +1782,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   addon::vk::native_wsi_queues.erase(context.queue);
 }
 
-void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool foveated_monitor = false) {
+void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool foveated_monitor = false, bool mixed = false) {
   using namespace reshade::api;
   using renodx::addons::dlss5::NrDeclineReason;
   using renodx::addons::dlss5::RuntimeLock;
@@ -1867,7 +1867,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       .release = ReleaseRecoveryFeature, .shutdown = [](VkDevice) { return NVSDK_NGX_Result_Success; },
       .device = context.device};
   renodx::addons::dlss5::bridge::OwnedParameters parameters;
-  const auto source_feature = (hdr_zero_prefix || foveated ? addon::kFeatureDlss : addon::kFeatureDlssd);
+  const auto source_feature = (hdr_zero_prefix || foveated || mixed ? addon::kFeatureDlss : addon::kFeatureDlssd);
   if (foveated) {
     addon::hook_point = addon::kHookUpscaled;
     addon::nr_follow_input_res = true;
@@ -2015,6 +2015,283 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       command_list.barrier(1, &guide->image, &copy_dest, &sampled);
     }
     SubmitAndWait(context);
+
+    if (mixed) {
+      // Use the same physical image for the real SR color and the simulated
+      // acquired Present slot. No WSI surface is required in this fixture.
+      addon::stack_passes = 2;
+      addon::hook_point = addon::kHookUpscaled;
+      addon::pass_stage[0] = 3u;
+      addon::nr_resolution_scale = .75f;
+      addon::pass_resolution_mode[0] = 2u;
+      addon::pass_resolution_scale[0] = .5f;
+      addon::direct_runtime_requirements.file_version = "310.9.16.0";
+      addon::direct_runtime_requirements.dual_models = true;
+      addon::preset = 1u;
+      addon::pass_preset[0] = 2u;
+      addon::intensity = .35f;
+      addon::pass_intensity[0] = .85f;
+      addon::transfer_strength = 1.f;
+      addon::color_strength = 1.f;
+      addon::pass_transfer_strength[0] = 1.f;
+      addon::pass_color_strength[0] = 1.f;
+      mock.observe_spatial = true;
+
+      const auto plan = stage_plan::Build({.pass_count = 2, .hook_point = 0, .stages = {3u, 0u, 0u}},
+          {.present_available = true, .mixed_vulkan = true});
+      Check(plan.valid && plan.mixed && plan.At(stage_plan::Stage::UPSCALED).count == 1
+                && plan.At(stage_plan::Stage::PRESENT).begin == 1,
+            "Vulkan mixed stage plan preserves logical pass order");
+      capability::Input prefix{
+          .api = capability::Api::VULKAN, .backend = capability::Backend::NATIVE,
+          .plan = plan, .main_resolution = {.follow_input = false, .scale = .75f},
+          .mode = capability::GeometryMode::EXECUTION};
+      prefix.resolutions[0] = {.mode = 2u, .scale = .5f};
+      auto suffix = prefix;
+      suffix.vulkan_present_route = true;
+      const auto configuration = addon::configuration_generation.load();
+      const auto* tail_key = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xF180002});
+      auto& tail_source = addon::vk::features[tail_key];
+      tail_source.id = addon::kFeatureDlss;
+      tail_source.device = &device;
+      addon::vk::PresentSlot slot;
+      slot.image = mock.game_output;
+      slot.acquire_id = 1;
+
+      const auto group = [&](const NVSDK_NGX_Handle* source, const capability::Input& input,
+                             bool clear, addon::vk::NrGroupReceipt* receipt, uint64_t expected_configuration) {
+        mock.evaluates.clear();
+        mock.present_test_red = input.vulkan_present_route ? .8f : .3f;
+        if (clear) {
+          command_list.barrier(1, &output.image, &storage, &copy_dest);
+          command_list.clear_unordered_access_view_float(output.view, game_clear, 0, nullptr);
+          command_list.barrier(1, &output.image, &copy_dest, &storage);
+        }
+        return addon::vk::ProcessNr(context.command_buffer, source, &parameters, input, &command_list,
+            {.width = width, .height = height, .depth = addon::vk::PresentGuideEvidence::Depth::NATIVE},
+            nullptr, receipt, expected_configuration);
+      };
+      const auto read_pixels = [&] {
+        command_list.barrier(1, &output.image, &storage, &copy_source);
+        const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                       .imageExtent = {width, height, 1}};
+        context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(
+            context.command_buffer, mock.game_output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
+        command_list.barrier(1, &output.image, &copy_source, &storage);
+      };
+      // Warm the real prefix slot; the first frame only creates the model.
+      begin_frame();
+      ++feature.ngx.sr_sequence;
+      addon::vk::NrGroupReceipt receipt;
+      Check(group(owner, prefix, true, &receipt, configuration) == NrDeclineReason::kSlotWarmupMaturation
+                && receipt.completed_passes == 0,
+            "warmup does not publish a completed mixed prefix");
+      SubmitAndWait(context);
+
+      begin_frame();
+      ++feature.ngx.sr_sequence;
+      Check(group(owner, prefix, true, &receipt, configuration) == NrDeclineReason::kCount
+                && receipt.completed_passes == 1 && receipt.configuration == configuration
+                && receipt.source_generation == feature.ngx.source_generation
+                && receipt.source_sequence == feature.ngx.sr_sequence
+                && mock.evaluates.size() == 1 && mock.last_grid == capability::Size{12, 12}
+                && feature.slots[0].nr_preset == 1u
+                && std::abs(feature.slots[0].model_intensity_sent - .35f) < .001f,
+            "actual After SR prefix evaluates logical Pass 1 settings and returns its completed receipt");
+      read_pixels();
+      auto record = std::make_unique<addon::vk::PresentNativeRecording>();
+      record->api = &device;
+      record->acquire = slot.acquire_id;
+      record->prefix_color = slot.image;
+      record->mixed_prefix = receipt;
+      record->proof = std::make_shared<addon::vk::GuideSubmitProof>();
+      record->proof->expected = context.queue;
+      addon::vk::guide_submissions.Register(context.command_buffer, record->proof);
+      const auto* original_record = record.get();
+      slot.native_guides.emplace_back(std::move(record));
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr,
+            "complete CPU recording without submission does not authorize the suffix");
+      addon::vk::guide_submissions.Submitted(VK_NULL_HANDLE, context.command_buffer);
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr,
+            "a different physical queue cannot publish the prefix");
+      SubmitAndWait(context);
+      addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+      Check(!unchanged_output() && addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == original_record,
+            "actual accepted queue submit publishes the full edited prefix for this acquisition");
+      const std::vector<uint8_t> prefix_pixels(pixels, pixels + output_size);
+
+      slot.acquire_id = 2;
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr, "different acquisition rejects prefix");
+      slot.acquire_id = 1;
+      auto& current = *slot.native_guides.front();
+      current.intermediate = true;
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr, "offscreen guess rejects prefix");
+      current.intermediate = false;
+      current.prefix_color = VK_NULL_HANDLE;
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr, "different color rejects prefix");
+      current.prefix_color = slot.image;
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration + 1, 1) == nullptr
+                && addon::vk::SubmittedMixedPrefix(slot, configuration, 2) == nullptr,
+            "configuration or completed pass count mismatch rejects prefix");
+      slot.presented_acquire = slot.acquire_id;
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr, "consumed acquisition rejects prefix");
+      slot.presented_acquire = 0;
+
+      // The simulated Present owner consumes exactly this submitted prefix.
+      // Warm its independent model and then execute the logical Pass 2 on the
+      // same full image, without reinitializing the color.
+      begin_frame();
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) != nullptr
+                && group(tail_key, suffix, false, nullptr, configuration) == NrDeclineReason::kSlotWarmupMaturation,
+            "proved prefix authorizes only Present model maturation");
+      SubmitAndWait(context);
+      begin_frame();
+      Check(group(tail_key, suffix, false, nullptr, configuration + 1) == NrDeclineReason::kStagePlanUnavailable
+                && mock.evaluates.empty(),
+            "stale configuration cannot record the Present suffix");
+      read_pixels();
+      SubmitAndWait(context);
+      Check(std::memcmp(pixels, prefix_pixels.data(), output_size) == 0,
+            "invalid suffix leaves the previously edited prefix untouched");
+
+      begin_frame();
+      const auto tail_result = group(tail_key, suffix, false, nullptr, configuration);
+      std::cout << "mixed suffix decline=" << static_cast<int>(tail_result)
+                << " evaluates=" << mock.evaluates.size()
+                << " grid=" << mock.last_grid.width << 'x' << mock.last_grid.height
+                << " preset=" << tail_source.slots[0].nr_preset
+                << " intensity=" << tail_source.slots[0].model_intensity_sent << '\n';
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) != nullptr
+                && tail_result == NrDeclineReason::kCount
+                && mock.evaluates.size() == 1 && mock.last_grid == capability::Size{8, 8}
+                && tail_source.slots[0].nr_preset == 2u
+                && std::abs(tail_source.slots[0].model_intensity_sent - .85f) < .001f,
+            "actual Present suffix evaluates logical Pass 2 grid, preset and intensity");
+      read_pixels();
+      SubmitAndWait(context);
+      Check(std::memcmp(pixels, prefix_pixels.data(), output_size) != 0
+                && std::memcmp(pixels, pixels + output_size - pixel_size, pixel_size) == 0,
+            "suffix edits the existing prefix and writes the entire full-resolution image");
+      // Exercise the real post-record transfer observer with actual Vulkan
+      // images and commands. Only the WSI identity/acquisition is simulated.
+      auto target = make_image(format::r8g8b8a8_unorm, VK_FORMAT_R8G8B8A8_UNORM, true);
+      auto other = make_image(format::r8g8b8a8_unorm, VK_FORMAT_R8G8B8A8_UNORM, true);
+      auto window = std::make_shared<addon::vk::PresentWindow>();
+      window->device.device = context.device;
+      window->device.game_queue = context.queue;
+      window->device.device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+      window->identity.native = vk_test::NativeHandle<VkSwapchainKHR>(uintptr_t{0xF18003});
+      window->extent = {width, height};
+      auto& transferred = window->images.emplace_back();
+      transferred.image = target.ngx.Resource.ImageViewInfo.Image;
+      transferred.acquire_id = 42;
+      addon::vk::present_windows.windows.emplace(window->identity.native, window);
+      addon::vk::mixed_color_configuration.store(configuration);
+      const auto release_transfer_resources = [&] {
+        addon::vk::mixed_color_configuration.store(UINT64_MAX);
+        addon::vk::present_windows.windows.erase(window->identity.native);
+        window.reset();
+        for (const auto* image : {&target, &other}) {
+          device.destroy_resource_view(image->view);
+          device.destroy_resource(image->image);
+        }
+      };
+
+      try {
+        begin_frame();
+        command_list.barrier(1, &target.image, &undefined, &storage);
+        command_list.barrier(1, &other.image, &undefined, &copy_dest);
+        const float other_color[]{.9f, .1f, .7f, 1.f};
+        command_list.clear_unordered_access_view_float(other.view, other_color, 0, nullptr);
+        command_list.barrier(1, &other.image, &copy_dest, &storage);
+        ++feature.ngx.sr_sequence;
+        Check(group(owner, prefix, true, &receipt, configuration) == NrDeclineReason::kCount
+                  && receipt.completed_passes == 1, "record actual offscreen mixed prefix");
+        read_pixels();
+        auto color_record = std::make_unique<addon::vk::PresentNativeRecording>();
+        color_record->api = &device;
+        color_record->acquire = transferred.acquire_id;
+        color_record->intermediate = true;
+        color_record->prefix_color = mock.game_output;
+        color_record->prefix_color_live = std::make_shared<std::atomic_bool>(true);
+        color_record->mixed_prefix = receipt;
+        color_record->proof = std::make_shared<addon::vk::GuideSubmitProof>();
+        color_record->proof->expected = context.queue;
+        addon::vk::guide_submissions.Register(context.command_buffer, color_record->proof);
+        auto* offscreen_prefix = color_record.get();
+        transferred.native_guides.push_back(std::move(color_record));
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        const std::vector<uint8_t> offscreen_pixels(pixels, pixels + output_size);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
+              "submitted offscreen prefix without a color transfer cannot authorize the suffix");
+
+        const auto copy_color = [&](const Image& source) {
+          command_list.barrier(1, &source.image, &storage, &copy_source);
+          command_list.barrier(1, &target.image, &storage, &copy_dest);
+          const VkImageCopy region{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                  .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                  .extent = {width, height, 1}};
+          const auto native_source = source.ngx.Resource.ImageViewInfo.Image;
+          context.DeviceProc<PFN_vkCmdCopyImage>("vkCmdCopyImage")(context.command_buffer,
+              native_source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, transferred.image,
+              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+          addon::vk::ObserveMixedCopyRegions(context.command_buffer, native_source, transferred.image, 1, &region);
+          command_list.barrier(1, &source.image, &copy_source, &storage);
+          command_list.barrier(1, &target.image, &copy_dest, &storage);
+        };
+        begin_frame();
+        copy_color(output);
+        Check(transferred.mixed_transfers.size() == 1
+                  && transferred.mixed_transfers.back().prefixes.size() == 1
+                  && addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
+              "real recorded whole-color copy is not a submitted proof");
+        const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                       .imageExtent = {width, height, 1}};
+        command_list.barrier(1, &target.image, &storage, &copy_source);
+        context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+            transferred.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
+        command_list.barrier(1, &target.image, &copy_source, &storage);
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == offscreen_prefix
+                  && std::memcmp(pixels, offscreen_pixels.data(), output_size) == 0,
+              "actual full-color GPU copy and queue receipt deliver the exact offscreen prefix");
+
+        begin_frame();
+        copy_color(other);
+        Check(transferred.mixed_transfers.back().prefixes.empty(),
+              "whole copy from unrelated color does not inherit the prefix");
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
+              "later unrelated submitted full-color copy supersedes earlier prefix delivery");
+
+        begin_frame();
+        offscreen_prefix->proof = std::make_shared<addon::vk::GuideSubmitProof>();
+        offscreen_prefix->proof->expected = context.queue;
+        copy_color(output);
+        ++feature.ngx.sr_sequence;
+        Check(group(owner, prefix, true, &receipt, configuration) == NrDeclineReason::kCount,
+              "actual newer prefix is intentionally recorded after the copy");
+        offscreen_prefix->mixed_prefix = receipt;
+        addon::vk::guide_submissions.Register(context.command_buffer, offscreen_prefix->proof);
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
+              "submitted transfer before its proposed prefix is rejected");
+        release_transfer_resources();
+      } catch (...) {
+        release_transfer_resources();
+        throw;
+      }
+
+      cleanup();
+      std::cout << "PASS NATIVE_GPU+MOCK Vulkan mixed AfterSR->Present groups 12x12 + 8x8, actual output 16x16;"
+                   " same-color/acquire/config/queue receipt, whole-copy ordering, overwrite and logical-pass settings;"
+                   " simulated WSI slot\n";
+      return;
+    }
 
     if (foveated) {
       auto queue_owner = std::make_shared<addon::vk::NativeWsiDevice>();
@@ -2728,6 +3005,8 @@ int wmain(int argc, wchar_t** argv) {
       RunEvaluateRecovery(false, true);
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--foveated-upscaled-monitor") {
       RunEvaluateRecovery(false, true, true);
+    } else if (argc == 2 && std::wstring_view(argv[1]) == L"--mixed-present") {
+      RunEvaluateRecovery(false, false, false, true);
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--present-fx") {
       RunPresentFxMarker(VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
       RunPresentFxMarker(VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);

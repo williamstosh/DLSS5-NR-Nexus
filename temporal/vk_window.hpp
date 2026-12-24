@@ -68,6 +68,9 @@ struct PresentNativeRecording {
   std::shared_ptr<GuideSubmitProof> proof;
   uint64_t acquire = 0;
   bool intermediate = false;
+  std::optional<NrGroupReceipt> mixed_prefix;
+  VkImage prefix_color = VK_NULL_HANDLE;
+  std::shared_ptr<std::atomic_bool> prefix_color_live;
   std::array<reshade::api::resource, 2> buffers{};
   std::array<uint64_t, 2> capacity{};
   vulkan_backend::NativeGuides guides;
@@ -81,8 +84,15 @@ struct PresentNativeRecording {
   }
 };
 
+struct MixedColorTransfer {
+  uint64_t acquire = 0, configuration = 0;
+  std::shared_ptr<GuideSubmitProof> proof;
+  std::vector<std::shared_ptr<GuideSubmitProof>> prefixes;
+};
+
 struct PresentSlot {
   std::vector<std::unique_ptr<PresentNativeRecording>> native_guides;
+  std::vector<MixedColorTransfer> mixed_transfers;
   VkImage image = VK_NULL_HANDLE;
   VkSemaphore gate = VK_NULL_HANDLE;
   VkSemaphore host_gate = VK_NULL_HANDLE;
@@ -90,6 +100,46 @@ struct PresentSlot {
   uint64_t acquire_id = 0;
   uint64_t presented_acquire = 0;
 };
+
+// The caller protects native_guides with the window's mutex. Only a direct
+// write to this acquisition or a submitted whole-color transfer from that
+// exact prefix qualifies. A later unrelated whole write supersedes it.
+inline const PresentNativeRecording* SubmittedMixedPrefix(const PresentSlot& slot,
+    uint64_t configuration, uint32_t required_passes) {
+  if (slot.acquire_id == 0 || slot.acquire_id == slot.presented_acquire) return nullptr;
+  const MixedColorTransfer* newest_transfer = nullptr;
+  uint64_t transfer_submit = 0;
+  for (const auto& transfer : slot.mixed_transfers) {
+    if (transfer.acquire != slot.acquire_id || transfer.configuration != configuration) continue;
+    const auto submitted = transfer.proof->latest.load(std::memory_order_acquire);
+    if (submitted > transfer_submit) {
+      newest_transfer = &transfer;
+      transfer_submit = submitted;
+    }
+  }
+  const PresentNativeRecording* newest = nullptr;
+  uint64_t newest_delivery = 0, newest_prefix = 0;
+  for (const auto& record : slot.native_guides) {
+    if (record->acquire != slot.acquire_id || !record->mixed_prefix || record->mixed_prefix->configuration != configuration
+        || record->mixed_prefix->completed_passes != required_passes
+        || record->mixed_prefix->source_generation == 0 || record->mixed_prefix->source_sequence == 0) continue;
+    const auto submitted = record->proof->latest.load(std::memory_order_acquire);
+    if (submitted == 0) continue;
+    uint64_t delivery = 0;
+    if (!record->intermediate && record->prefix_color == slot.image && submitted > transfer_submit) {
+      delivery = submitted;
+    } else if (newest_transfer != nullptr && transfer_submit > submitted
+        && std::ranges::find(newest_transfer->prefixes, record->proof) != newest_transfer->prefixes.end()) {
+      delivery = transfer_submit;
+    }
+    if (delivery != 0 && (delivery > newest_delivery || (delivery == newest_delivery && submitted > newest_prefix))) {
+      newest = record.get();
+      newest_delivery = delivery;
+      newest_prefix = submitted;
+    }
+  }
+  return newest;
+}
 
 struct PresentNvofReceipt {
   temporal_backend::NvofOutcomeDx12 outcome;
@@ -580,7 +630,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     bool native_motion, vulkan_backend::DepthSource produced_depth, bool use_depth_plane, bool before_host_flush,
     temporal_backend::MotionSourceDx12 estimated_source,
     const temporal_backend::AmdAnalysisUse& amd_analysis, bool guides_submitted,
-    std::shared_ptr<look::ColorDelivery>* output_look_delivery) {
+    std::shared_ptr<look::ColorDelivery>* output_look_delivery, uint64_t expected_configuration = 0) {
   using namespace reshade::api;
   auto* command = queue->get_immediate_command_list();
   if (command == nullptr) return false;
@@ -717,7 +767,8 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth,
       .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame,
       .look_source = look_source, .look_queue = source.queue, .look_motion = guides.motion,
-      .look_origin = look_origin, .look_delivery = &look_delivery}, &evaluated_model);
+      .look_origin = look_origin, .look_delivery = &look_delivery}, &evaluated_model, nullptr,
+      expected_configuration);
   if (result == NrDeclineReason::kCount) {
     const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};
     command->barrier(2, images, input, write_back);
@@ -1134,7 +1185,7 @@ struct PreparedPresent {
     nr_edited = RecordPresentNr(window, queue, color, request.use_guides ? guides.guides : vulkan_backend::Guides{},
         request.plan, request.use_guides && guides.native_motion, guides.depth.source, request.use_depth_plane,
         before_host_flush, guides.motion_source, guides.amd_analysis, request.use_guides && guides.guides_submitted,
-        &look_delivery);
+        &look_delivery, request.plan.mixed ? request.configuration : 0);
   }
 };
 
@@ -1158,15 +1209,27 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
     for (uint32_t pass = 0; pass < kMaxNrPasses - 1; ++pass) {
       config.stages[pass] = pass_stage[pass].load();
     }
-    plan = stage_plan::Build(config, {.mixed_dx12 = false, .present_available = true});
+    plan = stage_plan::Build(config, {.mixed_dx12 = false, .present_available = true,
+                                       .fg_owns_input = fg, .mixed_vulkan = true});
+  }
+  const auto present_group = plan.At(stage_plan::Stage::PRESENT);
+  const bool mixed_present = plan.valid && plan.mixed && present_group.count != 0;
+  std::optional<vulkan_backend::NativeGuides> mixed_guides;
+  if (mixed_present) {
+    std::shared_lock lock(window->native_guides_mutex);
+    const auto* record = SubmittedMixedPrefix(slot, configuration, plan.At(stage_plan::Stage::UPSCALED).count);
+    if (record != nullptr) mixed_guides = record->guides;
   }
   const bool video_nr = active && window->Output().video && video::OwnsNr();
   const auto guide_policy = (video_nr ? video::GuideMode() : present_guides.load(std::memory_order_relaxed));
   const bool optional_guides = guide_policy == kPresentGuidesOptional;
   const bool require_native = guide_policy == kPresentGuidesRequired;
-  const bool nr = active && (video_nr ? optional_guides || require_native : window->nr_capable)
-      && enabled.load(std::memory_order_relaxed) && !NrYieldsToForeign() && plan.valid
-      && plan.group_count == 1 && plan.groups[0].stage == stage_plan::Stage::PRESENT;
+  const bool nr_requested = active && (video_nr ? optional_guides || require_native : window->nr_capable)
+      && enabled.load(std::memory_order_relaxed) && !NrYieldsToForeign() && plan.valid && present_group.count != 0;
+  const bool nr = nr_requested && (!mixed_present || mixed_guides.has_value());
+  if (nr_requested && mixed_present && !mixed_guides.has_value()) {
+    CountNrDecline(NrDeclineReason::kStagePredecessorIncomplete);
+  }
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const auto api = host_queue != nullptr ? host_queue->get_device() : nullptr;
   const bool dlaa_requested = active && allow_estimation && EffectiveNativeDlaaEnabled();
@@ -1238,7 +1301,10 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       const auto& region = pair.current.region;
       const bool full_view = region.x == 0 && region.y == 0
           && region.width == window->extent.width && region.height == window->extent.height;
-      if (full_view && (fg_guides || (nr && (optional_guides || require_native)) || dlaa_estimate_allowed)) {
+      if (full_view && mixed_guides.has_value() && nr && !resolved.associated) {
+        native = *mixed_guides;
+      } else if (full_view
+          && (fg_guides || (!mixed_present && nr && (optional_guides || require_native)) || dlaa_estimate_allowed)) {
         std::shared_lock lock(window->native_guides_mutex);
         uint64_t newest = 0;
         const PresentNativeRecording* scene = nullptr;
@@ -1451,7 +1517,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       prepared.waits_consumed = waits_consumed;
       prepared.nvof_requested = static_cast<bool>(nvof);
       prepared.fg_requested = fg;
-      if (nr && !video_nr && (!require_native || (receipt.native_motion && receipt.guides.motion_ready))) {
+      if (nr && !video_nr && (!mixed_present || (full_view && !resolved.associated))
+          && (!require_native || (receipt.native_motion && receipt.guides.motion_ready))) {
         present_frames_seen.fetch_add(1, std::memory_order_relaxed);
         auto& pending = prepared.pending_nr.emplace(PreparedPresent::NrRequest{
             .plan = plan, .use_guides = nr_guides, .use_depth_plane = optional_guides || require_native,
@@ -1955,6 +2022,7 @@ inline VkResult AcquireTemporalImage(PresentWindow* window, uint64_t timeout, Vk
     {
       std::unique_lock lock(window->native_guides_mutex);
       slot.acquire_id = ++window->acquisitions;
+      slot.mixed_transfers.clear();
     }
     if ((slot.delivered == VK_NULL_HANDLE || slot.gate == VK_NULL_HANDLE) && window->module != nullptr) {
       const auto create = reinterpret_cast<PFN_vkCreateSemaphore>(window->device.device_proc(window->device.device, "vkCreateSemaphore"));

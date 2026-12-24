@@ -443,7 +443,8 @@ int main() {
         const bool supported = runtime == capability::Runtime::AVAILABLE
             && ((api == capability::Api::DX12 && (backend == capability::Backend::NATIVE
                     || backend == capability::Backend::STREAMLINE_FALLBACK))
-                || (api == capability::Api::DX11 && backend == capability::Backend::DX11_BRIDGE));
+                || (api == capability::Api::DX11 && backend == capability::Backend::DX11_BRIDGE)
+                || (api == capability::Api::VULKAN && backend == capability::Backend::NATIVE));
         check(queried.CanSubmit() == supported, "unknown/unavailable/mismatched backend cannot admit new independent modes");
         check(capability_input.api == saved.api && capability_input.backend == saved.backend
                   && capability_input.runtime == saved.runtime && capability_input.plan.requested == saved.plan.requested
@@ -458,12 +459,34 @@ int main() {
   capability_input.resolutions[0].mode = 0;
   check(capability::Query(capability_input).CanSubmit(), "Vulkan legacy inherited single-stage path is preserved");
   capability_input.main_resolution.scale = .67f;
-  check(!capability::Query(capability_input).CanSubmit(), "Vulkan cannot advertise unimplemented base working-size scaling");
+  check(capability::Query(capability_input).CanSubmit(), "Vulkan supports a manual base NR working-size scale");
   capability_input.main_resolution.scale = 1.f;
   capability_input.plan = planner::Build({.hook_point = 1});
   check(!capability::Query(capability_input).CanSubmit(), "Vulkan cannot advertise an unimplemented Render insertion point");
   capability_input.plan = planner::Build({.pass_count = 2, .hook_point = 1, .stages = {2}});
-  check(!capability::Query(capability_input).CanSubmit(), "Vulkan mixed stages remain blocked regardless of a DX12-built plan");
+  check(!capability::Query(capability_input).CanSubmit(), "Vulkan Render remains blocked regardless of a DX12-built mixed plan");
+  {
+    const planner::Capabilities vk_caps{.mixed_dx12 = false, .mixed_vulkan = true};
+    for (uint32_t count = 2; count <= 4; ++count) {
+      for (uint32_t split = 1; split < count; ++split) {
+        planner::Configuration config{.pass_count = count};
+        config.stages[split - 1] = 3;
+        const auto mixed = planner::Build(config, vk_caps);
+        check(mixed.valid && mixed.mixed && mixed.group_count == 2
+                  && mixed.At(Stage::UPSCALED).count == split && mixed.At(Stage::PRESENT).count == count - split
+                  && mixed.At(Stage::PRESENT).begin == split,
+              "Vulkan planner accepts only forward After SR / Present groups within the four-pass limit");
+        auto blocked = vk_caps;
+        blocked.fg_owns_input = true;
+        check(planner::Build(config, blocked).reason == Reason::FG_OWNS_INPUT,
+              "Vulkan mixed planner still excludes FG-owned input");
+        blocked = vk_caps;
+        blocked.present_available = false;
+        check(!planner::Build(config, blocked).valid,
+              "Vulkan mixed planner still requires a compatible Present consumer");
+      }
+    }
+  }
   capability_input = base_input;
   capability_input.plan = planner::Build({.pass_count = 2, .hook_point = 1, .stages = {2}}, {.ray_reconstruction = true});
   queried = capability::Query(capability_input);
