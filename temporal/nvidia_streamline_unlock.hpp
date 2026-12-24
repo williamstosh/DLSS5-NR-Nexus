@@ -47,8 +47,10 @@
  * Non-notification module enumeration holds a temporary loader reference;
  * loader-notification callbacks and the bounded process-lifetime fatbin
  * allocations are intentionally left as documented boundaries. Only a system
- * whose every NVIDIA CUDA device is sm_89 is armed, so RTX 50 native code and
- * pre-Ada devices are left untouched. Nothing is published into Nexus
+ * whose every NVIDIA CUDA device is sm_89 is armed: the rewrite is
+ * process-wide, so RTX 50 native code and pre-Ada devices are left untouched
+ * and mixed-CUDA systems stay inactive with the detected reason logged.
+ * Nothing is published into Nexus
  * capability reporting: the runtime itself answers slDLSSGGetState with the
  * unlocked maximum, and Nexus continues to trust only that real report.
  *
@@ -1043,12 +1045,68 @@ struct DeviceCapability {
   int minor = 0;
 };
 
-inline bool AllDevicesAreAda(const DeviceCapability* devices, size_t count) noexcept {
-  if (devices == nullptr || count == 0) return false;
+enum class DeviceListClass : uint8_t {
+  kEmpty = 0,
+  kAdaOnly,
+  kMixedAda,
+  kNonAda,
+};
+
+inline DeviceListClass ClassifyDeviceList(const DeviceCapability* devices, size_t count) noexcept {
+  if (devices == nullptr || count == 0) return DeviceListClass::kEmpty;
+  bool ada = false;
+  bool other = false;
   for (size_t index = 0; index < count; ++index) {
-    if (devices[index].major != 8 || devices[index].minor != 9) return false;
+    if (devices[index].major == 8 && devices[index].minor == 9) {
+      ada = true;
+    } else {
+      other = true;
+    }
   }
-  return true;
+  if (!ada) return DeviceListClass::kNonAda;
+  return other ? DeviceListClass::kMixedAda : DeviceListClass::kAdaOnly;
+}
+
+inline bool AllDevicesAreAda(const DeviceCapability* devices, size_t count) noexcept {
+  return ClassifyDeviceList(devices, count) == DeviceListClass::kAdaOnly;
+}
+
+enum PlatformReason : uint8_t {
+  kReasonUnavailable = 0,
+  kReasonCudaInitFailed,
+  kReasonNoDevices,
+  kReasonQueryFailed,
+  kReasonNonAda,
+  kReasonMixedAda,
+  kReasonAdaOnly,
+};
+
+inline std::atomic_uint8_t g_platform_reason{kReasonUnavailable};
+inline std::atomic_uint32_t g_platform_device_count{0};
+inline std::atomic_uint32_t g_platform_ada_count{0};
+inline std::atomic<int> g_platform_other_major{0};
+inline std::atomic<int> g_platform_other_minor{0};
+
+inline const char* PlatformReasonName(uint8_t reason) noexcept {
+  switch (reason) {
+    case kReasonAdaOnly: return "ada-only";
+    case kReasonMixedAda: return "mixed-ada-other";
+    case kReasonNonAda: return "non-ada";
+    case kReasonNoDevices: return "no-cuda-devices";
+    case kReasonCudaInitFailed: return "cuda-init-failed";
+    case kReasonQueryFailed: return "cuda-query-failed";
+    case kReasonUnavailable:
+    default: return "no-cuda-driver";
+  }
+}
+
+inline void SetPlatformDetection(uint8_t reason, uint32_t count = 0, uint32_t ada = 0,
+                                 int other_major = 0, int other_minor = 0) noexcept {
+  g_platform_reason.store(reason, std::memory_order_relaxed);
+  g_platform_device_count.store(count, std::memory_order_relaxed);
+  g_platform_ada_count.store(ada, std::memory_order_relaxed);
+  g_platform_other_major.store(other_major, std::memory_order_relaxed);
+  g_platform_other_minor.store(other_minor, std::memory_order_relaxed);
 }
 
 using CuInit = int(WINAPI*)(unsigned int);
@@ -1057,6 +1115,7 @@ using CuDeviceGet = int(WINAPI*)(int*, int);
 using CuDeviceComputeCapability = int(WINAPI*)(int*, int*, int);
 
 inline bool DetectAdaOnlyPlatform() noexcept {
+  SetPlatformDetection(kReasonUnavailable);
   HMODULE cuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (cuda == nullptr) return false;
   const auto initialize = reinterpret_cast<CuInit>(GetProcAddress(cuda, "cuInit"));
@@ -1064,20 +1123,48 @@ inline bool DetectAdaOnlyPlatform() noexcept {
   const auto get_device = reinterpret_cast<CuDeviceGet>(GetProcAddress(cuda, "cuDeviceGet"));
   const auto get_capability = reinterpret_cast<CuDeviceComputeCapability>(GetProcAddress(cuda, "cuDeviceComputeCapability"));
   bool ada = false;
-  if (initialize && get_count && get_device && get_capability && initialize(0) == 0) {
-    int count = 0;
-    if (get_count(&count) == 0 && count > 0 && count <= 64) {
-      std::array<DeviceCapability, 64> devices{};
-      bool complete = true;
-      for (int ordinal = 0; ordinal < count; ++ordinal) {
-        int device = 0;
-        if (get_device(&device, ordinal) != 0
-            || get_capability(&devices[ordinal].major, &devices[ordinal].minor, device) != 0) {
-          complete = false;
-          break;
+  if (initialize && get_count && get_device && get_capability) {
+    if (initialize(0) != 0) {
+      SetPlatformDetection(kReasonCudaInitFailed);
+    } else {
+      int count = 0;
+      if (get_count(&count) != 0 || count <= 0) {
+        SetPlatformDetection(kReasonNoDevices);
+      } else if (count > 64) {
+        SetPlatformDetection(kReasonQueryFailed);
+      } else {
+        std::array<DeviceCapability, 64> devices{};
+        bool complete = true;
+        for (int ordinal = 0; ordinal < count; ++ordinal) {
+          int device = 0;
+          if (get_device(&device, ordinal) != 0
+              || get_capability(&devices[ordinal].major, &devices[ordinal].minor, device) != 0) {
+            complete = false;
+            break;
+          }
+        }
+        if (!complete) {
+          SetPlatformDetection(kReasonQueryFailed);
+        } else {
+          uint32_t ada_count = 0;
+          int other_major = 0;
+          int other_minor = 0;
+          for (int ordinal = 0; ordinal < count; ++ordinal) {
+            if (devices[ordinal].major == 8 && devices[ordinal].minor == 9) {
+              ++ada_count;
+            } else if (other_major == 0 && other_minor == 0) {
+              other_major = devices[ordinal].major;
+              other_minor = devices[ordinal].minor;
+            }
+          }
+          const auto list_class = ClassifyDeviceList(devices.data(), static_cast<size_t>(count));
+          const uint8_t reason = list_class == DeviceListClass::kAdaOnly ? kReasonAdaOnly
+                                 : list_class == DeviceListClass::kMixedAda ? kReasonMixedAda
+                                                                            : kReasonNonAda;
+          SetPlatformDetection(reason, static_cast<uint32_t>(count), ada_count, other_major, other_minor);
+          ada = list_class == DeviceListClass::kAdaOnly;
         }
       }
-      ada = complete && AllDevicesAreAda(devices.data(), static_cast<size_t>(count));
     }
   }
   FreeLibrary(cuda);
@@ -1846,8 +1933,21 @@ inline void FlushLog() noexcept {
   }
   if (!status.ada_only) {
     if (!detail::g_platform_logged.exchange(true, std::memory_order_acq_rel)) {
-      std::snprintf(message, sizeof(message),
-                    "Streamline MFG unlock: inactive (an Ada-only RTX 40 platform was not detected; native runtime behavior unchanged)");
+      const uint8_t reason = detail::g_platform_reason.load(std::memory_order_relaxed);
+      const char* reason_name = detail::PlatformReasonName(reason);
+      if (reason == detail::kReasonMixedAda || reason == detail::kReasonNonAda) {
+        std::snprintf(message, sizeof(message),
+                      "Streamline MFG unlock: inactive (reason=%s cuda_devices=%u ada_sm89=%u first_other_sm=%d.%d; "
+                      "an Ada-only RTX 40 platform is required because the rewrite is process-wide; native runtime behavior unchanged)",
+                      reason_name, detail::g_platform_device_count.load(std::memory_order_relaxed),
+                      detail::g_platform_ada_count.load(std::memory_order_relaxed),
+                      detail::g_platform_other_major.load(std::memory_order_relaxed),
+                      detail::g_platform_other_minor.load(std::memory_order_relaxed));
+      } else {
+        std::snprintf(message, sizeof(message),
+                      "Streamline MFG unlock: inactive (reason=%s; an Ada-only RTX 40 platform was not detected; "
+                      "native runtime behavior unchanged)", reason_name);
+      }
       sink(false, message);
     }
     return;

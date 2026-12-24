@@ -184,6 +184,19 @@ void RunPolicy(Check&& check) {
             && !detail::AllDevicesAreAda(mixed.data(), mixed.size()),
         "unlock stays inactive on Ampere, Turing, Blackwell or mixed systems");
   check(!detail::AllDevicesAreAda(nullptr, 0), "an empty device list never arms the unlock");
+  const std::array<Device, 2> ada_ampere{{{8, 9}, {8, 6}}};
+  check(detail::ClassifyDeviceList(ada.data(), ada.size()) == detail::DeviceListClass::kAdaOnly
+            && detail::ClassifyDeviceList(two_ada.data(), two_ada.size()) == detail::DeviceListClass::kAdaOnly
+            && detail::ClassifyDeviceList(ampere.data(), ampere.size()) == detail::DeviceListClass::kNonAda
+            && detail::ClassifyDeviceList(blackwell.data(), blackwell.size()) == detail::DeviceListClass::kNonAda
+            && detail::ClassifyDeviceList(mixed.data(), mixed.size()) == detail::DeviceListClass::kMixedAda
+            && detail::ClassifyDeviceList(ada_ampere.data(), ada_ampere.size()) == detail::DeviceListClass::kMixedAda
+            && detail::ClassifyDeviceList(nullptr, 0) == detail::DeviceListClass::kEmpty,
+        "platform detection distinguishes Ada-only, non-Ada, mixed and empty CUDA device lists");
+  check(std::strcmp(detail::PlatformReasonName(detail::kReasonMixedAda), "mixed-ada-other") == 0
+            && std::strcmp(detail::PlatformReasonName(detail::kReasonNonAda), "non-ada") == 0
+            && std::strcmp(detail::PlatformReasonName(detail::kReasonUnavailable), "no-cuda-driver") == 0,
+        "platform refusal reasons have stable log names");
 
   const auto path_contains = [](const wchar_t* path, const wchar_t* needle) {
     return detail::NameContains(path, std::wcslen(path), needle);
