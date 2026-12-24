@@ -8,6 +8,7 @@ param(
     [string]$XeFgTensorDirectory = '.local/xefg-tensor',
     [string]$XeFgStreamlineDirectory = '.local/xefg-streamline',
     [string]$DlssNrArchivePath = (Join-Path $PSScriptRoot '../tmp/release-package/dlssnr-runtime.zip'),
+    [switch]$RhiCore,
     [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
@@ -54,7 +55,7 @@ $binary = Join-Path $BuildDirectory 'Release/renodx-dlss5.addon64'
 $isolation = Assert-PublishingIsolation -BuildDirectory $BuildDirectory -BinaryPath $binary
 # package.ps1 checks PE version/brand, pinned license inputs, the exact ZIP
 # allowlist and every embedded file hash, then emits the archive checksum.
-$packageInputs = @{}
+$packageInputs = @{ RhiCore=$RhiCore }
 if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
     $packageInputs.NvidiaVfgWheelPath = $NvidiaVfgWheelPath
 }
@@ -64,5 +65,6 @@ $package = & (Join-Path $PSScriptRoot 'package.ps1') -BinaryPath $binary -HostRo
 $hash = (Get-FileHash -LiteralPath $package.ArchivePath).Hash.ToLowerInvariant()
 $expected = "$hash  $([IO.Path]::GetFileName($package.ArchivePath))`n"
 if ([IO.File]::ReadAllText($package.ChecksumPath) -cne $expected) { throw 'Publishing archive checksum mismatch.' }
+if ($RhiCore) { & (Join-Path $PSScriptRoot 'check-rhi-package.ps1') -ManifestPath $package.RhiAssets.ManifestPath }
 Write-Host "Publishing isolation verified; DLL SHA256 $($isolation.DllSha256); ZIP SHA256 $hash"
 $package

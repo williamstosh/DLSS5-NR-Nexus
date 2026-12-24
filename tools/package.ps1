@@ -8,10 +8,12 @@ param(
     [string]$XeFgTensorDirectory = '.local/xefg-tensor',
     [string]$XeFgStreamlineDirectory = '.local/xefg-streamline',
     [string]$DlssNrArchivePath = (Join-Path $PSScriptRoot '../tmp/release-package/dlssnr-runtime.zip'),
+    [switch]$RhiCore,
     [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
 $ErrorActionPreference = 'Stop'
+if ($RhiCore -and -not $PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) { throw 'RHI packaging requires the pinned VFG/VSR inputs.' }
 $taskRoot = Split-Path -Parent $PSScriptRoot
 $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
 $taskBinaryDirectory = Split-Path -Parent $taskBinary
@@ -435,6 +437,7 @@ $taskFiles['Vulkan/Compatibility.ini'] = [IO.File]::ReadAllBytes(
 [IO.Directory]::CreateDirectory($taskOutput) | Out-Null
 $taskCreatedArchive = $false
 $taskCreatedChecksum = $false
+$taskRhiAssets = $null
 try {
     $taskStream = [IO.File]::Open($taskArchive, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     $taskCreatedArchive = $true
@@ -472,6 +475,9 @@ try {
         $taskChecksumBytes = [Text.Encoding]::UTF8.GetBytes("$taskHash  $([IO.Path]::GetFileName($taskArchive))`n")
         $taskChecksumStream.Write($taskChecksumBytes)
     } finally { $taskChecksumStream.Dispose() }
+    if ($RhiCore) {
+        $taskRhiAssets = & (Join-Path $PSScriptRoot 'new-rhi-package.ps1') -Files $taskFiles -Version $taskVersion.Version -FullPath $taskArchive -FullSha256 $taskHash -Temporal $taskTemporalLock -Streamline $taskXeFgStreamlineLock -Nr $taskNrLock -Vfg $taskVfgLock -VfgEntries $taskVfgEntries
+    }
 } catch {
     # 失败只撤回本次创建的不完整产物，不触碰已存在的发布包。
     if ($taskCreatedChecksum) { [IO.File]::Delete($taskChecksum) }
@@ -483,4 +489,5 @@ try {
     Tag = $taskVersion.Tag
     ArchivePath = $taskArchive
     ChecksumPath = $taskChecksum
+    RhiAssets = $taskRhiAssets
 }
