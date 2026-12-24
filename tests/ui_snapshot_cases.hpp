@@ -3716,16 +3716,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && summary.fg == ui::Tr("Pending confirmation")
                 && summary.fg_tip.find(ui::Tr("Waiting for first valid frame")) != std::string::npos,
             "the actual F11 monitor leaves the independent accepted rate pending during warm-up");
-      for (const auto& expected : {ui::Tr("Submitted FPS"), "—", ui::Tr("Pending confirmation"), ui::Tr("Nexus pacing")}) {
+      for (const auto& expected : {ui::CompactMetricLabel("FPS"), "—", ui::Tr("Nexus pacing")}) {
         check(std::ranges::any_of(rendered_text, [&](const auto& text) {
           return text.window == monitor && text.text == expected;
-        }), "F11 renders the submitted FPS label, unmeasured rate and warming status");
+        }), "F11 keeps its compact FPS label and marks the unmeasured rate unavailable");
       }
       const auto pacing = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == monitor && text.text == ui::Tr("Nexus pacing");
       });
       check(pacing != rendered_text.end() && std::ranges::any_of(rendered_text, [&](const auto& text) {
-        return text.window == monitor && text.text == summary.fg && text.rect.Min.y < pacing->rect.Min.y;
+        return text.window == monitor && text.text == ui::CompactMetricLabel("FG") && text.rect.Min.y < pacing->rect.Min.y;
       }), "F11 renders the pacing owner below the FG status");
       check(std::ranges::none_of(rendered_text, [&](const auto& text) {
         return text.window == monitor && (text.text == "45" || text.text == "90" || text.text == ui::Tr("Displayed output FPS")

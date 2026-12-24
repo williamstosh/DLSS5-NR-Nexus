@@ -2856,7 +2856,7 @@ int main() {
           check(std::ranges::any_of(rendered_text, [](const auto& item) {
             return item.text == ui::Tr("NR submitted before FG");
           }) && std::ranges::any_of(rendered_text, [&](const auto& item) {
-            return item.text.find(std::to_string(inputs.card.frame_gen_multiplier) + "x") != std::string::npos;
+            return item.text.find(std::to_string(inputs.card.frame_gen_multiplier) + "×") != std::string::npos;
           }), "real status/monitor widgets preserve selected before-FG title and multiplier");
         }
       } catch (...) {
