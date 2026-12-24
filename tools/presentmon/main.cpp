@@ -189,7 +189,11 @@ void OnBuffer(PMTraceSession& session) {
       result = 'S';
     }
     std::printf("NPM1 P %llu %llu %c %u %llu %d", key.first, key.second, result, displayed, (nr != native.end() && Submitted(nr->second) ? nr->second.hwnd : p.Hwnd), int(p.PresentMode));
-    if (pcl_enabled && !multiple_senders && (result == 'D' || (reported.size() == 1 && reported.front().second))
+    // A hardware receipt can have no PresentData Displayed[] entry while the
+    // same flip's driver correction or sync notification still proves its OS endpoint.
+    const bool has_os_flip = reported.size() == 1 && (reported.front().second
+        || (verified && (nr->second.corrected || nr->second.scan)));
+    if (pcl_enabled && !multiple_senders && (result == 'D' || has_os_flip)
         && group != groups.end() && batches.contains(group->second.token)) {
       const auto& g = group->second;
       const auto& b = batches.at(g.token);
