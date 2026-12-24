@@ -192,6 +192,19 @@ class Stream {
     return !separate || SUCCEEDED(owner_->Wait(work_fence_.Get(), work_value_));
   }
 
+  // Called only after the owner proves the SDK recording was discarded,
+  // no borrowed list can replay, and buffers read by any submitted sibling
+  // are GPU-idle. No fence can retire a command list that never executed.
+  bool DiscardUnsubmitted() noexcept {
+    if (!active_ || unsealed_) return false;
+    CancelUnsubmitted();
+    active_->auxiliary = false;
+    active_->retained.Reset();
+    active_ = nullptr;
+    Invalidate();
+    return true;
+  }
+
   bool End(ID3D12Fence* submitted, uint64_t value, bool accepted, std::shared_ptr<void> hold = {},
            bool (*retirement_ready)(void*) noexcept = nullptr) noexcept {
     if (!active_) return true;
