@@ -108,3 +108,9 @@ The following DX12 captures used the original game integration as the input, the
 The Witcher 3 probes verified the selected FG switch, while the native per-frame SDK events independently identified XeSS-FG versus FFX API. In Like a Dragon the native legacy FSR 3.0 callbacks, input ownership, Frayxel GPU completion and physical scan matched for all 192 base and 384 generated images. The first Like a Dragon run had native presents only. Those were not counted: the successful rerun followed the fix that retires actual Streamline callbacks independently of how many images ultimately reach the display.
 
 Captures: `w3fxxess3`, `w3fxfsrapi3x`, `lad8-product-v2`. These source-specific results do not certify a different game's integration or an untested GPU generation.
+
+## Vulkan Bridge under a real two-pass NR load
+
+Baldur’s Gate 3, 4K HDR, RTX 5090 D. The runtime confirmed two full-resolution NR passes in the game; 327 successful NR source frames were processed during the Dynamic capture. The driver reported native Dynamic, V-Sync and VRR active. **44 groups** matched a valid Frayxel-generated GPU phase, the same Streamline token and a complete physical 2× display group. **222** other groups had one source frame and one physical display.
+
+There were also 30 valid GPU batches whose token had only one actual display, and 30 transition groups where NGX explicitly requested reset, Frayxel generated nothing, and the driver displayed twice. Counting either category as complete interpolation would overstate the result. The reset updated the source history; the following valid batch used that exact source. In total the 74 valid generated GPU batches averaged 0.578 ms; the overall displayed stream measured 80.85 FPS, 1% low 40.36 FPS and median input-to-base PCL 41.87 ms (23 samples). Capture: `bg3dynp2`. This is a Vulkan game using the D3D12 Streamline bridge, not a native Vulkan Streamline Dynamic session.

@@ -192,7 +192,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Automatic V-Sync**. With **NVIDIA Streamline** output, **Driver V-Sync** shows **On by default** for the driver’s **App controlled** setting. When Streamline supports V-Sync, Nexus enables it even if it’s off in the game. Choose **Force off** and restart the game to disable it. Driver overrides take priority. Opening this page leaves the profile unchanged.
 
-**Streamline FPS limit**. With **NVIDIA Streamline** output for DLSS-G, XeSS-FG or NVIDIA VFG, choose **NVIDIA Reflex** (default) or **NVIDIA driver** and set the limit in the same row. It applies to fixed and dynamic modes. The extra limit starts **Off**. With V-Sync and G-SYNC both active, Reflex normally caps slightly below refresh (about 116 FPS at 120 Hz); no manual cap is needed. Use a VRR preset or enter **20–1000 FPS** under **Custom**, then choose **Apply** or **Cancel**.
+**Streamline FPS limit**. With **NVIDIA Streamline** output for DLSS-G, XeSS-FG, NVIDIA VFG or the Frayxel preview, choose **NVIDIA Reflex** (default) or **NVIDIA driver** and set the limit in the same row. It applies to fixed and dynamic modes. The extra limit starts **Off**. With V-Sync and G-SYNC both active, Reflex normally caps slightly below refresh (about 116 FPS at 120 Hz); no manual cap is needed. Use a VRR preset or enter **20–1000 FPS** under **Custom**, then choose **Apply** or **Cancel**.
 
 - **Reflex** uses the existing game or Nexus wait. You can change the limit during play. A stricter game or startup driver limit still applies. **Off** removes the selected cap and leaves Reflex latency control available.
 - **NVIDIA driver** saves a per-game limit. **Global** switches to driver limiting and clears the game override. NVIDIA’s game default can take precedence over the global value. A driver limit active at launch can persist until restart. Reflex can apply a tighter limit in the meantime. Check the startup limit shown in the menu before adding another cap.
@@ -217,11 +217,19 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 Optical flow and depth estimation can remain off for VFG. The quality control applies to both output methods. In older RHI versions, “NVIDIA VFG” means Nexus software output, while “NVIDIA DLSS MFG” with the VFG model means Streamline output. These are distinct: selecting software VFG preserves its 7×/8× and Auto settings.
 
-**Frayxel (development preview).** Choose **Frayxel** under **FG algorithm**, enable frame generation and restart the game. Use **Nexus FG** for DX11 Bridge and Vulkan. With DX12, Nexus FG or compatible game inputs (DLSS-G, FSR FG, FSR 3.0 FG and XeSS-FG) can be selected. When the game owns Streamline, the compatible DLSS-G path retains its output session; the other supported inputs use Nexus Streamline output. Frayxel needs two consecutive complete color frames, so separate optical flow and depth estimation can remain off. **Frayxel quality** provides Standard (default), Balanced and Performance; restart to apply your choice. Start with Standard, then lower the quality if GPU generation time is too high. Nexus uses Streamline for output, including supported fixed and native Dynamic rates. The actual multiplier range follows the current window and device. This algorithm is not in the v2.1.0 release. The development target is RTX 20–50 series. On RTX 5090 D, The Witcher 3 (native DX12 input) displayed fixed 2×–6× and switched between 3× and 4× in native Dynamic. Stray (DX11 Bridge) displayed fixed 3× and native Dynamic 2×; Baldur’s Gate 3 (Vulkan Bridge) displayed fixed 3×. These were 4K HDR tests. In DX12 tests, Frayxel also displayed 3× from native XeSS-FG and FSR FG in The Witcher 3, and from native FSR 3.0 FG in Like a Dragon: Infinite Wealth. RTX 20/30/40 hardware still needs player testing.
+**Frayxel (development preview, not included in v2.1.0).** Select **Frayxel** under **FG algorithm**, choose a quality level, enable frame generation and restart the game. Start with **Standard**; try **Balanced** or **Performance** if generation time is high. Restart after changing quality. Frayxel uses two complete color frames. Separate motion and depth estimation can stay off.
+
+| Graphics API | FG input | Tested on an RTX 5090 D at 4K HDR |
+|---|---|---|
+| DX11 Bridge | Nexus FG | Stray: fixed 3× and native Dynamic 2×. |
+| DX12 | Nexus FG or a compatible native game input | The Witcher 3: native DLSS-G fixed 2×–6× and native Dynamic 3×/4×; native XeSS-FG and FSR FG fixed 3×. Like a Dragon: Infinite Wealth: native FSR 3.0 FG fixed 3×. |
+| Vulkan Bridge | Nexus FG | Baldur’s Gate 3: fixed 3×; native Dynamic switched between base-only and verified 2× groups in a two-pass NR scene. |
+
+Output is **NVIDIA Streamline**. A compatible game-owned DLSS-G input keeps its existing output session; the other supported inputs use Nexus’s session. Available multipliers depend on that session and GPU. RTX 20/30/40 are development targets awaiting testing on those cards.
 
 **Testing on your GPU?** Note the game/API, GPU and driver, input, fixed rate or Dynamic cap, and the displayed rate and base FPS in the same scene. If possible, attach the Nexus diagnostic report plus a short FrameView capture while standing still and turning the camera.
 
-**Dynamic MFG**. With **NVIDIA Streamline** output on a compatible device, select **Dynamic** under **FG multiplier**. Streamline and a compatible NVIDIA driver select the rate for DLSS-G, XeSS-FG and NVIDIA VFG. Switch back to a fixed rate during play where supported. See the [v2.0.0 switch and latency measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en).
+**Dynamic MFG**. With **NVIDIA Streamline** output on a compatible device, select **Dynamic** under **FG multiplier**. Streamline and a compatible NVIDIA driver select the rate for DLSS-G, XeSS-FG, NVIDIA VFG and the Frayxel preview. Switch back to a fixed rate during play where supported. See the [v2.0.0 switch and latency measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en).
 
 - **Dynamic MFG** targets the current display’s refresh rate by default. You can set a different target in the NVIDIA app or RHI. With V-Sync active, Streamline ignores a custom target and aims near the refresh rate. The FPS limit controls the output ceiling separately.
 - **Dynamic MFG maximum** can request a lower ceiling where supported. The driver may deliver base frames alone. When you switch, a few groups can exceed the new maximum. Some Vulkan games read the maximum only at startup. Restart the game if the new value does not take effect.
@@ -1120,7 +1128,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **自动垂直同步**。使用 **NVIDIA Streamline** 输出时，驱动的**由应用程序控制**在**驱动垂直同步**中显示为**默认开启**。只要 Streamline 支持，游戏内关掉垂直同步后 Nexus 也会请求开启。要关闭，请选**强制关闭**并重启游戏。驱动强制设置优先。仅打开此页面不会改写驱动配置。
 
-**Streamline 帧率上限**。DLSS-G、XeSS-FG 或 NVIDIA VFG 选择 **NVIDIA Streamline** 输出后，在同一行选择 **NVIDIA Reflex**（默认）或 **NVIDIA 驱动**并设置上限。固定倍率和动态倍率共用这项设置。额外限帧默认**关闭**。垂直同步与 G-SYNC 同时生效时，Reflex 自动限至略低于刷新率（如 120 Hz 约 116 FPS），无需手动限帧。可选择 VRR 预设，或在**自定义**中输入 **20–1000 FPS**，再选**应用**或**取消**。
+**Streamline 帧率上限**。DLSS-G、XeSS-FG、NVIDIA VFG 或 Frayxel 开发版 选择 **NVIDIA Streamline** 输出后，在同一行选择 **NVIDIA Reflex**（默认）或 **NVIDIA 驱动**并设置上限。固定倍率和动态倍率共用这项设置。额外限帧默认**关闭**。垂直同步与 G-SYNC 同时生效时，Reflex 自动限至略低于刷新率（如 120 Hz 约 116 FPS），无需手动限帧。可选择 VRR 预设，或在**自定义**中输入 **20–1000 FPS**，再选**应用**或**取消**。
 
 - **Reflex** 复用游戏或 Nexus 已有的等待时机，支持在游戏中调整上限。游戏自身或启动时已生效的驱动上限更低时，仍受其限制。**关闭**只撤销所选的上限，Reflex 仍可降低延迟。
 - **NVIDIA 驱动**将限帧值写入游戏配置。选**继承全局**会切到驱动限帧并清除该游戏的覆盖值，NVIDIA 对该游戏的默认设置可能优先于全局值。启动时已生效的驱动限帧可能保持到重启。调低上限时，Reflex 可以在重启前临时执行更低的上限。请先核对菜单中的启动上限，避免叠加限帧。
@@ -1145,11 +1153,19 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项。旧版 RHI 的「NVIDIA VFG」是 Nexus 软件排帧；「NVIDIA DLSS MFG」中的 VFG 模型是 Streamline 排帧。两者不会相互替换，选软件 VFG 时保留 7×、8× 和 Auto 设置。
 
-**Frayxel（开发预览）。** 补帧算法选 **Frayxel**，开启补帧并重启游戏。DX11 Bridge 和 Vulkan 的补帧输入选 **Nexus FG**；DX12 可选 Nexus FG 或兼容的游戏原生输入（DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）。游戏自带 Streamline 的兼容 DLSS-G 路径保留原输出会话，其他受支持输入使用 Nexus Streamline 输出。Frayxel 只需要两张连续的完整颜色帧，可关闭独立光流和深度估算。「Frayxel 画质」可选标准（默认）、平衡、性能，切换后需重启。建议先用标准档；GPU 补帧耗时较高时，再尝试较低档位。由 Streamline 送显，支持的固定及原生动态倍率以当前窗口和设备能力为准。本算法尚未包含在 v2.1.0 正式版中，开发目标覆盖 RTX 20–50 系列。RTX 5090 D 的 4K HDR 实测：《巫师3》（DX12 原生输入）完整显示固定 2×–6×，原生动态在 3× 和 4× 之间切换；《迷失》（DX11 Bridge）固定 3×、原生动态 2×；《博德之门3》（Vulkan Bridge）固定 3×。DX12 原生输入另有三项实测达到 3×：《巫师3》的 XeSS-FG 和 FSR FG，以及《如龙8》的 FSR 3.0 FG。RTX 20/30/40 系列仍待对应显卡实测。
+**Frayxel（开发预览，未包含在 v2.1.0 正式版中）。** 在「补帧算法」中选 **Frayxel**，选好画质、开启补帧并重启游戏。建议先用**标准**，补帧耗时较高时再试**平衡**或**性能**；更换档位后重启生效。Frayxel 只用两张完整颜色帧，可关闭独立运动和深度估算。
+
+| 图形 API | 补帧输入 | RTX 5090 D 的 4K HDR 实测 |
+|---|---|---|
+| DX11 Bridge | Nexus FG | 《迷失》固定 3×、原生动态 2×。 |
+| DX12 | Nexus FG 或兼容的游戏原生输入 | 《巫师3》原生 DLSS-G：固定 2×–6×、原生动态 3×/4×；原生 XeSS-FG、FSR FG：固定 3×。《如龙8》原生 FSR 3.0 FG：固定 3×。 |
+| Vulkan Bridge | Nexus FG | 《博德之门3》固定 3×；双 Pass NR 场景下，原生动态在仅基础帧和完整 2× 帧组之间切换。 |
+
+送显方式为 **NVIDIA Streamline**。兼容的原生 DLSS-G 输入沿用游戏自己的送显会话，其他受支持输入使用 Nexus 会话。可选倍率取决于当前会话和显卡。开发目标也覆盖 RTX 20/30/40 系列，这三代仍待对应显卡实测。
 
 **想反馈实测结果？** 请写明游戏与 API、显卡和驱动、补帧输入、固定倍率或动态上限，以及同场景的实显帧率和基础帧率。方便的话，附上 Nexus 诊断报告和一小段先静止、再转镜的 FrameView 记录。
 
-**动态多帧生成**。在兼容的设备上使用 **NVIDIA Streamline** 输出时，在**补帧倍率**中选**动态**。Streamline 与兼容的 NVIDIA 驱动会为 DLSS-G、XeSS-FG 和 NVIDIA VFG 选择倍率。受支持的路径可在游戏中切回固定档。参见 [v2.0.0 切档及延迟实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh)。
+**动态多帧生成**。在兼容的设备上使用 **NVIDIA Streamline** 输出时，在**补帧倍率**中选**动态**。Streamline 与兼容的 NVIDIA 驱动会为 DLSS-G、XeSS-FG、NVIDIA VFG 和 Frayxel 开发版 选择倍率。受支持的路径可在游戏中切回固定档。参见 [v2.0.0 切档及延迟实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh)。
 
 - **动态多帧生成**默认以当前显示器刷新率为目标。可在 NVIDIA App 或 RHI 中另设目标。垂直同步生效时，Streamline 会忽略自定义动态目标，改用接近刷新率的目标。帧率上限单独限制输出。
 - **动态多帧生成倍率上限**可在支持时收紧最高倍率。驱动可以只送出基础帧。切换时，少数组可能短暂超过新上限。部分 Vulkan 游戏只在启动时读取上限，调整后若未生效，请重启游戏。
