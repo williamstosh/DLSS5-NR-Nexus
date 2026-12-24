@@ -13,6 +13,21 @@ The SDK tests submit synthetic original frames to a physical NVIDIA D3D12 direct
 
 The production fixture exercises `frayxel::Stream` directly through Begin, its real phase provider Acquire, GPU submission and input fence, End, TrackBase on an actual 1× group and Drain. The receiver copies actual images or the BGRA row-padded buffer returned by the provider. A real game or Streamline physical display receiver is not part of these fixtures.
 
+## Integration choices
+
+The algorithm uses the [upstream 0.8.1 source revision](https://github.com/shiquc/Frayxel-Frame-Generation/tree/3a55c085edd488c5211131b61360f08f1499797d) and its real-time V2 contract. It supplies images to the active Streamline session; it does not present additional frames itself.
+
+| Upstream feature | How Nexus uses it |
+|---|---|
+| Three flow qualities | Standard is the default. Balanced reduces work at full motion resolution; Performance uses half-resolution motion with full-size output. |
+| HUD, occlusion edges and fast pans | Standard and Balanced include the upstream treatments. The source is the completed color frame, so Nexus does not separately reapply an already composited HUD. In-game art direction and translucent HUDs still warrant visual inspection. |
+| Scene cuts / arbitrary phases | The three profiles retain upstream cut detection; the caller also resets on actual input discontinuity. The provider generates the phase count the real output group requested. A phase slider would not match the display contract. |
+| HDR | The SDK accepts HDR10 PQ and scRGB; active Streamline output format and color space still have to agree. The real game tests below use HDR10; accepting a 16F texture in the SDK alone is not a scRGB display result. |
+| Pixel art / 2× learned fusion | Pixel art is incompatible with the SDK's arbitrary-phase flow interface and HDR. The separate 2× fusion network cannot provide the requested variable multi-phase groups. Neither has a product toggle for this path. |
+| Prewarm, allocation budget and timing | Three fenced slots are reused. GPU timing is collected only during developer capture. Allocation and timing benchmarks are provided below; eager prewarm and an additional memory-reservation option have no measured end-to-end benefit here. |
+| CUDA / Tensor Cores | No alternate kernel ships: the measured tensor formulation changed the matching criterion. See [pixel-score and GPU measurements](frayxel-cuda-patch.md). |
+| Multipliers above 6× | The pinned API and the active Streamline receiver each carry up to five intermediate images. More would require real producer **and** complete display-group support, not an extra menu entry. |
+
 ## Physical hardware evidence
 
 Tested NVIDIA GeForce RTX 5090 D, driver 621.47, Frayxel D3D12 SDK v0.8.1 (SHA-256 is recorded in the project's lock). Board/API capabilities: five output images, arbitrary phases, timing and both HDR encodings.
