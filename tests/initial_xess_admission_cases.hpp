@@ -96,6 +96,7 @@ void Run(Check&& check) {
   probe.demand = {.multiplier = 7};
   check(probe.CheckState(state, display) == Reason::MULTIPLIER,
         "the Streamline public five-phase limit still rejects 7x");
+  probe.demand = {.multiplier = 6};
   display.Width = 128;
   check(probe.CheckState(state, display) == Reason::FORMAT, "actual small window is excluded");
   display.Width = 0;
