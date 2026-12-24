@@ -622,9 +622,11 @@ runtime::d3d12_swapchain_seen = false;
         "Vulkan RR configuration describes its existing effective Upscaled fallback.");
   vk::configuration_facts.ray_reconstruction = false;
   vk_source.id = runtime::kFeatureDlss;
-  const auto unavailable_render = runtime::QueryConfigurationCapability(render);
-  Check(!unavailable_render.CanSubmit() && unavailable_render.configuration.reason == cap::Reason::BACKEND_UNSUPPORTED,
-        "Vulkan DLSS still cannot submit an unimplemented Render operation.");
+  const auto native_render = runtime::QueryConfigurationCapability(render);
+  Check(native_render.CanSubmit() && runtime::ValidateConfigurationCapability(render, &error)
+            && native_render.plan_reason == plan::Reason::NONE && !native_render.execution_proven
+            && native_render.working_sizes[0] == cap::Size{},
+        "Observed Vulkan DLSS admits Render but does not reuse After SR geometry or claim execution.");
   vk::configuration_facts.ray_reconstruction = true;
   vk_source.id = runtime::kFeatureDlssd;
   auto present = inherited;

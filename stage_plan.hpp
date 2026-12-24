@@ -113,7 +113,7 @@ inline Plan Build(const Configuration& config, const Capabilities& caps = {}) {
       const bool b1 = caps.mixed_present_dx12 && caps.mixed_dx12
           && caps.present_available && !caps.ray_reconstruction
           && plan.pass_count == 2 && plan.requested[0] == Stage::UPSCALED;
-      const bool vulkan = caps.mixed_vulkan && caps.present_available && plan.requested[0] == Stage::UPSCALED;
+      const bool vulkan = caps.mixed_vulkan && caps.present_available && plan.requested[0] != Stage::PRESENT;
       if (b1 || vulkan) {
         if (caps.fg_owns_input) {
           plan.reason = Reason::FG_OWNS_INPUT;
@@ -121,8 +121,6 @@ inline Plan Build(const Configuration& config, const Capabilities& caps = {}) {
       } else {
         plan.reason = Reason::MIXED_PRESENT;
       }
-    } else if (caps.mixed_vulkan && !caps.mixed_dx12 && !caps.mixed_dx11) {
-      plan.reason = Reason::UNSUPPORTED_BACKEND;
     } else if (caps.fg_owns_input) {
       plan.reason = Reason::FG_OWNS_INPUT;
     }

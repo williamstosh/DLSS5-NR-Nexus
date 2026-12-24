@@ -1217,7 +1217,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   std::optional<vulkan_backend::NativeGuides> mixed_guides;
   if (mixed_present) {
     std::shared_lock lock(window->native_guides_mutex);
-    const auto* record = SubmittedMixedPrefix(slot, configuration, plan.At(stage_plan::Stage::UPSCALED).count);
+    const auto* record = SubmittedMixedPrefix(slot, configuration, present_group.begin);
     if (record != nullptr) mixed_guides = record->guides;
   }
   const bool video_nr = active && window->Output().video && video::OwnsNr();

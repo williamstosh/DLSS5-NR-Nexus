@@ -222,8 +222,39 @@ int main() {
   }
   vulkan.mode = capability::GeometryMode::PREVIEW;
   vulkan.plan = stage::Build({.pass_count = 2, .hook_point = 1});
-  check(capability::Query(vulkan).configuration.reason == capability::Reason::BACKEND_UNSUPPORTED,
-        "Vulkan manual sizes do not permit Render");
+  vulkan.geometry[static_cast<unsigned>(stage::Stage::RENDER)] = {.reference_width = 1280, .reference_height = 720};
+  const auto render = capability::Query(vulkan);
+  check(render.CanSubmit() && !render.execution_proven && render.plan_reason == stage::Reason::NONE
+            && render.working_sizes[0] == capability::Size{960, 540} && render.working_sizes[1] == capability::Size{640, 360},
+        "Vulkan Render scales each pass against its native DLSS color input, not the upscaled output");
+  vulkan.game_source_known = false;
+  check(capability::Query(vulkan).configuration.reason == capability::Reason::GAME_SR_UNOBSERVED,
+        "A manual Render size is not a substitute for observing the native game SR source");
+  vulkan.game_source_known = true;
+  for (const bool include_after_sr : {false, true}) {
+    auto cross = vulkan;
+    const uint32_t suffix = include_after_sr ? 2u : 1u;
+    stage::Configuration config{.pass_count = suffix + 1, .hook_point = 1};
+    if (include_after_sr) config.stages[0] = 2;
+    config.stages[suffix - 1] = 3;
+    cross.plan = stage::Build(config, {.mixed_dx12 = false, .mixed_vulkan = true});
+    cross.vulkan_present_route = true;
+    cross.fg = capability::Fg::OFF;
+    const auto pending = capability::Query(cross);
+    check(pending.CanSubmit() && !pending.execution_proven && pending.group_count == suffix + 1
+              && pending.groups[0].CanSubmit() && pending.groups[suffix - 1].CanSubmit()
+              && pending.groups[suffix].reason == capability::Reason::B1_FRAME_PROOF_REQUIRED
+              && pending.groups[suffix].pass == suffix,
+          "Render to Present, with or without After SR, leaves the suffix pending source proof");
+    cross.b1_frame_proven = true;
+    const auto proven = capability::Query(cross);
+    check(proven.CanSubmit() && proven.groups[suffix].CanSubmit() && !proven.execution_proven,
+          "A proven Render prefix admits the Present group without claiming completed execution");
+    cross.vulkan_present_route = false;
+    const auto unavailable = capability::Query(cross);
+    check(!unavailable.CanSubmit() && unavailable.configuration.reason == capability::Reason::BACKEND_UNSUPPORTED
+              && unavailable.configuration.pass == suffix, "Prefix proof cannot replace the Vulkan Present consumer");
+  }
   vulkan.plan = stage::Build({.pass_count = 2, .stages = {3u}});
   check(!capability::Query(vulkan).CanSubmit(), "A planner-rejected mixed route cannot be revived by manual sizes.");
   for (uint32_t count = 2; count <= 4; ++count) {

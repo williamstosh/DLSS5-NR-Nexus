@@ -37481,7 +37481,7 @@ inline void DrawFgRoute(bool stacking = false, bool detailed = false) {
       case ui::FgRoute::kUnknown: break;
     }
     if (vulkan_present_seen.load() && !temporal_vulkan_present_ready.load()) {
-      message = brief = ui::text::kHookPresentVulkan;
+      message = brief = ui::text::kHookPresentUnusable;
       warning = true;
     } else if (D3D11OnlySession() && !Dx11NativeRoute()) {
       message = brief = ui::text::kHookPresentDx11Foreign;

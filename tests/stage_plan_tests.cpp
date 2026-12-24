@@ -461,12 +461,32 @@ int main() {
   capability_input.main_resolution.scale = .67f;
   check(capability::Query(capability_input).CanSubmit(), "Vulkan supports a manual base NR working-size scale");
   capability_input.main_resolution.scale = 1.f;
-  capability_input.plan = planner::Build({.hook_point = 1});
-  check(!capability::Query(capability_input).CanSubmit(), "Vulkan cannot advertise an unimplemented Render insertion point");
-  capability_input.plan = planner::Build({.pass_count = 2, .hook_point = 1, .stages = {2}});
-  check(!capability::Query(capability_input).CanSubmit(), "Vulkan Render remains blocked regardless of a DX12-built mixed plan");
   {
     const planner::Capabilities vk_caps{.mixed_dx12 = false, .mixed_vulkan = true};
+    capability_input.plan = planner::Build({.hook_point = 1}, vk_caps);
+    queried = capability::Query(capability_input);
+    check(queried.CanSubmit() && queried.plan_reason == Reason::NONE
+              && capability_input.plan.effective[0] == Stage::RENDER && !queried.execution_proven,
+          "native Vulkan DLSS admits a real Before SR stage without claiming execution");
+    capability_input.plan = planner::Build({.pass_count = 2, .hook_point = 1, .stages = {2}}, vk_caps);
+    queried = capability::Query(capability_input);
+    check(queried.CanSubmit() && queried.group_count == 2 && queried.groups[0].CanSubmit() && queried.groups[1].CanSubmit()
+              && capability_input.plan.effective[0] == Stage::RENDER && capability_input.plan.effective[1] == Stage::UPSCALED
+              && !queried.execution_proven, "native Vulkan keeps Render and After SR as separate forward groups");
+    const planner::Configuration all_stages{.pass_count = 4, .hook_point = 1, .stages = {2, 0, 3}};
+    const auto three = planner::Build(all_stages, vk_caps);
+    check(three.valid && three.group_count == 3 && three.At(Stage::RENDER).count == 1
+              && three.At(Stage::UPSCALED).begin == 1 && three.At(Stage::UPSCALED).count == 2
+              && three.At(Stage::PRESENT).begin == 3 && three.At(Stage::PRESENT).count == 1,
+          "Vulkan keeps all four logical passes ordered across three physical stages");
+    auto rr = vk_caps;
+    rr.ray_reconstruction = true;
+    const auto after = planner::Build(all_stages, rr);
+    check(after.valid && after.reason == Reason::RR_AFTER && after.requested[0] == Stage::RENDER
+              && after.At(Stage::RENDER).count == 0 && after.At(Stage::UPSCALED).count == 3 && after.At(Stage::PRESENT).begin == 3,
+          "RR merges requested Render into After SR without moving the Present suffix");
+    check(planner::Build({.pass_count = 2, .stages = {1}}, vk_caps).reason == Reason::BACKWARD_STAGE,
+          "native Vulkan support does not allow returning to Render after SR");
     for (uint32_t count = 2; count <= 4; ++count) {
       for (uint32_t split = 1; split < count; ++split) {
         planner::Configuration config{.pass_count = count};
@@ -475,7 +495,7 @@ int main() {
         check(mixed.valid && mixed.mixed && mixed.group_count == 2
                   && mixed.At(Stage::UPSCALED).count == split && mixed.At(Stage::PRESENT).count == count - split
                   && mixed.At(Stage::PRESENT).begin == split,
-              "Vulkan planner accepts only forward After SR / Present groups within the four-pass limit");
+              "Vulkan planner preserves forward After SR / Present groups within the four-pass limit");
         auto blocked = vk_caps;
         blocked.fg_owns_input = true;
         check(planner::Build(config, blocked).reason == Reason::FG_OWNS_INPUT,

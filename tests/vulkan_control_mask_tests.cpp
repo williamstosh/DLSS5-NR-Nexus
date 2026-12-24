@@ -1782,7 +1782,8 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   addon::vk::native_wsi_queues.erase(context.queue);
 }
 
-void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool foveated_monitor = false, bool mixed = false) {
+void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool foveated_monitor = false, bool mixed = false,
+                         bool render_stage = false) {
   using namespace reshade::api;
   using renodx::addons::dlss5::NrDeclineReason;
   using renodx::addons::dlss5::RuntimeLock;
@@ -1867,7 +1868,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       .release = ReleaseRecoveryFeature, .shutdown = [](VkDevice) { return NVSDK_NGX_Result_Success; },
       .device = context.device};
   renodx::addons::dlss5::bridge::OwnedParameters parameters;
-  const auto source_feature = (hdr_zero_prefix || foveated || mixed ? addon::kFeatureDlss : addon::kFeatureDlssd);
+  const auto source_feature = (hdr_zero_prefix || foveated || mixed || render_stage ? addon::kFeatureDlss : addon::kFeatureDlssd);
   if (foveated) {
     addon::hook_point = addon::kHookUpscaled;
     addon::nr_follow_input_res = true;
@@ -2015,6 +2016,168 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       command_list.barrier(1, &guide->image, &copy_dest, &sampled);
     }
     SubmitAndWait(context);
+
+    if (render_stage) {
+      addon::stack_passes = 1;
+      addon::hook_point = addon::kHookRender;
+      addon::nr_resolution_scale = .75f;
+      addon::nr_follow_input_res = false;
+      addon::direct_runtime_requirements.file_version = "310.9.16.0";
+      addon::direct_runtime_requirements.dual_models = true;
+      addon::preset = 1u;
+      addon::intensity = .5f;
+      addon::transfer_strength = 1.f;
+      addon::color_strength = 1.f;
+      mock.observe_spatial = true;
+
+      auto color = make_image(format::r8g8b8a8_unorm, VK_FORMAT_R8G8B8A8_UNORM, false);
+      constexpr uint32_t render_x = 2, render_y = 3, render_w = 12, render_h = 10;
+      parameters.Set(NVSDK_NGX_Parameter_Color, &color.ngx);
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, render_x);
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, render_y);
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, render_w);
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, render_h);
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 1u);
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, 2u);
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, 1u);
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, 2u);
+      parameters.Set(NVSDK_NGX_Parameter_OutWidth, width);
+      parameters.Set(NVSDK_NGX_Parameter_OutHeight, height);
+      Buffer full_colors = CreateHostBuffer(context, 2 * output_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+      void* color_pixels = nullptr;
+      vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
+          context.device, full_colors.memory, 0, full_colors.size, 0, &color_pixels), "map render stage color evidence");
+      const auto destroy_color = [&] {
+        context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, full_colors.memory);
+        DestroyBuffer(context, &full_colors);
+        device.destroy_resource_view(color.view);
+        device.destroy_resource(color.image);
+      };
+      try {
+        begin_frame();
+        command_list.barrier(1, &color.image, &undefined, &copy_dest);
+        command_list.clear_unordered_access_view_float(color.view, game_clear, 0, nullptr);
+        command_list.barrier(1, &color.image, &copy_dest, &sampled);
+        SubmitAndWait(context);
+        const auto copy_color = [&](const NVSDK_NGX_Resource_VK& source, VkDeviceSize offset) {
+          const resource image{vk_test::ApiHandle(source.Resource.ImageViewInfo.Image)};
+          command_list.barrier(1, &image, &sampled, &copy_source);
+          const VkBufferImageCopy copy{.bufferOffset = offset,
+              .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {width, height, 1}};
+          context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(
+              context.command_buffer, source.Resource.ImageViewInfo.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              full_colors.buffer, 1, &copy);
+          command_list.barrier(1, &image, &copy_source, &sampled);
+        };
+        const auto* original_color = static_cast<const uint8_t*>(color_pixels);
+        const auto* observed_color = original_color + output_size;
+        const auto verify_color = [&](bool edited) {
+          uint32_t changed = 0;
+          for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+              const size_t offset = (y * width + x) * pixel_size;
+              Check(std::memcmp(original_color + offset, expected_pixel, pixel_size) == 0,
+                    "original render color sheet is immutable");
+              const bool visible = x >= render_x && x < render_x + render_w
+                                  && y >= render_y && y < render_y + render_h;
+              const bool differs = std::memcmp(original_color + offset, observed_color + offset, pixel_size) != 0;
+              Check(edited && visible || !differs, "render edits cannot change outside the original visible subrect");
+              changed += differs;
+            }
+          }
+          Check(edited ? changed != 0 : changed == 0, "native SR consumes the correct edited or original color sheet");
+        };
+        const auto frame = [&](bool expect_replacement, const NVSDK_NGX_Handle* failed = nullptr,
+                               bool fail_native = false, bool expect_post = false) {
+          begin_frame();
+          mock.evaluates.clear();
+          mock.fail_handle = failed;
+          uint32_t calls = 0;
+          size_t pre_calls = 0;
+          const auto result = addon::vk::EvaluateBody(context.command_buffer, owner, &parameters, 0, [&] {
+            ++calls;
+            void* bound = nullptr;
+            parameters.Get(NVSDK_NGX_Parameter_Color, &bound);
+            const auto* delivered = static_cast<const NVSDK_NGX_Resource_VK*>(bound);
+            Check(delivered != nullptr && (delivered != &color.ngx) == expect_replacement,
+                  "real native SR entry receives exactly the expected original or private Render color");
+            Check(delivered->ReadWrite == color.ngx.ReadWrite
+                      && delivered->Resource.ImageViewInfo.Width == width && delivered->Resource.ImageViewInfo.Height == height
+                      && delivered->Resource.ImageViewInfo.Format == color.ngx.Resource.ImageViewInfo.Format
+                      && (delivered->Resource.ImageViewInfo.Image != color.ngx.Resource.ImageViewInfo.Image) == expect_replacement,
+                  "native SR receives the original sheet geometry and a distinct edited image only when ready");
+            void* depth_ptr = nullptr;
+            void* motion_ptr = nullptr;
+            parameters.Get(NVSDK_NGX_Parameter_Depth, &depth_ptr);
+            parameters.Get(NVSDK_NGX_Parameter_MotionVectors, &motion_ptr);
+            Check(depth_ptr == &depth.ngx && motion_ptr == &motion.ngx
+                      && addon::GetUInt(&parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) == render_x
+                      && addon::GetUInt(&parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y) == render_y,
+                  "native SR original motion/depth and sheet offsets are unchanged");
+            pre_calls = mock.evaluates.size();
+            if (expect_replacement) {
+              Check(pre_calls == 1 && mock.last_grid == capability::Size{9, 8} && mock.output_grid == mock.last_grid
+                        && mock.spatial.images[2].Image == motion.ngx.Resource.ImageViewInfo.Image
+                        && mock.spatial.images[3].Image == depth.ngx.Resource.ImageViewInfo.Image
+                        && mock.spatial.images[2].Width == width && mock.spatial.images[3].Height == height,
+                    "pre-SR actually evaluates the independent model grid with untouched native M/D backing");
+            }
+            copy_color(*delivered, output_size);
+            // The test native-SR stand-in produces a full output on the
+            // application's real command buffer; no synthetic NR receipt.
+            command_list.barrier(1, &output.image, &storage, &copy_dest);
+            command_list.clear_unordered_access_view_float(output.view, game_clear, 0, nullptr);
+            command_list.barrier(1, &output.image, &copy_dest, &storage);
+            return fail_native ? NVSDK_NGX_Result_FAIL_InvalidParameter : NVSDK_NGX_Result_Success;
+          });
+          void* restored = nullptr;
+          parameters.Get(NVSDK_NGX_Parameter_Color, &restored);
+          Check(calls == 1 && restored == &color.ngx
+                    && result == (fail_native ? NVSDK_NGX_Result_FAIL_InvalidParameter : NVSDK_NGX_Result_Success),
+                "native operation and return code preserved; original Color parameter restored");
+          copy_color(color.ngx, 0);
+          const VkMemoryBarrier host_read{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+          context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(
+              context.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+              0, 1, &host_read, 0, nullptr, 0, nullptr);
+          SubmitAndWait(context);
+          verify_color(expect_replacement);
+          if (expect_post) {
+            Check(mock.evaluates.size() == pre_calls + 1 && mock.last_grid == capability::Size{8, 8},
+                  "after-SR group evaluates after actual native callback using its own model grid");
+          } else {
+            Check(mock.evaluates.size() == pre_calls, "no after-SR group recorded on an incomplete prefix");
+          }
+        };
+
+        frame(false);   // Feature creation is not a completed pre-SR group.
+        frame(true);
+        Check(feature.render != nullptr && feature.render->slots[0].handle != nullptr,
+              "Render slot lives independently of native SR feature slots");
+        frame(true, nullptr, true);
+        Check(feature.render->slots[0].pending_reset,
+              "native SR failure withdraws the old pre-SR temporal history");
+        addon::stack_passes = 2;
+        addon::pass_stage[0] = 2u;  // Render then Upscaled.
+        addon::pass_resolution_mode[0] = 2u;
+        addon::pass_resolution_scale[0] = .5f;
+        // A mature Render prefix lets the separate After SR model warm up,
+        // but only a subsequent native callback may record the suffix.
+        frame(true);
+        frame(true, nullptr, false, true);
+        frame(false, feature.render->slots[0].handle);
+        destroy_color();
+      } catch (...) {
+        destroy_color();
+        throw;
+      }
+      cleanup();
+      std::cout << "PASS NATIVE_GPU+MOCK Vulkan Render actual native callback color replacement and restore;"
+                   " sheet subrect/unchanged original, 9x8 independent guide grid, warmup/failure;"
+                   " Render->AfterSR 8x8 actual second group\n";
+      return;
+    }
 
     if (mixed) {
       // Use the same physical image for the real SR color and the simulated
@@ -3005,6 +3168,8 @@ int wmain(int argc, wchar_t** argv) {
       RunEvaluateRecovery(false, true);
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--foveated-upscaled-monitor") {
       RunEvaluateRecovery(false, true, true);
+    } else if (argc == 2 && std::wstring_view(argv[1]) == L"--render-stage") {
+      RunEvaluateRecovery(false, false, false, false, true);
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--mixed-present") {
       RunEvaluateRecovery(false, false, false, true);
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--present-fx") {

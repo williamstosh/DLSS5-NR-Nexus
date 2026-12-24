@@ -290,8 +290,7 @@ inline Result Query(const Input& input) {
   if (covered != plan.pass_count) return reject(Status::UNSUPPORTED, Reason::INVALID_PLAN);
   if (native_vk) {
     for (uint32_t index = 0; index < plan.group_count; ++index) {
-      if (plan.groups[index].stage == stage_plan::Stage::RENDER
-          || (plan.groups[index].stage == stage_plan::Stage::PRESENT && !input.vulkan_present_route)) {
+      if (plan.groups[index].stage == stage_plan::Stage::PRESENT && !input.vulkan_present_route) {
         return reject(Status::UNSUPPORTED, Reason::BACKEND_UNSUPPORTED, plan.groups[index].begin, index);
       }
     }
@@ -315,7 +314,7 @@ inline Result Query(const Input& input) {
   const auto present = plan.At(stage_plan::Stage::PRESENT);
   const bool b1 = mixed && present.count != 0;
   if (b1 && ((!native_dx12 && !native_vk) || (!native_vk && plan.pass_count != 2)
-      || plan.groups[0].stage != stage_plan::Stage::UPSCALED)) {
+      || (!native_vk && plan.groups[0].stage != stage_plan::Stage::UPSCALED))) {
     return reject(Status::UNSUPPORTED, Reason::BACKEND_UNSUPPORTED);
   }
   for (uint32_t pass = 0; pass < plan.pass_count; ++pass) {

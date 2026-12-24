@@ -309,10 +309,22 @@ struct LookHistoryVk : BasicLookHistory<LookHistoryImage> {
 
 // The game's Vulkan NGX features: feature id and create flags per handle,
 // and for a DLSS/DLSSD feature the NR state that rides its evaluates.
+struct RenderColor {
+  reshade::api::resource image = {};
+  reshade::api::resource_view view = {};
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  uint32_t width = 0, height = 0;
+  uint64_t use_id = 0;
+};
+
 struct Feature {
   NVSDK_NGX_Feature id = NVSDK_NGX_Feature_Reserved_Unknown;
   uint32_t create_flags = 0;
   reshade::api::device* device = nullptr;
+  // The Render group belongs to the same game feature but has separate
+  // model histories and reference dimensions from its post-SR group.
+  std::unique_ptr<Feature> render;
+  std::vector<RenderColor> render_colors;
   std::vector<Workset> worksets;
   std::vector<Workset> retired_worksets;
   // Feature 18 slots are local to this group; each uses its own model grid.
@@ -2272,7 +2284,16 @@ inline void DrainRetiredFeature(Feature* feature) {
 // Shutdown instead (HookedShutdown) and only a game that skips it leaves
 // them to die with the device.
 inline void FreeFeatureNr(Feature* feature, bool release_nr = true) {
+  if (feature->render != nullptr) {
+    FreeFeatureNr(feature->render.get(), release_nr);
+    feature->render.reset();
+  }
   reshade::api::device* const device = feature->device;
+  for (const auto& color : feature->render_colors) {
+    device->destroy_resource_view(color.view);
+    device->destroy_resource(color.image);
+  }
+  feature->render_colors.clear();
   for (const Workset& workset : feature->worksets) {
     DestroyWorkset(device, workset);
   }
@@ -2319,27 +2340,29 @@ inline void FreeFeatureNr(Feature* feature, bool release_nr = true) {
   }
 }
 
-inline void DrainReleasedFeatures() {
-  const auto has_live_use = [](const Feature& feature) {
-    const auto live = [](const auto& retired) {
-      return !RecordedUseComplete(retired.use_id);
-    };
-    const auto live_id = [](uint64_t use_id) {
-      return !RecordedUseComplete(use_id);
-    };
-    return std::any_of(feature.worksets.begin(), feature.worksets.end(),
-                       live)
-           || std::any_of(feature.retired_worksets.begin(),
-                          feature.retired_worksets.end(), live)
-           || std::ranges::any_of(feature.retired_history, [](const auto& history) { return HasRecordedLookUse(history.uses); })
-           || std::any_of(feature.retired_nr.begin(), feature.retired_nr.end(),
-                          live)
-           || std::ranges::any_of(feature.look_history, [](const auto& history) { return HasRecordedLookUse(history.uses); })
-           || std::any_of(std::begin(feature.nr_use), std::end(feature.nr_use),
-                          live_id);
+inline bool HasLiveFeatureUse(const Feature& feature) {
+  const auto live = [](const auto& retired) {
+    return !RecordedUseComplete(retired.use_id);
   };
+  const auto live_id = [](uint64_t use_id) {
+    return !RecordedUseComplete(use_id);
+  };
+  return (feature.render != nullptr && HasLiveFeatureUse(*feature.render))
+         || std::ranges::any_of(feature.render_colors, live)
+         || std::any_of(feature.worksets.begin(), feature.worksets.end(), live)
+         || std::any_of(feature.retired_worksets.begin(),
+                        feature.retired_worksets.end(), live)
+         || std::ranges::any_of(feature.retired_history, [](const auto& history) { return HasRecordedLookUse(history.uses); })
+         || std::any_of(feature.retired_nr.begin(), feature.retired_nr.end(),
+                        live)
+         || std::ranges::any_of(feature.look_history, [](const auto& history) { return HasRecordedLookUse(history.uses); })
+         || std::any_of(std::begin(feature.nr_use), std::end(feature.nr_use),
+                        live_id);
+}
+
+inline void DrainReleasedFeatures() {
   for (auto it = released_features.begin(); it != released_features.end();) {
-    if (has_live_use(*it)) {
+    if (HasLiveFeatureUse(*it)) {
       ++it;
       continue;
     }
@@ -2899,9 +2922,9 @@ inline capability::Input UpscaledExecutionInput(bool ray_reconstruction, uint64_
       .plan = RequestedStagePlan(ray_reconstruction, capability::Api::VULKAN),
       .main_resolution = {.follow_input = nr_follow_input_res.load(), .scale = nr_resolution_scale.load()},
       .mode = capability::GeometryMode::EXECUTION};
-  if (input.plan.valid && input.plan.group_count == 1) {
-    // The Vulkan adapter only records after SR. Keep the original request so
-    // preview can report the unsupported insertion point independently.
+  if (input.plan.valid && input.plan.group_count == 1
+      && input.plan.groups[0].stage == stage_plan::Stage::PRESENT) {
+    // The existing Present fallback serves an otherwise unowned SR output.
     input.plan.groups[0].stage = stage_plan::Stage::UPSCALED;
     std::fill_n(input.plan.effective.begin(), input.plan.pass_count, stage_plan::Stage::UPSCALED);
   }
@@ -2917,6 +2940,12 @@ struct NrGroupReceipt {
   uint64_t source_generation = 0;
   uint64_t source_sequence = 0;
   uint32_t completed_passes = 0;
+};
+
+struct RenderTarget {
+  NVSDK_NGX_Resource_VK output = {};
+  uint32_t x = 0, y = 0, width = 0, height = 0;
+  uint32_t display_width = 0, display_height = 0;
 };
 
 struct PresentGuideEvidence {
@@ -2961,7 +2990,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  PresentGuideEvidence present_guides = {},
                                  bool* evaluated_model = nullptr,
                                  NrGroupReceipt* group_receipt = nullptr,
-                                 uint64_t expected_configuration = 0) {
+                                 uint64_t expected_configuration = 0,
+                                 const RenderTarget* render = nullptr) {
   if (evaluated_model != nullptr) *evaluated_model = false;
   if (group_receipt != nullptr) *group_receipt = {};
   using namespace reshade::api;
@@ -3004,11 +3034,13 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   RuntimeLock lock(runtime_mutex);
   const auto found = features.find(handle);
   if (found == features.end()) return NrDeclineReason::kNgxNotDlssEvaluation;
-  Feature& feature = found->second;
-  if (feature.device == nullptr) feature.device = api_device;
-  if (feature.device == api_device && feature.ngx.source_generation != 0) {
-    configuration_facts = {.source = handle, .source_generation = feature.ngx.source_generation,
-                           .ray_reconstruction = feature.id == kFeatureDlssd};
+  Feature& parent = found->second;
+  if (parent.device == nullptr) parent.device = api_device;
+  if (render != nullptr && parent.render == nullptr) return NrDeclineReason::kMalformedEvaluate;
+  Feature& feature = render != nullptr ? *parent.render : parent;
+  if (parent.device == api_device && parent.ngx.source_generation != 0) {
+    configuration_facts = {.source = handle, .source_generation = parent.ngx.source_generation,
+                            .ray_reconstruction = parent.id == kFeatureDlssd};
     stage_source_rr.store(configuration_facts.ray_reconstruction, std::memory_order_relaxed);
     stage_source_api.store(capability::Api::VULKAN, std::memory_order_relaxed);
   }
@@ -3031,7 +3063,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                ? resource
                : nullptr;
   };
-  NVSDK_NGX_Resource_VK* const output = resource_vk(NVSDK_NGX_Parameter_Output);
+  const NVSDK_NGX_Resource_VK* const output = render != nullptr ? &render->output : resource_vk(NVSDK_NGX_Parameter_Output);
   NVSDK_NGX_Resource_VK* const depth = resource_vk(NVSDK_NGX_Parameter_Depth);
   NVSDK_NGX_Resource_VK* const motion = resource_vk(NVSDK_NGX_Parameter_MotionVectors);
   if (depth == nullptr || motion == nullptr) return NrDeclineReason::kNgxMissingGuides;
@@ -3065,7 +3097,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const uint32_t evaluate_height = GetUInt(parameters, NVSDK_NGX_Parameter_OutHeight);
   uint32_t width = resource_width;
   uint32_t height = resource_height;
-  if (nr_output_rect.load() != 2u) {
+  if (render != nullptr) {
+    output_x = render->x;
+    output_y = render->y;
+    width = render->width;
+    height = render->height;
+  } else if (nr_output_rect.load() != 2u) {
     // As on D3D12, the create contract wins: NGX's evaluate helper does not
     // write OutWidth/OutHeight, so a shared parameter block can contain a
     // stale render size. The Declared override preserves the older reading.
@@ -3106,7 +3143,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (width == 0 || height == 0) {
     return NrDeclineReason::kNgxOutputGeometry;
   }
-  const auto requested_stage = input.vulkan_present_route ? stage_plan::Stage::PRESENT : stage_plan::Stage::UPSCALED;
+  const auto requested_stage = render != nullptr ? stage_plan::Stage::RENDER
+      : input.vulkan_present_route ? stage_plan::Stage::PRESENT : stage_plan::Stage::UPSCALED;
   uint32_t group_index = 0;
   while (group_index < input.plan.group_count && input.plan.groups[group_index].stage != requested_stage) ++group_index;
   if (group_index >= input.plan.group_count) return NrDeclineReason::kStagePlanUnavailable;
@@ -3172,7 +3210,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const NVSDK_NGX_ImageViewInfo_VK& motion_info = motion->Resource.ImageViewInfo;
   const MotionWindow motion_window = ResolveMotionWindow(
       feature.create_flags, motion_x, motion_y, render_width, render_height,
-      width, height, motion_info.Width, motion_info.Height);
+      render != nullptr ? render->display_width : width,
+      render != nullptr ? render->display_height : height, motion_info.Width, motion_info.Height);
   const uint32_t motion_width = motion_window.width;
   const uint32_t motion_height = motion_window.height;
   FeatureState motion_contract;
@@ -3694,7 +3733,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     guide_submissions.Register(command_buffer, workset->spatial_use);
   }
   // Edit Compose runs in the same raster as the model, before full-frame resolve.
-  const auto result_settings = LookSettingsSnapshots(true, false, group.begin);
+  const auto result_settings = LookSettingsSnapshots(render == nullptr, false, group.begin);
   if (edit_trace_enabled.load()) {
     static std::atomic_bool logged{false};
     if (!logged.exchange(true)) {
@@ -4310,6 +4349,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         mapping = look::MapAccumulationMotion({.origin = look_origin,
             .units = imported ? look::MotionDisplacement::FULL_SOURCE_UV : look::MotionDisplacement::GRID_PIXELS,
             .sample_raster = raster, .displacement_raster = displacement,
+            .color_raster = render != nullptr ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED,
             .sampled_region = (imported ? rect : temporal_guides::Rect{motion_x, motion_y, motion_width, motion_height}),
             .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
             .full_source_size = {resource_width, resource_height}, .work_size = {look_width, look_height},
@@ -4321,7 +4361,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
             && !feature.ngx.look_previous_jitter.has_value()) {
           const auto seed = feature.ngx.look_current_jitter;
           mapping = look::MapAccumulationMotion({.origin = look_origin, .sample_raster = raster,
-              .displacement_raster = displacement, .sampled_region = {motion_x, motion_y, motion_width, motion_height},
+              .displacement_raster = displacement,
+              .color_raster = render != nullptr ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED,
+              .sampled_region = {motion_x, motion_y, motion_width, motion_height},
               .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
               .full_source_size = {resource_width, resource_height}, .work_size = {look_width, look_height},
               .velocity_scale = {motion_scale_x * motion_scale_x_multiplier.load(),
@@ -4603,6 +4645,15 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (spatial) {
       nr->Set("DLSSNR.JitterOffsetX", 0.f);
       nr->Set("DLSSNR.JitterOffsetY", 0.f);
+    } else if (render != nullptr) {
+      float jx = 0.f, jy = 0.f;
+      const bool native_jitter = GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, jx)
+          && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, jy);
+      if (native_jitter || slot.jitter_bound) {
+        nr->Set("DLSSNR.JitterOffsetX", native_jitter ? jx : 0.f);
+        nr->Set("DLSSNR.JitterOffsetY", native_jitter ? jy : 0.f);
+        slot.jitter_bound = native_jitter;
+      }
     }
     SetModelParameters(slot, group.begin + pass, chain_reset_epoch, model_flags,
         (spatial && !spatial_history_ready ? 1 : frame_reset), false);
@@ -4759,6 +4810,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     sample.valid = true;
     if (input.vulkan_present_route) {
       std::memcpy(sample.path, "present", sizeof("present"));
+    } else if (render != nullptr) {
+      std::memcpy(sample.path, "preSR", sizeof("preSR"));
     } else {
       std::memcpy(sample.path, "postSR", sizeof("postSR"));
     }
@@ -4791,12 +4844,13 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     *evaluated_model = (recorded_passes != 0);
   }
   const uint64_t count = nr_evaluates.fetch_add(1, std::memory_order_relaxed) + 1;
-  ++successful_evaluations;
+  if (render == nullptr) ++successful_evaluations;
   if (count == 1 || count == 60 || count == 600) {
     std::ostringstream text;
     text << "Vulkan feature 18 evaluation succeeded (count=" << count << ", " << width
          << 'x' << height << ", codec " << (hdr_mode != 0 ? "v6" : "legacy") << ", "
          << passes << (passes == 1 ? " pass" : " passes")
+         << ", stage=" << stage_plan::Name(group.stage)
          << (any_look_shaped ? ", look shaped" : "") << ')';
     Log(reshade::log::level::info, text.str());
   }
@@ -5258,6 +5312,167 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreate1(
   }, slot_module[Slot], !slot_noncore[Slot].load(std::memory_order_relaxed));
 }
 
+// NGX consumes Color on the game's recording. Render uses a private image
+// with the same concrete format and visible extent; the original game input
+// and all motion/depth/exposure arguments remain untouched.
+struct PreparedRender {
+  RenderTarget target;
+  NVSDK_NGX_Resource_VK* original = nullptr;
+  reshade::api::command_list* commands = nullptr;
+  VkImageLayout original_layout = kLayoutReadOnly;
+};
+
+inline std::optional<PreparedRender> PrepareRenderColor(VkCommandBuffer commands, const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* parameters) {
+  using namespace reshade::api;
+  command_list* cmd = nullptr;
+  {
+    std::shared_lock lock(command_lists_mutex);
+    const auto found = command_lists.find(commands);
+    if (found != command_lists.end()) cmd = found->second.list;
+  }
+  if (cmd == nullptr || parameters == nullptr) return {};
+  auto* owner = cmd->get_device();
+  auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
+  void* pointer = nullptr;
+  if (NVSDK_NGX_FAILED(block->Get(NVSDK_NGX_Parameter_Color, &pointer)) || pointer == nullptr) return {};
+  auto* original = static_cast<NVSDK_NGX_Resource_VK*>(pointer);
+  if (original->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) return {};
+  const auto& color = original->Resource.ImageViewInfo;
+  const resource source{reinterpret_cast<uint64_t>(color.Image)};
+  if (source.handle == 0 || color.ImageView == VK_NULL_HANDLE || color.Width == 0 || color.Height == 0
+      || color.SubresourceRange.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT
+      || color.SubresourceRange.levelCount != 1 || color.SubresourceRange.layerCount != 1) return {};
+  const auto desc = owner->get_resource_desc(source);
+  if (desc.type != resource_type::texture_2d || desc.texture.samples != 1
+      || (desc.usage & resource_usage::shader_resource) == 0
+      || color.SubresourceRange.baseMipLevel >= desc.texture.levels
+      || color.SubresourceRange.baseArrayLayer >= desc.texture.depth_or_layers) return {};
+  if (color.Width != std::max(1u, desc.texture.width >> color.SubresourceRange.baseMipLevel)
+      || color.Height != std::max(1u, desc.texture.height >> color.SubresourceRange.baseMipLevel)) return {};
+  const auto color_format = [&] {
+    switch (color.Format) {
+      case VK_FORMAT_R16G16B16A16_SFLOAT: return format::r16g16b16a16_float;
+      case VK_FORMAT_R32G32B32A32_SFLOAT: return format::r32g32b32a32_float;
+      case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return format::r11g11b10_float;
+      case VK_FORMAT_R8G8B8A8_UNORM: return format::r8g8b8a8_unorm;
+      case VK_FORMAT_B8G8R8A8_UNORM: return format::b8g8r8a8_unorm;
+      case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return format::r10g10b10a2_unorm;
+      case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return format::b10g10r10a2_unorm;
+      default: return format::unknown;
+    }
+  }();
+  if (color_format == format::unknown) return {};
+  const uint32_t x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
+  const uint32_t y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
+  const uint32_t width = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, color.Width);
+  const uint32_t height = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, color.Height);
+  if (width == 0 || height == 0 || !SubrectFits(x, y, width, height, color.Width, color.Height)) return {};
+  // Match the same sampled-image contract used for the native M/D guides.
+  // An explicit incompatible layout or ownership transfer is not readable.
+  VkImageLayout layout = kLayoutReadOnly;
+  if (const auto* shadow = cmd->get_private_data<ComputeShadow>()) {
+    if (const auto found = shadow->image_states.find(source.handle); found != shadow->image_states.end()) {
+      layout = found->second.layout;
+      if (found->second.ownership_transfer) return {};
+    }
+  }
+  if (layout != kLayoutReadOnly
+      && ((layout != kLayoutGeneral && layout != kLayoutReadOnlyOptimal)
+          || native_barrier.load(std::memory_order_acquire) == nullptr
+          || !layout_observation_complete.load(std::memory_order_acquire))) return {};
+  RuntimeLock lock(runtime_mutex);
+  const auto entry = features.find(handle);
+  if (entry == features.end() || entry->second.id != kFeatureDlss) return {};
+  auto& feature = entry->second;
+  auto* device = cmd->get_device();
+  if (feature.device == nullptr) feature.device = device;
+  if (feature.device != device || (game_api_device.load(std::memory_order_relaxed) != nullptr
+      && game_api_device.load(std::memory_order_relaxed) != device)) return {};
+  if (!EnsureCodec(device)) return {};
+  if (feature.render == nullptr) feature.render = std::make_unique<Feature>();
+  auto& render = *feature.render;
+  render.id = feature.id;
+  render.create_flags = feature.create_flags;
+  render.device = device;
+  render.ngx.source_generation = feature.ngx.source_generation;
+  render.ngx.sr_sequence = feature.ngx.sr_sequence + 1;
+  // Discard completed scratch with a stale geometry; a reusable recording
+  // retains its resource until the existing command-lifecycle proof retires.
+  auto& colors = feature.render_colors;
+  const auto matches = [&](const RenderColor& item) {
+    return item.width == color.Width && item.height == color.Height && item.format == color.Format;
+  };
+  std::erase_if(colors, [&](const RenderColor& item) {
+    if (matches(item) || !RecordedUseComplete(item.use_id)) return false;
+    device->destroy_resource_view(item.view);
+    device->destroy_resource(item.image);
+    return true;
+  });
+  auto selected = std::ranges::find_if(colors, [&](const RenderColor& item) {
+    return matches(item) && RecordedUseComplete(item.use_id);
+  });
+  if (selected == colors.end()) {
+    RenderColor made{.format = color.Format, .width = color.Width, .height = color.Height, .use_id = next_use_id++};
+    if (!device->create_resource(resource_desc(color.Width, color.Height, 1, 1, color_format, 1, memory_heap::gpu_only,
+        resource_usage::copy_source | resource_usage::unordered_access | resource_usage::shader_resource),
+        nullptr, resource_usage::undefined, &made.image)) return {};
+    if (!device->create_resource_view(made.image, resource_usage::undefined, resource_view_desc(color_format), &made.view)) {
+      device->destroy_resource(made.image);
+      return {};
+    }
+    colors.push_back(made);
+    selected = colors.end() - 1;
+  }
+  TrackRecordedUse(cmd, selected->use_id);
+  const resource_usage before = resource_usage::undefined, after = resource_usage::unordered_access;
+  Barrier(cmd, 1, &selected->image, &before, &after);
+  // Full view, identity encoding: retain alpha and the unchanged texels
+  // outside the actual render subrectangle consumed by the game.
+  const resource_view view{reinterpret_cast<uint64_t>(color.ImageView)};
+  const resource_view sampled[] = {view, view, view, view};
+  const V6CodecConstants constants{.width = color.Width, .height = color.Height,
+      .source_width = color.Width, .source_height = color.Height, .encoding = 1u};
+  {
+    const SampledInputScope source_layout(cmd, original);
+    cmd->bind_pipeline(pipeline_stage::all_compute, codec_programs[kLinearize]);
+    cmd->push_descriptors(shader_stage::all_compute, codec_layout, 0,
+        {{}, 0, 0, 4, descriptor_type::texture_shader_resource_view, sampled});
+    cmd->push_descriptors(shader_stage::all_compute, codec_layout, 0,
+        {{}, 4, 0, 1, descriptor_type::texture_unordered_access_view, &selected->view});
+    cmd->push_constants(shader_stage::all_compute, codec_layout, 1, 0, 28, &constants);
+    cmd->dispatch((color.Width + 15) / 16, (color.Height + 15) / 16, 1);
+  }
+  Barrier(cmd, 1, &selected->image, &after, &after);
+  RestoreComputeState(cmd);
+  const auto output_width = feature.ngx.declared_output_width != 0
+      ? feature.ngx.declared_output_width : GetUInt(parameters, NVSDK_NGX_Parameter_OutWidth, width);
+  const auto output_height = feature.ngx.declared_output_height != 0
+      ? feature.ngx.declared_output_height : GetUInt(parameters, NVSDK_NGX_Parameter_OutHeight, height);
+  return PreparedRender{.target = {ImageResource(selected->view, selected->image, color.Width, color.Height, true, color.Format),
+      x, y, width, height, output_width, output_height}, .original = original, .commands = cmd, .original_layout = layout};
+}
+
+inline void FinishRenderColor(const PreparedRender& prepared) {
+  const auto& out = prepared.target.output.Resource.ImageViewInfo;
+  const reshade::api::resource image{reinterpret_cast<uint64_t>(out.Image)};
+  using reshade::api::resource_usage;
+  if (prepared.original_layout == kLayoutGeneral) {
+    const resource_usage usage = resource_usage::unordered_access;
+    Barrier(prepared.commands, 1, &image, &usage, &usage);
+  } else if (prepared.original_layout == kLayoutReadOnlyOptimal) {
+    const auto dispatch = native_barrier.load(std::memory_order_acquire);
+    const VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, kLayoutGeneral, kLayoutReadOnlyOptimal,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, out.Image, out.SubresourceRange};
+    dispatch(reinterpret_cast<VkCommandBuffer>(prepared.commands->get_native()),
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+  } else {
+    const resource_usage before = resource_usage::unordered_access, after = resource_usage::shader_resource;
+    Barrier(prepared.commands, 1, &image, &before, &after);
+  }
+}
+
 template <typename Evaluate>
 inline NVSDK_NGX_Result EvaluateBody(
     VkCommandBuffer command_buffer, const NVSDK_NGX_Handle* handle,
@@ -5279,12 +5494,87 @@ inline NVSDK_NGX_Result EvaluateBody(
   // Hold the NGX reservation through NR injection, with the process-wide
   // NGX turn before runtime_mutex just as Present and retirement acquire it.
   const ngx_serial::Call ngx_turn;
-  const NVSDK_NGX_Result result = real();
+  uint64_t render_configuration = 0;
+  std::optional<capability::Input> render_input;
+  NrGroupReceipt render_receipt;
+  NrDeclineReason render_decline = NrDeclineReason::kStagePlanUnavailable;
+  bool render_evaluated = false, render_consumed = false;
+  std::optional<PreparedRender> prepared_render;
+  if (enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookRender
+      && command_buffer != VK_NULL_HANDLE && handle != nullptr && parameters != nullptr && !NrYieldsToForeign()) {
+    GuardHook([&] {
+      const auto d3d12_success = d3d12_nr_success_ns.load(std::memory_order_relaxed);
+      const bool bridge_serves = foreign_dx11_tool_seen.load(std::memory_order_relaxed)
+          && !d3d12_present_seen.load(std::memory_order_relaxed) && d3d12_success != 0
+          && SteadyNowNs() - std::max(d3d12_success, nr_off_seen_ns.load(std::memory_order_relaxed)) < 5'000'000'000;
+      if (bridge_serves) return;
+      {
+        RuntimeLock lock(runtime_mutex);
+        const auto feature = features.find(handle);
+        if (feature == features.end() || feature->second.id != kFeatureDlss) return;
+      }
+      render_input = UpscaledExecutionInput(false, &render_configuration);
+      if (!render_input->plan.valid || render_input->plan.At(stage_plan::Stage::RENDER).count == 0) return;
+      CheckExtensions();
+      if (extension_state.load(std::memory_order_relaxed) == 2) {
+        render_decline = NrDeclineReason::kVkExtensionMissing;
+        return;
+      }
+      prepared_render = PrepareRenderColor(command_buffer, handle, parameters);
+      if (!prepared_render) {
+        render_decline = NrDeclineReason::kNgxOutputGeometry;
+        return;
+      }
+      NrGroupReceipt completed;
+      render_decline = ProcessNr(command_buffer, handle, parameters, *render_input, nullptr, {}, &render_evaluated,
+          &completed, render_configuration, &prepared_render->target);
+      if (completed.completed_passes == render_input->plan.At(stage_plan::Stage::RENDER).count
+          && completed.configuration == configuration_generation.load(std::memory_order_relaxed)) {
+        FinishRenderColor(*prepared_render);
+        render_receipt = completed;
+      }
+    });
+  }
+  const NVSDK_NGX_Result result = [&] {
+    if (!prepared_render || render_receipt.completed_passes == 0
+        || render_receipt.configuration != configuration_generation.load(std::memory_order_relaxed)) return real();
+    auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
+    auto replacement = prepared_render->target.output;
+    replacement.ReadWrite = prepared_render->original->ReadWrite;
+    struct Restore {
+      NVSDK_NGX_Parameter* block;
+      NVSDK_NGX_Resource_VK* original;
+      ~Restore() { block->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(original)); }
+    } restore{block, prepared_render->original};
+    block->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(&replacement));
+    void* installed = nullptr;
+    if (NVSDK_NGX_FAILED(block->Get(NVSDK_NGX_Parameter_Color, &installed)) || installed != &replacement) {
+      block->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(prepared_render->original));
+      return real();
+    }
+    const auto evaluated = real();
+    render_consumed = NVSDK_NGX_SUCCEED(evaluated);
+    return evaluated;
+  }();
   {
     RuntimeLock lock(runtime_mutex);
     if (const auto feature = features.find(handle); feature != features.end()) {
       feature->second.ngx.game_sr_evaluated = NVSDK_NGX_SUCCEED(result);
       sr::ObserveEvaluation(feature->second.ngx.sr_binding, parameters, result);
+      if (render_evaluated && !render_consumed && feature->second.render != nullptr) {
+        for (auto& slot : feature->second.render->slots) slot.pending_reset = true;
+        feature->second.render->ngx.norm.primed = false;
+        if (feature->second.render->look_delivery != nullptr) feature->second.render->look_delivery->Resolve(false);
+      }
+    }
+  }
+  if (render_consumed && render_evaluated) {
+    ++successful_evaluations;
+    static std::atomic_uint64_t accepted{0};
+    const auto count = accepted.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count == 1 || count == 60 || count == 600) {
+      Log(reshade::log::level::info, "Vulkan Render NR consumed by native SR (count=" + std::to_string(count)
+          + ", " + std::to_string(prepared_render->target.width) + "x" + std::to_string(prepared_render->target.height) + ")");
     }
   }
   if (NVSDK_NGX_FAILED(result)) {
@@ -5356,7 +5646,16 @@ inline NVSDK_NGX_Result EvaluateBody(
     native_contract.output_subrects_enabled = feature->second.ngx.output_subrects_enabled;
   }
   uint64_t stage_configuration = 0;
-  const auto input = nr_requested ? UpscaledExecutionInput(ray_reconstruction, &stage_configuration) : capability::Input{};
+  auto input = nr_requested ? UpscaledExecutionInput(ray_reconstruction, &stage_configuration) : capability::Input{};
+  if (render_input) {
+    if (render_configuration != stage_configuration) {
+      CountNrDecline(NrDeclineReason::kStagePlanUnavailable);
+      return result;
+    }
+    input = *render_input;
+  }
+  const auto render_group = input.plan.At(stage_plan::Stage::RENDER);
+  const auto after_group = input.plan.At(stage_plan::Stage::UPSCALED);
   const bool mixed_present = nr_requested && input.plan.valid && input.plan.mixed
       && input.plan.At(stage_plan::Stage::PRESENT).count != 0;
   uint32_t captured = 0;
@@ -5404,9 +5703,27 @@ inline NVSDK_NGX_Result EvaluateBody(
       }
     }
     NrGroupReceipt group_receipt;
+    if (render_group.count != 0) {
+      if (!render_consumed || render_receipt.completed_passes != render_group.count) {
+        CountNrDecline(render_decline == NrDeclineReason::kCount ? NrDeclineReason::kStagePredecessorIncomplete : render_decline);
+        return;
+      }
+      group_receipt = render_receipt;
+      if (after_group.count == 0) {
+        if (mixed_present) RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags, &group_receipt);
+        return;
+      }
+    }
+    NrGroupReceipt after_receipt;
     const NrDeclineReason decline = ProcessNr(command_buffer, handle, parameters, input, nullptr, {}, nullptr,
-        mixed_present ? &group_receipt : nullptr, mixed_present ? stage_configuration : 0);
+        mixed_present ? &after_receipt : nullptr, mixed_present ? stage_configuration : 0);
     if (mixed_present) {
+      if (after_receipt.completed_passes != 0) {
+        after_receipt.completed_passes += group_receipt.completed_passes;
+        group_receipt = after_receipt;
+      } else {
+        group_receipt = {};
+      }
       RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags,
           group_receipt.completed_passes != 0 ? &group_receipt : nullptr);
     }
