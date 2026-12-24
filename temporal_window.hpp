@@ -1792,6 +1792,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       const auto input_owner = output_framerate::MatchNativeSwapchain(active_input.frontend);
       TraceLoggingWrite(trace::Provider(), "NativeFgPresentOwner", TraceLoggingLevel(5),
           TraceLoggingUInt64(stream.temporal_frontend, "Frontend"), TraceLoggingUInt64(color, "Buffer"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(
+              renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color))), "BufferIdentity"),
           TraceLoggingUInt64(output.view, "OutputView"), TraceLoggingUInt64(physical.generation, "PhysicalGeneration"),
           TraceLoggingUInt64(physical.swapchain, "PhysicalSwapchain"), TraceLoggingUInt64(input_owner.generation, "InputOwner"),
           TraceLoggingUInt64(active_input.frontend, "InputFrontend"), TraceLoggingUInt64(active_input.generation, "InputGeneration"),
