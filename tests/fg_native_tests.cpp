@@ -4133,6 +4133,17 @@ int RunNativeOwnerIdleTest() {
     model_gpu = &gpu;
     ComPtr<ID3D12InfoQueue> info;
     if (debug != nullptr) Check(SUCCEEDED(gpu.device.As(&info)), "idle test debug queue");
+    {
+      std::future<void> destroy;
+      bool returned = false;
+      {
+        renodx::addons::dlss5::RuntimeLock render_lock(native::runtime_mutex);
+        destroy = std::async(std::launch::async, [&] { native::NexusStreamlineSession::EndDevice(gpu.device.Get()); });
+        returned = destroy.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+      }
+      destroy.get();
+      Check(returned, "destroying an unrelated device does not wait on the NR runtime to retire Streamline");
+    }
     native::enabled.store(true);
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);

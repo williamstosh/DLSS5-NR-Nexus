@@ -3984,7 +3984,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
           temporal_backend::standalone_vfg::Window::TryRetireStreamline(device.Get());
         }
         if (device_scoped) {
-          RuntimeLock lock(runtime_mutex);
+          std::lock_guard lock(idle_mutex_);
           if (idle_ && idle_->host.UsesNgxDevice(device.Get()) && native_inference == idle_->native_inference_
               && directory == idle_->directory_ && allow_game == idle_->allow_game_ && dynamic == idle_->dynamic_source_
               && startup_maximum == idle_->requested_startup_maximum_ && legacy == idle_->legacy_) {
@@ -3997,10 +3997,10 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
   }
 
   static void EndDevice(ID3D12Device* device) noexcept {
-    if (!device || HoldingRuntimeLock()) return;
+    if (!temporal_backend::standalone_xefg::streamline::Host::UsesNgxDevice(device) || HoldingRuntimeLock()) return;
     std::shared_ptr<Session> retired;
     {
-      RuntimeLock lock(runtime_mutex);
+      std::lock_guard lock(idle_mutex_);
       if (!idle_ || !idle_->host.UsesNgxDevice(device)) return;
       retired = std::move(std::exchange(idle_, nullptr)->keep_alive_);
     }
@@ -4237,6 +4237,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
       early_close = reuse && !nr_drain && close_turn && close_turn->owns()
           && !nr_core_in_use && create_contracts.empty() && game_dlss_releases_in_flight == 0;
       if (reuse && !nr_drain && !early_close) {
+        std::lock_guard idle_lock(idle_mutex_);
         keep_alive_ = weak_from_this().lock();
         if (!keep_alive_) return E_UNEXPECTED;
         idle_ = this;
@@ -4284,6 +4285,9 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
 
  private:
   // The unresolved lease must never invoke driver shutdown from DLL detach.
+  // ReShade can destroy another device while NR holds runtime_mutex inside CreateFeature.
+  // Only the idle slot is shared here; no SDK calls run under this lock.
+  inline static std::mutex idle_mutex_;
   inline static NexusStreamlineSession* idle_ = nullptr;
   inline static NexusStreamlineSession* retiring_ = nullptr;
   std::shared_ptr<Session> keep_alive_;
