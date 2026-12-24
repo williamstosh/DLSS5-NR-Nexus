@@ -1768,6 +1768,37 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     check(!r::RefreshMonitorSnapshot(true).monitor.output_rates.vfg_applied_multiplier,
           "turning off FG hides the mode even before a new presenter receipt");
     r::independent_fg_enabled.store(1);
+    {
+      // Use the actual DXGI publication entry point shared by D3D11 and
+      // D3D12. The FSR pacing receipt describes the application generation.
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      auto& stream = r::present_streams.at(key);
+      stream.temporal_fg_ui = {};
+      stream.temporal_fg_ui.owner = panel::Owner::NEXUS_FSR;
+      stream.temporal_fg_ui.installed_engine = panel::Engine::AMD_FSR;
+      stream.temporal_epoch = 11;
+      stream.temporal_source.pair.current.source.sequence = 19;
+      stream.temporal_ffx_pacing = backend::ffx_pacing::Receipt{
+          .application_generation = 1, .result = backend::ffx_pacing::Result::APPLIED,
+          .supported_fields = backend::ffx_pacing::kDx12Fields, .applied_fields = backend::ffx_pacing::kDx12Fields};
+    }
+    backend::WindowReceiptDx12 fsr_receipt{.result = backend::WindowResult::READY,
+        .source_epoch = 11, .source_sequence = 19, .first_color_read_submitted = true, .generation_scheduled = true};
+    r::PublishIndependentWindowFrame(output_a.swapchain, 1, fsr_receipt, S_OK, {}, 0., -1, 0);
+    check(!r::present_streams.at(key).temporal_fg_ui.generated_submitted
+              && r::RefreshMonitorSnapshot(true).summary.pacing == "AMD FSR",
+          "F11 shows FSR pacing from a successful real publication contract, without VFG submitted metadata");
+    r::PublishIndependentWindowFrame(output_a.swapchain, 2, fsr_receipt, S_OK, {}, 0., -1, 0);
+    check(r::RefreshMonitorSnapshot(true).summary.pacing.empty(),
+          "F11 discards an FSR pacing receipt from the previous application generation");
+    r::PublishIndependentWindowFrame(output_a.swapchain, 1, fsr_receipt, E_FAIL, {}, 0., -1, 0);
+    check(r::RefreshMonitorSnapshot(true).summary.pacing.empty(),
+          "failed FSR publication cannot claim pacing ownership");
+    r::PublishIndependentWindowFrame(output_a.swapchain, 1, fsr_receipt, S_OK, {}, 0., -1, 0);
+    r::independent_fg_enabled.store(0);
+    check(r::RefreshMonitorSnapshot(true).summary.pacing.empty(),
+          "disabling independent FG withdraws the FSR pacing label immediately");
+    r::independent_fg_enabled.store(1);
     const auto publish_mfg = [&](uint32_t model, uint32_t delivered, bool stale = false, uint8_t submitted = 0) {
       const addon::RuntimeLock lock(r::runtime_mutex);
       auto& stream = r::present_streams.at(key);

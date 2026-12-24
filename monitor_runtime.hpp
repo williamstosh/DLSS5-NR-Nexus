@@ -102,6 +102,7 @@ struct MonitorCadence {
   bool independent_vfg = false;
   std::optional<MonitorStreamlineGroup> streamline;
   int64_t streamline_ns = 0;
+  int64_t fsr_pacing_ns = 0;
   struct VfgSample {
     uint64_t generation = 0;
     int64_t observed_ns = 0;
@@ -136,6 +137,7 @@ struct MonitorCadence {
     independent_vfg = false;
     streamline.reset();
     streamline_ns = 0;
+    fsr_pacing_ns = 0;
     vfg = {};
     xefg = {};
     pacing = {};
@@ -649,8 +651,14 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             }
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
             const auto& actual = stream->second.temporal_fg_ui;
-            fsr_pacing = actual.owner == ui::independent_fg_panel::Owner::NEXUS_FSR && actual.generated_submitted
-                && fsr_applied(stream->second.temporal_ffx_pacing);
+            const auto& ffx = stream->second.temporal_ffx_pacing;
+            // The DXGI FSR writer publishes a successful same-source read and
+            // scheduling receipt, not the VFG-specific generated_submitted bit.
+            cadence.fsr_pacing_ns = actual.owner == ui::independent_fg_panel::Owner::NEXUS_FSR
+                && actual.first_color_read_submitted && actual.generation_scheduled
+                && fsr_applied(ffx) && ffx->application_generation != 0
+                && ffx->application_generation == stream->second.temporal_fg_cadence.application_generation
+                ? stream->second.temporal_fg_status_ns : 0;
             cadence.streamline = MonitorStreamlineGroup::FromIndependent(
                 actual, stream->second.temporal_fg_status == temporal_backend::WindowResult::DISABLED);
             const bool dlss_mfg = cadence.streamline.has_value();
@@ -717,9 +725,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       // A busy runtime is not a transfer of ownership. The frontend publication
       // independently expires its measurement; retain the selected identity only.
-      if ((cadence.streamline || cadence.independent_vfg || cadence.xefg.dynamic || cadence.xefg.confirms_groups) && !fg_requested) {
+      if ((cadence.streamline || cadence.fsr_pacing_ns || cadence.independent_vfg || cadence.xefg.dynamic || cadence.xefg.confirms_groups) && !fg_requested) {
         cadence.ClearIndependentOutput();
       }
+      fsr_pacing = cadence.fsr_pacing_ns > 0 && now >= cadence.fsr_pacing_ns
+          && now - cadence.fsr_pacing_ns <= output_framerate::PresenterCadence::STALE_NS;
       if (cadence.streamline) {
         streamline = cadence.streamline;
         if (cadence.streamline_ns <= 0 || now < cadence.streamline_ns
