@@ -80,9 +80,9 @@ class Stream {
   bool ValidGroup() const noexcept {
     return active_ && active_->count && active_->recorded && active_->valid == ((1u << active_->count) - 1);
   }
-  void Invalidate() noexcept { previous_epoch_ = previous_seq_ = previous_id_ = 0; }
+  void Invalidate() noexcept { previous_epoch_ = previous_real_ordinal_ = previous_id_ = 0; }
   bool Begin(uint64_t epoch, uint64_t seq, uint64_t time_ns, DXGI_COLOR_SPACE_TYPE space,
-             bool reset, bool nonblocking = false) noexcept {
+             bool reset, bool nonblocking = false, uint64_t real_ordinal = 0) noexcept {
     if (!capacity_ || active_ || !seq || !epoch || !Collect()) return false;
     const auto free = [&]() -> Slot* {
       for (uint32_t i = 0; i < slots_.size(); ++i) {
@@ -104,12 +104,13 @@ class Stream {
     slot->attempted = false;
     epoch_ = epoch;
     seq_ = seq;
+    real_ordinal_ = real_ordinal ? real_ordinal : seq;
     const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                          std::chrono::steady_clock::now().time_since_epoch())
                          .count();
     timestamp_ = time_ns ? time_ns : static_cast<uint64_t>(now);
     space_ = space;
-    reset_ = reset || epoch != previous_epoch_ || seq != previous_seq_ + 1 || !previous_id_;
+    reset_ = reset || epoch != previous_epoch_ || real_ordinal_ != previous_real_ordinal_ + 1 || !previous_id_;
     return true;
   }
 
@@ -244,7 +245,7 @@ class Stream {
     last_value_ = value;
     if (accepted && s.recorded) {
       previous_epoch_ = epoch_;
-      previous_seq_ = seq_;
+      previous_real_ordinal_ = real_ordinal_;
       previous_id_ = id_;
     } else
       Invalidate();
@@ -604,7 +605,7 @@ class Stream {
   BgraPacker bgra_;
   std::array<Slot, FXRT_SLOT_COUNT> slots_{};
   Slot* active_ = nullptr;
-  uint64_t epoch_ = 0, seq_ = 0, timestamp_ = 0, previous_epoch_ = 0, previous_seq_ = 0, previous_id_ = 0, id_ = 0, serial_ = 0;
+  uint64_t epoch_ = 0, seq_ = 0, timestamp_ = 0, previous_epoch_ = 0, real_ordinal_ = 0, previous_real_ordinal_ = 0, previous_id_ = 0, id_ = 0, serial_ = 0;
   uint64_t work_value_ = 0, last_value_ = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t timing_frequency_ = 0;

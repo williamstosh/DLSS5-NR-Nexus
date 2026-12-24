@@ -265,6 +265,7 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
   // Evaluate (1x) and a subsequent reset. Every phase is checked after submit.
   constexpr std::array<unsigned, 10> counts{2, 5, 1, 0, 3, 5, 2, 4, 1, 5};
   unsigned validated = 0;
+  uint64_t present_receipt = 0;
   for (unsigned i = 0; i < counts.size(); ++i) {
     const auto seq = i + 1;
     const auto count = counts[i];
@@ -274,8 +275,14 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
     }
     gpu.UploadTexture(input.Get(), upload, pixels.data(), pixels.size(), upload.row_bytes);
     gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    const bool reset = i == 7;
-    Check(stream.Begin(1, seq, seq * 16666667ull, space, reset), "production begin");
+    const bool warmup_boundary = i == 7;
+    // Native SL Present receipts can advance by the displayed group size.
+    // A missing *real input*, rather than sparse present receipts, must reset.
+    present_receipt += i ? counts[i-1] + 1 : 1;
+    const auto real_ordinal = bgra ? seq + (i >= 7 ? 1 : 0) : 0;
+    const bool reset = warmup_boundary && !bgra;
+    Check(stream.Begin(1, bgra ? present_receipt : seq, seq * 16666667ull, space, reset, false, real_ordinal),
+          "production begin on its real input timeline");
     if (!count) {
       gpu.Submit();
       Check(stream.TrackBase(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), "production track 1x");
@@ -283,7 +290,7 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
       gpu.Submit();
       continue;
     }
-    const bool warmup = i == 0 || reset;
+    const bool warmup = i == 0 || warmup_boundary;
     for (unsigned phase = 1; phase <= count; ++phase) {
       const fx::sl_output::PhaseRequest request{gpu.list.Get(), input.Get(), targets[phase-1].Get(), count, phase, reset};
       const auto output = stream.Acquire(request);

@@ -56,7 +56,7 @@ constexpr bool CanDiscardSdkRecording(PhaseSettlement first, bool all_recordings
 }
 struct Group {
   output_framerate::OutputIdentity output;
-  uint64_t epoch = 0, sequence = 0, frame_id = 0;
+  uint64_t epoch = 0, sequence = 0, frame_id = 0, real_ordinal = 0;
   const void* source = nullptr;
   native_game_xefg::Region base_region;
   ComPtr<ID3D12Resource> crop;
@@ -76,7 +76,7 @@ struct Session {
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12Fence> join;
-  uint64_t join_value = 0;
+  uint64_t join_value = 0, real_ordinal = 0;
   ComPtr<ID3D12Resource> disable;
   std::array<ComPtr<ID3D12Resource>, 3> crops;
   std::optional<native_game_xefg::Region> history_region;
@@ -290,9 +290,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     auto& group = *s.current;
     group.output = output;
     group.epoch = epoch;
+    // The physical Present sequence also counts generated presents. Keep it
+    // for display attribution; advance temporal history once per real input.
     group.sequence = source.application_sequence;
-    // A valid SDK frame ID remains the exact phase-group identity, not a
-    // substitute for the application's real-frame sequence.
+    group.real_ordinal = ++s.real_ordinal;
     group.frame_id = frame_id;
     group.source = source_identity;
     group.count = count;
@@ -419,7 +420,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
                          : color == reshade::api::color_space::scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                          : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         group.reset = source.temporal_game_reset || !s.history_region || *s.history_region != *window;
-        group.producing = s.stream->Begin(epoch, group.sequence, source.application_time_ns, space, group.reset, true);
+        group.producing = s.stream->Begin(epoch, group.sequence, source.application_time_ns, space, group.reset, true, group.real_ordinal);
         group.generated = group.producing;
         if (group.producing) { s.pending = s.current; }
       }
