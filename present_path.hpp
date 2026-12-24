@@ -130,9 +130,6 @@
 // the Upscaled hook point for the tool's evaluates, the second keeps the
 // addon inert, and either is logged once.
 
-inline constexpr uint32_t kPresentGuidesOptional = 0;
-inline constexpr uint32_t kPresentGuidesRequired = 1;
-inline constexpr uint32_t kPresentGuidesNever = 2;
 // Present command lists in flight at once (v8.0.3; 3 through v8.0.2).  A
 // present whose slot the GPU has not finished cannot run NR, and under frame
 // generation the present thread runs ahead of a GPU busy with NR on every

@@ -2669,6 +2669,9 @@ struct PreSrSelection {
 };
 inline constexpr PreSrSelection nr_before_upscale{};
 // The Present hook point's settings (defaults:: explains each).
+inline constexpr uint32_t kPresentGuidesOptional = 0;
+inline constexpr uint32_t kPresentGuidesRequired = 1;
+inline constexpr uint32_t kPresentGuidesNever = 2;
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t requested_fg_input{0};
