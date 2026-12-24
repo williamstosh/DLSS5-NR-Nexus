@@ -1414,6 +1414,15 @@ inline ConfigurationFacts ReadConfigurationFactsLocked() {
     facts.runtime = capability::Runtime::UNAVAILABLE;
   } else if (runtime.device != nullptr) {
     facts.runtime = capability::Runtime::AVAILABLE;
+  } else {
+    // Configuration is allowed before the first Evaluate. The loader has
+    // checked this exact Vulkan runtime's exports; the Present window and
+    // executor still prove their own device/route and execution separately.
+    const auto& loader = NgxLoaderView();
+    if (direct_load_state == DirectLoadState::Ready && direct_api.module != nullptr
+        && loader.nr_module == direct_api.module && loader.nr_vulkan_exports_ready) {
+      facts.runtime = capability::Runtime::AVAILABLE;
+    }
   }
   return facts;
 }

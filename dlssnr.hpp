@@ -5844,6 +5844,7 @@ struct NgxLoaderSymbols {
   // acquire-load of the snapshot pointer gives a reader a consistent answer
   // to "is it resolved" and "what is it" together.
   bool nr_ready = false;
+  bool nr_vulkan_exports_ready = false;
   // The runtime was looked for and is not usable.  Latched, so the error is
   // logged once rather than on every evaluate.
   bool nr_failed = false;
@@ -6515,6 +6516,7 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
         symbols.nr_sha256 = ComputeRuntimeSha256(symbols.nr_path);
         symbols.nr_requirements = ReadNrRuntimeRequirements(symbols.nr_path, device);
         symbols.nr_module = module;
+        symbols.nr_vulkan_exports_ready = supports_vulkan(module);
         if (owned_original_nr_module == nullptr) {
           owned_original_nr_path = symbols.nr_path;
           owned_original_nr_module = module;

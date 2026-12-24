@@ -335,6 +335,40 @@ runtime::d3d12_swapchain_seen = false;
             && failed_init.configuration.reason == cap::Reason::RUNTIME_UNAVAILABLE,
         "Vulkan init failure is unavailable even with the D3D runtime ready.");
 
+  // RHI Vulkan game with no native SR: the NR image is preloaded, a usable
+  // Present window was prepared, and no Feature 18 or game Evaluate ran.
+  const auto saved_direct_api = runtime::direct_api;
+  const auto saved_present_ready = runtime::temporal_vulkan_present_ready.exchange(true);
+  runtime::NgxLoaderSymbols loaded_vulkan;
+  loaded_vulkan.nr_ready = true;
+  loaded_vulkan.nr_vulkan_exports_ready = true;
+  loaded_vulkan.nr_module = reinterpret_cast<HMODULE>(uintptr_t{0xCA9107});
+  const auto* saved_loader = runtime::ngx_loader_published.exchange(&loaded_vulkan);
+  runtime::direct_api.module = loaded_vulkan.nr_module;
+  vk::runtime = {};
+  auto recover_present = inherited;
+  recover_present["NRPasses"] = 1u;
+  recover_present["NRHookPoint"] = 2u;
+  const auto preloaded = runtime::QueryConfigurationCapability(recover_present);
+  Check(preloaded.CanSubmit() && preloaded.plan_reason == plan::Reason::NONE
+            && !preloaded.execution_proven && vk::runtime.device == nullptr
+            && runtime::ValidateConfigurationCapability(recover_present, &error),
+        "Preloaded Vulkan NR and a prepared Present window permit recovery before the first Evaluate.");
+  runtime::temporal_vulkan_present_ready = false;
+  Check(!runtime::ValidateConfigurationCapability(recover_present, &error),
+        "A preloaded runtime alone cannot authorize an unavailable Present output route.");
+  runtime::temporal_vulkan_present_ready = true;
+  loaded_vulkan.nr_vulkan_exports_ready = false;
+  Check(runtime::QueryConfigurationCapability(recover_present).configuration.reason == cap::Reason::ENVIRONMENT_UNKNOWN,
+        "An unverified Vulkan export set leaves initialization capability unknown.");
+  loaded_vulkan.nr_vulkan_exports_ready = true;
+  vk::runtime.failed = true;
+  Check(runtime::QueryConfigurationCapability(recover_present).configuration.reason == cap::Reason::RUNTIME_UNAVAILABLE,
+        "A failed Vulkan Init stays unavailable despite a valid preloaded runtime.");
+  runtime::ngx_loader_published = saved_loader;
+  runtime::direct_api = saved_direct_api;
+  runtime::temporal_vulkan_present_ready = saved_present_ready;
+
   vk::runtime = {.device = reinterpret_cast<VkDevice>(uintptr_t{0xCA9104})};
   vk::configuration_facts = {
       .source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9105}),
