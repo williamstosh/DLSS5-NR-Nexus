@@ -23,7 +23,7 @@ try {
         $_.FullName -cin @('renodx-dlss5.addon64','reshade-shaders/Shaders/NR Nexus.fx')
     } | ForEach-Object FullName)
     if (($expected.Count -ne $manifest.files.Count) -or (Compare-Object $expected @($manifest.files.path) -CaseSensitive)) { throw 'RHI file list differs from the full deployable payload.' }
-    $coreNames = @($manifest.files | Where-Object { -not $_.source } | ForEach-Object path)
+    $coreNames = @($manifest.files | Where-Object { -not $_.PSObject.Properties['source'] } | ForEach-Object path)
     if ($coreNames.Count -ne $core.Entries.Count -or (Compare-Object $coreNames @($core.Entries.FullName) -CaseSensitive)) { throw 'Core entry set mismatch.' }
     $destinations = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($f in $manifest.files) {
@@ -31,7 +31,7 @@ try {
         if ($f.destination -cne $dest -or -not $destinations.Add($dest)) { throw "RHI destination mismatch: $dest" }
         $entry = $full.GetEntry($f.path)
         if ($entry.Length -ne $f.bytes -or (Entry-Hash $entry) -ine $f.sha256) { throw "RHI dependency or full payload hash mismatch: $dest" }
-        if ($f.source) {
+        if ($f.PSObject.Properties['source']) {
             if (-not $f.entry -or -not $manifest.sources.($f.source).version) { throw "RHI source not described: $dest" }
         } elseif ((Entry-Hash $core.GetEntry($f.path)) -ine $f.sha256) { throw "RHI Core content differs from full package: $dest" }
     }

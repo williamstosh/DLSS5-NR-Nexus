@@ -30,6 +30,7 @@ jobs:
           DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           ./tools/check-version.ps1 | Out-Null
+          ./tests/run-release-tests.ps1
           $base = $env:DIFF_BASE
           if (-not $base -or $base -cmatch '\A0{40}\z') {
             # New refs and manual runs have no before SHA.

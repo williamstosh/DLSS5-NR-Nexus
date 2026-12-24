@@ -30,6 +30,29 @@ $taskExpectedLine = "$taskHash  $taskName"
 if ([IO.File]::ReadAllText($taskChecksum).Trim() -cne $taskExpectedLine) { throw 'Archive SHA-256 sidecar mismatch.' }
 # Keep the verified sidecar inside the build artifacts, not on the public release.
 $taskFiles = @($taskArchive)
+# The exact tag checkout opts into split publication only after a stable RHI
+# release has shipped support. Old tags lacking this file stay full-only.
+$taskPolicyPath = Join-Path $taskSourceRoot 'host/rhi-release-assets.json'
+if (Test-Path -LiteralPath $taskPolicyPath -PathType Leaf) {
+    $taskPolicy = Get-Content -LiteralPath $taskPolicyPath -Raw | ConvertFrom-Json
+    if ($taskPolicy.PSObject.Properties.Name -cnotcontains 'minimumReleasedRhiVersion') { throw 'Invalid RHI publication policy.' }
+    $taskMinimumRhi = $taskPolicy.minimumReleasedRhiVersion
+    if ($null -ne $taskMinimumRhi) {
+        if ($taskMinimumRhi -isnot [string] -or $taskMinimumRhi -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\z') {
+            throw 'RHI publication policy requires a released stable version.'
+        }
+        $taskDirectory = Split-Path -Parent $taskArchive
+        $taskCoreName = "RHI-Nexus-v$($taskVersion.Version)-core.zip"
+        $taskManifestPath = Join-Path $taskDirectory "RHI-Nexus-v$($taskVersion.Version)-manifest.json"
+        $taskManifest = Get-Content -LiteralPath $taskManifestPath -Raw | ConvertFrom-Json
+        if ($taskManifest.version -cne $taskVersion.Version -or $taskManifest.full.name -cne $taskName -or
+            $taskManifest.full.sha256 -ine $taskHash -or $taskManifest.core.name -cne $taskCoreName) {
+            throw 'RHI manifest does not match the verified release archive and version.'
+        }
+        & (Join-Path $PSScriptRoot 'check-rhi-package.ps1') -ManifestPath $taskManifestPath
+        $taskFiles += (Join-Path $taskDirectory $taskCoreName), $taskManifestPath
+    }
+}
 $taskHeaders = @{
     Authorization = "Bearer $env:GH_TOKEN"
     Accept = 'application/vnd.github+json'
@@ -135,13 +158,13 @@ foreach ($taskFile in $taskFiles) {
         throw 'A published release is missing expected assets; published releases are not modified.'
     } else {
         $taskUpload = "https://uploads.github.com/repos/$Repository/releases/$($taskRelease.id)/assets?name=$([Uri]::EscapeDataString($taskFileInfo.Name))"
-        $taskType = if ($taskFileInfo.Extension -eq '.zip') { 'application/zip' } else { 'text/plain' }
+        $taskType = if ($taskFileInfo.Extension -eq '.zip') { 'application/zip' } elseif ($taskFileInfo.Extension -eq '.json') { 'application/json' } else { 'text/plain' }
         $taskUploaded = Invoke-RestMethod -Uri $taskUpload -Headers $taskHeaders -Method POST -ContentType $taskType -InFile $taskFile -TimeoutSec 120
         Assert-ReleaseAsset $taskUploaded $taskFile
     }
 }
 if (-not $taskRelease.draft) {
-    Write-Host "Release already contains the verified main ZIP: $Tag"
+    Write-Host "Release already contains the verified assets: $Tag"
     return
 }
 $taskRelease = Invoke-ReleaseApi "releases/$($taskRelease.id)"

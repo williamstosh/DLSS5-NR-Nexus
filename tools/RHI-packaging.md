@@ -26,5 +26,13 @@ assembly; it must never update a shared cache object.
 The publishing check validates the exact full/Core archive hashes and every
 reassembled file against the full payload. To repeat that check on disk:
 `./tools/check-rhi-package.ps1 -ManifestPath <manifest.json>`.
-Preparing these assets does not publish them; keep releases full-package-only
-until a released RHI version supports schema 1.
+The regular tag workflow always prepares and validates the three files in its
+build artifact. Publication reads the **tag checkout's**
+`host/rhi-release-assets.json`: `minimumReleasedRhiVersion: null` keeps the public
+release full-package-only. Once a stable RHI version shipping schema 1 has been
+verified, commit its version string there before freezing the next release tag.
+The same draft preparation and final promotion commands then automatically
+verify and publish the complete ZIP, Core ZIP and manifest as one asset set.
+Draft retries use the same tag and artifacts rather than replacing any uploaded
+asset. An older tag without the policy remains full-only, including during
+recovery with a newer publisher. The full ZIP SHA-256 sidecar stays internal.
