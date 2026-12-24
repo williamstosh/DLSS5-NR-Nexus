@@ -143,6 +143,8 @@ if ($RhiCore) { $taskArguments.RhiCore = $true }
 $taskResult = & $taskPackage @taskArguments
 if ($RhiCore) {
     & (Join-Path $taskRoot 'tools/check-rhi-package.ps1') -ManifestPath $taskResult.RhiAssets.ManifestPath
+    Assert-Test (-not $taskResult.LatestCore -and -not $taskResult.LatestCoreError) 'Isolated package touched the fixed local Core directory.'
+    & (Join-Path $PSScriptRoot 'run-local-core-tests.ps1') -ManifestPath $taskResult.RhiAssets.ManifestPath -OutputDirectory (Join-Path $taskOutput 'local-core-tests')
     $taskArguments.Remove('RhiCore')
 }
 Assert-Test ($taskResult.Version -ceq $taskVersion.Version -and $taskResult.Tag -ceq $taskVersion.Tag) 'Package version mismatch.'
@@ -486,7 +488,7 @@ $taskFixture = Join-Path $taskOutput 'missing-quick-start-source'
 foreach ($taskDirectory in @('tools', 'host', 'distribution')) {
     [IO.Directory]::CreateDirectory((Join-Path $taskFixture $taskDirectory)) | Out-Null
 }
-foreach ($taskFile in @('tools/package.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json',
+foreach ($taskFile in @('tools/package.ps1', 'tools/local-core.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json',
     'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $taskRoot $taskFile) -Destination (Join-Path $taskFixture $taskFile)
 }

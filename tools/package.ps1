@@ -23,6 +23,12 @@ if ($taskBuildDirectory -and (Test-Path -LiteralPath (Join-Path $taskBuildDirect
 }
 $taskHost = (Resolve-Path -LiteralPath $HostRoot).Path
 $taskOutput = [IO.Path]::GetFullPath($OutputDirectory)
+. (Join-Path $PSScriptRoot 'local-core.ps1')
+$taskFixedCore = [IO.Path]::GetFullPath((Join-Path $taskRoot 'dist/latest-core'))
+if ($taskOutput.TrimEnd([char[]]'\/').Equals($taskFixedCore, [StringComparison]::OrdinalIgnoreCase) -or
+    $taskOutput.StartsWith($taskFixedCore + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'The local Core copy-out directory is not an archive output directory.'
+}
 
 # 不执行 DLL；直接检查 PE 头及版本资源。Debug 资源不可作为发布输入。
 function Read-ReleaseDll([string]$Path) {
@@ -477,10 +483,26 @@ try {
     if ($taskCreatedArchive) { [IO.File]::Delete($taskArchive) }
     throw
 }
+# The release assets already exist and remain valid even if the optional
+# local copy-out cannot be refreshed (for example, an unmanaged file).
+$taskLatestCore = $null
+$taskLatestCoreError = $null
+if ($RhiCore) {
+    $taskLatestCoreDirectory = Get-LocalCoreDirectory $taskRoot $taskBinary $taskOutput
+    if ($taskLatestCoreDirectory) {
+        try { $taskLatestCore = Update-LocalCore $taskRoot $taskRhiAssets.ManifestPath $taskLatestCoreDirectory }
+        catch {
+            $taskLatestCoreError = $_.Exception.Message
+            Write-Warning "Core archive created; local copy-out was not refreshed: $taskLatestCoreError"
+        }
+    }
+}
 [pscustomobject]@{
     Version = $taskVersion.Version
     Tag = $taskVersion.Tag
     ArchivePath = $taskArchive
     ChecksumPath = $taskChecksum
     RhiAssets = $taskRhiAssets
+    LatestCore = $taskLatestCore
+    LatestCoreError = $taskLatestCoreError
 }
