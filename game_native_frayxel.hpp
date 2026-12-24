@@ -54,6 +54,35 @@ constexpr PhaseSettlement SettlePhase(bool closed, bool submitted, submission::S
 constexpr bool CanDiscardSdkRecording(PhaseSettlement first, bool all_recordings_retired, bool later_gpu_complete) {
   return first == PhaseSettlement::DISCARDED && all_recordings_retired && later_gpu_complete;
 }
+struct FrameIntent {
+  bool reset = false;
+  bool rendering = true;
+  bool enable_interp = true;
+
+  constexpr bool HistoryEligible() const noexcept { return rendering && enable_interp; }
+  constexpr bool ResetHistory() const noexcept { return reset || !HistoryEligible(); }
+};
+
+inline FrameIntent ReadFrameIntent(const NVSDK_NGX_Parameter* parameters) {
+  // NGX callers may supply these as signed or unsigned integers.
+  const auto flag = [parameters](const char* key, uint32_t fallback) {
+    uint32_t value = fallback;
+    if (NVSDK_NGX_SUCCEED(parameters->Get(key, &value))) return value != 0;
+    int signed_value = 0;
+    if (NVSDK_NGX_SUCCEED(parameters->Get(key, &signed_value))) return signed_value != 0;
+    return fallback != 0;
+  };
+  return {.reset = flag(NVSDK_NGX_DLSSG_Parameter_Reset, 0),
+          .rendering = !flag(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 0),
+          .enable_interp = flag("DLSSG.EnableInterp", 1)};
+}
+
+// When NGX provides a real backbuffer frame number, a gap cannot be
+// interpolated as an adjacent pair. Zero is the SDK's missing-ID case.
+constexpr bool FrameIdGap(uint64_t previous, uint64_t current) noexcept {
+  return previous && current && current != previous + 1;
+}
+
 struct Group {
   output_framerate::OutputIdentity output;
   uint64_t epoch = 0, sequence = 0, frame_id = 0, real_ordinal = 0;
@@ -62,7 +91,26 @@ struct Group {
   ComPtr<ID3D12Resource> crop;
   uint32_t count = 0, expected = 1;
   bool producing = false, generated = false, failed = false, reset = false, passthrough = false;
+  FrameIntent intent;
+  bool history_eligible = true, frame_id_gap = false;
   std::array<Phase, 5> phases;
+
+  void ObserveIntent(uint32_t phase, FrameIntent observed, uint64_t history_frame_id) noexcept {
+    if (phase == 1) {
+      intent = observed;
+      history_eligible = observed.HistoryEligible();
+      frame_id_gap = FrameIdGap(history_frame_id, frame_id);
+    } else {
+      // The first Evaluate may already have recorded its batch. A reset seen
+      // on a later phase must not make that old-history input a valid seed.
+      if (observed.ResetHistory() && !reset) history_eligible = false;
+      intent.reset |= observed.reset;
+      intent.rendering &= observed.rendering;
+      intent.enable_interp &= observed.enable_interp;
+      history_eligible &= observed.HistoryEligible();
+    }
+    reset |= observed.ResetHistory() || frame_id_gap;
+  }
 
   static bool Retired(void* context) noexcept {
     auto& group = *static_cast<Group*>(context);
@@ -76,7 +124,7 @@ struct Session {
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12Fence> join;
-  uint64_t join_value = 0, real_ordinal = 0;
+  uint64_t join_value = 0, real_ordinal = 0, history_frame_id = 0;
   ComPtr<ID3D12Resource> disable;
   std::array<ComPtr<ID3D12Resource>, 3> crops;
   std::optional<native_game_xefg::Region> history_region;
@@ -132,6 +180,7 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
     // recover on the next real frame instead of reporting a fake GPU fence.
     if (!s.stream->DiscardUnsubmitted()) return false;
     s.history_region.reset();
+    s.history_frame_id = 0;
     s.confirmed_multiplier = 0;
     return true;
   }
@@ -168,7 +217,8 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
       fence = s.join.Get();
       value = s.join_value;
     }
-    if (!s.stream->End(fence, value, accepted && !group->failed, group, &Group::Retired)) return false;
+    const bool history_accepted = accepted && !group->failed && group->history_eligible && s.stream->Recorded();
+    if (!s.stream->End(fence, value, history_accepted, group, &Group::Retired)) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     namespace trace = temporal_backend::xefg_stage_timing;
     if (trace::Enabled()) {
@@ -177,12 +227,22 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
           TraceLoggingUInt64(group->sequence, "Sequence"), TraceLoggingUInt64(group->frame_id, "FrameId"),
           TraceLoggingUInt32(group->count, "RequestedPhases"), TraceLoggingUInt32(submitted_count, "SubmittedPhases"),
           TraceLoggingBool(accepted && !group->failed, "Accepted"), TraceLoggingBool(group->generated, "Generated"),
+          TraceLoggingBool(group->intent.reset, "NgxReset"),
+          TraceLoggingBool(!group->intent.rendering, "NotRenderingGameFrames"),
+          TraceLoggingBool(group->intent.enable_interp, "EnableInterp"),
+          TraceLoggingBool(group->reset, "Reset"), TraceLoggingBool(group->history_eligible, "HistoryEligible"),
+          TraceLoggingBool(history_accepted, "HistoryAccepted"), TraceLoggingBool(group->frame_id_gap, "FrameIdGap"),
           TraceLoggingPointer(fence, "CompletionFence"), TraceLoggingUInt64(value, "CompletionValue"));
     }
 #endif
-    if (accepted && !group->failed) { s.history_region = group->base_region; }
-    else { s.history_region.reset(); }
-    if (accepted && group->generated && !group->failed) {
+    if (history_accepted) {
+      s.history_region = group->base_region;
+      s.history_frame_id = group->frame_id;
+    } else {
+      s.history_region.reset();
+      s.history_frame_id = 0;
+    }
+    if (history_accepted && group->generated) {
       s.confirmed_output = group->output;
       s.confirmed_epoch = group->epoch;
       s.confirmed_sequence = group->sequence;
@@ -371,6 +431,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       && delivery != PhaseColourDelivery::Unsupported
       && (phase == 1 || group.base_region == *window);
 
+  group.ObserveIntent(phase, ReadFrameIntent(parameters), s.history_frame_id);
+
   auto& marker = group.phases[phase - 1];
   marker.recording = submission::ObserveRecording(list, nullptr, true);
   if (!marker.recording) return group.producing ? failure : std::nullopt;
@@ -419,7 +481,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         const auto space = (color == reshade::api::color_space::hdr10_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                          : color == reshade::api::color_space::scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                          : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-        group.reset = source.temporal_game_reset || !s.history_region || *s.history_region != *window;
+        group.reset |= source.temporal_game_reset
+            || !s.history_region || *s.history_region != *window;
         group.producing = s.stream->Begin(epoch, group.sequence, source.application_time_ns, space, group.reset, true, group.real_ordinal);
         group.generated = group.producing;
         if (group.producing) { s.pending = s.current; }

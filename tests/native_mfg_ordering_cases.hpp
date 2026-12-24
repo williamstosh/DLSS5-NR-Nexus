@@ -312,6 +312,48 @@ inline int Run() {
             "Retired borrowed recording no longer owns its Frayxel slot");
     }
     {
+      using native::native_game_frayxel::ReadFrameIntent;
+      using native::native_game_frayxel::FrameIdGap;
+      renodx::addons::dlss5::bridge::OwnedParameters intent;
+      auto state = ReadFrameIntent(&intent);
+      Check(!state.ResetHistory() && state.HistoryEligible(),
+            "An absent optional NGX flag does not disable native Frayxel");
+      intent.Set(NVSDK_NGX_DLSSG_Parameter_Reset, 1u);
+      state = ReadFrameIntent(&intent);
+      Check(state.ResetHistory() && state.HistoryEligible(),
+            "An NGX cut records only the current history seed when rendering is active");
+      intent.Set(NVSDK_NGX_DLSSG_Parameter_Reset, 0u);
+      intent.Set(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 1);
+      state = ReadFrameIntent(&intent);
+      Check(state.ResetHistory() && !state.HistoryEligible() && !state.rendering,
+            "A paused/repeated game frame neither generates nor becomes a valid history seed");
+      intent.Set(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 0);
+      intent.Set("DLSSG.EnableInterp", 0);
+      state = ReadFrameIntent(&intent);
+      Check(state.ResetHistory() && !state.HistoryEligible() && !state.enable_interp,
+            "Explicit NGX disable cannot generate or retain a paired history");
+      intent.Set("DLSSG.EnableInterp", 1u);
+      state = ReadFrameIntent(&intent);
+      Check(!state.ResetHistory() && state.HistoryEligible(), "Native Frayxel resumes when NGX requests interpolation again");
+      Check(!FrameIdGap(0, 12) && !FrameIdGap(12, 0) && !FrameIdGap(12, 13) && FrameIdGap(12, 14)
+                && FrameIdGap(12, 12), "Only actual SDK frame IDs prove a skipped/repeated source");
+      native::native_game_frayxel::Group generated;
+      generated.ObserveIntent(1, {}, 0);
+      generated.ObserveIntent(2, {.reset = true}, 0);
+      generated.ObserveIntent(3, {}, 0);
+      Check(generated.reset && !generated.history_eligible,
+            "A late NGX reset suppresses the group's remaining phases and cannot seed the next pair");
+      native::native_game_frayxel::Group cut;
+      cut.ObserveIntent(1, {.reset = true}, 0);
+      cut.ObserveIntent(2, {.reset = true}, 0);
+      Check(cut.reset && cut.history_eligible, "An initial cut seeds exactly one valid current frame");
+      native::native_game_frayxel::Group resumed;
+      resumed.frame_id = 14;
+      resumed.ObserveIntent(1, {}, 12);
+      Check(resumed.reset && resumed.frame_id_gap && resumed.history_eligible,
+            "A known intervening real SDK frame makes the resumed current B a fresh seed");
+    }
+    {
       using native::native_game_frayxel::PhaseSettlement;
       using native::native_game_frayxel::SettlePhase;
       using native::native_game_frayxel::CanDiscardSdkRecording;
