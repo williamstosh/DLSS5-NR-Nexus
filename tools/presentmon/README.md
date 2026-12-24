@@ -53,6 +53,17 @@ The input marker option affects latency sampling only. Output markers can identi
 a complete NVIDIA batch in either mode. No frame type is assigned merely because a
 game requested generation, or because the OS reported no frame type.
 
+The collector does not track GPU execution. It therefore omits the upstream
+monitor-wait queue event and avoids decoding unrelated GPU queue submissions
+and completions. Display, compositor and driver providers remain available:
+their evidence can come from another process or a kernel thread. The Nexus
+writer's own user-mode provider is scoped to the monitored process when ETW
+supports that scope, with the original subscription as fallback. Verify the
+actual provider enable state with `test-provider-scope.ps1 -Executable <path>
+-WorkDirectory <project-tmp-directory>`; the CPU-only fixture tests both an
+already registered and a later registered target provider, plus an unrelated
+process. Run it when no other session enables the Nexus writer.
+
 ### Pipe protocol (NPM1)
 
 ASCII, LF-terminated, decimal integers. Only the requested PID is emitted; a

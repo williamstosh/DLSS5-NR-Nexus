@@ -63,6 +63,39 @@
      auto const& hdr = pEventRecord->EventHeader;
  
      if (hdr.EventDescriptor.Id == Microsoft_Windows_DxgKrnl::PresentHistory_Start::Id ||
+@@ -981,6 +986,9 @@
+         // QueuPacket_Start_3 are used for monitor signal packets
+         case Microsoft_Windows_DxgKrnl::QueuePacket_Start::Id:
+         {
++            // NativeKernel runs first. PresentData can only use an untracked
++            // render packet here for GPU timing, which is disabled in the monitor.
++            if (!mTrackGPU && !FindPresentByThreadId(hdr.ThreadId)) return;
+             EventDataDesc desc[] = {
+                 { L"PacketType" },
+                 { L"SubmitSequence" },
+@@ -998,6 +1006,8 @@
+         }
+         case Microsoft_Windows_DxgKrnl::QueuePacket_Start_2::Id:
+         {
++            // A WAIT_COMMAND_BUFFER is never a display-present packet.
++            if (!mTrackGPU) return;
+             EventDataDesc desc[] = {
+                 { L"hContext" },
+                 { L"SubmitSequence" },
+@@ -1013,6 +1023,13 @@
+         }
+         case Microsoft_Windows_DxgKrnl::QueuePacket_Stop::Id:
+         {
++            if (!mTrackGPU) {
++                const auto sequence = mMetadata.GetEventData<uint32_t>(pEventRecord, L"SubmitSequence");
++                if (!mPresentBySubmitSequence.contains(sequence)) return;
++                const auto context = mMetadata.GetEventData<uint64_t>(pEventRecord, L"hContext");
++                HandleDxgkQueueComplete(hdr.TimeStamp.QuadPart, context, sequence);
++                return;
++            }
+             EventDataDesc desc[] = {
+                 { L"hContext" },
+                 { L"SubmitSequence" },
 --- a/PresentData/PresentMonTraceSession.cpp
 +++ b/PresentData/PresentMonTraceSession.cpp
 @@ -5,6 +5,8 @@
@@ -74,7 +107,57 @@
  #include "NvidiaTraceConsumer.hpp"
  
  #include "ETW/Microsoft_Windows_D3D9.h"
-@@ -287,6 +289,7 @@
+@@ -90,6 +92,7 @@
+     uint8_t maxLevel_;
+     bool isWin11OrGreater_;
+     bool isDryRun_;
++    bool canScopePid_;
+     std::shared_ptr<IFilterBuildListener> pListener_;
+ 
+     FilteredProvider(
+@@ -106,6 +109,7 @@
+         maxLevel_ = 0;
+         isWin11OrGreater_ = isWin11OrGreater;
+         isDryRun_ = pSessionGuid == nullptr;
++        canScopePid_ = filterEventIds && !isDryRun_;
+         pListener_ = std::move(pListener);
+ 
+         if (filterEventIds && !isDryRun_) {
+@@ -218,13 +222,32 @@
+     ULONG EnableWithoutFiltering(
+         TRACEHANDLE sessionHandle,
+         GUID const& providerGuid,
+-        UCHAR maxLevel)
++        UCHAR maxLevel,
++        bool targetOnly = false)
+     {
+         if (pListener_) {
+             pListener_->ProviderEnabled(providerGuid, 0, 0, maxLevel, EVENT_CONTROL_CODE_ENABLE_PROVIDER);
+         }
+ 
+         if (!isDryRun_) {
++            // Scope only our own user-mode provider. Display/DWM and driver
++            // providers have cross-process and/or kernel-mode receipts.
++            if (targetOnly && canScopePid_ && nexus::target_pid) {
++                DWORD pid = nexus::target_pid;
++                EVENT_FILTER_DESCRIPTOR scope{};
++                scope.Ptr = reinterpret_cast<ULONGLONG>(&pid);
++                scope.Size = sizeof(pid);
++                scope.Type = EVENT_FILTER_TYPE_PID;
++                ENABLE_TRACE_PARAMETERS scoped{};
++                scoped.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
++                scoped.SourceId = params_.SourceId;
++                scoped.EnableFilterDesc = &scope;
++                scoped.FilterDescCount = 1;
++                const auto error = EnableTraceEx2(sessionHandle, &providerGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
++                    maxLevel, 0, 0, 0, &scoped);
++                if (error == ERROR_SUCCESS) return error;
++            }
++            // Older systems or providers that reject the scope retain coverage.
+             return EnableTraceEx2(sessionHandle, &providerGuid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                 maxLevel, 0, 0, 0, nullptr);
+         }
+@@ -287,6 +310,7 @@
      status = EnableTraceEx2(sessionHandle, &Microsoft_Windows_Win32k::GUID,         EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, nullptr);
      status = EnableTraceEx2(sessionHandle, &NvidiaDisplayDriver_Events::GUID,       EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, nullptr);
      status = EnableTraceEx2(sessionHandle, &Nvidia_PCL::GUID,                       EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, nullptr);
@@ -82,7 +165,7 @@
  }
  
  template<
-@@ -305,38 +308,12 @@
+@@ -305,40 +329,14 @@
          return;
      }
  
@@ -118,15 +201,19 @@
 -                pEventRecord->EventHeader.TimeStamp.QuadPart = adjustedTimestamp;
 -            }
 -        }
+-    }
+-
 +        if (session->mStartTimestamp.QuadPart == 0) session->mStartTimestamp = hdr.TimeStamp;
-     }
- 
++    }
++
 +    if (hdr.ProviderId == nexus::WRITER_PROVIDER) {
 +        nexus::CaptureWriter(pEventRecord);
 +        return;
 +    }
      VerboseTraceEvent(session->mPMConsumer, pEventRecord, &session->mPMConsumer->mMetadata);
-@@ -423,7 +400,7 @@
+ 
+     if (hdr.ProviderId == Microsoft_Windows_DxgKrnl::GUID) {
+@@ -423,7 +421,7 @@
  
      if constexpr (TRACK_PCL) {
          if (hdr.ProviderId == Nvidia_PCL::GUID) {
@@ -135,7 +222,7 @@
              return;
          }
      }
-@@ -467,6 +444,7 @@
+@@ -467,6 +465,7 @@
  ULONG CALLBACK BufferCallback(EVENT_TRACE_LOGFILE* pLogFile)
  {
      auto session = (PMTraceSession*) pLogFile->Context;
@@ -143,7 +230,7 @@
      return session->mContinueProcessingBuffers; // TRUE = continue processing events, FALSE = return out of ProcessTrace()
  }
  
-@@ -483,7 +461,7 @@
+@@ -483,7 +482,7 @@
      mStartTimestamp.QuadPart = 0;
      mContinueProcessingBuffers = TRUE;
      mIsRealtimeSession = etlPath == nullptr;
@@ -152,7 +239,7 @@
      mPMConsumer->mIsRealtimeSession = mIsRealtimeSession;
  
      // If we're not reading an ETL, start a realtime trace session with the
-@@ -498,6 +476,8 @@
+@@ -498,6 +497,8 @@
          sessionProps.BufferSize = 64;                                // Buffer size in KB
          sessionProps.MinimumBuffers = 256;                           // Minimum number of buffers allocated for the session's buffer pool
          sessionProps.MaximumBuffers = 1024;                             // Maximum number of buffers (0 = no limit)
@@ -161,7 +248,7 @@
  
          auto status = StartTraceW(&mSessionHandle, sessionName, &sessionProps);
          if (status != ERROR_SUCCESS) {
-@@ -521,6 +500,7 @@
+@@ -521,6 +522,7 @@
      EVENT_TRACE_LOGFILEW traceProps = {};
      traceProps.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
      traceProps.Context = this;
@@ -169,7 +256,7 @@
  
      if (mIsRealtimeSession) {
          traceProps.LoggerName = (wchar_t*) sessionName;
-@@ -548,6 +528,10 @@
+@@ -548,6 +550,10 @@
          return openTraceError;
      }
  
@@ -180,7 +267,7 @@
      // Save the initial time to base capture off of.  ETL captures use the
      // time of the first event, which matches GPUVIEW usage, and realtime
      // captures are based off the timestamp here.
-@@ -716,70 +700,6 @@
+@@ -716,70 +722,6 @@
      }
  
      return true;
@@ -251,7 +338,16 @@
  }
  
  ULONG PMTraceSession::StartProviders()
-@@ -989,5 +909,11 @@
+@@ -839,7 +781,7 @@
+         provider.AddEvent<Microsoft_Windows_DxgKrnl::PresentHistory_Info>();
+         provider.AddEvent<Microsoft_Windows_DxgKrnl::PresentHistoryDetailed_Start>();
+         provider.AddEvent<Microsoft_Windows_DxgKrnl::QueuePacket_Start>();
+-        provider.AddEvent<Microsoft_Windows_DxgKrnl::QueuePacket_Start_2>();
++        if (pmConsumer->mTrackGPU) provider.AddEvent<Microsoft_Windows_DxgKrnl::QueuePacket_Start_2>();
+         provider.AddEvent<Microsoft_Windows_DxgKrnl::QueuePacket_Stop>();
+         provider.AddEvent<Microsoft_Windows_DxgKrnl::VSyncDPC_Info>();
+     }
+@@ -989,6 +931,12 @@
          if (status != ERROR_SUCCESS) return status;
      }
  
@@ -259,10 +355,11 @@
 +    // A missing/denied provider must not prevent ordinary OS display tracking.
 +    if (pmConsumer->mTrackDisplay) {
 +        provider.ClearFilter();
-+        (void) provider.EnableWithoutFiltering(sessionHandle, nexus::WRITER_PROVIDER, TRACE_LEVEL_VERBOSE);
++        (void) provider.EnableWithoutFiltering(sessionHandle, nexus::WRITER_PROVIDER, TRACE_LEVEL_VERBOSE, true);
 +    }
      return ERROR_SUCCESS;
  }
+ 
 --- a/PresentData/PresentMonTraceSession.hpp
 +++ b/PresentData/PresentMonTraceSession.hpp
 @@ -1,8 +1,8 @@
