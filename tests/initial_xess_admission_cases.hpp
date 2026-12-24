@@ -90,7 +90,7 @@ void Run(Check&& check) {
   probe.demand = {.multiplier = 6};
   check(probe.CheckState(state, display) == Reason::NONE,
         "an unlocked five-slot Streamline runtime admits fixed 6x");
-  probe.demand = {.dynamic = true, .multiplier = 6};
+  probe.demand = {.multiplier = 6, .dynamic = true};
   check(probe.CheckState(state, display) == Reason::NONE,
         "an unlocked five-slot Streamline runtime admits dynamic 6x");
   probe.demand = {.multiplier = 7};
