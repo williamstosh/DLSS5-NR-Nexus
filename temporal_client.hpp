@@ -93,7 +93,6 @@ struct Module {
   CaptureBorrowedHostGuiFrontendDx11Fn capture_borrowed_host_gui11 = nullptr;
   ReleaseHostGuiLayerFrontendDx11Fn release_host_gui_layer11 = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
-  ReadHostGuiLayerRefusalsDx11Fn read_host_gui_layer_refusals11 = nullptr;
   void (*mark_host_gui_composite11)(IDXGISwapChain4*, ID3D11DeviceContext*, bool) noexcept = nullptr;
 #endif
   ObserveHostGuiFrontendDx11Fn observe_host_gui11 = nullptr;
@@ -246,8 +245,6 @@ inline void Load() {
   candidate->release_host_gui_layer11 = reinterpret_cast<ReleaseHostGuiLayerFrontendDx11Fn>(
       symbol("NexusTemporalReleaseHostGuiLayerFrontendDx11"));
 #if defined(NR_NEXUS_DEV_CONTROL)
-  candidate->read_host_gui_layer_refusals11 = reinterpret_cast<ReadHostGuiLayerRefusalsDx11Fn>(
-      symbol("NexusTemporalReadHostGuiLayerRefusalsDx11"));
   candidate->mark_host_gui_composite11 = reinterpret_cast<decltype(Module::mark_host_gui_composite11)>(
       symbol("NexusTemporalMarkDx11GuiComposite"));
 #endif

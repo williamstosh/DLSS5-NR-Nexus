@@ -74,7 +74,6 @@ struct CleanPackGate {
 };
 
 enum class VideoOwner { NONE, DIRECT, MANAGED, VFG };
-enum class GuiReadReceiptFault { NONE, FAILED, WRONG_SOURCE, NO_READ };
 
 struct Case {
   d3d12_test::Gpu* gpu = nullptr;
@@ -84,8 +83,6 @@ struct Case {
   HRESULT physical_creation = E_PENDING;
   backend::Dx11SourceFrame source;
   backend::WindowFrameDx12 prepared;
-  backend::WindowReceiptDx12 gui_prepare_receipt;
-  GuiReadReceiptFault gui_receipt_fault = GuiReadReceiptFault::NONE;
   uint64_t submitted_attempt = 0;
   HRESULT submitted_result = E_PENDING;
   ComPtr<ID3D12Fence> input_read, base_read;
@@ -567,21 +564,7 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
             state.clean_gate->producer = frame->producer_fence;
             state.clean_gate->ready_value.store(frame->producer_value, std::memory_order_release);
           }
-          const auto result = state.async->Prepare(*frame, receipt);
-          state.gui_prepare_receipt = *receipt;
-          // The tests keep the actual GPU snapshot but inject the specific
-          // incomplete/mismatched receipt shapes that cannot authorize reuse.
-          switch (state.gui_receipt_fault) {
-            case GuiReadReceiptFault::FAILED: return receipt->result = backend::WindowResult::FAILED;
-            case GuiReadReceiptFault::WRONG_SOURCE: ++receipt->source_sequence; break;
-            case GuiReadReceiptFault::NO_READ:
-              receipt->first_read_fence = nullptr;
-              receipt->first_read_value = 0;
-              receipt->first_color_read_submitted = false;
-              break;
-            default: break;
-          }
-          return result;
+          return state.async->Prepare(*frame, receipt);
         }
         *receipt = {.result = backend::WindowResult::WARMING, .source_epoch = frame->source_epoch,
                     .source_sequence = frame->source_sequence, .color_version = frame->color_version};
@@ -674,10 +657,6 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
     Check(test.physical->GetPrivateData(backend::NVIDIA_VFG_DX11_CLEAN_BORROW, &size, &borrow_version) == S_OK
               && size == sizeof(borrow_version) && borrow_version == backend::NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION,
           "actual AsyncWindow advertises the DX11 clean borrow");
-    size = sizeof(borrow_version);
-    Check(test.physical->GetPrivateData(backend::NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI, &size, &borrow_version) == S_OK
-              && size == sizeof(borrow_version) && borrow_version == backend::NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI_VERSION,
-          "actual AsyncWindow advertises its exact successful GUI snapshot receipt");
     Check(worker_ready.wait_for(2s) == std::future_status::ready && script->images->packed_on_copy_queue,
           "DX11 VFG clean borrow uses the real COPY pack queue");
     clean_gate.retirement = script->images->model_read_done.Get();
@@ -751,30 +730,6 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
     Check(detours::AttachAll(std::array{wait_hook, signal_hook, fixture::PresentHook()}, &failed) == 3,
           "DX11 VFG clean borrow hooks");
 
-    ComPtr<ID3D11Device5> fence_device11;
-    ComPtr<ID3D11DeviceContext4> fence_context11;
-    ComPtr<ID3D11Fence> base_hold11;
-    ComPtr<ID3D12Fence> base_hold12, prepare_hold, coarse_tail;
-    Check(device.As(&fence_device11) == S_OK && context.As(&fence_context11) == S_OK
-              && fence_device11->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&base_hold11)) == S_OK
-              && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&prepare_hold)) == S_OK
-              && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&coarse_tail)) == S_OK,
-          "DX11 VFG independent GUI snapshot and final B gates");
-    HANDLE base_handle = nullptr;
-    Check(base_hold11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &base_handle) == S_OK,
-          "DX11 VFG shared B gate");
-    const std::unique_ptr<void, decltype(&CloseHandle)> base_gate_handle(base_handle, CloseHandle);
-    Check(gpu->device->OpenSharedHandle(base_gate_handle.get(), IID_PPV_ARGS(&base_hold12)) == S_OK,
-          "DX11 VFG opens B gate on the owner");
-    const auto open_gates = [&](ID3D12Fence* fence) {
-      prepare_hold->Signal(4);
-      fence->Signal(4);
-    };
-    const std::unique_ptr<ID3D12Fence, decltype(open_gates)> unblock(base_hold12.Get(), open_gates);
-#if defined(NR_NEXUS_DEV_CONTROL)
-    backend::HostGuiLayerRefusalsDx11 refusals_before;
-    NexusTemporalReadHostGuiLayerRefusalsDx11(&refusals_before);
-#endif
     const auto wait_until = [](const auto& predicate) {
       const auto deadline = std::chrono::steady_clock::now() + 2s;
       do {
@@ -795,53 +750,13 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
     constexpr uint32_t PACKED_GREEN = 0xc00ffc00u, PACKED_BLUE = 0xfff00000u, PACKED_RED = 0xc00003ffu;
     uint32_t expected_bases = 0;
     const auto send = [&](const std::array<float, 4>& clean, const std::array<float, 4>& base, uint32_t packed_base) {
-      constexpr std::array faults{GuiReadReceiptFault::NONE, GuiReadReceiptFault::FAILED,
-                                  GuiReadReceiptFault::WRONG_SOURCE, GuiReadReceiptFault::NO_READ};
-      test.gui_receipt_fault = faults[expected_bases];
-      const auto turn = expected_bases + 1;
       context->ClearRenderTargetView(view.Get(), clean.data());
       Check(NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr)
                 && NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), application.Get(), layer.Get()),
             "DX11 VFG captures each distinct FX-after clean");
-      Check(fence_context11->Wait(base_hold11.Get(), turn) == S_OK
-                && gpu->queue->Wait(prepare_hold.Get(), turn) == S_OK,
-            "DX11 VFG GUI may finish ahead of a held complete B");
       context->ClearRenderTargetView(view.Get(), base.data());
       Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK, "DX11 VFG accepts each complete B once");
       ++expected_bases;
-      const auto snapshot = test.gui_prepare_receipt;
-      Check(snapshot.result == backend::WindowResult::WARMING && snapshot.first_color_read_submitted
-                && snapshot.first_read_fence != nullptr && snapshot.first_read_value != 0
-                && snapshot.first_read_fence->GetCompletedValue() < snapshot.first_read_value
-                && gpu->queue->Signal(coarse_tail.Get(), turn) == S_OK
-                && NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr),
-            "DX11 VFG actual successful snapshot receipt precedes the coarse B tail");
-      backend::HostGuiLayerDx11 loan;
-      Check(!NexusTemporalAcquireHostGuiLayerFrontendDx11(frontend.Get(), application.Get(), &loan)
-                && loan.cookie == 0,
-            "DX11 VFG incomplete GUI receipt cannot authorize a direct writer");
-      Check(prepare_hold->Signal(turn) == S_OK && wait_until([&] {
-        return snapshot.first_read_fence->GetCompletedValue() == snapshot.first_read_value;
-      }), "DX11 VFG actual GUI snapshot fence reaches the exact Prepare value");
-      Check(coarse_tail->GetCompletedValue() < turn,
-            "DX11 VFG the subsequent B-copy bridge tail is still blocked");
-      const bool borrowed = NexusTemporalAcquireHostGuiLayerFrontendDx11(frontend.Get(), application.Get(), &loan);
-      ComPtr<ID3D11Texture2D> borrowed_layer;
-      ComPtr<ID3D11RenderTargetView> borrowed_target;
-      ComPtr<ID3D11ShaderResourceView> borrowed_view;
-      borrowed_layer.Attach(loan.layer);
-      borrowed_target.Attach(loan.target);
-      borrowed_view.Attach(loan.view);
-      if (test.gui_receipt_fault == GuiReadReceiptFault::NONE) {
-        Check(borrowed && loan.cookie != 0 && borrowed_layer != nullptr && coarse_tail->GetCompletedValue() < turn
-                  && !NexusTemporalReleaseHostGuiLayerFrontendDx11(frontend.Get(), loan.cookie, false)
-                  && !NexusTemporalAcquireHostGuiLayerFrontendDx11(frontend.Get(), application.Get(), &loan),
-              "DX11 VFG completed exact GUI reader permits acquisition before coarse B tail; new write invalidates it");
-      } else {
-        Check(!borrowed && loan.cookie == 0 && borrowed_layer == nullptr,
-              "DX11 VFG failed, mismatched or absent receipt cannot bypass the coarse reader");
-      }
-      Check(base_hold12->Signal(turn) == S_OK, "DX11 VFG release only the complete B gate");
       Check(wait_until([&] {
         backend::WindowStatusDx12 status;
         test.async->Query(&status);
@@ -890,14 +805,6 @@ inline void RunCase(d3d12_test::Gpu* gpu, bool metadata_prepare, bool borrow_cle
     Check(fallback != old && fallback != second && fallback != third && token(fallback.Get()) == nullptr
               && clean_gate.retirement->GetCompletedValue() < retirement_value,
           "DX11 VFG exhausted pool uses the snapshot source while the old pack still owns its clean");
-#if defined(NR_NEXUS_DEV_CONTROL)
-    backend::HostGuiLayerRefusalsDx11 refusals_after;
-    NexusTemporalReadHostGuiLayerRefusalsDx11(&refusals_after);
-    Check(refusals_after.precise_reader_pending == refusals_before.precise_reader_pending + 1
-              && refusals_after.coarse_reader_pending == refusals_before.coarse_reader_pending + 7,
-          "DX11 VFG DEV distinguishes precise and conservative GUI reader refusal evidence");
-#endif
-    std::cout << "PASS DX11 VFG exact GUI snapshot receipt before coarse B tail; failed/mismatched/no-read rejected evidence=WARP\n";
     Check(clean_gate.gate->Signal(1) == S_OK && wait_until([&] {
       return clean_gate.copied->GetCompletedValue() == 1;
     }) && clean_gate.retirement->GetCompletedValue() >= retirement_value,

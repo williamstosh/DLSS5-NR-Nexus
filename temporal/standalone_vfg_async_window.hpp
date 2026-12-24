@@ -319,8 +319,6 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
     chain_->SetPrivateData(NVIDIA_VFG_DX11_CLEAN_BORROW, sizeof(NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION),
                            &NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION);
   }
-  chain_->SetPrivateData(NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI, sizeof(NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI_VERSION),
-                        &NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI_VERSION);
   return S_OK;
 }
 

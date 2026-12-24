@@ -1248,17 +1248,15 @@
         ["temporal/dx11_frontend.hpp", "bool AcquireHostGuiLayer("],
         ["temporal/dx11_frontend.hpp", "bool ReleaseHostGuiLayer("],
         ["host_gui_dx11.hpp", "struct LayerLoan"],
-        ["temporal/standalone_vfg_async_window.hpp", "NVIDIA_VFG_GUI_SNAPSHOT_READ_DXGI"],
         ["temporal_client.hpp", "NexusTemporalAcquireHostGuiLayerFrontendDx11"]
       ],
       "cases": [
         {
           "suite": "standalone-vfg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS DX11 VFG direct host GUI shared-layer ownership and composite ordering evidence=WARP\\+MOCK$",
-          "scenarios": ["direct-shared-host-gui", "exact-gui-snapshot-reader"],
+          "scenarios": ["direct-shared-host-gui"],
           "expect": {
-            "direct-shared-host-gui": "^PASS DX11 VFG direct host GUI shared-layer ownership and composite ordering evidence=WARP\\+MOCK$",
-            "exact-gui-snapshot-reader": "^PASS DX11 VFG exact GUI snapshot receipt before coarse B tail; failed/mismatched/no-read rejected evidence=WARP$"
+            "direct-shared-host-gui": "^PASS DX11 VFG direct host GUI shared-layer ownership and composite ordering evidence=WARP\\+MOCK$"
           }
         }
       ]
