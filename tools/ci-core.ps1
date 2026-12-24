@@ -272,7 +272,7 @@ try {
     $monitorSessionOutput = Join-Path $OutputDirectory 'presentmon-session'
     $monitorSessionChecks = @(& (Join-Path $repo 'tests/run-presentmon-session.ps1') -OutputDirectory $monitorSessionOutput)
     $monitorSessionReceipt = @($monitorSessionChecks | Where-Object {
-        $_ -is [string] -and $_ -ceq 'PRESENTMON_SESSION: scoped helper transport, measured FPS, denied state, two EOF shutdowns passed.'
+        $_ -is [string] -and $_ -ceq 'PRESENTMON_SESSION: scoped helper transport, measured FPS, denied state, repeat toggle, non-overlapping providers and EOF shutdowns passed.'
     })
     if ($monitorSessionReceipt.Count -ne 1) { throw 'PresentMon CPU helper lifecycle contracts did not complete.' }
     $summary['presentMonSession'] = @{status='Passed'; evidence='CPU+MOCK'; receipt=$monitorSessionReceipt[0]}
