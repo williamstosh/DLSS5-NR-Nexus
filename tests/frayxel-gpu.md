@@ -74,3 +74,14 @@ Stray, Steam build 12863654; RTX 5090 D, 4K HDR, same save, one NR pass, fixed 3
 FrameView was recorded concurrently. It reported 3× on every captured row of each run. The independent physical reduction links the NVIDIA frame group and display scan, rather than inferring the ratio from aggregate FPS. The ordinary (non-instrumented) Frayxel build was also run: FrameView recorded 592 / 219 displayed rows, all at 3×, averaging 116.070 / 116.041 FPS. Physical display yielded 194 / 69 complete groups and 116.075 / 116.037 FPS in the matching scene windows.
 
 These are complete player routes, not an isolated interpolation-kernel comparison. DLSS-G and XeSS-FG used the existing guide estimation required by their Stray configuration; Frayxel and VFG used color only. Steam's manifest hashes differed across launches although the build ID, save, game and driver configuration, host binaries and display mode matched. Board memory and power are totals, not memory allocated or power consumed by the algorithm alone. The physical PCL medians use 23–24 still samples and 10 pan samples per run; the short pan window is not a broad latency ranking. Frayxel's completed SDK batches averaged 0.775 / 0.864 ms. No equivalent completed GPU timer was exposed for the other three in this capture.
+
+### Fixed vs native Dynamic at the same displayed rate
+
+The next two Stray runs differed in only one persisted Nexus setting: native Dynamic off/on. Both actually displayed 2× throughout, with 291 complete groups while still and 104 during the pan. Streamline reported the native driver mode on in the Dynamic run. FrameView independently reported 2× in both runs.
+
+| Mode | Display FPS, still / pan | 1% low (FPS) | Median PCL (ms) | Mean generation GPU (ms) | Mean board power (W) |
+|---|---:|---:|---:|---:|---:|
+| Fixed 2× | 116.07 / 116.00 | 93.48 / 62.77 | 39.92 / 43.49 | 0.543 / 0.554 | 532.51 / 526.39 |
+| Native Dynamic, actual 2× | 116.08 / 116.06 | 95.46 / 63.91 | 42.76 / 38.62 | 0.544 / 0.555 | 532.20 / 527.41 |
+
+At matched output, Dynamic used 0.31 W less in the still window and 1.01 W more during the pan. The approximately 140 W gap seen when comparing **3× fixed to 2× Dynamic** was not reproduced at matched 2×. This is a short, scene-specific comparison; it does not characterize other games, architectures or multiplier transitions.
