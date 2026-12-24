@@ -17,6 +17,8 @@
 #include "../third_party/temporal/Frayxel/frayxel_rt_d3d12.h"
 #include "frayxel_bgra.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
+#include <cstring>
+
 #include "dev_xefg_stage_timing.hpp"
 #endif
 #include "xefg_streamline_provider.hpp"
@@ -199,6 +201,9 @@ class Stream {
     if (!active_ || unsealed_) return false;
     CancelUnsubmitted();
     active_->auxiliary = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    active_->timing_pending = false;
+#endif
     active_->retained.Reset();
     active_ = nullptr;
     Invalidate();
@@ -229,6 +234,9 @@ class Stream {
     s.retirement_ready = retirement_ready;
     s.reader = submitted;
     s.value = value;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    s.timing_accepted = accepted;
+#endif
     last_reader_ = submitted;
     last_value_ = value;
     if (accepted && s.recorded) {
@@ -262,6 +270,14 @@ class Stream {
     D3D12_COMMAND_LIST_TYPE allocator_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     uint32_t count = 0, valid = 0;
     bool bgra = false, attempted = false, recorded = false, auxiliary = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ComPtr<ID3D12QueryHeap> timing_queries;
+    ComPtr<ID3D12Resource> timing_readback;
+    uint64_t timing_epoch = 0, timing_sequence = 0, timing_frame_id = 0;
+    uint64_t timing_record_qpc = 0, timing_frequency = 0;
+    uint32_t timing_width = 0, timing_height = 0, timing_format = 0;
+    bool timing_pending = false, timing_accepted = false;
+#endif
     void Detach() noexcept {
       for (auto& image : images) image.Detach();
       typed.Detach();
@@ -273,6 +289,10 @@ class Stream {
       commands.Detach();
       base_commands.Detach();
       reader.Detach();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      timing_queries.Detach();
+      timing_readback.Detach();
+#endif
       BgraSlot::Detach();
     }
   };
@@ -294,6 +314,42 @@ class Stream {
       const int result = s.recorded ? api_.retire(handle_, i) : FXRT_OK;
       if (result == FXRT_NOT_READY) continue;
       if (result != FXRT_OK) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      // No polling or waiting for diagnostic queries: this slot's actual
+      // SDK/list fence and, for borrowed lists, retirement witness are complete.
+      if (s.timing_pending && xefg_stage_timing::Enabled()) {
+        constexpr D3D12_RANGE range{0, 2 * sizeof(uint64_t)};
+        void* data = nullptr;
+        if (SUCCEEDED(s.timing_readback->Map(0, &range, &data))) {
+          std::array<uint64_t, 2> ticks{};
+          std::memcpy(ticks.data(), data, range.End);
+          constexpr D3D12_RANGE no_writes{0, 0};
+          s.timing_readback->Unmap(0, &no_writes);
+          if (ticks[0] != 0 && ticks[1] > ticks[0]) {
+            TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelGpuBatch", TraceLoggingLevel(5),
+                TraceLoggingPointer(this, "Producer"),
+                TraceLoggingUInt64(s.timing_epoch, "Epoch"),
+                TraceLoggingUInt64(s.timing_sequence, "Sequence"),
+                TraceLoggingUInt64(s.timing_frame_id, "FrameId"),
+                TraceLoggingUInt64(s.timing_record_qpc, "RecordQpc"),
+                TraceLoggingUInt64(ticks[0], "GpuBegin"),
+                TraceLoggingUInt64(ticks[1], "GpuEnd"),
+                TraceLoggingUInt64(s.timing_frequency, "Frequency"),
+                TraceLoggingUInt64(s.value, "FenceValue"),
+                TraceLoggingUInt32(s.count, "RequestedPhases"),
+                TraceLoggingUInt32(s.valid, "ValidMask"),
+                TraceLoggingUInt32(s.timing_accepted ? 1u : 0u, "Accepted"),
+                TraceLoggingUInt32(static_cast<uint32_t>(quality_), "Quality"),
+                TraceLoggingUInt32(s.timing_width, "Width"),
+                TraceLoggingUInt32(s.timing_height, "Height"),
+                TraceLoggingUInt32(s.timing_format, "Format"),
+                TraceLoggingUInt32(static_cast<uint32_t>(kind_), "QueueType"),
+                TraceLoggingString("sdk_lane_same_device_type", "FrequencySource"));
+          }
+        }
+      }
+      s.timing_pending = false;
+#endif
       s.reader.Reset();
       s.retained.Reset();
       s.owner_source.Reset();
@@ -335,6 +391,9 @@ class Stream {
     const FxRtConfig config{sizeof(config), FXRT_FLOW, variant, 0, nullptr, options, FX_LUMA_FLOAT16};
     if (api_.create(lane_.Get(), &config, 0, &handle_) != FXRT_OK || !handle_) return false;
     verified_format_ = DXGI_FORMAT_UNKNOWN;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    timing_frequency_ = 0;
+#endif
     stream_space_ = space;
     kind_ = type;
     return true;
@@ -417,6 +476,39 @@ class Stream {
       input.current = s.typed.Get();
     }
     FxRtResult result{sizeof(result)};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const bool trace_enabled = xefg_stage_timing::Enabled();
+    bool timestamped = false;
+    if (trace_enabled && count && !reset_) {
+      // The actual evaluation list is borrowed from SL. Use the same device
+      // and list-type queue supplied to the SDK for timestamp conversion.
+      // Do not treat this lane's clock correlation as the hidden SL queue's.
+      if (!timing_frequency_ && FAILED(lane_->GetTimestampFrequency(&timing_frequency_))) {
+        timing_frequency_ = 0;
+      }
+      if (timing_frequency_ && !s.timing_queries) {
+        constexpr D3D12_QUERY_HEAP_DESC queries{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = 2};
+        device_->CreateQueryHeap(&queries, IID_PPV_ARGS(&s.timing_queries));
+      }
+      if (timing_frequency_ && s.timing_queries && !s.timing_readback) {
+        constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
+        constexpr D3D12_RESOURCE_DESC readback{
+            .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 2 * sizeof(uint64_t), .Height = 1,
+            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {.Count = 1},
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &readback, D3D12_RESOURCE_STATE_COPY_DEST,
+                                         nullptr, IID_PPV_ARGS(&s.timing_readback));
+      }
+      if (timing_frequency_ && s.timing_queries && s.timing_readback) {
+        s.timing_record_qpc = xefg_stage_timing::Qpc();
+        list->EndQuery(s.timing_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        timestamped = true;
+        // Even an unsuccessful SDK record may leave the first timestamp
+        // referenced by the borrowed list, so keep the slot until retirement.
+        s.auxiliary = true;
+      }
+    }
+#endif
     int recorded;
     if (!count && phases_) {
       input.multiplier = input.outputMask = 0;
@@ -425,8 +517,9 @@ class Stream {
     } else
       recorded = api_.record(handle_, &input, &result);
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (xefg_stage_timing::Enabled()) {
+    if (trace_enabled) {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelSourceBatch", TraceLoggingLevel(5),
+          TraceLoggingPointer(this, "Producer"),
           TraceLoggingUInt64(epoch_, "Epoch"), TraceLoggingUInt64(seq_, "Sequence"),
           TraceLoggingUInt64(input.frameId, "FrameId"), TraceLoggingUInt64(previous_id_, "ExpectedPrevious"),
           TraceLoggingUInt64(result.previousId, "PreviousId"), TraceLoggingUInt64(result.currentId, "CurrentId"),
@@ -442,6 +535,21 @@ class Stream {
     s.count = count;
     s.bgra = fmt != output_format;
     s.valid = recorded == FXRT_OK && !reset_ && result.previousId == previous_id_ && result.currentId == id_ ? result.validMask : 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (timestamped && s.valid == ((1u << count) - 1)) {
+      list->EndQuery(s.timing_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+      list->ResolveQueryData(s.timing_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+                             s.timing_readback.Get(), 0);
+      s.timing_epoch = epoch_;
+      s.timing_sequence = seq_;
+      s.timing_frame_id = id_;
+      s.timing_frequency = timing_frequency_;
+      s.timing_width = static_cast<uint32_t>(desc.Width);
+      s.timing_height = desc.Height;
+      s.timing_format = static_cast<uint32_t>(fmt);
+      s.timing_pending = true;
+    }
+#endif
     return true;
   }
   void CancelUnsubmitted() noexcept {
@@ -463,6 +571,9 @@ class Stream {
   Slot* active_ = nullptr;
   uint64_t epoch_ = 0, seq_ = 0, timestamp_ = 0, previous_epoch_ = 0, previous_seq_ = 0, previous_id_ = 0, id_ = 0, serial_ = 0;
   uint64_t work_value_ = 0, last_value_ = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t timing_frequency_ = 0;
+#endif
   uint32_t capacity_ = 0, next_ = 0;
   int quality_ = 0;
   DXGI_COLOR_SPACE_TYPE space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, stream_space_ = DXGI_COLOR_SPACE_CUSTOM;

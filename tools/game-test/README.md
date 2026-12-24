@@ -410,6 +410,8 @@ XeFG Auto 使用同一 `NRNexusXeFGGpu` 提供者的 `StandaloneXeFGDynamicGroup
 
 原窗备图的同一 DEV 提供者还记录 `StandaloneVfgOutputPrepare`（开始选择、取得背缓和录制槽、探针自身、录制颜色/GUI、Close、Execute、信号返回的 CPU QPC），以及实际尝试 Present 的 `StandaloneVfgOutputChoice`。提前备图时这两次选择可不同。`FrameGpuStages` 的 `StageGroup=4` 是 VFG 原窗输出列表：同一进程、源代/序号、已认证的复制围栏及值匹配后，`(Gpu1−Gpu0)/Frequency` 为色彩复制/解包，`(Gpu2−Gpu1)/Frequency` 为后续 GUI 区间（须核 `HasGui`）。GPU 原始刻度通过该事件的 CPU/GPU 校准点换算；仅在槽复用且其围栏已完成时读数，不等待 GPU。缺样、无法匹配或回退围栏另记；CPU 的 Execute/Signal 返回、GPU 执行结束与实际翻转分别计量。
 
+Frayxel 的 DEV `NRNexusXeFGGpu`（同一提供者）包含 `FrayxelSourceBatch` 与 `FrayxelGpuBatch`。后者仅在采集已启用、实际 SDK 录制提供完整非重置插帧组、且所属列表的实际 GPU 完成围栏和借用列表退役凭据满足后才发出。按同一 `Producer/Epoch/Sequence/FrameId` 对齐源记录；按 `RecordQpc` 归入实机场景窗口，不按延迟发出事件的 QPC。`(GpuEnd−GpuBegin)/Frequency` 是在真实生成命令列表上记录的完整 SDK 批次 GPU 时长（包括 SDK 内部历史拷贝，不含之前输入格式复制、之后 BGRA 打包、相位送显复制或 CPU/队列等待）；`FrequencySource=sdk_lane_same_device_type` 明确频率来自与借用列表同设备、同类型的 SDK 配置队列，不提供未知内部 Streamline 队列的 QPC 校准。统计 `Accepted=1`、有效掩码完整的样本，同时保留质量档、尺寸、队列类型与实际 `RequestedPhases`；未及时退役的尾组或关闭采集的记录作为缺样，不推算耗时。该时长与最终显示组、玩家输入延迟分别计量。
+
 用 `SourceArrivalQpc` 和 `Preparation` 对齐源帧进入原窗与派发结果。`InputFence / InputFenceValue` 标识同组最终色输入，`ImageFence / ImageFenceValue` 标识生成图的 CUDA 信号，`ImageFenceCompletedAtPresent` 记录交图时观测到的完成值。`Phase=0` 的 `PhaseCloseQpc` 记结组时刻，`PhaseCloseReason` 区分真实帧接纳、真实帧失败、逐相处理完毕、期限已到、无可用时隙和输出失败。`PhaseDeadlineFromArrivalUs` 与 `PhaseTargetFromArrivalUs` 分别记录该组期限和最近所查相位的目标。
 
 `ProductPlayoutPreferredAdvanceUs` 记录可读插帧利用前一基础帧的物理提交时间择时时，比原名义最早提交时刻提前的微秒数。正值随该次物理调用记录。实际换图提前量需再按相同画面的扫描时刻计算。旧轨迹的 `UsedRollingPlan` 继续按原字段解读。
