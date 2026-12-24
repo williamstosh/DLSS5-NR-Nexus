@@ -2942,6 +2942,22 @@ struct NrGroupReceipt {
   uint32_t completed_passes = 0;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Captures the actual working grids at the completed recording, separately
+// from the player's plan. Native SR consumption and accepted Present
+// submission are explicit downstream events, not physical scan-out.
+struct DevGroupSample {
+  uint64_t groups = 0, model_evaluates = 0;
+  uint64_t configuration = 0, source_generation = 0, source_sequence = 0;
+  int64_t recorded_ns = 0;
+  uint32_t begin = 0, count = 0, width = 0, height = 0;
+  std::array<capability::Size, kMaxNrPasses> grids{};
+};
+inline std::array<DevGroupSample, 3> dev_group_samples{};  // runtime_mutex
+inline uint64_t dev_render_consumed = 0;  // runtime_mutex
+inline std::atomic_uint64_t dev_present_submitted{0};
+#endif
+
 struct RenderTarget {
   NVSDK_NGX_Resource_VK output = {};
   uint32_t x = 0, y = 0, width = 0, height = 0;
@@ -4843,6 +4859,22 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (evaluated_model != nullptr) {
     *evaluated_model = (recorded_passes != 0);
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (completed_passes == stack && recorded_passes != 0) {
+    auto& evidence = dev_group_samples[static_cast<uint32_t>(group.stage)];
+    ++evidence.groups;
+    evidence.model_evaluates += recorded_passes;
+    evidence.configuration = stage_configuration;
+    evidence.source_generation = feature.ngx.source_generation;
+    evidence.source_sequence = feature.ngx.sr_sequence;
+    evidence.recorded_ns = SteadyNowNs();
+    evidence.begin = group.begin;
+    evidence.count = group.count;
+    evidence.width = width;
+    evidence.height = height;
+    evidence.grids = pass_grids;
+  }
+#endif
   const uint64_t count = nr_evaluates.fetch_add(1, std::memory_order_relaxed) + 1;
   if (render == nullptr) ++successful_evaluations;
   if (count == 1 || count == 60 || count == 600) {
@@ -5561,6 +5593,9 @@ inline NVSDK_NGX_Result EvaluateBody(
     if (const auto feature = features.find(handle); feature != features.end()) {
       feature->second.ngx.game_sr_evaluated = NVSDK_NGX_SUCCEED(result);
       sr::ObserveEvaluation(feature->second.ngx.sr_binding, parameters, result);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (render_consumed && render_evaluated) ++dev_render_consumed;
+#endif
       if (render_evaluated && !render_consumed && feature->second.render != nullptr) {
         for (auto& slot : feature->second.render->slots) slot.pending_reset = true;
         feature->second.render->ngx.norm.primed = false;

@@ -616,6 +616,22 @@ inline Json Snapshot(bool include_spatial = false) {
         && sample.identity.source_generation == vk::configuration_facts.source_generation
         && sample.identity.device_session == gpu_timers::device_session;
     const auto& proof = monitor.recording;
+    auto groups = Json::array();
+    for (uint32_t index = 0; index < vk::dev_group_samples.size(); ++index) {
+      const auto& group = vk::dev_group_samples[index];
+      auto grids = Json::array();
+      for (uint32_t pass = 0; pass < group.count; ++pass) {
+        grids.push_back({{"pass", group.begin + pass + 1}, {"size", {group.grids[pass].width, group.grids[pass].height}}});
+      }
+      groups.push_back({{"stage", stage_plan::Name(static_cast<stage_plan::Stage>(index))},
+          {"recorded_groups", group.groups}, {"model_evaluates", group.model_evaluates},
+          {"configuration", group.configuration}, {"source_generation", group.source_generation},
+          {"source_sequence", group.source_sequence}, {"recorded_ns", group.recorded_ns},
+          {"reference_size", {group.width, group.height}}, {"grids", grids}});
+    }
+    state["vulkan_stage_execution"] = {{"groups", groups}, {"native_sr_consumed", vk::dev_render_consumed},
+        {"present_write_submitted", vk::dev_present_submitted.load(std::memory_order_relaxed)},
+        {"evidence", "recorded_group_and_accepted_downstream_events_not_physical_display"}};
     state["vulkan_nr_gpu"] = {
         {"pool_attempted", monitor.attempted}, {"pool_available", monitor.pool != VK_NULL_HANDLE},
         {"recording_pending", proof != nullptr}, {"recording_submitted", proof != nullptr && proof->latest.load() != 0},

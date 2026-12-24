@@ -799,6 +799,9 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   if (result == NrDeclineReason::kCount && proof.accepted) {
     if (output_look_delivery != nullptr) *output_look_delivery = std::move(look_delivery);
     ++window->nr_submitted;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++dev_present_submitted;
+#endif
     window->native_motion_read += evaluated_model && (guide_mask & 4u) != 0;
     window->native_depth_read += evaluated_model && (guide_mask & 8u) != 0;
     const auto now = SteadyNowNs();
