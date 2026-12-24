@@ -159,6 +159,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         .monitor_passes = 2, .monitor_width = 810.f, .monitor_trends = true, .monitor_opacity = 1.f,
         .font_scale = 1.5f, .summary_width = 1000.f, .monitor_minimal = true});
     for (const auto& theme : ui::kThemes) {
+      scenarios.push_back({.id = std::string("r5-monitor-minimal-contrast-") + theme.slug, .action = "r5-monitor",
+          .theme = theme.id, .language = 14, .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
+          .monitor_opacity = 0.f, .font_scale = 2.f, .font_dpi = 1.25f, .monitor_minimal = true});
       scenarios.push_back({.id = std::string("r5-monitor-theme-") + theme.slug, .action = "r5-monitor-centered",
           .theme = theme.id, .language = 14, .width = 2100.f, .font = 18.f,
           .monitor_passes = 2, .monitor_width = 810.f, .monitor_opacity = 1.f, .font_scale = 1.5f, .summary_width = 1000.f});
@@ -4104,6 +4107,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   "scaled narrow HUD displays every core metric, algorithm and pacing method");
             check_summary_alignment(monitor, window_evidence.summary);
           }
+        }
+        if (scenario.monitor_minimal && scenario.monitor_opacity == 0.f && synthetic_monitor_standalone) {
+          const auto outline = ui::HudTextOutlineColor(ui::CurrentTheme().MetricValueColor());
+          check(std::ranges::any_of(monitor->DrawList->VtxBuffer, [&](const auto& vertex) { return vertex.col == outline; }),
+                "transparent minimal capture includes actual outline glyph geometry");
         }
         check(synthetic_monitor_state.detailed == scenario.monitor_detailed
                   && synthetic_monitor_state.minimal == scenario.monitor_minimal

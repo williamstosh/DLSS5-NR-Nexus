@@ -421,14 +421,45 @@ void RunMonitorHudCases(const Check& check) {
             && output.find("153") != std::string::npos && output.find("3×") != std::string::npos
             && output.find("Execution chain") == std::string::npos,
         "passive minimal preserves status and actual metrics without any pass drawing");
+  const auto before_outline_theme = ui::CurrentThemeId();
+  const float before_outline_opacity = state.background_opacity;
+  const auto has_outline = [&](const ImVec4& foreground) {
+    const auto color = ui::HudTextOutlineColor(foreground);
+    return std::ranges::any_of(window->DrawList->VtxBuffer, [&](const auto& vertex) { return vertex.col == color; });
+  };
+  for (const auto& theme : ui::kThemes) {
+    ui::SetTheme(theme.id);
+    state.background_opacity = 1.f;
+    frame(); frame();
+    const auto opaque_vertices = window->DrawList->VtxBuffer.Size;
+    const auto opaque_geometry = state.geometry;
+    check(!has_outline(theme.MetricValueColor()), "opaque minimal has no extra outline geometry");
+    state.background_opacity = 0.f;
+    frame(); frame();
+    check(has_outline(theme.MetricValueColor()) && has_outline(theme.text_secondary)
+              && has_outline(theme.text_primary) && window->DrawList->VtxBuffer.Size > opaque_vertices,
+          "transparent passive minimal submits real opposing-tone outline glyph vertices");
+    const auto metric = output.find("153");
+    check(metric != std::string::npos && output.find("153", metric + 3) == std::string::npos
+              && same_geometry(opaque_geometry, state.geometry) && window->ScrollMax.y <= 1.f,
+          "glyph contrast never duplicates the text item, resizes the HUD or clips its content");
+  }
+  ui::SetTheme(before_outline_theme);
+  state.background_opacity = before_outline_opacity;
+  frame();
   ui::AdvanceMonitorMode(&state);
   frame(); frame();
   check(!state.minimal && output.find("Execution chain") != std::string::npos
             && state.geometry.size.y > minimal_height && window->DrawList->VtxBuffer.Size > minimal_vertices,
         "F8 restores execution chain and minimal mode actually submits fewer vertices and fits lower");
+  state.background_opacity = 0.f;
+  frame();
+  check(!has_outline(ui::CurrentTheme().MetricValueColor()), "non-minimal transparent views keep their existing text rendering");
   interactive = true;
   frame(); frame();
   check(click_tool(6).settings_changed && state.minimal, "manual minimal entry works from compact");
+  check(!has_outline(ui::CurrentTheme().MetricValueColor()), "editable transparent minimal does not add passive HUD outlines");
+  state.background_opacity = before_outline_opacity;
   check(click_tool(1).settings_changed && state.detailed && !state.minimal,
         "the details tool restores the execution chain directly from minimal");
   state.trends = true;

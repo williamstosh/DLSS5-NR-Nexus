@@ -2181,6 +2181,23 @@ int main() {
         ui::SetTheme(runtime::ui_theme_choice.load());
         ui::StyleScope theme;
         ui::PushPanelTheme(theme);
+        if (synthetic_monitor_standalone && synthetic_monitor_state.minimal
+            && synthetic_monitor_state.background_opacity == 0.f) {
+          // A deliberately varied synthetic scene: every metric crosses light,
+          // mid-tone and dark regions. This is not a captured game frame.
+          auto* scene = ImGui::GetBackgroundDrawList();
+          constexpr ImU32 tones[] = {IM_COL32(245, 244, 239, 255), IM_COL32(18, 24, 36, 255),
+              IM_COL32(160, 149, 130, 255), IM_COL32(205, 225, 237, 255)};
+          constexpr float tile = 148.f;
+          for (int row = 0; row < 4; ++row) {
+            for (int col = 0; col * tile < io.DisplaySize.x; ++col) {
+              const ImVec2 at(col * tile, row * 68.f);
+              const ImU32 first = tones[(row + col) % 4];
+              const ImU32 second = tones[(row + col + 1) % 4];
+              scene->AddRectFilledMultiColor(at, ImVec2(at.x + tile, at.y + 68.f), first, second, second, first);
+            }
+          }
+        }
         const float summary_width = synthetic_monitor_summary_width > 0.f ? synthetic_monitor_summary_width
             : (io.DisplaySize.x >= 1200.f ? 650.f : 0.f);
         ImGui::BeginChild("##r3_window_evidence", ImVec2(summary_width, 0.f));
