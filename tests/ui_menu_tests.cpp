@@ -1161,8 +1161,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
                   && runtime::frayxel_startup_quality.load() == 2u && !runtime::TemporalGuideEstimationEnabled(),
               "the Frayxel window adopts the selected quality with guide estimation disabled");
-        check(runtime::ReadFgRouteDemand(panel::Algorithm::FRAYXEL).multiplier == 6u
-                  && runtime::ReadFgRouteDemand(panel::Algorithm::FSR).multiplier == 2u,
+        check(runtime::ReadFgRouteDemand(ui::independent_fg_panel::Algorithm::FRAYXEL).multiplier == 6u
+                  && runtime::ReadFgRouteDemand(ui::independent_fg_panel::Algorithm::FSR).multiplier == 2u,
               "the installed five-algorithm demand cache independently preserves the Frayxel multiplier");
         runtime::kSetFrayxelQuality.Commit(1.f);
         check(runtime::frayxel_startup_quality.load() == 2u && runtime::kSetFrayxelQuality.Get() == 1.f,
