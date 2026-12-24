@@ -56,8 +56,11 @@ inline constexpr char kDlssMfgDynamicMaximumKey[] = "NRDLSSMFGDynamicMaximum";
 inline constexpr char kStreamlineLimiterKey[] = "NRStreamlineLimiter";
 inline constexpr char kStreamlineLimitFpsKey[] = "NRStreamlineLimitFps";
 inline constexpr uint32_t kDlssMfgVfgModel = 2u;
-inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG", "NVIDIA VFG"};
-inline constexpr std::array kDlssMfgModelDisplayOrder{1u, 0u, kDlssMfgVfgModel};
+inline constexpr uint32_t kDlssMfgFrayxelModel = 3u;
+inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG", "NVIDIA VFG", "Frayxel"};
+inline constexpr std::array kDlssMfgModelDisplayOrder{1u, 0u, kDlssMfgVfgModel, kDlssMfgFrayxelModel};
+inline constexpr char kFrayxelQualityKey[] = "NRIndependentFGFrayxelQuality";
+inline constexpr std::array kFrayxelQualityNames{"Standard", "Balanced", "Performance"};
 inline constexpr uint32_t kDefaultDlssMfgModel = kDlssMfgModelDisplayOrder.front();
 inline constexpr std::array kDlssMfgMultipliers{"2x", "3x", "4x", "5x", "6x"};
 struct DlssMfgChoice {
@@ -92,7 +95,7 @@ constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == fg::input::kKey || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
       || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
-      || key == kDlssMfgModelKey || key == kDlssMfgMultiplierKey
+      || key == kDlssMfgModelKey || key == kDlssMfgMultiplierKey || key == kFrayxelQualityKey
       || key == kDlssMfgDynamicKey || key == kDlssMfgDynamicTargetKey || key == kDlssMfgDynamicMaximumKey
       || key == kStreamlineLimiterKey || key == kStreamlineLimitFpsKey
       || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey
@@ -108,12 +111,13 @@ constexpr bool OwnsSetting(std::string_view key) {
 
 enum class Engine : uint8_t { AMD_FSR = 0, INTEL_XEFG = 1, NVIDIA_VFG = 2, NVIDIA_DLSS_MFG = 3 };
 using fg_route_recommendation::Algorithm;
-inline constexpr std::array kAlgorithmLabels{"XeSS-FG", "DLSS-G", "NVIDIA VFG", "AMD FSR FG"};
+inline constexpr std::array kAlgorithmLabels{"XeSS-FG", "DLSS-G", "NVIDIA VFG", "AMD FSR FG", "Frayxel"};
 
 constexpr Algorithm PlayerAlgorithm(uint32_t backend, uint32_t model) {
   if (backend == 0) return Algorithm::FSR;
   if (backend == 2 || (backend == 3 && model == 2)) return Algorithm::VFG;
   if (backend == 3 && model == 0) return Algorithm::DLSS;
+  if (backend == 3 && model == kDlssMfgFrayxelModel) return Algorithm::FRAYXEL;
   return Algorithm::XESS;
 }
 
@@ -176,6 +180,7 @@ struct Settings {
   SettingState input;
   SettingState dlss_model;
   SettingState dlss_multiplier;
+  SettingState frayxel_quality;
 };
 
 struct VfgOutputLimitObservation {

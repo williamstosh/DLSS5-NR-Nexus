@@ -1700,7 +1700,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       } else {
         const auto intent = runtime::ReadFgRouteIntent();
         check(algorithm == fg_panel::Algorithm::FSR ? intent.route.backend == 0
-                  : intent.route.backend == 3 && intent.route.model == 0,
+                  : intent.route.backend == 3 && intent.route.model == (algorithm == fg_panel::Algorithm::FRAYXEL
+                      ? fg_panel::kDlssMfgFrayxelModel : 0u),
               "selecting a single-method algorithm saves it without a second click on the output method");
       }
       fit_settings_page();
@@ -2713,6 +2714,24 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fg_native->rate = original_rate;
         fit_settings_page();
       }
+      // A color-only producer has no need to force the separate guide estimator on.
+      // Selecting it keeps the shared Streamline rate and the quality remains model-specific.
+      select_route(fg_panel::Algorithm::FRAYXEL, "NVIDIA Streamline");
+      check(wait_for_fg_disk(fg_panel::kDlssMfgFrayxelModel, &fg_panel::Settings::dlss_model)
+                && runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled()
+                && shows_temporal_text(ui::Tr("Frayxel quality"))
+                && !shows_temporal_text(ui::Tr("NVIDIA VFG model"))
+                && runtime::kSetDlssMfgMultiplier.Get() == 4.f,
+            "Frayxel uses color input, Streamline rate controls and separate quality");
+      choose_setting(window, runtime::kSetFrayxelQuality, "Performance");
+      check(wait_for_fg_disk(2u, &fg_panel::Settings::frayxel_quality)
+                && runtime::kSetIndependentVfgModel.Get() == 2.f,
+            "Frayxel quality persists without changing VFG quality");
+      select_route(fg_panel::Algorithm::VFG, "NVIDIA Streamline");
+      check(wait_for_fg_disk(2u, &fg_panel::Settings::dlss_model)
+                && runtime::kSetFrayxelQuality.Get() == 2.f
+                && !shows_temporal_text(ui::Tr("Frayxel quality")),
+            "switching away keeps the Frayxel quality dormant");
       if (scenario.doc_role == "fg-route") {
         const auto* host = find("open_fg_diagnostics").window;
         const auto scope = ImHashStr("fg_method_group", 0, host->ID);

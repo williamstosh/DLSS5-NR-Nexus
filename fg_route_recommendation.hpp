@@ -10,7 +10,7 @@
 
 namespace renodx::addons::dlss5::fg_route_recommendation {
 
-enum class Algorithm : uint8_t { XESS, DLSS, VFG, FSR };
+enum class Algorithm : uint8_t { XESS, DLSS, VFG, FSR, FRAYXEL };
 enum class Method : uint8_t { STREAMLINE, INTEL_SDK, NEXUS, FSR };
 enum class Support : uint8_t { UNKNOWN, UNSUPPORTED, SUPPORTED };
 enum class Reason : uint8_t { NONE, PENDING, DEVICE_OR_RUNTIME, FORMAT, INPUT, WINDOW, MULTIPLIER, DYNAMIC };
@@ -100,7 +100,7 @@ constexpr Recommendation Recommend(Algorithm algorithm, const RouteCapabilities&
 // that route owns a window. Saving that intent is not a capability receipt.
 constexpr bool AlgorithmClickSelects(Algorithm algorithm, const RouteCapabilities& caps, Demand demand,
                                      Recommendation best) {
-  if (algorithm == Algorithm::FSR || algorithm == Algorithm::DLSS || best.support == Support::SUPPORTED) return true;
+  if (algorithm == Algorithm::FSR || algorithm == Algorithm::DLSS || algorithm == Algorithm::FRAYXEL || best.support == Support::SUPPORTED) return true;
   if (best.support != Support::UNKNOWN) return false;
   unsigned candidates = 0;
   for (auto method : {Method::STREAMLINE, Method::INTEL_SDK, Method::NEXUS})

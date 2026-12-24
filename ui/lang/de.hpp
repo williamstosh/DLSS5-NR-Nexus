@@ -12,6 +12,10 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kDe[] = {
+    {"Standard", "Standard"},
+    {"Frayxel", "Frayxel"},
+    {"Frayxel quality", "Frayxel-Qualität"},
+    {"Frayxel uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel verwendet aufeinanderfolgende Farbbilder. Starte das Spiel neu, um den Algorithmus anzuwenden."},
     {"This driver profile is shared by %u executables.", "Dieses Treiberprofil wird von %u ausführbaren Dateien gemeinsam genutzt."},
     {"Enabled", "Aktiviert"},
     {"Disabled", "Deaktiviert"},

@@ -1875,7 +1875,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       stream.temporal_fg_cadence.accepted.multiplier = 3.5;
       stream.temporal_fg_cadence.accepted.measured_ns = r::SteadyNowNs();
     };
-    for (const uint32_t model : {0u, 1u, panel::kDlssMfgVfgModel}) {
+    for (const uint32_t model : {0u, 1u, panel::kDlssMfgVfgModel, panel::kDlssMfgFrayxelModel}) {
       publish_mfg(model, 4);
       check(r::RefreshMonitorSnapshot(true).summary.fg == "4x"
                 && r::RefreshMonitorSnapshot(true).summary.algorithm == panel::kDlssMfgModels[model],

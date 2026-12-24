@@ -74,6 +74,7 @@ inline constexpr std::array keys{
     Key{"NRIndependentXeFGHighMultiplierPacing", INTEL}, Key{"NRIndependentXeLLOutputFps", INTEL},
     Key{"NRIndependentXeFGTensorCore", INTEL | MFG}, Key{XESS_TENSOR_VERSION, INTEL | MFG},
     Key{"NRIndependentVFGModel", VFG | MFG},
+    Key{"NRIndependentFGFrayxelQuality", MFG},
     Key{"NRIndependentVFGPreferDriverPacing", VFG}, Key{"NRIndependentVFGMultiplier", VFG},
     Key{"NRIndependentVFGDynamic", VFG}, Key{"NRIndependentVFGDynamicMaxMultiplier", VFG},
     Key{"NRIndependentVFGDynamicTargetLimit", VFG}, Key{"NRDLSSMFGMultiplier", MFG},
@@ -168,7 +169,8 @@ inline std::string PendingEdit(const Raw& raw, uint32_t algorithm, std::string_v
   std::string stamp = std::to_string(algorithm) + ":" + std::string(owner);
   for (const auto& key : keys) {
     const std::string_view field(key.name);
-    if (field == PENDING_EDIT || field == XESS_TENSOR_VERSION || field == "NRIndependentFG") continue;
+    if (field == PENDING_EDIT || field == XESS_TENSOR_VERSION || field == "NRIndependentFG"
+        || field == "NRIndependentFGFrayxelQuality") continue;
     const auto it = raw.find(key.name);
     if (it == raw.end()) { stamp += "|-"; continue; }
     // Preserve exact raw values, including invalid legacy scalars, without
@@ -193,7 +195,7 @@ inline bool SupersededPendingEdit(const Raw& raw, std::string_view owner) {
 inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
   Intent intent;
   const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
-  const auto model = Number(raw, "NRDLSSMFGModel", 0, 2);
+  const auto model = Number(raw, "NRDLSSMFGModel", 0, 3);
   if (const auto saved = raw.find(PENDING_EDIT); saved != raw.end() && !saved->second.empty() && !owner.empty()) {
     const uint32_t algorithm = saved->second.front() == '2' ? 2u : 0u;
     if (saved->second == PendingEdit(raw, algorithm, owner)) intent.pending_algorithm = algorithm;

@@ -12,6 +12,10 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kZhHans[] = {
+    {"Standard", "标准"},
+    {"Frayxel", "Frayxel"},
+    {"Frayxel quality", "Frayxel 画质"},
+    {"Frayxel uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel 使用连续颜色帧。重启游戏以应用算法。"},
     {"This driver profile is shared by %u executables.", "此驱动配置由 %u 个可执行文件共享。"},
     {"Enabled", "开启"},
     {"Disabled", "关闭"},

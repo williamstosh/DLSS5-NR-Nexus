@@ -12,6 +12,20 @@ void CheckRawCompatibility(Check check) {
   {
     namespace routes = renodx::addons::dlss5::fg_route_recommendation;
     namespace demand = renodx::addons::dlss5::fg_route_demand;
+    const Raw raw{{"NRIndependentFGBackend", "3"}, {"NRDLSSMFGModel", "3"}, {"NRDLSSMFGDynamic", "1"},
+                  {"NRDLSSMFGDynamicMaximum", "6"}, {"NRIndependentFGFrayxelQuality", "2"}};
+    const auto route = Decode(raw);
+    check(route.explicit_route && route.route == Route{3, 3}
+              && Number(raw, "NRIndependentFGFrayxelQuality", 0, 2) == 2
+              && Groups("NRIndependentFGFrayxelQuality") == MFG,
+          "Frayxel keeps its append-only saved ID and quality in the MFG transaction");
+    const auto wanted = demand::Read(raw, route.route, routes::Algorithm::FRAYXEL);
+    check(wanted.demand.dynamic && wanted.demand.multiplier == 6 && !wanted.independent,
+          "Frayxel uses the shared native dynamic rate rather than software Auto");
+  }
+  {
+    namespace routes = renodx::addons::dlss5::fg_route_recommendation;
+    namespace demand = renodx::addons::dlss5::fg_route_demand;
     const Raw raw{{"NRIndependentVFGMultiplier", "4"}, {"NRDLSSMFGMultiplier", "2"}};
     const routes::Capability yes{routes::Support::SUPPORTED, routes::Reason::NONE, 5, routes::Support::SUPPORTED};
     const routes::RouteCapabilities actual{.streamline = yes, .nexus = yes};

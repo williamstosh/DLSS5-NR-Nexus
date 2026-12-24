@@ -12,6 +12,10 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTh[] = {
+    {"Standard", "มาตรฐาน"},
+    {"Frayxel", "Frayxel"},
+    {"Frayxel quality", "คุณภาพ Frayxel"},
+    {"Frayxel uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel ใช้เฟรมสีต่อเนื่องกัน เริ่มเกมใหม่เพื่อใช้อัลกอริทึม"},
     {"This driver profile is shared by %u executables.", "โปรไฟล์ไดรเวอร์นี้ใช้ร่วมกันโดยไฟล์ปฏิบัติการ %u ไฟล์"},
     {"Enabled", "เปิดใช้งาน"},
     {"Disabled", "ปิดใช้งาน"},

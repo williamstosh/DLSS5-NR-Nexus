@@ -586,6 +586,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         static_assert(panel::PlayerAlgorithm(2, 0) == panel::Algorithm::VFG && panel::PlayerAlgorithm(3, 2) == panel::Algorithm::VFG);
         static_assert(panel::PlayerAlgorithm(1, 0) == panel::Algorithm::XESS && panel::PlayerAlgorithm(3, 1) == panel::Algorithm::XESS);
         static_assert(panel::PlayerAlgorithm(3, 0) == panel::Algorithm::DLSS && panel::PlayerAlgorithm(0, 2) == panel::Algorithm::FSR);
+        static_assert(panel::PlayerAlgorithm(3, 3) == panel::Algorithm::FRAYXEL);
         constexpr panel::Runtime native_window{.route_api = panel::Runtime::Api::DX12, .current_output = true,
             .installed_engine = panel::Engine::INTEL_XEFG};
         constexpr panel::Runtime migrated_window{.route_api = panel::Runtime::Api::DX12, .current_output = true,
@@ -605,6 +606,10 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           return rec::AlgorithmClickSelects(a, caps, demand, rec::Recommend(a, caps, demand));
         };
         static_assert(can_click(rec::Algorithm::FSR, unknown) && can_click(rec::Algorithm::DLSS, unknown));
+        static_assert(can_click(rec::Algorithm::FRAYXEL, unknown));
+        static_assert(rec::Offers(rec::Algorithm::FRAYXEL, rec::Method::STREAMLINE)
+            && !rec::Offers(rec::Algorithm::FRAYXEL, rec::Method::NEXUS)
+            && !rec::Offers(rec::Algorithm::FRAYXEL, rec::Method::INTEL_SDK));
         static_assert(!can_click(rec::Algorithm::VFG, unknown) && !can_click(rec::Algorithm::XESS, unknown));
         static_assert(can_click(rec::Algorithm::VFG, vulkan) && can_click(rec::Algorithm::VFG, unknown, {8}));
         static_assert(rec::Recommend(rec::Algorithm::VFG, unknown, {8}).method == rec::Method::NEXUS);
@@ -614,11 +619,12 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         static_assert(rec::Check(rec::Algorithm::VFG, rec::Method::STREAMLINE, vfg, {3}).reason == rec::Reason::MULTIPLIER);
         static_assert(rec::Check(rec::Algorithm::VFG, rec::Method::STREAMLINE, vfg, {2, true}).reason == rec::Reason::DYNAMIC);
         static_assert(rec::Recommend(rec::Algorithm::XESS, {}, {}).support == rec::Support::UNKNOWN);
-        check(panel::kDlssMfgModelDisplayOrder == std::array{1u, 0u, 2u}
+        check(panel::kDlssMfgModelDisplayOrder == std::array{1u, 0u, 2u, 3u}
                   && std::string_view(panel::kDlssMfgModels[0]) == "DLSS-G"
                   && std::string_view(panel::kDlssMfgModels[1]) == "XeSS-FG"
-                  && std::string_view(panel::kDlssMfgModels[2]) == "NVIDIA VFG",
-              "append VFG without changing the first model or the two stored model IDs");
+                  && std::string_view(panel::kDlssMfgModels[2]) == "NVIDIA VFG"
+                  && std::string_view(panel::kDlssMfgModels[3]) == "Frayxel",
+              "append Frayxel without changing the default or the three previous model IDs");
         for (uint32_t saved_engine = 0; saved_engine <= 3; ++saved_engine) {
           const auto config = section + "UiTheme=cyber_neon\nNRIndependentFGBackend="
               + std::to_string(saved_engine) + "\nNRDLSSMFGModel=0\n";
@@ -1107,7 +1113,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         namespace presets = renodx::addons::dlss5::presets;
         constexpr uint32_t kVfgTestMaxMultiplier = 4;
         for (const auto* setting : {&engine, &vfg_multiplier, &vfg_model, &runtime::kSetFgInput,
-                                    &runtime::kSetDlssMfgMultiplier, &runtime::kSetDlssMfgModel}) {
+                                    &runtime::kSetDlssMfgMultiplier, &runtime::kSetDlssMfgModel, &runtime::kSetFrayxelQuality}) {
           const auto index = runtime::IndependentFgConfigurationIndex(setting->key);
           const auto* rule = presets::FindRule(setting->key);
           check(index && rule && rule->category == presets::FieldRule::COMPATIBILITY
@@ -1142,15 +1148,17 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
         check(captured.settings.value(runtime::kSetFgInput.key, 0u) == 4u
                   && captured.settings.value(engine.key, 0u) == 3u
-                  && captured.settings.value(runtime::kSetDlssMfgModel.key, 0u) == 2u
+                  && captured.settings.value(runtime::kSetDlssMfgModel.key, 0u) == 3u
+                  && captured.settings.value(runtime::kSetFrayxelQuality.key, 0u) == 2u
                   && captured.settings.value(runtime::kSetDlssMfgMultiplier.key, 0u) == 6u
                   && captured.settings.value(vfg_multiplier.key, 0u) == kVfgTestMaxMultiplier
                   && captured.settings.value(vfg_model.key, 0u) == 2u && runtime::kSetXeFGInterpolations.Get() == 1.f,
-              "the VFG model preserves the DLSS MFG 6x request without changing the other engines");
+              "Frayxel quality round-trips with the DLSS MFG 6x request without changing the other engines");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
-                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\nNRDLSSMFGModel=3\n").c_str(), ui::ThemeId::CYBER_NEON);
+                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\nNRDLSSMFGModel=4\nNRIndependentFGFrayxelQuality=3\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(engine.Get() == 3.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f
-                  && runtime::dlss_mfg_startup.load().model == 1u && !runtime::UsesVfgGenerator(runtime::kDlssMfgEngine),
+                  && runtime::dlss_mfg_startup.load().model == 1u && !runtime::UsesVfgGenerator(runtime::kDlssMfgEngine)
+                  && runtime::kSetFrayxelQuality.Get() == 0.f,
               "invalid saved engine, VFG multiplier and model values fall back to their defaults");
         check(!runtime::preset_ui::FindSetting("NRIndependentVFGPreferDriverPacing")
                   && !runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())

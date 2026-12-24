@@ -209,12 +209,15 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 | NVIDIA VFG | NVIDIA Streamline or Nexus | Both need only color frames. Choose Nexus for software Auto, 7×–8× or FP16 scRGB on a compatible DirectX window. |
 | DLSS-G | NVIDIA Streamline | Fixed 2×–6× within device capability; native Dynamic requires separate session support. |
 | AMD FSR FG | AMD FSR | Fixed 2× on compatible inputs. |
+| Frayxel (development preview) | NVIDIA Streamline | Color-only optical flow with three quality levels; no game motion or depth needed. |
 
 ![NVIDIA VFG selected, with NVIDIA Streamline and Nexus pacing shown directly below the algorithm.](images/ui/fg-route.webp)
 
 **NVIDIA VFG with Streamline.** On compatible DX11 Bridge, DX12 or Vulkan windows, turn off the game’s own FG, select **Nexus FG**, then select **NVIDIA VFG** with **NVIDIA Streamline** output. Enable frame generation and restart. The live multiplier range depends on the current output.
 
 Optical flow and depth estimation can remain off for VFG. The quality control applies to both output methods. In older RHI versions, “NVIDIA VFG” means Nexus software output, while “NVIDIA DLSS MFG” with the VFG model means Streamline output. These are distinct: selecting software VFG preserves its 7×/8× and Auto settings.
+
+**Frayxel (development preview).** Choose **Nexus FG** input and **Frayxel** under **FG algorithm**, enable frame generation and restart the game. **Frayxel quality** provides Standard (default), Balanced and Performance; restart to apply your choice. Start with Standard, then lower the quality if GPU generation time is too high. Nexus uses Streamline for output, including supported fixed and native Dynamic rates. The actual multiplier range follows the current window and device. This algorithm is not in the v2.1.0 release; game/API coverage, older RTX hardware and comparative performance await verification.
 
 **Dynamic MFG**. With **NVIDIA Streamline** output on a compatible device, select **Dynamic** under **FG multiplier**. Streamline and a compatible NVIDIA driver select the rate for DLSS-G, XeSS-FG and NVIDIA VFG. Switch back to a fixed rate during play where supported. See the [v2.0.0 switch and latency measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en).
 
@@ -1132,12 +1135,15 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | NVIDIA VFG | NVIDIA Streamline 或 Nexus | 都只需要颜色帧。兼容的 DirectX 窗口需要软件 Auto、7×–8× 或 FP16 scRGB 时，选择 Nexus。 |
 | DLSS-G | NVIDIA Streamline | 支持的设备可选固定 2×–6×；原生动态还需当前会话支持。 |
 | AMD FSR FG | AMD FSR | 在兼容输入上以固定 2× 补帧。 |
+| Frayxel（开发预览） | NVIDIA Streamline | 纯颜色帧光流补帧，三个画质档位，不需要游戏的运动与深度数据。 |
 
 ![选择 NVIDIA VFG 后，可直接在算法下方选择 NVIDIA Streamline 或 Nexus 排帧。](images/ui/fg-route-zh.webp)
 
 **使用 Streamline 输出 NVIDIA VFG。** 在兼容的 DX11 Bridge、DX12 或 Vulkan 窗口，关闭游戏自身补帧，输入选择 **Nexus FG**，算法选择 **NVIDIA VFG**，输出方式选择 **NVIDIA Streamline**。开启补帧并重启。游戏内可调倍率取决于当前输出能力。
 
 VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项。旧版 RHI 的「NVIDIA VFG」是 Nexus 软件排帧；「NVIDIA DLSS MFG」中的 VFG 模型是 Streamline 排帧。两者不会相互替换，选软件 VFG 时保留 7×、8× 和 Auto 设置。
+
+**Frayxel（开发预览）。** 补帧输入选 **Nexus FG**，补帧算法选 **Frayxel**，开启补帧并重启游戏。「Frayxel 画质」可选标准（默认）、平衡、性能，切换后需重启。建议先用标准档；GPU 补帧耗时较高时，再尝试较低档位。由 Streamline 送显，支持的固定及原生动态倍率以当前窗口和设备能力为准。本算法尚未包含在 v2.1.0 正式版中，游戏/API 覆盖、旧款 RTX 显卡及性能对比待验证。
 
 **动态多帧生成**。在兼容的设备上使用 **NVIDIA Streamline** 输出时，在**补帧倍率**中选**动态**。Streamline 与兼容的 NVIDIA 驱动会为 DLSS-G、XeSS-FG 和 NVIDIA VFG 选择倍率。受支持的路径可在游戏中切回固定档。参见 [v2.0.0 切档及延迟实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh)。
 

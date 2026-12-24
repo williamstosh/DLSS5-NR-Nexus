@@ -2706,6 +2706,8 @@ inline constexpr uint32_t kDlssMfgEngine = static_cast<uint32_t>(ui::independent
 inline constexpr uint32_t kNvidiaVfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_VFG);
 inline std::atomic<ui::independent_fg_panel::DlssMfgChoice> dlss_mfg_startup{};
 inline std::atomic_uint32_t dlss_mfg_model{ui::independent_fg_panel::kDefaultDlssMfgModel};
+inline std::atomic_uint32_t independent_frayxel_quality{0};
+inline std::atomic_uint32_t frayxel_startup_quality{0};
 inline std::atomic_uint32_t dlss_mfg_multiplier{3};
 inline std::atomic_uint32_t dlss_mfg_dynamic{0}, dlss_mfg_dynamic_target{0}, dlss_mfg_dynamic_maximum{0};
 inline std::atomic_uint32_t streamline_limiter{0}, streamline_limit_fps{0};
@@ -2744,8 +2746,13 @@ inline bool UsesVfgGenerator(uint32_t engine) {
       && dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgVfgModel);
 }
 
+inline bool UsesFrayxelGenerator(uint32_t engine) {
+  return engine == kDlssMfgEngine
+      && dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
+}
+
 inline bool IndependentFgEnabledForEngine(uint32_t engine) {
-  return UsesVfgGenerator(engine) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
+  return (UsesVfgGenerator(engine) || UsesFrayxelGenerator(engine)) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
                                  : EffectiveIndependentFgEnabled();
 }
 
@@ -2787,7 +2794,8 @@ inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
     ui::independent_fg_panel::kVfgMultiplierKey, ui::independent_fg_panel::kVfgModelKey, fg::input::kKey,
-    ui::independent_fg_panel::kDlssMfgModelKey, ui::independent_fg_panel::kDlssMfgMultiplierKey};
+    ui::independent_fg_panel::kDlssMfgModelKey, ui::independent_fg_panel::kDlssMfgMultiplierKey,
+    ui::independent_fg_panel::kFrayxelQualityKey};
 struct TemporalParameterSaveState {
   std::optional<double> expected;
   std::optional<double> confirmed;
@@ -2927,13 +2935,18 @@ inline bool RequestedVfgGenerator() {
       && dlss_mfg_model.load(std::memory_order_relaxed) == ui::independent_fg_panel::kDlssMfgVfgModel);
 }
 
+inline bool RequestedFrayxelGenerator() {
+  return independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine
+      && dlss_mfg_model.load(std::memory_order_relaxed) == ui::independent_fg_panel::kDlssMfgFrayxelModel;
+}
+
 inline bool RequestedIndependentFgEnabled() {
-  return RequestedVfgGenerator() ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
+  return (RequestedVfgGenerator() || RequestedFrayxelGenerator()) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
                                  : EffectiveIndependentFgEnabled();
 }
 
 inline bool ExternalIndependentFgGuideFeedEnabled() {
-  return !RequestedVfgGenerator() && EstimatedIndependentFgEnabled();
+  return !RequestedVfgGenerator() && !RequestedFrayxelGenerator() && EstimatedIndependentFgEnabled();
 }
 inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(bool)> completed = {},
                         std::optional<fg_route_config::Raw> expected = {}, std::shared_ptr<fg_route_config::Changes> restored = {},
@@ -34851,7 +34864,8 @@ inline void ApplySettingEffect(SettingEffect effect) {
 inline std::array<ui::independent_fg_panel::SettingState*, independent_fg_config_keys.size()> IndependentFgConfigurationFields(
     ui::independent_fg_panel::Settings* values) {
   return {&values->enabled, &values->engine, &values->xefg_single_color, &values->hook_policy,
-          &values->vfg_multiplier, &values->vfg_model, &values->input, &values->dlss_model, &values->dlss_multiplier};
+          &values->vfg_multiplier, &values->vfg_model, &values->input, &values->dlss_model, &values->dlss_multiplier,
+          &values->frayxel_quality};
 }
 
 inline constexpr uint32_t kAutomaticIndependentFgHookPolicy = UINT32_MAX;
@@ -35437,7 +35451,7 @@ struct Setting {
         || u == &sr::video::vulkan_input_percent
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &requested_fg_input
         || u == &independent_vfg_multiplier || u == &independent_vfg_model
-        || u == &dlss_mfg_multiplier || u == &dlss_mfg_model
+        || u == &dlss_mfg_multiplier || u == &dlss_mfg_model || u == &independent_frayxel_quality
         || u == &dlss_mfg_dynamic || u == &streamline_limiter
         || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum
         || u == &independent_vfg_dynamic_target_limit || u == &independent_xefg_dynamic_target_limit) {
@@ -35564,6 +35578,8 @@ inline constexpr Setting kSetFgInput{
 inline constexpr Setting kSetDlssMfgModel{
     ui::independent_fg_panel::kDlssMfgModelKey, &dlss_mfg_model,
     ui::independent_fg_panel::kDefaultDlssMfgModel, SettingEffect::kNone};
+inline constexpr Setting kSetFrayxelQuality{
+    ui::independent_fg_panel::kFrayxelQualityKey, &independent_frayxel_quality, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgMultiplier{
     ui::independent_fg_panel::kDlssMfgMultiplierKey, &dlss_mfg_multiplier, 3u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgDynamic{
@@ -36287,7 +36303,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetFgInput, &kSetIndependentDxgiBackend, &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetPresentFrames,
     &kSetDlssMfgDynamic, &kSetDlssMfgDynamicTarget, &kSetDlssMfgDynamicMaximum, &kSetStreamlineLimiter, &kSetStreamlineLimitFps,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
-    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
+    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetFrayxelQuality,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
     &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
     &kSetXeFGTensorCore, &kSetNativeReflexToXeLL,
@@ -38649,16 +38665,17 @@ inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::de
       && (!display_device || dx12_output || vulkan_output || display_device->get_api() == reshade::api::device_api::d3d11);
   const bool vfg_mfg_requested = dlss_controls && requested_dlss_model == panel::kDlssMfgVfgModel;
   const bool incompatible_vfg = vfg_mfg_requested && !vfg_mfg_available;
+  const bool frayxel_requested = dlss_controls && requested_dlss_model == panel::kDlssMfgFrayxelModel;
   const auto window_engine = actual.installed_engine.value_or(
       actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
   const bool vfg_for_window = !external
       && ((!vulkan_output && window_engine == panel::Engine::NVIDIA_VFG) || actual.UsesVfgStreamline()
           || (!actual.installed_engine && vfg_mfg_requested && vfg_mfg_available));
   const bool native_only = !game_input && !estimation
-      && (xefg_controls || (dlss_controls && !vfg_mfg_requested) || (fsr_controls && !vulkan_output));
+      && (xefg_controls || (dlss_controls && !vfg_mfg_requested && !frayxel_requested) || (fsr_controls && !vulkan_output));
   const bool fg_toggle_available = (game_input
       ? panel::SupportsInputRoute(input, dx12_output, requested_engine, requested_dlss_model)
-      : (estimation || vfg_controls || vfg_mfg_requested || vfg_for_window || native_only));
+      : (estimation || vfg_controls || vfg_mfg_requested || frayxel_requested || vfg_for_window || native_only));
   return {.window_engine = window_engine, .vfg_controls = vfg_controls, .xefg_controls = xefg_controls,
           .dlss_controls = dlss_controls, .fsr_controls = fsr_controls, .vfg_mfg_available = vfg_mfg_available,
           .vfg_mfg_requested = vfg_mfg_requested, .incompatible_vfg = incompatible_vfg, .vfg_for_window = vfg_for_window,
@@ -38776,6 +38793,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   ToggleSetting(text, kSetIndependentFg, !game_input && external
       ? "Provide inputs to external FG" : "Enable frame generation",
       vfg_controls || vfg_mfg_requested ? kVfgHelp
+          : requested_dlss_model == panel::kDlssMfgFrayxelModel ? "Frayxel uses consecutive color frames. Restart the game to apply the algorithm."
           : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       false, native_only ? panel::kNativeFgRequest : 1u,
       external ? std::nullopt : std::optional{fg_toggle_hotkey.load()});
@@ -38797,6 +38815,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     ChoiceSetting(text, kSetFgInput, "FG input", std::span(names).first(count),
         RequestedVfgGenerator() ? kVfgHelp
+            : RequestedFrayxelGenerator() ? "Frayxel uses consecutive color frames. Restart the game to apply the algorithm."
             : "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
         {}, std::span(ids).first(count));
   }
@@ -38812,7 +38831,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     fg_route_config::Route next = intent.route;
     std::optional<uint32_t> pacing;
     if (method == routes::Method::STREAMLINE) {
-      next = {3, value == panel::Algorithm::XESS ? 1u : value == panel::Algorithm::VFG ? 2u : 0u};
+      next = {3, value == panel::Algorithm::XESS ? 1u : value == panel::Algorithm::VFG ? 2u
+                     : value == panel::Algorithm::FRAYXEL ? panel::kDlssMfgFrayxelModel : 0u};
     } else if (value == panel::Algorithm::XESS) {
       next.backend = 1;
       if (!recommended) pacing = method == routes::Method::NEXUS ? 3u : 1u;
@@ -38839,11 +38859,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     };
     const int pending = storage->GetInt(pending_id,
         intent.pending_algorithm ? static_cast<int>(*intent.pending_algorithm) : -1);
-    if (pending >= 0 && pending < 4) algorithm = static_cast<panel::Algorithm>(pending);
+    if (pending >= 0 && pending < static_cast<int>(panel::kAlgorithmLabels.size())) algorithm = static_cast<panel::Algorithm>(pending);
     ui::RowLabel("FG algorithm");
-    constexpr std::array order{panel::Algorithm::XESS, panel::Algorithm::VFG, panel::Algorithm::DLSS, panel::Algorithm::FSR};
+    constexpr std::array order{panel::Algorithm::XESS, panel::Algorithm::VFG, panel::Algorithm::DLSS, panel::Algorithm::FSR, panel::Algorithm::FRAYXEL};
     constexpr std::array labels{panel::kAlgorithmLabels[static_cast<size_t>(order[0])], panel::kAlgorithmLabels[static_cast<size_t>(order[1])],
-                                panel::kAlgorithmLabels[static_cast<size_t>(order[2])], panel::kAlgorithmLabels[static_cast<size_t>(order[3])]};
+                                panel::kAlgorithmLabels[static_cast<size_t>(order[2])], panel::kAlgorithmLabels[static_cast<size_t>(order[3])],
+                                panel::kAlgorithmLabels[static_cast<size_t>(order[4])]};
     const int current = static_cast<int>(std::ranges::find(order, algorithm) - order.begin());
     const int position = ui::Segmented("##fg_algorithm", labels.data(), static_cast<int>(labels.size()),
         current, nullptr, nullptr, nullptr, !text.modern);
@@ -38965,7 +38986,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   // before translating a dormant saved request for the selected switch.
   const bool native_for_window = !external && (!vulkan_output || window_engine == panel::Engine::NVIDIA_DLSS_MFG)
       && settings.enabled.requested == panel::kNativeFgRequest;
-  const bool can_generate = settings.input.adopted != 0 ? dx12_output : (estimation || vfg_for_window || native_for_window);
+  const bool frayxel_for_window = actual.dlss && actual.dlss->model == panel::kDlssMfgFrayxelModel;
+  const bool can_generate = settings.input.adopted != 0 ? dx12_output
+      : (estimation || vfg_for_window || frayxel_for_window || RequestedFrayxelGenerator() || native_for_window);
   const auto status = panel::Project(settings, actual, can_generate);
   if (native_only) {
     if (settings.enabled.requested == 1) {
@@ -39147,6 +39170,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto model = static_cast<uint32_t>(kSetDlssMfgModel.Displayed());
     if (model == panel::kDlssMfgVfgModel) {
       draw_vfg_model(vfg_group);
+    } else if (model == panel::kDlssMfgFrayxelModel) {
+      ChoiceSetting(text, kSetFrayxelQuality, "Frayxel quality", panel::kFrayxelQualityNames,
+          "The change takes effect after restarting the game.");
+      if (frayxel_for_window && static_cast<uint32_t>(kSetFrayxelQuality.Displayed()) != frayxel_startup_quality.load()) {
+        ImGui::TextWrapped("%s", ui::Tr("Restart required"));
+      }
     }
   } else if (vfg_controls) {
     constexpr uint32_t kVfgMultiplierValues[] = {panel::kMinVfgMultiplier, 3u, 4u, 5u, 6u, 7u, panel::kMaxVfgMultiplier};
@@ -42196,7 +42225,7 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
   }
   const auto* fg_device = (runtime != nullptr ? runtime->get_device() : nullptr);
   const bool vulkan_fg = fg_device != nullptr && fg_device->get_api() == reshade::api::device_api::vulkan;
-  if (vulkan_fg ? vk::VulkanFgRequested() : EffectiveIndependentFgEnabled()) {
+  if (vulkan_fg ? vk::VulkanFgRequested() : RequestedIndependentFgEnabled()) {
     std::optional<temporal_backend::WindowResult> status;
     if (vulkan_fg && runtime->get_back_buffer_count() != 0) {
       const auto receipt = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(fg_device->get_native()),
@@ -44881,7 +44910,7 @@ inline void LoadConfiguration() {
       ? &native_fg_input::xe::kCallbacks : nullptr);
   if (!hook_mode_stored && input_source == fg::input::Source::DLSS_G) streamline_hooks_enabled = true;
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
-                              &kSetDlssMfgModel, &kSetDlssMfgMultiplier}) {
+                              &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetFrayxelQuality}) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = fg_route_config::Value(fg_raw, setting->key)) {
       const auto parsed = ParseIndependentFgConfigurationValue(*IndependentFgConfigurationIndex(setting->key), *raw);
@@ -44908,6 +44937,7 @@ inline void LoadConfiguration() {
   pending_fg_startup_algorithm.store(pending_algorithm.value_or(UINT32_MAX), std::memory_order_release);
   independent_fg_startup_engine.store(startup_engine, std::memory_order_release);
   dlss_mfg_startup.store({startup_model, dlss_mfg_multiplier.load()}, std::memory_order_release);
+  frayxel_startup_quality.store(independent_frayxel_quality.load(), std::memory_order_release);
   for (const auto* setting : {&kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
                               &kSetDlssMfgDynamic, &kSetDlssMfgDynamicTarget, &kSetDlssMfgDynamicMaximum,
                               &kSetStreamlineLimiter, &kSetStreamlineLimitFps,
@@ -45121,7 +45151,7 @@ inline void LoadConfiguration() {
                                present_block_hudless.load() ? 1u : 0u,
                                hook_mode_stored ? saved_hook_mode : kAutomaticIndependentFgHookPolicy,
                                independent_vfg_multiplier.load(), independent_vfg_model.load(), requested_fg_input.load(),
-                               dlss_mfg_model.load(), dlss_mfg_multiplier.load()};
+                               dlss_mfg_model.load(), dlss_mfg_multiplier.load(), independent_frayxel_quality.load()};
     std::unique_lock lock(independent_fg_saved.mutex);
     const auto fields = IndependentFgConfigurationFields(&independent_fg_saved.values);
     const auto reconcile_loaded = [&](std::string_view key, auto parse, auto* field, auto* expected) {

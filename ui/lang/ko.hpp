@@ -12,6 +12,10 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kKo[] = {
+    {"Standard", "표준"},
+    {"Frayxel", "Frayxel"},
+    {"Frayxel quality", "Frayxel 품질"},
+    {"Frayxel uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel은 연속된 컬러 프레임을 사용합니다. 알고리즘을 적용하려면 게임을 다시 시작하세요."},
     {"This driver profile is shared by %u executables.", "이 드라이버 프로필은 실행 파일 %u개에서 공유됩니다."},
     {"Enabled", "활성화"},
     {"Disabled", "비활성화"},

@@ -22,7 +22,7 @@ inline Selection Read(const fg_route_config::Raw& raw, fg_route_config::Route ro
   const auto local_fixed = (xe ? (count ? std::optional(*count + 1) : std::nullopt)
                                : Number(raw, "NRIndependentVFGMultiplier", 2, 8));
   const auto local_auto = Number(raw, xe ? "NRIndependentXeFGDynamic" : "NRIndependentVFGDynamic", 0, 1);
-  // All three models in B=3 share the active SL rate group. Dormant independent
+  // All models in B=3 share the active SL rate group. Dormant independent
   // Auto/fixed settings must not redirect a model switch to another writer.
   if ((xe || vfg) && route.backend != 3) {
     const bool dynamic = local_auto.value_or(0) != 0;
@@ -36,7 +36,8 @@ inline Selection Read(const fg_route_config::Raw& raw, fg_route_config::Route ro
 
 inline fg_route_recommendation::Demand ForMethod(const fg_route_config::Raw& raw, fg_route_recommendation::Algorithm algorithm,
                                                fg_route_recommendation::Method method) {
-  const uint32_t family = (algorithm == fg_route_recommendation::Algorithm::VFG ? 2u : 1u);
+  const uint32_t family = (algorithm == fg_route_recommendation::Algorithm::VFG ? 2u
+      : algorithm == fg_route_recommendation::Algorithm::FRAYXEL ? 3u : 1u);
   return Read(raw, {.backend = (method == fg_route_recommendation::Method::STREAMLINE ? 3u : family), .model = family}, algorithm).demand;
 }
 
