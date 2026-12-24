@@ -16,7 +16,7 @@ Images are reviewed offscreen previews with example states and numbers. See each
 ### Contents
 
 - [Install, upgrade and uninstall](#en-install) · [Quick start and common goals](#en-start) · [Estimated guides and independent FG](#en-estimated-guides-and-fg)
-- [Quality](#en-quality) · [Multi-Pass and two-pass example](#en-multipass) · [Profiles](#en-presets) · [Diagnostics and monitor](#en-diagnostics) · [Advanced page](#en-advanced)
+- [Quality](#en-quality) · [Frame generation](#en-frame-generation) · [Multi-Pass and two-pass example](#en-multipass) · [Profiles](#en-presets) · [Diagnostics and monitor](#en-diagnostics) · [Advanced page](#en-advanced)
 - [Parameter reference](#en-parameters)
 - [Troubleshooting and reset](#en-status)
 - [Advanced diagnostics and special compatibility](#en-compatibility)
@@ -66,7 +66,7 @@ RHI 2.9.7.2 supports installing `NR Nexus.fx`. If RHI leaves an existing player-
 ### Quick start
 
 1. Open ReShade, select **NR Nexus → Quality** and enable **Neural Rendering**. **F6** toggles NR for comparison.
-2. A fresh install uses **Present, model B, one pass at 67%**, even before Balanced is selected. Existing settings are retained. Check the selected profile and actual parameters, then compare the picture. For manual troubleshooting, save your current setup and use **one pass, Auto and Upscaled**, keeping look and advanced compatibility defaults. This troubleshooting route requires compatible DLSS SR or DLAA output.
+2. A fresh install uses **Balanced: Present, model B, one pass at 67%** on compatible DirectX paths. Vulkan in v2.0.0 runs at 100%; the development preview supports 67%. Existing settings are retained. Check the selected profile and actual parameters, then compare the picture. For manual troubleshooting, save your current setup and use **one pass, Auto and Upscaled**, keeping look and advanced compatibility defaults. This troubleshooting route requires compatible DLSS SR or DLAA output.
 3. Return to gameplay and read the top status. If waiting, runtime or resource issues appear, click through to **Diagnostics** and follow the reason.
 4. Compare the same scene stationary and moving. **Model styling** changes generation; **Adjust NR's look** controls its resulting light, colour and detail.
 5. Save favourite settings to a **custom profile**; use the runtime monitor to watch NR GPU cost while playing.
@@ -622,7 +622,7 @@ Game testing verified Foveated NR at a fixed 67% scale in The Witcher 3 (DX12) a
 
 **Adaptive resolution**: Enable it in Core quality, then set **Target output FPS** and **Minimum relative scale**. Defaults are **60 FPS / 67%**, with ranges of **30–360 FPS / 33–100%**. The target includes generated frames. Each pass's manual resolution is its upper limit, and the minimum is relative to that limit. For example, a 2560×1440 upper limit at 67% gives approximately 1715×965, subject to existing stage limits. Drag the slider or enter an exact target, such as **116**, in the number box. While automatic sizing is on, working resolution and scale show read-only actual values; hover for the saved manual upper limit. Turning it off restores manual editing.
 
-The top summary shows FPS / NR GPU / FG / NR resolution, with labels above values and wrapping in narrow panels. NR resolution shows Pass 1's current working scale. Hover for its dimensions and the reference size at that hook point. Other values provide their source and multiplier calculation on hover. Resolution controls keep a compact automatic status, while important pause and error states stay visible. The add-on estimates FPS internally, without an extra FPS program. Frame caps and other workloads can prevent reaching the target. Your game, FG and frame-cap settings still apply.
+Current working ratio and size are in Quality → Resolution. See [Runtime monitor](#en-diagnostics) for status metrics. Frame caps and other workloads can prevent reaching the adaptive-resolution target.
 
 Adaptive sizing supports one processing stage on native DX12, including compatible same-size XeFG / native FG chains. Cross-stage chains, FG chains with different sizes retain manual resolution; Vulkan uses the saved manual scale where supported, without automatic sizing. Automatic sizing pauses without a reliable output-rate source and keeps a legal size. Dynamic FG also needs matching game-frame counts; while those are unavailable, it pauses quality trials and collects samples, and estimated output FPS can still be shown. Editing settings and GPU A/B comparisons pause it. Compare detail and transitions while moving the camera, and check the displayed FPS when using frame caps.
 
@@ -820,13 +820,13 @@ In The Witcher 3, x2 edit reuse has been tested on selected 4K Upscaled and HDR1
 | Independent sizes | DirectX supports across Render/Upscaled and two passes within Render or Upscaled; three or more in one stage need equal actual sizes. |
 | Ordinary Present different-sized pair | Requires confirmed FG off; excludes Pre-FG, mixed Present and unknown/enabled FG. DX11 adds synchronisation cost. |
 | Native Pre-FG different-sized pair | **Not supported yet.** Use equal sizes or supported Render/Upscaled chains. |
-| Upscaled → Present | **Experimental**, off by default: native DX12 with DLSS SR/DLAA, exactly two Upscaled → Present passes, RR and FG off. Requires current-frame source, submission and queue proof; excludes Pre-FG, XeFG and automatic FG fallback. Prefer supported combinations for normal use. |
-| Upscaled → Pre-FG, Render → Present, three-stage chain | **Not supported yet.** DX11 mixed Present chains are unavailable too. |
+| DirectX: Upscaled → Present | **Experimental**, off by default: native DX12 with DLSS SR/DLAA, exactly two Upscaled → Present passes, RR and FG off. Requires current-frame source, submission and queue proof; excludes Pre-FG, XeFG and automatic FG fallback. Prefer supported combinations for normal use. |
+| DirectX: Upscaled → Pre-FG, Render → Present, three-stage chain | **Not supported yet.** DX11 mixed Present chains are unavailable too. |
 | Ray Reconstruction | Render automatically uses compatible Upscaled routing. |
 | Vulkan | Preview: native DLSS Render, After SR, and compatible Present; up to four passes in stage order, each 33–100%. See [tested combinations](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#graphics-api-compatibility). |
 
 <a id="en-native-prefg-resolution"></a>
-Native Pre-FG different-sized pairs remain **BLOCKED / NO-GO**, unavailable for player setups; keep the experiment off. This is separate from supported Render → Upscaled with FG.
+For native Pre-FG, use equal working sizes; for different sizes, choose a supported Render → Upscaled chain.
 
 See the [GPU and API compatibility matrix](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility) and [game results](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility) for tested paths.
 
@@ -939,7 +939,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 ### 目录
 
 - [安装、升级与卸载](#zh-install) · [快速上手与常用场景](#zh-start) · [输入估算与独立补帧](#zh-estimated-guides-and-fg)
-- [画质](#zh-quality) · [叠层与两层实例](#zh-multipass) · [方案管理](#zh-presets) · [诊断与监视器](#zh-diagnostics) · [高级页](#zh-advanced)
+- [画质](#zh-quality) · [补帧设置](#zh-frame-generation) · [叠层与两层实例](#zh-multipass) · [方案管理](#zh-presets) · [诊断与监视器](#zh-diagnostics) · [高级页](#zh-advanced)
 - [参数参考](#zh-parameters)
 - [常见问题与恢复默认](#zh-status)
 - [高级诊断与特殊兼容性](#zh-compatibility)
@@ -989,7 +989,7 @@ RHI 2.9.7.2 已支持安装 `NR Nexus.fx`。如果 RHI 保留了已有的玩家�
 ### 快速上手
 
 1. 打开 ReShade 覆盖层，选择 **NR Nexus → 画质**，开启**神经渲染**。默认 **F6** 可比较 NR 关／开。
-2. 全新安装默认使用 **Present、B 模型、1 层、67%**，无需先选中均衡预设；已有设置保留。先查看选中的方案和实际参数，直接比较画面。需要手动排查时，再保存当前方案并改用 **1 层、Auto 模型、Upscaled（超分后）**，保留外观和高级兼容默认值；这条排查路径需要兼容的 DLSS SR 或 DLAA 输出。
+2. 全新安装默认使用**均衡：Present、B 模型、1 层**。兼容 DirectX 路径为 67%，v2.0.0 正式版的 Vulkan 实际按 100% 执行，开发预览支持 67%；已有设置保留。先查看选中的方案和实际参数，直接比较画面。需要手动排查时，再保存当前方案并改用 **1 层、Auto 模型、Upscaled（超分后）**，保留外观和高级兼容默认值；这条排查路径需要兼容的 DLSS SR 或 DLAA 输出。
 3. 回到正常游玩画面，查看顶部状态；若提示等待、缺少运行时或资源，点击状态进入**诊断**，按提示处理。
 4. 比较同一场景的静止和移动画面。想改变生成风格，调整**模型风格**；想控制生成后的亮暗、颜色和细节，开启**调整 NR 的外观**。
 5. 将喜欢的配置存入**自定义方案**；打开运行监视器，边玩边看 NR GPU 开销。
@@ -1545,7 +1545,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 **自适应分辨率**：在核心画质中开启后，设置**目标输出 FPS**和**最低相对比例**，默认分别为 **60 FPS／67%**，范围为 **30–360 FPS／33–100%**。目标包含生成帧；各层手动分辨率作为上限，最低比例相对于各自上限计算。例如上限为 2560×1440，最低 67% 约为 1715×965，仍须满足原有阶段尺寸限制。目标既可拖动滑条，也可直接在数字框输入，例如 **116**。自动运行时，工作分辨率和比例显示只读的实际值；保存的手动上限可悬停查看，关闭自动后恢复原手动编辑。
 
-顶栏依次显示「帧率／NR GPU／帧生成／NR 分辨率」，标签在上、数值在下，窄面板自动换行。NR 分辨率显示第 1 层当前实际工作比例。悬停可查看实际尺寸及对应介入点的基准，其他数值可查看来源和倍率计算方法。分辨率区保留紧凑自动状态，关键暂停／错误仍直接显示。估算在插件内完成，无需额外安装或运行帧率程序。限帧或其他负载可能使目标无法达到，游戏、FG 和限帧仍按玩家设置运行。
+当前工作比例和实际尺寸在画质 → 分辨率查看；状态栏指标见[运行监视器](#zh-diagnostics)。限帧或其他负载可能使自适应分辨率无法达到目标。
 
 自适应分辨率面向原生 DX12 的单个处理阶段，包括兼容的 XeFG／原生 FG 同尺寸链。跨阶段链和 FG 异尺寸继续使用手动分辨率；Vulkan 沿用受支持的手动比例，不进行自动调节。缺少可靠帧率来源时暂停自动并保留合法尺寸。动态 FG 还需匹配的游戏帧计数；信息不足时暂停试探并等待采样，估算输出帧率仍可显示。更改设置或 GPU A/B 对比期间暂停自动。建议在游戏中比较转动视角时的细节和切档观感；使用限帧时，也可核对显示的帧率。
 
@@ -1743,13 +1743,13 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 | 独立尺寸 | DirectX 支持跨 Render／Upscaled，以及同一 Render 或 Upscaled 的两层；同阶段三层以上实际尺寸一致。 |
 | 普通 Present 两层不同尺寸 | 需确认 FG 关闭，排除 Pre-FG、混合 Present 和未知／开启的 FG；DX11 增加同步成本。 |
 | 原生 Pre-FG 两层不同尺寸 | **暂不支持**，使用同尺寸或已支持的 Render／Upscaled 链。 |
-| Upscaled → Present | **实验性**，默认关闭；仅原生 DX12、DLSS SR／DLAA、两层 Upscaled → Present，关闭 RR 与 FG。还需当前帧来源、提交和队列证明；排除 Pre-FG、XeFG 和自动 FG 回退。常规使用优先上方组合。 |
-| Upscaled → Pre-FG、Render → Present、三阶段链 | **暂不支持**，DX11 跨 Present 混合链也不支持。 |
+| DirectX：Upscaled → Present | **实验性**，默认关闭；仅原生 DX12、DLSS SR／DLAA、两层 Upscaled → Present，关闭 RR 与 FG。还需当前帧来源、提交和队列证明；排除 Pre-FG、XeFG 和自动 FG 回退。常规使用优先上方组合。 |
+| DirectX：Upscaled → Pre-FG、Render → Present、三阶段链 | **暂不支持**，DX11 跨 Present 混合链也不支持。 |
 | Ray Reconstruction | Render 自动使用兼容的 Upscaled 路径。 |
 | Vulkan | 预览：原生 DLSS 超分前、超分后和兼容的呈现；最多四层按阶段组合，独立 33–100%。见[实测组合](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#图形-api-兼容性)。 |
 
 <a id="zh-native-prefg-resolution"></a>
-原生 Pre-FG 两层不同尺寸保持 **BLOCKED／NO-GO**，不可用于玩家配置，保留默认关闭；它与已支持的 Render → Upscaled 配合 FG 是不同组合。
+原生 Pre-FG 使用相同工作尺寸；若要使用不同尺寸，选择支持的 Render → Upscaled 组合。
 
 实测范围见[显卡与 API 兼容表](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#简体中文)和[游戏兼容性](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#简体中文)。
 
