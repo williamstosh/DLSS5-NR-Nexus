@@ -65,6 +65,20 @@ class Session {
     return host.Supports(description, color_space, interpolations);
   }
   bool Unavailable() const noexcept { return unavailable_.load(std::memory_order_acquire) || host.ColorOnlyRejected(); }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct FailureEvidence {
+    const char* reason = "";
+    const char* stage = "";
+    HRESULT present_result = E_PENDING;
+    sl::Result activation_result = sl::Result::eOk;
+    ProviderReceipt provider;
+  };
+  FailureEvidence FirstFailure() const noexcept {
+    std::lock_guard lock(failure_mutex_);
+    return failure_;
+  }
+#endif
+
   struct OutputEvidence {
     uint64_t Generated() const noexcept { return submitted_.load(std::memory_order_relaxed) >> 4; }
     uint32_t Multiplier() const noexcept { return static_cast<uint32_t>(submitted_.load(std::memory_order_relaxed) & 15u); }
@@ -205,7 +219,16 @@ class Session {
 
   HRESULT DisableForHandoff(bool nonblocking) noexcept {
     const auto hr = host.Disable(nonblocking);
-    if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) unavailable_.store(true, std::memory_order_release);
+    if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      {
+        std::lock_guard lock(failure_mutex_);
+        if (!*failure_.reason) failure_ = {.reason = "Disable", .stage = host.LastStage(), .present_result = hr,
+                                          .activation_result = host.LastResult()};
+      }
+#endif
+      unavailable_.store(true, std::memory_order_release);
+    }
     return hr;
   }
   virtual HRESULT Close() noexcept { return host.Close(); }
@@ -347,6 +370,17 @@ class Session {
     const bool failed_activation = presentation.activation_result != sl::Result::eOk
                                    && presentation.activation_result != sl::Result::eWarnOutOfVRAM;
     if (!failed_activation && (!requested || bound) && !receipt.incomplete && receipt.rejected == 0) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    {
+      std::lock_guard lock(failure_mutex_);
+      if (!*failure_.reason) {
+        failure_ = {.reason = failed_activation ? "Activation" : !bound ? "BatchUnbound"
+                              : receipt.rejected ? (*receipt.rejected_by ? receipt.rejected_by : "Rejected") : "IncompleteBatch",
+                    .stage = presentation.stage, .present_result = result,
+                    .activation_result = presentation.activation_result, .provider = receipt};
+      }
+    }
+#endif
     unavailable_.store(true, std::memory_order_release);
     // The VFG writer records the GPU read fences after Present returns.
     // It explicitly disables this session once those reads have retired.
@@ -359,6 +393,10 @@ class Session {
   dlss_mfg::WindowRead<std::optional<uint32_t>> fixed_limit_ = nullptr;
   std::atomic_bool driver_override_{false};
   std::atomic_bool unavailable_{false};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  mutable std::mutex failure_mutex_;
+  FailureEvidence failure_;
+#endif
   std::atomic_bool live_multiplier_{false};
   std::atomic_uint32_t rejected_interpolations_{0};
   // Installed before starting a physical writer; preserved across its runtime rate changes.

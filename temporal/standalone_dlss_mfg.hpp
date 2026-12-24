@@ -117,6 +117,7 @@ class Window {
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto result = PrepareSource(source, receipt);
     if (frayxel_ && xefg_stage_timing::Enabled()) {
+      const auto failure = session_->FirstFailure();
       TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelWindowPrepare", TraceLoggingLevel(5),
           TraceLoggingUInt32(static_cast<uint32_t>(result), "Result"),
           TraceLoggingBool(source && source->enabled, "InputEnabled"),
@@ -128,6 +129,16 @@ class Window {
           TraceLoggingPointer(source ? source->producer_fence : nullptr, "SourceFence"),
           TraceLoggingUInt64(source ? source->producer_value : 0, "SourceValue"),
           TraceLoggingUInt32(maximum_, "Capacity"), TraceLoggingBool(session_->Unavailable(), "SessionUnavailable"),
+          TraceLoggingBool(session_->host.ColorOnlyRejected(), "ColorOnlyRejected"),
+          TraceLoggingString(failure.reason, "FirstFailure"), TraceLoggingString(failure.stage, "FailureStage"),
+          TraceLoggingInt32(static_cast<int32_t>(failure.present_result), "FailureResult"),
+          TraceLoggingInt32(static_cast<int32_t>(failure.activation_result), "FailureActivation"),
+          TraceLoggingUInt32(failure.provider.evaluations, "FailureEvaluations"),
+          TraceLoggingUInt32(failure.provider.requested_phases, "FailurePhases"),
+          TraceLoggingUInt32(failure.provider.rejected, "FailureRejected"),
+          TraceLoggingUInt32(failure.provider.disabled, "FailureDisabled"),
+          TraceLoggingBool(failure.provider.feature_bound, "FailureFeatureBound"),
+          TraceLoggingBool(failure.provider.incomplete, "FailureIncomplete"),
           TraceLoggingInt32(static_cast<int32_t>(status_.sdk_return_code), "LastResult"),
           TraceLoggingBool(pending_.frame.enabled, "Queued"));
     }

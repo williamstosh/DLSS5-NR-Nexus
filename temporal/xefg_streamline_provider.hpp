@@ -78,6 +78,7 @@ struct ProviderReceipt {
   bool packed_output = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   const char* disabled_by = "";
+  const char* rejected_by = "";
 #endif
 };
 
@@ -305,11 +306,14 @@ class Provider {
                           std::optional<NVSDK_NGX_Result> native, std::unique_lock<std::mutex>* lock) noexcept {
     auto& receipt = receipt_;
     ++receipt.evaluations;
-    const auto reject = [&] {
+    const auto reject = [&]([[maybe_unused]] const char* reason) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (!*receipt.rejected_by) receipt.rejected_by = reason;
+#endif
       ++receipt.rejected;
       return NVSDK_NGX_Result_FAIL_InvalidParameter;
     };
-    if (parameters == nullptr || !SameDevice(list)) return reject();
+    if (parameters == nullptr || !SameDevice(list)) return reject("DeviceOrParameters");
     const auto number = [parameters](const char* key, uint32_t missing = 0) {
       uint32_t value = 0;
       if (NVSDK_NGX_SUCCEED(parameters->Get(key, &value))) return value;
@@ -323,7 +327,7 @@ class Provider {
     const uint32_t index = number(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, (count == 1 ? 1 : 0));
     if (count > batch.images.size() || index == 0 || index > count
         || (receipt.requested_phases != 0 && receipt.requested_phases != count)
-        || (received_mask_ & (1u << (index - 1))) != 0) return reject();
+        || (received_mask_ & (1u << (index - 1))) != 0) return reject("PhaseIdentity");
     receipt.requested_phases = count;
     receipt.rate_changed = batch.interpolations != 0 && count != batch.interpolations;
     received_mask_ |= 1u << (index - 1);
@@ -339,7 +343,7 @@ class Provider {
 #endif
     unsigned long long frame_id = 0;
     if (NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame_id))) {
-      if (frame_id_ && *frame_id_ != frame_id) return reject();
+      if (frame_id_ && *frame_id_ != frame_id) return reject("FrameIdentity");
       frame_id_ = frame_id;
       receipt.backbuffer_frame_id = frame_id;
     }
@@ -356,7 +360,7 @@ class Provider {
                     || (number(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) != 0 && disable_group("NotRendering"))
                     || (number("DLSSG.EnableInterp", 1) == 0 && disable_group("EnableInterp"));
     if (native) {
-      if (NVSDK_NGX_FAILED(*native)) return reject();
+      if (NVSDK_NGX_FAILED(*native)) return reject("NativeEvaluate");
       if (disabled) {
         ++receipt.disabled;
       } else {
@@ -371,7 +375,7 @@ class Provider {
     auto* const output = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
     auto* const real = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal);
     auto* const disable = Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation);
-    if (base == nullptr || output == nullptr || output == base || output == real) return reject();
+    if (base == nullptr || output == nullptr || output == base || output == real) return reject("MissingOrAliasedColor");
 
     // Nexus owns a full-window swap chain. An unexpected cropped request
     // cannot use full-frame output without modifying the other pixels.
@@ -403,13 +407,13 @@ class Provider {
         || (copy_real && !full_rect(NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseX,
                           NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseY,
                           NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectWidth,
-                          NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight))) return reject();
+                          NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight))) return reject("ColorShapeOrRegion");
     if (disable != nullptr) {
       const auto buffer = disable->GetDesc();
-      if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || buffer.Width < sizeof(uint32_t)) return reject();
+      if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || buffer.Width < sizeof(uint32_t)) return reject("DisableBuffer");
       if (!batch.footprints.empty()) {
         for (uint32_t i = 0; i < batch.interpolations; ++i) {
-          if (disable == batch.images[i]) return reject();
+          if (disable == batch.images[i]) return reject("DisableAliasesImage");
         }
       }
     }
@@ -425,7 +429,7 @@ class Provider {
                                                     .count = count, .index = index, .reset = disabled});
         lock->lock();
         acquiring_ = false;
-        if (binding_.owner != this || binding_.generation != generation) return reject();
+        if (binding_.owner != this || binding_.generation != generation) return reject("BindingChanged");
       }
       if (!generated.image && !disabled) disabled = disable_group("PhaseUnavailable");
     } else if (receipt.rate_changed) {
@@ -440,7 +444,7 @@ class Provider {
     auto* const image = (disabled ? base : generated.image);
     const bool direct = image == output && batch.phases.acquire && !generated.footprint;
     if (!disabled && (image == real || image == base || image == disable
-        || (image == output && !direct) || (batch.phases.acquire && !SameDevice(image)))) return reject();
+        || (image == output && !direct) || (batch.phases.acquire && !SameDevice(image)))) return reject("GeneratedImageIdentity");
     const auto* packed = (!disabled && generated.footprint ? &*generated.footprint : nullptr);
     const auto valid_generated = [&] {
       if (disabled) return true;
@@ -459,7 +463,7 @@ class Provider {
       return layout.RowPitch >= row_bytes && layout.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0
           && uint64_t{layout.RowPitch} * (layout.Height - 1) + row_bytes <= buffer.Width - packed->Offset;
     };
-    if (!valid_generated()) return reject();
+    if (!valid_generated()) return reject("GeneratedImageShape");
 
     std::array<D3D12_RESOURCE_BARRIER, 4> barriers{};
     UINT used = 0;
