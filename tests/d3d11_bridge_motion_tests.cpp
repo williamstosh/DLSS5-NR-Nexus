@@ -2117,6 +2117,9 @@ int main(int argc, char** argv) {
         {
           // Reproduce the actual color-only installed window, with guides
           // disabled and ordinary enable=1 rather than the native-guide flag.
+          // The original native-guide tests continue on the Intel writer.
+          // Keep that observed owner separately from the user's startup options.
+          const auto previous_writer = stream.temporal_fg_ui;
           const auto previous_enabled = native::independent_fg_enabled.exchange(1);
           const auto previous_estimation = native::temporal_guide_estimation_enabled.exchange(false);
           const auto previous_engine = native::independent_fg_startup_engine.exchange(native::kDlssMfgEngine);
@@ -2163,6 +2166,9 @@ int main(int argc, char** argv) {
           native::independent_fg_startup_engine.store(previous_engine);
           native::temporal_guide_estimation_enabled.store(previous_estimation);
           native::independent_fg_enabled.store(previous_enabled);
+          stream.temporal_fg_ui = previous_writer;
+          Check(!native::WriterUsesColorOnly(stream.temporal_fg_ui),
+                "restore the original Intel guide-consuming writer before its following SR evaluations");
           std::cout << "PASS actual DX11 Frayxel registration and closed-color ownership without M/D\n";
         }
         Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendEngine, 0, nullptr)),
