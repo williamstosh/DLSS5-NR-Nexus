@@ -24179,7 +24179,10 @@ inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NG
     if (calling.sr_feature == feature && calling.sr_viewport) {
       origin = StreamlineStreamKey(feature, *calling.sr_viewport);
     }
-    if (contract->game_sr_evaluated && (origin || direct_origin_observable)) {
+    // An outer SR call without an identifiable viewport is not a direct
+    // NGX call.  Leave provenance unknown until an exact scope is observed.
+    const bool direct = direct_origin_observable && calling.sr_feature == sl::kFeatureCommon;
+    if (contract->game_sr_evaluated && (origin || direct)) {
       if (!contract->game_sr_origin_observed) {
         contract->game_sr_origin_observed = true;
         contract->game_sr_streamline_origin = origin;

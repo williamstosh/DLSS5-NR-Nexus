@@ -736,6 +736,10 @@ runtime::d3d12_swapchain_seen = false;
               && !vk::features.at(owned).ngx.game_sr_origin_observed,
           "A pre-hook Vulkan native SR success establishes execution, not direct/SL ownership.");
     runtime::streamline_hooks_installed = true;
+    mock_handle = owned;
+    Check(runtime::HookedStreamlineEvaluate(sl::kFeatureDLSS, frame, nullptr, 0, nullptr) == sl::Result::eOk
+              && !vk::features.at(owned).ngx.game_sr_origin_observed,
+          "A Vulkan SL outer call with unknown viewport does not permanently mark the native source direct.");
     Check(sl_evaluate(owned, v1) == sl::Result::eOk
               && vk::features.at(owned).ngx.game_sr_streamline_origin == runtime::StreamlineStreamKey(sl::kFeatureDLSS, v1)
               && runtime::QueryConfigurationCapability(inherited).CanSubmit()
