@@ -19,7 +19,7 @@ param(
     [string]$LookChainReplayInput,
     [string]$LookChainReplayRois,
     [ValidateSet('Images','Timing')][string]$LookChainReplayMode = 'Images',
-    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor','present-fx','uniform-cost','sr-runtime-vk','sr-provider-vk','sr-xess-provider-vk')][string]$VulkanCase,
+    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor','present-fx','mixed-present','render-stage','uniform-cost','sr-runtime-vk','sr-provider-vk','sr-xess-provider-vk')][string]$VulkanCase,
     [switch]$VulkanNativeNgx,
     [string]$VulkanFfxDirectory,
     [string]$NativeNgxProjectIdPath,
@@ -1020,6 +1020,8 @@ foreach ($item in $Suite) {
                 Invoke-TestProcess $exe $directory 'evaluate-recovery' @('--evaluate-recovery')
                 Invoke-TestProcess $exe $directory 'evaluate-recovery-hdr' @('--evaluate-recovery-hdr')
                 Invoke-TestProcess $exe $directory 'foveated-upscaled' @('--foveated-upscaled')
+                Invoke-TestProcess $exe $directory 'mixed-present' @('--mixed-present')
+                Invoke-TestProcess $exe $directory 'render-stage' @('--render-stage')
             }
         }
         if ($item -eq 'vulkan-control-mask' -and $VulkanNativeNgx) {
@@ -1080,6 +1082,15 @@ foreach ($item in $Suite) {
             }
             'bridge-motion' { $bridgeCases }
             'dx11-present-native' { $dx11Cases }
+            'vulkan-control-mask' {
+                if (-not $VulkanCase) { 'test', 'evaluate-recovery', 'evaluate-recovery-hdr', 'foveated-upscaled', 'mixed-present', 'render-stage' }
+                elseif (-not $vulkanSr -and $VulkanCase -ne 'uniform-cost') { $VulkanCase }
+                if ($VulkanNativeNgx) {
+                    if ($VulkanCase -eq 'uniform-cost') { 'native-ngx-uniform-100', 'native-ngx-uniform-75', 'native-ngx-uniform-67', 'native-ngx-uniform-100-return' }
+                    elseif ($vulkanSr) { $VulkanCase }
+                    else { 'native-ngx' }
+                }
+            }
             default { 'test' }
         }
         $result['buildIdentity'] = [ordered]@{

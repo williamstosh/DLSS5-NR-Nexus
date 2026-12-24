@@ -1584,11 +1584,11 @@
       "state": "ready",
       "intent": [],
       "commands": [],
-      "producer": "The original Vulkan source Release and the actual native command-buffer Begin/Reset return close their own admission and recording lifetimes.",
-      "consumer": "The existing recorded-use ledger retains released source resources and model/parameter pairs until every executable recording ends.",
-      "success": "Successful native Begin/Reset or command-buffer destruction can retire the old source without a later source callback; a reused source handle starts independently.",
-      "refusal": "Failed original Release, a pre-Begin notification and failed native Begin/Reset do not retire replayable work.",
-      "fallback": "Retain unresolved old resources until their recording or device lifetime actually ends; do not add submit/history qualification.",
+      "producer": "The original Vulkan source Release and actual native command-buffer Begin/Reset returns close their respective lifetimes. Before SR records private color and a separate Render child; mixed-path native SR records the accumulated prefix and observed full-color transfers.",
+      "consumer": "The existing recorded-use ledger retains released source resources, including Render scratch and child model/parameter pairs, until every executable recording ends. The ordinary Present executor consumes a mixed prefix only through its submitted color-transfer proof.",
+      "success": "Successful native Begin/Reset or command-buffer destruction can retire the old source without a later source callback; a reused source handle starts independently. A mixed Present suffix requires the matching source/configuration, complete prefix, acquisition and submitted color path.",
+      "refusal": "Failed original Release, a pre-Begin notification and failed native Begin/Reset do not retire replayable work. Unproven or stale prefix delivery does not admit the mixed Present suffix.",
+      "fallback": "Retain unresolved old resources until their recording or device lifetime actually ends; do not add submit/history qualification to lifetime retirement. Without mixed delivery proof, leave the Present suffix unprocessed.",
       "sources": [
         [
           "vulkan_path.hpp",
@@ -1605,7 +1605,14 @@
         [
           "vulkan_path.hpp",
           "released_features.push_back("
-        ]
+        ],
+        ["vulkan_path.hpp", "inline bool HasLiveFeatureUse("],
+        ["vulkan_path.hpp", "inline void FreeFeatureNr("],
+        ["vulkan_path.hpp", "inline std::optional<PreparedRender> PrepareRenderColor("],
+        ["vulkan_path.hpp", "TrackRecordedUse(cmd, selected->use_id)"],
+        ["temporal/vk_present_native.hpp", "inline void ObserveMixedColorTransfer("],
+        ["temporal/vk_present_native.hpp", "inline uint32_t RecordNativePresentGuides("],
+        ["temporal/vk_window.hpp", "inline const PresentNativeRecording* SubmittedMixedPrefix("]
       ],
       "cases": [
         {

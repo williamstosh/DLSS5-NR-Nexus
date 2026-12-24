@@ -388,6 +388,10 @@ identical=true，避免不可移植的 JSON Infinity。比较工具只测给定�
 这些链路使用真实 GPU，NR 为 MOCK。`vulkan-control-mask` 核对 Vulkan Shader 的运动采样与深度重叠；
 `-Suite vulkan-control-mask -VulkanCase foveated-upscaled` 定向核对实际提交的小网格、辅图、原尺寸写回和可重放录制回退。
 `-Suite vulkan-control-mask -VulkanCase foveated-upscaled-monitor` 核对 F11 只在真实 Vulkan 提交并退役后发布实际模型尺寸和 GPU 时间；时间戳不受支持的队列仍只发布已交付的尺寸。
+`-Suite vulkan-control-mask -VulkanCase render-stage` 用真实 Vulkan GPU 与 NGX 替身核对超分前私有颜色、实际尺寸及偏移、原始 Color 字节与参数恢复、失败回退及接续超分后处理。
+`-Suite vulkan-control-mask -VulkanCase mixed-present` 用同一真实 GPU／MOCK 夹具核对跨阶段完整前缀、实际同队列提交、直接写交换链或完整颜色 CopyImage／BlitImage，以及无有效来源时不处理 Present 后缀。
+两项已纳入不指定 `-VulkanCase` 的默认 GPU 序列，日志分别为 `render-stage.stdout.log`、`mixed-present.stdout.log`；使用 `-SoftwareOnly` 时仍只编译、不运行该 GPU 套件。软件发布对照中的 `fg-native / vulkan-recorded-use-contract` 仍核对录制生命周期 MOCK 回执，新增 Render 私有资源及混合前缀来源通过生产源码锚点登记；这不代替 GPU 夹具或游戏内验证。
+
 未指定 `-VulkanCase` 时，`-VulkanNativeNgx` 另通过公开 SDK ProjectID provider 验证生产参数解析、非零偏移与 scale、
 深度重叠、OFF→ON→OFF、重放和 reset。两种原生入口都显式提供已有 SDK、ProjectID 与 Runtime，
 不回退到 snippet 身份桥；公开 provider 的失败须按实际 API 结果报告。
