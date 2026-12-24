@@ -1838,9 +1838,7 @@ inline void DrawEntry(bool multipass = false, bool management_only = false) {
           // Official snapshots cache the last application. Template + overrides
           // is authoritative even when this official slot is not active.
           try {
-            document.settings = profile_ui::data::Resolve(
-                index, profile_ui::state.slots[index],
-                profile_ui::defaults_snapshot, profile_ui::Validate);
+            document.settings = profile_ui::ResolveSlot(index, profile_ui::state.slots[index]);
           } catch (const std::exception& exception) {
             notice = exception.what();
             document.settings = Json::object();
@@ -2002,9 +2000,7 @@ inline void DrawEntry(bool multipass = false, bool management_only = false) {
                                                               : "Restore"),
                                  "confirm_slot_operation")) {
               if (task == Task::COPY) {
-                profile_ui::Assign(index, profile_ui::data::Template(
-                                              profile_ui::copy_official,
-                                              profile_ui::defaults_snapshot));
+                profile_ui::Assign(index, profile_ui::OfficialTemplate(profile_ui::copy_official));
               } else if (task == Task::CLEAR) {
                 profile_ui::ClearSlot(index);
               } else {

@@ -364,6 +364,10 @@ runtime::d3d12_swapchain_seen = false;
   Check(profile::SlotAvailable(1, &error) && profile::SlotDisplayAvailable(1, &error)
             && profile::slot_display_cache[1].settings["NRResolutionScale"] == 1.f,
         "Vulkan Balanced can actually be selected before NR initializes and requests full working resolution.");
+  runtime::temporal_vulkan_present_ready = false;
+  Check(!profile::SlotAvailable(1, &error),
+        "The profile cannot request Present when the actual Vulkan output window is not prepared.");
+  runtime::temporal_vulkan_present_ready = true;
   profile::state.slots[1].overrides["NRResolutionScale"] = .67f;
   Check(!profile::SlotAvailable(1, &error),
         "The explicit incompatible Vulkan resolution override is kept and rejected rather than rewritten.");

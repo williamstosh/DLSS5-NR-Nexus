@@ -496,7 +496,8 @@ inline bool ValidateSnapshotFields(const Json& settings, std::string* error) {
 
 inline bool ValidateSnapshotCapability(const Json& settings, std::string* error) {
   if (settings.value("NRHookPoint", UINT32_MAX) == kHookPresent
-      && (vulkan_present_seen.load() || (D3D11OnlySession() && !Dx11NativeRoute()) || present_unusable.load())) {
+      && ((CurrentExecutionApi() == capability::Api::VULKAN && !temporal_vulkan_present_ready.load())
+          || (D3D11OnlySession() && !Dx11NativeRoute()) || present_unusable.load())) {
     *error = "Profile contains unsupported settings. Current settings were kept.";
     return false;
   }
