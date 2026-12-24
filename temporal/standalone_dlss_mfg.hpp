@@ -105,6 +105,10 @@ class Window {
         || !session_->host.Supports(*info.description, info.color_space, startup_multiplier_ - 1)) {
       return WindowResult::INVALID_INPUT;
     }
+    // This producer consumes the actual composited B, including the HUD.
+    // Frontends must not substitute a separate HUD-less texture or state.
+    if (frayxel_ && FAILED(chain_->SetPrivateData(HOST_GUI_BAKED_COLOR_DXGI, sizeof(HOST_GUI_BAKED_COLOR_DXGI_VERSION),
+                                                  &HOST_GUI_BAKED_COLOR_DXGI_VERSION))) return WindowResult::FAILED;
     PublishLiveRate();
     return SUCCEEDED(chain_.CopyTo(output)) ? WindowResult::READY : WindowResult::FAILED;
   }
