@@ -11,6 +11,9 @@
   const auto saved_xefg_owner = xefg::owns_stream.load();
   const auto saved_dx12 = runtime::d3d12_swapchain_seen.load();
   const auto saved_dx11 = runtime::d3d11_swapchain_seen.load();
+  const auto saved_dx12_present = runtime::d3d12_present_seen.exchange(false);
+  const auto saved_dx11_present = runtime::d3d11_present_seen.exchange(false);
+  const auto saved_vk_present = runtime::vulkan_present_seen.exchange(false);
   const auto saved_dx11_route = runtime::dx11_route.load();
   const auto saved_auto_fallback = runtime::auto_fg_fallback_active.load();
   const auto defaults = profile::Snapshot(true);
@@ -65,6 +68,9 @@
     runtime::d3d12_swapchain_seen = !bridge;
     runtime::d3d11_swapchain_seen = bridge;
     runtime::dx11_route = runtime::kDx11RouteNative;
+    observe_capability_source(false, bridge ? &capability_device11 : nullptr);
+    Check(runtime::CurrentExecutionApi() == (bridge ? cap::Api::DX11 : cap::Api::DX12),
+          "Present resolution editing uses the intended native source API.");
     runtime::auto_fg_fallback_active = false;
     for (unsigned environment = 0; environment < 3; ++environment) {
       runtime::native_fg_declaration = (environment == 0 ? runtime::NativeFgDeclaration::kOn
@@ -418,8 +424,14 @@
         trace("repair-stale-snapshot", edit::changes, false, edit::error);
         edit::Cancel();
         Check(apply(ultra) && edit::Prepare(quick_request), "Environment-change fixture opens a supported repair.");
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          runtime::ForgetSourceHandleLocked(capability_source);
+        }
         runtime::d3d12_swapchain_seen = false;
         runtime::d3d11_swapchain_seen = false;
+        Check(runtime::CurrentExecutionApi() == cap::Api::UNKNOWN,
+              "The actual source is released and no fallback backend remains identified.");
         const auto environment_snapshot = profile::Snapshot();
         const auto environment_ini = Bytes();
         const auto environment_writes = writes.size();
@@ -431,6 +443,7 @@
         trace("repair-environment-changed", edit::changes, false, edit::error);
         runtime::d3d12_swapchain_seen = !bridge;
         runtime::d3d11_swapchain_seen = bridge;
+        observe_capability_source(false, bridge ? &capability_device11 : nullptr);
         Check(edit::Confirm(), "An unchanged repair can retry after its supported backend returns.");
         Check(runtime::ProposedResolutionInheritance(quick_request).empty(),
               "Already matching inherited configuration does not propose a redundant inheritance repair.");
@@ -480,6 +493,10 @@
   xefg::owns_stream = saved_xefg_owner;
   runtime::d3d12_swapchain_seen = saved_dx12;
   runtime::d3d11_swapchain_seen = saved_dx11;
+  runtime::d3d12_present_seen = saved_dx12_present;
+  runtime::d3d11_present_seen = saved_dx11_present;
+  runtime::vulkan_present_seen = saved_vk_present;
+  observe_capability_source(false);
   runtime::dx11_route = saved_dx11_route;
   runtime::auto_fg_fallback_active = saved_auto_fallback;
   runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOff;

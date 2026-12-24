@@ -22,12 +22,26 @@ runtime::enabled = true;
 runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOff;
 runtime::native_fg_public_off = true;
 const auto* capability_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9101});
-const auto observe_capability_source = [&](bool rr) {
+struct CapabilityFixtureDevice11 final : IUnknown {
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+    if (iid == IID_IUnknown) {
+      *object = static_cast<IUnknown*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *object = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+  ULONG STDMETHODCALLTYPE Release() override { return 1; }
+} capability_device11;
+const auto observe_capability_source = [&](bool rr, IUnknown* device11 = nullptr) {
   {
     renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
     runtime::created_feature_ids[capability_source] = (rr ? runtime::kFeatureDlssd : runtime::kFeatureDlss);
     runtime::create_contracts[capability_source].source_generation = 1;
     runtime::create_contracts[capability_source].source_type_confirmed = true;
+    runtime::create_contracts[capability_source].source_device11_identity = device11;
     runtime::create_contracts[capability_source].source_feature = runtime::created_feature_ids[capability_source];
     runtime::EvaluationStagePlan(capability_source);
   }
@@ -291,6 +305,9 @@ for (const bool bridge : {false, true}) {
   runtime::d3d12_swapchain_seen = !bridge;
   runtime::d3d11_swapchain_seen = bridge;
   runtime::dx11_route = runtime::kDx11RouteNative;
+  observe_capability_source(false, bridge ? &capability_device11 : nullptr);
+  Check(runtime::CurrentExecutionApi() == (bridge ? cap::Api::DX11 : cap::Api::DX12),
+        "Same-stage and cross-stage matrix uses the intended native source API.");
   for (const unsigned hook : {1u, 0u}) {
     auto request = pair;
     request["NRHookPoint"] = hook;
@@ -348,6 +365,10 @@ for (const bool bridge : {false, true}) {
   mixed_request.update({{"NRHookPoint", 1u}, {"NRPass2Stage", 2u}});
   Check(runtime::D3D11OnlySession() && apply(mixed_request),
         "Prepare a Render and Upscaled chain in the D3D11 presentation session.");
+  {
+    renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+    runtime::ForgetSourceHandleLocked(capability_source);
+  }
   const auto* bridge_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9102});
   const auto* foreign_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9103});
   renodx::addons::dlss5::bridge::OwnedParameters source_parameters;
@@ -357,6 +378,7 @@ for (const bool bridge : {false, true}) {
     runtime::RegisterCreatedFeatureLocked(foreign_source, runtime::kFeatureDlss, &source_parameters);
   }
   const auto observe = [&](const NVSDK_NGX_Handle* handle) {
+    runtime::ObserveGameSrEvaluation(handle, nullptr, NVSDK_NGX_Result_Success);
     renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
     return runtime::EvaluationStagePlan(handle);
   };
@@ -647,8 +669,8 @@ runtime::d3d12_swapchain_seen = false;
   const auto released = runtime::QueryConfigurationCapability(inherited);
   const auto released_render = runtime::QueryConfigurationCapability(render);
   Check(!released.CanSubmit() && released.configuration.reason == cap::Reason::GAME_SR_UNOBSERVED
-            && released_render.configuration.status == cap::Status::UNSUPPORTED
-            && released_render.configuration.reason == cap::Reason::BACKEND_UNSUPPORTED,
+            && released_render.configuration.status == cap::Status::NEEDS_PROOF
+            && released_render.configuration.reason == cap::Reason::GAME_SR_UNOBSERVED,
         "Cleared Vulkan facts leave working sizes and the source unknown despite the earlier D3D observation.");
 
   vk::configuration_facts = saved_vulkan_facts;

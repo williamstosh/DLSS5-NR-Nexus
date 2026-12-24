@@ -1059,12 +1059,41 @@ int main(int argc, char** argv) {
       namespace model = renodx::addons::dlss5::nr_model;
       using Json = presets::Json;
       using Category = presets::FieldRule::Category;
-      // These transaction/codec cases require synthetic API/model evidence;
-      // the profile suite's scoped environment has already been restored.
+      // Transaction/codec positives run with a confirmed, synthetic native SR
+      // source. The profile suite has restored its own source fixture.
+      struct PresetCapabilityEnvironment {
+        const NVSDK_NGX_Handle* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9108});
+        bool dx12 = runtime::d3d12_swapchain_seen.load();
+        bool models = runtime::direct_runtime_requirements.dual_models;
+        renodx::addons::dlss5::capability::Api api = runtime::stage_source_api.load();
+        decltype(runtime::streamline_output_context) context = runtime::streamline_output_context;
+        runtime::NativeFgDeclaration fg = runtime::native_fg_declaration.load();
+        bool fg_off = runtime::native_fg_public_off.load();
+        ~PresetCapabilityEnvironment() {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          runtime::create_contracts.erase(handle);
+          runtime::d3d12_swapchain_seen = dx12;
+          runtime::direct_runtime_requirements.dual_models = models;
+          runtime::stage_source_api = api;
+          runtime::streamline_output_context = context;
+          runtime::native_fg_declaration = fg;
+          runtime::native_fg_public_off = fg_off;
+        }
+      } capability_environment;
       runtime::d3d12_swapchain_seen = true;
       runtime::direct_runtime_requirements.dual_models = true;
+      runtime::stage_source_api = renodx::addons::dlss5::capability::Api::DX12;
+      runtime::streamline_output_context = {};
       runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOff;
       runtime::native_fg_public_off = true;
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& source = runtime::create_contracts[capability_environment.handle];
+        source.source_generation = 1;
+        source.source_type_confirmed = true;
+        source.source_feature = runtime::kFeatureDlss;
+      }
+      runtime::ObserveGameSrEvaluation(capability_environment.handle, nullptr, NVSDK_NGX_Result_Success);
       const auto fixture_root = base_directory;
       const auto fixture_ini = ini_path;
       const auto capture = []() { return adapter::Capture(presets::Scope::FULL, {{"name", "Synthetic test"}}); };
