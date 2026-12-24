@@ -1196,7 +1196,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const temporal_media::Resource media_resource{color.handle, 0};
     stream.temporal_media_due = {};
     stream.temporal_media_source = temporal_media::registry.Resolve(media_resource, application);
-    if (vfg_window && stream.temporal_fg_owner) {
+    if ((vfg_window || (frayxel_window && fg::input::route.Selected() == fg::input::Source::NEXUS))
+        && stream.temporal_fg_owner) {
       stream.temporal_vfg_source = {
           .frontend = reinterpret_cast<uintptr_t>(frontend),
           .application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
@@ -2411,7 +2412,13 @@ inline bool PrepareIndependentWindow(
     stream.temporal_delivery.nr_workload = video_edit->nr_workload;
     frame->discontinuity |= video_edit->reset;
   };
-  if (WriterUsesVfg(stream.temporal_fg_ui)) {
+  const bool frayxel = stream.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG
+      && stream.temporal_fg_ui.dlss && stream.temporal_fg_ui.dlss->model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
+  const bool frayxel_application = frayxel && fg::input::route.Selected() == fg::input::Source::NEXUS;
+  // These producers read the full closed application image, not the guide
+  // source's earlier scene. Use the existing color receipt keyed to the
+  // actual frontend buffer/Present attempt for both.
+  if (WriterUsesVfg(stream.temporal_fg_ui) || frayxel_application) {
     if (prepare_receipt != nullptr) prepare_receipt->pre_effects_not_read = true;
     const auto engine = static_cast<uint32_t>(*stream.temporal_fg_ui.installed_engine);
     if (!IndependentFgEnabledForEngine(engine)
@@ -2477,8 +2484,6 @@ inline bool PrepareIndependentWindow(
     frame->enabled = true;
     return true;
   }
-  const bool frayxel = stream.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG
-      && stream.temporal_fg_ui.dlss && stream.temporal_fg_ui.dlss->model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
   if (frayxel) {
     if (!IndependentFgEnabledForEngine(kDlssMfgEngine) || OtherFgOwnsTemporalOutput(stream.application_output)
         || stream.temporal_source_pending || !temporal_guides::Known(stream.temporal_source.pair.current)
@@ -3161,7 +3166,10 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       return;
     }
     const auto& vfg_source = entry->second.temporal_vfg_source;
-    const bool same_source = (vfg != nullptr
+    const bool frayxel_application = actual.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG
+        && actual.dlss && actual.dlss->model == ui::independent_fg_panel::kDlssMfgFrayxelModel
+        && fg::input::route.Selected() == fg::input::Source::NEXUS;
+    const bool same_source = (vfg != nullptr || frayxel_application
         ? vfg_source.source_epoch != 0 && receipt.source_epoch == vfg_source.source_epoch
             && receipt.source_sequence == vfg_source.source_sequence && receipt.color_version == vfg_source.application_attempt
         : receipt.source_epoch == entry->second.temporal_epoch
