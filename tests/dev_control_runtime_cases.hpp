@@ -230,17 +230,33 @@
   {
     struct RestoreSdkContexts {
       decltype(xefg::internal::state.contexts) contexts;
+      decltype(runtime::create_contracts) contracts;
+      decltype(runtime::created_feature_ids) handles;
+      renodx::addons::dlss5::capability::Api source_api = runtime::stage_source_api.exchange(renodx::addons::dlss5::capability::Api::UNKNOWN);
+      bool source_rr = runtime::stage_source_rr.exchange(false);
       bool experiment = runtime::edit_reuse_adaptive_experiment.exchange(true);
       bool stopped = xefg::internal::stopped.exchange(false);
       bool sdk_enabled = xefg::internal::sdk_detours_enabled.exchange(true);
       RestoreSdkContexts() {
-        std::unique_lock lock(xefg::internal::state.mutex);
-        contexts.swap(xefg::internal::state.contexts);
+        {
+          std::unique_lock lock(xefg::internal::state.mutex);
+          contexts.swap(xefg::internal::state.contexts);
+        }
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        contracts.swap(runtime::create_contracts);
+        handles.swap(runtime::created_feature_ids);
       }
       ~RestoreSdkContexts() {
         {
           std::unique_lock lock(xefg::internal::state.mutex);
           contexts.swap(xefg::internal::state.contexts);
+        }
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          contracts.swap(runtime::create_contracts);
+          handles.swap(runtime::created_feature_ids);
+          runtime::stage_source_api = source_api;
+          runtime::stage_source_rr = source_rr;
         }
         runtime::edit_reuse_adaptive_experiment = experiment;
         xefg::internal::stopped = stopped;
