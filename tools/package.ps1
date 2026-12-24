@@ -174,12 +174,16 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
 }
 
 
-foreach ($taskDocument in @('README.md', 'docs/USER_GUIDE.md')) {
-    $taskDocumentPath = Join-Path $taskRoot $taskDocument
-    if (-not (Test-Path -LiteralPath $taskDocumentPath -PathType Leaf)) { throw "Missing package input: $taskDocument" }
-    $taskDocumentText = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($taskDocumentPath))
-    if ([string]::IsNullOrWhiteSpace($taskDocumentText)) { throw "Empty package input: $taskDocument" }
+# Ship only the bilingual quick start. The full versioned player guide and its
+# screenshots are published online in the project Wiki, not embedded in ZIPs.
+$taskQuickStart = 'distribution/NR-Nexus-Quick-Start.txt'
+$taskQuickStartPath = Join-Path $taskRoot $taskQuickStart
+if (-not (Test-Path -LiteralPath $taskQuickStartPath -PathType Leaf)) { throw "Missing package input: $taskQuickStart" }
+$taskQuickStartBytes = [IO.File]::ReadAllBytes($taskQuickStartPath)
+if ([string]::IsNullOrWhiteSpace([Text.UTF8Encoding]::new($false, $true).GetString($taskQuickStartBytes))) {
+    throw "Empty package input: $taskQuickStart"
 }
+$taskFiles['NR-Nexus-Quick-Start.txt'] = $taskQuickStartBytes
 
 # The portable collector comes from this exact add-on candidate. Keep the license
 # alongside the executable so RHI's private-directory install preserves the notice.
@@ -317,17 +321,6 @@ foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
     }
     $taskFiles[$taskRelativeNotice] = $taskNoticeBytes
 }
-$taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
-    'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
-    'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh', 'video-sr', 'video-sr-zh', 'fg-route', 'fg-route-zh')
-foreach ($taskImage in $taskImageNames) {
-    $taskSourcePath = "docs/images/ui/$taskImage.webp"
-    $taskDestination = "images/ui/$taskImage.webp"
-    $taskFiles[$taskDestination] = [IO.File]::ReadAllBytes((Join-Path $taskRoot $taskSourcePath))
-    if ($taskFiles[$taskDestination].Length -eq 0) { throw "Empty package input: $taskSourcePath" }
-}
-$taskGuide = & (Join-Path $PSScriptRoot 'build-offline-guide.ps1') -SourceRoot $taskRoot -SourceCommit $taskCommit
-$taskFiles['NR-Nexus-Guide·玩家指南.html'] = $taskGuide.Bytes
 Assert-PinnedRepository $taskHost $taskLock.host.commit
 $taskFiles['licenses/RenoDX/LICENSE'] = Read-PinnedFile $taskHost $taskLock.host.commit 'LICENSE'
 $taskHostNotices = foreach ($taskHeader in @(

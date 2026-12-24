@@ -1,0 +1,51 @@
+NR Nexus | Quick Start / 快速上手
+=================================
+Player Wiki / 玩家 Wiki: https://github.com/williamstosh/DLSS5-NR-Nexus/wiki
+Compatibility / 兼容性: https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility
+Release downloads / 版本下载: https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest
+
+English
+-------
+1. Close the game. Recommended: install RHI from https://github.com/RankFTW/RHI/releases/latest
+   Select the game, install full Add-on ReShade if needed and choose NR Nexus under Neural Rendering.
+2. Manual installation (Windows x64 full ZIP):
+   DX11 / DX12: put renodx-dlss5.addon64 and the entire NR-Nexus folder together in
+   ReShade's active Add-on folder. For a clean install, put the bundled dxgi.dll
+   beside the actual game EXE. Back up existing files before changes; retain the game's own DLLs.
+   Vulkan: run Vulkan/Install.cmd and select the Vulkan game EXE.
+   If the script reports a missing compatible layer, install ReShade with full Add-on
+   support for Vulkan from https://reshade.me/ and rerun the script. Do not use the root dxgi.dll for Vulkan.
+3. Launch the game and use Home (usually) to open ReShade > Add-ons > NR Nexus.
+   Enable NR, start with Balanced, and compare off/on in one scene.
+   Frame generation is optional and can be used independently. Select a supported algorithm/output in the menu.
+4. Default hotkeys (new installs):
+   Home - ReShade menu       F3 - comparison screenshot
+   F6   - NR on/off          F7 - frame generation on/off
+   F8   - monitor mode       F10 - show/hide monitor
+   Existing user bindings are kept; check Advanced > Hotkeys & screenshots for your actual keys.
+
+Use full Add-on ReShade in single-player games where mods are permitted.
+For detailed installation, updates, uninstall, settings and troubleshooting, open the online Wiki above.
+
+简体中文
+--------
+1. 退出游戏。首选安装 RHI：https://github.com/RankFTW/RHI/releases/latest
+   选中游戏，按需安装完整 Add-on 版 ReShade，在神经渲染方案中选择 NR Nexus 并安装。
+2. 手动安装（Windows x64 完整主包）：
+   DX11／DX12：将 renodx-dlss5.addon64 与完整 NR-Nexus 文件夹一同放入
+   ReShade 实际使用的 Add-on 目录。全新安装时将随包 dxgi.dll 放在实际游戏 EXE 旁。
+   替换前备份已有文件，不覆盖游戏自带 DLL。
+   Vulkan：运行 Vulkan/Install.cmd，选中游戏 Vulkan EXE。
+   若脚本提示缺少兼容层，从 https://reshade.me/ 安装支持完整 Add-on 的 Vulkan ReShade，
+   再运行安装脚本。Vulkan 不使用包根目录的 dxgi.dll。
+3. 进入游戏，通常按 Home 打开 ReShade，进入 Add-ons > NR Nexus。
+   开启 NR，从均衡预设起步，在同一场景对比开／关。
+   补帧可独立使用；在菜单选择兼容的补帧算法与输出方式。
+4. 默认快捷键（全新安装）：
+   Home - ReShade 菜单      F3  - 对比截图
+   F6   - 切换 NR           F7  - 切换补帧
+   F8   - 切换监视器模式    F10 - 显示／隐藏监视器
+   升级保留已有键位；实际绑定见高级 > 快捷键与截图。
+
+仅在允许模组的单机游戏使用完整 Add-on 版 ReShade。
+完整安装、更新、卸载、参数说明和问题排查见上述在线 Wiki。

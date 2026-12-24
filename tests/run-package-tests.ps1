@@ -7,6 +7,7 @@ param(
     [string]$XeFgTensorDirectory = '.local/xefg-tensor',
     [string]$XeFgStreamlineDirectory = '.local/xefg-streamline',
     [string]$DlssNrArchivePath = (Join-Path $PSScriptRoot '../tmp/release-package/dlssnr-runtime.zip'),
+    [switch]$RhiCore,
     [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
@@ -138,13 +139,18 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
         $taskVfgExpected["licenses/temporal/NVIDIA-VFG/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
     }
 }
+if ($RhiCore) { $taskArguments.RhiCore = $true }
 $taskResult = & $taskPackage @taskArguments
+if ($RhiCore) {
+    & (Join-Path $taskRoot 'tools/check-rhi-package.ps1') -ManifestPath $taskResult.RhiAssets.ManifestPath
+    $taskArguments.Remove('RhiCore')
+}
 Assert-Test ($taskResult.Version -ceq $taskVersion.Version -and $taskResult.Tag -ceq $taskVersion.Tag) 'Package version mismatch.'
 Assert-Test ([IO.Path]::GetFileName($taskResult.ArchivePath) -ceq ($taskVersion.ArchiveStem + '-windows-x64.zip')) 'ArchiveStem was not reused.'
 $taskZip = [IO.Compression.ZipFile]::OpenRead($taskResult.ArchivePath)
 try {
     $taskNames = @($taskZip.Entries | ForEach-Object FullName)
-    $taskExpected = @('renodx-dlss5.addon64', 'licenses/LICENSE', 'licenses/THIRD_PARTY_NOTICES.md', 'NR-Nexus-Guide·玩家指南.html', 'NR-Nexus/VERSION.txt', 'NR-Nexus/nvngx_dlssnr.dll',
+    $taskExpected = @('renodx-dlss5.addon64', 'licenses/LICENSE', 'licenses/THIRD_PARTY_NOTICES.md', 'NR-Nexus-Quick-Start.txt', 'NR-Nexus/VERSION.txt', 'NR-Nexus/nvngx_dlssnr.dll',
         'licenses/RenoDX/LICENSE', 'licenses/RenoDX/NOTICE.txt', 'licenses/Detours/LICENSE.md',
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
@@ -158,10 +164,6 @@ try {
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
     $taskExpected += @($taskXeFgExpected.Keys)
     $taskExpected += @($taskVfgExpected.Keys)
-    $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
-        'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
-        'overview', 'overview-zh', 'dlss-sr', 'dlss-sr-zh', 'video-sr', 'video-sr-zh', 'fg-route', 'fg-route-zh')
-    $taskExpected += @($taskImageNames | ForEach-Object { "images/ui/$_.webp" })
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskEffectText = Read-ZipText 'reshade-shaders/Shaders/NR Nexus.fx'
@@ -313,13 +315,11 @@ try {
     try { $taskAddonHash = [Convert]::ToHexString($taskHasher.ComputeHash($taskAddonStream)) }
     finally { $taskHasher.Dispose(); $taskAddonStream.Dispose() }
     Assert-Test ($taskAddonHash -ceq (Get-FileHash -LiteralPath $taskBinary).Hash) 'Archived add-on differs from real build.'
-    $taskGuideStream = $taskZip.GetEntry('NR-Nexus-Guide·玩家指南.html').Open()
-    $taskGuideMemory = [IO.MemoryStream]::new()
-    try { $taskGuideStream.CopyTo($taskGuideMemory); $taskGuideBytes = $taskGuideMemory.ToArray() }
-    finally { $taskGuideStream.Dispose(); $taskGuideMemory.Dispose() }
-    $taskCommit = & git --no-optional-locks -C $taskRoot rev-parse HEAD
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot identify guide source commit.' }
-    $taskGuideChecks = & (Join-Path $PSScriptRoot 'run-offline-guide-tests.ps1') -GuideBytes $taskGuideBytes -SourceCommit $taskCommit -OutputDirectory (Join-Path $taskOutput 'offline-guide')
+    $taskQuickStart = Read-ZipText 'NR-Nexus-Quick-Start.txt'
+    Assert-Test ($taskQuickStart -ceq [IO.File]::ReadAllText((Join-Path $taskRoot 'distribution/NR-Nexus-Quick-Start.txt'))) 'Quick-start text changed in ZIP.'
+    Assert-Test ($taskQuickStart.IndexOf("English") -ge 0 -and $taskQuickStart.IndexOf("English") -lt $taskQuickStart.IndexOf("简体中文") -and
+        $taskQuickStart.Contains('https://github.com/williamstosh/DLSS5-NR-Nexus/wiki') -and
+        $taskQuickStart.Contains('Vulkan/Install.cmd') -and $taskQuickStart.Contains('F10')) 'Quick-start instructions are incomplete.'
     foreach ($taskDocument in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         $taskReader = [IO.StreamReader]::new($taskZip.GetEntry("licenses/$taskDocument").Open())
         try { $taskText = $taskReader.ReadToEnd() } finally { $taskReader.Dispose() }
@@ -328,14 +328,6 @@ try {
     $taskCommit = & git --no-optional-locks -C $taskRoot rev-parse HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Cannot identify package source commit.' }
     Assert-Test ((Read-ZipText 'NR-Nexus/VERSION.txt') -ceq "Version: $($taskVersion.Version)`nTag: $($taskVersion.Tag)`nSource: $taskCommit`n") 'Package source identity mismatch.'
-    foreach ($taskImage in $taskImageNames) {
-        $taskStream = $taskZip.GetEntry("images/ui/$taskImage.webp").Open()
-        $taskMemory = [IO.MemoryStream]::new()
-        try { $taskStream.CopyTo($taskMemory); $taskImageBytes = $taskMemory.ToArray() }
-        finally { $taskStream.Dispose(); $taskMemory.Dispose() }
-        Assert-Test ([Convert]::ToBase64String($taskImageBytes) -ceq [Convert]::ToBase64String(
-            [IO.File]::ReadAllBytes((Join-Path $taskRoot "docs/images/ui/$taskImage.webp")))) "Image source mismatch: $taskImage"
-    }
     $taskSourceDocuments = @{}
     foreach ($taskSourceDocument in @('README.md', 'docs/USER_GUIDE.md')) {
         $taskSourceDocuments[$taskSourceDocument] = [IO.File]::ReadAllText(
@@ -344,15 +336,18 @@ try {
     foreach ($taskSourceDocument in @('README.md', 'docs/USER_GUIDE.md')) {
         $taskSourceText = $taskSourceDocuments[$taskSourceDocument]
         Assert-DocumentLinks $taskSourceDocument $taskSourceText $taskSourceDocuments
-        # 原问题复现：链接仍有效，但中文章节误用了英文图片，必须拒绝。
-        $taskWrongLanguage = $taskSourceText -creplace '-zh\.webp', '.webp'
-        $taskRejectedLanguage = $false
-        try { Assert-DocumentLinks $taskSourceDocument $taskWrongLanguage $taskSourceDocuments }
-        catch {
-            if ($_.Exception.Message -notmatch 'Image language mismatch') { throw }
-            $taskRejectedLanguage = $true
+        # The summarized README uses language-neutral game screenshots. The
+        # versioned Wiki source still has language-specific UI screenshots.
+        if ($taskSourceDocument -ceq 'docs/USER_GUIDE.md') {
+            $taskWrongLanguage = $taskSourceText -creplace '-zh\.webp', '.webp'
+            $taskRejectedLanguage = $false
+            try { Assert-DocumentLinks $taskSourceDocument $taskWrongLanguage $taskSourceDocuments }
+            catch {
+                if ($_.Exception.Message -notmatch 'Image language mismatch') { throw }
+                $taskRejectedLanguage = $true
+            }
+            Assert-Test $taskRejectedLanguage "Mixed-language screenshots were accepted in $taskSourceDocument"
         }
-        Assert-Test $taskRejectedLanguage "Mixed-language screenshots were accepted in $taskSourceDocument"
     }
     $taskReader = [IO.StreamReader]::new($taskZip.GetEntry('licenses/nlohmann-json/NOTICE.txt').Open())
     try { $taskJsonNotice = $taskReader.ReadToEnd() } finally { $taskReader.Dispose() }
@@ -486,13 +481,13 @@ Assert-PackageRejected $taskNegative 'DLSS NR source archive SHA-256 does not ma
 Assert-Test (-not (Test-Path -LiteralPath $taskNegative.OutputDirectory)) 'Rejected NR input left package output.'
 $taskNegative.DlssNrArchivePath = $taskArguments.DlssNrArchivePath
 
-# 复制最小源码夹具以验证文档门禁；不删除或改写生产指南。
-$taskFixture = Join-Path $taskOutput 'missing-guide-source'
-foreach ($taskDirectory in @('tools', 'host', 'docs')) {
+# 复制最小源码夹具验证 ZIP 的快速上手输入；不改写生产文档。
+$taskFixture = Join-Path $taskOutput 'missing-quick-start-source'
+foreach ($taskDirectory in @('tools', 'host', 'distribution')) {
     [IO.Directory]::CreateDirectory((Join-Path $taskFixture $taskDirectory)) | Out-Null
 }
 foreach ($taskFile in @('tools/package.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json',
-    'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md')) {
+    'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $taskRoot $taskFile) -Destination (Join-Path $taskFixture $taskFile)
 }
 foreach ($taskTemporalLicense in $taskTemporalLock.licenses) {
@@ -505,13 +500,13 @@ $taskOriginalPackage = $taskPackage
 try {
     $taskPackage = Join-Path $taskFixture 'tools/package.ps1'
     $taskNegative.BinaryPath = $taskBinary
-    Assert-PackageRejected $taskNegative 'Missing package input: docs/USER_GUIDE.md'
-    foreach ($taskEmptyGuide in @('', " `r`n`t")) {
-        [IO.File]::WriteAllText((Join-Path $taskFixture 'docs/USER_GUIDE.md'), $taskEmptyGuide)
-        Assert-PackageRejected $taskNegative 'Empty package input: docs/USER_GUIDE.md'
+    Assert-PackageRejected $taskNegative 'Missing package input: distribution/NR-Nexus-Quick-Start.txt'
+    foreach ($taskEmptyQuickStart in @('', " `r`n`t")) {
+        [IO.File]::WriteAllText((Join-Path $taskFixture 'docs/USER_GUIDE.md'), $taskEmptyQuickStart)
+        Assert-PackageRejected $taskNegative 'Empty package input: distribution/NR-Nexus-Quick-Start.txt'
     }
-    Assert-Test (-not (Test-Path -LiteralPath $taskNegative.OutputDirectory)) 'Missing/empty guide left package output.'
+    Assert-Test (-not (Test-Path -LiteralPath $taskNegative.OutputDirectory)) 'Missing/empty quick-start left package output.'
 } finally { $taskPackage = $taskOriginalPackage }
 
 Complete-TestOutput $taskOutput
-[pscustomobject]@{ TestsPassed = $taskPassed; GuideTestsPassed = $taskGuideChecks.TestsPassed; ArchivePath = $taskResult.ArchivePath; OutputDirectory = $taskOutput }
+[pscustomobject]@{ TestsPassed = $taskPassed; ArchivePath = $taskResult.ArchivePath; RhiAssets = $taskResult.RhiAssets; OutputDirectory = $taskOutput }

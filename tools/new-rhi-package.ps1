@@ -54,7 +54,7 @@ foreach ($path in $Files.Keys) {
         $destination = 'NR-Nexus/' + $path
     } elseif ($path.StartsWith('NR-Nexus/', [StringComparison]::Ordinal) -or $path -cin @('renodx-dlss5.addon64', 'reshade-shaders/Shaders/NR Nexus.fx')) {
         $destination = $path
-    } else { continue } # ReShade itself, the manual and Vulkan scripts are not RHI payload.
+    } else { continue } # ReShade itself, the quick start and Vulkan scripts are not RHI payload.
     $bytes = $Files[$path]
     $row = [ordered]@{ path=$path; destination=$destination; bytes=$bytes.LongLength; sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) }
     if ($runtime.ContainsKey($path)) {
