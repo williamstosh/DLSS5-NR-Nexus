@@ -20,7 +20,7 @@ struct Group {
   native_game_xefg::Region base_region;
   ComPtr<ID3D12Resource> crop;
   uint32_t count = 0, expected = 1;
-  bool producing = false, generated = false, failed = false, reset = false;
+  bool producing = false, generated = false, failed = false, reset = false, passthrough = false;
   std::array<Phase, 5> phases;
 
   static bool Retired(void* context) noexcept {
@@ -277,11 +277,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
                               : OutsideRegion::Unsupported)
       : OutsideRegion::Unchanged;
   const auto delivery = ChoosePhaseColourDelivery(output_outside, real_outside, phase, flags != nullptr);
-  const bool geometry = base && interpolated && flags && window && output_window && compatible(dst)
+  const bool geometry = base && interpolated && window && output_window && compatible(dst)
       && !renodx::utils::directx::SameNativeObject(base, interpolated)
       && (!real || (!renodx::utils::directx::SameNativeObject(real, interpolated)
                     && real_window && compatible(real->GetDesc()) && (separate_real || *real_window == *window)))
-      && flags->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && flags->GetDesc().Width >= sizeof(uint32_t)
+      && (!flags || (flags->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && flags->GetDesc().Width >= sizeof(uint32_t)))
       && delivery != PhaseColourDelivery::Unsupported
       && (phase == 1 || group.base_region == *window);
 
@@ -340,7 +340,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       }
     }
   }
-  if (!group.producing) return {};
+  if (!group.producing || group.passthrough) return {};
   if (!geometry || (phase > 1 && !submission::DependOnRecorderWrite(list,
         *group.phases[0].recording, &group.phases[0]))) {
     group.failed = true;
@@ -359,6 +359,15 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   if (delivery == PhaseColourDelivery::Interpolate) {
     image = s.stream->Acquire({.list = list, .base = input, .output = interpolated,
         .count = count, .index = phase, .reset = group.reset});
+  }
+  // Some NGX callers omit the optional disable buffer. A first-phase
+  // warmup can still seed our own history; the whole group remains native
+  // until Frayxel has an actual image. Never mix later phases.
+  if (!image.image && !flags) {
+    group.generated = false;
+    if (phase == 1) { group.passthrough = true; return {}; }
+    group.failed = true;
+    return failure;
   }
   const auto copy_base = [&](ID3D12Resource* target, const Region& region, OutsideRegion outside) {
     if (outside == OutsideRegion::CopyBase) {
@@ -391,9 +400,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     }
   }
   if (separate_real) { copy_base(real, *real_window, real_outside); }
-  submission::TrackUse(list, flags);
-  submission::TrackUse(list, s.disable.Get());
-  list->CopyBufferRegion(flags, 0, s.disable.Get(), image.image ? 0 : 4, sizeof(uint32_t));
+  if (flags) {
+    submission::TrackUse(list, flags);
+    submission::TrackUse(list, s.disable.Get());
+    list->CopyBufferRegion(flags, 0, s.disable.Get(), image.image ? 0 : 4, sizeof(uint32_t));
+  }
   group.generated &= image.image != nullptr;
   return NVSDK_NGX_Result_Success;
 }
