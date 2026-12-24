@@ -643,6 +643,8 @@ inline Json Snapshot(bool include_spatial = false) {
         {"recording_pending", proof != nullptr}, {"recording_submitted", proof != nullptr && proof->latest.load() != 0},
         {"recording_retired", proof != nullptr && proof->recording_ended.load()},
         {"recording_has_timestamps", monitor.pending.samples != 0},
+        {"immediate_sample", monitor.immediate_list != nullptr}, {"immediate_left", monitor.immediate_left},
+        {"immediate_retirements", monitor.immediate_retirements},
         {"completion", {{"current", current}, {"recorded_ns", current ? Json(sample.recorded_ns) : Json(nullptr)},
             {"source_generation", current ? Json(sample.identity.source_generation) : Json(nullptr)},
             {"path", current ? Json(sample.path) : Json(nullptr)},

@@ -1364,6 +1364,13 @@ struct SpatialMonitor {
   const NVSDK_NGX_Handle* source = nullptr;
   uint64_t source_generation = 0;
   std::shared_ptr<GuideSubmitProof> recording;
+  reshade::api::command_list* immediate_list = nullptr;
+  VkCommandBuffer immediate_commands = VK_NULL_HANDLE;
+  bool immediate_left = false;
+  bool immediate_reused = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t immediate_retirements = 0;
+#endif
   gpu_timers::Stats pending;
   gpu_timers::Stats completed;
 
@@ -1412,12 +1419,33 @@ struct SpatialMonitor {
     if (pool != VK_NULL_HANDLE) stamp(list, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, index);
   }
 
+  // ReShade flushes its private immediate ring through lower dispatch;
+  // a loader Begin detour need not see that recording's retirement. The
+  // same list can return to the old native handle only after its previous
+  // accepted use ends and the host begins a new recording. Require an
+  // observable departure and return, not an assumed ring length or a frame
+  // count. No other resource uses this timer-only proof.
+  void ObserveImmediate(reshade::api::command_list* list, VkCommandBuffer commands, VkQueue queue) {
+    if (recording == nullptr || immediate_list == nullptr || list != immediate_list
+        || commands == VK_NULL_HANDLE || queue == VK_NULL_HANDLE || queue != recording->expected
+        || recording->latest.load(std::memory_order_acquire) == 0) return;
+    if (commands != immediate_commands) {
+      immediate_left = true;
+    } else if (immediate_left) {
+      immediate_reused = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++immediate_retirements;
+#endif
+      Poll(SteadyNowNs());
+    }
+  }
+
   void Poll(int64_t now) {
     // Rebegin/reset succeeded on this exact recording. An accepted submission
     // then has really retired; a discarded recording still has no receipt.
     // Waiting for retirement also prevents reading the old available values
     // before the reset recorded into a new submission has executed.
-    if (recording == nullptr || !recording->recording_ended.load(std::memory_order_acquire)) return;
+    if (recording == nullptr || (!immediate_reused && !recording->recording_ended.load(std::memory_order_acquire))) return;
     if (recording->latest.load(std::memory_order_acquire) != 0 && pending.valid
         && source == configuration_facts.source && source_generation == configuration_facts.source_generation) {
       pending.measured_ns = now;
@@ -1437,6 +1465,9 @@ struct SpatialMonitor {
     }
     pending = {};
     recording.reset();
+    immediate_list = nullptr;
+    immediate_commands = VK_NULL_HANDLE;
+    immediate_left = immediate_reused = false;
   }
 };
 inline SpatialMonitor spatial_monitor;  // runtime_mutex, owned by the native Vulkan device.
@@ -3784,6 +3815,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     return SpatialLayout::RESOURCE;
   }();
   bool record_spatial_monitor = false;
+  if (monitor_requested.load(std::memory_order_relaxed) && input.vulkan_present_route && immediate != nullptr
+      && spatial_monitor.immediate_list != nullptr) {
+    spatial_monitor.ObserveImmediate(immediate, command_buffer, present_guides.look_queue);
+  }
   // A single model evaluate has four timestamp endpoints. Present owns and
   // flushes its immediate recording; a borrowed SR command buffer must be
   // one-time and have a known queue before recording timestamps.
@@ -3799,6 +3834,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         spatial_monitor.Setup(*native_owner, queue);
       }
       spatial_monitor.recording = (spatial ? workset->spatial_use : std::make_shared<GuideSubmitProof>());
+      if (input.vulkan_present_route && immediate != nullptr) {
+        spatial_monitor.immediate_list = immediate;
+        spatial_monitor.immediate_commands = command_buffer;
+        spatial_monitor.immediate_left = spatial_monitor.immediate_reused = false;
+      }
       if (!spatial) {
         spatial_monitor.recording->expected = queue;
         guide_submissions.Register(command_buffer, spatial_monitor.recording);

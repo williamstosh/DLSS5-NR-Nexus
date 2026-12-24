@@ -1926,6 +1926,34 @@
             && sample["output_size"] == Json::array({3840, 2160})
             && sample["model_size"] == Json::array({2573, 1447}),
         "Vulkan spatial status exposes a distinct completed native timer and model grid");
+    // The real immediate list rotates native command buffers. Only its
+    // accepted sample's exact handle leaving and returning retires the timer;
+    // no general GuideSubmitProof recording_ended state is fabricated.
+    const auto* const list = reinterpret_cast<reshade::api::command_list*>(uintptr_t{0xCA9001});
+    auto* const owner = const_cast<reshade::api::command_list*>(list);
+    auto* const other = reinterpret_cast<reshade::api::command_list*>(uintptr_t{0xCA9002});
+    const auto sampled = reinterpret_cast<VkCommandBuffer>(uintptr_t{0xCA9010});
+    const auto next = reinterpret_cast<VkCommandBuffer>(uintptr_t{0xCA9011});
+    const auto queue = reinterpret_cast<VkQueue>(uintptr_t{0xCA9020});
+    const auto unrelated = reinterpret_cast<VkQueue>(uintptr_t{0xCA9021});
+    monitor.recording = std::make_shared<runtime::vk::GuideSubmitProof>();
+    auto proof = monitor.recording;
+    proof->expected = queue;
+    monitor.immediate_list = owner;
+    monitor.immediate_commands = sampled;
+    monitor.ObserveImmediate(owner, next, queue);
+    monitor.ObserveImmediate(owner, sampled, queue);
+    check(monitor.recording != nullptr && !monitor.immediate_left, "Unsubmitted immediate sample cannot retire");
+    proof->latest = 1;
+    monitor.ObserveImmediate(owner, sampled, queue);
+    monitor.ObserveImmediate(other, next, queue);
+    monitor.ObserveImmediate(owner, next, unrelated);
+    check(monitor.recording != nullptr && !monitor.immediate_left, "Same handle or unrelated queue/list cannot retire sample");
+    monitor.ObserveImmediate(owner, next, queue);
+    check(monitor.recording != nullptr && monitor.immediate_left, "Leaving alone does not prove old handle reuse");
+    monitor.ObserveImmediate(owner, sampled, queue);
+    check(monitor.recording == nullptr && monitor.immediate_retirements == 1 && !proof->recording_ended.load(),
+        "Accepted same-list native handle return retires only the Vulkan timestamp sample");
     ++runtime::vk::configuration_facts.source_generation;
     const auto stale = control::Snapshot(true)["vulkan_nr_gpu"]["completion"];
     check(!stale["current"].get<bool>() && stale["total_us"].is_null(),
