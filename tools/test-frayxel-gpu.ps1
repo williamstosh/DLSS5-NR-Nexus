@@ -8,11 +8,12 @@ one DIRECT queue. It checks masks, history identity, variable counts, explicit
 phases, reset, SDR/PQ/scRGB and deterministic synthetic motion. -Performance
 measures 20 steady 6x SDR groups at 1920x1080; -UHD selects 3840x2160.
 -Production also exercises the actual Nexus Frayxel producer (including its BGRA
-packing and 1x history-only path). The fixture does not use Streamline or claim display pacing. GPU batch times include SDK work including history copy,
+packing and 1x history-only path). The fixture does not use Streamline or claim display pacing. -CrossQueue isolates
+real direct-copy retirement on failed 1x compute SDK history updates and recovery. GPU batch times include SDK work including history copy,
 not upload, readback, CPU submission or synchronization waits.
 #>
 [CmdletBinding()]
-param([switch]$Performance, [switch]$UHD, [switch]$Production, [string]$OutputDirectory = "tmp/tests/frayxel-$([guid]::NewGuid().ToString('N'))")
+param([switch]$Performance, [switch]$UHD, [switch]$Production, [switch]$CrossQueue, [string]$OutputDirectory = "tmp/tests/frayxel-$([guid]::NewGuid().ToString('N'))")
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $root 'tests/test-support.ps1')
@@ -49,7 +50,7 @@ try {
         $includesUsed = (Get-Content -LiteralPath (Join-Path $out 'dependencies.json') -Raw | ConvertFrom-Json).Data.Includes
         Get-FileHash -LiteralPath (@($dll,$source,$exe,$PSCommandPath) + @($includesUsed | Where-Object { $_.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) })) |
             ConvertTo-Json | Set-Content -LiteralPath 'inputs.json' -Encoding utf8
-        $perf = if ($Production) { '3' } elseif ($UHD) { '2' } elseif ($Performance) { '1' } else { '0' }
+        $perf = if ($CrossQueue) { '4' } elseif ($Production) { '3' } elseif ($UHD) { '2' } elseif ($Performance) { '1' } else { '0' }
         & $exe $dll $perf | Tee-Object -FilePath 'result.log'
         if ($LASTEXITCODE) { throw "GPU fixture failed: $LASTEXITCODE" }
         $outcome = 'Passed'

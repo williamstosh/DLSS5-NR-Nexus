@@ -172,22 +172,42 @@ class Stream {
     } else {
       Barrier(s.commands.Get(), image, state, read);
     }
+    uint64_t owner_copy_value = 0;
+    const auto cancel = [&]() noexcept {
+      CancelUnsubmitted();
+      if (needs_direct_copy) {
+        // StageOnOwner has already submitted the copy, even if the SDK list
+        // was rejected. Its own queue tail, not the preceding SL input fence,
+        // protects the source, the copy and its direct allocator.
+        if (!owner_copy_value) {
+          if (FAILED(owner_->Signal(work_fence_.Get(), ++work_value_))) {
+            unsealed_ = true;
+            return false;
+          }
+          owner_copy_value = work_value_;
+        }
+        s.reader = work_fence_;
+        s.value = owner_copy_value;
+        // This copy alone did not run the SDK. Keep the last SDK reader
+        // unchanged so a later history update still waits for that work.
+        active_ = nullptr;
+        Invalidate();
+      }
+      return false;
+    };
     const bool staged = Record(s.commands.Get(), input, input->GetDesc(), 0);
     if (!needs_direct_copy) Barrier(s.commands.Get(), image, read, state);
-    if (FAILED(s.commands->Close()) || !staged) {
-      if (s.recorded) CancelUnsubmitted();
-      return false;
-    }
+    if (FAILED(s.commands->Close()) || !staged) return cancel();
     if (separate) {
-      if (FAILED(owner_->Signal(work_fence_.Get(), ++work_value_)) || FAILED(lane_->Wait(work_fence_.Get(), work_value_))) {
+      if (FAILED(owner_->Signal(work_fence_.Get(), ++work_value_))) {
         CancelUnsubmitted();
+        if (needs_direct_copy) unsealed_ = true;
         return false;
       }
+      owner_copy_value = work_value_;
+      if (FAILED(lane_->Wait(work_fence_.Get(), owner_copy_value))) return cancel();
     }
-    if (last_reader_ && FAILED(lane_->Wait(last_reader_.Get(), last_value_))) {
-      CancelUnsubmitted();
-      return false;
-    }
+    if (last_reader_ && FAILED(lane_->Wait(last_reader_.Get(), last_value_))) return cancel();
     ID3D12CommandList* lists[]{s.commands.Get()};
     lane_->ExecuteCommandLists(1, lists);
     if (FAILED(lane_->Signal(work_fence_.Get(), ++work_value_))) {
@@ -218,6 +238,9 @@ class Stream {
            bool (*retirement_ready)(void*) noexcept = nullptr) noexcept {
     if (!active_) return true;
     auto& s = *active_;
+    // A locally submitted copy or compute batch whose own Signal failed
+    // cannot be covered by the earlier fence supplied by the SL caller.
+    if (unsealed_ && s.owner_source) return false;
     if (!s.recorded && !s.auxiliary) {
       active_ = nullptr;
       Invalidate();
@@ -425,6 +448,7 @@ class Stream {
     ID3D12CommandList* lists[]{s.base_commands.Get()};
     owner_->ExecuteCommandLists(1, lists);
     s.owner_source = image;
+    s.auxiliary = true;
     *input = s.owner_copy.Get();
     return true;
   }

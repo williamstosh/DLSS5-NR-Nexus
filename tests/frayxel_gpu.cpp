@@ -345,13 +345,137 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
     << " validated_phases=" << validated << '\n';
 }
 
+// A real compute evaluator followed by a skipped 1x group requires a
+// staging copy on the original direct queue for PRESENT/COPY_DEST input.
+void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll) {
+  namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
+  constexpr UINT width = 512, height = 256;
+  constexpr auto space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  ComPtr<ID3D12CommandQueue> compute;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  constexpr D3D12_COMMAND_QUEUE_DESC compute_desc{.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE};
+  Check(SUCCEEDED(gpu.device->CreateCommandQueue(&compute_desc, IID_PPV_ARGS(&compute)))
+        && SUCCEEDED(gpu.device->CreateCommandAllocator(compute_desc.Type, IID_PPV_ARGS(&allocator)))
+        && SUCCEEDED(gpu.device->CreateCommandList(0, compute_desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))),
+        "real compute evaluator");
+  ComPtr<ID3D12Fence> complete, gate;
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&complete)))
+        && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))), "queue fences");
+  const auto submit_compute = [&](uint64_t value) {
+    Check(SUCCEEDED(list->Close()), "compute close");
+    ID3D12CommandList* lists[]{list.Get()};
+    compute->ExecuteCommandLists(1, lists);
+    Check(SUCCEEDED(compute->Signal(complete.Get(), value))
+          && SUCCEEDED(complete->SetEventOnCompletion(value, nullptr)), "compute completion");
+    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "compute reset");
+  };
+  fx::Stream stream;
+  Check(stream.Initialize(gpu.queue.Get(), dll, 0), "cross-queue initialize");
+  auto source = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto target = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto upload = gpu.CreateTextureTransfer(source.Get());
+  auto transfer = gpu.CreateTextureTransfer(target.Get());
+  const auto upload_real = [&](unsigned frame) {
+    auto pixels = Pattern(width, height, Encoding::SDR, 12. * frame);
+    gpu.UploadTexture(source.Get(), upload, pixels.data(), pixels.size(), upload.row_bytes);
+  };
+  upload_real(1);
+  gpu.Transition(source.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+  gpu.Submit();
+  Check(stream.Begin(1, 1, 16666667, space, false), "compute warmup begin");
+  Check(stream.Acquire({list.Get(), source.Get(), target.Get(), 1, 1, false}).image == nullptr,
+        "compute warmup only");
+  Check(stream.Recorded(), "compute SDK history");
+  submit_compute(1);
+  Check(stream.End(complete.Get(), 1, true) && stream.Drain(), "initial compute history retired");
+
+  // A texture the physical D3D12 device accepts but the actual loaded SDK
+  // rejects. Confirm this through its format API instead of mocking HRESULTs.
+  constexpr DXGI_FORMAT rejected_format = DXGI_FORMAT_R32_FLOAT;
+  FxRtConfig config{sizeof(config), FXRT_FLOW, FXRT_STANDARD, 0, nullptr, 0, FX_LUMA_FLOAT16};
+  FxRtStream12* query = nullptr;
+  Check(runtime.api.create(compute.Get(), &config, 0, &query) == FXRT_OK && query, "format query stream");
+  uint32_t flags = 0;
+  const int result = runtime.api.queryFormat(query, rejected_format, &flags);
+  runtime.api.destroy(query);
+  Check(result != FXRT_OK || !(flags & FX_FORMAT_INPUT), "actual unsupported format");
+  std::array<ComPtr<ID3D12Resource>, FXRT_SLOT_COUNT> rejected;
+  for (auto& image : rejected)
+    image = gpu.Texture(width, height, rejected_format, D3D12_RESOURCE_STATE_COPY_DEST);
+
+  // Keep the actual owner copies pending while giving End an already
+  // completed but unrelated compute fence, as the SL caller may do.
+  Check(SUCCEEDED(gpu.queue->Wait(gate.Get(), 1)), "hold owner copies");
+  bool all_rejected = true, copies_pending = true, exhausted = false;
+  for (uint32_t i = 0; i < rejected.size(); ++i) {
+    const bool began = stream.Begin(1, 2 + i, 33333334 + 16666667ull * i, space, false, true);
+    const bool tracked = began && stream.TrackBase(rejected[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+    const bool ended = stream.End(complete.Get(), 1, false);
+    all_rejected &= began && !tracked && ended;
+    copies_pending &= !stream.InputsRetired();
+  }
+  exhausted = !stream.Begin(1, 2 + rejected.size(), 100000002, space, false, true);
+  // Always release the queue before evaluating the assertions. A failing
+  // regression must not leave the display adapter waiting on this test.
+  Check(SUCCEEDED(gate->Signal(1)), "release held owner copies");
+  gpu.Submit();
+  Check(all_rejected, "all unsupported 1x groups rejected");
+  Check(copies_pending && exhausted, "owner copies pin slots until their actual queue fence");
+  Check(stream.InputsRetired() && stream.Drain(), "failed copies retired after owner completion");
+
+  // The same crossed path must resume on a supported image. Seed history
+  // through a real direct copy plus the local compute SDK update, then read
+  // the next real intermediate phase. Its closest image is the midpoint,
+  // not either source and not the warmup image.
+  gpu.Transition(source.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST);
+  upload_real(6);
+  gpu.Submit();
+  Check(stream.Begin(1, 6, 100000002, space, false), "valid history seed begin");
+  Check(stream.TrackBase(source.Get(), D3D12_RESOURCE_STATE_COPY_DEST), "valid staged 1x");
+  Check(stream.End(complete.Get(), 1, true), "valid staged 1x already sealed");
+  gpu.Submit();
+  Check(stream.Drain(), "valid staged 1x retired");
+  upload_real(7);
+  gpu.Transition(source.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+  gpu.Submit();
+  Check(stream.Begin(1, 7, 116666669, space, false), "next compute group");
+  const auto phase = stream.Acquire({list.Get(), source.Get(), target.Get(), 1, 1, false});
+  Check(phase.image && stream.ValidGroup(), "valid phase after rejected copy");
+  D3D12_RESOURCE_BARRIER transitions[1]{};
+  transitions[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  transitions[0].Transition = {phase.image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                               phase.state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+  list->ResourceBarrier(1, transitions);
+  list->CopyResource(target.Get(), phase.image);
+  std::swap(transitions[0].Transition.StateBefore, transitions[0].Transition.StateAfter);
+  list->ResourceBarrier(1, transitions);
+  submit_compute(2);
+  Check(stream.End(complete.Get(), 2, true) && stream.Drain(), "valid phase retired");
+  gpu.Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(target.Get(), transfer);
+  gpu.Submit();
+  const auto observed = gpu.ReadTexture(transfer);
+  const auto previous = Distance(observed, Pattern(width, height, Encoding::SDR, 72.), width, height, Encoding::SDR);
+  const auto current = Distance(observed, Pattern(width, height, Encoding::SDR, 84.), width, height, Encoding::SDR);
+  const auto midpoint = Distance(observed, Pattern(width, height, Encoding::SDR, 78.), width, height, Encoding::SDR);
+  Check(midpoint < std::min(previous, current), "cross-queue recovery uses real adjacent history");
+  std::cout << "cross-queue rejected=" << FXRT_SLOT_COUNT << " pinned=" << copies_pending << " exhausted=" << exhausted
+            << " retired=1 midpoint=" << midpoint << " previous=" << previous << " current=" << current << '\n';
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   try {
-    Check(argc == 3, "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K>");
+    Check(argc == 3, "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K / 3 production / 4 cross-queue>");
     Runtime rt(argv[1]);
     Gpu gpu(true);
+    if (std::wstring(argv[2]) == L"4") {
+      CrossQueueHistory(gpu, rt, argv[1]);
+      return 0;
+    }
     if (std::wstring(argv[2]) == L"3") {
       Production(gpu, argv[1], Encoding::SDR, false);
       Production(gpu, argv[1], Encoding::SDR, true);
