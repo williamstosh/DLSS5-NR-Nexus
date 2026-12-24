@@ -1715,8 +1715,8 @@ int wmain(int count, wchar_t** arguments) {
         context11->ClearRenderTargetView(layer_target.Get(), layer_color);
         DXGI_COLOR_SPACE_TYPE observed_domain{};
         const bool separate = NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), &observed_domain);
-        require(separate == !baked_gui && (!separate || observed_domain == domain),
-                "HDR GUI actual attempt and selected color contract");
+        require(separate && observed_domain == domain,
+                "preserve host HDR GUI composition even when the model only reads baked color");
         context11->OMSetBlendState(blend.Get(), nullptr, ~0u);
         context11->SetPredication(suppress_draw.Get(), FALSE);
         require(NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), scene.Get(),

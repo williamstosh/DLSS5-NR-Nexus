@@ -666,9 +666,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         .source = {.buffer_generation = generation.load(std::memory_order_relaxed), .application_attempt = application_attempt},
         .queue = reinterpret_cast<uintptr_t>(draw.queue), .application_color = reinterpret_cast<uintptr_t>(draw.complete_base),
         .buffer_index = draw.buffer_index};
-    // This producer consumes the complete B; the stock host GUI still
-    // draws into that application image, not an independent layer.
-    if (video != nullptr || host_gui_baked_color) return 0;
+    // Preserve the host's existing color-aware GUI composition even for a
+    // baked-color model. PublishHostGui rejects its unneeded auxiliary input.
+    if (video != nullptr) return 0;
     if (draw.complete_base == nullptr || draw.queue == nullptr || host_gui_capture.reader != nullptr
         || description.Format != (nvidia_vfg_output ? application_format : PresentationFormat(application_format))) return 0;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
@@ -688,6 +688,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
 
   bool PublishHostGui(uint64_t ticket, const backend::HostGuiFrameDx12& frame) noexcept {
     std::unique_lock lock(present_mutex);
+    // The host has already submitted its GUI composite into B. False leaves
+    // its layer owned only by the host's actual producer fence; there is no
+    // second read to publish or retire on the frame-generation consumer.
+    if (host_gui_baked_color) return false;
     const auto& observed = host_gui_observation;
     if (frame.draw.frontend != this || !initialized || (exclusive && !nvidia_vfg_output)
         || pending || begin_resize_failed || end_resize_pending

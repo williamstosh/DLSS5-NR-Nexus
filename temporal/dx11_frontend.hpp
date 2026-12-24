@@ -1473,9 +1473,10 @@ class Frontend final : public IDXGISwapChain4 {
       return false;
     }
     host_gui_draw_attempt = application_attempt;
-    // Draw directly into the application base for a producer that consumes
-    // its already composited color. The ordinary host draw remains visible.
-    if (video != nullptr || host_gui_baked_color) return false;
+    // Video requires the host draw directly on its filtered base. For a
+    // baked-color model preserve the host's existing HDR-aware composition,
+    // but CaptureHostGui will not borrow its auxiliary images.
+    if (video != nullptr) return false;
     if (domain != nullptr) *domain = color_space;
     return true;
   }

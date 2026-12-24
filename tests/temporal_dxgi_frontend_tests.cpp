@@ -413,8 +413,17 @@ void RunBakedGuiFrontend() {
   auto source = fixture.ApplicationBuffer(app->GetCurrentBackBufferIndex());
   const backend::HostGuiDrawDx12 draw{.frontend = app.Get(), .queue = gpu.queue.Get(),
       .complete_base = source.Get(), .buffer_index = app->GetCurrentBackBufferIndex()};
-  Check(dxgi::ObserveHostGuiDx12(&draw) == 0,
-        "baked color producer requests the ordinary host GUI draw, never a separate layer");
+  const auto ticket = dxgi::ObserveHostGuiDx12(&draw);
+  Check(ticket != 0, "baked color preserves the existing color-aware host GUI draw");
+  auto clean = gpu.Texture(desc.Width, desc.Height, desc.Format);
+  auto layer = gpu.Texture(desc.Width, desc.Height, desc.Format);
+  ComPtr<ID3D12Fence> producer, reader;
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer)))
+            && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader)))
+            && SUCCEEDED(gpu.queue->Signal(producer.Get(), 1)), "actual host GUI producer receipt");
+  Check(!dxgi::PublishHostGuiDx12(ticket, {.draw = draw, .clean_fx = clean.Get(), .layer = layer.Get(),
+            .producer_fence = producer.Get(), .reader_fence = reader.Get(), .value = 1}),
+        "the baked-color owner does not acquire a separate GUI read lease");
   // The ordinary draw has written distinct player-visible pixels into B.
   std::vector<uint8_t> composed(desc.Width * desc.Height * 4u, 0x40);
   for (size_t i = 0; i < composed.size(); i += 4) {
