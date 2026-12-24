@@ -100,12 +100,19 @@ inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESO
   return *entry;
 }
 
+inline bool NativeColorOnlyInput() {
+  const bool nr_guides = enabled.load(std::memory_order_relaxed)
+      && hook_point.load(std::memory_order_relaxed) == kHookPresent
+      && present_guides.load(std::memory_order_relaxed) != kPresentGuidesNever;
+  return UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire)) && !nr_guides;
+}
+
 inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
                      uint32_t x, uint32_t y, uint32_t width, uint32_t height,
                      bool through_present, ID3D12GraphicsCommandList* commands) {
   // The Frayxel producer uses the already closed real color. Do not clone
   // native guides or HUD layers just to discard them at the handoff.
-  if (UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire))) return {};
+  if (NativeColorOnlyInput()) return {};
   if (!resource || state == UINT32_MAX) return {};
   renodx::utils::directx::NativeFromReShadeProxy(&resource);
   auto shape = resource->GetDesc();
@@ -219,7 +226,7 @@ struct Batch {
     if (color_only) {
       // A submitted protocol frame or explicit SetPresentId must still
       // identify the source. Its motion/depth payload is immaterial.
-      if (!match->prepared && !target) return std::nullopt;
+      if (!match->prepared && !target && (!color || match->backbuffer != color)) return std::nullopt;
     } else if (!match->Complete()) return std::nullopt;
     last = match->token;
     return std::move(*match);
@@ -305,7 +312,7 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
   frame.parameters.reset();
   frame.prepared = false;
   if (!success || values.structType != sl::Constants::s_structType || values.structVersion < sl::kStructVersion1) return;
-  if (UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire))) {
+  if (NativeColorOnlyInput()) {
     frame.prepared = true;
     frame.parameters = Parameters{.reset = values.reset == sl::eTrue};
     return;

@@ -1612,7 +1612,9 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
     stream.temporal_game_reset |= (packet->parameters && packet->parameters->reset)
         || lease != previous.lease || previous.epoch != frame.source_generation
         || previous.sequence + 1 != frame.source_sequence;
-    return;
+    // Present NR may still request the game's existing guide pair. A missing
+    // optional guide cannot revoke the independent Frayxel color receipt.
+    if (NativeColorOnlyInput() || !packet->Complete()) return;
   }
   const auto& params = *packet->parameters;
   const auto& motion = packet->motion;
@@ -1682,9 +1684,10 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   out.token = *packet->token;
   delivery.native_depth_source = depth.identity;
   static uint64_t capture_serial = 0;  // Serialized by the runtime lock; independent of SR capture IDs.
-  out.ready = delivery.StampNativePair(++capture_serial, motion.identity, depth.identity,
+  const bool pair_ready = delivery.StampNativePair(++capture_serial, motion.identity, depth.identity,
       frame.source_generation, frame.source_sequence, {params.jitter_x, params.jitter_y});
-  if (!out.ready) return;
+  out.ready = color_only || pair_ready;
+  if (!pair_ready) return;
   // Keep an exact game camera when supplied. Screen-space vectors and the
   // measured jitter also support the existing native-pair camera domain.
   stream.standalone_explicit_camera = {};
