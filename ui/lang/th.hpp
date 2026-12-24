@@ -2442,7 +2442,7 @@ inline constexpr Translation kTh[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "ตัววางแผนสเตจปฏิเสธลำดับที่ร้องขอ โปรดตรวจสอบ plan_reason"},
     {"Plan does not describe contiguous effective stage groups", "แผนไม่ได้ระบุกลุ่มสเตจที่มีผลต่อเนื่องกัน"},
     {"Active resolution mode or scale is invalid", "โหมดความละเอียดหรือสเกลที่ใช้งานไม่ถูกต้อง"},
-    {"Vulkan retains inherited resolution only", "Vulkan ใช้ได้เฉพาะความละเอียดที่สืบทอดมาเท่านั้น"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan ไม่รองรับการใช้ขนาดตามอินพุตสำหรับพาส NR"},
     {"This stage group cannot execute different working sizes", "กลุ่มสเตจนี้ไม่สามารถทำงานด้วยขนาดการทำงานที่แตกต่างกันได้"},
     {"Current stage dimensions are required to compare working sizes", "ต้องทราบขนาดปัจจุบันของสเตจเพื่อเปรียบเทียบขนาดการทำงาน"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "ขนาดอิสระใน Present ปกติต้องมีการยืนยัน FG Off อย่างชัดเจนและสำเร็จ"},

@@ -2442,7 +2442,7 @@ inline constexpr Translation kBg[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "Планировчикът на етапи отхвърли заявената верига; проверете plan_reason"},
     {"Plan does not describe contiguous effective stage groups", "Планът не описва последователни ефективни групи от етапи"},
     {"Active resolution mode or scale is invalid", "Активният режим на разделителната способност или мащабът е невалиден"},
-    {"Vulkan retains inherited resolution only", "Vulkan запазва само наследената разделителна способност"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan не поддържа следване на входа за NR проходите."},
     {"This stage group cannot execute different working sizes", "Тази група от етапи не може да изпълнява различни работни размери"},
     {"Current stage dimensions are required to compare working sizes", "За сравняване на работните размери са необходими текущите размери на етапите"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "Независимите размери при обичаен Present изискват изрична и успешна декларация FG Off"},

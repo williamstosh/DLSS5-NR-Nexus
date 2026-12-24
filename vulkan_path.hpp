@@ -232,18 +232,40 @@ enum Surface : uint32_t {
   kSurfaceCount,
 };
 struct GuideSubmitProof;
+struct ScratchImages {
+  reshade::api::resource images[kSurfaceCount] = {};
+  reshade::api::resource_view views[kSurfaceCount] = {};
+  reshade::api::resource_usage state[kSurfaceCount] = {};
+};
+
+inline bool ModelSizedSurface(Surface surface) {
+  switch (surface) {
+    case kProxy:
+    case kNeural:
+    case kLookOutput:
+    case kSpatialDepth:
+    case kSpatialMotion:
+    case kControlMask:
+    case kBandA:
+    case kBandB:
+    case kBandMaxA:
+    case kBandMaxB: return true;
+    default: return false;
+  }
+}
+
 struct Workset {
   VkImage output = nullptr;
   uint32_t width = 0;
   uint32_t height = 0;
   reshade::api::format output_format = reshade::api::format::unknown;
-  uint32_t model_width = 0, model_height = 0;
+  std::array<capability::Size, kMaxNrPasses> model_grids{};
   VkQueue spatial_queue = VK_NULL_HANDLE;
   // An unsubmitted recording has not established the layouts it records.
   std::shared_ptr<GuideSubmitProof> spatial_use;
-  reshade::api::resource images[kSurfaceCount] = {};
-  reshade::api::resource_view views[kSurfaceCount] = {};
-  reshade::api::resource_usage state[kSurfaceCount] = {};
+  // Slot zero also owns the full reference, running color chain and HDR
+  // scratch. Only model-sized surfaces are allocated for additional grids.
+  std::array<ScratchImages, kMaxNrPasses> scratch;
   // What the shared v6 policy reads (FrameDisplayCodec, FrameCodecDivisor,
   // MakeV6Constants, ...): the same two fields D3D12's FinalResources has.
   uint8_t hdr_mode = 0;
@@ -293,11 +315,10 @@ struct Feature {
   reshade::api::device* device = nullptr;
   std::vector<Workset> worksets;
   std::vector<Workset> retired_worksets;
-  // NR feature 18 per stack pass (NRPasses), created at the output size
-  // below; a size change retires the old handles into `retired_nr`.
+  // Feature 18 slots are local to this group; each uses its own model grid.
+  // Retired handles stay alive until their recorded commands cannot replay.
   NrFeatureSlot slots[kMaxNrPasses];
-  uint32_t nr_width = 0;
-  uint32_t nr_height = 0;
+  std::array<capability::Size, kMaxNrPasses> nr_grids{};
   uint8_t nr_hdr_mode = 0;
   uint64_t configuration = 0;
   VkQueue spatial_queue = VK_NULL_HANDLE;
@@ -2141,13 +2162,13 @@ inline void RestoreComputeState(reshade::api::command_list* cmd_list) {
 
 inline void DestroyWorkset(reshade::api::device* device,
                            const Workset& workset) {
-  for (const auto view : workset.views) {
-    if (view.handle != 0)
-      device->destroy_resource_view(view);
-  }
-  for (const auto image : workset.images) {
-    if (image.handle != 0)
-      device->destroy_resource(image);
+  for (const auto& grid : workset.scratch) {
+    for (const auto view : grid.views) {
+      if (view.handle != 0) device->destroy_resource_view(view);
+    }
+    for (const auto image : grid.images) {
+      if (image.handle != 0) device->destroy_resource(image);
+    }
   }
 }
 
@@ -2883,7 +2904,8 @@ inline capability::Input UpscaledExecutionInput(bool ray_reconstruction) {
     input.plan.groups[0].stage = stage_plan::Stage::UPSCALED;
     std::fill_n(input.plan.effective.begin(), input.plan.pass_count, stage_plan::Stage::UPSCALED);
     for (uint32_t pass = 1; pass < input.plan.pass_count; ++pass) {
-      input.resolutions[pass - 1].mode = pass_resolution_mode[pass - 1].load();
+      input.resolutions[pass - 1] = {.mode = pass_resolution_mode[pass - 1].load(),
+                                     .scale = pass_resolution_scale[pass - 1].load()};
     }
   }
   return input;
@@ -3076,7 +3098,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   geometry = {.reference_width = width, .reference_height = height};
   const auto evaluated = capability::EvaluateGroup(input, 0);
   if (!evaluated.decision.CanSubmit()) return NrDeclineReason::kStageResolutionBackend;
-  const auto requested_model_size = evaluated.working_sizes[group.begin];
+  std::array<capability::Size, kMaxNrPasses> pass_grids{};
+  for (uint32_t pass = 0; pass < group.count; ++pass) {
+    pass_grids[pass] = evaluated.working_sizes[group.begin + pass];
+    if (pass_grids[pass].width == 0 || pass_grids[pass].height == 0) return NrDeclineReason::kStageResolutionBackend;
+  }
   const auto visibility = (input.vulkan_present_route && output_x == 0 && output_y == 0
       && width == present_guides.width && height == present_guides.height ? present_guides.visibility : resource_view{});
 
@@ -3244,8 +3270,28 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (!spatial) {
     spatial_queue = VK_NULL_HANDLE;
   }
-  const auto model_size = (spatial ? compact
-      : adaptive_resolution::Sizes::value_type{requested_model_size.width, requested_model_size.height});
+  if (spatial) pass_grids[0] = {compact.width, compact.height};
+  // Reuse model scratch sequentially for passes with the same grid. The
+  // full-resolution color chain is common even when the grids differ.
+  std::array<capability::Size, kMaxNrPasses> model_grids{};
+  std::array<uint32_t, kMaxNrPasses> grid_indices{};
+  uint32_t grid_count = 0;
+  for (uint32_t pass = 0; pass < group.count; ++pass) {
+    uint32_t grid = 0;
+    while (grid < grid_count && model_grids[grid] != pass_grids[pass]) ++grid;
+    if (grid == grid_count) model_grids[grid_count++] = pass_grids[pass];
+    grid_indices[pass] = grid;
+  }
+  auto model_size = pass_grids[0];
+  uint32_t current_grid = 0;
+  uint32_t model_groups_x = (model_size.width + 15) / 16;
+  uint32_t model_groups_y = (model_size.height + 15) / 16;
+  const auto select_grid = [&](uint32_t pass) {
+    model_size = pass_grids[pass];
+    current_grid = grid_indices[pass];
+    model_groups_x = (model_size.width + 15) / 16;
+    model_groups_y = (model_size.height + 15) / 16;
+  };
   const uint32_t model_flags = (spatial ? feature.create_flags
       & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) : feature.create_flags);
   const auto current_units = FrameSourceUnits(static_cast<uint8_t>(hdr_mode), present_guides.color_space);
@@ -3253,8 +3299,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                               [&](const Workset& w) {
                                 return w.output == out.Image && w.width == width
                                     && w.height == height && w.output_format == output_desc.texture.format
-                                    && w.hdr_mode == hdr_mode && w.model_width == model_size.width
-                                    && w.model_height == model_size.height && w.spatial_queue == spatial_queue;
+                                    && w.hdr_mode == hdr_mode && w.model_grids == model_grids && w.spatial_queue == spatial_queue;
                               });
   if (workset == feature.worksets.end()) {
     if (feature.worksets.size() >= std::max(1u, max_worksets.load())) {
@@ -3266,8 +3311,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                return candidate.width == width
                                    && candidate.height == height
                                    && candidate.output_format == output_desc.texture.format
-                                   && candidate.hdr_mode == hdr_mode && candidate.model_width == model_size.width
-                                   && candidate.model_height == model_size.height && candidate.spatial_queue == spatial_queue
+                                   && candidate.hdr_mode == hdr_mode && candidate.model_grids == model_grids
+                                   && candidate.spatial_queue == spatial_queue
                                    && RecordedUseComplete(candidate.use_id);
                              });
       if (workset != feature.worksets.end()) {
@@ -3289,16 +3334,18 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     }
     if (workset == feature.worksets.end()) {
       Workset created{.output = out.Image, .width = width, .height = height, .output_format = output_desc.texture.format,
-          .model_width = model_size.width, .model_height = model_size.height, .spatial_queue = spatial_queue};
+          .model_grids = model_grids, .spatial_queue = spatial_queue};
       created.hdr_mode = static_cast<uint8_t>(hdr_mode);
       created.units = current_units;
       created.id = next_workset_id++;
       created.use_id = next_use_id++;
       feature.worksets.push_back(created);
       std::ostringstream text;
-      text << "Vulkan NR workset " << width << 'x' << height << " (NR " << model_size.width << 'x' << model_size.height
-           << ", output format "
-           << static_cast<uint32_t>(output_desc.texture.format) << ", codec ";
+      text << "Vulkan NR workset " << width << 'x' << height << " (NR";
+      for (uint32_t pass = 0; pass < group.count; ++pass) {
+        text << ' ' << pass_grids[pass].width << 'x' << pass_grids[pass].height;
+      }
+      text << ", output format " << static_cast<uint32_t>(output_desc.texture.format) << ", codec ";
       if (hdr_mode == 0) {
         text << "legacy";
       } else {
@@ -3333,7 +3380,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // and evaluate is the shape that produced garbage frames and hangs on D3D12
   // (EnsureNrFeature, frame-ahead maturation).  Pass 0 missing keeps the
   // game's image this frame; pass p missing runs the p matured passes.
-  if (feature.nr_width != model_size.width || feature.nr_height != model_size.height
+  if (feature.nr_grids != pass_grids
       || feature.nr_hdr_mode != hdr_mode || feature.spatial_queue != spatial_queue
       || feature.configuration != configuration_generation.load()) {
     for (uint32_t pass = 0; pass < kMaxNrPasses; ++pass) {
@@ -3342,8 +3389,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       slot.failed = false;
       slot.fail_count = 0;
     }
-    feature.nr_width = model_size.width;
-    feature.nr_height = model_size.height;
+    feature.nr_grids = pass_grids;
     feature.spatial_queue = spatial_queue;
     feature.spatial_create.reset();
     feature.spatial_previous.reset();
@@ -3379,7 +3425,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
           "NR Vulkan pass " + std::to_string(pass + 1) + " unsupported preset "
               + std::to_string(requested) + "; using A (Legacy), saved selection preserved");
     }
-    SetNrCreateParameters(slot.parameters, model_size.width, model_size.height, model_size.width, model_size.height,
+    const auto size = pass_grids[pass];
+    SetNrCreateParameters(slot.parameters, size.width, size.height, size.width, size.height,
                           model_flags, hdr_mode != 0, slot.nr_preset);
     NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     {
@@ -3395,7 +3442,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     last_result = static_cast<uint32_t>(result);
     char text[160];
     snprintf(text, sizeof(text), "NR feature 18 create on Vulkan (%ux%u, stack pass %u): 0x%08x",
-             model_size.width, model_size.height, pass + 1, static_cast<uint32_t>(result));
+             size.width, size.height, pass + 1, static_cast<uint32_t>(result));
     if (NVSDK_NGX_FAILED(result) || slot.handle == nullptr) {
       slot.handle = nullptr;
       slot.failed = true;
@@ -3447,15 +3494,19 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // Views carry no usage restriction: ReShade turns shader_resource into
   // VkImageViewUsageCreateInfo(SAMPLED), and a storage binding of such a
   // view writes nothing.
-  resource* const images = workset->images;
-  const resource_view* const views = workset->views;
+  const auto scratch_for = [&](Surface surface) -> ScratchImages& {
+    return workset->scratch[ModelSizedSurface(surface) ? current_grid : 0u];
+  };
+  const auto scratch_image = [&](Surface surface) -> resource& { return scratch_for(surface).images[surface]; };
+  const auto scratch_view = [&](Surface surface) -> resource_view& { return scratch_for(surface).views[surface]; };
+  const auto scratch_state = [&](Surface surface) -> resource_usage& { return scratch_for(surface).state[surface]; };
   // The v6 work surfaces keep FP32 for an FP32 output, else FP16 (as
   // D3D12's EnsureWorkset).
   const format work_format = output_desc.texture.format == format::r32g32b32a32_float
                                  ? format::r32g32b32a32_float
                                  : format::r16g16b16a16_float;
   const auto ensure = [&](Surface surface) {
-    if (views[surface].handle != 0) return true;
+    if (scratch_view(surface).handle != 0) return true;
     uint32_t image_width = width;
     uint32_t image_height = height;
     if (surface == kProxy || surface == kNeural || surface == kLookOutput
@@ -3528,22 +3579,27 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (!api_device->create_resource(
             resource_desc(image_width, image_height, 1, 1, image_format, 1,
                           memory_heap::gpu_only, usage | resource_usage::shader_resource),
-            nullptr, resource_usage::undefined, &images[surface])) {
-      images[surface] = {};
+            nullptr, resource_usage::undefined, &scratch_image(surface))) {
+      scratch_image(surface) = {};
       return false;
     }
-    if (!api_device->create_resource_view(images[surface], resource_usage::undefined,
+    if (!api_device->create_resource_view(scratch_image(surface), resource_usage::undefined,
                                           resource_view_desc(image_format),
-                                          &workset->views[surface])) {
-      api_device->destroy_resource(images[surface]);
-      images[surface] = {};
-      workset->views[surface] = {};
+                                          &scratch_view(surface))) {
+      api_device->destroy_resource(scratch_image(surface));
+      scratch_image(surface) = {};
+      scratch_view(surface) = {};
       return false;
     }
-    workset->state[surface] = resource_usage::undefined;
+    scratch_state(surface) = resource_usage::undefined;
     return true;
   };
-  bool made = ensure(kOriginal) && ensure(kProxy) && ensure(kNeural);
+  bool made = ensure(kOriginal);
+  for (uint32_t pass = 0; made && pass < passes; ++pass) {
+    select_grid(pass);
+    made = ensure(kProxy) && ensure(kNeural);
+  }
+  select_grid(0);
   if (spatial) {
     made = made && ensure(kSpatialDepth) && ensure(kSpatialMotion);
   }
@@ -3575,14 +3631,18 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const bool control_mask_requested = control_mask_enabled.load(std::memory_order_relaxed);
   const bool control_mask_version_supported = control_mask_requested
       && nr_model::SupportsControlMask(direct_runtime_requirements.file_version);
-  bool control_mask_surface_ready = false;
+  std::array<bool, kMaxNrPasses> control_mask_surface_ready{};
   if (made && control_mask_version_supported && EnsureControlMaskPipeline(api_device)) {
-    control_mask_surface_ready = ensure(kControlMask);
-    if (!control_mask_surface_ready
-        && !control_mask_resource_logged.exchange(true, std::memory_order_relaxed)) {
-      Log(reshade::log::level::warning,
-          "ControlMask is unavailable on Vulkan because its image or view could not be created; NR continues unmasked");
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+      select_grid(pass);
+      control_mask_surface_ready[pass] = ensure(kControlMask);
+      if (!control_mask_surface_ready[pass]
+          && !control_mask_resource_logged.exchange(true, std::memory_order_relaxed)) {
+        Log(reshade::log::level::warning,
+            "ControlMask is unavailable on Vulkan because its image or view could not be created; NR continues unmasked");
+      }
     }
+    select_grid(0);
   } else if (control_mask_requested && !control_mask_version_supported
              && !control_mask_version_logged.exchange(true, std::memory_order_relaxed)) {
     Log(reshade::log::level::warning,
@@ -3621,6 +3681,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   std::array<bool, kMaxNrPasses> result_shapes{};
   std::array<bool, kMaxNrPasses> result_bands{};
   for (uint32_t pass = 0; pass < passes; ++pass) {
+    select_grid(pass);
     result_bands[pass] = look::BandsWanted(result_settings[pass]);
     result_shapes[pass] = look_compose.handle != 0
         && look::Dispatched(result_settings[pass], false) && ensure(kLookOutput)
@@ -3629,6 +3690,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         && ensure(kLookScratch) && ensure(kLookTagScratch);
   }
 
+  select_grid(0);
   using SpatialLayout = gpu_timers::SpatialLayout;
   const auto spatial_layout = [&] {
     if (spatial) return SpatialLayout::CENTER;
@@ -3702,9 +3764,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
              image == output_image ? &out.SubresourceRange : nullptr);
   };
   const auto transition = [&](Surface surface, resource_usage usage) {
-    resource_usage& state = workset->state[surface];
+    resource_usage& state = scratch_state(surface);
     if (state == usage && usage != resource_usage::unordered_access) return;
-    Barrier(cmd, 1, &images[surface], &state, &usage);
+    Barrier(cmd, 1, &scratch_image(surface), &state, &usage);
     state = usage;
   };
   // A global memory barrier (ReShade's barrier on a null resource): the look
@@ -3735,7 +3797,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // the source format, so this crop is an exact copy with no resampling.
   const subresource_box original_box = {0, 0, 0, width, height, 1};
   cmd->copy_texture_region(output_image, output_subresource, &output_box,
-                           images[kOriginal], 0, &original_box);
+                           scratch_image(kOriginal), 0, &original_box);
   barrier(output_image, resource_usage::copy_source, resource_usage::unordered_access);
   transition(kOriginal, resource_usage::shader_resource);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -3744,7 +3806,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       && AdmitSrMarker(api_device, handle, feature.ngx, out, motion_info.Image, depth_info.Image,
                        output_x, output_y, width, height, hdr_mode);
   if (witness_sr && !sr_output_marker.after_nr) {
-    RecordSrMarker(cmd, views[kOriginal], out.ImageView,
+    RecordSrMarker(cmd, scratch_view(kOriginal), out.ImageView,
                    GetFloat(parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.f));
     // Read the marker back from the game's real SR image. The codec's copy
     // must contain exactly what the application would have consumed here.
@@ -3752,7 +3814,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     const subresource_box box{roi.x, roi.y, 0, roi.x + roi.width, roi.y + roi.height, 1};
     barrier(output_image, resource_usage::unordered_access, resource_usage::copy_source);
     transition(kOriginal, resource_usage::copy_dest);
-    cmd->copy_texture_region(output_image, output_subresource, &box, images[kOriginal], 0, &box);
+    cmd->copy_texture_region(output_image, output_subresource, &box, scratch_image(kOriginal), 0, &box);
     barrier(output_image, resource_usage::copy_source, resource_usage::unordered_access);
     transition(kOriginal, resource_usage::shader_resource);
   }
@@ -3772,13 +3834,13 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                            descriptor_type::texture_unordered_access_view, storage.begin()});
     if (program == kResolveV6) {
       cmd->push_descriptors(shader_stage::all_compute, codec_layout, 0,
-                            {{}, 7, 0, 1, descriptor_type::texture_shader_resource_view, &views[kWork0]});
+                            {{}, 7, 0, 1, descriptor_type::texture_shader_resource_view, &scratch_view(kWork0)});
     }
     if (program == kLegacyDecode || program == kSpatialDecode || program == kCommit || program == kCommitExposure) {
       // A dynamically disabled branch still statically refers to binding 6.
       // Reuse a legal sampled view when there is no current visibility field.
       const resource_view visibility_views[] = {
-          (visibility_field.handle != 0 ? visibility_field : sampled[0]), views[kOriginal]};
+          (visibility_field.handle != 0 ? visibility_field : sampled[0]), scratch_view(kOriginal)};
       const uint32_t view_count = (program == kLegacyDecode || program == kSpatialDecode ? 2u : 1u);
       cmd->push_descriptors(shader_stage::all_compute, codec_layout, 0,
                             {{}, 6, 0, view_count, descriptor_type::texture_shader_resource_view, visibility_views});
@@ -3820,8 +3882,6 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     std::array<float, 8> axes;
   };
   static_assert(sizeof(SpatialCodecConstants) == 112);
-  const uint32_t model_groups_x = (model_size.width + 15) / 16;
-  const uint32_t model_groups_y = (model_size.height + 15) / 16;
   if (spatial) {
     const auto& mapping = *spatial_mapping;
     const foveated_nr::GuideConstants guide{
@@ -3837,12 +3897,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     std::memcpy(words.data(), &guide, offsetof(foveated_nr::GuideConstants, x));
     std::memcpy(words.data() + 20, spatial_axes.data(), sizeof(spatial_axes));
     const resource_view guide_views[4] = {{reinterpret_cast<uint64_t>(depth_info.ImageView)},
-        {reinterpret_cast<uint64_t>(motion_info.ImageView)}, views[kOriginal], views[kOriginal]};
+        {reinterpret_cast<uint64_t>(motion_info.ImageView)}, scratch_view(kOriginal), scratch_view(kOriginal)};
     {
       const SampledInputScope sampled_depth(cmd, depth), sampled_motion(cmd, motion);
       transition(kSpatialDepth, resource_usage::unordered_access);
       transition(kSpatialMotion, resource_usage::unordered_access);
-      dispatch(kSpatialGuides, guide_views, {views[kSpatialDepth], views[kSpatialMotion]},
+      dispatch(kSpatialGuides, guide_views, {scratch_view(kSpatialDepth), scratch_view(kSpatialMotion)},
                words.data(), static_cast<uint32_t>(words.size()), model_groups_x, model_groups_y);
     }
     transition(kSpatialDepth, resource_usage::shader_resource);
@@ -3860,7 +3920,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const float v6_pedestal_cap = codec::BlackPedestalCap(workset->units);
   // t3 of the pass sets and t2 of the commit set: the divisor texel on
   // relative units (absolute units never read it; work0 fills the slot).
-  const resource_view scale_view = workset->units.absolute ? views[kWork0] : views[kScale];
+  const resource_view scale_view = workset->units.absolute ? scratch_view(kWork0) : scratch_view(kScale);
   FeedSource feed = FeedSource::kV1;
   if (hdr_mode != 0) {
     // 2a. v6 linearize: the copied output becomes work0, the linear source
@@ -3868,10 +3928,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     const V6CodecConstants linearize = MakeV6Constants(
         *workset, width, height, width, height, 0, 0, width, height, width, height,
         frame_divisor, v6_pedestal_cap, 0.f, 0.f, v6_encoding, v6_dark_gate, 0.f);
-    const resource_view original_only[4] = {views[kOriginal], views[kOriginal],
-                                            views[kOriginal], views[kOriginal]};
+    const resource_view original_only[4] = {scratch_view(kOriginal), scratch_view(kOriginal),
+                                            scratch_view(kOriginal), scratch_view(kOriginal)};
     transition(kWork0, resource_usage::unordered_access);
-    dispatch(kLinearize, original_only, {views[kWork0]}, &linearize, 28, groups_x, groups_y);
+    dispatch(kLinearize, original_only, {scratch_view(kWork0)}, &linearize, 28, groups_x, groups_y);
     transition(kWork0, resource_usage::shader_resource);
     if (!workset->units.absolute) {
       // 2b. This frame's scale texel, from the shared plan (PlanFrameScale,
@@ -3910,14 +3970,14 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                               static_cast<uint32_t>(exposure_format));
       feed = frame.feed;
       const FrameScalePlan plan = PlanFrameScale(&feature.ngx.norm, &workset->snaps, frame);
-      const resource_view work0_only[4] = {views[kWork0], views[kWork0], views[kWork0],
-                                           views[kWork0]};
+      const resource_view work0_only[4] = {scratch_view(kWork0), scratch_view(kWork0), scratch_view(kWork0),
+                                           scratch_view(kWork0)};
       transition(kScale, resource_usage::unordered_access);
       if (frame.feed == FeedSource::kV1 || plan.guarded) {
         V6CodecConstants meter = MakeV6Constants(
             *workset, 1, 1, width, height, 0, 0, 1, 1, 1, 1, 0.f, 0.f, 0.f, 0.f, 1u, 0.f, 0.f);
         std::memcpy(&meter.slew_stops, plan.governor, sizeof(plan.governor));
-        dispatch(kAutoscale, work0_only, {views[kScale], feature.commit_view}, &meter, 28, 1, 1);
+        dispatch(kAutoscale, work0_only, {scratch_view(kScale), feature.commit_view}, &meter, 28, 1, 1);
         if (plan.guarded) {
           transition(kScale, resource_usage::unordered_access);
           barrier(feature.commit, resource_usage::unordered_access,
@@ -3929,8 +3989,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         const resource_view source =
             texture ? resource_view{reinterpret_cast<uint64_t>(
                           exposure->Resource.ImageViewInfo.ImageView)}
-                    : views[kWork0];
-        const resource_view feed_views[4] = {source, views[kWork0], source, source};
+                    : scratch_view(kWork0);
+        const resource_view feed_views[4] = {source, scratch_view(kWork0), source, source};
         (texture ? feed_texture_frames : feed_fixed_frames)
             .fetch_add(1, std::memory_order_relaxed);
         // v6_exposure_scale's own cbuffer view: dwords 0..6.
@@ -3944,10 +4004,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
             height};
         if (texture) {
           const SampledInputScope sampled_exposure(cmd, exposure);
-          dispatch(kExposureScale, feed_views, {views[kScale], feature.commit_view},
+          dispatch(kExposureScale, feed_views, {scratch_view(kScale), feature.commit_view},
                    feed_constants, 7, 1, 1);
         } else {
-          dispatch(kExposureScale, feed_views, {views[kScale], feature.commit_view},
+          dispatch(kExposureScale, feed_views, {scratch_view(kScale), feature.commit_view},
                    feed_constants, 7, 1, 1);
         }
       }
@@ -3955,7 +4015,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       barrier(feature.commit, resource_usage::unordered_access,
               resource_usage::unordered_access);
       transition(kScale, resource_usage::shader_resource);
-      SampleScale(cmd, api_device, images[kScale], workset->id, plan.guarded);
+      SampleScale(cmd, api_device, scratch_image(kScale), workset->id, plan.guarded);
     }
   }
 
@@ -3966,15 +4026,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // stage and resolves.  v6 passes write work_a / work_b in turn and one
   // commit follows; legacy passes write stack0 / stack1 in turn and the
   // last one writes the output.
-  NVSDK_NGX_Resource_VK proxy_vk =
-      ImageResource(views[kProxy], images[kProxy], model_size.width, model_size.height, false);
-  NVSDK_NGX_Resource_VK neural_vk =
-      ImageResource(views[kNeural], images[kNeural], model_size.width, model_size.height, true);
   NVSDK_NGX_Resource_VK compact_depth{}, compact_motion{};
   if (spatial) {
-    compact_depth = ImageResource(views[kSpatialDepth], images[kSpatialDepth],
+    compact_depth = ImageResource(scratch_view(kSpatialDepth), scratch_image(kSpatialDepth),
         model_size.width, model_size.height, false, VK_FORMAT_R32_SFLOAT);
-    compact_motion = ImageResource(views[kSpatialMotion], images[kSpatialMotion],
+    compact_motion = ImageResource(scratch_view(kSpatialMotion), scratch_image(kSpatialMotion),
         model_size.width, model_size.height, false, VK_FORMAT_R16G16B16A16_SFLOAT);
   }
   const bool mask_uses_estimated_depth = input.vulkan_present_route
@@ -3993,8 +4049,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       && depth_info.Width != 0 && depth_info.Height != 0
       && depth_base_x <= depth_info.Width && render_width <= depth_info.Width - depth_base_x
       && depth_base_y <= depth_info.Height && render_height <= depth_info.Height - depth_base_y;
-  const bool control_mask_eligible = control_mask_requested && control_mask_version_supported
-      && control_mask_surface_ready;
+  const bool any_control_mask_eligible = std::ranges::any_of(control_mask_surface_ready, [](bool ready) { return ready; });
   const int32_t frame_reset = GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0);
   // Every pass of this frame resets against the same epoch (ProcessInline).
   const uint64_t chain_reset_epoch = history_reset_epoch.load(std::memory_order_relaxed);
@@ -4005,15 +4060,13 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       || motion_info.Format == VK_FORMAT_R16G16_UNORM
       || motion_info.Format == VK_FORMAT_R16G16B16A16_SFLOAT
       || motion_info.Format == VK_FORMAT_R32G32B32A32_SFLOAT;
-  const float mask_motion_scale_x = motion_scale_x * motion_scale_x_multiplier.load()
-      * static_cast<float>(model_size.width) / static_cast<float>(std::max(motion_width, 1u));
-  const float mask_motion_scale_y = motion_scale_y * motion_scale_y_multiplier.load()
-      * static_cast<float>(model_size.height) / static_cast<float>(std::max(motion_height, 1u));
+  const float scaled_motion_x = motion_scale_x * motion_scale_x_multiplier.load();
+  const float scaled_motion_y = motion_scale_y * motion_scale_y_multiplier.load();
   const bool control_mask_motion_usable = control_mask_motion_format
       && motion_info.ImageView != 0 && motion_info.Image != 0
       && motion_info.SubresourceRange.layerCount == 1
       && motion_width != 0 && motion_height != 0 && !motion_window.outside
-      && std::isfinite(mask_motion_scale_x) && std::isfinite(mask_motion_scale_y);
+      && std::isfinite(scaled_motion_x) && std::isfinite(scaled_motion_y);
   const bool temporal_look_requested = std::ranges::any_of(std::span{result_settings}.first(passes),
       [](const look::Settings& settings) { return settings.accumulation != look::AccumulationMode::OFF; });
   const VkQueue look_queue = (!temporal_look_requested ? VK_NULL_HANDLE : spatial ? spatial_queue
@@ -4090,7 +4143,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     }
     const bool depth_usable = depth_rule && control_mask_depth_usable
         && (!mask_uses_estimated_depth || estimated_depth_ready);
+    const float mask_motion_scale_x = scaled_motion_x
+        * static_cast<float>(model_size.width) / static_cast<float>(std::max(motion_width, 1u));
+    const float mask_motion_scale_y = scaled_motion_y
+        * static_cast<float>(model_size.height) / static_cast<float>(std::max(motion_height, 1u));
     const bool motion_usable = mask_parameters.motion_enabled && control_mask_motion_usable
+        && std::isfinite(mask_motion_scale_x) && std::isfinite(mask_motion_scale_y)
         && std::isfinite(mask_parameters.motion_start) && std::isfinite(mask_parameters.motion_end)
         && mask_parameters.motion_start >= 0.f && mask_parameters.motion_end <= 256.f
         && mask_parameters.motion_end > mask_parameters.motion_start;
@@ -4112,7 +4170,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     transition(kControlMask, resource_usage::unordered_access);
     uint32_t range_pass = 0;
     if (estimated_depth_ready && !depth_range_recorded) {
-      if (workset->state[kControlMaskDepthRange] != resource_usage::unordered_access) {
+      if (scratch_state(kControlMaskDepthRange) != resource_usage::unordered_access) {
         transition(kControlMaskDepthRange, resource_usage::unordered_access);
       }
       const auto& prior = workset->control_mask_depth_frame;
@@ -4135,13 +4193,13 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         mask_parameters.motion_start, mask_parameters.motion_end, range_pass, 0u, depth_frame.PackedView()};
     // Disabled inputs bind an existing sampled image and are never loaded.
     const resource_view depth_view = (depth_usable
-        ? resource_view{reinterpret_cast<uint64_t>(depth_info.ImageView)} : views[kOriginal]);
+        ? resource_view{reinterpret_cast<uint64_t>(depth_info.ImageView)} : scratch_view(kOriginal));
     const resource_view motion_view = (motion_usable
-        ? resource_view{reinterpret_cast<uint64_t>(motion_info.ImageView)} : views[kOriginal]);
+        ? resource_view{reinterpret_cast<uint64_t>(motion_info.ImageView)} : scratch_view(kOriginal));
     RecordControlMaskDispatch(cmd, depth_usable ? depth : nullptr, motion_usable ? motion : nullptr,
-                              depth_view, motion_view, views[kControlMask], constants,
-                              estimated_depth_ready ? images[kControlMaskDepthRange] : resource{},
-                              estimated_depth_ready ? views[kControlMaskDepthRange] : resource_view{});
+                              depth_view, motion_view, scratch_view(kControlMask), constants,
+                              estimated_depth_ready ? scratch_image(kControlMaskDepthRange) : resource{},
+                              estimated_depth_ready ? scratch_view(kControlMaskDepthRange) : resource_view{});
     transition(kControlMask, resource_usage::shader_resource);
   };
   // kOriginal is the clean, cropped color for this actual stage. The
@@ -4149,7 +4207,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // preserves the meaning of every layer's effective mask at the tail.
   bool chain_exit = look_chain_exit_experiment.load(std::memory_order_relaxed)
       && look_compose.handle != 0 && !look_chain_exit_failed && passes == stack && passes >= 2
-      && look_queue != VK_NULL_HANDLE && !control_mask_eligible
+      && look_queue != VK_NULL_HANDLE && !any_control_mask_eligible
       && result_settings[0].accumulation != look::AccumulationMode::OFF;
   for (uint32_t pass = 0; chain_exit && pass < passes; ++pass) {
     chain_exit = result_shapes[pass]
@@ -4203,7 +4261,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       }
       if (fresh_look_source && look_source.discontinuity) history.state.Invalidate();
     }
-    if (!look_shape) return views[kNeural];
+    if (!look_shape) return scratch_view(kNeural);
     const look::Frame look_frame{.nr_width = look_width, .nr_height = look_height,
         .full_width = width, .full_height = height, .reference_linear = hdr_mode != 0,
         .estimated_confidence = visibility.handle != 0};
@@ -4305,9 +4363,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       candidate = history.state.timeline.Prepare(layout, feature.ngx.look_source.pair,
           look::AccumulationOperation::OBSERVE, look_origin, look_settings.accumulation_ms);
     }
-    resource_view motion_view = views[kOriginal];
-    resource_view history_views[]{views[kLookScratch], views[kLookScratch]};
-    resource_view tags[]{views[kLookTagScratch], views[kLookTagScratch]};
+    resource_view motion_view = scratch_view(kOriginal);
+    resource_view history_views[]{scratch_view(kLookScratch), scratch_view(kLookScratch)};
+    resource_view tags[]{scratch_view(kLookTagScratch), scratch_view(kLookTagScratch)};
     look::AccumulationDispatch accumulation;
     if (candidate) {
       look_delivery->statuses[group.begin + pass] = look::CandidateStatus(*candidate);
@@ -4318,7 +4376,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       history_views[1] = read_half.view;
       tags[0] = write_half.tag_view;
       tags[1] = read_half.tag_view;
-      motion_view = (spatial ? views[kSpatialMotion] : resource_view{reinterpret_cast<uint64_t>(motion_info.ImageView)});
+      motion_view = (spatial ? scratch_view(kSpatialMotion) : resource_view{reinterpret_cast<uint64_t>(motion_info.ImageView)});
       accumulation = {.mode = look_settings.accumulation, .read_version = candidate->read_version,
           .write_version = candidate->write_version, .weight = candidate->history_weight,
           .reference_white = white, .sampled_mask = mask_bound,
@@ -4335,13 +4393,13 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (look_bands) {
       for (const Surface band : {kBandA, kBandB, kBandMaxA, kBandMaxB}) transition(band, resource_usage::unordered_access);
     }
-    const resource_view look_sampled[]{views[ref], endpoint && hdr_mode != 0 ? scale_view : views[kProxy],
-        views[endpoint ? kChainRaw : kNeural], views[ref], motion_view};
-    const resource_view extra_sampled[]{visibility.handle != 0 ? visibility : views[kOriginal],
-        mask_bound && candidate ? views[kControlMask] : views[kOriginal]};
-    const resource_view look_storage[]{endpoint ? output_view : views[kLookOutput], views[look_bands ? kBandA : kLookOutput],
-        views[look_bands ? kBandB : kLookOutput], views[look_bands ? kBandMaxA : kLookOutput],
-        views[look_bands ? kBandMaxB : kLookOutput]};
+    const resource_view look_sampled[]{scratch_view(ref), endpoint && hdr_mode != 0 ? scale_view : scratch_view(kProxy),
+        scratch_view(endpoint ? kChainRaw : kNeural), scratch_view(ref), motion_view};
+    const resource_view extra_sampled[]{visibility.handle != 0 ? visibility : scratch_view(kOriginal),
+        mask_bound && candidate ? scratch_view(kControlMask) : scratch_view(kOriginal)};
+    const resource_view look_storage[]{endpoint ? output_view : scratch_view(kLookOutput), scratch_view(look_bands ? kBandA : kLookOutput),
+        scratch_view(look_bands ? kBandB : kLookOutput), scratch_view(look_bands ? kBandMaxA : kLookOutput),
+        scratch_view(look_bands ? kBandMaxB : kLookOutput)};
     const auto look_dispatch = [&](reshade::api::pipeline program, const look::Constants& values, uint32_t x, uint32_t y) {
       const auto sampled = descriptor_type::texture_shader_resource_view;
       const auto storage = descriptor_type::texture_unordered_access_view;
@@ -4393,9 +4451,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     }
     look_dispatch(look_compose, compose, look_groups_x, look_groups_y);
     transition(kLookOutput, resource_usage::shader_resource);
-    return views[kLookOutput];
+    return scratch_view(kLookOutput);
   };
   for (uint32_t pass = 0; pass < passes; ++pass) {
+    select_grid(pass);
+    constants.proxy_size[0] = constants.neural_size[0] = model_size.width;
+    constants.proxy_size[1] = constants.neural_size[1] = model_size.height;
     const look::Settings& look_settings = result_settings[pass];
     const bool look_shape = result_shapes[pass];
     const bool look_bands = result_bands[pass];
@@ -4412,7 +4473,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       // exactly, keeping the ping-pong parity of later passes.
       transition(ref, resource_usage::copy_source);
       transition(write, resource_usage::copy_dest);
-      cmd->copy_texture_region(images[ref], 0, nullptr, images[write], 0, nullptr);
+      cmd->copy_texture_region(scratch_image(ref), 0, nullptr, scratch_image(write), 0, nullptr);
       // The HDR commit can still sample the original after a zero-strength pass.
       transition(ref, resource_usage::shader_resource);
       transition(write, resource_usage::shader_resource);
@@ -4422,7 +4483,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     // t3; the encode reads neither the proxy it writes nor the neural image).
     transition(ref, resource_usage::shader_resource);
     transition(kProxy, resource_usage::unordered_access);
-    const resource_view ref_only[4] = {views[ref], views[ref], views[ref], views[ref]};
+    const resource_view ref_only[4] = {scratch_view(ref), scratch_view(ref), scratch_view(ref), scratch_view(ref)};
     if (hdr_mode == 0) {
       constants.transfer_strength = final_transfer;
       constants.color_strength = final_color;
@@ -4430,12 +4491,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         auto encode = SpatialCodecConstants{constants, spatial_axes};
         encode.codec.size[0] = model_size.width;
         encode.codec.size[1] = model_size.height;
-        dispatch(kSpatialEncode, ref_only, {views[kProxy]}, &encode, 28, model_groups_x, model_groups_y);
+        dispatch(kSpatialEncode, ref_only, {scratch_view(kProxy)}, &encode, 28, model_groups_x, model_groups_y);
       } else {
         auto encode = constants;
         encode.size[0] = model_size.width;
         encode.size[1] = model_size.height;
-        dispatch(kLegacyEncode, ref_only, {views[kProxy]}, &encode, 20, model_groups_x, model_groups_y);
+        dispatch(kLegacyEncode, ref_only, {scratch_view(kProxy)}, &encode, 20, model_groups_x, model_groups_y);
       }
     } else {
       const V6CodecConstants encode = MakeV6Constants(
@@ -4443,8 +4504,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
           model_size.width, model_size.height, model_size.width, model_size.height,
           frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding, v6_dark_gate,
           0.f);
-      const resource_view encode_views[4] = {views[ref], views[ref], views[ref], scale_view};
-      dispatch(kEncodeV6, encode_views, {views[kProxy]}, &encode, 28, model_groups_x, model_groups_y);
+      const resource_view encode_views[4] = {scratch_view(ref), scratch_view(ref), scratch_view(ref), scale_view};
+      dispatch(kEncodeV6, encode_views, {scratch_view(kProxy)}, &encode, 28, model_groups_x, model_groups_y);
     }
     transition(kProxy, resource_usage::shader_resource);
     transition(kNeural, resource_usage::unordered_access);
@@ -4455,10 +4516,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     NVSDK_NGX_Resource_VK control_mask_vk{};
     const ControlMaskParameters mask_parameters =
         ResolveControlMaskParameters(pass);
-    bool pass_control_mask_eligible = control_mask_eligible;
+    const bool pass_control_mask_eligible = control_mask_surface_ready[pass];
     if (pass_control_mask_eligible) {
       dispatch_control_mask(mask_parameters);
-      control_mask_vk = ImageResource(views[kControlMask], images[kControlMask], model_size.width, model_size.height, false,
+      control_mask_vk = ImageResource(scratch_view(kControlMask), scratch_image(kControlMask), model_size.width, model_size.height, false,
                                       VK_FORMAT_R8G8B8A8_UNORM);
       SetControlMaskParameters(nr, &control_mask_vk, model_size.width, model_size.height, mask_parameters.blend_mode);
       slot.control_mask_bound = true;
@@ -4470,6 +4531,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       SetControlMaskParameters(nr, nullptr, 0, 0, 0);
       slot.control_mask_bound = false;
     }
+    auto proxy_vk = ImageResource(scratch_view(kProxy), scratch_image(kProxy), model_size.width, model_size.height, false);
+    auto neural_vk = ImageResource(scratch_view(kNeural), scratch_image(kNeural), model_size.width, model_size.height, true);
     nr->Set("DLSSNR.Color", static_cast<void*>(&proxy_vk));
     nr->Set("DLSSNR.Output", static_cast<void*>(&neural_vk));
     nr->Set("DLSSNR.MVec", static_cast<void*>(spatial ? &compact_motion : motion));
@@ -4574,8 +4637,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     // 5. The pass's resolve: legacy into the next stack surface or, on the
     // last pass, straight into the DLSS output (GENERAL, bound as storage);
     // v6 into work_a / work_b.
-    const resource_view resolve_views[4] = {views[ref], views[kProxy], neural_view,
-                                            hdr_mode != 0 ? scale_view : views[ref]};
+    const resource_view resolve_views[4] = {scratch_view(ref), scratch_view(kProxy), neural_view,
+                                            hdr_mode != 0 ? scale_view : scratch_view(ref)};
     if (!to_output) transition(write, resource_usage::unordered_access);
     if (hdr_mode == 0) {
       constants.source_base[0] = (to_output && !chain_exit ? output_x : 0);
@@ -4589,7 +4652,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         decode.codec.proxy_size[1] = decode.codec.neural_size[1] = model_size.height;
         dispatch(kSpatialDecode, resolve_views, {output_view}, &decode, 28, groups_x, groups_y);
       } else {
-        const auto resolve_target = (to_output ? (chain_exit ? views[kChainRaw] : output_view) : views[write]);
+        const auto resolve_target = (to_output ? (chain_exit ? scratch_view(kChainRaw) : output_view) : scratch_view(write));
         dispatch(kLegacyDecode, resolve_views, {resolve_target},
                  &constants, 20, groups_x, groups_y, final_visibility);
       }
@@ -4599,7 +4662,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
           model_size.width, model_size.height, model_size.width, model_size.height,
           frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding,
           v6_dark_gate, chroma_clamp_stops.load(std::memory_order_relaxed), brightness);
-      dispatch(kResolveV6, resolve_views, {views[write]}, &resolve, 28, groups_x, groups_y);
+      dispatch(kResolveV6, resolve_views, {scratch_view(write)}, &resolve, 28, groups_x, groups_y);
     }
     if (!to_output) transition(write, resource_usage::shader_resource);
   }
@@ -4621,8 +4684,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding, v6_dark_gate,
         0.f, brightness);
     commit.estimated_visibility = (visibility.handle != 0 ? 1u : 0u);
-    const resource_view commit_views[4] = {views[final_surface], views[kWork0], scale_view,
-                                           views[kWork0]};
+    const resource_view commit_views[4] = {scratch_view(final_surface), scratch_view(kWork0), scale_view,
+                                           scratch_view(kWork0)};
     transition(kBlockMean, resource_usage::unordered_access);
     // A frame without the pedestal removal skips the reduce: the commit's
     // PedestalGate 0 multiplies the block means by zero.
@@ -4633,12 +4696,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
           *workset, width, height, width, height, 0, 0, width, height, width, height,
           frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding,
           v6_dark_gate, chroma_clamp_stops.load(std::memory_order_relaxed));
-      dispatch(kPedestalReduce, commit_views, {views[kBlockMean]}, &reduce, 28,
+      dispatch(kPedestalReduce, commit_views, {scratch_view(kBlockMean)}, &reduce, 28,
                (width + 31) / 32, (height + 31) / 32);
       transition(kBlockMean, resource_usage::unordered_access);
     }
     dispatch(feed != FeedSource::kV1 ? kCommitExposure : kCommit, commit_views,
-             {chain_exit ? views[kChainRaw] : output_view, views[kBlockMean]}, &commit, 28, groups_x, groups_y, visibility);
+             {chain_exit ? scratch_view(kChainRaw) : output_view, scratch_view(kBlockMean)}, &commit, 28, groups_x, groups_y, visibility);
   }
   if (chain_exit) {
     transition(kOriginal, resource_usage::shader_resource);
@@ -4649,7 +4712,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (sr_output_marker.after_nr) {
       barrier(output_image, resource_usage::unordered_access, resource_usage::unordered_access);
       transition(kOriginal, resource_usage::shader_resource);
-      RecordSrMarker(cmd, views[kOriginal], out.ImageView,
+      RecordSrMarker(cmd, scratch_view(kOriginal), out.ImageView,
                      GetFloat(parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.f));
     }
     ++sr_output_marker.copies;

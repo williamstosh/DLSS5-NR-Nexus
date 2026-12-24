@@ -2442,7 +2442,7 @@ inline constexpr Translation kDe[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "Der Stage-Planer hat die angeforderte Kette abgelehnt; plan_reason prüfen"},
     {"Plan does not describe contiguous effective stage groups", "Der Plan beschreibt keine zusammenhängenden effektiven Stage-Gruppen"},
     {"Active resolution mode or scale is invalid", "Der aktive Auflösungsmodus oder Skalierungswert ist ungültig"},
-    {"Vulkan retains inherited resolution only", "Vulkan behält ausschließlich die geerbte Auflösung bei"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan unterstützt für NR-Durchläufe kein Folgen der Eingabe."},
     {"This stage group cannot execute different working sizes", "Diese Stage-Gruppe kann keine unterschiedlichen Arbeitsauflösungen ausführen"},
     {"Current stage dimensions are required to compare working sizes", "Zum Vergleichen der Arbeitsauflösungen werden die aktuellen Stage-Abmessungen benötigt"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "Unabhängige Größen bei gewöhnlichem Present erfordern eine ausdrücklich bestätigte FG-Off-Erklärung"},

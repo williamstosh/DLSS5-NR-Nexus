@@ -2442,7 +2442,7 @@ inline constexpr Translation kFr[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "Le planificateur d’étapes a rejeté la chaîne demandée ; vérifiez plan_reason"},
     {"Plan does not describe contiguous effective stage groups", "Le plan ne décrit pas de groupes d’étapes effectifs et contigus"},
     {"Active resolution mode or scale is invalid", "Le mode de résolution ou l’échelle active est invalide"},
-    {"Vulkan retains inherited resolution only", "Vulkan conserve uniquement la résolution héritée"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan ne prend pas en charge le suivi de l’entrée pour les passes NR."},
     {"This stage group cannot execute different working sizes", "Ce groupe d’étapes ne peut pas exécuter des tailles de travail différentes"},
     {"Current stage dimensions are required to compare working sizes", "Les dimensions actuelles des étapes sont nécessaires pour comparer les tailles de travail"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "Les tailles indépendantes en Present ordinaire exigent une déclaration explicite et réussie de FG Off"},

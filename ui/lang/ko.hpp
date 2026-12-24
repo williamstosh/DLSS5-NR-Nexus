@@ -2442,7 +2442,7 @@ inline constexpr Translation kKo[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "단계 플래너가 요청된 체인을 거부했습니다. plan_reason을 확인하세요"},
     {"Plan does not describe contiguous effective stage groups", "계획이 연속된 유효 단계 그룹을 설명하지 않습니다"},
     {"Active resolution mode or scale is invalid", "활성 해상도 모드 또는 배율이 유효하지 않습니다"},
-    {"Vulkan retains inherited resolution only", "Vulkan은 상속된 해상도만 유지합니다"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan은 NR 패스에서 입력 따르기를 지원하지 않습니다."},
     {"This stage group cannot execute different working sizes", "이 단계 그룹은 서로 다른 작업 해상도를 실행할 수 없습니다"},
     {"Current stage dimensions are required to compare working sizes", "작업 해상도를 비교하려면 현재 단계 크기가 필요합니다"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "일반 Present에서 독립 해상도를 사용하려면 FG Off가 명시적으로 확인되어야 합니다"},

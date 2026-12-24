@@ -19,7 +19,7 @@ param(
     [string]$LookChainReplayInput,
     [string]$LookChainReplayRois,
     [ValidateSet('Images','Timing')][string]$LookChainReplayMode = 'Images',
-    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor','present-fx','sr-runtime-vk','sr-provider-vk','sr-xess-provider-vk')][string]$VulkanCase,
+    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor','present-fx','uniform-cost','sr-runtime-vk','sr-provider-vk','sr-xess-provider-vk')][string]$VulkanCase,
     [switch]$VulkanNativeNgx,
     [string]$VulkanFfxDirectory,
     [string]$NativeNgxProjectIdPath,
@@ -205,7 +205,7 @@ if ($VulkanCase -and $Suite -notcontains 'vulkan-control-mask') { throw '-Vulkan
 if ($VulkanNativeNgx -and $Suite -notcontains 'vulkan-control-mask') { throw '-VulkanNativeNgx requires -Suite vulkan-control-mask (or all).' }
 if ($VulkanNativeNgx -and $SoftwareOnly) { throw '-VulkanNativeNgx requires a native Vulkan GPU.' }
 $vulkanSr = $vulkanXess -or $VulkanCase -in @('sr-runtime-vk','sr-provider-vk')
-if ($vulkanSr -and -not $VulkanNativeNgx) { throw "$VulkanCase requires -VulkanNativeNgx." }
+if (($vulkanSr -or $VulkanCase -eq 'uniform-cost') -and -not $VulkanNativeNgx) { throw "$VulkanCase requires -VulkanNativeNgx." }
 $vkProviderInputs = @()
 if ($vulkanXess) { $vkProviderInputs += $NativeXessSrRuntimePath }
 if ($VulkanCase -eq 'sr-provider-vk') {
@@ -997,7 +997,7 @@ foreach ($item in $Suite) {
             $depthShader = Join-Path $SourceRoot 'shaders/bridge_depth.cs_5_0.hlsl'
             Invoke-TestProcess $exe $directory 'test' @($depthShader, (Join-Path $SourceRoot 'shaders/bridge_motion.cs_5_0.hlsl'))
         } elseif ($item -eq 'vulkan-control-mask' -and $VulkanCase) {
-            if (-not $vulkanSr) { Invoke-TestProcess $exe $directory $VulkanCase @("--$VulkanCase") }
+            if (-not $vulkanSr -and $VulkanCase -ne 'uniform-cost') { Invoke-TestProcess $exe $directory $VulkanCase @("--$VulkanCase") }
         } elseif ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
             Invoke-TestProcess $exe $directory 'test' @($HostGuiShaderDirectory)
         } else {
@@ -1047,7 +1047,17 @@ foreach ($item in $Suite) {
                 $runtimeInputs | ForEach-Object {
                     @{ path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash }
                 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'native-ngx-runtime-inputs.json') -Encoding utf8
-                Invoke-TestProcess $exe $directory $case @("--$case", $NativeNgxProjectIdPath) -TimeoutMilliseconds 90000
+                if ($VulkanCase -eq 'uniform-cost') {
+                    # Each measurement restarts the same public SDK fixture to keep
+                    # model/geometry creation outside the warmed timestamp interval.
+                    foreach ($arm in @('100','75','67','100')) {
+                        $label = "native-ngx-uniform-$arm"
+                        if (Test-Path -LiteralPath (Join-Path $directory "$label.stdout.log")) { $label += '-return' }
+                        Invoke-TestProcess $exe $directory $label @("--native-ngx-uniform-$arm", $NativeNgxProjectIdPath) -TimeoutMilliseconds 90000
+                    }
+                } else {
+                    Invoke-TestProcess $exe $directory $case @("--$case", $NativeNgxProjectIdPath) -TimeoutMilliseconds 90000
+                }
             } finally {
                 foreach ($inputLink in $vkProviderLinks) {
                     Remove-TestReadOnlyInputLink -Directory $directory -Path $inputLink

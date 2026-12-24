@@ -2442,7 +2442,7 @@ inline constexpr Translation kSl[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "Načrtovalnik stopenj je zavrnil zahtevano verigo; preverite plan_reason"},
     {"Plan does not describe contiguous effective stage groups", "Načrt ne opisuje sklenjenih učinkovitih skupin stopenj"},
     {"Active resolution mode or scale is invalid", "Aktivni način ločljivosti ali merilo ni veljavno"},
-    {"Vulkan retains inherited resolution only", "Vulkan ohrani samo podedovano ločljivost"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan za prehode NR ne podpira sledenja vhodu."},
     {"This stage group cannot execute different working sizes", "Ta skupina stopenj ne more izvajati različnih delovnih ločljivosti"},
     {"Current stage dimensions are required to compare working sizes", "Za primerjavo delovnih ločljivosti so potrebne trenutne dimenzije stopenj"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "Neodvisne ločljivosti pri običajnem Present zahtevajo izrecno potrjeno izjavo FG Off"},

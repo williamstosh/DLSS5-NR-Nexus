@@ -2442,7 +2442,7 @@ inline constexpr Translation kJa[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "ステージプランナーが要求されたチェーンを拒否しました。plan_reason を確認してください"},
     {"Plan does not describe contiguous effective stage groups", "プランは連続した有効ステージグループを表していません"},
     {"Active resolution mode or scale is invalid", "現在の解像度モードまたはスケールが無効です"},
-    {"Vulkan retains inherited resolution only", "Vulkan では継承解像度のみ使用できます"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan では NR パスの入力追従はサポートされていません。"},
     {"This stage group cannot execute different working sizes", "このステージグループでは異なる作業解像度を実行できません"},
     {"Current stage dimensions are required to compare working sizes", "作業解像度を比較するには現在のステージ寸法が必要です"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "通常の Present で独立解像度を使うには、FG Off の明示的な成功宣言が必要です"},

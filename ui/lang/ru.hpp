@@ -2442,7 +2442,7 @@ inline constexpr Translation kRu[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "Планировщик этапов отклонил запрошенную цепочку; проверьте plan_reason"},
     {"Plan does not describe contiguous effective stage groups", "План не описывает непрерывные эффективные группы этапов"},
     {"Active resolution mode or scale is invalid", "Активный режим разрешения или масштаб недопустим"},
-    {"Vulkan retains inherited resolution only", "Vulkan сохраняет только унаследованное разрешение"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan не поддерживает привязку к входному разрешению для проходов NR."},
     {"This stage group cannot execute different working sizes", "Эта группа этапов не может выполнять разные рабочие размеры"},
     {"Current stage dimensions are required to compare working sizes", "Для сравнения рабочих размеров нужны текущие размеры этапов"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "Независимые размеры в обычном Present требуют явного успешного подтверждения FG Off"},

@@ -2442,7 +2442,7 @@ inline constexpr Translation kIt[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "Il pianificatore degli stage ha rifiutato la catena richiesta; controllare plan_reason"},
     {"Plan does not describe contiguous effective stage groups", "Il piano non descrive gruppi di stage effettivi e contigui"},
     {"Active resolution mode or scale is invalid", "La modalità di risoluzione o la scala attiva non è valida"},
-    {"Vulkan retains inherited resolution only", "Vulkan mantiene solo la risoluzione ereditata"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan non supporta la modalità Segui input per i passaggi NR."},
     {"This stage group cannot execute different working sizes", "Questo gruppo di stage non può eseguire dimensioni di lavoro diverse"},
     {"Current stage dimensions are required to compare working sizes", "Per confrontare le dimensioni di lavoro sono necessarie le dimensioni attuali degli stage"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "Le dimensioni indipendenti nel Present ordinario richiedono una dichiarazione esplicita e riuscita di FG Off"},

@@ -2442,7 +2442,7 @@ inline constexpr Translation kEs[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "El planificador de etapas rechazó la cadena solicitada; consulta plan_reason"},
     {"Plan does not describe contiguous effective stage groups", "El plan no describe grupos de etapas efectivos y contiguos"},
     {"Active resolution mode or scale is invalid", "El modo de resolución o la escala activos no son válidos"},
-    {"Vulkan retains inherited resolution only", "Vulkan solo conserva la resolución heredada"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan no admite seguir la entrada en los pases de NR."},
     {"This stage group cannot execute different working sizes", "Este grupo de etapas no puede ejecutar distintos tamaños de trabajo"},
     {"Current stage dimensions are required to compare working sizes", "Se necesitan las dimensiones actuales de las etapas para comparar los tamaños de trabajo"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "Los tamaños independientes en Present normal requieren una declaración explícita y satisfactoria de FG Off"},

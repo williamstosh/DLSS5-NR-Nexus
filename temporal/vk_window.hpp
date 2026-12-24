@@ -680,7 +680,8 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       .main_resolution = {.follow_input = nr_follow_input_res.load(), .scale = nr_resolution_scale.load()},
       .mode = capability::GeometryMode::EXECUTION, .vulkan_present_route = true};
   for (uint32_t pass = 1; pass < plan.pass_count; ++pass) {
-    capability.resolutions[pass - 1].mode = pass_resolution_mode[pass - 1].load();
+    capability.resolutions[pass - 1] = {.mode = pass_resolution_mode[pass - 1].load(),
+                                          .scale = pass_resolution_scale[pass - 1].load()};
   }
   const bool estimated_visibility = (guide_mask & 1u) != 0 && guides.confidence != VK_NULL_HANDLE
                                     && guides.confidence_view != VK_NULL_HANDLE;

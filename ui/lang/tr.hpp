@@ -2442,7 +2442,7 @@ inline constexpr Translation kTr[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "Aşama planlayıcısı istenen zinciri reddetti; plan_reason değerini inceleyin"},
     {"Plan does not describe contiguous effective stage groups", "Plan, bitişik etkin aşama gruplarını tanımlamıyor"},
     {"Active resolution mode or scale is invalid", "Etkin çözünürlük modu veya ölçek geçersiz"},
-    {"Vulkan retains inherited resolution only", "Vulkan yalnızca devralınan çözünürlüğü korur"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan, NR geçişlerinde girdiyi takip etmeyi desteklemez."},
     {"This stage group cannot execute different working sizes", "Bu aşama grubu farklı çalışma boyutlarını yürütemez"},
     {"Current stage dimensions are required to compare working sizes", "Çalışma boyutlarını karşılaştırmak için geçerli aşama boyutları gerekir"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "Olağan Present yolunda bağımsız boyutlar için FG Off durumunun açıkça ve başarıyla bildirilmesi gerekir"},

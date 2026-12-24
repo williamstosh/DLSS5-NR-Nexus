@@ -191,16 +191,41 @@ int main() {
   const auto legacy = capability::EvaluateGroup(vulkan, 0);
   check(legacy.decision.CanSubmit() && legacy.working_sizes == inherited.working_sizes,
         "Vulkan preserves full-size execution for a saved Follow Input request");
-  vulkan.main_resolution = {.follow_input = false, .scale = 1.f};
-  vulkan.resolutions[0] = {.mode = 2, .scale = 1.f};
+  vulkan.main_resolution = {.follow_input = false, .scale = .75f};
+  vulkan.resolutions[0] = {.mode = 2, .scale = .5f};
+  for (const auto mode : {capability::GeometryMode::PREVIEW, capability::GeometryMode::EXECUTION}) {
+    for (const auto stage_kind : {stage::Stage::UPSCALED, stage::Stage::PRESENT}) {
+      auto independent = vulkan;
+      independent.mode = mode;
+      independent.vulkan_present_route = true;
+      independent.geometry[static_cast<unsigned>(stage_kind)] = {.reference_width = 3840, .reference_height = 2160};
+      independent.plan = stage::Build({.pass_count = 2, .hook_point = stage_kind == stage::Stage::PRESENT ? 2u : 0u});
+      const auto pair = capability::Query(independent);
+      check(pair.CanSubmit() && pair.groups[0].independent_sizes_allowed
+                && pair.working_sizes[0] == capability::Size{2880, 1620}
+                && pair.working_sizes[1] == capability::Size{1920, 1080},
+            "Vulkan two manual passes resolve independently from the full output reference");
+      independent.plan = stage::Build({.pass_count = 4, .hook_point = stage_kind == stage::Stage::PRESENT ? 2u : 0u});
+      independent.resolutions[1] = {.mode = 0};
+      independent.resolutions[2] = {.mode = 2, .scale = .625f};
+      const auto four = capability::Query(independent);
+      check(four.CanSubmit() && four.working_sizes[0] == capability::Size{2880, 1620}
+                && four.working_sizes[1] == capability::Size{1920, 1080}
+                && four.working_sizes[2] == four.working_sizes[0]
+                && four.working_sizes[3] == capability::Size{2400, 1350},
+            "Vulkan four-pass manual grids retain Pass 1 inheritance and independent full references");
+      independent.resolutions[1] = {.mode = 1};
+      const auto unsupported = capability::Query(independent).configuration;
+      check(unsupported.reason == capability::Reason::INDEPENDENT_MODE_UNSUPPORTED && unsupported.pass == 2,
+            "Vulkan still rejects an active per-pass Follow Input request");
+    }
+  }
   vulkan.mode = capability::GeometryMode::PREVIEW;
-  const auto blocked_preview = capability::Query(vulkan).configuration;
-  vulkan.mode = capability::GeometryMode::EXECUTION;
-  const auto blocked_execution = capability::EvaluateGroup(vulkan, 0).decision;
-  check(blocked_preview.reason == capability::Reason::INDEPENDENT_MODE_UNSUPPORTED
-            && blocked_preview.reason == blocked_execution.reason
-            && blocked_preview.pass == 1 && blocked_execution.pass == 1,
-        "Vulkan rejects an active independent mode even when it requests the same grid");
+  vulkan.plan = stage::Build({.pass_count = 2, .hook_point = 1});
+  check(capability::Query(vulkan).configuration.reason == capability::Reason::BACKEND_UNSUPPORTED,
+        "Vulkan manual sizes do not permit Render");
+  vulkan.plan = stage::Build({.pass_count = 2, .stages = {3u}});
+  check(!capability::Query(vulkan).CanSubmit(), "Vulkan manual sizes do not permit mixed stages");
 
   capability::Input streamline{
       .api = capability::Api::DX12,

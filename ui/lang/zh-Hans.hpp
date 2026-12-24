@@ -2445,7 +2445,7 @@ inline constexpr Translation kZhHans[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "阶段规划器拒绝了请求的链；请检查 plan_reason"},
     {"Plan does not describe contiguous effective stage groups", "计划未描述连续的有效阶段组"},
     {"Active resolution mode or scale is invalid", "当前分辨率模式或比例无效"},
-    {"Vulkan retains inherited resolution only", "Vulkan 仅保留继承分辨率"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan 的 NR 各层不支持跟随输入。"},
     {"This stage group cannot execute different working sizes", "此阶段组无法执行不同的工作分辨率"},
     {"Current stage dimensions are required to compare working sizes", "比较工作分辨率需要当前阶段尺寸"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "普通呈现的独立尺寸需要明确且成功声明 FG Off"},

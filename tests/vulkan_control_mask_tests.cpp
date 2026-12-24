@@ -212,7 +212,37 @@ Buffer UploadImage(vk_test::VulkanContext& context, vk_test::CommandList& comman
   return upload;
 }
 
-void RunNativeNgx(const wchar_t* project_id_path) {
+struct NativeUniformMeasurement {
+  PFN_vkCmdWriteTimestamp write_timestamp = nullptr;
+  VkQueryPool query = VK_NULL_HANDLE;
+  capability::Size grid;
+  bool evaluated = false;
+};
+
+NativeUniformMeasurement* native_uniform_measurement = nullptr;
+
+// Mark the real SDK callback boundary on the same physical command buffer
+// as the production encoder and resolver.
+NVSDK_NGX_Result NVSDK_CONV MeasureNativeUniformEvaluate(
+    VkCommandBuffer command_buffer, const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback callback) {
+  auto& measurement = *native_uniform_measurement;
+  Check(!measurement.evaluated, "exactly one Feature 18 Evaluate per measured frame");
+  const auto size = capability::Size{addon::GetUInt(parameters, "DLSSNR.InputWidth"),
+                                      addon::GetUInt(parameters, "DLSSNR.InputHeight")};
+  const auto output = capability::Size{addon::GetUInt(parameters, "DLSSNR.OutputWidth"),
+                                        addon::GetUInt(parameters, "DLSSNR.OutputHeight")};
+  Check(size == measurement.grid && output == size, "real NGX receives the requested model grid");
+  measurement.write_timestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, measurement.query, 1);
+  const auto result = native_real_evaluate(command_buffer, handle, parameters, callback);
+  measurement.write_timestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, measurement.query, 2);
+  Check(NVSDK_NGX_SUCCEED(result), "real measured Feature 18 Evaluate succeeds");
+  measurement.evaluated = true;
+  return result;
+}
+
+void RunNativeNgx(const wchar_t* project_id_path, float uniform_scale = 0.f) {
+  const bool cost = uniform_scale > 0.f;
   vk_test::VulkanContext context;
   vk_test::Device device(&context);
   vk_test::CommandList command_list(&context, &device);
@@ -226,6 +256,7 @@ void RunNativeNgx(const wchar_t* project_id_path) {
   reshade::api::resource_view motion_view{};
   std::vector<Buffer> uploads;
   Buffer mask_readback{};
+  VkQueryPool timestamp_query = VK_NULL_HANDLE;
   bool public_sdk_initialized = false;
   bool cleanup_done = false;
   const auto cleanup = [&] {
@@ -247,6 +278,9 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     addon::vk::OnDestroyDeviceContext(&device);
     for (Buffer& buffer : uploads) DestroyBuffer(context, &buffer);
     DestroyBuffer(context, &mask_readback);
+    if (timestamp_query != VK_NULL_HANDLE) {
+      context.DeviceProc<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, timestamp_query, nullptr);
+    }
     device.destroy_resource_view(motion_view);
     device.destroy_resource_view(depth_view);
     device.destroy_resource_view(output_view);
@@ -277,7 +311,7 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     }
     addon::hooks_enabled = true;
     addon::enabled = true;
-    addon::control_mask_enabled = true;
+    addon::control_mask_enabled = !cost;
     addon::control_mask_mode = addon::kControlMaskDepthFar;
     addon::control_mask_depth_near = 0.7f;
     addon::control_mask_depth_far = 0.9f;
@@ -293,8 +327,8 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     addon::stack_passes = 1;
     addon::hook_point = addon::kHookUpscaled;
     addon::nr_follow_input_res = false;
-    addon::nr_resolution_scale = 1.f;
-    addon::preset = 1;
+    addon::nr_resolution_scale = cost ? uniform_scale : 1.f;
+    addon::preset = cost ? 2u : 1u;
     addon::intensity = 1.f;
     addon::transfer_strength = 1.f;
     addon::color_strength = 1.f;
@@ -345,16 +379,16 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     addon::direct_runtime_requirements = provider.nr_requirements;
     addon::direct_runtime_sha256 = provider.nr_sha256;
 
-    constexpr uint32_t width = 960;
-    constexpr uint32_t height = 540;
+    const uint32_t width = cost ? 3840u : 960u;
+    const uint32_t height = cost ? 2160u : 540u;
     constexpr uint32_t depth_base_x = 4;
     constexpr uint32_t depth_base_y = 6;
-    constexpr uint32_t depth_width = width + depth_base_x;
-    constexpr uint32_t depth_height = height + depth_base_y;
+    const uint32_t depth_width = width + depth_base_x;
+    const uint32_t depth_height = height + depth_base_y;
     constexpr uint32_t motion_base_x = 2;
     constexpr uint32_t motion_base_y = 4;
-    constexpr uint32_t motion_width = width + motion_base_x;
-    constexpr uint32_t motion_height = height + motion_base_y;
+    const uint32_t motion_width = width + motion_base_x;
+    const uint32_t motion_height = height + motion_base_y;
     const auto usages = reshade::api::resource_usage::shader_resource
         | reshade::api::resource_usage::unordered_access
         | reshade::api::resource_usage::copy_dest
@@ -389,6 +423,18 @@ void RunNativeNgx(const wchar_t* project_id_path) {
                                      &motion_view), "native motion view");
 
     std::vector<uint16_t> color_data(width * height * 4, 0x3c00);
+    if (cost) {
+      using DirectX::PackedVector::XMConvertFloatToHalf;
+      for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+          const size_t index = (static_cast<size_t>(y) * width + x) * 4;
+          const float checker = ((x / 29 + y / 37) & 1u) != 0 ? .6f : .15f;
+          color_data[index] = XMConvertFloatToHalf(checker + .5f * x / width);
+          color_data[index + 1] = XMConvertFloatToHalf(.15f + .7f * y / height);
+          color_data[index + 2] = XMConvertFloatToHalf(checker * .6f);
+        }
+      }
+    }
     std::vector<uint16_t> output_data(width * height * 4, 0);
     std::vector<float> depth_data(depth_width * depth_height);
     for (uint32_t y = 0; y < depth_height; ++y) {
@@ -461,6 +507,130 @@ void RunNativeNgx(const wchar_t* project_id_path) {
           "production Vulkan Feature 18 create reaches warmup maturation");
     SubmitAndWait(context);
 
+    if (cost) {
+      VkPhysicalDeviceProperties properties{};
+      context.InstanceProc<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(context.physical, &properties);
+      const auto queue_props = context.InstanceProc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+      uint32_t family_count = 0;
+      queue_props(context.physical, &family_count, nullptr);
+      std::vector<VkQueueFamilyProperties> families(family_count);
+      queue_props(context.physical, &family_count, families.data());
+      const auto bits = families.at(context.queue_family).timestampValidBits;
+      Check(bits > 0 && properties.limits.timestampPeriod > 0.f, "physical queue provides GPU timestamps");
+      const uint64_t timestamp_mask = bits == 64 ? UINT64_MAX : (uint64_t{1} << bits) - 1;
+      const VkQueryPoolCreateInfo pool{.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+          .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 4};
+      vk_test::Require(context.DeviceProc<PFN_vkCreateQueryPool>("vkCreateQueryPool")(
+          context.device, &pool, nullptr, &timestamp_query), "create uniform GPU timestamp pool");
+      NativeUniformMeasurement measurement{
+          .write_timestamp = context.DeviceProc<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp"),
+          .query = timestamp_query,
+          .grid = {static_cast<uint32_t>(std::llround(width * double{uniform_scale})),
+                   static_cast<uint32_t>(std::llround(height * double{uniform_scale}))}};
+      const auto reset_query = context.DeviceProc<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool");
+      const auto get_results = context.DeviceProc<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
+      native_real_evaluate = addon::vk::runtime.evaluate;
+      native_uniform_measurement = &measurement;
+      constexpr uint32_t warmups = 6;
+      constexpr uint32_t samples = 12;
+      std::array<double, samples> total_ms{}, model_ms{};
+      using reshade::api::resource_usage;
+      const auto sampled = resource_usage::shader_resource;
+      const auto copy_source = resource_usage::copy_source;
+      const auto copy_target = resource_usage::copy_dest;
+      const auto storage = resource_usage::unordered_access;
+      std::cout << "NATIVE_GPU+NATIVE_NGX Vulkan uniform cost GPU=" << properties.deviceName
+                << " driver=0x" << std::hex << properties.driverVersion << std::dec
+                << " output=3840x2160 scene_linear_FP16 model_request=B scale=" << uniform_scale
+                << " grid=" << measurement.grid.width << 'x' << measurement.grid.height
+                << " timestamp_bits=" << bits << " period_ns=" << properties.limits.timestampPeriod << '\n';
+      for (uint32_t frame = 0; frame < warmups + samples; ++frame) {
+        Begin(context);
+        addon::hooks_enabled = false;
+        addon::vk::OnResetCommandList(&command_list);
+        addon::hooks_enabled = true;
+        command_list.barrier(1, &color, &sampled, &copy_source);
+        command_list.barrier(1, &output, &sampled, &copy_target);
+        command_list.copy_texture_region(color, 0, nullptr, output, 0, nullptr);
+        command_list.barrier(1, &color, &copy_source, &sampled);
+        command_list.barrier(1, &output, &copy_target, &storage);
+        reset_query(context.command_buffer, timestamp_query, 0, 4);
+        measurement.evaluated = false;
+        addon::vk::runtime.evaluate = MeasureNativeUniformEvaluate;
+        measurement.write_timestamp(context.command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamp_query, 0);
+        const auto result = addon::vk::ProcessNr(context.command_buffer, owner, &parameters,
+                                                 addon::vk::UpscaledExecutionInput(false));
+        measurement.write_timestamp(context.command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamp_query, 3);
+        addon::vk::runtime.evaluate = native_real_evaluate;
+        Check(result == renodx::addons::dlss5::NrDeclineReason::kCount && measurement.evaluated,
+              "measured frame completes the real production NR pipeline");
+        const auto& feature_state = addon::vk::features.at(owner);
+        Check(feature_state.slots[0].nr_preset == 2u
+                  && feature_state.nr_grids[0] == measurement.grid,
+              "real feature state uses model B and the requested physical grid");
+        command_list.barrier(1, &output, &storage, &sampled);
+        SubmitAndWait(context);
+        std::array<uint64_t, 4> ticks{};
+        vk_test::Require(get_results(context.device, timestamp_query, 0, 4, sizeof(ticks), ticks.data(),
+            sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "read completed GPU timestamps");
+        const auto delta = [&](size_t first, size_t last) {
+          return ((ticks[last] - ticks[first]) & timestamp_mask) * double{properties.limits.timestampPeriod} / 1.0e6;
+        };
+        const double total = delta(0, 3);
+        const double evaluate = delta(1, 2);
+        Check(total > 0. && evaluate > 0. && evaluate <= total, "positive ordered completed GPU intervals");
+        if (frame >= warmups) {
+          total_ms[frame - warmups] = total;
+          model_ms[frame - warmups] = evaluate;
+          std::cout << "uniform_sample scale=" << uniform_scale << " index=" << frame - warmups
+                    << " total_ms=" << total << " evaluate_ms=" << evaluate << '\n';
+        }
+      }
+      native_uniform_measurement = nullptr;
+      // Verify edited color at distant pixels of the original full output,
+      // outside the measured GPU interval.
+      constexpr std::array<VkOffset3D, 3> locations{{{31, 37, 0}, {1919, 1079, 0}, {3803, 2107, 0}}};
+      mask_readback = CreateHostBuffer(context, locations.size() * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+      std::array<VkBufferImageCopy, locations.size()> regions{};
+      for (size_t index = 0; index < locations.size(); ++index) {
+        regions[index] = {.bufferOffset = index * 8,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset = locations[index],
+            .imageExtent = {1, 1, 1}};
+      }
+      Begin(context);
+      addon::hooks_enabled = false;
+      addon::vk::OnResetCommandList(&command_list);
+      addon::hooks_enabled = true;
+      command_list.barrier(1, &output, &sampled, &copy_source);
+      context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+          vk_test::NativeHandle<VkImage>(output.handle), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, mask_readback.buffer,
+          static_cast<uint32_t>(regions.size()), regions.data());
+      command_list.barrier(1, &output, &copy_source, &sampled);
+      SubmitAndWait(context);
+      void* mapped = nullptr;
+      vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
+          context.device, mask_readback.memory, 0, mask_readback.size, 0, &mapped), "map full output color evidence");
+      uint32_t changed = 0;
+      const auto* pixels = static_cast<const uint16_t*>(mapped);
+      for (size_t index = 0; index < locations.size(); ++index) {
+        const size_t source = (static_cast<size_t>(locations[index].y) * width + locations[index].x) * 4;
+        changed += std::memcmp(pixels + index * 4, color_data.data() + source, 3 * sizeof(uint16_t)) != 0;
+      }
+      context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, mask_readback.memory);
+      Check(changed != 0, "actual full-size output receives neural edits");
+      std::cout << "uniform full-output color readback changed=" << changed << '/' << locations.size() << '\n';
+      std::sort(total_ms.begin(), total_ms.end());
+      std::sort(model_ms.begin(), model_ms.end());
+      const auto median = [](const auto& values) { return (values[samples / 2 - 1] + values[samples / 2]) * .5; };
+      std::cout << "PASS NATIVE_GPU+NATIVE_NGX Vulkan uniform scale=" << uniform_scale
+                << " model=" << measurement.grid.width << 'x' << measurement.grid.height
+                << " full_output=3840x2160 n=" << samples
+                << " total_median_ms=" << median(total_ms) << " total_min_ms=" << total_ms.front()
+                << " total_max_ms=" << total_ms.back() << " evaluate_median_ms=" << median(model_ms)
+                << " evaluate_min_ms=" << model_ms.front() << " evaluate_max_ms=" << model_ms.back() << '\n';
+      cleanup();
+      return;
+    }
     mask_readback = CreateHostBuffer(context, width * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     std::vector<uint8_t> disabled_mask;
     native_evaluate_count = 0;
@@ -503,10 +673,10 @@ void RunNativeNgx(const wchar_t* project_id_path) {
       Check(native_observed_mask_bound,
             "real Vulkan Runtime Evaluate receives a ControlMask resource");
       Check(native_observed_mask.Resource.ImageViewInfo.Image
-                == vk_test::NativeHandle<VkImage>(workset.images[addon::vk::kControlMask].handle),
+                == vk_test::NativeHandle<VkImage>(workset.scratch[0].images[addon::vk::kControlMask].handle),
             "real Vulkan Runtime receives the generated production mask image");
 
-      const reshade::api::resource mask_resource = workset.images[addon::vk::kControlMask];
+      const reshade::api::resource mask_resource = workset.scratch[0].images[addon::vk::kControlMask];
       const reshade::api::resource_usage mask_before[] = {reshade::api::resource_usage::unordered_access};
       const reshade::api::resource_usage mask_copy[] = {reshade::api::resource_usage::copy_source};
       command_list.barrier(1, &mask_resource, mask_before, mask_copy);
@@ -897,8 +1067,8 @@ void RunProductionMaskDispatchMock() {
     feature.device = &device;
     feature.id = addon::kFeatureDlss;
     feature.worksets.push_back({});
-    feature.worksets.back().images[addon::vk::kControlMask] = mask;
-    feature.worksets.back().views[addon::vk::kControlMask] = mask_view;
+    feature.worksets.back().scratch[0].images[addon::vk::kControlMask] = mask;
+    feature.worksets.back().scratch[0].views[addon::vk::kControlMask] = mask_view;
     feature.worksets.back().use_id = retired_source_use;
   }
   const reshade::api::resource_usage previous_mask[] = {
@@ -997,6 +1167,14 @@ struct RecoveryMock {
     bool has_jitter = false;
   };
   SpatialEvaluation spatial;
+  struct GridObservation {
+    capability::Size input;
+    capability::Size output;
+    capability::Size mask;
+    NVSDK_NGX_ImageViewInfo_VK mask_image;
+    std::array<NVSDK_NGX_ImageViewInfo_VK, 4> images;
+  };
+  std::array<GridObservation, addon::kMaxNrPasses> grids{};
   bool observe_spatial = false;
 
   NVSDK_NGX_Handle* Handle(size_t index) {
@@ -1069,6 +1247,11 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateRecoveryFeature(
   const_cast<NVSDK_NGX_Parameter*>(parameters)->Get("DLSSNR.ControlMask", &mask);
   mock.mask_image = mask != nullptr ? static_cast<const NVSDK_NGX_Resource_VK*>(mask)->Resource.ImageViewInfo
                                     : NVSDK_NGX_ImageViewInfo_VK{};
+  if (mock.observe_spatial) {
+    mock.grids.at(mock.evaluates.size() - 1) = {
+        .input = mock.last_grid, .output = mock.output_grid, .mask = mock.mask_grid,
+        .mask_image = mock.mask_image, .images = mock.spatial.images};
+  }
   using reshade::api::resource_usage;
   const reshade::api::resource image{vk_test::ApiHandle(neural->Resource.ImageViewInfo.Image)};
   const reshade::api::resource_view view{vk_test::ApiHandle(neural->Resource.ImageViewInfo.ImageView)};
@@ -2007,7 +2190,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
     Check(submitted_frame() == NrDeclineReason::kSlotWarmupMaturation, "first Vulkan slot has a warmup frame");
     if (hdr_zero_prefix) {
       const auto original_is_sampled = [&] {
-        return feature.worksets.front().state[addon::vk::kWork0] == sampled;
+        return feature.worksets.front().scratch[0].state[addon::vk::kWork0] == sampled;
       };
       Check(submitted_frame() == NrDeclineReason::kCount && mock.evaluates.empty(),
             "HDR zero-strength prefix copies while the second pass matures");
@@ -2266,12 +2449,46 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           "Vulkan After SR ControlMask uses reduced model dimensions in both NGX parameters and backing image");
     Check(!unchanged_output() && std::memcmp(pixels, pixels + output_size - pixel_size, pixel_size) == 0,
           "Vulkan After SR uniform edit covers the full source rectangle");
-    addon::control_mask_enabled = false;
-
     addon::pass_resolution_mode[0] = 2u;
+    addon::pass_resolution_scale[0] = .75f;
+    for (uint32_t frame = 0; frame < 4; ++frame) {
+      submitted_frame(nullptr, true);
+    }
+    observed = read_configuration();
+    Check(mock.evaluates.size() == 2 && observed.recorded_passes == 2
+              && observed.geometry.reference_width == width && observed.geometry.reference_height == height,
+          "independent Vulkan passes execute both models and retain the full reference");
+    const std::array expected_sizes{capability::Size{11, 11}, capability::Size{12, 12}};
+    for (size_t pass = 0; pass < expected_sizes.size(); ++pass) {
+      const auto& expected = expected_sizes[pass];
+      const auto& grid = mock.grids[pass];
+      Check(grid.input == expected && grid.output == expected && grid.mask == expected,
+            "each independent Vulkan pass uses its own NGX input/output and ControlMask dimensions");
+      for (size_t index = 0; index < grid.images.size(); ++index) {
+        const auto& view = grid.images[index];
+        const auto size = index < 2 ? expected : capability::Size{width, height};
+        Check(view.Image != VK_NULL_HANDLE, "independent Vulkan pass binds a real image");
+        const auto desc = device.get_resource_desc({vk_test::ApiHandle(view.Image)});
+        Check(view.Width == size.width && view.Height == size.height
+                  && desc.texture.width == size.width && desc.texture.height == size.height,
+              "independent Vulkan pass binds matching model backing images and unchanged native guides");
+      }
+      Check(grid.mask_image.Image != VK_NULL_HANDLE, "independent Vulkan pass binds ControlMask");
+      const auto desc = device.get_resource_desc({vk_test::ApiHandle(grid.mask_image.Image)});
+      Check(grid.mask_image.Width == expected.width && grid.mask_image.Height == expected.height
+                && desc.texture.width == expected.width && desc.texture.height == expected.height,
+            "independent Vulkan ControlMask is allocated at each pass grid");
+    }
+    Check(mock.grids[0].images[0].Image != mock.grids[1].images[0].Image
+              && mock.grids[0].images[1].Image != mock.grids[1].images[1].Image
+              && mock.grids[0].mask_image.Image != mock.grids[1].mask_image.Image
+              && !unchanged_output() && std::memcmp(pixels, pixels + output_size - pixel_size, pixel_size) == 0,
+          "independent passes use distinct model scratch and write the full output");
+    addon::control_mask_enabled = false;
+    addon::pass_resolution_mode[0] = 1u;
     submitted_frame(nullptr, true);
     Check(mock.evaluates.empty() && unchanged_output() && read_configuration().recorded_passes == 0,
-          "the same mode on an active pass declines without recording NR");
+          "active independent Follow Input rejects the unsupported Vulkan request");
     addon::pass_resolution_mode[0] = 0u;
     addon::nr_follow_input_res = true;
     parameters.Set(NVSDK_NGX_Parameter_OutWidth, 12u);
@@ -2528,6 +2745,16 @@ int wmain(int argc, wchar_t** argv) {
           name == L"--sr-xess-provider-vk" ? Case::INTEL : Case::RUNTIME);
 #else
       throw std::runtime_error("Vulkan SR requires NR_NEXUS_TEST_NATIVE_NGX and the public NGX SDK library");
+#endif
+    } else if (argc > 1 && std::wstring_view(argv[1]).starts_with(L"--native-ngx-uniform-")) {
+#if defined(NR_NEXUS_TEST_NATIVE_NGX)
+      Check(argc == 3, "uniform cost requires an existing ProjectIDPath argument");
+      const std::wstring_view mode(argv[1]);
+      Check(mode == L"--native-ngx-uniform-100" || mode == L"--native-ngx-uniform-75"
+                || mode == L"--native-ngx-uniform-67", "unsupported uniform cost scale");
+      RunNativeNgx(argv[2], mode.ends_with(L"100") ? 1.f : mode.ends_with(L"75") ? .75f : .67f);
+#else
+      throw std::runtime_error("uniform cost requires the public NGX SDK library");
 #endif
     } else if (argc > 1 && std::wstring(argv[1]) == L"--native-ngx") {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)

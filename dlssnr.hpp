@@ -32622,7 +32622,9 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
                            desc.texture.height);
     };
     for (const vk::Workset& workset : feature.worksets) {
-      for (const reshade::api::resource image : workset.images) vk_bytes += image_bytes(image);
+      for (const auto& grid : workset.scratch) {
+        for (const reshade::api::resource image : grid.images) vk_bytes += image_bytes(image);
+      }
     }
     for (const vk::LookHistoryVk& history : feature.look_history) {
       for (const vk::LookHistoryImage& half : history.buffers) {

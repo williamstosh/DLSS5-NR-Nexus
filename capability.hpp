@@ -135,7 +135,7 @@ inline constexpr const char* ReasonText(Reason reason) {
     case Reason::PLAN_REJECTED: return "Stage planner rejected the requested chain; inspect plan_reason";
     case Reason::INVALID_PLAN: return "Plan does not describe contiguous effective stage groups";
     case Reason::INVALID_RESOLUTION: return "Active resolution mode or scale is invalid";
-    case Reason::INDEPENDENT_MODE_UNSUPPORTED: return "Vulkan retains inherited resolution only";
+    case Reason::INDEPENDENT_MODE_UNSUPPORTED: return "Vulkan does not support Follow input for NR passes.";
     case Reason::GROUP_SIZE_MISMATCH: return "This stage group cannot execute different working sizes";
     case Reason::DIMENSIONS_UNKNOWN: return "Current stage dimensions are required to compare working sizes";
     case Reason::FG_OFF_REQUIRED: return "Ordinary Present independent sizes require an explicit successful FG Off declaration";
@@ -174,15 +174,17 @@ inline GroupEvaluation EvaluateGroup(const Input& input, uint32_t group_index) {
       return evaluation;
     }
     for (uint32_t pass = group.begin; pass < group.begin + group.count; ++pass) {
-      if (pass != 0 && input.resolutions[pass - 1].mode != 0) {
+      if (pass != 0 && input.resolutions[pass - 1].mode == 1) {
         evaluation.decision = {.status = Status::UNSUPPORTED, .reason = Reason::INDEPENDENT_MODE_UNSUPPORTED,
                                .pass = pass, .group = group_index};
         return evaluation;
       }
-      evaluation.working_sizes[pass] = (input.main_resolution.follow_input
+      const auto settings = ResolveResolution(pass, input.main_resolution, input.resolutions);
+      evaluation.working_sizes[pass] = (settings.follow_input
           ? Size{geometry.reference_width, geometry.reference_height}
-          : ResolveWorkingSize(input.main_resolution, geometry));
+          : ResolveWorkingSize(settings, geometry));
     }
+    evaluation.decision.independent_sizes_allowed = input.independent_size_bindings;
     return evaluation;
   }
   const bool execution = input.mode == GeometryMode::EXECUTION;

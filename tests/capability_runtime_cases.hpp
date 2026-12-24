@@ -439,9 +439,28 @@ runtime::d3d12_swapchain_seen = false;
         "Vulkan Full inherited configuration uses the recorded output size for both passes.");
 
   const auto independent = runtime::QueryConfigurationCapability(pair);
-  Check(!independent.CanSubmit() && independent.configuration.reason == cap::Reason::INDEPENDENT_MODE_UNSUPPORTED,
-        "Vulkan rejects explicit independent resolution modes.");
-  reject_unchanged(pair);
+  Check(independent.CanSubmit() && runtime::ValidateConfigurationCapability(pair, &error)
+            && independent.working_sizes[0] == cap::Size{2560, 1440}
+            && independent.working_sizes[1] == cap::Size{1715, 965},
+        "Vulkan accepts independent manual sizes against the same full output reference.");
+  auto four = pair;
+  four.update({{"NRPasses", 4u}, {"NRResolutionScale", .75f},
+               {"NRPass2ResolutionScale", .5f}, {"NRPass3ResolutionMode", 0u},
+               {"NRPass4ResolutionMode", 2u}, {"NRPass4ResolutionScale", .625f}});
+  const auto four_result = runtime::QueryConfigurationCapability(four);
+  Check(four_result.CanSubmit() && runtime::ValidateConfigurationCapability(four, &error)
+            && four_result.working_sizes[0] == cap::Size{1920, 1080}
+            && four_result.working_sizes[1] == cap::Size{1280, 720}
+            && four_result.working_sizes[2] == four_result.working_sizes[0]
+            && four_result.working_sizes[3] == cap::Size{1600, 900},
+        "Vulkan four pass mode 0 inherits Pass 1 while mode 2 uses the full reference.");
+  auto follow_pass = four;
+  follow_pass["NRPass3ResolutionMode"] = 1u;
+  const auto follow_pass_result = runtime::QueryConfigurationCapability(follow_pass);
+  Check(!follow_pass_result.CanSubmit() && follow_pass_result.configuration.reason == cap::Reason::INDEPENDENT_MODE_UNSUPPORTED
+            && follow_pass_result.configuration.pass == 2,
+        "Vulkan still rejects a new per-pass Follow Input request.");
+  reject_unchanged(follow_pass);
   auto scaled = inherited;
   scaled["NRResolutionScale"] = .67f;
   const auto scaled_result = runtime::QueryConfigurationCapability(scaled);

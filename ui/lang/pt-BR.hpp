@@ -2442,7 +2442,7 @@ inline constexpr Translation kPtBr[] = {
     {"Stage planner rejected the requested chain; inspect plan_reason", "O planejador de estágios rejeitou a cadeia solicitada; verifique plan_reason"},
     {"Plan does not describe contiguous effective stage groups", "O plano não descreve grupos de estágios efetivos e contíguos"},
     {"Active resolution mode or scale is invalid", "O modo de resolução ou a escala ativa é inválido"},
-    {"Vulkan retains inherited resolution only", "O Vulkan mantém somente a resolução herdada"},
+    {"Vulkan does not support Follow input for NR passes.", "Vulkan não oferece suporte a seguir a entrada nos passes de NR."},
     {"This stage group cannot execute different working sizes", "Este grupo de estágios não pode executar tamanhos de trabalho diferentes"},
     {"Current stage dimensions are required to compare working sizes", "As dimensões atuais dos estágios são necessárias para comparar os tamanhos de trabalho"},
     {"Ordinary Present independent sizes require an explicit successful FG Off declaration", "Tamanhos independentes no Present comum exigem uma declaração explícita e bem-sucedida de FG Off"},
