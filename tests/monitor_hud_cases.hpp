@@ -458,7 +458,7 @@ void RunMonitorHudCases(const Check& check) {
         for (unsigned metric = 0; metric < static_cast<unsigned>(ui::MonitorMetric::COUNT); ++metric) {
           state.trend_mask = 1u << metric;
           frame(); frame();
-          const char* names[] = {"FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU",
+          const char* names[] = {"FPS", "Displayed Frame Time", "NR GPU", "Pass 1 GPU",
                                  "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU", "1% LOW", "PCL"};
           check(output.find(names[metric]) != std::string::npos && state.trends
                     && (window->Flags & ImGuiWindowFlags_NoInputs) == ImGuiWindowFlags_NoInputs,
@@ -512,7 +512,7 @@ void RunMonitorHudCases(const Check& check) {
   interactive = false;
   state.trend_mask = 0;
   frame();
-  check(output.find("Frame interval (ms)") == std::string::npos
+  check(output.find("Displayed Frame Time") == std::string::npos
             && output.find("Pass 4 GPU") == std::string::npos,
         "disabling all trend metrics leaves no empty plots");
   inputs.current_limit = "Synthetic exception reason";
@@ -549,8 +549,8 @@ void RunMonitorHudCases(const Check& check) {
   inputs.summary.gpu_reference = false;
   for (const auto& theme : ui::kThemes) {
     ui::SetTheme(theme.id);
-    for (int view = 0; view < 3; ++view) {
-      state = {.open = true, .detailed = view == 1, .trends = view == 2};
+    for (int view = 0; view < 5; ++view) {
+      state = {.open = true, .detailed = view == 1, .minimal = view >= 3, .trends = view == 2 || view == 4};
       for (bool edit : {true, false, true, false}) {
         interactive = edit;
         frame(); frame(); frame();

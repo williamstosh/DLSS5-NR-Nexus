@@ -43666,6 +43666,7 @@ inline void LoadConfiguration() {
   configuration::Get(nullptr, kConfigSection, "UiMonitorAutoFit", monitor_state.auto_fit);
   monitor_state.fit_content = monitor_state.auto_fit;
   monitor_state.layout_initialized = false;
+  monitor_state.settle_fit = false;
   monitor_state.measured_height = 0.f;
   ui_monitor_saved_pin = ui_runtime_monitor_state.pin;
   ui_monitor_saved_detailed = ui_runtime_monitor_state.detailed;

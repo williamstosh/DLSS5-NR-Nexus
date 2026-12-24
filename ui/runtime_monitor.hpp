@@ -136,6 +136,7 @@ struct MonitorState {
   bool last_trends = false;
   bool raw_evidence = false;
   bool auto_fit = false;
+  bool settle_fit = false;
   float measured_height = 0.f;
 };
 
@@ -159,7 +160,7 @@ struct MonitorActions {
 };
 
 inline MonitorGeometry ClampMonitorGeometry(MonitorGeometry geometry, ImVec2 work_pos, ImVec2 work_size,
-                                            float ui_scale) {
+                                            float ui_scale, float minimum_height = 120.f) {
   ui_scale = (std::isfinite(ui_scale) && ui_scale > 0.f ? ui_scale : 1.f);
   const auto finite = [](float value, float fallback) { return (std::isfinite(value) ? value : fallback); };
   work_size.x = (std::max)(1.f, finite(work_size.x, 1.f));
@@ -178,7 +179,7 @@ inline MonitorGeometry ClampMonitorGeometry(MonitorGeometry geometry, ImVec2 wor
   geometry.size.x = std::clamp(finite(geometry.size.x * ratio, 520.f * ui_scale),
       (std::min)(320.f * ui_scale, work_size.x), work_size.x);
   geometry.size.y = std::clamp(finite(geometry.size.y * ratio, 640.f * ui_scale),
-      (std::min)(120.f * ui_scale, work_size.y), work_size.y);
+      (std::min)(minimum_height * ui_scale, work_size.y), work_size.y);
   geometry.position.x = std::clamp(finite(geometry.position.x, work_pos.x), work_pos.x,
                                  work_pos.x + work_size.x - geometry.size.x);
   geometry.position.y = std::clamp(finite(geometry.position.y, work_pos.y), work_pos.y,
@@ -192,8 +193,8 @@ inline MonitorGeometry ClampMonitorGeometry(MonitorGeometry geometry, ImVec2 wor
 
 // Anchors run left-to-right, top-to-bottom. Offsets are unscaled UI pixels.
 inline MonitorGeometry PositionMonitorGeometry(MonitorGeometry geometry, int anchor, ImVec2 offset,
-                                               ImVec2 work_pos, ImVec2 work_size, float scale) {
-  geometry = ClampMonitorGeometry(geometry, work_pos, work_size, scale);
+                                               ImVec2 work_pos, ImVec2 work_size, float scale, float minimum_height = 120.f) {
+  geometry = ClampMonitorGeometry(geometry, work_pos, work_size, scale, minimum_height);
   if (anchor < 0 || anchor > 8) return geometry;
   const float x = static_cast<float>(anchor % 3) * .5f;
   const float y = static_cast<float>(anchor / 3) * .5f;
@@ -201,7 +202,7 @@ inline MonitorGeometry PositionMonitorGeometry(MonitorGeometry geometry, int anc
                                 + (std::isfinite(offset.x) ? offset.x * geometry.ui_scale : 0.f),
                             geometry.work_position.y + (geometry.work_size.y - geometry.size.y) * y
                                 + (std::isfinite(offset.y) ? offset.y * geometry.ui_scale : 0.f));
-  return ClampMonitorGeometry(geometry, geometry.work_position, geometry.work_size, geometry.ui_scale);
+  return ClampMonitorGeometry(geometry, geometry.work_position, geometry.work_size, geometry.ui_scale, minimum_height);
 }
 
 inline bool CanConnectMonitorPoints(const MonitorPoint& previous, const MonitorPoint& current, MonitorMetric metric) {
@@ -263,6 +264,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
   const ImVec2 work_pos(0.f, 0.f);
   const ImVec2 work_size = ImGui::GetIO().DisplaySize;
   const float ui_scale = BodyFontSize() / 13.f;
+  const float minimum_height = state->minimal && !interactive ? 80.f : 120.f;
   const float gap = ImGui::GetFontSize();
   const float right_space = work_pos.x + work_size.x - menu_pos.x - menu_size.x - gap;
   const float left_space = menu_pos.x - work_pos.x - gap;
@@ -295,6 +297,8 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           || state->last_trends != state->trends);
   const bool context_changed = state->layout_initialized && state->last_interactive != interactive;
   bool fit_content = state->fit_content || (view_changed && state->auto_fit) || context_changed;
+  const bool settling_fit = standalone && interactive && state->settle_fit && state->auto_fit;
+  state->settle_fit = false;
   bool preserve_height = context_changed && !state->auto_fit && !state->fit_content;
   if (state->fit_content) {
     state->auto_fit = true;
@@ -346,8 +350,8 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         || previous.ui_scale != ui_scale;
     fit_content |= area_changed && state->auto_fit;
     state->geometry = (state->anchor >= 0 && (initialize_geometry || state->apply_geometry || area_changed)
-        ? PositionMonitorGeometry(previous, state->anchor, state->offset, work_pos, work_size, ui_scale)
-        : ClampMonitorGeometry(previous, work_pos, work_size, ui_scale));
+        ? PositionMonitorGeometry(previous, state->anchor, state->offset, work_pos, work_size, ui_scale, minimum_height)
+        : ClampMonitorGeometry(previous, work_pos, work_size, ui_scale, minimum_height));
     // The persisted geometry's base scale predates ImGui's global FontScale
     // and DPI multipliers. Ensure three complete metric pairs fit in pixels,
     // including padding and a potential vertical scrollbar.
@@ -357,8 +361,8 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     if (state->geometry.size.x < minimum_width) {
       state->geometry.size.x = minimum_width;
       state->geometry = state->anchor >= 0
-          ? PositionMonitorGeometry(state->geometry, state->anchor, state->offset, work_pos, work_size, ui_scale)
-          : ClampMonitorGeometry(state->geometry, work_pos, work_size, ui_scale);
+          ? PositionMonitorGeometry(state->geometry, state->anchor, state->offset, work_pos, work_size, ui_scale, minimum_height)
+          : ClampMonitorGeometry(state->geometry, work_pos, work_size, ui_scale, minimum_height);
     }
     const bool corrected = previous.position.x != state->geometry.position.x || previous.position.y != state->geometry.position.y
         || previous.size.x != state->geometry.size.x || previous.size.y != state->geometry.size.y
@@ -371,7 +375,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     ImGui::SetNextWindowSize(state->geometry.size,
                              geometry_applied ? ImGuiCond_Always : ImGuiCond_Appearing);
     ImGui::SetNextWindowSizeConstraints(
-        ImVec2(minimum_width, (std::min)(120.f * ui_scale, work_size.y)), work_size);
+        ImVec2(minimum_width, (std::min)(minimum_height * ui_scale, work_size.y)), work_size);
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoSavedSettings;
     if (fit_content) {
       flags |= ImGuiWindowFlags_NoScrollbar;
@@ -895,17 +899,28 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         + ImGui::GetStyle().WindowPadding.y - ImGui::GetStyle().ItemSpacing.y;
     const ImVec2 pos = ImGui::GetWindowPos();
     const ImVec2 size = ImGui::GetWindowSize();
-    if (fit_content && visible) {
+    const bool reconcile_fit = settling_fit && std::abs(size.x - state->geometry.size.x) <= .5f
+        && std::abs(size.y - state->geometry.size.y) <= .5f
+        && std::abs(pos.x - state->geometry.position.x) <= .5f
+        && std::abs(pos.y - state->geometry.position.y) <= .5f;
+    const bool measure_fit = (fit_content || reconcile_fit) && visible;
+    if (measure_fit) {
       auto geometry = state->geometry;
       geometry.position = pos;
       geometry.size = ImVec2(size.x, preserve_height
           ? size.y + measured_height - state->measured_height : measured_height);
-      geometry = PositionMonitorGeometry(geometry, state->anchor, state->offset, work_pos, work_size, ui_scale);
-      // Apply next frame: Begin has already chosen this frame's content region.
-      state->geometry = geometry;
-      state->apply_geometry = true;
-      geometry_applied = true;
-      actions.geometry_changed = true;
+      geometry = PositionMonitorGeometry(geometry, state->anchor, state->offset, work_pos, work_size, ui_scale, minimum_height);
+      // Fit against the first drawing, then reconcile once using the normal window
+      // flags after the fitted geometry is applied (the toolbar/table may reflow).
+      if (std::abs(size.y - geometry.size.y) > .5f
+          || std::abs(pos.x - geometry.position.x) > .5f
+          || std::abs(pos.y - geometry.position.y) > .5f) {
+        state->geometry = geometry;
+        state->apply_geometry = true;
+        geometry_applied = true;
+        actions.geometry_changed = true;
+        state->settle_fit = standalone && interactive && fit_content && !preserve_height && state->auto_fit;
+      }
       state->fit_content = false;
     }
     const bool geometry_changed = std::abs(pos.x - state->geometry.position.x) > .5f
@@ -919,7 +934,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       actions.settings_changed = true;
     }
     actions.geometry_changed |= geometry_changed;
-    if (!(fit_content && visible) && !placement_requested) {
+    if (!measure_fit && !placement_requested) {
       state->geometry = {.position = pos, .size = size, .ui_scale = ui_scale, .valid = true,
                          .work_position = work_pos, .work_size = work_size};
       state->apply_geometry = false;
