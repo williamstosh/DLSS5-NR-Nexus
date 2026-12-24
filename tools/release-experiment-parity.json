@@ -792,7 +792,7 @@
           "temporal_window.hpp",
           "const auto& functions = (direct_video ? video::kDirectWindowFunctions"
         ],
-        ["temporal_window.hpp", ": guided_mfg ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions"],
+        ["temporal_window.hpp", ": window_mfg ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions"],
         [
           "temporal/standalone_xefg_dx12.hpp",
           "runtime.xefgSwapChainSetNumInterpolatedFrames"
@@ -863,7 +863,7 @@
       "fallback": "The original window continues with base frames when the SDK or a generated frame is unavailable.",
       "sources": [
         ["dlssnr.hpp", "inline bool RequestedIndependentFgEnabled()"],
-        ["dlssnr.hpp", "return UsesVfgGenerator(engine) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0"],
+        ["dlssnr.hpp", "return (UsesVfgGenerator(engine) || UsesFrayxelGenerator(engine)) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0"],
         ["temporal_window.hpp", "inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunctions"],
         ["temporal_window.hpp", ": use_vfg ? kStandaloneVfgWindowFunctions : module->window);"],
         ["temporal_window.hpp", "library = VfgSdkDirectory(module->assets);"],
@@ -1129,7 +1129,7 @@
         ["temporal/xefg_streamline_provider.hpp", "if (parameters && ColorOnlyTags::RejectUnbound("],
         ["temporal/xefg_streamline_provider.hpp", "list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);"],
         ["temporal_window.hpp", "inline temporal_backend::WindowResult CreateStandaloneDlssMfg("],
-        ["temporal_window.hpp", "if (legacy || dlss_mfg_startup.load(std::memory_order_acquire).model == 1)"],
+        ["temporal_window.hpp", "const auto model = (legacy ? 1u : dlss_mfg_startup.load(std::memory_order_acquire).model)"],
         ["temporal_window.hpp", "const auto& profile = StreamlineStartupProfile();"],
         ["temporal_window.hpp", "const bool overridden = profile.mfg.HasOverride();"],
         ["temporal_window.hpp", "SetDynamicControl(dynamic_source_, overridden);"],
