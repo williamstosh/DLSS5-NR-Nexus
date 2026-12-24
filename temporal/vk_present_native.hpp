@@ -230,17 +230,23 @@ inline void UninstallMixedColorObservers() {
 // This helper is included inside vk after the active Present owner is known.
 inline uint32_t RecordNativePresentGuides(
     VkCommandBuffer commands, const NVSDK_NGX_Parameter* parameters,
-    const FeatureState& feature, uint32_t create_flags, const NrGroupReceipt* prefix = nullptr) {
+    const FeatureState& feature, uint32_t create_flags, const NrGroupReceipt* prefix = nullptr,
+    uint64_t mixed_configuration = 0, bool mixed_source_success = true) {
   using namespace reshade::api;
   const auto policy = present_guides.load(std::memory_order_relaxed);
   const bool fg = VulkanFgGuidesRequested();
-  const bool mixed_prefix = prefix != nullptr && prefix->configuration == configuration_generation.load(std::memory_order_relaxed)
-      && prefix->source_generation != 0 && prefix->source_sequence != 0 && prefix->completed_passes != 0;
+  const bool mixed_observation = mixed_configuration != 0
+      && mixed_configuration == configuration_generation.load(std::memory_order_relaxed);
+  const bool mixed_prefix = mixed_observation && mixed_source_success && prefix != nullptr
+      && prefix->configuration == mixed_configuration
+      && prefix->source_generation != 0 && prefix->source_generation == feature.source_generation
+      && prefix->source_sequence != 0 && prefix->source_sequence == feature.sr_sequence
+      && prefix->completed_passes != 0;
   const bool nr = enabled.load(std::memory_order_relaxed)
       && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix)
       && policy != kPresentGuidesNever && temporal_vulkan_present_ready.load(std::memory_order_relaxed);
   const bool dlaa = EffectiveNativeDlaaEnabled();
-  if (!fg && !nr && !dlaa && !mixed_prefix) return 0;
+  if (!fg && !nr && !dlaa && !mixed_observation) return 0;
 
   auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
   const auto get_resource = [&](const char* name) -> const NVSDK_NGX_ImageViewInfo_VK* {
@@ -334,11 +340,11 @@ inline uint32_t RecordNativePresentGuides(
         slot = &*image;
         break;
       }
-      if ((fg || nr || mixed_prefix) && window->extent.width == output->Width && window->extent.height == output->Height) {
+      if ((fg || nr || mixed_observation) && window->extent.width == output->Width && window->extent.height == output->Height) {
         ++matching_outputs;
         const auto route = window->Output();
         if ((route.dxgi && ((fg && route.fg) || (nr && route.video)))
-            || (mixed_prefix && window->CanPresentNr())) {
+            || (mixed_observation && window->CanPresentNr())) {
           owner = window;
         }
       }
@@ -349,13 +355,13 @@ inline uint32_t RecordNativePresentGuides(
     // A retired window can outlive its borrowed DXGI presenter. Read the
     // installed route while the registry still protects that presenter.
     has_owner = owner != nullptr && owner->device.game_queue != VK_NULL_HANDLE
-        && (((nr || mixed_prefix) && owner->CanPresentNr()) || (fg && owner->Output().fg) || (dlaa && owner->dlaa_color));
+        && (((nr || mixed_observation) && owner->CanPresentNr()) || (fg && owner->Output().fg) || (dlaa && owner->dlaa_color));
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   diagnose_depth(has_owner);
 #endif
   if (!has_owner) return 0;
-  if (mixed_prefix) EnsureMixedColorObservers(api);
+  if (mixed_observation) EnsureMixedColorObservers(api);
   std::shared_lock calls(owner->calls);
   if (!owner->accepting) return 0;
   // Sub-view output must never supply whole-window motion or depth.
@@ -383,7 +389,7 @@ inline uint32_t RecordNativePresentGuides(
   if (!slot || !slot->acquire_id || slot->acquire_id == slot->presented_acquire) return 0;
   const auto motion = get_resource(NVSDK_NGX_Parameter_MotionVectors);
   const auto depth = get_resource(NVSDK_NGX_Parameter_Depth);
-  if (motion == nullptr && depth == nullptr) return 0;
+  if (!mixed_observation && motion == nullptr && depth == nullptr) return 0;
 
   auto reuse = std::ranges::find_if(slot->native_guides, [&](const auto& record) {
     return record->acquire != slot->acquire_id && record->proof->recording_ended.load(std::memory_order_acquire);
@@ -396,6 +402,9 @@ inline uint32_t RecordNativePresentGuides(
   record.acquire = slot->acquire_id;
   record.intermediate = intermediate;
   record.guides = {};
+  record.mixed_configuration = mixed_observation ? mixed_configuration : 0;
+  record.mixed_source_success = mixed_observation && mixed_source_success
+      && feature.source_generation != 0 && feature.sr_sequence != 0;
   record.mixed_prefix.reset();
   record.prefix_color = VK_NULL_HANDLE;
   record.prefix_color_live.reset();
@@ -414,7 +423,7 @@ inline uint32_t RecordNativePresentGuides(
   record.proof = std::make_shared<GuideSubmitProof>();
   record.proof->expected = owner->device.game_queue;
   guide_submissions.Register(commands, record.proof);
-  if (!fg && !nr && !dlaa) return 0;
+  if (!mixed_source_success || (!fg && !nr && !dlaa)) return 0;
   const auto snapshot = [&](const NVSDK_NGX_ImageViewInfo_VK* input, uint32_t index, uint32_t x, uint32_t y,
                              uint32_t width, uint32_t height) {
     if (input == nullptr || width == 0 || height == 0 || x > input->Width || width > input->Width - x

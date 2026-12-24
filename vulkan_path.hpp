@@ -5613,6 +5613,35 @@ inline NVSDK_NGX_Result EvaluateBody(
     }
   }
   if (NVSDK_NGX_FAILED(result)) {
+    // A failed actual SR attempt can still have recorded commands. If it
+    // competes within a mixed acquisition, do not hide it by capturing only
+    // successful NR prefixes. No guide image is read on this path.
+    if (enabled.load(std::memory_order_relaxed) && stack_passes.load(std::memory_order_relaxed) > 1
+        && command_buffer != VK_NULL_HANDLE && parameters != nullptr) {
+      GuardHook([&] {
+        FeatureState source;
+        uint32_t flags = 0;
+        bool rr = false;
+        {
+          RuntimeLock lock(runtime_mutex);
+          const auto found = features.find(handle);
+          if (found == features.end() || (found->second.id != kFeatureDlss && found->second.id != kFeatureDlssd)) return;
+          const auto& f = found->second;
+          rr = f.id == kFeatureDlssd;
+          flags = f.create_flags;
+          source.source_generation = f.ngx.source_generation;
+          source.sr_sequence = f.ngx.sr_sequence;
+          source.declared_output_width = f.ngx.declared_output_width;
+          source.declared_output_height = f.ngx.declared_output_height;
+          source.output_subrects_enabled = f.ngx.output_subrects_enabled;
+        }
+        uint64_t configuration = 0;
+        const auto input = UpscaledExecutionInput(rr, &configuration);
+        if (input.plan.valid && input.plan.mixed && input.plan.At(stage_plan::Stage::PRESENT).count != 0) {
+          RecordNativePresentGuides(command_buffer, parameters, source, flags, nullptr, configuration, false);
+        }
+      });
+    }
     CountNrDecline(NrDeclineReason::kGameEvaluateFailed);
     return result;
   }
@@ -5676,6 +5705,8 @@ inline NVSDK_NGX_Result EvaluateBody(
     ray_reconstruction = feature->second.id == kFeatureDlssd;
     ++feature->second.ngx.sr_sequence;
     native_create_flags = feature->second.create_flags;
+    native_contract.source_generation = feature->second.ngx.source_generation;
+    native_contract.sr_sequence = feature->second.ngx.sr_sequence;
     native_contract.declared_output_width = feature->second.ngx.declared_output_width;
     native_contract.declared_output_height = feature->second.ngx.declared_output_height;
     native_contract.output_subrects_enabled = feature->second.ngx.output_subrects_enabled;
@@ -5741,11 +5772,12 @@ inline NVSDK_NGX_Result EvaluateBody(
     if (render_group.count != 0) {
       if (!render_consumed || render_receipt.completed_passes != render_group.count) {
         CountNrDecline(render_decline == NrDeclineReason::kCount ? NrDeclineReason::kStagePredecessorIncomplete : render_decline);
+        if (mixed_present) RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags, nullptr, stage_configuration);
         return;
       }
       group_receipt = render_receipt;
       if (after_group.count == 0) {
-        if (mixed_present) RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags, &group_receipt);
+        if (mixed_present) RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags, &group_receipt, stage_configuration);
         return;
       }
     }
@@ -5760,7 +5792,7 @@ inline NVSDK_NGX_Result EvaluateBody(
         group_receipt = {};
       }
       RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags,
-          group_receipt.completed_passes != 0 ? &group_receipt : nullptr);
+          group_receipt.completed_passes != 0 ? &group_receipt : nullptr, stage_configuration);
     }
     if (decline == NrDeclineReason::kStagePlanUnavailable) {
       StagePlanAdmitted(input.plan);

@@ -68,6 +68,10 @@ struct PresentNativeRecording {
   std::shared_ptr<GuideSubmitProof> proof;
   uint64_t acquire = 0;
   bool intermediate = false;
+  // A source attempt is tracked even without successful NR. Counting only
+  // completed prefixes would hide competing or incomplete SR producers.
+  uint64_t mixed_configuration = 0;
+  bool mixed_source_success = false;
   std::optional<NrGroupReceipt> mixed_prefix;
   VkImage prefix_color = VK_NULL_HANDLE;
   std::shared_ptr<std::atomic_bool> prefix_color_live;
@@ -101,9 +105,12 @@ struct PresentSlot {
   uint64_t presented_acquire = 0;
 };
 
-// The caller protects native_guides with the window's mutex. Only a direct
-// write to this acquisition or a submitted whole-color transfer from that
-// exact prefix qualifies. A later unrelated whole write supersedes it.
+// The caller protects native_guides with the window's mutex. Prefer exact
+// direct/transfer delivery; otherwise associate a single full-size native SR
+// producer using the same acquisition + accepted queue contract as native M/D.
+// Game post-processing may legitimately change the image/encoding before
+// Present. A competing source or known later unrelated whole write is not
+// associated merely because another NR prefix succeeded.
 inline const PresentNativeRecording* SubmittedMixedPrefix(const PresentSlot& slot,
     uint64_t configuration, uint32_t required_passes) {
   if (slot.acquire_id == 0 || slot.acquire_id == slot.presented_acquire) return nullptr;
@@ -138,7 +145,20 @@ inline const PresentNativeRecording* SubmittedMixedPrefix(const PresentSlot& slo
       newest_prefix = submitted;
     }
   }
-  return newest;
+  if (newest != nullptr) return newest;
+  const PresentNativeRecording* unique = nullptr;
+  for (const auto& record : slot.native_guides) {
+    if (record->acquire != slot.acquire_id || record->mixed_configuration != configuration
+        || record->proof->latest.load(std::memory_order_acquire) == 0) continue;
+    if (unique != nullptr) return nullptr;
+    unique = record.get();
+  }
+  if (unique == nullptr || !unique->intermediate || !unique->mixed_source_success || !unique->mixed_prefix
+      || unique->mixed_prefix->configuration != configuration
+      || unique->mixed_prefix->completed_passes != required_passes
+      || unique->mixed_prefix->source_generation == 0 || unique->mixed_prefix->source_sequence == 0
+      || transfer_submit > unique->proof->latest.load(std::memory_order_acquire)) return nullptr;
+  return unique;
 }
 
 struct PresentNvofReceipt {

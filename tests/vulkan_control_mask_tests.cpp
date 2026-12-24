@@ -2266,6 +2266,8 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       record->api = &device;
       record->acquire = slot.acquire_id;
       record->prefix_color = slot.image;
+      record->mixed_configuration = configuration;
+      record->mixed_source_success = true;
       record->mixed_prefix = receipt;
       record->proof = std::make_shared<addon::vk::GuideSubmitProof>();
       record->proof->expected = context.queue;
@@ -2288,7 +2290,9 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       slot.acquire_id = 1;
       auto& current = *slot.native_guides.front();
       current.intermediate = true;
-      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr, "offscreen guess rejects prefix");
+      current.mixed_source_success = false;
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr, "unsuccessful offscreen source rejects prefix");
+      current.mixed_source_success = true;
       current.intermediate = false;
       current.prefix_color = VK_NULL_HANDLE;
       Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr, "different color rejects prefix");
@@ -2339,6 +2343,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       // images and commands. Only the WSI identity/acquisition is simulated.
       auto target = make_image(format::r8g8b8a8_unorm, VK_FORMAT_R8G8B8A8_UNORM, true);
       auto other = make_image(format::r8g8b8a8_unorm, VK_FORMAT_R8G8B8A8_UNORM, true);
+      auto competing_color = make_image(format::r8g8b8a8_unorm, VK_FORMAT_R8G8B8A8_UNORM, true);
       auto window = std::make_shared<addon::vk::PresentWindow>();
       window->device.device = context.device;
       window->device.game_queue = context.queue;
@@ -2354,7 +2359,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         addon::vk::mixed_color_configuration.store(UINT64_MAX);
         addon::vk::present_windows.windows.erase(window->identity.native);
         window.reset();
-        for (const auto* image : {&target, &other}) {
+        for (const auto* image : {&target, &other, &competing_color}) {
           device.destroy_resource_view(image->view);
           device.destroy_resource(image->image);
         }
@@ -2362,11 +2367,14 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
 
       try {
         begin_frame();
-        command_list.barrier(1, &target.image, &undefined, &storage);
+        command_list.barrier(1, &target.image, &undefined, &copy_dest);
+        command_list.clear_unordered_access_view_float(target.view, game_clear, 0, nullptr);
+        command_list.barrier(1, &target.image, &copy_dest, &storage);
         command_list.barrier(1, &other.image, &undefined, &copy_dest);
         const float other_color[]{.9f, .1f, .7f, 1.f};
         command_list.clear_unordered_access_view_float(other.view, other_color, 0, nullptr);
         command_list.barrier(1, &other.image, &copy_dest, &storage);
+        command_list.barrier(1, &competing_color.image, &undefined, &storage);
         ++feature.ngx.sr_sequence;
         Check(group(owner, prefix, true, &receipt, configuration) == NrDeclineReason::kCount
                   && receipt.completed_passes == 1, "record actual offscreen mixed prefix");
@@ -2377,6 +2385,8 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         color_record->intermediate = true;
         color_record->prefix_color = mock.game_output;
         color_record->prefix_color_live = std::make_shared<std::atomic_bool>(true);
+        color_record->mixed_configuration = configuration;
+        color_record->mixed_source_success = true;
         color_record->mixed_prefix = receipt;
         color_record->proof = std::make_shared<addon::vk::GuideSubmitProof>();
         color_record->proof->expected = context.queue;
@@ -2386,8 +2396,83 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         SubmitAndWait(context);
         addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
         const std::vector<uint8_t> offscreen_pixels(pixels, pixels + output_size);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == offscreen_prefix,
+              "unique submitted offscreen source associates native SR with this acquisition despite game post-processing");
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration + 1, 1) == nullptr
+                  && addon::vk::SubmittedMixedPrefix(transferred, configuration, 2) == nullptr,
+              "offscreen source rejects wrong configuration or incomplete prefix");
+        ++transferred.acquire_id;
         Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
-              "submitted offscreen prefix without a color transfer cannot authorize the suffix");
+              "offscreen source rejects wrong acquisition");
+        --transferred.acquire_id;
+
+        // Distinct game-output image; its known input represents game
+        // post-processing rather than a direct transfer from the prefix.
+        const auto original_output = mock.game_output;
+        parameters.Set(NVSDK_NGX_Parameter_Output, &target.ngx);
+        mock.game_output = transferred.image;
+        begin_frame();
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == offscreen_prefix
+                  && group(tail_key, suffix, false, nullptr, configuration) == NrDeclineReason::kCount
+                  && mock.evaluates.size() == 1 && mock.last_grid == capability::Size{8, 8},
+              "associated offscreen source authorizes the actual suffix on distinct final image");
+        command_list.barrier(1, &target.image, &storage, &copy_source);
+        const VkBufferImageCopy postprocess_readback{
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {width, height, 1}};
+        context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+            transferred.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &postprocess_readback);
+        command_list.barrier(1, &target.image, &copy_source, &storage);
+        SubmitAndWait(context);
+        Check(!unchanged_output(), "suffix edits the distinct final image on the physical GPU");
+        parameters.Set(NVSDK_NGX_Parameter_Output, &output.ngx);
+        mock.game_output = original_output;
+
+        const auto competing_source = [&](bool success, bool completed, VkQueue expected) {
+          auto attempt = std::make_unique<addon::vk::PresentNativeRecording>();
+          attempt->api = &device;
+          attempt->acquire = transferred.acquire_id;
+          attempt->intermediate = true;
+          attempt->mixed_configuration = configuration;
+          attempt->mixed_source_success = success;
+          if (completed) {
+            attempt->mixed_prefix = receipt;
+            ++attempt->mixed_prefix->source_sequence;
+          }
+          command_list.barrier(1, &competing_color.image, &storage, &copy_dest);
+          command_list.clear_unordered_access_view_float(competing_color.view, other_color, 0, nullptr);
+          command_list.barrier(1, &competing_color.image, &copy_dest, &storage);
+          attempt->prefix_color = competing_color.ngx.Resource.ImageViewInfo.Image;
+          attempt->prefix_color_live = std::make_shared<std::atomic_bool>(true);
+          attempt->proof = std::make_shared<addon::vk::GuideSubmitProof>();
+          attempt->proof->expected = expected;
+          addon::vk::guide_submissions.Register(context.command_buffer, attempt->proof);
+          transferred.native_guides.push_back(std::move(attempt));
+        };
+        begin_frame();
+        competing_source(true, true, VK_NULL_HANDLE);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == offscreen_prefix,
+              "unsubmitted competing recording does not hide the accepted source");
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == offscreen_prefix,
+              "competing recording submitted on the wrong queue does not hide the accepted source");
+        transferred.native_guides.pop_back();
+        for (const bool success : {true, false}) {
+          begin_frame();
+          competing_source(success, false, context.queue);
+          SubmitAndWait(context);
+          addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+          Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
+                "submitted incomplete or failed competing SR source makes association ambiguous");
+          transferred.native_guides.pop_back();
+        }
+        begin_frame();
+        competing_source(true, true, context.queue);
+
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
+              "two completed SR sources require exact color delivery evidence");
 
         const auto copy_color = [&](const Image& source) {
           command_list.barrier(1, &source.image, &storage, &copy_source);
@@ -2429,6 +2514,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
         Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
               "later unrelated submitted full-color copy supersedes earlier prefix delivery");
+        auto competing = std::move(transferred.native_guides.back());
+        transferred.native_guides.pop_back();
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
+              "later unrelated whole-color overwrite rejects even a unique source");
+        transferred.native_guides.push_back(std::move(competing));
 
         begin_frame();
         offscreen_prefix->proof = std::make_shared<addon::vk::GuideSubmitProof>();
@@ -2451,7 +2541,8 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
 
       cleanup();
       std::cout << "PASS NATIVE_GPU+MOCK Vulkan mixed AfterSR->Present groups 12x12 + 8x8, actual output 16x16;"
-                   " same-color/acquire/config/queue receipt, whole-copy ordering, overwrite and logical-pass settings;"
+                   " same-color/acquire/config/queue receipt, unique submitted source after post-processing,"
+                   " competing/incomplete/failed sources, whole-copy ordering, overwrite and logical-pass settings;"
                    " simulated WSI slot\n";
       return;
     }

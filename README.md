@@ -153,7 +153,7 @@ In principle, a community runtime that preserves the NGX interfaces and behavior
 | Setup | What to know when choosing |
 | --- | --- |
 | **DX12/DX11 Bridge** | Offers Render/Upscaled and compatible Present paths. See [Multi-Pass](docs/USER_GUIDE.md#en-multipass) for per-pass stage and working-resolution combinations. |
-| **Vulkan** | In the development version, **Render** edits the native game DLSS color input before SR; **Upscaled** edits its output. Ray Reconstruction still runs requested Render passes after SR. Up to four passes can run in order with manual working scales, leaving the game's image dimensions unchanged. A mixed chain ending at **Present** needs proof that this frame’s SR output reached the acquired swapchain image, directly or by full-color copy/blit on the same queue. Arbitrary shader transfers are unconfirmed. Render and the mixed chains await in-game validation. |
+| **Vulkan** | In the development version, **Render** edits the native game DLSS color input before SR; **Upscaled** edits its output. Ray Reconstruction still runs requested Render passes after SR. Up to four passes can run in order with manual working scales, leaving the game's image dimensions unchanged. A mixed chain ending at **Present** requires a complete prefix and either a direct/full-color transfer or an unambiguous same-base-frame association with native SR after game post-processing. The latter requires a unique full-size source, the matching window/acquisition and actual expected-queue submission. Baldur’s Gate 3 verified Render, Render → After SR, and independent double passes in After SR and Present. Mixed chains ending at Present still await in-game validation. |
 | **DLSS Ray Reconstruction** | When Render is selected, NR processes the RR output at Upscaled. |
 | **Present** | Includes the game's HUD, menus and maps. Ordinary Present NR runs before ReShade effects by default. Drag [NR Nexus](docs/USER_GUIDE.md#en-present) in the effects list to change its position. |
 | **Models A/B** | B requires the specifically recognized **310.9.16.0** runtime. An incompatible saved B choice falls back to A while retaining the saved choice. |
@@ -455,7 +455,7 @@ RHI 2.9.7.1 不会安装 `NR Nexus.fx`。仅通过 RHI 安装时，暂不支持�
 | 使用情况 | 选择时需要了解 |
 | --- | --- |
 | **DX12／DX11 Bridge** | 提供 Render／Upscaled 及兼容的 Present 路径；逐层阶段与工作分辨率的可选组合见[叠层指南](docs/USER_GUIDE.md#zh-multipass)。 |
-| **Vulkan** | 开发版中，**Render** 在超分前处理游戏原生 DLSS 的颜色输入，**Upscaled** 处理其输出；使用光线重建时，选 Render 仍在超分后处理。最多四层可按阶段顺序处理，手动设定工作比例不会改变游戏图像尺寸。跨阶段链以 **Present** 收尾时，须逐帧确认超分输出直接写入本次获取的交换链图像，或在同一队列完整复制到该图像。任意后处理着色器的传递尚未确认。Render 和跨阶段链仍待实机验证。 |
+| **Vulkan** | 开发版中，**Render** 在超分前处理游戏原生 DLSS 的颜色输入，**Upscaled** 处理其输出；使用光线重建时，选 Render 仍在超分后处理。最多四层可按阶段顺序处理，手动设定工作比例不会改变游戏图像尺寸。跨阶段链以 **Present** 收尾时，须确认前面的各层全部成功，并通过直接写入／完整颜色复制或游戏后处理后的唯一基础帧关联，确认同一原生超分来源。关联要求唯一全尺寸来源、匹配窗口与图像获取，以及预期队列的实际提交。《博德之门3》已实机验证 Render、Render → 超分后，以及超分后和 Present 的独立尺寸双层；以 Present 收尾的跨阶段链仍待实机验证。 |
 | **DLSS Ray Reconstruction** | 选择 Render 时，NR 在 Upscaled 位置处理 RR 输出。 |
 | **Present** | 处理的画面包含游戏 HUD、菜单和地图。普通 Present NR 默认在 ReShade 特效前执行，可在特效列表拖动 [NR Nexus](docs/USER_GUIDE.md#zh-present) 调整位置。 |
 | **A/B 模型** | B 需要精确识别的 **310.9.16.0** Runtime；不兼容运行时上的已保存 B 选择会回退 A，原选择保留。 |
