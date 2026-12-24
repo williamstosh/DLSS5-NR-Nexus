@@ -508,6 +508,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     const auto profile_state_before = profile::state;
     monitor_fixture = nullptr;
+    synthetic_monitor_standalone = false;
     hud_fixture = false;
     independent_hud_fixture = false;
     runtime::monitor_requested = false;
@@ -1075,6 +1076,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
       }
       monitor_fixture = &window_evidence;
+      synthetic_monitor_standalone = scenario.font_scale > 1.f;
       synthetic_monitor_state.open = true;
       if (round_five_monitor) {
         window_evidence.hotkey = runtime::VirtualKeyName(static_cast<unsigned>(runtime::kSetMonitorKey.fallback));
@@ -5369,6 +5371,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       profile::observed_snapshot = profile::Snapshot();
     }
     monitor_fixture = nullptr;
+    synthetic_monitor_standalone = false;
     update_fixture = nullptr;
     hud_fixture = false;
     independent_hud_fixture = false;

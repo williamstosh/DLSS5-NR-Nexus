@@ -2014,6 +2014,7 @@ int main() {
     bool independent_hud_fixture = false;
     reshade::api::effect_runtime* overlay_runtime_fixture = nullptr;
     ui::MonitorState synthetic_monitor_state;
+    bool synthetic_monitor_standalone = false;
     const auto frame = [&](const ui::StatusCard* diagnostic_case = nullptr) {
       items.clear();
       overflow_origins.clear();
@@ -2108,7 +2109,8 @@ int main() {
         if (io.DisplaySize.x >= 1200.f && synthetic_monitor_state.open && !synthetic_monitor_state.geometry.valid) {
           ImGui::SetNextWindowFocus();
         }
-        ui::DrawRuntimeMonitor(*monitor_fixture, &synthetic_monitor_state);
+        ui::DrawRuntimeMonitor(*monitor_fixture, &synthetic_monitor_state, nullptr,
+            !synthetic_monitor_standalone, synthetic_monitor_standalone);
         ImGui::TextWrapped("Synthetic window evidence fixture; no game execution, internal network or GPU performance claim.");
         runtime::DrawModernLayout(nullptr, renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()), monitor_fixture->card);
         ImGui::EndChild();
