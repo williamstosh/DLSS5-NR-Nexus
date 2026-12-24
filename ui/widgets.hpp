@@ -238,11 +238,11 @@ struct StatusSummaryFields {
   const char* stage_tip = "Execution evidence for the current chain. A requested stage is not proof of execution.";
   const char* gpu_tip = "Recent valid NR GPU time. Shows — when no measurement is available.";
   bool gpu_reference = false;
-  std::string low, pacing, pcl, base, p95;
+  std::string low, pacing, pcl, base, p95, algorithm;
 };
 
-// Reserve representative widths instead of measuring live values: the fourth
-// column appears only when it fits without moving as the numbers change.
+// Reserve representative widths instead of measuring live values, so the
+// three metric groups stay in place as their readings change.
 inline const char* CompactMetricLabel(const char* key) {
   const char* translated = Tr(key);
   if ((std::string_view(key) == "FG" || std::string_view(key) == "FPS")
@@ -251,7 +251,7 @@ inline const char* CompactMetricLabel(const char* key) {
 }
 
 struct SummaryMetricGeometry {
-  std::array<float, 4> widths;
+  std::array<float, 3> widths;
   float fg_value_width;
   float gap;
   float inner;
@@ -263,9 +263,8 @@ struct SummaryMetricGeometry {
   }
 };
 
-// Use the intrinsic widths of the four meaningful pairs rather than spreading
-// their labels and values across the whole window. A pacing name belongs to
-// its own row and must not stretch the numeric multiplier to its right edge.
+// Each group has intrinsic width. Long algorithm and pacing names have their
+// own rows and must not stretch the numeric multiplier to the right edge.
 inline SummaryMetricGeometry MeasureSummaryMetrics() {
   const float font = ImGui::GetFontSize();
   const float inner = font * .45f;
@@ -276,17 +275,18 @@ inline SummaryMetricGeometry MeasureSummaryMetrics() {
   const float pacing = (std::max)({ImGui::CalcTextSize(Tr("Streamline")).x,
       ImGui::CalcTextSize(Tr("NVIDIA driver")).x, ImGui::CalcTextSize(Tr("Intel SDK")).x,
       ImGui::CalcTextSize(Tr("Nexus pacing")).x, ImGui::CalcTextSize("AMD FSR").x});
-  return {{(std::max)(pair("FPS", "9999"), pair("1%L", "9999")),
-      (std::max)(fg, (std::min)(pacing, font * 8.f)),
-      (std::max)(pair("PCL", "999.9ms"), pair("NR", "999.9ms")),
-      (std::max)(pair("Base", "9999"), pair("DFT", "999.9ms"))},
+  const float algorithm = (std::max)({ImGui::CalcTextSize("XeSS-FG").x, ImGui::CalcTextSize("DLSS-G").x,
+      ImGui::CalcTextSize("NVIDIA VFG").x, ImGui::CalcTextSize("AMD FSR FG").x});
+  return {{(std::max)({pair("FPS", "9999"), pair("1%L", "9999"), pair("Base", "9999")}),
+      (std::max)({pair("PCL", "999.9ms"), pair("NR", "999.9ms"), pair("DFT", "999.9ms")}),
+      (std::max)({fg, algorithm, (std::min)(pacing, font * 8.f)})},
       fg, font * 1.15f, inner};
 }
 
 struct SummaryMetricLayout {
   int columns = 3;
   int groups = 3;
-  int lines = 2;
+  int lines = 3;
   bool stacked = false;
   float scale = 1.f;
 };
@@ -305,19 +305,18 @@ inline float SummaryMetricBandWidth(const SummaryMetricGeometry& geometry, int c
 inline SummaryMetricLayout PlanSummaryMetrics(float available) {
   const auto geometry = MeasureSummaryMetrics();
   constexpr float min_scale = .82f;
-  if (available >= (std::max)(ImGui::GetFontSize() * 30.f, geometry.Width(4))) return {4, 4, 2, false, 1.f};
   // Keep a full three-column monitor at normal widths. In an exceptionally
   // narrow settings panel, flow the same groups onto the next band rather
   // than cutting off digits or making the type illegibly small.
   for (int columns : {3, 2, 1}) {
     const float width = SummaryMetricBandWidth(geometry, columns, 3);
     if (width * min_scale <= available) {
-      return {columns, 3, ((3 + columns - 1) / columns) * 2, false, (std::min)(1.f, available / width)};
+      return {columns, 3, ((3 + columns - 1) / columns) * 3, false, (std::min)(1.f, available / width)};
     }
   }
   // A single pair may not fit when the user uses very large global fonts.
   // In that case its name and value occupy separate lines.
-  return {1, 3, 12, true, min_scale};
+  return {1, 3, 18, true, min_scale};
 }
 
 inline int SummaryMetricColumns(float available) {
@@ -333,7 +332,7 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   const auto geometry = MeasureSummaryMetrics();
   const float limit = (std::max)(1.f, available);
   const float fit = (std::min)(1.f, limit / SummaryMetricBandWidth(geometry, layout.columns, layout.groups));
-  std::array<float, 4> offsets{};
+  std::array<float, 3> offsets{};
   for (int index = 1; index < layout.groups; ++index) {
     if (index % layout.columns != 0) offsets[index] = offsets[index - 1] + (geometry.widths[index - 1] + geometry.gap) * fit;
   }
@@ -341,21 +340,21 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   const auto screen_origin = ImGui::GetCursorScreenPos();
   const float line = ImGui::GetTextLineHeightWithSpacing();
   // Dividers occupy existing gutters; they do not change group widths or
-  // input geometry. Only adjacent groups in the same two-row band are divided.
+  // input geometry. Only adjacent groups in the same three-row band are divided.
   auto* draw = ImGui::GetWindowDrawList();
   const auto divider = ImGui::GetColorU32(ImGuiCol_Border, .8f);
   const float font = ImGui::GetFontSize();
   for (int col = 1; col < layout.groups; ++col) {
     if (col % layout.columns == 0) continue;
     const float x = screen_origin.x + offsets[col] - geometry.gap * fit * .5f;
-    const float y = screen_origin.y + (col / layout.columns) * 2.f * line;
-    draw->AddLine(ImVec2(x, y + font * .12f), ImVec2(x, y + 2.f * line - font * .30f), divider);
+    const float y = screen_origin.y + (col / layout.columns) * 3.f * line;
+    draw->AddLine(ImVec2(x, y + font * .12f), ImVec2(x, y + 3.f * line - font * .30f), divider);
   }
   const auto cell = [&](int col, int row, const char* label, const std::string& value, const char* tip = nullptr) {
     const int band = col / layout.columns;
-    const int row_offset = layout.stacked ? (band * 4 + row * 2) : (band * 2 + row);
+    const int row_offset = layout.stacked ? (band * 6 + row * 2) : (band * 3 + row);
     const ImVec2 at(origin.x + offsets[col], origin.y + row_offset * line);
-    const bool is_fg_number = col == 1 && row == 0 && !value.empty() && value.front() >= '0' && value.front() <= '9';
+    const bool is_fg_number = col == 2 && row == 0 && !value.empty() && value.front() >= '0' && value.front() <= '9';
     const float width = layout.stacked ? limit : (is_fg_number ? geometry.fg_value_width : geometry.widths[col]) * fit;
     ImGui::SetCursorPos(at);
     ImGui::BeginGroup();
@@ -387,19 +386,18 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   };
   cell(0, 0, "FPS", fields.fps, fields.fps_tip);
   cell(0, 1, "1%L", fields.low, "1% LOW");
+  cell(0, 2, "Base", fields.base);
+  cell(1, 0, "PCL", fields.pcl);
+  cell(1, 1, "NR", fields.gpu, fields.gpu_tip);
+  cell(1, 2, "DFT", fields.p95, "Displayed Frame Time (P95): 95% of displayed frame intervals are at or below this value.");
   const auto& fg = fields.fg;
   if (fg.size() > 1 && fg.back() == 'x' && fg.front() >= '0' && fg.front() <= '9') {
-    cell(1, 0, "FG", fg.substr(0, fg.size() - 1) + "×", fields.fg_tip.c_str());
+    cell(2, 0, "FG", fg.substr(0, fg.size() - 1) + "×", fields.fg_tip.c_str());
   } else {
-    cell(1, 0, "FG", fg, fields.fg_tip.c_str());
+    cell(2, 0, "FG", fg, fields.fg_tip.c_str());
   }
-  cell(1, 1, "", fields.pacing, fields.fg_tip.c_str());
-  cell(2, 0, "PCL", fields.pcl);
-  cell(2, 1, "NR", fields.gpu, fields.gpu_tip);
-  if (layout.groups == 4) {
-    cell(3, 0, "Base", fields.base);
-    cell(3, 1, "DFT", fields.p95, "Displayed Frame Time (P95): 95% of displayed frame intervals are at or below this value.");
-  }
+  cell(2, 1, "", fields.algorithm, fields.fg_tip.c_str());
+  cell(2, 2, "", fields.pacing, fields.fg_tip.c_str());
   ImGui::SetCursorPos(ImVec2(origin.x, origin.y + line * layout.lines));
   ImGui::Dummy(ImVec2(0.f, 0.f));
 }

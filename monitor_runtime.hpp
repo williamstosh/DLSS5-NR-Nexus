@@ -103,6 +103,8 @@ struct MonitorCadence {
   std::optional<MonitorStreamlineGroup> streamline;
   int64_t streamline_ns = 0;
   int64_t fsr_pacing_ns = 0;
+  const char* fg_algorithm = nullptr;
+  int64_t fg_algorithm_ns = 0;
   struct VfgSample {
     uint64_t generation = 0;
     int64_t observed_ns = 0;
@@ -138,6 +140,8 @@ struct MonitorCadence {
     streamline.reset();
     streamline_ns = 0;
     fsr_pacing_ns = 0;
+    fg_algorithm = nullptr;
+    fg_algorithm_ns = 0;
     vfg = {};
     xefg = {};
     pacing = {};
@@ -603,6 +607,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     return receipt && (receipt->result == Result::APPLIED || receipt->result == Result::UNCHANGED);
   };
   bool fsr_pacing = false;
+  const char* confirmed_algorithm = nullptr;
   bool sdk_headline = false;
   bool read_accepted_dxgi = false;
   std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
@@ -629,6 +634,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
                         .independent_attached = true};
         fsr_pacing = !observation.mfg && observation.generated_submitted && fsr_applied(observation.ffx_pacing);
+        if (observation.generated_submitted) {
+          if (!observation.mfg) {
+            confirmed_algorithm = "AMD FSR FG";
+          } else if (observation.mfg_model && *observation.mfg_model < ui::independent_fg_panel::kDlssMfgModels.size()) {
+            confirmed_algorithm = ui::independent_fg_panel::kDlssMfgModels[*observation.mfg_model];
+          }
+        }
         if (observation.mfg && observation.mfg_live_rate) {
           streamline = MonitorStreamlineGroup::FromRate(observation.mfg_rate);
           sdk_headline = true;
@@ -692,6 +704,32 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 .multiplier = confirms_groups ? facts->delivered_multiplier : (dynamic_xefg && facts ? facts->dynamic.applied : 0u),
                 .base_only = confirms_groups ? facts->delivered_multiplier == 1 : (dynamic_xefg && facts && facts->dynamic.BaseOnly()),
                 .streamline_hosted = dlss_mfg};
+            // Current owner plus real generated work identifies the algorithm;
+            // the selected menu model and accepted creation alone do not.
+            using Owner = ui::independent_fg_panel::Owner;
+            cadence.fg_algorithm = nullptr;
+            const bool scheduled = actual.first_color_read_submitted && actual.generation_scheduled;
+            switch (actual.owner) {
+              case Owner::NEXUS_FSR:
+                if (scheduled) { cadence.fg_algorithm = "AMD FSR FG"; }
+                break;
+              case Owner::NEXUS_XEFG:
+                if (scheduled || (confirms_groups && cadence.xefg.multiplier > 1)) {
+                  cadence.fg_algorithm = "XeSS-FG";
+                }
+                break;
+              case Owner::NEXUS_VFG:
+                if (vfg_confirmed() && cadence.vfg.multiplier > 1) { cadence.fg_algorithm = "NVIDIA VFG"; }
+                break;
+              case Owner::NEXUS_DLSS_MFG:
+                if (actual.dlss && actual.dlss->model < ui::independent_fg_panel::kDlssMfgModels.size()
+                    && cadence.streamline && !cadence.streamline->disabled && cadence.streamline->delivered > 1) {
+                  cadence.fg_algorithm = ui::independent_fg_panel::kDlssMfgModels[actual.dlss->model];
+                }
+                break;
+              default: break;
+            }
+            cadence.fg_algorithm_ns = cadence.fg_algorithm ? stream->second.temporal_fg_status_ns : 0;
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
               const auto actual_owner = (dlss_mfg
                   ? actual.generation_scheduled ? temporal_backend::PacingOwner::STREAMLINE : temporal_backend::PacingOwner::UNCONFIRMED
@@ -718,6 +756,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             cadence.streamline = MonitorStreamlineGroup::FromRate(actual.dlss_rate.value_or(
                 temporal_backend::dlss_mfg::LiveRateStatus{}));
             cadence.streamline_ns = stream->second.application_time_ns;
+            // The shared-game observation only sets dlss after verified native
+            // evaluation or XeFG group evidence, not after a mere request.
+            if (actual.generated_submitted && actual.dlss
+                && actual.dlss->model < ui::independent_fg_panel::kDlssMfgModels.size()) {
+              cadence.fg_algorithm = ui::independent_fg_panel::kDlssMfgModels[actual.dlss->model];
+              cadence.fg_algorithm_ns = stream->second.application_time_ns;
+            }
           } else {
             cadence.ClearIndependentOutput();
           }
@@ -725,7 +770,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       // A busy runtime is not a transfer of ownership. The frontend publication
       // independently expires its measurement; retain the selected identity only.
-      if ((cadence.streamline || cadence.fsr_pacing_ns || cadence.independent_vfg || cadence.xefg.dynamic || cadence.xefg.confirms_groups) && !fg_requested) {
+      if ((cadence.streamline || cadence.fsr_pacing_ns || cadence.fg_algorithm || cadence.independent_vfg || cadence.xefg.dynamic || cadence.xefg.confirms_groups) && !fg_requested) {
         cadence.ClearIndependentOutput();
       }
       fsr_pacing = cadence.fsr_pacing_ns > 0 && now >= cadence.fsr_pacing_ns
@@ -739,6 +784,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         } else if (!cadence.independent_frontend && streamline->delivered != output_rate.sdk_group_multiplier) {
           streamline->delivered = 0;
         }
+      }
+      if (cadence.fg_algorithm && cadence.fg_algorithm_ns > 0 && now >= cadence.fg_algorithm_ns
+          && now - cadence.fg_algorithm_ns <= output_framerate::PresenterCadence::STALE_NS
+          && (!streamline || (!streamline->disabled && streamline->delivered > 1))) {
+        confirmed_algorithm = cadence.fg_algorithm;
       }
       if (cadence.independent_frontend != 0 && cadence.independent_rates.output == output) {
         const auto* native = &cadence.independent_rates.cadence;
@@ -763,6 +813,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         read_accepted_dxgi = true;
       }
     }
+  }
+  // Direct XeFG SDK output carries its own algorithm identity. A generic
+  // native Streamline rate or requested count does not identify its model.
+  if (!confirmed_algorithm && !output_rates.independent_attached && !streamline
+      && output_rate.available && !output_rate.fg_off
+      && output_rate.source == output_framerate::Source::XEFG_STATUS && output_rate.observed_multiplier > 1.) {
+    confirmed_algorithm = "XeSS-FG";
   }
   const bool confirmed_streamline_pacing = streamline && !streamline->disabled && (streamline->submitted || streamline->delivered);
   // A native SDK count identifies the group size, not the pacing implementation.
@@ -886,6 +943,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     fields.base = number(1, measured.displayed_base_fps);
     fields.p95 = number(2, measured.interval_p95_ms);
     fields.pcl = number(3, measured.pcl_ms);
+    fields.algorithm = confirmed_algorithm ? confirmed_algorithm : "";
     fields.pacing = (pacing_owner && *pacing_owner != temporal_backend::PacingOwner::UNCONFIRMED
         ? ui::Tr(ui::XeFGPacingOwnerLabel(*pacing_owner))
         : confirmed_streamline_pacing ? "Streamline" : fsr_pacing ? "AMD FSR" : "");
@@ -897,6 +955,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     cached.monitor.summary.p95 = cached.summary.p95;
     cached.monitor.summary.pcl = cached.summary.pcl;
     cached.monitor.summary.pacing = cached.summary.pacing;
+    cached.monitor.summary.algorithm = cached.summary.algorithm;
     cached.summary.fps = cached.monitor.summary.fps = monitor_cadence.text;
     cached.summary.fps_label = cached.monitor.summary.fps_label = monitor_cadence.fps_label;
     cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;

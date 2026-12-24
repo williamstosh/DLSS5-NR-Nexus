@@ -1737,13 +1737,17 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     }
     status = {.availability = backend::VfgAvailability::READY, .multiplier = 3, .generation = 2};
     publish();
-    check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Pending confirmation"),
+    check(r::RefreshMonitorSnapshot(true).summary.fg == ui::Tr("Pending confirmation")
+              && r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
           "the new VFG generation cannot reuse its prior confirmed mode");
     status.generated_presents = 1;
     publish();
-    check(r::RefreshMonitorSnapshot(true).summary.fg == "3x", "F11 reports the newly confirmed VFG mode");
+    check(r::RefreshMonitorSnapshot(true).summary.fg == "3x"
+              && r::RefreshMonitorSnapshot(true).summary.algorithm == "NVIDIA VFG",
+          "F11 identifies the current VFG mode and its actual producer");
     r::monitor_cadence.output = output_b;
-    check(!r::RefreshMonitorSnapshot(true).monitor.output_rates.vfg_applied_multiplier,
+    check(!r::RefreshMonitorSnapshot(true).monitor.output_rates.vfg_applied_multiplier
+              && r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
           "the selected output cannot borrow another window's VFG mode");
     r::monitor_cadence.output = output_a;
     {
@@ -1786,18 +1790,21 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
         .source_epoch = 11, .source_sequence = 19, .first_color_read_submitted = true, .generation_scheduled = true};
     r::PublishIndependentWindowFrame(output_a.swapchain, 1, fsr_receipt, S_OK, {}, 0., -1, 0);
     check(!r::present_streams.at(key).temporal_fg_ui.generated_submitted
-              && r::RefreshMonitorSnapshot(true).summary.pacing == "AMD FSR",
+              && r::RefreshMonitorSnapshot(true).summary.pacing == "AMD FSR"
+              && r::RefreshMonitorSnapshot(true).summary.algorithm == "AMD FSR FG",
           "F11 shows FSR pacing from a successful real publication contract, without VFG submitted metadata");
     r::PublishIndependentWindowFrame(output_a.swapchain, 2, fsr_receipt, S_OK, {}, 0., -1, 0);
     check(r::RefreshMonitorSnapshot(true).summary.pacing.empty(),
           "F11 discards an FSR pacing receipt from the previous application generation");
     r::PublishIndependentWindowFrame(output_a.swapchain, 1, fsr_receipt, E_FAIL, {}, 0., -1, 0);
-    check(r::RefreshMonitorSnapshot(true).summary.pacing.empty(),
-          "failed FSR publication cannot claim pacing ownership");
+    check(r::RefreshMonitorSnapshot(true).summary.pacing.empty()
+              && r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+          "failed FSR publication cannot claim pacing ownership or an active algorithm");
     r::PublishIndependentWindowFrame(output_a.swapchain, 1, fsr_receipt, S_OK, {}, 0., -1, 0);
     r::independent_fg_enabled.store(0);
-    check(r::RefreshMonitorSnapshot(true).summary.pacing.empty(),
-          "disabling independent FG withdraws the FSR pacing label immediately");
+    check(r::RefreshMonitorSnapshot(true).summary.pacing.empty()
+              && r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+          "disabling independent FG withdraws the FSR pacing and algorithm immediately");
     r::independent_fg_enabled.store(1);
     const auto publish_mfg = [&](uint32_t model, uint32_t delivered, bool stale = false, uint8_t submitted = 0) {
       const addon::RuntimeLock lock(r::runtime_mutex);
@@ -1818,7 +1825,8 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     };
     for (const uint32_t model : {0u, 1u, panel::kDlssMfgVfgModel}) {
       publish_mfg(model, 4);
-      check(r::RefreshMonitorSnapshot(true).summary.fg == "4x",
+      check(r::RefreshMonitorSnapshot(true).summary.fg == "4x"
+                && r::RefreshMonitorSnapshot(true).summary.algorithm == panel::kDlssMfgModels[model],
             "Streamline uses the current group rather than the selected setting or the rolling intake ratio");
       publish_mfg(model, 3, false, 1);
       const auto& shorter = r::RefreshMonitorSnapshot(true);
@@ -1829,7 +1837,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
             "conflicting driver and SDK counts remain separately identified in diagnostics until display evidence");
       publish_mfg(model, 0, false, 1);
       const auto& submission_only = r::RefreshMonitorSnapshot(true);
-      check(submission_only.summary.fg != "1x"
+      check(submission_only.summary.fg != "1x" && submission_only.summary.algorithm.empty()
                 && submission_only.summary.fg_tip.find(std::string(ui::Tr("Submitted FG multiplier")) + ": 1x") != std::string::npos,
             "an unpaired driver submission group does not establish a displayed multiplier");
       publish_mfg(model, 3, true, 2);

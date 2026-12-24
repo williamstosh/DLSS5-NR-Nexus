@@ -456,6 +456,7 @@ struct PresentOutputReceipt {
   temporal_dxgi::StartupOutcome fg_startup = temporal_dxgi::StartupOutcome::UNKNOWN;
   bool generated_submitted = false;
   bool mfg_live_rate = false;
+  std::optional<uint32_t> mfg_model;
   uint32_t mfg_submitted_rate = 0;
   uint32_t mfg_rejected_rate = 0;
   temporal_backend::dlss_mfg::LiveRateStatus mfg_rate{};
@@ -901,6 +902,7 @@ inline VulkanOutput PresentWindow::Output() const noexcept {
 inline void PresentOutputReceipt::ReadMfgDelivery(VulkanMfg& output, bool current_group, int64_t bound_ns) noexcept {
   const auto delivery = output.LastDelivery();
   delivery.Apply(*this, current_group, bound_ns, SteadyNowNs());
+  if (generated_submitted) { mfg_model = output.InstalledModel(); }
 }
 
 inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,

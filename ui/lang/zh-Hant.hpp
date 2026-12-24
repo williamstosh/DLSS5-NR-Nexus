@@ -2490,7 +2490,7 @@ inline constexpr Translation kZhHant[] = {
     {"ReShade FPS", "ReShade 幀率"},
     {"1% LOW", "1% LOW"},
     {"PCL", "PCL"},
-    {"Base", "基幀"},
+    {"Base", "基礎幀"},
     {"1%L", "1%L"},
     {"NR", "NR"},
     {"P95", "P95"},

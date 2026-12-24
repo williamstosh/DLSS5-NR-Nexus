@@ -2492,7 +2492,7 @@ inline constexpr Translation kZhHans[] = {
     {"ReShade FPS", "ReShade 帧率"},
     {"1% LOW", "1% LOW"},
     {"PCL", "PCL"},
-    {"Base", "基帧"},
+    {"Base", "基础帧"},
     {"1%L", "1%L"},
     {"NR", "NR"},
     {"P95", "P95"},

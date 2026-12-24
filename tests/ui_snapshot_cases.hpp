@@ -1086,13 +1086,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         window_evidence.now_ns = 60'000'000'000LL;
         window_evidence.summary = {.resolution = "Synthetic global dimensions (raw evidence only)",
             .gpu = "12.4ms", .fps = "120", .fg = "3x", .gpu_reference = true,
-            .low = "100", .pacing = "Streamline", .pcl = "70.4ms", .base = "40", .p95 = "10.2ms"};
+            .low = "100", .pacing = "Streamline", .pcl = "70.4ms", .base = "40", .p95 = "10.2ms", .algorithm = "XeSS-FG"};
         if (scenario.missing_metrics) {
           window_evidence.summary.fps = "0";
           window_evidence.summary.low.clear();
           window_evidence.summary.fg.clear();
           window_evidence.summary.pacing.clear();
+          window_evidence.summary.algorithm.clear();
           window_evidence.summary.pcl.clear();
+          window_evidence.summary.base.clear();
+          window_evidence.summary.p95.clear();
           window_evidence.summary.gpu = "8.8ms";
         }
         for (unsigned metric = 0; metric < static_cast<unsigned>(ui::MonitorMetric::COUNT); ++metric) {
@@ -4024,8 +4027,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     && value_visible(scenario.missing_metrics ? "—" : "70.4ms"),
                 "scaled narrow HUD preserves full numeric readings and true missing markers");
           if (!scenario.missing_metrics) {
-            check(value_visible("100") && value_visible("3×") && value_visible("Streamline"),
-                  "scaled narrow HUD displays every core metric and pacing method");
+            check(value_visible("100") && value_visible("3×") && value_visible("XeSS-FG")
+                      && value_visible("Streamline") && value_visible("40") && value_visible("10.2ms"),
+                  "scaled narrow HUD displays every core metric, algorithm and pacing method");
           }
         }
         check(synthetic_monitor_state.detailed == scenario.monitor_detailed

@@ -107,6 +107,7 @@ class VulkanMfg {
   VkSwapchainKHR Identity() const noexcept { return identity_.chain; }
   bool UsesSharedColor() const noexcept { return shared_retired_ != nullptr; }
   bool UsesVfg() const noexcept { return vfg_ != nullptr; }
+  std::optional<uint32_t> InstalledModel() const noexcept { return installed_model_; }
 
   struct Delivery {
     temporal_backend::standalone_vfg::Window::StreamlineStatus writer{};
@@ -305,6 +306,7 @@ class VulkanMfg {
     if (request.fg && !vfg) {
       bindings_.evidence = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
       bindings_.resolve_context = this;
+      bindings_.installed_model = &installed_model_;
       create.window.observer_context = &bindings_;
     }
     std::filesystem::path library;
@@ -352,6 +354,7 @@ class VulkanMfg {
     }
     output_ = {.dxgi = true, .fg = request.fg, .video = create.video != nullptr};
     vfg_ = streamline.writer;
+    if (vfg_) { installed_model_ = ui::independent_fg_panel::kDlssMfgVfgModel; }
     if ((hdr || scrgb) && FAILED(frontend_->SetColorSpace1(color_space))) return Startup::UNSUPPORTED;
     return Startup::UNKNOWN;
   }
@@ -794,6 +797,8 @@ class VulkanMfg {
   std::mutex acquire_, counters_;
   vulkan_backend::SdkPresentCounts delivered_;
   Delivery delivery_;
+  // Bound at successful writer creation, before this output is published.
+  std::optional<uint32_t> installed_model_;
   VulkanMfgBindings bindings_;
   uint64_t sequence_ = 0;
   UINT sync_ = 0;

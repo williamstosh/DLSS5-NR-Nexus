@@ -361,6 +361,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     ui::SelectLanguage(0);
   }
   summary_fields.pacing = "Streamline";
+  summary_fields.algorithm = "XeSS-FG";
   summary_fields.pcl = "70.4ms";
   summary_fields.base = "40";
   summary_fields.p95 = "10.2ms";
@@ -378,13 +379,9 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
       check(has(ui::CompactMetricLabel("FPS")) && has("PCL") && has("NR") && has("1%L") && has(ui::CompactMetricLabel("FG")),
             "the three headline columns appear without a title row in every language");
       check(!has(ui::Tr("NR resolution")) && !has("67%"), "NR resolution is not a headline metric");
-      if (width == 1000.f) {
-        check(has("153") && has("6.6ms") && has("70.4ms") && has("100") && has("Streamline")
-                  && has(ui::Tr("Base")) && has("40") && has(ui::Tr("DFT")) && has("10.2ms"),
-              "a wide summary shows both full rows and the optional fourth column");
-      } else if (width == 220.f) {
-        check(!has(ui::Tr("DFT")) && !has(ui::Tr("Base")), "the fourth column yields to the three main columns");
-      }
+      check(has("153") && has("6.6ms") && has("70.4ms") && has("100") && has("Streamline")
+                && has("XeSS-FG") && has(ui::Tr("Base")) && has("40") && has(ui::Tr("DFT")) && has("10.2ms"),
+            "all nine metrics survive wide, narrow and flowing compact layouts");
     }
   }
   {
@@ -407,7 +404,10 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
             summary_fields.low.clear();
             summary_fields.fg.clear();
             summary_fields.pacing.clear();
+            summary_fields.algorithm.clear();
             summary_fields.pcl.clear();
+            summary_fields.base.clear();
+            summary_fields.p95.clear();
             summary_fields.gpu = "8.8ms";
           }
           frame(); frame();
@@ -421,8 +421,11 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
           check(visible(missing ? "0" : "153") && visible(missing ? "8.8ms" : "6.6ms")
                     && visible(missing ? "—" : "70.4ms"),
                 "large global and DPI scale do not clip summary digits or true missing markers");
-          if (!missing) check(visible("100") && visible("4×") && visible("Streamline"),
-                              "all six primary metrics remain readable in the scaled settings panel");
+          if (!missing) {
+            check(visible("100") && visible("4×") && visible("Streamline") && visible("XeSS-FG")
+                      && visible("40") && visible("10.2ms"),
+                  "all nine primary metrics remain readable in the scaled settings panel");
+          }
         }
       }
     }
@@ -435,7 +438,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     frame(); frame();
   }
   ui::SelectLanguage(0);
-  check(ui::SummaryMetricColumns(1000.f) == 4 && ui::SummaryMetricColumns(190.f) <= 3,
+  check(ui::SummaryMetricColumns(1000.f) == 3 && ui::SummaryMetricColumns(190.f) <= 3,
         "column count is determined by available width, independently of live readings");
   runtime::MonitorCadence cadence;
   ui::frame_metrics::Sample raw{.source = ui::frame_metrics::Source::PRESENT, .raw_interval_ms = 28.f,

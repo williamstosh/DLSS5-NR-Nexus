@@ -4195,6 +4195,7 @@ inline void FinishStreamlineGameRelease(bool released) noexcept {
 struct VulkanMfgBindings {
   std::shared_ptr<temporal_backend::standalone_xefg::streamline::Session::OutputEvidence> evidence;
   void* resolve_context = nullptr;
+  std::optional<uint32_t>* installed_model = nullptr;
 };
 
 template <bool DeviceScoped, temporal_backend::standalone_xefg_present::ResolveInputs Resolve = &ResolveStandaloneXeFGInputs,
@@ -4261,6 +4262,7 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
     // The installed writer owns the rate independently of the selected game-input adapter.
     const WindowRead<uint32_t> read_rate = legacy ? WindowRead<uint32_t>{&LegacyMfgWindow::Rate, legacy.get()}
         : WindowRead<uint32_t>{+[]() noexcept { return dlss_mfg_multiplier.load(std::memory_order_relaxed); }};
+    const uint32_t installed_model = xefg ? 1u : 0u;
     auto window = std::make_unique<dlss_mfg::Window>(session, Resolve, read_rate() - 1, read_rate,
         std::move(bridge.evidence), bridge.resolve_context, std::move(xefg),
         +[](IUnknown* object) noexcept {
@@ -4273,6 +4275,9 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
     const auto result = window->Initialize(native, {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
         kStandaloneSdkDepthShader.size}, temporal_dxgi::internal_restrict_output, output);
     if (result == WindowResult::READY) {
+      if constexpr (VulkanBridge) {
+        if (bridge.installed_model) { *bridge.installed_model = installed_model; }
+      }
       *owner = window.release();
     } else {
       Log(reshade::log::level::warning, std::string("DLSS MFG startup: ") + session->host.LastStage()

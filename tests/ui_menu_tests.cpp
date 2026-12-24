@@ -2099,11 +2099,12 @@ int main() {
         ui::StyleScope theme;
         ui::PushPanelTheme(theme);
         ImGui::BeginChild("##r3_window_evidence", ImVec2(io.DisplaySize.x >= 1200.f ? 650.f : 0.f, 0.f));
-        const ui::StatusSummaryFields fields{
-            .resolution = monitor_fixture->passes[0].actual_size,
-            .stage = monitor_fixture->passes[0].execution_proof,
-            .gpu = monitor_fixture->passes[0].gpu_cost,
-            .fg = monitor_fixture->summary.fg};
+        auto fields = monitor_fixture->summary;
+        if (fields.fps.empty()) {
+          fields.resolution = monitor_fixture->passes[0].actual_size;
+          fields.stage = monitor_fixture->passes[0].execution_proof;
+          fields.gpu = monitor_fixture->passes[0].gpu_cost;
+        }
         if (ui::DrawStatusSummary(monitor_fixture->card, monitor_fixture->recent.partial ? 1u : 0u, fields)) {
           synthetic_monitor_state.open = !synthetic_monitor_state.open;
         }
