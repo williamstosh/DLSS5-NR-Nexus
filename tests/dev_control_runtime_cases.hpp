@@ -1885,13 +1885,13 @@
   {
     namespace addon = renodx::addons::dlss5;
     namespace timers = addon::gpu_timers;
-    const auto saved = addon::vk::spatial_monitor;
-    const auto saved_facts = addon::vk::configuration_facts;
+    const auto saved = runtime::vk::spatial_monitor;
+    const auto saved_facts = runtime::vk::configuration_facts;
     const auto old_api = runtime::stage_source_api.exchange(addon::capability::Api::VULKAN);
     const bool old_enabled = runtime::enabled.exchange(true);
-    auto& monitor = addon::vk::spatial_monitor;
+    auto& monitor = runtime::vk::spatial_monitor;
     monitor = {};
-    addon::vk::configuration_facts.source_generation = 487;
+    runtime::vk::configuration_facts.source_generation = 487;
     auto& completed = monitor.completed;
     completed = {.total_us = 2030, .eval_us = 1800, .width = 3840, .height = 2160, .valid = true,
         .state = timers::SampleState::VALID, .recorded_ns = runtime::SteadyNowNs()};
@@ -1901,14 +1901,14 @@
     completed.identity.device_session = timers::device_session;
     completed.identity.source_generation = 487;
     completed.passes[0] = {.id = 0, .model = 1, .width = 2573, .height = 1447, .state = timers::SampleState::VALID};
-    const auto saved_groups = addon::vk::dev_group_samples;
-    const auto saved_consumed = addon::vk::dev_render_consumed;
-    const auto saved_submitted = addon::vk::dev_present_submitted.load();
-    addon::vk::dev_group_samples[0] = {.groups = 8, .model_evaluates = 16, .configuration = completed.identity.configuration_generation,
+    const auto saved_groups = runtime::vk::dev_group_samples;
+    const auto saved_consumed = runtime::vk::dev_render_consumed;
+    const auto saved_submitted = runtime::vk::dev_present_submitted.load();
+    runtime::vk::dev_group_samples[0] = {.groups = 8, .model_evaluates = 16, .configuration = completed.identity.configuration_generation,
         .source_generation = 487, .source_sequence = 99, .recorded_ns = completed.recorded_ns, .begin = 0, .count = 2,
         .width = 2560, .height = 1440, .grids = {{{1920, 1080}, {1280, 720}}}};
-    addon::vk::dev_render_consumed = 7;
-    addon::vk::dev_present_submitted = 11;
+    runtime::vk::dev_render_consumed = 7;
+    runtime::vk::dev_present_submitted = 11;
     const auto compact = control::Snapshot();
     check(!compact.contains("vulkan_nr_gpu") && !compact.contains("vulkan_stage_execution"), "the ordinary DEV status remains compact");
     const auto status = control::Snapshot(true);
@@ -1918,20 +1918,20 @@
             && stages["groups"][0]["grids"][1]["size"] == Json::array({1280, 720})
             && stages["native_sr_consumed"] == 7 && stages["present_write_submitted"] == 11,
         "Vulkan DEV evidence separates recorded stages, true game SR consumption and accepted Present submissions");
-    addon::vk::dev_group_samples = saved_groups;
-    addon::vk::dev_render_consumed = saved_consumed;
-    addon::vk::dev_present_submitted = saved_submitted;
+    runtime::vk::dev_group_samples = saved_groups;
+    runtime::vk::dev_render_consumed = saved_consumed;
+    runtime::vk::dev_present_submitted = saved_submitted;
     const auto sample = status["vulkan_nr_gpu"]["completion"];
     check(sample["current"] && sample["total_us"] == 2030 && sample["eval_us"] == 1800
             && sample["output_size"] == Json::array({3840, 2160})
             && sample["model_size"] == Json::array({2573, 1447}),
         "Vulkan spatial status exposes a distinct completed native timer and model grid");
-    ++addon::vk::configuration_facts.source_generation;
+    ++runtime::vk::configuration_facts.source_generation;
     const auto stale = control::Snapshot(true)["vulkan_nr_gpu"]["completion"];
     check(!stale["current"].get<bool>() && stale["total_us"].is_null(),
         "a stale Vulkan source cannot provide a current GPU cost");
     monitor = saved;
-    addon::vk::configuration_facts = saved_facts;
+    runtime::vk::configuration_facts = saved_facts;
     runtime::stage_source_api = old_api;
     runtime::enabled = old_enabled;
   }
