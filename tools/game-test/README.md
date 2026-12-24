@@ -4,7 +4,7 @@
 
 ## 按游戏选择入口
 
-公共 runner 先备份并核对实际已知的游戏配置（含游戏目录 INI），允许游戏及 ReShade 正常保存、替换配置和首次生成缺失配置，保留现有存档、插件及固定场景输入的原保护。退出本次游戏、worker 和采集进程后恢复原配置内容及时间；原先不存在的已登记配置恢复为不存在。启动／退出异常沿用所属进程恢复流程，未确认退出或存在其他写入者时保留备份、报告恢复未完成。每次运行的 restorable-settings/before.json、after.json 和 backup/ 记录原始及恢复结果，protected-files.json 仍记录只读锁定的文件。云同步元数据单独观察，不强制回写。
+公共 runner 先备份并核对实际已知的游戏配置（含游戏目录 INI），允许游戏及 ReShade 正常保存、替换配置和首次生成缺失配置，保留现有存档、插件及固定场景输入的原保护。退出本次游戏、worker 和采集进程后，先在独占文件句柄上备份并核对最新内容，再恢复原配置内容及时间；原先不存在的已登记配置恢复为不存在。启动／退出异常沿用所属进程恢复流程，未确认退出、检测到其他写入者、或末态备份失败时停止该项恢复并保留现场。每次运行的 restorable-settings/before.json、backup/ 与 after.json、after-backup/ 分别记录、保存初始和末态，包括已关闭写入句柄后的最新内容。原始及末态均保留，普通配置自动恢复不做后台全量 I/O 追踪；退出前已关闭的外部写入者无法仅据文件状态识别。protected-files.json 仍记录只读锁定的文件。云同步元数据单独观察，不强制回写。
 
 采用 `-applaunch` 和本次随机标识启动时，须能读取 Steam 的 `console_log.txt`。启动到期时若 Steam 仍在处理同一请求，worker 和 watchdog 单独计算准备时间，最多自动等待 300 秒。查看 `startup-pending.json` 的 `steam_preparation`。超限或已识别请求的归属不明时，父进程保持文件保护、继续复核并提示 `HUMAN_INTERVENTION_REQUIRED`，见 `steam-intervention-required.json`。若日志持续不可读且无法核实子进程，保护会持续到人工介入，请勿终止 runner。日志中的操作进度不能作为游戏进程归属凭据。直接创建子进程的入口沿用原时限。
 

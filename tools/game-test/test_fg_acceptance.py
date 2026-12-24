@@ -401,10 +401,20 @@ class CaptureScriptVerificationTests(unittest.TestCase):
                       dict(path=str(absent), status='absent')]
             fg_acceptance.dump(run / 'protected-files.json', [])
             fg_acceptance.dump(settings / 'before.json', record)
-            fg_acceptance.dump(settings / 'after.json', [dict(path=e['path'], restored=True) for e in record])
+            observed = settings / 'observed.bin'
+            observed.write_bytes(b'latest')
+            post = [dict(path=str(path), restored=True, observed_status='existing',
+                         observed_backup_path=str(observed), observed_size=len(b'latest'),
+                         observed_sha256=hashlib.sha256(b'latest').hexdigest()),
+                    dict(path=str(absent), restored=True, observed_status='absent')]
+            fg_acceptance.dump(settings / 'after.json', post)
             receipt = dict(restored=True, original_files=[])
             result = dict(guard='verified_original_hashes_and_released')
             self.assertEqual(len(fg_acceptance.verify_restoration(run, receipt, result)), 2)
+            observed.write_bytes(b'edited')
+            with self.assertRaisesRegex(RuntimeError, 'Post-run configuration backup changed'):
+                fg_acceptance.verify_restoration(run, receipt, result)
+            observed.write_bytes(b'latest')
             absent.write_bytes(b'not removed')
             with self.assertRaisesRegex(RuntimeError, 'absence not restored'):
                 fg_acceptance.verify_restoration(run, receipt, result)

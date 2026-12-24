@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import stat
 
+from receipt_json import write_json
+
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -289,16 +291,41 @@ def _config_handle(path, access, disposition):
         raise
 
 
-def _restore_config(entry):
+def _capture_post_run(handle, destination, record, publish):
+    """Preserve current contents under the same exclusive handle used to restore."""
+    if handle is None:
+        record.update(observed_status="absent", observed_sha256=None, observed_size=None)
+    else:
+        info = _FileInfo()
+        if not _kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        with destination.open("xb") as output:
+            digest, size = _stream(handle, output)
+            output.flush()
+            os.fsync(output.fileno())
+        if _backup_hash(destination) != digest or destination.stat().st_size != size:
+            raise RuntimeError(f"Post-run configuration backup verification failed: {destination}")
+        written = (info.written.dwHighDateTime << 32) | info.written.dwLowDateTime
+        record.update(observed_status="existing", observed_sha256=digest, observed_size=size,
+                      observed_mtime_ns=(written - 116444736000000000) * 100,
+                      observed_backup_path=str(destination))
+    # The receipt and verified post-run copy must both exist before writing
+    # or deleting the current path; a closed external writer is not inferable
+    # from file contents. The explicitly registered test scope is restored
+    # automatically, with both versions available for recovery.
+    publish()
+
+
+def _restore_config(entry, destination, record, publish):
     path = _plain_path(entry["path"])
     exists = path.exists()
     if entry["status"] == "absent":
         if exists:
             handle = _config_handle(path, DELETE | GENERIC_READ, OPEN_EXISTING)
             try:
+                _capture_post_run(handle, destination, record, publish)
                 # Mark the identity we actually hold, not a subsequent
                 # pathname that another process might have replaced.
-                observed, _ = _stream(handle)
                 delete = ctypes.c_ubyte(1)
                 if not _kernel.SetFileInformationByHandle(handle, 4, ctypes.byref(delete), 1):
                     raise ctypes.WinError(ctypes.get_last_error())
@@ -307,21 +334,24 @@ def _restore_config(entry):
             if path.exists():
                 raise RuntimeError(f"New configuration was recreated during recovery: {path}")
         else:
-            observed = None
-        return dict(path=str(path), observed_sha256=observed, restored=True, status="absent")
+            _capture_post_run(None, destination, record, publish)
+        record.update(restored=True, status="absent")
+        return
 
     backup = Path(entry["backup_path"])
     if _backup_hash(backup) != entry["sha256"] or backup.stat().st_size != entry["size"]:
         raise RuntimeError(f"Game configuration backup changed: {backup}")
     if not exists:
+        _capture_post_run(None, destination, record, publish)
         # The configuration and its directory existed before this run.
         # Recreate only that original path if the game removed it.
         path.parent.mkdir(parents=True, exist_ok=True)
         _plain_path(path.parent)
     handle = _config_handle(path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING if exists else CREATE_NEW)
     try:
-        observed, size = _stream(handle)
-        if (observed, size) != (entry["sha256"], entry["size"]):
+        if exists:
+            _capture_post_run(handle, destination, record, publish)
+        if (record["observed_sha256"], record["observed_size"]) != (entry["sha256"], entry["size"]):
             if not _kernel.SetFilePointerEx(handle, 0, None, 0):
                 raise ctypes.WinError(ctypes.get_last_error())
             with backup.open("rb") as source:
@@ -347,8 +377,8 @@ def _restore_config(entry):
     finally:
         _kernel.CloseHandle(handle)
     current = path.stat()
-    return dict(path=str(path), observed_sha256=observed, restored=True, status="restored",
-                identity_same=(current.st_dev, current.st_ino) == tuple(entry["identity"]))
+    record.update(restored=True, status="restored",
+                  identity_same=(current.st_dev, current.st_ino) == tuple(entry["identity"]))
 
 
 @contextmanager
@@ -398,14 +428,21 @@ def restorable_settings(paths, directory, before_restore=None):
             pending = [dict(path=item["path"], restored=False, error=repr(error)) for item in entries]
             (directory / "after.json").write_text(json.dumps(pending, indent=2), encoding="utf-8")
             raise
-        results = []
+        post_run = directory / "after-backup"
+        results = [dict(path=item["path"], restored=False, status="pending") for item in entries]
+
+        def publish():
+            write_json(directory / "after.json", results)
+
         errors = []
-        for item in entries:
+        post_run.mkdir(exist_ok=False)
+        publish()
+        for index, (item, record) in enumerate(zip(entries, results)):
             try:
-                results.append(_restore_config(item))
+                _restore_config(item, post_run / f"{index:06d}.bin", record, publish)
             except Exception as error:
-                results.append(dict(path=item["path"], restored=False, error=repr(error)))
+                record.update(error=repr(error), status="recovery_failed")
                 errors.append(error)
-        (directory / "after.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+            publish()
         if errors:
-            raise RuntimeError(f"Game configuration recovery incomplete; originals: {directory}") from errors[0]
+            raise RuntimeError(f"Game configuration recovery incomplete; backups: {directory}") from errors[0]

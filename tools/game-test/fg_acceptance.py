@@ -269,8 +269,16 @@ def verify_restoration(run, receipt, result):
         for entry in before:
             path = Path(entry['path'])
             key = str(path).replace('\\', '/').casefold()
-            if not restored.get(entry['path'], {}).get('restored'):
+            post_run = restored.get(entry['path'], {})
+            if not post_run.get('restored'):
                 raise RuntimeError('Game configuration recovery not verified')
+            if post_run.get('observed_status') == 'existing':
+                backup = Path(post_run['observed_backup_path'])
+                if (file_sha256(backup) != post_run['observed_sha256'].lower()
+                        or backup.stat().st_size != post_run['observed_size']):
+                    raise RuntimeError('Post-run configuration backup changed')
+            elif post_run.get('observed_status') != 'absent':
+                raise RuntimeError('Missing post-run configuration backup receipt')
             if entry['status'] == 'existing':
                 if file_sha256(entry['backup_path']) != entry['sha256'].lower():
                     raise RuntimeError('Game configuration backup changed')

@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import tempfile
 import struct
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -50,9 +52,16 @@ class ProtectedFilesTests(unittest.TestCase):
         self.assertEqual(second.read_bytes(), b"original settings")
         self.assertFalse(absent.exists())
         self.assertTrue(absent.parent.is_dir())
-        after = json.loads((self.backups / "after.json").read_text())
+        after = json.loads((self.backups / "after.json").read_text(encoding="utf-8"))
         self.assertTrue(all(e["restored"] for e in after))
         self.assertFalse(after[1]["identity_same"])
+        by_path = {Path(e["path"]): e for e in after}
+        for path, expected in ((self.source, b"ordinary overwrite"), (second, b"atomic game update"),
+                               (absent, b"created by game")):
+            receipt = by_path[path]
+            self.assertEqual(Path(receipt["observed_backup_path"]).read_bytes(), expected)
+            self.assertEqual(receipt["observed_size"], len(expected))
+            self.assertEqual(receipt["observed_sha256"], hashlib.sha256(expected).hexdigest())
 
     def test_restorable_settings_restores_deleted_file_on_body_failure(self):
         absent = self.root / "first.ini"
@@ -63,8 +72,41 @@ class ProtectedFilesTests(unittest.TestCase):
                 raise RuntimeError("body interrupted")
         self.assertEqual(self.source.read_bytes(), self.payload)
         self.assertFalse(absent.exists())
-        self.assertTrue(all(e["restored"] for e in
-                            json.loads((self.backups / "after.json").read_text())))
+        after = {Path(e["path"]): e for e in json.loads((self.backups / "after.json").read_text(encoding="utf-8"))}
+        self.assertTrue(all(e["restored"] for e in after.values()))
+        self.assertEqual(after[self.source]["observed_status"], "absent")
+        self.assertEqual(Path(after[absent]["observed_backup_path"]).read_bytes(), b"created")
+
+    def test_restorable_settings_preserves_closed_other_process_versions(self):
+        absent = self.root / "new.ini"
+        with guard.restorable_settings([self.source, absent], self.backups):
+            subprocess.run([sys.executable, "-B", "-c",
+                "from pathlib import Path; import sys; "
+                "Path(sys.argv[1]).write_bytes(b'external edit'); "
+                "Path(sys.argv[2]).write_bytes(b'external creation')",
+                str(self.source), str(absent)], check=True)
+        self.assertEqual(self.source.read_bytes(), self.payload)
+        self.assertFalse(absent.exists())
+        after = {Path(e["path"]): e for e in json.loads((self.backups / "after.json").read_text(encoding="utf-8"))}
+        self.assertEqual(Path(after[self.source]["observed_backup_path"]).read_bytes(), b"external edit")
+        self.assertEqual(Path(after[absent]["observed_backup_path"]).read_bytes(), b"external creation")
+
+    def test_restorable_settings_does_not_overwrite_if_post_run_backup_is_unverified(self):
+        real_hash = guard._backup_hash
+
+        def hash_backup(path):
+            if Path(path).parent.name == "after-backup":
+                return "bad hash"
+            return real_hash(path)
+
+        with mock.patch.object(guard, "_backup_hash", side_effect=hash_backup):
+            with self.assertRaisesRegex(RuntimeError, "recovery incomplete"):
+                with guard.restorable_settings([self.source], self.backups):
+                    self.source.write_bytes(b"latest closed-writer contents")
+        self.assertEqual(self.source.read_bytes(), b"latest closed-writer contents")
+        record = json.loads((self.backups / "after.json").read_text(encoding="utf-8"))[0]
+        self.assertFalse(record["restored"])
+        self.assertIn("Post-run configuration backup verification failed", record["error"])
 
     def test_restorable_settings_defers_restore_if_exit_confirmation_is_interrupted(self):
         def interrupted():
@@ -76,7 +118,7 @@ class ProtectedFilesTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), b"game still owns this file")
         manifest = json.loads((self.backups / "before.json").read_text())
         self.assertEqual(Path(manifest[0]["backup_path"]).read_bytes(), self.payload)
-        self.assertFalse(json.loads((self.backups / "after.json").read_text())[0]["restored"])
+        self.assertFalse(json.loads((self.backups / "after.json").read_text(encoding="utf-8"))[0]["restored"])
 
     def test_restorable_settings_preserves_backup_if_other_writer_prevents_restore(self):
         writer = None
@@ -92,7 +134,7 @@ class ProtectedFilesTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), b"concurrent changes")
         manifest = json.loads((self.backups / "before.json").read_text())
         self.assertEqual(Path(manifest[0]["backup_path"]).read_bytes(), self.payload)
-        self.assertFalse(json.loads((self.backups / "after.json").read_text())[0]["restored"])
+        self.assertFalse(json.loads((self.backups / "after.json").read_text(encoding="utf-8"))[0]["restored"])
 
     def test_reads_allowed_writes_deletes_and_renames_denied(self):
         with ProtectedFiles([self.source], self.backups):
