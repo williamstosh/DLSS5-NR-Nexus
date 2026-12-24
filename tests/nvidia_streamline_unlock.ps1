@@ -44,9 +44,13 @@ try {
     }
     $hashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'hashes.json') -Encoding utf8
     if (-not $BuildOnly) {
-        if ($ExtraProvider.Count -gt 1) { throw 'unlock test accepts one additional provider image' }
+        $extraProviders = @()
+        if ($ExtraProvider) {
+            $extraProviders = @($ExtraProvider | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        }
+        if ($extraProviders.Count -gt 1) { throw 'unlock test accepts one additional provider image' }
         $testArguments = @('"' + $sdk + '"')
-        if ($ExtraProvider.Count -eq 1) { $testArguments += '"' + $ExtraProvider[0] + '"' }
+        if ($extraProviders.Count -eq 1) { $testArguments += '"' + $extraProviders[0] + '"' }
         $lines = Invoke-TestProcess -Executable $exe -Directory $output -Name 'unlock' -Arguments $testArguments
         $lines | Where-Object { $_ -match '^(nvidia_unlock |FAIL: )' }
         if (@($lines | Where-Object { $_ -match '^FAIL: ' }).Count -gt 0) { throw 'unlock profile checks failed' }
