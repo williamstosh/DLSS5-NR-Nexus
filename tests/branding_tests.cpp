@@ -746,8 +746,10 @@ int main() {
     for (const char* english : stage_c_strings) {
       if (!check_preset_translation(english)) return 7;
       const bool technical_label = std::string_view(english) == "NR GPU";
-      const bool shared_word = std::string_view(kLanguages[language].code) == "fr"
-                               && std::string_view(english) == "Compact";
+      const std::string_view language_code = kLanguages[language].code;
+      const std::string_view key = english;
+      const bool shared_word = (language_code == "fr" && key == "Compact")
+          || (key == "Minimal" && (language_code == "de" || language_code == "fr" || language_code == "tr"));
       if (language != 0 && !technical_label && !shared_word && std::string_view(Tr(english)) == english) {
         std::fprintf(stderr, "Untranslated stage C text: language=%s key=%s\n", kLanguages[language].code, english);
         return 7;
