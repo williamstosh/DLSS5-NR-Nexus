@@ -100,6 +100,26 @@ struct DeviceDepthMap {
   }
 };
 
+inline std::optional<std::array<float, 2>> MotionDejitterCorrection(
+    const std::array<float, 2>& previous_jitter_pixels, const std::array<float, 2>& current_jitter_pixels,
+    const std::array<float, 2>& current_motion_scale, const std::array<uint32_t, 2>& previous_extent,
+    const std::array<uint32_t, 2>& current_extent) {
+  std::array<float, 2> correction{};
+  for (size_t i = 0; i < 2; ++i) {
+    if (previous_extent[i] == 0 || current_extent[i] == 0 || current_motion_scale[i] == 0.f) {
+      return std::nullopt;
+    }
+    // The input uses current-to-previous vectors. The previous jitter must
+    // refer to the current guide grid; the declared scale converts raw MV
+    // values to pixels, as in the existing native pre-FG guide conversion.
+    const float previous_on_current_grid = previous_jitter_pixels[i] * static_cast<float>(current_extent[i])
+        / static_cast<float>(previous_extent[i]);
+    correction[i] = (current_jitter_pixels[i] - previous_on_current_grid) / current_motion_scale[i];
+    if (!std::isfinite(correction[i])) return std::nullopt;
+  }
+  return correction;
+}
+
 struct DepthRect {
   uint32_t x = 0, y = 0, width = 0, height = 0;
 
@@ -875,6 +895,8 @@ class D3D12DeviceDepth {
     UINT tile_count = 0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dilate_heap;
     Microsoft::WRL::ComPtr<ID3D12Resource> dilated_motion;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dejitter_heap;
+    Microsoft::WRL::ComPtr<ID3D12Resource> dejittered_motion;
   };
 
   bool Initialize(ID3D12Device* device, std::span<const std::byte> shader) {
@@ -890,7 +912,7 @@ class D3D12DeviceDepth {
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0},
         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 2}};
     const D3D12_ROOT_PARAMETER parameters[]{
-        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 8}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 12}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {2, ranges}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL}};
     const D3D12_ROOT_SIGNATURE_DESC signature{.NumParameters = 2, .pParameters = parameters};
     Microsoft::WRL::ComPtr<ID3DBlob> bytes;
@@ -1031,8 +1053,45 @@ class D3D12DeviceDepth {
     return output.Get();
   }
 
+  // The correction is in the already-declared raw motion-vector units.
+  // Read the source as-is, preserve its grid and format, and write only an
+  // owned texture. The caller retains the slot until its recording retires.
+  ID3D12Resource* RecordDejitter(ID3D12GraphicsCommandList* commands, const TextureRead& motion,
+                                 const DepthRect& active, const std::array<float, 2>& correction, Slot* slot) {
+    if (!commands || !pipeline_ || !slot || !motion.resource || motion.resource == slot->dejittered_motion.Get()
+        || !std::isfinite(correction[0]) || !std::isfinite(correction[1])) return nullptr;
+    const auto desc = motion.resource->GetDesc();
+    if ((desc.Format != DXGI_FORMAT_R16G16_FLOAT && desc.Format != DXGI_FORMAT_R32G32_FLOAT)
+        || !ValidSource(desc, motion.format, active, desc.Format)) return nullptr;
+    auto& output = slot->dejittered_motion;
+    const auto allocation = (output ? output->GetDesc() : D3D12_RESOURCE_DESC{});
+    constexpr auto READ_STATE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (allocation.Width != desc.Width || allocation.Height != desc.Height || allocation.Format != desc.Format) {
+      D3D12_FEATURE_DATA_FORMAT_SUPPORT format{.Format = desc.Format};
+      if (FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &format, sizeof(format)))
+          || (format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0) return nullptr;
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      D3D12_RESOURCE_DESC target{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = desc.Width,
+          .Height = desc.Height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = desc.Format,
+          .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      Microsoft::WRL::ComPtr<ID3D12Resource> replacement;
+      if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target, READ_STATE,
+                                                    nullptr, IID_PPV_ARGS(&replacement)))) return nullptr;
+      output = std::move(replacement);
+    }
+    if (!Bind(commands, motion, active, Mode::DEJITTER, 0.f, nullptr, 0, slot, motion.resource, correction)) return nullptr;
+    D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {.pResource = output.Get(), .Subresource = 0,
+                       .StateBefore = READ_STATE, .StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS}};
+    commands->ResourceBarrier(1, &barrier);
+    commands->Dispatch((static_cast<UINT>(desc.Width) + 7) / 8, (desc.Height + 7) / 8, 1);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    commands->ResourceBarrier(1, &barrier);
+    return output.Get();
+  }
+
  private:
-  enum class Mode : uint32_t { BOUNDS, REBASE, DILATE, RELATIVE_DEPTH };
+  enum class Mode : uint32_t { BOUNDS, REBASE, DILATE, RELATIVE_DEPTH, DEJITTER };
 
   struct Tile {
     uint32_t minimum, maximum, known, unknown, invalid;
@@ -1051,10 +1110,11 @@ class D3D12DeviceDepth {
 
   bool Bind(ID3D12GraphicsCommandList* commands, const TextureRead& source, const DepthRect& active,
             Mode mode, float depth_parameter, ID3D12Resource* destination, UINT tiles, Slot* slot,
-            ID3D12Resource* motion = nullptr) {
-    // Depth adaptation and dilation can both be recorded before the list executes.
+            ID3D12Resource* motion = nullptr, const std::array<float, 2>& correction = {}) {
+    // Separate heaps preserve each pass's descriptors until the list executes.
     const bool dilate = mode == Mode::DILATE;
-    auto& heap = (dilate ? slot->dilate_heap : slot->heap);
+    const bool dejitter = mode == Mode::DEJITTER;
+    auto& heap = (dejitter ? slot->dejitter_heap : dilate ? slot->dilate_heap : slot->heap);
     if (heap == nullptr) {
       const D3D12_DESCRIPTOR_HEAP_DESC description{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 5,
                                                      .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -1066,9 +1126,12 @@ class D3D12DeviceDepth {
     D3D12_SHADER_RESOURCE_VIEW_DESC src{.Format = size.Format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
                                         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                                         .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
-    device_->CreateShaderResourceView(source.resource, &src, descriptor);
+    if (dejitter) {
+      src.Format = DXGI_FORMAT_R16_FLOAT;
+    }
+    device_->CreateShaderResourceView(dejitter ? nullptr : source.resource, &src, descriptor);
     descriptor.ptr += step;
-    src.Format = DXGI_FORMAT_R16G16_FLOAT;
+    src.Format = (dejitter ? size.Format : DXGI_FORMAT_R16G16_FLOAT);
     device_->CreateShaderResourceView(motion, &src, descriptor);
     descriptor.ptr += step;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC bounds{.Format = DXGI_FORMAT_UNKNOWN, .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
@@ -1079,14 +1142,16 @@ class D3D12DeviceDepth {
                                              .Texture2D = {}};
     device_->CreateUnorderedAccessView(destination, nullptr, &texture, descriptor);
     descriptor.ptr += step;
-    texture.Format = DXGI_FORMAT_R16G16_FLOAT;
-    device_->CreateUnorderedAccessView(dilate ? slot->dilated_motion.Get() : nullptr, nullptr, &texture, descriptor);
+    texture.Format = (dejitter ? size.Format : DXGI_FORMAT_R16G16_FLOAT);
+    device_->CreateUnorderedAccessView(dejitter ? slot->dejittered_motion.Get()
+        : dilate ? slot->dilated_motion.Get() : nullptr, nullptr, &texture, descriptor);
     ID3D12DescriptorHeap* heaps[]{heap.Get()};
     commands->SetDescriptorHeaps(1, heaps);
     commands->SetComputeRootSignature(root_.Get());
     commands->SetPipelineState(pipeline_.Get());
     const std::array constants{active.x, active.y, active.width, active.height, static_cast<uint32_t>(size.Width), size.Height,
-                               static_cast<uint32_t>(mode), std::bit_cast<uint32_t>(depth_parameter)};
+                               static_cast<uint32_t>(mode), std::bit_cast<uint32_t>(depth_parameter),
+                               std::bit_cast<uint32_t>(correction[0]), std::bit_cast<uint32_t>(correction[1]), 0u, 0u};
     commands->SetComputeRoot32BitConstants(0, static_cast<UINT>(constants.size()), constants.data(), 0);
     commands->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
     return true;

@@ -3,10 +3,14 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <memory>
+#include <span>
 
 #include <temporal/dlss_mfg_xefg.hpp>
+#include <temporal/standalone_xefg_camera.hpp>
+#include <embed/standalone_xefg_sdk_depth.h>
 
 #include "d3d12_test_gpu.hpp"
 
@@ -17,6 +21,83 @@ void Run(const Check& check, bool hardware) {
   namespace mfg = renodx::addons::dlss5::temporal_backend::dlss_mfg;
   try {
     d3d12_test::Gpu gpu(hardware);
+    {
+      namespace camera = renodx::addons::dlss5::temporal_backend::standalone_xefg_camera;
+      using camera::MotionDejitterCorrection;
+      const auto correction = MotionDejitterCorrection({-0.25f, 0.25f}, {0.25f, -0.25f},
+          {2.f, -2.f}, {4, 4}, {4, 4});
+      d3d12_test::Check(correction == std::array{0.25f, 0.25f},
+            "jitter delta uses signed declared raw-vector scale in both axes");
+      d3d12_test::Check(MotionDejitterCorrection({0.25f, -0.25f}, {0.25f, -0.25f}, {2.f, 2.f},
+                {4, 4}, {8, 8}) == std::array{-0.125f, 0.125f},
+            "previous jitter is converted to the current guide grid");
+      d3d12_test::Check(!MotionDejitterCorrection({0.f, 0.f}, {0.f, 0.f}, {0.f, 1.f}, {4, 4}, {4, 4}),
+            "unavailable motion scale cannot supply a correction");
+      camera::D3D12DeviceDepth processor;
+
+      d3d12_test::Check(processor.Initialize(gpu.device.Get(), std::as_bytes(__standalone_xefg_sdk_depth)),
+            "production motion correction PSO");
+      for (const auto format : {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G32_FLOAT}) {
+        constexpr UINT width = 5, height = 3;
+        constexpr size_t texels = width * height;
+        auto motion = gpu.Texture(width, height, format, D3D12_RESOURCE_STATE_COPY_DEST);
+        auto source = gpu.CreateTextureTransfer(motion.Get());
+        std::array<float, texels * 2> full{};
+        std::array<uint16_t, texels * 2> half{};
+        for (size_t i = 0; i < texels; ++i) {
+          full[2 * i] = 0.5f;
+          full[2 * i + 1] = -0.5f;
+          half[2 * i] = 0x3800;
+          half[2 * i + 1] = 0xB800;
+        }
+        const bool fp16 = format == DXGI_FORMAT_R16G16_FLOAT;
+        if (fp16) {
+          gpu.UploadTexture(motion.Get(), source, reinterpret_cast<const uint8_t*>(half.data()),
+                            sizeof(half), width * 2 * sizeof(uint16_t));
+        } else {
+          gpu.UploadTexture(motion.Get(), source, reinterpret_cast<const uint8_t*>(full.data()),
+                            sizeof(full), width * 2 * sizeof(float));
+        }
+        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+        camera::D3D12DeviceDepth::Slot slot;
+        auto* corrected = processor.RecordDejitter(gpu.list.Get(), {motion.Get(), format}, {1, 1, 3, 2},
+                                                    *correction, &slot);
+        d3d12_test::Check(corrected && corrected != motion.Get() && corrected->GetDesc().Format == format,
+              "correction preserves source format in a separate owned surface");
+        auto result = gpu.CreateTextureTransfer(corrected);
+        gpu.Transition(corrected, read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(corrected, result);
+        gpu.Transition(motion.Get(), read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(motion.Get(), source);
+        gpu.Submit();
+        const auto untouched = gpu.ReadTexture(source);
+        d3d12_test::Check(untouched.size() == (fp16 ? sizeof(half) : sizeof(full))
+                  && std::memcmp(untouched.data(), fp16 ? static_cast<const void*>(half.data())
+                      : static_cast<const void*>(full.data()), untouched.size()) == 0,
+              "application-owned motion snapshot is not modified");
+        const auto corrected_bytes = gpu.ReadTexture(result);
+        for (UINT y = 0; y < height; ++y) {
+          for (UINT x = 0; x < width; ++x) {
+            const bool active = x >= 1 && x < 4 && y >= 1;
+            const size_t i = 2 * (y * width + x);
+            if (fp16) {
+              std::array<uint16_t, 2> actual{};
+              std::memcpy(actual.data(), corrected_bytes.data() + i * sizeof(uint16_t), sizeof(actual));
+              d3d12_test::Check(actual == (active ? std::array<uint16_t, 2>{0x3A00, 0xB400}
+                                      : std::array<uint16_t, 2>{0x3800, 0xB800}),
+                    "FP16 de-jitter changes only the active rectangle");
+            } else {
+              std::array<float, 2> actual{};
+              std::memcpy(actual.data(), corrected_bytes.data() + i * sizeof(float), sizeof(actual));
+              d3d12_test::Check(actual == (active ? std::array{0.75f, -0.25f} : std::array{0.5f, -0.5f}),
+                    "FP32 de-jitter changes only the active rectangle");
+            }
+          }
+        }
+      }
+      std::cout << "PASS native FG multi-frame motion de-jitter: signed units, dynamic guide grid, FP16/FP32 crop and original input\n";
+    }
     mfg::XeFgModel model;
     check(model.RecordingList(gpu.list.Get()) == gpu.list.Get(), "borrowed commands stay native without a proxy");
     static thread_local ID3D12GraphicsCommandList* native = nullptr;

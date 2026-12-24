@@ -5,6 +5,7 @@
 // presenter. No call here submits a list or acquires a presentation queue.
 namespace native_game_xefg {
 namespace recording = temporal_backend::standalone_xefg::game_recording;
+namespace camera = temporal_backend::standalone_xefg_camera;
 namespace compatibility = temporal_backend::standalone_xefg::compatibility;
 namespace tensor = temporal_backend::standalone_xefg::tensor;
 namespace fg_ui_composition = temporal_backend::fg_ui_composition;
@@ -193,6 +194,9 @@ struct Slot {
   recording::Source input;
   std::shared_ptr<submission::RecordingStatus> capture;
   std::array<ComPtr<ID3D12Resource>, 7> owned;
+  camera::D3D12DeviceDepth::Slot dejitter;
+  std::optional<std::array<float, 2>> source_jitter;
+  bool motion_ready = true;
   std::optional<native_hdr_pair::Profile> renderer_profile;
   std::array<ComPtr<ID3D12DescriptorHeap>, 5> renderer_heaps;
   bool alpha_plane = false;
@@ -202,6 +206,8 @@ struct Slot {
 struct Session {
   tensor::Adapter tensor_adapter;
   recording::Recorder model;
+  camera::D3D12DeviceDepth motion_dejitter;
+  bool motion_dejitter_ready = false;
   std::shared_ptr<submission::RecordingStatus> model_recording;
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12Resource> flags;
@@ -849,10 +855,22 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         || !GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleY,yscale)
         || !std::isfinite(xscale) || !std::isfinite(yscale) || !xscale || !yscale) return reject("motion scales");
     const bool jittered = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_MvecJittered) != 0;
-    if (jittered && count > 1) return reject("jittered multi-frame guides");
+    // Only the multi-frame model needs normalization. Once using its
+    // unjittered context, keep that same context on lower-rate hot switches.
+    const bool normalize_jitter = jittered && capacity > 1 && (count > 1
+        || (s.model.Ready() && (s.model.Format().flags & 16u) == 0));
+    float jitter_x = 0.f, jitter_y = 0.f;
+    const bool has_jitter_x = GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetX,jitter_x);
+    const bool has_jitter_y = GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetY,jitter_y);
+    const bool jitter_known = has_jitter_x && has_jitter_y && std::isfinite(jitter_x) && std::isfinite(jitter_y);
+    if (normalize_jitter && !jitter_known) return reject("missing jitter history metadata");
+    const bool reset = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_Reset) != 0;
+    const bool continuing_output = s.group_output == owner && s.history_epoch == history_epoch;
+    const bool continuing_viewport = s.base_window == *base_window;
+    const bool sequence = !frame_id || !s.frame_id || frame_id == s.frame_id + 1;
     const recording::Configuration requested{
         .width = compact.width, .height = compact.height, .format = dst_desc.Format,
-        .flags = (GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_DepthInverted) != 0 ? 1u : 0u) | (jittered ? 16u : 0u),
+        .flags = (GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_DepthInverted) != 0 ? 1u : 0u) | (jittered && !normalize_jitter ? 16u : 0u),
         .interpolations = capacity,
     };
     if (s.model.Ready() && s.model.Format() != requested) {
@@ -999,13 +1017,32 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     target.input.motion={target.owned[2].Get(),motion_window->x,motion_window->y,motion_window->width,motion_window->height};
     target.input.resolution={static_cast<float>(compact.width),static_cast<float>(compact.height)};
     target.input.motion_scale={xscale,yscale};
-    target.input.jitter={GetFloat(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetX),
-                         GetFloat(parameters,NVSDK_NGX_DLSSG_Parameter_JitterOffsetY)};
+    target.input.jitter = {jitter_x, jitter_y};
+    target.source_jitter = (jitter_known ? std::optional{target.input.jitter} : std::nullopt);
+    target.motion_ready = !normalize_jitter;
+    if (normalize_jitter && !reset && s.paired && sequence && continuing_output && continuing_viewport
+        && s.current && s.current->source_jitter && target.source_jitter) {
+      const auto correction = camera::MotionDejitterCorrection(*s.current->source_jitter, *target.source_jitter,
+          target.input.motion_scale, {s.current->input.motion.width, s.current->input.motion.height},
+          {motion_window->width, motion_window->height});
+      if (!correction) return reject("invalid jitter correction");
+      if (!s.motion_dejitter_ready) {
+        s.motion_dejitter_ready = s.motion_dejitter.Initialize(s.device.Get(),
+            {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data), kStandaloneSdkDepthShader.size});
+      }
+      if (!s.motion_dejitter_ready) return reject("motion correction pipeline");
+      auto* raw_motion = target.owned[2].Get();
+      auto* corrected = s.motion_dejitter.RecordDejitter(list, {raw_motion, raw_motion->GetDesc().Format},
+          {motion_window->x, motion_window->y, motion_window->width, motion_window->height}, *correction,
+          &target.dejitter);
+      if (!corrected) return reject("motion correction recording");
+      target.input.motion.resource = corrected;
+      target.motion_ready = true;
+    }
     void* projection=nullptr;
     if (NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_CameraViewToClip,&projection)) && projection) {
       std::memcpy(target.input.projection.data(),projection,sizeof(target.input.projection));
     }
-    const bool reset = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_Reset) != 0;
     s.source_rendered = GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) == 0;
     s.previous=s.current;
     s.current=next;
@@ -1015,13 +1052,14 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.base_identity=base_identity;
     // The SDK need not Evaluate while Off. The first B after resuming must
     // seed the pair even if the game kept the feature and frame numbers.
-    const bool continuing_output = s.group_output == owner && s.history_epoch == history_epoch;
-    const bool continuing_viewport = s.base_window == *base_window;
     s.base_window = *base_window;
     s.group_output=owner;
     s.history_epoch=history_epoch;
-    const bool sequence = !frame_id || !s.frame_id || frame_id == s.frame_id + 1;
-    s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence || !continuing_output || !continuing_viewport;
+    // A reset seeds jitter history without feeding an uncorrected guide to
+    // an unjittered model; both source snapshots must match the model contract.
+    s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence
+        || !continuing_output || !continuing_viewport || !s.current->motion_ready
+        || !s.previous || !s.previous->motion_ready;
     s.frame_id = frame_id;
     s.paired=false;
     s.bypass=false;

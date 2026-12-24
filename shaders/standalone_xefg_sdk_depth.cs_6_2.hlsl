@@ -5,6 +5,8 @@ cbuffer Settings : register(b0) {
   uint2 texture_size;
   uint mode;
   float depth_parameter;  // Rebase bias (1), near-one flag (2), or relative-to-device scale (3).
+  float2 motion_correction;
+  float2 reserved;
 }
 
 Texture2D<float> SourceDepth : register(t0);
@@ -24,6 +26,15 @@ groupshared DepthTile tiles[64];
 
 [numthreads(8, 8, 1)]
 void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID, uint index : SV_GroupIndex) {
+  if (mode == 4) {
+    const uint2 pixel = group.xy * 8 + lane.xy;
+    if (any(pixel >= texture_size)) return;
+    const float2 source = SourceMotion.Load(int3(pixel, 0));
+    const bool active = all(pixel >= active_rect.xy) && all(pixel - active_rect.xy < active_rect.zw);
+    DilatedMotion[pixel] = active ? source + motion_correction : source;
+    return;
+  }
+
   if (mode == 2) {
     const uint2 pixel = group.xy * 8 + lane.xy;
     if (any(pixel >= texture_size)) return;
