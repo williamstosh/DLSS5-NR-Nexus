@@ -24,7 +24,9 @@ The source build uses the existing project-locked DXC and its support libraries,
 the upstream D3D12-only target, Visual Studio 2022 and Windows SDK 10.0.26100.0.
 It verifies the immutable source before applying the single patch and records
 both DLL identities and their identical embedded DXIL bundle. It does not
-replace the installed or official SDK. Build paths and compiler versions may
+replace the installed or official SDK. The normal product build uses the
+compatibility variant automatically; the official archive remains available
+through `setup-frayxel.ps1 -Official`. Build paths and compiler versions may
 affect PE bytes; the manifest records the actual compiler and inputs.
 
 ## RTX 5090 D physical validation, driver 621.47

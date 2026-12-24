@@ -183,15 +183,17 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
 # The small self-contained Frayxel DLL travels in Core as well as the full ZIP.
 # Existing RHI runtime caches remain usable when this producer is introduced.
 $taskFrayxelLock = Get-Content -Raw -LiteralPath (Join-Path $taskRoot 'host/frayxel-lock.json') | ConvertFrom-Json
-foreach ($file in @{ 'frayxel_d3d12.dll' = $taskFrayxelLock.sha256; 'LICENSE' = $taskFrayxelLock.licenseSha256 }.GetEnumerator()) {
+. (Join-Path $PSScriptRoot 'frayxel-build-identity.ps1')
+$taskFrayxelIdentity = Read-FrayxelBuildIdentity $taskRoot (Join-Path $taskBinaryDirectory 'NR-Nexus/frayxel/frayxel_d3d12.dll') (Join-Path $taskBinaryDirectory 'frayxel-build.json')
+foreach ($file in @{ 'frayxel_d3d12.dll' = $taskFrayxelIdentity.sha256; 'LICENSE' = $taskFrayxelLock.licenseSha256 }.GetEnumerator()) {
     $name = "NR-Nexus/frayxel/$($file.Key)"
     $bytes = [IO.File]::ReadAllBytes((Join-Path $taskBinaryDirectory $name))
     if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -cne $file.Value) {
-        throw "Frayxel distribution input differs from the pinned SDK: $name"
+        throw "Frayxel distribution input differs from its verified source build: $name"
     }
     $taskFiles[$name] = $bytes
 }
-$taskTemporalSummary['Frayxel'] = [ordered]@{ version = $taskFrayxelLock.sdkVersion; revision = $taskFrayxelLock.revision; sha256 = $taskFrayxelLock.sha256 }
+$taskTemporalSummary['Frayxel'] = $taskFrayxelIdentity
 
 # Ship only the bilingual quick start. The full versioned player guide and its
 # screenshots are published online in the project Wiki, not embedded in ZIPs.

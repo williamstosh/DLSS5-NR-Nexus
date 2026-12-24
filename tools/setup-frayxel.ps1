@@ -1,6 +1,20 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([string]$Archive, [string]$OutputDirectory = '.local/frayxel', [switch]$VerifyOnly)
+param(
+    [string]$Archive,
+    [string]$OutputDirectory,
+    [string]$ToolRoot = '.local/shader-tools',
+    [switch]$VerifyOnly,
+    [switch]$Official
+)
+
+# Product builds use the auditable compatibility source. The original release
+# archive remains available explicitly for comparison and upstream diagnostics.
+if (!$Official -and !$Archive) {
+    if (!$OutputDirectory) { $OutputDirectory = '.local/frayxel-source-runtime' }
+    return & (Join-Path $PSScriptRoot 'prepare-frayxel-source.ps1') -ToolRoot $ToolRoot -OutputDirectory $OutputDirectory -VerifyOnly:$VerifyOnly
+}
+if (!$OutputDirectory) { $OutputDirectory = '.local/frayxel' }
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

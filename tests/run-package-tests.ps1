@@ -26,6 +26,9 @@ $taskMonitorExe = 'NR-Nexus/monitor/nexus-presentmon.exe'
 $taskMonitorLicense = 'NR-Nexus/monitor/LICENSE-PresentMon.txt'
 $taskFrayxelLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/frayxel-lock.json') -Raw | ConvertFrom-Json
 $taskFrayxelDll = 'NR-Nexus/frayxel/frayxel_d3d12.dll'
+. (Join-Path $taskRoot 'tools/frayxel-build-identity.ps1')
+$taskFrayxelReceipt = 'frayxel-build.json'
+$taskFrayxelIdentity = Read-FrayxelBuildIdentity $taskRoot (Join-Path (Split-Path -Parent $taskBinary) $taskFrayxelDll) (Join-Path (Split-Path -Parent $taskBinary) $taskFrayxelReceipt)
 $taskFrayxelLicense = 'NR-Nexus/frayxel/LICENSE'
 $taskMonitorExePath = Join-Path (Split-Path $taskBinary -Parent) $taskMonitorExe
 # 仅在新项目的隔离输出下生成测试夹具；不替换真实输入或安装环境。
@@ -249,7 +252,12 @@ try {
         $taskTemporalSummary.Depth.Missing -ceq 'fixed-plane' -and
         $taskTemporalSummary.Depth.ModelBundled -eq $false -and
         $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
-    foreach ($entry in @{ $taskFrayxelDll = $taskFrayxelLock.sha256; $taskFrayxelLicense = $taskFrayxelLock.licenseSha256 }.GetEnumerator()) {
+    Assert-Test ($taskTemporalSummary.Frayxel.revision -ceq $taskFrayxelIdentity.revision -and
+        $taskTemporalSummary.Frayxel.variant -ceq $taskFrayxelIdentity.variant -and
+        $taskTemporalSummary.Frayxel.sourceLockSha256 -ceq $taskFrayxelIdentity.sourceLockSha256 -and
+        $taskTemporalSummary.Frayxel.patchSha256 -ceq $taskFrayxelIdentity.patchSha256 -and
+        $taskTemporalSummary.Frayxel.sha256 -ceq $taskFrayxelIdentity.sha256) 'Frayxel source build provenance mismatch.'
+    foreach ($entry in @{ $taskFrayxelDll = $taskFrayxelIdentity.sha256; $taskFrayxelLicense = $taskFrayxelLock.licenseSha256 }.GetEnumerator()) {
         $inputStream = $taskZip.GetEntry($entry.Key).Open()
         try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($inputStream)) } finally { $inputStream.Dispose() }
         Assert-Test ($hash -ceq $entry.Value) "Unexpected Frayxel asset: $($entry.Key)"
@@ -467,6 +475,17 @@ foreach ($taskInput in @('renodx-dlss5.addon64', $taskCompanionName, $taskFrayxe
     Add-TestReadOnlyInputLink -Directory $taskOutput -Source (Join-Path $taskCandidateDirectory $taskInput) -Destination (Join-Path $taskMonitorFixture $taskInput)
 }
 $taskNegative.BinaryPath = $taskMonitorFixtureBinary
+$taskFixtureReceipt = Join-Path $taskMonitorFixture $taskFrayxelReceipt
+Assert-PackageRejected $taskNegative 'Missing Frayxel source-build receipt'
+$taskWrongFrayxel = Get-Content -LiteralPath (Join-Path $taskCandidateDirectory $taskFrayxelReceipt) -Raw | ConvertFrom-Json
+$taskWrongFrayxel.revision = '0000000000000000000000000000000000000000'
+$taskWrongFrayxel | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $taskFixtureReceipt -Encoding UTF8
+Assert-PackageRejected $taskNegative 'Frayxel build receipt differs from the locked source'
+$taskWrongFrayxel.revision = $taskFrayxelIdentity.revision
+$taskWrongFrayxel.sha256 = '0' * 64
+$taskWrongFrayxel | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $taskFixtureReceipt -Encoding UTF8
+Assert-PackageRejected $taskNegative 'Frayxel distribution input differs from its verified source build'
+Copy-Item -LiteralPath (Join-Path $taskCandidateDirectory $taskFrayxelReceipt) -Destination $taskFixtureReceipt -Force
 Assert-PackageRejected $taskNegative 'Missing PresentMon collector'
 $taskFixtureMonitorExe = Join-Path $taskMonitorFixture $taskMonitorExe
 $taskFixtureMonitorLicense = Join-Path $taskMonitorFixture $taskMonitorLicense
@@ -499,6 +518,7 @@ foreach ($taskDirectory in @('tools', 'host', 'distribution')) {
     [IO.Directory]::CreateDirectory((Join-Path $taskFixture $taskDirectory)) | Out-Null
 }
 foreach ($taskFile in @('tools/package.ps1', 'tools/local-core.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json', 'host/frayxel-lock.json',
+    'host/frayxel-source-lock.json', 'host/frayxel-device-identity.patch', 'tools/frayxel-build-identity.ps1', 'tools/build-frayxel-source.ps1',
     'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $taskRoot $taskFile) -Destination (Join-Path $taskFixture $taskFile)
 }
