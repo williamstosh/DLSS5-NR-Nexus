@@ -57,7 +57,10 @@ class Stream {
     if (!queue || !dll.is_absolute() || quality < 0 || quality > 2 || module_) return false;
     native_ = native;
     owner_ = Native(queue);
-    if (!owner_ || FAILED(owner_->GetDevice(IID_PPV_ARGS(&device_)))) return false;
+    ComPtr<ID3D12Device> exposed;
+    if (!owner_ || FAILED(owner_->GetDevice(IID_PPV_ARGS(&exposed)))) return false;
+    device_ = Native(exposed.Get());
+    if (!device_) return false;
     quality_ = quality;
     module_ = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module_) return false;
