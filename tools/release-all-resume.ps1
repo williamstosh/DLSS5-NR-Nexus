@@ -71,7 +71,7 @@ function Get-ReleaseAllResumeOrigin {
 function Get-ReleaseAllSuiteOrigin {
     param([hashtable]$Origin, [string]$Suite)
     if (!$Origin) { return }
-    if ($Origin.resumed -and $Origin.resumed.ContainsKey($Suite)) {
+    if ($Origin['resumed'] -and $Origin['resumed'].ContainsKey($Suite)) {
         $source = Get-ReleaseAllSuiteOrigin $Origin.parent $Suite
         if (!$source -or $Origin.resumed[$Suite] -ine (Join-Path $source.path $Suite) -or
             (Test-Path -LiteralPath (Join-Path $Origin.path $Suite))) {
