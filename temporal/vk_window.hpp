@@ -2075,6 +2075,23 @@ inline VkResult AcquireTemporalImage(PresentWindow* window, uint64_t timeout, Vk
     result = call(window->device.device, window->identity.native, timeout, semaphore, fence, index);
   }
   if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) && *index < window->images.size()) {
+    // Arm mixed color observation before the application records commands for
+    // this acquisition, not only when its first SR prefix has succeeded.
+    const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+    if (mixed_color_configuration.load(std::memory_order_acquire) != configuration
+        && temporal_callbacks_active.load(std::memory_order_acquire)
+        && enabled.load(std::memory_order_relaxed) && stack_passes.load(std::memory_order_relaxed) > 1
+        && hook_point.load(std::memory_order_relaxed) != kHookPresent && window->CanPresentNr()) {
+      bool mixed_present;
+      {
+        std::shared_lock config_lock(present_restore_configuration.mutex);
+        const auto plan = RequestedStagePlan(false, capability::Api::VULKAN);
+        mixed_present = plan.valid && plan.mixed && plan.At(stage_plan::Stage::PRESENT).count != 0;
+      }
+      if (mixed_present && configuration == configuration_generation.load(std::memory_order_relaxed)) {
+        ArmMixedColorObservation(window->device.device, configuration);
+      }
+    }
     auto& slot = window->images[*index];
     {
       std::unique_lock lock(window->native_guides_mutex);

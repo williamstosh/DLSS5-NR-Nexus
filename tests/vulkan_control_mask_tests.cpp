@@ -2354,7 +2354,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       transferred.image = target.ngx.Resource.ImageViewInfo.Image;
       transferred.acquire_id = 42;
       addon::vk::present_windows.windows.emplace(window->identity.native, window);
-      addon::vk::mixed_color_configuration.store(configuration);
+      addon::vk::ArmMixedColorObservation(context.device, configuration);
       const auto release_transfer_resources = [&] {
         addon::vk::mixed_color_configuration.store(UINT64_MAX);
         addon::vk::present_windows.windows.erase(window->identity.native);
@@ -2474,9 +2474,9 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
               "two completed SR sources require exact color delivery evidence");
 
-        const auto copy_color = [&](const Image& source) {
-          command_list.barrier(1, &source.image, &storage, &copy_source);
-          command_list.barrier(1, &target.image, &storage, &copy_dest);
+        const auto copy_color = [&](const Image& source, vk_test::CommandList& list) {
+          list.barrier(1, &source.image, &storage, &copy_source);
+          list.barrier(1, &target.image, &storage, &copy_dest);
           const VkImageCopy region{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                   .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                   .extent = {width, height, 1}};
@@ -2485,11 +2485,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
               native_source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, transferred.image,
               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
           addon::vk::ObserveMixedCopyRegions(context.command_buffer, native_source, transferred.image, 1, &region);
-          command_list.barrier(1, &source.image, &copy_source, &storage);
-          command_list.barrier(1, &target.image, &copy_dest, &storage);
+          list.barrier(1, &source.image, &copy_source, &storage);
+          list.barrier(1, &target.image, &copy_dest, &storage);
         };
         begin_frame();
-        copy_color(output);
+        copy_color(output, command_list);
         Check(transferred.mixed_transfers.size() == 1
                   && transferred.mixed_transfers.back().prefixes.size() == 1
                   && addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
@@ -2507,7 +2507,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
               "actual full-color GPU copy and queue receipt deliver the exact offscreen prefix");
 
         begin_frame();
-        copy_color(other);
+        copy_color(other, command_list);
         Check(transferred.mixed_transfers.back().prefixes.empty(),
               "whole copy from unrelated color does not inherit the prefix");
         SubmitAndWait(context);
@@ -2523,7 +2523,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         begin_frame();
         offscreen_prefix->proof = std::make_shared<addon::vk::GuideSubmitProof>();
         offscreen_prefix->proof->expected = context.queue;
-        copy_color(output);
+        copy_color(output, command_list);
         ++feature.ngx.sr_sequence;
         Check(group(owner, prefix, true, &receipt, configuration) == NrDeclineReason::kCount,
               "actual newer prefix is intentionally recorded after the copy");
@@ -2533,6 +2533,50 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
         Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
               "submitted transfer before its proposed prefix is rejected");
+
+        // A new acquisition has no observed SR prefix yet. Record an unrelated
+        // full swapchain overwrite in one primary buffer before recording the
+        // genuine producer in another, but submit them in reverse order.
+        ++transferred.acquire_id;
+        transferred.native_guides.clear();
+        transferred.mixed_transfers.clear();
+        context.command_buffer = discard_buffer;
+        Begin(context);
+        addon::vk::OnResetCommandList(&discard_list);
+        copy_color(other, discard_list);
+        Check(transferred.native_guides.empty() && transferred.mixed_transfers.size() == 1
+                  && transferred.mixed_transfers.back().prefixes.empty(),
+              "whole swapchain overwrite recorded before any SR producer has its own receipt");
+        vk_test::Require(context.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(discard_buffer),
+                         "end separately recorded overwrite");
+        context.command_buffer = submit_buffer;
+        begin_frame();
+        ++feature.ngx.sr_sequence;
+        Check(group(owner, prefix, true, &receipt, configuration) == NrDeclineReason::kCount
+                  && receipt.completed_passes == 1, "real unique NR prefix in second primary buffer");
+        auto later_record = std::make_unique<addon::vk::PresentNativeRecording>();
+        later_record->api = &device;
+        later_record->acquire = transferred.acquire_id;
+        later_record->intermediate = true;
+        later_record->mixed_configuration = configuration;
+        later_record->mixed_source_success = true;
+        later_record->mixed_prefix = receipt;
+        later_record->prefix_color = mock.game_output;
+        later_record->prefix_color_live = std::make_shared<std::atomic_bool>(true);
+        later_record->proof = std::make_shared<addon::vk::GuideSubmitProof>();
+        later_record->proof->expected = context.queue;
+        addon::vk::guide_submissions.Register(context.command_buffer, later_record->proof);
+        const auto* unique = later_record.get();
+        transferred.native_guides.push_back(std::move(later_record));
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == unique,
+              "unsubmitted overwrite does not invalidate an actually submitted unique prefix");
+        context.command_buffer = discard_buffer;
+        SubmitRecordedAndWait(context, true);
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
+              "early-recorded but later-submitted unrelated whole overwrite rejects unique prefix");
+        context.command_buffer = submit_buffer;
         release_transfer_resources();
       } catch (...) {
         release_transfer_resources();
@@ -2542,7 +2586,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       cleanup();
       std::cout << "PASS NATIVE_GPU+MOCK Vulkan mixed AfterSR->Present groups 12x12 + 8x8, actual output 16x16;"
                    " same-color/acquire/config/queue receipt, unique submitted source after post-processing,"
-                   " competing/incomplete/failed sources, whole-copy ordering, overwrite and logical-pass settings;"
+                   " competing/incomplete/failed sources, whole-copy ordering, reverse-recorded overwrite and logical-pass settings;"
                    " simulated WSI slot\n";
       return;
     }

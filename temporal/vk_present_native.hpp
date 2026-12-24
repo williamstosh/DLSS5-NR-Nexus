@@ -63,17 +63,17 @@ inline void ObserveMixedColorTransfer(VkCommandBuffer commands, VkImage source, 
   auto& slot = *found;
   MixedColorTransfer transfer{.acquire = slot.acquire_id, .configuration = configuration};
   const bool full_source = WholeColorBox(src_offset, src_size, owner->extent);
-  bool has_prefix = false;
+  // Recording order across primary command buffers is not submission order.
+  // An unrelated whole-image write recorded before any producer can still be
+  // submitted after its NR prefix and must invalidate that delivery.
   for (const auto& candidate : slot.native_guides) {
     if (candidate->acquire != slot.acquire_id || !candidate->mixed_prefix
         || candidate->mixed_prefix->configuration != configuration) continue;
-    has_prefix = true;
     if (full_source && candidate->prefix_color == source && candidate->prefix_color_live != nullptr
         && candidate->prefix_color_live->load(std::memory_order_acquire)) {
       transfer.prefixes.push_back(candidate->proof);
     }
   }
-  if (!has_prefix) return;
   transfer.proof = std::make_shared<GuideSubmitProof>();
   transfer.proof->expected = owner->device.game_queue;
   guide_submissions.Register(commands, transfer.proof);
@@ -184,11 +184,10 @@ inline const detour_guard::Hook kMixedColorHooks[]{
     {"vkCmdBlitImage2KHR", reinterpret_cast<void**>(&real_mixed_color_blit2[1]), reinterpret_cast<void*>(&HookedMixedColorBlit2<1>), &mixed_color_records[5]},
 };
 
-inline void EnsureMixedColorObservers(reshade::api::device* api) {
-  if (mixed_color_observers_attempted.load(std::memory_order_acquire) || api == nullptr) return;
+inline void EnsureMixedColorObservers(VkDevice device) {
+  if (mixed_color_observers_attempted.load(std::memory_order_acquire) || device == VK_NULL_HANDLE) return;
   std::lock_guard lock(mixed_color_observer_mutex);
   if (mixed_color_observers_attempted.load(std::memory_order_relaxed)) return;
-  const auto device = reinterpret_cast<VkDevice>(api->get_native());
   // NextDeviceLink captured ReShade's downstream dispatch during device
   // creation. Observe the transfer after it actually reaches that layer.
   const auto owner = NativeWsiDeviceFor(device);
@@ -212,6 +211,11 @@ inline void EnsureMixedColorObservers(reshade::api::device* api) {
         "Vulkan mixed NR color transfer observers: resolved=" + std::to_string(resolved)
             + " attached=" + std::to_string(attached) + " failed=" + std::to_string(failures));
   }
+}
+
+inline void ArmMixedColorObservation(VkDevice device, uint64_t configuration) {
+  EnsureMixedColorObservers(device);
+  mixed_color_configuration.store(configuration, std::memory_order_release);
 }
 
 inline void UninstallMixedColorObservers() {
@@ -367,7 +371,7 @@ inline uint32_t RecordNativePresentGuides(
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (mixed_observation) ++dev_mixed_association.owners;
 #endif
-  if (mixed_observation) EnsureMixedColorObservers(api);
+  if (mixed_observation) ArmMixedColorObservation(native, mixed_configuration);
   std::shared_lock calls(owner->calls);
   if (!owner->accepting) return 0;
   // Sub-view output must never supply whole-window motion or depth.
@@ -434,7 +438,7 @@ inline uint32_t RecordNativePresentGuides(
       std::erase_if(entries, [](const auto& ref) { return ref.expired(); });
       entries.emplace_back(record.prefix_color_live);
     }
-    mixed_color_configuration.store(prefix->configuration, std::memory_order_release);
+
   }
   record.proof = std::make_shared<GuideSubmitProof>();
   record.proof->expected = owner->device.game_queue;
