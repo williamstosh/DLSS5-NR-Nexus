@@ -502,7 +502,7 @@ try {
     $taskNegative.BinaryPath = $taskBinary
     Assert-PackageRejected $taskNegative 'Missing package input: distribution/NR-Nexus-Quick-Start.txt'
     foreach ($taskEmptyQuickStart in @('', " `r`n`t")) {
-        [IO.File]::WriteAllText((Join-Path $taskFixture 'docs/USER_GUIDE.md'), $taskEmptyQuickStart)
+        [IO.File]::WriteAllText((Join-Path $taskFixture 'distribution/NR-Nexus-Quick-Start.txt'), $taskEmptyQuickStart)
         Assert-PackageRejected $taskNegative 'Empty package input: distribution/NR-Nexus-Quick-Start.txt'
     }
     Assert-Test (-not (Test-Path -LiteralPath $taskNegative.OutputDirectory)) 'Missing/empty quick-start left package output.'
