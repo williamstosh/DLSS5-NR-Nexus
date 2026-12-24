@@ -1642,7 +1642,7 @@ inline void PrepareMonitorHistory(bool record_history) {
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
-enum class MonitorRenderProbeMode : uint64_t { OFF, NORMAL, NO_DRAW, PRIVATE_GUI };
+enum class MonitorRenderProbeMode : uint64_t { OFF, NORMAL, NO_DRAW };
 struct MonitorRenderProbeTotals {
   uint64_t frames = 0, draw_frames = 0, skipped_frames = 0;
   uint64_t prep_wall_ns = 0, draw_wall_ns = 0;

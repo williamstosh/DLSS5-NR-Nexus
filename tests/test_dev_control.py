@@ -69,18 +69,17 @@ class ClientTests(unittest.TestCase):
         client.monitor_render_probe()
         client.monitor_render_probe('start', mode='normal')
         client.monitor_render_probe('set', mode='no_draw')
-        client.monitor_render_probe('set', mode='private_gui')
         client.monitor_render_probe('reset')
         client.monitor_render_probe('stop')
         requests = self.transport.requests
         self.assertTrue(all(r['op'] == 'monitor_render_probe' for r in requests))
         self.assertEqual([(r['action'], r.get('mode')) for r in requests],
-                         [('status', None), ('start', 'normal'), ('set', 'no_draw'), ('set', 'private_gui'),
+                         [('status', None), ('start', 'normal'), ('set', 'no_draw'),
                           ('reset', None), ('stop', None)])
         for action, mode in [('start', None), ('set', 'invalid'), ('stop', 'normal'), ('other', None)]:
             with self.assertRaises(ValueError):
                 client.monitor_render_probe(action, mode=mode)
-        self.assertEqual(len(requests), 6)
+        self.assertEqual(len(requests), 5)
         argv = ['dev_control.py', '--pid', '42', '--process-created', '123',
                 'monitor-render-probe', 'start', 'no_draw']
         with (mock.patch.object(dev, 'Client', return_value=client),

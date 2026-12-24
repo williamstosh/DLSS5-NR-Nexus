@@ -10,7 +10,6 @@
 #include <wrl/client.h>
 
 #include <algorithm>
-#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -69,50 +68,6 @@ struct Objects {
            && SUCCEEDED(device->CreateRasterizerState(&raster_description, &raster));
   }
 };
-struct LayerLoan {
-  std::shared_ptr<temporal_backend::client::Module> module;
-  IDXGISwapChain4* frontend = nullptr;
-  uint64_t cookie = 0;
-  ComPtr<ID3D11Texture2D> layer;
-  ComPtr<ID3D11RenderTargetView> target;
-  ComPtr<ID3D11ShaderResourceView> view;
-
-  LayerLoan() = default;
-  LayerLoan(const std::shared_ptr<temporal_backend::client::Module>& owner, IDXGISwapChain4* frontend,
-            const temporal_backend::HostGuiLayerDx11& loan) noexcept
-      : module(owner), frontend(frontend), cookie(loan.cookie) {
-    layer.Attach(loan.layer);
-    target.Attach(loan.target);
-    view.Attach(loan.view);
-  }
-  LayerLoan(const LayerLoan&) = delete;
-  LayerLoan& operator=(const LayerLoan&) = delete;
-  LayerLoan(LayerLoan&& other) noexcept { *this = std::move(other); }
-  LayerLoan& operator=(LayerLoan&& other) noexcept {
-    if (this != &other) {
-      Release(false);
-      module = std::move(other.module);
-      frontend = std::exchange(other.frontend, nullptr);
-      cookie = std::exchange(other.cookie, 0);
-      layer = std::move(other.layer);
-      target = std::move(other.target);
-      view = std::move(other.view);
-    }
-    return *this;
-  }
-  ~LayerLoan() { Release(false); }
-
-  explicit operator bool() const noexcept {
-    return cookie != 0 && layer != nullptr && target != nullptr && view != nullptr;
-  }
-
-  bool Release(bool completed) noexcept {
-    const auto released_cookie = std::exchange(cookie, 0);
-    return released_cookie != 0 && module != nullptr && module->release_host_gui_layer11 != nullptr
-        && module->release_host_gui_layer11(frontend, released_cookie, completed);
-  }
-};
-
 struct Attempt {
   reshade::api::effect_runtime* runtime = nullptr;
   HMODULE host = nullptr;
@@ -124,7 +79,6 @@ struct Attempt {
   std::shared_ptr<Objects> objects;
   ComPtr<ID3D11Texture2D> scene;
   ComPtr<ID3D11RenderTargetView> destination;
-  LayerLoan loan;
   temporal_backend::Shader vertex, pixel;
 };
 
@@ -137,58 +91,22 @@ static void* set_targets_entry = nullptr;
 // The host builds, submits and closes this specific GUI recording on one
 // immediate-context call stack. A different runtime or thread cannot own it.
 static thread_local Attempt attempt;
-#if defined(NR_NEXUS_DEV_CONTROL)
-inline std::atomic_bool force_private_layer{false};
-inline std::atomic<uint64_t> direct_layer_draws{0}, private_layer_draws{0};
-inline std::atomic<uint64_t> direct_layer_captures{0}, direct_layer_composites{0};
-#endif
 
 inline void Finish(bool host_closed) noexcept {
-  auto frame = std::exchange(attempt, {});
-  if (frame.destination == nullptr) return;
+  if (attempt.destination == nullptr) {
+    attempt = {};
+    return;
+  }
+  const auto frame = std::exchange(attempt, {});
   const auto& objects = *frame.objects;
   auto* context = frame.context.Get();
-  bool captured = false;
   if (host_closed) {
-    if (frame.loan) {
-      captured = frame.module->capture_borrowed_host_gui11(
-          frame.frontend, frame.scene.Get(), frame.loan.layer.Get(),
-          +[](IUnknown* device) noexcept -> const void* { return renodx::utils::directx::NativeIdentity(device); },
-          frame.loan.cookie);
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (captured) direct_layer_captures.fetch_add(1, std::memory_order_relaxed);
-#endif
-    } else if (frame.module->capture_host_gui_with_device_identity11 != nullptr) {
+    if (frame.module->capture_host_gui_with_device_identity11 != nullptr) {
       frame.module->capture_host_gui_with_device_identity11(
           frame.frontend, frame.scene.Get(), objects.layer.Get(),
           +[](IUnknown* device) noexcept -> const void* { return renodx::utils::directx::NativeIdentity(device); });
     } else {
       frame.module->capture_host_gui11(frame.frontend, frame.scene.Get(), objects.layer.Get());
-    }
-  }
-
-  if (frame.loan && !host_closed) {
-    // If the host bypassed the closing hook, do not restore our loan as
-    // an active writer in the saved state. Preserve all other bound targets.
-    ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ComPtr<ID3D11DepthStencilView> depth;
-    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, &depth);
-    bool changed = false;
-    UINT count = 0;
-    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-      if (targets[i] == frame.loan.target.Get()) {
-        targets[i]->Release();
-        targets[i] = nullptr;
-        changed = true;
-      }
-      if (targets[i] != nullptr) count = i + 1;
-    }
-    if (changed) {
-      context->OMSetRenderTargetsAndUnorderedAccessViews(count, targets, depth.Get(),
-          count, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
-    }
-    for (auto* target : targets) {
-      if (target != nullptr) target->Release();
     }
   }
 
@@ -203,7 +121,7 @@ inline void Finish(bool host_closed) noexcept {
   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   context->VSSetShader(objects.vertex.Get(), nullptr, 0);
   context->PSSetShader(objects.pixel.Get(), nullptr, 0);
-  auto* layer = (frame.loan ? frame.loan.view.Get() : objects.view.Get());
+  auto* layer = objects.view.Get();
   context->PSSetShaderResources(0, 1, &layer);
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto mark_composite = host_closed ? frame.module->mark_host_gui_composite11 : nullptr;
@@ -217,16 +135,6 @@ inline void Finish(bool host_closed) noexcept {
   context->PSSetShaderResources(0, 1, &no_layer);
   context->OMSetRenderTargets(0, nullptr, nullptr);
   context->SwapDeviceContextState(previous.Get(), nullptr);
-  // The shared layer is still our input during the composite. Publish its
-  // writer only after the final read has been recorded and unbound.
-  if (frame.loan) {
-    const bool published = frame.loan.Release(host_closed && captured);
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (published && host_closed && captured) direct_layer_composites.fetch_add(1, std::memory_order_relaxed);
-#else
-    (void)published;
-#endif
-  }
 }
 
 static void STDMETHODCALLTYPE CloseTargets(ID3D11DeviceContext* context, UINT count,
@@ -239,8 +147,7 @@ static void STDMETHODCALLTYPE CloseTargets(ID3D11DeviceContext* context, UINT co
         && caller == attempt.host) {
       ComPtr<ID3D11RenderTargetView> current;
       context->OMGetRenderTargets(1, &current, nullptr);
-      auto* selected_target = (attempt.loan ? attempt.loan.target.Get() : attempt.objects->target.Get());
-      if (current.Get() == selected_target) {
+      if (current.Get() == attempt.objects->target.Get()) {
         original_set_targets(context, count, targets, depth);
         Finish(true);
         return;
@@ -331,40 +238,14 @@ static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept {
       objects_by_runtime.insert_or_assign(attempt.runtime, candidate);
       selected = std::move(candidate);
     }
-    if (attempt.module->observe_host_gui11 != nullptr
-        && attempt.module->acquire_host_gui_layer11 != nullptr
-        && attempt.module->capture_borrowed_host_gui11 != nullptr
-        && attempt.module->release_host_gui_layer11 != nullptr
-#if defined(NR_NEXUS_DEV_CONTROL)
-        && !force_private_layer.load(std::memory_order_relaxed)
-#endif
-    ) {
-      temporal_backend::HostGuiLayerDx11 loan;
-      if (attempt.module->acquire_host_gui_layer11(attempt.frontend, scene.Get(), &loan)) {
-        attempt.loan = LayerLoan(attempt.module, attempt.frontend, loan);
-        if (!attempt.loan) {
-          attempt.loan = {};
-        }
-      }
-    }
     attempt.scene = std::move(scene);
     attempt.destination = std::move(actual);
     const float clear[4]{};
-    auto* layer = (attempt.loan ? attempt.loan.target.Get() : selected->target.Get());
-    context->ClearRenderTargetView(layer, clear);
+    context->ClearRenderTargetView(selected->target.Get(), clear);
+    auto* layer = selected->target.Get();
     context->OMSetRenderTargets(1, &layer, nullptr);
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (attempt.loan) {
-      direct_layer_draws.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      private_layer_draws.fetch_add(1, std::memory_order_relaxed);
-    }
-#endif
   } catch (...) {
     // No host color is redirected before all objects have been admitted.
-    if (attempt.destination == nullptr) {
-      attempt.loan = {};
-    }
   }
 }
 

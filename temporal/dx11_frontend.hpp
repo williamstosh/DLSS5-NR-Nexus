@@ -61,7 +61,6 @@ struct CallbackLease {
 
 static std::shared_mutex frontends_mutex;
 static std::map<const IDXGISwapChain4*, CallbackRegistration*> frontends;
-static std::atomic_uint64_t host_gui_cookie_sequence{0};
 
 struct ApplicationBuffer {
   ComPtr<ID3D11Texture2D> texture;
@@ -500,12 +499,6 @@ class Frontend final : public IDXGISwapChain4 {
   SharedScene video_bgra, video_return;
   VideoHostRecording host_video;
   SharedScene host_gui_scene, host_gui_layer;
-  ComPtr<ID3D11ShaderResourceView> host_gui_layer_view;
-  // A host writer can outlive a failed capture or a concurrent resize. Its
-  // cookie must remain reserved until that writer stops accessing the layer.
-  std::atomic_uint64_t active_host_gui_cookie{0};
-  uint64_t host_gui_borrow_generation = 0, host_gui_borrow_attempt = 0;
-  SharedScene* host_gui_borrow_clean = nullptr;
   std::array<BorrowableCleanScene, 3> host_clean_pool;
   SharedScene* host_clean_capture = nullptr;
   SharedScene* unfenced_host_clean = nullptr;
@@ -893,7 +886,6 @@ class Frontend final : public IDXGISwapChain4 {
       pre_effects = {};
       host_gui_scene = {};
       host_gui_layer = {};
-      host_gui_layer_view.Reset();
       host_clean_pool = {};
       host_clean_allocation_failed = false;
       host_gui_input_view.Reset();
@@ -912,7 +904,6 @@ class Frontend final : public IDXGISwapChain4 {
     host_gui_draw_attempt = 0;
     host_gui_attempt = 0;
     host_gui_ready_value = 0;
-    host_gui_borrow_clean = nullptr;
     host_clean_capture = nullptr;
     pre_effects_attempt = 0;
     pre_effects_value = 0;
@@ -1485,60 +1476,22 @@ class Frontend final : public IDXGISwapChain4 {
     return true;
   }
 
-  bool HostGuiSceneCompatible(ID3D11Texture2D* scene) const {
-    return scene != nullptr && !application_buffers.empty() && application_buffers[0].texture.Get() == scene
-        && description.SampleDesc.Count == 1
-        && (!expand_bgra || (description.Format == DXGI_FORMAT_B8G8R8A8_UNORM
-                             && physical_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
-                             && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))
-        && ((physical_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
-             && color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
-            || (physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM
-                && color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-            || ((physical_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
-                 || physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
-                && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
-  }
-
-  bool AcquireHostGuiLayer(ID3D11Texture2D* scene, HostGuiLayerDx11* output) {
-    std::unique_lock lock(frame_mutex, std::try_to_lock);
-    if (!lock.owns_lock() || frame_active || resizing || pending || !nvidia_vfg_output || video != nullptr
-        || host_gui_draw_attempt != application_attempt || !HostGuiSceneCompatible(scene)
-        || active_host_gui_cookie.load(std::memory_order_relaxed) != 0 || unfenced_gui
-        || host_gui_layer.image11 == nullptr || host_gui_layer.image12 == nullptr || host_gui_layer.target == nullptr) return false;
-    // Do not move the old copy's GPU wait ahead of the host GUI draws. If its
-    // reader is still busy, the private-layer copy route retains that overlap.
-    const auto completed = completed12->GetCompletedValue();
-    if (completed == UINT64_MAX || completed < host_gui_layer.read_completed
-        || FAILED(host_gui_layer.RetireReader(true))) return false;
-    if (host_gui_layer_view == nullptr
-        && FAILED(device11->CreateShaderResourceView(host_gui_layer.image11.Get(), nullptr, &host_gui_layer_view))) return false;
-    const auto cookie = host_gui_cookie_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (cookie == 0) return false;
-    host_gui_borrow_generation = generation;
-    host_gui_borrow_attempt = application_attempt;
-    host_gui_borrow_clean = nullptr;
-    host_gui_attempt = 0;
-    host_gui_ready_value = 0;
-    host_clean_capture = nullptr;
-    active_host_gui_cookie.store(cookie, std::memory_order_release);
-    output->cookie = cookie;
-    host_gui_layer.image11.CopyTo(&output->layer);
-    host_gui_layer.target.CopyTo(&output->target);
-    host_gui_layer_view.CopyTo(&output->view);
-    return true;
-  }
-
-  bool CaptureHostGui(ID3D11Texture2D* scene, ID3D11Texture2D* layer, HostGuiDeviceIdentityDx11 identify_device,
-                      uint64_t cookie = 0) {
+  bool CaptureHostGui(ID3D11Texture2D* scene, ID3D11Texture2D* layer, HostGuiDeviceIdentityDx11 identify_device) {
     std::unique_lock lock(frame_mutex, std::try_to_lock);
     if (!lock.owns_lock() || frame_active || resizing || pending
-        || layer == nullptr || layer == scene || !HostGuiSceneCompatible(scene)) return false;
-    const bool borrowed = cookie != 0;
-    if (active_host_gui_cookie.load(std::memory_order_acquire) != cookie
-        || (borrowed && (host_gui_borrow_generation != generation || host_gui_borrow_attempt != application_attempt
-                         || host_gui_layer.image11.Get() != layer || host_gui_borrow_clean != nullptr))
-        || (!borrowed && host_gui_layer.image11.Get() == layer)) return false;
+        || scene == nullptr || layer == nullptr || layer == scene
+        || application_buffers.empty() || application_buffers[0].texture.Get() != scene
+        || description.SampleDesc.Count != 1
+        || (expand_bgra && (description.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                            || physical_description.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+                            || color_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))
+        || !((physical_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+              && color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+             || (physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM
+                 && color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+             || ((physical_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                  || physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+                 && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) return false;
     if (video != nullptr) {
       host_gui_draw_attempt = application_attempt;
       return false;
@@ -1614,12 +1567,6 @@ class Frontend final : public IDXGISwapChain4 {
         CopyUnpredicated(capture->image11.Get(), scene);
       }
     }
-    if (borrowed) {
-      // The host will still sample this shared layer while composing the B.
-      // Keep it unpublished until the actual host draw has closed.
-      host_gui_borrow_clean = capture;
-      return true;
-    }
     if (use_fp16_layer) {
       CopyUnpredicated(host_gui_layer.image11.Get(), layer);
     } else {
@@ -1645,40 +1592,11 @@ class Frontend final : public IDXGISwapChain4 {
     host_gui_attempt = application_attempt;
     return true;
   }
-
-  bool ReleaseHostGuiLayer(uint64_t cookie, bool composed) {
-    if (cookie == 0) return false;
-    std::unique_lock lock(frame_mutex, std::try_to_lock);
-    // If Present/Resize owns the lock, abandon publication but always return
-    // the writer reservation. Another writer cannot enter before that lock
-    // is available, and this host has already finished using the layer.
-    auto expected = cookie;
-    if (!active_host_gui_cookie.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)
-        || !lock.owns_lock()) return false;
-    if (!composed || frame_active || resizing || pending || host_gui_borrow_generation != generation
-        || host_gui_borrow_attempt != application_attempt || host_gui_borrow_clean == nullptr) {
-      host_gui_borrow_clean = nullptr;
-      return false;
-    }
-    auto* capture = std::exchange(host_gui_borrow_clean, nullptr);
-    if (vfg_prepare_metadata != nullptr) {
-      const auto next = ready_value + 1;
-      if (FAILED(context11->Signal(ready11.Get(), next))) return false;
-      host_gui_ready_value = next;
-      ready_value = next;
-    }
-    host_clean_capture = capture;
-    host_gui_attempt = application_attempt;
-    return true;
-  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   void MarkHostGuiComposite(ID3D11DeviceContext* context, bool begin) {
     std::unique_lock lock(frame_mutex, std::try_to_lock);
     if (!lock.owns_lock() || frame_active || resizing || context11.Get() != context
-        || !base_gpu_timing.Matches(generation, application_attempt)) return;
-    if (host_gui_attempt != application_attempt
-        && (active_host_gui_cookie.load(std::memory_order_relaxed) == 0 || host_gui_borrow_clean == nullptr
-            || host_gui_borrow_generation != generation || host_gui_borrow_attempt != application_attempt)) return;
+        || host_gui_attempt != application_attempt || !base_gpu_timing.Matches(generation, application_attempt)) return;
     base_gpu_timing.Mark(context, begin ? BaseGpuTiming::CompositeBegin : BaseGpuTiming::CompositeEnd);
   }
 
@@ -1740,7 +1658,6 @@ class Frontend final : public IDXGISwapChain4 {
         host_gui_draw_attempt = 0;
         host_gui_attempt = 0;
         host_gui_ready_value = 0;
-        host_gui_borrow_clean = nullptr;
       }
       if (nvidia_vfg_output) {
         nvidia_vfg_retry = pending;
@@ -3029,61 +2946,6 @@ extern "C" __declspec(dllexport) bool NexusTemporalCaptureHostGuiWithDeviceIdent
 extern "C" __declspec(dllexport) bool NexusTemporalCaptureHostGuiFrontendDx11(
     IDXGISwapChain4* frontend, ID3D11Texture2D* scene, ID3D11Texture2D* layer) noexcept {
   return NexusTemporalCaptureHostGuiWithDeviceIdentityFrontendDx11(frontend, scene, layer, nullptr);
-}
-
-extern "C" __declspec(dllexport) bool NexusTemporalAcquireHostGuiLayerFrontendDx11(
-    IDXGISwapChain4* frontend, ID3D11Texture2D* scene,
-    renodx::addons::dlss5::temporal_backend::HostGuiLayerDx11* output) noexcept {
-  using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
-  if (output == nullptr) return false;
-  *output = {};
-  if (frontend == nullptr) return false;
-  try {
-    Microsoft::WRL::ComPtr<Frontend> owner;
-    {
-      std::shared_lock lock(frontends_mutex, std::try_to_lock);
-      if (!lock.owns_lock() || !frontends.contains(frontend)) return false;
-      owner = static_cast<Frontend*>(frontend);
-    }
-    return owner->AcquireHostGuiLayer(scene, output);
-  } catch (...) {
-    return false;
-  }
-}
-
-extern "C" __declspec(dllexport) bool NexusTemporalCaptureBorrowedHostGuiFrontendDx11(
-    IDXGISwapChain4* frontend, ID3D11Texture2D* scene, ID3D11Texture2D* layer,
-    renodx::addons::dlss5::temporal_backend::HostGuiDeviceIdentityDx11 identify_device, uint64_t cookie) noexcept {
-  using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
-  if (frontend == nullptr || cookie == 0) return false;
-  try {
-    Microsoft::WRL::ComPtr<Frontend> owner;
-    {
-      std::shared_lock lock(frontends_mutex, std::try_to_lock);
-      if (!lock.owns_lock() || !frontends.contains(frontend)) return false;
-      owner = static_cast<Frontend*>(frontend);
-    }
-    return owner->CaptureHostGui(scene, layer, identify_device, cookie);
-  } catch (...) {
-    return false;
-  }
-}
-
-extern "C" __declspec(dllexport) bool NexusTemporalReleaseHostGuiLayerFrontendDx11(
-    IDXGISwapChain4* frontend, uint64_t cookie, bool composed) noexcept {
-  using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
-  if (frontend == nullptr || cookie == 0) return false;
-  try {
-    Microsoft::WRL::ComPtr<Frontend> owner;
-    {
-      std::shared_lock lock(frontends_mutex);
-      if (!frontends.contains(frontend)) return false;
-      owner = static_cast<Frontend*>(frontend);
-    }
-    return owner->ReleaseHostGuiLayer(cookie, composed);
-  } catch (...) {
-    return false;
-  }
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)

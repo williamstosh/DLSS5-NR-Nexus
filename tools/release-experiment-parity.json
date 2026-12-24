@@ -1235,33 +1235,6 @@
       ]
     },
     {
-      "id": "temporal-vfg-dx11-host-gui-direct",
-      "state": "ready",
-      "intent": [],
-      "commands": [],
-      "producer": "The selected DX11 VFG frontend optionally lends its existing FP16 GUI layer and views to this host draw only after the prior readers complete; the host still captures the current clean scene and composes the complete base.",
-      "consumer": "The VFG owner samples the compatible shared GUI and clean scene only after the matching host composite and unbind are recorded and the producer point is published.",
-      "success": "One live writer cookie can remove the redundant private-to-shared UI copy on a current application attempt without skipping either rendering or the base composite.",
-      "refusal": "Unavailable, old-reader busy, stale, cancelled, unclosed or resized draws do not publish the shared layer.",
-      "fallback": "The old private-layer capture remains the default whenever direct admission fails, and a failed capture retains the fully composed base. No extra reader wait is introduced on admission.",
-      "sources": [
-        ["temporal/dx11_frontend.hpp", "bool AcquireHostGuiLayer("],
-        ["temporal/dx11_frontend.hpp", "bool ReleaseHostGuiLayer("],
-        ["host_gui_dx11.hpp", "struct LayerLoan"],
-        ["temporal_client.hpp", "NexusTemporalAcquireHostGuiLayerFrontendDx11"]
-      ],
-      "cases": [
-        {
-          "suite": "standalone-vfg", "name": "test", "log": "test", "existingTrace": true,
-          "receipt": "^PASS DX11 VFG direct host GUI shared-layer ownership and composite ordering evidence=WARP\\+MOCK$",
-          "scenarios": ["direct-shared-host-gui"],
-          "expect": {
-            "direct-shared-host-gui": "^PASS DX11 VFG direct host GUI shared-layer ownership and composite ordering evidence=WARP\\+MOCK$"
-          }
-        }
-      ]
-    },
-    {
       "id": "temporal-intel-dx11-copy-order",
       "state": "ready",
       "intent": ["NRIndependentXeFGDx11CopyOrder"],

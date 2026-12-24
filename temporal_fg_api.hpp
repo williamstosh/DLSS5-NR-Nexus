@@ -574,21 +574,6 @@ using CaptureHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, ID3D11Texture2D*
 using HostGuiDeviceIdentityDx11 = const void* (*)(IUnknown*) noexcept;
 using CaptureHostGuiWithDeviceIdentityFrontendDx11Fn = bool (*)(
     IDXGISwapChain4*, ID3D11Texture2D*, ID3D11Texture2D*, HostGuiDeviceIdentityDx11) noexcept;
-// Optional direct render into an already allocated FP16 shared GUI layer:
-// only granted after the preceding readers have actually retired. The
-// caller owns the returned COM references and must release the writer cookie
-// after composing or abandoning this exact host draw. No previous layer is
-// exposed as the current attempt merely because the borrow was granted.
-struct HostGuiLayerDx11 {
-  uint64_t cookie = 0;
-  ID3D11Texture2D* layer = nullptr;
-  ID3D11RenderTargetView* target = nullptr;
-  ID3D11ShaderResourceView* view = nullptr;
-};
-using AcquireHostGuiLayerFrontendDx11Fn = bool (*)(IDXGISwapChain4*, ID3D11Texture2D*, HostGuiLayerDx11*) noexcept;
-using CaptureBorrowedHostGuiFrontendDx11Fn = bool (*)(
-    IDXGISwapChain4*, ID3D11Texture2D*, ID3D11Texture2D*, HostGuiDeviceIdentityDx11, uint64_t) noexcept;
-using ReleaseHostGuiLayerFrontendDx11Fn = bool (*)(IDXGISwapChain4*, uint64_t, bool) noexcept;
 // Called by the first callback of the actual GUI draw, before capture is
 // attempted. Rendered GUI and delivery of its separate layer are distinct.
 using ObserveHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, DXGI_COLOR_SPACE_TYPE*) noexcept;

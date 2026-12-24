@@ -89,9 +89,6 @@ struct Module {
   CapturePreEffectsWithReaderDx11Fn capture_pre_effects_with_reader11 = nullptr;
   CaptureHostGuiFrontendDx11Fn capture_host_gui11 = nullptr;
   CaptureHostGuiWithDeviceIdentityFrontendDx11Fn capture_host_gui_with_device_identity11 = nullptr;
-  AcquireHostGuiLayerFrontendDx11Fn acquire_host_gui_layer11 = nullptr;
-  CaptureBorrowedHostGuiFrontendDx11Fn capture_borrowed_host_gui11 = nullptr;
-  ReleaseHostGuiLayerFrontendDx11Fn release_host_gui_layer11 = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
   void (*mark_host_gui_composite11)(IDXGISwapChain4*, ID3D11DeviceContext*, bool) noexcept = nullptr;
 #endif
@@ -238,12 +235,6 @@ inline void Load() {
       symbol("NexusTemporalCaptureHostGuiFrontendDx11"));
   candidate->capture_host_gui_with_device_identity11 = reinterpret_cast<CaptureHostGuiWithDeviceIdentityFrontendDx11Fn>(
       symbol("NexusTemporalCaptureHostGuiWithDeviceIdentityFrontendDx11"));
-  candidate->acquire_host_gui_layer11 = reinterpret_cast<AcquireHostGuiLayerFrontendDx11Fn>(
-      symbol("NexusTemporalAcquireHostGuiLayerFrontendDx11"));
-  candidate->capture_borrowed_host_gui11 = reinterpret_cast<CaptureBorrowedHostGuiFrontendDx11Fn>(
-      symbol("NexusTemporalCaptureBorrowedHostGuiFrontendDx11"));
-  candidate->release_host_gui_layer11 = reinterpret_cast<ReleaseHostGuiLayerFrontendDx11Fn>(
-      symbol("NexusTemporalReleaseHostGuiLayerFrontendDx11"));
 #if defined(NR_NEXUS_DEV_CONTROL)
   candidate->mark_host_gui_composite11 = reinterpret_cast<decltype(Module::mark_host_gui_composite11)>(
       symbol("NexusTemporalMarkDx11GuiComposite"));
