@@ -2114,6 +2114,57 @@ int main(int argc, char** argv) {
         }
         stream.standalone_submission.RetireCompleted(&stream.standalone_guides);
         stream.standalone_dx11_early = {};
+        {
+          // Reproduce the actual color-only installed window, with guides
+          // disabled and ordinary enable=1 rather than the native-guide flag.
+          const auto previous_enabled = native::independent_fg_enabled.exchange(1);
+          const auto previous_estimation = native::temporal_guide_estimation_enabled.exchange(false);
+          const auto previous_engine = native::independent_fg_startup_engine.exchange(native::kDlssMfgEngine);
+          const auto previous_choice = native::dlss_mfg_startup.exchange({fg_panel::kDlssMfgFrayxelModel, 3});
+          const uint32_t mfg_engine = native::kDlssMfgEngine;
+          fg_panel::DlssMfgChoice installed{fg_panel::kDlssMfgFrayxelModel, 3};
+          Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendEngine, sizeof(mfg_engine), &mfg_engine))
+                    && SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendMfgChoice, sizeof(installed), &installed))
+                    && !native::EffectiveIndependentFgEnabled(),
+                "the real DXGI object carries a Frayxel owner that does not require estimated motion");
+          const auto choice = native::InstalledMfgChoice(frontend.Get(), mfg_engine);
+          Check(choice && choice->model == installed.model && choice->multiplier == installed.multiplier,
+                "the installed Frayxel model identity is accepted from private data");
+          const backend::ApplicationFrameIdentityDxgi identity{.buffer_generation = source.buffer_generation,
+              .application_attempt = ++source.application_attempt};
+          Check(SUCCEEDED(frontend->SetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, sizeof(identity), &identity)),
+                "publish the actual DX11 application attempt to the frontend");
+          native::Dx11PreEffectsFallback fallback;
+          native::ObserveTemporalApplication(&application.queue, &application, 0, &fallback, true);
+          Check(stream.temporal_registered_frontend == address && stream.temporal_frontend == address
+                    && stream.temporal_fg_owner
+                    && stream.temporal_fg_ui.installed_engine == fg_panel::Engine::NVIDIA_DLSS_MFG
+                    && stream.temporal_fg_ui.dlss && stream.temporal_fg_ui.dlss->model == installed.model,
+                "the observed Frayxel frontend remains the installed generation owner without guide estimation");
+          auto color_only = close_base();
+          Check(native::PrepareIndependentWindow(frontend.Get(), &source, &color_only)
+                    && color_only.enabled && color_only.complete_base == source.shared_color
+                    && color_only.motion == nullptr && color_only.depth == nullptr
+                    && color_only.source_epoch == identity.buffer_generation
+                    && color_only.color_version == identity.application_attempt,
+                "the matching closed application image reaches Frayxel without M/D textures");
+          ++source.application_attempt;
+          auto other_attempt = close_base();
+          Check(!native::PrepareIndependentWindow(frontend.Get(), &source, &other_attempt),
+                "a different frontend attempt cannot reuse the preceding color receipt");
+          installed.model = static_cast<uint32_t>(fg_panel::kDlssMfgModels.size());
+          Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendMfgChoice, sizeof(installed), &installed))
+                    && !native::InstalledMfgChoice(frontend.Get(), mfg_engine),
+                "the private-data model range still rejects unknown future values");
+          Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendMfgChoice, 0, nullptr))
+                    && SUCCEEDED(frontend->SetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, 0, nullptr)),
+                "restore the fixture's temporary model and frame identity");
+          native::dlss_mfg_startup.store(previous_choice);
+          native::independent_fg_startup_engine.store(previous_engine);
+          native::temporal_guide_estimation_enabled.store(previous_estimation);
+          native::independent_fg_enabled.store(previous_enabled);
+          std::cout << "PASS actual DX11 Frayxel registration and closed-color ownership without M/D\n";
+        }
         Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendEngine, 0, nullptr)),
             "release the fixture's independent frontend registration");
         {

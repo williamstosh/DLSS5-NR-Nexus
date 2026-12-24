@@ -6713,7 +6713,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             packet.parameters = game::Parameters{.scale_x = 1.f, .scale_y = 1.f, .jittered = true};
             packet.prepared = true;
             source.source_sequence = sequence;
-            native::SubmitGameFgGuides(converted, gpu.queue.Get(), source);
+            native::SubmitGameFgGuides(converted, gpu.queue.Get(), source, false);
             auto& output = converted.standalone_guides;
             if (output.HasGuides(7, sequence)) wait_present_fence(output.fence.Get(), output.value);
             return converted.native_input.Matches(frontend, 7, sequence) && output.HasNativePair(7, sequence);
@@ -6732,6 +6732,23 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           Check(!layer.FitsLayer(motion->GetDesc()), "a partial auxiliary texture cannot cover the full base");
           input::route.Complete(lease, false, true);
           Check(!converted.native_input.Matches(frontend, 7, 5), "an SDK off edge revokes the ready pair immediately");
+          const auto color_lease = input::route.Begin(input::Source::DLSS_G, 0);
+          input::route.Complete(color_lease, true, true);
+          converted.standalone_source.application_color = reinterpret_cast<uintptr_t>(
+              renodx::utils::directx::NativeIdentity(color.Get()));
+          auto& color_packet = game::batch.For(color_lease, 100);
+          color_packet.backbuffer = converted.standalone_source.application_color;
+          source.source_sequence = 6;
+          native::SubmitGameFgGuides(converted, gpu.queue.Get(), source, true);
+          Check(converted.native_input.Matches(frontend, 7, 6)
+                    && !converted.standalone_guides.HasGuides(7, 6),
+                "the Frayxel path consumes a matched native backbuffer token without any M/D");
+          game::batch.For(color_lease, 100).backbuffer = converted.standalone_source.application_color;
+          source.source_sequence = 7;
+          native::SubmitGameFgGuides(converted, gpu.queue.Get(), source, true);
+          Check(!converted.native_input.Matches(frontend, 7, 7),
+                "a duplicate color-only token cannot seed a different Frayxel frame");
+          input::route.Complete(color_lease, false, true);
           std::cout << "NR_RELEASE_PARITY native-fg-input guide-pair warmup=once duplicate=ignored"
                        " gap=reset foreign-layer=omitted disable=revoked\n";
           input::route.Configure(original_input);
