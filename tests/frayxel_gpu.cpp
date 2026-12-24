@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: MIT
+#include "d3d12_test_gpu.hpp"
+#include "../third_party/temporal/Frayxel/frayxel_rt_d3d12.h"
+#include "../temporal/frayxel_stream.hpp"
+
+#include <DirectXPackedVector.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numeric>
+#include <string>
+#include <vector>
+
+using namespace d3d12_test;
+
+namespace {
+enum class Encoding { SDR, PQ, SCRGB };
+
+struct Runtime {
+  HMODULE dll = nullptr;
+  FxRtApi12 api{sizeof(FxRtApi12)};
+  FxRtRecordPhases12Fn phases = nullptr;
+
+  explicit Runtime(const wchar_t* path) {
+    dll = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    Check(dll != nullptr, "Frayxel DLL load");
+    const auto get = reinterpret_cast<FxRtGetApi12Fn>(GetProcAddress(dll, "fxGetRealtimeApiD3D12"));
+    Check(get != nullptr && get(FXRT_ABI_V2, &api) == FXRT_OK, "Frayxel ABI V2");
+    phases = reinterpret_cast<FxRtRecordPhases12Fn>(GetProcAddress(dll, "fxRecordPhasesD3D12"));
+  }
+  ~Runtime() { if (dll) FreeLibrary(dll); }
+
+  void Expect(int result, int expected, const char* name) {
+    if (result != expected) {
+      std::cerr << name << " expected=" << expected << " actual=" << result << ": " << api.lastError() << '\n';
+      throw std::runtime_error(name);
+    }
+  }
+};
+
+DXGI_FORMAT Format(Encoding encoding) {
+  switch (encoding) {
+    case Encoding::SDR: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case Encoding::PQ: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case Encoding::SCRGB: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+  }
+  throw std::runtime_error("format");
+}
+
+// Bandlimited moving RGB pattern with a reproducible continuous ground truth.
+// Texture wraps cyclically so no unrelated newly exposed color edges arise.
+std::vector<uint8_t> Pattern(UINT width, UINT height, Encoding encoding, double shift, bool cut = false) {
+  std::vector<uint8_t> bytes(size_t(width) * height * (encoding == Encoding::SCRGB ? 8 : 4));
+  size_t offset = 0;
+  for (UINT y = 0; y < height; ++y) {
+    for (UINT x = 0; x < width; ++x) {
+      const double u = double(x) - shift;
+      const double v = double(y);
+      auto wave = .46 + .19 * std::sin(u * .16 + v * .07) + .20 * std::cos(u * .065 - v * .18)
+          + .12 * std::sin(u * .39 - v * .26);
+      if (cut) wave = .9 - wave * .16;
+      const std::array<float, 3> rgb{float(wave), float(.2 + .69 * wave), float(.74 - .5 * wave)};
+      if (encoding == Encoding::SCRGB) {
+        std::array<uint16_t, 4> p{};
+        for (int c = 0; c < 3; ++c) {
+          p[c] = DirectX::PackedVector::XMConvertFloatToHalf(rgb[c] * 4.f - .1f);
+        }
+        p[3] = DirectX::PackedVector::XMConvertFloatToHalf(1.f);
+        std::memcpy(bytes.data() + offset, p.data(), 8);
+        offset += 8;
+      } else if (encoding == Encoding::PQ) {
+        uint32_t p = 0xc0000000;
+        for (int c = 0; c < 3; ++c) {
+          p |= uint32_t(std::lround(rgb[c] * 1023.f)) << (c * 10);
+        }
+        std::memcpy(bytes.data() + offset, &p, 4);
+        offset += 4;
+      } else {
+        for (int c = 0; c < 3; ++c) {
+          bytes[offset++] = uint8_t(std::lround(rgb[c] * 255.f));
+        }
+        bytes[offset++] = 255;
+      }
+    }
+  }
+  return bytes;
+}
+
+double Distance(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
+                UINT width, UINT height, Encoding encoding) {
+  const size_t stride = (encoding == Encoding::SCRGB ? 8 : 4);
+  Check(a.size() == b.size() && a.size() == size_t(width) * height * stride, "pixels shape");
+  auto channel = [&](const auto& bytes, size_t offset, unsigned c) {
+    if (encoding == Encoding::SCRGB) {
+      uint16_t p;
+      std::memcpy(&p, bytes.data() + offset + c * 2, 2);
+      return double(DirectX::PackedVector::XMConvertHalfToFloat(p));
+    }
+    if (encoding == Encoding::PQ) {
+      uint32_t p;
+      std::memcpy(&p, bytes.data() + offset, 4);
+      return double((p >> (10 * c)) & 1023) / 1023.;
+    }
+    return double(bytes[offset + c]) / 255.;
+  };
+  double sum = 0;
+  size_t samples = 0;
+  // Ignore border-only behavior when checking this continuous motion oracle.
+  for (UINT y = 16; y < height - 16; ++y) {
+    for (UINT x = 16; x < width - 16; ++x) {
+      const size_t offset = (size_t(y) * width + x) * stride;
+      for (unsigned c = 0; c < 3; ++c) {
+        const double value = channel(a, offset, c);
+        Check(std::isfinite(value), "nonfinite output");
+        sum += std::abs(value - channel(b, offset, c));
+        ++samples;
+      }
+    }
+  }
+  return sum / double(samples);
+}
+
+struct Stream {
+  Runtime& runtime;
+  Gpu& gpu;
+  UINT width, height;
+  Encoding encoding;
+  FxRtStream12* stream = nullptr;
+  ComPtr<ID3D12Resource> input;
+  std::array<ComPtr<ID3D12Resource>, FX_MAX_OUTPUTS> outputs;
+  TextureTransfer upload;
+  std::array<TextureTransfer, FX_MAX_OUTPUTS> readbacks;
+  TimestampQueries timer;
+  uint64_t previous_id = 0;
+
+  Stream(Runtime& rt, Gpu& gpu, UINT w, UINT h, Encoding encoding, unsigned variant, bool readback)
+      : runtime(rt), gpu(gpu), width(w), height(h), encoding(encoding) {
+    uint32_t options = FXRT_TIMING;
+    if (variant == FXRT_PERFORMANCE) options |= FXRT_HALF_FLOW;
+    if (encoding == Encoding::PQ) options |= FXRT_HDR10_PQ;
+    if (encoding == Encoding::SCRGB) options |= FXRT_SCRGB;
+    const FxRtConfig config{.structSize=sizeof(FxRtConfig), .algorithm=FXRT_FLOW,
+        .shaderVariant=variant, .options=options, .lumaMode=FX_LUMA_FLOAT16};
+    runtime.Expect(rt.api.create(gpu.queue.Get(), &config, 0, &stream), FXRT_OK, "stream create");
+    uint32_t flags = 0;
+    runtime.Expect(rt.api.queryFormat(stream, Format(encoding), &flags), FXRT_OK, "query format");
+    Check((flags & (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) == (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT), "format flags");
+
+    input = gpu.Texture(width, height, Format(encoding), D3D12_RESOURCE_STATE_COPY_DEST);
+    const D3D12_HEAP_PROPERTIES heap{.Type=D3D12_HEAP_TYPE_DEFAULT};
+    auto desc = input->GetDesc();
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    for (unsigned i = 0; i < outputs.size(); ++i) {
+      Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&outputs[i]))), "output allocation");
+      if (readback) readbacks[i] = gpu.CreateTextureTransfer(outputs[i].Get());
+    }
+    upload = gpu.CreateTextureTransfer(input.Get());
+    timer = CreateTimestampQueries(gpu, 1);
+  }
+  ~Stream() { if (stream && !gpu.submission_pending) runtime.api.destroy(stream); }
+
+  void Run(uint64_t id, unsigned multiplier, bool reset, bool readback, bool cut = false, bool arbitrary = false,
+           const std::vector<uint8_t>* prepared = nullptr) {
+    const auto generated = prepared ? std::vector<uint8_t>{} : Pattern(width, height, encoding, double(id) * 12., cut);
+    const auto& current = (prepared ? *prepared : generated);
+    gpu.UploadTexture(input.Get(), upload, current.data(), current.size(), upload.row_bytes);
+    gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const uint32_t mask = multiplier > 1 ? ((1u << (multiplier - 1)) - 1) : 0;
+    const uint32_t slot = uint32_t(id % FXRT_SLOT_COUNT);
+    FxRtInput12 in{.structSize=sizeof(FxRtInput12), .flags=reset ? uint32_t(FXRT_RESET_BEFORE) : 0u,
+        .multiplier=multiplier, .outputMask=mask, .frameId=id, .timestampNs=id * 16666667ull,
+        .slot=slot, .commands=gpu.list.Get(), .current=input.Get()};
+    for (unsigned i = 0; i < outputs.size(); ++i) {
+      if (mask & (1u << i)) in.outputs[i] = outputs[i].Get();
+    }
+    FxRtResult result{sizeof(FxRtResult)};
+    FxRtPhases phases{};
+    timer.Begin(gpu.list.Get(), 0);
+    int status = 0;
+    if (arbitrary || mask == 0) {
+      Check(runtime.phases != nullptr, "phase API");
+      in.multiplier = 0;
+      in.outputMask = 0;
+      phases.count = multiplier - 1;
+      for (unsigned i = 0; i < phases.count; ++i) {
+        // Shift each requested phase toward the previous real frame.
+        phases.times[i] = (float(i) + .7f) / float(multiplier);
+      }
+      status = runtime.phases(stream, &in, &phases, &result);
+    } else {
+      status = runtime.api.record(stream, &in, &result);
+    }
+    timer.EndAndResolve(gpu.list.Get(), 0);
+    const bool warmup = previous_id == 0 || reset;
+    runtime.Expect(status, warmup ? FXRT_WARMUP : mask == 0 ? FXRT_HISTORY_ONLY : FXRT_OK, "record");
+    Check(result.currentId == id, "current frame identity");
+    Check(result.validMask == (warmup ? 0 : mask), "requested/valid mask");
+    if (!warmup) Check(result.previousId == previous_id, "prior real-frame identity");
+    if (readback && !warmup) {
+      for (unsigned i = 0; i < outputs.size(); ++i) {
+        if (!(mask & (1u << i))) continue;
+        gpu.Transition(outputs[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(outputs[i].Get(), readbacks[i]);
+        gpu.Transition(outputs[i].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
+    }
+    gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.Submit();
+    runtime.Expect(runtime.api.submitted(stream, slot, gpu.fence.Get(), gpu.serial), FXRT_OK, "commit submission");
+    runtime.Expect(runtime.api.retire(stream, slot), FXRT_OK, "retire");
+    FxRtTiming timing{sizeof(FxRtTiming)};
+    auto timed = runtime.api.pollTiming(stream, &timing);
+    if (!warmup && mask) {
+      runtime.Expect(timed, FXRT_OK, "timing");
+      Check(timing.validMask == mask && timing.currentId == id && timing.previousId == previous_id,
+          "timing identity");
+    }
+    std::cout << "frame=" << id << " prev=" << previous_id << " multiplier=" << multiplier
+      << " reset=" << reset << " cut=" << cut << " arbitrary=" << arbitrary << " status=" << status
+      << " mask=" << result.validMask << " batch_ms=" << timer.Read(0).gpu_ms
+      << " flow_ms=" << timing.flowMs << " fusion_ms=" << timing.fusionMs
+      << " sdk_image_bytes=" << runtime.api.imageBytes(stream);
+    if (readback && mask && !warmup) {
+      const auto previous = Pattern(width, height, encoding, double(previous_id) * 12.);
+      for (unsigned i = 0; i < outputs.size(); ++i) {
+        if (!(mask & (1u << i))) continue;
+        const auto pixels = gpu.ReadTexture(readbacks[i]);
+        const double t = arbitrary ? phases.times[i] : (double(i+1) / multiplier);
+        const auto target = Pattern(width, height, encoding, 12.*(double(previous_id) + t * double(id - previous_id)));
+        const auto old_error = Distance(pixels, previous, width, height, encoding);
+        const auto new_error = Distance(pixels, current, width, height, encoding);
+        const auto target_error = Distance(pixels, target, width, height, encoding);
+        std::cout << " [t=" << t << ",mae=" << target_error << ",old=" << old_error << ",new=" << new_error << "]";
+        if (!cut) {
+          Check(target_error < std::min(old_error, new_error), "moving input vs generated picture");
+        }
+      }
+    }
+    std::cout << '\n';
+    previous_id = id;
+  }
+};
+
+void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
+  namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
+  constexpr UINT width = 512, height = 256;
+  const auto format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : Format(encoding);
+  const auto space = encoding == Encoding::PQ ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+      : encoding == Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+      : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  fx::Stream stream;
+  Check(stream.Initialize(gpu.queue.Get(), dll, 0), "production initialize");
+  Check(stream.Capacity() == 5, "production capacity");
+  auto input = gpu.Texture(width, height, format, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto upload = gpu.CreateTextureTransfer(input.Get());
+  std::array<ComPtr<ID3D12Resource>, FX_MAX_OUTPUTS> targets;
+  std::array<TextureTransfer, FX_MAX_OUTPUTS> transfers;
+  for (unsigned i = 0; i < targets.size(); ++i) {
+    targets[i] = gpu.Texture(width, height, format, D3D12_RESOURCE_STATE_COPY_DEST);
+    transfers[i] = gpu.CreateTextureTransfer(targets[i].Get());
+  }
+  // Deliberately change actual count each group, including a group with no
+  // Evaluate (1x) and a subsequent reset. Every phase is checked after submit.
+  constexpr std::array<unsigned, 10> counts{2, 5, 1, 0, 3, 5, 2, 4, 1, 5};
+  unsigned validated = 0;
+  for (unsigned i = 0; i < counts.size(); ++i) {
+    const auto seq = i + 1;
+    const auto count = counts[i];
+    auto pixels = Pattern(width, height, encoding, 12. * seq);
+    if (bgra) {
+      for (size_t p = 0; p < pixels.size(); p += 4) std::swap(pixels[p], pixels[p+2]);
+    }
+    gpu.UploadTexture(input.Get(), upload, pixels.data(), pixels.size(), upload.row_bytes);
+    gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const bool reset = i == 7;
+    Check(stream.Begin(1, seq, seq * 16666667ull, space, reset), "production begin");
+    if (!count) {
+      gpu.Submit();
+      Check(stream.TrackBase(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), "production track 1x");
+      gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+      gpu.Submit();
+      continue;
+    }
+    const bool warmup = i == 0 || reset;
+    for (unsigned phase = 1; phase <= count; ++phase) {
+      const fx::sl_output::PhaseRequest request{gpu.list.Get(), input.Get(), targets[phase-1].Get(), count, phase, reset};
+      const auto output = stream.Acquire(request);
+      if (warmup) {
+        Check(!output.image, "production warmup must decline output");
+        continue;
+      }
+      Check(output.image != nullptr, "production actual phase image");
+      auto target = targets[phase-1].Get();
+      gpu.Transition(output.image, output.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      D3D12_TEXTURE_COPY_LOCATION src{.pResource=output.image,
+        .Type=output.footprint ? D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT : D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      if (output.footprint) src.PlacedFootprint = *output.footprint;
+      else src.SubresourceIndex = 0;
+      Check(bool(output.footprint) == bgra, "production BGRA footprint");
+      const D3D12_TEXTURE_COPY_LOCATION dest{.pResource=target,
+        .Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex=0};
+      gpu.list->CopyTextureRegion(&dest, 0, 0, 0, &src, nullptr);
+      gpu.Transition(output.image, D3D12_RESOURCE_STATE_COPY_SOURCE, output.state);
+      gpu.Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(target, transfers[phase-1]);
+      gpu.Transition(target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+      ++validated;
+    }
+    Check(stream.Recorded(), "production records at first actual phase");
+    Check(stream.ValidGroup() == !warmup, "production group mask");
+    gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.Submit();
+    Check(stream.End(gpu.fence.Get(), gpu.serial, true), "production seals actual GPU fence");
+    if (warmup) continue;
+    for (unsigned phase = 1; phase <= count; ++phase) {
+      auto output = gpu.ReadTexture(transfers[phase-1]);
+      if (bgra) {
+        for (size_t p = 0; p < output.size(); p += 4) std::swap(output[p], output[p+2]);
+      }
+      const double before = 12. * (seq - 1);
+      const double shift = before + 12. * phase / (count + 1);
+      const auto target = Pattern(width, height, encoding, shift);
+      const auto prev = Pattern(width, height, encoding, before);
+      const auto curr = Pattern(width, height, encoding, 12. * seq);
+      const double mae = Distance(output, target, width, height, encoding);
+      const double older = Distance(output, prev, width, height, encoding);
+      const double newer = Distance(output, curr, width, height, encoding);
+      std::cout << "production encoding=" << int(encoding) << " bgra=" << bgra
+        << " seq=" << seq << " count=" << count << " phase=" << phase << " mae=" << mae
+        << " previous=" << older << " current=" << newer << '\n';
+      Check(mae < std::min(older, newer), "production actual phase content / history");
+    }
+  }
+  Check(stream.Drain(), "production drain reusable slots");
+  std::cout << "production passed encoding=" << int(encoding) << " bgra=" << bgra
+    << " validated_phases=" << validated << '\n';
+}
+
+}  // namespace
+
+int wmain(int argc, wchar_t** argv) {
+  try {
+    Check(argc == 3, "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K>");
+    Runtime rt(argv[1]);
+    Gpu gpu(true);
+    if (std::wstring(argv[2]) == L"3") {
+      Production(gpu, argv[1], Encoding::SDR, false);
+      Production(gpu, argv[1], Encoding::SDR, true);
+      Production(gpu, argv[1], Encoding::PQ, false);
+      Production(gpu, argv[1], Encoding::SCRGB, false);
+      return 0;
+    }
+    FxRtCaps caps{sizeof(FxRtCaps)};
+    rt.Expect(rt.api.getCaps(gpu.queue.Get(), &caps), FXRT_OK, "caps");
+    Check(caps.maxFlowMultiplier == 6 && (caps.flags & FXRT_CAP_PHASES) && (caps.flags & FXRT_CAP_TIMING),
+        "6x, arbitrary phases and timing capability");
+    std::cout << "caps flags=" << caps.flags << " max_flow=" << caps.maxFlowMultiplier << '\n';
+    for (const auto variant : {FXRT_STANDARD, FXRT_BALANCED, FXRT_PERFORMANCE}) {
+      const auto mode = std::wstring(argv[2]);
+      const bool perf = mode != L"0";
+      const UINT width = mode == L"2" ? 3840 : perf ? 1920 : 512;
+      const UINT height = mode == L"2" ? 2160 : perf ? 1080 : 256;
+      for (const auto encoding : {Encoding::SDR, Encoding::PQ, Encoding::SCRGB}) {
+        if (perf && encoding != Encoding::SDR) continue;
+        std::cout << "variant=" << variant << " encoding=" << int(encoding)
+          << " size=" << width << "x" << height << '\n';
+        Stream stream(rt, gpu, width, height, encoding, variant, !perf);
+        if (perf) {
+          const auto a = Pattern(width, height, encoding, 0.);
+          const auto b = Pattern(width, height, encoding, 12.);
+          for (uint64_t id = 1; id <= 26; ++id) {
+            stream.Run(id, 6, false, false, false, false, (id % 2 ? &a : &b));
+          }
+          continue;
+        }
+        stream.Run(1, 2, false, !perf);
+        const std::array<unsigned, 8> factors{2, 6, 3, 5, 4, 1, 6, 2};
+        for (unsigned i = 0; i < factors.size(); ++i) {
+          stream.Run(i + 2, factors[i], false, !perf);
+        }
+        stream.Run(10, 4, false, !perf, false, true);
+        stream.Run(11, 3, false, !perf, true);
+        stream.Run(12, 3, true, !perf);
+        stream.Run(13, 6, false, !perf);
+      }
+    }
+    std::cout << "PASS: 6x and variable-count sequence on physical NVIDIA D3D12 GPU\n";
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

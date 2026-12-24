@@ -1,0 +1,64 @@
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+Exercises the pinned production Frayxel D3D12 SDK on a physical NVIDIA adapter.
+.DESCRIPTION
+The fixture uses explicit real-frame IDs and submits/waits/retires each slot on
+one DIRECT queue. It checks masks, history identity, variable counts, explicit
+phases, reset, SDR/PQ/scRGB and deterministic synthetic motion. -Performance
+measures 20 steady 6x SDR groups at 1920x1080; -UHD selects 3840x2160.
+-Production also exercises the actual Nexus Frayxel producer (including its BGRA
+packing and 1x history-only path). The fixture does not use Streamline or claim display pacing. GPU batch times include SDK work including history copy,
+not upload, readback, CPU submission or synchronization waits.
+#>
+[CmdletBinding()]
+param([switch]$Performance, [switch]$UHD, [switch]$Production, [string]$OutputDirectory = "tmp/tests/frayxel-$([guid]::NewGuid().ToString('N'))")
+$ErrorActionPreference = 'Stop'
+$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+. (Join-Path $root 'tests/test-support.ps1')
+$out = [IO.Path]::GetFullPath($OutputDirectory, $root)
+$tmp = Join-Path $root 'tmp'
+if (!$out.StartsWith($tmp + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Frayxel fixture output must be inside project tmp.'
+}
+Assert-TestArtifactPath $out
+$oldTemp = @($env:TEMP, $env:TMP, $env:TMPDIR)
+$outcome = 'Failed'
+Push-Location -LiteralPath $root
+try {
+    $env:TEMP = $env:TMP = $env:TMPDIR = $out
+    $out = Initialize-TestOutput $out
+    $dll = & (Join-Path $PSScriptRoot 'setup-frayxel.ps1') -VerifyOnly
+    $source = Join-Path $root 'tests/frayxel_gpu.cpp'
+    $hostRoot = Join-Path $root '.local/renodx'
+    Push-Location -LiteralPath $out
+    try {
+        Initialize-TestBuild
+        $exe = Join-Path $out 'frayxel_gpu.exe'
+        $obj = Join-Path $out 'frayxel_gpu.obj'
+        Register-TestDisposable $out $obj
+        Register-TestDisposable $out $exe
+        Register-TestFixtureExecutable $out $exe
+        $includes = @("$hostRoot/src/addons/dlss5", "$hostRoot/src", "$hostRoot/external/Detours/src",
+            "$hostRoot/external/reshade", "$hostRoot/external/Streamline/include", "$hostRoot/external/DLSS/include") | ForEach-Object { "/I$_" }
+        if ((Get-Location).Path -ne $out -or $env:TEMP -ne $out -or $env:TMP -ne $out -or $env:TMPDIR -ne $out) {
+            throw 'GPU test process paths do not match the owned output.'
+        }
+        & cl.exe /nologo /std:c++20 /EHsc /W4 /O2 /MT /utf-8 /DNOMINMAX /DWIN32_LEAN_AND_MEAN @includes "/Fo$obj" "/Fe$exe" $source /sourceDependencies (Join-Path $out 'dependencies.json') /link /INCREMENTAL:NO d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib uuid.lib advapi32.lib user32.lib
+        if ($LASTEXITCODE) { throw "Compile failed: $LASTEXITCODE" }
+        $includesUsed = (Get-Content -LiteralPath (Join-Path $out 'dependencies.json') -Raw | ConvertFrom-Json).Data.Includes
+        Get-FileHash -LiteralPath (@($dll,$source,$exe,$PSCommandPath) + @($includesUsed | Where-Object { $_.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) })) |
+            ConvertTo-Json | Set-Content -LiteralPath 'inputs.json' -Encoding utf8
+        $perf = if ($Production) { '3' } elseif ($UHD) { '2' } elseif ($Performance) { '1' } else { '0' }
+        & $exe $dll $perf | Tee-Object -FilePath 'result.log'
+        if ($LASTEXITCODE) { throw "GPU fixture failed: $LASTEXITCODE" }
+        $outcome = 'Passed'
+    } finally {
+        Pop-Location
+    }
+} finally {
+    Complete-TestOutput $out -Outcome $outcome
+    Pop-Location
+    $env:TEMP,$env:TMP,$env:TMPDIR = $oldTemp
+    Write-Host "Frayxel evidence: $out"
+}
