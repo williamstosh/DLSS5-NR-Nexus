@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <string_view>
 
 using Microsoft::WRL::ComPtr;
 using renodx::addons::dlss5::temporal_backend::vfg::ScRgbCodec;
