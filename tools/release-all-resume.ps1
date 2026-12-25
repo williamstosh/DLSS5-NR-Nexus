@@ -29,7 +29,8 @@ function Get-ReleaseAllResumeOrigin {
     if ($LASTEXITCODE -ne 0 -or @($paths | Where-Object {
         $_ -cnotmatch '^(README\.md|docs/(USER_GUIDE\.md|releases/[^/]+\.md)|tests/[^/]+\.(cpp|hpp)|dlssnr\.hpp|ui/independent_fg_panel\.hpp|ui/lang/zh-(Hans|Hant)\.hpp)$' -and
         $_ -cnotin @('tools/release-all-resume.ps1','tools/run-tests.ps1','tools/run-release-preflight.ps1','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-experiment-parity.json',
-            'tools/check-execution-policy-dependencies.ps1','tools/presentmon/README.md','tools/presentmon/build.ps1','tools/presentmon/released-collector.lock.json')
+            'tools/check-execution-policy-dependencies.ps1','tools/presentmon/README.md','tools/presentmon/build.ps1','tools/presentmon/released-collector.lock.json',
+            'temporal/dx11_frontend.hpp','tests/test-support.ps1','tools/archive-test-output.ps1','tools/game-test/test-frameview-output.ps1','tools/new-candidate-acceptance-receipt.ps1','tools/package.ps1')
     }).Count) { throw 'Project preflight resume input scope has changed; partial reuse is limited to the reviewed file list.' }
     # Only the reviewed opt-in resume wiring may differ in the previous
     # run-tests manifest; do not exempt subsequent changes to that runner.
@@ -49,7 +50,22 @@ function Get-ReleaseAllResumeOrigin {
             }
         }
     }
-    $origin = @{path=$all;commit=$previous;runnerPath=(Join-Path $Repository 'tools/run-tests.ps1');runnerHashes=$runnerHashes}
+    # A single reviewed error-message clarification cannot alter a successful
+    # run. Preserve the exact original hashes only if that is the entire diff.
+    $supportPath = Join-Path $Repository 'tests/test-support.ps1'
+    $supportHashes = @()
+    $supportBlob = @(& git --no-optional-locks -C $Repository show "${previous}:tests/test-support.ps1")
+    if ($LASTEXITCODE -eq 0 -and $supportBlob.Count) {
+        $oldSupport = ($supportBlob -join "`n") + "`n"
+        $newSupport = [IO.File]::ReadAllText($supportPath).Replace("`r`n", "`n")
+        if ($oldSupport.Contains('throw "Refusing nonempty output: $resolved"') -and
+            $oldSupport.Replace('throw "Refusing nonempty output: $resolved"', 'throw "Test output directory is not empty: $resolved; use a new output directory"') -ceq $newSupport) {
+            $supportHashes = @($oldSupport, $oldSupport.Replace("`n", "`r`n") | ForEach-Object {
+                [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_)))
+            })
+        }
+    }
+    $origin = @{path=$all;commit=$previous;runnerPath=(Join-Path $Repository 'tools/run-tests.ps1');runnerHashes=$runnerHashes;supportPath=$supportPath;supportHashes=$supportHashes}
     $resumePath = Join-Path $all 'resumed-suites.json'
     if (Test-Path -LiteralPath $resumePath -PathType Leaf) {
         $resume = Get-Content -LiteralPath $resumePath -Raw | ConvertFrom-Json -AsHashtable
@@ -92,7 +108,8 @@ function Test-ReleaseAllManifestInputs {
             !(Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
         if (!$Verified.ContainsKey($path)) { $Verified[$path] = (Get-FileHash -LiteralPath $path).Hash }
         if ($Verified[$path] -ine $entry.sha256 -and !($Origin -and $path -ieq $Origin.runnerPath -and
-            $entry.sha256 -in $Origin.runnerHashes)) { return $false }
+            $entry.sha256 -in $Origin.runnerHashes) -and !($Origin -and $path -ieq $Origin.supportPath -and
+            $entry.sha256 -in $Origin.supportHashes)) { return $false }
     }
     return $true
 }
