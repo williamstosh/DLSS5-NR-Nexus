@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +19,19 @@ def put(path, data):
 
 
 class NativeCaptureTests(unittest.TestCase):
+    def test_capture_review_created_by_collector_for_fresh_runner_output(self):
+        with project_temporary_directory() as temporary:
+            run = native.runner.output_lifecycle.open_game_capture(native.ROOT, Path(temporary) / "run")
+            review = run / native.runner.output_lifecycle.CAPTURE_REVIEW
+            self.assertFalse(review.exists())
+            # Stop at the first actual foreground check, before any input or sampler launch.
+            with patch.object(native.desktop, "require_foreground", side_effect=RuntimeError("foreground check")):
+                for step in ("slow", "fast"):
+                    with self.assertRaisesRegex(RuntimeError, "foreground check"):
+                        native.record(run, {}, step, Path("sampler.exe"), time.monotonic()+10)
+                    self.assertEqual((review / step).resolve().parent, review)
+                    self.assertTrue((review / step).is_dir())
+
     def sample(self):
         owner = dict(pid=7, hwnd=8, created=9, path="game.exe")
         size = native.WIDTH*native.HEIGHT*8

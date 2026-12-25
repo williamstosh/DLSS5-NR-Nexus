@@ -146,8 +146,9 @@ def check_capture_records(rows, identity, status, owner, output_bytes):
 
 def record(out, owner, step, exe, deadline):
     review = out / runner.output_lifecycle.CAPTURE_REVIEW
-    if not review.is_dir() or review.resolve() != review:
-        raise RuntimeError("Managed capture review missing")
+    review.mkdir(exist_ok=True)
+    if review.resolve(strict=True) != review:
+        raise RuntimeError("Managed capture review directory must stay inside this run")
     folder = review / step
     folder.mkdir()
     log = out / (step + "-native-sequence.log")
