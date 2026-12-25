@@ -663,7 +663,7 @@
       return control::Execute({{"id", "hdr-query"}, {"op", "sr_output_marker"}, {"action", "hdr_status"}});
     };
     const auto before = observe().at("settings");
-    const Json requested{{"NRHdrBackend", 3u}, {"NRHdrOutput", 2u}, {"NRHdrPeakNits", 1800u},
+    const Json requested{{"NRHdrBackend", 3u}, {"NRHdrPeakNits", 1800u},
                          {"NRHdrPaperWhite", 175u}, {"NRHdrHighlights", 73u}, {"NRHdrSaturation", 110u},
                          {"NRHdrContrast", 134u}, {"NRHdrHudProtection", 91u}};
     for (const auto& [key, value] : requested.items()) {
@@ -674,8 +674,8 @@
     check(pending["ok"] && pending["settings"] == requested && pending["hdr"]["state"] == "not_attached"
               && pending["hdr"]["accepted"] == 0u && pending["hdr"]["gpu_ms"].is_null()
               && pending["hdr"]["sdk_result"].is_null() && pending["capture"]["status"] == "idle",
-          "the requested backend and output do not become proof of attachment, GPU work or presentation");
-    check(set("NRHdrBackend", 4u)["reason"] == "invalid_value" && set("NRHdrOutput", 0u)["reason"] == "invalid_value"
+          "requesting a backend does not imply an attached output, GPU work or presentation");
+    check(set("NRHdrBackend", 4u)["reason"] == "invalid_value" && set("NRHdrOutput", 2u)["reason"] == "invalid_setting"
               && set("NRHdrPeakNits", 399u)["reason"] == "invalid_value"
               && set("NRHdrPaperWhite", 401u)["reason"] == "invalid_value"
               && set("NRHdrHighlights", -1)["reason"] == "invalid_value"

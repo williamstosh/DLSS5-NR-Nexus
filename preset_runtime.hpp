@@ -1277,7 +1277,6 @@ inline std::string PreviewValue(const presets::FieldRule* rule, const Json& valu
     if (IsHdrSetting(key) && ValidateValue(*rule, value)) {
       const auto number = value.get<uint32_t>();
       if (key == kSetHdrBackend.key) return ui::Tr(kHdrBackends[number]);
-      if (key == kSetHdrOutput.key) return ui::Tr(kHdrOutputs[number - 1]);
       if (key == kSetHdrPeakNits.key && number == 0) return ui::Tr("Auto");
       if (key == kSetHdrPeakNits.key || key == kSetHdrPaperWhite.key) return std::to_string(number) + " nit";
       return std::to_string(number) + "%";

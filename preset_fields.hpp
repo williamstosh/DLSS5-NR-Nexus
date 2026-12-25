@@ -152,7 +152,6 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRVideoSRStrength", .label = "VSR strength", .group = "Quality", .minimum = 0, .maximum = 100, .category = FieldRule::COMPATIBILITY},
       {.key = "NRVideoSRPassesBefore", .label = "NR passes before VSR", .group = "Quality", .minimum = 0, .maximum = 4, .category = FieldRule::COMPATIBILITY},
       {.key = "NRHdrBackend", .label = "SDR to HDR", .group = "HDR", .minimum = 0, .maximum = 3, .category = FieldRule::COMPATIBILITY},
-      {.key = "NRHdrOutput", .label = "HDR format", .group = "HDR", .minimum = 1, .maximum = 2, .category = FieldRule::COMPATIBILITY},
       {.key = "NRHdrPeakNits", .label = "Peak brightness (nits)", .group = "HDR", .minimum = 0, .maximum = 4000, .category = FieldRule::COMPATIBILITY},
       {.key = "NRHdrPaperWhite", .label = "SDR white (nits)", .group = "HDR", .minimum = 80, .maximum = 400, .category = FieldRule::COMPATIBILITY},
       {.key = "NRHdrHighlights", .label = "Highlight boost", .group = "HDR", .minimum = 0, .maximum = 100, .category = FieldRule::COMPATIBILITY},

@@ -250,6 +250,8 @@
     const auto shared = adapter::Capture(presets::Scope::QUALITY_MULTIPASS, Json::object());
     const auto quality = adapter::DefaultsDocument(0);
     const auto advanced = adapter::DefaultsDocument(2);
+    Check(!backup.settings.contains("NRHdrOutput") && !quality.settings.contains("NRHdrOutput"),
+          "The retired format in an old preset is ignored; new full profiles omit it.");
     for (const auto* setting : runtime::kHdrSettings) {
       Check(backup.settings.at(setting->key) == output.settings.at(setting->key)
                 && !shared.settings.contains(setting->key) && !profile::Managed(setting->key)

@@ -35726,7 +35726,6 @@ inline constexpr bool IsDlssSrSetting(std::string_view key) noexcept {
 }
 
 inline constexpr Setting kSetHdrBackend{"NRHdrBackend", &hdr::backend, hdr::DEFAULT_BACKEND, SettingEffect::kNone};
-inline constexpr Setting kSetHdrOutput{"NRHdrOutput", &hdr::output, hdr::DEFAULT_OUTPUT, SettingEffect::kNone};
 inline constexpr Setting kSetHdrPeakNits{"NRHdrPeakNits", &hdr::peak_nits, hdr::DEFAULT_PEAK_NITS, SettingEffect::kNone};
 inline constexpr Setting kSetHdrRhiPeakNits{hdr::RHI_PEAK_KEY, &hdr::rhi_peak_nits, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetHdrPaperWhite{
@@ -35737,7 +35736,7 @@ inline constexpr Setting kSetHdrContrast{"NRHdrContrast", &hdr::contrast, hdr::D
 inline constexpr Setting kSetHdrHudProtection{
     "NRHdrHudProtection", &hdr::hud_protection, hdr::DEFAULT_HUD_PROTECTION, SettingEffect::kNone};
 inline constexpr std::array kHdrSettings{
-    &kSetHdrBackend, &kSetHdrOutput, &kSetHdrPeakNits, &kSetHdrPaperWhite,
+    &kSetHdrBackend, &kSetHdrPeakNits, &kSetHdrPaperWhite,
     &kSetHdrHighlights, &kSetHdrSaturation, &kSetHdrContrast, &kSetHdrHudProtection};
 
 inline constexpr bool IsHdrSetting(std::string_view key) noexcept {
@@ -38444,9 +38443,6 @@ inline void DrawHdrOutput(const ui::PanelText& text) {
     }
     return;
   }
-  constexpr uint32_t formats[] = {static_cast<uint32_t>(hdr::Encoding::HDR10), static_cast<uint32_t>(hdr::Encoding::SCRGB)};
-  ChoiceSetting(text, kSetHdrOutput, "HDR format", kHdrOutputs,
-      "Some frame generation modes require HDR10.", {}, formats, true);
   const auto peak = hdr::ResolvePeak(status.display, requested);
   {
     ImGui::PushID("##hdr_peak_source");
@@ -38492,23 +38488,19 @@ inline void DrawHdrOutput(const ui::PanelText& text) {
     case State::ACTIVE: break;
   }
   const bool delivered = status.state == State::ACTIVE || status.state == State::PREPARING || status.state == State::FALLBACK;
-  if (delivered && status.accepted && status.backend > 0 && status.backend < std::size(kHdrBackends)
-      && status.output > 0 && status.output <= std::size(kHdrOutputs)) {
+  const bool has_format = status.output > 0 && status.output <= std::size(kHdrOutputs);
+  if (delivered && status.accepted && status.backend > 0 && status.backend < std::size(kHdrBackends) && has_format) {
     ImGui::TextWrapped("%s · %s · %u nit", text.Tr(kHdrBackends[status.backend]), text.Tr(kHdrOutputs[status.output - 1]),
                        status.peak_nits);
     if (status.gpu_ms >= 0.f) {
       ui::ItemTooltip("%ux%u · GPU %.2f ms", status.width, status.height, status.gpu_ms);
     }
+  } else if (has_format && (status.state == State::NATIVE || status.state == State::EXTERNAL)) {
+    ImGui::TextUnformatted(text.Tr(kHdrOutputs[status.output - 1]));
   } else if (!notice) {
     notice = "Unconfirmed";
   }
   if (notice) ImGui::TextWrapped("%s", text.Tr(notice));
-  if (status.requested_output && status.requested_output != hdr::output.load()) {
-    ImGui::TextWrapped("%s", text.Tr("Restart the game to change the HDR format."));
-  } else if (delivered && status.requested_output == static_cast<uint32_t>(hdr::Encoding::SCRGB)
-             && status.output == static_cast<uint32_t>(hdr::Encoding::HDR10)) {
-    ImGui::TextWrapped("%s", text.Tr("Some frame generation modes require HDR10."));
-  }
 }
 
 inline void DrawTemporalGuideEstimationToggle(const ui::PanelText& text) {

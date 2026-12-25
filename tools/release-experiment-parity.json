@@ -231,7 +231,7 @@
     {
       "id": "sdr-hdr",
       "state": "ready",
-      "intent": ["NRHdrBackend", "NRHdrOutput", "NRHdrPeakNits", "NRHdrPaperWhite", "NRHdrHighlights", "NRHdrSaturation", "NRHdrContrast", "NRHdrHudProtection"],
+      "intent": ["NRHdrBackend", "NRHdrPeakNits", "NRHdrPaperWhite", "NRHdrHighlights", "NRHdrSaturation", "NRHdrContrast", "NRHdrHudProtection"],
       "commands": [],
       "producer": "DX11, DX12 and Vulkan supply the composited base frame. The HDR owner can attach without NR, video scaling or frame generation.",
       "consumer": "RenoFX, its local HAnS pass or NGX TrueHDR converts the base once before delivery. The physical format and output color space travel together.",
@@ -240,8 +240,7 @@
       "fallback": "A cold or unavailable model and an unavailable HAnS pass use RenoFX. Disabling conversion on an existing HDR surface maps SDR white to the selected reference.",
       "sources": [
         ["dlssnr.hpp", "kSetHdrBackend{\"NRHdrBackend\", &hdr::backend"],
-        ["dlssnr.hpp", "kSetHdrOutput{\"NRHdrOutput\", &hdr::output"],
-        ["hdr/config.hpp", "inline Settings ReadSettings() noexcept"],
+        ["hdr/config.hpp", "inline Settings ReadSettings("],
         ["temporal_window.hpp", "const bool direct_output = (use_video || use_hdr) && !independent;"],
         ["temporal_window.hpp", "hdr_output::MakeOutput(queue.Get(), sr::Api::DX12,"],
         ["temporal_window.hpp", "hdr_output::MakeOutput(bridge.queue, sr::Api::DX11,"],
