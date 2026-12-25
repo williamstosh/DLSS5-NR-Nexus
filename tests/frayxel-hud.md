@@ -1,8 +1,50 @@
 # Frayxel HUD and overlay regression
 
-The source-built Frayxel 0.8.3 production SDK retains its original optical-flow and phase scheduler. Its upstream fixed-HUD protection is most effective for stable near-white or saturated ink. Game HUD already baked into the source color has no independent alpha or scene layer, so dark/low-opacity ink and warped copies of HUD can remain. The Nexus compatibility patch expands stationary edge evidence to luminance/chroma gradients at the same position in both endpoints and rejects corresponding displaced donors during composition. It is deliberately not a generic UI detector; moving world-space labels and complex translucent layers without separate game resources can still be difficult.
-
+The source-built Frayxel 0.8.3 SDK retains its original optical-flow and phase scheduler. The baked-HUD correction now distinguishes the scene motion from independently translated near-neutral game prompts using both real color endpoints. A small pair-level confidence and displacement field identifies matching rigid ink; compact matched glyphs use the inferred displacement and actual phase to preserve their shape. Composition rejects displaced copies of that ink before normalizing the remaining original scene donors. Detection does not depend on a game, screen region, glyph identity or a player setting. The previous stationary dim/color/partial-edge correction remains for pixels without stronger pair evidence. Partial and colored moving HUD already baked into the game image can remain difficult because no independent alpha/clean scene is available. When a real separate layer exists, use that layer rather than an inferred mask.
 The Nexus/ReShade GUI itself has a true clean scene and a captured premultiplied FP16 layer. The Frayxel path now interpolates the clean scene and composites the current GUI on every synthesized phase. The original fully composed real frame remains the present source. This does not infer an alpha mask from already-composed game pixels. For native same-format PQ passthrough HDR, the actual HDR output receipt identifies that no color transform occurred and the same-domain layer is valid. Active color transforms have a separate same-frame color/alpha contract.
+
+## Baked game HUD: pair-level correction and results
+
+The two user-reported Stray checkpoints are reproduced independently of the plug-in. The actual 4K native game was rendered without an add-on or interpolation, with the original DXGI proxy and saves protected and later hash-restored. The retained original desktop scRGB images represent the native SDR game as mapped by Windows; they were converted identically into packed PQ10 inputs for all generators. This is a native-game source sequence, not a claimed Luma-native HDR scene. The first save shows the moving trashcan interaction key (5 complete 3× groups, 10 withheld phases, approximately 16.23–17.20 ms sample intervals). The second save shows the central left-ALT tutorial (6 groups, 12 phases, 8.00–8.50 ms; consecutive unique native samples). The actual white ink in the latter interval is stable while the background turns. The algorithm itself neither assumes its location nor that all prompts stay fixed.
+
+The previous shader is the already player-tested stationary-edge version of source-built 0.8.3, not a stock SDK baseline. Each candidate and VFG consumes the same actual pair/phase and held-out game frame. Metrics below are normalized PQ code values; lower is better. The key ROI includes the complete visible moving glyph and background inside its annotated box. Central ink uses 15,966 stable true reference pixels; halo and false bright neutral pixels outside the reference ink quantify visible ghost copies. Excess-white error is summed only at false bright neutral locations and normalized by the reference ink size. The unrelated scene excludes the union of all three actual prompt boxes expanded by 100 px. GPU time is the median post-first actual batch measurement, not a presentation delay.
+
+| Native prompt | Metric | Previous Frayxel | Pair correction | NVIDIA VFG |
+|---|---|---:|---:|---:|
+| Moving interaction key | ROI MAE | .069630 | .030133 | .053760 |
+| | Excess white / reference pixel | .013297 | .003640 | .000328 |
+| | Halo MAE | .050302 | .044975 | .042273 |
+| | Background MAE | .018509 | .018509 | .016707 |
+| | GPU median (ms) | 2.692 | 3.019 | 4.502 |
+| Central tutorial | Stable ink MAE | .000377 | .000211 | .007449 |
+| | Excess white / reference pixel | .094495 | .063062 | .063680 |
+| | ROI MAE | .055025 | .050700 | .054634 |
+| | Halo MAE | .075688 | .069067 | .072377 |
+| | Background MAE | .043589 | .043587 | .051155 |
+| | GPU median (ms) | 1.577 | 2.927 | 4.844 |
+
+The actual key ROI error drops 56.7%, with excess-white ghost intensity down 72.6%. The central tutorial's stable ink error drops 44.1% and ghost intensity drops 33.3%. VFG still produces substantially fewer spurious white pixels on the moving key; the new Frayxel preserves the matching shape better on this particular trace. The earlier three-backend live comparison below included XeSS-FG's actual required guides but did not contain either true interaction prompt. It is not a held-out benchmark for those prompts, and a color-only native sequence cannot supply ground-truth XeSS motion/depth. There is no matched true interaction-prompt XeSS score.
+
+### Controlled cross-checks and cost
+
+On the same 1024×512 translucent static-HUD fixture, the previous and pair-correction shader's 3× HUD MAE are .019645→.020277 (SDR) and .012976→.013423 (PQ); adjacent ghost-region MAE .006789→.006077 and .002399→.002325 respectively. At 6× the respective HUD MAE are .041108→.041868 and .024729→.024875. The new deterministic mixed prompt/event fixture includes separate static, moving near-neutral and colored icons, appearance/disappearance and real independently moving detail. SDR fixed-icon ghost MAE .019400→.011148, moving-region MAE .090783→.090558; PQ fixed ghost .006804→.005880, moving-region MAE .024232→.024157. The moving translucent/color average improves little in this fixture. The SDR no-HUD control is pixel-identical; the PQ no-HUD background MAE .001567759→.001566364, PSNR 40.648845→40.650765. A broader non-neutral motion-score experiment adds work while leaving moving-icon SDR MAE approximately .201496→.201277 and PQ .052659→.052661; it is not included. Actual separated UI remains preferable and is not changed by the baked-pair detection.
+
+The final canonical 0.8.3 SDK was independently built from the immutable source lock, SHA-256 `1e4004e1639ef7eac0d5f57229abe2b3ef3d91a7082d716720f23ded4726f9f8`. The real RTX 5090 D identity, fixed/variable multiplier and typed-view/cross-queue fixtures passed. The deliberately demanding steady 4K 6× synthetic batch test (20 samples per profile after 6 warmups) has a real cost, distinct from full display latency:
+
+| Profile | Previous median (ms) | Pair correction median (ms) |
+|---|---:|---:|
+| Standard | 1.436 | 2.695 |
+| Balanced | 1.263 | 2.503 |
+| Performance | 1.015 | 2.097 |
+
+The pair detection is performed once for a source pair, and the phase shader only consumes the resulting field. Upstream optical-flow computation, timing and resource handoff remain in place. The final source is independently verified, not yet live visual-accepted as a complete game integration. The owner confirmed the earlier true host monitor layer does not ghost in the game. Both actual prompt captures are source-truth evidence; another game and the owner’s visual comparison on the final game integration remain untested.
+
+### Community methods reviewed
+
+- Frayxel 0.8.3: built-in near-neutral/saturated fixed-HUD mask and phase composition work from the two color endpoints. A real separate HUD/alpha plane, when provided by the source, has a stronger contract than any baked-color classifier.
+- Veyra (`41c34fad`): `HudLockMask`, `HudProtectDetect`, `HudLockVfgCompose`, and `HudProtectRepair` use explicit spatial confidence and stabilization/repair around HUD-like pixels. Its source was examined as a method reference, not copied (GPL-3.0).
+- OFXR-Bridge (`4fdc5ffe`): D3D12 synthesis includes temporal age, contour and motion evidence in its own frame-generation shader; it illustrates why screen-space history alone is insufficient to identify all moving UI (GPL-3.0 reference).
+- FluxScale (`040965a4`): its vendored FlyHigh `anchor_edges.wgsl`, `anchor_spread`, `anchor_raise` and `anchor_hold` use pair age, local signed correlations, crossing-motion evidence and neighbor confidence/hold. Static-history evidence helps distinguish a stationary HUD from passing world edges; this is method research, not copied source. The current Frayxel implementation uses its own pair-wise compact shape evidence and donor weighting; it does not depend on these projects or their models.
 
 ## Objective fixture
 
@@ -24,7 +66,7 @@ $py = (Resolve-Path .local/game-compare-venv/Scripts/python.exe).Path
 & $py -B tests/test_fg_quality_hud_metrics.py
 ```
 
-### RTX 5090 D native GPU, driver 621.47, measured 2026-12-25
+### Historical stationary-edge shader: RTX 5090 D native GPU, driver 621.47, measured 2026-12-25
 
 | 3× profile | SDR original → current HUD MAE | SDR change | PQ original → current HUD MAE | PQ change |
 |---|---:|---:|---:|---:|
@@ -65,6 +107,6 @@ The monitor proxy evaluates stable status-glyph pixels within a fixed ROI of act
 
 ## Integration and validation status
 
-The true same-domain separate UI GPU fixture passed 88 existing generated phases and 12 additional composed phases (three per packed color format) before the later absolute-light transport extension. The protected Stray DX11 Bridge HDR10 comparison above used the source build `3c39841b`, the same locked Frayxel HUD shader, and an actual same-format mode-7 passthrough. The broader common-HDR implementation and actual shader compiler integration at `b026ec3f` compiled both ordinary and DEV; its additional absolute-light PQ/scRGB GPU and transformed-frontend tests are pending. The true game-owned interaction-HUD in Stray was not present in the verified wall scene's inspected captures; its live visual validation and further owner gameplay review remain pending.
+The true same-domain separate UI GPU fixture passed 88 existing generated phases and 12 additional composed phases (three per packed color format) before the later absolute-light transport extension. The protected Stray DX11 Bridge HDR10 comparison above used the source build `3c39841b`, the same locked Frayxel HUD shader, and an actual same-format mode-7 passthrough. The broader common-HDR implementation and actual shader compiler integration at `b026ec3f` compiled both ordinary and DEV; its additional absolute-light PQ/scRGB GPU and transformed-frontend tests are pending. The wall scene did not show the game-owned interaction HUD. The two real reference sequences and final independent SDK results above now cover the reported prompts; integrated live visual validation remains pending.
 
 For game-owned DLSS-G native evaluation, the source change `93fbd81e` reads the actual independent HUD-less and UIAlpha/UI resources of the same native input group. The exact composition uses original B and H plus actual alpha and the newly generated clean image: `I = B + (1 − alpha) × (G − H)`. NR-edited H is the generation input; original B remains the game's presentation source. Matched full/region snapshots are retained until the evaluator group retires, identical unedited H is shared, and a missing usable alpha takes the baked-HUD processing path. The new WARP native-ordering fixture calls this same snapshot and composition adapter to verify full and compact regional actual pixels, missing alpha, aliased writable targets and the clean/baked history transition. This commit and its fixture have not been built/run yet. A GPU/driver/model upgrade alone is not evidence that a game actually supplies an independent alpha plane.

@@ -59,6 +59,19 @@ $fixture = (Resolve-Path tmp/fg-quality/fixture/quality_gpu.exe).Path
 Upstream reference: Frayxel pinned research source `docs/benchmarks/half_luma` and batch benchmark. Its 26 SDR clip, 2×/4× SSE and GPU randomized interleaving method informs this standard, but upstream narrow GPU timing excludes history/copies and its relative comparisons are not treated as Nexus native-image or end-to-end performance measurements.
 For a focused HUD regression, [the exact-time panning HUD fixture](frayxel-hud.md#objective-fixture) supplements the general `hud` scene with real alpha, thin antialiased dark/color strokes and separately scored displaced HUD and moving world regions. The same fixture can compare different actual color-frame generators, with a matching no-HUD control and identical GPU phase inputs.
 
+For fixed and moving interaction prompts, appearance/disappearance, and independent world motion, run the exact-time event fixture and its companion scoring tool. Use the same source for every actual generator; no game-specific mask is supplied to the generator.
+
+```powershell
+& $py -B tools/fg_quality_hud_events.py create --out tmp/fg-quality/prompt-sdr --layout RGBA8
+& $py -B tools/fg_quality_hud_events.py create --out tmp/fg-quality/prompt-pq --layout RGB10A2
+# Actual model outputs have the same packed phase/manifest contract as above.
+& $fixture tmp/fg-quality/prompt-pq/frames.raw tmp/fg-quality/prompt-pq-output 1024 512 RGB10A2 3 fx0 $runtime $vfg
+& $py -B tools/fg_quality_hud_events.py score --source tmp/fg-quality/prompt-pq --case tmp/fg-quality/prompt-pq-output --factor 3
+& $py -B tests/test_fg_quality_hud_prompts.py
+```
+
+The game-prompt companion `tools/fg_quality_hud_native.py` accepts a prepared contiguous, uniformly sampled native RGB10A2/PQ source in a project `tmp/` directory. It expects `frames.raw`, `timestamps.csv` (`index,qpc`), and `source.json` with `width`, `height`, `num_frames`, `layout: "pq"`, `converted_sha256` and one actual reference prompt ROI `[x,y,width,height]` per source frame (additional annotation fields are permitted). Annotate the true frames, not either generator's output. If a stable screen-fixed ink mask can be independently confirmed from the entire reference interval, optionally supply Boolean `ink-mask.npy` of the common ROI dimensions and `ink_sha256` in `source.json`; otherwise use the moving per-frame ROI. The source must retain physical clock/sample provenance separately. Use `--source <reference> --case <actual-model-output> --factor N`; it validates source hashes, expected complete phase coverage, permitted timing variation and the ROI/mask geometry, then writes `native-prompt-score.json` and a compact review crop. Its metrics include normalized code-domain true ink/ROI MAE, surrounding halo, moving-background MAE, false neutral-white pixels and their excess intensity. The event and native prompt metrics supplement, rather than replace, the pooled quality standard. They do not classify arbitrary game UI or convert synthetic samples into native truth. Detailed [real Stray comparison](frayxel-hud.md#baked-game-hud-pair-level-correction-and-results).
+
 ## Capturing and preparing real native references
 
 ### Reproduce the protected native capture and decode
