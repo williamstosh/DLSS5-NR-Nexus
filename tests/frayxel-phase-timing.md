@@ -125,3 +125,32 @@ The schema of the schedule rows is case name, multiplier, controlled displacemen
 The actual model converts a known intended phase into the desired image (the separate nonuniform 0.15/0.60/0.86 GPU test established that). The estimated phase can help locally: the H basis of W3 fixed 4× improves analytic target PSNR by 0.391 dB and the matching O subset by 0.611 dB; the O-only 6× subset improves by 1.549 dB. But the H W3 fixed 5× and Stray static estimates worsen target PSNR by 0.867 and 0.592 dB, respectively. Fast pan and W3 Dynamic 4× in this controlled displacement show negligible improvement or small regressions, even where the O timing error falls. Smaller retrospective timing residuals do not guarantee useful pixel improvement. No stable H benefit or safe selection condition has been demonstrated.
 
 The supported route remains viable if a future Streamline API supplies precise pre-evaluation target times: pass the whole target array to the existing Frayxel batch without changing presentation, Dynamic MFG or Reflex. A causal estimator using existing NPM1 output groups is technically possible but needs real complete-group timing provenance, validated source-interval matching, reliable H coverage and a nonblocking background group-history publication. The present collector's latency, lease and inconsistent H predictor results make a general product estimator unsuitable today. Do not add a new permanent collector, waits, driver target guessing or a phase option to compensate for these missing facts. A future local benefit must be demonstrated with matched H targets plus a same-condition actual game phase/presentation/PCL comparison. Current product therefore keeps the established equally spaced generation and the Streamline presenter.
+
+## Future Nexus-owned timing (separate research)
+
+A presenter that owns the next display deadline can schedule an output clock
+independent of source cadence. For example, converting a steady 50 fps source
+to 120 fps requires a 2.4× average output rate; the number of intermediate
+targets varies across input pairs and the targets do not generally coincide
+with evenly spaced integer-ratio phases. Compute every desired phase from the
+actual two source timestamps and the presenter's planned target times, then
+deliver each image using the same deadline and frame identity. The phase
+scheduler should be independent of the interpolator and preserve generation
+budget, ordered delivery, late-frame policy, base-frame precedence and
+latency measurements. This offers a meaningful application of explicit
+phases for a future Nexus-owned presenter without changing the current
+Streamline implementation.
+
+Frayxel already provides a batch of arbitrary phases. NVIDIA's current
+[VFG SDK operating modes](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#operating-modes)
+(Dec 18, 2026) also document explicit interpolation: select
+`FrameMultiplier=0`, then set a valid `Timestep` for each invocation.
+It generates one result per call and reuses its output buffer, so each image
+must be correctly consumed or copied before reuse. The production Nexus
+VFG wrapper (`temporal/vfg_generator_dx12.hpp`) currently sets
+`FrameMultiplier` and `FrameIndex` for integer-ratio interpolation; this
+benchmark did not invoke explicit timestep mode on the locally locked VFG
+runtime. Verify that mode and its output timing/quality before a future
+interpolator-neutral scheduling integration. A precise clock and actual
+presentation authority are required for noninteger-rate scheduling; a
+multiplier label alone cannot express the requested times.
