@@ -112,10 +112,14 @@ SDR 转 HDR 按游戏保存，归入完整备份的兼容项。导入时需勾�
 | --- | --- |
 | `NRHdrBackend` | 0 Off / 关闭, 1 RenoFX, 2 RenoFX + HAnS, 3 NVIDIA TrueHDR |
 | `NRHdrOutput` | 1 HDR10, 2 scRGB |
-| `NRHdrPeakNits` | 400–4000 nits / 尼特 |
+| `NRHdrPeakNits` | 0 = Auto / 自动（默认）, 400–4000 = Custom / 自定义（尼特） |
 | `NRHdrPaperWhite` | 80–400 nits / 尼特 |
 | `NRHdrHighlights`, `NRHdrHudProtection` | 0–100% |
 | `NRHdrSaturation`, `NRHdrContrast` | 0–200% |
+
+Auto uses RHI’s optional peak if set, otherwise the game display’s reported peak (1000 nits if unavailable). The installer hint `NRHdrRhiPeakNits` is not exported or restored by presets.
+
+自动模式优先使用已设置的 RHI 峰值，否则读取游戏所在显示器，无法读取时采用 1000 尼特。预设不会导出或还原安装器提供的 `NRHdrRhiPeakNits`。
 
 ### 其他字段
 
