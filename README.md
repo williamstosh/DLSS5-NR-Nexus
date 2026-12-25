@@ -5,8 +5,8 @@
   <a href="https://github.com/williamstosh/DLSS5-NR-Nexus"><img src="https://img.shields.io/github/stars/williamstosh/DLSS5-NR-Nexus?style=for-the-badge&amp;logo=github&amp;label=Stars&amp;color=007ec6" alt="Star NR Nexus on GitHub"></a>
   <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/releases"><img src="https://img.shields.io/github/downloads/williamstosh/DLSS5-NR-Nexus/total?style=for-the-badge&amp;logo=github&amp;label=Downloads&amp;color=007ec6" alt="NR Nexus Downloads"></a>
   <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest"><img src="https://img.shields.io/github/v/release/williamstosh/DLSS5-NR-Nexus?style=for-the-badge&amp;logo=github&amp;label=Release&amp;color=007ec6" alt="Download the latest NR Nexus release"></a>
-  <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility"><img src="https://img.shields.io/badge/GPU-RTX%2020%E2%80%9350-76B900?style=for-the-badge&amp;logo=nvidia&amp;logoColor=white" alt="RTX 20–50 Series GPU compatibility"></a>
-  <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility"><img src="https://img.shields.io/badge/API-DX11%20%C2%B7%20DX12%20%C2%B7%20Vulkan-007ec6?style=for-the-badge" alt="Supported graphics APIs: DX11, DX12 and Vulkan"></a>
+  <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#gpu-compatibility"><img src="https://img.shields.io/badge/GPU-RTX%2020%E2%80%9350-76B900?style=for-the-badge&amp;logo=nvidia&amp;logoColor=white" alt="RTX 20–50 Series GPU compatibility"></a>
+  <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#graphics-api-compatibility"><img src="https://img.shields.io/badge/API-DX11%20%C2%B7%20DX12%20%C2%B7%20Vulkan-007ec6?style=for-the-badge" alt="Supported graphics APIs: DX11, DX12 and Vulkan"></a>
   <a href="https://discord.com/channels/1408098019194310818/1543796222475767918/threads/1571133175827271833"><img src="https://img.shields.io/badge/Join%20us-on%20Discord-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white" alt="Open the NR Nexus discussion on Discord"></a>
 </p>
 <!-- github-badges:end -->
