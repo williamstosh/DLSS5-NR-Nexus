@@ -162,7 +162,9 @@ struct Stream {
   ~Stream() { if (stream && !gpu.submission_pending) runtime.api.destroy(stream); }
 
   void Run(uint64_t id, unsigned multiplier, bool reset, bool readback, bool cut = false, bool arbitrary = false,
-           const std::vector<uint8_t>* prepared = nullptr) {
+           const std::vector<uint8_t>* prepared = nullptr, double* nonuniform_reference_error = nullptr) {
+    constexpr std::array<float, 3> nonuniform_times{.15f, .60f, .86f};
+    Check(!nonuniform_reference_error || (multiplier == 4 && readback && !cut), "nonuniform study contract");
     const auto generated = prepared ? std::vector<uint8_t>{} : Pattern(width, height, encoding, double(id) * 12., cut);
     const auto& current = (prepared ? *prepared : generated);
     gpu.UploadTexture(input.Get(), upload, current.data(), current.size(), upload.row_bytes);
@@ -186,7 +188,7 @@ struct Stream {
       phases.count = multiplier - 1;
       for (unsigned i = 0; i < phases.count; ++i) {
         // Shift each requested phase toward the previous real frame.
-        phases.times[i] = (float(i) + .7f) / float(multiplier);
+        phases.times[i] = nonuniform_reference_error ? nonuniform_times[i] : (float(i) + .7f) / float(multiplier);
       }
       status = runtime.phases(stream, &in, &phases, &result);
     } else {
@@ -235,6 +237,27 @@ struct Stream {
         std::cout << " [t=" << t << ",mae=" << target_error << ",old=" << old_error << ",new=" << new_error << "]";
         if (!cut) {
           Check(target_error < std::min(old_error, new_error), "moving input vs generated picture");
+        }
+        if (nonuniform_reference_error) {
+          const double desired = nonuniform_times[i];
+          const auto reference = Pattern(width, height, encoding, 12. * (double(previous_id) + desired * double(id - previous_id)));
+          const auto error = Distance(pixels, reference, width, height, encoding);
+          *nonuniform_reference_error += error;
+          // Estimate the rendered motion position against analytic reference
+          // positions, independent of the requested phase metadata.
+          double nearest = 0;
+          double nearest_error = 1e100;
+          for (unsigned sample = 0; sample <= 50; ++sample) {
+            const double phase = double(sample) / 50.;
+            const auto oracle = Pattern(width, height, encoding, 12. * (double(previous_id) + phase * double(id - previous_id)));
+            const auto candidate = Distance(pixels, oracle, width, height, encoding);
+            if (candidate < nearest_error) {
+              nearest = phase;
+              nearest_error = candidate;
+            }
+          }
+          std::cout << " [requested_target=" << desired << ",rendered_nearest_phase=" << nearest
+                    << ",target_mae=" << error << ",nearest_mae=" << nearest_error << "]";
         }
       }
     }
@@ -469,7 +492,7 @@ void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll) {
 
 int wmain(int argc, wchar_t** argv) {
   try {
-    Check(argc == 3, "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K / 3 production / 4 cross-queue>");
+    Check(argc == 3, "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K / 3 production / 4 cross-queue / 5 explicit nonuniform phases>");
     Runtime rt(argv[1]);
     Gpu gpu(true);
     if (std::wstring(argv[2]) == L"4") {
@@ -488,6 +511,27 @@ int wmain(int argc, wchar_t** argv) {
     Check(caps.maxFlowMultiplier == 6 && (caps.flags & FXRT_CAP_PHASES) && (caps.flags & FXRT_CAP_TIMING),
         "6x, arbitrary phases and timing capability");
     std::cout << "caps flags=" << caps.flags << " max_flow=" << caps.maxFlowMultiplier << '\n';
+    if (std::wstring(argv[2]) == L"5") {
+      // Isolate phase choice: same input pair, SDK profile and encoding.
+      for (const auto variant : {FXRT_STANDARD, FXRT_BALANCED, FXRT_PERFORMANCE}) {
+        for (const auto encoding : {Encoding::SDR, Encoding::PQ, Encoding::SCRGB}) {
+          double uniform_error = 0, explicit_error = 0;
+          for (const bool arbitrary : {false, true}) {
+            std::cout << "phase-study variant=" << variant << " encoding=" << int(encoding)
+                      << " explicit=" << arbitrary << '\n';
+            Stream stream(rt, gpu, 512, 256, encoding, variant, true);
+            stream.Run(1, 2, false, true);
+            stream.Run(2, 4, false, true, false, arbitrary, nullptr,
+                       arbitrary ? &explicit_error : &uniform_error);
+          }
+          std::cout << "phase-study-result variant=" << variant << " encoding=" << int(encoding)
+                    << " uniform_target_mae=" << uniform_error / 3.
+                    << " explicit_target_mae=" << explicit_error / 3.
+                    << " improved=" << (explicit_error < uniform_error) << '\n';
+        }
+      }
+      return 0;
+    }
     for (const auto variant : {FXRT_STANDARD, FXRT_BALANCED, FXRT_PERFORMANCE}) {
       const auto mode = std::wstring(argv[2]);
       const bool perf = mode != L"0";

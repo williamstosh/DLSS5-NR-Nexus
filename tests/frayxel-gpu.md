@@ -21,7 +21,7 @@ The algorithm uses the [upstream 0.8.1 source revision](https://github.com/shiqu
 |---|---|
 | Three flow qualities | Standard is the default. Balanced reduces work at full motion resolution; Performance uses half-resolution motion with full-size output. |
 | HUD, occlusion edges and fast pans | Standard and Balanced include the upstream treatments. The source is the completed color frame, so Nexus does not separately reapply an already composited HUD. In-game art direction and translucent HUDs still warrant visual inspection. |
-| Scene cuts / arbitrary phases | The three profiles retain upstream cut detection; the caller also resets on actual input discontinuity. The provider generates the phase count the real output group requested. A phase slider would not match the display contract. |
+| Scene cuts / arbitrary phases | The three profiles retain upstream cut detection; the caller also resets on actual input discontinuity. The provider generates the phase count the real output group requested. The separate [nonuniform phase study](#explicit-nonuniform-phase-study) measures the value of a real timing request and the missing production scheduler contract. |
 | HDR | The SDK accepts HDR10 PQ and scRGB; active Streamline output format and color space still have to agree. The real game tests below use HDR10; accepting a 16F texture in the SDK alone is not a scRGB display result. |
 | Pixel art / 2× learned fusion | Pixel art is incompatible with the SDK's arbitrary-phase flow interface and HDR. The separate 2× fusion network cannot provide the requested variable multi-phase groups. Neither has a product toggle for this path. |
 | Prewarm, allocation budget and timing | Three fenced slots are reused. GPU timing is collected only during developer capture. Allocation and timing benchmarks are provided below; eager prewarm and an additional memory-reservation option have no measured end-to-end benefit here. |
@@ -149,3 +149,25 @@ Use `tools/test-frayxel-quality.ps1` with an uncompressed, tight-row `RGBA8` or 
 The fixture records `predictions.raw` in the original color encoding; `predictions.csv` maps each row to zero-based source left/right/target indices and phase. `full_ms` is wall elapsed from the resident source texture through actual producer execution, all generated phases, synchronization and GPU readback copies. It excludes file I/O, CPU mapping and the initial source upload. Times are repeated for each phase of a group; aggregate by unique left/right pair. First inference may include lazy resource/pipeline construction; report it separately. `producer_ms` is an inner producer interval, includes the Frayxel destination copy but not VFG's final D3D12 import-to-texture copy, and is therefore diagnostic rather than the primary cross-model comparison. Local video-memory usage is a process/adapter budget query, including fixture resources, not algorithm-only allocation; `result.log` records the initial baseline.
 
 XeSS-FG also consumes motion/depth guides; RGB-only color inputs are insufficient for a like-for-like XeSS integration. Test actual matching guides separately instead of representing neutral guides as real game geometry.
+
+## Explicit nonuniform phase study
+
+Run `pwsh ./tools/test-frayxel-gpu.ps1 -ExplicitPhaseStudy`. Each case submits the same analytically defined moving RGB source pair to the real Frayxel SDK on RTX 5090 D. One stream requests the standard 4× phases **0.25 / 0.50 / 0.75**, the other uses `fxRecordPhasesD3D12` with **0.15 / 0.60 / 0.86**. These are nonuniform adjacent time intervals, not merely an overall phase shift. All outputs are compared with the exact analytic references at the latter three times. MAE uses the native encoded RGB numerical range used by the existing fixture (linear extended values for scRGB); compare within each row only.
+
+| Profile | Encoding | Uniform output MAE against requested references | Explicit nonuniform MAE |
+|---|---|---:|---:|
+| Standard | SDR | 0.036557 | 0.007759 |
+| Standard | HDR10 PQ | 0.038986 | 0.009428 |
+| Standard | scRGB | 0.148923 | 0.043143 |
+| Balanced | SDR | 0.036202 | 0.007229 |
+| Balanced | HDR10 PQ | 0.038986 | 0.009428 |
+| Balanced | scRGB | 0.148923 | 0.043143 |
+| Performance | SDR | 0.040182 | 0.012204 |
+| Performance | HDR10 PQ | 0.042739 | 0.015093 |
+| Performance | scRGB | 0.149904 | 0.049198 |
+
+For each of the nine profile/encoding cases, search actual GPU image differences against a separate 0.02-step analytic time grid. The uniform outputs consistently best matched 0.24 / 0.50 / 0.76, whereas explicit outputs best matched **0.16 / 0.60 / 0.86**. All nine cases reduced MAE against the intended nonuniform references. This verifies phase-position behavior in this controlled moving pattern and the potential to reduce apparent motion-speed errors when real output positions are unequal. It is not a game-wide visual quality or frame-pacing result. The earlier fixture also tests shifted phases; this case tests genuine nonuniform spacing.
+
+**When the capability is useful.** Given the actual time identities of the consecutive real inputs `t0` and `t1`, and intended output time `ti` inside that interval, the phase is `(ti - t0) / (t1 - t0)`. Uniform phases are correct only when intended intermediate times are equally spaced. Irregular base-frame periods or output targets can change the required phase; fixed phase positions under real unequal intervals can present motion at the wrong intended time. The intended times and both source times must share a trustworthy timeline; after-the-fact scanout timestamps are useful to evaluate such a mismatch, not to provide the next batch's advance target.
+
+**Production decision.** Nexus's current Streamline `PhaseRequest` supplies resource/list, count, index and reset, but no reliable preannounced target-time per output image. The game-owned and private Streamline evaluators own their pacing, including native Dynamic selection. The current Frayxel production provider therefore generates the requested number of uniformly spaced images, once per input group; it uses the explicit SDK entry for zero-output history updates. The exact nonuniform generation ability is supported by the SDK and measured above, but it is not active for production sendout. A scheduler that actually owns or exposes per-phase target timestamps before evaluation could provide useful explicit times, provided those are paired with actual input-frame identities. A future supported Streamline timing contract is such a candidate. Past output intervals from ETW/PresentMon/FrameView, FPS ratios, Reflex cap or user sliders alone cannot determine the next physical targets. Nexus software pacing is outside this Frayxel integration. Keep current Streamline pacing, and revisit actual product adoption once those authoritative target timestamps exist and a same-condition physical delivery/phase-quality benefit can be tested. No separate phase option is needed.
