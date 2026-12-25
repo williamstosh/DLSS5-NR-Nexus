@@ -3,6 +3,7 @@
 
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <map>
@@ -184,6 +185,29 @@ inline MfgRatePreference MfgRate(const Raw& raw) {
   return {.dynamic = Number(raw, "NRDLSSMFGDynamic", 0, 1).value_or(implicit_auto ? 1u : 0u) != 0,
           .implicit_auto = implicit_auto};
 }
+
+// Reserve one save while the existing profile worker owns its expected raw
+// snapshot. Cancellation permits a later idle attempt, not a permanent
+// success latch. A stable explicit/saved route needs no repeated checks.
+class AutoNativeMdSaveState {
+ public:
+  bool Begin(uint64_t now, uint64_t revision) noexcept {
+    if ((revision != 0 && skipped_revision_.load(std::memory_order_acquire) == revision)
+        || now < retry_after_.load(std::memory_order_acquire)) return false;
+    return !pending_.exchange(true, std::memory_order_acq_rel);
+  }
+  void Skip(uint64_t revision) noexcept {
+    skipped_revision_.store(revision, std::memory_order_release);
+    pending_.store(false, std::memory_order_release);
+  }
+  void Finish(bool applied, uint64_t now) noexcept {
+    retry_after_.store(applied ? 0 : now + 1000, std::memory_order_release);
+    pending_.store(false, std::memory_order_release);
+  }
+ private:
+  std::atomic_bool pending_{false};
+  std::atomic_uint64_t retry_after_{0}, skipped_revision_{0};
+};
 
 constexpr bool AllowsEstimatedFgRequest(uint32_t request) noexcept { return request == 1; }
 

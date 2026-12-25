@@ -84,6 +84,19 @@ void Run(Check&& check) {
         && SelectImplicitOutputModel(true, 2, adapters.Find(b)).model == 2,
         "a later matched unsupported adapter selects only its own implicit XeSS choice");
   }
+  fg_route_config::AutoNativeMdSaveState saves;
+  check(saves.Begin(10, 1) && !saves.Begin(11, 1),
+        "one pending recommendation while profile worker owns the save");
+  saves.Finish(false, 20);
+  check(!saves.Begin(1019, 1) && saves.Begin(1020, 1),
+        "queue rejection and asynchronous cancellation release for a bounded idle retry");
+  saves.Skip(2);
+  check(!saves.Begin(2020, 2) && saves.Begin(2020, 3),
+        "explicit or already saved route skipped until a new settings revision");
+  saves.Finish(true, 2021);
+  check(saves.Begin(2021, 4), "successful worker completion permits verifying the saved route");
+  saves.Skip(4);
+  check(!saves.Begin(5000, 4), "stable persisted hint does not cause repeated checks");
   const fg_route_recommendation::NativeMdEvidence game_proof{
       .motion = 1, .depth = 2, .color = 3, .motion_device = 7, .depth_device = 7, .output_device = 7,
       .matched_output = true, .valid_motion = true, .valid_depth = true};
