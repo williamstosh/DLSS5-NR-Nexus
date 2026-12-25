@@ -252,6 +252,7 @@ struct CreatedFeature {
   fg::native_options::internal::NativeCreateOrigin origin;
   ComPtr<ID3D12Device> device;
   output_framerate::OutputIdentity output;
+  bool origin_checked = false;
   bool from_game_streamline = false;
 };
 inline std::unordered_map<const NVSDK_NGX_Handle*, CreatedFeature> created_features;

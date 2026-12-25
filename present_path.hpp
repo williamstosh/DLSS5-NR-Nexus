@@ -5017,13 +5017,14 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   if (const auto feature = native_game_xefg::created_features.find(handle);
       feature != native_game_xefg::created_features.end()) {
     auto& provenance = feature->second;
-    if (!provenance.from_game_streamline) {
+    if (!provenance.origin_checked) {
       // The matching provider may only become known when Streamline has
       // initialized its presenter. Verify the saved, handle-specific Create
       // stack against that actual provider, once, before using its route.
       const auto provider = temporal_backend::sl_game::Lookup(temporal_backend::sl_game::GENERATION);
       const auto identity = provider ? detour_guard::ImageIdentity(provider) : 0;
       if (identity != 0) {
+        provenance.origin_checked = true;
         provenance.from_game_streamline = std::any_of(provenance.origin.images.begin(),
             provenance.origin.images.begin() + provenance.origin.count,
             [&](const auto& image) { return image.module == provider && image.identity == identity; });
@@ -5060,7 +5061,8 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
                << " selected=" << output.swapchain << '/' << output.generation << " view=" << output.view
                << " created=" << native_game_xefg::created_features.contains(handle);
       if (const auto it = native_game_xefg::created_features.find(handle); it != native_game_xefg::created_features.end()) {
-        evidence << " origin_ok=" << it->second.from_game_streamline << " origin_images=" << it->second.origin.count;
+        evidence << " origin_checked=" << it->second.origin_checked << " origin_ok=" << it->second.from_game_streamline
+                 << " origin_images=" << it->second.origin.count;
       }
       Log(reshade::log::level::info, evidence.str());
     }
