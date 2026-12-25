@@ -17,8 +17,8 @@ This selection is shared by NVIDIA Streamline and Nexus pacing. Low continues to
 
 | GPU / path | Medium / High optimization | Evidence |
 |---|---|---|
-| NVIDIA, ORT DirectML | Shared multi-phase inference backbone and graph replay; High reuses cached endpoint features between consecutive pairs | RTX 5090D native GPU and in-game trials |
-| AMD, native DirectML | Multi-phase execution; asynchronous phase execution at 3× and above | 9950X3D iGPU functional tests |
+| NVIDIA, ORT DirectML | Shared multi-phase inference backbone within each input pair and graph replay; High preprocesses both endpoints again for each pair | RTX 5090D native GPU and in-game trials |
+| AMD, native DirectML | Multi-phase execution; asynchronous phase execution at 3× and above; Native High also caches endpoint GPU features between consecutive pairs | 9950X3D iGPU functional tests |
 | Intel | Device admission added in `6f123d58` | Source-level support; no physical Intel GPU validation yet |
 
 Neither a hardware optical-flow accelerator nor Tensor Core acceleration has been established for these optimized paths. The table describes implementation mechanisms and the tested scope, not guaranteed hardware acceleration.
@@ -43,7 +43,7 @@ Each run retained 33–35 input pairs (first pair of each repeated source cycle 
 
 **Check the tail, too.** Medium 2× P95 (median of three run P95s): CUDA 2.44 ms, DirectML 5.59 ms. Medium 3× P95: CUDA 5.01 ms, DirectML 6.83 ms. A faster median does not guarantee lower tail latency or smoother display.
 
-On NVIDIA, the confirmed RTX 5090D configuration uses DirectML on the same GPU adapter (same LUID). An AMD Ryzen 9 9950X3D integrated GPU separately completed 1080p functional tests for Medium and High at 2×, 3×, 6× and 8×; this was same-adapter operation, not real-time or cross-GPU performance evidence. Other NVIDIA generations and other vendors' GPUs, including Intel and AMD discrete GPUs, await community validation. Cross-adapter inference between different LUIDs is not implemented.
+On NVIDIA, the confirmed RTX 5090D configuration uses DirectML on the same GPU adapter (same LUID). An AMD Ryzen 9 9950X3D integrated GPU separately completed 1080p functional tests for Medium and High at 2×, 3×, 6× and 8×; this was same-adapter operation, not real-time or cross-GPU performance evidence. Other NVIDIA generations and other vendors' GPUs, including Intel and AMD discrete GPUs, await community validation. Cross-adapter inference between different LUIDs is not implemented. A separate pure texture-copy round trip (RTX 5090D → AMD 9950X3D iGPU → RTX 5090D, eight runs per resolution) measured a median 6.70 ms at 4K and 2.10 ms at 1080p, with every pixel matching; no inference was involved.
 
 ### In-game check: same frame cap, no power saving in this run
 
@@ -90,7 +90,7 @@ Here DirectML maintained approximately 116 FPS with slightly higher whole-board 
 
 ### DX12 check: The Bridge Curse
 
-**RTX 5090D · SDR · DX12 · one NR pass · Medium 3× · Nexus FG input / Streamline output.**
+**RTX 5090D · SDR requested · DX12 · one NR pass · Medium 3× · Nexus FG input / Streamline output.**
 
 | Phase / backend | Physical FPS | Physical 1% LOW | Mean physical input-to-base PCL (ms) | Mean board W | Peak VRAM MiB | Complete 3× groups |
 |---|---:|---:|---:|---:|---:|---:|
@@ -99,7 +99,7 @@ Here DirectML maintained approximately 116 FPS with slightly higher whole-board 
 | Pan / CUDA | 115.99 | 109.30 | 66.21 | 343.07 | 16476 | 69/69 |
 | Pan / DirectML | 116.03 | 95.43 | 69.99 | 350.04 | 14825 | 69/69 |
 
-Both retained ~116 FPS and complete three-frame groups throughout the measured phases. DirectML used nearly 2 GiB less peak board VRAM when still, but more board power; its pan 1% LOW was lower and PCL higher in this short sample. Only DirectML actually launched the isolated worker. The two staged packages straddled the Intel admission change: worker executable, notice and corresponding source archive differed. CUDA did not load those three files; shared add-on/temporal and CUDA-path binaries were hash-identical. The packages were not byte-for-byte identical.
+Both retained ~116 FPS and complete three-frame groups throughout the measured phases. DirectML used nearly 2 GiB less peak board VRAM when still, but more board power; its pan 1% LOW was lower and PCL higher in this short sample. Only DirectML actually launched the isolated worker. The two staged packages straddled the Intel admission change: worker executable, notice and corresponding source archive differed. CUDA did not load those three files; shared add-on/temporal and CUDA-path binaries were hash-identical. The packages were not byte-for-byte identical. SDR was requested in the test configuration; actual output color space was not independently recorded in this run.
 
 ### Image quality and scene cuts (offline)
 
@@ -137,8 +137,8 @@ VFG 推理后端与模型档位、输出排帧方式是相互独立的。在 **�
 
 | GPU／路径 | 中、高档优化机制 | 证据 |
 |---|---|---|
-| NVIDIA，ORT DirectML | 多相位共享推理主干和图重放；高档缓存相邻帧对的端帧特征 | RTX 5090D 原生 GPU、游戏实测 |
-| AMD，Native DirectML | 多相位执行；3× 及以上异步相位执行 | 9950X3D 集显功能实测 |
+| NVIDIA，ORT DirectML | 同一输入帧对内多相位共享推理主干和图重放；高档每对输入重新预处理两端帧 | RTX 5090D 原生 GPU、游戏实测 |
+| AMD，Native DirectML | 多相位执行；3× 及以上异步相位执行；Native 高档另支持相邻帧对的端帧 GPU 特征缓存 | 9950X3D 集显功能实测 |
 | Intel | `6f123d58` 已加入设备准入 | 源码支持，暂无实体 Intel GPU 验证 |
 
 优化路径尚未取得硬件光流加速或 Tensor Core 加速证据。此表描述实现机制及验证范围，不代表硬件加速保证。
@@ -163,7 +163,7 @@ VFG 推理后端与模型档位、输出排帧方式是相互独立的。在 **�
 
 **同时关注长尾耗时。** 中档 2× 的 P95（三轮 P95 的中位数）：CUDA 2.44 ms、DirectML 5.59 ms；中档 3× 的 P95：CUDA 5.01 ms、DirectML 6.83 ms。中位耗时下降不代表长尾延迟一定下降或显示更流畅。
 
-NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推理；AMD Ryzen 9 9950X3D 集显另行完成 1080p 中、高档 2×、3×、6×、8× 功能测试，亦为同适配器，并非跨卡或实时性能验证。其他 NVIDIA 架构及其他厂商显卡（含 AMD、Intel 独显）等待社区验证。目前未实现不同 LUID 的跨适配器推理。
+NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推理；AMD Ryzen 9 9950X3D 集显另行完成 1080p 中、高档 2×、3×、6×、8× 功能测试，亦为同适配器，并非跨卡或实时性能验证。其他 NVIDIA 架构及其他厂商显卡（含 AMD、Intel 独显）等待社区验证。目前未实现不同 LUID 的跨适配器推理。另行进行纯纹理拷贝往返（RTX 5090D → AMD 9950X3D 集显 → RTX 5090D），各分辨率八轮中位耗时为 4K 6.70 ms、1080p 2.10 ms，逐像素一致；不包含推理。
 
 ### 实机对照：同限帧约 116 FPS，本次未省电
 
@@ -210,7 +210,7 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 
 ### DX12 实机对照：《女鬼桥》
 
-**RTX 5090D · SDR · DX12 · 单 Pass NR · 中档 3× · Nexus FG 输入／Streamline 输出。**
+**RTX 5090D · 按 SDR 配置 · DX12 · 单 Pass NR · 中档 3× · Nexus FG 输入／Streamline 输出。**
 
 | 阶段／后端 | 物理上屏 FPS | 物理 1% LOW | 平均物理输入至基础帧 PCL（ms） | 平均整卡功耗（W） | 峰值整卡显存（MiB） | 完整 3× 组 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -219,7 +219,7 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 | 转镜／CUDA | 115.99 | 109.30 | 66.21 | 343.07 | 16476 | 69/69 |
 | 转镜／DirectML | 116.03 | 95.43 | 69.99 | 350.04 | 14825 | 69/69 |
 
-两组在所测阶段均约 116 FPS，补帧组均完整。DirectML 静止峰值整卡显存少近 2 GiB，但整卡功耗略高；短转镜样本中 1% LOW 较低、PCL 较高。仅 DirectML 组实际启动独立 worker。两组安装候选恰逢 Intel 准入改动，worker、声明文本、对应源码归档三文件存在差异且 CUDA 未加载；公共 add-on／temporal 及 CUDA 路径二进制哈希一致，并非整个安装包逐字节相同。
+两组在所测阶段均约 116 FPS，补帧组均完整。DirectML 静止峰值整卡显存少近 2 GiB，但整卡功耗略高；短转镜样本中 1% LOW 较低、PCL 较高。仅 DirectML 组实际启动独立 worker。两组安装候选恰逢 Intel 准入改动，worker、声明文本、对应源码归档三文件存在差异且 CUDA 未加载；公共 add-on／temporal 及 CUDA 路径二进制哈希一致，并非整个安装包逐字节相同。本轮仅确认按 SDR 配置测试，未独立取得实际输出色彩空间读数。
 
 ### 画质及场景切换（离屏）
 
