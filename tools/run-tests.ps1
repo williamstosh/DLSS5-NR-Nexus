@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -72,6 +72,7 @@ $sources = [ordered]@{
     'vulkan-look-accumulation'='vulkan_look_accumulation_tests'
     'foveated-nr'='foveated_nr_tests'
     'fg-xefg'='fg_xefg_tests'; 'fg-native'='fg_native_tests'
+    'driver-limiter-policy'='streamline_driver_takeover_tests'
     'look-motion-ring'='look_motion_ring_tests'
     lifecycle='fg_lifecycle_tests'; 'bridge-motion'='d3d11_bridge_motion_tests'
     'dx11-present-native'='d3d11_late_present_tests'
