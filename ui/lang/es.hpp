@@ -71,6 +71,8 @@ inline constexpr Translation kEs[] = {
     {"Adjust the brightness of ordinary white surfaces.", "Ajusta el brillo de las superficies blancas comunes."},
     {"Highlight boost", "Altas luces"},
     {"Raise bright details above paper white.", "Eleva los detalles luminosos por encima del blanco de referencia."},
+    {"HAnS strength", "Intensidad de HAnS"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "Los valores más bajos iluminan áreas más amplias. Al 0 %, HAnS equivale a RenoFX; al 100 %, prioriza las zonas pequeñas muy luminosas."},
     {"Saturation", "Saturación"},
     {"Contrast", "Contraste"},
     {"HUD protection", "Protección del HUD"},

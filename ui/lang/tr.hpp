@@ -71,6 +71,8 @@ inline constexpr Translation kTr[] = {
     {"Adjust the brightness of ordinary white surfaces.", "Normal beyaz yüzeylerin parlaklığını ayarlayın."},
     {"Highlight boost", "Parlak alanlar"},
     {"Raise bright details above paper white.", "Parlak ayrıntıları referans beyazının üzerine çıkarır."},
+    {"HAnS strength", "HAnS gücü"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "Daha düşük değerler daha geniş alanları aydınlatır. %0'da HAnS, RenoFX ile aynı sonucu verir; %100'de küçük ve parlak vurgulara öncelik verir."},
     {"Saturation", "Doygunluk"},
     {"Contrast", "Kontrast"},
     {"HUD protection", "HUD koruması"},

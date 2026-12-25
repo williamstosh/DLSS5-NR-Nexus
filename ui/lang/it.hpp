@@ -71,6 +71,8 @@ inline constexpr Translation kIt[] = {
     {"Adjust the brightness of ordinary white surfaces.", "Regola la luminosità delle normali superfici bianche."},
     {"Highlight boost", "Alte luci"},
     {"Raise bright details above paper white.", "Porta i dettagli luminosi oltre il bianco di riferimento."},
+    {"HAnS strength", "Intensità HAnS"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "Valori più bassi schiariscono aree più ampie. Allo 0%, HAnS equivale a RenoFX; al 100% privilegia piccole aree molto luminose."},
     {"Saturation", "Saturazione"},
     {"Contrast", "Contrasto"},
     {"HUD protection", "Protezione HUD"},

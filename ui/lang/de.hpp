@@ -71,6 +71,8 @@ inline constexpr Translation kDe[] = {
     {"Adjust the brightness of ordinary white surfaces.", "Helligkeit normaler weißer Oberflächen anpassen."},
     {"Highlight boost", "Spitzlichter"},
     {"Raise bright details above paper white.", "Helle Details über den Referenzweißwert anheben."},
+    {"HAnS strength", "HAnS-Stärke"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "Niedrigere Werte hellen größere Bereiche auf. Bei 0 % entspricht HAnS RenoFX; bei 100 % werden kleine, helle Spitzlichter bevorzugt."},
     {"Saturation", "Sättigung"},
     {"Contrast", "Kontrast"},
     {"HUD protection", "HUD-Schutz"},

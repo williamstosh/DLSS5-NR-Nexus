@@ -71,6 +71,8 @@ inline constexpr Translation kSl[] = {
     {"Adjust the brightness of ordinary white surfaces.", "Prilagodite svetlost običajnih belih površin."},
     {"Highlight boost", "Svetli poudarki"},
     {"Raise bright details above paper white.", "Svetle podrobnosti poudari nad ravnjo referenčne bele."},
+    {"HAnS strength", "Moč HAnS"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "Nižje vrednosti osvetlijo večja območja. Pri 0 % je HAnS enakovreden RenoFX; pri 100 % daje prednost majhnim, svetlim poudarkom."},
     {"Saturation", "Nasičenost"},
     {"Contrast", "Kontrast"},
     {"HUD protection", "Zaščita HUD-a"},

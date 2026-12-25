@@ -71,6 +71,8 @@ inline constexpr Translation kBg[] = {
     {"Adjust the brightness of ordinary white surfaces.", "Регулира яркостта на обикновените бели повърхности."},
     {"Highlight boost", "Ярки детайли"},
     {"Raise bright details above paper white.", "Увеличава яркостта на светлите детайли над нивото на референтното бяло."},
+    {"HAnS strength", "Сила на HAnS"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "По-ниските стойности изсветляват по-големи области. При 0% HAnS съответства на RenoFX; при 100% дава приоритет на малки, ярки светли участъци."},
     {"Saturation", "Наситеност"},
     {"Contrast", "Контраст"},
     {"HUD protection", "Защита на HUD"},

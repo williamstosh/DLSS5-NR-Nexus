@@ -71,6 +71,8 @@ inline constexpr Translation kFr[] = {
     {"Adjust the brightness of ordinary white surfaces.", "Réglez la luminosité des surfaces blanches ordinaires."},
     {"Highlight boost", "Hautes lumières"},
     {"Raise bright details above paper white.", "Éclaircissez les détails lumineux au-delà du blanc de référence."},
+    {"HAnS strength", "Intensité de HAnS"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "Les valeurs faibles éclaircissent de plus grandes zones. À 0 %, HAnS correspond à RenoFX ; à 100 %, il privilégie les petites zones très lumineuses."},
     {"Saturation", "Saturation"},
     {"Contrast", "Contraste"},
     {"HUD protection", "Protection du HUD"},

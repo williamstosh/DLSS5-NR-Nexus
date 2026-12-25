@@ -71,6 +71,8 @@ inline constexpr Translation kZhHans[] = {
     {"Adjust the brightness of ordinary white surfaces.", "调整普通白色表面的亮度。"},
     {"Highlight boost", "高光增强"},
     {"Raise bright details above paper white.", "让亮部细节比参考白更亮。"},
+    {"HAnS strength", "HAnS 强度"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "较低的数值会扩大提亮范围。0% 时，HAnS 与 RenoFX 效果一致；100% 时优先增强小面积高光。"},
     {"Saturation", "饱和度"},
     {"Contrast", "对比度"},
     {"HUD protection", "HUD 保护"},

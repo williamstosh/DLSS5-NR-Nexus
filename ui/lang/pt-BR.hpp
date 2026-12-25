@@ -71,6 +71,8 @@ inline constexpr Translation kPtBr[] = {
     {"Adjust the brightness of ordinary white surfaces.", "Ajuste o brilho das superfícies brancas comuns."},
     {"Highlight boost", "Realces"},
     {"Raise bright details above paper white.", "Eleve os detalhes claros acima do branco de referência."},
+    {"HAnS strength", "Intensidade do HAnS"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "Valores mais baixos clareiam áreas maiores. Em 0%, o HAnS equivale ao RenoFX; em 100%, prioriza pequenos realces intensos."},
     {"Saturation", "Saturação"},
     {"Contrast", "Contraste"},
     {"HUD protection", "Proteção do HUD"},

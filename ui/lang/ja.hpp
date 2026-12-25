@@ -71,6 +71,8 @@ inline constexpr Translation kJa[] = {
     {"Adjust the brightness of ordinary white surfaces.", "通常の白い面の明るさを調整します。"},
     {"Highlight boost", "ハイライト強調"},
     {"Raise bright details above paper white.", "明るい細部を基準白より明るくします。"},
+    {"HAnS strength", "HAnS 強度"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "値を下げるほど広い範囲が明るくなります。0%ではHAnSはRenoFXと同等になり、100%では小さく明るいハイライトを優先します。"},
     {"Saturation", "彩度"},
     {"Contrast", "コントラスト"},
     {"HUD protection", "HUD 保護"},

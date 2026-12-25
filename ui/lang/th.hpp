@@ -71,6 +71,8 @@ inline constexpr Translation kTh[] = {
     {"Adjust the brightness of ordinary white surfaces.", "ปรับความสว่างของพื้นผิวสีขาวทั่วไป"},
     {"Highlight boost", "เพิ่มความสว่างไฮไลต์"},
     {"Raise bright details above paper white.", "ทำให้รายละเอียดในส่วนสว่างมีความสว่างมากกว่าสีขาวอ้างอิง"},
+    {"HAnS strength", "ความเข้มของ HAnS"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "ค่าที่ต่ำลงจะเพิ่มความสว่างให้บริเวณที่กว้างขึ้น ที่ 0% HAnS ให้ผลเหมือน RenoFX ส่วนที่ 100% จะเน้นไฮไลต์สว่างขนาดเล็ก"},
     {"Saturation", "ความอิ่มสี"},
     {"Contrast", "คอนทราสต์"},
     {"HUD protection", "ปกป้อง HUD"},

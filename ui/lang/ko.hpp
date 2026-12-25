@@ -71,6 +71,8 @@ inline constexpr Translation kKo[] = {
     {"Adjust the brightness of ordinary white surfaces.", "일반적인 흰색 표면의 밝기를 조절합니다."},
     {"Highlight boost", "하이라이트 강화"},
     {"Raise bright details above paper white.", "밝은 부분의 세부 묘사를 기준 흰색보다 밝게 표시합니다."},
+    {"HAnS strength", "HAnS 강도"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "값이 낮을수록 더 넓은 영역을 밝게 합니다. 0%에서는 HAnS가 RenoFX와 같으며, 100%에서는 작고 밝은 하이라이트를 우선합니다."},
     {"Saturation", "채도"},
     {"Contrast", "대비"},
     {"HUD protection", "HUD 보호"},

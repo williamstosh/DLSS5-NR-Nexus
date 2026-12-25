@@ -71,6 +71,8 @@ inline constexpr Translation kRu[] = {
     {"Adjust the brightness of ordinary white surfaces.", "Настройте яркость обычных белых поверхностей."},
     {"Highlight boost", "Усиление бликов"},
     {"Raise bright details above paper white.", "Повышает яркость светлых деталей выше уровня опорного белого."},
+    {"HAnS strength", "Интенсивность HAnS"},
+    {"Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.", "Меньшие значения осветляют более крупные области. При 0% HAnS соответствует RenoFX; при 100% приоритет отдаётся небольшим ярким бликам."},
     {"Saturation", "Насыщенность"},
     {"Contrast", "Контраст"},
     {"HUD protection", "Защита HUD"},
