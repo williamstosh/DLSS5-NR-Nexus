@@ -952,6 +952,17 @@ void RunOutputFramerateCases(const Check& check) {
   pending_md->Complete(true);
   check(rate::NativeMdConfirmed(native_md) && !rate::NativeMdConfirmed(replacement),
       "actual submitted native M+D is confirmed only for its output");
+  auto tag_submit = std::make_shared<renodx::addons::dlss5::submission::PassiveNativeForward>();
+  rate::NativeMdTagPair tags{.output = replacement, .present_id = 34,
+      .motion = {.identity = 11, .through_present = true},
+      .depth = {.identity = 12, .submitted = tag_submit}};
+  check(!tags.Matches(replacement, 34), "XeSS ONLY_NOW guide is not confirmed before forwarding");
+  check(tag_submit->Reserve(), "XeSS original tagged recording forwards");
+  tag_submit->Complete(true);
+  check(tags.Matches(replacement, 34) && !tags.Matches(replacement, 35) && !tags.Matches(native_md, 34),
+      "only one matched real SDK Present ID/output can use both successful native tags");
+  rate::ObservePresentedNativeMd(replacement);
+  check(rate::NativeMdConfirmed(replacement), "successful matching XeSS present establishes the output recommendation");
   rate::DestroyPresentOutput(10);
   check(!rate::NativeMdConfirmed(native_md), "retired native guide output cannot be reused");
   rate::DestroyPresentOutput(9);

@@ -309,6 +309,25 @@ struct OutputIdentity {
   bool operator==(const OutputIdentity&) const = default;
 };
 
+// Native XeSS-FG tags must belong to one real present ID and output generation.
+// ONLY_NOW resources require a forwarded recording; UNTIL_PRESENT tags are
+// consumed by the actual accepted SDK Present itself.
+struct NativeMdTagPair {
+  struct Guide {
+    uintptr_t identity = 0;
+    bool through_present = false;
+    std::shared_ptr<submission::PassiveNativeForward> submitted;
+    bool Ready() const noexcept { return identity && (through_present || (submitted && submitted->Submitted())); }
+  };
+  OutputIdentity output;
+  uint32_t present_id = 0;
+  Guide motion, depth;
+  bool Matches(const OutputIdentity& actual, uint32_t id) const noexcept {
+    return output && output == actual && present_id == id && motion.identity != depth.identity
+        && motion.Ready() && depth.Ready();
+  }
+};
+
 // A monitor may miss the live receipt briefly without updating its clock.
 struct MonitorPresenterSample {
   OutputIdentity output;
@@ -2222,9 +2241,15 @@ inline void ObserveXeFGOutputLink(const OutputIdentity& identity, uintptr_t swap
       if (!proxy->xefg_input.ProvidesInput(native_swapchain)) {
         it->second.stream.Reset(Reason::kUNKNOWN_FG);
       }
+      proxy->native_md_confirmed = false;
+      proxy->native_md_submission.reset();
       proxy->linked_present = it->second.identity;
     }
   } else {
+    if (proxy->linked_present) {
+      proxy->native_md_confirmed = false;
+      proxy->native_md_submission.reset();
+    }
     proxy->linked_present = {};
   }
 }

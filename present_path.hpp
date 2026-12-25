@@ -2432,23 +2432,6 @@ inline PresentStream* MatchedNativeMdStream(const output_framerate::OutputIdenti
   return &found->second;
 }
 
-inline bool NativeMdMotionFormat(DXGI_FORMAT format) noexcept {
-  return format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT
-      || format == DXGI_FORMAT_R16G16_SNORM;
-}
-
-inline bool NativeMdDepthFormat(DXGI_FORMAT format) noexcept {
-  switch (format) {
-    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R32_FLOAT:
-    case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R32G8X24_TYPELESS:
-      return true;
-    default: return false;
-  }
-}
-
 inline fg_route_recommendation::NativeMdEvidence Dx12MdResources(
     ID3D12Resource* motion, ID3D12Resource* depth, const output_framerate::OutputIdentity& output, uintptr_t color = 0) {
   if (!motion || !depth) return {};
@@ -2464,8 +2447,8 @@ inline fg_route_recommendation::NativeMdEvidence Dx12MdResources(
       .motion_device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(md.Get())),
       .depth_device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(dd.Get())),
       .output_device = output.device, .matched_output = static_cast<bool>(output),
-      .valid_motion = valid_image(m) && NativeMdMotionFormat(m.Format),
-      .valid_depth = valid_image(d) && NativeMdDepthFormat(d.Format)};
+      .valid_motion = valid_image(m) && native_md_dxgi::MotionFormat(m.Format),
+      .valid_depth = valid_image(d) && native_md_dxgi::DepthFormat(d.Format)};
 }
 
 inline fg_route_recommendation::NativeMdEvidence Dx12MdEvidence(
@@ -2530,8 +2513,8 @@ inline void ObserveMatchedNativeSrMd(const NVSDK_NGX_Handle* handle, sr::Api api
       .motion_device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(md.Get())),
       .depth_device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(dd.Get())),
       .output_device = output.device, .matched_output = true,
-      .valid_motion = valid_image(ma) && NativeMdMotionFormat(ma.Format),
-      .valid_depth = valid_image(da) && NativeMdDepthFormat(da.Format)}.Confirmed();
+      .valid_motion = valid_image(ma) && native_md_dxgi::MotionFormat(ma.Format),
+      .valid_depth = valid_image(da) && native_md_dxgi::DepthFormat(da.Format)}.Confirmed();
 }
 
 inline void ObserveMatchedNativeFgMd(const output_framerate::OutputIdentity& output,
@@ -8979,7 +8962,7 @@ inline void RunPresentPath(
       motion_format = guides->motion->GetDesc().Format;
       depth_format = guides->depth->GetDesc().Format;
     }
-    stream.native_md_confirmed = NativeMdMotionFormat(motion_format) && NativeMdDepthFormat(depth_format);
+    stream.native_md_confirmed = native_md_dxgi::MotionFormat(motion_format) && native_md_dxgi::DepthFormat(depth_format);
   }
   const bool required_guides_ready = game_pair || (comparing_clean_frame ? native_motion_present && native_depth_present
       : native_motion_present && (present_temporal_source ? target.temporal_native_current : native_depth_present));
