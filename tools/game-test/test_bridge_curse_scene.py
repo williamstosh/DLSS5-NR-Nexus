@@ -99,7 +99,7 @@ class BridgeCurseSceneTests(unittest.TestCase):
                 self.assertEqual(scene._menu_stage(frame, references, step)[0], expected)
 
     def run_route(self, captures, *, seconds=10, expect_timeout=False, continued=True, fsr2=False,
-                  point=scene.CONTINUE_POINT):
+                  point=scene.CONTINUE_POINT, timeout_phase=None):
         out = self.root / self._testMethodName
         out.mkdir()
         frames = iter(captures)
@@ -127,7 +127,7 @@ class BridgeCurseSceneTests(unittest.TestCase):
         desktop.capture.side_effect = capture
         with patch.dict(sys.modules, desktop=desktop):
             if expect_timeout:
-                phase = "checkpoint" if continued else "main menu"
+                phase = timeout_phase or ("checkpoint" if continued else "main menu")
                 with self.assertRaisesRegex(TimeoutError, "did not confirm " + phase):
                     run()
                 result = None
@@ -157,16 +157,34 @@ class BridgeCurseSceneTests(unittest.TestCase):
         self.assertEqual(result["fsr2"]["final"], "on")
         self.assertEqual(result["fsr2"]["changed_by_key"], not initially_on)
         self.assertEqual(result["evidence"], "known_checkpoint")
-        self.assertEqual(desktop.click.call_args_list, [
-            call(owner, 270, 1506, activate=False), call(owner, 1470, 279, activate=False),
-            call(owner, *scene.CONTINUE_POINT, activate=False)])
+        clicks = [
+            call(owner, 270, 1506, activate=False), call(owner, 1470, 279, activate=False)]
+        if not initially_on:
+            clicks.append(call(owner, *scene.FSR_ROW_POINT, activate=False))
+            desktop.park_cursor.assert_any_call(owner, client_point=scene.FSR_ROW_POINT, activate=False)
+        clicks.append(call(owner, *scene.CONTINUE_POINT, activate=False))
+        self.assertEqual(desktop.click.call_args_list, clicks)
         return [entry.args[1] for entry in desktop.key.call_args_list]
 
     def test_already_enabled_skips_adjustment(self):
         self.assertEqual(self.run_menu(True), ["ESC"])
 
     def test_explicit_off_selects_fsr_exactly_once(self):
-        self.assertEqual(self.run_menu(False), ["S"] * 6 + ["D", "ESC"])
+        self.assertEqual(self.run_menu(False), ["D", "ESC"])
+
+    def test_unfocused_fsr_row_never_sends_adjustment(self):
+        observed = itertools.chain(
+            [("settings-menu", {})] * 2 + [("fsr-off", {})] * 2,
+            itertools.repeat(("unknown", {})))
+        captures = itertools.chain(
+            [("main-menu", True)] * 12, itertools.repeat(("unknown", True)))
+        with patch.object(scene, "_menu_stage", side_effect=observed):
+            _, _, _, desktop, owner = self.run_route(
+                captures, fsr2=True, seconds=8, expect_timeout=True, timeout_phase="focus")
+        desktop.click.assert_has_calls([
+            call(owner, 270, 1506, activate=False), call(owner, 1470, 279, activate=False),
+            call(owner, *scene.FSR_ROW_POINT, activate=False)])
+        desktop.key.assert_not_called()
 
     def test_content_continue_and_confirmed_gameplay(self):
         captures = [

@@ -11,6 +11,7 @@ from PIL import Image, ImageStat
 
 CLIENT_SIZE = (3840, 2160)
 CONTINUE_POINT = (220, 1020)
+FSR_ROW_POINT = (700, 1410)
 POLL_SECONDS = .22
 # The selected row can match before the menu transition has finished.
 # Keep checking the hovered menu under the original navigation deadline.
@@ -257,11 +258,13 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
                 elif stage == "fsr-off" and step == "graphics-menu":
                     receipt["initial"] = "off"
                     probe.replace(output / "bridge-curse-fsr-off.png")
-                    for _ in range(6):
-                        if tick() >= until:
-                            raise TimeoutError("Bridge Curse FSR navigation expired")
-                        desktop.key(owner, "S", seconds=.16, activate=False)
-                        sleep(.07)
+                    # The game renders its own cursor; keyboard navigation may
+                    # leave the first graphics row focused. Select the FSR label
+                    # directly and still require the focused-row visual receipt.
+                    desktop.park_cursor(owner, client_point=FSR_ROW_POINT, activate=False)
+                    if tick() >= until:
+                        raise TimeoutError("Bridge Curse FSR navigation expired")
+                    desktop.click(owner, *FSR_ROW_POINT, activate=False)
                     step = "focus"
                 elif stage == "fsr-off" and step == "focus":
                     probe.replace(output / "bridge-curse-fsr-focused.png")
