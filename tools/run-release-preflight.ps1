@@ -27,6 +27,7 @@ param(
     [string]$ResumeFrom,
     [string]$BuildProject = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.vcxproj'),
     [string]$ShaderIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.include'),
+    [switch]$RefreshChangedAll,
     [switch]$RefreshFg,
     [switch]$RefreshUi,
     [string]$PythonExecutable,
@@ -123,6 +124,9 @@ function Write-IndependentCheckpoint([string]$Directory, [string]$Fingerprint, [
 }
 
 $resumeFg = $null
+if ($RefreshChangedAll -and (!$ResumeFrom -or $Mode -cne 'Software' -or $ReuseAllOutputDirectory)) {
+    throw '-RefreshChangedAll requires a prior Software checkpoint and a new All output.'
+}
 if ($ResumeFrom) {
     if ($Mode -ne 'Software') { throw '-ResumeFrom requires Software mode.' }
     $ResumeFrom = [IO.Path]::GetFullPath($ResumeFrom)
@@ -159,7 +163,7 @@ if ($ResumeFrom) {
             PythonExecutable=$PythonExecutable;VulkanIncludeDirectory=$VulkanIncludeDirectory
         } @('BuildProject','ShaderIncludeDirectory','PythonExecutable','VulkanIncludeDirectory')
     }
-    if ($sameSetup -and !$ReuseAllOutputDirectory -and $resumeAll) {
+    if ($sameSetup -and !$RefreshChangedAll -and !$ReuseAllOutputDirectory -and $resumeAll) {
         Assert-TestArtifactPath $resumeAll
         $marker = Join-Path $resumeAll 'artifact-lifecycle.json'
         if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
@@ -224,9 +228,11 @@ try {
             if ($VulkanIncludeDirectory) { $arguments.VulkanIncludeDirectory = $VulkanIncludeDirectory }
             if ($ResumeFrom -and $sameSetup -and $resumeAll -eq (Join-Path $ResumeFrom 'all')) {
                 $oldMarker = Join-Path $resumeAll 'artifact-lifecycle.json'
-                if ((Test-Path -LiteralPath $oldMarker -PathType Leaf) -and
-                    (Get-Content -LiteralPath $oldMarker -Raw | ConvertFrom-Json -AsHashtable).status -ceq 'Failed') {
-                    $arguments.ResumeSoftwareAll = $ResumeFrom
+                if (Test-Path -LiteralPath $oldMarker -PathType Leaf) {
+                    $oldAllStatus = (Get-Content -LiteralPath $oldMarker -Raw | ConvertFrom-Json -AsHashtable).status
+                    if ($oldAllStatus -ceq 'Failed' -or ($RefreshChangedAll -and $oldAllStatus -ceq 'Passed')) {
+                        $arguments.ResumeSoftwareAll = $ResumeFrom
+                    }
                 }
             }
             & (Join-Path $PSScriptRoot 'run-tests.ps1') @arguments @compileInputs
@@ -527,7 +533,7 @@ try {
         & (Join-Path $PSScriptRoot 'ci-core.ps1') -OutputDirectory $core -ReusableSuites $reusableSuites `
             -ReusableIndependentCases $reusableCases -UiRefreshOriginCommit $(if ($uiOrigin) { $uiOrigin.commit }) `
             -PartialAllCheckpoint $partialAllCheckpoint -PartialAllSetup $setup `
-            -ResumeFrom $(if ($ResumeFrom) { Join-Path $ResumeFrom "ci-core" }) @compileInputs
+            -RefreshChangedInputs:$RefreshChangedAll -ResumeFrom $(if ($ResumeFrom) { Join-Path $ResumeFrom "ci-core" }) @compileInputs
         $corePath = Join-Path $core 'result.json'
         $coreResult = Get-Content -LiteralPath $corePath -Raw | ConvertFrom-Json -AsHashtable
         $tree = (& git --no-optional-locks -C $repo rev-parse 'HEAD^{tree}').Trim()

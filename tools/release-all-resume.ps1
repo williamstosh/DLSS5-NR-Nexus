@@ -1,4 +1,4 @@
-# Reuse completed child suites of a failed, ordinary Software Suite all.
+# Reuse verified child suites of an ordinary Software Suite all.
 function Get-ReleaseAllResumeOrigin {
     param([string]$Checkpoint, [string]$Repository, [hashtable]$Setup, [hashtable]$Visited = @{})
     $Checkpoint = [IO.Path]::GetFullPath($Checkpoint)
@@ -8,17 +8,17 @@ function Get-ReleaseAllResumeOrigin {
     $run = Get-Content -LiteralPath (Join-Path $Checkpoint 'result.json') -Raw | ConvertFrom-Json -AsHashtable
     $setupReceipt = Get-Content -LiteralPath (Join-Path $Checkpoint 'all-origin.json') -Raw | ConvertFrom-Json -AsHashtable
     $all = Join-Path $Checkpoint 'all'
-    if ($run.mode -cne 'Software' -or $run.status -cne 'Failed' -or $setupReceipt.directory -ine $all) {
-        throw 'Partial All resume requires the failed original Software run and its own All directory.'
+    if ($run.mode -cne 'Software' -or $run.status -cnotin @('Failed','Passed') -or $setupReceipt.directory -ine $all) {
+        throw 'Partial All resume requires a terminal original Software run and its own All directory.'
     }
     Assert-TestArtifactPath $all
     $state = Get-Content -LiteralPath (Join-Path $all 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
     $previous = [string]$run.sourceCommit
     $current = [string](& git --no-optional-locks -C $Repository rev-parse HEAD)
-    if ($state.status -cne 'Failed' -or $state.sourceCommit -cne $previous -or
+    if ($state.status -cne $run.status -or $state.sourceCommit -cne $previous -or
         $state.entry -ine (Join-Path $Repository 'tools/run-tests.ps1') -or
         $previous -cnotmatch '^[0-9a-f]{40}$' -or $current -cnotmatch '^[0-9a-f]{40}$') {
-        throw 'Partial All resume has no exact failed All source receipt.'
+        throw 'Partial All resume has no exact terminal All source receipt.'
     }
     Assert-ReleaseUiCompileSetup $setupReceipt.setup $Setup @('BuildProject','ShaderIncludeDirectory','PythonExecutable','VulkanIncludeDirectory')
     & git --no-optional-locks -C $Repository merge-base --is-ancestor $previous $current

@@ -6,6 +6,7 @@ param(
     [hashtable]$ReusableSuites = @{},
     [hashtable]$ReusableIndependentCases = @{},
     [string]$ResumeFrom,
+    [switch]$RefreshChangedInputs,
     [string]$UiRefreshOriginCommit,
     [string]$PartialAllCheckpoint,
     [hashtable]$PartialAllSetup = @{}
@@ -370,7 +371,9 @@ try {
     if ($PartialAllCheckpoint) {
         $partialAll = Get-ReleaseAllResumeOrigin $PartialAllCheckpoint $repo $PartialAllSetup
     }
-    $finalization = Resume-CoreParityFinalization $ResumeFrom $repo $buildContext $registration $partialAll $compileInputs
+    # A changed-input refresh must use per-suite validation and recompilation
+    # rather than requiring the old, complete Core proof to remain equivalent.
+    $finalization = if (!$RefreshChangedInputs) { Resume-CoreParityFinalization $ResumeFrom $repo $buildContext $registration $partialAll $compileInputs }
     if ($finalization) {
         $summary['finalizationOrigin'] = @{directory=$ResumeFrom;sourceCommit=$finalization.previous}
         $summary['reusedSuites'] = $finalization.ordinary
