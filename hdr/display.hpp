@@ -240,7 +240,11 @@ class BrightnessProbe {
                 state.pending.store(false, std::memory_order_release);
                 return;
               }
-            } else {
+            }
+            // GetContainingOutput is limited to the swapchain's adapter.
+            // A hybrid-GPU bridge can render on an adapter with no attached
+            // desktop output while the original HWND scans out elsewhere.
+            if (!description) {
               description = DescribeWindowOutput(request->window, state.factory.Get());
             }
             const auto now = GetTickCount64();

@@ -234,6 +234,39 @@ int main(int argc, char** argv) {
     for (const auto monitor : monitors) visit(monitor);
     if (monitors.size() > 1) visit(monitors.front());
   }
+  {
+    // Simulate a bridge whose rendering adapter has no containing output.
+    // The actual window is on the desktop output of another adapter.
+    MockSwapchain bridge;
+    ComPtr<IDXGIFactory1> factory;
+    check(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
+    const auto observed = QueryDisplayBrightness(window, factory.Get());
+    check(observed.monitor != 0);
+    MockOutput physical, unavailable;
+    physical.monitor = reinterpret_cast<HMONITOR>(0x3001);
+    {
+      BrightnessProbe cross_adapter(window, {});
+      const auto wait_sample = [&](uint64_t generation, const DisplayBrightness& wanted) {
+        for (unsigned t = 0; t < 60; ++t) {
+          if (cross_adapter.Read(&bridge, generation) == wanted) return true;
+          Sleep(100);
+        }
+        return false;
+      };
+      check(wait_sample(1, observed));
+      check(bridge.containing_calls > 0 && bridge.references == 1);
+      // An available physical output still takes priority; an unavailable
+      // descriptor must then return to the same actual HWND observation.
+      bridge.window_output = &physical;
+      check(wait_sample(2, DisplayBrightness{.monitor = reinterpret_cast<uintptr_t>(physical.monitor)}));
+      bridge.window_output = &unavailable;
+      check(wait_sample(3, observed));
+    }
+    for (unsigned t = 0; t < 200 && (physical.references != 1 || unavailable.references != 1); ++t) Sleep(10);
+    check(physical.references == 1 && unavailable.references == 1);
+    std::printf("Cross-adapter fallback: monitor=%p hdr=%d peak=%u sdr_white=%f\n",
+                reinterpret_cast<void*>(observed.monitor), observed.hdr_active, observed.peak_nits, observed.sdr_white_nits);
+  }
   DestroyWindow(window);
   std::printf("Active monitors=%zu; %u checks pass.\n", monitors.size(), checks);
 }
