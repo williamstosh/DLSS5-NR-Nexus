@@ -21,7 +21,7 @@ This selection is shared by NVIDIA Streamline and Nexus pacing. Low continues to
 | AMD, native DirectML | Multi-phase execution; asynchronous phase execution at 3× and above; Native High also caches endpoint GPU features between consecutive pairs | 9950X3D iGPU functional tests |
 | Intel | Device admission added in `6f123d58` | Source-level support; no physical Intel GPU validation yet |
 
-Neither a hardware optical-flow accelerator nor Tensor Core acceleration has been established for these optimized paths. The table describes implementation mechanisms and the tested scope, not guaranteed hardware acceleration.
+A separate RTX 5090D Native DirectML versus ORT four-arm off-screen 3× test (14 pairs per arm) produced no lower P50 on Native (Medium 3.67 vs 3.54 ms; High 6.33 vs 6.28 ms), so the NVIDIA path retains ORT. Neither a hardware optical-flow accelerator nor Tensor Core acceleration has been established for these optimized paths. The table describes implementation mechanisms and the tested scope, not guaranteed hardware acceleration.
 ### Measured offline comparison (production backend)
 
 ![Stray 4K HDR10 offline VFG input-copy to available output fence P50](images/vfg-portable-replay.svg)
@@ -75,6 +75,20 @@ FPS and PCL are from FrameView; 1% LOW and complete displayed groups from physic
 
 The earlier Medium 3× Streamline/one-pass NR comparison above did not save power; it differs in model, NR and pacing, so it does not isolate any one of those choices.
 
+### High-load Stray combination: Luma scRGB, VSR and two NR passes
+
+**RTX 5090D · 4K DX11 · Luma HDR / scRGB configured · VSR mode 2 · two NR passes · Medium 3× · Nexus software pacing (116 target).** Both actual inference backends were verified on matching conditions. Approximately 10.03 seconds still, 1.79 seconds camera motion per arm.
+
+| Phase / backend | Physical FPS (N displayed frames) | FrameView FPS (N rows) | Physical 1% LOW | Base / generated frames | Mean board W |
+|---|---:|---:|---:|---:|---:|
+| Still / CUDA | 92.81 (931) | 92.90 (941) | 30.53 | 370 / 561 | 581.16 |
+| Still / DirectML | 110.18 (1105) | 110.25 (1117) | 40.29 | 386 / 719 | 593.47 |
+| Pan / CUDA | 67.08 (120) | 67.03 (127) | 28.01 | 70 / 50 | 586.45 |
+| Pan / DirectML | 114.34 (204) | 113.96 (215) | 47.91 | 70 / 134 | 592.98 |
+
+**In this short pan, DirectML displayed 47.26 more FPS with the same number of base frames**, retaining 134 rather than 50 generated frames. Neither arm's still group attribution was complete; both pan windows were fully attributed (1×/2×/3× groups: CUDA 23/44/3, DirectML 1/4/65). PCL was unavailable. This particular high-load combination and short camera-motion sample do not establish a general FPS improvement or power saving.
+
+Both runs detected Luma's tone-mapping LUT and recorded VSR processing of FP16 linear scRGB (DXGI space=1, `DXGI_FORMAT_R16G16B16A16_FLOAT`, NR=0+2). This proves the actual pre-FG VSR input and NR pass state; Nexus HDR enhancement was disabled, so its input callback did not run. Neither physical display cable encoding nor an FP16-native VFG worker path was established.
 ### Vulkan check: BG3
 
 **Baldur's Gate 3, RTX 5090D, 4K Vulkan, two NR passes configured and NR engaged, Medium 3×, Nexus FG input / Streamline output.** Same-condition still results:
@@ -141,7 +155,7 @@ VFG 推理后端与模型档位、输出排帧方式是相互独立的。在 **�
 | AMD，Native DirectML | 多相位执行；3× 及以上异步相位执行；Native 高档另支持相邻帧对的端帧 GPU 特征缓存 | 9950X3D 集显功能实测 |
 | Intel | `6f123d58` 已加入设备准入 | 源码支持，暂无实体 Intel GPU 验证 |
 
-优化路径尚未取得硬件光流加速或 Tensor Core 加速证据。此表描述实现机制及验证范围，不代表硬件加速保证。
+另一次 RTX 5090D Native DirectML 与 ORT 离屏 3× 四臂对照（每臂 14 对）中，Native 的 P50 未优于 ORT（中档 3.67 对 3.54 ms；高档 6.33 对 6.28 ms），因此 NVIDIA 路径仍使用 ORT。优化路径尚未取得硬件光流加速或 Tensor Core 加速证据。此表描述实现机制及验证范围，不代表硬件加速保证。
 ### 同条件离屏实测（正式生产后端）
 
 ![Stray 4K HDR10 VFG 从输入复制至输出 fence 可用的 P50](images/vfg-portable-replay.svg)
@@ -195,6 +209,20 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 
 此前中档 3×、单 Pass NR、Streamline 对照未省电；两种配置的模型、NR 和排帧方式不同，不能将差异单独归因于其中一项。
 
+### Stray 高负载组合：Luma scRGB、VSR 及双 Pass NR
+
+**RTX 5090D · 4K DX11 · Luma HDR／scRGB 配置 · VSR 模式 2 · 双 Pass NR · 中档 3× · Nexus 软件排帧（目标 116 FPS）。** 两组同条件并核实实际推理后端；每组约 10.03 秒静止与 1.79 秒短转镜。
+
+| 阶段／后端 | 物理上屏 FPS（帧数 N） | FrameView FPS（记录数 N） | 物理 1% LOW | 基础帧／生成帧 | 平均整卡功耗（W） |
+|---|---:|---:|---:|---:|---:|
+| 静止／CUDA | 92.81（931） | 92.90（941） | 30.53 | 370 / 561 | 581.16 |
+| 静止／DirectML | 110.18（1105） | 110.25（1117） | 40.29 | 386 / 719 | 593.47 |
+| 转镜／CUDA | 67.08（120） | 67.03（127） | 28.01 | 70 / 50 | 586.45 |
+| 转镜／DirectML | 114.34（204） | 113.96（215） | 47.91 | 70 / 134 | 592.98 |
+
+**本次短转镜基础帧数量相同，DirectML 多显示 47.26 FPS**，实际上屏生成帧由 50 增至 134。两组静止阶段补帧组归属均不完整；短转镜均完整归属，实际 1×／2×／3× 组数分别为 CUDA 23／44／3，DirectML 1／4／65。PCL 不可用。结果仅代表这一高负载组合和短转镜样本，不能推广至全部场景，也未观察到省电。
+
+两组均检测到 Luma 色调映射 LUT，VSR 实际记录 FP16 线性 scRGB（DXGI space=1，`DXGI_FORMAT_R16G16B16A16_FLOAT`，NR=0+2）。这证实补帧前 VSR 的实际输入和双 Pass NR 状态；Nexus HDR 增强未开启，因此无该增强的输入回调。未测得线缆输出编码，也未证实 VFG worker 采用原生 FP16 路径。
 ### Vulkan 实机对照：BG3
 
 **《博德之门 3》、RTX 5090D、4K Vulkan、配置双 Pass NR 且 NR 实际开启、中档 3×、Nexus FG 输入／Streamline 输出。** 同条件静止阶段：
