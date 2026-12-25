@@ -492,10 +492,16 @@ inline void CollectPassiveNativeForwards(UINT count, ID3D12CommandList* const* l
   std::lock_guard lock(tracker_mutex);
   for (UINT i = 0; i < count; ++i) {
     if (lists[i] == nullptr) continue;
-    const auto list = tracked_lists.find(ListIdentity(lists[i], false));
+    const auto identity = ListIdentity(lists[i], false);
+    const auto list = tracked_lists.find(identity);
     if (list == tracked_lists.end()) continue;
     const auto generation = list->second.generations.find(list->second.current);
-    if (generation != list->second.generations.end()) CollectPassiveForwardLocked(generation->second, receipts);
+    if (generation == list->second.generations.end() || generation->second.status == nullptr
+        || generation->second.status->passive_forward == nullptr) continue;
+    // The recording path already remembers the native destruction alias.
+    // Preserve an additional submit-side face without another COM query.
+    RememberAliasLocked(lists[i], identity, list->second);
+    CollectPassiveForwardLocked(generation->second, receipts);
   }
 }
 
@@ -792,10 +798,13 @@ inline std::shared_ptr<RecordingStatus> ObserveRecording(ID3D12CommandList* list
 
 inline std::shared_ptr<PassiveNativeForward> ObservePassiveNativeForward(ID3D12CommandList* list) {
   if (list == nullptr) return {};
+  ID3D12CommandList* const native = DestroyAlias(list);
   std::lock_guard lock(tracker_mutex);
   const auto identity = ListIdentity(list, true);
   auto& state = tracked_lists[identity];
   state.current_observed = true;
+  RememberAliasLocked(list, identity, state);
+  if (native != list) RememberAliasLocked(native, identity, state);
   auto status = ObserveRecordingLocked(identity, state);
   if (!status->passive_forward) status->passive_forward = std::make_shared<PassiveNativeForward>();
   return status->passive_forward;

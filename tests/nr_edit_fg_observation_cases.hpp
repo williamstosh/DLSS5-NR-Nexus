@@ -220,6 +220,52 @@
       HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
       D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GetType() override { return D3D12_COMMAND_LIST_TYPE_DIRECT; }
     } proxy, native_list, foreign;
+    // Passive FSR evidence may be the only observer of a wrapped SDK list.
+    // Destroy notifications use the native face even before any Execute.
+    for (const bool submit : {false, true}) {
+      RecordingList recording_proxy, recording_native, submit_proxy;
+      const uint64_t passive_identity = submit ? 0xF6123442 : 0xF6123441;
+      recording_proxy.identity = recording_native.identity = submit_proxy.identity = passive_identity;
+      recording_proxy.base = submit_proxy.base = &recording_native;
+      const auto pending_before = tracker::PassiveNativeForward::pending_count.load();
+      auto receipt = tracker::ObservePassiveNativeForward(&recording_proxy);
+      check(receipt != nullptr && tracker::PassiveNativeForward::pending_count.load() == pending_before + 1,
+          "passive-only SDK recording registers a pending forward");
+      {
+        std::lock_guard lock(tracker::tracker_mutex);
+        const auto& tracked = tracker::tracked_lists.at(passive_identity);
+        check(tracked.generations.at(tracked.current).uses.empty()
+                && tracker::identity_by_pointer.contains(&recording_proxy)
+                && tracker::identity_by_pointer.contains(&recording_native),
+            "passive-only recording remembers both proxy and native destruction aliases without tracked GPU uses");
+      }
+      if (submit) {
+        ID3D12CommandList* lists[]{&submit_proxy};
+        std::vector<std::shared_ptr<tracker::PassiveNativeForward>> receipts;
+        tracker::CollectPassiveNativeForwards(1, lists, &receipts);
+        check(receipts.size() == 1 && receipts[0] == receipt && !receipt->Submitted(),
+            "passive-only submit reserves the exact recording without a GPU-use reservation");
+        receipts[0]->Complete(true);
+        {
+          std::lock_guard lock(tracker::tracker_mutex);
+          check(tracker::identity_by_pointer.contains(&submit_proxy),
+              "passive-only submit learns an additional list face");
+        }
+      }
+      tracker::OnCommandListDestroyed(&recording_native);
+      check(tracker::PassiveNativeForward::pending_count.load() == pending_before
+              && (submit ? receipt->Submitted() : receipt->Rejected()),
+          "native destruction immediately cancels unsubmitted passive work and preserves actual submission proof");
+      tracker::PruneCompletedGenerations();
+      {
+        std::lock_guard lock(tracker::tracker_mutex);
+        check(!tracker::tracked_lists.contains(passive_identity)
+                && !tracker::identity_by_pointer.contains(&recording_proxy)
+                && !tracker::identity_by_pointer.contains(&recording_native)
+                && !tracker::identity_by_pointer.contains(&submit_proxy),
+            "destroyed passive-only recording and all aliases retire");
+      }
+    }
     struct ReplayFence final : ID3D12Fence {
       uint32_t references = 1;
       uint32_t completion_reads = 0;
