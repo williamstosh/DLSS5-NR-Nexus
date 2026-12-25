@@ -38,7 +38,7 @@ Quick 使用 Cyber Neon／简体中文，包含实际页面的“展开全部／
 
 VSR 的 Quick 场景 `video-sr-en` 演示从 1920×1080 放大到 3840×2160，`video-sr-zh` 演示在 1920×1080 下去模糊。两者都操作画质页的模式、画质、强度和 NR 次数控件，先检查未接入提示，再用合成回执展示 Present 阶段在 VSR 前后各执行一次 NR。文档场景 `doc-video-sr` 和 `doc-video-sr-zh` 统一使用放大示例，按“处理与兼容性”标题到“VSR 输出”完整数值行的边界裁出 `video-sr.webp` 和 `video-sr-zh.webp`。帧数提示统计已接收的基础帧，不能据此判断屏幕实际显示了多少帧。
 
-画质页的 `sdr-hdr-en` 和 `sdr-hdr-zh` 通过实际控件选择转换后端与输出格式，并调节 HUD 保护滑块。夹具分别模拟未接入、原生 HDR、回退到 RenoFX 和已接入的状态，核对更改格式后的重启提示与当前输出。英文 Quick 展示 RenoFX + HAnS 与 HDR10，中文窄窗口展示 NVIDIA TrueHDR 与 scRGB。文档场景 `doc-sdr-hdr` 和 `doc-sdr-hdr-zh` 统一展示前者，按「SDR 转 HDR」到「HDR 输出」裁出 `sdr-hdr.webp` 和 `sdr-hdr-zh.webp`。亮度为合成回执中的目标值。
+画质页的 `sdr-hdr-en` 和 `sdr-hdr-zh` 通过实际控件选择转换后端，切换峰值亮度自动／自定义模式并调节 HUD 保护滑块。输出格式由实际链路自动决定，无手动格式控件或保存键。夹具模拟首次未接入、原生／外部 HDR、回退到 RenoFX、待确认、关闭及已接入的状态，检查首开重启提示、无实际格式时的状态显示，以及实际 HDR10／scRGB 与内部编码不同时的只读输出。英文 Quick 展示 RenoFX + HAnS 与 HDR10，中文窄窗口展示 NVIDIA TrueHDR 与 scRGB。文档场景 `doc-sdr-hdr` 和 `doc-sdr-hdr-zh` 统一展示前者，按「SDR 转 HDR」到「HDR 输出」裁出 `sdr-hdr.webp` 和 `sdr-hdr-zh.webp`。亮度为合成回执中的目标值。
 
 补帧页的 Quick 场景为 `frame-generation-en` 和 `frame-generation-zh`；被动 F11 场景为 `frame-generation-f11-en` 和 `frame-generation-f11-zh`。夹具通过生产控件先选插帧算法，再在「输出方式」中切换排帧，核对保存、重进页面及当前窗口回执。DLSS-G 同时是输入和算法，测试按打开的选单定位。独立 HUD 回调验证无实显回执时不估填输出。运行状态是隔离的合成输入，不是游戏实显。
 
