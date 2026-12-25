@@ -783,6 +783,30 @@ struct PresentDecisionScope {
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
       namespace timing = temporal_backend::xefg_stage_timing;
+      if (hdr::Requested() && input::route.Selected() == input::Source::DLSS_G && timing::Enabled()) {
+        static std::atomic_uint32_t samples{0};
+        if (samples.load(std::memory_order_relaxed) < 12 && samples.fetch_add(1, std::memory_order_relaxed) < 12) {
+          Microsoft::WRL::ComPtr<IDXGISwapChain3> face;
+          Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+          DXGI_SWAP_CHAIN_DESC1 chain{};
+          UINT index = UINT_MAX;
+          if (SUCCEEDED(swapchain->QueryInterface(IID_PPV_ARGS(&face)))) {
+            face->GetDesc1(&chain);
+            index = face->GetCurrentBackBufferIndex();
+            face->GetBuffer(index, IID_PPV_ARGS(&buffer));
+          }
+          const auto desc = (buffer ? buffer->GetDesc() : D3D12_RESOURCE_DESC{});
+          TraceLoggingWrite(timing::Provider(), "NativeSlHdrSdkPresentColor", TraceLoggingLevel(5),
+              TraceLoggingPointer(swapchain, "SdkFace"), TraceLoggingUInt64(native_swapchain, "SdkSwapchain"),
+              TraceLoggingUInt64(output_identity.swapchain, "Output"), TraceLoggingUInt64(output_identity.generation, "Generation"),
+              TraceLoggingUInt64(present_call, "SdkPresentCall"), TraceLoggingUInt64(physical_call, "PhysicalPresentCall"),
+              TraceLoggingUInt32(chain.Format, "ChainFormat"), TraceLoggingUInt32(chain.BufferCount, "BufferCount"),
+              TraceLoggingUInt32(index, "Index"), TraceLoggingPointer(buffer.Get(), "Resource"),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(buffer.Get())), "NativeResource"),
+              TraceLoggingUInt32(desc.Format, "Format"), TraceLoggingUInt64(desc.Width, "Width"),
+              TraceLoggingUInt32(desc.Height, "Height"), TraceLoggingUInt32(desc.Flags, "Flags"));
+        }
+      }
       if (timing::Enabled() && (sdk_back_buffer != 0 || !output_identity)) {
         TraceLoggingWrite(timing::Provider(), "NativeFgXeFGPresentIdentity", TraceLoggingLevel(5),
             TraceLoggingUInt64(native_swapchain, "SdkSwapchain"),

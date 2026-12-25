@@ -4956,6 +4956,42 @@ inline void ReleaseNativeGameXeFG(const NVSDK_NGX_Handle* handle) {
 inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
     const void* source_identity, const output_framerate::OutputIdentity& owner) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace hdr_trace = temporal_backend::xefg_stage_timing;
+  if (hdr::Requested() && fg::input::route.Selected() == fg::input::Source::DLSS_G
+      && parameters && list && hdr_trace::Enabled()) {
+    static std::atomic_uint32_t samples{0};
+    if (samples.load(std::memory_order_relaxed) < 24
+        && samples.fetch_add(1, std::memory_order_relaxed) < 24) {
+      GuardHook([&] {
+        unsigned long long frame_id = 0;
+        const bool has_frame = NVSDK_NGX_SUCCEED(parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame_id));
+        uint32_t phase = 0, count = 0;
+        GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &phase);
+        GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &count);
+        constexpr std::array keys{NVSDK_NGX_DLSSG_Parameter_Backbuffer, NVSDK_NGX_DLSSG_Parameter_HUDLess,
+            NVSDK_NGX_DLSSG_Parameter_UI, NVSDK_NGX_DLSSG_Parameter_UIAlpha,
+            NVSDK_NGX_DLSSG_Parameter_OutputReal, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated};
+        const auto presenting = fg::native_options::ActivePresentOutput();
+        for (uint32_t role = 0; role < keys.size(); ++role) {
+          auto* resource = PreFgResource(parameters, keys[role]);
+          auto* native = static_cast<ID3D12Resource*>(native_game_frayxel::NativeFace(resource));
+          const auto desc = (native ? native->GetDesc() : D3D12_RESOURCE_DESC{});
+          TraceLoggingWrite(hdr_trace::Provider(), "NativeSlHdrNgxColor", TraceLoggingLevel(5),
+              TraceLoggingPointer(handle, "Feature"), TraceLoggingPointer(list, "EvaluateList"),
+              TraceLoggingBool(has_frame, "HasBackbufferFrameId"), TraceLoggingUInt64(frame_id, "BackbufferFrameId"),
+              TraceLoggingUInt32(phase, "MultiFrameIndex"), TraceLoggingUInt32(count, "MultiFrameCount"),
+              TraceLoggingString(keys[role], "Role"), TraceLoggingPointer(resource, "Resource"),
+              TraceLoggingPointer(native, "NativeResource"), TraceLoggingUInt32(desc.Format, "Format"),
+              TraceLoggingUInt64(desc.Width, "Width"), TraceLoggingUInt32(desc.Height, "Height"),
+              TraceLoggingUInt32(desc.Flags, "Flags"), TraceLoggingUInt32(desc.Dimension, "Dimension"),
+              TraceLoggingUInt64(owner.swapchain, "Owner"), TraceLoggingUInt64(presenting.swapchain, "PresentOutput"),
+              TraceLoggingUInt64(prepared.worker_evaluation.output.swapchain, "WorkerOutput"));
+        }
+      });
+    }
+  }
+#endif
   if (independent_fg_startup_engine.load(std::memory_order_acquire) != kDlssMfgEngine) return {};
   const auto model = dlss_mfg_startup.load(std::memory_order_acquire).model;
   const bool frayxel = model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
