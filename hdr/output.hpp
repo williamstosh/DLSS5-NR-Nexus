@@ -171,6 +171,10 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     return pass_.Prepare(device_.Get(), target_.format);
   }
 
+  hdr::DisplayBrightness ObserveDisplay(IDXGISwapChain* application, uint64_t generation) noexcept {
+    return brightness_.Read(application, generation);
+  }
+
   video::DirectSubmission* Direct() noexcept {
     auto& submission = direct_.emplace();
     submission.hdr_upgrade = true;
@@ -181,7 +185,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     if (!frame.commands || !frame.queue || !frame.input || !frame.output || !edit) return E_INVALIDARG;
     const auto input = frame.input->GetDesc();
     const auto prior = latest_;
-    latest_.display = brightness_.Read(frame.application, frame.buffer_generation);
+    latest_.display = ObserveDisplay(frame.application, frame.buffer_generation);
     const auto settings = hdr::ReadSettings(latest_.display);
     latest_.peak_source = hdr::ResolvePeak(latest_.display, settings.backend).source;
     latest_.width = static_cast<UINT>(input.Width);
