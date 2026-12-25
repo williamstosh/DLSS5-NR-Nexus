@@ -40,7 +40,7 @@ For just one component, run its setup and pass only its switch to both staging c
 
 For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP. Use `-DlssNrArchivePath` to reuse a matching NR source archive.
 
-The example includes NVIDIA VFG and VSR using the same optional NVIDIA VFX wheel as the tag build. The packager checks the wheel's SHA-256 against [host/nvidia-vfg-lock.json](../host/nvidia-vfg-lock.json). Omit the wheel download and `-NvidiaVfgWheelPath` to package without both components.
+The example includes NVIDIA VFG, VSR and the unpublished TrueHDR preview using the optional NVIDIA VFX wheel. The packager checks the wheel's SHA-256 against [host/nvidia-vfg-lock.json](../host/nvidia-vfg-lock.json). Omit the wheel download and `-NvidiaVfgWheelPath` to build a local full package without those NVIDIA VFX components. The TrueHDR DLL and original notices are included in the local Core for reuse of existing matching runtime caches; a Core is not a standalone first-install package. Public distribution of TrueHDR is pending license review.
 
 ```powershell
 pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source
@@ -159,7 +159,7 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 
 首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。已有相同的 NR 源归档时，可用 `-DlssNrArchivePath` 指定，无需重下。
 
-下面的示例与按 Tag 构建时使用同一个可选 NVIDIA VFX wheel，同时打包 NVIDIA VFG 和 VSR。打包脚本按 [host/nvidia-vfg-lock.json](../host/nvidia-vfg-lock.json) 核对 wheel 的 SHA-256。若无需这两个组件，可省略 wheel 下载步骤和 `-NvidiaVfgWheelPath` 参数。
+下面的示例使用可选 NVIDIA VFX wheel，同时打包 NVIDIA VFG、VSR 和未发布的 TrueHDR 预览。打包脚本按 [host/nvidia-vfg-lock.json](../host/nvidia-vfg-lock.json) 核对 wheel 的 SHA-256。若无需这些 NVIDIA VFX 组件，可省略 wheel 下载步骤和 `-NvidiaVfgWheelPath` 参数生成本地完整包。本地 Core 包包含 TrueHDR DLL 及原始许可文件，可复用匹配的旧运行库缓存；Core 不是独立首次安装包。TrueHDR 对外发行待完成许可审查。
 
 ```powershell
 pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source

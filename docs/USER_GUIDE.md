@@ -15,7 +15,7 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="contents"></a>
 ### Contents
 
-- [Install, upgrade and uninstall](#en-install) · [Quick start and common goals](#en-start) · [Estimated guides and independent FG](#en-estimated-guides-and-fg)
+- [Install, upgrade and uninstall](#en-install) · [Quick start and common goals](#en-start) · [SDR to HDR](#en-sdr-hdr) · [Estimated guides and independent FG](#en-estimated-guides-and-fg)
 - [Quality](#en-quality) · [Frame generation](#en-frame-generation) · [Multi-Pass and two-pass example](#en-multipass) · [Profiles](#en-presets) · [Diagnostics and monitor](#en-diagnostics) · [Advanced page](#en-advanced)
 - [Parameter reference](#en-parameters)
 - [Troubleshooting and reset](#en-status)
@@ -83,6 +83,7 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 | Keep and switch favourites | Create a [custom profile](#en-presets), then export files or copy share text. |
 | Replace FSR/XeSS with DLSS, or adjust native DLSS | [Set up Unified DLSS SR](#en-unified-sr). |
 | Upscale a game without a built-in upscaler or reduce blur at the same resolution | [Set up NVIDIA RTX VSR](#en-video-sr). |
+| Convert SDR to HDR (development preview) | [Set up SDR to HDR](#en-sdr-hdr). |
 | Add FG to a game without active FG | [Turn on independent frame generation](#en-estimated-guides-and-fg). |
 | Smooth edges at the current output resolution | [Use Nexus DLAA](#en-estimated-guides-and-fg). |
 | Use the game's own FG or another FG tool | Keep its settings; check the NR route and FG status in [Diagnostics](#en-diagnostics). |
@@ -156,6 +157,36 @@ With NVIDIA frame generation on DX11 or DX12, you can keep the runtime monitor a
 In some exclusive fullscreen games, menu clicks can land away from the cursor after upscaling. Use the keyboard or a controller to navigate, or select **Deblur only** and restart to keep the original dimensions.
 
 **Compatibility.** VSR uses DX11 Bridge, DX12 or Vulkan through DXGI. Game and frame generation combinations are still being tested. On Vulkan, the native AMD FSR frame generation path owns the output and cannot run VSR. If VSR stays unattached after a restart, try with frame generation off. Check the companion files if the component is unavailable. During warm-up or when VSR is busy, fails or cannot use the current format, Nexus tries ordinary scaling.
+
+<a id="en-sdr-hdr"></a>
+#### Convert SDR games to HDR (unreleased development preview)
+
+This feature converts the finished SDR game image into an HDR output, with or without Neural Rendering, super resolution or frame generation. Native HDR is still preferable when available.
+
+1. Enable HDR in Windows for the game's display. Turn off other SDR-to-HDR converters, such as Windows Auto HDR, RTX HDR or ReShade inverse tone mapping, before comparing Nexus.
+2. Open **Quality → Processing & compatibility → SDR to HDR** and select a method. Start with RenoFX + HAnS on compatible hardware, or RenoFX for a lighter effect.
+3. Keep **HDR format = HDR10** to start, especially with DLSS-G or XeSS-FG. scRGB is available on compatible output paths; some FG paths switch the actual output to HDR10. Restart the game after first enabling HDR or changing its format.
+4. Check **HDR output** for the method, format and resolved peak brightness. Compare the same scene with the converter off/on and tune highlights and reference white to your display. The converter is off by default.
+
+| Method | When to choose it |
+| --- | --- |
+| RenoFX | Shader-based highlight expansion with modest processing requirements. |
+| RenoFX + HAnS | Local highlight analysis adjusts the expansion by scene region. |
+| NVIDIA TrueHDR | AI reconstruction of HDR from SDR. Requires a compatible NVIDIA RTX GPU and runtime; the development preview uses TrueHDR 1.2.3.0. While preparing or when unavailable, Nexus uses RenoFX and shows the reason. |
+
+| Setting | Default; range / use |
+| --- | --- |
+| Peak brightness | Auto; RHI supplies a configured peak when present; otherwise Windows reports peak brightness for the game display. If neither is available, Nexus uses 1000 nits. Manual: 400–4000 nits (TrueHDR up to 2000 nits). |
+| SDR white | 203 nits; 80–400 nits. Adjust normal whites and UI brightness before tuning highlights. |
+| Highlight boost | 100%; 0–100%. Controls expansion above reference white. |
+| Saturation / Contrast | 100% each; 0–200%. Neutral starting values. |
+| HUD protection | 50%; 0–100%. Limits boosting bright text and UI-like edges; similar scene details may also be affected. |
+
+**Peak brightness integration with RHI:** `NRHdrPeakNits=0` enables automatic selection. A valid positive manual value takes priority. `NRHdrRhiPeakNits` is a separate optional installer-supplied peak, used only in Auto; zero clears it and returns selection to the game display or the 1000-nit fallback. RHI must preserve the user's manual value. Changing to Auto in Nexus makes the RHI or display value effective again. The effective peak is limited by the selected method. These keys are the Nexus-side integration contract; installer support depends on the RHI version.
+
+**Recovery:** if the image looks over-bright, lower reference white and highlights, or select Off and restart the game. If an HDR output surface is already active, Off preserves SDR near the chosen reference white on that surface until restart. A recognized native HDR source or external HDR converter is passed through without a second expansion; not every external filter declares or identifies its output. Disable competing converters manually if detection is uncertain, and check the actual output status after restarting. Nexus SDR-to-HDR controls are separate from NR's HDR source and brightness-protection controls.
+
+Development validation: earlier local RTX 5090 D game runs exercised DX11 HDR10, DX12 HDR10/scRGB, native HDR and external RenoDX pass-through. Vulkan SDR conversion was exercised offscreen; native HDR pass-through was checked in a Vulkan game. Further real-game combinations and visual acceptance are pending. The local development feature is not part of the published v2.1.0 package.
 
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
@@ -783,6 +814,7 @@ Final presentation captures the same frame before and after Present NR, without 
 | Skin/structure limited | Enable Character mask; Independent skin limits the Structure value sent. See reference. |
 | Size combination unavailable | Use compatible pass count/location or restore base-size inheritance. |
 | No/expired GPU time | Check NR activity and timer controls, then wait. Missing means no current measurement. |
+| SDR to HDR inactive / too bright | [Check the HDR output state](#en-sdr-hdr), enable Windows HDR, turn off competing converters and restart the game. |
 | Unknown FG multiplier/fallback | Read FG activity and NR route separately; check resources/fallback reasons. |
 | Independent FG in *The Bridge Curse* (DX12) hides the RTSS overlay and the game crashes shortly after launch | Close the game and update the active ReShade DLL to the full Add-on ReShade 6.9.1 included in the main ZIP. The [ReShade 6.9.0 fix](https://reshade.me/releases/10394-6-9) is included. Check the version and loaded path in the first line of `ReShade.log`. In the ReShade 6.9.0 test with RTSS 7.3.7, the overlay worked in DX12 without a game profile. If it is missing in DX11 even with FG off, use DX12. If you must stay on 6.8.0, add `TBC-Win64-Shipping.exe` in RTSS and set `D3D11on12=0` under `[RendererDirect3D12]` in `Profiles\tbc-win64-shipping.exe.cfg`. Leave Global unchanged. |
 | Profile save failure | Resolve permissions/storage and retry; switching waits for saving. Stop concurrent editing and exit/reload for conflicts. |
@@ -954,7 +986,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-contents"></a>
 ### 目录
 
-- [安装、升级与卸载](#zh-install) · [快速上手与常用场景](#zh-start) · [输入估算与独立补帧](#zh-estimated-guides-and-fg)
+- [安装、升级与卸载](#zh-install) · [快速上手与常用场景](#zh-start) · [SDR 转 HDR](#zh-sdr-hdr) · [输入估算与独立补帧](#zh-estimated-guides-and-fg)
 - [画质](#zh-quality) · [补帧设置](#zh-frame-generation) · [叠层与两层实例](#zh-multipass) · [方案管理](#zh-presets) · [诊断与监视器](#zh-diagnostics) · [高级页](#zh-advanced)
 - [参数参考](#zh-parameters)
 - [常见问题与恢复默认](#zh-status)
@@ -1022,6 +1054,7 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 | 保留并切换喜欢的设置 | 创建[自定义方案](#zh-presets)，需要分享时导出文件或复制分享文本。 |
 | 将 FSR／XeSS 换成 DLSS，或调整原生 DLSS | [开启统一 DLSS 超分](#zh-unified-sr)。 |
 | 给没有自带超分的游戏放大画面，或在原分辨率下去模糊 | [设置 NVIDIA RTX VSR](#zh-video-sr)。 |
+| 将 SDR 转为 HDR（开发预览） | [设置 SDR 转 HDR](#zh-sdr-hdr)。 |
 | 给没有启用补帧的游戏加补帧 | [开启独立帧生成](#zh-estimated-guides-and-fg)。 |
 | 在当前输出分辨率平滑边缘 | [使用 Nexus DLAA](#zh-estimated-guides-and-fg)。 |
 | 沿用游戏或其他工具的补帧 | 保留原有设置，在[诊断](#zh-diagnostics)查看 NR 路径和补帧状态。 |
@@ -1095,6 +1128,36 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 部分游戏在独占全屏下放大画面后，菜单点击位置可能与光标错开。可用键盘或手柄操作，或选择**仅去模糊**并重启游戏，保留原始尺寸。
 
 **兼容性。** VSR 可用于 DX11 Bridge、DX12 和通过 DXGI 输出的 Vulkan，具体游戏与补帧组合仍在验证。Vulkan 原生 AMD FSR 补帧会接管输出，无法同时使用 VSR。重启后仍提示未接入时，可先关闭补帧再试。若提示组件不可用，请检查配套文件。VSR 正在准备、暂时繁忙、处理失败或不支持当前格式时，Nexus 会尝试普通缩放。
+
+<a id="zh-sdr-hdr"></a>
+#### 将 SDR 游戏转换为 HDR（未发布开发预览）
+
+此功能将游戏最终 SDR 画面转换为 HDR 输出，可独立使用，也可与神经渲染、超分及补帧组合。游戏支持原生 HDR 时，优先使用原生 HDR。
+
+1. 在 Windows 中为游戏实际显示器启用 HDR。对比 Nexus 前，关闭 Windows 自动 HDR、RTX HDR 或 ReShade 逆色调映射等其他 SDR 转 HDR 方案。
+2. 打开**画质 → 处理与兼容性 → SDR 转 HDR**并选择算法。兼容设备可从 RenoFX + HAnS 起步，偏好较低处理成本则选 RenoFX。
+3. 建议先保持 **HDR 格式 = HDR10**，尤其使用 DLSS-G 或 XeSS-FG 时。兼容输出路径可选 scRGB；部分补帧路径会将实际输出切换至 HDR10。首次启用 HDR 或更改格式后重启游戏。
+4. 在 **HDR 输出**查看实际算法、格式和峰值亮度。在同一场景对比开／关，再根据显示器调整高光与参考白。本功能默认关闭。
+
+| 算法 | 适合的场景 |
+| --- | --- |
+| RenoFX | 基于着色器扩展高光，处理开销相对较低。 |
+| RenoFX + HAnS | 分析局部亮区，根据场景区域调整扩展效果。 |
+| NVIDIA TrueHDR | 使用 AI 从 SDR 重建 HDR，需要兼容的 NVIDIA RTX 显卡及运行库；开发预览使用 TrueHDR 1.2.3.0。准备期间或算法不可用时，Nexus 使用 RenoFX 并显示原因。 |
+
+| 设置 | 默认；范围／用途 |
+| --- | --- |
+| 峰值亮度 | 自动；优先使用 RHI 提供的设定值，否则使用 Windows 报告的游戏显示器峰值。两者均不可用时采用 1000 尼特。手动：400–4000 尼特（TrueHDR 上限 2000 尼特）。 |
+| SDR 参考白 | 203 尼特；80–400 尼特。先调普通白色及界面亮度，再调高光。 |
+| 高光增强 | 100%；0–100%。控制参考白之上的扩展幅度。 |
+| 饱和度／对比度 | 各 100%；0–200%。默认是中性起点。 |
+| HUD 保护 | 50%；0–100%。限制文字及类似 UI 边缘的增亮，也可能影响相似的场景细节。 |
+
+**RHI 峰值亮度联动：** `NRHdrPeakNits=0` 表示自动选择。有效的正值为手动峰值，优先级最高。`NRHdrRhiPeakNits` 为独立的安装器峰值设置，仅在自动模式生效，设为 0 则回到游戏显示器或 1000 尼特默认值。RHI 应保留玩家手动值；在 Nexus 切回自动后，重新采用 RHI 或显示器值。实际峰值受所选算法范围限制。这是 Nexus 侧的联动约定，安装器支持取决于 RHI 版本。
+
+**恢复：** 画面过亮时先降低参考白和高光，也可选择关闭后重启游戏。若已建立 HDR 输出表面，关闭后 SDR 会暂时按所选参考白显示，直至重启。识别到原生 HDR 或外部 HDR 转换器时直接传递，不再次扩展亮度；部分外部滤镜没有明确标记输出，识别不确定时请手动关闭重复转换器，并重启核对实际输出状态。SDR 转 HDR 的设置与神经渲染的 HDR 来源、亮度保护设置相互独立。
+
+开发验证：此前本地 RTX 5090 D 实机覆盖 DX11 HDR10、DX12 HDR10／scRGB、原生 HDR 和外部 RenoDX 直通；Vulkan SDR 转换已有离屏验证，Vulkan 游戏原生 HDR 直通已有实机检查。更多游戏组合和人工视觉验收待办。本功能尚未进入已发布的 v2.1.0 安装包。
 
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成
@@ -1722,6 +1785,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 | 皮肤／结构受限 | 开启人物遮罩；独立皮肤会限制传入模型的结构值，见参数表。 |
 | 尺寸组合不可用 | 按兼容性表改层数／位置，或恢复基础分辨率继承。 |
 | GPU 时间暂无／过期 | 检查 NR 活动和计时开关，等待新读数；暂无是缺少当前测量。 |
+| SDR 转 HDR 没有生效／过亮 | [核对 HDR 输出状态](#zh-sdr-hdr)，确认 Windows HDR 已开启，关闭重复转换器，再重启游戏。 |
 | FG 倍率未知／回退 | 分开看 FG 活动与 NR 路径，检查资源和回退原因。 |
 | 《女鬼桥》（DX12）开启独立补帧后，RTSS 监控叠层不显示，游戏启动不久就崩溃 | 退出游戏，用主包的 ReShade 6.9.1 完整 Add-on 版更新实际加载的 DLL；它保留了 [ReShade 6.9.0 的修复](https://reshade.me/releases/10394-6-9)。重启后在 `ReShade.log` 首行核对版本和路径。此前实测 ReShade 6.9.0 在 DX12 下配合 RTSS 7.3.7 无需单独配置此游戏。若在 DX11 下关闭补帧仍看不到叠层，请切换到 DX12。必须沿用 6.8.0 时，可在 RTSS 中添加 `TBC-Win64-Shipping.exe`，在 `Profiles\tbc-win64-shipping.exe.cfg` 的 `[RendererDirect3D12]` 段设置 `D3D11on12=0`，保留 Global 不变。 |
 | 方案保存失败 | 解决权限／存储错误后重试，保存成功前不会继续切换；冲突时停止并发编辑，正常退出重载。 |

@@ -11,6 +11,8 @@
 - Added Frayxel frame generation using NVIDIA Streamline: color-only input, Standard/Balanced/Performance profiles, fixed 2×–6× and native Dynamic MFG on compatible devices. The development build uses SDK 0.8.3, including direct processing of compatible typeless D3D12 color textures. RTX 20/30/40 hardware remains to be tested.
 
 
+- Added standalone SDR-to-HDR conversion for compatible games, with RenoFX, RenoFX + HAnS and NVIDIA TrueHDR, HDR10/scRGB output, automatic or manual peak brightness, and reference-white/HUD controls. Off by default. TrueHDR packaging remains subject to redistribution review.
+
 ### Fixes
 
 - Added an explicit Diagnostics warning when the PresentMon collector is missing or unavailable; Neural Rendering and frame generation continue to work.
@@ -20,6 +22,8 @@
 - The monitor identifies the actual frame-generation algorithm and output method, including game-native DLSS-G and FSR 3.0 when Nexus frame generation is off.
 
 ### Validation
+
+- SDR-to-HDR development preview: earlier RTX 5090 D runs exercised DX11 HDR10, DX12 HDR10/scRGB and native/external HDR pass-through. Vulkan SDR conversion exercised offscreen; native HDR pass-through checked in a Vulkan game. Final candidate and further game combinations remain pending.
 
 - Frayxel 0.8.3 on RTX 5090 D: across 96 GPU test combinations and 1,615 held-out images, Frayxel's output matched 0.8.1 byte for byte; the VFG control also matched its previous output. Compatible typeless 4K input avoids the intermediate copy, saving about 95.6 MiB of process-local VRAM in the measured cases. Six protected game runs covered DX11 Bridge, DX12 native inputs and Vulkan Bridge, including real Dynamic MFG changes. RHI cold and warm staging verified all 90 files.
 
@@ -38,6 +42,8 @@
 - 新增 Frayxel 补帧算法，使用 NVIDIA Streamline 送显：仅需颜色帧，提供标准、平衡、性能三档，兼容设备可选固定 2×–6× 和原生动态倍率。开发版已集成 SDK 0.8.3，兼容的 D3D12 无类型颜色纹理可直接处理。RTX 20/30/40 系列待实机验证。
 
 
+- 新增兼容游戏的独立 SDR 转 HDR，提供 RenoFX、RenoFX + HAnS 和 NVIDIA TrueHDR、HDR10／scRGB 输出、自动或手动峰值亮度、参考白与 HUD 控制，默认关闭。TrueHDR 随包发行仍需完成再分发审查。
+
 ### 修复内容
 
 - 当 PresentMon 采集器缺失或无法运行时，诊断页明确提示；神经渲染与补帧继续工作。
@@ -47,6 +53,8 @@
 - 监视器显示实际使用的补帧算法与送显方式，关闭 Nexus 补帧后仍可识别游戏原生 DLSS-G 和 FSR 3.0。
 
 ### 验证情况
+
+- SDR 转 HDR 开发预览：此前 RTX 5090 D 实机覆盖 DX11 HDR10、DX12 HDR10／scRGB 与原生／外部 HDR 直通。Vulkan SDR 转换已离屏验证；Vulkan 游戏原生 HDR 直通已实机检查。最终候选及更多游戏组合待验证。
 
 - Frayxel 0.8.3 在 RTX 5090 D 实测96组 GPU 组合、1,615张留出真值对照，Frayxel 生成图像与0.8.1逐字节一致，VFG对照组也与其前次输出一致。兼容的4K无类型输入省去中间复制，实测额外进程显存减少约95.6 MiB。六局受保护游戏覆盖DX11 Bridge、DX12原生输入、Vulkan Bridge及真实动态倍率热切；RHI冷、热安装均验证90项文件。
 

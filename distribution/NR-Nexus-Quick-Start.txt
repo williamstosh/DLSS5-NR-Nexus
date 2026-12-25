@@ -21,7 +21,10 @@ English
    For an SDR game, turn on Windows HDR and turn off other SDR-to-HDR converters.
    Under Quality > Processing & compatibility > SDR to HDR, choose RenoFX, RenoFX + HAnS
    or NVIDIA TrueHDR. Restart the game after first enabling HDR or changing the HDR format.
-   HDR works with NR off.
+   HDR works with NR off. Keep HDR10 for FG modes that require it. Check actual HDR output.
+   Peak brightness defaults to Auto; set Manual to override the RHI/display value.
+   To restore SDR, select Off and restart the game. Until restart, an active HDR surface
+   displays SDR at the selected reference white.
 4. Default hotkeys (new installs):
    Home - ReShade menu       F3 - comparison screenshot
    F6   - NR on/off          F7 - frame generation on/off
@@ -47,7 +50,9 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
    补帧可独立使用；在菜单选择兼容的补帧算法与输出方式。
    SDR 游戏可单独开启 HDR，无需开启 NR。先打开 Windows HDR，关闭其他 SDR 转 HDR 方案。
    在“画质 > 处理与兼容性 > SDR 转 HDR”中选择 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR。
-   首次启用 HDR 或更改 HDR 格式后重启游戏。
+   首次启用 HDR 或更改 HDR 格式后重启游戏。需 HDR10 的补帧路径请保持 HDR10，核对实际 HDR 输出。
+   峰值亮度默认自动，手动值优先于 RHI／显示器值。恢复 SDR 时选择关闭并重启游戏；
+   重启前已启用的 HDR 输出表面以所选 SDR 参考白显示。
 4. 默认快捷键（全新安装）：
    Home - ReShade 菜单      F3  - 对比截图
    F6   - 切换 NR           F7  - 切换补帧
