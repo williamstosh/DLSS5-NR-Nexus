@@ -38873,7 +38873,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         intent.pending_algorithm ? static_cast<int>(*intent.pending_algorithm) : -1);
     if (pending >= 0 && pending < static_cast<int>(panel::kAlgorithmLabels.size())) algorithm = static_cast<panel::Algorithm>(pending);
     ui::RowLabel("FG algorithm");
-    constexpr std::array order{panel::Algorithm::XESS, panel::Algorithm::VFG, panel::Algorithm::DLSS, panel::Algorithm::FSR, panel::Algorithm::FRAYXEL};
+    constexpr auto& order = panel::kAlgorithmDisplayOrder;
     constexpr std::array labels{panel::kAlgorithmLabels[static_cast<size_t>(order[0])], panel::kAlgorithmLabels[static_cast<size_t>(order[1])],
                                 panel::kAlgorithmLabels[static_cast<size_t>(order[2])], panel::kAlgorithmLabels[static_cast<size_t>(order[3])],
                                 panel::kAlgorithmLabels[static_cast<size_t>(order[4])]};
