@@ -6,7 +6,7 @@
   "sourceTree": "a000c916be4b5878af59f96223bd36fb7895b36c",
   "variant": "canonical-known-ReShade-device-identity-hud-protection",
   "patchSha256": "f0ba7bf0e32755e1cb8223ab20391099e0c9eb1a2fe2164d4bb77e82dc4234d6",
-  "hudPatchSha256": "617663c4f59246e0a3c3f170ffa38a45390c70bd0f69a37105ce5491cc9cd665",
+  "hudPatchSha256": "476d1f2c2b0a1b3cba373227d9a5ea670b2c58e0240f1e09990b7f706f417f7d",
   "compiler": {
     "generator": "Visual Studio 17 2022",
     "windowsSdk": "10.0.26100.0",

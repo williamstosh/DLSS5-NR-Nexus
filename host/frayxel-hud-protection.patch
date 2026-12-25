@@ -16,7 +16,7 @@
      c.rgb = colorAt(samplePos, reverse);
  #ifdef FX_HALF_FLOW
      // Only the pure-flow composer consumes these candidates.
-@@ -871,6 +873,47 @@
+@@ -871,6 +873,53 @@
  }
  #endif
  
@@ -38,7 +38,7 @@
 +    return max(v.r, max(v.g, v.b));
 +}
 +
-+float hudEdge(float2 position) {
++float hudEdge(float2 position, float2 displacement) {
 +    if (outside(position)) return 0;
 +    int2 p = int2(round(position));
 +    float3 centerA = hudSample(p, false), centerB = hudSample(p, true);
@@ -47,9 +47,15 @@
 +    // A large unwarped color mismatch is evidence against fixed ink.
 +    [branch] if (temporal > 0.12) return 0;
 +    float evidence = 0;
++    // An edge parallel to the displacement is not carried away from its
++    // screen position. Inspect both sides of the dominant displacement
++    // axis first; only diagonal motion needs the other axis too.
++    int2 primary = abs(displacement.x) >= abs(displacement.y) ? int2(1,0) : int2(0,1);
++    bool diagonal = min(abs(displacement.x), abs(displacement.y)) > .75 * max(abs(displacement.x), abs(displacement.y));
 +    [unroll] for (int axis = 0; axis < 4; ++axis) {
-+        int2 offset = axis == 0 ? int2(1,0) : axis == 1 ? int2(-1,0) :
-+                      axis == 2 ? int2(0,1) : int2(0,-1);
++        if (axis >= 2 && !diagonal) continue;
++        int2 offset = axis < 2 ? primary : primary.yx;
++        offset *= (axis & 1) ? -1 : 1;
 +        float3 edgeA = centerA - hudSample(p + offset, false);
 +        float3 edgeB = centerB - hudSample(p + offset, true);
 +        // Same position, same direction, and similar spatial edge in both
@@ -64,18 +70,19 @@
  float2 candidates(uint2 p, out Candidate a, out Candidate b, out float3 raw) {
      a = warp(p, false);
      b = warp(p, true);
-@@ -1015,6 +1058,20 @@
+@@ -1015,6 +1064,21 @@
          rgb = a.rgb * alpha.x + b.rgb * alpha.y + raw * alpha.z;
      }
  #endif
 +    // Restrict the additional classification to pixels whose interpolated
 +    // result differs from the stationary color; stationary scenes and
 +    // correctly warped colors keep their original result.
-+    float moved = max(length(a.samplePos - id), length(b.samplePos - id));
-+    [branch] if (moved > 1.0 && difference(rgb, raw) > 0.025) {
-+        float fixedInk = hudEdge(id);
-+        float ghostA = length(a.samplePos - id) > 1.0 ? hudEdge(a.samplePos) : 0;
-+        float ghostB = length(b.samplePos - id) > 1.0 ? hudEdge(b.samplePos) : 0;
++    float2 moveA = a.samplePos - id, moveB = b.samplePos - id;
++    float squareA = dot(moveA,moveA), squareB = dot(moveB,moveB);
++    [branch] if (max(squareA,squareB) > 1.0 && difference(rgb, raw) > 0.025) {
++        float fixedInk = hudEdge(id, squareA >= squareB ? moveA : moveB);
++        float ghostA = squareA > 1.0 ? hudEdge(a.samplePos, moveA) : 0;
++        float ghostB = squareB > 1.0 ? hudEdge(b.samplePos, moveB) : 0;
 +        // Prefer the uncontaminated trajectory. If both carry displaced
 +        // fixed ink, the local endpoints are the remaining direct evidence.
 +        float3 withoutGhost = lerp(lerp(rgb, b.rgb, ghostA), a.rgb, ghostB * (1 - ghostA));
