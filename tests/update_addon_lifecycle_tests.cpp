@@ -195,7 +195,7 @@ void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
   Check(host.events[Event::init_device].size() == 1
           && host.events[Event::destroy_device].size() == (dev_destroy_probe == nullptr ? 2u : 3u)
           && host.events[Event::init_effect_runtime].size() == 2
-          && host.events[Event::destroy_effect_runtime].size() == 1
+          && host.events[Event::destroy_effect_runtime].size() == 2
           && host.events[Event::present].size() == 2
           && host.events[Event::reshade_present].size() == 4
           && host.events[Event::reshade_overlay].size() == 1
