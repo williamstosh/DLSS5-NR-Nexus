@@ -39,6 +39,8 @@ struct Journal {
   uint32_t original_limiter = 0;
   // Last confirmed restored profile value, until the startup cap catches up.
   uint32_t restored_cap = UINT32_MAX;
+  // Time at which the restored profile was actually confirmed on disk.
+  uint64_t restored_at = 0;
 };
 struct Result {
   Status status = Status::UNKNOWN;
@@ -89,6 +91,21 @@ constexpr bool ShouldReadProfile(const Journal& record, const Request& request) 
       || (request.route_selected && request.active) || request.action != Action::TICK;
 }
 
+constexpr uint64_t FileTimeTicks(FILETIME time) noexcept {
+  return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+
+inline uint64_t CurrentTime() noexcept {
+  FILETIME time{};
+  GetSystemTimePreciseAsFileTime(&time);
+  return FileTimeTicks(time);
+}
+
+inline uint64_t ProcessStartedAt() noexcept {
+  FILETIME creation{}, exit{}, kernel{}, user{};
+  return GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user) ? FileTimeTicks(creation) : 0;
+}
+
 inline std::filesystem::path JournalPath(const std::filesystem::path& base) {
   wchar_t path[2048]{};
   const auto len = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
@@ -112,7 +129,7 @@ inline bool Save(const std::filesystem::path& path, const Journal& state) {
        << state.migrated_fps << L' ' << state.original_reflex_fps << L' ' << state.original_limiter << L' '
        << std::quoted(state.original.executable) << L' ' << std::quoted(state.original.name) << L' '
        << std::quoted(state.original.identity) << L' ' << std::quoted(state.managed_identity)
-       << L' ' << state.restored_cap;
+       << L' ' << state.restored_cap << L' ' << state.restored_at;
   const auto contents = text.str();
   const auto temp = path.native() + L".tmp-" + std::to_wstring(GetCurrentProcessId());
   const auto handle = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -153,7 +170,18 @@ inline std::optional<Journal> Load(const std::filesystem::path& path) {
     if (!(text >> record.restored_cap)
         || (record.restored_cap != UINT32_MAX && record.restored_cap > drs::kMaxFps)) return {};
     text >> std::ws;
-    if (!text.eof()) return {};
+    if (!text.eof()) {
+      if (!(text >> record.restored_at)) return {};
+      text >> std::ws;
+      if (!text.eof()) return {};
+    }
+    // Older pending records have no confirmation timestamp. Their last saved
+    // journal still establishes that the recorded cap predates a new process.
+    if (record.restored_cap != UINT32_MAX && !record.restored_at) {
+      WIN32_FILE_ATTRIBUTE_DATA attributes{};
+      if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes))
+        record.restored_at = FileTimeTicks(attributes.ftLastWriteTime);
+    }
   }
   record.phase = static_cast<Phase>(phase);
   record.original.status = 0;
@@ -200,6 +228,7 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
     record.phase = Phase::DISABLED;
     record.migrated_fps = 0;
     record.restored_cap = UINT32_MAX;
+    record.restored_at = 0;
     return store(record) ? response(Status::DISABLED) : fail();
   }
   const bool retry = request.action == Action::ENABLE || request.action == Action::APPROVE_SHARED;
@@ -211,11 +240,13 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
       // only the interim cap and notice; never overwrite the new profile.
       if (record.phase == Phase::RESTORED) record.phase = Phase::CONFLICT;
       record.restored_cap = actual;
+      record.restored_at = CurrentTime();
       record.migrated_fps = RestoredReflexFps(record.migrated_fps, actual);
       changed = true;
     }
     if (request.startup_cap != UINT32_MAX && actual == request.startup_cap) {
       record.restored_cap = UINT32_MAX;
+      record.restored_at = 0;
       record.migrated_fps = 0;
       if (record.phase == Phase::RESTORED) record.phase = Phase::EMPTY;
       changed = true;
@@ -259,6 +290,7 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
       record.phase = explicitly_disabled ? Phase::DISABLED : refusal ? Phase::REFLEX_FAILED
           : pending_restart ? Phase::RESTORED : Phase::EMPTY;
       record.restored_cap = pending_restart ? restored_cap : UINT32_MAX;
+      record.restored_at = pending_restart ? CurrentTime() : 0;
       record.migrated_fps = pending_restart ? RestoredReflexFps(record.migrated_fps, restored_cap) : 0u;
       if (!store(record)) return fail();
       return response(refusal ? Status::REFLEX_FAILED : explicitly_disabled ? Status::DISABLED : Status::WAITING,
@@ -325,12 +357,31 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
   return result;
 }
 
-inline Result Update(const std::filesystem::path& path, Request request) {
+// In a process that never opens Streamline, its output-setup snapshot will
+// remain unknown. Only a receipt confirmed before this process started, still
+// matching the actual DRS profile, can establish that a restart occurred.
+// A later read of a new/changed value is not a startup measurement.
+inline bool PriorRestoreConfirmed(const Journal& record, const drs::FpsProfile& current, uint64_t process_started) {
+  return record.restored_cap != UINT32_MAX && record.restored_at != 0
+      && process_started > record.restored_at && ProfileCap(current) == record.restored_cap
+      && _wcsicmp(record.original.executable.c_str(), current.executable.c_str()) == 0
+      && (record.phase != Phase::RESTORED || record.managed_identity == current.identity);
+}
+
+template<class Reader, class Writer>
+Result Update(const std::filesystem::path& path, Request request, Reader read, Writer write) {
   const auto record = Load(path);
   if (!record) return {.status = Status::FAILED, .error = -1};
   if (!ShouldReadProfile(*record, request)) return {.status = Status::WAITING};
-  const auto current = drs::ReadFpsProfile();
-  return Step(*record, current, request, [&](const Journal& journal) { return Save(path, journal); },
-              drs::WriteFpsProfile);
+  const auto current = read();
+  if (request.startup_cap == UINT32_MAX && !request.owns_output && !request.active
+      && PriorRestoreConfirmed(*record, current, ProcessStartedAt())) {
+    request.startup_cap = record->restored_cap;
+  }
+  return Step(*record, current, request, [&](const Journal& journal) { return Save(path, journal); }, write);
+}
+
+inline Result Update(const std::filesystem::path& path, Request request) {
+  return Update(path, std::move(request), drs::ReadFpsProfile, drs::WriteFpsProfile);
 }
 }  // namespace renodx::addons::dlss5::streamline_driver_takeover

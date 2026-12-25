@@ -6,7 +6,25 @@
 namespace drs = renodx::addons::dlss5::driver_game_settings;
 namespace take = renodx::addons::dlss5::streamline_driver_takeover;
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
+  if (argc == 3 && std::wstring_view(argv[1]) == L"--confirm-restored") {
+    // Exercise the actual persisted worker entry in a different Windows
+    // process which has never initialized a Streamline startup snapshot.
+    const std::filesystem::path path(argv[2]);
+    const auto record = take::Load(path);
+    if (!record || record->restored_cap != 80 || !record->restored_at
+        || take::ProcessStartedAt() <= record->restored_at) return 2;
+    auto current = record->original;
+    current.fps = {record->restored_cap, false, 0};
+    current.identity = record->managed_identity;
+    bool written = false;
+    const auto result = take::Update(path, take::Request{}, [&] { return current; },
+        [&](const auto&, auto) -> drs::FpsWriteReceipt { written = true; return {}; });
+    const auto after = take::Load(path);
+    return result.restart_required || result.manages_reflex || written || !after
+        || after->phase != take::Phase::EMPTY || after->restored_cap != UINT32_MAX
+        || take::ShouldReadProfile(*after, take::Request{});
+  }
   unsigned count = 0, failures = 0;
   const auto check = [&](bool condition, const char* label) {
     ++count;
@@ -221,7 +239,8 @@ int main() {
   const auto read = take::Load(journal_file);
   check(read && read->phase == journal.phase && read->original.fps == journal.original.fps
         && read->original.identity == journal.original.identity && read->managed_identity == journal.managed_identity
-        && read->restored_cap == 80 && read->migrated_fps == 80,
+        && read->restored_cap == 80 && read->migrated_fps == 80 && read->restored_at == journal.restored_at
+        && read->restored_at >= take::ProcessStartedAt(),
         "journal round-trips profile, original state and pending restore cap");
   if (read) {
     journal = *read;
@@ -229,9 +248,40 @@ int main() {
     request.owns_output = false;
     check(step().restart_required && take::ShouldReadProfile(journal, request),
           "reloaded completed DRS save keeps restart notice when no writer is present");
-    request.startup_cap = 80;
-    check(!step().restart_required && journal.phase == take::Phase::EMPTY,
-          "reloaded restoration completes only when startup matches saved cap");
+    request.startup_cap = UINT32_MAX;
+    const auto no_write = [](const auto&, auto) -> drs::FpsWriteReceipt { return {.status = -88}; };
+    check(take::Update(journal_file, request, [&] { return profile; }, no_write).restart_required,
+          "same-process background read cannot mistake a restored save for the running startup cap");
+    auto changed = profile;
+    changed.fps = {60, false, 0};
+    check(!take::PriorRestoreConfirmed(journal, changed, journal.restored_at + 1)
+        && !take::PriorRestoreConfirmed(journal, profile, journal.restored_at),
+          "unconfirmed changed values or same-time processes cannot confirm startup");
+    changed.status = -3;
+    check(!take::PriorRestoreConfirmed(journal, changed, journal.restored_at + 1),
+          "failed profile read is not a startup confirmation");
+
+    // Use the real creation time of a new Windows process, not an assigned
+    // request.startup_cap, to confirm the persisted restoration on a non-SL launch.
+    wchar_t exe[32768]{};
+    const auto length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    STARTUPINFOW startup{.cb = sizeof(STARTUPINFOW)};
+    PROCESS_INFORMATION child{};
+    auto command = std::wstring(L"\"") + exe + L"\" --confirm-restored \"" + journal_file.native() + L"\"";
+    const bool created = length && length < std::size(exe)
+        && CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child);
+    DWORD exit_code = 2;
+    if (created) {
+      const auto wait = WaitForSingleObject(child.hProcess, 10000);
+      if (wait == WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess, &exit_code);
+      else TerminateProcess(child.hProcess, 2);
+      CloseHandle(child.hThread);
+      CloseHandle(child.hProcess);
+    }
+    const auto after = take::Load(journal_file);
+    check(created && exit_code == 0 && after && after->phase == take::Phase::EMPTY
+        && !take::ShouldReadProfile(*after, take::Request{}),
+          "new non-Streamline process confirms prior restoration via worker without DRS writes or repeat polls");
   }
   std::error_code ec;
   std::filesystem::remove(journal_file, ec);
