@@ -5,8 +5,8 @@ real-time input/output and GPU completion fences. A ReShade-wrapped resource
 can expose a different D3D12 device COM face than the native evaluation list
 and queue of the same real device.
 
-The independently rebuilt MIT Frayxel 0.8.1 source is locked by file hashes in
-`host/frayxel-source-lock.json`. The small `host/frayxel-device-identity.patch`
+The active MIT Frayxel source is locked by file hashes in
+`host/frayxel-source-lock.json`. Historical 0.8.1 is retained as `host/frayxel-source-0.8.1-lock.json`; use `build-frayxel-source.ps1 -Historical081` to reproduce the earlier data. The small `host/frayxel-device-identity.patch`
 keeps the original identical-pointer fast path. On mismatch it checks the
 canonical COM IUnknown identity of the underlying device, using the host's
 explicit ReShade base-interface contract when available. There is no
@@ -29,7 +29,7 @@ compatibility variant automatically; the official archive remains available
 through `setup-frayxel.ps1 -Official`. Build paths and compiler versions may
 affect PE bytes; the manifest records the actual compiler and inputs.
 
-## RTX 5090 D physical validation, driver 621.47
+## RTX 5090 D physical validation (0.8.1), driver 621.47
 
 - Actual full add-on ReShade host creates D3D12 resources whose device interface
   differs from the unwrapped device exposed by the native command queue and

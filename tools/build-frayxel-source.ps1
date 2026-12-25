@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-Rebuilds audited Frayxel 0.8.1 D3D12 source and a compatibility variant.
+Rebuilds the locked Frayxel D3D12 source and its device-identity compatibility variant.
 .DESCRIPTION
 Fetches only locked immutable source files, verifies every input, builds the
 unmodified target, and reuses the exact shader bundle for the audited device
@@ -13,13 +13,14 @@ compiler versions/build paths need not produce identical PE bytes.
 param(
     [string]$ToolRoot = '.local/shader-tools',
     [string]$OutputDirectory = "tmp/frayxel-source-$([guid]::NewGuid().ToString('N'))",
-    [ValidateRange(1,16)][int]$Parallel = 4
+    [ValidateRange(1,16)][int]$Parallel = 4,
+    [switch]$Historical081
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
-$lockPath = Join-Path $root 'host/frayxel-source-lock.json'
+$lockPath = Join-Path $root $(if ($Historical081) { 'host/frayxel-source-0.8.1-lock.json' } else { 'host/frayxel-source-lock.json' })
 $patchPath = Join-Path $root 'host/frayxel-device-identity.patch'
 $lock = Get-Content -Raw -LiteralPath $lockPath | ConvertFrom-Json
 if ($lock.schema -ne 1 -or $lock.sourceCommit -notmatch '^[a-f0-9]{40}$' -or
@@ -120,7 +121,7 @@ try {
     $variantId=Identity $variant
     if ($originId.sha256 -eq $variantId.sha256) { throw 'Compatibility compile did not update the output.' }
     $manifest = [ordered]@{
-        schema='nexus-frayxel-sdk081-source-variant/1'
+        schema='nexus-frayxel-source-variant/1'
         sdkVersion=$lock.sdkVersion
         sourceCommit=$lock.sourceCommit
         variant=$lock.variant

@@ -23,7 +23,7 @@ if ($VerifyOnly) { throw 'Missing prepared Frayxel source runtime. Run setup-fra
 $work = Resolve-NexusProjectPath -Root $root -Path ('tmp/frayxel-source-' + [guid]::NewGuid().ToString('N'))
 $manifestPath = & (Join-Path $PSScriptRoot 'build-frayxel-source.ps1') -ToolRoot $ToolRoot -OutputDirectory $work
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-if ($manifest.schema -cne 'nexus-frayxel-sdk081-source-variant/1' -or
+if ($manifest.schema -cne 'nexus-frayxel-source-variant/1' -or
     $manifest.sourceCommit -cne $inputs.revision -or
     $manifest.sdkVersion -cne $inputs.version -or $manifest.variant -cne $inputs.variant -or
     $manifest.sourceLock.sha256 -ine $inputs.sourceLockSha256 -or $manifest.patch.sha256 -ine $inputs.patchSha256 -or

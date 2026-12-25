@@ -4,7 +4,7 @@
 
 - Source: [shiquc/Frayxel-Frame-Generation](https://github.com/shiquc/Frayxel-Frame-Generation/tree/c521d94e5938d9e748e6fac88414f76c2985f93e). The original D3D12 SDK is v0.8.1; its official archive and runtime hashes are recorded in [host/frayxel-lock.json](host/frayxel-lock.json).
 - License: MIT, Copyright (c) 2026 shiquc. The four original C ABI headers and [license](third_party/temporal/Frayxel/LICENSE) are preserved without modifications. The distribution includes the D3D12 runtime and license only; no models, demos or development tools.
-- Production source-build compatibility variant: upstream v0.8.1 source commit [3a55c08](https://github.com/shiquc/Frayxel-Frame-Generation/tree/3a55c085edd488c5211131b61360f08f1499797d), file identities in [host/frayxel-source-lock.json](host/frayxel-source-lock.json). The local [device-identity patch](host/frayxel-device-identity.patch) changes only the COM device owner comparison; original shader/model sources and MIT license remain unchanged.
+- Production source-build compatibility variant: upstream v0.8.3 source commit [c521d94](https://github.com/shiquc/Frayxel-Frame-Generation/tree/c521d94e5938d9e748e6fac88414f76c2985f93e), file identities in [host/frayxel-source-lock.json](host/frayxel-source-lock.json). The earlier 0.8.1 source files used for historical quality and acceleration experiments remain pinned in [host/frayxel-source-0.8.1-lock.json](host/frayxel-source-0.8.1-lock.json). The local [device-identity patch](host/frayxel-device-identity.patch) changes only the COM device owner comparison; original shader/model sources and MIT license remain unchanged.
 
 ## Intel PresentMon (portable display telemetry)
 

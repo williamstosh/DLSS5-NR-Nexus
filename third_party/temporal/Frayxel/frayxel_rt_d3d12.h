@@ -47,6 +47,13 @@ typedef int32_t (*FxRtRecordPhases12Fn)(FxRtStream12 *stream, const FxRtInput12 
 FX12_API int32_t fxRecordPhasesD3D12(FxRtStream12 *stream, const FxRtInput12 *input,
     const FxRtPhases *phases, FxRtResult *result);
 
+// Optional FXRT_CAP_TYPED_VIEWS. Pass explicit typed DXGI formats for the
+// input SRV and output UAVs. Null phases uses ordinary multiplier/mask rules.
+typedef int32_t (*FxRtRecordViews12Fn)(FxRtStream12*, const FxRtInput12*, uint32_t inputFormat,
+    uint32_t outputFormat, const FxRtPhases*, FxRtResult*);
+FX12_API int32_t fxRecordViewsD3D12(FxRtStream12*, const FxRtInput12*, uint32_t inputFormat,
+    uint32_t outputFormat, const FxRtPhases*, FxRtResult*);
+
 FX12_API int32_t fxGetRealtimeApiD3D12(uint32_t requestedAbi, FxRtApi12 *api);
 #ifdef __cplusplus
 }

@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "sdkVersion": "0.8.1",
+  "sdkVersion": "0.8.3",
   "repository": "https://github.com/shiquc/Frayxel-Frame-Generation",
-  "sourceCommit": "3a55c085edd488c5211131b61360f08f1499797d",
-  "sourceTree": "3a55c085edd488c5211131b61360f08f1499797d",
+  "sourceCommit": "c521d94e5938d9e748e6fac88414f76c2985f93e",
+  "sourceTree": "a000c916be4b5878af59f96223bd36fb7895b36c",
   "variant": "canonical-known-ReShade-device-identity",
   "patchSha256": "f0ba7bf0e32755e1cb8223ab20391099e0c9eb1a2fe2164d4bb77e82dc4234d6",
   "compiler": {
@@ -26,16 +26,6 @@
   },
   "files": [
     {
-      "path": "CMakeLists.txt",
-      "gitBlob": "a72715c3b927664a962b0d765a4efb1df517b87d",
-      "sha256": "6dfacfa2b12ceaa6b8052ad011962a6bbb9a8d248dd28f8579dd1ca7c415f615"
-    },
-    {
-      "path": "LICENSE",
-      "gitBlob": "5a9800904b2bcba618ecd4721e73cef696680cfc",
-      "sha256": "0bcc5b82f1aff5c8b380f990a13a3390d46c4ebdf8dc8756ab421e2f4a76148b"
-    },
-    {
       "path": "cmake/FrayxelConfig.cmake.in",
       "gitBlob": "3cc8c003126236b1ba64ce55c359fbf6eef90b5e",
       "sha256": "d1dfdc6339ffee2c18ed060320c845fbd1ae6bbb1343bc9f665646fbf0633ef4"
@@ -49,6 +39,11 @@
       "path": "cmake/RealtimeSDK.cmake",
       "gitBlob": "0cde285751031970604189877b84c6bdf98fd309",
       "sha256": "dcd2d2be40d01b4a86acf48baec87dae3eb0c00173189ee3af0f652b78d1de42"
+    },
+    {
+      "path": "CMakeLists.txt",
+      "gitBlob": "6af73f08374f232591e109123a13d6f8c9330f2a",
+      "sha256": "ddf7b174f67a02275ec5d68faefe29b3c5b65b17788382f52cd72f5a901868ac"
     },
     {
       "path": "experiments/native_sdr/CMakeLists.txt",
@@ -71,11 +66,6 @@
       "sha256": "f71e808a07a1c936190f1bd6e402bbdc4ce26c1508fa201c5f81a66df92ee5dd"
     },
     {
-      "path": "experiments/native_sdr/stress.h",
-      "gitBlob": "a9d0a14c9553209c004dcd0c934a79ab8efef28f",
-      "sha256": "f618a5027658411622c2f8ce9db683d0412ddd525526ea4c8abd7706b51d50c8"
-    },
-    {
       "path": "experiments/native_sdr/stress_d3d12.h",
       "gitBlob": "837ae30982fa0d0bd6f94494b056012d01d82b2b",
       "sha256": "f588251abc55dc2fde287558c240c1121c8858b40b57a078088e300342c17bd7"
@@ -84,6 +74,11 @@
       "path": "experiments/native_sdr/stress_vk.h",
       "gitBlob": "4d6ec5e87af017b80a2143a7d5d6bd039fd3d33e",
       "sha256": "8c64a6a3bec4bf1a599fadec7ea567c80bf1271301801bd52ab877792e0d56aa"
+    },
+    {
+      "path": "experiments/native_sdr/stress.h",
+      "gitBlob": "a9d0a14c9553209c004dcd0c934a79ab8efef28f",
+      "sha256": "f618a5027658411622c2f8ce9db683d0412ddd525526ea4c8abd7706b51d50c8"
     },
     {
       "path": "experiments/native_sdr/vk.cpp",
@@ -106,14 +101,19 @@
       "sha256": "62cae43ba7e5afb88b70ac26e7d7f441bd6237fcbb239c2720de7411864dc7b7"
     },
     {
+      "path": "LICENSE",
+      "gitBlob": "5a9800904b2bcba618ecd4721e73cef696680cfc",
+      "sha256": "0bcc5b82f1aff5c8b380f990a13a3390d46c4ebdf8dc8756ab421e2f4a76148b"
+    },
+    {
       "path": "native/d3d11_batch.h",
-      "gitBlob": "0bbb081de1f1c1ba07fe125e557592f500d44b0a",
-      "sha256": "6e82e9a827612f6b4f8a12e08a5121bbb850c9275f913414f481b8a09ea0c156"
+      "gitBlob": "44a47a2e0827b39ef67bf896f1c4365c8f0efdeb",
+      "sha256": "7a193d7e322be34b94b3fb647ecff7de5ebf5ea636107d1a080eb49ceb9347fb"
     },
     {
       "path": "native/d3d12.cpp",
-      "gitBlob": "46c1c506a9202166c63c0c3d61043aedfe3f101a",
-      "sha256": "2443a4acbecfcebc9f6dc59ec755b1c71f400b78039f3f68d9b2d129ae31c132"
+      "gitBlob": "7dc51de48df96e49a82d27514f8683480ac9dd96",
+      "sha256": "d8985409cd76dd8a3e09e37781d51b36c44bb0ce9dedae70ba2361162fbf42b5"
     },
     {
       "path": "native/dispatch_graph.h",
@@ -126,29 +126,19 @@
       "sha256": "9d9e068e54e116fe691b50530447513f6f01b785424fbd3238d1f1d7499726b1"
     },
     {
-      "path": "native/frayxel.h",
-      "gitBlob": "1c55188de44f87745e8aa01015f1eafc3e54401b",
-      "sha256": "2eda762ee7e7b61024376db60736501885aa86194607820e9386da014b27b099"
-    },
-    {
       "path": "native/frayxel_d3d12.h",
       "gitBlob": "cd8be0e1df975c6749df2c8431147a499cea1191",
       "sha256": "50bf1e5bc1a06fa7c98dd3d760ae8351d66efd664c1965a6080d33148bffde00"
     },
     {
-      "path": "native/frayxel_rt.h",
-      "gitBlob": "6fbaed4aa30dc3a5ddca44251efee35981dd19b0",
-      "sha256": "d040d56866f9abd812002d2e4e8fb09576a331941deda8cf9156d5557e6e03d6"
-    },
-    {
       "path": "native/frayxel_rt_d3d11.h",
-      "gitBlob": "1079dd7434bfba8043fda66c03927c81a7fce6b8",
-      "sha256": "370c695962f3d9107b6a6c79fc9e66a72338213464e74571609340161f296481"
+      "gitBlob": "5cbc3c6923bb8e869f5031c4d24aa5b8a0e40cd0",
+      "sha256": "9f035323a8a2c9ec5ea9ae397c415ae68d12601540b529a5a9c1cfded9d431b6"
     },
     {
       "path": "native/frayxel_rt_d3d12.h",
-      "gitBlob": "786de485725adb507502a951e95cc30064748f0e",
-      "sha256": "5501e47bca5a9cb52eb40b503e3474f28d489b0f46962b3eb1f3a07803e4ce96"
+      "gitBlob": "bc3120526edb4871f6870f93b6adc022d61aa944",
+      "sha256": "eb0f964cce790ba5faefdd3d2eebbc546a31816d32f5de7b5570a2f43100543a"
     },
     {
       "path": "native/frayxel_rt_vk.h",
@@ -156,14 +146,24 @@
       "sha256": "a3d92a43b9ed2e403426b4fe53c524cc16ac6b54e498e4eed899260eaad09e44"
     },
     {
+      "path": "native/frayxel_rt.h",
+      "gitBlob": "02cd5000fbaa20def1273a933f6135c3e3f9a666",
+      "sha256": "c2628124ad9bf96fa99d6dd0a77ee573507aa71c72a725bfb9b277fc6fd5acfe"
+    },
+    {
       "path": "native/frayxel_vk.h",
       "gitBlob": "f433164b5e3586e4022911e66d9aa2684e6c9766",
       "sha256": "17e8ef43f2ac6e87cf859b0af53a541031386082e93527ac82dfa8371d845073"
     },
     {
+      "path": "native/frayxel.h",
+      "gitBlob": "1c55188de44f87745e8aa01015f1eafc3e54401b",
+      "sha256": "2eda762ee7e7b61024376db60736501885aa86194607820e9386da014b27b099"
+    },
+    {
       "path": "native/gpu.cpp",
-      "gitBlob": "4a692cb28c5ad97c8bf55cdfd6df66af061adab2",
-      "sha256": "75eccfd0f5024cf2eaaa0dd7d8b42d523c1f979ed8224a33c3639961fb154416"
+      "gitBlob": "c459a913db5ddb51eb44b0cb369fcad511f94deb",
+      "sha256": "bca98d0fd1d1f172e8f688fd71a9d69adf5db617bd2cf0ca76628e3be39f1ebc"
     },
     {
       "path": "native/main.cpp",
@@ -182,23 +182,23 @@
     },
     {
       "path": "native/realtime_d3d11.cpp",
-      "gitBlob": "2768de99c65090b789968ba1d0cdf07cff91eb1e",
-      "sha256": "ac828d8c8022c596b5a7e1ab1eab446a4eebd43fc7d97802753592b4393dc279"
+      "gitBlob": "add90acb12eceab9135be0978d1080da38ce7348",
+      "sha256": "3e54a5edd177430d28af7a9883a7e1b73446627935f3c09cb483bdb6179bf2a7"
     },
     {
       "path": "native/realtime_d3d12.inl",
-      "gitBlob": "5f6057a9d0e402607710d9243bd348b82d14a670",
-      "sha256": "194b26500131161adb68ff574a5cc093c9a83d5e44b05aff19b32b5ae30ddfa8"
+      "gitBlob": "321d39f596b22470981a46b151a0e65bf0270a72",
+      "sha256": "5435055ee28f801aa4981e7eac133670fe1b4bfaa22a71bd52e1feb5fca66053"
     },
     {
       "path": "native/realtime_native.h",
-      "gitBlob": "f0d33991b5fb61ce39305cf50679a45f26d8612e",
-      "sha256": "2eedc3cd91474da01dda67c27f32226b5876c874c070eca41c77ea8f12b3e8b8"
+      "gitBlob": "990b06fc358635913bf4b16635b490a3bcc4f8da",
+      "sha256": "001061a99834778bf9c770bdf231a1aecbdb8b995fb5d0248f5e64436ddc173d"
     },
     {
       "path": "native/realtime_vk.inl",
-      "gitBlob": "130331dd13091a8faf3a120924593822509ace18",
-      "sha256": "78cdb294a6c272e10775b40215af4be37c6a589a1c443443bbdd6ff9d1432000"
+      "gitBlob": "b980312cfe57f3c359b2537e046875e3c166af0e",
+      "sha256": "c001109db984cb79fd9feaba5342d225667fd2eedfb5b1981b9fba54645ecc5c"
     },
     {
       "path": "native/scratch.h",
@@ -212,18 +212,28 @@
     },
     {
       "path": "native/shader_variants.h",
-      "gitBlob": "ebf2c9950e989df303bdce291b4488e1f79fe4f8",
-      "sha256": "0ea4700283390f6a90645454cd43e775dec48878809787b863223c47b920ec20"
+      "gitBlob": "163cd73240489f5b8893180c8a56a9c26d4cfbf5",
+      "sha256": "a62c90dd012040bb0ad132ba9b831fb65bfed5a93195a9f4b179d466d1fda24b"
     },
     {
-      "path": "native/vk.cpp",
-      "gitBlob": "738bb5be2f0d7d24422ec85b3a6a95cf5bf3a2ea",
-      "sha256": "5b0a719cdf7a449b21af8923de4b37b111ce7398afabed1f9b37bfcc54655fa0"
+      "path": "native/version.cpp",
+      "gitBlob": "4e08f9114aa11d83dc2d11ebf2947da458c9010f",
+      "sha256": "db2300d26f8b7fcbd49ce2a22df9337c388d5b842ed9e7a2e032eb9019e2328b"
+    },
+    {
+      "path": "native/version.rc.in",
+      "gitBlob": "421427a15526e2f0bcbb73be2fe62939db012949",
+      "sha256": "555d10d2c9130ab20b5acfcab816013f6bc2f26e76da7d0fa2e4b48930676a52"
     },
     {
       "path": "native/vk_resources.h",
       "gitBlob": "5e728c00670fa4b9fc24baa3261e77fa7db4bfc5",
       "sha256": "54b1acc58d2c6b020a761013952b3b11493ca4569e759d5b1c70bd13b027e960"
+    },
+    {
+      "path": "native/vk.cpp",
+      "gitBlob": "738bb5be2f0d7d24422ec85b3a6a95cf5bf3a2ea",
+      "sha256": "5b0a719cdf7a449b21af8923de4b37b111ce7398afabed1f9b37bfcc54655fa0"
     }
   ]
 }

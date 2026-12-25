@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-Builds two offline-only variants from an audited Frayxel source receipt.
+Reproduces the two offline-only Frayxel 0.8.1 score variants from their audited source receipt.
 .DESCRIPTION
 L2 applies an N*RMS patch score throughout the real shader graph. The CUDA
 variant substitutes a coarsest flow pass with CUDA scalar or WMMA through
@@ -23,7 +23,7 @@ $out=Resolve-NexusProjectPath -Root $root -Path $OutputDirectory
 if(!$out.StartsWith((Join-Path $root 'tmp')+'\',[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $out)){throw 'Use an unused project tmp output'}
 $manifest=Resolve-NexusProjectPath -Root $root -Path $SourceManifest
 $prior=Get-Content -LiteralPath $manifest -Raw|ConvertFrom-Json
-$lockPath=Join-Path $root 'host/frayxel-source-lock.json'
+$lockPath=Join-Path $root 'host/frayxel-source-0.8.1-lock.json'
 $lock=Get-Content -LiteralPath $lockPath -Raw|ConvertFrom-Json
 if($prior.sourceCommit -cne $lock.sourceCommit -or $prior.sourceLock.sha256 -ine (Get-FileHash -LiteralPath $lockPath).Hash){throw 'Locked source receipt mismatch'}
 $source=Join-Path (Split-Path -Parent $manifest) 'source'

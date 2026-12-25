@@ -1,6 +1,10 @@
 #pragma once
 #include "frayxel.h"
 
+// Optional fxGetVersion export on each DLL. Resolve via GetProcAddress.
+// Bits 31..24 major, 23..16 minor, 15..0 patch. Independent of the ABI.
+typedef uint32_t (*FxGetVersionFn)(void);
+
 // Windows x64. V2 requires five output slots. Rebuild hosts with these headers.
 #define FXRT_ABI_V2 0x00020000u
 enum {
@@ -16,7 +20,9 @@ enum { FXRT_FLOW = 0, FXRT_MODEL_2X = 1 };
 enum { FXRT_STANDARD = 0, FXRT_PERFORMANCE = 1, FXRT_BALANCED = 2 };
 enum { FXRT_RESET_BEFORE = 1u };
 enum { FXRT_CAP_FLOW = 1u, FXRT_CAP_MODEL_2X = 2u, FXRT_CAP_SELECT = 4u, FXRT_CAP_TIMING = 8u,
-       FXRT_CAP_SCRGB = 16u, FXRT_CAP_HDR10_PQ = 32u, FXRT_CAP_PHASES = 64u };
+       FXRT_CAP_SCRGB = 16u, FXRT_CAP_HDR10_PQ = 32u, FXRT_CAP_PHASES = 64u, FXRT_CAP_BALANCED = 128u,
+       FXRT_CAP_PREPARE = 256u, FXRT_CAP_SCENE_CUT = 512u, FXRT_CAP_SKIP_TIMING = 1024u,
+       FXRT_CAP_TYPED_VIEWS = 2048u };
 // WIDE_MOTION explicitly requests the long-range search even in performance
 // mode. Standard full-resolution flow selects it automatically at six levels.
 enum { FXRT_HALF_FLOW = 1u, FXRT_WIDE_MOTION = 2u, FXRT_PIXEL_ART = 4u, FXRT_TIMING = 8u,

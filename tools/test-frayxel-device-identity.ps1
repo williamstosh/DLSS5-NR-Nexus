@@ -22,8 +22,16 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'tests/test-support.ps1')
 $manifestPath=Resolve-NexusProjectPath -Root $root -Path $Manifest
 $manifestData=Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
-$sourceLock=Get-Content -Raw -LiteralPath (Join-Path $root 'host/frayxel-source-lock.json') | ConvertFrom-Json
-if ($manifestData.schema -cne 'nexus-frayxel-sdk081-source-variant/1' -or
+$lockPaths = @('host/frayxel-source-lock.json','host/frayxel-source-0.8.1-lock.json')
+$matching = @($lockPaths | ForEach-Object {
+    $p=Join-Path $root $_
+    if ((Get-FileHash -LiteralPath $p).Hash -ieq $manifestData.sourceLock.sha256) {
+        Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+    }
+})
+if ($matching.Count -ne 1) { throw 'Unknown source-build lock receipt.' }
+$sourceLock=$matching[0]
+if ($manifestData.schema -cnotin @('nexus-frayxel-sdk081-source-variant/1','nexus-frayxel-source-variant/1') -or
     $manifestData.sdkVersion -cne $sourceLock.sdkVersion -or
     $manifestData.sourceCommit -cne $sourceLock.sourceCommit -or
     $manifestData.variant -cne $sourceLock.variant -or
