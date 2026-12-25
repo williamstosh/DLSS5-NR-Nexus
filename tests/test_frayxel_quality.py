@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import lpips
 
-spec = importlib.util.spec_from_file_location("quality", Path(__file__).resolve().parents[1]/"tools/frayxel-quality.py")
+spec = importlib.util.spec_from_file_location("quality", Path(__file__).resolve().parents[1]/"tools/fg_quality.py")
 quality = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(quality)
 
