@@ -1822,23 +1822,38 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
             "native FSR Configure and a matching displayed count do not prove generation");
       const auto fsr_epoch = rate::BeginNativeFsrGenerate(fsr_provider, fsr_context, false, buffer_a[0], 19);
       rate::ObserveNativeFsrGenerate(fsr_epoch, 1, r::SteadyNowNs());
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "matching displayed 2x from the preceding route cannot identify unsubmitted FSR 3.1");
+      auto pending_fsr = std::make_shared<addon::submission::PassiveNativeForward>();
+      rate::ObserveNativeFsrGenerate(fsr_epoch, 1, r::SteadyNowNs(), pending_fsr);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "matching displayed 2x cannot identify a pending FSR recording");
+      pending_fsr->Cancel();
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "a cancelled or reset FSR recording cannot borrow the preceding displayed 2x");
+      auto submitted_fsr31 = std::make_shared<addon::submission::PassiveNativeForward>();
+      rate::ObserveNativeFsrGenerate(fsr_epoch, 1, r::SteadyNowNs(), submitted_fsr31);
+      check(submitted_fsr31->Reserve(), "native FSR 3.1 enters its actual queue submission");
+      submitted_fsr31->Complete(true);
       const auto& native_fsr = r::RefreshMonitorSnapshot(true).summary;
       check(native_fsr.algorithm == ui::Tr("Native FSR 3.1") && native_fsr.pacing == "AMD FSR",
-            "actual native FSR 3.1 public generation and matching display are identified with Nexus FG Off");
+            "actual native FSR 3.1 healthy submission and matching display are identified with Nexus FG Off");
       rate::ObserveNativeFsrConfiguration(fsr_provider, fsr_context, output_a.swapchain, false, false, 19);
       check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(), "native FSR disable clears the previous producer");
       rate::ObserveNativeFsrConfiguration(fsr_provider, fsr_context, output_a.swapchain, true, true, 20);
       const auto legacy_epoch = rate::BeginNativeFsrGenerate(fsr_provider, 0, true, buffer_a[0], 20);
       rate::ObserveNativeFsrGenerate(legacy_epoch, 1, r::SteadyNowNs());
-      check(r::RefreshMonitorSnapshot(true).summary.algorithm == ui::Tr("Native FSR 3.0"),
-            "actual legacy FSR 3.0 generation is distinct from FSR 3.1");
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "matching displayed 2x cannot reuse the prior FSR 3.1 receipt for unsubmitted legacy FSR");
+      auto proof = std::make_shared<addon::submission::PassiveNativeForward>();
+      rate::ObserveNativeFsrGenerate(legacy_epoch, 1, r::SteadyNowNs(), proof);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "matching displayed 2x does not identify pending legacy FSR 3.0");
       measured.latest_complete_multiplier.reset();
       measured.displayed_base_fps.reset();
       set_measurement(measured);
       check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
             "native FSR Generate return without display roles or command submission is not sufficient");
-      auto proof = std::make_shared<addon::submission::PassiveNativeForward>();
-      rate::ObserveNativeFsrGenerate(legacy_epoch, 1, r::SteadyNowNs(), proof);
       check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
             "native FSR pending recording without display roles is not identified");
       check(proof->Reserve(), "native FSR recording can enter its actual queue submission");
@@ -1847,6 +1862,12 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       check(submitted_fsr.algorithm == ui::Tr("Native FSR 3.0") && submitted_fsr.pacing == "AMD FSR"
                 && submitted_fsr.base.empty() && submitted_fsr.fg != "2x",
             "native FSR actual command submission identifies producer but does not invent display roles or multiplier");
+      measured.latest_complete_multiplier = 2;
+      set_measurement(measured);
+      const auto& matched_legacy = r::RefreshMonitorSnapshot(true).summary;
+      check(matched_legacy.algorithm == ui::Tr("Native FSR 3.0")
+                && matched_legacy.pacing == "AMD FSR",
+            "actual legacy FSR 3.0 submission and matching displayed group identify its distinct producer");
       measured.latest_complete_multiplier = 3;
       set_measurement(measured);
       check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
