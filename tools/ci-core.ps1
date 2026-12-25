@@ -24,7 +24,7 @@ $outcome = 'Failed'
 $policySuites = @('edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution')
 $srSuites = @('sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $suites = @('native','sdr-policy','hdr-policy','scope','config','constants','stage-plan') +
-    $policySuites + $srSuites + @('copy-slots','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','lifecycle','fg-native','look-motion-ring','update','update-lifecycle')
+    $policySuites + $srSuites + @('copy-slots','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','host-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','lifecycle','fg-native','look-motion-ring','update','update-lifecycle')
 $explicitOffSuites = $srSuites + @('fg-native','look-motion-ring','adaptive-resolution','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
 $independentCases = [ordered]@{
     'native-prefg-resolution'='^PASS native-prefg-resolution hardware=0 steady_pairs_observed='
@@ -512,6 +512,14 @@ try {
             throw "$policySuite requires a passing CPU run and STATIC dependency check."
         }
     }
+    # A real composition swap chain and production shaders exercise the
+    # original Streamline transport contract; this is not a vendor SDK run.
+    $nativeHdr = $ordinary['host-gui-dx12']
+    $nativeHdrResult = Get-Content -LiteralPath (Join-Path $nativeHdr 'result.json') -Raw | ConvertFrom-Json
+    if ($nativeHdrResult.suite -cne 'host-gui-dx12' -or $nativeHdrResult.build -cne 'passed' -or $nativeHdrResult.run -cne 'passed') {
+        throw 'Native Streamline HDR frontend requires a passing WARP build and run.'
+    }
+    $summary['nativeSlHdrFrontend'] = @{status='Passed';evidence='WARP';receipt=(Get-CoreCaseReceipt 'native-sl-hdr-frontend' (Join-Path $nativeHdr 'test.stdout.log') '^native_sl_hdr_warp records=7 submitted=7 accepted=7 original_creates=1$')}
     $fg = $ordinary['fg-native']
     $executable = Join-Path $fg 'fg_native_tests.exe'
     $executableHash = (Get-FileHash -LiteralPath $executable).Hash

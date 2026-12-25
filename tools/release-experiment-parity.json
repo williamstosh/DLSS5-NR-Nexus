@@ -300,8 +300,8 @@
         ["hdr/output.hpp", "pass_.Record(frame, shader, auxiliary)"],
         ["hdr/output.hpp", "++latest_.accepted;"],
         ["hdr/pass.hpp", "if (settings.mode == 7 && source.Format == target.Format)"],
-        ["hdr/pass.hpp", "const bool hans = settings.mode == 2;"],
-        ["shaders/hdr/hdr_convert.ps_5_0.hlsl", "if (Mode == HANS)"],
+        ["hdr/pass.hpp", "const bool hans = settings.mode == 2 && settings.hans_strength > 0.f;"],
+        ["shaders/hdr/hdr_convert.ps_5_0.hlsl", "if (Mode == HANS && HansStrength > 0.0)"],
         ["shaders/hdr/hdr_convert.ps_5_0.hlsl", "if (OutputEncoding == OUTPUT_PQ)"],
         ["shaders/hdr/hdr_convert.ps_5_0.hlsl", "Bt2020ToBt709(wide) / 80.0"]
       ],
