@@ -63,6 +63,28 @@ class ProtectedFilesTests(unittest.TestCase):
             self.assertEqual(receipt["observed_size"], len(expected))
             self.assertEqual(receipt["observed_sha256"], hashlib.sha256(expected).hexdigest())
 
+    def test_unchanged_readonly_setting_is_verified_without_writing(self):
+        self.source.chmod(0o444)
+        self.addCleanup(self.source.chmod, 0o666)
+        original = self.source.stat()
+        with guard.restorable_settings([self.source], self.backups):
+            pass
+        record = json.loads((self.backups / "after.json").read_text())[0]
+        self.assertTrue(record["restored"] and record["identity_same"])
+        self.assertEqual(Path(record["observed_backup_path"]).read_bytes(), self.payload)
+        self.assertEqual(self.source.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(self.source.stat().st_file_attributes, original.st_file_attributes)
+
+    def test_changed_readonly_setting_is_preserved_and_reported(self):
+        self.addCleanup(self.source.chmod, 0o666)
+        with self.assertRaisesRegex(RuntimeError, "recovery incomplete"):
+            with guard.restorable_settings([self.source], self.backups):
+                self.source.write_bytes(b"external edit")
+                self.source.chmod(0o444)
+        record = json.loads((self.backups / "after.json").read_text())[0]
+        self.assertFalse(record["restored"])
+        self.assertEqual(Path(record["observed_backup_path"]).read_bytes(), b"external edit")
+
     def test_restorable_settings_restores_deleted_file_on_body_failure(self):
         absent = self.root / "first.ini"
         with self.assertRaisesRegex(RuntimeError, "body interrupted"):

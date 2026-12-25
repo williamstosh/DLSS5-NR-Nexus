@@ -347,6 +347,20 @@ def _restore_config(entry, destination, record, publish):
         # Recreate only that original path if the game removed it.
         path.parent.mkdir(parents=True, exist_ok=True)
         _plain_path(path.parent)
+    if exists and path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+        # An unchanged player-locked config needs verification, not write access.
+        handle = _config_handle(path, GENERIC_READ, OPEN_EXISTING)
+        try:
+            _capture_post_run(handle, destination, record, publish)
+            if (record["observed_sha256"], record["observed_size"], record["observed_mtime_ns"]) != (
+                    entry["sha256"], entry["size"], entry["mtime_ns"]):
+                raise RuntimeError(f"Read-only game configuration differs from its backup: {path}")
+        finally:
+            _kernel.CloseHandle(handle)
+        current = path.stat()
+        record.update(restored=True, status="restored",
+                      identity_same=(current.st_dev, current.st_ino) == tuple(entry["identity"]))
+        return
     handle = _config_handle(path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING if exists else CREATE_NEW)
     try:
         if exists:
