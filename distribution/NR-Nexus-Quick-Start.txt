@@ -40,6 +40,10 @@ English
    F8   - monitor mode       F10 - show/hide monitor
    Existing user bindings are kept; check Advanced > Hotkeys & screenshots for your actual keys.
 
+NVIDIA VFG, VSR and TrueHDR use proprietary NVIDIA components. Before using them,
+review and comply with the NVIDIA agreements in NR-Nexus/licenses/temporal/NVIDIA-VFG/.
+These components are not under the NR Nexus MIT license.
+
 Use full Add-on ReShade in single-player games where mods are permitted.
 For detailed installation, updates, uninstall, settings and troubleshooting, open the online Wiki above.
 
@@ -74,6 +78,9 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
    F6   - 切换 NR           F7  - 切换补帧
    F8   - 切换监视器模式    F10 - 显示／隐藏监视器
    升级保留已有键位；实际绑定见高级 > 快捷键与截图。
+
+NVIDIA VFG、VSR 和 TrueHDR 使用 NVIDIA 专有组件。使用前请阅读并遵守
+NR-Nexus/licenses/temporal/NVIDIA-VFG/ 中随附的 NVIDIA 许可条款；这些组件不适用 NR Nexus 的 MIT 许可。
 
 仅在允许模组的单机游戏使用完整 Add-on 版 ReShade。
 完整安装、更新、卸载、参数说明和问题排查见上述在线 Wiki。

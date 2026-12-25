@@ -35,10 +35,10 @@ NR Nexus enhances compatible PC games through [ReShade](https://reshade.me/) wit
 | Feature | What it does for you |
 | --- | --- |
 | **DLSS Neural Rendering (NR)** | Improve lighting, colour and detail; combine up to four passes with independent models, styles and working resolutions on compatible paths. |
-| **Frame generation** | Add smoother motion independently of NR. Choose XeSS-FG, NVIDIA VFG, DLSS-G or AMD FSR FG, with fixed multipliers and dynamic/automatic modes where supported. Frayxel-FG with enhanced HUD protection is in the development preview. [Preview guide](docs/USER_GUIDE.md#en-frame-generation). |
+| **Frame generation** | Add smoother motion independently of NR. Choose NVIDIA VFG, XeSS-FG, DLSS-G, Frayxel-FG or AMD FSR FG, with fixed multipliers and automatic/dynamic modes where supported. Frayxel-FG offers enhanced HUD protection. [Guide](docs/USER_GUIDE.md#en-frame-generation). |
 | **DLSS Super Resolution / DLAA** | Improve performance or antialiasing; adjust native DLSS or replace supported FSR/XeSS upscalers. |
 | **RTX VSR** | Upscale or reduce blur in the finished game image, including compatible games without their own upscaler. |
-| **SDR to HDR (unreleased development preview)** | Convert SDR games with RenoFX, RenoFX + HAnS, or NVIDIA TrueHDR, with automatic HDR10/scRGB output selection; works independently of NR. [Preview guide](docs/USER_GUIDE.md#en-sdr-hdr). |
+| **SDR to HDR** | Convert SDR games with RenoFX, RenoFX + HAnS, or NVIDIA TrueHDR, with automatic HDR10/scRGB output selection; works independently of NR. [Guide](docs/USER_GUIDE.md#en-sdr-hdr). |
 | **NVIDIA Reflex** | Reduce input latency and manage frame limits with supported frame-generation paths. |
 | **Presets & monitor** | Start with Lite, Balanced or Max, save personal profiles and check real-time performance. |
 
@@ -124,10 +124,10 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 | 功能 | 玩家用途 |
 | --- | --- |
 | **DLSS 神经渲染（NR）** | 改善光影、色彩和细节；兼容路径支持最多四层 NR，逐层独立选择模型、风格和工作分辨率。 |
-| **补帧** | 可独立于 NR 使用，算法可选 XeSS-FG、NVIDIA VFG、DLSS-G 或 AMD FSR FG，兼容路径支持固定倍率及动态／自动倍率。带增强 HUD 保护的 Frayxel-FG 处于开发预览阶段。[预览指南](docs/USER_GUIDE.md#zh-frame-generation)。 |
+| **补帧** | 可独立于 NR 使用，算法可选 NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG 或 AMD FSR FG，兼容路径支持固定倍率及自动／动态倍率。Frayxel-FG 提供增强 HUD 保护。[使用指南](docs/USER_GUIDE.md#zh-frame-generation)。 |
 | **DLSS 超分／DLAA** | 改善性能或抗锯齿效果；调整原生 DLSS 或替换受支持的 FSR／XeSS 超分。 |
 | **RTX VSR** | 放大游戏最终画面或去模糊，包括兼容的无原生超分游戏。 |
-| **SDR 转 HDR（未发布开发预览）** | 使用 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR 转换 SDR 游戏，自动选择 HDR10／scRGB 输出，可独立于 NR 使用。[预览指南](docs/USER_GUIDE.md#zh-sdr-hdr)。 |
+| **SDR 转 HDR** | 使用 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR 转换 SDR 游戏，自动选择 HDR10／scRGB 输出，可独立于 NR 使用。[使用指南](docs/USER_GUIDE.md#zh-sdr-hdr)。 |
 | **NVIDIA Reflex** | 在兼容补帧路径上降低输入延迟并管理帧率上限。 |
 | **预设与监视器** | 使用轻量、均衡、极致预设快速起步，保存个人方案并观察实时性能。 |
 

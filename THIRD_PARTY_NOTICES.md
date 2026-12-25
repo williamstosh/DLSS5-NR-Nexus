@@ -346,14 +346,16 @@ includes `cudart64_12.dll`, `NVCVImage.dll`, `nvngxruntime.dll`,
 `NR-Nexus/nvidia-vfg/nvvfx/libs`. The VFG model weights are embedded in
 the `MODEL_WEIGHT` PE resource of `nvVFXVideoFrameGeneration.dll`.
 The same wheel supplies `NR-Nexus/nvngx_vsr.dll` version 1.8.3.0 for Video Super
-Resolution. The local development preview also obtains
-`NR-Nexus/nvngx_truehdr.dll` version 1.2.3.0 from the same wheel for NVIDIA
-TrueHDR. These are proprietary NVIDIA binaries; the NR Nexus MIT license does
-not apply to them. Inclusion in an NVIDIA download or a local test package
-does not itself establish redistribution rights for the direct NGX integration.
-The TrueHDR component is pending review before external distribution.
+Resolution. The same wheel supplies `NR-Nexus/nvngx_truehdr.dll` version
+1.2.3.0 for NVIDIA TrueHDR. These are proprietary NVIDIA binaries, governed by
+the original NVIDIA license agreements and their applicable restrictions and
+conditions, not the NR Nexus MIT license. The NVIDIA AI Product-Specific Terms
+permit conditional sublicensing and distribution as part of a Customer Product.
+Before using the NVIDIA VFX components, review and comply with the enclosed
+NVIDIA Software License Agreement and AI Product-Specific Terms. NVIDIA has not
+certified or endorsed NR Nexus.
 
-Development packages retain the five original documents from the wheel under
+Packages retain the five original documents from the wheel under
 `NR-Nexus/licenses/temporal/NVIDIA-VFG/`. They include the NVIDIA Software License
 Agreement, [Product-Specific Terms for NVIDIA AI Products](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/product-specific-terms-for-nvidia-ai-products-5may2025.pdf),
 [NVIDIA Open Model License Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
