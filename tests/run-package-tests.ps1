@@ -270,6 +270,7 @@ try {
         $taskTemporalSummary.Frayxel.variant -ceq $taskFrayxelIdentity.variant -and
         $taskTemporalSummary.Frayxel.sourceLockSha256 -ceq $taskFrayxelIdentity.sourceLockSha256 -and
         $taskTemporalSummary.Frayxel.patchSha256 -ceq $taskFrayxelIdentity.patchSha256 -and
+        $taskTemporalSummary.Frayxel.hudPatchSha256 -ceq $taskFrayxelIdentity.hudPatchSha256 -and
         $taskTemporalSummary.Frayxel.sha256 -ceq $taskFrayxelIdentity.sha256) 'Frayxel source build provenance mismatch.'
     foreach ($entry in @{ $taskFrayxelDll = $taskFrayxelIdentity.sha256; $taskFrayxelLicense = $taskFrayxelLock.licenseSha256 }.GetEnumerator()) {
         $inputStream = $taskZip.GetEntry($entry.Key).Open()
@@ -537,7 +538,7 @@ foreach ($taskDirectory in @('tools', 'host', 'distribution')) {
     [IO.Directory]::CreateDirectory((Join-Path $taskFixture $taskDirectory)) | Out-Null
 }
 foreach ($taskFile in @('tools/package.ps1', 'tools/package-identity.ps1', 'tools/local-core.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json', 'host/frayxel-lock.json',
-    'host/frayxel-source-lock.json', 'host/frayxel-device-identity.patch', 'tools/frayxel-build-identity.ps1', 'tools/build-frayxel-source.ps1',
+    'host/frayxel-source-lock.json', 'host/frayxel-device-identity.patch', 'host/frayxel-hud-protection.patch', 'tools/frayxel-build-identity.ps1', 'tools/build-frayxel-source.ps1',
     'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $taskRoot $taskFile) -Destination (Join-Path $taskFixture $taskFile)
 }

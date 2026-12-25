@@ -1,0 +1,87 @@
+--- a/frayxel/midpoint.hlsl
++++ b/frayxel/midpoint.hlsl
+@@ -688,6 +688,7 @@
+     float4 f0;
+     float4 f1;
+     float3 rgb;
++    float2 samplePos;
+     float2 opposite;
+ };
+ 
+@@ -753,6 +754,7 @@
+ #else
+     c.opposite = 2 * p - samplePos;
+ #endif
++    c.samplePos = samplePos;
+     c.rgb = colorAt(samplePos, reverse);
+ #ifdef FX_HALF_FLOW
+     // Only the pure-flow composer consumes these candidates.
+@@ -871,6 +873,47 @@
+ }
+ #endif
+ 
++// Fixed game HUD is often already baked into both endpoints. Protect
++// screen-space edges rather than only near-white and saturated ink, and
++// suppress the same ink when the motion field transports it elsewhere.
++// Compare in a bounded perceptual domain, including PQ code and scRGB.
++float3 hudSample(int2 p, bool reverse) {
++    p = clamp(p, int2(0, 0), int2(size) - 1);
++    float3 value = reverse ? imageB[p].rgb : imageA[p].rgb;
++#ifdef FX_HDR
++    if (!isPQ()) value = contrast(value);
++#endif
++    return value;
++}
++
++float hudMagnitude(float3 v) {
++    v = abs(v);
++    return max(v.r, max(v.g, v.b));
++}
++
++float hudEdge(float2 position) {
++    if (outside(position)) return 0;
++    int2 p = int2(round(position));
++    float3 centerA = hudSample(p, false), centerB = hudSample(p, true);
++    float temporal = hudMagnitude(centerA - centerB);
++    // Stable contrast edges survive the pan even over translucent UI.
++    // A large unwarped color mismatch is evidence against fixed ink.
++    [branch] if (temporal > 0.12) return 0;
++    float evidence = 0;
++    [unroll] for (int axis = 0; axis < 4; ++axis) {
++        int2 offset = axis == 0 ? int2(1,0) : axis == 1 ? int2(-1,0) :
++                      axis == 2 ? int2(0,1) : int2(0,-1);
++        float3 edgeA = centerA - hudSample(p + offset, false);
++        float3 edgeB = centerB - hudSample(p + offset, true);
++        // Same position, same direction, and similar spatial edge in both
++        // source images. A single matching pixel is not sufficient.
++        float strength = min(hudMagnitude(edgeA), hudMagnitude(edgeB));
++        float disagreement = hudMagnitude(edgeA - edgeB);
++        evidence = max(evidence, strength - 1.4 * disagreement - 0.65 * temporal);
++    }
++    return saturate((evidence - 0.045) * 12.0);
++}
++
+ float2 candidates(uint2 p, out Candidate a, out Candidate b, out float3 raw) {
+     a = warp(p, false);
+     b = warp(p, true);
+@@ -1015,6 +1058,20 @@
+         rgb = a.rgb * alpha.x + b.rgb * alpha.y + raw * alpha.z;
+     }
+ #endif
++    // Restrict the additional classification to pixels whose interpolated
++    // result differs from the stationary color; stationary scenes and
++    // correctly warped colors keep their original result.
++    float moved = max(length(a.samplePos - id), length(b.samplePos - id));
++    [branch] if (moved > 1.0 && difference(rgb, raw) > 0.025) {
++        float fixedInk = hudEdge(id);
++        float ghostA = length(a.samplePos - id) > 1.0 ? hudEdge(a.samplePos) : 0;
++        float ghostB = length(b.samplePos - id) > 1.0 ? hudEdge(b.samplePos) : 0;
++        // Prefer the uncontaminated trajectory. If both carry displaced
++        // fixed ink, the local endpoints are the remaining direct evidence.
++        float3 withoutGhost = lerp(lerp(rgb, b.rgb, ghostA), a.rgb, ghostB * (1 - ghostA));
++        withoutGhost = lerp(withoutGhost, raw, min(ghostA, ghostB));
++        rgb = lerp(withoutGhost, raw, fixedInk);
++    }
+ #ifdef FX_HDR
+     rgb = outputCode(rgb);
+ #endif

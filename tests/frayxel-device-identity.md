@@ -6,7 +6,7 @@ can expose a different D3D12 device COM face than the native evaluation list
 and queue of the same real device.
 
 The active MIT Frayxel source is locked by file hashes in
-`host/frayxel-source-lock.json`. Historical 0.8.1 is retained as `host/frayxel-source-0.8.1-lock.json`; use `build-frayxel-source.ps1 -Historical081` to reproduce the earlier data. The small `host/frayxel-device-identity.patch`
+`host/frayxel-source-lock.json`. Historical 0.8.1 and pre-HUD 0.8.3 source locks remain available; use `build-frayxel-source.ps1 -Historical081` or `-Historical083` for the corresponding comparison. The active shader bundle additionally applies the pinned HUD patch. The small `host/frayxel-device-identity.patch`
 keeps the original identical-pointer fast path. On mismatch it checks the
 canonical COM IUnknown identity of the underlying device, using the host's
 explicit ReShade base-interface contract when available. There is no

@@ -27,6 +27,7 @@ if ($manifest.schema -cne 'nexus-frayxel-source-variant/1' -or
     $manifest.sourceCommit -cne $inputs.revision -or
     $manifest.sdkVersion -cne $inputs.version -or $manifest.variant -cne $inputs.variant -or
     $manifest.sourceLock.sha256 -ine $inputs.sourceLockSha256 -or $manifest.patch.sha256 -ine $inputs.patchSha256 -or
+    $manifest.hudPatch.sha256 -ine $inputs.hudPatchSha256 -or
     $manifest.variantDll.sha256 -ine (Get-FileHash -LiteralPath $manifest.variantDll.path).Hash) {
     throw 'Frayxel compatibility source build returned unexpected provenance.'
 }

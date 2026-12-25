@@ -4,8 +4,9 @@
 Rebuilds the locked Frayxel D3D12 source and its device-identity compatibility variant.
 .DESCRIPTION
 Fetches only locked immutable source files, verifies every input, builds the
-unmodified target, and reuses the exact shader bundle for the audited device
-identity patch. Retains separate DLLs and a source/tool/build manifest.
+unmodified target, then applies the audited device identity patch and, for
+the active version, the baked HUD shader fix. Retains separate DLLs and a
+source/tool/build manifest (including both actual shader bundle digests).
 Does not overwrite official SDK, game files or packaging inputs. Different
 compiler versions/build paths need not produce identical PE bytes.
 #>
@@ -14,14 +15,18 @@ param(
     [string]$ToolRoot = '.local/shader-tools',
     [string]$OutputDirectory = "tmp/frayxel-source-$([guid]::NewGuid().ToString('N'))",
     [ValidateRange(1,16)][int]$Parallel = 4,
-    [switch]$Historical081
+    [switch]$Historical081,
+    [switch]$Historical083
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
-$lockPath = Join-Path $root $(if ($Historical081) { 'host/frayxel-source-0.8.1-lock.json' } else { 'host/frayxel-source-lock.json' })
+if ($Historical081 -and $Historical083) { throw 'Choose only one historical source lock.' }
+$lockPath = Join-Path $root $(if ($Historical081) { 'host/frayxel-source-0.8.1-lock.json' }
+    elseif ($Historical083) { 'host/frayxel-source-0.8.3-lock.json' } else { 'host/frayxel-source-lock.json' })
 $patchPath = Join-Path $root 'host/frayxel-device-identity.patch'
+$hudPatchPath = Join-Path $root 'host/frayxel-hud-protection.patch'
 $lock = Get-Content -Raw -LiteralPath $lockPath | ConvertFrom-Json
 if ($lock.schema -ne 1 -or $lock.sourceCommit -notmatch '^[a-f0-9]{40}$' -or
     $lock.repository -cne 'https://github.com/shiquc/Frayxel-Frame-Generation') {
@@ -31,6 +36,8 @@ function Assert-Hash([string]$Path, [string]$Expected) {
     if ((Get-FileHash -LiteralPath $Path).Hash -ine $Expected) { throw "Source/tool hash mismatch: $Path" }
 }
 Assert-Hash $patchPath $lock.patchSha256
+$applyHud = !$Historical081 -and !$Historical083
+if ($applyHud) { Assert-Hash $hudPatchPath $lock.hudPatchSha256 }
 $toolDirectory = Resolve-NexusProjectPath -Root $root -Path $ToolRoot
 foreach ($tool in $lock.compiler.tools) { Assert-Hash (Join-Path $toolDirectory $tool.file) $tool.sha256 }
 $dxc = Join-Path $toolDirectory 'dxc.exe'
@@ -93,26 +100,41 @@ try {
     $bundle = Join-Path $build 'experiments/native_sdr/dxil.h'
     $bundleIdentity = Identity $bundle
 
-    # Apply exactly the one locked context diff. Refuse an ambiguous or
-    # changed preimage instead of trying to adapt the hunk silently.
-    $lines = Get-Content -LiteralPath $patchPath
-    if (@($lines | Where-Object { $_ -match '^@@ ' }).Count -ne 1 -or
-        $lines[0] -cne '--- a/native/d3d12.cpp' -or $lines[1] -cne '+++ b/native/d3d12.cpp') {
-        throw 'Unexpected source compatibility patch shape.'
+    # The source file itself already passed the immutable file hash.
+    # Refuse a changed or ambiguous preimage for each exact, known-path hunk.
+    function Apply-LockedPatch([string]$Patch,[string]$Relative) {
+        $lines = Get-Content -LiteralPath $Patch
+        if ($lines[0] -cne "--- a/$Relative" -or $lines[1] -cne "+++ b/$Relative") {
+            throw "Unexpected source patch path: $Relative"
+        }
+        $starts = @(for ($i=2; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^@@ ') { $i } })
+        if (!$starts.Count -or $starts[0] -ne 2) { throw 'Unexpected source patch shape.' }
+        $path = Join-Path $src $Relative
+        $text = [IO.File]::ReadAllText($path)
+        for ($i=0; $i -lt $starts.Count; $i++) {
+            $end = $(if ($i+1 -lt $starts.Count) { $starts[$i+1] } else { $lines.Count })
+            $hunk = @($lines[($starts[$i]+1)..($end-1)])
+            if (@($hunk | Where-Object { $_ -notmatch '^[ +\-]' }).Count) { throw 'Unexpected patch line.' }
+            $old = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('-') } |
+                ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
+            $new = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('+') } |
+                ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
+            if (!$text.Contains($old) -or $text.IndexOf($old) -ne $text.LastIndexOf($old)) {
+                throw "Locked hunk no longer matches exactly: $Relative"
+            }
+            $text = $text.Replace($old,$new)
+        }
+        [IO.File]::WriteAllText($path,$text,[Text.UTF8Encoding]::new($false))
+        return (Identity $path)
     }
-    $hunk = @($lines | Select-Object -Skip 3)
-    $old = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('-') } |
-        ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
-    $new = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('+') } |
-        ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
-    $path = Join-Path $src 'native/d3d12.cpp'
-    $text = [IO.File]::ReadAllText($path)
-    if (!$text.Contains($old) -or $text.IndexOf($old) -ne $text.LastIndexOf($old)) {
-        throw 'The locked compatibility hunk no longer matches its source exactly.'
-    }
-    [IO.File]::WriteAllText($path,$text.Replace($old,$new),[Text.UTF8Encoding]::new($false))
+    $patched = Apply-LockedPatch $patchPath 'native/d3d12.cpp'
+    if ($applyHud) { $patchedHud = Apply-LockedPatch $hudPatchPath 'frayxel/midpoint.hlsl' }
     Invoke-CMake $compile 'compat.log'
-    Assert-Hash $bundle $bundleIdentity.sha256
+    $variantBundle = Identity $bundle
+    if (($applyHud -and $variantBundle.sha256 -eq $bundleIdentity.sha256) -or
+        (!$applyHud -and $variantBundle.sha256 -ne $bundleIdentity.sha256)) {
+        throw 'Unexpected shader bundle result after the locked source changes.'
+    }
     $variantDir = Join-Path $out 'compat'
     [void][IO.Directory]::CreateDirectory($variantDir)
     $variant = Join-Path $variantDir 'frayxel_d3d12.dll'
@@ -129,8 +151,9 @@ try {
         patch=(Identity $patchPath)
         sourceDll=$originId
         variantDll=$variantId
-        shaderBundle=$bundleIdentity
-        patchedSource=(Identity $path)
+        shaderBundle=$variantBundle
+        originalShaderBundle=$bundleIdentity
+        patchedSource=$patched
         buildEvidence=@((Identity (Join-Path $out 'configure.log')),(Identity (Join-Path $out 'original.log')),
             (Identity (Join-Path $out 'compat.log')))
         compiler=[ordered]@{
@@ -141,6 +164,10 @@ try {
             configure=$configure
             compile=$compile
         }
+    }
+    if ($applyHud) {
+        $manifest.hudPatch = Identity $hudPatchPath
+        $manifest.patchedHud = $patchedHud
     }
     $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $out 'manifest.json') -Encoding UTF8
     Write-Output (Join-Path $out 'manifest.json')

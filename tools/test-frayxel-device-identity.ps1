@@ -22,7 +22,7 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'tests/test-support.ps1')
 $manifestPath=Resolve-NexusProjectPath -Root $root -Path $Manifest
 $manifestData=Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
-$lockPaths = @('host/frayxel-source-lock.json','host/frayxel-source-0.8.1-lock.json')
+$lockPaths = @('host/frayxel-source-lock.json','host/frayxel-source-0.8.1-lock.json','host/frayxel-source-0.8.3-lock.json')
 $matching = @($lockPaths | ForEach-Object {
     $p=Join-Path $root $_
     if ((Get-FileHash -LiteralPath $p).Hash -ieq $manifestData.sourceLock.sha256) {
@@ -39,7 +39,12 @@ if ($manifestData.schema -cnotin @('nexus-frayxel-sdk081-source-variant/1','nexu
     $manifestData.sourceDll.sha256 -eq $manifestData.variantDll.sha256) {
     throw 'Unexpected source/compatibility build manifest.'
 }
-foreach ($entry in @($manifestData.sourceDll,$manifestData.variantDll,$manifestData.patch) + @($manifestData.buildEvidence)) {
+$hudEntries = @()
+if ($sourceLock.hudPatchSha256) {
+    if ($manifestData.hudPatch.sha256 -ine $sourceLock.hudPatchSha256) { throw 'Unexpected HUD patch receipt.' }
+    $hudEntries = @($manifestData.hudPatch,$manifestData.patchedHud)
+}
+foreach ($entry in @($manifestData.sourceDll,$manifestData.variantDll,$manifestData.patch) + @($manifestData.buildEvidence) + $hudEntries) {
     $p=Resolve-NexusProjectPath -Root $root -Path $entry.path
     if ((Get-FileHash -LiteralPath $p).Hash -ine $entry.sha256) { throw "Manifest input changed: $p" }
 }
