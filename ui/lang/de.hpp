@@ -2877,6 +2877,7 @@ inline constexpr Translation kDe[] = {
     {"No extra FPS cap", "Kein zusätzliches FPS-Limit"},
     {"Supported frame generation", "Unterstützte Frame Generation"},
     {"Enable optical flow estimation to use this frame generation path.", "Aktiviere die optische Flussschätzung für diesen Frame-Generation-Pfad."},
+    {"Keep current driver cap and stop managing", "Aktuelles Treiberlimit beibehalten und Verwaltung beenden"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

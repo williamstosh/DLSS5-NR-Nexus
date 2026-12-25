@@ -215,16 +215,18 @@ inline void DrawManagement(bool selected) {
   }
   ImGui::BeginDisabled(state.Busy());
   if (managed.status == Status::SHARED) {
-    if (ImGui::SmallButton(std::format("{}###approve_shared_drs", Tr("Take over this shared profile")).c_str()))
+    if (ActionButton(Tr("Take over this shared profile"), "approve_shared_drs"))
       state.QueueManagement(takeover::Action::APPROVE_SHARED);
   } else if (managed.status == Status::DISABLED || managed.status == Status::CONFLICT
       || managed.status == Status::FAILED || managed.status == Status::REFLEX_FAILED || managed.status == Status::UNSUPPORTED_CAP) {
-    if (selected && ImGui::SmallButton(std::format("{}###takeover_drs", Tr("Enable automatic FPS limit management")).c_str()))
+    if (selected && ActionButton(Tr("Enable automatic FPS limit management"), "takeover_drs"))
       state.QueueManagement(takeover::Action::ENABLE);
   }
   if (managed.enabled && managed.status != Status::UNKNOWN) {
-    if (ImGui::SmallButton(std::format("{}###restore_drs", Tr("Stop managing and restore driver cap")).c_str()))
+    if (ActionButton(Tr("Stop managing and restore driver cap"), "restore_drs"))
       state.QueueManagement(takeover::Action::DISABLE);
+    if (managed.owned && ActionButton(Tr("Keep current driver cap and stop managing"), "release_drs"))
+      state.QueueManagement(takeover::Action::RELEASE);
   }
   ImGui::EndDisabled();
 }

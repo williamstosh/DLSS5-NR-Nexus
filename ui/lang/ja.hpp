@@ -2877,6 +2877,7 @@ inline constexpr Translation kJa[] = {
     {"No extra FPS cap", "追加の FPS 上限なし"},
     {"Supported frame generation", "対応するフレーム生成"},
     {"Enable optical flow estimation to use this frame generation path.", "このフレーム生成経路を使用するには、オプティカルフロー推定を有効にしてください。"},
+    {"Keep current driver cap and stop managing", "現在のドライバー上限を維持して管理を停止する"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

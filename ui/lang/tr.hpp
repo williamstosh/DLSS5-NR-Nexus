@@ -2877,6 +2877,7 @@ inline constexpr Translation kTr[] = {
     {"No extra FPS cap", "Ek FPS sınırı yok"},
     {"Supported frame generation", "Desteklenen kare oluşturma"},
     {"Enable optical flow estimation to use this frame generation path.", "Bu kare oluşturma yolunu kullanmak için optik akış tahminini etkinleştirin."},
+    {"Keep current driver cap and stop managing", "Geçerli sürücü sınırını koru ve yönetimi durdur"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

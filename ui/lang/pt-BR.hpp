@@ -2877,6 +2877,7 @@ inline constexpr Translation kPtBr[] = {
     {"No extra FPS cap", "Sem limite adicional de FPS"},
     {"Supported frame generation", "Geração de quadros compatível"},
     {"Enable optical flow estimation to use this frame generation path.", "Ative a estimativa de fluxo óptico para usar esta rota de geração de quadros."},
+    {"Keep current driver cap and stop managing", "Manter o limite atual do driver e parar o gerenciamento"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

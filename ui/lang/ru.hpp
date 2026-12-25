@@ -2877,6 +2877,7 @@ inline constexpr Translation kRu[] = {
     {"No extra FPS cap", "Нет дополнительного ограничения FPS"},
     {"Supported frame generation", "Поддерживаемая генерация кадров"},
     {"Enable optical flow estimation to use this frame generation path.", "Включите оценку оптического потока для этого режима генерации кадров."},
+    {"Keep current driver cap and stop managing", "Сохранить текущее ограничение драйвера и прекратить управление"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

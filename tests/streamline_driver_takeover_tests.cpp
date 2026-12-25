@@ -128,8 +128,16 @@ int main() {
   check(step().status == take::Status::CONFLICT && writes == refusal_writes + 1,
         "changed association identity relinquishes even if value stays Off");
   request.action = take::Action::ENABLE;
+  profile.game_only = true;
+  profile.fps = {90, false, 0};
+  check(step().owned, "retake current game-only profile");
+  const auto release_writes = writes;
+  request.action = take::Action::RELEASE;
+  check(step().status == take::Status::DISABLED && profile.fps.value == 0 && writes == release_writes,
+        "explicit handoff retains the same Off setting without restoring");
+  request.action = take::Action::ENABLE;
   profile.status = -3;
-  check(step().status == take::Status::FAILED && writes == refusal_writes + 1,
+  check(step().status == take::Status::FAILED && writes == release_writes,
         "unavailable DRS does not claim effective Off");
   profile.status = 0;
 

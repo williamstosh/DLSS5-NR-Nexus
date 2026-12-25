@@ -2877,6 +2877,7 @@ inline constexpr Translation kSl[] = {
     {"No extra FPS cap", "Brez dodatne omejitve FPS"},
     {"Supported frame generation", "Podprto ustvarjanje sličic"},
     {"Enable optical flow estimation to use this frame generation path.", "Omogočite ocenjevanje optičnega toka za to pot ustvarjanja sličic."},
+    {"Keep current driver cap and stop managing", "Ohrani trenutno omejitev gonilnika in ustavi upravljanje"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

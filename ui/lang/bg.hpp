@@ -2877,6 +2877,7 @@ inline constexpr Translation kBg[] = {
     {"No extra FPS cap", "Без допълнително FPS ограничение"},
     {"Supported frame generation", "Поддържано генериране на кадри"},
     {"Enable optical flow estimation to use this frame generation path.", "Включете оценката на оптичния поток, за да използвате този режим за генериране на кадри."},
+    {"Keep current driver cap and stop managing", "Запази текущото ограничение на драйвера и спри управлението"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

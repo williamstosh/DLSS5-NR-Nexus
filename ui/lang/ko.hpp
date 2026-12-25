@@ -2877,6 +2877,7 @@ inline constexpr Translation kKo[] = {
     {"No extra FPS cap", "추가 FPS 제한 없음"},
     {"Supported frame generation", "지원되는 프레임 생성"},
     {"Enable optical flow estimation to use this frame generation path.", "이 프레임 생성 경로를 사용하려면 광학 흐름 추정을 켜세요."},
+    {"Keep current driver cap and stop managing", "현재 드라이버 제한 유지 및 관리 중지"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

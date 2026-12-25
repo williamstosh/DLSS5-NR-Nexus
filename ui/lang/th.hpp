@@ -2877,6 +2877,7 @@ inline constexpr Translation kTh[] = {
     {"No extra FPS cap", "ไม่มีขีดจำกัด FPS เพิ่มเติม"},
     {"Supported frame generation", "การสร้างเฟรมที่รองรับ"},
     {"Enable optical flow estimation to use this frame generation path.", "เปิดการประมาณการไหลเชิงแสงเพื่อใช้เส้นทางสร้างเฟรมนี้"},
+    {"Keep current driver cap and stop managing", "เก็บขีดจำกัดไดรเวอร์ปัจจุบันและหยุดจัดการ"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

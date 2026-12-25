@@ -2888,6 +2888,7 @@ inline constexpr Translation kZhHans[] = {
     {"No extra FPS cap", "未设置额外限帧"},
     {"Supported frame generation", "支持的补帧路径"},
     {"Enable optical flow estimation to use this frame generation path.", "开启光流估算以使用此补帧路径。"},
+    {"Keep current driver cap and stop managing", "保留当前驱动限帧并停止接管"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

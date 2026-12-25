@@ -2877,6 +2877,7 @@ inline constexpr Translation kIt[] = {
     {"No extra FPS cap", "Nessun limite FPS aggiuntivo"},
     {"Supported frame generation", "Generazione dei fotogrammi supportata"},
     {"Enable optical flow estimation to use this frame generation path.", "Attiva la stima del flusso ottico per usare questo percorso di generazione dei fotogrammi."},
+    {"Keep current driver cap and stop managing", "Mantieni il limite attuale del driver e interrompi la gestione"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

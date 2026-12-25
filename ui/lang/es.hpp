@@ -2877,6 +2877,7 @@ inline constexpr Translation kEs[] = {
     {"No extra FPS cap", "Sin límite adicional de FPS"},
     {"Supported frame generation", "Generación de fotogramas compatible"},
     {"Enable optical flow estimation to use this frame generation path.", "Activa la estimación del flujo óptico para usar esta ruta de generación de fotogramas."},
+    {"Keep current driver cap and stop managing", "Conservar el límite actual del controlador y dejar de gestionarlo"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

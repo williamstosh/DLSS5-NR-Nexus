@@ -15,7 +15,7 @@ namespace renodx::addons::dlss5::streamline_driver_takeover {
 namespace drs = driver_game_settings;
 enum class Phase : uint32_t { EMPTY, PREPARED, MANAGED, OBSERVED_OFF, DISABLED, CONFLICT, REFLEX_FAILED };
 enum class Status { UNKNOWN, WAITING, READY, RESTART, SHARED, UNSUPPORTED_CAP, CONFLICT, FAILED, DISABLED, REFLEX_FAILED };
-enum class Action { TICK, ENABLE, DISABLE, APPROVE_SHARED, EDIT_REFLEX };
+enum class Action { TICK, ENABLE, DISABLE, APPROVE_SHARED, EDIT_REFLEX, RELEASE };
 struct Request {
   bool route_selected = false;
   bool active = false;
@@ -139,6 +139,13 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
                   .error = error, .applications = current.applications, .profile_identity = current.identity};
   };
   const auto fail = [&](int code = -1) { return response(Status::FAILED, code); };
+  if (request.action == Action::RELEASE) {
+    // A later write of the exact same Off value is indistinguishable from our
+    // receipt. A player can explicitly relinquish ownership without restoring.
+    record.phase = Phase::DISABLED;
+    record.migrated_fps = 0;
+    return store(record) ? response(Status::DISABLED) : fail();
+  }
   const bool retry = request.action == Action::ENABLE || request.action == Action::APPROVE_SHARED;
   const bool same_owner = ManagedOff(record, current);
   const bool pending = record.phase == Phase::PREPARED;
