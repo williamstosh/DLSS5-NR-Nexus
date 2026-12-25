@@ -183,6 +183,9 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   if (!std::isfinite(number) || number < rule.minimum || number > rule.maximum) {
     return false;
   }
+  if (key == "NRHdrPeakNits") {
+    return std::floor(number) == number && hdr::ValidPeakOverride(static_cast<uint32_t>(number));
+  }
   if (IsHotkeyBindingField(key)) {
     return number == 0
         || (std::floor(number) == number && ui::hotkey::ValidBinding(static_cast<uint32_t>(number)));
@@ -1275,6 +1278,7 @@ inline std::string PreviewValue(const presets::FieldRule* rule, const Json& valu
       const auto number = value.get<uint32_t>();
       if (key == kSetHdrBackend.key) return ui::Tr(kHdrBackends[number]);
       if (key == kSetHdrOutput.key) return ui::Tr(kHdrOutputs[number - 1]);
+      if (key == kSetHdrPeakNits.key && number == 0) return ui::Tr("Auto");
       if (key == kSetHdrPeakNits.key || key == kSetHdrPaperWhite.key) return std::to_string(number) + " nit";
       return std::to_string(number) + "%";
     }

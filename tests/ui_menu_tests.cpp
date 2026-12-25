@@ -556,19 +556,40 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
             "TrueHDR honors the model peak limit without changing the game's saved target or NR profile");
       runtime::kSetHdrBackend.Commit(2.f);
       runtime::kSetHdrBackend.Commit(4.f);
-      runtime::kSetHdrPeakNits.Commit(0.f);
+      runtime::kSetHdrPeakNits.Commit(399.f);
       check(hdr::ReadSettings().backend == hdr::Backend::HANS && runtime::kSetHdrPeakNits.Displayed() == 3200.f,
             "switching back to RenoFX restores the saved target and rejects invalid controls");
+      runtime::kSetHdrPeakNits.Commit(0.f);
+      check(hdr::peak_nits == 0u && hdr::ReadSettings().peak_nits == hdr::FALLBACK_PEAK_NITS,
+            "Restore Auto; absent detected and RHI brightness uses labeled fallback.");
+      const auto display = hdr::DisplayBrightness{.peak_nits = 740, .hdr_active = true};
+      check(hdr::ReadSettings(display).peak_nits == 740u
+                && hdr::ResolvePeak(display, hdr::Backend::HANS).source == hdr::PeakSource::DISPLAY,
+            "Auto uses the active display's effective HDR peak.");
+      load_theme_case((section + "UiTheme=cyber_neon\nNRHdrPeakNits=0\nNRHdrRhiPeakNits=850\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(hdr::rhi_peak_nits == 850u && hdr::ReadSettings(display).peak_nits == 850u
+                && hdr::ResolvePeak(display, hdr::Backend::HANS).source == hdr::PeakSource::RHI
+                && !adapter::Capture(presets::Scope::FULL, Json::object()).settings.contains(hdr::RHI_PEAK_KEY),
+            "RHI configured peak overrides detection without entering shared presets.");
+      runtime::kSetHdrPeakNits.Commit(900.f);
+      check(hdr::ReadSettings(display).peak_nits == 900u
+                && hdr::ResolvePeak(display, hdr::Backend::HANS).source == hdr::PeakSource::MANUAL,
+            "Nexus manual override always wins over RHI global value.");
+      runtime::kSetHdrPeakNits.Commit(0.f);
+      check(hdr::ReadSettings(display).peak_nits == 850u, "Restore Auto honors the RHI value again.");
+      check(adapter::PreviewValue(presets::FindRule("NRHdrPeakNits"), 0u) == ui::Tr("Auto")
+                && !adapter::ValidateValue(*presets::FindRule("NRHdrPeakNits"), 399u),
+            "Preset Auto sentinel and range validation remain consistent.");
       check(adapter::PreviewValue(presets::FindRule("NRHdrBackend"), 2u) == ui::Tr("RenoFX + HAnS")
                 && adapter::PreviewValue(presets::FindRule("NRHdrOutput"), 2u) == ui::Tr("scRGB")
                 && adapter::PreviewValue(presets::FindRule("NRHdrOutput"), 0u) == "0"
                 && adapter::PreviewValue(presets::FindRule("NRHdrPeakNits"), 3200u) == "3200 nit"
                 && adapter::PreviewValue(presets::FindRule("NRHdrHighlights"), 92u) == "92%",
             "HDR previews name the format and backend and leave invalid values visible");
-      load_theme_case((section + "UiTheme=cyber_neon\nNRHdrBackend=3x\nNRHdrOutput=0\nNRHdrPeakNits=4001\n"
+      load_theme_case((section + "UiTheme=cyber_neon\nNRHdrBackend=3x\nNRHdrOutput=0\nNRHdrPeakNits=4001\nNRHdrRhiPeakNits=399\n"
                          "NRHdrPaperWhite=79\nNRHdrHighlights=100.1\nNRHdrSaturation=201\n"
                          "NRHdrContrast=-1\nNRHdrHudProtection=101\n").c_str(), ui::ThemeId::CYBER_NEON);
-      check(defaults() && !hdr::Requested(), "invalid HDR preferences revert individually and never opt in");
+      check(defaults() && !hdr::Requested() && hdr::rhi_peak_nits == 0u, "invalid HDR preferences revert individually and never opt in");
       std::puts("PASS SDR to HDR settings, model limits and preset previews");
     }
     // Off and On build the same production loader and request mapping. These

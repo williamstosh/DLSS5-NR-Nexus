@@ -12,12 +12,42 @@ enum class Backend : uint32_t { OFF, RENOFX, HANS, TRUEHDR };
 enum class Encoding : uint32_t { HDR10 = 1, SCRGB = 2 };
 
 inline constexpr uint32_t DEFAULT_BACKEND = 0, DEFAULT_OUTPUT = 1;
-inline constexpr uint32_t DEFAULT_PEAK_NITS = 1000, DEFAULT_PAPER_WHITE_NITS = 203;
+inline constexpr uint32_t DEFAULT_PEAK_NITS = 0, DEFAULT_PAPER_WHITE_NITS = 203;
+inline constexpr uint32_t FALLBACK_PEAK_NITS = 1000;
 inline constexpr uint32_t DEFAULT_HIGHLIGHTS = 100, DEFAULT_SATURATION = 100, DEFAULT_CONTRAST = 100;
 inline constexpr uint32_t DEFAULT_HUD_PROTECTION = 50;
 
 inline std::atomic_uint32_t backend{DEFAULT_BACKEND}, output{DEFAULT_OUTPUT};
 inline std::atomic_uint32_t peak_nits{DEFAULT_PEAK_NITS}, paper_white_nits{DEFAULT_PAPER_WHITE_NITS};
+// An external installer owns this independent key. The player override wins.
+inline std::atomic_uint32_t rhi_peak_nits{0};
+inline constexpr char RHI_PEAK_KEY[] = "NRHdrRhiPeakNits";
+inline constexpr bool ValidPeakOverride(uint32_t nits) noexcept {
+  return nits == 0 || (nits >= 400 && nits <= 4000);
+}
+enum class PeakSource : uint8_t { FALLBACK, DISPLAY, RHI, MANUAL };
+struct DisplayBrightness {
+  uint32_t peak_nits = 0;
+  float fullscreen_nits = 0.f, minimum_nits = 0.f, sdr_white_nits = 0.f;
+  uint64_t monitor = 0;
+  bool hdr_active = false;
+  bool operator==(const DisplayBrightness&) const = default;
+};
+struct Peak {
+  uint32_t nits;
+  PeakSource source;
+};
+inline Peak ResolvePeak(const DisplayBrightness& display, Backend mode) noexcept {
+  const auto manual = peak_nits.load(std::memory_order_relaxed);
+  const auto rhi = rhi_peak_nits.load(std::memory_order_relaxed);
+  const auto source = manual && ValidPeakOverride(manual) ? PeakSource::MANUAL
+                      : rhi && ValidPeakOverride(rhi) ? PeakSource::RHI
+                      : display.hdr_active && display.peak_nits ? PeakSource::DISPLAY : PeakSource::FALLBACK;
+  const auto nits = source == PeakSource::MANUAL ? manual : source == PeakSource::RHI ? rhi
+                    : source == PeakSource::DISPLAY ? display.peak_nits : FALLBACK_PEAK_NITS;
+  return {std::clamp(nits, 400u, mode == Backend::TRUEHDR ? 2000u : 4000u), source};
+}
+
 inline std::atomic_uint32_t highlights{DEFAULT_HIGHLIGHTS}, saturation{DEFAULT_SATURATION}, contrast{DEFAULT_CONTRAST};
 inline std::atomic_uint32_t hud_protection{DEFAULT_HUD_PROTECTION};
 
@@ -33,12 +63,12 @@ struct Settings {
   bool operator==(const Settings&) const = default;
 };
 
-inline Settings ReadSettings() noexcept {
+inline Settings ReadSettings(const DisplayBrightness& display = {}) noexcept {
   const auto value = backend.load(std::memory_order_relaxed);
   const auto mode = (value <= static_cast<uint32_t>(Backend::TRUEHDR) ? static_cast<Backend>(value) : Backend::OFF);
   return {
       .backend = mode,
-      .peak_nits = std::clamp(peak_nits.load(std::memory_order_relaxed), 400u, mode == Backend::TRUEHDR ? 2000u : 4000u),
+      .peak_nits = ResolvePeak(display, mode).nits,
       .paper_white_nits = std::clamp(paper_white_nits.load(std::memory_order_relaxed), 80u, 400u),
       .highlights = (std::min)(highlights.load(std::memory_order_relaxed), 100u),
       .saturation = (std::min)(saturation.load(std::memory_order_relaxed), 200u),
@@ -59,6 +89,8 @@ struct Status {
   uint64_t scratch_bytes = 0;
   uint32_t sdk_result = 0;
   const char* reason = "not_attached";
+  DisplayBrightness display;
+  PeakSource peak_source = PeakSource::FALLBACK;
 };
 
 struct OutputStatus {

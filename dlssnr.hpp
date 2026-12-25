@@ -35307,7 +35307,7 @@ struct Setting {
     return b->load() ? 1.f : 0.f;
   }
   float Displayed() const {
-    if (u == &hdr::peak_nits) return static_cast<float>(hdr::ReadSettings().peak_nits);
+    if (u == &hdr::peak_nits) return static_cast<float>(hdr::ReadSettings(hdr::Snapshot().display).peak_nits);
     return displayed_fg_request ? displayed_fg_request->Value(key, Get()) : Get();
   }
   constexpr bool IsInteger() const noexcept { return u != nullptr || spatial_field != nullptr; }
@@ -35521,6 +35521,9 @@ struct Setting {
     if (u == &dlss_mfg_dynamic_target || u == &streamline_limit_fps) {
       return value == 0.f || (value >= 20.f && value <= 1000.f && std::floor(value) == value);
     }
+    if (u == &hdr::peak_nits || u == &hdr::rhi_peak_nits) {
+      return value == 0.f || (value >= 400.f && value <= 4000.f && std::floor(value) == value);
+    }
     if (u == &sr::preset || u == &dlss_sr_edit_mode || b == &sr::enabled || b == &sr::unified_ratio
         || u == &sr::video::mode || u == &sr::video::quality || u == &sr::video::strength || u == &sr::video::passes_before
         || u == &sr::video::vulkan_input_percent
@@ -35726,6 +35729,7 @@ inline constexpr bool IsDlssSrSetting(std::string_view key) noexcept {
 inline constexpr Setting kSetHdrBackend{"NRHdrBackend", &hdr::backend, hdr::DEFAULT_BACKEND, SettingEffect::kNone};
 inline constexpr Setting kSetHdrOutput{"NRHdrOutput", &hdr::output, hdr::DEFAULT_OUTPUT, SettingEffect::kNone};
 inline constexpr Setting kSetHdrPeakNits{"NRHdrPeakNits", &hdr::peak_nits, hdr::DEFAULT_PEAK_NITS, SettingEffect::kNone};
+inline constexpr Setting kSetHdrRhiPeakNits{hdr::RHI_PEAK_KEY, &hdr::rhi_peak_nits, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetHdrPaperWhite{
     "NRHdrPaperWhite", &hdr::paper_white_nits, hdr::DEFAULT_PAPER_WHITE_NITS, SettingEffect::kNone};
 inline constexpr Setting kSetHdrHighlights{"NRHdrHighlights", &hdr::highlights, hdr::DEFAULT_HIGHLIGHTS, SettingEffect::kNone};
@@ -38444,9 +38448,27 @@ inline void DrawHdrOutput(const ui::PanelText& text) {
   constexpr uint32_t formats[] = {static_cast<uint32_t>(hdr::Encoding::HDR10), static_cast<uint32_t>(hdr::Encoding::SCRGB)};
   ChoiceSetting(text, kSetHdrOutput, "HDR format", kHdrOutputs,
       "Some frame generation modes require HDR10.", {}, formats, true);
-  SliderSetting(text, kSetHdrPeakNits, "Peak brightness (nits)", 400.f,
-                requested == hdr::Backend::TRUEHDR ? 2000.f : 4000.f, "%.0f",
-                "Match your display's peak brightness. TrueHDR supports up to 2000 nits.");
+  const auto peak = hdr::ResolvePeak(status.display, requested);
+  {
+    ImGui::PushID("##hdr_peak_source");
+    constexpr const char* modes[] = {"Auto", "Manual"};
+    const int selected = hdr::peak_nits.load() ? 1 : 0;
+    ui::RowLabel("Peak brightness (nits)", nullptr, true);
+    const auto changed = ui::Segmented("##value", modes, 2, selected, nullptr, nullptr, nullptr, !text.modern);
+    if (changed >= 0 && changed != selected) {
+      kSetHdrPeakNits.Commit(changed == 0 ? 0.f : static_cast<float>(peak.nits));
+    }
+    ImGui::PopID();
+  }
+  if (hdr::peak_nits.load() != 0) {
+    SliderSetting(text, kSetHdrPeakNits, "Peak brightness (nits)", 400.f,
+                  requested == hdr::Backend::TRUEHDR ? 2000.f : 4000.f, "%.0f",
+                  "Match your display's peak brightness. TrueHDR supports up to 2000 nits.");
+  } else {
+    const char* source = peak.source == hdr::PeakSource::DISPLAY ? "Windows"
+                         : peak.source == hdr::PeakSource::RHI ? "RHI" : text.Tr("Default");
+    ImGui::TextWrapped("%u nit · %s", peak.nits, source);
+  }
   SliderSetting(text, kSetHdrPaperWhite, "SDR white (nits)", 80.f, 400.f, "%.0f",
                 "Adjust the brightness of ordinary white surfaces.");
   SliderSetting(text, kSetHdrHighlights, "Highlight boost", 0.f, 100.f, "%.0f%%",
@@ -45083,6 +45105,8 @@ inline void LoadConfiguration() {
   for (const auto* setting : kHdrSettings) {
     load_explicit_setting(setting);
   }
+  // RHI owns this separate configuration input, outside preset/reset groups.
+  load_explicit_setting(&kSetHdrRhiPeakNits);
   load_explicit_setting(&kSetIndependentFg);
   load_explicit_setting(&kSetFgInput);
   load_explicit_setting(&kSetNativeReflexToXeLL);
