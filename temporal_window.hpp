@@ -841,20 +841,27 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       renodx::utils::directx::NativeIdentity(reinterpret_cast<ID3D12Resource*>(color.handle))) : 0);
   const bool provider_consumer = provider_feed && provider_application_registration;
   uint32_t width = 0, height = 0;
+  DXGI_FORMAT application_format = DXGI_FORMAT_UNKNOWN;
   if (api == reshade::api::device_api::d3d12) {
     const auto desc = reinterpret_cast<ID3D12Resource*>(color.handle)->GetDesc();
     if (desc.Width > UINT32_MAX || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
     width = static_cast<uint32_t>(desc.Width);
     height = desc.Height;
+    application_format = desc.Format;
   } else {
     D3D11_TEXTURE2D_DESC desc{};
     reinterpret_cast<ID3D11Texture2D*>(color.handle)->GetDesc(&desc);
     width = desc.Width;
     height = desc.Height;
+    application_format = desc.Format;
   }
   if (width == 0 || height == 0) return;
   const auto source_size = temporal_dxgi::ReadSourceSize(frontend, width, height);
   const auto space = swapchain->get_color_space();
+  if (shared_dlss_mfg && !hdr_enabled) {
+    hdr_output::ObserveUnwrappedGameSource(reinterpret_cast<uintptr_t>(swapchain), output.generation,
+                                           space, application_format, width, height);
+  }
   const auto now = (application_started_ns != 0 ? application_started_ns : SteadyNowNs());
   if (api == reshade::api::device_api::d3d11) {
     auto* native = reinterpret_cast<ID3D11Device*>(queue->get_device()->get_native());

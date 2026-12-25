@@ -19,7 +19,49 @@ inline void Declined(hdr::State state, const char* reason) {
   auto& status = hdr::published;
   std::unique_lock lock(status.mutex);
   // A secondary window or a capability probe cannot replace a live output.
-  if (status.owner == nullptr) status.latest = {.state = state, .reason = reason};
+  if (status.owner == nullptr) {
+    status.unwrapped_source = 0;
+    status.unwrapped_generation = 0;
+    status.latest = {.state = state, .reason = reason};
+  }
+}
+
+// The native game presenter can declare HDR after factory creation. This
+// observes only compatible application-buffer formats, not the selected
+// Windows desktop mode or the game's requested configuration.
+inline void ObserveUnwrappedGameSource(uintptr_t source, uint64_t generation,
+                                      reshade::api::color_space space, DXGI_FORMAT format,
+                                      uint32_t width, uint32_t height) noexcept {
+  if (!hdr::Requested() || !source || !generation || !width || !height) return;
+  auto& status = hdr::published;
+  std::unique_lock lock(status.mutex, std::try_to_lock);
+  if (!lock || status.owner != nullptr) return;
+  const bool pq = space == reshade::api::color_space::hdr10_pq && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+  const bool scrgb = space == reshade::api::color_space::scrgb && format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+  const uint32_t encoding = pq ? static_cast<uint32_t>(hdr::Encoding::HDR10)
+                            : scrgb ? static_cast<uint32_t>(hdr::Encoding::SCRGB) : 0u;
+  const auto state = encoding ? hdr::State::NATIVE : hdr::State::NOT_ATTACHED;
+  const auto requested = hdr::output.load(std::memory_order_relaxed);
+  const auto reason = encoding ? "native_game_hdr_input"
+      : space == reshade::api::color_space::srgb ? "native_game_sdr_unattached" : "native_game_color_unconfirmed";
+  if (status.unwrapped_source == source && status.unwrapped_generation == generation
+      && status.latest.state == state && status.latest.output == encoding
+      && status.latest.requested_output == requested && status.latest.width == width
+      && status.latest.height == height && status.latest.reason == reason) return;
+  status.unwrapped_source = source;
+  status.unwrapped_generation = generation;
+  status.latest = {.state = state, .output = encoding, .requested_output = requested,
+                   .width = width, .height = height, .reason = reason};
+}
+
+inline void ForgetUnwrappedGameSource(uintptr_t source) noexcept {
+  if (!source) return;
+  auto& status = hdr::published;
+  std::unique_lock lock(status.mutex);
+  if (status.owner != nullptr || status.unwrapped_source != source) return;
+  status.unwrapped_source = 0;
+  status.unwrapped_generation = 0;
+  status.latest = {};
 }
 
 class Output final : public temporal_backend::HdrOutputDx12 {
@@ -244,6 +286,8 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     {
       std::unique_lock lock(published.mutex);
       published.owner = this;
+      published.unwrapped_source = 0;
+      published.unwrapped_generation = 0;
       published.latest = latest_;
     }
     if (logged_generation_ == generation_ && logged_state_ == latest_.state) return;

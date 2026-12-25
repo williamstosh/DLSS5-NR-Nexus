@@ -45671,6 +45671,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 // A surviving D3D12 Present stream with an active output keeps its device
 // state. The destroyed swapchain's own recordings still retire locally.
 inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  hdr_output::ForgetUnwrappedGameSource(reinterpret_cast<uintptr_t>(swapchain));
   auto* const device = (swapchain != nullptr ? swapchain->get_device() : nullptr);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (device != nullptr && device->get_api() == reshade::api::device_api::d3d11) {

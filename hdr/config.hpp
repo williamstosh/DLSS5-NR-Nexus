@@ -98,6 +98,10 @@ struct Status {
 struct OutputStatus {
   std::shared_mutex mutex;
   const void* owner = nullptr;
+  // Observed application swapchain identity; never dereferenced or treated as
+  // a conversion output owner. Generation distinguishes reused addresses.
+  uintptr_t unwrapped_source = 0;
+  uint64_t unwrapped_generation = 0;
   Status latest;
 };
 inline OutputStatus published;

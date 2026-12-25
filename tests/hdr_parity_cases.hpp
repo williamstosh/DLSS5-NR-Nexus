@@ -17,6 +17,7 @@ inline void Run(d3d12_test::Gpu* gpu) {
   namespace addon = renodx::addons::dlss5;
   namespace backend = addon::temporal_backend;
   namespace hdr = addon::hdr;
+  namespace hdr_output = addon::internal::hdr_output;
   using d3d12_test::Check;
   using DirectX::PackedVector::XMConvertHalfToFloat;
   using Microsoft::WRL::ComPtr;
@@ -103,11 +104,38 @@ inline void Run(d3d12_test::Gpu* gpu) {
     frame.input = native.Get();
     frame.color_space = target.color_space;
     Check(render(hdr::Backend::RENOFX, hdr::State::NATIVE, 7) == boost, "native HDR survives unchanged");
+    hdr_output::ObserveUnwrappedGameSource(3, 2, reshade::api::color_space::hdr10_pq,
+                                           DXGI_FORMAT_R10G10B10A2_UNORM, 3840, 2160);
+    Check(hdr::Snapshot().accepted == 1 && hdr::Snapshot().output == encoding,
+          "passive source cannot replace a real conversion owner or receipt");
     output.RetireBuffers();
     std::cout << "NR_RELEASE_PARITY sdr-hdr " << (pq ? "pq" : "scrgb") << " reference=" << code(reference)
               << " boost=" << code(boost) << " hans=" << code(hans) << " fallback=boost native=exact retry=once\n";
   }
   Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED, "retired output cannot leave stale HDR status");
+  hdr::backend = static_cast<uint32_t>(hdr::Backend::TRUEHDR);
+  hdr_output::ObserveUnwrappedGameSource(1, 1, reshade::api::color_space::hdr10_pq,
+                                         DXGI_FORMAT_R10G10B10A2_UNORM, 3840, 2160);
+  auto observed = hdr::Snapshot();
+  Check(observed.state == hdr::State::NATIVE && observed.output == 1 && observed.accepted == 0
+            && observed.backend == 0 && observed.width == 3840,
+        "declared native game PQ is pass-through, never a conversion receipt");
+  hdr_output::ObserveUnwrappedGameSource(1, 1, reshade::api::color_space::srgb,
+                                         DXGI_FORMAT_R10G10B10A2_UNORM, 3840, 2160);
+  Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED && hdr::Snapshot().output == 0,
+        "RGB10 alone does not establish HDR; game SDR remains unconverted");
+  hdr_output::ObserveUnwrappedGameSource(2, 3, reshade::api::color_space::scrgb,
+                                         DXGI_FORMAT_R16G16B16A16_FLOAT, 1920, 1080);
+  hdr_output::ForgetUnwrappedGameSource(1);
+  Check(hdr::Snapshot().state == hdr::State::NATIVE && hdr::Snapshot().output == 2,
+        "destroying another swapchain preserves the current declared native source");
+  hdr_output::ObserveUnwrappedGameSource(2, 4, reshade::api::color_space::hdr10_pq,
+                                         DXGI_FORMAT_R8G8B8A8_UNORM, 1920, 1080);
+  Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED && hdr::Snapshot().output == 0,
+        "incompatible PQ declaration does not establish an HDR surface");
+  hdr_output::ForgetUnwrappedGameSource(2);
+  Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED && hdr::Snapshot().width == 0,
+        "destroying the observed native swapchain clears its status");
 }
 
 }  // namespace hdr_parity_cases
