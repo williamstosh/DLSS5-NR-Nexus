@@ -765,7 +765,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
         NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
 #if defined(NR_NEXUS_DEV_CONTROL)
-    const auto describe = [](ID3D12Resource* resource, const std::optional<Region>& resolved,
+    const auto describe_geometry = [](ID3D12Resource* resource, const std::optional<Region>& resolved,
                              const std::array<const char*, 4>& keys, const NVSDK_NGX_Parameter* parameters) {
       std::ostringstream text;
       if (resource) {
@@ -846,9 +846,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       if (!geometry_reported) {
         geometry_reported = true;
         std::ostringstream evidence;
-        evidence << "native XeSS HUD input: B=" << describe(base,base_window,backbuffer_fields,parameters)
-                 << " H=" << describe(game_hudless,hudless_window,hudless_fields,parameters)
-                 << " A=" << describe(alpha,alpha_window,alpha_plane ? alpha_fields : ui_fields,parameters)
+        evidence << "native XeSS HUD input: B=" << describe_geometry(base,base_window,backbuffer_fields,parameters)
+                 << " H=" << describe_geometry(game_hudless,hudless_window,hudless_fields,parameters)
+                 << " A=" << describe_geometry(alpha,alpha_window,alpha_plane ? alpha_fields : ui_fields,parameters)
                  << " alpha_plane=" << alpha_plane << " regional=" << regional << " count=" << count;
         LogPresent(reshade::log::level::info,evidence.str());
       }
@@ -873,8 +873,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       static bool guide_geometry_reported = false;
       if (!std::exchange(guide_geometry_reported, true)) {
         std::ostringstream evidence;
-        evidence << "native XeSS guide input: M=" << describe(motion,motion_window,motion_fields,parameters)
-                 << " D=" << describe(depth,depth_window,depth_fields,parameters)
+        evidence << "native XeSS guide input: M=" << describe_geometry(motion,motion_window,motion_fields,parameters)
+                 << " D=" << describe_geometry(depth,depth_window,depth_fields,parameters)
                  << " regional=" << regional << " count=" << count;
         LogPresent(reshade::log::level::info,evidence.str());
       }
