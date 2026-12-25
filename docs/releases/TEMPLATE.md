@@ -3,6 +3,7 @@
 <!-- 复制为 v<version>.md，替换版本／前一 Tag，按本次规模填写；所有待填项须替换。 -->
 <!-- 英文完整区块在前，中文完整区块在后。每种语言保留版本亮点、验证情况、已知限制、安装说明四个必需章节；按需保留新增功能与改进、修复内容、贡献者三个可选章节，中英文对应；本版本有社区贡献时须保留贡献者章节。 -->
 <!-- 首发 Previous 为 none；不手填 Source、Full Changelog 或 References，生成器会统一追加 ## Source / 源码、## References / PR 与 Commit 记录。 -->
+<!-- Security Notice / 安全提醒 由 tools/get-release-notes.ps1 统一添加至发布页；正文无需重复填写。 -->
 <!-- Previous: vPREVIOUS -->
 <!-- 源文件使用标题跳转；发布生成器自动添加包含 Tag 的显式 name 锚点及对应 user-content- 跳转，避免 Releases 列表冲突。 -->
 
