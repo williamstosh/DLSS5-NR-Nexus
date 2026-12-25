@@ -31,6 +31,7 @@ inline nlohmann::json HdrModel(const hdr::Status& model) {
           {"internal_encoding", model.internal_encoding}, {"internal_format", model.internal_format}, {"output_format", model.output_format},
           {"input_encoding", model.input_encoding}, {"input_format", model.input_format}, {"input_color_space", model.input_color_space},
           {"input_sdr_transfer", model.input_sdr_transfer},
+          {"present_evidence", model.ordinal_receipt ? "dxgi_ordinal" : "hresult"},
           {"peak_nits", model.peak_nits}, {"paper_white_nits", model.paper_white_nits},
           {"peak_source", static_cast<unsigned>(model.peak_source)},
           {"display_monitor", model.display.monitor}, {"display_hdr_active", model.display.hdr_active},

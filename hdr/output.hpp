@@ -137,12 +137,13 @@ class Output final : public temporal_backend::HdrOutputDx12 {
 
  public:
   Output(ID3D12Device* device, sr::Api api, HdrTargetDx12 target,
-         HWND window = nullptr, hdr::DisplayBrightness display = {})
+         HWND window = nullptr, hdr::DisplayBrightness display = {}, bool ordinal_receipt = false)
       : device_(device), api_(api), target_(target), window_(window), brightness_(window, display) {
     hdr::external::attached_outputs.fetch_add(1, std::memory_order_relaxed);
     latest_.output = static_cast<uint32_t>(NativeEncoding(target.format, target.color_space));
     latest_.requested_output = latest_.output;  // Negotiated target, not a user preference.
     latest_.output_format = static_cast<uint32_t>(target.format);
+    latest_.ordinal_receipt = ordinal_receipt;
   }
 
   ~Output() {

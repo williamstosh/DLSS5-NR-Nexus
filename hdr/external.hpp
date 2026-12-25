@@ -99,6 +99,10 @@ constexpr void Apply(Receipt* frame, Effect effect, Encoding encoding) {
         && encoding == frame->sandwich_transfer && frame->before_sandwich == encoding
         ? encoding : Encoding::UNCONFIRMED;
     frame->sandwich_open = false;
+  } else if (effect == Effect::NONE) {
+    // An unknown later producer can invalidate a confirmed SDR final
+    // transfer. It is not by itself evidence of any HDR conversion.
+    if (IsSdr(frame->encoding)) frame->encoding = Encoding::UNCONFIRMED;
   } else if (!frame->sandwich_open) {
     frame->encoding = encoding == Encoding::NONE ? Encoding::UNCONFIRMED : encoding;
   }
@@ -135,9 +139,19 @@ inline void Technique(reshade::api::effect_runtime* runtime, reshade::api::effec
   runtime->get_technique_effect_name(technique, file);
   runtime->get_technique_name(technique, name);
   const auto effect = Identify(file, name);
-  if (effect == Effect::NONE) return;
   const auto source = Target(runtime, commands, view);
   if (!source.resource) return;
+  if (effect == Effect::NONE) {
+    // An original normalized application may still have its own SDR
+    // contract. This additional final-transfer check is for FP16 carriers.
+    if (runtime->get_device()->get_resource_view_desc(view).format != reshade::api::format::r16g16b16a16_float) return;
+    std::unique_lock lock(observations.mutex);
+    if (const auto it = observations.frames.find(runtime); it != observations.frames.end()
+        && !it->second.complete && it->second.commands == commands && it->second.source == source) {
+      Apply(&it->second, effect, Encoding::NONE);
+    }
+    return;
+  }
   using reshade::api::format;
   const auto fmt = runtime->get_device()->get_resource_view_desc(view).format;
   const auto surface = (fmt == format::r16g16b16a16_float ? Surface::FLOAT16
@@ -203,6 +217,17 @@ inline void Finish(reshade::api::effect_runtime* runtime, reshade::api::command_
     if (!source.resource || it->second.source != source || it->second.commands != commands) observations.frames.erase(it);
     else it->second.complete = true;
   }
+}
+
+constexpr bool NextPresentOrdinal(uint32_t before, uint32_t after) {
+  return after == before + 1u;
+}
+
+inline bool CompletedSdr(reshade::api::effect_runtime* runtime, Source source, reshade::api::command_list* commands) {
+  std::shared_lock lock(observations.mutex);
+  const auto it = observations.frames.find(runtime);
+  return it != observations.frames.end() && it->second.complete && it->second.source == source
+      && it->second.commands == commands && IsSdr(it->second.encoding);
 }
 
 inline void Forget(reshade::api::effect_runtime* runtime) {

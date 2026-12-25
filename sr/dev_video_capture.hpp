@@ -204,6 +204,10 @@ inline bool Save(const Job& job, uint64_t id, const std::filesystem::path& direc
   if (hdr_pair) {
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
+    if (job.hdr_frame.model.ordinal_receipt) {
+      meta["present_result"] = nullptr;
+      meta["present_evidence"] = "dxgi_ordinal";
+    }
     meta.update({{"model", HdrModel(job.hdr_frame.model)}, {"raw", raw}, {"qpc_frequency", frequency.QuadPart},
                  {"recorded_qpc", job.recorded_qpc.QuadPart}, {"presented_qpc", job.presented_qpc.QuadPart},
                  {"stage", "complete_base_before_fg"}});

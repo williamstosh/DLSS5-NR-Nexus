@@ -28992,6 +28992,7 @@ inline bool OwnsNr() noexcept {
 #include "sr/video_output.hpp"
 #include "hdr/output.hpp"
 #include "temporal_window.hpp"
+#include "hdr/existing_surface.hpp"
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
 #include "vulkan_path.hpp"
 
@@ -33989,6 +33990,7 @@ inline void OnInitEffectRuntime(reshade::api::effect_runtime* runtime) {
 inline void CancelDx12HostColor(reshade::api::swapchain* swapchain, reshade::api::effect_runtime* runtime = nullptr);
 
 inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
+  hdr_output::existing_surface::Retire(nullptr, runtime);
   if (ui::overlay_modifiers::window.load() != nullptr
       && ui::overlay_modifiers::window.load() == runtime->get_hwnd()) ui::overlay_modifiers::Track(nullptr);
   ObserveOrdinaryPresentEffects(runtime, false);
@@ -34297,7 +34299,8 @@ inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime)
   OnHostGuiOverlay(runtime);
 }
 
-inline void OnFinishPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain) {
+inline void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+  hdr_output::existing_surface::Finish(queue, swapchain);
   CancelDx12HostColor(swapchain);
   CancelLateBridgePresent(swapchain);
   const auto found = std::find_if(ordinary_present_event_attempts.rbegin(), ordinary_present_event_attempts.rend(),
@@ -45719,6 +45722,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 // A surviving D3D12 Present stream with an active output keeps its device
 // state. The destroyed swapchain's own recordings still retire locally.
 inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  hdr_output::existing_surface::Retire(swapchain);
   hdr_output::ForgetUnwrappedGameSource(reinterpret_cast<uintptr_t>(swapchain));
   auto* const device = (swapchain != nullptr ? swapchain->get_device() : nullptr);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -46377,7 +46381,14 @@ inline void RegisterReShadeCallbacks() {
            reshade::api::command_list* commands, reshade::api::resource_view view, reshade::api::resource_view srgb) {
         internal::GuardHook([&] { hdr::external::Technique(runtime, technique, commands, view, srgb); });
       });
-  reshade::register_event<reshade::addon_event::reshade_finish_effects>(hdr::external::Finish);
+  reshade::register_event<reshade::addon_event::reshade_finish_effects>(
+      +[](reshade::api::effect_runtime* runtime, reshade::api::command_list* commands,
+          reshade::api::resource_view view, reshade::api::resource_view srgb) {
+        internal::GuardHook([&] {
+          hdr::external::Finish(runtime, commands, view, srgb);
+          internal::hdr_output::existing_surface::Record(runtime, commands, view);
+        });
+      });
   reshade::register_event<reshade::addon_event::finish_present>(hdr::external::FinishPresent);
   reshade::register_event<reshade::addon_event::destroy_effect_runtime>(hdr::external::Forget);
   reshade::register_event<reshade::addon_event::init_effect_runtime>(+[](reshade::api::effect_runtime* runtime) {

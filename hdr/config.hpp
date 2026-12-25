@@ -111,6 +111,9 @@ struct Status {
   uint32_t input_encoding = 0, input_format = 0, input_color_space = UINT32_MAX;
   // 0 unknown/not SDR, 1 sRGB, 2 linear, 3 gamma 2.2, 4 BT.1886 (zero black).
   uint32_t input_sdr_transfer = 0;
+  // Existing game-owned surfaces expose accepted DXGI ordinals, not the
+  // HRESULT returned by the original Present call.
+  bool ordinal_receipt = false;
 };
 
 struct OutputStatus {
