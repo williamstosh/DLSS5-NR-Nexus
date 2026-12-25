@@ -11,7 +11,7 @@ namespace producer = temporal_backend::frayxel;
 namespace sl_output = temporal_backend::standalone_xefg::streamline;
 
 // Streamline documents this COM query specifically for third-party SDKs
-// which receive its proxies (Programming Guide §5.3). It queries the actual
+// which receive its proxies (Programming Guide 搂5.3). It queries the actual
 // object, not a guessed game/private interposer module. The returned base is
 // borrowed here from the caller's still-live face.
 inline IUnknown* NativeFace(IUnknown* object) noexcept {
@@ -83,12 +83,23 @@ constexpr bool FrameIdGap(uint64_t previous, uint64_t current) noexcept {
   return previous && current && current != previous + 1;
 }
 
+// Native NGX can expose a genuine independent game HUD. Keep the same
+// source snapshots until the actual evaluator lists have retired; the
+// generated result must never read a later phase's recycled game texture.
+struct HudSlot {
+  enum Input { CLEAN, ORIGINAL_B, ORIGINAL_H, ALPHA, INPUT_COUNT };
+  std::array<ComPtr<ID3D12Resource>, INPUT_COUNT> color;
+  std::array<ComPtr<ID3D12Resource>, 5> composed;
+};
+
 struct Group {
   output_framerate::OutputIdentity output;
   uint64_t epoch = 0, sequence = 0, frame_id = 0, real_ordinal = 0;
   const void* source = nullptr;
   native_game_xefg::Region base_region;
   ComPtr<ID3D12Resource> crop;
+  std::shared_ptr<HudSlot> hud;
+  bool hud_separate = false, alpha_plane = false;
   uint32_t count = 0, expected = 1;
   bool producing = false, generated = false, failed = false, reset = false, passthrough = false;
   FrameIntent intent;
@@ -112,6 +123,11 @@ struct Group {
     reset |= observed.ResetHistory() || frame_id_gap;
   }
 
+  void ObserveHudDomain(bool prior_history, bool prior_separate_hud) noexcept {
+    // Clean and baked endpoints are not compatible history pairs.
+    reset |= prior_history && prior_separate_hud != hud_separate;
+  }
+
   static bool Retired(void* context) noexcept {
     auto& group = *static_cast<Group*>(context);
     for (uint32_t i = 0; i < group.count; ++i) {
@@ -127,6 +143,8 @@ struct Session {
   uint64_t join_value = 0, real_ordinal = 0, history_frame_id = 0;
   ComPtr<ID3D12Resource> disable;
   std::array<ComPtr<ID3D12Resource>, 3> crops;
+  std::array<std::shared_ptr<HudSlot>, 3> hud_slots;
+  bool history_separate_hud = false;
   std::optional<native_game_xefg::Region> history_region;
   std::unique_ptr<producer::Stream> stream;
   std::shared_ptr<Group> current, pending;
@@ -160,6 +178,161 @@ struct Session {
     return true;
   }
 };
+
+inline void PrepareNativeHud(ID3D12GraphicsCommandList* list, Session& s, Group& group,
+    const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
+    ID3D12Resource* base, ID3D12Resource* interpolated, ID3D12Resource* real,
+    const native_game_xefg::Region& window) {
+  // The final B includes the game's UI. Real NGX H and A, if available,
+  // permit exact recomposition, including translucent ink over moving
+  // backgrounds. Use original B/H for the residual and the NR-edited
+  // H for generation, like the native XeSS path.
+  using namespace native_game_xefg;
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const auto src = base->GetDesc();
+  const auto compatible = [&](const D3D12_RESOURCE_DESC& desc) {
+    return SimpleTexture(desc) && temporal_backend::fg_ui_composition::FormatFamily(src.Format)
+        == temporal_backend::fg_ui_composition::FormatFamily(desc.Format);
+  };
+  const bool separate_real = real && !renodx::utils::directx::SameNativeObject(real, base);
+  const auto format = ConcreteResourceFormat(src.Format);
+  const bool texture_output = format == DXGI_FORMAT_R8G8B8A8_UNORM
+      || format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+  auto* clean = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_HUDLess);
+  auto* original_base = (prepared.original_backbuffer ? prepared.original_backbuffer.Get() : base);
+  auto* original_clean = (prepared.inputs[0].original ? prepared.inputs[0].original.Get() : clean);
+  constexpr std::array hudless_fields{NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX,
+      NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth,
+      NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight};
+  constexpr std::array ui_fields{NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX,
+      NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UISubrectWidth,
+      NVSDK_NGX_DLSSG_Parameter_UISubrectHeight};
+  constexpr std::array alpha_fields{NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX,
+      NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
+      NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
+  auto* alpha = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_UIAlpha);
+  const bool alpha_plane = alpha != nullptr;
+  if (!alpha) {
+    alpha = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_UI);
+  }
+  const auto clean_window = clean ? ColourRegion(parameters, clean->GetDesc(), src, window, hudless_fields) : std::nullopt;
+  const auto original_h = original_clean ? ColourRegion(parameters, original_clean->GetDesc(), src, window, hudless_fields) : std::nullopt;
+  const auto original_b = (prepared.original_backbuffer && prepared.backbuffer_region == window
+      ? Region{0, 0, window.width, window.height} : window);
+  const auto alpha_window = alpha ? ColourRegion(parameters, alpha->GetDesc(), src, window,
+                                                alpha_plane ? alpha_fields : ui_fields) : std::nullopt;
+  const auto alpha_format = alpha ? CodecViewFormat(ConcreteResourceFormat(alpha->GetDesc().Format)) : DXGI_FORMAT_UNKNOWN;
+  const bool scalar_alpha = alpha_format == DXGI_FORMAT_R8_UNORM || alpha_format == DXGI_FORMAT_R16_UNORM
+      || alpha_format == DXGI_FORMAT_R16_FLOAT || alpha_format == DXGI_FORMAT_R32_FLOAT;
+  const bool rgba_alpha = alpha_format == DXGI_FORMAT_A8_UNORM || alpha_format == DXGI_FORMAT_R8G8B8A8_UNORM
+      || alpha_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+      || alpha_format == DXGI_FORMAT_B8G8R8A8_UNORM || alpha_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+      || alpha_format == DXGI_FORMAT_R10G10B10A2_UNORM || alpha_format == DXGI_FORMAT_R16G16B16A16_FLOAT
+      || alpha_format == DXGI_FORMAT_R16G16B16A16_UNORM || alpha_format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+  const std::array hud_sources{clean, original_base, original_clean, alpha};
+  const bool native_hud = texture_output && clean && original_clean && alpha && clean_window && original_h && alpha_window
+      && (rgba_alpha || (alpha_plane && scalar_alpha))
+      && !renodx::utils::directx::SameNativeObject(clean, base)
+      && !renodx::utils::directx::SameNativeObject(original_clean, original_base)
+      && compatible(clean->GetDesc()) && compatible(original_clean->GetDesc()) && compatible(original_base->GetDesc())
+      && SubrectFits(original_b.x, original_b.y, original_b.width, original_b.height, original_base->GetDesc())
+      && SimpleTexture(alpha->GetDesc())
+      && std::ranges::all_of(hud_sources, [&](auto* image) { return OnDevice(image, s.device.Get()); })
+      && !SnapshotAliasesCallerOutput(hud_sources, renodx::utils::directx::NativeIdentity(interpolated),
+            separate_real ? renodx::utils::directx::NativeIdentity(real) : nullptr);
+  if (native_hud) {
+    const auto slot = std::ranges::find_if(s.hud_slots, [](const auto& candidate) {
+      return !candidate || candidate.use_count() == 1;
+    });
+    if (slot != s.hud_slots.end()) {
+      if (!*slot) {
+        *slot = std::make_shared<HudSlot>();
+      }
+      group.hud = *slot;
+      const auto snapshot = [&](ID3D12Resource* resource, const Region& area, HudSlot::Input index) {
+        return CopyInput(list, s.device.Get(), resource, read, std::addressof(group.hud->color[index]), false, &area
+#if defined(NR_NEXUS_DEV_CONTROL)
+            , nullptr
+#endif
+            );
+      };
+      auto& old_h = group.hud->color[HudSlot::ORIGINAL_H];
+      auto& model_h = group.hud->color[HudSlot::CLEAN];
+      if (old_h.Get() == model_h.Get()) {
+        old_h.Reset();
+      }
+      group.hud_separate = snapshot(clean, *clean_window, HudSlot::CLEAN)
+          && snapshot(original_base, original_b, HudSlot::ORIGINAL_B)
+          && snapshot(alpha, *alpha_window, HudSlot::ALPHA);
+      if (group.hud_separate) {
+        if (renodx::utils::directx::SameNativeObject(clean, original_clean) && *clean_window == *original_h) {
+          old_h = model_h;
+        } else {
+          group.hud_separate = snapshot(original_clean, *original_h, HudSlot::ORIGINAL_H);
+        }
+      }
+      group.alpha_plane = alpha_plane;
+    }
+  }
+}
+
+inline sl_output::PhaseOutput ComposeNativeHud(ID3D12GraphicsCommandList* list, Session& s, Group& group,
+    const NVSDK_NGX_Parameter* parameters, DXGI_FORMAT source_format,
+    const native_game_xefg::Region& window, const native_game_xefg::Region& output_window,
+    ID3D12Resource* interpolated, uint32_t phase, sl_output::PhaseOutput image) {
+  const native_game_xefg::Region compact{0, 0, window.width, window.height};
+  using namespace native_game_xefg;
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  const auto format = ConcreteResourceFormat(source_format);
+  const auto dst = interpolated->GetDesc();
+  auto* composed = interpolated;
+  // A regional NGX target may be larger than the model output. Use
+  // a separately retired scratch per phase, preserving surrounding B.
+  if (output_window != FullRegion(dst) || dst.Format != format
+      || !(dst.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+    auto& scratch = group.hud->composed[phase - 1];
+    if (scratch) {
+      const auto desc = scratch->GetDesc();
+      if (desc.Width != compact.width || desc.Height != compact.height || desc.Format != format) {
+        scratch.Reset();
+      }
+    }
+    if (!scratch) {
+      ID3D12Resource* resource = nullptr;
+      if (CreateScratchTexture(s.device.Get(), compact.width, compact.height, format,
+              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, write, &resource, L"" NR_NEXUS_NAME " Frayxel native UI")) {
+        scratch.Attach(resource);
+      }
+    }
+    composed = scratch.Get();
+  }
+  if (composed && !image.footprint) {
+    const auto& original_b = group.hud->color[HudSlot::ORIGINAL_B];
+    const auto& original_h = group.hud->color[HudSlot::ORIGINAL_H];
+    const NativeFgUiWindow layer{group.hud->color[HudSlot::ALPHA].Get(), compact, group.alpha_plane};
+    const NativeFgCompositeTarget target{composed, write};
+    Transition(list, image.image, image.state, read);
+    submission::TrackUse(list, original_b.Get());
+    submission::TrackUse(list, original_h.Get());
+    submission::TrackUse(list, layer.resource);
+    submission::TrackUse(list, image.image);
+    submission::TrackUse(list, composed);
+    const auto composited = ComposePresentPreFg(list, parameters, original_b.Get(), original_h.Get(),
+        original_b->GetDesc(), read, image.image, &layer, &target);
+    Transition(list, image.image, read, image.state);
+    if (composited == 0) {
+      image = {.image = composed, .state = write};
+    } else {
+      group.failed = true;
+      image = {};
+    }
+  } else {
+    group.failed = true;
+    image = {};
+  }
+  return image;
+}
 
 inline std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<Session>> sessions;
 inline auto& retiring = *new std::vector<std::unique_ptr<Session>>;
@@ -258,6 +431,7 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
           TraceLoggingUInt64(group->sequence, "Sequence"), TraceLoggingUInt64(group->frame_id, "FrameId"),
           TraceLoggingUInt32(group->count, "RequestedPhases"), TraceLoggingUInt32(submitted_count, "SubmittedPhases"),
           TraceLoggingBool(accepted && !group->failed, "Accepted"), TraceLoggingBool(group->generated, "Generated"),
+          TraceLoggingBool(group->hud_separate, "SeparatedGameUi"),
           TraceLoggingBool(group->intent.reset, "NgxReset"),
           TraceLoggingBool(!group->intent.rendering, "NotRenderingGameFrames"),
           TraceLoggingBool(group->intent.enable_interp, "EnableInterp"),
@@ -268,6 +442,7 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
 #endif
     if (history_accepted) {
       s.history_region = group->base_region;
+      s.history_separate_hud = group->hud_separate;
       s.history_frame_id = group->frame_id;
     } else {
       s.history_region.reset();
@@ -342,7 +517,8 @@ inline std::optional<uint32_t> RecordedMultiplier(const PresentStream& present,
 // evaluation supplies its true recording queue; only subsequent positively
 // associated requests enter the external producer.
 inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
-    const NVSDK_NGX_Parameter* parameters, const void* source_identity, output_framerate::OutputIdentity output,
+    const NVSDK_NGX_Parameter* parameters, const NativePreFgBindings& prepared,
+    const void* source_identity, output_framerate::OutputIdentity output,
     uint64_t epoch) {
   if (!list || !handle || !parameters || !output || !epoch || !source_identity) return {};
   uint32_t count = 1, phase = 1;
@@ -555,10 +731,14 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     group.failed = true;
     return failure;
   }
-  // The provider's complete color includes the player's NR edit and game UI.
-  // FXFG's native HUD protection owns those pixels; do not compose them twice.
-  auto* input = group.crop ? group.crop.Get() : base;
-  if (group.crop) {
+  if (phase == 1) {
+    PrepareNativeHud(list, s, group, parameters, prepared, base, interpolated, real, *window);
+    // A clean history and a baked history describe different pixels. Do
+    // not interpolate across the appearance or loss of a real alpha layer.
+    group.ObserveHudDomain(s.history_region.has_value(), s.history_separate_hud);
+  }
+  auto* input = (group.hud_separate ? group.hud->color[HudSlot::CLEAN].Get() : (group.crop ? group.crop.Get() : base));
+  if (group.crop && !group.hud_separate) {
     submission::TrackUse(list, group.crop.Get());
     if (phase == 1) {
       fg_service::CopyColor(list, input, read, base, read, window->x, window->y, 0, 0, window->width, window->height);
@@ -568,6 +748,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   if (delivery == PhaseColourDelivery::Interpolate) {
     image = s.stream->Acquire({.list = list, .base = input, .output = interpolated,
         .count = count, .index = phase, .reset = group.reset});
+    if (image.image && group.hud_separate) {
+      image = ComposeNativeHud(list, s, group, parameters, src.Format, *window, *output_window,
+                               interpolated, phase, image);
+    }
   }
   // Some NGX callers omit the optional disable buffer. A first-phase
   // warmup can still seed our own history; the whole group remains native

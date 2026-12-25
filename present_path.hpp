@@ -5108,7 +5108,7 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
         || fg::xefg::OwnsStream() || !output) return decline();
     const auto applied = fg::native_options::ReadGameMfgAppliedOptions(output);
     if (!applied || applied->multiplier < 2 || !applied->history_epoch) return decline();
-    auto result = native_game_frayxel::Evaluate(list, handle, parameters, source_identity, output, applied->history_epoch);
+    auto result = native_game_frayxel::Evaluate(list, handle, parameters, prepared, source_identity, output, applied->history_epoch);
     if (!result || NVSDK_NGX_FAILED(*result)) { native_game_frayxel::InvalidateReceipt(handle); }
     return result;
   }

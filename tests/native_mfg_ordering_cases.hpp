@@ -767,6 +767,59 @@ inline int Run() {
       };
       auto default_region = render_region(default_canvas.Get(), input, false);
       auto inside_region = render_region(inside_canvas.Get(), shifted, true);
+      // Exercise the exact production Frayxel native B/H/A connection,
+      // not just the shared recomposition shader in isolation.
+      namespace frayxel = native::native_game_frayxel;
+      frayxel::Session native_session;
+      native_session.device = gpu.device;
+      frayxel::Group native_group, regional_group, missing_alpha_group, alias_group;
+      native::NativePreFgBindings native_bindings;
+      ComPtr<ID3D12Resource> native_output;
+      Check(native::CreateScratchTexture(gpu.device.Get(),8,8,DXGI_FORMAT_R8G8B8A8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                native_output.GetAddressOf(),L"Frayxel exact native HUD"), "Create Frayxel native HUD UAV");
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UIAlpha, alpha.Get());
+      frayxel::PrepareNativeHud(gpu.list.Get(),native_session,native_group,&parameters,native_bindings,
+        backbuffer.Get(),native_output.Get(),nullptr,full);
+      Check(native_group.hud_separate && native_group.alpha_plane
+            && native_group.hud->color[frayxel::HudSlot::CLEAN].Get() == native_group.hud->color[frayxel::HudSlot::ORIGINAL_H].Get(),
+          "Frayxel selects real B/H/A and shares the identical unedited H snapshot");
+      const auto native_generated = frayxel::ComposeNativeHud(gpu.list.Get(),native_session,native_group,&parameters,
+        DXGI_FORMAT_R8G8B8A8_UNORM,full,full,native_output.Get(),1,
+        {.image=generated.Get(),.state=NATIVE_INPUT_STATE});
+      Check(native_generated.image==native_output.Get() && !native_group.failed,
+          "Frayxel's exact native layer writes the actual phase destination");
+      frayxel::PrepareNativeHud(gpu.list.Get(),native_session,regional_group,&parameters,native_bindings,
+        backbuffer.Get(),native_output.Get(),nullptr,input);
+      Check(regional_group.hud_separate && regional_group.hud!=native_group.hud
+          && regional_group.hud->color[frayxel::HudSlot::CLEAN]->GetDesc().Width==input.width,
+          "A regional native Frayxel group owns a different compact color snapshot");
+      gpu.Transition(inside_image.Get(),D3D12_RESOURCE_STATE_COMMON,NATIVE_INPUT_STATE);
+      const auto regional_generated = frayxel::ComposeNativeHud(gpu.list.Get(),native_session,regional_group,&parameters,
+        DXGI_FORMAT_R8G8B8A8_UNORM,input,shifted,native_output.Get(),2,
+        {.image=inside_image.Get(),.state=NATIVE_INPUT_STATE});
+      gpu.Transition(inside_image.Get(),NATIVE_INPUT_STATE,D3D12_RESOURCE_STATE_COMMON);
+      Check(regional_generated.image && regional_generated.image!=native_output.Get()
+          && regional_generated.image->GetDesc().Width==input.width && !regional_group.failed,
+          "Frayxel recomposes the regional phase in its compact, separately owned texture");
+      auto regional_native_composed = read_color({regional_generated.image,regional_generated.state});
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UIAlpha,static_cast<ID3D12Resource*>(nullptr));
+      frayxel::PrepareNativeHud(gpu.list.Get(),native_session,missing_alpha_group,&parameters,native_bindings,
+        backbuffer.Get(),native_output.Get(),nullptr,full);
+      Check(!missing_alpha_group.hud_separate && !missing_alpha_group.hud,
+          "Frayxel leaves genuine B/H without alpha on the baked color path");
+      native_group.ObserveHudDomain(true,false);
+      regional_group.ObserveHudDomain(true,true);
+      missing_alpha_group.ObserveHudDomain(true,true);
+      Check(native_group.reset && missing_alpha_group.reset && !regional_group.reset,
+          "Frayxel seeds a new history only across real separated/baked domain changes");
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UIAlpha,native_output.Get());
+      frayxel::PrepareNativeHud(gpu.list.Get(),native_session,alias_group,&parameters,native_bindings,
+        backbuffer.Get(),native_output.Get(),nullptr,full);
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UIAlpha,static_cast<ID3D12Resource*>(nullptr));
+      Check(!alias_group.hud_separate && !alias_group.hud,
+          "Frayxel doesn't borrow an alpha plane that aliases the writable output");
+      auto native_composed = read_color({native_output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS});
       auto reference = read_color(copied);
       auto optimized = read_color(direct);
       auto legacy = read_color({legacy_output.Get(),NATIVE_INPUT_STATE});
@@ -774,8 +827,16 @@ inline int Run() {
       execute(gpu.list.Get());
       const auto expected = gpu.ReadTexture(reference);
       Check(expected == gpu.ReadTexture(optimized) && expected == gpu.ReadTexture(legacy)
+                && expected == gpu.ReadTexture(native_composed)
                 && expected != std::vector<uint8_t>(256,181),
             "Direct output preserves every pixel of the original exact-alpha composition");
+      std::vector<uint8_t> expected_compact(input.width * input.height * 4);
+      for (uint32_t y = 0; y < input.height; ++y) {
+        std::copy_n(expected.begin() + 4 * ((input.y + y) * 8 + input.x), input.width * 4,
+                    expected_compact.begin() + 4 * y * input.width);
+      }
+      Check(gpu.ReadTexture(regional_native_composed)==expected_compact,
+          "Every compact Frayxel native generated pixel uses the real exact game alpha");
       const auto expect_region = [](const Region& roi, uint8_t outside) {
         std::vector<uint8_t> pixels(256, outside);
         for (uint32_t y = roi.y; y < roi.y + roi.height; ++y) {
@@ -789,7 +850,7 @@ inline int Run() {
                 && gpu.ReadTexture(inside_region) == expect_region(shifted, 99),
             "GPU regional writes fill outside from B or retain all outside pixels by EvalFlags");
       recycle(gpu.list.Get(),gpu.allocator.Get());
-      std::cout << "PASS native XeSS direct SDK UAV preserves exact alpha pixel output" << std::endl;
+      std::cout << "PASS native XeSS and Frayxel direct SDK UAV preserve exact alpha pixel output" << std::endl;
     }
     Check(SUCCEEDED(gpu.list->Close()), "Legacy MFG input seed closes");
     execute(gpu.list.Get());
