@@ -26,6 +26,19 @@ float3 QuantizePq10(float3 encoded) {
   return round(saturate(encoded) * 1023.0) * (1.0 / 1023.0);
 }
 
+// Require a bright continuation at the same distance as the darker pair to
+// keep small, isolated scene lights from being classified as subtitle strokes.
+float StrokeAtRadius(int2 pixel, int2 limit, int radius, float center) {
+  const float left = Luminance(Source.Load(int3(max(pixel - int2(radius, 0), 0), 0)).rgb);
+  const float right = Luminance(Source.Load(int3(min(pixel + int2(radius, 0), limit), 0)).rgb);
+  const float up = Luminance(Source.Load(int3(max(pixel - int2(0, radius), 0), 0)).rgb);
+  const float down = Luminance(Source.Load(int3(min(pixel + int2(0, radius), limit), 0)).rgb);
+  const float horizontal = max(left, right);
+  const float vertical = max(up, down);
+  return smoothstep(0.20, 0.55, center - min(horizontal, vertical))
+         * smoothstep(0.18, 0.60, max(horizontal, vertical));
+}
+
 float4 main(float4 position : SV_Position) : SV_Target {
   const int2 pixel = int2(position.xy);
   const float4 source = Source.Load(int3(pixel, 0));
@@ -48,14 +61,15 @@ float4 main(float4 position : SV_Position) : SV_Target {
     if (HudProtection > 0.0 && white > 0.40 && chroma < 0.18) {
       const int radius = max(2, int(round(float(size.y) / 432.0)));
       const int2 limit = int2(size) - 1;
-      const float left = Luminance(Source.Load(int3(max(pixel - int2(radius, 0), 0), 0)).rgb);
-      const float right = Luminance(Source.Load(int3(min(pixel + int2(radius, 0), limit), 0)).rgb);
-      const float up = Luminance(Source.Load(int3(max(pixel - int2(0, radius), 0), 0)).rgb);
-      const float down = Luminance(Source.Load(int3(min(pixel + int2(0, radius), limit), 0)).rgb);
-      const float edge = Luminance(source.rgb) - min(max(left, right), max(up, down));
-      const float continuation = max(max(left, right), max(up, down));
-      protection = HudProtection * smoothstep(0.40, 0.75, white) * (1.0 - smoothstep(0.05, 0.18, chroma))
-                   * smoothstep(0.20, 0.55, edge) * smoothstep(0.18, 0.60, continuation);
+      const float center = Luminance(source.rgb);
+      float stroke = StrokeAtRadius(pixel, limit, radius, center);
+      [branch]
+      if (stroke < 1.0) {
+        // Bold or enlarged glyphs can cover the entire inner footprint.
+        stroke = max(stroke, StrokeAtRadius(pixel, limit, 2 * radius + 1, center));
+      }
+      protection = HudProtection * smoothstep(0.40, 0.75, white)
+                   * (1.0 - smoothstep(0.05, 0.18, chroma)) * stroke;
     }
 
     if (Mode == TRUEHDR_SCRGB || Mode == TRUEHDR_PQ) {

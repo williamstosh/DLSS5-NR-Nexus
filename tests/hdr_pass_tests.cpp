@@ -250,6 +250,9 @@ int wmain(int argc, wchar_t** argv) try {
   std::fill(source.begin(), source.end(), 0xff000000u);
   for (UINT y = 0; y < height; ++y) {
     source[y * width + 14] = 0xffffffffu;
+    for (UINT x = 89; x < 96; ++x) {
+      source[y * width + x] = 0xffebebebu;
+    }
     for (UINT x = 128; x < width; ++x) {
       source[y * width + x] = 0xffffffffu;
     }
@@ -266,6 +269,11 @@ int wmain(int argc, wchar_t** argv) try {
   Check(nits(hans[lamp]) > 930.f && std::abs(nits(hans.back()) - 366.7f) < 1.f, "HAnS local highlight selection");
   Check(nits(hans[stroke]) > 300.f && std::abs(nits(protected_hans[stroke]) - 203.f) < .16f
             && protected_hans.back() == hans.back(), "HUD stroke protection leaves broad whites alone");
+  constexpr size_t bold = width * 32 + 92;
+  const auto chart_reference = render({.mode = 0});
+  Check(nits(hans[bold]) > nits(chart_reference[bold]) + 50.f
+            && std::abs(nits(protected_hans[bold]) - nits(chart_reference[bold])) < .2f
+            && protected_hans[lamp] == hans[lamp], "bold subtitle stays near reference white; isolated scene lamp stays HDR");
   Check(hans == render({.mode = 2}) && read(input.Get(), 0u) == source, "stable repeated HAnS and immutable source");
   Check(pass.ScratchBytes() >= uint64_t{(width + 1) / 2} * ((height + 1) / 2) * 16, "two HAnS half-resolution surfaces");
   std::cout << "ramp_levels=256 peak_nits=" << nits(boost[255]) << " max_pq_code_error=" << error
