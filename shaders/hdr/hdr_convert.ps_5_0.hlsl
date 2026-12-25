@@ -66,7 +66,10 @@ float4 main(float4 position : SV_Position) : SV_Target {
         // correction as the SDK grade departs from neutral, reaching zero
         // at either control's endpoints (in particular, monochrome).
         const float neutral = saturate(1.0 - abs(Saturation - 1.0)) * saturate(1.0 - abs(Contrast - 1.0));
-        const float toe = 1.0 - smoothstep(0.0025, 0.015, Luminance(sdr));
+        // A dark source can contain a feature the model legitimately recovered.
+        // Correct the toe only while both signals remain in the shadow range.
+        const float shadow_level = max(Luminance(sdr), Luminance(model_nits) / PaperWhiteNits);
+        const float toe = 1.0 - smoothstep(0.0025, 0.015, shadow_level);
         const float model_weight = HighlightStrength * (1.0 - neutral * toe);
         nits = lerp(reference, model_nits, model_weight);
       }

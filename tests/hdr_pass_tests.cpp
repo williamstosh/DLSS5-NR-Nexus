@@ -150,6 +150,29 @@ int wmain(int argc, wchar_t** argv) try {
   const auto composite = render({.mode = 3}, model.Get());
   Check(composite[0] == reference[0] && std::abs(nits(composite[1]) - 400.f) < .35f && composite[1][3] == reference[1][3],
         "mock scRGB model, invalid pixel fallback and source alpha");
+  // Neutral model toe, shadow release, model-recovered highlights and grade
+  // endpoints must remain distinct. The mock isolates the production composite from NGX.
+  for (UINT x = 0; x <= 32; ++x) {
+    const auto dark = XMConvertFloatToHalf(std::pow(x / 255.f, 2.2f) * 203.f / 80.f);
+    model_pixels[x] = {dark, dark, dark, 0u};
+  }
+  upload(model.Get(), model_pixels);
+  const auto near_black = render({.mode = 3}, model.Get());
+  for (UINT x = 1; x < 32; ++x) {
+    Check(nits(near_black[x]) > nits(near_black[x - 1]), "ordered TrueHDR near-black ramp");
+  }
+  Check(std::abs(nits(near_black[5]) - nits(reference[5])) < .0006f
+            && std::abs(nits(near_black[32]) - nits(model_pixels[32])) < .004f, "TrueHDR shadow and release");
+  for (bool vary_contrast : {false, true}) {
+    for (float amount : {0.f, .01f, .99f, 1.f, 1.01f, 1.99f, 2.f}) {
+      PassSettings settings{.mode = 3};
+      if (vary_contrast) settings.contrast = amount;
+      else settings.saturation = amount;
+      const auto graded = render(settings, model.Get());
+      const float expected = std::lerp(nits(reference[5]), nits(model_pixels[5]), std::abs(amount - 1.f));
+      Check(std::abs(nits(graded[5]) - expected) < .0006f, "continuous TrueHDR toe at neutral and grade endpoints");
+    }
+  }
   const auto pq_model = render({.mode = 4}, encoded.Get());
   Check(nits(pq_model[255]) > 988.f && nits(pq_model[255]) <= 1000.f, "mock PQ model decoding");
   frame.input = encoded.Get();
