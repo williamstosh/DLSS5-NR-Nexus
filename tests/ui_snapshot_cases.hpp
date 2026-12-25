@@ -2950,7 +2950,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto rate_item = [&](const char* label) {
           return items.contains(multiplier_option_id(window, runtime::kSetDlssMfgMultiplier, label));
         };
-        check(rate_item("2x") && !rate_item("3x") && !rate_item("Dynamic") &&
+        check(rate_item("2x") && !rate_item("3x") && !rate_item("Auto") &&
                   runtime::kSetDlssMfgMultiplier.Get() == 4.f,
               "the matched window limits MFG to 2x without rewriting the player's saved 4x");
         fg_native->rate = original_rate;
@@ -3415,7 +3415,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(wait_for_fg_disk(5u, &fg_panel::Settings::dlss_multiplier), "MFG XeSS-FG can request 5x");
       choose_setting(window, runtime::kSetDlssMfgMultiplier, "6x");
       check(wait_for_fg_disk(6u, &fg_panel::Settings::dlss_multiplier), "MFG XeSS-FG can request 6x");
-      choose_setting(window, runtime::kSetDlssMfgMultiplier, "Dynamic");
+      choose_setting(window, runtime::kSetDlssMfgMultiplier, "Auto");
       fit_settings_page();
       check(runtime::kSetDlssMfgDynamic.Get() == 1.f && runtime::kSetDlssMfgMultiplier.Get() == 6.f
                 && shows_temporal_text(ui::Tr("Dynamic MFG maximum"))
@@ -3431,7 +3431,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fit_settings_page();
       check(runtime::kSetDlssMfgDynamic.Get() == 0.f && !shows_temporal_text(ui::Tr("Dynamic MFG maximum")),
             "reselecting 6x exits Dynamic");
-      choose_setting(window, runtime::kSetDlssMfgMultiplier, "Dynamic");
+      choose_setting(window, runtime::kSetDlssMfgMultiplier, "Auto");
       settle();
       // The native game's adopted model and GPU capability survive gaps in same-source SDK groups.
       // Draw successive frames without resizing or scrolling the menu between observations.
@@ -3465,7 +3465,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         for (bool details : {false, true}) {
           toggle_window_details(details);
           for (bool dynamic : {false, true}) {
-            choose_setting(window, runtime::kSetDlssMfgMultiplier, dynamic ? "Dynamic" : "4x");
+            choose_setting(window, runtime::kSetDlssMfgMultiplier, dynamic ? "Auto" : "4x");
             fit_settings_page();
             struct Group { const char* stage; uint32_t delivered, vrr; bool has_rate, refused; };
             std::array<float, names.size()> reference{};
