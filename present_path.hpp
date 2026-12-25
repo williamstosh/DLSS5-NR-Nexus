@@ -4930,8 +4930,14 @@ inline uint64_t PresentColourVersion(PresentStream& stream, const void* backbuff
 #include "game_native_frayxel.hpp"
 
 inline void ObserveNativeGameXeFGCreate(const NVSDK_NGX_Handle* handle, ID3D12GraphicsCommandList* list) {
-  if ((!native_game_xefg::active && !UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire)))
-      || !list || !fg::native_options::LastNativeCreateFromGameMfg()) return;
+  // The game's feature is created before the selected XeSS recorder is first
+  // prepared. Record the real Streamline creator now, not only after an
+  // unrelated Evaluate has already initialized our model.
+  const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
+  const auto model = dlss_mfg_startup.load(std::memory_order_acquire).model;
+  const bool external_model = engine == kDlssMfgEngine
+      && (model == 1 || model == ui::independent_fg_panel::kDlssMfgFrayxelModel);
+  if (!external_model || !list || !fg::native_options::LastNativeCreateFromGameMfg()) return;
   native_game_xefg::CreatedFeature feature;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&feature.device)))) return;
   feature.output = fg::native_options::ActivePresentOutput();
@@ -5026,7 +5032,8 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
                << " present=" << presenting.swapchain << '/' << presenting.generation
                << " tagged=" << tagged.swapchain << '/' << tagged.generation
                << " worker=" << worker_output.swapchain << '/' << worker_output.generation
-               << " selected=" << output.swapchain << '/' << output.generation << " view=" << output.view;
+               << " selected=" << output.swapchain << '/' << output.generation << " view=" << output.view
+               << " created=" << native_game_xefg::created_features.contains(handle);
       Log(reshade::log::level::info, evidence.str());
     }
   }
