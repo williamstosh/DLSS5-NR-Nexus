@@ -8,13 +8,21 @@ English
 -------
 1. Close the game. Recommended: install RHI from https://github.com/RankFTW/RHI/releases/latest
    Select the game, install full Add-on ReShade if needed and choose NR Nexus under Neural Rendering.
+   RHI normally installs the shader too; if it leaves a player-managed shader folder unchanged,
+   follow the manual shader-folder step below.
 2. Manual installation (Windows x64 full ZIP):
    DX11 / DX12: put renodx-dlss5.addon64 and the entire NR-Nexus folder together in
    ReShade's active Add-on folder. For a clean install, put the bundled dxgi.dll
    beside the actual game EXE. Back up existing files before changes; retain the game's own DLLs.
+   Copy the entire reshade-shaders folder from the ZIP beside the actual game EXE.
+   Keep its directory structure (reshade-shaders/Shaders/NR Nexus.fx); merge with the
+   existing folder without deleting other shaders. If ReShade does not list the effect,
+   add reshade-shaders/Shaders to Settings > Effect search paths and reload effects.
    Vulkan: run Vulkan/Install.cmd and select the Vulkan game EXE.
    If the script reports a missing compatible layer, install ReShade with full Add-on
    support for Vulkan from https://reshade.me/ and rerun the script. Do not use the root dxgi.dll for Vulkan.
+   The Vulkan installer places the effect in an active search path. If it reports that
+   the effect was skipped, follow the shader-folder step above; keep only one active copy.
 3. Launch the game and use Home (usually) to open ReShade > Add-ons > NR Nexus.
    Enable NR, start with Balanced, and compare off/on in one scene.
    Frame generation is optional and can be used independently. Select a supported algorithm/output in the menu.
@@ -38,13 +46,19 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
 --------
 1. 退出游戏。首选安装 RHI：https://github.com/RankFTW/RHI/releases/latest
    选中游戏，按需安装完整 Add-on 版 ReShade，在神经渲染方案中选择 NR Nexus 并安装。
+   RHI 通常一并安装着色器；若 RHI 保留了玩家自行管理的着色器目录，请按下方手动复制步骤安装。
 2. 手动安装（Windows x64 完整主包）：
    DX11／DX12：将 renodx-dlss5.addon64 与完整 NR-Nexus 文件夹一同放入
    ReShade 实际使用的 Add-on 目录。全新安装时将随包 dxgi.dll 放在实际游戏 EXE 旁。
    替换前备份已有文件，不覆盖游戏自带 DLL。
+   将 ZIP 内整个 reshade-shaders 文件夹复制到实际游戏 EXE 所在目录，保留原有目录结构
+   （reshade-shaders/Shaders/NR Nexus.fx）；如已有同名文件夹则合并，不删除其他着色器。
+   若 ReShade 未列出该特效，在“设置 > 特效搜索路径”添加 reshade-shaders/Shaders 后重新加载特效。
    Vulkan：运行 Vulkan/Install.cmd，选中游戏 Vulkan EXE。
    若脚本提示缺少兼容层，从 https://reshade.me/ 安装支持完整 Add-on 的 Vulkan ReShade，
    再运行安装脚本。Vulkan 不使用包根目录的 dxgi.dll。
+   Vulkan 安装器会将特效放到实际搜索路径；若提示跳过该特效，请按上方着色器文件夹步骤操作，
+   确保只有一份生效的 NR Nexus.fx。
 3. 进入游戏，通常按 Home 打开 ReShade，进入 Add-ons > NR Nexus。
    开启 NR，从均衡预设起步，在同一场景对比开／关。
    补帧可独立使用；在菜单选择兼容的补帧算法与输出方式。
