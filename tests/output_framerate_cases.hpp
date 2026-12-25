@@ -943,7 +943,17 @@ void RunOutputFramerateCases(const Check& check) {
   rate::ObserveNativeFsrGenerate(legacy_ticket, 1, original_start + 8);
   check(rate::Read(native_side, original_start + 8).native_fsr_multiplier == 0,
       "legacy skipped presentation revokes the preceding Generate receipt");
+  const auto native_md = rate::MatchNativeFsrConfiguredOutput(1000, 0, 0);
+  auto pending_md = std::make_shared<renodx::addons::dlss5::submission::PassiveNativeForward>();
+  rate::ObserveNativeMdSubmission(native_md, pending_md);
+  check(native_md == native_side && !rate::NativeMdConfirmed(native_md) && !rate::NativeMdConfirmed(replacement),
+      "a passive native guide dispatch is pending and belongs only to the configured output");
+  check(pending_md->Reserve(), "native guide recording forwarded");
+  pending_md->Complete(true);
+  check(rate::NativeMdConfirmed(native_md) && !rate::NativeMdConfirmed(replacement),
+      "actual submitted native M+D is confirmed only for its output");
   rate::DestroyPresentOutput(10);
+  check(!rate::NativeMdConfirmed(native_md), "retired native guide output cannot be reused");
   rate::DestroyPresentOutput(9);
   rate::ReleaseNative();
 }

@@ -49,6 +49,8 @@ struct Context {
   uint32_t flags = 0;
   Dimensions display{}, max_render{};
   uintptr_t chain = 0;
+  uintptr_t native_md_chain = 0, native_md_window = 0, native_md_device = 0;
+  uint64_t native_md_probe_after = 0;
 };
 inline std::unordered_map<uintptr_t, Context> contexts;
 inline sr::ModuleHooks<0, 1, std::nullptr_t> configuration;
@@ -109,6 +111,36 @@ inline Image CaptureResource(Role role, const Resource& resource, Dimensions reg
   sr::ResourceDx12 bound;
   if (!api::Bind(binding, region, &bound)) return {};
   return Capture(role, bound.resource, bound.state, 0, 0, region.width, region.height, !list, list);
+}
+
+inline void ObservePassivePrepare(uint64_t generation, void* context, const Header* description) {
+  if (auto_fg_native_md_observed.load(std::memory_order_relaxed)
+      || (description->type != sdk::DISPATCH_PREPARE && description->type != sdk::DISPATCH_PREPARE_V2)) return;
+  Context entry;
+  {
+    RuntimeTryLock lock(runtime_mutex);
+    if (!lock.owns_lock()) return;
+    const auto it = contexts.find(reinterpret_cast<uintptr_t>(context));
+    if (it == contexts.end() || it->second.generation != generation || !it->second.native_md_chain
+        || GetTickCount64() < it->second.native_md_probe_after) return;
+    it->second.native_md_probe_after = GetTickCount64() + 1000;
+    entry = it->second;
+  }
+  const auto output = output_framerate::MatchNativeFsrConfiguredOutput(entry.native_md_chain, entry.native_md_window, entry.native_md_device);
+  if (!output || output_framerate::NativeMdConfirmed(output)) return;
+  Prepare request;
+  std::memcpy(&request, description, sizeof(request));
+  const auto render = request.render;
+  if (!render.width || !render.height || render.width > entry.max_render.width || render.height > entry.max_render.height) return;
+  const auto grid = entry.flags & api::DISPLAY_MOTION ? entry.display : render;
+  auto m = request.motion, d = request.depth;
+  if (m.state == 5 || m.state == 9 || m.state == 13) m.state &= ~1u;
+  if (d.state == 5 || d.state == 9 || d.state == 13) d.state &= ~1u;
+  sr::ResourceDx12 motion, depth;
+  if (!api::Bind(m, grid, &motion) || !api::Bind(d, render, &depth)) return;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request.commands)));
+  ObservePassiveNativeMdDx12(output, motion.resource, depth.resource, list.Get());
 }
 
 // Prepare is the last use guaranteed by the game for motion and depth. Take
@@ -213,6 +245,20 @@ inline uint32_t Configure(HMODULE module, api::DispatchApiFn original, void** co
           enabled, false, request.frame_id);
       if (!ticket && enabled) ticket = output_framerate::ObserveNativeFsrConfiguration(entry.generation, key, chain_identity,
           true, false, request.frame_id, window, FsrSwapchainDevice(request.swapchain));
+      if (!auto_fg_native_md_observed.load(std::memory_order_relaxed)
+          && (entry.native_md_chain != chain_identity || entry.native_md_window != window
+              || (chain_identity && !entry.native_md_device))) {
+        const auto device = chain_identity && window ? FsrSwapchainDevice(request.swapchain) : 0;
+        RuntimeTryLock lock(runtime_mutex);
+        if (lock.owns_lock()) {
+          if (const auto it = contexts.find(key); it != contexts.end() && it->second.generation == entry.generation) {
+            it->second.native_md_probe_after = 0;
+            it->second.native_md_chain = chain_identity;
+            it->second.native_md_window = window;
+            it->second.native_md_device = device;
+          }
+        }
+      }
 #if defined(NR_NEXUS_DEV_CONTROL)
       namespace trace = temporal_backend::xefg_stage_timing;
       if (trace::Enabled()) TraceLoggingWrite(trace::Provider(), "NativeFsr31PassiveConfigure", TraceLoggingLevel(5),
@@ -343,6 +389,6 @@ inline void Dispatched(uint64_t ticket, const Header* description, uint32_t resu
 
 }
 
-inline constexpr api::FrameCallbacks kCallbacks{Created, Consume, Destroyed, BeginDispatch, Dispatched};
+inline constexpr api::FrameCallbacks kCallbacks{Created, Consume, Destroyed, BeginDispatch, Dispatched, ObservePassivePrepare};
 
 }  // namespace native_fg_input::ffx

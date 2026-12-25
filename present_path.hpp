@@ -2449,11 +2449,8 @@ inline bool NativeMdDepthFormat(DXGI_FORMAT format) noexcept {
   }
 }
 
-inline fg_route_recommendation::NativeMdEvidence Dx12MdEvidence(
-    const NVSDK_NGX_Parameter* parameters, const char* motion_key, const char* depth_key,
-    const output_framerate::OutputIdentity& output, uintptr_t color = 0) {
-  auto* motion = GetD3D12Resource(parameters, motion_key);
-  auto* depth = GetD3D12Resource(parameters, depth_key);
+inline fg_route_recommendation::NativeMdEvidence Dx12MdResources(
+    ID3D12Resource* motion, ID3D12Resource* depth, const output_framerate::OutputIdentity& output, uintptr_t color = 0) {
   if (!motion || !depth) return {};
   const auto m = motion->GetDesc(), d = depth->GetDesc();
   Microsoft::WRL::ComPtr<ID3D12Device> md, dd;
@@ -2469,6 +2466,23 @@ inline fg_route_recommendation::NativeMdEvidence Dx12MdEvidence(
       .output_device = output.device, .matched_output = static_cast<bool>(output),
       .valid_motion = valid_image(m) && NativeMdMotionFormat(m.Format),
       .valid_depth = valid_image(d) && NativeMdDepthFormat(d.Format)};
+}
+
+inline fg_route_recommendation::NativeMdEvidence Dx12MdEvidence(
+    const NVSDK_NGX_Parameter* parameters, const char* motion_key, const char* depth_key,
+    const output_framerate::OutputIdentity& output, uintptr_t color = 0) {
+  return Dx12MdResources(GetD3D12Resource(parameters, motion_key), GetD3D12Resource(parameters, depth_key), output, color);
+}
+
+inline void ObservePassiveNativeMdDx12(const output_framerate::OutputIdentity& output,
+    ID3D12Resource* motion, ID3D12Resource* depth, ID3D12GraphicsCommandList* list, uintptr_t color) {
+  if (!output || !list || output_framerate::NativeMdConfirmed(output)
+      || (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)) return;
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))
+      || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())) != output.device
+      || !Dx12MdResources(motion, depth, output, color).Confirmed()) return;
+  output_framerate::ObserveNativeMdSubmission(output, submission::ObservePassiveNativeForward(list));
 }
 
 inline void ObserveMatchedNativeSrMd(const NVSDK_NGX_Handle* handle, sr::Api api,

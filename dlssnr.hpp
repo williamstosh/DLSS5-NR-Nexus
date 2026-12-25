@@ -24365,6 +24365,8 @@ inline void ObserveMatchedNativeSrMd(const NVSDK_NGX_Handle* handle, sr::Api api
     const NVSDK_NGX_Parameter* parameters);
 inline void ObserveMatchedNativeFgMd(const output_framerate::OutputIdentity& output,
     const NVSDK_NGX_Parameter* parameters);
+inline void ObservePassiveNativeMdDx12(const output_framerate::OutputIdentity& output,
+    ID3D12Resource* motion, ID3D12Resource* depth, ID3D12GraphicsCommandList* list, uintptr_t color = 0);
 
 inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NGX_Feature id,
                                                 const NVSDK_NGX_Parameter* parameters,
@@ -38879,6 +38881,8 @@ inline FrameGenerationWindow ReadFrameGenerationWindow(reshade::api::effect_runt
       }
     }
   }
+  if (output && !auto_fg_native_md_observed.load(std::memory_order_relaxed) && output_framerate::NativeMdConfirmed(output))
+    actual.native_md_confirmed = true;
   if (display_device && actual.current_output) {
     const auto identity = ReadDisplayAdapterIdentity(display_device);
     actual.nonnvidia = identity.has_vendor && identity.vendor != 0x10de;

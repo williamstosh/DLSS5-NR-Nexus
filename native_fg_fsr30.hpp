@@ -52,6 +52,8 @@ struct Context {
   abi::Extent max_render, display;
   uintptr_t chain = 0;
   uint64_t dispatch = 0;
+  uintptr_t native_md_chain = 0, native_md_window = 0, native_md_device = 0;
+  uint64_t native_md_probe_after = 0;
 };
 
 inline sr::ModuleHooks<0, 1, std::nullptr_t> layers;
@@ -125,13 +127,13 @@ int32_t Configure(void* context, const Configuration* descriptor) {
   legacy_trace.requested = descriptor->enabled;
   legacy_trace.enabled = descriptor->enabled;
 #endif
-  bool registered = false;
+  Context entry{};
   {
     RuntimeLock lock(runtime_mutex);
     const auto it = contexts.find(key);
-    registered = it != contexts.end() && it->second.generation == call.slot.generation;
+    if (it != contexts.end() && it->second.generation == call.slot.generation) entry = it->second;
   }
-  if (!registered) return original(context, descriptor);
+  if (!entry.generation) return original(context, descriptor);
   const auto chain_identity = descriptor->swapchain != nullptr
       ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(static_cast<IUnknown*>(descriptor->swapchain))) : 0;
   const auto window = ffx::Window(descriptor->swapchain);
@@ -146,6 +148,20 @@ int32_t Configure(void* context, const Configuration* descriptor) {
           enabled, true, 0);
       if (!ticket && enabled) ticket = output_framerate::ObserveNativeFsrConfiguration(call.slot.generation, key, chain_identity,
           true, true, 0, window, ffx::FsrSwapchainDevice(descriptor->swapchain));
+      if (!auto_fg_native_md_observed.load(std::memory_order_relaxed)
+          && (entry.native_md_chain != chain_identity || entry.native_md_window != window
+              || (chain_identity && !entry.native_md_device))) {
+        const auto device = chain_identity && window ? ffx::FsrSwapchainDevice(descriptor->swapchain) : 0;
+        RuntimeTryLock lock(runtime_mutex);
+        if (lock.owns_lock()) {
+          if (const auto it = contexts.find(key); it != contexts.end() && it->second.generation == call.slot.generation) {
+            it->second.native_md_probe_after = 0;
+            it->second.native_md_chain = chain_identity;
+            it->second.native_md_window = window;
+            it->second.native_md_device = device;
+          }
+        }
+      }
 #if defined(NR_NEXUS_DEV_CONTROL)
       namespace trace = temporal_backend::xefg_stage_timing;
       if (trace::Enabled()) TraceLoggingWrite(trace::Provider(), "NativeFsr30PassiveConfigure", TraceLoggingLevel(5),
@@ -185,6 +201,36 @@ int32_t Configure(void* context, const Configuration* descriptor) {
   return result;
 }
 
+inline void ObservePassiveUpscale(uint64_t generation, void* context, const Dispatch& request) {
+  if (auto_fg_native_md_observed.load(std::memory_order_relaxed)) return;
+  Context entry;
+  {
+    RuntimeTryLock lock(runtime_mutex);
+    if (!lock.owns_lock()) return;
+    const auto it = contexts.find(reinterpret_cast<uintptr_t>(context));
+    if (it == contexts.end() || it->second.generation != generation || GetTickCount64() < it->second.native_md_probe_after) return;
+    it->second.native_md_probe_after = GetTickCount64() + 1000;
+    entry = it->second;
+  }
+  const auto identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(static_cast<ID3D12Resource*>(request.output.resource)));
+  auto output = output_framerate::FindPresentOutput(0, identity);
+  if (!output) output = output_framerate::MatchNativeFsrConfiguredOutput(entry.native_md_chain, entry.native_md_window, entry.native_md_device);
+  if (!output || output_framerate::NativeMdConfirmed(output)) return;
+  const auto render = request.render;
+  if (!render.width || !render.height || render.width > entry.max_render.width || render.height > entry.max_render.height) return;
+  const auto grid = entry.flags & abi::DISPLAY_MOTION ? entry.display : render;
+  const auto bind = [](const SdkImage& s, abi::Extent extent, sr::ResourceDx12* resource) {
+    ffx::Resource input{s.resource, s.type, s.format, s.width, s.height, s.depth, s.mips, s.flags, s.usage, s.state};
+    if (input.state == 5 || input.state == 9 || input.state == 13) input.state &= ~1u;
+    return ffx::api::Bind(input, {extent.width, extent.height}, resource);
+  };
+  sr::ResourceDx12 motion, depth;
+  if (!bind(request.motion, grid, &motion) || !bind(request.depth, render, &depth)) return;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request.commands)));
+  ObservePassiveNativeMdDx12(output, motion.resource, depth.resource, list.Get(), identity);
+}
+
 // Unlike FSR 3.1, motion and depth are supplied to the upscaler even
 // when presentation interpolation is disabled. Copy while still valid
 // and publish the dispatch only if the game's upscaler actually ran.
@@ -197,8 +243,12 @@ int32_t Upscale(void* context, const Dispatch* request) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   ++legacy_trace.dispatches;
 #endif
-  if (!call.ready || !request || ticket.source != Source::FSR_30_FG
-      || ticket.context != reinterpret_cast<uintptr_t>(context)) return original(context, request);
+  if (!call.ready || !request) return original(context, request);
+  if (ticket.source != Source::FSR_30_FG || ticket.context != reinterpret_cast<uintptr_t>(context)) {
+    const auto result = original(context, request);
+    if (result == 0) GuardHook([&] { ObservePassiveUpscale(call.slot.generation, context, *request); });
+    return result;
+  }
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request->commands)));
   Frame frame;
