@@ -37,18 +37,20 @@ int wmain(int argc, wchar_t** argv) try {
   using renodx::addons::dlss5::hdr::PassDx12;
   using renodx::addons::dlss5::hdr::PassSettings;
   namespace backend = renodx::addons::dlss5::temporal_backend;
-  Check(argc == 2 || argc == 3 || argc == 6, "expected warp or nvidia, optional benchmark [RGBA8.raw width height]");
-  const bool hardware = std::wstring_view(argv[1]) == L"nvidia";
+  Check(argc == 2 || argc == 3 || argc == 6, "expected warp, nvidia, amd or intel, optional NVIDIA benchmark [RGBA8.raw width height]");
+  const auto adapter = std::wstring_view(argv[1]);
+  const UINT vendor = adapter == L"nvidia" ? 0x10DEu : adapter == L"amd" ? 0x1002u : adapter == L"intel" ? 0x8086u : 0u;
+  const bool hardware = vendor != 0;
   const bool benchmark = argc >= 3;
   const bool replay = argc == 6;
   const char* evidence = hardware ? "NATIVE_GPU + MOCK TrueHDR texture" : "WARP + MOCK TrueHDR texture";
-  Check(hardware || std::wstring_view(argv[1]) == L"warp", "unknown HDR pass adapter");
-  Check(!benchmark || (hardware && std::wstring_view(argv[2]) == L"benchmark"), "invalid benchmark selection");
+  Check(hardware || adapter == L"warp", "unknown HDR pass adapter");
+  Check(!benchmark || (adapter == L"nvidia" && std::wstring_view(argv[2]) == L"benchmark"), "invalid benchmark selection");
   ComPtr<ID3D12Debug> debug;
   if (!benchmark && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
     debug->EnableDebugLayer();
   }
-  d3d12_test::Gpu gpu(hardware);
+  d3d12_test::Gpu gpu(hardware, 8, 8, &D3D12CreateDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, vendor);
   ComPtr<ID3D12InfoQueue> messages;
   if (debug) {
     Check(SUCCEEDED(gpu.device.As(&messages)), "debug message queue");

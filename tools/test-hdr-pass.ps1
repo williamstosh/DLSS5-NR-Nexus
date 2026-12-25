@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('warp','nvidia')][string]$Adapter = 'warp',
+    [ValidateSet('warp','nvidia','amd','intel')][string]$Adapter = 'warp',
     [switch]$Benchmark,
     [switch]$TrueHdr,
     [string]$SdrManifest,

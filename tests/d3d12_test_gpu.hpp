@@ -47,7 +47,7 @@ struct Gpu {
   bool submission_pending = false;
   explicit Gpu(bool hardware = false, UINT width = 8, UINT height = 8,
                decltype(&D3D12CreateDevice) create_device = &D3D12CreateDevice,
-               D3D12_COMMAND_LIST_TYPE queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT)
+               D3D12_COMMAND_LIST_TYPE queue_type = D3D12_COMMAND_LIST_TYPE_DIRECT, UINT hardware_vendor = 0x10DE)
       : swapchain_width(width), swapchain_height(height) {
 #if defined(NR_NEXUS_TEST_WARP_ONLY)
     Check(!hardware, "hardware adapter forbidden in WARP-only test build");
@@ -60,14 +60,14 @@ struct Gpu {
         ComPtr<IDXGIAdapter1> candidate;
         if (factory->EnumAdapters1(index, &candidate) == DXGI_ERROR_NOT_FOUND) break;
         DXGI_ADAPTER_DESC1 adapter_desc{};
-        candidate->GetDesc1(&adapter_desc);
-        if (adapter_desc.VendorId == 0x10DE && (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+        if (candidate && SUCCEEDED(candidate->GetDesc1(&adapter_desc)) && adapter_desc.VendorId == hardware_vendor
+            && (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
           candidate.As(&adapter);
           std::wcout << L"GPU fixture: " << adapter_desc.Description << L'\n';
           break;
         }
       }
-      Check(adapter != nullptr, "NVIDIA hardware adapter");
+      Check(adapter != nullptr, "requested hardware adapter");
     } else {
       Check(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))), "WARP adapter");
       ComPtr<IDXGIAdapter1> software_adapter;
