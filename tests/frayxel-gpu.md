@@ -15,11 +15,12 @@ The production fixture exercises `frayxel::Stream` directly through Begin, its r
 
 ## Integration choices
 
-The algorithm uses the [upstream 0.8.1 source revision](https://github.com/shiquc/Frayxel-Frame-Generation/tree/3a55c085edd488c5211131b61360f08f1499797d) and its real-time V2 contract. It supplies images to the active Streamline session; it does not present additional frames itself.
+The development build uses the [upstream 0.8.3 source revision](https://github.com/shiquc/Frayxel-Frame-Generation/tree/c521d94e5938d9e748e6fac88414f76c2985f93e) and its real-time V2 contract. It supplies images to the active Streamline session; it does not present additional frames itself. The historical 0.8.1 measurements below describe the initial Nexus integration.
 
 | Upstream feature | How Nexus uses it |
 |---|---|
 | Three flow qualities | Standard is the default. Balanced reduces work at full motion resolution; Performance uses half-resolution motion with full-size output. |
+| Typed D3D12 input views (0.8.3) | The SDK can consume an explicit compatible view of a typeless color resource directly. Nexus keeps its existing copies when inputs require a color conversion or a queue-ownership transfer, and retains compatibility with SDKs that do not export the view API. The actual format and ownership determine the route. |
 | HUD, occlusion edges and fast pans | Standard and Balanced include the upstream treatments. The source is the completed color frame, so Nexus does not separately reapply an already composited HUD. In-game art direction and translucent HUDs still warrant visual inspection. |
 | Scene cuts / arbitrary phases | The three profiles retain upstream cut detection; the caller also resets on actual input discontinuity. The provider generates the phase count the real output group requested. The separate [nonuniform phase study](#explicit-nonuniform-phase-study) measures the value of a real timing request and the missing production scheduler contract. |
 | HDR | The SDK accepts HDR10 PQ and scRGB; active Streamline output format and color space still have to agree. The real game tests below use HDR10; accepting a 16F texture in the SDK alone is not a scRGB display result. |
@@ -28,9 +29,14 @@ The algorithm uses the [upstream 0.8.1 source revision](https://github.com/shiqu
 | CUDA / Tensor Cores | The actual full-generation CUDA scalar and WMMA L2 experiments produce identical output to each other. Relative to the original Frayxel Performance profile the quality differences are small, but all six matched real 4K cases incur greater warm complete generation cost and about 428 MiB extra process-local memory. Retain the original HLSL product path; see [full real-frame study](frayxel-cuda-full.md). |
 | Multipliers above 6× | The pinned API and the active Streamline receiver each carry up to five intermediate images. More would require real producer **and** complete display-group support, not an extra menu entry. |
 
-## Physical hardware evidence
+## 0.8.3 typed-input regression
 
-Tested NVIDIA GeForce RTX 5090 D, driver 621.47, Frayxel D3D12 SDK v0.8.1 (SHA-256 is recorded in the project's lock). Board/API capabilities: five output images, arbitrary phases, timing and both HDR encodings.
+On the RTX 5090 D, the actual source-built 0.8.3 library reports version `0x00080003`, exports `fxRecordViewsD3D12`, and reports the Balanced capability. The production GPU fixture exercised RGBA8, BGRA8, HDR10 PQ and scRGB 16F with typed and typeless resources: 88 typeless-view outputs were byte-identical to the typed-input images (22 per format). Both sRGB input conversions retained their copy route and all 44 images matched. With the previous 0.8.1 library the optional export is absent; the existing copy paths passed all 132 typeless/sRGB comparisons. The same run exercised actual queue fences, three busy output slots and the nonblocking fourth-slot refusal, including cross-queue failed-record retirement and the subsequent correctly generated image. The separate device-identity fixture also verified the source-built runtime only accepts the same underlying COM device and rejects foreign resources, lists and fences.
+
+The active SDK now links its own static CRT; its PE imports are the system D3D12 and Kernel32 libraries. The pinned 0.8.1 and 0.8.3 builds contain byte-identical shader bundles. The three quality choices and D3D12 interpolation dispatch remain unchanged; the new view route avoids the additional typed copy only where the actual source requires it. Nexus's DX11 and Vulkan bridges use D3D12 inference, so upstream changes confined to the native D3D11 backend do not change those bridges.
+## Initial 0.8.1 physical hardware evidence
+
+Tested NVIDIA GeForce RTX 5090 D, driver 621.47, Frayxel D3D12 SDK v0.8.1 (historical source and binary build identity are in the retained 0.8.1 lock and test receipts). Board/API capabilities: five output images, arbitrary phases, timing and both HDR encodings.
 
 - Three profiles (Standard, Balanced, Performance), RGBA8 SDR, HDR10 PQ and scRGB 16F at 512×256: **261 generated moving-pattern images passed the phase-position oracle**.
 - Production provider: 88 generated images across RGBA8, BGRA8, HDR10 and scRGB; 22 per format. BGRA restored the same color results as RGBA8. Group count changes, one 1× group without phase requests, explicit reset and continued slot reuse all passed.
