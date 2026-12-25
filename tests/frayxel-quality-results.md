@@ -107,3 +107,42 @@ Frayxel and VFG remain independent options; these two different real inputs and 
 The [full CUDA/Tensor Core comparison](frayxel-cuda-full.md) covers original SAD, HLSL L2, genuine CUDA scalar L2 and WMMA L2 on these actual HDR/SDR sources at 2×/3×/6×. Output quality differences are small; scalar/WMMA final output is identical. Neither CUDA path yields a useful whole-generation speed or memory improvement here. Retain production HLSL. The earlier candidate winner difference is not a quality metric.
 
 These tests do not change the established [native game and physical Streamline validation](frayxel-gpu.md). The separate [nonuniform phase and causal forecast study](frayxel-phase-timing.md) measures actual SDK phase position under known target times; that study does not alter this equal-phase baseline. Offline quality and batch cost are independent from PCL, display rate, power, subjective ghosting/flicker and HDR appearance. RTX 20/30/40 real hardware remains untested locally. No additional production CUDA dependency or software pacing is introduced.
+
+## Same-content color encoding control
+
+A focused 4× follow-up isolates the effect of SDR versus PQ encoding: one
+512×256 exact analytic moving/occluding scene, 13 equally timed reference
+frames, 3 complete input pairs and 9 generated phases per case. The shared
+unquantized linear BT.709 reference SHA-256 is
+`2ec16b8d435b2908cbf4f0ace5f69012665f0709859b6dfa642c640f47a0c6f1`.
+Encode the identical light into sRGB8 or BT.2020 PQ10 with the same 203-nit
+reference. Source quantization PSNR alone is 55.35 dB (SDR) and 54.10 dB (PQ).
+Compare both model outputs in identical **linear BT.709 / 203 nit** units and
+calculate LPIPS using the same sRGB mapping. These numbers are not mixed with
+the native code-space PSNR/SSIM tables above. All eight actual GPU cases
+finished with all 72 held-out comparisons and hash-matched score receipts;
+the same deterministic source is readily regenerated.
+
+| Algorithm | Encoding | PSNR dB ↑ | SSIM ↑ | LPIPS ↓ | Temporal all-edge MAE ↓ |
+|---|---|---:|---:|---:|---:|
+| Frayxel Standard | SDR | 12.7612 | 0.22181 | 0.31946 | 0.17379 |
+| Frayxel Standard | PQ | 12.7844 | 0.17003 | 0.34178 | 0.17720 |
+| Frayxel Balanced | SDR | 12.7616 | 0.22249 | 0.31855 | 0.17374 |
+| Frayxel Balanced | PQ | 12.7844 | 0.17003 | 0.34178 | 0.17720 |
+| Frayxel Performance | SDR | 12.8422 | 0.21577 | 0.32279 | 0.17330 |
+| Frayxel Performance | PQ | 12.8864 | 0.17085 | 0.34473 | 0.17500 |
+| NVIDIA VFG | SDR | 16.6483 | 0.35438 | 0.30866 | 0.12997 |
+| NVIDIA VFG | PQ | 18.6936 | 0.56043 | 0.21633 | 0.10255 |
+
+Within this controlled scene Frayxel's PSNR changes little; the PQ mode has
+lower SSIM and slightly higher perceptual/temporal errors. VFG improves on all
+four common-space scores in PQ and is ahead in both encodings. This demonstrates
+that encoding/mode does affect the generated image, not merely the score's
+numeric scale. The small source quantization error cannot explain the large
+output errors. Different matching, pre/post processing and color handling may
+contribute; the test does not identify a single internal cause. The source
+stays within common SDR luminance/gamut so this is **not** a test of HDR-only
+highlights or visual HDR appearance. In the two real Stray captures,
+motion/scene and encoding vary together; their different algorithm ranking
+cannot be attributed to HDR versus SDR alone. No production change follows from
+this single controlled condition.

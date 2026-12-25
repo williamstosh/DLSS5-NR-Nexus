@@ -62,3 +62,30 @@ The inputs include the capture's original file/CSV identity and the protected-ru
 Native scRGB display samples are extended linear BT.709 with code 1.0 representing 80 nits. Convert HDR to BT.2020 ST2084 PQ10, and SDR-on-HDR-desktop to relative linear using the **measured Windows SDR white level**, then sRGB RGBA8. Report clipped channels; a shared normalized source is used for both input and reference, without converting only one backend. Preserve selected original float pixels losslessly and their full original capture hash. Rebuilding the first 13 frames of both the real 4K HDR fast-motion and SDR slow-motion Stray sources from retained scRGB verified exactly the same normalized pixel hashes. Reconstructed duplicate raw was then released.
 
 The completed [Frayxel/VFG full-grid comparison](frayxel-quality-results.md) uses both native 4K and four analytic source scenes with these same metric rules (74 actual algorithm/rate cases, 1,200 held-out comparisons total). The [separate observed nonuniform phase replay](frayxel-phase-timing.md) provides a controlled, exact-time oracle for explicit SDK methods; it intentionally does not feed an irregular real interval into the equal-phase metric contract.
+## Same-content SDR / PQ control (4×)
+
+The actual Stray HDR fast-motion and SDR slow-motion sets have different scene
+motion. To isolate the **encoding** difference, use the companion
+`tools/fg_quality_color_pair.py` and pass both generated sequences through the
+same native GPU producer. It generates the same continuous linear BT.709
+occlusion trajectory, samples exact times, and encodes either sRGB RGBA8 or
+BT.2020 ST2084 RGB10A2 at a shared 203-nit maximum reference. Decode both outputs
+back to relative linear BT.709, comparing against the same independent
+unquantized analytic reference. Common linear PSNR/SSIM and temporal delta MAE
+are unclamped; LPIPS is evaluated with one shared sRGB display mapping (values
+outside its gamut clipped, counted separately in each report). Record source
+quantization PSNR, shared ideal-reference hash, model inputs and output hashes.
+
+```powershell
+& $py -B tools/fg_quality_color_pair.py prepare --out tmp/fg-quality/pair-sdr --encoding srgb
+& $py -B tools/fg_quality_color_pair.py prepare --out tmp/fg-quality/pair-pq --encoding pq
+# Generate the actual matching 4x phase outputs with tools/test-frayxel-quality.ps1.
+& $py -B tools/fg_quality_color_pair.py score --source tmp/fg-quality/pair-sdr --predictions $predictions --csv $phaseCsv --out tmp/fg-quality/pair-sdr-score.json
+& $py -B tests/test_fg_quality_color_pair.py
+```
+
+The full [paired comparison](frayxel-quality-results.md#same-content-color-encoding-control)
+uses the same occlusion trajectory, 13 frames at 512×256, 4×, all three Frayxel
+profiles and VFG. This control holds light intensity/gamut content constant
+while varying encoding/precision and algorithm color mode. It does not test
+expanded HDR highlight headroom or claim a universal HDR/SDR ranking.
