@@ -17,6 +17,13 @@ inline int Run() {
     model_gpu = &gpu;
     {
       using region = native::native_game_xefg::Region;
+      using native::native_game_xefg::UseHudlessColor;
+      Check(!UseHudlessColor(true, false, false),
+            "a HUD-less resource without separate UI data uses composed color in XeSS");
+      Check(UseHudlessColor(true, true, false) && UseHudlessColor(true, false, true),
+            "the exact NGX alpha and captured renderer UI paths remain HUD-less");
+      Check(!UseHudlessColor(false, true, true),
+            "aliased or absent HUD-less resource does not request UI recomposition");
       const D3D12_RESOURCE_DESC full{.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=3840,.Height=2160,
           .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_R10G10B10A2_UNORM,.SampleDesc={1,0}};
       auto tight = full;

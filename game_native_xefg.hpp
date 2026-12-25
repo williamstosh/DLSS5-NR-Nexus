@@ -332,6 +332,10 @@ inline void Shutdown() {
 
 using Region = temporal_guides::Rect;
 
+inline constexpr bool UseHudlessColor(bool distinct_hudless, bool has_ui_layer, bool has_renderer_layer) {
+  return distinct_hudless && (has_ui_layer || has_renderer_layer);
+}
+
 inline bool SimpleTexture(const D3D12_RESOURCE_DESC& desc) {
   return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
       && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && desc.Width <= UINT32_MAX
@@ -750,7 +754,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const bool alpha_plane = alpha != nullptr;
     if (!alpha) alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UI);
     const auto* hudless_identity = game_hudless ? renodx::utils::directx::NativeIdentity(game_hudless) : nullptr;
-    const bool hud = game_hudless && hudless_identity != base_identity;
+    const bool distinct_hudless = game_hudless && hudless_identity != base_identity;
     constexpr std::array hudless_fields{NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX,
         NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth,
         NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight};
@@ -770,11 +774,22 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       // rectangle. Preserve the application's compositor for that layout.
       if (!application_window || *application_window != *base_window) return reject("aliased HUD-less viewport");
     }
-    const auto hudless_window = (hud ? ColourRegion(parameters,game_hudless->GetDesc(),base_desc,*base_window,hudless_fields)
-                                     : base_window);
     // NR may already have proved and consumed the game's renderer UI layer.
     // This exact snapshot does not depend on an optional NGX UI parameter.
-    const auto* renderer = (hud && !alpha && !regional ? prepared.renderer_hud.get() : nullptr);
+    const auto* renderer = (distinct_hudless && !alpha && !regional ? prepared.renderer_hud.get() : nullptr);
+    // A HUD-less surface without either UI layer is not enough to reconstruct
+    // the composed image. Feed XeSS the complete game color, as on the ordinary
+    // color path, instead of abandoning native Streamline takeover.
+    const bool hud = UseHudlessColor(distinct_hudless, alpha != nullptr, renderer != nullptr);
+    const auto hudless_window = (hud ? ColourRegion(parameters,game_hudless->GetDesc(),base_desc,*base_window,hudless_fields)
+                                     : base_window);
+    if (distinct_hudless && !hud) {
+      static bool reported = false; // The native recorder's runtime lock owns this state.
+      if (!std::exchange(reported, true)) {
+        LogPresent(reshade::log::level::info,
+            "original Streamline XeSS: no separate UI alpha; using the composed backbuffer as model color");
+      }
+    }
     if (renderer != nullptr) {
       const auto scene = renderer->scene->GetDesc();
       const auto ui = renderer->ui->GetDesc();
@@ -1059,7 +1074,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     // an unjittered model; both source snapshots must match the model contract.
     s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence
         || !continuing_output || !continuing_viewport || !s.current->motion_ready
-        || !s.previous || !s.previous->motion_ready;
+        || !s.previous || !s.previous->motion_ready
+        || s.current->hud != s.previous->hud;
     s.frame_id = frame_id;
     s.paired=false;
     s.bypass=false;
