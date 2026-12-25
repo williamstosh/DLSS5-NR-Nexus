@@ -1595,13 +1595,16 @@ inline void ObserveNativeFeatureCreated() noexcept {
   internal::native_create_generation.fetch_add(1, std::memory_order_release);
 }
 
-inline bool LastNativeCreateFromGameMfg() noexcept {
-  const auto provider = temporal_backend::sl_game::Lookup(temporal_backend::sl_game::GENERATION);
-  if (!provider) return false;
+inline internal::NativeCreateOrigin ReadNativeCreateOrigin() noexcept {
   std::scoped_lock lock(internal::native_create_mutex);
-  const auto& origin = internal::native_create_origin;
-  const auto identity = detour_guard::ImageIdentity(provider);
-  return identity != 0 && std::any_of(origin.images.begin(), origin.images.begin() + origin.count,
+  return internal::native_create_origin;
+}
+
+inline std::optional<bool> NativeCreateFromGameMfg(const internal::NativeCreateOrigin& origin) noexcept {
+  const auto provider = temporal_backend::sl_game::Lookup(temporal_backend::sl_game::GENERATION);
+  const auto identity = provider ? detour_guard::ImageIdentity(provider) : 0;
+  if (identity == 0) return {};
+  return std::any_of(origin.images.begin(), origin.images.begin() + origin.count,
       [&](const auto& entry) { return entry.module == provider && entry.identity == identity; });
 }
 

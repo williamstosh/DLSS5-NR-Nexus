@@ -4935,10 +4935,7 @@ inline void ObserveNativeGameXeFGCreate(const NVSDK_NGX_Handle* handle, ID3D12Gr
   // an opaque Create list is not sufficient to query a device.
   if (!list) {
     native_game_xefg::CreatedFeature feature;
-    {
-      std::scoped_lock lock(fg::native_options::internal::native_create_mutex);
-      feature.origin = fg::native_options::internal::native_create_origin;
-    }
+    feature.origin = fg::native_options::ReadNativeCreateOrigin();
     native_game_xefg::created_features.insert_or_assign(handle, std::move(feature));
     return;
   }
@@ -5017,26 +5014,25 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   if (const auto feature = native_game_xefg::created_features.find(handle);
       feature != native_game_xefg::created_features.end()) {
     auto& provenance = feature->second;
-    if (!provenance.origin_checked) {
-      // The matching provider may only become known when Streamline has
-      // initialized its presenter. Verify the saved, handle-specific Create
-      // stack against that actual provider, once, before using its route.
-      const auto provider = temporal_backend::sl_game::Lookup(temporal_backend::sl_game::GENERATION);
-      const auto identity = provider ? detour_guard::ImageIdentity(provider) : 0;
-      if (identity != 0) {
+    auto bound = provenance.output;
+    if (bound && !output_framerate::NativeSwapchain(bound)) {
+      bound = {};
+      provenance.output = {};
+    }
+    if (!output && bound) output = bound;
+    // An exact physical output needs no provider-discovery fallback. Only an
+    // unidentified feature may use its saved creator evidence to choose the
+    // unique already controlled game MFG output.
+    if (!output && !provenance.origin_checked) {
+      if (const auto verified = fg::native_options::NativeCreateFromGameMfg(provenance.origin)) {
         provenance.origin_checked = true;
-        provenance.from_game_streamline = std::any_of(provenance.origin.images.begin(),
-            provenance.origin.images.begin() + provenance.origin.count,
-            [&](const auto& image) { return image.module == provider && image.identity == identity; });
+        provenance.from_game_streamline = *verified;
       }
     }
-    if (!provenance.device && provenance.from_game_streamline) {
+    if (!output && !provenance.device && provenance.from_game_streamline) {
       list->GetDevice(IID_PPV_ARGS(&provenance.device));
     }
     const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(provenance.device.Get()));
-    auto bound = provenance.output;
-    if (bound && !output_framerate::NativeSwapchain(bound)) bound = {};
-    if (!output && bound) output = bound;
     if (!output && provenance.from_game_streamline && device) {
       output = fg::native_options::UniqueControlledGameMfgOutput(device);
     }
