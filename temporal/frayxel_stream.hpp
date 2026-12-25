@@ -16,6 +16,7 @@
 
 #include "../third_party/temporal/Frayxel/frayxel_rt_d3d12.h"
 #include "frayxel_bgra.hpp"
+#include "frayxel_ui.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include <cstring>
 
@@ -54,6 +55,7 @@ class Stream {
       // heaps, SDK module and images; releasing them here would race the GPU.
       for (auto& slot : slots_) slot.Detach();
       bgra_.Detach();
+      ui_composer_.Detach();
       lane_.Detach();
       work_fence_.Detach();
       owner_.Detach();
@@ -131,6 +133,8 @@ class Stream {
     next_ = (static_cast<uint32_t>(slot - slots_.data()) + 1) % slots_.size();
     slot->count = slot->valid = 0;
     slot->attempted = false;
+    slot->ui_scene.Reset();
+    slot->ui_layer.Reset();
     input_path_ = InputPath::DIRECT;
     epoch_ = epoch;
     seq_ = seq;
@@ -144,6 +148,33 @@ class Stream {
     return true;
   }
 
+  // The complete B remains Streamline's actual backbuffer. A source-matched
+  // independent UI layer lets this producer interpolate the clean scene and
+  // compose the real current UI after each generated phase.
+  bool SetUiLayer(ID3D12Resource* complete, ID3D12Resource* scene, ID3D12Resource* layer,
+                  D3D12_RESOURCE_STATES state, bool premultiplied) noexcept {
+    if (!active_ || active_->attempted) return false;
+    complete = Native(complete);
+    scene = Native(scene);
+    layer = Native(layer);
+    if (!complete || !scene || !layer || complete == scene || scene == layer || complete == layer) return false;
+    const auto base = complete->GetDesc(), clean = scene->GetDesc(), ui = layer->GetDesc();
+    const auto full = [&base](const D3D12_RESOURCE_DESC& desc) {
+      return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width == base.Width && desc.Height == base.Height
+             && desc.DepthOrArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1;
+    };
+    const auto ui_format = Typed(ui.Format);
+    if (!full(clean) || !full(ui) || Typed(base.Format) != Typed(clean.Format)
+        || (ui.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        || (ui_format != DXGI_FORMAT_R16G16B16A16_FLOAT && ui_format != DXGI_FORMAT_R8G8B8A8_UNORM
+            && ui_format != DXGI_FORMAT_B8G8R8A8_UNORM && ui_format != DXGI_FORMAT_R10G10B10A2_UNORM)) return false;
+    active_->ui_scene = scene;
+    active_->ui_layer = layer;
+    active_->ui_state = state;
+    active_->ui_premultiplied = premultiplied;
+    return true;
+  }
+
   sl_output::PhaseOutput Acquire(const sl_output::PhaseRequest& request) noexcept {
     if (!active_ || !request.list || !request.base || !request.output || !request.index
         || request.index > request.count || request.count > capacity_) return {};
@@ -151,9 +182,21 @@ class Stream {
     auto* base = Native(request.base);
     if (!list || !base) return {};
     if (!active_->attempted) {
-      reset_ |= request.reset;
+      reset_ |= request.reset || (previous_id_ && previous_layered_ != (active_->ui_layer != nullptr));
+      if (active_->ui_scene) {
+        base = active_->ui_scene.Get();
+      }
       const auto desc = base->GetDesc();
-      if (!Configure(list->GetType(), space_) || !Record(list, base, desc, request.reset ? 0 : request.count)) return {};
+      if (!Configure(list->GetType(), space_)) return {};
+      constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      if (active_->ui_scene) {
+        Barrier(list, base, active_->ui_state, read);
+      }
+      const bool recorded = Record(list, base, desc, request.reset ? 0 : request.count);
+      if (active_->ui_scene) {
+        Barrier(list, base, read, active_->ui_state);
+      }
+      if (!recorded) return {};
     }
     const auto bit = 1u << (request.index - 1);
     if (request.reset || request.count != active_->count || !(active_->valid & bit)) return {};
@@ -161,8 +204,16 @@ class Stream {
     if (active_->bgra) {
       // BGRA textures do not have portable typed UAV stores. Write pixels
       // in display byte order, then let the provider copy the padded rows.
-      const auto packed = bgra_.Pack(device_.Get(), list, *active_, request.index - 1, image.Get());
-      return packed;
+      return bgra_.Pack(device_.Get(), list, *active_, request.index - 1, image.Get(), active_->ui_layer.Get(),
+                        active_->ui_layer ? Typed(active_->ui_layer->GetDesc().Format) : DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        active_->ui_state, active_->ui_premultiplied);
+    }
+    if (active_->ui_layer) {
+      auto* output = Native(request.output);
+      if (!output || !ui_composer_.Compose(device_.Get(), list, active_->ui_descriptors, request.index - 1,
+                                          image.Get(), active_->ui_layer.Get(), Typed(active_->ui_layer->GetDesc().Format),
+                                          active_->ui_state, active_->ui_premultiplied, output, Typed(output->GetDesc().Format))) return {};
+      return {.image = request.output, .state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     }
     return {.image = image.Get(), .state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
   }
@@ -225,6 +276,7 @@ class Stream {
       }
       return false;
     };
+    reset_ |= previous_id_ && previous_layered_ != (s.ui_layer != nullptr);
     const bool staged = Record(s.commands.Get(), input, input->GetDesc(), 0);
     if (!needs_direct_copy) Barrier(s.commands.Get(), image, read, state);
     if (FAILED(s.commands->Close()) || !staged) return cancel();
@@ -260,6 +312,8 @@ class Stream {
     active_->hdr_roi.Clear();
 #endif
     active_->retained.Reset();
+    active_->ui_scene.Reset();
+    active_->ui_layer.Reset();
     active_ = nullptr;
     Invalidate();
     return true;
@@ -273,6 +327,8 @@ class Stream {
     // cannot be covered by the earlier fence supplied by the SL caller.
     if (unsealed_ && s.owner_source) return false;
     if (!s.recorded && !s.auxiliary) {
+      s.ui_scene.Reset();
+      s.ui_layer.Reset();
       active_ = nullptr;
       Invalidate();
       return true;
@@ -302,6 +358,7 @@ class Stream {
       previous_epoch_ = epoch_;
       previous_real_ordinal_ = real_ordinal_;
       previous_id_ = id_;
+      previous_layered_ = s.ui_layer != nullptr;
     } else
       Invalidate();
     active_ = nullptr;
@@ -326,7 +383,10 @@ class Stream {
  private:
   struct Slot : BgraSlot {
     std::array<ComPtr<ID3D12Resource>, FX_MAX_OUTPUTS> images;
-    ComPtr<ID3D12Resource> typed, owner_copy, retained, owner_source;
+    ComPtr<ID3D12Resource> typed, owner_copy, retained, owner_source, ui_scene, ui_layer;
+    ComPtr<ID3D12DescriptorHeap> ui_descriptors;
+    D3D12_RESOURCE_STATES ui_state = D3D12_RESOURCE_STATE_COMMON;
+    bool ui_premultiplied = true;
     std::shared_ptr<void> hold;
     bool (*retirement_ready)(void*) noexcept = nullptr;
     ComPtr<ID3D12CommandAllocator> allocator, base_allocator;
@@ -351,6 +411,9 @@ class Stream {
       owner_copy.Detach();
       retained.Detach();
       owner_source.Detach();
+      ui_scene.Detach();
+      ui_layer.Detach();
+      ui_descriptors.Detach();
       allocator.Detach();
       base_allocator.Detach();
       commands.Detach();
@@ -422,6 +485,8 @@ class Stream {
       s.reader.Reset();
       s.retained.Reset();
       s.owner_source.Reset();
+      s.ui_scene.Reset();
+      s.ui_layer.Reset();
       s.value = 0;
       s.recorded = s.auxiliary = false;
       s.hold.reset();
@@ -640,6 +705,7 @@ class Stream {
           TraceLoggingUInt32(desc.Flags, "ResourceFlags"),
           TraceLoggingUInt32(static_cast<uint32_t>(input_path_), "InputPath"),
           TraceLoggingUInt32(sdk_version_, "SdkVersion"), TraceLoggingUInt32(sdk_caps_, "SdkCaps"),
+          TraceLoggingBool(s.ui_layer != nullptr, "SeparatedUi"),
           TraceLoggingUInt64(desc.Width, "Width"),
           TraceLoggingUInt32(desc.Height, "Height"), TraceLoggingUInt32(desc.MipLevels, "MipLevels"),
           TraceLoggingUInt32(desc.DepthOrArraySize, "ArraySize"), TraceLoggingUInt32(desc.SampleDesc.Count, "Samples"),
@@ -693,6 +759,8 @@ class Stream {
   ComPtr<ID3D12CommandQueue> owner_, lane_;
   ComPtr<ID3D12Fence> work_fence_, last_reader_;
   BgraPacker bgra_;
+  UiComposer ui_composer_;
+  bool previous_layered_ = false;
   std::array<Slot, FXRT_SLOT_COUNT> slots_{};
   Slot* active_ = nullptr;
   uint64_t epoch_ = 0, seq_ = 0, timestamp_ = 0, previous_epoch_ = 0, real_ordinal_ = 0, previous_real_ordinal_ = 0, previous_id_ = 0, id_ = 0, serial_ = 0;

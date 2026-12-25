@@ -39,7 +39,10 @@ class BgraPacker {
     root_.Detach();
   }
   standalone_xefg::streamline::PhaseOutput Pack(ID3D12Device* device, ID3D12GraphicsCommandList* list,
-                                                BgraSlot& slot, uint32_t index, ID3D12Resource* image) noexcept {
+                                                BgraSlot& slot, uint32_t index, ID3D12Resource* image,
+                                                ID3D12Resource* layer = nullptr, DXGI_FORMAT layer_format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                D3D12_RESOURCE_STATES layer_state = D3D12_RESOURCE_STATE_COMMON,
+                                                bool premultiplied = true) noexcept {
     if (!image || index >= slot.packed.size() || (!pipeline_ && !Initialize(device))) return {};
     const auto desc = image->GetDesc();
     const UINT w = static_cast<UINT>(desc.Width), h = desc.Height;
@@ -52,19 +55,25 @@ class BgraPacker {
                                                  nullptr, IID_PPV_ARGS(&packed)))) return {};
     }
     if (!slot.descriptors) {
-      const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, FX_MAX_OUTPUTS, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+      const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 * FX_MAX_OUTPUTS, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
       if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&slot.descriptors)))) return {};
     }
     const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpu = slot.descriptors->GetCPUDescriptorHandleForHeapStart();
     auto gpu = slot.descriptors->GetGPUDescriptorHandleForHeapStart();
-    cpu.ptr += index * stride;
-    gpu.ptr += index * stride;
-    const D3D12_SHADER_RESOURCE_VIEW_DESC srv{.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+    cpu.ptr += 2 * index * stride;
+    gpu.ptr += 2 * index * stride;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
                                               .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
                                               .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                                               .Texture2D = {.MipLevels = 1}};
     device->CreateShaderResourceView(image, &srv, cpu);
+    cpu.ptr += stride;
+    srv.Format = layer_format;
+    device->CreateShaderResourceView(layer, &srv, cpu);
+    if (layer) {
+      Barrier(list, layer, layer_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     Barrier(list, image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     ID3D12DescriptorHeap* heaps[]{slot.descriptors.Get()};
     list->SetDescriptorHeaps(1, heaps);
@@ -72,9 +81,12 @@ class BgraPacker {
     list->SetComputeRootSignature(root_.Get());
     list->SetComputeRootDescriptorTable(0, gpu);
     list->SetComputeRootUnorderedAccessView(1, packed->GetGPUVirtualAddress());
-    const uint32_t parameters[]{w, h, pitch};
-    list->SetComputeRoot32BitConstants(2, 3, parameters, 0);
+    const uint32_t parameters[]{w, h, pitch, layer ? 1u : 0u, premultiplied ? 1u : 0u};
+    list->SetComputeRoot32BitConstants(2, 5, parameters, 0);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
+    if (layer) {
+      Barrier(list, layer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, layer_state);
+    }
     Barrier(list, image, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // The caller's UAV->COPY_SOURCE transition orders the buffer write.
     return {.image = packed.Get(), .state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, .footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT{0, {DXGI_FORMAT_B8G8R8A8_UNORM, w, h, 1, pitch}}};
@@ -84,20 +96,27 @@ class BgraPacker {
   bool Initialize(ID3D12Device* device) noexcept {
     static constexpr char shader[] = R"(
 Texture2D<float4> src: register(t0);
+Texture2D<float4> ui: register(t1);
 RWByteAddressBuffer dst: register(u0);
-cbuffer Params:register(b0){uint width; uint height; uint pitch;}
+cbuffer Params:register(b0){uint width; uint height; uint pitch; uint has_ui; uint premultiplied;}
 [numthreads(16,16,1)] void main(uint3 id:SV_DispatchThreadID) {
   if (id.x>=width || id.y>=height) return;
-  uint4 c=(uint4)round(saturate(src.Load(int3(id.xy,0)))*255.0);
+  float4 base=src.Load(int3(id.xy,0));
+  if(has_ui) {
+    float4 layer=ui.Load(int3(id.xy,0));
+    float alpha=saturate(layer.a);
+    base.rgb=base.rgb*(1-alpha)+layer.rgb*(premultiplied?1:alpha);
+  }
+  uint4 c=(uint4)round(saturate(base)*255.0);
   dst.Store(id.y*pitch+id.x*4,c.b|(c.g<<8)|(c.r<<16)|(c.a<<24));
 })";
-    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
     D3D12_ROOT_PARAMETER params[3]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable = {1, &range};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[2].Constants = {0, 0, 3};
+    params[2].Constants = {0, 0, 5};
     const D3D12_ROOT_SIGNATURE_DESC desc{3, params};
     ComPtr<ID3DBlob> signature, code;
     if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr))

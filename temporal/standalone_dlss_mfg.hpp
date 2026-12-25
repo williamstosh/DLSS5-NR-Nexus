@@ -105,10 +105,8 @@ class Window {
         || !session_->host.Supports(*info.description, info.color_space, startup_multiplier_ - 1)) {
       return WindowResult::INVALID_INPUT;
     }
-    // This producer consumes the actual composited B, including the HUD.
-    // Frontends must not substitute a separate HUD-less texture or state.
-    if (frayxel_ && FAILED(chain_->SetPrivateData(HOST_GUI_BAKED_COLOR_DXGI, sizeof(HOST_GUI_BAKED_COLOR_DXGI_VERSION),
-                                                  &HOST_GUI_BAKED_COLOR_DXGI_VERSION))) return WindowResult::FAILED;
+    if (frayxel_ && FAILED(chain_->SetPrivateData(HOST_GUI_SEPARATE_FP16_DXGI, sizeof(HOST_GUI_SEPARATE_FP16_DXGI_VERSION),
+                                                  &HOST_GUI_SEPARATE_FP16_DXGI_VERSION))) return WindowResult::FAILED;
     PublishLiveRate();
     if (FAILED(chain_.CopyTo(output))) return WindowResult::FAILED;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -527,7 +525,9 @@ class Window {
                          source.source_time_ns > 0 ? static_cast<uint64_t>(source.source_time_ns) : 0,
                          source.color_space, source.discontinuity, source.do_not_wait)) return receipt->result;
     if (++present_id_ == 0) ++present_id_;
-    frayxel_base_ = base;
+    const bool separate = source.ui && frayxel_->SetUiLayer(base, source.final_color, source.ui, source.color_state,
+                                                             source.premultiplied_ui);
+    frayxel_base_ = separate ? source.final_color : base;
     frayxel_base_state_ = source.color_state;
     session_->BeginFrame(source.source_epoch, source.source_sequence, false);
     session_->BeginSubmit(source.source_epoch, source.source_sequence);

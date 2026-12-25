@@ -1584,8 +1584,13 @@ inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
            auto* owner = static_cast<temporal_backend::client::Module*>(context);
            uint32_t engine = UINT32_MAX;
            UINT size = sizeof(engine);
-           const bool high_precision = SUCCEEDED(frame.draw.frontend->GetPrivateData(kIndependentFrontendEngine, &size, &engine))
-                                       && size == sizeof(engine) && engine == 0;
+           bool high_precision = SUCCEEDED(frame.draw.frontend->GetPrivateData(kIndependentFrontendEngine, &size, &engine))
+                                 && size == sizeof(engine) && engine == 0;
+           if (!high_precision) {
+             size = sizeof(engine);
+             high_precision = SUCCEEDED(frame.draw.frontend->GetPrivateData(temporal_backend::HOST_GUI_SEPARATE_FP16_DXGI, &size, &engine))
+                              && size == sizeof(engine) && engine == temporal_backend::HOST_GUI_SEPARATE_FP16_DXGI_VERSION;
+           }
            const temporal_backend::HostGuiFrameDx12 source{
                .draw = {.frontend = frame.draw.frontend, .queue = frame.draw.queue,
                         .complete_base = frame.draw.complete_base, .buffer_index = frame.draw.buffer_index},

@@ -412,6 +412,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   FrontendSlot* unfenced_slot = nullptr;
   ComPtr<ID3D12Resource> unfenced_application, unfenced_physical;
   bool host_gui_baked_color = false;
+  bool host_gui_separate_fp16 = false;
   HostGuiObservationDx12 host_gui_observation;
   HostGuiLeaseDx12 host_gui_capture;
 
@@ -516,6 +517,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       UINT baked_size = sizeof(baked_version);
       host_gui_baked_color = SUCCEEDED(swapchain->GetPrivateData(backend::HOST_GUI_BAKED_COLOR_DXGI, &baked_size, &baked_version))
           && baked_size == sizeof(baked_version) && baked_version == backend::HOST_GUI_BAKED_COLOR_DXGI_VERSION;
+      baked_size = sizeof(baked_version);
+      host_gui_separate_fp16 = SUCCEEDED(swapchain->GetPrivateData(backend::HOST_GUI_SEPARATE_FP16_DXGI, &baked_size, &baked_version))
+          && baked_size == sizeof(baked_version) && baked_version == backend::HOST_GUI_SEPARATE_FP16_DXGI_VERSION;
       if (require_nvidia_vfg && !nvidia_vfg_output) return;
       if (nvidia_vfg_output && functions.present == nullptr) return;
       if (nvidia_vfg_output) UpdateFullscreenMode(exclusive);
@@ -769,7 +773,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           && texture.Height == description.Height && texture.Format == format
           && texture.SampleDesc.Count == 1 && texture.DepthOrArraySize == 1 && texture.MipLevels == 1;
     };
-    auto layer_format = description.Format;
+    auto layer_format = host_gui_separate_fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT : description.Format;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
     if (functions.prepare == &NexusTemporalPrepareWindowDx12) layer_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
 #endif
@@ -1579,8 +1583,10 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
               CompleteHostGui(&capture, true);
             }
           }
-        } else if (nvidia_vfg_output) {
+        } else if (nvidia_vfg_output || host_gui_separate_fp16) {
           // The closed B is still the same final NR/FX color with GUI baked in.
+          frame.final_color = frame.complete_base;
+          frame.color_state = physical_buffer != nullptr ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COMMON;
           frame.ui = nullptr;
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else {

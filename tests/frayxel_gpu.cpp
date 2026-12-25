@@ -443,6 +443,123 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra,
     << " validated_phases=" << validated << '\n';
 }
 
+// Actual SDK phases with a separately captured FP16 layer.  The complete
+// color intentionally contains a different, opaque baked image, so mistakenly
+// feeding that color into the SDK cannot satisfy the clean-scene oracle.
+void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
+  namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
+  constexpr UINT width = 256, height = 128;
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  const auto format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : Format(encoding);
+  const auto space = encoding == Encoding::PQ ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+      : encoding == Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+      : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  fx::Stream stream;
+  Check(stream.Initialize(gpu.queue.Get(), dll, 0), "separated UI initialize");
+  auto full = gpu.Texture(width, height, format, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto scene = gpu.Texture(width, height, format, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto layer = gpu.Texture(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto transfer_full = gpu.CreateTextureTransfer(full.Get());
+  auto transfer_scene = gpu.CreateTextureTransfer(scene.Get());
+  auto transfer_layer = gpu.CreateTextureTransfer(layer.Get());
+  auto desc = full->GetDesc();
+  if (!bgra) desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  constexpr D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+  ComPtr<ID3D12Resource> target;
+  Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+      bgra ? D3D12_RESOURCE_STATE_COPY_DEST : uav, nullptr, IID_PPV_ARGS(&target))), "separated UI output");
+  auto output_transfer = gpu.CreateTextureTransfer(target.Get());
+  const size_t stride = encoding == Encoding::SCRGB ? 8 : 4;
+  auto pixels = Pattern(width, height, encoding, 0);
+  auto full_pixels = Pattern(width, height, encoding, 120, true);
+  auto layer_pixels = std::vector<uint8_t>(size_t(width) * height * 8);
+  const std::array<float, 3> ink{.25f, .5f, .75f};
+  const auto half = [](float value) { return DirectX::PackedVector::XMConvertFloatToHalf(value); };
+  const auto output_channel = [&](const std::vector<uint8_t>& data, size_t pixel, unsigned channel) {
+    if (encoding == Encoding::SCRGB) {
+      uint16_t value;
+      std::memcpy(&value, data.data() + pixel * stride + channel * 2, 2);
+      return DirectX::PackedVector::XMConvertHalfToFloat(value);
+    }
+    if (encoding == Encoding::PQ) {
+      uint32_t value;
+      std::memcpy(&value, data.data() + pixel * stride, 4);
+      return float((value >> (10 * channel)) & 1023) / 1023.f;
+    }
+    return float(data[pixel * stride + (bgra ? 2 - channel : channel)]) / 255.f;
+  };
+  unsigned phases = 0;
+  // Same clean scene as a second production stream, so not even the SDK's
+  // interpolation error may hide an incorrect UI composite.  In particular,
+  // the fractional opacity is preserved even on a two-bit-alpha HDR carrier.
+  fx::Stream clean;
+  Check(clean.Initialize(gpu.queue.Get(), dll, 0), "clean reference initialize");
+  for (unsigned seq = 1; seq <= 4; ++seq) {
+    pixels = Pattern(width, height, encoding, 12. * seq);
+    if (bgra) for (size_t p = 0; p < pixels.size(); p += 4) std::swap(pixels[p], pixels[p+2]);
+    for (size_t i = 0; i < size_t(width) * height; ++i) {
+      const auto x = i % width;
+      const float alpha = x < 64 ? 1.f : x < 128 ? .375f : 0.f;
+      const std::array<uint16_t, 4> value{half(ink[0]*alpha), half(ink[1]*alpha), half(ink[2]*alpha), half(alpha)};
+      std::memcpy(layer_pixels.data() + i * 8, value.data(), 8);
+    }
+    gpu.UploadTexture(full.Get(), transfer_full, full_pixels.data(), full_pixels.size(), transfer_full.row_bytes);
+    gpu.UploadTexture(scene.Get(), transfer_scene, pixels.data(), pixels.size(), transfer_scene.row_bytes);
+    gpu.UploadTexture(layer.Get(), transfer_layer, layer_pixels.data(), layer_pixels.size(), transfer_layer.row_bytes);
+    for (auto* image : {full.Get(), scene.Get(), layer.Get()}) gpu.Transition(image, D3D12_RESOURCE_STATE_COPY_DEST, read);
+    Check(stream.Begin(1, seq, seq * 16666667ull, space, false, false), "separated begin");
+    Check(clean.Begin(1, seq, seq * 16666667ull, space, false, false), "clean begin");
+    Check(stream.SetUiLayer(full.Get(), scene.Get(), layer.Get(), read, true), "separated source");
+    const auto phase = stream.Acquire({gpu.list.Get(), full.Get(), target.Get(), 1, 1, false});
+    const auto control = clean.Acquire({gpu.list.Get(), scene.Get(), target.Get(), 1, 1, false});
+    std::vector<uint8_t> result;
+    if (seq > 1) {
+      Check(phase.image && control.image, "actual separated and clean outputs");
+      Check(bgra ? bool(phase.footprint) : phase.image == target.Get(), "exact provider destination");
+      const auto copy = [&](const fx::sl_output::PhaseOutput& data) {
+        if (data.image != target.Get()) {
+          gpu.Transition(data.image, data.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          if (!bgra) gpu.Transition(target.Get(), uav, D3D12_RESOURCE_STATE_COPY_DEST);
+          D3D12_TEXTURE_COPY_LOCATION src{.pResource=data.image,
+            .Type=data.footprint ? D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT : D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          if (data.footprint) src.PlacedFootprint = *data.footprint;
+          D3D12_TEXTURE_COPY_LOCATION dst{.pResource=target.Get(), .Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          gpu.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+          gpu.Transition(data.image, D3D12_RESOURCE_STATE_COPY_SOURCE, data.state);
+          if (!bgra) gpu.Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, uav);
+        }
+        const auto initial = bgra ? D3D12_RESOURCE_STATE_COPY_DEST : uav;
+        gpu.Transition(target.Get(), initial, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(target.Get(), output_transfer);
+        gpu.Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, initial);
+        gpu.Submit();
+        return gpu.ReadTexture(output_transfer);
+      };
+      result = copy(phase);
+      const auto oracle = copy(control);
+      const float tolerance = encoding == Encoding::SCRGB ? .004f : encoding == Encoding::PQ ? .0015f : .005f;
+      for (size_t i = 0; i < size_t(width) * height; ++i) {
+        const auto x = i % width;
+        const float alpha = x < 64 ? 1.f : x < 128 ? .375f : 0.f;
+        for (unsigned c = 0; c < 3; ++c) {
+          const float expected = output_channel(oracle, i, c)*(1-alpha) + ink[c]*alpha;
+          Check(std::abs(output_channel(result, i, c)-expected) <= tolerance, "separate phase UI exact alpha composite");
+        }
+      }
+      ++phases;
+    } else {
+      Check(!phase.image && !control.image, "separated warmup");
+    }
+    for (auto* image : {full.Get(), scene.Get(), layer.Get()}) gpu.Transition(image, read, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.Submit();
+    Check(stream.End(gpu.fence.Get(), gpu.serial, true) && clean.End(gpu.fence.Get(), gpu.serial, true), "retire separated phase");
+  }
+  Check(stream.Drain() && clean.Drain() && phases == 3, "all separated phases");
+  std::cout << "separated_ui encoding=" << int(encoding) << " bgra=" << bgra << " phases=" << phases
+    << " exact_per_pixel_alpha=1\n";
+}
+
 // A real compute evaluator followed by a skipped 1x group requires a
 // staging copy on the original direct queue for PRESENT/COPY_DEST input.
 void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll, bool typeless = false) {
@@ -762,6 +879,10 @@ int wmain(int argc, wchar_t** argv) {
       Production(gpu, argv[1], Encoding::SDR, true);
       Production(gpu, argv[1], Encoding::PQ, false);
       Production(gpu, argv[1], Encoding::SCRGB, false);
+      SeparatedUi(gpu, argv[1], Encoding::SDR, false);
+      SeparatedUi(gpu, argv[1], Encoding::SDR, true);
+      SeparatedUi(gpu, argv[1], Encoding::PQ, false);
+      SeparatedUi(gpu, argv[1], Encoding::SCRGB, false);
       return 0;
     }
     FxRtCaps caps{sizeof(FxRtCaps)};

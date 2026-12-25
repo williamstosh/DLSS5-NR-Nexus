@@ -250,6 +250,10 @@ inline constexpr uint32_t HOST_GUI_COMPLETE_BASE_DXGI_VERSION = 1;
 // clean scene and UI layer are neither needed nor admissible as model input.
 inline constexpr GUID HOST_GUI_BAKED_COLOR_DXGI{0x79b7c886, 0xe18b, 0x4894, {0xae, 0x19, 0x37, 0x47, 0x87, 0xd5, 0x5b, 0xd3}};
 inline constexpr uint32_t HOST_GUI_BAKED_COLOR_DXGI_VERSION = 1;
+// An ordered color-only producer can generate from the true pre-GUI scene
+// and composite the existing premultiplied FP16 GUI layer on each output.
+inline constexpr GUID HOST_GUI_SEPARATE_FP16_DXGI{0xaad21be4, 0xb8f1, 0x4c5d, {0xb3, 0x39, 0xfd, 0x36, 0x42, 0x27, 0x21, 0x3d}};
+inline constexpr uint32_t HOST_GUI_SEPARATE_FP16_DXGI_VERSION = 1;
 
 // This owner submits all reads of the borrowed host GUI inputs on the frontend
 // queue before returning a Prepare receipt with a first-read fence.

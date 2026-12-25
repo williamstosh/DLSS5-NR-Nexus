@@ -510,6 +510,7 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<ID3D11Texture2D> host_gui_input;
   ComPtr<ID3D11ShaderResourceView> host_gui_input_view;
   bool host_gui_baked_color = false;
+  bool host_gui_separate_fp16 = false;
   bool host_gui_needs_clean_scene = true;
   bool host_gui_reads_end_in_prepare = false;
   uint64_t host_gui_draw_attempt = 0;
@@ -737,6 +738,9 @@ class Frontend final : public IDXGISwapChain4 {
       UINT size = sizeof(version);
       host_gui_baked_color = SUCCEEDED(physical->GetPrivateData(HOST_GUI_BAKED_COLOR_DXGI, &size, &version))
           && size == sizeof(version) && version == HOST_GUI_BAKED_COLOR_DXGI_VERSION;
+      size = sizeof(version);
+      host_gui_separate_fp16 = SUCCEEDED(physical->GetPrivateData(HOST_GUI_SEPARATE_FP16_DXGI, &size, &version))
+                              && size == sizeof(version) && version == HOST_GUI_SEPARATE_FP16_DXGI_VERSION;
       size = sizeof(version);
       host_gui_needs_clean_scene = FAILED(physical->GetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI, &size, &version))
                                   || size != sizeof(version) || version != HOST_GUI_COMPLETE_BASE_DXGI_VERSION;
@@ -1594,7 +1598,7 @@ class Frontend final : public IDXGISwapChain4 {
       const auto* identity = identify_device(layer_device.Get());
       if (identity == nullptr || identity != identify_device(device11.Get())) return false;
     }
-    const bool use_fp16_layer = nvidia_vfg_output || window_functions.prepare == &NexusTemporalPrepareWindowDx12;
+    const bool use_fp16_layer = nvidia_vfg_output || host_gui_separate_fp16 || window_functions.prepare == &NexusTemporalPrepareWindowDx12;
     if (!use_fp16_layer && physical_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) return false;
     const auto layer_format = (use_fp16_layer ? DXGI_FORMAT_R16G16B16A16_FLOAT : physical_description.Format);
     if (!use_fp16_layer && host_gui_input.Get() != layer) {
@@ -2281,6 +2285,13 @@ class Frontend final : public IDXGISwapChain4 {
             prepare_window();
           }
           queued_gui_read = true;
+        } else if (host_gui_separate_fp16 && input.enabled && host_gui_draw_attempt == pending_source.application_attempt) {
+          // No matching separate layer: the actual complete color still
+          // belongs to this group and Frayxel can process its baked HUD.
+          input.final_color = input.complete_base;
+          input.color_state = (destination != nullptr ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COMMON);
+          input.ui = nullptr;
+          prepare_window();
         } else if (input.enabled && host_gui_draw_attempt == pending_source.application_attempt) {
           // Stock GUI drew, but the matching GUI inputs are missing.
           // Its closed B is still valid; it must not become an FI color input.
@@ -2301,7 +2312,7 @@ class Frontend final : public IDXGISwapChain4 {
       if (timing != nullptr) {
         timing->prepare_end_qpc = xefg_stage_timing::Qpc();
       }
-      if (host_gui_baked_color && xefg_stage_timing::Enabled()) {
+      if ((host_gui_baked_color || host_gui_separate_fp16) && xefg_stage_timing::Enabled()) {
         TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelDx11ProducerHandoff", TraceLoggingLevel(5),
             TraceLoggingPointer(pending_source.application, "Frontend"),
             TraceLoggingUInt64(pending_source.buffer_generation, "Generation"),
