@@ -537,7 +537,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         && (!share_with_nr || native_guides == nullptr || native_guides->serial != request.partial_capture)) return;
     if (!fg_guides && video::GuideMode() == kPresentGuidesRequired
         && (native_guides == nullptr || native_guides->motion11 == nullptr)) return;
-    const bool native_only = !TemporalGuideEstimationEnabled();
+    const bool native_only = fg_guides ? NativeOnlyIndependentFg() : !TemporalGuideEstimationEnabled();
     if (native_only && native_guides == nullptr) return;
     if (native_guides != nullptr && native_guides->dx11_ordered_sr_output) share_with_nr = false;
     const bool xefg = fg_guides && standalone_xefg_frontend.load(std::memory_order_acquire) == stream.temporal_frontend;
@@ -1926,7 +1926,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     GuardHook([&] { TraceDx12GuideDecision(stream, color, native_queue, native_guides, "StandaloneFG"); });
   }
 #endif
-  const bool native_only = !TemporalGuideEstimationEnabled();
+  const bool native_only = fg_guides ? NativeOnlyIndependentFg() : !TemporalGuideEstimationEnabled();
   if (native_only && (native_guides == nullptr || !native_guides->dx12_full_sr_output
       || (!stream.temporal_fg_owner && !video_guides) || stream.temporal_media_source.associated)) return;
   // A failed late NR receipt cannot show that the application color was
@@ -2709,7 +2709,7 @@ inline bool PrepareIndependentWindow(
           && stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence))) {
     delivery = &stream.standalone_guides;
   }
-  const bool native_only = game_input || !TemporalGuideEstimationEnabled();
+  const bool native_only = game_input || NativeOnlyIndependentFg();
   if (native_only && !delivery->HasNativePair(stream.temporal_epoch, sequence)) return false;
   if (!native_only && bridge_frame != nullptr && bridge_frame->pre_effects_color != nullptr
       && stream.temporal_source_new && !delivery->HasGuides(stream.temporal_epoch, sequence)) {

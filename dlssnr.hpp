@@ -2700,7 +2700,13 @@ inline bool TemporalGuideEstimationEnabled() {
 
 inline bool EstimatedIndependentFgEnabled() {
   return fg::input::route.Selected() == fg::input::Source::NEXUS
-      && TemporalGuideEstimationEnabled() && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+      && TemporalGuideEstimationEnabled()
+      && fg_route_config::AllowsEstimatedFgRequest(independent_fg_enabled.load(std::memory_order_relaxed));
+}
+
+inline bool NativeOnlyIndependentFg() noexcept {
+  return independent_fg_enabled.load(std::memory_order_relaxed) == ui::independent_fg_panel::kNativeFgRequest
+      || !TemporalGuideEstimationEnabled();
 }
 
 inline bool EffectiveIndependentFgEnabled() {
@@ -38916,7 +38922,7 @@ inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::de
   const auto input = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
   const bool game_input = input != fg::input::Source::NEXUS;
   const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
-  const bool estimation = TemporalGuideEstimationEnabled();
+  const bool estimation = TemporalGuideEstimationEnabled() && requested != panel::kNativeFgRequest;
   const bool vulkan_output = display_device && display_device->get_api() == reshade::api::device_api::vulkan;
   const bool dx12_output = display_device && display_device->get_api() == reshade::api::device_api::d3d12;
   const uint32_t requested_dlss_model = dlss_mfg_model.load(std::memory_order_relaxed);

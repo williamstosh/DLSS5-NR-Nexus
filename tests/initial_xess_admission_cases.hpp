@@ -61,6 +61,9 @@ void Run(Check&& check) {
   fallback.erase("NRTemporalGuideEstimation");
   check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
         "native-only request does not silently start estimation");
+  check(!fg_route_config::AllowsEstimatedFgRequest(0) && fg_route_config::AllowsEstimatedFgRequest(1)
+        && !fg_route_config::AllowsEstimatedFgRequest(2),
+        "native-only FG cannot consume estimated guides even when NR uses optical flow");
   using fg_route_recommendation::SelectImplicitOutputModel;
   using fg_route_recommendation::VfgAdapterAdmissions;
   using DeviceSupport = fg_route_recommendation::Support;

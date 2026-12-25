@@ -2021,7 +2021,11 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     VulkanMfg::Frame bridge{source, receipt, prepared.frame_ms, prepared.nr_edited};
     const auto cap = (fg && !NrYieldsToForeign() ? ConfiguredIndependentFgOutputFps() : 0u);
     if (window->mfg) {
-      config = {.extent = window->extent, .enabled = fg && prepared.fg_requested, .context = &bridge};
+      const bool color_only = window->mfg->UsesVfg()
+          || window->mfg->InstalledModel() == ui::independent_fg_panel::kDlssMfgFrayxelModel;
+      const bool accepted_guides = color_only || !NativeOnlyIndependentFg()
+          || (receipt.native_motion && receipt.native_depth && receipt.dx12.motion_ready && receipt.dx12.depth_ready);
+      config = {.extent = window->extent, .enabled = fg && prepared.fg_requested && accepted_guides, .context = &bridge};
       if (route.FsrBridge()) window->mfg->ConfigureFsr(*window->module, cap, pacing);
     } else if (window->module->apply_ffx_pacing_vk != nullptr) {
       const auto settings = RequestedFfxPacing();

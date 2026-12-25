@@ -185,6 +185,8 @@ inline MfgRatePreference MfgRate(const Raw& raw) {
           .implicit_auto = implicit_auto};
 }
 
+constexpr bool AllowsEstimatedFgRequest(uint32_t request) noexcept { return request == 1; }
+
 inline bool UsesImplicitXeSSEstimation(const Raw& raw, const Intent& intent, bool vfg_unavailable) {
   return vfg_unavailable && intent.ImplicitXeSS() && !intent.pending_algorithm
       && Number(raw, "NRIndependentFG", 0, 2) == 1
