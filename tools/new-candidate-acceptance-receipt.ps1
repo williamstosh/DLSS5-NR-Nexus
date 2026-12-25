@@ -449,7 +449,7 @@ $costExecution = Read-AssemblyRun $costSource $costBuild 'control-mask-native-ng
 
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory, (Get-Location).Path)
 if ((Test-Path -LiteralPath $OutputDirectory) -and (Get-ChildItem -LiteralPath $OutputDirectory -Force | Select-Object -First 1)) {
-    throw "Refusing to overwrite a receipt directory: $OutputDirectory"
+    throw "Candidate acceptance receipt directory already exists: $OutputDirectory"
 }
 [void][IO.Directory]::CreateDirectory($OutputDirectory)
 $manifestPath = Join-Path $OutputDirectory 'build-inputs.json'

@@ -30,7 +30,7 @@ function Get-ReleaseAllResumeOrigin {
         $_ -cnotmatch '^(README\.md|docs/(USER_GUIDE\.md|releases/[^/]+\.md)|tests/[^/]+\.(cpp|hpp)|dlssnr\.hpp|ui/independent_fg_panel\.hpp|ui/lang/zh-(Hans|Hant)\.hpp)$' -and
         $_ -cnotin @('tools/release-all-resume.ps1','tools/run-tests.ps1','tools/run-release-preflight.ps1','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-experiment-parity.json',
             'tools/check-execution-policy-dependencies.ps1','tools/presentmon/README.md','tools/presentmon/build.ps1','tools/presentmon/released-collector.lock.json')
-    }).Count) { throw 'Partial All resume does not cover changes outside the tested fixtures, frame generation UI or reviewed runners.' }
+    }).Count) { throw 'Project preflight resume input scope has changed; partial reuse is limited to the reviewed file list.' }
     # Only the reviewed opt-in resume wiring may differ in the previous
     # run-tests manifest; do not exempt subsequent changes to that runner.
     $activation = [string](& git --no-optional-locks -C $Repository log -1 --diff-filter=A --format=%H HEAD -- tools/release-all-resume.ps1)

@@ -30,5 +30,5 @@ $errors=$null;$tokens=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/frameview-output.ps1",[ref]$tokens,[ref]$errors)
 if ($errors.Count) {throw $errors[0]}
 $commands=@($ast.FindAll({param($n)$n -is [Management.Automation.Language.CommandAst]},$true)|ForEach-Object GetCommandName)
-if (@($commands|Where-Object {$_ -in 'Stop-Process','Stop-Service','Restart-Service'}).Count) {throw 'Destructive close not allowed.'}
+if (@($commands|Where-Object {$_ -in 'Stop-Process','Stop-Service','Restart-Service'}).Count) {throw 'FrameView output test must not call process or service termination commands.'}
 'Passed: settings round-trip, close rewrite, external edits, conflicts, BOM/LF, scripts parsed; GUI not run.'

@@ -65,7 +65,7 @@ function New-EmptyDirectory([string]$Path) {
     $null = Get-SafePath $Path
     if (Test-Path -LiteralPath $Path) {
         if (-not (Test-Path -LiteralPath $Path -PathType Container) -or
-            @(Get-ChildItem -LiteralPath $Path -Force).Count) { throw "Refusing nonempty destination: $Path" }
+            @(Get-ChildItem -LiteralPath $Path -Force).Count) { throw "Test archive destination is not empty: $Path; use a new destination" }
     } else { $null = [IO.Directory]::CreateDirectory($Path) }
 }
 function Get-Hash([string]$Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }

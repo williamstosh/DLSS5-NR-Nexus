@@ -278,7 +278,7 @@ function Initialize-TestOutput {
     Assert-TestArtifactPath $resolved
     if ((Test-Path -LiteralPath (Join-Path $resolved 'artifact-lifecycle.json')) -or
         (-not $PreparedOutput -and (Test-Path -LiteralPath $resolved) -and (Get-ChildItem -LiteralPath $resolved -Force | Select-Object -First 1))) {
-        throw "Refusing nonempty output: $resolved"
+        throw "Test output directory is not empty: $resolved; use a new output directory"
     }
     [void][IO.Directory]::CreateDirectory($resolved)
     if (-not (Get-Variable -Name NexusTestOutputs -Scope Global -ErrorAction SilentlyContinue)) {

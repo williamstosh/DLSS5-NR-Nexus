@@ -427,7 +427,7 @@ $taskFiles['NR-Nexus/VERSION.txt'] = [Text.Encoding]::UTF8.GetBytes($taskPackage
 $taskArchive = Join-Path $taskOutput ($taskPackageIdentity.ArchiveStem + '-windows-x64.zip')
 $taskChecksum = $taskArchive + '.sha256'
 if ((Test-Path -LiteralPath $taskArchive) -or (Test-Path -LiteralPath $taskChecksum)) {
-    throw 'Refusing to overwrite an existing package or checksum.'
+    throw 'Package output or checksum already exists; choose a new output path.'
 }
 # The NR DLL is taken from the locked release attachment, never from a local
 # game install. Hash the archive and read the entry on the same handle.
