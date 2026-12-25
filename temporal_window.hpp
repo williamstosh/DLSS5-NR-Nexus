@@ -1050,6 +1050,28 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               applied && applied->multiplier > 1 ? applied->history_epoch : 0, schedule.sdk_group_multiplier, now)
               : native_game_frayxel::RecordedMultiplier(stream,
               applied && applied->multiplier > 1 ? applied->history_epoch : 0, schedule.sdk_group_multiplier, now));
+#if defined(NR_NEXUS_DEV_CONTROL)
+          static int64_t identity_next_log = 0;
+          if (now >= identity_next_log) {
+            identity_next_log = now + 1'000'000'000;
+            std::ostringstream evidence;
+            evidence << "native MFG identity: model=" << startup_model << " accepted=" << accepted.value_or(0)
+                     << " sdk=" << schedule.sdk_group_multiplier << " declared=" << schedule.declared_multiplier
+                     << " applied_epoch=" << (applied ? applied->history_epoch : 0)
+                     << " direct=" << direct.value_or(0) << " feature=" << stream.game_xefg_feature;
+            if (native_xefg) {
+              const auto it = native_game_xefg::sessions.find(stream.game_xefg_feature);
+              if (it != native_game_xefg::sessions.end()) {
+                const auto& group = *it->second;
+                evidence << " group_epoch=" << group.history_epoch << " output_match=" << (group.group_output == stream.application_output)
+                         << " age=" << (group.recorded_ns ? now - group.recorded_ns : -1)
+                         << " skipped=" << group.skip_generation << " expected=" << group.expected
+                         << " total=" << group.total << " recorded_groups=" << group.groups_recorded;
+              }
+            }
+            LogPresent(reshade::log::level::info, evidence.str());
+          }
+#endif
           actual.dlss.reset();
           if (direct) {
             actual.dlss = panel::DlssMfgChoice{.model = startup_model, .multiplier = *direct};
