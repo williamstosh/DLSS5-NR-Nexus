@@ -609,7 +609,11 @@ void FileTests(const fs::path& directory, const fs::path& module) {
 
   const auto directory_link = directory / L"ancestor-link";
   const auto file_link = library / L"linked.nrnexus.json";
-  Require(fs::is_directory(directory_link) && (GetFileAttributesW(directory_link.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+  // Inspect the fixture itself: following the link may be rejected before the preset API is exercised.
+  const auto link_attributes = GetFileAttributesW(directory_link.c_str());
+  Require(link_attributes != INVALID_FILE_ATTRIBUTES
+              && (link_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+                  == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT),
           "Runner prepared a real junction fixture.");
   Require(!presets::ReadFile(directory_link / L"outside.nrnexus.json", &parsed, &error), "Import rejects ancestor junction.");
   Require(!presets::WriteFile(directory_link / L"new.nrnexus.json", document, false, &error), "Export rejects ancestor junction.");
