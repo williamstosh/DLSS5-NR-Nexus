@@ -4,6 +4,8 @@ import csv
 import hashlib
 import json
 import math
+import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -177,6 +179,31 @@ def summary(rows):
     return vals
 
 
+def manifest_keys(rows):
+    return [[int(r["left"]),int(r["right"]),int(r["target"]),str(r["phase"])] for r in rows]
+
+
+def reuse_identical(prior, input_identity, current_rows, settings):
+    """Only reuse pixel quality when complete raw inputs and ordered phases match."""
+    if any(prior.get(k)!=v for k,v in settings.items()):
+        raise ValueError("reused report metric settings differ")
+    if any(prior.get("input_sha256",{}).get(k)!=input_identity.get(k)
+           for k in ("source","predictions","timestamps")):
+        raise ValueError("reused report image/timestamp identity differs")
+    if prior.get("manifest_keys")!=manifest_keys(current_rows):
+        raise ValueError("reused report complete ordered phase indices differ")
+    pixel_keys=("phase_index","psnr_db","identical","ssim","mse","lpips",
+                "temporal_delta_mae","temporal_right_delta_mae")
+    lookup={tuple(k):r for k,r in zip(manifest_keys(current_rows),current_rows)}
+    rows=[]
+    for old in prior["rows"]:
+        k=(int(old["left"]),int(old["right"]),int(old["target"]),str(old["phase"]))
+        row={**lookup[k],"left":k[0],"right":k[1],"target":k[2]}
+        row.update({name:old[name] for name in pixel_keys if name in old})
+        rows.append(row)
+    return rows, prior["excluded_nonuniform_groups"]
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=Path,required=True)
@@ -189,12 +216,14 @@ def main():
     p.add_argument("--interval-tolerance",type=float,default=.15)
     p.add_argument("--lpips-size",type=int,default=512)
     p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--reuse-report",type=Path,help="reuse only a report with identical complete input/output bytes and ordered phases")
     p.add_argument("--scene",required=True);p.add_argument("--variant",required=True)
     a=p.parse_args()
-    torch.set_num_threads(min(torch.get_num_threads(),8))
+    started=time.perf_counter()
+    torch.set_num_threads(min(torch.get_num_threads(),int(os.environ.get("NEXUS_FG_METRIC_THREADS","8"))))
     if cv2 is not None:
         cv2.setNumThreads(2)
-    net=lpips.LPIPS(net="alex",version="0.1").eval()
+    net=None if a.reuse_report else lpips.LPIPS(net="alex",version="0.1").eval()
     weights={
       "alexnet_imagenet":Path(torch.hub.get_dir())/"checkpoints/alexnet-owt-7be5be79.pth",
       "lpips_calibration":Path(lpips.__file__).parent/"weights/v0.1/alex.pth"}
@@ -203,12 +232,26 @@ def main():
               "lpips_calibration":"df73285e35b22355a2df87cdb6b70b343713b667eddbda73e1977e0c860835c0"}
     if weight_hashes != expected:
         raise ValueError("LPIPS weight identity differs from calibrated reference")
-    rows,excluded=compute(a,net)
-    result={"scene":a.scene,"variant":a.variant,"width":a.width,"height":a.height,
-      "layout":a.layout,"encoding":a.encoding,"lpips_max_dimension":a.lpips_size,
-      "weights_sha256":weight_hashes,"ssim_backend":f"OpenCV {cv2.__version__}" if cv2 is not None else "SciPy Gaussian","torch_version":torch.__version__,"lpips_model":"AlexNet/LPIPS v0.1 calibrated",
-      "input_sha256":{k:sha256(getattr(a,k)) for k in ["source","predictions","csv","timestamps"] if getattr(a,k)},
-      "timestamps_verified":bool(a.timestamps),"interval_tolerance":a.interval_tolerance,"excluded_nonuniform_groups":excluded,
+    identities={k:sha256(getattr(a,k)) for k in ["source","predictions","csv","timestamps"] if getattr(a,k)}
+    settings={"width":a.width,"height":a.height,"layout":a.layout,"encoding":a.encoding,
+       "lpips_max_dimension":a.lpips_size,"weights_sha256":weight_hashes,
+       "ssim_backend":f"OpenCV {cv2.__version__}" if cv2 is not None else "SciPy Gaussian",
+       "torch_version":torch.__version__,"lpips_model":"AlexNet/LPIPS v0.1 calibrated",
+       "interval_tolerance":a.interval_tolerance,"timestamps_verified":bool(a.timestamps)}
+    with a.csv.open(encoding="utf-8-sig",newline="") as f:
+        manifest=list(csv.DictReader(f))
+    if a.reuse_report:
+        prior=json.loads(a.reuse_report.read_text(encoding="utf8"))
+        rows,excluded=reuse_identical(prior,identities,manifest,settings)
+        reuse={"report_sha256":sha256(a.reuse_report),"variant":prior["variant"],
+               "reason":"exact raw source, prediction, timestamp SHA and ordered phases; independent current timings"}
+    else:
+        rows,excluded=compute(a,net)
+        reuse=None
+    result={"scene":a.scene,"variant":a.variant,**settings,
+      "input_sha256":identities,"manifest_keys":manifest_keys(manifest),
+      "pixel_metrics_reuse":reuse,"excluded_nonuniform_groups":excluded,
+      "scoring_seconds":time.perf_counter()-started,"cpu_torch_threads":torch.get_num_threads(),
       "summary":summary(rows),"per_phase":{str(i):summary([r for r in rows if r["phase_index"]==i]) for i in sorted({r["phase_index"] for r in rows})},"rows":rows}
     a.out.write_text(json.dumps(result, indent=2, allow_nan=False),encoding="utf8")
     print(json.dumps(result["summary"],indent=2))
