@@ -480,6 +480,7 @@ struct Worker {
   std::unique_ptr<void, decltype(&CloseHandle)> input_cancelled{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> output_changed{nullptr, &CloseHandle};
   ComPtr<ID3D12Device> device, graphics_context_device;
+  vfg::ScRgbCodec::DeviceIdentity identify_device = nullptr;
   ComPtr<ID3D12Fence> d3d_done, display_tail, model_done, packed_model_done;
   std::filesystem::path sdk_directory;
   GeneratorRequest request;
@@ -908,7 +909,8 @@ class Window {
                      const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
                      ID3D12CommandQueue* input_queue = nullptr, ID3D12Fence* display_tail = nullptr,
                      ID3D12Device* graphics_context_device = nullptr,
-                     std::shared_ptr<sl_output::Session> session = {});
+                     std::shared_ptr<sl_output::Session> session = {},
+                     vfg::ScRgbCodec::DeviceIdentity identify_device = nullptr);
   ~Window();
   static void TryRetireStreamline(ID3D12Device* device) noexcept;
 
@@ -1546,7 +1548,8 @@ inline void RunGeneratorWorker(Worker& worker) {
       generator = vfg::Generator::Create(create, &error, &attached_graphics);
       auto availability = VfgAvailability::MODEL_LOAD_FAILED;
       if (generator != nullptr && request.surface.IsScRgb()) {
-        const auto initialized = images->sc_rgb.emplace().Initialize(worker.device.Get(), request.surface.width, request.surface.height);
+        const auto initialized = images->sc_rgb.emplace().Initialize(worker.device.Get(), request.surface.width,
+                                                                        request.surface.height, worker.identify_device);
         if (FAILED(initialized)) {
           availability = VfgAvailability::EVALUATION_FAILED;
           error = {vfg::Status::D3D12_FAILED, "scRGB codec initialization", initialized};
@@ -1793,7 +1796,8 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
                                   const wchar_t* sdk_directory, void (*run_worker)(Worker&),
                                   ID3D12CommandQueue* input_queue, ID3D12Fence* display_tail,
                                   ID3D12Device* graphics_context_device,
-                                  std::shared_ptr<sl_output::Session> session) {
+                                  std::shared_ptr<sl_output::Session> session,
+                                  vfg::ScRgbCodec::DeviceIdentity identify_device) {
   if (queue == nullptr || chain == nullptr || settings_ == nullptr) return E_INVALIDARG;
   auto worker = std::make_shared<Worker>();
   worker->input_arrived.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -1805,6 +1809,7 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   auto result = queue->GetDevice(IID_PPV_ARGS(&worker->device));
   if (FAILED(result)) return result;
   worker->graphics_context_device = graphics_context_device;
+  worker->identify_device = identify_device;
   result = display_recordings_.Initialize(worker->device.Get(), queue, display_tail);
   if (FAILED(result)) return result;
   worker->d3d_done = display_recordings_.Fence();

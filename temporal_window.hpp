@@ -4866,7 +4866,10 @@ inline temporal_backend::WindowResult CreateStandaloneVfg(const temporal_backend
       renodx::utils::directx::NativeFromReShadeProxy(&graphics_context_device);
     }
     if (FAILED(window->Initialize(info->queue, output_queue, chain.Get(), info->color_space, info->library_path,
-                                  nullptr, graphics_context_device, pending.session))) return WindowResult::FAILED;
+                                  nullptr, graphics_context_device, pending.session,
+                                  +[](IUnknown* owner) noexcept -> const void* {
+                                    return renodx::utils::directx::NativeIdentity(owner);
+                                  }))) return WindowResult::FAILED;
     pending.session.reset();
     if (streamline != nullptr) {
       streamline->writer = window.get();

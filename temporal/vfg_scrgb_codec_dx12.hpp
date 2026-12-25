@@ -17,6 +17,10 @@ using Microsoft::WRL::ComPtr;
 
 class ScRgbCodec {
  public:
+  // The host supplies its own canonical device identity when recording and
+  // submission may use different ReShade faces of the same physical device.
+  using DeviceIdentity = const void* (*)(IUnknown*) noexcept;
+
   // One binding per command recording. Reuse it only after the owning queue's
   // completion fence retires or the unsubmitted recording is discarded.
   struct Binding {
@@ -88,7 +92,7 @@ class ScRgbCodec {
     uint64_t completion_value_ = 0;
   };
 
-  HRESULT Initialize(ID3D12Device* device, UINT width, UINT height) noexcept {
+  HRESULT Initialize(ID3D12Device* device, UINT width, UINT height, DeviceIdentity identify_device = nullptr) noexcept {
     if (device == nullptr || width == 0 || height == 0 || width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
         || height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) return E_INVALIDARG;
     if (device_ != nullptr) return E_UNEXPECTED;
@@ -143,12 +147,11 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
 }
 )";
 
-    ComPtr<IUnknown> device_identity;
-    auto hr = device->QueryInterface(IID_PPV_ARGS(&device_identity));
-    if (FAILED(hr)) return hr;
+    const auto device_identity = IdentifyDevice(device, identify_device);
+    if (device_identity == nullptr) return E_INVALIDARG;
 
     ComPtr<ID3DBlob> vertex;
-    hr = D3DCompile(shader, sizeof(shader) - 1, "vfg_scrgb_codec", nullptr, nullptr,
+    auto hr = D3DCompile(shader, sizeof(shader) - 1, "vfg_scrgb_codec", nullptr, nullptr,
                     "VS", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vertex, nullptr);
     if (FAILED(hr)) return hr;
 
@@ -219,7 +222,8 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
     }
 
     device_ = device;
-    device_identity_ = std::move(device_identity);
+    device_identity_ = device_identity;
+    identify_device_ = identify_device;
     root_ = std::move(root);
     pack_ = std::move(pack);
     unpack_ = std::move(unpack);
@@ -247,6 +251,16 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
  private:
   static constexpr DXGI_FORMAT SCRGB_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
   static constexpr DXGI_FORMAT PACKED_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+
+  static const void* IdentifyDevice(IUnknown* device, DeviceIdentity identify_device) noexcept {
+    if (device == nullptr) return nullptr;
+    if (identify_device != nullptr) return identify_device(device);
+    ComPtr<IUnknown> identity;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&identity)))) return nullptr;
+    // The retained device, or the local owner under examination, keeps its
+    // canonical IUnknown alive for the identity comparison.
+    return identity.Get();
+  }
 
   HRESULT Record(bool pack, ID3D12GraphicsCommandList* commands, ID3D12Resource* texture,
                  D3D12_RESOURCE_STATES texture_state, ID3D12Resource* buffer,
@@ -281,10 +295,16 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
              std::pair{static_cast<ID3D12DeviceChild*>(commands), "codec_commands_device"},
              std::pair{static_cast<ID3D12DeviceChild*>(texture), "codec_texture_device"},
              std::pair{static_cast<ID3D12DeviceChild*>(buffer), "codec_buffer_device"}}) {
-      ComPtr<IUnknown> owner;
+      // Get the device interface before resolving its underlying identity.
+      // A native resource can report the raw device while an equivalent
+      // ReShade recording list reports the proxy. Neither face implies a
+      // different D3D12 owner, but an unrelated native device still must fail.
+      ComPtr<ID3D12Device> owner;
       const auto hr = child->GetDevice(IID_PPV_ARGS(&owner));
       if (FAILED(hr)) return fail(hr, stage);
-      if (owner.Get() != device_identity_.Get()) return fail(E_INVALIDARG, stage);
+      if (owner.Get() != device_.Get() && IdentifyDevice(owner.Get(), identify_device_) != device_identity_) {
+        return fail(E_INVALIDARG, stage);
+      }
     }
 
     if (binding->descriptor_device_.Get() != device_.Get()) {
@@ -383,7 +403,8 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
   }
 
   ComPtr<ID3D12Device> device_;
-  ComPtr<IUnknown> device_identity_;
+  const void* device_identity_ = nullptr;
+  DeviceIdentity identify_device_ = nullptr;
   ComPtr<ID3D12RootSignature> root_;
   ComPtr<ID3D12PipelineState> pack_, unpack_;
   std::array<ComPtr<ID3D12Resource>, 2> scratch_;

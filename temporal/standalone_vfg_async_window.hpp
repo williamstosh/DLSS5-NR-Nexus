@@ -27,7 +27,8 @@ class AsyncWindow {
   HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* output, IDXGISwapChain4* chain,
                      DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory, void (*run_worker)(Worker&) = nullptr,
                      ID3D12Device* graphics_context_device = nullptr,
-                     std::shared_ptr<standalone_xefg::streamline::Session> session = {});
+                     std::shared_ptr<standalone_xefg::streamline::Session> session = {},
+                     vfg::ScRgbCodec::DeviceIdentity identify_device = nullptr);
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt);
   HRESULT Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept;
   HRESULT Drain() noexcept;
@@ -259,7 +260,8 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
                                        DXGI_COLOR_SPACE_TYPE space, const wchar_t* sdk_directory,
                                        void (*run_worker)(Worker&),
                                        ID3D12Device* graphics_context_device,
-                                       std::shared_ptr<standalone_xefg::streamline::Session> session) {
+                                       std::shared_ptr<standalone_xefg::streamline::Session> session,
+                                       vfg::ScRgbCodec::DeviceIdentity identify_device) {
   producer_ = producer;
   physical_ = output;
   chain_ = chain;
@@ -285,7 +287,7 @@ inline HRESULT AsyncWindow::Initialize(ID3D12CommandQueue* producer, ID3D12Comma
   device_->CreateCommandQueue(&model_desc, IID_PPV_ARGS(&model_queue));
   result = output_.Initialize(output, chain, space, sdk_directory, run_worker,
                               (model_queue != nullptr ? model_queue.Get() : producer), displayed_reads_.Get(),
-                              graphics_context_device, session);
+                              graphics_context_device, session, identify_device);
   if (FAILED(result)) return result;
   UpdateSourceSurface(space);
   source_timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
