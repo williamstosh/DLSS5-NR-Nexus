@@ -89,6 +89,17 @@ The earlier Medium 3× Streamline/one-pass NR comparison above did not save powe
 **In this short pan, DirectML displayed 47.26 more FPS with the same number of base frames**, retaining 134 rather than 50 generated frames. Neither arm's still group attribution was complete; both pan windows were fully attributed (1×/2×/3× groups: CUDA 23/44/3, DirectML 1/4/65). PCL was unavailable. This particular high-load combination and short camera-motion sample do not establish a general FPS improvement or power saving.
 
 Both runs detected Luma's tone-mapping LUT and recorded VSR processing of FP16 linear scRGB (DXGI space=1, `DXGI_FORMAT_R16G16B16A16_FLOAT`, NR=0+2). This proves the actual pre-FG VSR input and NR pass state; Nexus HDR enhancement was disabled, so its input callback did not run. Neither physical display cable encoding nor an FP16-native VFG worker path was established.
+**Displayed frame cadence and cost, same windows.** DFT is measured between physical display timestamps, in ms; N is the number of intervals. CPU is game plus worker (100% = one logical core, phase-boundary sampling), and VRAM is whole-board peak.
+
+| Phase / backend | DFT N | DFT P95 / P99 (ms) | CPU | Peak VRAM (MiB) |
+|---|---:|---:|---:|---:|
+| Still / CUDA | 930 | 21.65 / 29.76 | 105.80% | 17746 |
+| Still / DirectML | 1104 | 12.92 / 21.48 | 106.57% | 16019 |
+| Pan / CUDA | 119 | 26.55 / 35.10 | 89.25% | 17852 |
+| Pan / DirectML | 203 | 11.47 / 18.94 | 87.46% | 16039 |
+
+FrameView reported zero OS-dropped presents in all four windows. Historical ETW replay independently found zero discarded or unknown-outcome presents for submissions within those same QPC windows (CUDA still/pan N=930/119; DirectML N=1105/205). Submission timing and display timing use different boundaries. In the pan, the observed 3× shortfall was 90/6 generated frames against 140 nominal (CUDA/DirectML), with 23/1 base-only groups. This is reduced delivered generation, not evidence of that many submitted frames being discarded. The available recording does not independently separate ungenerated phases, deliberate fallback and generated-but-never-submitted phases.
+
 ### Vulkan check: BG3
 
 **Baldur's Gate 3, RTX 5090D, 4K Vulkan, two NR passes configured and NR engaged, Medium 3×, Nexus FG input / Streamline output.** Same-condition still results:
@@ -223,6 +234,17 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 **本次短转镜基础帧数量相同，DirectML 多显示 47.26 FPS**，实际上屏生成帧由 50 增至 134。两组静止阶段补帧组归属均不完整；短转镜均完整归属，实际 1×／2×／3× 组数分别为 CUDA 23／44／3，DirectML 1／4／65。PCL 不可用。结果仅代表这一高负载组合和短转镜样本，不能推广至全部场景，也未观察到省电。
 
 两组均检测到 Luma 色调映射 LUT，VSR 实际记录 FP16 线性 scRGB（DXGI space=1，`DXGI_FORMAT_R16G16B16A16_FLOAT`，NR=0+2）。这证实补帧前 VSR 的实际输入和双 Pass NR 状态；Nexus HDR 增强未开启，因此无该增强的输入回调。未测得线缆输出编码，也未证实 VFG worker 采用原生 FP16 路径。
+**同窗口实际帧节奏及开销。** DFT 为物理上屏时间戳之间的间隔（ms），N 为间隔样本数；CPU 为阶段边界采样的游戏与 worker 合计占用（单逻辑核=100%），显存为整卡峰值。
+
+| 阶段／后端 | DFT 样本 N | DFT P95／P99（ms） | CPU | 峰值显存（MiB） |
+|---|---:|---:|---:|---:|
+| 静止／CUDA | 930 | 21.65 / 29.76 | 105.80% | 17746 |
+| 静止／DirectML | 1104 | 12.92 / 21.48 | 106.57% | 16019 |
+| 转镜／CUDA | 119 | 26.55 / 35.10 | 89.25% | 17852 |
+| 转镜／DirectML | 203 | 11.47 / 18.94 | 87.46% | 16039 |
+
+四个窗口 FrameView 均报告 OS 丢弃 Present 为 0；对历史 ETW 复播按相同 QPC 提交时间窗口独立计数，丢弃、结果未知的 Present 均为 0（CUDA 静止／转镜 N=930／119；DirectML N=1105／205）。提交与上屏时间窗口边界口径不同。转镜理论请求 140 张生成帧，CUDA／DirectML 实际少显示 90／6 张，分别有 23／1 个纯基础帧组。这是实际生成帧交付减少，不能等同已提交帧被丢弃。现有记录尚不足以独立区分未生成、主动回退以及已生成但未提交的相位。
+
 ### Vulkan 实机对照：BG3
 
 **《博德之门 3》、RTX 5090D、4K Vulkan、配置双 Pass NR 且 NR 实际开启、中档 3×、Nexus FG 输入／Streamline 输出。** 同条件静止阶段：
