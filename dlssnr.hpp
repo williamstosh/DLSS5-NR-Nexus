@@ -2771,6 +2771,7 @@ inline bool IndependentFgEnabledForEngine(uint32_t engine) {
 
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
 inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
+inline std::atomic_uint32_t independent_vfg_inference_backend{ui::independent_fg_panel::kDefaultVfgInferenceBackend};
 inline std::atomic_uint32_t independent_vfg_dynamic{0};
 inline std::atomic_uint32_t independent_vfg_dynamic_maximum{ui::independent_fg_panel::kDefaultDynamicMaximum};
 inline std::atomic_uint32_t independent_xefg_dynamic{0};
@@ -2809,7 +2810,7 @@ inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
     ui::independent_fg_panel::kVfgMultiplierKey, ui::independent_fg_panel::kVfgModelKey, fg::input::kKey,
     ui::independent_fg_panel::kDlssMfgModelKey, ui::independent_fg_panel::kDlssMfgMultiplierKey,
-    ui::independent_fg_panel::kFrayxelQualityKey};
+    ui::independent_fg_panel::kFrayxelQualityKey, ui::independent_fg_panel::kVfgInferenceBackendKey};
 struct TemporalParameterSaveState {
   std::optional<double> expected;
   std::optional<double> confirmed;
@@ -34945,7 +34946,7 @@ inline std::array<ui::independent_fg_panel::SettingState*, independent_fg_config
     ui::independent_fg_panel::Settings* values) {
   return {&values->enabled, &values->engine, &values->xefg_single_color, &values->hook_policy,
           &values->vfg_multiplier, &values->vfg_model, &values->input, &values->dlss_model, &values->dlss_multiplier,
-          &values->frayxel_quality};
+          &values->frayxel_quality, &values->vfg_inference_backend};
 }
 
 inline constexpr uint32_t kAutomaticIndependentFgHookPolicy = UINT32_MAX;
@@ -35543,7 +35544,7 @@ struct Setting {
         || u == &hdr::backend || u == &hdr::peak_nits || u == &hdr::paper_white_nits
         || u == &hdr::highlights || u == &hdr::hans_strength || u == &hdr::saturation || u == &hdr::contrast || u == &hdr::hud_protection
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &requested_fg_input
-        || u == &independent_vfg_multiplier || u == &independent_vfg_model
+        || u == &independent_vfg_multiplier || u == &independent_vfg_model || u == &independent_vfg_inference_backend
         || u == &dlss_mfg_multiplier || u == &dlss_mfg_model || u == &independent_frayxel_quality
         || u == &independent_frayxel_hud_protection
         || u == &dlss_mfg_dynamic || u == &streamline_limiter
@@ -35709,6 +35710,9 @@ inline constexpr Setting kSetIndependentXeFGTargetLimit{
 inline constexpr Setting kSetIndependentVfgModel{
     ui::independent_fg_panel::kVfgModelKey, &independent_vfg_model,
     ui::independent_fg_panel::kDefaultVfgModel, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentVfgInferenceBackend{
+    ui::independent_fg_panel::kVfgInferenceBackendKey, &independent_vfg_inference_backend,
+    ui::independent_fg_panel::kDefaultVfgInferenceBackend, SettingEffect::kNone};
 inline constexpr Setting kSetTemporalGuideEstimation{
     "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetUnifiedDlssSr{"NRUnifiedDLSSSR", &sr::enabled, false, SettingEffect::kNone};
@@ -36422,7 +36426,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetFgInput, &kSetIndependentDxgiBackend, &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetPresentFrames,
     &kSetDlssMfgDynamic, &kSetDlssMfgDynamicTarget, &kSetDlssMfgDynamicMaximum, &kSetStreamlineLimiter, &kSetStreamlineLimitFps,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
-    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetFrayxelQuality, &kSetFrayxelHudProtection,
+    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetIndependentVfgInferenceBackend, &kSetFrayxelQuality, &kSetFrayxelHudProtection,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
     &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
     &kSetXeFGTensorCore, &kSetNativeReflexToXeLL,
@@ -39339,7 +39343,19 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto loaded = (installed ? actual.vfg_loaded_model : std::nullopt);
     const auto requested = static_cast<uint32_t>(kSetIndependentVfgModel.Displayed());
     draw_setting_status(model_label(requested), model_label(settings.vfg_model.confirmed), model_label(loaded));
-    return loaded == requested;
+    ChoiceSetting(text, kSetIndependentVfgInferenceBackend, "VFG inference backend", panel::kVfgInferenceBackendNames, nullptr);
+    const auto backend_label = [](std::optional<uint32_t> backend) {
+      return ui::Tr(backend && *backend < panel::kVfgInferenceBackendNames.size()
+                        ? panel::kVfgInferenceBackendNames[*backend] : "Unconfirmed");
+    };
+    const auto requested_backend = static_cast<uint32_t>(kSetIndependentVfgInferenceBackend.Displayed());
+    const auto loaded_backend = (installed ? actual.vfg_loaded_inference_backend : std::nullopt);
+    draw_setting_status(backend_label(requested_backend), backend_label(settings.vfg_inference_backend.confirmed),
+                        backend_label(loaded_backend));
+    if (requested_backend == 1 && requested == 0) {
+      ImGui::TextWrapped("%s", ui::Tr("Low uses Original CUDA to preserve the selected model."));
+    }
+    return loaded == requested && loaded_backend == (requested == 0 ? 0u : requested_backend);
   };
   const bool private_live = actual.dlss_rate.has_value() && !actual.dlss_game_streamline;
   const bool vfg_group = HasVfgStreamlineGroup(actual, vfg_pacing);
@@ -39768,11 +39784,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       settings.enabled.awaiting_disk || settings.engine.awaiting_disk || settings.input.awaiting_disk
           || settings.dlss_model.awaiting_disk || settings.dlss_multiplier.awaiting_disk
           || settings.xefg_single_color.awaiting_disk
-          || settings.hook_policy.awaiting_disk || settings.vfg_multiplier.awaiting_disk || settings.vfg_model.awaiting_disk,
+          || settings.hook_policy.awaiting_disk || settings.vfg_multiplier.awaiting_disk || settings.vfg_model.awaiting_disk
+          || settings.vfg_inference_backend.awaiting_disk,
       settings.enabled.save_failed || settings.engine.save_failed || settings.input.save_failed
           || settings.dlss_model.save_failed || settings.dlss_multiplier.save_failed
           || settings.xefg_single_color.save_failed
-          || settings.hook_policy.save_failed || settings.vfg_multiplier.save_failed || settings.vfg_model.save_failed,
+          || settings.hook_policy.save_failed || settings.vfg_multiplier.save_failed || settings.vfg_model.save_failed
+          || settings.vfg_inference_backend.save_failed,
       fg_route_state.menu_save.load(std::memory_order_acquire));
   if (estimation && ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
     ui_menu_page = static_cast<int>(panel::Page::QUALITY);
@@ -42566,7 +42584,9 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
       }
       const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
       if (!base_only && (!used || (private_live && (!submitted || (!variable && submitted != requested)))
-          || (vfg_group && actual.vfg_loaded_model != static_cast<uint32_t>(kSetIndependentVfgModel.Displayed())))) {
+          || (vfg_group && (actual.vfg_loaded_model != static_cast<uint32_t>(kSetIndependentVfgModel.Displayed())
+              || actual.vfg_loaded_inference_backend != (kSetIndependentVfgModel.Displayed() == 0.f
+                  ? 0u : static_cast<uint32_t>(kSetIndependentVfgInferenceBackend.Displayed())))))) {
         ImGui::TextUnformatted(ui::Tr("Pending confirmation"));
       }
     }
@@ -45242,7 +45262,7 @@ inline void LoadConfiguration() {
       ? &native_fg_input::xe::kCallbacks : nullptr);
   if (!hook_mode_stored && input_source == fg::input::Source::DLSS_G) streamline_hooks_enabled = true;
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
-                              &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetFrayxelQuality}) {
+                              &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetFrayxelQuality, &kSetIndependentVfgInferenceBackend}) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = fg_route_config::Value(fg_raw, setting->key)) {
       const auto parsed = ParseIndependentFgConfigurationValue(*IndependentFgConfigurationIndex(setting->key), *raw);
@@ -45486,7 +45506,8 @@ inline void LoadConfiguration() {
                                present_block_hudless.load() ? 1u : 0u,
                                hook_mode_stored ? saved_hook_mode : kAutomaticIndependentFgHookPolicy,
                                independent_vfg_multiplier.load(), independent_vfg_model.load(), requested_fg_input.load(),
-                               dlss_mfg_model.load(), dlss_mfg_multiplier.load(), independent_frayxel_quality.load()};
+                               dlss_mfg_model.load(), dlss_mfg_multiplier.load(), independent_frayxel_quality.load(),
+                               independent_vfg_inference_backend.load()};
     std::unique_lock lock(independent_fg_saved.mutex);
     const auto fields = IndependentFgConfigurationFields(&independent_fg_saved.values);
     const auto reconcile_loaded = [&](std::string_view key, auto parse, auto* field, auto* expected) {

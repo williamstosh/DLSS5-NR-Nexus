@@ -506,6 +506,7 @@ struct VfgStatusDxgi {
   uint32_t present_flags = 0;
   WindowResult preparation = WindowResult::DISABLED;
   uint64_t prepared_sources = 0, scheduled_pairs = 0;
+  uint32_t inference_backend = UINT32_MAX;  // Actual ready provider: CUDA=0, DirectML=1.
   bool operator==(const VfgStatusDxgi&) const = default;
 };
 

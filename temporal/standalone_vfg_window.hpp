@@ -40,7 +40,7 @@
 #include "standalone_vfg_forecast.hpp"
 #include "standalone_vfg_opportunities.hpp"
 #include "standalone_vfg_playout.hpp"
-#include "vfg_generator_dx12.hpp"
+#include "vfg_inference_dx12.hpp"
 #include "vfg_scrgb_codec_dx12.hpp"
 #include "xefg_streamline_output.hpp"
 
@@ -64,6 +64,7 @@ inline Clock::time_point TimeFromQpc(int64_t ticks, int64_t frequency) noexcept 
 struct Settings {
   bool enabled = false;
   uint32_t model = 1;
+  uint32_t inference_backend = 0;
   uint32_t multiplier = vfg::DEFAULT_MULTIPLIER;
   uint32_t output_fps = 0;
   dynamic_fg::Options dynamic;
@@ -115,7 +116,8 @@ struct DynamicDelivery {
 };
 
 inline bool SameSourceBudget(const Settings& before, const Settings& after, bool ordered_run) noexcept {
-  return before.enabled == after.enabled && before.model == after.model && before.output_fps == after.output_fps
+  return before.enabled == after.enabled && before.model == after.model && before.inference_backend == after.inference_backend
+      && before.output_fps == after.output_fps
       && (ordered_run || before.multiplier == after.multiplier);
 }
 
@@ -319,6 +321,7 @@ struct Batch {
   uint64_t generation = 0;
   uint32_t previous = 0, current = 0, multiplier = vfg::DEFAULT_MULTIPLIER, model = 1;
   uint64_t reference_sequence = 0;
+  vfg::PairIdentity identity;
   uint64_t input_value = 0;
   Clock::time_point queued_at{};
   std::atomic<Clock::time_point> dispatch_at{};
@@ -468,6 +471,7 @@ struct GeneratorRequest {
   uint64_t revision = 0;
   Surface surface;
   uint32_t model = 1;
+  uint32_t inference_backend = 0;
   bool enabled = false;
   bool graphics_context = false;
   bool operator==(const GeneratorRequest&) const = default;
@@ -490,6 +494,7 @@ struct Worker {
   std::deque<std::shared_ptr<Batch>> jobs;
   std::shared_ptr<Batch> active_batch;
   VfgAvailability availability = VfgAvailability::DISABLED;
+  uint32_t loaded_backend = UINT32_MAX;
   int32_t runtime_result = 0;
   struct PhaseTiming {
     std::array<std::array<pacing::SampleHistory, MODEL_STAGE_COUNT>, vfg::MAX_OUTPUT_SLOTS> phase_times;
@@ -1304,7 +1309,7 @@ class PhasePublisher {
   struct Work {
     Worker& worker;
     Batch& batch;
-    vfg::Generator& generator;
+    vfg::Inference& generator;
     vfg::PhaseSubmission submitted;
     uint64_t request_revision;
     bool time_after_base = false;
@@ -1452,7 +1457,7 @@ inline void RunGeneratorWorker(Worker& worker) {
   uint64_t revision = 0;
   std::array<std::shared_ptr<Batch>, vfg::OUTPUT_BANK_COUNT> banks;
   std::shared_ptr<Images> images;
-  std::unique_ptr<vfg::Generator> generator;
+  std::unique_ptr<vfg::Inference> generator;
   uint64_t registered_input = 0;
   PhasePublisher publisher;
   const auto retire = [&] {
@@ -1545,7 +1550,7 @@ inline void RunGeneratorWorker(Worker& worker) {
           .model = request.model, .sdk_root = worker.sdk_directory,
           .graphics_context_device = request.graphics_context ? worker.graphics_context_device.Get() : nullptr};
       bool attached_graphics = false;
-      generator = vfg::Generator::Create(create, &error, &attached_graphics);
+      generator = vfg::Inference::Create(create, request.inference_backend, &error, &attached_graphics);
       auto availability = VfgAvailability::MODEL_LOAD_FAILED;
       if (generator != nullptr && request.surface.IsScRgb()) {
         const auto initialized = images->sc_rgb.emplace().Initialize(worker.device.Get(), request.surface.width,
@@ -1581,6 +1586,7 @@ inline void RunGeneratorWorker(Worker& worker) {
           worker.request.graphics_context = false;
         }
         worker.availability = availability;
+        worker.loaded_backend = generator ? generator->Backend() : UINT32_MAX;
         worker.runtime_result = static_cast<int32_t>(error.native_code);
         if (generator != nullptr) worker.images = images;
       }
@@ -1653,7 +1659,8 @@ inline void RunGeneratorWorker(Worker& worker) {
       if (batch.EndPhase() - batch.FirstPhase() > 1) {
         last_output_slot = bank_offset + batch.EndPhase() - 2;
       }
-      error = generator->BindPair(batch.previous, batch.current, batch.input_value, batch.multiplier, last_output_slot);
+      error = generator->BindPair(batch.previous, batch.current, batch.input_value, batch.multiplier, last_output_slot,
+                                  batch.identity);
 #if defined(NR_NEXUS_DEV_CONTROL)
       bound_at = stamp();
 #endif
@@ -2298,6 +2305,7 @@ inline void Window::ResetHistory() noexcept {
 inline void Window::ApplySettings(Settings settings, bool ordered_run) noexcept {
   const bool rate_changed = !ordered_run && current_settings_.multiplier != settings.multiplier;
   if (current_settings_.enabled != settings.enabled || current_settings_.model != settings.model
+      || current_settings_.inference_backend != settings.inference_backend
       || (rate_changed && !streamline_)) {
     ResetHistory();
   } else if (rate_changed) {
@@ -2317,16 +2325,18 @@ inline bool Window::ApplyModelSettings(Settings settings, const SourceRun& run) 
                                               : !settings.dynamic.enabled && settings.multiplier == vfg::MIN_MULTIPLIER);
   settings.output_fps = 0;
   settings.dynamic = {};
-  const bool model_changed = model_settings_.enabled != settings.enabled || model_settings_.model != settings.model;
+  const bool model_changed = model_settings_.enabled != settings.enabled || model_settings_.model != settings.model
+      || model_settings_.inference_backend != settings.inference_backend;
   const bool changed = model_changed || (run.multiplier == 0 && model_settings_.multiplier != settings.multiplier);
   const bool admit = settings.enabled && surface_.SupportsInterpolation();
   std::unique_lock lock(worker_->mutex);
   // Streamline can change its phase count every pair. Keep one scheduling
   // context across those changes, including switches to and from fixed rates.
-  const bool graphics_context = admit && (fixed_two || streamline_ != nullptr) && worker_->graphics_context_device != nullptr
+  const bool graphics_context = admit && !vfg::UsesPortableBackend(settings.inference_backend, settings.model)
+      && (fixed_two || streamline_ != nullptr) && worker_->graphics_context_device != nullptr
       && !worker_->graphics_context_unavailable;
   const bool same_model = (admit && worker_->request.enabled && worker_->request.surface == surface_
-                           && worker_->request.model == settings.model);
+                           && worker_->request.model == settings.model && worker_->request.inference_backend == settings.inference_backend);
   const bool context_change = same_model && worker_->request.graphics_context != graphics_context;
   if (context_change) {
     const auto has_unclosed_output = [](const auto& batch) {
@@ -2357,7 +2367,8 @@ inline bool Window::ApplyModelSettings(Settings settings, const SourceRun& run) 
     model_history_.reset();
     worker_->refused_dynamic_multipliers = 0;
     worker_->request = {.revision = worker_->request.revision + 1, .surface = surface_,
-                        .model = settings.model, .enabled = admit, .graphics_context = graphics_context};
+                        .model = settings.model, .inference_backend = settings.inference_backend,
+                        .enabled = admit, .graphics_context = graphics_context};
     worker_->availability = (admit ? VfgAvailability::WARMING : VfgAvailability::DISABLED);
     worker_->runtime_result = 0;
     worker_->images.reset();
@@ -2399,6 +2410,7 @@ inline void Window::PublishStatus() noexcept {
   {
     std::shared_lock lock(worker_->mutex);
     status.availability = worker_->availability;
+    status.inference_backend = status.availability == VfgAvailability::READY ? worker_->loaded_backend : UINT32_MAX;
     status.runtime_result = worker_->runtime_result;
     if (!current_settings_.dynamic.enabled && status.availability == VfgAvailability::READY
         && presented_model_generation_ != 0 && worker_->AllocationRefused(presented_model_generation_)) {
@@ -3132,6 +3144,8 @@ inline Window::PreparedModel Window::PrepareModel(
   batch->previous = *previous_input;
   batch->current = *current_input;
   batch->reference_sequence = previous->source.sequence;
+  batch->identity = {.epoch = frame.source_epoch, .previous = previous->source.sequence, .current = frame.source_sequence,
+      .previous_color = previous->source.color_version, .current_color = frame.color_version, .clean = clean};
   batch->multiplier = multiplier;
   batch->on_demand = on_demand;
   batch->streamline_multiplier = streamline_ ? multiplier : 0;

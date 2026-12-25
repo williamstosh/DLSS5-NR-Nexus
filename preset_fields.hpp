@@ -206,6 +206,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = ui::independent_fg_panel::kXeFGTargetLimitKey, .label = "Use target as Nexus cap", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kFrayxelQualityKey, .label = "Frayxel-FG quality", .group = "Frame generation", .minimum = 0, .maximum = 2, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kFrayxelHudProtectionKey, .label = "Enhanced HUD protection", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = ui::independent_fg_panel::kVfgInferenceBackendKey, .label = "VFG inference backend", .group = "Frame generation", .minimum = 0, .maximum = static_cast<double>(ui::independent_fg_panel::kVfgInferenceBackendNames.size() - 1), .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kVfgModelKey, .label = "NVIDIA VFG model", .group = "Frame generation", .minimum = 0, .maximum = static_cast<double>(ui::independent_fg_panel::kVfgModelNames.size() - 1), .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kVfgPreferDriverKey, .label = "Prefer NVIDIA driver", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_PRESENT_PACING_KEY, .label = "XeSS-FG 2x pacing (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},

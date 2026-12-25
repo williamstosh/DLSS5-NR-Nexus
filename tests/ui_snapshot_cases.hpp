@@ -681,7 +681,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetMotionEstimator, &runtime::kSetNvofInputWidth,
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
                                      &runtime::kSetTemporalGuideEstimation,
-                                     &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel,
+                                     &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel, &runtime::kSetIndependentVfgInferenceBackend,
                                      &runtime::kSetIndependentVfgDynamic, &runtime::kSetIndependentVfgDynamicMaximum,
                                      &runtime::kSetIndependentFgDynamicTarget,
                                      &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
@@ -699,7 +699,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         : fg_vfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_VFG) : static_cast<float>(fg_panel::Engine::AMD_FSR));
     const std::array requested_fg_settings{1.f, fixture_engine, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
                                           (fg_panel_snapshot || fg_vfg_snapshot || fg_mfg_vfg_snapshot ? 0.f : 1.f),
-                                          runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback,
+                                          runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback, runtime::kSetIndependentVfgInferenceBackend.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
                                           0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
                                           0.f, 0.f, 0.f, 0.f, 3.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -789,6 +789,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_VFG;
           stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
           stream.temporal_fg_ui.vfg_loaded_model = 1u;
+          stream.temporal_fg_ui.vfg_loaded_inference_backend = 0u;
           stream.temporal_fg_ui.vfg_applied_multiplier = 2u;
         }
         if (fg_monitor_snapshot) {
@@ -2841,7 +2842,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fit_settings_page();
       check(wait_for_fg_disk(2u, &fg_panel::Settings::dlss_model)
                 && !runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
-                && shows_temporal_text(ui::Tr("NVIDIA VFG model")) && !shows_temporal_text(ui::Tr("Frame pacing"))
+                && shows_temporal_text(ui::Tr("NVIDIA VFG model")) && shows_temporal_text(ui::Tr("VFG inference backend"))
+                && !shows_temporal_text(ui::Tr("Frame pacing"))
                 && !shows_temporal_text(ui::Tr("Maximum FG multiplier")) && !shows_temporal_text(ui::Tr("FG output FPS limit")),
             "DLSS MFG exposes VFG quality without standalone pacing, dynamic multiplier or Nexus cap settings");
       choose_setting(window, runtime::kSetDlssMfgMultiplier, "6x");
@@ -2862,6 +2864,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           active.first_color_read_submitted = active.generation_scheduled = active.generated_submitted = true;
           active.consumed_input = renodx::addons::dlss5::fg::input::Source::NEXUS;
           active.vfg_loaded_model = 2;
+          active.vfg_loaded_inference_backend = 0u;
           active.vfg_applied_multiplier = 4;
           stream.temporal_fg_status_ns = runtime::SteadyNowNs();
         }
@@ -3606,8 +3609,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto fixed_fps_width = items.at(ImHashStr("##independent_fg_output_fps", 0, window->ID)).rect.GetWidth();
       choose_setting(window, runtime::kSetIndependentVfgMultiplier, "4x");
       choose_setting(window, runtime::kSetIndependentVfgModel, "High");
+      choose_setting(window, runtime::kSetIndependentVfgInferenceBackend, "Optimized DirectML");
       check(wait_for_fg_disk(4u, &fg_panel::Settings::vfg_multiplier)
-                && wait_for_fg_disk(2u, &fg_panel::Settings::vfg_model),
+                && wait_for_fg_disk(2u, &fg_panel::Settings::vfg_model)
+                && wait_for_fg_disk(1u, &fg_panel::Settings::vfg_inference_backend),
             "the production controls save both VFG choices with estimation Off");
       settle();
       const auto setting_line = [](const char* requested, const char* current) {
@@ -3618,6 +3623,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!shows(restart_line) && !runtime::TemporalGuideEstimationEnabled()
                 && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_VFG)))
                 && shows(setting_line("4x", "2x")) && shows(setting_line("High", "Medium"))
+                && shows(setting_line("Optimized DirectML", "Original CUDA"))
                 && shows(ui::Tr("Pending confirmation")),
             "a VFG window displays its last loaded values separately from the saved ones");
       choose_setting(window, runtime::kSetIndependentVfgMultiplier, "Dynamic");
@@ -3696,6 +3702,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
         actual = loaded_window;
         actual.vfg_loaded_model.reset();
+        actual.vfg_loaded_inference_backend.reset();
         actual.vfg_applied_multiplier.reset();
         actual.vfg_failure = fg_panel::VfgFailure::MISSING_RUNTIME;
       }

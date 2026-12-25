@@ -81,6 +81,7 @@ inline constexpr char kVfgTargetLimitKey[] = "NRIndependentVFGDynamicTargetLimit
 inline constexpr char kXeFGTargetLimitKey[] = "NRIndependentXeFGDynamicTargetLimit";
 inline constexpr uint32_t kDefaultDynamicMaximum = 4;
 inline constexpr char kVfgModelKey[] = "NRIndependentVFGModel";
+inline constexpr char kVfgInferenceBackendKey[] = "NRIndependentVFGInferenceBackend";
 inline constexpr char kVfgPreferDriverKey[] = "NRIndependentVFGPreferDriverPacing";
 inline constexpr char kOutputFpsKey[] = "NRIndependentFGOutputFps";
 // Saved 1 can predate support for native-only guides and stays dormant
@@ -92,11 +93,13 @@ inline constexpr uint32_t kMaxVfgMultiplier = temporal_backend::vfg::MAX_MULTIPL
 inline constexpr uint32_t kDefaultVfgMultiplier = temporal_backend::vfg::DEFAULT_MULTIPLIER;
 inline constexpr uint32_t kDefaultVfgModel = 1;
 inline constexpr std::array kVfgModelNames{"Low", "Medium", "High"};
+inline constexpr uint32_t kDefaultVfgInferenceBackend = 0;
+inline constexpr std::array kVfgInferenceBackendNames{"Original CUDA", "Optimized DirectML"};
 
 constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == fg::input::kKey || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
-      || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
+      || key == kVfgInferenceBackendKey || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
       || key == kDlssMfgModelKey || key == kDlssMfgMultiplierKey || key == kFrayxelQualityKey || key == kFrayxelHudProtectionKey
       || key == kDlssMfgDynamicKey || key == kDlssMfgDynamicTargetKey || key == kDlssMfgDynamicMaximumKey
       || key == kStreamlineLimiterKey || key == kStreamlineLimitFpsKey
@@ -185,6 +188,7 @@ struct Settings {
   SettingState dlss_model;
   SettingState dlss_multiplier;
   SettingState frayxel_quality;
+  SettingState vfg_inference_backend;
 };
 
 struct VfgOutputLimitObservation {
@@ -225,6 +229,7 @@ struct Runtime {
   bool dlss_game_streamline = false;
   bool dlss_game_multiplier_live = false;
   std::optional<uint32_t> vfg_loaded_model;
+  std::optional<uint32_t> vfg_loaded_inference_backend;
   std::optional<uint32_t> vfg_applied_multiplier;
   std::optional<temporal_backend::VfgDynamicStatusDxgi> vfg_dynamic;
   std::optional<VfgFailure> vfg_failure;
@@ -293,6 +298,8 @@ struct Runtime {
     }
     const bool ready = owns_output && status.availability == VfgAvailability::READY;
     vfg_loaded_model = (ready ? std::optional(status.model) : std::nullopt);
+    vfg_loaded_inference_backend = (ready && status.inference_backend < kVfgInferenceBackendNames.size()
+        ? std::optional(status.inference_backend) : std::nullopt);
     // Generated counts survive a later base-only flip. Check the writer's
     // current group and generation before attributing the multiplier to SL.
     generated_submitted = ready && status.generated_presents != 0 && status.multiplier > 1

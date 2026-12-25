@@ -1133,6 +1133,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_vfg_pacing = {};
       actual.vfg_applied_multiplier.reset();
       actual.vfg_loaded_model.reset();
+      actual.vfg_loaded_inference_backend.reset();
       actual.vfg_dynamic.reset();
       if (std::exchange(stream.temporal_fg_variable, false)) {
         output_framerate::PublishIndependentVariable(stream.application_output, 0);
@@ -3176,6 +3177,7 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       actual.generated_submitted = false;
       actual.vfg_applied_multiplier.reset();
       actual.vfg_loaded_model.reset();
+      actual.vfg_loaded_inference_backend.reset();
     }
     if (vfg != nullptr && vfg_window) {
       auto& previous = entry->second.temporal_vfg_status;
@@ -4865,11 +4867,13 @@ inline temporal_backend::WindowResult CreateStandaloneVfg(const temporal_backend
       return standalone_vfg::Settings{.enabled = temporal_callbacks_active.load(std::memory_order_acquire)
               && IndependentFgEnabledForEngine(kDlssMfgEngine),
           .model = independent_vfg_model.load(std::memory_order_relaxed),
+          .inference_backend = independent_vfg_inference_backend.load(std::memory_order_relaxed),
           .multiplier = dlss_mfg_multiplier.load(std::memory_order_relaxed)};
     } : +[]() noexcept {
       return standalone_vfg::Settings{.enabled = temporal_callbacks_active.load(std::memory_order_acquire)
               && IndependentFgEnabledForEngine(kNvidiaVfgEngine),
           .model = independent_vfg_model.load(std::memory_order_relaxed),
+          .inference_backend = independent_vfg_inference_backend.load(std::memory_order_relaxed),
           .multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed),
           .output_fps = ConfiguredIndependentFgOutputFps(),
           .dynamic = {.enabled = independent_vfg_dynamic.load(std::memory_order_relaxed) != 0,
